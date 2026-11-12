@@ -2,7 +2,10 @@
 
 use crate::{
     code,
-    exec::db::{View, change_from_update},
+    exec::{
+        chain::Evm,
+        db::{View, change_from_update},
+    },
     types::{Block as BlockInput, Case, Delta, Outcome, Phases, Transaction},
 };
 use alloy_consensus::{
@@ -17,7 +20,7 @@ use eyre::{OptionExt, WrapErr};
 use parking_lot::Mutex;
 use reth_consensus::FullConsensus;
 use reth_evm::{
-    ConfigureEvm,
+    BlockTransactionResult, ConfigureEvm,
     execute::{BlockExecutor, BlockExecutorFactory},
 };
 use reth_execution_types::StateUpdate;
@@ -42,7 +45,7 @@ pub struct Executed {
 
 type Updates = Arc<Mutex<Vec<StateUpdate>>>;
 
-fn hooked(executor: &mut TempoBlockExecutor<'_>) -> eyre::Result<Updates> {
+fn hooked(executor: &mut impl BlockExecutor) -> eyre::Result<Updates> {
     let updates = Updates::default();
     let sink = updates.clone();
     eyre::ensure!(
@@ -92,7 +95,7 @@ fn contracts(bundle: &BundleState) -> HashMap<B256, Bytes> {
         .collect()
 }
 
-fn executor<'a, DB: Database + 'a>(
+pub(crate) fn executor<'a, DB: Database + 'a>(
     config: &'a TempoEvmConfig,
     db: DB,
     block: &'a RecoveredBlock<Block>,
@@ -109,8 +112,8 @@ fn executor<'a, DB: Database + 'a>(
 
 /// Executes and commits `tx`, recording it with `before` and an empty delta: the caller fills
 /// the delta from the state updates once created code is known.
-fn transact(
-    executor: &mut TempoBlockExecutor<'_>,
+fn transact<E: Evm>(
+    executor: &mut E::Executor<'_>,
     tx: Recovered<&TempoTxEnvelope>,
     ordinal: u64,
     index: usize,
@@ -118,7 +121,7 @@ fn transact(
 ) -> eyre::Result<Transaction> {
     let hash = tx.tx_hash().0;
     let output = executor.execute_transaction_without_commit(tx)?;
-    let r = output.result();
+    let r = &output.result().result;
     let outcome = Outcome {
         status: u8::from(!r.status),
         reason: format!("{:?}", r.stop),
@@ -139,7 +142,7 @@ fn transact(
         index: index as u64,
         hash,
         before,
-        after: boundary().serialize(&executor.executor_state())?,
+        after: boundary().serialize(&E::boundary(executor))?,
         outcome,
         receipt: alloy_rlp::encode(receipt),
         delta: Delta::default(),
@@ -149,8 +152,8 @@ fn transact(
 /// Executes a block once, recording each transaction's boundary, outcome, receipt and
 /// committed changes. With `expected`, every record is checked against its stored digests.
 /// Consensus post-execution rules (gas, receipts root, bloom, BAL hash) are always checked.
-pub fn execute_block<C, DB>(
-    config: &TempoEvmConfig,
+pub fn execute_block<E, C, DB>(
+    evm: &E,
     consensus: &C,
     db: DB,
     block: &RecoveredBlock<Block>,
@@ -158,10 +161,11 @@ pub fn execute_block<C, DB>(
     expected: Option<(&[Case], &Phases)>,
 ) -> eyre::Result<Executed>
 where
+    E: Evm,
     C: FullConsensus<TempoPrimitives> + ?Sized,
     DB: Database,
 {
-    let mut executor = executor(config, db, block, false)?;
+    let mut executor = evm.executor(db, block)?;
     if block.header().block_access_list_hash().is_some() {
         executor.enable_block_access_list_builder();
     }
@@ -170,8 +174,8 @@ where
     let pre = drain(&updates);
     let mut records = Vec::new();
     for (index, tx) in block.transactions_recovered().enumerate() {
-        let before = boundary().serialize(&executor.executor_state())?;
-        let record = transact(&mut executor, tx, first_tx + index as u64, index, before)?;
+        let before = boundary().serialize(&E::boundary(&executor))?;
+        let record = transact::<E>(&mut executor, tx, first_tx + index as u64, index, before)?;
         records.push((record, drain(&updates)));
     }
     let (output, bal) = executor.finish_with_block_access_list()?;
@@ -220,8 +224,8 @@ where
 /// restored from its `before` boundary, without pre-execution changes. Returns its record and the
 /// storage actions it recorded, none without `record_actions`; the caller applies its delta to
 /// carry the state forward.
-pub fn run_standalone(
-    config: &TempoEvmConfig,
+pub fn run_standalone<E: Evm>(
+    evm: &E,
     block: &RecoveredBlock<Block>,
     view: &View<'_>,
     ordinal: u64,
@@ -229,14 +233,20 @@ pub fn run_standalone(
     before: &[u8],
     record_actions: bool,
 ) -> eyre::Result<(Transaction, Vec<StorageAction>)> {
-    let mut executor = executor(config, view, block, record_actions)?;
-    executor.with_executor_state(boundary_state(before)?);
+    let mut executor = match record_actions {
+        true => evm.recording_executor(view, block)?,
+        false => evm.executor(view, block)?,
+    };
+    let state = boundary()
+        .deserialize(before)
+        .wrap_err("invalid transaction boundary")?;
+    E::restore(&mut executor, state);
     let updates = hooked(&mut executor)?;
     let tx = block
         .transactions_recovered()
         .nth(index)
         .ok_or_eyre("transaction index out of range")?;
-    let mut record = transact(&mut executor, tx, ordinal, index, before.to_vec())?;
+    let mut record = transact::<E>(&mut executor, tx, ordinal, index, before.to_vec())?;
     let actions = executor.evm().ext().actions.take().unwrap_or_default();
     let state = executor.into_state();
     record.delta = delta(drain(&updates), &contracts(&state))?;
@@ -292,8 +302,8 @@ pub fn boundary_state(bytes: &[u8]) -> eyre::Result<ExecutorState> {
 /// before each one is restored from the pre phase and the earlier stored deltas, without
 /// executing the block. `select` picks which transactions run; each one that runs is checked
 /// against its record.
-pub fn standalone_cases(
-    config: &TempoEvmConfig,
+pub fn standalone_cases<E: Evm>(
+    evm: &E,
     block: &RecoveredBlock<Block>,
     mut view: View<'_>,
     phases: &Phases,
@@ -303,15 +313,8 @@ pub fn standalone_cases(
     view.apply(&phases.pre)?;
     for (index, case) in cases.iter().enumerate() {
         if select(case) {
-            let (actual, _) = run_standalone(
-                config,
-                block,
-                &view,
-                case.ordinal,
-                index,
-                &case.before,
-                false,
-            )?;
+            let (actual, _) =
+                run_standalone(evm, block, &view, case.ordinal, index, &case.before, false)?;
             case.check(&actual)?;
         }
         view.apply(&case.delta)?;
@@ -431,8 +434,11 @@ pub fn verify_changesets(
     Ok(())
 }
 
-/// Codec of a stored transaction boundary, an [`ExecutorState`]: the section id byte followed
-/// by six big-endian counters, 49 bytes. Trailing bytes are rejected.
+/// Codec of a stored transaction boundary, an [`Evm::Boundary`]. A Tempo L1 boundary, an
+/// [`ExecutorState`], is the section id byte followed by six big-endian counters, 49 bytes.
+/// Trailing bytes are rejected.
+///
+/// [`ExecutorState`]: tempo_evm::ExecutorState
 fn boundary() -> impl bincode::Options {
     bincode::DefaultOptions::new()
         .with_big_endian()

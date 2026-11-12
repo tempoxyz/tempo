@@ -348,6 +348,7 @@ pub(crate) mod tests {
             code: BTreeSet::new(),
             hashes: BTreeMap::new(),
             phases: None,
+            l1: Default::default(),
         })
     }
 
