@@ -1,5 +1,8 @@
 use alloy_primitives::map::HashMap;
-use std::{cell::RefCell, hash::Hash};
+use std::{
+    cell::{OnceCell, RefCell},
+    hash::Hash,
+};
 
 const CACHE_THRESHOLD: usize = 100;
 
@@ -135,6 +138,9 @@ enum HandlerCacheState<K, H> {
 /// Re-entrant access will panic rather than cause undefined behavior.
 #[derive(Debug)]
 pub(crate) struct HandlerCache<K, H, const THRESHOLD: usize = CACHE_THRESHOLD> {
+    /// The first handler, stored inline. Most handlers are indexed with a single key during their
+    /// lifetime, so this avoids the vector and box allocations for that case.
+    first: OnceCell<(K, H)>,
     inner: RefCell<HandlerCacheState<K, H>>,
 }
 
@@ -143,6 +149,7 @@ impl<K, H, const THRESHOLD: usize> HandlerCache<K, H, THRESHOLD> {
     #[inline]
     pub(crate) fn new() -> Self {
         Self {
+            first: OnceCell::new(),
             inner: RefCell::new(HandlerCacheState::Linear(LinearCache::default())),
         }
     }
@@ -163,6 +170,11 @@ where
     /// Returns a reference to a lazily initialized handler for the given key.
     #[inline]
     pub(crate) fn get_or_insert(&self, key: &K, f: impl FnOnce() -> H) -> &H {
+        match self.first.get() {
+            Some((first_key, handler)) if first_key == key => return handler,
+            Some(_) => {}
+            None => return &self.first.get_or_init(|| (key.clone(), f())).1,
+        }
         let mut cache = self.inner.borrow_mut();
         let ptr = match &mut *cache {
             HandlerCacheState::Linear(linear) => {
@@ -188,6 +200,16 @@ where
     /// Returns a mutable reference to a lazily initialized handler for the given key.
     #[inline]
     pub(crate) fn get_or_insert_mut(&mut self, key: &K, f: impl FnOnce() -> H) -> &mut H {
+        match self.first.get() {
+            Some((first_key, _)) if first_key == key => {
+                return &mut self.first.get_mut().expect("first handler is set").1;
+            }
+            Some(_) => {}
+            None => {
+                let _ = self.first.set((key.clone(), f()));
+                return &mut self.first.get_mut().expect("first handler was just set").1;
+            }
+        }
         // `&mut self` already guarantees exclusive access, so skip the `RefCell` borrow tracking.
         let cache = self.inner.get_mut();
         let ptr = match cache {
