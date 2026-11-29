@@ -1186,6 +1186,8 @@ def run-local-e2e-phase [run: record, ctx: record] {
 
     if $phase_exit == 0 {
         let phase_started_ms = ((date now | into int) / 1_000_000 | into int)
+        # Experiment: per-thread hardware counters for both nodes during the measured phase.
+        try { ^bash ($env.FILE_PWD? | default (pwd) | path join "contrib/bench/perf-stat.sh") $ctx.results_dir $phase ($ctx.duration | into string) } catch { print "perf-stat failed to start" }
         let initial_db_size_bytes = (e2e-db-size-bytes $ctx.a.datadir)
         let sender_exit = (try {
             let bench_result = (txgen-run-preset-pipeline
