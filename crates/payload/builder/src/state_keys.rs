@@ -99,3 +99,106 @@ impl StateValueStream {
         self.hook.finish_with_final_state(final_state);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::{B256, U256};
+    use evm2::evm::{AccountChanges, AccountInfo, StorageOverlay, StorageSlot, Tracked};
+    use reth_engine_tree::tree::state_root_strategy::{
+        StateRootHandle, StateRootMessage, StateRootTaskCancelGuard,
+    };
+    use reth_trie_common::bundle_state::BundleState;
+
+    fn overlay(slots: &[(u64, u64, u64)]) -> StorageOverlay {
+        StorageOverlay {
+            slots: slots
+                .iter()
+                .map(|&(slot, original, current)| {
+                    let value = Tracked::from_parts(U256::from(original), U256::from(current));
+                    (
+                        U256::from(slot),
+                        StorageSlot {
+                            value,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn changes<'a>(
+        address: Address,
+        original: &'a AccountInfo,
+        current: &'a AccountInfo,
+        storage: &'a StorageOverlay,
+    ) -> AccountChanges<'a> {
+        AccountChanges {
+            address,
+            original: Some(original),
+            current: Some(current),
+            created: false,
+            selfdestructed: false,
+            touched: true,
+            code: None,
+            storage,
+        }
+    }
+
+    /// Only committed transactions' changed values are streamed, and the final state follows
+    /// them before the end-of-stream marker.
+    #[test]
+    fn streams_committed_values_then_final_state() {
+        let (updates_tx, updates_rx) = crossbeam_channel::unbounded();
+        let (cancel_guard, _cancel_rx) = StateRootTaskCancelGuard::channel();
+        let (_root_tx, root_rx) = std::sync::mpsc::channel();
+        let (_hashed_tx, hashed_rx) = std::sync::mpsc::channel();
+        let mut handle =
+            StateRootHandle::new(B256::ZERO, updates_tx, cancel_guard, root_rx, hashed_rx)
+                .into_payload_state_root_handle();
+        let mut stream = StateValueStream::new(handle.take_state_hook());
+
+        let address = Address::repeat_byte(0x01);
+        let before = AccountInfo {
+            nonce: 1,
+            ..Default::default()
+        };
+        let after = AccountInfo {
+            nonce: 2,
+            ..Default::default()
+        };
+        // Slot 2 is loaded but unchanged.
+        let committed = overlay(&[(1, 0, 10), (2, 5, 5)]);
+        let failed = overlay(&[(3, 0, 30)]);
+
+        stream.record([changes(address, &before, &after, &committed)].into_iter());
+        stream.commit();
+        stream.record([changes(address, &after, &after, &failed)].into_iter());
+        stream.discard();
+        stream.finish(Arc::new(BundleState::default()));
+
+        let messages: Vec<_> = updates_rx.try_iter().collect();
+        assert!(matches!(
+            &messages[..],
+            [
+                StateRootMessage::PlainStateUpdate(_),
+                StateRootMessage::FinalState(_),
+                StateRootMessage::FinishedStateUpdates
+            ]
+        ));
+        let StateRootMessage::PlainStateUpdate(update) = &messages[0] else {
+            unreachable!()
+        };
+        assert_eq!(
+            update.accounts,
+            vec![(address, Some(Account::from(&after)))]
+        );
+        assert_eq!(
+            update.storage,
+            vec![(address, U256::from(1), U256::from(10))]
+        );
+        drop(handle);
+    }
+}
