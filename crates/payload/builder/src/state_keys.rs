@@ -15,7 +15,7 @@ use reth_primitives_traits::Account;
 use std::sync::Arc;
 
 /// Committed transactions whose values are batched into one message to the state-root task.
-const FLUSH_TRANSACTIONS: usize = 8;
+const FLUSH_TRANSACTIONS: usize = 128;
 
 /// Builder side of value streaming.
 ///
