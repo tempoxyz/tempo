@@ -6,6 +6,7 @@
 mod encode;
 mod metrics;
 mod prewarming;
+mod state_keys;
 
 use crossbeam_channel::Sender;
 use reth_trie_common::ordered_root::OrderedTrieRootEncodedBuilder;
@@ -150,6 +151,9 @@ pub struct TempoPayloadBuilderConfig {
     pub enable_prewarming: bool,
     /// Whether payload builds should skip state-root computation.
     pub skip_state_root: bool,
+    /// Whether to stream only changed keys to the state-root task while building, and the
+    /// block's values once at the end, instead of a full state update per transaction.
+    pub state_root_key_streaming: bool,
     /// Whether to enable speculative parallel payload-builder planning.
     pub enable_parallel: bool,
 }
@@ -432,9 +436,14 @@ where
 
         check_cancel!();
 
+        let mut state_key_stream = None;
         if let Some(handle) = state_root_handle.as_mut() {
             let mut hook = handle.take_state_hook();
-            executor.set_state_hook(move |state| hook.on_state(state));
+            if self.config.state_root_key_streaming && !self.config.skip_state_root {
+                state_key_stream = Some(state_keys::StateKeyStream::new(hook));
+            } else {
+                executor.set_state_hook(move |state| hook.on_state(state));
+            }
         }
 
         executor.apply_pre_execution_changes().map_err(|err| {
@@ -648,6 +657,10 @@ where
 
                 // Notify transactions iterator about the new state.
                 best_txs.on_new_result(result);
+
+                if let Some(stream) = state_key_stream.as_mut() {
+                    stream.record(result.pending_state().account_changes());
+                }
             };
 
             let execution_result = if let Some(replay) = pool_tx.replay.take() {
@@ -805,6 +818,16 @@ where
         let execution_output = executor.finish()?;
         let execution_result = &execution_output.result;
         let execution_state = &execution_output.state;
+
+        // In key-only streaming the state-root task has seen only keys so far: send it the
+        // block's values, which it also returns as the payload's hashed state below.
+        if let Some(stream) = state_key_stream.take() {
+            let hashed_state = match state_keys::hashed_post_state_parallel(execution_state) {
+                Some(hashed_state) => hashed_state,
+                None => finish_provider.hashed_post_state(execution_state)?,
+            };
+            stream.finish(hashed_state);
+        }
 
         let hashed_state = if let Some(Ok(hashed_state)) = state_root_handle
             .as_mut()

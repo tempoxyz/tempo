@@ -1152,6 +1152,7 @@ where
                 state_provider_metrics: self.state_provider_metrics,
                 enable_prewarming: self.enable_prewarming,
                 skip_state_root: ctx.config().tree_config().skip_state_root(),
+                state_root_key_streaming: true,
                 enable_parallel: self.enable_parallel,
             },
             estimator,
