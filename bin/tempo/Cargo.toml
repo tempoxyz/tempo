@@ -79,6 +79,7 @@ commonware-utils.workspace = true
 futures = { workspace = true, features = ["executor"] }
 parking_lot.workspace = true
 rand.workspace = true
+reth-tasks.workspace = true
 reth-chainspec.workspace = true
 reth-cli.workspace = true
 serde.workspace = true

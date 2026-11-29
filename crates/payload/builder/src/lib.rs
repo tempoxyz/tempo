@@ -506,6 +506,9 @@ where
         let build_plan = payload_build_budget
             .map(|build_budget| self.estimator.build_plan(Instant::now(), build_budget));
         let validation_latency = build_plan.and_then(|plan| plan.validation_latency());
+        // Experiment: run the transaction loop on the reserved core, if any, so no busy
+        // hyperthread sibling slows it down. Dropped right after the loop.
+        let critical_section = reth_tasks::utils::critical_section();
         let block_build_stop_reason = loop {
             check_cancel!();
 
@@ -747,6 +750,8 @@ where
             }
             let _ = roots_tx.send((tx, receipt));
         };
+
+        drop(critical_section);
 
         // cancel pre-warming, if any, by dropping the iter
         drop(best_txs);

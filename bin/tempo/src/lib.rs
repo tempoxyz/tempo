@@ -188,6 +188,12 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
         return Ok(());
     }
 
+    // Experiment: reserve one physical core for the transaction loops of block validation and
+    // payload building, before any thread is spawned. Set TEMPO_NO_CRITICAL_CORE to opt out.
+    if std::env::var_os("TEMPO_NO_CRITICAL_CORE").is_none() {
+        let _ = reth_tasks::utils::reserve_critical_core();
+    }
+
     install_crypto_provider();
 
     reth_cli_util::sigsegv_handler::install();
