@@ -24,7 +24,6 @@ tempo-payload-types.workspace = true
 
 commonware-codec.workspace = true
 evm2.workspace = true
-rayon.workspace = true
 
 reth-basic-payload-builder.workspace = true
 reth-chainspec.workspace = true
