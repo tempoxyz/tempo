@@ -4,7 +4,7 @@ use std::fmt::{self, Display};
 
 use alloy_primitives::{Address, KECCAK256_EMPTY};
 use invariants_core::{
-    Check, Checked, Observe, ObserveError, Probe, Report, StepChecked, Violation,
+    Check, Checked, Observe, ObserveError, Probe, Report, Step, StepChecked, Violation,
 };
 use tempo_evm::TempoEvmEnv;
 use tempo_invariants::{Ran, TempoHardfork, model};
@@ -84,23 +84,22 @@ impl<'a, E: Engine> model::Reader for EvmReader<'a, E> {
         &mut self.after
     }
 
-    fn check<M>(&mut self, at: M::At<'_>, contract: Address, view: &'static str)
+    fn check<M>(
+        &mut self,
+        at: M::At<'_>,
+        contract: Address,
+        view: &'static str,
+    ) -> Option<Step<M, Ran>>
     where
         M: Observe + Checked<TempoHardfork> + StepChecked<Ran, TempoHardfork>,
     {
         let read = M::observe(&mut self.after, at);
-        let Some(post) = observed(self.report, view, contract, read) else {
-            return;
-        };
+        let post = observed(self.report, view, contract, read)?;
         self.report.run(M::CHECKS, &post, Some(&self.spec));
-        let Some((effects, before)) = &mut self.before else {
-            return;
-        };
+        let (effects, before) = self.before.as_mut()?;
         // The executor drops a system call's logs, so a system step's step checks would judge its
         // changes against none.
-        if effects.ran.tx().is_none() {
-            return;
-        }
+        effects.ran.tx()?;
         // A contract the step deployed has no state before it to read.
         let deployed = |address: &Address| {
             effects.net.get(address).is_some_and(|account| {
@@ -110,21 +109,20 @@ impl<'a, E: Engine> model::Reader for EvmReader<'a, E> {
             })
         };
         if deployed(&contract) {
-            return;
+            return None;
         }
         let read = M::observe(before, at);
         // Nor does one it reads, such as a token the step created, whose views revert.
         if let Err(ObserveError::Unexpected { to, .. }) = &read
             && deployed(to)
         {
-            return;
+            return None;
         }
         let subject = fmt::from_fn(|f| write!(f, "{contract} before the step"));
-        let Some(pre) = observed(self.report, view, subject, read) else {
-            return;
-        };
-        self.report
-            .run(M::STEP_CHECKS, &effects.step(pre, post), Some(&self.spec));
+        let pre = observed(self.report, view, subject, read)?;
+        let step = effects.step(pre, post);
+        self.report.run(M::STEP_CHECKS, &step, Some(&self.spec));
+        Some(step)
     }
 
     fn probe<M>(&mut self, at: M::At<'_>, contract: Address, view: &'static str)

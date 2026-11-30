@@ -3,7 +3,7 @@
 use alloy_primitives::{Address, Log};
 use invariants_core::{Effects, Probe};
 
-use crate::{Checked, Observe, Ran, StepChecked, TempoHardfork, Views, dex, fee_amm, tip20};
+use crate::{Checked, Observe, Ran, Step, StepChecked, TempoHardfork, Views, dex, fee_amm, tip20};
 
 /// What a runner checks: the accounts its state holds, and the step that led to it.
 pub struct Scope<'a> {
@@ -35,8 +35,14 @@ pub trait Reader {
     fn after(&mut self) -> &mut Self::Views;
 
     /// Reads the model `at` names at `contract` after the step and, with a step, before it, and
-    /// runs its checks and step checks. A read that fails breaks `view`.
-    fn check<M>(&mut self, at: M::At<'_>, contract: Address, view: &'static str)
+    /// runs its checks and step checks. A read that fails breaks `view`. Returns the model before
+    /// and after the step when its step checks ran, `None` otherwise.
+    fn check<M>(
+        &mut self,
+        at: M::At<'_>,
+        contract: Address,
+        view: &'static str,
+    ) -> Option<Step<M, Ran>>
     where
         M: Observe + Checked<TempoHardfork> + StepChecked<Ran, TempoHardfork>;
 

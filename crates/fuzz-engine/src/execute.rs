@@ -28,10 +28,10 @@ use tempo_chainspec::{
 };
 use tempo_evm::{TempoEvm, TempoEvmEnv, TempoInvalidTransaction};
 use tempo_fuzz_types::{
-    BlockChanges, BlockHeaderInput, ChainSpecInput, ErrorClass, HarnessInputKind, InvariantFailure,
-    InvariantScope, PreState, ResultGas, StateChanges, TempoBlock, TempoExecutionOutcome,
-    TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TransactionOutcome, TxIndex,
-    TxOutcome, TxReceiptOutput,
+    BlockChanges, BlockContextInput, BlockHeaderInput, ChainSpecInput, ErrorClass,
+    HarnessInputKind, InvariantFailure, InvariantScope, PreState, ResultGas, StateChanges,
+    StateInput, TempoBlock, TempoExecutionOutcome, TempoHarnessInput, TempoHarnessOutcome,
+    TempoTransactionInput, TransactionOutcome, TxIndex, TxOutcome, TxReceiptOutput,
 };
 use tempo_invariants::{Ran, Tx};
 use tempo_primitives::{Block, BlockBody, TempoReceipt, TempoTxEnvelope};
@@ -97,6 +97,55 @@ pub fn run<E: Engine>(
             (TempoHarnessOutcome::Blockchain(outcome), rejection)
         }
     }
+}
+
+/// The protocol invariants `engine`'s genesis breaks in an empty block at `context` on `chain`,
+/// checked over every account the genesis holds, and how many subjects each check judged.
+///
+/// Steps check only the contracts they change, so the checks of an input on a
+/// [`PreState::Genesis`] are sound only if the genesis itself holds every invariant, at every
+/// hardfork the engine supports. Errors when [`run`] would reject the chain or the block.
+pub fn check_genesis<E: Engine>(
+    engine: &E,
+    chain: &ChainSpecInput,
+    context: BlockContextInput,
+) -> Result<Report, Rejection> {
+    let block = TempoBlock {
+        header: BlockHeaderInput::Context(context),
+        txs: Vec::new(),
+        senders: Vec::new(),
+    };
+    let (chain, blocks, db) = prepare(
+        engine,
+        HarnessInputKind::Blockchain,
+        chain,
+        &PreState::Genesis(StateInput::default()),
+        std::slice::from_ref(&block),
+    )?;
+    let env = chain
+        .evm_config
+        .evm_env(blocks[0].recovered.header())
+        .map_err(|err| Rejection::new(ErrorClass::Internal, err))?;
+    let mut failures = Vec::new();
+    let mut report = Report::default();
+    invariants::check(
+        engine,
+        &db,
+        &chain.evm_config,
+        env,
+        &InvariantScope::Execution,
+        |_| true,
+        &[],
+        None,
+        &invariants::ViewCache::default(),
+        &mut failures,
+        &mut report,
+    );
+    report.violations = failures
+        .into_iter()
+        .map(|failure| failure.violation)
+        .collect();
+    Ok(report)
 }
 
 /// An outcome that executed nothing, with `error`.

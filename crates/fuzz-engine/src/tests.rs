@@ -24,7 +24,8 @@ use tempo_chainspec::{
     hardfork::{TempoHardfork, TempoHardforks},
 };
 use tempo_contracts::precompiles::{
-    CURRENT_COMMITTEE_ADDRESS, ITIP20, ITIPFeeAMM, PATH_USD_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+    CURRENT_COMMITTEE_ADDRESS, ITIP20, ITIPFeeAMM, PATH_USD_ADDRESS, STABLECOIN_DEX_ADDRESS,
+    TIP_FEE_MANAGER_ADDRESS,
 };
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_evm::{TempoEvm, TempoEvmConfig, consensus::TempoConsensus};
@@ -34,6 +35,7 @@ use tempo_fuzz_types::{
     StorageChangeOutput, TempoBlock, TempoBlockchainInput, TempoExecutionOutcome,
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TxIndex, TxOutcome,
 };
+use tempo_invariants::dex;
 use tempo_precompiles::{
     storage::StorageKey as _,
     tip20::{
@@ -53,7 +55,7 @@ use tempo_primitives::{
 use test_case::test_case;
 
 use crate::{
-    Chain, Engine, Rejection, Tempo, chain, execute,
+    Chain, Engine, Rejection, Tempo, chain, check_genesis, execute,
     ffi::bincode_options,
     invariants,
     state::{self, Contracts, Net},
@@ -343,17 +345,10 @@ fn a_transfer_reports_its_receipt_changes_and_state_root() {
             .invariant_counts
             .contains_key("TEMPO-ACCOUNT-ACCESS-KEY-TYPE")
     );
-    // The block's first step checks every token's state, the transfer and the post-block step only
-    // what they changed: pathUSD, and nothing. Only the transfer changed a token, so only it ran a
-    // step check.
-    let tokens = genesis_state()
-        .accounts
-        .keys()
-        .filter(|address| is_tip20_prefix(**address))
-        .count() as u64;
+    // Each step checks only what it changed: the transfer pathUSD, the system steps nothing.
     assert_eq!(
         outcome.invariant_counts["TEMPO-TIP20-BALANCE-SUM"].evaluated,
-        tokens + 1
+        1
     );
     assert_eq!(
         outcome.invariant_counts["TEMPO-TIP20-TRANSFER-EVENTS"].evaluated,
@@ -378,6 +373,36 @@ fn a_transfer_reports_its_receipt_changes_and_state_root() {
 
     assert_eq!(outcome.state_root, Some(trie_root(&outcome.final_state)));
     assert_ne!(outcome.final_state, genesis_state());
+}
+
+#[test]
+fn the_dev_genesis_holds_every_invariant_at_every_hardfork() {
+    let tokens = genesis_state()
+        .accounts
+        .keys()
+        .filter(|address| is_tip20_prefix(**address))
+        .count() as u64;
+    for &hardfork in Tempo::HARDFORKS {
+        let report =
+            check_genesis(&Tempo, &ChainSpecInput::default(), context(hardfork, 0)).unwrap();
+        assert_eq!(report.violations, [], "{hardfork:?}");
+        // Every contract is checked, not only those a step changed.
+        let counts = report.counts["TEMPO-TIP20-SUPPLY-CAP"];
+        assert_eq!((counts.armed, counts.fired), (tokens, 0), "{hardfork:?}");
+    }
+}
+
+#[test]
+fn a_contract_a_step_names_in_its_logs_is_checked_though_unchanged() {
+    // The DEX's books hold its pathUSD balance, which a transfer to it changes only in pathUSD.
+    let dex_custody = |to| {
+        let block = t4_block(vec![tip20_transfer(0, to, U256::from(7), 1_000_000)]);
+        let outcome = run(genesis(), vec![block]);
+        assert_eq!(outcome.invariant_failures, []);
+        outcome.invariant_counts.get(dex::DEX_CUSTODY).copied()
+    };
+    assert!(dex_custody(STABLECOIN_DEX_ADDRESS).is_some_and(|counts| counts.armed > 0));
+    assert_eq!(dex_custody(RECIPIENT), None);
 }
 
 #[test]
@@ -1148,16 +1173,15 @@ fn a_call_is_judged_by_the_checks_it_arms_and_holds(tx: Bytes, ids: &[&str]) {
 }
 
 #[test]
-fn every_pool_is_exited_at_a_block_start_and_the_pools_lp_events_name_after_each_step() {
+fn only_the_pools_a_step_changed_or_named_are_exited_after_it() {
     // The exits judged over a block minting LP and then one holding `txs`.
     let exits = |txs: Vec<Bytes>| {
         let outcome = run(genesis(), vec![t4_block(vec![mint_lp(0)]), t4_block(txs)]);
         assert_eq!(outcome.invariant_failures, []);
         counts(&outcome, "TEMPO-AMM-EXIT").0
     };
-    // The mint alone is judged once, so the second block's start exits pools no event named.
-    let at_start = exits(Vec::new());
-    assert!(at_start > 1, "{at_start}");
+    // The mint's pool is exited once, and the second block's start exits none.
+    assert_eq!(exits(Vec::new()), 1);
     let burn_lp = ITIPFeeAMM::burnCall {
         userToken: Address::with_last_byte(1) | PATH_USD_ADDRESS,
         validatorToken: PATH_USD_ADDRESS,
@@ -1170,12 +1194,8 @@ fn every_pool_is_exited_at_a_block_start_and_the_pools_lp_events_name_after_each
         burn_lp.abi_encode().into(),
         2_000_000,
     );
-    assert_eq!(exits(vec![burn]), at_start + 1, "a burn names its pool");
-    assert_eq!(
-        exits(vec![transfer(1, 7)]),
-        at_start,
-        "a transfer names none"
-    );
+    assert_eq!(exits(vec![burn]), 2, "a burn changes its pool");
+    assert_eq!(exits(vec![transfer(1, 7)]), 1, "a transfer changes none");
 }
 
 #[test]
