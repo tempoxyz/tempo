@@ -3,7 +3,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver, Sender, TryRecvError},
     },
 };
 
@@ -157,21 +157,40 @@ impl BestTransactionsPrewarming {
                 advance(&mut ctx);
             }
 
-            while let Ok(command) = ctx.commands_rx.recv() {
+            // Set while a sequential `Advance` is still refilling the lookahead window.
+            let mut refill = false;
+            loop {
+                let command = if refill {
+                    match ctx.commands_rx.try_recv() {
+                        Ok(command) => command,
+                        Err(TryRecvError::Empty) => {
+                            // Stays false once the window is full or the source is empty; the
+                            // builder's next consumption sends another `Advance`.
+                            refill = ctx.forwarded - ctx.received.load(Ordering::Relaxed)
+                                < lookahead
+                                && advance(&mut ctx);
+                            continue;
+                        }
+                        Err(TryRecvError::Disconnected) => return,
+                    }
+                } else {
+                    let Ok(command) = ctx.commands_rx.recv() else {
+                        return;
+                    };
+                    command
+                };
+
                 match command {
                     BestTransactionsCommand::Advance if ctx.prewarm.parallel => {
                         advance(&mut ctx);
                     }
                     // Sequential prewarming stays at most `lookahead` transactions ahead of the
                     // builder, so a run of transactions the builder skips is not prewarmed in
-                    // the meantime.
-                    BestTransactionsCommand::Advance => {
-                        while ctx.forwarded - ctx.received.load(Ordering::Relaxed) < lookahead {
-                            if !advance(&mut ctx) {
-                                break;
-                            }
-                        }
-                    }
+                    // the meantime. The builder consumes while this refills, so the window may
+                    // never fill: queued commands are applied between advances so that
+                    // invalidations reach the source and `insufficient_fee_balances` before it
+                    // yields more transactions of an invalidated lane or fee payer.
+                    BestTransactionsCommand::Advance => refill = true,
                     BestTransactionsCommand::Invalid(invalid) => ctx.on_invalid(invalid),
                     BestTransactionsCommand::NoUpdates => {
                         ctx.best_txs.no_updates();
@@ -620,6 +639,8 @@ mod tests {
         yielded: usize,
         empty_polls: usize,
         invalid: usize,
+        /// Number of transactions the source had yielded at each invalidation.
+        yielded_at_invalid: Vec<usize>,
         no_updates: usize,
         skip_blobs: Vec<bool>,
     }
@@ -660,7 +681,12 @@ mod tests {
 
     impl BestTransactions for TestBestTransactions {
         fn mark_invalid(&mut self, transaction: &Self::Item, _kind: InvalidPoolTransactionError) {
-            self.log.lock().unwrap().invalid += 1;
+            {
+                let mut log = self.log.lock().unwrap();
+                log.invalid += 1;
+                let yielded = log.yielded;
+                log.yielded_at_invalid.push(yielded);
+            }
             if !transaction.transaction.is_expiring_nonce() {
                 let mut invalidated = InvalidatedLanes::default();
                 invalidated.insert(transaction);
@@ -933,6 +959,52 @@ mod tests {
             (1..expected.len()).map(|_| *prewarming.next().expect("transaction").tx.hash()),
         );
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn queued_invalidation_is_applied_before_the_sequential_lookahead_refills() {
+        let executor = TaskExecutor::test();
+        let lookahead = executor.prewarming_pool().current_num_threads() * 2;
+        let sender = Address::random();
+        let txs = (0..2 * lookahead + 2)
+            .map(|nonce| test_tx(sender, nonce as u64))
+            .collect::<Vec<_>>();
+        let invalid = test_tx(Address::random(), 0);
+        let log = Arc::new(Mutex::new(TestLog::default()));
+        let (transactions_tx, _transactions_rx) = mpsc::channel();
+        let (commands_tx, commands_rx) = mpsc::channel();
+        // The builder consumes as fast as the coordinator forwards, so the window never fills.
+        // Model it as having taken the whole initial batch.
+        let received = Arc::new(AtomicUsize::new(lookahead));
+        let ctx = BestTransactionsPrewarmingContext {
+            best_txs: TestBestTransactions::new(txs, log.clone()),
+            transactions_tx,
+            commands_tx: commands_tx.clone(),
+            commands_rx,
+            prewarm: prewarming_context(executor.clone(), false),
+            next_expiring_nonce_offset: 0,
+            forwarded: 0,
+            received,
+            insufficient_fee_balances: HashMap::default(),
+        };
+        let (_drain_tx, drain_rx) = mpsc::channel();
+        commands_tx.send(BestTransactionsCommand::Advance).unwrap();
+        commands_tx
+            .send(BestTransactionsCommand::Invalid(InvalidTransaction {
+                tx: invalid,
+                kind: InvalidPoolTransactionError::Consensus(
+                    InvalidTransactionError::TxTypeNotSupported,
+                ),
+            }))
+            .unwrap();
+        commands_tx
+            .send(BestTransactionsCommand::Stop { drain_rx })
+            .unwrap();
+
+        BestTransactionsPrewarming::start_prewarming(executor, ctx);
+
+        // Only the initial batch was pulled before the queued invalidation reached the source.
+        assert_eq!(log.lock().unwrap().yielded_at_invalid, [lookahead]);
     }
 
     #[test]
