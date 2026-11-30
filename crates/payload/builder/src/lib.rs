@@ -79,6 +79,9 @@ use tracing::{Level, Span, debug, debug_span, info, instrument, trace, warn};
 /// checks and pacing estimates.
 const NON_TRANSACTION_SIZE_ESTIMATE: usize = 2048;
 
+/// Number of executed transactions and receipts batched per send to the background root tasks.
+const ROOTS_BATCH_SIZE: usize = 16;
+
 /// Source of transactions for payload building.
 enum PayloadTransactions {
     Sequential(StateAwareBestTransactions<Box<dyn BestTransactions<Item = BestTransaction>>>),
@@ -445,7 +448,6 @@ where
 
         debug!("building new payload");
 
-        const ROOTS_BATCH_SIZE: usize = 16;
         let (tx_root_tx, tx_root_rx, rcpt_root_tx, rcpt_root_rx) = self.spawn_roots_tasks();
         let mut tx_roots_batch = Vec::with_capacity(ROOTS_BATCH_SIZE);
         let mut rcpt_roots_batch = Vec::with_capacity(ROOTS_BATCH_SIZE);
