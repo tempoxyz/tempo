@@ -41,6 +41,8 @@ pub struct EvmPrecompileStorageProvider<'evm, 'gas, 'db, T: EvmTypes> {
     is_static: bool,
     tip1060_storage_credits_enabled: bool,
     tip1060_storage_credit_minting_enabled: bool,
+    /// Whether gas and TIP-1060 credits are ignored (e.g. protocol fee hooks).
+    unmetered: bool,
     non_creditable_slots: Option<Rc<RefCell<NonCreditableSlots>>>,
     /// Recorded storage actions.
     actions: StorageActions,
@@ -80,6 +82,7 @@ where
             spec,
             false,
         )
+        .with_unmetered(true)
     }
 
     fn with_gas_tracker(
@@ -96,6 +99,7 @@ where
             is_static,
             tip1060_storage_credits_enabled: spec.is_t7(),
             tip1060_storage_credit_minting_enabled: true,
+            unmetered: false,
             non_creditable_slots: None,
             actions: StorageActions::disabled(),
             cold_pricing: false,
@@ -107,6 +111,12 @@ where
     /// Sets the precompile call frame, without which [`PrecompileStorageProvider::call`] fails.
     pub(crate) fn with_frame(mut self, frame: Frame) -> Self {
         self.frame = Some(frame);
+        self
+    }
+
+    /// Marks storage operations as unmetered protocol hooks (no user gas or TIP-1060 credits).
+    pub(crate) const fn with_unmetered(mut self, unmetered: bool) -> Self {
+        self.unmetered = unmetered;
         self
     }
 
@@ -530,7 +540,7 @@ where
 
         // If the value goes from zero to non-zero, do not record it as `Sinc`,
         // because it requires special TIP-1060 gas credits accounting.
-        let sstore_action = if current.is_zero() && !value.is_zero() {
+        let sstore_action = if !self.unmetered && current.is_zero() && !value.is_zero() {
             self.actions
                 .record(StorageAction::Sload(address, key, current));
             StorageAction::Sstore(address, key, current, value)
@@ -557,7 +567,7 @@ where
 
         // If the value goes from non-zero to zero, do not record it as `Sdec`,
         // because it requires special TIP-1060 gas credits accounting.
-        let sstore_action = if !current.is_zero() && value.is_zero() {
+        let sstore_action = if !self.unmetered && !current.is_zero() && value.is_zero() {
             self.actions
                 .record(StorageAction::Sload(address, key, current));
             StorageAction::Sstore(address, key, current, value)

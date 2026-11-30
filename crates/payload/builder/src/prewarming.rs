@@ -95,36 +95,52 @@ impl BestTransactionsPrewarming {
                 });
             }
 
+            const PARALLEL_BATCH_SIZE: usize = 16;
             let advance = |ctx: &mut BestTransactionsPrewarmingContext<Txs, Provider>| {
-                let Some(tx) = ctx.best_txs.next() else {
+                let parallel = ctx.prewarm.parallel;
+                let batch_cap = if parallel { PARALLEL_BATCH_SIZE } else { 1 };
+                let mut batch = Vec::with_capacity(batch_cap);
+                for _ in 0..batch_cap {
+                    let Some(tx) = ctx.best_txs.next() else {
+                        break;
+                    };
+                    let expiring_nonce_offset = if tx.transaction.is_expiring_nonce() {
+                        let offset = ctx.next_expiring_nonce_offset;
+                        ctx.next_expiring_nonce_offset += 1;
+                        Some(offset)
+                    } else {
+                        None
+                    };
+                    if !parallel {
+                        let _ = ctx
+                            .transactions_tx
+                            .send(Some(PrewarmedTransaction::without_replay(tx.clone())));
+                    }
+                    batch.push((tx, expiring_nonce_offset));
+                }
+                if batch.is_empty() {
                     let _ = ctx.transactions_tx.send(None);
                     return;
-                };
-                let expiring_nonce_offset = if tx.transaction.is_expiring_nonce() {
-                    let offset = ctx.next_expiring_nonce_offset;
-                    ctx.next_expiring_nonce_offset += 1;
-                    Some(offset)
-                } else {
-                    None
-                };
-
-                let parallel = ctx.prewarm.parallel;
-                let prewarm = ctx.prewarm.clone();
-                let commands_tx = ctx.commands_tx.clone();
-                // Only parallel jobs send their result; in sequential mode the transaction is
-                // forwarded below before its prewarm job runs.
-                let transactions_tx = parallel.then(|| ctx.transactions_tx.clone());
-
-                if !parallel {
-                    let _ = ctx
-                        .transactions_tx
-                        .send(Some(PrewarmedTransaction::without_replay(tx.clone())));
                 }
 
+                let prewarm = ctx.prewarm.clone();
+                let commands_tx = ctx.commands_tx.clone();
+                let transactions_tx = parallel.then(|| ctx.transactions_tx.clone());
+
                 scope.spawn(move |_| {
-                    let tx = Self::prewarm_transaction(pool, prewarm, tx, expiring_nonce_offset);
-                    if let Some(transactions_tx) = transactions_tx {
-                        let _ = transactions_tx.send(Some(tx));
+                    for (tx, expiring_nonce_offset) in batch {
+                        if prewarm.is_stopped() {
+                            break;
+                        }
+                        let tx = Self::prewarm_transaction(
+                            pool,
+                            prewarm.clone(),
+                            tx,
+                            expiring_nonce_offset,
+                        );
+                        if let Some(transactions_tx) = transactions_tx.as_ref() {
+                            let _ = transactions_tx.send(Some(tx));
+                        }
                     }
                     let _ = commands_tx.send(BestTransactionsCommand::Advance);
                 });
@@ -175,7 +191,7 @@ impl BestTransactionsPrewarming {
     where
         Provider: StateProviderFactory + Clone + 'static,
     {
-        if prewarm.parallel && !is_parallel_candidate(&tx) {
+        if prewarm.parallel && !is_parallel_candidate(&tx, prewarm.evm_env.spec) {
             return PrewarmedTransaction::without_replay(tx);
         }
 
@@ -219,10 +235,10 @@ impl BestTransactionsPrewarming {
                     .is_expiring_nonce()
                     .then(|| {
                         let valid_before = tx.transaction.inner().as_aa()?.tx().valid_before?.get();
-                        Some(ExpiringNonceReplay {
-                            hash: tx.transaction.expiring_nonce_hash()?,
+                        Some(ExpiringNonceReplay::new(
+                            tx.transaction.expiring_nonce_hash()?,
                             valid_before,
-                        })
+                        ))
                     })
                     .flatten();
 
@@ -493,10 +509,16 @@ impl InvalidatedLanes {
 }
 
 /// Returns true if the transaction is a candidate for parallel prewarming.
-fn is_parallel_candidate(tx: &BestTransaction) -> bool {
-    // Payment lane transactions
-    // TODO: switch to `is_payment_v3` after T15 is active.
-    tx.transaction.is_payment_v2()
+fn is_parallel_candidate(
+    tx: &BestTransaction,
+    spec: tempo_chainspec::hardfork::TempoHardfork,
+) -> bool {
+    let is_payment = if spec.is_t15() {
+        tx.transaction.is_payment_v3()
+    } else {
+        tx.transaction.is_payment_v2()
+    };
+    is_payment
         // 2D or expiring nonces, no protocol nonces
         && tx
             .transaction

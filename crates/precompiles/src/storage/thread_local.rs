@@ -453,7 +453,7 @@ impl StorageCtx {
         T::EvmExt: EvmStorageExt,
     {
         let mut gas = GasTracker::new(u64::MAX);
-        Self::enter_evm_with_gas_tracker(evm, &mut gas, true, None, f)
+        Self::enter_evm_with_gas_tracker(evm, &mut gas, true, false, None, f)
     }
 
     /// Enters EVM-backed storage with TIP-1060 accounting disabled.
@@ -470,7 +470,7 @@ impl StorageCtx {
         T::EvmExt: EvmStorageExt,
     {
         let mut gas = GasTracker::new(u64::MAX);
-        Self::enter_evm_with_gas_tracker(evm, &mut gas, false, None, f)
+        Self::enter_evm_with_gas_tracker(evm, &mut gas, false, true, None, f)
     }
 
     /// Enters EVM-backed storage with bounded regular gas and a state-gas reservoir.
@@ -485,7 +485,7 @@ impl StorageCtx {
         T::EvmExt: EvmStorageExt,
     {
         let mut gas = GasTracker::new_with_execution_gas_and_reservoir(gas_limit, reservoir);
-        let result = Self::enter_evm_with_gas_tracker(evm, &mut gas, true, None, f);
+        let result = Self::enter_evm_with_gas_tracker(evm, &mut gas, true, false, None, f);
         (result, gas)
     }
 
@@ -504,7 +504,8 @@ impl StorageCtx {
         T::EvmExt: EvmStorageExt,
     {
         let mut gas = GasTracker::new_with_execution_gas_and_reservoir(gas_limit, reservoir);
-        let result = Self::enter_evm_with_gas_tracker(evm, &mut gas, false, Some(gas_params), f);
+        let result =
+            Self::enter_evm_with_gas_tracker(evm, &mut gas, false, false, Some(gas_params), f);
         (result, gas)
     }
 
@@ -512,6 +513,7 @@ impl StorageCtx {
         evm: &mut Evm<'_, T>,
         gas: &mut GasTracker,
         tip1060_storage_credits: bool,
+        unmetered: bool,
         gas_params: Option<GasParams>,
         f: impl FnOnce() -> R,
     ) -> R
@@ -524,7 +526,8 @@ impl StorageCtx {
         let spec = evm.config_spec_id();
         let mut storage = EvmPrecompileStorageProvider::new(evm, gas, spec, false)
             .with_actions(actions)
-            .with_non_creditable_slots(non_creditable_slots);
+            .with_non_creditable_slots(non_creditable_slots)
+            .with_unmetered(unmetered);
         if let Some(gas_params) = gas_params {
             storage = storage.with_gas_params(gas_params);
         }
