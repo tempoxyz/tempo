@@ -13,7 +13,10 @@ use tempo_contracts::{
 };
 use tempo_precompiles::PATH_USD_ADDRESS;
 
-use alloy::{providers::Provider as _, sol_types::SolEvent as _};
+use alloy::{
+    providers::{DynProvider, Provider as _},
+    sol_types::SolEvent as _,
+};
 
 use crate::utils::{
     L1TestNode, TIP20_TX_GAS, ZoneAccount, ZoneLaunch, ZoneTestNode, build_auth_token, signer_at,
@@ -34,6 +37,33 @@ fn deposit_address(zone_id: u32, master_id: [u8; 4], tag: u16) -> Address {
         ciphertext: zone_precompiles::ff1::encrypt(&KEY.0, 1, zone_id, plaintext).into(),
     }
     .encode()
+}
+
+/// Registers `recipient` and `creator` with `salt` from `registry`'s signer and returns the
+/// master ID.
+async fn register_master(
+    registry: &IZoneAddressRegistry::IZoneAddressRegistryInstance<&DynProvider>,
+    recipient: Address,
+    creator: Address,
+    salt: B256,
+) -> eyre::Result<FixedBytes<4>> {
+    let master_id = registry
+        .registerMaster(recipient, creator, salt)
+        .call()
+        .await?;
+    let receipt = registry
+        .registerMaster(recipient, creator, salt)
+        .gas(TIP20_TX_GAS * 10)
+        .send()
+        .await?
+        .get_receipt()
+        .await?;
+    eyre::ensure!(
+        receipt.status(),
+        "registerMaster failed (gas used: {})",
+        receipt.gas_used
+    );
+    Ok(master_id)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -61,22 +91,8 @@ async fn test_transfer_to_zone_deposit_address() -> eyre::Result<()> {
     // Register a fresh recipient; the registry returns its master ID.
     let recipient = Address::repeat_byte(0xbe);
     let registry = IZoneAddressRegistry::new(ZONE_ADDRESS_REGISTRY_ADDRESS, sender.l2_provider());
-    let master_id: FixedBytes<4> = registry
-        .registerMaster(recipient, Address::ZERO, B256::repeat_byte(1))
-        .call()
-        .await?;
-    let receipt = registry
-        .registerMaster(recipient, Address::ZERO, B256::repeat_byte(1))
-        .gas(TIP20_TX_GAS * 10)
-        .send()
-        .await?
-        .get_receipt()
-        .await?;
-    eyre::ensure!(
-        receipt.status(),
-        "registerMaster failed (gas used: {})",
-        receipt.gas_used
-    );
+    let master_id =
+        register_master(&registry, recipient, Address::ZERO, B256::repeat_byte(1)).await?;
 
     // A plain TIP-20 transfer on L1 to the recipient's deposit address.
     let amount = 2_000_000u128;
@@ -178,18 +194,8 @@ async fn test_deposit_allowlist_rejects_virtual_deposits_to_unlisted_recipients(
 
     let recipient = Address::repeat_byte(0xbe);
     let registry = IZoneAddressRegistry::new(ZONE_ADDRESS_REGISTRY_ADDRESS, sender.l2_provider());
-    let master_id: FixedBytes<4> = registry
-        .registerMaster(recipient, Address::ZERO, B256::repeat_byte(1))
-        .call()
-        .await?;
-    let receipt = registry
-        .registerMaster(recipient, Address::ZERO, B256::repeat_byte(1))
-        .gas(TIP20_TX_GAS * 10)
-        .send()
-        .await?
-        .get_receipt()
-        .await?;
-    eyre::ensure!(receipt.status(), "registerMaster failed");
+    let master_id =
+        register_master(&registry, recipient, Address::ZERO, B256::repeat_byte(1)).await?;
 
     let _sequencer = spawn_sequencer(&l1, &zone, portal_address, l1.dev_signer()).await;
     allowlist.replace(vec![sender.address()])?;
@@ -298,18 +304,13 @@ async fn test_recipient_derives_addresses_and_reads_results_over_rpc() -> eyre::
     l1.fund_user(sender.address(), 10_000_000).await?;
     sender.deposit(1_000_000, L1_TIMEOUT, &zone).await?;
     let registry = IZoneAddressRegistry::new(ZONE_ADDRESS_REGISTRY_ADDRESS, sender.l2_provider());
-    let master_id: FixedBytes<4> = registry
-        .registerMaster(recipient.address(), Address::ZERO, B256::repeat_byte(2))
-        .call()
-        .await?;
-    let receipt = registry
-        .registerMaster(recipient.address(), Address::ZERO, B256::repeat_byte(2))
-        .gas(TIP20_TX_GAS * 10)
-        .send()
-        .await?
-        .get_receipt()
-        .await?;
-    eyre::ensure!(receipt.status(), "registerMaster failed");
+    let master_id = register_master(
+        &registry,
+        recipient.address(),
+        Address::ZERO,
+        B256::repeat_byte(2),
+    )
+    .await?;
 
     // Derivation waits for the registration to settle on Tempo.
     let _sequencer = spawn_sequencer(&l1, &zone, portal_address, l1.dev_signer()).await;
@@ -431,18 +432,8 @@ async fn test_second_key_version_is_initialized_and_used() -> eyre::Result<()> {
 
     let recipient = Address::repeat_byte(0xc7);
     let registry = IZoneAddressRegistry::new(ZONE_ADDRESS_REGISTRY_ADDRESS, sender.l2_provider());
-    let master_id: FixedBytes<4> = registry
-        .registerMaster(recipient, Address::ZERO, B256::repeat_byte(3))
-        .call()
-        .await?;
-    let receipt = registry
-        .registerMaster(recipient, Address::ZERO, B256::repeat_byte(3))
-        .gas(TIP20_TX_GAS * 10)
-        .send()
-        .await?
-        .get_receipt()
-        .await?;
-    eyre::ensure!(receipt.status(), "registerMaster failed");
+    let master_id =
+        register_master(&registry, recipient, Address::ZERO, B256::repeat_byte(3)).await?;
 
     let initialized: Vec<u8> = zone
         .provider()

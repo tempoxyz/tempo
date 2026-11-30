@@ -154,8 +154,9 @@ pub fn is_caller_eligible(log: &Log, caller: &Address) -> bool {
 
     if *topic0 == MASTER_REGISTERED_TOPIC {
         return log.address() == ZONE_ADDRESS_REGISTRY_ADDRESS
-            && !caller.is_zero()
-            && (topics.get(1) == Some(&caller_word) || topics.get(3) == Some(&caller_word));
+            && IZoneAddressRegistry::MasterRegistered::decode_log(&log.inner).is_ok_and(|event| {
+                crate::policy::is_registration_party(*caller, event.recipient, event.creator)
+            });
     }
 
     if *topic0 == TRANSFER_TOPIC || *topic0 == APPROVAL_TOPIC || *topic0 == TRANSFER_WITH_MEMO_TOPIC

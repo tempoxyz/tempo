@@ -5,8 +5,6 @@
 //! reads recipients, through `recipient_of`, and only the issuance service reads creators, through
 //! `creator_of`.
 
-use alloc::vec::Vec;
-
 use alloy_primitives::{Address, B256, FixedBytes};
 use alloy_sol_types::SolEvent;
 use evm2::precompiles::PrecompileResult;
@@ -145,13 +143,16 @@ fn request_hash(
     creator: Address,
     salt: B256,
 ) -> tempo_precompiles::Result<B256> {
-    let mut data = Vec::with_capacity(ZVDA_MASTER_REQUEST_DOMAIN.len() + 4 + 20 + 20 + 32);
-    data.extend_from_slice(ZVDA_MASTER_REQUEST_DOMAIN);
-    data.extend_from_slice(&zone_id.to_be_bytes());
-    data.extend_from_slice(recipient.as_slice());
-    data.extend_from_slice(creator.as_slice());
-    data.extend_from_slice(salt.as_slice());
-    StorageCtx::default().keccak256(&data)
+    StorageCtx::default().keccak256(
+        &[
+            ZVDA_MASTER_REQUEST_DOMAIN,
+            &zone_id.to_be_bytes(),
+            recipient.as_slice(),
+            creator.as_slice(),
+            salt.as_slice(),
+        ]
+        .concat(),
+    )
 }
 
 #[cfg(test)]

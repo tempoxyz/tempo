@@ -1479,7 +1479,7 @@ where
             }
 
             self.enforce_authorized(&mut request, &auth)?;
-            zone_rpc::policy::enforce_registration_recipient(&request, auth.caller)?;
+            zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
 
             let Some(block) = filter_earlier_block(block) else {
                 let result = EthCall::call(
@@ -1532,7 +1532,7 @@ where
             }
 
             self.enforce_authorized(&mut request, &auth)?;
-            zone_rpc::policy::enforce_registration_recipient(&request, auth.caller)?;
+            zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
 
             let Some(block) = filter_earlier_block(block) else {
                 let result = EthCall::estimate_gas_at(
@@ -1602,7 +1602,7 @@ where
             self.enforce_authorized(&mut request, &auth)?;
             // Filling without a gas limit estimates gas, which simulates the call.
             if request.inner.gas.is_none() {
-                zone_rpc::policy::enforce_registration_recipient(&request, auth.caller)?;
+                zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
             }
 
             // Prefill the users request so the `fill_transaction` doesnt leak dynamic fee estimates via
@@ -1945,9 +1945,7 @@ fn derive_deposit_addresses(
     let registry = zone_precompiles::address_registry::ZoneAddressRegistry::new();
     let recipient = registry.recipient_of(request.master_id).map_err(internal)?;
     let creator = registry.creator_of(request.master_id).map_err(internal)?;
-    let authorized =
-        !recipient.is_zero() && !caller.is_zero() && (caller == recipient || caller == creator);
-    if !authorized {
+    if !zone_rpc::policy::is_registration_party(caller, recipient, creator) {
         return Err(JsonRpcError::invalid_params(
             "masterId is not registered to the caller",
         ));
@@ -2785,15 +2783,10 @@ mod tests {
 
     #[test]
     fn derivation_is_served_to_the_recipient_and_creator_only() {
-        use tempo_precompiles::storage::{StorageCtx, hashmap::HashMapStorageProvider};
         let recipient = Address::repeat_byte(0xb0);
         let creator = Address::repeat_byte(0xc0);
         let other = Address::repeat_byte(0xd0);
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
-        StorageCtx::enter(&mut storage, || {
-            zone_precompiles::inbox::ZoneInbox::new()
-                .initialize_virtual_address_key_for_test(1, B256::repeat_byte(0x01))
-                .unwrap();
+        crate::test_utils::with_address_key(B256::repeat_byte(0x01), || {
             let mut registry = zone_precompiles::address_registry::ZoneAddressRegistry::new();
             let plain = registry
                 .register_master(7, recipient, Address::ZERO, B256::ZERO)
