@@ -15031,6 +15031,7 @@ name = "tempo-pq-consensus"
 version = "1.19.2"
 dependencies = [
  "bytes",
+ "codspeed-criterion-compat",
  "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
@@ -15040,6 +15041,7 @@ dependencies = [
  "commonware-parallel",
  "commonware-runtime",
  "commonware-storage",
+ "commonware-stream",
  "commonware-utils",
  "futures",
  "rand_core 0.10.1",

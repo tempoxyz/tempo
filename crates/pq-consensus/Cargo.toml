@@ -33,5 +33,11 @@ commonware-consensus = { workspace = true, features = ["mocks"] }
 commonware-macros.workspace = true
 commonware-p2p.workspace = true
 commonware-runtime.workspace = true
+commonware-stream.workspace = true
+criterion.workspace = true
 futures.workspace = true
 test-case.workspace = true
+
+[[bench]]
+name = "scheme"
+harness = false
