@@ -21,7 +21,7 @@ use tempo_precompiles::{
 };
 use tempo_primitives::is_tip20_prefix;
 
-use crate::{Check, Checked, TempoHardfork};
+use crate::{Check, Checked, TempoHardfork, Verdict};
 
 pub const LAYOUT: &str = "TEMPO-STORAGE-LAYOUT";
 
@@ -30,6 +30,24 @@ const MAX_WORDS: u64 = 256;
 /// How many hops a slot may be from a field's own slot, such as a word of a struct in a mapping
 /// inside a struct in a mapping.
 const MAX_HOPS: usize = 8;
+
+pub const CHECKS: &[Check<Diff>] = &[check! {
+    id: LAYOUT,
+    doc: "Every slot a step changes in a protocol contract belongs to a field of the contract's storage layout, and holds nothing outside its fields.",
+    over: |diff: &Diff| diff.writes.iter(),
+    judge: |_, write| match write.location {
+        None => Some(Verdict::Broken(format!(
+            "{} -> {}: no field of the layout holds it",
+            write.change.before, write.change.after
+        ))),
+        Some(_) => ensure!(
+            (write.change.after & write.unheld).is_zero(),
+            "{:#x} holds bits {:#x} outside its fields",
+            write.change.after,
+            write.change.after & write.unheld
+        ),
+    },
+}];
 
 /// A step's changed slots of protocol contracts, each with where its contract's layout holds it.
 #[derive(Debug)]
@@ -66,6 +84,10 @@ impl Diff {
     }
 }
 
+impl Checked<TempoHardfork> for Diff {
+    const CHECKS: &'static [Check<Self>] = CHECKS;
+}
+
 /// A storage handler, such as a contract's field, whose change a [`Diff`] tells. Bits outside a
 /// value's field are left out; [`LAYOUT`] flags them.
 pub trait Changed {
@@ -82,11 +104,11 @@ impl<T: StorableType + FromWord> Changed for Slot<T> {
     fn changed(&self, diff: &Diff) -> Self::Change {
         diff.writes
             .iter()
-            .find(|w| {
-                w.change.address == self.address()
-                    && w.location == Some(Location::Field(self.slot()))
+            .find(|write| {
+                write.change.address == self.address()
+                    && write.location == Some(Location::Field(self.slot()))
             })
-            .map(|w| w.decode(self.ctx().packed_offset().unwrap_or(0)))
+            .map(|write| write.decode(self.ctx().packed_offset().unwrap_or(0)))
     }
 }
 
@@ -97,11 +119,11 @@ impl<K: StorableType + FromWord, V: StorableType + FromWord> Changed for Mapping
     fn changed(&self, diff: &Diff) -> Self::Change {
         diff.writes
             .iter()
-            .filter_map(|w| match w.location? {
+            .filter_map(|write| match write.location? {
                 Location::Value { root, key }
-                    if w.change.address == self.address() && root == self.slot() =>
+                    if write.change.address == self.address() && root == self.slot() =>
                 {
-                    Some((field(key, 0), w.decode(0)))
+                    Some((primitive_at(key, 0), write.decode(0)))
                 }
                 _ => None,
             })
@@ -119,6 +141,7 @@ pub struct Change<V> {
 /// A changed slot of a protocol contract, and where its layout holds it.
 #[derive(Debug)]
 struct Write {
+    /// The slot and its words before and after the step.
     change: SlotChange,
     /// `None` when no field of the layout holds it.
     location: Option<Location>,
@@ -130,8 +153,8 @@ impl Write {
     /// The change to the field at byte `offset` of the slot.
     fn decode<V: StorableType + FromWord>(&self, offset: usize) -> Change<V> {
         Change {
-            before: field(self.change.before, offset),
-            after: field(self.change.after, offset),
+            before: primitive_at(self.change.before, offset),
+            after: primitive_at(self.change.after, offset),
         }
     }
 }
@@ -151,25 +174,6 @@ enum Location {
     Value { root: U256, key: U256 },
     /// Any slot further from its field, such as a nested mapping's value or a struct's word.
     Nested,
-}
-
-pub const CHECKS: &[Check<Diff>] = &[check! {
-    id: LAYOUT,
-    doc: "Every slot a step changes in a protocol contract belongs to a field of the contract's storage layout, and holds nothing outside its fields.",
-    over: |diff: &Diff| diff.writes.iter(),
-    judge: |_, write| match write.location {
-        None => ensure!(false, "{} -> {}: no field of the layout holds it", write.change.before, write.change.after),
-        Some(_) => ensure!(
-            (write.change.after & write.unheld).is_zero(),
-            "{:#x} holds bits {:#x} outside its fields",
-            write.change.after,
-            write.change.after & write.unheld
-        ),
-    },
-}];
-
-impl Checked<TempoHardfork> for Diff {
-    const CHECKS: &'static [Check<Self>] = CHECKS;
 }
 
 /// The storage layout of the protocol contract at `address`, `None` for any other contract.
@@ -241,7 +245,7 @@ fn unheld(location: Location, fields: &[FieldLayout]) -> U256 {
 }
 
 /// The primitive at byte `offset` of `word`, ignoring the bits outside it.
-fn field<V: StorableType + FromWord>(word: U256, offset: usize) -> V {
+fn primitive_at<V: StorableType + FromWord>(word: U256, offset: usize) -> V {
     extract_from_word(word, offset, V::BYTES).expect("a field's bytes decode as its type")
 }
 
