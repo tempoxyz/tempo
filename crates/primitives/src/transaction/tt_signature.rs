@@ -1402,7 +1402,7 @@ pub(crate) mod tests {
         );
 
         // s == 0 → rejected
-        let zero_bytes: [u8; 32] = U256::ZERO.to_be_bytes();
+        let zero_bytes: [u8; 32] = alloy_primitives::U256::ZERO.to_be_bytes();
         assert!(
             normalize_p256_s(&zero_bytes).is_err(),
             "s == 0 should be rejected"
@@ -2170,7 +2170,11 @@ mod compact_tests {
         );
 
         // Invalid / zero signature stays an error on repeat calls.
-        let invalid_sig = alloy_primitives::Signature::new(U256::ZERO, U256::ZERO, false);
+        let invalid_sig = alloy_primitives::Signature::new(
+            alloy_primitives::U256::ZERO,
+            alloy_primitives::U256::ZERO,
+            false,
+        );
         hash1.as_mut_slice()[31] ^= 1;
         assert!(recover_secp256k1_cached(&invalid_sig, hash1).is_err());
         assert!(recover_secp256k1_cached(&invalid_sig, hash1).is_err());
