@@ -5,10 +5,13 @@
 //! closes the gap by sending the same [`Directive`] to every zone node with `zone_forceRecovery`.
 //! Each node validates the directive against its own chain and historical portal state, installs
 //! it into the [`LeadershipSchedule`] and persists it under the datadir, so a restart reinstalls it
-//! before any role-dependent task starts. The next finalized portal transition completes it, and
-//! the first startup after that removes the file.
+//! before any role-dependent task starts. The next applied portal transition completes it, and the
+//! first startup after that removes the file without validating it again.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use alloy_primitives::{Address, B256};
 use alloy_provider::DynProvider;
@@ -21,12 +24,16 @@ use tempo_contracts::zones::ZonePortal;
 use tempo_primitives::TempoHeader;
 use tracing::{info, warn};
 use zone_l1::TempoStateExt as _;
-use zone_p2p::{LeadershipSchedule, ZoneManifest};
+use zone_p2p::{LeadershipSchedule, P2pPeerId, ZoneManifest};
+use zone_rpc::types::ForceRecoveryStatus;
 
 use crate::{deposit_allowlist::persist_json, role::canonical_recovery_height};
 
 /// Datadir file holding the most recently accepted directive.
 pub(crate) const FORCED_RECOVERY_FILE_NAME: &str = "forced-recovery.json";
+
+/// Bound on each historical portal read, so a hung L1 connection cannot stall a recovery.
+const L1_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Crashed-leader recovery directive, sent by the operator to every zone node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,20 +46,36 @@ pub(crate) struct Directive {
     pub(crate) recovery_block_hash: B256,
 }
 
-/// Result of installing a [`Directive`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Outcome {
-    /// The directive now governs the leadership schedule.
-    Installed,
-    /// The identical directive was already installed.
-    AlreadyInstalled,
-    /// A finalized portal transition already reached the recovery epoch, so the directive no
-    /// longer applies.
-    Completed,
+/// Why a directive was not accepted.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Error {
+    /// The directive does not fit this node: an unknown leader, a recovery block that is not
+    /// canonical here (yet), or a different outstanding directive.
+    #[error("{0:#}")]
+    Rejected(eyre::Report),
+    /// Reading local or L1 state, or writing the file, failed. Retrying may succeed.
+    #[error("{0:#}")]
+    Unavailable(eyre::Report),
 }
 
-/// Persisted directive location. Runtime installs are serialized so the file always holds the
-/// directive the schedule last accepted.
+/// Directive as persisted, with the epoch whose application completes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Persisted {
+    leader: Address,
+    recovery_block_hash: B256,
+    recovery_epoch: u64,
+}
+
+/// Schedule override for a directive that is not completed yet.
+struct Pending {
+    leader: P2pPeerId,
+    recovery_epoch: u64,
+    recovery_start_tempo_block: u64,
+}
+
+/// Persisted directive location. Installs are serialized so the file always holds the directive
+/// the schedule last accepted.
 #[derive(Debug)]
 pub(crate) struct Store {
     path: PathBuf,
@@ -70,9 +93,10 @@ impl Store {
 
     /// Validate and install `directive`, then persist it.
     ///
-    /// The schedule is updated first: it rejects a conflicting outstanding directive, so the file
-    /// is never overwritten with one the node refused. A failed write leaves the directive
-    /// installed but not durable; the operator retries, and reinstalling is a no-op.
+    /// Validation reads run before the lock. The schedule rejects a conflicting outstanding
+    /// directive and one a transition already completed, so the file is never overwritten with
+    /// one the node refused. A failed write leaves the directive installed but not durable; the
+    /// operator retries, and reinstalling is a no-op.
     pub(crate) async fn accept<P>(
         &self,
         provider: &P,
@@ -81,30 +105,57 @@ impl Store {
         manifest: &ZoneManifest,
         schedule: &LeadershipSchedule,
         directive: Directive,
-    ) -> eyre::Result<Outcome>
+    ) -> Result<ForceRecoveryStatus, Error>
     where
         P: BlockNumReader + HeaderProvider<Header = TempoHeader> + StateProviderFactory,
     {
+        let Some(Pending {
+            leader,
+            recovery_epoch,
+            recovery_start_tempo_block,
+        }) = validate(provider, l1_provider, portal_address, manifest, directive).await?
+        else {
+            return Ok(ForceRecoveryStatus::Completed);
+        };
         let _guard = self.write_lock.lock().await;
-        let outcome = install(
-            provider,
-            l1_provider,
-            portal_address,
-            manifest,
-            schedule,
-            directive,
-        )
-        .await?;
-        if outcome != Outcome::Completed {
-            persist_json(&self.path, &directive)?;
+        let installed = schedule
+            .install_forced_recovery(
+                recovery_epoch,
+                leader,
+                directive.recovery_block_hash,
+                recovery_start_tempo_block,
+            )
+            .map_err(Error::Rejected)?;
+        if !installed && schedule.forced_recovery().is_none() {
+            return Ok(ForceRecoveryStatus::Completed);
         }
-        Ok(outcome)
+        let persisted = Persisted {
+            leader: directive.leader,
+            recovery_block_hash: directive.recovery_block_hash,
+            recovery_epoch,
+        };
+        persist_json(&self.path, &persisted).map_err(Error::Unavailable)?;
+        if installed {
+            info!(
+                target: "zone::recovery",
+                leader = %directive.leader,
+                recovery_zone_hash = %directive.recovery_block_hash,
+                recovery_epoch,
+                recovery_start_tempo_block,
+                "Installed forced recovery"
+            );
+            Ok(ForceRecoveryStatus::Installed)
+        } else {
+            Ok(ForceRecoveryStatus::AlreadyInstalled)
+        }
     }
 }
 
 /// Reinstall the directive persisted at `path`, if any, before role-dependent tasks start.
 ///
-/// Removes the file once a finalized portal transition has completed the directive.
+/// `schedule` must already be seeded from the portal state at the local Tempo anchor. A directive
+/// that epoch has passed is completed: its file is removed without reading anything else, so a
+/// later manifest change or pruned history cannot block startup.
 pub(crate) async fn restore<P>(
     path: &Path,
     provider: &P,
@@ -116,7 +167,7 @@ pub(crate) async fn restore<P>(
 where
     P: BlockNumReader + HeaderProvider<Header = TempoHeader> + StateProviderFactory,
 {
-    let directive: Directive = match std::fs::read(path) {
+    let persisted: Persisted = match std::fs::read(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => {
             return Err(err).wrap_err_with(|| format!("failed to read {}", path.display()));
@@ -124,44 +175,72 @@ where
         Ok(bytes) => serde_json::from_slice(&bytes)
             .wrap_err_with(|| format!("failed to parse {}", path.display()))?,
     };
-    match install(
-        provider,
-        l1_provider,
-        portal_address,
-        manifest,
-        schedule,
-        directive,
-    )
-    .await?
+    if schedule
+        .latest()
+        .is_some_and(|portal| portal.epoch >= persisted.recovery_epoch)
     {
-        Outcome::Completed => {
-            std::fs::remove_file(path)
-                .wrap_err_with(|| format!("failed to remove {}", path.display()))?;
-            info!(
-                target: "zone::recovery",
-                leader = %directive.leader,
-                recovery_block_hash = %directive.recovery_block_hash,
-                "Removed completed forced recovery directive"
-            );
-        }
-        Outcome::Installed | Outcome::AlreadyInstalled => {}
+        std::fs::remove_file(path)
+            .wrap_err_with(|| format!("failed to remove {}", path.display()))?;
+        info!(
+            target: "zone::recovery",
+            leader = %persisted.leader,
+            recovery_block_hash = %persisted.recovery_block_hash,
+            recovery_epoch = persisted.recovery_epoch,
+            "Removed completed forced recovery directive"
+        );
+        return Ok(());
     }
+    let directive = Directive {
+        leader: persisted.leader,
+        recovery_block_hash: persisted.recovery_block_hash,
+    };
+    let Some(Pending {
+        leader,
+        recovery_epoch,
+        recovery_start_tempo_block,
+    }) = validate(provider, l1_provider, portal_address, manifest, directive).await?
+    else {
+        // The seeded schedule lagged the local anchor's portal state; the next restart removes it.
+        return Ok(());
+    };
+    eyre::ensure!(
+        recovery_epoch == persisted.recovery_epoch,
+        "{} records recovery epoch {}, but its recovery block derives {recovery_epoch}",
+        path.display(),
+        persisted.recovery_epoch
+    );
+    schedule.install_forced_recovery(
+        recovery_epoch,
+        leader,
+        directive.recovery_block_hash,
+        recovery_start_tempo_block,
+    )?;
+    info!(
+        target: "zone::recovery",
+        leader = %directive.leader,
+        recovery_zone_hash = %directive.recovery_block_hash,
+        recovery_epoch,
+        recovery_start_tempo_block,
+        "Restored forced recovery"
+    );
     Ok(())
 }
 
-/// Install `directive` into `schedule` after checking it against local and portal state.
+/// Check `directive` against local and portal state. `None` means a transition past it is
+/// already applied locally.
 ///
 /// The recovery block must be in the local canonical chain. Its embedded Tempo anchor and the
 /// portal epoch at that anchor fix the recovery window, so every node derives the same window
-/// from the same hash, including after a restart on a longer chain.
-async fn install<P>(
+/// from the same hash, including after a restart on a longer chain. The directive is complete
+/// once a transition past it is applied locally, not when one is merely finalized: a finalized
+/// `setLeader` whose activation the zone has not reached is the stall this directive resolves.
+async fn validate<P>(
     provider: &P,
     l1_provider: &DynProvider<TempoNetwork>,
     portal_address: Address,
     manifest: &ZoneManifest,
-    schedule: &LeadershipSchedule,
     directive: Directive,
-) -> eyre::Result<Outcome>
+) -> Result<Option<Pending>, Error>
 where
     P: BlockNumReader + HeaderProvider<Header = TempoHeader> + StateProviderFactory,
 {
@@ -169,44 +248,44 @@ where
         .node_by_secp256k1_address(directive.leader)
         .filter(|node| !node.is_rpc_only())
         .ok_or_else(|| {
-            eyre::eyre!(
+            Error::Rejected(eyre::eyre!(
                 "forced recovery leader {} is not a quorum member of the manifest",
                 directive.leader
-            )
+            ))
         })?
         .ed25519_public_key()
         .clone();
-    eyre::ensure!(
-        schedule.latest().is_some(),
-        "forced recovery requires a finalized portal leadership snapshot"
-    );
+    let recovery_zone_height = canonical_recovery_height(provider, directive.recovery_block_hash)
+        .map_err(Error::Rejected)?;
+    let local_state = || -> eyre::Result<(u64, u64)> {
+        let recovery_anchor = provider
+            .history_by_block_number(recovery_zone_height)?
+            .tempo_block_number()?;
+        let local_anchor = provider.latest()?.tempo_block_number()?;
+        Ok((recovery_anchor, local_anchor))
+    };
+    let (recovery_anchor, local_anchor) = local_state().map_err(Error::Unavailable)?;
 
-    let recovery_zone_height = canonical_recovery_height(provider, directive.recovery_block_hash)?;
-    let recovery_anchor = provider
-        .history_by_block_number(recovery_zone_height)?
-        .tempo_block_number()?;
-    let recovery_start_tempo_block = recovery_anchor
-        .checked_add(1)
-        .ok_or_eyre("forced recovery Tempo anchor overflow")?;
-    let local_anchor = provider.latest()?.tempo_block_number()?;
     let portal = ZonePortal::new(portal_address, l1_provider);
     let epoch_at = |tempo_block: u64| {
         let call = portal.leaderEpoch().block(BlockId::number(tempo_block));
         async move {
-            call.call().await.wrap_err_with(|| {
-                format!("failed to read portal epoch at Tempo block {tempo_block}")
-            })
+            tokio::time::timeout(L1_READ_TIMEOUT, call.call())
+                .await
+                .map_err(|_| eyre::eyre!("timed out after {L1_READ_TIMEOUT:?}"))?
+                .map_err(eyre::Report::from)
+                .wrap_err_with(|| {
+                    format!("failed to read portal epoch at Tempo block {tempo_block}")
+                })
         }
     };
-    // The directive is complete once a transition past it is applied locally, not when one is
-    // merely finalized: a finalized `setLeader` whose activation the zone has not reached is the
-    // stall this directive resolves.
     let (recovery_portal_epoch, local_portal_epoch) =
-        tokio::try_join!(epoch_at(recovery_anchor), epoch_at(local_anchor))?;
+        tokio::try_join!(epoch_at(recovery_anchor), epoch_at(local_anchor))
+            .map_err(Error::Unavailable)?;
     let recovery_epoch = recovery_portal_epoch
         .checked_add(1)
-        .ok_or_eyre("forced recovery epoch overflow")?;
-
+        .ok_or_eyre("forced recovery epoch overflow")
+        .map_err(Error::Rejected)?;
     if local_portal_epoch >= recovery_epoch {
         warn!(
             target: "zone::recovery",
@@ -216,31 +295,21 @@ where
             recovery_zone_hash = %directive.recovery_block_hash,
             local_anchor,
             local_portal_epoch,
-            "Forced recovery directive was already completed by a finalized portal transition"
+            "Forced recovery directive was already completed by an applied portal transition"
         );
         metrics::counter!("zone_forced_recovery_directives_total", "result" => "completed")
             .increment(1);
-        return Ok(Outcome::Completed);
+        return Ok(None);
     }
-    if !schedule.install_forced_recovery(
+    let recovery_start_tempo_block = recovery_anchor
+        .checked_add(1)
+        .ok_or_eyre("forced recovery Tempo anchor overflow")
+        .map_err(Error::Rejected)?;
+    Ok(Some(Pending {
+        leader,
         recovery_epoch,
-        leader.clone(),
-        directive.recovery_block_hash,
         recovery_start_tempo_block,
-    )? {
-        return Ok(Outcome::AlreadyInstalled);
-    }
-    info!(
-        target: "zone::recovery",
-        leader = %directive.leader,
-        peer = %leader,
-        recovery_portal_epoch,
-        recovery_zone_height,
-        recovery_zone_hash = %directive.recovery_block_hash,
-        recovery_start_tempo_block,
-        "Installed forced recovery"
-    );
-    Ok(Outcome::Installed)
+    }))
 }
 
 #[cfg(test)]
@@ -248,20 +317,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn persisted_directive_round_trips_and_rejects_unknown_fields() {
-        let directive = Directive {
-            leader: Address::repeat_byte(0x22),
-            recovery_block_hash: B256::repeat_byte(0x33),
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FORCED_RECOVERY_FILE_NAME);
-        persist_json(&path, &directive).unwrap();
-        let read: Directive = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(read, directive);
-
+    fn directive_rejects_unknown_fields() {
         let err = serde_json::from_value::<Directive>(serde_json::json!({
-            "leader": directive.leader,
-            "recoveryBlockHash": directive.recovery_block_hash,
+            "leader": Address::repeat_byte(0x22),
+            "recoveryBlockHash": B256::repeat_byte(0x33),
             "expectedEpoch": "0x1",
         }))
         .unwrap_err();
@@ -269,5 +328,19 @@ mod tests {
             err.to_string().contains("unknown field `expectedEpoch`"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn persisted_directive_round_trips() {
+        let persisted = Persisted {
+            leader: Address::repeat_byte(0x22),
+            recovery_block_hash: B256::repeat_byte(0x33),
+            recovery_epoch: 8,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FORCED_RECOVERY_FILE_NAME);
+        persist_json(&path, &persisted).unwrap();
+        let read: Persisted = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(read, persisted);
     }
 }

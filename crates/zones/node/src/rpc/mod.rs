@@ -2160,7 +2160,7 @@ where
             "zone_forceRecovery requires a nonzero portal",
         ));
     }
-    let outcome = context
+    let status = context
         .forced_recovery
         .accept(
             provider,
@@ -2171,14 +2171,12 @@ where
             directive,
         )
         .await
-        .map_err(|err| JsonRpcError::invalid_params(format!("{err:#}")))?;
-    let status = match outcome {
-        forced_recovery::Outcome::Installed => "installed",
-        forced_recovery::Outcome::AlreadyInstalled => "alreadyInstalled",
-        forced_recovery::Outcome::Completed => "completed",
-    };
+        .map_err(|err| match err {
+            forced_recovery::Error::Rejected(_) => JsonRpcError::invalid_params(err.to_string()),
+            forced_recovery::Error::Unavailable(_) => internal(err),
+        })?;
     Ok(ForceRecoveryResponse {
-        status: status.to_owned(),
+        status,
         leader: directive.leader,
         recovery_block_hash: directive.recovery_block_hash,
     })

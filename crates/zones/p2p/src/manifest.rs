@@ -387,6 +387,9 @@ impl LeadershipSchedule {
     /// directive is rejected. The caller must validate the exact local canonical recovery tip
     /// first. The directive immediately governs the next anchor and remains in force until the
     /// next finalized portal transition.
+    ///
+    /// Returns `false` without installing when the identical directive is already installed, or
+    /// when the zone already applied a transition at or past `recovery_epoch`, which completed it.
     pub fn install_forced_recovery(
         &self,
         recovery_epoch: u64,
@@ -411,6 +414,18 @@ impl LeadershipSchedule {
                     && existing.recovery_start_tempo_block == requested.recovery_start_tempo_block,
                 "conflicting forced recovery directive is already installed"
             );
+            return Ok(false);
+        }
+        // Checked under the lock: a caller's earlier completion check can race the import of the
+        // activation block, and a reinstalled completed directive would reject the next one.
+        let completed = state.applied_anchor.is_some_and(|applied| {
+            state
+                .transitions
+                .range(..=applied)
+                .next_back()
+                .is_some_and(|(_, record)| record.epoch >= recovery_epoch)
+        });
+        if completed {
             return Ok(false);
         }
         state.forced_recovery = Some(requested);
@@ -1367,6 +1382,32 @@ mod tests {
                 .install_forced_recovery(8, public_key(3), recovery_block_hash(), 51)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn forced_recovery_completed_by_an_applied_transition_is_not_reinstalled() {
+        let schedule = LeadershipSchedule::seeded(LeadershipState::new(7, public_key(1), 0));
+        schedule
+            .publish(LeadershipState::new(8, public_key(3), 60))
+            .unwrap();
+        schedule.record_applied_anchor(59);
+        assert!(
+            schedule
+                .install_forced_recovery(8, public_key(2), recovery_block_hash(), 51)
+                .unwrap()
+        );
+
+        let schedule = LeadershipSchedule::seeded(LeadershipState::new(7, public_key(1), 0));
+        schedule
+            .publish(LeadershipState::new(8, public_key(3), 60))
+            .unwrap();
+        schedule.record_applied_anchor(60);
+        assert!(
+            !schedule
+                .install_forced_recovery(8, public_key(2), recovery_block_hash(), 51)
+                .unwrap()
+        );
+        assert_eq!(schedule.forced_recovery(), None);
     }
 
     #[test]

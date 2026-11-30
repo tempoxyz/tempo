@@ -439,13 +439,25 @@ pub struct SetLeaderResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForceRecoveryResponse {
-    /// `installed` for a new directive, `alreadyInstalled` for a repeat, `completed` when a
-    /// finalized portal transition already ended its recovery window.
-    pub status: String,
+    /// What the node did with the directive.
+    pub status: ForceRecoveryStatus,
     /// The recovery leader's individual sequencer address.
     pub leader: Address,
     /// Zone block the recovery leader builds on.
     pub recovery_block_hash: B256,
+}
+
+/// Outcome of `zone_forceRecovery`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ForceRecoveryStatus {
+    /// The directive now governs the node's leadership schedule.
+    Installed,
+    /// The identical directive was already installed.
+    AlreadyInstalled,
+    /// A transition past the recovery epoch is already applied, so the directive no longer
+    /// applies.
+    Completed,
 }
 
 macro_rules! define_methods {
