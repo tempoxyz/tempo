@@ -12,7 +12,7 @@ use reth_cli_util::cancellation::CancellationToken;
 use reth_evm::ConfigureEvm;
 use reth_primitives_traits::RecoveredBlock;
 use reth_tasks::Runtime;
-use std::{num::NonZeroU32, path::PathBuf, sync::Arc};
+use std::{num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
 use tempo_corpus::{
     exec::{
         chain::{Chain, Evm, Source},
@@ -68,6 +68,10 @@ pub struct FillCommand {
     /// no historical state at the block's L1 anchor.
     #[arg(long = "l1.max-sync-attempts", default_value = "5")]
     l1_max_sync_attempts: NonZeroU32,
+    /// Seconds one L1 RPC request may take, response included, before it counts as a failed
+    /// attempt.
+    #[arg(long = "l1.request-timeout-secs", default_value = "30")]
+    l1_request_timeout_secs: u64,
     /// First block of a new corpus (genesis is context, not a captured block); an existing
     /// corpus must start here, unless `--overwrite` is set.
     #[arg(long, default_value = "1")]
@@ -106,6 +110,7 @@ impl FillCommand {
                 chain.portal,
                 self.l1_http_rpc_url,
                 Some(self.l1_max_sync_attempts),
+                Duration::from_secs(self.l1_request_timeout_secs),
             ),
             chain,
         };
@@ -801,7 +806,12 @@ mod tests {
     async fn fill_l1_reads_fail_once_their_attempts_run_out() {
         // Nothing listens here, so every RPC attempt fails at once.
         let url: url::Url = "http://127.0.0.1:1".parse().unwrap();
-        let reader = cli_l1_provider(Address::repeat_byte(1), url, NonZeroU32::new(2));
+        let reader = cli_l1_provider(
+            Address::repeat_byte(1),
+            url,
+            NonZeroU32::new(2),
+            Duration::from_secs(30),
+        );
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = sender.send(reader.read_l1_storage(Address::repeat_byte(2), B256::ZERO, 7));
@@ -809,6 +819,38 @@ mod tests {
         let result = receiver
             .recv_timeout(std::time::Duration::from_secs(60))
             .expect("an L1 read with bounded attempts returns");
+        assert!(
+            matches!(&result, Err(L1StateError::StorageUnavailable { reason, .. }) if reason.contains("after 2 attempts")),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fill_l1_reads_fail_when_the_rpc_never_answers() {
+        // Accepts every request and never answers it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url: url::Url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                held.push(stream);
+            }
+        });
+        let reader = cli_l1_provider(
+            Address::repeat_byte(1),
+            url,
+            NonZeroU32::new(2),
+            Duration::from_millis(200),
+        );
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(reader.read_l1_storage(Address::repeat_byte(2), B256::ZERO, 7));
+        });
+        let result = receiver
+            .recv_timeout(Duration::from_secs(60))
+            .expect("an L1 read whose requests time out returns");
         assert!(
             matches!(&result, Err(L1StateError::StorageUnavailable { reason, .. }) if reason.contains("after 2 attempts")),
             "{result:?}"

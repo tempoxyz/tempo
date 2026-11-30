@@ -310,17 +310,23 @@ fn cli_evm_config(chain_spec: Arc<ZoneChainSpec>, l1_rpc_url: Option<url::Url>) 
     };
 
     let portal_address = portal_address(chain_spec.zone_id());
-    let l1_provider = cli_l1_provider(portal_address, l1_rpc_url, None);
+    let l1_provider = cli_l1_provider(portal_address, l1_rpc_url, None, CLI_L1_REQUEST_TIMEOUT);
     ZoneEvmConfig::new(chain_spec, l1_provider, portal_address)
 }
 
+/// How long one L1 RPC request of a CLI subcommand may take, response included, before it counts
+/// as a failed attempt.
+pub(crate) const CLI_L1_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Reads the L1 state of the zone behind `portal_address` over `l1_rpc_url`, for CLI
 /// subcommands that execute zone blocks. A read that misses the cache fails after
-/// `max_sync_attempts` RPC attempts, or retries indefinitely with `None`.
+/// `max_sync_attempts` RPC attempts, or retries indefinitely with `None`. Each request fails once it
+/// takes longer than `request_timeout`, so an RPC that never answers uses up attempts too.
 pub(crate) fn cli_l1_provider(
     portal_address: Address,
     l1_rpc_url: url::Url,
     max_sync_attempts: Option<NonZeroU32>,
+    request_timeout: Duration,
 ) -> L1StateProvider {
     let cache = L1StateCache::default();
     let config = L1StateProviderConfig {
@@ -330,13 +336,18 @@ pub(crate) fn cli_l1_provider(
     };
     // Backs off between transport retries, as the node's provider does, so each sync attempt
     // outlasts a brief outage or rate limit.
+    // Fails only where reqwest::Client::new, which alloy's plain http transport calls, panics.
+    let http = reqwest::Client::builder()
+        .timeout(request_timeout)
+        .build()
+        .expect("an HTTP client with a timeout builds");
     let client = RpcClient::builder()
         .layer(RetryBackoffLayer::new(
             config.max_retries,
             config.initial_backoff_ms,
             u64::MAX,
         ))
-        .http(l1_rpc_url);
+        .http_with_client(http, l1_rpc_url);
     let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
         .connect_client(client)
         .erased();

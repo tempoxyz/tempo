@@ -79,6 +79,7 @@ alloy-provider = { workspace = true, features = ["ws"] }
 alloy-rlp.workspace = true
 alloy-rpc-client = { workspace = true, default-features = true }
 alloy-transport.workspace = true
+reqwest.workspace = true
 alloy-rpc-types-engine.workspace = true
 alloy-rpc-types-eth.workspace = true
 alloy-signer-local.workspace = true
