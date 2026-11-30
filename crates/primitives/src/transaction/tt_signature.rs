@@ -266,11 +266,7 @@ impl PrimitiveSignature {
         sig_hash: &B256,
     ) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
         match self {
-            Self::Secp256k1(sig) => {
-                // Standard secp256k1 recovery using alloy's built-in methods
-                // This simultaneously verifies the signature AND recovers the address
-                alloy_consensus::crypto::secp256k1::recover_signer(sig, *sig_hash)
-            }
+            Self::Secp256k1(sig) => recover_secp256k1_cached(sig, *sig_hash),
             Self::P256(p256_sig) => {
                 // Some P256 implementations (like Web Crypto) require pre-hashing
                 let message_hash = P256SignatureWithPreHash::digest(sig_hash, p256_sig.pre_hash);
@@ -1094,6 +1090,85 @@ where
     S: serde::Serializer,
 {
     serde::Serialize::serialize(&value.get(), serializer)
+}
+
+/// Memoizes exact `(sig_hash, sig_bytes) -> Address` secp256k1 recoveries across RPC,
+/// P2P gossip, and block validation.
+///
+/// `ecrecover` is a pure deterministic function of `(sig_hash, signature)`. Comparing the
+/// full 32-byte `sig_hash` and all 65 signature bytes guarantees zero false hits, while a
+/// fixed-size sharded direct-mapped table bounds memory (~32 MiB) with O(1) lookup.
+#[inline]
+pub(crate) fn recover_secp256k1_cached(
+    sig: &alloy_primitives::Signature,
+    sig_hash: B256,
+) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
+    #[cfg(feature = "std")]
+    {
+        const NUM_SHARDS: usize = 256;
+        const SLOTS_PER_SHARD: usize = 1024;
+
+        #[derive(Clone, Copy)]
+        struct Entry {
+            sig_hash: B256,
+            sig_bytes: [u8; 65],
+            signer: Address,
+            occupied: bool,
+        }
+
+        impl Default for Entry {
+            fn default() -> Self {
+                Self {
+                    sig_hash: B256::ZERO,
+                    sig_bytes: [0u8; 65],
+                    signer: Address::ZERO,
+                    occupied: false,
+                }
+            }
+        }
+
+        type Shard = std::sync::RwLock<Box<[Entry]>>;
+        static CACHE: std::sync::OnceLock<Box<[Shard]>> = std::sync::OnceLock::new();
+
+        let shards = CACHE.get_or_init(|| {
+            (0..NUM_SHARDS)
+                .map(|_| {
+                    std::sync::RwLock::new(
+                        vec![Entry::default(); SLOTS_PER_SHARD].into_boxed_slice(),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+
+        let sig_bytes = sig.as_bytes();
+        let b = sig_hash.as_slice();
+        let h = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let shard_idx = (h as usize) & (NUM_SHARDS - 1);
+        let slot_idx = ((h >> 8) as usize) & (SLOTS_PER_SHARD - 1);
+
+        if let Ok(guard) = shards[shard_idx].read() {
+            let entry = &guard[slot_idx];
+            if entry.occupied && entry.sig_hash == sig_hash && entry.sig_bytes == sig_bytes {
+                return Ok(entry.signer);
+            }
+        }
+
+        let signer = alloy_consensus::crypto::secp256k1::recover_signer(sig, sig_hash)?;
+        if let Ok(mut guard) = shards[shard_idx].write() {
+            guard[slot_idx] = Entry {
+                sig_hash,
+                sig_bytes,
+                signer,
+                occupied: true,
+            };
+        }
+        Ok(signer)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        alloy_consensus::crypto::secp256k1::recover_signer(sig, sig_hash)
+    }
 }
 
 #[cfg(test)]
