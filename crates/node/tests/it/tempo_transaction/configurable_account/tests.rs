@@ -823,11 +823,37 @@ async fn configurable_account_rpc_registration_revert_retry_and_rotation() -> ey
         )],
     );
     let signature = account.sign(&tx)?;
-    account.submit(&mut env, tx, signature, false).await?;
+    let receipt = account.submit(&mut env, tx, signature, false).await?;
     assert_eq!(
         commitment(&env, account.address).await?,
         account.config.commitment().unwrap()
     );
+    // The handler emits the registration and the fee transfer outside the calls. The trace
+    // holds them on its top-level frame, in receipt order.
+    let receipt_json: Value = env
+        .provider()
+        .raw_request(
+            "eth_getTransactionReceipt".into(),
+            (receipt.transaction_hash,),
+        )
+        .await?;
+    let trace: Value = env
+        .provider()
+        .raw_request(
+            "debug_traceTransaction".into(),
+            (
+                receipt.transaction_hash,
+                json!({"tracer": "callTracer", "tracerConfig": {"withLog": true}}),
+            ),
+        )
+        .await?;
+    let topics = |logs: &Value| -> Vec<Value> {
+        logs.as_array()
+            .map(|logs| logs.iter().map(|log| log["topics"][0].clone()).collect())
+            .unwrap_or_default()
+    };
+    assert_eq!(receipt_json["logs"].as_array().map(Vec::len), Some(2));
+    assert_eq!(topics(&trace["logs"]), topics(&receipt_json["logs"]));
     let account_info: Value = env
         .provider()
         .raw_request("eth_getAccount".into(), (account.address, "latest"))
