@@ -59,6 +59,9 @@ jobs:
     if: ${{ (github.event_name != 'schedule' || github.repository == 'tempoxyz/tempo') && !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository != 'tempoxyz/tempo') }}
     # Compilation runs on the Depot builders; this runner only waits on bake.
     runs-on: depot-ubuntu-latest-4
+    # Stay under the 55-minute Docker Hub token requested before the bake, so an
+    # overrun fails here rather than at the final push. Builds take under 15 minutes.
+    timeout-minutes: 50
     permissions:
       actions: read
       contents: read
