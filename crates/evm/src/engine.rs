@@ -362,7 +362,7 @@ fn speculative_replay_for_tx(
                 let aa = tx.as_aa()?;
                 let valid_before = aa.tx().valid_before?.get();
                 let hash = tx_env.unique_tx_identifier();
-                Some(crate::ExpiringNonceReplay { hash, valid_before })
+                Some(crate::ExpiringNonceReplay::new(hash, valid_before))
             })
             .flatten();
         crate::StorageActionReplay::new(executed, actions, expiring_nonce, spec).ok()
