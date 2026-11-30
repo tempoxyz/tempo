@@ -1175,8 +1175,8 @@ where
                 let _span =
                     debug_span!(target: "payload_builder", parent: &parent_tx, "builder_tx_root")
                         .entered();
-                let mut transactions = Vec::with_capacity(4096);
-                let mut senders = Vec::with_capacity(4096);
+                let mut transactions = Vec::new();
+                let mut senders = Vec::new();
                 let mut transactions_root = OrderedTrieRootEncodedBuilder::new();
                 let mut encoded_block_transactions = EncodedBlockTransactionsBuilder::default();
                 let mut buf = Vec::with_capacity(512);
