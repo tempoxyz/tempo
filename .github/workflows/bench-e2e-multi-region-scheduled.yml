@@ -11,14 +11,6 @@ on:
     - cron: "0 2 * * *"
   workflow_dispatch:
     inputs:
-      cloud:
-        description: Cloud provider used for disposable benchmark infrastructure.
-        type: choice
-        required: true
-        default: gcp
-        options:
-          - aws
-          - gcp
       force:
         description: Force a run when Tempo main has not changed.
         type: boolean
@@ -45,7 +37,7 @@ on:
         required: true
         default: "10"
       regions:
-        description: Comma-separated cloud regions. Empty uses the selected cloud's defaults.
+        description: Comma-separated GCP regions. Empty uses the default regions.
         type: string
         required: false
         default: ""
@@ -160,7 +152,6 @@ jobs:
       id-token: write
       packages: read
     with:
-      cloud: ${{ inputs.cloud || 'gcp' }}
       baseline: ${{ needs.resolve-refs.outputs.baseline-ref }}
       baseline-name: ${{ needs.resolve-refs.outputs.baseline-name }}
       feature: ${{ needs.resolve-refs.outputs.feature-ref }}
