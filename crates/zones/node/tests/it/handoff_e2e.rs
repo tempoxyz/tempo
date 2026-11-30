@@ -90,7 +90,7 @@ async fn test_forced_recovery_resumes_after_leader_crash() -> eyre::Result<()> {
             replacement.clone(),
             recovery_block_hash,
             recovery_start_tempo_block,
-        )?);
+        ));
         assert_eq!(
             node.leadership()
                 .leader_for(recovery_start_tempo_block)

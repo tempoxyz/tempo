@@ -12,30 +12,34 @@ is retained in an activation-indexed `LeadershipSchedule`.
 
 To recover from a crashed leader, the operator sends the same `zone_forceRecovery` directive to
 every surviving node (see [the manifest section](#manifest-example)). Each node checks that the
-named block is persisted and in its local canonical chain, installs the override without a
-restart and persists it, so a later restart reconstructs the original recovery anchor and epoch
-instead of starting a new window. The selected replacement governs from the next Tempo anchor until
+named block is persisted and in its local canonical chain, installs the override without a restart
+and persists it with its derived recovery window, so a later restart reinstalls the same window
+without reading historical state. The selected replacement governs from the next Tempo anchor until
 the first subsequent finalized portal transition reaches its activation anchor. Nodes never submit
 that transition automatically: the operator calls the ordinary `zone_setLeader` RPC when the zone
-is ready to return to the on-chain schedule. If the recovery leader fails too before then, a
-different directive for the same recovery epoch whose block descends from the installed one
-replaces it.
+is ready to return to the on-chain schedule. If the recovery leader fails too before then, sending
+a different directive replaces the installed one on every node that receives it.
 
-A node that was down during recovery has no directive and would lead or follow the old schedule.
-Before starting it, unwind it to the recovery block if it built past it, and copy
-`<datadir>/forced-recovery.json` from a survivor: it is read before any role task starts. Once
-the closing transition has activated, the node needs neither step.
+Before sending a directive, confirm the crashed leader's process is stopped. A leader that is
+still running can finish a block it started, which conflicts with the replacement leader's first
+block; if it is alive, use `zone_setLeader` instead.
+
+A node that was down while a directive was sent has none, or a superseded one, and would lead or
+follow the wrong schedule. Before starting it, unwind it to the recovery block if it built past
+it, and copy `<datadir>/forced-recovery.json` from a survivor over its own: it is read before any
+role task starts. Once the closing transition has activated, the node needs neither step.
 
 Recovery assumes every participating node's descendants of the recovery block belong to the same
 chain produced by the selected, non-equivocating recovery leader. Canonical ancestry is local
-evidence and cannot prove cross-node convergence; operators must compare the survivors' tips
-before sending the directive if that assumption is in doubt. The configured L1 RPC must also serve
+evidence and cannot prove cross-node convergence; operators must compare the nodes' heads before
+sending the directive if that assumption is in doubt. The configured L1 RPC must also serve
 historical Portal state at the Tempo block embedded in the recovery block. A node rejects the
 directive if the block is unknown, non-canonical or not yet persisted, or historical state is
 unavailable.
 
-After a normal Portal transition ends recovery, the next restart deletes the completed directive
-without validating it again.
+After a normal Portal transition ends recovery, the next restart deletes the completed directive.
+Manifests no longer accept a `[forced_recovery]` table: remove it before upgrading, and send any
+recovery still in progress over `zone_forceRecovery`.
 
 If a manifest is not specified, `tempo-zone` retains its existing single-sequencer startup
 behavior.
@@ -158,21 +162,23 @@ To recover a crashed leader, send the same directive to every node's operator RP
 members included:
 
 ```json
-{"method": "zone_forceRecovery", "params": [{"leader": "0x2222222222222222222222222222222222222222", "recoveryBlockHash": "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}
+{"jsonrpc": "2.0", "id": 1, "method": "zone_forceRecovery", "params": [{"leader": "0x2222222222222222222222222222222222222222", "recoveryBlockHash": "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}
 ```
 
-`leader` is the `secp256k1_address` of a quorum member. The hash must be the highest canonical tip
-among the surviving quorum members (`zone_getSequencerInfo` reports each node's `localTip`). A
-node rejects the directive until the block is in its canonical chain, so retry a node that is
-still backfilling. The recovery anchor and Portal epoch are derived from the zone state and
-historical Portal state at that block, so no independently supplied height or epoch can disagree
-with the hash. Repeating the directive is a no-op and a different one is rejected while it is
-outstanding.
+`leader` is the `secp256k1_address` of a quorum member. The hash must be the highest live canonical
+head among all nodes, RPC-only members included (`eth_getBlockByNumber("latest")`), not
+`zone_getSequencerInfo`'s `localTip`, which reports the persisted tip and can trail it. A node
+rejects the directive until the block is persisted and in its canonical chain, so retry a node
+that is still backfilling or persisting. The recovery anchor and Portal epoch are derived from the
+zone state and historical Portal state at that block, so no independently supplied height or
+epoch can disagree with the hash. Repeating the directive is a no-op and a different one replaces
+it.
 
 The replacement leader produces from the anchor after the recovery block. Each node persists the
-directive in `<datadir>/forced-recovery.json` and reinstalls it on restart. Call `zone_setLeader` to
-end the recovery window: once that transition finalizes, ordinary Portal authority resumes at its
-activation anchor, and the next restart deletes the file.
+directive in `<datadir>/forced-recovery.json` and reinstalls it on restart. Call `zone_setLeader`
+with a leader other than the crashed one to end the recovery window: the Portal still names the
+crashed leader, so selecting it again is a no-op. Once that transition finalizes, ordinary Portal
+authority resumes at its activation anchor, and the next restart deletes the file.
 
 An `rpc_only` entry declares no `secp256k1_address` and the node is started without
 `--secp256k1.key`. It never signs a settlement attestation, so the key would be dead weight —

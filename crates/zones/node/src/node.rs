@@ -732,13 +732,9 @@ where
                         .datadir()
                         .data_dir()
                         .join(FORCED_RECOVERY_FILE_NAME),
-                    ctx.node.provider(),
-                    &l1_provider,
-                    self.portal_address,
                     p2p.manifest(),
                     &schedule,
-                )
-                .await?;
+                )?;
                 Some(Arc::new(ScheduleLeadershipSink {
                     schedule,
                     manifest: p2p.manifest().clone(),
@@ -2247,14 +2243,12 @@ mod tests {
                 portal.activation_tempo_block,
             ));
             schedule.record_applied_anchor(snapshot_anchor);
-            schedule
-                .install_forced_recovery(
-                    recovery_epoch,
-                    recovery_leader.clone(),
-                    recovery_hash,
-                    recovery_start,
-                )
-                .unwrap();
+            assert!(schedule.install_forced_recovery(
+                recovery_epoch,
+                recovery_leader.clone(),
+                recovery_hash,
+                recovery_start,
+            ));
             schedule
         };
 
