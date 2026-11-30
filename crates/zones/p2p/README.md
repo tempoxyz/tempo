@@ -52,6 +52,24 @@ only name a registered sequencer, and an rpc-follower is not one. Promoting a st
 operation — provision an individual secp256k1 key, register it with `ZonePortal`, drop `rpc_only`
 from the manifest, and restart.
 
+### Consensus mode
+
+A manifest with a `[consensus]` section replaces the portal schedule with simplex BFT consensus
+among the quorum members, keyed by their Ed25519 identities:
+
+```toml
+[consensus]
+term_length = 100000
+```
+
+One member leads every view of a term, building each block, and every member validates and
+executes it before voting. A leader that stalls is evicted when its term is nullified, and the
+next member in key order takes over. The proposer of each finalized block becomes the leader in
+the `LeadershipSchedule`, so it settles batches and receives forwarded transactions. Consensus
+needs at least four quorum members to tolerate one faulty member, does not support `rpc_only`
+members or `[forced_recovery]` yet, and registers five more Commonware channels (7 to 11).
+`term_length` must be identical on every member. Timeouts are local `--consensus.*` flags.
+
 Roles are dynamic: a node promotes or demotes at finalized leadership activation
 boundaries, driven by the node's role controller. The manifest's
 `leader_ed25519_public_key` is only a legacy bootstrap used until the portal reports a

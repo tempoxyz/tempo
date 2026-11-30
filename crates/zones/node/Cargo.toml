@@ -81,6 +81,19 @@ alloy-signer-local.workspace = true
 alloy-sol-types.workspace = true
 evm2.workspace = true
 
+# commonware
+commonware-actor.workspace = true
+commonware-broadcast.workspace = true
+commonware-codec.workspace = true
+commonware-consensus.workspace = true
+commonware-cryptography = { workspace = true, default-features = true }
+commonware-p2p.workspace = true
+commonware-parallel.workspace = true
+commonware-runtime.workspace = true
+commonware-storage.workspace = true
+commonware-utils.workspace = true
+rand_core.workspace = true
+
 # misc
 minicbor.workspace = true
 minicbor-serde.workspace = true
@@ -113,8 +126,6 @@ alloy-contract.workspace = true
 alloy-signer.workspace = true
 base64 = { workspace = true, default-features = true }
 const-hex.workspace = true
-commonware-codec.workspace = true
-commonware-cryptography = { workspace = true, default-features = true }
 p256 = { workspace = true, features = ["ecdsa"] }
 reth-ethereum = { workspace = true, features = ["node", "test-utils"] }
 reth-tracing.workspace = true

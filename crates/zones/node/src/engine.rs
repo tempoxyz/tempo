@@ -39,6 +39,7 @@
 //! to the same block.
 
 use alloy_consensus::BlockHeader as _;
+use alloy_eips::NumHash;
 use alloy_primitives::{Address, B256};
 use alloy_rpc_types_engine::{ForkchoiceState, PayloadAttributes as EthPayloadAttributes};
 use eyre::{OptionExt, WrapErr as _};
@@ -170,7 +171,7 @@ pub enum EngineExit {
 ///
 /// Kept separate from [`ZoneEngine`] so cancellation at the boundary between two advances can
 /// be tested deterministically without mocking the Engine API and payload builder.
-trait AvailableBlockDrain {
+pub(crate) trait AvailableBlockDrain {
     type Block;
 
     /// Returns the next available block without consuming it.
@@ -261,6 +262,8 @@ pub struct ZoneEngine {
     l1_state: L1StateProvider,
     /// Optional per-anchor leadership permit. `None` runs the legacy single-sequencer mode.
     production_permit: Option<ProductionPermit>,
+    /// Safe and finalized hash sent with forkchoice updates. `None` finalizes `last_header`.
+    finalized_hash: Option<B256>,
     /// Proof WAL writer invoked after execution and before canonicalization.
     proof_collector: Option<ProofCollectorHandle>,
     /// Depositors whose L1 deposits are credited. `None` credits every deposit.
@@ -295,6 +298,7 @@ impl ZoneEngine {
             portal_address,
             l1_state,
             production_permit: None,
+            finalized_hash: None,
             proof_collector,
             deposit_allowlist: None,
             zone_state: None,
@@ -316,6 +320,12 @@ impl ZoneEngine {
 
     pub fn with_production_permit(mut self, permit: ProductionPermit) -> Self {
         self.production_permit = Some(permit);
+        self
+    }
+
+    /// Keep safe and finalized at `hash` while building on an unfinalized head.
+    pub(crate) fn with_finalized_hash(mut self, hash: B256) -> Self {
+        self.finalized_hash = Some(hash);
         self
     }
 
@@ -367,9 +377,15 @@ impl ZoneEngine {
 
     /// Returns the current forkchoice state.
     ///
-    /// The zone has instant finality so head = safe = finalized.
+    /// Without consensus the zone has instant finality, so head = safe = finalized.
     fn forkchoice_state(&self) -> ForkchoiceState {
-        ForkchoiceState::same_hash(self.last_header.hash())
+        let head = self.last_header.hash();
+        let finalized = self.finalized_hash.unwrap_or(head);
+        ForkchoiceState {
+            head_block_hash: head,
+            safe_block_hash: finalized,
+            finalized_block_hash: finalized,
+        }
     }
 
     /// Send an FCU without payload attributes for the given head.
@@ -427,15 +443,68 @@ impl ZoneEngine {
 
     /// Advance the chain by one block.
     ///
-    /// Wraps the given L1 block into [`ZonePayloadAttributes`], sends FCU
-    /// with those attributes, waits for the payload to be built, then submits
-    /// via `newPayload`. Only confirms (removes) the L1 block from the
-    /// deposit queue after witness persistence and canonicalization succeed.
+    /// Builds the block with [`Self::build`], then submits it via `newPayload`. Only confirms
+    /// (removes) the L1 block from the deposit queue after witness persistence and
+    /// canonicalization succeed.
     async fn advance(
         &mut self,
         available: AvailableTempoImport,
         stop: &CancellationToken,
     ) -> eyre::Result<()> {
+        let BuiltBlock {
+            payload,
+            l1_num_hash,
+            consumed,
+            checkpoint_only,
+        } = self.build(available).await?;
+
+        let header = payload.block().sealed_header().clone();
+        let block_number = header.number();
+        let res = self.to_engine.new_payload(payload.into()).await?;
+
+        if !res.is_valid() {
+            eyre::bail!("Invalid payload for block {block_number}");
+        }
+
+        if let Some(collector) = &self.proof_collector {
+            stop.run_until_cancelled(collector.collect_for_import(
+                block_number,
+                header.hash(),
+                header.timestamp(),
+            ))
+            .await
+            .ok_or_else(|| eyre::eyre!("engine stopped while waiting for witness persistence"))?
+            .wrap_err_with(|| {
+                format!("collect proofs before canonicalizing Zone block {block_number}")
+            })?;
+        }
+
+        // FCU-with-attrs only canonicalized the previous head. Publish progress only once
+        // the new head is canonical, so the role controller reads its updated checkpoint.
+        self.update_forkchoice_state(header.hash()).await?;
+        self.last_header = header;
+
+        // Consume the L1 input only after witness persistence and canonicalization succeed.
+        if checkpoint_only {
+            self.deposit_queue.defer_through(l1_num_hash)?;
+        } else {
+            self.deposit_queue
+                .confirm_operational(l1_num_hash, consumed)?;
+        }
+        self.l1_block_tracker.prune_through(l1_num_hash.number);
+        if let Some(permit) = &self.production_permit {
+            permit.record_applied_anchor(l1_num_hash.number);
+        }
+
+        Ok(())
+    }
+
+    /// Builds the next block on `last_header` without executing it on the canonical chain.
+    ///
+    /// Wraps the given L1 block into [`ZonePayloadAttributes`], sends FCU with those attributes,
+    /// which makes `last_header` the canonical head, and waits for the payload to be built. The
+    /// deposit queue is left untouched.
+    pub(crate) async fn build(&self, available: AvailableTempoImport) -> eyre::Result<BuiltBlock> {
         let AvailableTempoImport {
             l1_block,
             checkpoint_headers,
@@ -543,45 +612,12 @@ impl ZoneEngine {
             eyre::bail!("No payload");
         };
 
-        let header = payload.block().sealed_header().clone();
-        let block_number = header.number();
-        let res = self.to_engine.new_payload(payload.into()).await?;
-
-        if !res.is_valid() {
-            eyre::bail!("Invalid payload for block {block_number}");
-        }
-
-        if let Some(collector) = &self.proof_collector {
-            stop.run_until_cancelled(collector.collect_for_import(
-                block_number,
-                header.hash(),
-                header.timestamp(),
-            ))
-            .await
-            .ok_or_else(|| eyre::eyre!("engine stopped while waiting for witness persistence"))?
-            .wrap_err_with(|| {
-                format!("collect proofs before canonicalizing Zone block {block_number}")
-            })?;
-        }
-
-        // FCU-with-attrs only canonicalized the previous head. Publish progress only once
-        // the new head is canonical, so the role controller reads its updated checkpoint.
-        self.update_forkchoice_state(header.hash()).await?;
-        self.last_header = header;
-
-        // Consume the L1 input only after witness persistence and canonicalization succeed.
-        if checkpoint_only {
-            self.deposit_queue.defer_through(l1_num_hash)?;
-        } else {
-            self.deposit_queue
-                .confirm_operational(l1_num_hash, consumed)?;
-        }
-        self.l1_block_tracker.prune_through(l1_num_hash.number);
-        if let Some(permit) = &self.production_permit {
-            permit.record_applied_anchor(l1_num_hash.number);
-        }
-
-        Ok(())
+        Ok(BuiltBlock {
+            payload,
+            l1_num_hash,
+            consumed,
+            checkpoint_only,
+        })
     }
 }
 
@@ -647,8 +683,20 @@ impl AvailableBlockDrain for ZoneEngine {
     }
 }
 
+/// A built, unexecuted zone block and the deposit queue work it consumes.
+pub(crate) struct BuiltBlock {
+    /// The built payload.
+    pub(crate) payload: <ZonePayloadTypes as reth_node_api::PayloadTypes>::BuiltPayload,
+    /// Last Tempo header the block imports.
+    l1_num_hash: NumHash,
+    /// Owed queue entries a full import processes.
+    consumed: usize,
+    /// Whether the block only imports checkpoint headers.
+    checkpoint_only: bool,
+}
+
 #[derive(Debug)]
-struct AvailableTempoImport {
+pub(crate) struct AvailableTempoImport {
     l1_block: L1BlockDeposits,
     checkpoint_headers: Vec<SealedHeader<TempoHeader>>,
     wall_clock_timestamp_millis: u64,

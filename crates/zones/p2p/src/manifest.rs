@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroU32,
     path::Path,
 };
 
@@ -15,6 +16,8 @@ use serde::Deserialize;
 
 /// Minimum number of nodes that must be registered for the on-chain settlement quorum.
 const MIN_QUORUM_NODES: usize = 3;
+/// Minimum number of voters for BFT consensus to tolerate one faulty member (`n >= 3f + 1`).
+const MIN_CONSENSUS_VOTERS: usize = 4;
 
 /// The role a node holds for a given Tempo anchor.
 ///
@@ -112,6 +115,21 @@ impl ForcedRecoveryConfig {
     /// Exact canonical zone block hash selected by the operator.
     pub const fn recovery_block_hash(&self) -> B256 {
         self.recovery_block_hash
+    }
+}
+
+/// Manifest-declared BFT consensus settings shared by every member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsensusConfig {
+    /// Consecutive consensus views led by one member before the next member's term starts. A
+    /// stalled leader is replaced earlier, when its term is nullified.
+    term_length: NonZeroU32,
+}
+
+impl ConsensusConfig {
+    /// Consecutive consensus views led by one member. Always greater than one.
+    pub const fn term_length(&self) -> NonZeroU32 {
+        self.term_length
     }
 }
 
@@ -717,6 +735,7 @@ impl ManifestNode {
 pub struct ZoneManifest {
     leader_ed25519_public_key: PublicKey,
     forced_recovery: Option<ForcedRecoveryConfig>,
+    consensus: Option<ConsensusConfig>,
     nodes: Vec<ManifestNode>,
     /// Identity-only address mappings retained to resolve finalized leadership history.
     ///
@@ -869,9 +888,31 @@ impl ZoneManifest {
             None
         };
 
+        let consensus = raw
+            .consensus
+            .map(|consensus| {
+                if quorum_node_count < MIN_CONSENSUS_VOTERS {
+                    return Err(ManifestError::TooFewConsensusVoters(quorum_node_count));
+                }
+                if let Some(node) = nodes.iter().find(|node| node.rpc_only) {
+                    return Err(ManifestError::ConsensusRpcOnlyNode(node.name.clone()));
+                }
+                if forced_recovery.is_some() {
+                    return Err(ManifestError::ConsensusForcedRecovery);
+                }
+                let term_length = NonZeroU32::new(consensus.term_length)
+                    .filter(|length| length.get() > 1)
+                    .ok_or(ManifestError::InvalidConsensusTermLength(
+                        consensus.term_length,
+                    ))?;
+                Ok(ConsensusConfig { term_length })
+            })
+            .transpose()?;
+
         Ok(Self {
             leader_ed25519_public_key,
             forced_recovery,
+            consensus,
             nodes,
             historical_leaders,
         })
@@ -944,6 +985,12 @@ impl ZoneManifest {
     /// Optional operator-declared crashed-leader recovery directive.
     pub const fn forced_recovery(&self) -> Option<&ForcedRecoveryConfig> {
         self.forced_recovery.as_ref()
+    }
+
+    /// BFT consensus settings. `Some` switches the zone from the portal leadership schedule to
+    /// simplex consensus among the quorum members.
+    pub const fn consensus(&self) -> Option<&ConsensusConfig> {
+        self.consensus.as_ref()
     }
 
     /// Role of `ed25519_public_key` under the manifest's bootstrap leader.
@@ -1081,7 +1128,16 @@ struct RawManifest {
     forced_recovery: Option<RawForcedRecovery>,
     #[serde(default)]
     historical_leaders: Vec<RawHistoricalLeaderIdentity>,
+    #[serde(default)]
+    consensus: Option<RawConsensus>,
     nodes: Vec<RawManifestNode>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConsensus {
+    /// Consecutive views led by one member. Consensus-critical, so it has no default.
+    term_length: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1228,12 +1284,27 @@ pub enum ManifestError {
 
     #[error("--sequencer.role asserts `{asserted}`, but the manifest assigns `{manifest}`")]
     RoleMismatch { asserted: Role, manifest: Role },
+
+    #[error(
+        "`[consensus]` needs at least {MIN_CONSENSUS_VOTERS} quorum nodes to tolerate a faulty member, found {0}"
+    )]
+    TooFewConsensusVoters(usize),
+
+    #[error("`[consensus]` does not support `rpc_only` nodes yet, found `{0}`")]
+    ConsensusRpcOnlyNode(String),
+
+    #[error("`[consensus]` elects leaders itself and cannot be combined with `[forced_recovery]`")]
+    ConsensusForcedRecovery,
+
+    #[error("`[consensus]` term_length must be greater than 1, got {0}")]
+    InvalidConsensusTermLength(u32),
 }
 
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{Address, B256};
     use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+    use test_case::test_case;
 
     use super::{
         LeadershipSchedule, LeadershipState, MIN_QUORUM_NODES, ManifestError, Role, ZoneManifest,
@@ -1610,6 +1681,10 @@ mod tests {
             ),
             1,
         )
+    }
+
+    fn with_consensus(manifest: &str, term_length: u32) -> String {
+        format!("{manifest}\n[consensus]\nterm_length = {term_length}\n")
     }
 
     fn with_historical_leader(manifest: &str, secp256k1_seed: u64, ed25519_seed: u64) -> String {
@@ -2089,6 +2164,85 @@ mod tests {
                 None
             ),
             Err(ManifestError::LocalSecp256k1KeyUnexpected(node)) if node == "operator-rpc"
+        ));
+    }
+
+    fn four_quorum_nodes() -> String {
+        manifest(
+            1,
+            &[
+                (1, "a", "127.0.0.1:9200"),
+                (2, "b", "127.0.0.1:9201"),
+                (3, "c", "127.0.0.1:9202"),
+                (4, "d", "127.0.0.1:9203"),
+            ],
+        )
+    }
+
+    #[test]
+    fn consensus_section_is_opt_in() {
+        assert_eq!(
+            ZoneManifest::parse(&four_quorum_nodes())
+                .unwrap()
+                .consensus(),
+            None
+        );
+        let manifest = ZoneManifest::parse(&with_consensus(&four_quorum_nodes(), 1_000)).unwrap();
+        assert_eq!(
+            manifest
+                .consensus()
+                .map(|consensus| consensus.term_length().get()),
+            Some(1_000)
+        );
+    }
+
+    #[test]
+    fn consensus_requires_four_quorum_voters_and_no_rpc_only_nodes() {
+        let three = manifest(
+            1,
+            &[
+                (1, "a", "127.0.0.1:9200"),
+                (2, "b", "127.0.0.1:9201"),
+                (3, "c", "127.0.0.1:9202"),
+            ],
+        );
+        assert!(matches!(
+            ZoneManifest::parse(&with_consensus(&three, 1_000)),
+            Err(ManifestError::TooFewConsensusVoters(3))
+        ));
+
+        let with_standby = manifest_with_rpc_only(
+            1,
+            &[
+                (1, "a", "127.0.0.1:9200", false),
+                (2, "b", "127.0.0.1:9201", false),
+                (3, "c", "127.0.0.1:9202", false),
+                (4, "d", "127.0.0.1:9203", false),
+                (5, "standby", "127.0.0.1:9204", true),
+            ],
+        );
+        assert!(matches!(
+            ZoneManifest::parse(&with_consensus(&with_standby, 1_000)),
+            Err(ManifestError::ConsensusRpcOnlyNode(name)) if name == "standby"
+        ));
+
+        let recovery = with_forced_recovery(
+            &four_quorum_nodes(),
+            "b",
+            &recovery_block_hash().to_string(),
+        );
+        assert!(matches!(
+            ZoneManifest::parse(&with_consensus(&recovery, 1_000)),
+            Err(ManifestError::ConsensusForcedRecovery)
+        ));
+    }
+
+    #[test_case(0)]
+    #[test_case(1)]
+    fn consensus_rejects_rotating_term_length(term_length: u32) {
+        assert!(matches!(
+            ZoneManifest::parse(&with_consensus(&four_quorum_nodes(), term_length)),
+            Err(ManifestError::InvalidConsensusTermLength(length)) if length == term_length
         ));
     }
 
