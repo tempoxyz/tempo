@@ -23,7 +23,10 @@ pub(crate) use cache::HandlerCache;
 
 use crate::{
     error::Result,
-    storage::{StorageOps, packing},
+    storage::{
+        StorageOps, packing,
+        slot_keys::{self, Derivation},
+    },
 };
 use alloy::primitives::{Address, U256, keccak256};
 
@@ -77,6 +80,14 @@ impl Layout {
             }
         }
     }
+}
+
+/// Where a field of a contract's storage layout lives: the slot it starts at and how it is laid
+/// out from there. Fields packed into one slot share it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldLayout {
+    pub slot: U256,
+    pub layout: Layout,
 }
 
 /// Describes the context in which a storable value is being loaded or stored.
@@ -367,6 +378,14 @@ pub trait StorageKey: sealed::OnlyPrimitives {
         buf[32 - key_bytes.len()..32].copy_from_slice(key_bytes);
         buf[32..].copy_from_slice(&slot.to_be_bytes::<32>());
 
-        keccak256(buf).into()
+        let derived = keccak256(buf).into();
+        slot_keys::note(
+            derived,
+            Derivation::Mapping {
+                base: slot,
+                key: U256::from_be_slice(&buf[..32]),
+            },
+        );
+        derived
     }
 }

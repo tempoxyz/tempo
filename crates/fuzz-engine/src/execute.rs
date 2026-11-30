@@ -34,6 +34,7 @@ use tempo_fuzz_types::{
     TxOutcome, TxReceiptOutput,
 };
 use tempo_invariants::{Ran, Tx};
+use tempo_precompiles::storage::slot_keys;
 use tempo_primitives::{Block, BlockBody, TempoReceipt, TempoTxEnvelope};
 
 use crate::{
@@ -354,6 +355,24 @@ pub(crate) fn recover_block(
 /// error at the first block that fails. Returns the changes of the blocks that applied, the logs
 /// of the failed block's transactions before it failed, and why it failed.
 pub(crate) fn execute_blocks<E: Engine>(
+    engine: &E,
+    evm_config: &E::EvmConfig,
+    consensus: &E::Consensus,
+    db: &Db,
+    blocks: &[PreparedBlock],
+    outcome: &mut TempoExecutionOutcome,
+) -> (Net, Vec<Log>, Option<Rejection>) {
+    let mut execute = || execute_each(engine, evm_config, consensus, db, blocks, outcome);
+    // Only invariant checks trace changed slots to the fields holding them.
+    if *invariants::ENABLED {
+        slot_keys::record(&db.slot_keys, execute)
+    } else {
+        execute()
+    }
+}
+
+/// [`execute_blocks`] without recording how slots were derived.
+fn execute_each<E: Engine>(
     engine: &E,
     evm_config: &E::EvmConfig,
     consensus: &E::Consensus,

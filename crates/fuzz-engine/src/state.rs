@@ -20,6 +20,7 @@ use reth_trie_common::{
 use tempo_fuzz_types::{
     AccountDiff, AccountInput, ErrorClass, PreState, StateChanges, StateInput, StorageChangeOutput,
 };
+use tempo_precompiles::storage::slot_keys::SlotKeys;
 
 /// The state blocks execute on: what the pre-state and the blocks before left in `cache`, over
 /// `pre`, which answers what the cache does not hold.
@@ -31,6 +32,8 @@ pub(crate) struct Db {
     pub(crate) pre: PreStateDb,
     /// The accounts execution read or changed.
     touched: RefCell<BTreeSet<Address>>,
+    /// How the hashed slots execution derived were derived, recorded while invariants are checked.
+    pub(crate) slot_keys: RefCell<SlotKeys>,
 }
 
 impl Db {
@@ -42,6 +45,7 @@ impl Db {
                 missed: Cell::new(false),
             },
             touched: RefCell::default(),
+            slot_keys: RefCell::default(),
         }
     }
 

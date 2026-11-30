@@ -25,8 +25,8 @@ use tempo_chainspec::{
     hardfork::{TempoHardfork, TempoHardforks},
 };
 use tempo_contracts::precompiles::{
-    CURRENT_COMMITTEE_ADDRESS, ITIP20, ITIPFeeAMM, PATH_USD_ADDRESS, STABLECOIN_DEX_ADDRESS,
-    TIP_FEE_MANAGER_ADDRESS,
+    CURRENT_COMMITTEE_ADDRESS, IStablecoinDEX, ITIP20, ITIPFeeAMM, PATH_USD_ADDRESS,
+    STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
 };
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_evm::{TempoEvm, TempoEvmConfig, consensus::TempoConsensus};
@@ -36,7 +36,7 @@ use tempo_fuzz_types::{
     StorageChangeOutput, TempoBlock, TempoBlockchainInput, TempoExecutionOutcome,
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TxIndex, TxOutcome,
 };
-use tempo_invariants::dex;
+use tempo_invariants::{dex, storage, tip20};
 use tempo_precompiles::{
     storage::StorageKey as _,
     tip20::{
@@ -1173,7 +1173,7 @@ fn mock_signatures_verify_end_to_end() {
         ITIP20::mintCall { to: RECIPIENT, amount: U256::from(5) }.abi_encode().into(),
         1_000_000,
     ),
-    &["TEMPO-TIP20-ROLE-AUTHZ"];
+    &["TEMPO-TIP20-ROLE-AUTHZ", tip20::SUPPLY_BALANCES];
     "a role-gated call"
 )]
 // A call that leaves the token as it was is judged too.
@@ -1196,6 +1196,49 @@ fn a_call_is_judged_by_the_checks_it_arms_and_holds(tx: Bytes, ids: &[&str]) {
         assert_eq!(counts(&outcome, id), (1, 1, 0), "{id}");
     }
     assert_eq!(outcome.invariant_failures, []);
+}
+
+#[test]
+fn every_slot_an_approval_a_dex_order_and_an_lp_mint_change_belongs_to_a_field() {
+    let base = Address::with_last_byte(1) | PATH_USD_ADDRESS;
+    let dex = |nonce, input: Vec<u8>| call(nonce, STABLECOIN_DEX_ADDRESS, input.into(), 5_000_000);
+    let approve = ITIP20::approveCall {
+        spender: STABLECOIN_DEX_ADDRESS,
+        amount: U256::MAX,
+    };
+    let place = IStablecoinDEX::placeCall {
+        token: base,
+        amount: 100_000_000,
+        isBid: false,
+        tick: 10,
+    };
+    let txs = vec![
+        call(0, base, approve.abi_encode().into(), 1_000_000),
+        dex(1, IStablecoinDEX::createPairCall { base }.abi_encode()),
+        dex(2, place.abi_encode()),
+        dex(3, IStablecoinDEX::cancelCall { orderId: 1 }.abi_encode()),
+        mint_lp(4),
+    ];
+    let outcome = run(genesis(), vec![t4_block(txs)]);
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success)
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    let protocol = |address: &Address| {
+        is_tip20_prefix(*address)
+            || [TIP_FEE_MANAGER_ADDRESS, STABLECOIN_DEX_ADDRESS].contains(address)
+    };
+    let block = &outcome.state_diff.blocks[0];
+    let changed = [&block.pre_block, &block.post_block]
+        .into_iter()
+        .chain(&block.txs)
+        .flat_map(|changes| &changes.storage)
+        .filter(|change| protocol(&change.address))
+        .count() as u64;
+    assert_eq!(counts(&outcome, storage::UNMAPPED), (changed, changed, 0));
 }
 
 #[test]

@@ -18,6 +18,7 @@ use tempo_evm::TempoEvmEnv;
 use tempo_fuzz_types::{InvariantFailure, InvariantInfo, InvariantScope, TxReceiptOutput};
 use tempo_invariants::{
     Check, Checked as _, Ran, VIEWS, block, configurable_account as account, dex, fee_amm, model,
+    storage::{self, Diff},
     tip20,
 };
 use tempo_primitives::is_tip20_prefix;
@@ -178,11 +179,13 @@ pub(crate) fn catalog<E: Engine>() -> Vec<InvariantInfo> {
     infos(tip20::CHECKS)
         .chain(infos(tip20::STEP_CHECKS))
         .chain(infos(tip20::roles::STEP_CHECKS))
+        .chain(infos(tip20::DIFF_CHECKS))
         .chain(fee_amm)
         .chain(dex)
         .chain(infos(account::STEP_CHECKS))
         .chain(infos(account::LEAF_CHECKS))
         .chain(infos(block::CHECKS))
+        .chain(infos(storage::CHECKS))
         .chain(
             views
                 .into_iter()
@@ -261,6 +264,11 @@ pub(crate) fn check<E: Engine>(
     };
 
     let start = report.violations.len();
+    if let Some(effects) = &effects {
+        let diff = Diff::new(&effects.changes, &db.slot_keys.borrow());
+        report.run(storage::CHECKS, &diff, Some(&effects.spec));
+        report.run(tip20::DIFF_CHECKS, &diff, Some(&effects.spec));
+    }
     {
         let mut reader = EvmReader::new(
             engine,

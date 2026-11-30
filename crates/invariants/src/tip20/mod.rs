@@ -22,7 +22,10 @@ pub use tempo_contracts::precompiles::ITIP20::{self, Transfer};
 mod checks;
 pub mod roles;
 
-pub use checks::{BALANCE_SUM, CHECKS, STEP_CHECKS, SUPPLY_CAP, TRANSFER_EVENTS, VIEW};
+pub use checks::{
+    BALANCE_SUM, CHECKS, DIFF_CHECKS, STEP_CHECKS, SUPPLY_BALANCES, SUPPLY_CAP, TRANSFER_EVENTS,
+    VIEW,
+};
 pub use roles::{ROLE_AUTHZ, Roles};
 
 /// Checks the ledger of each token the scope selects and, when the step's calls were traced, the
@@ -343,8 +346,17 @@ pub fn transfer(log: &LogData) -> Option<Transfer> {
 mod tests {
     use super::*;
 
+    use std::cell::RefCell;
+
     use alloy_primitives::address;
+    use invariants_core::SlotChange;
+    use tempo_precompiles::{
+        storage::{StorageKey, slot_keys},
+        tip20::TIP20Token,
+    };
     use test_case::test_case;
+
+    use crate::{Report, storage::Diff};
 
     const TOKEN: Address = address!("0x20C0000000000000000000000000000000000000");
     const HOLDER: Address = address!("0x0000000000000000000000000000000000001234");
@@ -463,5 +475,33 @@ mod tests {
             moves(&logs)[0],
             Move::Transfer(transfer(Address::ZERO, Address::ZERO, 1))
         );
+    }
+
+    /// How `TEMPO-TIP20-SUPPLY-BALANCES` judges a step that moves the supply by `supply` and
+    /// `HOLDER`'s balance by `balance`: as (armed, fired).
+    #[test_case(0, 0 => (0, 0))]
+    #[test_case(5, 5 => (1, 0))]
+    #[test_case(5, 4 => (1, 1))]
+    #[test_case(0, 4 => (1, 1))]
+    fn the_supply_moves_by_the_balances_moves(supply: u64, balance: u64) -> (u64, u64) {
+        let token = TIP20Token::from_address_unchecked(TOKEN);
+        let keys = RefCell::default();
+        let balance_slot = slot_keys::record(&keys, || HOLDER.mapping_slot(token.balances.slot()));
+        let change = |slot, by: u64| SlotChange {
+            address: TOKEN,
+            slot,
+            before: U256::from(10),
+            after: U256::from(10 + by),
+        };
+        let changes: Vec<SlotChange> =
+            [(token.total_supply.slot(), supply), (balance_slot, balance)]
+                .into_iter()
+                .filter(|(_, by)| *by > 0)
+                .map(|(slot, by)| change(slot, by))
+                .collect();
+        let mut report = Report::default();
+        report.run(DIFF_CHECKS, &Diff::new(&changes, &keys.borrow()), None);
+        let counts = report.counts[SUPPLY_BALANCES];
+        (counts.armed, counts.fired)
     }
 }

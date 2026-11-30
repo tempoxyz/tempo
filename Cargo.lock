@@ -14829,6 +14829,7 @@ dependencies = [
  "invariants-core",
  "tempo-contracts",
  "tempo-hardfork",
+ "tempo-precompiles",
  "tempo-primitives",
  "test-case",
 ]

@@ -22,6 +22,7 @@ use crate::{
     storage::{
         Handler, Layout, LayoutCtx, Storable, StorableType, StorageCtx, StorageOps,
         packing::{PackedSlot, calc_element_loc, calc_packed_slot_count},
+        slot_keys::{self, Derivation},
         types::{HandlerCache, Slot},
     },
 };
@@ -400,7 +401,9 @@ fn load_checked_len<S: StorageOps>(storage: &S, slot: U256) -> Result<usize> {
 /// For Solidity compatibility, dynamic array data is stored at `keccak256(len_slot)`.
 #[inline]
 pub(crate) fn calc_data_slot(len_slot: U256) -> U256 {
-    primitives::keccak256(len_slot.to_be_bytes::<32>()).into()
+    let data = primitives::keccak256(len_slot.to_be_bytes::<32>()).into();
+    slot_keys::note(data, Derivation::Dynamic { base: len_slot });
+    data
 }
 
 /// Clears storage occupied exclusively by `Vec` elements in the index range `[from, to)`.
