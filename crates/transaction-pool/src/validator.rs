@@ -471,9 +471,6 @@ where
                     .collect();
                 for sub_results in results {
                     for (tag, outcome) in sub_results {
-                        if matches!(outcome, TransactionValidationOutcome::Error(..)) {
-                            had_error = true;
-                        }
                         on_outcome(tag, admission_epoch, outcome);
                     }
                 }
@@ -578,6 +575,7 @@ where
 
         let mut out = Vec::with_capacity(items.len());
         let mut lazy_evm: Option<TempoEvm<'_>> = None;
+        let mut had_error = false;
 
         for (tag, origin, transaction) in items {
             match self.try_validate_fast(
@@ -588,9 +586,6 @@ where
                 evm_env,
             ) {
                 Ok(outcome) => {
-                    if matches!(outcome, TransactionValidationOutcome::Error(..)) {
-                        had_error = true;
-                    }
                     if matches!(outcome, TransactionValidationOutcome::Error(..)) {
                         had_error = true;
                     }
@@ -611,6 +606,9 @@ where
                     });
                     let outcome =
                         self.validate_one_with_evm(origin, transaction, evm, &cached_state);
+                    if matches!(outcome, TransactionValidationOutcome::Error(..)) {
+                        had_error = true;
+                    }
                     out.push((tag, outcome));
                 }
             }
