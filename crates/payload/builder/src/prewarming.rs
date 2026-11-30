@@ -100,7 +100,7 @@ impl BestTransactionsPrewarming {
         let tx_warm_pool = tx_warm_pool
             .as_ref()
             .and_then(|tx_warm_pool| ctx.prewarm.begin_tx_warm(tx_warm_pool));
-        let tx_warm_pool = tx_warm_pool.as_ref().map(|guard| guard.pool);
+        let tx_warm_block = tx_warm_pool.as_ref().and_then(|guard| guard.block.as_ref());
 
         pool.in_place_scope(|scope| {
             let prewarm = ctx.prewarm.clone();
@@ -115,12 +115,12 @@ impl BestTransactionsPrewarming {
                 };
                 // Starts loading the transaction's warm targets before its prewarm job is queued,
                 // including for transactions that are not executed by prewarming.
-                if let Some(tx_warm_pool) = tx_warm_pool {
+                if let Some(tx_warm_block) = tx_warm_block {
                     ctx.prewarm.evm_config.tx_warm_targets(
                         tx.transaction.inner(),
                         tx.transaction.sender(),
                         &mut |address, slots| {
-                            tx_warm_pool.warm_account(address, slots.iter().copied())
+                            tx_warm_block.warm_account(address, slots.iter().copied())
                         },
                     );
                 }
@@ -384,7 +384,6 @@ impl TxWarmPool {
 ///
 /// Dropping it, also while unwinding, ends the pool's block and frees the pool for the next build.
 struct TxWarmGuard<'a> {
-    pool: &'a BalPrewarmPool,
     /// Ends the pool's block when dropped.
     block: Option<PrewarmBlock<'a>>,
     busy: &'a AtomicBool,
@@ -537,7 +536,6 @@ where
             TX_WARM_THREADS,
         );
         Some(TxWarmGuard {
-            pool,
             block: Some(block),
             busy: &tx_warm_pool.busy,
         })
