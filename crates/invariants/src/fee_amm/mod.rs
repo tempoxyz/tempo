@@ -13,10 +13,12 @@ use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::SolEventInterface;
 
 use tempo_contracts::precompiles::ITIP20;
+use tempo_precompiles::{tip_fee_manager::TipFeeManager, tip20::TIP20Token};
 
 use crate::{
     Batch, Observe, ObserveError, Replay, Views,
     model::{Reader, Scope, logged_addresses},
+    storage::Changed,
 };
 
 pub use tempo_contracts::precompiles::{
@@ -24,6 +26,7 @@ pub use tempo_contracts::precompiles::{
     ITIPFeeAMM::{self, Burn, ITIPFeeAMMEvents, Mint, RebalanceSwap},
     TIP_FEE_MANAGER_ADDRESS,
 };
+pub use tempo_precompiles::tip_fee_manager::amm::MIN_LIQUIDITY;
 
 mod checks;
 pub mod exit;
@@ -35,7 +38,8 @@ pub use checks::{
 pub use exit::Exit;
 
 /// Checks the fee manager's books when the scope selects them, and probes the exits of the pools
-/// the step changed or whose LP its events name, but none for a state checked on its own.
+/// whose LP the step's events name, whose reserves or LP supply it wrote, or whose tokens it paused
+/// or unpaused, but none for a state checked on its own.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let fee_manager = TIP_FEE_MANAGER_ADDRESS;
     if !(scope.selected)(&fee_manager) {
@@ -61,7 +65,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         validators: &validators,
         holders: scope.holders,
     };
-    let books = reader.check::<Books>(at, fee_manager, VIEW);
+    reader.check::<Books>(at, fee_manager, VIEW);
     let named = scope
         .logs()
         .iter()
@@ -72,16 +76,40 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             ITIPFeeAMMEvents::Burn(e) => (e.userToken, e.validatorToken),
             ITIPFeeAMMEvents::RebalanceSwap(e) => (e.userToken, e.validatorToken),
         });
-    // A fee swap moves a pool's reserves without an event.
-    let changed = books.iter().flat_map(|step| {
-        step.pre
+    // A fee swap moves a pool's reserves without an event, and a pause decides whether its LP
+    // can exit.
+    let written = scope.diff.into_iter().flat_map(|diff| {
+        let manager = TipFeeManager::new();
+        let pools: Vec<B256> = manager
             .pools
+            .changed(diff)
+            .into_iter()
+            .map(|(pool, _)| pool)
+            .chain(
+                manager
+                    .total_supply
+                    .changed(diff)
+                    .into_iter()
+                    .map(|(pool, _)| pool),
+            )
+            .collect();
+        let paused: Vec<Address> = tokens
             .iter()
-            .zip(&step.post.pools)
-            .filter(|(pre, post)| pre != post)
-            .map(|(_, post)| (post.user_token, post.validator_token))
+            .copied()
+            .filter(|&token| {
+                TIP20Token::from_address_unchecked(token)
+                    .paused
+                    .changed(diff)
+                    .is_some_and(|paused| paused.before != paused.after)
+            })
+            .collect();
+        pairs.iter().copied().filter(move |&(user, validator)| {
+            paused.contains(&user)
+                || paused.contains(&validator)
+                || !pools.is_empty() && pools.contains(&manager.pool_id(user, validator))
+        })
     });
-    let mut exits: Vec<(Address, Address)> = named.chain(changed).collect();
+    let mut exits: Vec<(Address, Address)> = named.chain(written).collect();
     exits.sort_unstable();
     exits.dedup();
     for (user_token, validator_token) in exits {
@@ -94,10 +122,6 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         reader.probe::<Exit>(at, fee_manager, VIEW);
     }
 }
-
-/// The LP supply a pool's first mint locks, as `tempo_precompiles::tip_fee_manager::amm::MIN_LIQUIDITY`
-/// (not depended on: it pulls in revm).
-pub const MIN_LIQUIDITY: U256 = U256::from_limbs([1000, 0, 0, 0]);
 
 /// One pool, as the fee manager reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,96 +376,100 @@ impl fmt::Display for Unminted {
 mod tests {
     use super::*;
 
-    use std::{any::Any, convert::Infallible, sync::Arc};
+    use std::{cell::RefCell, convert::Infallible};
 
-    use invariants_core::{Call, Effects, FnViews, Outcome, Probe};
+    use alloy_primitives::address;
+    use invariants_core::{Call, Effects, FnViews, Outcome, Probe, SlotChange};
+    use tempo_precompiles::storage::{StorageKey, slot_keys};
     use test_case::test_case;
 
-    use crate::{Checked, Observe, Ran, Step, StepChecked, TempoHardfork};
+    use crate::{Checked, Observe, Ran, StepChecked, TempoHardfork, storage::Diff};
 
     type NoViews = FnViews<fn(&[Call]) -> Result<Vec<Option<Outcome>>, Infallible>>;
 
-    const A: Address = Address::with_last_byte(1);
-    const B: Address = Address::with_last_byte(2);
+    const A: Address = address!("0x20C0000000000000000000000000000000000001");
+    const B: Address = address!("0x20C0000000000000000000000000000000000002");
 
     /// Counts the exits a check probes.
-    struct Probes {
-        probed: usize,
-        books: Option<Step<Books, Ran>>,
-        views: NoViews,
-    }
+    struct Probes(usize, NoViews);
 
     impl Reader for Probes {
         type Views = NoViews;
 
         fn after(&mut self) -> &mut NoViews {
-            &mut self.views
+            &mut self.1
         }
 
-        fn check<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str) -> Option<Step<M, Ran>>
+        fn check<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
         where
             M: Observe + Checked<TempoHardfork> + StepChecked<Ran, TempoHardfork>,
         {
-            let books: Box<dyn Any> = Box::new(self.books.take()?);
-            books.downcast().ok().map(|step| *step)
         }
 
         fn probe<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
         where
             M: Probe + Checked<TempoHardfork>,
         {
-            self.probed += 1;
+            self.0 += 1;
         }
     }
 
-    fn books(reserve: u64) -> Books {
-        let pool = |user_token, validator_token, reserve| PoolState {
-            user_token,
-            validator_token,
-            reserve_user: U256::from(reserve),
-            reserve_validator: U256::ZERO,
-            total_supply: U256::ZERO,
-            lp: BTreeMap::new(),
-        };
-        Books {
-            fee_manager: TIP_FEE_MANAGER_ADDRESS,
-            holdings: BTreeMap::new(),
-            pools: vec![pool(A, B, reserve), pool(B, A, 0)],
-            collected: BTreeMap::new(),
-        }
+    enum Wrote {
+        Nothing,
+        Pool,
+        Paused,
     }
 
-    #[test_case(None, 0 ; "a state checked on its own")]
-    #[test_case(Some(0), 0 ; "a step that changed no pool")]
-    #[test_case(Some(5), 1 ; "a step that moved a pool without an event")]
-    fn exits_are_probed_for_the_pools_a_step_changed(moved: Option<u64>, probed: usize) {
-        let effects = moved.map(|_| {
-            Arc::new(Effects {
-                changes: Vec::new(),
-                logs: Vec::new(),
-                calls: None,
-                ran: Ran::PostBlock,
-            })
+    #[test_case(None => 0)]
+    #[test_case(Some(Wrote::Nothing) => 0)]
+    #[test_case(Some(Wrote::Pool) => 1)]
+    #[test_case(Some(Wrote::Paused) => 2)]
+    fn exits_are_probed_for_the_pools_a_step_wrote_or_whose_tokens_it_paused(
+        wrote: Option<Wrote>,
+    ) -> usize {
+        let manager = TipFeeManager::new();
+        let keys = RefCell::default();
+        let pool = slot_keys::record(&keys, || {
+            manager.pool_id(A, B).mapping_slot(manager.pools.slot())
         });
-        let books = moved
-            .zip(effects.clone())
-            .map(|(moved, effects)| Step::new(books(0), books(moved), effects));
-        let mut reader = Probes {
-            probed: 0,
-            books,
-            views: FnViews {
+        let changes = wrote.as_ref().map(|wrote| match wrote {
+            Wrote::Nothing => Vec::new(),
+            Wrote::Pool => vec![SlotChange {
+                address: TIP_FEE_MANAGER_ADDRESS,
+                slot: pool,
+                before: U256::ZERO,
+                after: U256::from(5),
+            }],
+            Wrote::Paused => vec![SlotChange {
+                address: A,
+                slot: TIP20Token::from_address_unchecked(A).paused.slot(),
+                before: U256::ZERO,
+                after: U256::ONE,
+            }],
+        });
+        let effects = changes.as_ref().map(|_| Effects {
+            changes: Vec::new(),
+            logs: Vec::new(),
+            calls: None,
+            ran: Ran::PostBlock,
+        });
+        let diff = changes.map(|changes| Diff::new(&changes, &keys.borrow()));
+        let mut reader = Probes(
+            0,
+            FnViews {
                 call: |_| unreachable!("the check reads nothing through `after`"),
                 partial: false,
             },
-        };
+        );
         let scope = Scope {
             tokens: &[A, B],
             holders: &[],
             beneficiary: Address::ZERO,
-            effects: effects.as_deref(),
+            effects: effects.as_ref(),
+            diff: diff.as_ref(),
             selected: &|_| true,
         };
         check(&mut reader, &scope);
-        assert_eq!(reader.probed, probed);
+        reader.0
     }
 }

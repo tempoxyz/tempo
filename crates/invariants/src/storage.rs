@@ -11,8 +11,8 @@ use alloy_primitives::{Address, U256};
 use invariants_core::{SlotChange, check, ensure};
 use tempo_precompiles::{
     storage::{
-        FieldLayout, FromWord, Layout, Mapping, Slot, StorableType,
-        packing::{create_element_mask, extract_from_word},
+        FieldLayout, Layout, LayoutCtx, Mapping, Slot, Storable,
+        packing::{PackedSlot, create_element_mask},
         slot_keys::{Derivation, SlotKeys},
     },
     storage_layout,
@@ -84,8 +84,8 @@ impl Checked<TempoHardfork> for Diff {
     const CHECKS: &'static [Check<Self>] = CHECKS;
 }
 
-/// A storage handler, such as a contract's field, whose change a [`Diff`] tells. Bits outside a
-/// value's field are left out; [`LAYOUT`] flags them.
+/// A storage handler, such as a contract's field, whose change a [`Diff`] tells. Values fit in one
+/// slot; bits outside a value's field are left out, and [`LAYOUT`] flags them.
 pub trait Changed {
     type Change;
 
@@ -94,7 +94,7 @@ pub trait Changed {
 }
 
 /// The value's change, `None` if the step left its slot as it was.
-impl<T: StorableType + FromWord> Changed for Slot<T> {
+impl<T: Storable> Changed for Slot<T> {
     type Change = Option<Change<T>>;
 
     fn changed(&self, diff: &Diff) -> Self::Change {
@@ -104,12 +104,12 @@ impl<T: StorableType + FromWord> Changed for Slot<T> {
                 write.change.address == self.address()
                     && write.location == Some(Location::Field(self.slot()))
             })
-            .map(|write| write.decode(self.ctx().packed_offset().unwrap_or(0)))
+            .map(|write| write.decode(self.ctx()))
     }
 }
 
 /// The values' changes, by key, for every key whose value the step changed.
-impl<K: StorableType + FromWord, V: StorableType + FromWord> Changed for Mapping<K, V> {
+impl<K: Storable, V: Storable> Changed for Mapping<K, V> {
     type Change = Vec<(K, Change<V>)>;
 
     fn changed(&self, diff: &Diff) -> Self::Change {
@@ -119,7 +119,7 @@ impl<K: StorableType + FromWord, V: StorableType + FromWord> Changed for Mapping
                 Location::Value { root, key }
                     if write.change.address == self.address() && root == self.slot() =>
                 {
-                    Some((primitive_at(key, 0), write.decode(0)))
+                    Some((value(key, LayoutCtx::FULL), write.decode(LayoutCtx::FULL)))
                 }
                 _ => None,
             })
@@ -146,11 +146,11 @@ struct Write {
 }
 
 impl Write {
-    /// The change to the field at byte `offset` of the slot.
-    fn decode<V: StorableType + FromWord>(&self, offset: usize) -> Change<V> {
+    /// The change to the value the slot holds at `ctx`.
+    fn decode<V: Storable>(&self, ctx: LayoutCtx) -> Change<V> {
         Change {
-            before: primitive_at(self.change.before, offset),
-            after: primitive_at(self.change.after, offset),
+            before: value(self.change.before, ctx),
+            after: value(self.change.after, ctx),
         }
     }
 }
@@ -227,9 +227,20 @@ fn unheld(location: Location, fields: &[FieldLayout]) -> U256 {
         .map_or(U256::ZERO, |held| !held)
 }
 
-/// The primitive at byte `offset` of `word`, ignoring the bits outside it.
-fn primitive_at<V: StorableType + FromWord>(word: U256, offset: usize) -> V {
-    extract_from_word(word, offset, V::BYTES).expect("a field's bytes decode as its type")
+/// The single-slot value `word` holds at `ctx`, ignoring the bits outside it.
+fn value<V: Storable>(word: U256, ctx: LayoutCtx) -> V {
+    const {
+        assert!(
+            V::SLOTS == 1,
+            "only a single-slot value decodes from one word"
+        )
+    };
+    let word = match ctx.packed_offset() {
+        None => word & create_element_mask(V::BYTES),
+        Some(_) => word,
+    };
+    // The storage types write only valid values, such as an enum's own discriminants.
+    V::load(&PackedSlot(word), U256::ZERO, ctx).expect("a stored value decodes as its type")
 }
 
 #[cfg(test)]

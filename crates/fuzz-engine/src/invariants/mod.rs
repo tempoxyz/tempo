@@ -18,9 +18,10 @@ use tempo_evm::TempoEvmEnv;
 use tempo_fuzz_types::{InvariantFailure, InvariantInfo, InvariantScope, TxReceiptOutput};
 use tempo_invariants::{
     Check, Checked as _, Ran, VIEWS, block, configurable_account as account, dex, fee_amm, model,
-    storage::{self, Diff},
+    storage::{self, Changed, Diff},
     tip20,
 };
+use tempo_precompiles::tip20::TIP20Token;
 use tempo_primitives::is_tip20_prefix;
 
 use crate::{
@@ -198,11 +199,11 @@ pub(crate) fn catalog<E: Engine>() -> Vec<InvariantInfo> {
 /// and adds how many subjects each judged, was armed for and found broken to `report`; `holders`
 /// are read as balance holders too, but never checked as contracts. `env` is the block's
 /// environment, which the views run in. Only contracts for which `selected` holds are checked, and
-/// of those only the ones the step changed or named in its logs, as no other contract's invariants
-/// can have broken. With a transaction's `effects`, a model's step checks also run on it before the
-/// step against it after. With any step's `effects`, the storage checks judge its writes, traced
-/// through `db`'s slot keys. Views are answered from `view_cache`, the calls the block's earlier
-/// steps made that this step left as they were.
+/// of those only the ones the step changed or whose token balances it moved, as no other
+/// contract's invariants can have broken. With a transaction's `effects`, a model's step checks
+/// also run on it before the step against it after. With any step's `effects`, the storage checks
+/// judge its writes, traced through `db`'s slot keys. Views are answered from `view_cache`, the
+/// calls the block's earlier steps made that this step left as they were.
 /// Only the protocol contracts `engine`'s chain runs are checked, and views run as it calls them.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn check<E: Engine>(
@@ -225,12 +226,28 @@ pub(crate) fn check<E: Engine>(
     // such as a transfer's recipient.
     let logged: Vec<Address> =
         model::logged_addresses(effects.iter().flat_map(|effects| &effects.logs)).collect();
-    // A step moves a contract's token balances in the tokens' storage, naming it in their logs.
+    let diff = effects
+        .as_ref()
+        .map(|effects| Diff::new(&effects.changes, &db.slot_keys.borrow()));
+    // A step moves a contract's token balances in the tokens' storage.
+    let moved: Vec<Address> = diff
+        .iter()
+        .flat_map(|diff| {
+            diff.contracts()
+                .filter(|contract| is_tip20_prefix(*contract))
+                .flat_map(|token| {
+                    TIP20Token::from_address_unchecked(token)
+                        .balances
+                        .changed(diff)
+                })
+        })
+        .map(|(holder, _)| holder)
+        .collect();
     let selected = |contract: &Address| {
         selected(contract)
             && effects
                 .as_ref()
-                .is_none_or(|effects| effects.net.contains(contract) || logged.contains(contract))
+                .is_none_or(|effects| effects.net.contains(contract) || moved.contains(contract))
     };
     // The fee AMM's and DEX's models apply only on a chain that runs them.
     let runs = |contract: &Address| {
@@ -265,10 +282,9 @@ pub(crate) fn check<E: Engine>(
     };
 
     let start = report.violations.len();
-    if let Some(effects) = &effects {
-        let diff = Diff::new(&effects.changes, &db.slot_keys.borrow());
-        report.run(storage::CHECKS, &diff, Some(&effects.spec));
-        report.run(tip20::DIFF_CHECKS, &diff, Some(&effects.spec));
+    if let Some(diff) = &diff {
+        report.run(storage::CHECKS, diff, Some(&env.spec));
+        report.run(tip20::DIFF_CHECKS, diff, Some(&env.spec));
     }
     {
         let mut reader = EvmReader::new(
@@ -287,6 +303,7 @@ pub(crate) fn check<E: Engine>(
                 holders: &all_holders,
                 beneficiary: env.block.beneficiary,
                 effects: effects.as_deref(),
+                diff: diff.as_ref(),
                 selected: &runs,
             },
         );

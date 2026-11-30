@@ -421,7 +421,7 @@ fn the_dev_genesis_holds_every_invariant_at_every_hardfork() {
 }
 
 #[test]
-fn a_contract_a_step_names_in_its_logs_is_checked_though_unchanged() {
+fn a_contract_whose_token_balance_a_step_moved_is_checked_though_unchanged() {
     let dex_custody = |to| {
         let block = t4_block(vec![tip20_transfer(0, to, U256::from(7), 1_000_000)]);
         let outcome = run(genesis(), vec![block]);
