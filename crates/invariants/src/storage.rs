@@ -25,10 +25,9 @@ use crate::{Check, Checked, TempoHardfork, Verdict};
 
 pub const LAYOUT: &str = "TEMPO-STORAGE-LAYOUT";
 
-/// How many words below a slot the struct or array holding it may start.
+/// How far below a slot the struct or array holding it may start, in words.
 const MAX_WORDS: u64 = 256;
-/// How many hops a slot may be from a field's own slot, such as a word of a struct in a mapping
-/// inside a struct in a mapping.
+/// How many derivations and word offsets a slot may be from its field's slot.
 const MAX_HOPS: usize = 8;
 
 pub const CHECKS: &[Check<Diff>] = &[check! {
