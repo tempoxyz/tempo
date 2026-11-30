@@ -12,14 +12,20 @@ Do not use a personal `gh` login or a static token. Run every `gh` command and e
 with a short-lived token from [`sts`](https://github.com/tempoxyz/sts):
 
 ```sh
-sts gh -r tempoxyz/tempo -p dev-boxes exec sh -c 'GH_TOKEN=$STS_TOKEN git push -u origin HEAD'
-sts gh -r tempoxyz/tempo -p dev-boxes exec sh -c 'GH_TOKEN=$STS_TOKEN gh pr create --fill'
+sts gh -r tempoxyz/tempo -p dev-boxes exec sh -c 'GH_TOKEN=$STS_TOKEN git -c credential.helper= -c credential.helper="!gh auth git-credential" push https://github.com/tempoxyz/tempo.git HEAD'
+sts gh -r tempoxyz/tempo -p dev-boxes exec sh -c 'GH_TOKEN=$STS_TOKEN gh pr create --fill --head "$(git branch --show-current)"'
 ```
+
+`git` does not read `GH_TOKEN` by itself: always push to the HTTPS URL with the credential helper as above, which
+clears every other configured helper so a personal credential is never used. Never push through an SSH remote.
 
 `sts` uses the Tailscale identity of the dev box. The policy `.github/sts/dev-boxes.sts.yaml` lists the boxes that
 can get a token. The token can push branches and write pull requests. When the command exits, `sts` revokes the
 token. To run other `gh pr` or `git` commands, replace the command inside `sh -c`. If `sts` refuses the request, run
 `sts whoami` and give the output to the user.
+
+Pull requests opened this way are authored and pushed by `tempo-github-sts[bot]`, so Voight-Kampff requires one
+approval more than usual: at least one from someone other than the person whose agent opened it.
 
 ## Pull Requests
 

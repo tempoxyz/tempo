@@ -131,7 +131,10 @@ jobs:
               pull_number: context.issue.number,
             });
             const prAuthor = pr.user.login;
-            if (!await checkMembership(prAuthor)) {
+            // Dev-box agents open PRs as tempo-github-sts[bot], which is not an
+            // org member. The commenter checks above still gate who can trigger.
+            const stsBot = pr.user.type === 'Bot' && pr.user.id === 312736176;
+            if (!stsBot && !await checkMembership(prAuthor)) {
               core.setFailed(`PR author @${prAuthor} is not a member of ${org}`);
             }
 
