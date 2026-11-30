@@ -12,19 +12,21 @@ Before writing, changing, or reviewing Rust, load the `tempo-rust-style` skill (
 - Never write `.changelog/` entries for crates that are not published on crates.io. Only the crates with `publish = true` are published: `tempo-alloy`, `tempo-primitives`, `tempo-chainspec`, `tempo-contracts` and `tempo-hardfork`. Skip test-only, docs-only and internal changes too.
 - New crates are unpublished by default (`publish.workspace = true`). Add each new crate to `ignore` in `.changelog/config.toml`.
 
-## Opening a pull request
+## Opening a pull request from dev-dancline
 
-Push your branch with `git push` as usual. Open the pull request with a short-lived GitHub token from
-[`sts`](https://github.com/tempoxyz/sts). Do not use a personal `gh` login or a static token:
+This section applies only on the dev box dev-dancline (check with `sts whoami`: its subject is
+`node:niCGuK9aXj11CNTRL`). Everywhere else, open pull requests the usual way.
+
+On dev-dancline, push your branch with `git push` as usual. The box has no `gh` login, so open the pull request
+with a short-lived GitHub token from [`sts`](https://github.com/tempoxyz/sts):
 
 ```sh
 sts gh -r tempoxyz/tempo -p dev-dancline-pr exec sh -c 'GH_TOKEN=$STS_TOKEN gh pr create --fill'
 ```
 
-`sts` uses the Tailscale identity of the dev box. The policy `.github/sts/dev-dancline-pr.sts.yaml` names the boxes that
-can get a token. The token can read contents and write pull requests. When the command exits, `sts` revokes the token.
-To use other `gh pr` commands, replace `gh pr create --fill` with them. If `sts` refuses the request, run `sts whoami`
-and give the output to the user.
+The policy `.github/sts/dev-dancline-pr.sts.yaml` allows only that box's Tailscale node. The token can read contents
+and write pull requests, and `sts` revokes it when the command exits. To use other `gh pr` commands, replace
+`gh pr create --fill` with them. If `sts` refuses the request, run `sts whoami` and give the output to the user.
 
 ## TIPs (Tempo Improvement Proposals)
 
