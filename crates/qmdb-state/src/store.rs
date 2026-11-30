@@ -312,6 +312,11 @@ pub struct Store {
     chunk_logs: Mutex<HashMap<StageId, ChunkLog>>,
     /// Signalled when a chunk log is sealed.
     chunk_sealed: Condvar,
+    /// The block each validation stage executes, see [`Self::open_block_stage`].
+    stage_blocks: Mutex<HashMap<StageId, B256>>,
+    /// The sealed chunks of recently executed blocks, by block hash, for validations that reuse an
+    /// earlier execution of the block and so never see its execution stream.
+    block_chunks: Mutex<HashMap<B256, Vec<Writes>>>,
     /// Records the store's calls, see [`crate::record`].
     recorder: Option<Arc<Recorder>>,
 }
@@ -403,6 +408,8 @@ impl Store {
             chunk_txs: AtomicUsize::new(0),
             chunk_logs: Mutex::new(HashMap::new()),
             chunk_sealed: Condvar::new(),
+            stage_blocks: Mutex::new(HashMap::new()),
+            block_chunks: Mutex::new(HashMap::new()),
             recorder: None,
         })
     }
@@ -493,7 +500,39 @@ impl Store {
         writes: Writes,
         stage: Option<StageId>,
     ) -> Result<QmdbBatch, Error> {
-        let chunks = self.take_chunks(stage)?;
+        // A validation that reuses an earlier execution of the block sees no execution stream;
+        // that execution's chunks are kept by the block's hash.
+        let known = self
+            .block_chunks
+            .lock()
+            .expect("never poisoned")
+            .get(&block.hash)
+            .cloned();
+        let chunks = match known {
+            Some(chunks) => {
+                if let Some(stage) = stage {
+                    self.chunk_logs
+                        .lock()
+                        .expect("never poisoned")
+                        .remove(&stage);
+                }
+                chunks
+            }
+            None => match self.take_chunks(stage) {
+                Ok(chunks) => chunks,
+                // The block was built already, by an execution whose job finished.
+                Err(Error::ChunksUnsealed) => {
+                    return match self.call(|reply| Command::Pending {
+                        hash: block.hash,
+                        reply,
+                    })? {
+                        Some(batch) => Ok(batch),
+                        None => Err(Error::ChunksUnsealed),
+                    };
+                }
+                Err(err) => return Err(err),
+            },
+        };
         let start = Instant::now();
         let recorded = self.recorder.as_ref().map(|_| writes.clone());
         let result = self.call(|reply| Command::Build {
@@ -694,6 +733,20 @@ impl Store {
         result
     }
 
+    /// Like [`Self::open_stage`], for the validation of block `block_hash`: its chunks are kept by
+    /// the block's hash once sealed, so a later validation of the same block that reuses this
+    /// execution builds with them.
+    pub fn open_block_stage(&self, parent_hash: B256, block_hash: B256) -> Result<StageId, Error> {
+        let stage = self.open_stage(parent_hash, false)?;
+        if self.chunk_txs() > 0 {
+            self.stage_blocks
+                .lock()
+                .expect("never poisoned")
+                .insert(stage, block_hash);
+        }
+        Ok(stage)
+    }
+
     /// Builds blocks in chunks of `txs` transactions, 0 for one batch per block.
     ///
     /// A chunked block's batch is a chain: each chunk's writes, the latest value of every key its
@@ -737,6 +790,11 @@ impl Store {
     /// Records that the execution stream of the block `stage` is open for ended, so its
     /// chunks are complete.
     pub fn seal_chunks(&self, stage: StageId) {
+        let block = self
+            .stage_blocks
+            .lock()
+            .expect("never poisoned")
+            .remove(&stage);
         if let Some(log) = self
             .chunk_logs
             .lock()
@@ -744,6 +802,14 @@ impl Store {
             .get_mut(&stage)
         {
             log.sealed = true;
+            if let Some(block) = block {
+                let mut blocks = self.block_chunks.lock().expect("never poisoned");
+                while blocks.len() >= MAX_CHUNK_LOGS {
+                    let any = *blocks.keys().next().expect("not empty");
+                    blocks.remove(&any);
+                }
+                blocks.insert(block, log.chunks.clone());
+            }
         }
         self.chunk_sealed.notify_all();
     }
@@ -986,6 +1052,10 @@ enum Command {
     Root {
         hash: B256,
         reply: Reply<Option<B256>>,
+    },
+    Pending {
+        hash: B256,
+        reply: Reply<Option<QmdbBatch>>,
     },
     Finalize {
         hash: B256,
@@ -1284,6 +1354,7 @@ impl Actor {
                 }
                 Command::Register { hash, batch, reply } => reply(self.register(hash, batch)),
                 Command::Root { hash, reply } => reply(Ok(self.root(hash))),
+                Command::Pending { hash, reply } => reply(Ok(self.pending.get(&hash).cloned())),
                 Command::Finalize { hash, reply } => match self.finalize(hash).await {
                     Ok(None) => reply(Ok(())),
                     Ok(Some((records, syncs))) => {
@@ -2512,6 +2583,43 @@ mod tests {
             roots.push(batch.root());
         }
         (roots[0], roots[1])
+    }
+
+    #[test]
+    fn reused_executions_build_with_the_first_executions_chunks() {
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (first, reused) = (imported(dirs[0].path(), 8), imported(dirs[1].path(), 8));
+        let chunks = || vec![vec![write(1, Some(10)), write(4, Some(40))]];
+        let writes = || vec![write(1, Some(10)), write(5, Some(50))];
+        let hash = B256::repeat_byte(1);
+        for store in [&first, &reused] {
+            store.set_chunk_txs(2);
+        }
+
+        let stage = first.open_block_stage(B256::ZERO, hash).unwrap();
+        for chunk in chunks() {
+            first.chunk(stage, chunk.into());
+        }
+        first.seal_chunks(stage);
+        let root = first
+            .build_staged(block(1, 1, 0), writes().into(), Some(stage))
+            .unwrap()
+            .root();
+
+        // The execution that streamed the chunks never builds; a later validation of the same
+        // block reuses it and sees no stream, so its stage never seals.
+        let executed = reused.open_block_stage(B256::ZERO, hash).unwrap();
+        for chunk in chunks() {
+            reused.chunk(executed, chunk.into());
+        }
+        reused.seal_chunks(executed);
+        let validating = reused.open_block_stage(B256::ZERO, hash).unwrap();
+        let started = Instant::now();
+        let batch = reused
+            .build_staged(block(1, 1, 0), writes().into(), Some(validating))
+            .unwrap();
+        assert_eq!(batch.root(), root);
+        assert!(started.elapsed() < CHUNK_SEAL_TIMEOUT);
     }
 
     #[test]

@@ -109,7 +109,11 @@ where
     ) -> ProviderResult<PreparedStateRootJob<TempoPrimitives>> {
         let timestamp: u64 = ctx.env().evm_env.block_env().timestamp.saturating_to();
         if self.is_active_at(timestamp) {
-            let stage = open_stage(&self.store, ctx.parent_header().hash(), false);
+            let stage = self
+                .store
+                .open_block_stage(ctx.parent_header().hash(), ctx.env().hash)
+                .inspect_err(|err| debug!(target: "qmdb", %err, "failed opening a QMDB stage"))
+                .ok();
             let job = ActiveJob {
                 store: self.store.clone(),
                 metrics: self.metrics.clone(),
