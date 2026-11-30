@@ -82,6 +82,57 @@ impl TempoBlockExecutor<'_> {
         Ok(())
     }
 
+    /// Commits a precomputed transaction and returns its [`reth_evm::GasOutput`].
+    pub(crate) fn execute_recovered_with_actions_gas(
+        &mut self,
+        original: &tempo_primitives::TempoTxEnvelope,
+        replay: StorageActionReplay,
+    ) -> Result<reth_evm::GasOutput, BlockExecutionError> {
+        let StorageActionReplay {
+            result,
+            accounts,
+            mut actions,
+            expiring_nonce,
+        } = replay;
+        self.replay_state.reset_tx_changes();
+
+        if !result.status {
+            return Err(StorageActionReplayError::TransactionExecutionFailed.into());
+        }
+
+        let is_system_tx = self.validate_tx_pre_execution(original)?;
+        let state = self
+            .replay_actions(&accounts, actions.drain(..), expiring_nonce)
+            .inspect_err(|_| self.replay_state.reset_tx_changes())?;
+
+        let cfg = self.evm().version();
+        let block_gas_used = if cfg.feature(evm2::EvmFeatures::EIP8037) {
+            result.execution_gas_spent()
+        } else {
+            result.tx_gas_used()
+        };
+        let is_payment = self.is_payment(original);
+        self.validate_tx(
+            *original.tx_hash(),
+            is_system_tx,
+            is_payment,
+            block_gas_used,
+        )
+        .inspect_err(|_| self.replay_state.reset_tx_changes())?;
+
+        let tx_result = TempoTxResult::new_precomputed(
+            original,
+            result,
+            state,
+            is_system_tx,
+            is_payment,
+            block_gas_used,
+        );
+
+        self.commit_transaction(tx_result)
+            .inspect_err(|_| self.replay_state.reset_tx_changes())
+    }
+
     fn replay_actions(
         &mut self,
         accounts: &[AccountRead],
