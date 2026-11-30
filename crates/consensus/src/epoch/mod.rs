@@ -7,6 +7,12 @@
 //! Note that either way, 3 blocks per epoch is a highly unreasonable number.
 
 pub(crate) mod manager;
+#[cfg(not(feature = "pq-consensus"))]
 mod scheme_provider;
+#[cfg(feature = "pq-consensus")]
+mod static_scheme_provider;
 
+#[cfg(not(feature = "pq-consensus"))]
 pub(crate) use scheme_provider::SchemeProvider;
+#[cfg(feature = "pq-consensus")]
+pub(crate) use static_scheme_provider::SchemeProvider;

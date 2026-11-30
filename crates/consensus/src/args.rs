@@ -113,6 +113,15 @@ pub struct Args {
     #[arg(long = "consensus.signing-share")]
     pub signing_share: Option<PathBuf>,
 
+    /// The static validator set of SLH-DSA consensus: one validator per line,
+    /// its hex ed25519 identity and hex SLH-DSA public key separated by a space
+    /// (written by `tempo-xtask generate-localnet` as `pq-validators.txt`).
+    /// Each validator's SLH-DSA key is derived from its ed25519 signing key,
+    /// which is insecure outside devnets.
+    #[cfg(feature = "pq-consensus")]
+    #[arg(long = "consensus.pq-validators", value_name = "PATH")]
+    pub pq_validators: PathBuf,
+
     /// Consensus network bls network identity key. Otherwise derived from genesis
     #[arg(
         long = "consensus.network-identity",

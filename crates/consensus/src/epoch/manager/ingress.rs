@@ -1,8 +1,10 @@
 use commonware_consensus::types::Epoch;
+#[cfg(not(feature = "pq-consensus"))]
 use commonware_cryptography::{
     bls12381::primitives::{group::Share, sharing::Sharing, variant::MinSig},
     ed25519::PublicKey,
 };
+#[cfg(not(feature = "pq-consensus"))]
 use commonware_utils::ordered;
 use eyre::WrapErr as _;
 use futures::channel::mpsc;
@@ -18,6 +20,7 @@ impl Mailbox {
         Self { inner }
     }
 
+    #[cfg(not(feature = "pq-consensus"))]
     pub(crate) fn enter(
         &mut self,
         epoch: Epoch,
@@ -32,6 +35,14 @@ impl Mailbox {
                 share,
                 participants,
             }))
+            .wrap_err("epoch manager no longer running")
+    }
+
+    /// Starts consensus for `epoch` with the static validator set's scheme.
+    #[cfg(feature = "pq-consensus")]
+    pub(crate) fn enter(&mut self, epoch: Epoch) -> eyre::Result<()> {
+        self.inner
+            .unbounded_send(Message::in_current_span(EpochTransition { epoch }))
             .wrap_err("epoch manager no longer running")
     }
 
@@ -78,8 +89,11 @@ impl From<Exit> for Content {
 #[derive(Debug)]
 pub(super) struct EpochTransition {
     pub(super) epoch: Epoch,
+    #[cfg(not(feature = "pq-consensus"))]
     pub(super) public: Sharing<MinSig>,
+    #[cfg(not(feature = "pq-consensus"))]
     pub(super) share: Option<Share>,
+    #[cfg(not(feature = "pq-consensus"))]
     pub(super) participants: ordered::Set<PublicKey>,
 }
 

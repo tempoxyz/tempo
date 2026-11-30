@@ -8,11 +8,13 @@ use std::{
 use alloy_consensus::BlockHeader;
 use alloy_primitives::Bytes;
 use commonware_actor::Feedback;
-use commonware_codec::{DecodeExt as _, Encode as _, ReadExt as _};
+#[cfg(not(feature = "pq-consensus"))]
+use commonware_codec::Encode as _;
+use commonware_codec::{DecodeExt as _, ReadExt as _};
 use commonware_consensus::{
     Heightable as _, Reporter,
     marshal::{Update, ancestry::Ancestry},
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Context},
+    simplex::types::Context,
     types::{Epocher as _, FixedEpocher, Height},
 };
 use commonware_cryptography::{
@@ -57,7 +59,7 @@ pub(in crate::consensus) struct Config<TContext> {
 
     pub(in crate::consensus) executor: crate::executor::Mailbox,
 
-    pub(in crate::consensus) dkg_manager: crate::dkg::manager::Mailbox,
+    pub(in crate::consensus) dkg_manager: crate::alias::EpochDriverMailbox,
 
     /// Reads the part of a boundary block's DKG outcome that comes from the
     /// post-state of its parent.
@@ -79,7 +81,7 @@ pub(crate) struct Inner {
     estimator: Estimator,
 
     executor: crate::executor::Mailbox,
-    dkg_manager: crate::dkg::manager::Mailbox,
+    dkg_manager: crate::alias::EpochDriverMailbox,
     parent_state: TempoParentState,
 
     metrics: Metrics,
@@ -135,13 +137,17 @@ impl Inner {
             //
             // The DKG actor reads no chain state, so it starts on the
             // ceremony output now, while the executor works on the parent.
+            #[cfg(not(feature = "pq-consensus"))]
             let ceremony = self.dkg_manager.subscribe_dkg_ceremony(parent.clone());
+            #[cfg(feature = "pq-consensus")]
+            let ceremony = self.dkg_manager.ceremony_output();
             (
                 Bytes::default(),
                 Some(deferred_ceremony_output(parent.digest(), ceremony)),
             )
         } else {
             // Regular block: try to include DKG dealer log.
+            #[cfg(not(feature = "pq-consensus"))]
             let extra_data = match self.dkg_manager.get_dealer_log(round.epoch()).await {
                 Err(error) => {
                     warn!(
@@ -160,6 +166,9 @@ impl Inner {
                     log.encode().into()
                 }
             };
+            // Without a DKG, regular blocks carry no dealer logs.
+            #[cfg(feature = "pq-consensus")]
+            let extra_data = Bytes::default();
             (extra_data, None)
         };
 
@@ -364,6 +373,13 @@ impl Inner {
             return Ok(Some(proposed_outcome));
         }
 
+        #[cfg(feature = "pq-consensus")]
+        ensure!(
+            block.header().extra_data().is_empty(),
+            "without a DKG, only boundary blocks may carry extra data"
+        );
+
+        #[cfg(not(feature = "pq-consensus"))]
         if !block.header().extra_data().is_empty() {
             let bytes = block.header().extra_data().clone();
             let dealer = match self
@@ -485,7 +501,7 @@ impl<TContext> commonware_consensus::Application<TContext> for Inner
 where
     TContext: Rng + Spawner + commonware_runtime::Metrics + Clock,
 {
-    type SigningScheme = Scheme<PublicKey, MinSig>;
+    type SigningScheme = crate::alias::Scheme;
     type Context = Context<Digest, PublicKey>;
     type Block = Block;
     type Input = ();
@@ -555,7 +571,10 @@ where
                 warn!("ancestry ended before yielding the parent; abstaining");
                 return std::future::pending().await;
             };
+            #[cfg(not(feature = "pq-consensus"))]
             let ceremony = self.dkg_manager.subscribe_dkg_ceremony(parent.clone());
+            #[cfg(feature = "pq-consensus")]
+            let ceremony = self.dkg_manager.ceremony_output();
             Some((parent, ceremony))
         } else {
             None

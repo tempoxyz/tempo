@@ -647,6 +647,14 @@ where
     }
 }
 
+#[cfg(not(feature = "pq-consensus"))]
 fn decode(frame: &Bytes) -> Option<Certificate> {
     wire::decode(frame).ok()
+}
+
+/// SLH-DSA certificates exceed the `tempo/1` frame limit, so the engine does
+/// not start certificate gossip with SLH-DSA consensus and nothing is decoded.
+#[cfg(feature = "pq-consensus")]
+fn decode(_: &Bytes) -> Option<Certificate> {
+    None
 }

@@ -18,6 +18,7 @@
 //! Without a threshold VRF there is no per-round randomness, so leaders are
 //! elected with Simplex's [`commonware_consensus::simplex::elector::RoundRobin`].
 
+pub mod devnet;
 pub mod scheme;
 pub mod slh_dsa;
 pub mod validators;

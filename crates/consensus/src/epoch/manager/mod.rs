@@ -13,7 +13,7 @@ use commonware_runtime::{Clock, Metrics, Network, Spawner, Storage, buffer::page
 use rand_core::{CryptoRng, Rng};
 use tempo_node::TempoFullNode;
 
-use crate::{consensus::application::TempoFactory, epoch::scheme_provider::SchemeProvider};
+use crate::{consensus::application::TempoFactory, epoch::SchemeProvider};
 
 pub(crate) struct Config<TContext, TBlocker>
 where

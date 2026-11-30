@@ -13,9 +13,10 @@ use commonware_consensus::{
     Reporters, marshal,
     types::{FixedEpocher, ViewDelta},
 };
+#[cfg(not(feature = "pq-consensus"))]
+use commonware_cryptography::bls12381::primitives::group::Share;
 use commonware_cryptography::{
     Signer as _,
-    bls12381::primitives::group::Share,
     ed25519::{PrivateKey, PublicKey},
 };
 use commonware_p2p::{AddressableManager, Blocker, Receiver, Sender};
@@ -30,10 +31,11 @@ use rand_core::{CryptoRng, Rng};
 use tempo_node::TempoFullNode;
 use tracing::info;
 
+#[cfg(not(feature = "pq-consensus"))]
+use crate::dkg;
 use crate::{
     VerificationMode, alias,
     consensus::application,
-    dkg,
     epoch::{self, SchemeProvider},
     peer_manager, storage,
 };
@@ -59,13 +61,19 @@ pub struct Builder<TBlocker, TPeerManager> {
     pub executed_state: tempo_node::ExecutedState,
 
     /// Trusted network identity to register before initializing consensus actors.
+    #[cfg(not(feature = "pq-consensus"))]
     pub network_identity: tempo_chainspec::NetworkIdentity,
+
+    /// The static validator set that votes in every epoch.
+    #[cfg(feature = "pq-consensus")]
+    pub validator_set: tempo_pq_consensus::devnet::NodeValidatorSet,
 
     pub blocker: TBlocker,
     pub peer_manager: TPeerManager,
 
     pub partition_prefix: String,
     pub signer: PrivateKey,
+    #[cfg(not(feature = "pq-consensus"))]
     pub share: Option<Share>,
 
     pub mailbox_size: NonZeroUsize,
@@ -150,7 +158,34 @@ where
             storage::BUFFER_POOL_CAPACITY,
         );
 
+        #[cfg(not(feature = "pq-consensus"))]
         let scheme_provider = SchemeProvider::new();
+        #[cfg(feature = "pq-consensus")]
+        let scheme_provider = {
+            let signing_key = tempo_pq_consensus::devnet::derive_signing_key(&self.signer);
+            let scheme = match self
+                .validator_set
+                .signer(crate::config::NAMESPACE, signing_key)
+            {
+                Ok(scheme) => scheme,
+                Err(tempo_pq_consensus::scheme::Error::NotAParticipant) => {
+                    info!("not in the static validator set; following consensus as a verifier");
+                    self.validator_set
+                        .verifier(crate::config::NAMESPACE)
+                        .wrap_err("failed creating the SLH-DSA verifier")?
+                }
+                Err(error) => {
+                    return Err(eyre::Report::new(error))
+                        .wrap_err("failed creating the SLH-DSA signer");
+                }
+            };
+            info!(
+                validators = self.validator_set.validators().len(),
+                commitment = %self.validator_set.commitment(),
+                "running consensus with SLH-DSA certificates from a static validator set",
+            );
+            SchemeProvider::new(scheme)
+        };
 
         let max_pending_acks = alias::marshal::max_pending_acks(&execution_node)?;
 
@@ -182,6 +217,25 @@ where
         ))
         .await
         .wrap_err("failed to initialize marshal")?;
+
+        // Without a DKG manager to authenticate the archive tip, check it
+        // against the static validator set here.
+        #[cfg(feature = "pq-consensus")]
+        if let Some(certificate) = &finalized_tip_certificate {
+            use commonware_consensus::Epochable as _;
+            use commonware_cryptography::certificate::Provider as _;
+            ensure!(
+                certificate.verify(
+                    &mut context.child("verify_tip"),
+                    &*scheme_provider
+                        .scheme(certificate.epoch())
+                        .expect("the static scheme provider covers every epoch"),
+                    &Sequential,
+                ),
+                "the finalized tip certificate in the archive failed verification \
+                against the static validator set",
+            );
+        }
 
         let (peer_manager, peer_manager_mailbox) = peer_manager::init(
             context.child("peer_manager"),
@@ -241,10 +295,19 @@ where
             self.feed_state,
         );
 
+        // SLH-DSA certificates exceed the `tempo/1` frame limit.
+        #[cfg(feature = "pq-consensus")]
+        if self.gossip.is_some() {
+            tracing::warn!(
+                "certificate gossip over tempo/1 is disabled with SLH-DSA consensus: \
+                certificates exceed its frame limit"
+            );
+        }
         // Validator gossip is publish-only. Marshal sends durable tips to the
         // actor, and the transport discards inbound frames.
         let (gossip_actor, gossip_mailbox) = self
             .gossip
+            .filter(|_| cfg!(not(feature = "pq-consensus")))
             .map(|gossip_config| {
                 crate::gossip::init(
                     context.child("gossip"),
@@ -261,6 +324,7 @@ where
             })
             .unzip();
 
+        #[cfg(not(feature = "pq-consensus"))]
         let (dkg_manager, dkg_manager_mailbox) = dkg::manager::init(
             context.child("dkg_manager"),
             dkg::manager::Config {
@@ -283,6 +347,16 @@ where
         )
         .await
         .wrap_err("failed initializing dkg manager")?;
+
+        #[cfg(feature = "pq-consensus")]
+        let (dkg_manager, dkg_manager_mailbox) = crate::pq::init(
+            context.child("static_epoch_driver"),
+            crate::pq::Config {
+                epoch_strategy: epoch_strategy.clone(),
+                last_finalized_height: finalized_floor,
+                ceremony_output: genesis_ceremony_output(&execution_node, &self.validator_set)?,
+            },
+        );
 
         let application = application::Inner::new(application::Config {
             context: context.child("application"),
@@ -350,6 +424,35 @@ where
     }
 }
 
+/// Reads the ceremony output of the genesis DKG outcome, which every boundary
+/// block repeats without a DKG, and checks that the genesis players are the
+/// static validator set, which the peer manager connects to.
+#[cfg(feature = "pq-consensus")]
+fn genesis_ceremony_output(
+    execution_node: &TempoFullNode,
+    validator_set: &tempo_pq_consensus::devnet::NodeValidatorSet,
+) -> eyre::Result<tempo_dkg_onchain_artifacts::CeremonyOutput> {
+    use alloy_consensus::BlockHeader as _;
+    use commonware_codec::ReadExt as _;
+    use reth_ethereum::chainspec::EthChainSpec as _;
+
+    let chain_spec = execution_node.chain_spec();
+    let outcome = tempo_dkg_onchain_artifacts::OnchainDkgOutcome::read(
+        &mut commonware_codec::Copying(chain_spec.genesis_header().extra_data().as_ref()),
+    )
+    .wrap_err("the genesis header does not carry a DKG outcome")?;
+    ensure!(
+        outcome
+            .players()
+            .iter()
+            .eq(validator_set.validators().keys().iter()),
+        "the validator file lists `{:?}`, but the genesis DKG players are `{:?}`",
+        validator_set.validators().keys(),
+        outcome.players(),
+    );
+    Ok(outcome.output)
+}
+
 pub struct Engine<TContext, TBlocker, TPeerManager>
 where
     TContext:
@@ -364,8 +467,11 @@ where
         buffered::Engine<TContext, PublicKey, Block, peer_manager::Mailbox, TBlocker, Sequential>,
     broadcast_mailbox: buffered::Mailbox<PublicKey, Block>,
 
+    #[cfg(not(feature = "pq-consensus"))]
     dkg_manager: dkg::manager::Actor<TContext, TBlocker>,
-    dkg_manager_mailbox: dkg::manager::Mailbox,
+    #[cfg(feature = "pq-consensus")]
+    dkg_manager: crate::pq::Actor<TContext>,
+    dkg_manager_mailbox: alias::EpochDriverMailbox,
 
     /// Responsible for keeping the consensus layer state and execution layer
     /// states in sync. Drives the chain state of the execution layer by sending
@@ -514,7 +620,14 @@ where
         let feed = self.feed.start();
         let gossip_task = self.gossip_actor.map(crate::gossip::Actor::start);
 
+        #[cfg(not(feature = "pq-consensus"))]
         let dkg_manager = self.dkg_manager.start(epoch_manager_mailbox, dkg_channel);
+        // Without a DKG nothing is sent on its channel.
+        #[cfg(feature = "pq-consensus")]
+        let dkg_manager = {
+            drop(dkg_channel);
+            self.dkg_manager.start(epoch_manager_mailbox)
+        };
 
         let mut tasks = vec![
             broadcast,

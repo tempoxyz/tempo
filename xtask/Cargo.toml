@@ -27,6 +27,7 @@ tempo-evm = { workspace = true, features = ["genesis"] }
 tempo-precompiles = { workspace = true, features = ["test-utils"] }
 tempo-state-bloat.workspace = true
 tempo-nitro-attestation.workspace = true
+tempo-pq-consensus.workspace = true
 
 alloy = { workspace = true, features = ["contract", "genesis", "getrandom", "provider-debug-api", "provider-ws", "providers", "rand", "reqwest", "reqwest-rustls-tls", "rpc-types", "signer-local", "signer-mnemonic", "signers", "sol-types"] }
 alloy-consensus.workspace = true

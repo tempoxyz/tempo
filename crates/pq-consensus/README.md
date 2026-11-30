@@ -1,8 +1,9 @@
 # tempo-pq-consensus
 
 Prototype of a hash-based (post-quantum) signing scheme for Tempo's Simplex
-consensus. Nothing in the node uses it yet; it runs Simplex end to end in a
-simulated network test and in a localhost devnet example.
+consensus. It runs Simplex end to end in a simulated network test and in a
+localhost devnet example, and the node runs on it when built with the
+`pq-consensus` feature (see [Running the node](#running-the-node)).
 
 - `src/slh_dsa.rs`: SLH-DSA (FIPS 205) keys and signatures implementing
   Commonware's `Signer`/`PublicKey`/`Signature` traits, generic over the
@@ -58,35 +59,74 @@ view at n=4, 535 ms at n=7, 2.8 s at n=20 (CPU bound: 20 validators' signing
 and verification on 4 cores). 128s at n=4 takes about 3 s per view, since a
 vote takes longer to sign than the 2 s leader timeout.
 
-## What node integration still needs
+## Running the node
 
-The node's consensus engine is built around the BLS threshold scheme
-(`Scheme<ed25519::PublicKey, MinSig>` appears in about 70 places outside the
-DKG). Running this scheme in the node needs, behind an opt-in feature:
+`bin/tempo` and `tempo-consensus` have an opt-in `pq-consensus` feature. Without
+it the node is unchanged. With it, every validator votes with SLH-DSA-SHA2-128f
+and blocks are certified by `Scheme<ed25519::PublicKey, Sha2_128f>`:
 
-1. A crate-wide scheme alias in `crates/consensus` replacing the concrete BLS
-   type in `alias.rs`, `epoch/scheme_provider.rs`, `epoch/manager`,
-   `gossip`, `network.rs` (`max_message_size`), `storage`, `follow`,
-   `finalization_verifier`, `finalized_header_stream` and
-   `crates/node/src/gossip/wire.rs`, with `Scheme<ed25519::PublicKey, Sha2_128f>`
-   in PQ mode so p2p identities stay Ed25519 at first.
-2. Replacing the DKG manager with a static epoch driver: register the same
-   `ValidatorSet` scheme for every epoch and tell the epoch manager to enter
-   the next epoch at each boundary block (`epoch/manager/ingress.rs` takes a
-   BLS sharing and share today).
-3. The application (`consensus/application/impl.rs`) writes and verifies a DKG
-   outcome in every boundary block's `extra_data`; in PQ mode it would carry
-   the validator set commitment instead, and `dkg-onchain-artifacts` /
-   `register_scheme` in `alias.rs` would read that.
-4. The chainspec network identity (`crates/chainspec` `NetworkIdentity`, a
-   BLS public key checked by follow mode and finalization verification)
-   becomes the commitment; light verification checks a certificate against
-   keys proven by Merkle inclusion.
-5. The epoch manager swaps `elector::Random` for `RoundRobin`.
-6. Message limits: `network::max_message_size` derives from the scheme, so
-   it grows by about 240 KB at n=20 automatically once (1) is done.
-7. Validator SLH-DSA keys need a key file or a derivation from the existing
-   signing key, and a devnet genesis listing the set.
-8. Fully post-quantum p2p: use the SLH-DSA key as the p2p identity (the devnet
-   does). The X25519 key exchange in `commonware-stream` stays: there is no
-   practical hash-based key exchange, so p2p confidentiality stays classical.
+- `tempo-consensus` swaps one scheme alias (`alias::Scheme`), so marshal, the
+  certificate archive, the p2p message limit (`network::max_message_size`) and
+  every epoch's Simplex engine use the SLH-DSA scheme. Leaders are elected
+  round robin.
+- The DKG manager is replaced by a static epoch driver (`consensus/src/pq.rs`).
+  One validator set is read from `--consensus.pq-validators` and its scheme is
+  provided for every epoch (`epoch/static_scheme_provider.rs`). The driver
+  enters the epoch of the finalized floor and moves to the next epoch whenever
+  a boundary block is finalized. The validator file must list exactly the
+  genesis DKG players, which the peer manager connects to.
+- Boundary blocks keep the DKG outcome format, so the execution layer validates
+  them unchanged: the ceremony output is the genesis one, repeated in every
+  boundary block. The validator set commitment is logged at startup, not
+  written on chain. Regular blocks carry no DKG dealer logs and are rejected
+  if they carry extra data.
+- Each validator's SLH-DSA key is derived from its Ed25519 consensus signing
+  key (`devnet::derive_signing_key`). **This is insecure outside devnets**:
+  both keys fall together. P2p identities and the handshake stay Ed25519.
+
+Not available with the feature: follow mode (`--follow` returns an error; it
+verifies certificates against the BLS network identity), the finalization
+verifier and finalized header stream, and certificate gossip over `tempo/1`
+(SLH-DSA certificates exceed its 1 KiB frame limit, so it is not started).
+`--consensus.signing-share` and `--consensus.network-identity` are ignored.
+Only the library builds with the feature: tests that need BLS fixtures do not.
+
+`tempo-xtask generate-localnet` always writes `pq-validators.txt` next to the
+validator directories. A PQ localnet with 3 validators, an epoch of 20 blocks,
+and a token transfer:
+
+```text
+cargo build --profile profiling --features jemalloc,asm-keccak,pq-consensus --bin tempo
+cargo build --profile profiling -p tempo-xtask
+crates/pq-consensus/scripts/localnet.sh 3 120 20
+```
+
+The script runs `tempo node` with the usual localnet flags, replacing
+`--consensus.signing-share` with
+`--consensus.pq-validators <localnet>/pq-validators.txt`, and prints finalized
+heights, block hashes at two heights on every node, and the transfer's receipt.
+
+The TPS bench enables PQ mode when its feature list contains `pq-consensus`:
+
+```text
+nu tempo.nu bench --mode consensus --nodes 3 --features jemalloc,asm-keccak,pq-consensus --force
+```
+
+`--force` regenerates the localnet; without it, `tempo.nu localnet` also
+regenerates one that lacks `pq-validators.txt`. `tempo.nu` runs
+`./target/profiling/tempo`, so build into the repository's `target`.
+
+## What a production integration still needs
+
+1. SLH-DSA keys generated independently of the Ed25519 key and registered
+   on chain (for example in `ValidatorConfigV2`), with validator set changes
+   at epoch boundaries instead of a static file.
+2. The validator set commitment in boundary blocks and the chainspec in place
+   of the BLS network identity, so follow mode and light verification can
+   check certificates against keys proven by Merkle inclusion.
+3. Certificate gossip with a frame limit that fits SLH-DSA certificates (about
+   240 KB at n=20).
+4. Fully post-quantum p2p: use the SLH-DSA key as the p2p identity (the devnet
+   example does). The X25519 key exchange in `commonware-stream` stays: there
+   is no practical hash-based key exchange, so p2p confidentiality stays
+   classical.

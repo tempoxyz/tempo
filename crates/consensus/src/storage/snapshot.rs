@@ -1,9 +1,4 @@
-use commonware_consensus::{
-    Heightable as _,
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Finalization},
-    types::FixedEpocher,
-};
-use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
+use commonware_consensus::{Heightable as _, simplex::types::Finalization, types::FixedEpocher};
 use commonware_runtime::{Clock, Metrics, Spawner, Storage, buffer::paged::CacheRef};
 use commonware_storage::archive::{Archive as _, Identifier, immutable};
 use eyre::{OptionExt as _, WrapErr as _, eyre};
@@ -18,7 +13,7 @@ use crate::{
 };
 
 type FinalizationsArchive<TContext> =
-    immutable::Archive<TContext, Digest, Finalization<Scheme<PublicKey, MinSig>, Digest>>;
+    immutable::Archive<TContext, Digest, Finalization<crate::alias::Scheme, Digest>>;
 
 /// Consensus state prepared for inclusion in an execution snapshot.
 pub struct State {
@@ -43,7 +38,7 @@ pub struct ArchiveEntry(ArchiveEntryKind);
 
 struct Certificate {
     height: u64,
-    finalization: Finalization<Scheme<PublicKey, MinSig>, Digest>,
+    finalization: Finalization<crate::alias::Scheme, Digest>,
 }
 enum ArchiveEntryKind {
     Certificate(Box<Certificate>),
@@ -416,7 +411,7 @@ where
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "pq-consensus")))]
 mod tests {
     //! Tests for [`find_anchor_and_tip_finalizations`] anchor selection:
     //!
@@ -439,12 +434,13 @@ mod tests {
     use commonware_consensus::{
         simplex::{
             scheme::bls12381_threshold::vrf::{
-                Certificate as VrfCertificate, Signature as VrfSignature,
+                Certificate as VrfCertificate, Scheme, Signature as VrfSignature,
             },
             types::Proposal,
         },
         types::{Epoch, Round, View},
     };
+    use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
     use commonware_macros::test_traced;
     use commonware_runtime::{Runner as _, deterministic};
 

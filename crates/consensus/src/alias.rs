@@ -1,29 +1,59 @@
 //! A collection of aliases and shared initialization for frequently used
 //! (primarily commonware) types.
 
+/// The certificate scheme that validators vote and certify blocks with.
+#[cfg(not(feature = "pq-consensus"))]
+pub(crate) type Scheme = commonware_consensus::simplex::scheme::bls12381_threshold::vrf::Scheme<
+    commonware_cryptography::ed25519::PublicKey,
+    commonware_cryptography::bls12381::primitives::variant::MinSig,
+>;
+
+/// The certificate scheme that validators vote and certify blocks with:
+/// SLH-DSA votes from validators identified by their Ed25519 keys.
+#[cfg(feature = "pq-consensus")]
+pub(crate) type Scheme = tempo_pq_consensus::Scheme<
+    commonware_cryptography::ed25519::PublicKey,
+    tempo_pq_consensus::VoteParameterSet,
+>;
+
+/// The actor that tells the epoch manager which epochs to enter, and that
+/// supplies the DKG ceremony output of boundary blocks.
+#[cfg(not(feature = "pq-consensus"))]
+pub(crate) type EpochDriverMailbox = crate::dkg::manager::Mailbox;
+
+/// The actor that tells the epoch manager which epochs to enter, and that
+/// supplies the DKG ceremony output of boundary blocks.
+#[cfg(feature = "pq-consensus")]
+pub(crate) type EpochDriverMailbox = crate::pq::Mailbox;
+
 pub(crate) mod marshal {
     use std::{num::NonZeroUsize, sync::Arc};
 
     use alloy_consensus::{BlockHeader as _, Sealable as _};
+    #[cfg(not(feature = "pq-consensus"))]
     use commonware_codec::ReadExt as _;
+    #[cfg(not(feature = "pq-consensus"))]
+    use commonware_consensus::types::{Epoch, Epocher as _};
     use commonware_consensus::{
         Epochable as _,
         marshal::{self, core, standard::Standard},
-        simplex::scheme::bls12381_threshold::vrf::Scheme,
-        types::{Epoch, Epocher as _, FixedEpocher, Height, Round, ViewDelta},
+        types::{FixedEpocher, Height, Round, ViewDelta},
     };
-    use commonware_cryptography::{
-        Digested, bls12381::primitives::variant::MinSig, ed25519::PublicKey,
-    };
+    use commonware_cryptography::Digested;
+    #[cfg(feature = "pq-consensus")]
+    use commonware_cryptography::certificate::Provider as _;
     use commonware_parallel::Sequential;
     use commonware_runtime::{Clock, Metrics, Spawner, Storage, buffer::paged::CacheRef};
     use commonware_storage::archive::{Archive as _, Identifier, immutable};
     use commonware_utils::acknowledgement::Exact;
-    use eyre::{OptionExt as _, WrapErr as _, bail, ensure, eyre};
+    #[cfg(not(feature = "pq-consensus"))]
+    use eyre::eyre;
+    use eyre::{OptionExt as _, WrapErr as _, bail, ensure};
     use rand_core::{CryptoRng, Rng};
     use reth_ethereum::{chainspec::EthChainSpec, provider::db::DatabaseEnv};
     use reth_node_builder::NodeTypesWithDBAdapter;
     use reth_provider::{BlockReader as _, providers::BlockchainProvider};
+    #[cfg(not(feature = "pq-consensus"))]
     use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
     use tempo_node::{TempoFullNode, node::TempoNode};
     use tempo_primitives::TempoHeader;
@@ -47,7 +77,7 @@ pub(crate) mod marshal {
         Exact,
     >;
 
-    pub(crate) type Mailbox = core::Mailbox<Scheme<PublicKey, MinSig>, Standard<Block>>;
+    pub(crate) type Mailbox = core::Mailbox<super::Scheme, Standard<Block>>;
 
     /// Settings shared by both engines when initializing the marshal actor
     /// and its backing finalized-blocks store.
@@ -201,6 +231,7 @@ pub(crate) mod marshal {
                 .await?;
 
         if let marshal::Start::Floor(finalization) = &start {
+            #[cfg(not(feature = "pq-consensus"))]
             register_scheme(
                 &mut context,
                 &config.epoch_strategy,
@@ -209,6 +240,19 @@ pub(crate) mod marshal {
                 finalization,
             )
             .await?;
+            // The static validator set's scheme is registered for every epoch.
+            #[cfg(feature = "pq-consensus")]
+            ensure!(
+                finalization.verify(
+                    &mut context,
+                    &*config
+                        .scheme_provider
+                        .scheme(finalization.epoch())
+                        .expect("the static scheme provider covers every epoch"),
+                    &Sequential,
+                ),
+                "finalized floor failed verification"
+            );
         }
 
         let (actor, mailbox, marshal_floor) = core::Actor::init(
@@ -368,7 +412,7 @@ pub(crate) mod marshal {
         archive: &immutable::Archive<TContext, Digest, Certificate>,
         execution_node: &TempoFullNode,
         finalized_floor: (Height, Digest),
-    ) -> eyre::Result<marshal::Start<Scheme<PublicKey, MinSig>, Digest, Digested<Block>>>
+    ) -> eyre::Result<marshal::Start<super::Scheme, Digest, Digested<Block>>>
     where
         TContext: Clock + Metrics + Spawner + Storage + Send + 'static,
     {
@@ -399,6 +443,7 @@ pub(crate) mod marshal {
         )))
     }
 
+    #[cfg(not(feature = "pq-consensus"))]
     #[instrument(skip_all, fields(epoch = %finalization.epoch()), err)]
     async fn register_scheme<TContext>(
         context: &mut TContext,
@@ -432,7 +477,7 @@ pub(crate) mod marshal {
             onchain_outcome.epoch,
         );
 
-        let scheme = Scheme::verifier(
+        let scheme = super::Scheme::verifier(
             crate::config::NAMESPACE,
             onchain_outcome.players().clone(),
             onchain_outcome.sharing().clone(),
@@ -447,6 +492,7 @@ pub(crate) mod marshal {
         Ok(())
     }
 
+    #[cfg(not(feature = "pq-consensus"))]
     fn boundary_for_epoch(epoch_strategy: &FixedEpocher, epoch: Epoch) -> eyre::Result<Height> {
         let Some(previous) = epoch.previous() else {
             return Ok(Height::zero());

@@ -18,10 +18,9 @@ pub(crate) use actor::Actor;
 pub(crate) use ingress::Mailbox;
 
 use commonware_consensus::{
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Finalization},
+    simplex::types::Finalization,
     types::{Epoch, Height},
 };
-use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
 use commonware_runtime::{Clock, Metrics as RuntimeMetrics, Spawner};
 use tokio::sync::oneshot;
 
@@ -55,7 +54,7 @@ pub(crate) type NetworkPeerControl = reth_ethereum::network::NetworkHandle<
 >;
 
 /// A finalization certificate as it travels over `tempo/1`.
-pub(crate) type Certificate = Finalization<Scheme<PublicKey, MinSig>, Digest>;
+pub(crate) type Certificate = Finalization<crate::alias::Scheme, Digest>;
 
 /// Persisted certificate lookup used when marshal announces a finalized tip.
 pub(crate) trait Marshal: Clone + Send + Sync + 'static {
