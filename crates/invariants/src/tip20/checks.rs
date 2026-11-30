@@ -60,8 +60,7 @@ pub const STEP_CHECKS: &[Check<Step<Ledger, Ran>>] = &[
 
 /// A step's writes to each token's storage.
 pub const DIFF_CHECKS: &[Check<Diff>] = &[
-    // Exact over every balance the step changed, so with the genesis' supply equal to its balances'
-    // sum, every reachable state's is too.
+    // Exact over every changed balance, so a supply equal to its balances' sum at genesis stays so.
     check! {
         id: SUPPLY_BALANCES,
         doc: "A token's total supply moves by exactly the sum of its balances' moves.",
