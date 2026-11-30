@@ -988,6 +988,7 @@ interface IZonePortal {
     /// @dev Exact for the next block, and never below a later deposit's fee in the current block.
     ///      Inside a withdrawal callback whose deposit is still unused, returns the operational fee
     ///      alone, which is what that premium-exempt deposit is charged.
+    ///      Re-read it after that deposit: later deposits in the same callback pay the premium.
     function calculateDepositFee() external view returns (uint128 fee);
 
     /// @notice Calculate the reserved Tempo-side fee for a failed-deposit bounce-back
