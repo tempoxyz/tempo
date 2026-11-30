@@ -98,8 +98,6 @@ impl BestTransactionsPrewarming {
 
             const PARALLEL_BATCH_SIZE: usize = 16;
             let advance = |ctx: &mut BestTransactionsPrewarmingContext<Txs, Provider>| {
-            const PARALLEL_BATCH_SIZE: usize = 16;
-            let advance = |ctx: &mut BestTransactionsPrewarmingContext<Txs, Provider>| {
                 let parallel = ctx.prewarm.parallel;
                 let batch_cap = if parallel { PARALLEL_BATCH_SIZE } else { 1 };
                 let block_ts: u64 = ctx.prewarm.evm_env.block.timestamp.saturating_to();
@@ -140,7 +138,6 @@ impl BestTransactionsPrewarming {
                     let _ = ctx.transactions_tx.send(None);
                     return;
                 }
-
 
                 let prewarm = ctx.prewarm.clone();
                 let commands_tx = ctx.commands_tx.clone();
