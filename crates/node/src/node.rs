@@ -699,8 +699,10 @@ pub fn build_evm_config(
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
 pub struct TempoExecutorBuilder {
-    pub executed_state: ExecutedState,
-    pub parallel_validator: bool,
+    /// Shared canonical executed-state handle used to build parent state providers.
+    pub(crate) executed_state: ExecutedState,
+    /// Whether speculative parallel block validation replay is enabled.
+    pub(crate) parallel_validator: bool,
 }
 
 impl<Node> ExecutorBuilder<Node> for TempoExecutorBuilder

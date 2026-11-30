@@ -203,6 +203,9 @@ impl TempoBlockExecutor<'_> {
                     let current =
                         self.replay_state
                             .sload_current_or(db, address, key, sload_value)?;
+                    if current.is_zero() && !sload_value.is_zero() {
+                        return Err(StorageActionReplayError::ActionConflict.into());
+                    }
                     let value = current
                         .checked_add(delta)
                         .ok_or(StorageActionReplayError::Overflow)?;
@@ -215,6 +218,9 @@ impl TempoBlockExecutor<'_> {
                     let value = current
                         .checked_sub(delta)
                         .ok_or(StorageActionReplayError::Underflow)?;
+                    if value.is_zero() && !sload_value.saturating_sub(delta).is_zero() {
+                        return Err(StorageActionReplayError::ActionConflict.into());
+                    }
                     self.replay_state.sstore(address, key, value)?;
                 }
                 StorageAction::FeeAmmSwap(key, sload_value, amount_in) => {

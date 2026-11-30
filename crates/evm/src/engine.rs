@@ -47,6 +47,7 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
                 evm_config,
                 provider_fn,
                 read_cache: std::sync::Arc::new(VerifyReadCache::new()),
+                providers: std::sync::Mutex::new(Vec::new()),
             }))
         } else {
             None
@@ -122,28 +123,51 @@ impl VerifyReadCache {
     }
 }
 
-struct VerifyReadCacheDb<DB> {
-    cache: std::sync::Arc<VerifyReadCache>,
-    db: DB,
+type VerifyStateDb =
+    reth_evm::database::StateProviderDatabase<reth_storage_api::EvmStateProviderBox>;
+
+#[derive(Default)]
+struct BorrowedVerifySlot {
+    cache: Option<std::sync::Arc<VerifyReadCache>>,
+    db: Option<VerifyStateDb>,
 }
 
-impl<DB: reth_evm::Database> reth_evm::Database for VerifyReadCacheDb<DB> {
-    type Error = DB::Error;
+/// Per-worker database adapter whose parent state provider and block read cache are attached
+/// only while a single transaction executes and returned to [`ParallelVerifyCtx`] immediately
+/// afterward so no MDBX read transaction or block cache outlives the block.
+struct BorrowedVerifyDb {
+    slot: std::rc::Rc<core::cell::RefCell<BorrowedVerifySlot>>,
+}
+
+impl reth_evm::Database for BorrowedVerifyDb {
+    type Error = reth_storage_api::errors::ProviderError;
 
     fn get_account(
         &mut self,
         address: &Address,
     ) -> Result<Option<reth_evm::cached::AccountInfo>, Self::Error> {
+        let mut borrowed = self.slot.borrow_mut();
+        let BorrowedVerifySlot { cache, db } = &mut *borrowed;
+        let cache = cache.as_ref().ok_or_else(|| {
+            reth_storage_api::errors::ProviderError::other("verify cache detached")
+        })?;
         let shard = VerifyReadCache::addr_shard(address);
-        if let Ok(guard) = self.cache.accounts[shard].read()
-            && let Some(acc) = guard.get(address)
+        if let Some(acc) = cache.accounts[shard]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(address)
         {
             return Ok(acc.clone());
         }
-        let acc = self.db.get_account(address)?;
-        if let Ok(mut guard) = self.cache.accounts[shard].write() {
-            guard.entry(*address).or_insert_with(|| acc.clone());
-        }
+        let db = db
+            .as_mut()
+            .ok_or_else(|| reth_storage_api::errors::ProviderError::other("verify db detached"))?;
+        let acc = db.get_account(address)?;
+        cache.accounts[shard]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(*address)
+            .or_insert_with(|| acc.clone());
         Ok(acc)
     }
 
@@ -151,15 +175,29 @@ impl<DB: reth_evm::Database> reth_evm::Database for VerifyReadCacheDb<DB> {
         &mut self,
         code_hash: &alloy_primitives::B256,
     ) -> Result<reth_evm::cached::Bytecode, Self::Error> {
-        if let Ok(guard) = self.cache.contracts.read()
-            && let Some(code) = guard.get(code_hash)
+        let mut borrowed = self.slot.borrow_mut();
+        let BorrowedVerifySlot { cache, db } = &mut *borrowed;
+        let cache = cache.as_ref().ok_or_else(|| {
+            reth_storage_api::errors::ProviderError::other("verify cache detached")
+        })?;
+        if let Some(code) = cache
+            .contracts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(code_hash)
         {
             return Ok(code.clone());
         }
-        let code = self.db.get_code_by_hash(code_hash)?;
-        if let Ok(mut guard) = self.cache.contracts.write() {
-            guard.entry(*code_hash).or_insert_with(|| code.clone());
-        }
+        let db = db
+            .as_mut()
+            .ok_or_else(|| reth_storage_api::errors::ProviderError::other("verify db detached"))?;
+        let code = db.get_code_by_hash(code_hash)?;
+        cache
+            .contracts
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(*code_hash)
+            .or_insert_with(|| code.clone());
         Ok(code)
     }
 
@@ -168,16 +206,28 @@ impl<DB: reth_evm::Database> reth_evm::Database for VerifyReadCacheDb<DB> {
         address: &Address,
         index: &alloy_primitives::U256,
     ) -> Result<alloy_primitives::U256, Self::Error> {
+        let mut borrowed = self.slot.borrow_mut();
+        let BorrowedVerifySlot { cache, db } = &mut *borrowed;
+        let cache = cache.as_ref().ok_or_else(|| {
+            reth_storage_api::errors::ProviderError::other("verify cache detached")
+        })?;
         let shard = VerifyReadCache::slot_shard(address, index);
-        if let Ok(guard) = self.cache.storage[shard].read()
-            && let Some(&val) = guard.get(&(*address, *index))
+        if let Some(&val) = cache.storage[shard]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(*address, *index))
         {
             return Ok(val);
         }
-        let val = self.db.get_storage(address, index)?;
-        if let Ok(mut guard) = self.cache.storage[shard].write() {
-            guard.entry((*address, *index)).or_insert(val);
-        }
+        let db = db
+            .as_mut()
+            .ok_or_else(|| reth_storage_api::errors::ProviderError::other("verify db detached"))?;
+        let val = db.get_storage(address, index)?;
+        cache.storage[shard]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry((*address, *index))
+            .or_insert(val);
         Ok(val)
     }
 
@@ -185,7 +235,12 @@ impl<DB: reth_evm::Database> reth_evm::Database for VerifyReadCacheDb<DB> {
         &mut self,
         number: &alloy_primitives::U256,
     ) -> Result<alloy_primitives::B256, Self::Error> {
-        self.db.get_block_hash(number)
+        let mut borrowed = self.slot.borrow_mut();
+        let db = borrowed
+            .db
+            .as_mut()
+            .ok_or_else(|| reth_storage_api::errors::ProviderError::other("verify db detached"))?;
+        db.get_block_hash(number)
     }
 }
 
@@ -196,18 +251,47 @@ struct ParallelVerifyCtx {
     evm_config: TempoEvmConfig,
     provider_fn: crate::ParentStateProviderFn,
     read_cache: std::sync::Arc<VerifyReadCache>,
+    /// Block-scoped pool of parent state providers; drops automatically with `ParallelVerifyCtx`.
+    providers: std::sync::Mutex<Vec<VerifyStateDb>>,
+}
+
+struct WorkerVerifyEvm {
+    block_hash: alloy_primitives::B256,
+    evm: crate::evm::TempoEvm<'static>,
+    db_slot: std::rc::Rc<core::cell::RefCell<BorrowedVerifySlot>>,
 }
 
 thread_local! {
-    static VERIFY_WORKER_EVM: core::cell::RefCell<Option<(alloy_primitives::B256, crate::evm::TempoEvm<'static>)>> =
+    static VERIFY_WORKER_EVM: core::cell::RefCell<Option<WorkerVerifyEvm>> =
         const { core::cell::RefCell::new(None) };
+}
+
+struct DetachVerifyDbGuard<'a> {
+    ctx: &'a ParallelVerifyCtx,
+    db_slot: &'a std::rc::Rc<core::cell::RefCell<BorrowedVerifySlot>>,
+}
+
+impl Drop for DetachVerifyDbGuard<'_> {
+    fn drop(&mut self) {
+        let mut borrowed = self.db_slot.borrow_mut();
+        borrowed.cache = None;
+        if let Some(db) = borrowed.db.take() {
+            self.ctx
+                .providers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(db);
+        }
+    }
 }
 
 fn is_parallel_verify_candidate(
     tx: &TempoTxEnvelope,
     spec: tempo_chainspec::hardfork::TempoHardfork,
 ) -> bool {
-    if tx.is_system_tx() {
+    // Expiring-nonce replay hashes and 2D-nonce semantics changed at T1/T1B; keep historical
+    // pre-T1B blocks on serial execution.
+    if !spec.is_t1b() || tx.is_system_tx() {
         return false;
     }
     let is_payment = if spec.is_t15() {
@@ -227,28 +311,51 @@ fn speculative_replay_for_tx(
     if !is_parallel_verify_candidate(tx, spec) {
         return None;
     }
+    let db = ctx
+        .providers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pop()
+        .or_else(|| {
+            let provider = (ctx.provider_fn)(ctx.parent_hash)?;
+            Some(reth_evm::database::StateProviderDatabase::new(provider))
+        })?;
     VERIFY_WORKER_EVM.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let needs_init = !matches!(&*slot, Some((hash, _)) if *hash == ctx.block_hash);
+        let needs_init = !matches!(&*slot, Some(worker) if worker.block_hash == ctx.block_hash);
         if needs_init {
-            let state_provider = (ctx.provider_fn)(ctx.parent_hash)?;
-            let db = VerifyReadCacheDb {
-                cache: ctx.read_cache.clone(),
-                db: reth_evm::database::StateProviderDatabase::new(state_provider),
-            };
-            let mut evm = ctx.evm_config.evm_with_database(db, ctx.evm_env.clone());
+            let db_slot = std::rc::Rc::new(core::cell::RefCell::new(BorrowedVerifySlot::default()));
+            let mut evm = ctx.evm_config.evm_with_database(
+                BorrowedVerifyDb {
+                    slot: db_slot.clone(),
+                },
+                ctx.evm_env.clone(),
+            );
             ctx.evm_config.record_storage_actions(&mut evm);
-            *slot = Some((ctx.block_hash, evm));
+            *slot = Some(WorkerVerifyEvm {
+                block_hash: ctx.block_hash,
+                evm,
+                db_slot,
+            });
         }
-        let (_, evm) = slot.as_mut()?;
-        let executed = match evm.transact(tx_env).map(|e| e.detach()) {
+        let worker = slot.as_mut()?;
+        {
+            let mut borrowed = worker.db_slot.borrow_mut();
+            borrowed.cache = Some(ctx.read_cache.clone());
+            borrowed.db = Some(db);
+        }
+        let _detach = DetachVerifyDbGuard {
+            ctx,
+            db_slot: &worker.db_slot,
+        };
+        let executed = match worker.evm.transact(tx_env).map(|e| e.detach()) {
             Ok(executed) => executed,
             Err(_) => {
-                evm.ext().actions.clear();
+                worker.evm.ext().actions.clear();
                 return None;
             }
         };
-        let actions = evm.ext().actions.take_replay()?;
+        let actions = worker.evm.ext().actions.take_replay()?;
         let expiring_nonce = tx
             .is_expiring_nonce()
             .then(|| {
