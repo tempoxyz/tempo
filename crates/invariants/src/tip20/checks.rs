@@ -82,9 +82,10 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
         id: SUPPLY_BALANCES,
         doc: "A token's total supply moves by exactly the sum of its balances' moves.",
         over: |diff: &Diff| diff.contracts().filter(|contract| is_tip20_prefix(*contract)),
-        judge: |d, token| {
+        judge: |diff, token| {
             let token = TIP20Token::from_address_unchecked(*token);
-            let (supply, balances) = (token.total_supply.changed(d), token.balances.changed(d));
+            let (supply, balances) =
+                (token.total_supply.changed(diff), token.balances.changed(diff));
             if supply.is_none() && balances.is_empty() {
                 return None;
             }
