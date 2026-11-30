@@ -377,9 +377,14 @@ fn a_transfer_reports_its_receipt_changes_and_state_root() {
 
 #[test]
 fn the_dev_genesis_holds_every_invariant_at_every_hardfork() {
+    // Unlisted hardforks activate one second apart, so each resolves to its own rules.
+    let schedule = ChainSpecInput {
+        hardforks: BTreeMap::new(),
+        ..Default::default()
+    };
     let Chain {
         spec, evm_config, ..
-    } = Tempo.chain(&ChainSpecInput::default()).unwrap();
+    } = Tempo.chain(&schedule).unwrap();
     let db = state::seed(&genesis(), Tempo.genesis()).unwrap();
     let tokens = genesis_state()
         .accounts
@@ -391,6 +396,7 @@ fn the_dev_genesis_holds_every_invariant_at_every_hardfork() {
         let env = evm_config
             .evm_env(&chain::header(spec.as_ref(), &context).unwrap())
             .unwrap();
+        assert_eq!(env.spec, hardfork);
         let (mut failures, mut report) = (Vec::new(), Report::default());
         invariants::check(
             &Tempo,
