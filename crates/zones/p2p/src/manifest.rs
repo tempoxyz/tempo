@@ -90,34 +90,9 @@ impl LeadershipState {
     }
 }
 
-/// Operator-declared crashed-leader recovery configuration.
-///
-/// Every node loads this directive before starting its role controller. The selected block hash
-/// pins the shared canonical tip and its embedded Tempo anchor identifies the portal leadership
-/// state that recovery temporarily overrides.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ForcedRecoveryConfig {
-    /// Ed25519 identity selected as the temporary runtime leader.
-    leader: PublicKey,
-    /// Exact canonical zone block hash selected by the operator.
-    recovery_block_hash: B256,
-}
-
-impl ForcedRecoveryConfig {
-    /// Ed25519 identity selected as the temporary runtime leader.
-    pub const fn leader(&self) -> &PublicKey {
-        &self.leader
-    }
-
-    /// Exact canonical zone block hash selected by the operator.
-    pub const fn recovery_block_hash(&self) -> B256 {
-        self.recovery_block_hash
-    }
-}
-
 /// Forced-recovery authority attached to the finalized leadership schedule.
 ///
-/// The manifest directive immediately assigns the replacement leader from
+/// The operator-pushed directive immediately assigns the replacement leader from
 /// `recovery_start_tempo_block`, allowing it to consume the L1 backlog. The range is open-ended
 /// until the next finalized portal transition, whose activation boundary restores ordinary portal
 /// authority regardless of which leader it selects.
@@ -127,7 +102,7 @@ pub struct ForcedRecoveryState {
     pub epoch: u64,
     /// Ed25519 identity selected as the replacement leader.
     pub leader: PublicKey,
-    /// Exact canonical zone block hash selected in the manifest.
+    /// Exact canonical zone block hash selected by the operator.
     pub recovery_block_hash: B256,
     /// First Tempo anchor governed by the recovery override.
     pub recovery_start_tempo_block: u64,
@@ -163,7 +138,7 @@ struct LeadershipScheduleState {
     transitions: std::collections::BTreeMap<u64, LeadershipState>,
     /// Highest Tempo anchor embedded in a locally canonical zone block.
     applied_anchor: Option<u64>,
-    /// Optional manifest-declared forced recovery.
+    /// Optional operator-pushed forced recovery.
     forced_recovery: Option<ForcedRecoveryState>,
 }
 
@@ -406,7 +381,7 @@ impl LeadershipSchedule {
         }
     }
 
-    /// Install a manifest-declared forced recovery.
+    /// Install an operator-pushed forced recovery.
     ///
     /// Reinstalling the identical directive is an idempotent no-op. A different outstanding
     /// directive is rejected. The caller must validate the exact local canonical recovery tip
@@ -716,7 +691,6 @@ impl ManifestNode {
 #[derive(Debug, Clone)]
 pub struct ZoneManifest {
     leader_ed25519_public_key: PublicKey,
-    forced_recovery: Option<ForcedRecoveryConfig>,
     nodes: Vec<ManifestNode>,
     /// Identity-only address mappings retained to resolve finalized leadership history.
     ///
@@ -843,35 +817,8 @@ impl ZoneManifest {
             return Err(ManifestError::TooFewQuorumNodes(quorum_node_count));
         }
 
-        let forced_recovery = if let Some(recovery) = raw.forced_recovery {
-            let node = nodes
-                .iter()
-                .find(|node| node.name == recovery.leader)
-                .ok_or_else(|| {
-                    ManifestError::ForcedRecoveryLeaderNotFound(recovery.leader.clone())
-                })?;
-            if node.rpc_only {
-                return Err(ManifestError::RpcOnlyForcedRecoveryLeader(recovery.leader));
-            }
-            let recovery_block_hash =
-                recovery
-                    .recovery_block_hash
-                    .parse::<B256>()
-                    .map_err(|source| ManifestError::InvalidRecoveryBlockHash {
-                        hash: recovery.recovery_block_hash,
-                        reason: source.to_string(),
-                    })?;
-            Some(ForcedRecoveryConfig {
-                leader: node.ed25519_public_key.clone(),
-                recovery_block_hash,
-            })
-        } else {
-            None
-        };
-
         Ok(Self {
             leader_ed25519_public_key,
-            forced_recovery,
             nodes,
             historical_leaders,
         })
@@ -939,11 +886,6 @@ impl ZoneManifest {
     /// Manifest-derived initial leadership record (epoch 0, active from genesis).
     pub fn bootstrap_leadership(&self) -> LeadershipState {
         LeadershipState::new(0, self.leader_ed25519_public_key.clone(), 0)
-    }
-
-    /// Optional operator-declared crashed-leader recovery directive.
-    pub const fn forced_recovery(&self) -> Option<&ForcedRecoveryConfig> {
-        self.forced_recovery.as_ref()
     }
 
     /// Role of `ed25519_public_key` under the manifest's bootstrap leader.
@@ -1078,19 +1020,8 @@ struct RawManifest {
     _legacy_sequencer_set_version: Option<u64>,
     leader_ed25519_public_key: String,
     #[serde(default)]
-    forced_recovery: Option<RawForcedRecovery>,
-    #[serde(default)]
     historical_leaders: Vec<RawHistoricalLeaderIdentity>,
     nodes: Vec<RawManifestNode>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawForcedRecovery {
-    /// Manifest node name selected as the temporary runtime leader.
-    leader: String,
-    /// Exact canonical zone block hash shared by every restarting node.
-    recovery_block_hash: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1150,17 +1081,8 @@ pub enum ManifestError {
     #[error("sequencer manifest leader `{0}` cannot be `rpc_only`")]
     RpcOnlyLeader(String),
 
-    #[error("forced recovery leader `{0}` does not match any manifest node name")]
-    ForcedRecoveryLeaderNotFound(String),
-
-    #[error("forced recovery leader `{0}` cannot be `rpc_only`")]
-    RpcOnlyForcedRecoveryLeader(String),
-
     #[error("historical leader identity cannot alias `rpc_only` manifest node `{0}`")]
     RpcOnlyHistoricalLeader(String),
-
-    #[error("invalid forced recovery block hash `{hash}`: {reason}")]
-    InvalidRecoveryBlockHash { hash: String, reason: String },
 
     #[error("sequencer manifest node `{0}` must declare a secp256k1_address")]
     MissingSecp256k1Address(String),
@@ -1601,17 +1523,6 @@ mod tests {
         manifest_with_rpc_only(leader, &quorum)
     }
 
-    fn with_forced_recovery(manifest: &str, leader: &str, recovery_block_hash: &str) -> String {
-        manifest.replacen(
-            "\n[[nodes]]",
-            &format!(
-                "\n[forced_recovery]\nleader = \"{leader}\"\nrecovery_block_hash = \
-                 \"{recovery_block_hash}\"\n\n[[nodes]]"
-            ),
-            1,
-        )
-    }
-
     fn with_historical_leader(manifest: &str, secp256k1_seed: u64, ed25519_seed: u64) -> String {
         format!(
             "{manifest}\n[[historical_leaders]]\ned25519_public_key = \"{}\"\nsecp256k1_address = \"{}\"\n",
@@ -1788,52 +1699,6 @@ mod tests {
         let manifest = ZoneManifest::parse(&input).unwrap();
 
         assert_eq!(manifest.bootstrap_role_of(&public_key(1)), Role::Leader);
-    }
-
-    #[test]
-    fn parses_forced_recovery_directive() {
-        let input = with_forced_recovery(
-            &manifest(
-                1,
-                &[
-                    (1, "leader", "127.0.0.1:9200"),
-                    (2, "follower-a", "127.0.0.1:9201"),
-                    (3, "follower-b", "127.0.0.1:9202"),
-                ],
-            ),
-            "follower-a",
-            &recovery_block_hash().to_string(),
-        );
-        let manifest = ZoneManifest::parse(&input).unwrap();
-        let recovery = manifest.forced_recovery().unwrap();
-
-        assert_eq!(recovery.leader(), &public_key(2));
-        assert_eq!(recovery.recovery_block_hash(), recovery_block_hash());
-    }
-
-    #[test]
-    fn forced_recovery_leader_must_be_a_quorum_manifest_node() {
-        let base = manifest_with_rpc_only(
-            1,
-            &[
-                (1, "leader", "127.0.0.1:9200", false),
-                (2, "follower-a", "127.0.0.1:9201", false),
-                (3, "follower-b", "127.0.0.1:9202", false),
-                (4, "public-rpc", "127.0.0.1:9203", true),
-            ],
-        );
-        let unknown = with_forced_recovery(&base, "missing", &recovery_block_hash().to_string());
-        assert!(matches!(
-            ZoneManifest::parse(&unknown),
-            Err(ManifestError::ForcedRecoveryLeaderNotFound(name)) if name == "missing"
-        ));
-
-        let rpc_only =
-            with_forced_recovery(&base, "public-rpc", &recovery_block_hash().to_string());
-        assert!(matches!(
-            ZoneManifest::parse(&rpc_only),
-            Err(ManifestError::RpcOnlyForcedRecoveryLeader(name)) if name == "public-rpc"
-        ));
     }
 
     #[test]

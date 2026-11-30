@@ -79,8 +79,8 @@ async fn test_forced_recovery_resumes_after_leader_crash() -> eyre::Result<()> {
         );
     }
 
-    // A coordinated restart installs the same manifest directive on each surviving node. The
-    // runtime override immediately lets B consume the queued anchors.
+    // The operator pushes the same directive to each surviving node, as `zone_forceRecovery` does.
+    // The runtime override immediately lets B consume the queued anchors.
     let recovery_epoch = 1;
     let replacement_index = 1;
     let replacement = cluster.p2p_public_keys[replacement_index].clone();

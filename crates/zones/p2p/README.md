@@ -145,23 +145,29 @@ secp256k1_address = "0x4444444444444444444444444444444444444444"
 blocks while that address was leader. Keep an entry while any persisted node checkpoint can still
 precede the leader's removal, or while finalized leadership events that name it may need replay.
 These entries are identity history only: they are excluded from the P2P topology and settlement
-quorum, cannot be selected by `zone_setLeader` or `[forced_recovery]`, and are not checked against
+quorum, cannot be selected by `zone_setLeader` or `zone_forceRecovery`, and are not checked against
 the Portal's current registered sequencer set. Once every retained checkpoint and replay window is
 past that leader's last epoch, the entry can be removed.
 
-To recover a crashed leader, add this top-level table before restarting the fleet:
+To recover a crashed leader, send the same directive to every node's operator RPC, RPC-only
+members included:
 
-```toml
-[forced_recovery]
-leader = "follower-a"
-recovery_block_hash = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+```json
+{"method": "zone_forceRecovery", "params": [{"leader": "0x2222222222222222222222222222222222222222", "recoveryBlockHash": "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}
 ```
 
-`leader` is a manifest node name and must identify a quorum member. The hash must be the shared
-canonical head on the first recovery start. On subsequent restarts it may be a canonical ancestor;
-the first recovery anchor and Portal epoch are recovered from the zone state and historical Portal
-state at that checkpoint, so no independently configured height or epoch can disagree with the
-hash.
+`leader` is the `secp256k1_address` of a quorum member. The hash must be the highest canonical tip
+among the surviving quorum members (`zone_getSequencerInfo` reports each node's `localTip`). A
+node rejects the directive until the block is in its canonical chain, so retry a node that is
+still backfilling. The recovery anchor and Portal epoch are derived from the zone state and
+historical Portal state at that block, so no independently supplied height or epoch can disagree
+with the hash. Repeating the directive is a no-op and a different one is rejected while it is
+outstanding.
+
+The replacement leader produces from the anchor after the recovery block. Each node persists the
+directive in `<datadir>/forced-recovery.json` and reinstalls it on restart. Call `zone_setLeader` to
+end the recovery window: once that transition finalizes, ordinary Portal authority resumes at its
+activation anchor, and the next restart deletes the file.
 
 An `rpc_only` entry declares no `secp256k1_address` and the node is started without
 `--secp256k1.key`. It never signs a settlement attestation, so the key would be dead weight —

@@ -435,6 +435,19 @@ pub struct SetLeaderResponse {
     pub requested_leader: Address,
 }
 
+/// Response payload for `zone_forceRecovery`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForceRecoveryResponse {
+    /// `installed` for a new directive, `alreadyInstalled` for a repeat, `completed` when a
+    /// finalized portal transition already ended its recovery window.
+    pub status: String,
+    /// The recovery leader's individual sequencer address.
+    pub leader: Address,
+    /// Zone block the recovery leader builds on.
+    pub recovery_block_hash: B256,
+}
+
 macro_rules! define_methods {
     ($($variant:ident => $name:literal),+ $(,)?) => {
         /// JSON-RPC method exposed by the redacted RPC.

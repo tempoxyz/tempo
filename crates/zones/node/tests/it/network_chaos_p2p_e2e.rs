@@ -1314,3 +1314,134 @@ async fn test_pending_batch_settles_via_ancestry_after_quorum_outage() -> eyre::
     assert_batch_history_is_canonical(&cluster, &portal).await?;
     Ok(())
 }
+
+/// A crashes, so B and C stall: finalized portal authority still names A for every anchor they
+/// queue. The operator sends the same `zone_forceRecovery` directive to both, which lets B
+/// produce from the shared tip and settle with C's signature without a restart. A finalized
+/// `setLeader` to B then ends the recovery window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_force_recovery_rpc_resumes_after_leader_crash() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (cluster, _network, _l1_proxies) = start_cluster(4, L1_BLOCK_TIME).await?;
+    let portal = ZonePortal::new(cluster.portal_address, cluster.l1.provider());
+    synchronized_head(&cluster).await?;
+    cluster.nodes[OUTGOING_LEADER].crash();
+
+    let survivors = [INCOMING_LEADER, FOLLOWER];
+    let tip = poll_until(
+        NETWORK_TIMEOUT,
+        POLL_INTERVAL,
+        "the survivors to stall on a shared tip",
+        || async {
+            let mut heights = HashSet::new();
+            for &index in &survivors {
+                heights.insert(cluster.nodes[index].provider().get_block_number().await?);
+            }
+            tokio::time::sleep(L1_BLOCK_TIME * 8).await;
+            for &index in &survivors {
+                heights.insert(cluster.nodes[index].provider().get_block_number().await?);
+            }
+            Ok((heights.len() == 1)
+                .then(|| heights.into_iter().next())
+                .flatten())
+        },
+    )
+    .await?;
+    let mut tip_hashes = HashSet::new();
+    for &index in &survivors {
+        let block = cluster.nodes[index]
+            .provider()
+            .get_block_by_number(BlockNumberOrTag::Number(tip))
+            .await?
+            .ok_or_eyre("survivor tip block is missing")?;
+        tip_hashes.insert(block.header.hash);
+    }
+    eyre::ensure!(
+        tip_hashes.len() == 1,
+        "survivors diverged at the stalled tip"
+    );
+    let recovery_block_hash = tip_hashes.into_iter().next().expect("one tip hash");
+
+    let replacement = cluster.attestation_signers[INCOMING_LEADER].address();
+    let directive = serde_json::json!({
+        "leader": replacement,
+        "recoveryBlockHash": recovery_block_hash,
+    });
+    let force_recovery = |index: usize| {
+        let provider = cluster.nodes[index].provider();
+        let directive = directive.clone();
+        async move {
+            let response: serde_json::Value = provider
+                .raw_request("zone_forceRecovery".into(), [directive])
+                .await?;
+            response
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .ok_or_eyre("zone_forceRecovery returned no status")
+        }
+    };
+    for &index in &survivors {
+        assert_eq!(force_recovery(index).await?, "installed");
+    }
+    assert_eq!(force_recovery(INCOMING_LEADER).await?, "alreadyInstalled");
+
+    let recovered = wait_for_producer_block(
+        &cluster,
+        INCOMING_LEADER,
+        tip,
+        "B to produce under forced recovery",
+    )
+    .await?;
+    cluster.nodes[FOLLOWER]
+        .wait_for_block_number(recovered, NETWORK_TIMEOUT)
+        .await?;
+    wait_for_settlement_after(&portal, tip).await?;
+
+    let (epoch, activation_tempo_block) =
+        submit_leadership_rotation_direct(&cluster, INCOMING_LEADER).await?;
+    wait_for_leadership_epoch(
+        &cluster,
+        &survivors,
+        epoch,
+        "survivors to observe B's epoch",
+    )
+    .await?;
+    poll_until(
+        NETWORK_TIMEOUT,
+        POLL_INTERVAL,
+        "the survivors to apply the transition that ends recovery",
+        || async {
+            Ok(survivors
+                .iter()
+                .all(|&index| {
+                    cluster.nodes[index]
+                        .leadership()
+                        .forced_recovery()
+                        .is_none()
+                })
+                .then_some(()))
+        },
+    )
+    .await?;
+    for &index in &survivors {
+        cluster.nodes[index]
+            .wait_for_tempo_block_number(activation_tempo_block, NETWORK_TIMEOUT)
+            .await?;
+    }
+    assert_eq!(force_recovery(FOLLOWER).await?, "completed");
+
+    let after_recovery = cluster.nodes[INCOMING_LEADER]
+        .provider()
+        .get_block_number()
+        .await?;
+    wait_for_producer_block(
+        &cluster,
+        INCOMING_LEADER,
+        after_recovery,
+        "B to keep producing under portal authority",
+    )
+    .await?;
+    Ok(())
+}
