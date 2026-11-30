@@ -1,0 +1,37 @@
+[package]
+name = "tempo-pq-consensus"
+description = "Post-quantum (hash-based) signing scheme for Tempo's Simplex consensus prototype"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+categories.workspace = true
+keywords.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+commonware-codec.workspace = true
+commonware-consensus.workspace = true
+commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-math.workspace = true
+commonware-parallel.workspace = true
+commonware-storage.workspace = true
+commonware-utils.workspace = true
+rand_core.workspace = true
+slhdsa.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+commonware-consensus = { workspace = true, features = ["mocks"] }
+commonware-macros.workspace = true
+commonware-p2p.workspace = true
+commonware-runtime.workspace = true
+futures.workspace = true
+test-case.workspace = true
