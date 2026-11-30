@@ -48,20 +48,10 @@ version = "1.4.2"
 features = ["derive"]
 optional = true
 
-[dependencies.classic-mceliece-rust]
-version = "3.1.0"
-default-features = false
-features = ["alloc", "zeroize", "mceliece460896"]
-
 [dependencies.hqc-kem]
 version = "=0.1.0-rc.0"
 default-features = false
 features = ["kgen", "ecap", "dcap", "std"]
-
-[dependencies.rand_core06]
-package = "rand_core"
-version = "0.6.4"
-default-features = false
 
 [dependencies.slhdsa]
 git = "https://github.com/danrobinson/rust-pq"

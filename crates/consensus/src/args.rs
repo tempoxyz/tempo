@@ -407,7 +407,7 @@ pub struct Args {
     pub handshake_timeout: PositiveDuration,
 
     /// Directory with the keys of the post-quantum p2p handshake: `local.seed` holds the hex
-    /// SLH-DSA and Classic McEliece seeds, and `peers/<identity>.pq` each peer's published public
+    /// SLH-DSA and static HQC-128 seeds, and `peers/<identity>.pq` each peer's published public
     /// keys. When unset, every key derives from the public identity, which is insecure and only
     /// fit for devnets.
     #[arg(long = "consensus.pq-p2p-keys")]

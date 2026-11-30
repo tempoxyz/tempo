@@ -108,9 +108,6 @@ split-debuginfo = "unpacked"
 debug = "line-tables-only"
 
 # The post-quantum p2p handshake prototype is too slow to use unoptimized.
-[profile.dev.package.classic-mceliece-rust]
-opt-level = 3
-
 [profile.dev.package.hqc-kem]
 opt-level = 3
 

@@ -9,44 +9,61 @@ CUPS record layer (ChaCha20-Poly1305, unchanged). Everything else is byte-for-by
 | Component | Choice | Role |
 |---|---|---|
 | Classical DH | ephemeral X25519 | as in SAKE |
-| Static KEM | Classic McEliece `mceliece460896` (`classic-mceliece-rust` 3.1.0, MIT) | encapsulations to both peers' static keys: implicit mutual authentication, confidentiality against stored-traffic attacks |
-| Ephemeral KEM | HQC-128 (RustCrypto `hqc-kem` 0.1.0-rc.0, MIT/Apache-2.0) | post-quantum forward secrecy, and a second code-based assumption |
+| Static KEM | HQC-128 (RustCrypto `hqc-kem` 0.1.0-rc.0, MIT/Apache-2.0) | encapsulations to both peers' static keys: implicit mutual authentication, confidentiality against stored-traffic attacks |
+| Ephemeral KEM | HQC-128 (same crate) | post-quantum forward secrecy |
 | Signatures | ed25519 identity + SLH-DSA-SHA2-128f (rust-pq `slhdsa`) | both sign the transcript; both must verify |
 | KDF | commonware BLAKE3 transcript | commits all four shared secrets; CUPS derives traffic keys from it unchanged |
 
-Session keys stay secret while any one of X25519, McEliece (either direction) or HQC holds.
-Authentication holds while either ed25519 or SLH-DSA is unforgeable, and independently while the
-McEliece keys are uncompromised (a peer that cannot decapsulate fails key confirmation).
+Session keys stay secret while X25519 or HQC holds (any one of the X25519, static HQC in either
+direction, or ephemeral HQC secrets suffices). Authentication holds while either ed25519 or
+SLH-DSA is unforgeable, and independently while the static HQC keys are uncompromised (a peer that
+cannot decapsulate fails key confirmation).
 
-## Messages (SLH-DSA-SHA2-128f)
+An earlier revision used Classic McEliece (`mceliece460896`) for the static keys. It was replaced
+given 2026 key-recovery estimates below the claimed security levels of every Classic McEliece
+parameter set; HQC also shrinks published keys from 524,160 to 2,241 bytes.
 
-| Message | Bytes |
-|---|---|
-| prelude (dialer identity) | 32 |
-| Syn: t, X25519, HQC ek, McEliece ct, ed25519 sig, SLH-DSA sig | 19,589 |
-| SynAck: t, X25519, HQC ct, McEliece ct, ed25519 sig, SLH-DSA sig, confirmation | 21,813 |
-| Ack: confirmation | 32 |
-| total | 41,466 (+4 length prefixes) |
+## Messages
 
-With SLH-DSA-SHA2-128s the total is 23,002 bytes, but signing takes ~600 ms instead of ~33 ms.
+| Message | SLH-DSA-SHA2-128f | SLH-DSA-SHA2-128s |
+|---|---|---|
+| prelude (dialer identity) | 32 | 32 |
+| Syn: t, X25519, ephemeral HQC ek, static HQC ct, ed25519 sig, SLH-DSA sig | 23,866 | 14,634 |
+| SynAck: t, X25519, ephemeral HQC ct, static HQC ct, ed25519 sig, SLH-DSA sig, confirmation | 26,090 | 16,858 |
+| Ack: confirmation | 32 | 32 |
+| total (+4 B of length prefixes) | 50,020 | 31,556 |
+
 SAKE with ed25519 sends 304 bytes in total.
+
+## Timings
+
+Release build, 4 vCPUs, mean of 5 handshakes:
+
+| Step | 128f | 128s |
+|---|---|---|
+| dialer start (HQC keygen, encapsulate, sign) | 28 ms | 599 ms |
+| listener start (verify, decapsulate, encapsulate twice, sign) | 30 ms | 587 ms |
+| dialer end (verify, decapsulate twice) | 3 ms | 1.6 ms |
+| listener end | ~1 µs | ~1 µs |
+| total compute | 61 ms | 1.19 s |
+
+HQC-128 keygen 0.13 ms, encapsulate 0.31 ms, decapsulate 0.58 ms. SLH-DSA-128f signs in ~29 ms and
+verifies in ~1.6 ms; 128s signs in ~560 ms. Signing dominates.
 
 ## Keys
 
-A peer publishes once: its SLH-DSA public key (32 B) and McEliece public key (524,160 B; secret
-key 13,608 B). Peers hold them in a `pq::Directory` keyed by identity. The McEliece key never
-crosses the wire; transcripts commit its 32-byte fingerprint, so a registry could store only the
-fingerprint on chain and distribute the full key out of band.
+A peer publishes once: its SLH-DSA public key (32 B) and static HQC-128 encapsulation key
+(2,241 B; decapsulation key 2,321 B, derived deterministically from a 32-byte seed). Peers hold
+them in a `pq::Directory` keyed by identity. The static key never crosses the wire; transcripts
+commit its 32-byte fingerprint.
 
 commonware-p2p needs no changes: it is generic over `Upgrader`, and the extra keys are looked up
 inside the handshake from the ed25519 identity p2p already passes.
 
 ## Caveats
 
-- Classic McEliece: Germany's BSI advised in September 2026 against new deployments after 2026
-  cryptanalysis lowered key-recovery estimates below the claimed levels (no practical break). The
-  hybrid keeps X25519 and HQC, but the static KEM may need replacing.
-- `classic-mceliece-rust` decapsulation takes ~30 ms and key generation ~250 ms (portable reference
-  code); SLH-DSA-128f signing takes ~33 ms with the default (Lean-verified) build.
-- Signing and decapsulation run inline on the async task.
+- `hqc-kem` is a release candidate tracking the FIPS 207 draft.
+- With both KEMs being HQC, post-quantum confidentiality rests on one code-based assumption.
+- SLH-DSA-128f signing takes ~29 ms with the default (Lean-verified) build, and runs inline on the
+  async task, as does decapsulation.
 - `pq::devnet` derives every key from the public identity. It is insecure and only for devnets.

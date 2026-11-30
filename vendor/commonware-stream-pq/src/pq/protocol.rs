@@ -1,6 +1,6 @@
 use super::keys::{
-    Directory, HQC_CIPHERTEXT_BYTES, HQC_ENCAPSULATION_KEY_BYTES, HQC_NAME, LocalKeys,
-    MCELIECE_CIPHERTEXT_BYTES, MCELIECE_NAME, PeerKeys, Sha2_128f, SharedSecret, SlhDsa,
+    Directory, HQC_CIPHERTEXT_BYTES, HQC_ENCAPSULATION_KEY_BYTES, HQC_NAME, LocalKeys, PeerKeys,
+    Sha2_128f, SharedSecret, SlhDsa, hqc_secret,
 };
 use crate::utils::codec::{Error as FrameError, recv_frame, send_frame};
 use commonware_codec::{
@@ -86,8 +86,8 @@ pub struct Syn<S, P> {
     pub(crate) epk: [u8; X25519_BYTES],
     /// Ephemeral HQC encapsulation key.
     pub(crate) hqc_ek: Vec<u8>,
-    /// Encapsulation to the listener's static Classic McEliece key.
-    pub(crate) mceliece_ct: [u8; MCELIECE_CIPHERTEXT_BYTES],
+    /// Encapsulation to the listener's static HQC key.
+    pub(crate) static_ct: Vec<u8>,
     pub(crate) sig: S,
     pub(crate) slh_dsa_sig: Vec<u8>,
     _set: PhantomData<fn() -> P>,
@@ -97,7 +97,7 @@ impl<S: Signature, P: SlhDsa> FixedSize for Syn<S, P> {
     const SIZE: usize = u64::SIZE
         + X25519_BYTES
         + HQC_ENCAPSULATION_KEY_BYTES
-        + MCELIECE_CIPHERTEXT_BYTES
+        + HQC_CIPHERTEXT_BYTES
         + S::SIZE
         + P::SIGNATURE_BYTES;
 }
@@ -107,7 +107,7 @@ impl<S: Signature, P: SlhDsa> Write for Syn<S, P> {
         self.time_ms.write(buf);
         buf.put_slice(&self.epk);
         buf.put_slice(&self.hqc_ek);
-        buf.put_slice(&self.mceliece_ct);
+        buf.put_slice(&self.static_ct);
         self.sig.write(buf);
         buf.put_slice(&self.slh_dsa_sig);
     }
@@ -121,7 +121,7 @@ impl<S: Signature, P: SlhDsa> Read for Syn<S, P> {
             time_ms: ReadExt::read(buf)?,
             epk: ReadExt::read(buf)?,
             hqc_ek: read_bytes(buf, HQC_ENCAPSULATION_KEY_BYTES)?,
-            mceliece_ct: ReadExt::read(buf)?,
+            static_ct: read_bytes(buf, HQC_CIPHERTEXT_BYTES)?,
             sig: ReadExt::read(buf)?,
             slh_dsa_sig: read_bytes(buf, P::SIGNATURE_BYTES)?,
             _set: PhantomData,
@@ -138,8 +138,8 @@ pub struct SynAck<S, P> {
     pub(crate) epk: [u8; X25519_BYTES],
     /// Encapsulation to the dialer's ephemeral HQC key.
     pub(crate) hqc_ct: Vec<u8>,
-    /// Encapsulation to the dialer's static Classic McEliece key.
-    pub(crate) mceliece_ct: [u8; MCELIECE_CIPHERTEXT_BYTES],
+    /// Encapsulation to the dialer's static HQC key.
+    pub(crate) static_ct: Vec<u8>,
     pub(crate) sig: S,
     pub(crate) slh_dsa_sig: Vec<u8>,
     pub(crate) confirmation: Summary,
@@ -150,7 +150,7 @@ impl<S: Signature, P: SlhDsa> FixedSize for SynAck<S, P> {
     const SIZE: usize = u64::SIZE
         + X25519_BYTES
         + HQC_CIPHERTEXT_BYTES
-        + MCELIECE_CIPHERTEXT_BYTES
+        + HQC_CIPHERTEXT_BYTES
         + S::SIZE
         + P::SIGNATURE_BYTES
         + Summary::SIZE;
@@ -161,7 +161,7 @@ impl<S: Signature, P: SlhDsa> Write for SynAck<S, P> {
         self.time_ms.write(buf);
         buf.put_slice(&self.epk);
         buf.put_slice(&self.hqc_ct);
-        buf.put_slice(&self.mceliece_ct);
+        buf.put_slice(&self.static_ct);
         self.sig.write(buf);
         buf.put_slice(&self.slh_dsa_sig);
         self.confirmation.write(buf);
@@ -176,7 +176,7 @@ impl<S: Signature, P: SlhDsa> Read for SynAck<S, P> {
             time_ms: ReadExt::read(buf)?,
             epk: ReadExt::read(buf)?,
             hqc_ct: read_bytes(buf, HQC_CIPHERTEXT_BYTES)?,
-            mceliece_ct: ReadExt::read(buf)?,
+            static_ct: read_bytes(buf, HQC_CIPHERTEXT_BYTES)?,
             sig: ReadExt::read(buf)?,
             slh_dsa_sig: read_bytes(buf, P::SIGNATURE_BYTES)?,
             confirmation: ReadExt::read(buf)?,
@@ -215,7 +215,7 @@ impl Read for Ack {
 /// Returns the transcript both peers start from.
 ///
 /// It binds the algorithm suite, the dialer's timestamp, both identities and both peers'
-/// post-quantum public keys (McEliece keys by fingerprint) before any signature.
+/// post-quantum public keys (static HQC keys by fingerprint) before any signature.
 fn initial_transcript<P: SlhDsa>(
     namespace: &[u8],
     dialer_time_ms: u64,
@@ -227,7 +227,6 @@ fn initial_transcript<P: SlhDsa>(
     let mut transcript =
         Transcript::new(namespace, transcript::Version::V1).fork(PROTOCOL_NAMESPACE);
     transcript
-        .commit(MCELIECE_NAME.as_bytes())
         .commit(HQC_NAME.as_bytes())
         .commit(P::NAME.as_bytes())
         .commit(dialer_time_ms.encode())
@@ -235,8 +234,8 @@ fn initial_transcript<P: SlhDsa>(
         .commit(dialer)
         .commit(&listener_keys.slh_dsa[..])
         .commit(&dialer_keys.slh_dsa[..])
-        .commit(listener_keys.mceliece.fingerprint().as_ref())
-        .commit(dialer_keys.mceliece.fingerprint().as_ref());
+        .commit(listener_keys.kem.fingerprint().as_ref())
+        .commit(dialer_keys.kem.fingerprint().as_ref());
     transcript
 }
 
@@ -282,27 +281,23 @@ fn x25519_exchange(secret: &[u8; 32], peer: &[u8; X25519_BYTES]) -> Option<Share
     Some(shared)
 }
 
-fn hqc_secret(shared: &hqc_kem::hqc128::SharedSecret) -> SharedSecret {
-    Zeroizing::new(
-        shared
-            .as_ref()
-            .try_into()
-            .expect("HQC shared secrets are 32 bytes"),
-    )
+/// Parses an HQC ciphertext.
+fn parse_ciphertext(bytes: &[u8]) -> Result<HqcCiphertext, Error> {
+    HqcCiphertext::try_from(bytes).map_err(|_| Error::InvalidKemEncoding)
 }
 
 /// Commits every shared secret, so the session stays secret while any one exchange holds.
 fn commit_secrets(
     transcript: &mut Transcript,
     x25519: &SharedSecret,
-    mceliece_to_listener: &SharedSecret,
-    mceliece_to_dialer: &SharedSecret,
+    static_to_listener: &SharedSecret,
+    static_to_dialer: &SharedSecret,
     hqc: &SharedSecret,
 ) {
     transcript
         .commit(&x25519[..])
-        .commit(&mceliece_to_listener[..])
-        .commit(&mceliece_to_dialer[..])
+        .commit(&static_to_listener[..])
+        .commit(&static_to_dialer[..])
         .commit(&hqc[..]);
 }
 
@@ -314,7 +309,7 @@ pub(crate) struct DialState<S: Signer, P> {
     x25519_secret: SharedSecret,
     // Boxed to keep handshake futures small.
     hqc_dk: Box<HqcDecapsulationKey>,
-    mceliece_to_listener: SharedSecret,
+    static_to_listener: SharedSecret,
     transcript: Transcript,
     ok_timestamps: Range<u64>,
 }
@@ -359,12 +354,12 @@ pub(crate) fn dial_start<S: Signer, P: SlhDsa>(
     let (hqc_ek, hqc_dk) = hqc_kem::Hqc128::generate_key(rng);
     let hqc_ek = hqc_ek.as_ref().to_vec();
     debug_assert_eq!(hqc_ek.len(), HQC_ENCAPSULATION_KEY_BYTES);
-    let (mceliece_ct, mceliece_to_listener) = peer_keys.mceliece.encapsulate(rng);
+    let (static_ct, static_to_listener) = peer_keys.kem.encapsulate(rng);
 
     transcript
         .commit(&epk[..])
         .commit(&hqc_ek[..])
-        .commit(&mceliece_ct[..]);
+        .commit(&static_ct[..]);
     let (sig, slh_dsa_sig) = sign(&transcript, &local, rng);
 
     (
@@ -374,7 +369,7 @@ pub(crate) fn dial_start<S: Signer, P: SlhDsa>(
             peer_keys,
             x25519_secret,
             hqc_dk: Box::new(hqc_dk),
-            mceliece_to_listener,
+            static_to_listener,
             transcript,
             ok_timestamps,
         },
@@ -382,7 +377,7 @@ pub(crate) fn dial_start<S: Signer, P: SlhDsa>(
             time_ms: current_time_ms,
             epk,
             hqc_ek,
-            mceliece_ct,
+            static_ct,
             sig,
             slh_dsa_sig,
             _set: PhantomData,
@@ -417,7 +412,7 @@ pub(crate) fn listen_start<S: Signer, P: SlhDsa>(
     transcript
         .commit(&msg.epk[..])
         .commit(&msg.hqc_ek[..])
-        .commit(&msg.mceliece_ct[..]);
+        .commit(&msg.static_ct[..]);
     // Verify the dialer before any key exchange work.
     if !verify::<S, P>(&transcript, &peer, &peer_keys, &msg.sig, &msg.slh_dsa_sig) {
         return Err(Error::InvalidSignature);
@@ -428,25 +423,27 @@ pub(crate) fn listen_start<S: Signer, P: SlhDsa>(
     let (x25519_secret, epk) = x25519_keypair(rng);
     let x25519_shared =
         x25519_exchange(&x25519_secret, &msg.epk).ok_or(Error::InvalidEphemeralKey)?;
-    let mceliece_to_listener = local.mceliece_secret.decapsulate(&msg.mceliece_ct);
+    let static_to_listener = local
+        .kem_secret
+        .decapsulate(&parse_ciphertext(&msg.static_ct)?);
     let (hqc_ct, hqc_shared) = hqc_ek.encapsulate(rng);
     let hqc_shared = hqc_secret(&hqc_shared);
     let hqc_ct = hqc_ct.as_ref().to_vec();
     debug_assert_eq!(hqc_ct.len(), HQC_CIPHERTEXT_BYTES);
-    let (mceliece_ct, mceliece_to_dialer) = peer_keys.mceliece.encapsulate(rng);
+    let (static_ct, static_to_dialer) = peer_keys.kem.encapsulate(rng);
 
     transcript
         .commit(current_time_ms.encode())
         .commit(&epk[..])
         .commit(&hqc_ct[..])
-        .commit(&mceliece_ct[..]);
+        .commit(&static_ct[..]);
     let (sig, slh_dsa_sig) = sign(&transcript, &local, rng);
 
     commit_secrets(
         &mut transcript,
         &x25519_shared,
-        &mceliece_to_listener,
-        &mceliece_to_dialer,
+        &static_to_listener,
+        &static_to_dialer,
         &hqc_shared,
     );
     let confirmation = transcript.fork(LABEL_CONFIRMATION_L2D).summarize();
@@ -457,7 +454,7 @@ pub(crate) fn listen_start<S: Signer, P: SlhDsa>(
             time_ms: current_time_ms,
             epk,
             hqc_ct,
-            mceliece_ct,
+            static_ct,
             sig,
             slh_dsa_sig,
             confirmation,
@@ -476,7 +473,7 @@ pub(crate) fn dial_end<S: Signer, P: SlhDsa>(
         peer_keys,
         x25519_secret,
         hqc_dk,
-        mceliece_to_listener,
+        static_to_listener,
         mut transcript,
         ok_timestamps,
     } = state;
@@ -487,22 +484,23 @@ pub(crate) fn dial_end<S: Signer, P: SlhDsa>(
         .commit(msg.time_ms.encode())
         .commit(&msg.epk[..])
         .commit(&msg.hqc_ct[..])
-        .commit(&msg.mceliece_ct[..]);
+        .commit(&msg.static_ct[..]);
     if !verify::<S, P>(&transcript, &peer, &peer_keys, &msg.sig, &msg.slh_dsa_sig) {
         return Err(Error::InvalidSignature);
     }
 
     let x25519_shared =
         x25519_exchange(&x25519_secret, &msg.epk).ok_or(Error::InvalidEphemeralKey)?;
-    let mceliece_to_dialer = local.mceliece_secret.decapsulate(&msg.mceliece_ct);
-    let hqc_ct = HqcCiphertext::try_from(&msg.hqc_ct[..]).map_err(|_| Error::InvalidKemEncoding)?;
-    let hqc_shared = hqc_secret(&hqc_dk.decapsulate(&hqc_ct));
+    let static_to_dialer = local
+        .kem_secret
+        .decapsulate(&parse_ciphertext(&msg.static_ct)?);
+    let hqc_shared = hqc_secret(&hqc_dk.decapsulate(&parse_ciphertext(&msg.hqc_ct)?));
 
     commit_secrets(
         &mut transcript,
         &x25519_shared,
-        &mceliece_to_listener,
-        &mceliece_to_dialer,
+        &static_to_listener,
+        &static_to_dialer,
         &hqc_shared,
     );
     let confirmation_l2d = transcript.fork(LABEL_CONFIRMATION_L2D).summarize();
@@ -524,7 +522,7 @@ pub(crate) fn listen_end(state: ListenState, msg: Ack) -> Result<Transcript, Err
 /// Implements [crate::Handshake] with PQ-SAKE.
 ///
 /// The identity signer `S` (Ed25519 in practice) remains the peer identity. [Directory] maps
-/// each identity to its published SLH-DSA and Classic McEliece public keys, and a handshake with an
+/// each identity to its published SLH-DSA and static HQC public keys, and a handshake with an
 /// identity missing from it fails.
 pub struct PqSake<S: Signer, P = Sha2_128f> {
     /// Local identity signer and post-quantum secret keys.

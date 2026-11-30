@@ -52,8 +52,8 @@ pub(crate) fn max_message_size(max_participants: NonZeroU32) -> u32 {
     ])
 }
 
-/// Runs the post-quantum hybrid handshake (X25519, Classic McEliece and HQC, signed with ed25519
-/// and SLH-DSA), then CUPS V1 records. Neither speaks the v2026.9.0 wire protocol (SAKE V0, CUPS
+/// Runs the post-quantum hybrid handshake (X25519 and static and ephemeral HQC, signed with
+/// ed25519 and SLH-DSA), then CUPS V1 records. Neither speaks the v2026.9.0 wire protocol (SAKE V0, CUPS
 /// V0), so every validator must switch together.
 fn p2p_upgrader(
     signing_key: PrivateKey,

@@ -27,17 +27,17 @@ const DIALER: u8 = 0;
 const LISTENER: u8 = 1;
 const MALLORY: u8 = 2;
 
-/// Classic McEliece key pairs for the dialer, listener and an outsider, generated once.
-fn mceliece_pairs() -> &'static [(McEliecePublicKey, McElieceSecretKey); 3] {
-    static PAIRS: OnceLock<[(McEliecePublicKey, McElieceSecretKey); 3]> = OnceLock::new();
-    PAIRS.get_or_init(|| [0u8, 1, 2].map(|seed| mceliece_keypair(&[seed; 32])))
+/// Static KEM key pairs for the dialer, listener and an outsider, generated once.
+fn kem_pairs() -> &'static [(KemPublicKey, KemSecretKey); 3] {
+    static PAIRS: OnceLock<[(KemPublicKey, KemSecretKey); 3]> = OnceLock::new();
+    PAIRS.get_or_init(|| [0u8, 1, 2].map(|seed| kem_keypair(&[seed; HQC_SEED_BYTES])))
 }
 
 fn local<P: SlhDsa>(who: u8) -> Arc<LocalKeys<PrivateKey, P>> {
     Arc::new(LocalKeys::new(
         PrivateKey::from_seed(u64::from(who)),
         &vec![who; P::SEED_BYTES],
-        mceliece_pairs()[usize::from(who)].clone(),
+        kem_pairs()[usize::from(who)].clone(),
     ))
 }
 
@@ -121,7 +121,7 @@ fn tampered_syn_fails_signature() {
         |m| m.time_ms ^= 0,
         |m| m.epk[0] ^= 1,
         |m| m.hqc_ek[0] ^= 1,
-        |m| m.mceliece_ct[0] ^= 1,
+        |m| m.static_ct[0] ^= 1,
         |m| m.slh_dsa_sig[100] ^= 1,
         |m| {
             let mut sig = m.sig.encode().to_vec();
@@ -156,7 +156,7 @@ fn tampered_syn_ack_and_ack_fail() {
     let tampers: [fn(&mut SynAck<Sig, Sha2_128f>); 6] = [
         |m| m.epk[0] ^= 1,
         |m| m.hqc_ct[0] ^= 1,
-        |m| m.mceliece_ct[0] ^= 1,
+        |m| m.static_ct[0] ^= 1,
         |m| m.slh_dsa_sig[100] ^= 1,
         |m| {
             let mut sig = m.sig.encode().to_vec();
@@ -211,14 +211,14 @@ fn tampered_syn_ack_and_ack_fail() {
 }
 
 #[test]
-fn wrong_published_keys_fail() {
+fn wrong_static_kem_key_fails() {
     let mut rng = test_rng();
     let (dialer, listener) = honest::<Sha2_128f>();
     let mallory = local::<Sha2_128f>(MALLORY);
 
-    // The dialer encapsulates to a McEliece key other than the listener's.
+    // The dialer encapsulates to a static KEM key other than the listener's.
     let mut keys = listener.public_keys().clone();
-    keys.mceliece = mallory.public_keys().mceliece.clone();
+    keys.kem = mallory.public_keys().kem.clone();
     let (_, syn) = dial_start(&mut rng, params(&dialer, &listener, keys));
     assert!(matches!(
         listen_start(
@@ -228,6 +228,25 @@ fn wrong_published_keys_fail() {
         ),
         Err(Error::InvalidSignature)
     ));
+
+    // The listener holds a wrong static KEM key for the dialer.
+    let mut keys = dialer.public_keys().clone();
+    keys.kem = mallory.public_keys().kem.clone();
+    let (_, syn) = dial_start(
+        &mut rng,
+        params(&dialer, &listener, listener.public_keys().clone()),
+    );
+    assert!(matches!(
+        listen_start(&mut rng, params(&listener, &dialer, keys), syn),
+        Err(Error::InvalidSignature)
+    ));
+}
+
+#[test]
+fn wrong_slh_dsa_key_fails() {
+    let mut rng = test_rng();
+    let (dialer, listener) = honest::<Sha2_128f>();
+    let mallory = local::<Sha2_128f>(MALLORY);
 
     // The listener holds a wrong SLH-DSA key for the dialer.
     let mut keys = dialer.public_keys().clone();
@@ -240,32 +259,20 @@ fn wrong_published_keys_fail() {
         listen_start(&mut rng, params(&listener, &dialer, keys), syn),
         Err(Error::InvalidSignature)
     ));
-
-    // The listener holds a wrong McEliece key for the dialer.
-    let mut keys = dialer.public_keys().clone();
-    keys.mceliece = mallory.public_keys().mceliece.clone();
-    let (_, syn) = dial_start(
-        &mut rng,
-        params(&dialer, &listener, listener.public_keys().clone()),
-    );
-    assert!(matches!(
-        listen_start(&mut rng, params(&listener, &dialer, keys), syn),
-        Err(Error::InvalidSignature)
-    ));
 }
 
-/// Even when the fingerprints match, so that every signature verifies, a McEliece encapsulation
-/// to the wrong key fails key confirmation. The static KEM authenticates peers on its own.
+/// Even when the fingerprints match, so that every signature verifies, an encapsulation to the
+/// wrong static KEM key fails key confirmation. The static KEM authenticates peers on its own.
 #[test]
-fn mceliece_binding_holds_without_signature_failure() {
+fn static_kem_binding_holds_without_signature_failure() {
     let mut rng = test_rng();
     let (dialer, listener) = honest::<Sha2_128f>();
     let mallory = local::<Sha2_128f>(MALLORY);
 
     // Dialer to listener: the listener decapsulates garbage.
     let mut keys = listener.public_keys().clone();
-    keys.mceliece = mallory.public_keys().mceliece.clone();
-    keys.mceliece.fingerprint = *listener.public_keys().mceliece.fingerprint();
+    keys.kem = mallory.public_keys().kem.clone();
+    keys.kem.fingerprint = *listener.public_keys().kem.fingerprint();
     let (d_state, syn) = dial_start(&mut rng, params(&dialer, &listener, keys));
     let (_, syn_ack) = listen_start(
         &mut rng,
@@ -280,8 +287,8 @@ fn mceliece_binding_holds_without_signature_failure() {
 
     // Listener to dialer: the dialer decapsulates garbage.
     let mut keys = dialer.public_keys().clone();
-    keys.mceliece = mallory.public_keys().mceliece.clone();
-    keys.mceliece.fingerprint = *dialer.public_keys().mceliece.fingerprint();
+    keys.kem = mallory.public_keys().kem.clone();
+    keys.kem.fingerprint = *dialer.public_keys().kem.fingerprint();
     let (d_state, syn) = dial_start(
         &mut rng,
         params(&dialer, &listener, listener.public_keys().clone()),
@@ -409,10 +416,7 @@ fn devnet_keys_are_consistent_and_connect() {
         started.elapsed()
     );
     assert_eq!(local.public_keys().slh_dsa, derived.slh_dsa);
-    assert_eq!(
-        local.public_keys().mceliece.as_bytes(),
-        derived.mceliece.as_bytes()
-    );
+    assert_eq!(local.public_keys().kem.as_bytes(), derived.kem.as_bytes());
 }
 
 /// Records message sizes and the cost of each handshake step. Run with `--nocapture` to see them.
@@ -423,10 +427,10 @@ fn measure<P: SlhDsa>() {
     let prelude = <PublicKey as FixedSize>::SIZE;
     assert_eq!(
         syn,
-        8 + 32 + HQC_ENCAPSULATION_KEY_BYTES + MCELIECE_CIPHERTEXT_BYTES + 64 + P::SIGNATURE_BYTES
+        8 + 32 + HQC_ENCAPSULATION_KEY_BYTES + HQC_CIPHERTEXT_BYTES + 64 + P::SIGNATURE_BYTES
     );
     println!(
-        "{} + {MCELIECE_NAME} + {HQC_NAME}: prelude {prelude} B, syn {syn} B, syn_ack {syn_ack} B, ack {ack} B, total {} B (+4 B of length prefixes)",
+        "{} + {HQC_NAME}: prelude {prelude} B, syn {syn} B, syn_ack {syn_ack} B, ack {ack} B, total {} B (+4 B of length prefixes)",
         P::NAME,
         prelude + syn + syn_ack + ack
     );
@@ -497,30 +501,17 @@ fn primitive_timings<P: SlhDsa>() {
 #[test]
 fn sizes_and_timings() {
     let mut rng = test_rng();
-    let (mce_public, mce_secret) = &mceliece_pairs()[0];
-    let (ct, _) = mce_public.encapsulate(&mut rng);
+    let (kem_public, kem_secret) = &kem_pairs()[0];
+    let (ct, _) = kem_public.encapsulate(&mut rng);
+    let ct = hqc_kem::hqc128::Ciphertext::try_from(&ct[..]).unwrap();
     println!(
-        "{MCELIECE_NAME}: encapsulate {:?}, decapsulate {:?}",
-        time(20, || mce_public.encapsulate(&mut rng)),
-        time(20, || mce_secret.decapsulate(&ct)),
-    );
-    let (hqc_ek, hqc_dk) = hqc_kem::Hqc128::generate_key(&mut rng);
-    let (hqc_ct, _) = hqc_ek.encapsulate(&mut rng);
-    println!(
-        "{HQC_NAME}: keygen {:?}, encapsulate {:?}, decapsulate {:?}",
-        time(20, || hqc_kem::Hqc128::generate_key(&mut rng)),
-        time(20, || hqc_ek.encapsulate(&mut rng)),
-        time(20, || hqc_dk.decapsulate(&hqc_ct)),
+        "{HQC_NAME}: keygen {:?}, encapsulate {:?}, decapsulate {:?}; encapsulation key {HQC_ENCAPSULATION_KEY_BYTES} B, decapsulation key {HQC_DECAPSULATION_KEY_BYTES} B, ciphertext {HQC_CIPHERTEXT_BYTES} B",
+        time(20, || kem_keypair(&[9; HQC_SEED_BYTES])),
+        time(20, || kem_public.encapsulate(&mut rng)),
+        time(20, || kem_secret.decapsulate(&ct)),
     );
     primitive_timings::<Sha2_128f>();
     primitive_timings::<Sha2_128s>();
-
-    let t = Instant::now();
-    mceliece_keypair(&[9; 32]);
-    println!(
-        "{MCELIECE_NAME} keygen {:?}; public key {MCELIECE_PUBLIC_KEY_BYTES} B, secret key {MCELIECE_SECRET_KEY_BYTES} B, ciphertext {MCELIECE_CIPHERTEXT_BYTES} B",
-        t.elapsed()
-    );
     measure::<Sha2_128f>();
     measure::<Sha2_128s>();
 }

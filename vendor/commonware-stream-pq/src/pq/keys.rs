@@ -1,11 +1,11 @@
 //! Long-term key material and the peer key directory used by [super::PqSake].
 
-use classic_mceliece_rust as mceliece;
 use commonware_codec::Encode;
 use commonware_cryptography::{
     Signer,
     transcript::{self, Summary, Transcript},
 };
+use hqc_kem::{Hqc128Params, HqcParams};
 use rand_core::{CryptoRng, Rng};
 use std::{
     collections::HashMap,
@@ -19,62 +19,37 @@ use zeroize::{Zeroize, Zeroizing};
 /// FIPS 205 context string for SLH-DSA signatures over handshake transcripts.
 pub(crate) const SLH_DSA_CONTEXT: &[u8] = b"_COMMONWARE_STREAM_PQ_SAKE";
 
-/// Namespace of the transcript that fingerprints a Classic McEliece public key.
-const MCELIECE_FINGERPRINT_NAMESPACE: &[u8] = b"_COMMONWARE_STREAM_PQ_MCELIECE_PK";
+/// Namespace of the transcript that fingerprints a static HQC encapsulation key.
+const KEM_FINGERPRINT_NAMESPACE: &[u8] = b"_COMMONWARE_STREAM_PQ_HQC_EK";
 
-/// Namespace of the transcript that expands a seed into a Classic McEliece key pair.
-const MCELIECE_KEYGEN_NAMESPACE: &[u8] = b"_COMMONWARE_STREAM_PQ_MCELIECE_KEYGEN";
-
-/// Stack reserved for Classic McEliece key generation, which keeps its matrices on the stack.
-const MCELIECE_KEYGEN_STACK: usize = 64 * 1024 * 1024;
-
-/// Name of the Classic McEliece parameter set, committed to every handshake transcript.
-pub const MCELIECE_NAME: &str = mceliece::CRYPTO_PRIMITIVE;
-
-/// Size of a Classic McEliece public key, in bytes.
-pub const MCELIECE_PUBLIC_KEY_BYTES: usize = mceliece::CRYPTO_PUBLICKEYBYTES;
-
-/// Size of a Classic McEliece secret key, in bytes.
-pub const MCELIECE_SECRET_KEY_BYTES: usize = mceliece::CRYPTO_SECRETKEYBYTES;
-
-/// Size of a Classic McEliece ciphertext, in bytes.
-pub const MCELIECE_CIPHERTEXT_BYTES: usize = mceliece::CRYPTO_CIPHERTEXTBYTES;
-
-/// Name of the HQC parameter set, committed to every handshake transcript.
+/// Name of the HQC parameter set used for static and ephemeral exchanges, committed to every
+/// handshake transcript.
 pub const HQC_NAME: &str = "HQC-128";
 
 /// Size of an HQC-128 encapsulation key, in bytes.
-pub const HQC_ENCAPSULATION_KEY_BYTES: usize = 2241;
+pub const HQC_ENCAPSULATION_KEY_BYTES: usize = Hqc128Params::PK_BYTES;
+
+/// Size of an HQC-128 decapsulation key, in bytes.
+pub const HQC_DECAPSULATION_KEY_BYTES: usize = Hqc128Params::SK_BYTES;
 
 /// Size of an HQC-128 ciphertext, in bytes.
-pub const HQC_CIPHERTEXT_BYTES: usize = 4433;
+pub const HQC_CIPHERTEXT_BYTES: usize = Hqc128Params::CT_BYTES;
+
+/// Size of the seed that determines an HQC-128 key pair, in bytes.
+pub const HQC_SEED_BYTES: usize = 32;
 
 /// A 32-byte KEM or Diffie-Hellman shared secret, erased on drop.
 pub(crate) type SharedSecret = Zeroizing<[u8; 32]>;
 
-/// Adapts a `rand_core` 0.10 generator to the 0.6 traits Classic McEliece expects.
-struct LegacyRng<'a, R>(&'a mut R);
-
-impl<R: Rng> rand_core06::RngCore for LegacyRng<'_, R> {
-    fn next_u32(&mut self) -> u32 {
-        self.0.next_u32()
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0.next_u64()
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.0.fill_bytes(dest);
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core06::Error> {
-        self.0.fill_bytes(dest);
-        Ok(())
-    }
+/// Returns the 32 bytes of an HQC shared secret.
+pub(crate) fn hqc_secret(shared: &hqc_kem::hqc128::SharedSecret) -> SharedSecret {
+    Zeroizing::new(
+        shared
+            .as_ref()
+            .try_into()
+            .expect("HQC shared secrets are 32 bytes"),
+    )
 }
-
-impl<R: CryptoRng> rand_core06::CryptoRng for LegacyRng<'_, R> {}
 
 /// An SLH-DSA (FIPS 205) parameter set.
 pub trait SlhDsa: Send + Sync + 'static {
@@ -157,24 +132,24 @@ macro_rules! slh_dsa_set {
 slh_dsa_set!(Sha2_128f, sha2_128f, "SLH-DSA-SHA2-128f");
 slh_dsa_set!(Sha2_128s, sha2_128s, "SLH-DSA-SHA2-128s");
 
-/// A static Classic McEliece public key with its fingerprint. Clones share the key.
+/// A static HQC-128 encapsulation key with its fingerprint. Clones share the key.
 #[derive(Clone)]
-pub struct McEliecePublicKey {
-    key: Arc<mceliece::PublicKey<'static>>,
+pub struct KemPublicKey {
+    key: Arc<hqc_kem::hqc128::EncapsulationKey>,
     pub(crate) fingerprint: Summary,
 }
 
-impl McEliecePublicKey {
-    /// Parses a public key, returning `None` if `bytes` has the wrong length.
+impl KemPublicKey {
+    /// Parses an encapsulation key, returning `None` if `bytes` has the wrong length.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let boxed: Box<[u8; MCELIECE_PUBLIC_KEY_BYTES]> =
-            bytes.to_vec().into_boxed_slice().try_into().ok()?;
-        Some(Self::from_key(mceliece::PublicKey::from(boxed)))
+        hqc_kem::hqc128::EncapsulationKey::try_from(bytes)
+            .ok()
+            .map(Self::from_key)
     }
 
-    fn from_key(key: mceliece::PublicKey<'static>) -> Self {
-        let fingerprint = Transcript::new(MCELIECE_FINGERPRINT_NAMESPACE, transcript::Version::V1)
-            .commit(&key.as_array()[..])
+    fn from_key(key: hqc_kem::hqc128::EncapsulationKey) -> Self {
+        let fingerprint = Transcript::new(KEM_FINGERPRINT_NAMESPACE, transcript::Version::V1)
+            .commit(key.as_ref())
             .summarize();
         Self {
             key: Arc::new(key),
@@ -182,9 +157,9 @@ impl McEliecePublicKey {
         }
     }
 
-    /// Returns the encoded public key.
+    /// Returns the encoded encapsulation key.
     pub fn as_bytes(&self) -> &[u8] {
-        self.key.as_array()
+        (*self.key).as_ref()
     }
 
     /// Returns the 32-byte fingerprint committed to handshake transcripts.
@@ -193,79 +168,48 @@ impl McEliecePublicKey {
     }
 
     /// Encapsulates a fresh shared secret to this key.
-    pub(crate) fn encapsulate(
-        &self,
-        rng: &mut impl CryptoRng,
-    ) -> ([u8; MCELIECE_CIPHERTEXT_BYTES], SharedSecret) {
-        let (ciphertext, shared) = mceliece::encapsulate_boxed(&self.key, &mut LegacyRng(rng));
-        (*ciphertext.as_array(), Zeroizing::new(*shared.as_array()))
+    pub(crate) fn encapsulate(&self, rng: &mut impl CryptoRng) -> (Vec<u8>, SharedSecret) {
+        let (ciphertext, shared) = self.key.encapsulate(rng);
+        (ciphertext.as_ref().to_vec(), hqc_secret(&shared))
     }
 }
 
-impl fmt::Debug for McEliecePublicKey {
+impl fmt::Debug for KemPublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "McEliecePublicKey({})", self.fingerprint)
+        write!(f, "KemPublicKey({})", self.fingerprint)
     }
 }
 
-/// A static Classic McEliece secret key, erased on drop.
-pub struct McElieceSecretKey(mceliece::SecretKey<'static>);
+/// A static HQC-128 decapsulation key, erased on drop.
+#[derive(Clone)]
+pub struct KemSecretKey(hqc_kem::hqc128::DecapsulationKey);
 
-impl McElieceSecretKey {
-    /// Parses a secret key, returning `None` if `bytes` has the wrong length.
+impl KemSecretKey {
+    /// Parses a decapsulation key, returning `None` if `bytes` has the wrong length.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let boxed: Box<[u8; MCELIECE_SECRET_KEY_BYTES]> =
-            bytes.to_vec().into_boxed_slice().try_into().ok()?;
-        Some(Self(mceliece::SecretKey::from(boxed)))
+        hqc_kem::hqc128::DecapsulationKey::try_from(bytes)
+            .ok()
+            .map(Self)
     }
 
-    /// Returns the encoded secret key.
+    /// Returns the encoded decapsulation key.
     pub fn as_bytes(&self) -> &[u8] {
-        self.0.as_array()
+        self.0.as_ref()
     }
 
-    /// Decapsulates `ciphertext`.
+    /// Decapsulates `ciphertext`, which the caller has checked is [HQC_CIPHERTEXT_BYTES] long.
     ///
-    /// Classic McEliece rejects implicitly: an invalid ciphertext yields a pseudorandom secret
-    /// that fails key confirmation later.
-    pub(crate) fn decapsulate(&self, ciphertext: &[u8; MCELIECE_CIPHERTEXT_BYTES]) -> SharedSecret {
-        let ciphertext = mceliece::Ciphertext::from(*ciphertext);
-        let shared = mceliece::decapsulate_boxed(&ciphertext, &self.0);
-        Zeroizing::new(*shared.as_array())
+    /// HQC rejects implicitly: an invalid ciphertext yields a pseudorandom secret that fails key
+    /// confirmation later.
+    pub(crate) fn decapsulate(&self, ciphertext: &hqc_kem::hqc128::Ciphertext) -> SharedSecret {
+        hqc_secret(&self.0.decapsulate(ciphertext))
     }
 }
 
-impl Clone for McElieceSecretKey {
-    fn clone(&self) -> Self {
-        Self(self.0.to_owned())
-    }
-}
-
-/// Generates the Classic McEliece key pair determined by `seed`.
-///
-/// Key generation needs several megabytes of stack, so it runs on a dedicated thread and blocks
-/// the caller until it completes.
-pub fn mceliece_keypair(seed: &[u8; 32]) -> (McEliecePublicKey, McElieceSecretKey) {
-    let seed = Zeroizing::new(*seed);
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("mceliece-keygen".into())
-            .stack_size(MCELIECE_KEYGEN_STACK)
-            .spawn_scoped(scope, || {
-                let mut transcript =
-                    Transcript::new(MCELIECE_KEYGEN_NAMESPACE, transcript::Version::V1);
-                transcript.commit(&seed[..]);
-                let mut rng = transcript.noise(b"keypair");
-                let (public, secret) = mceliece::keypair_boxed(&mut LegacyRng(&mut rng));
-                (
-                    McEliecePublicKey::from_key(public),
-                    McElieceSecretKey(secret),
-                )
-            })
-            .expect("failed to spawn key generation thread")
-            .join()
-            .expect("key generation panicked")
-    })
+/// Derives the static HQC-128 key pair determined by `seed`.
+pub fn kem_keypair(seed: &[u8; HQC_SEED_BYTES]) -> (KemPublicKey, KemSecretKey) {
+    let (public, secret) = hqc_kem::Hqc128::generate_key_deterministic(seed);
+    (KemPublicKey::from_key(public), KemSecretKey(secret))
 }
 
 /// The post-quantum public keys a peer publishes alongside its identity.
@@ -273,15 +217,15 @@ pub fn mceliece_keypair(seed: &[u8; 32]) -> (McEliecePublicKey, McElieceSecretKe
 pub struct PeerKeys {
     /// SLH-DSA public key that co-signs the peer's handshake transcripts.
     pub slh_dsa: Vec<u8>,
-    /// Static Classic McEliece key that handshakes encapsulate to.
-    pub mceliece: McEliecePublicKey,
+    /// Static HQC-128 encapsulation key that handshakes encapsulate to.
+    pub kem: KemPublicKey,
 }
 
 /// The local peer's identity signer and post-quantum secret keys.
 pub struct LocalKeys<S, P> {
     pub(crate) signer: S,
     pub(crate) slh_dsa_secret: Zeroizing<Vec<u8>>,
-    pub(crate) mceliece_secret: McElieceSecretKey,
+    pub(crate) kem_secret: KemSecretKey,
     pub(crate) public: PeerKeys,
     _set: PhantomData<fn() -> P>,
 }
@@ -291,7 +235,7 @@ impl<S: Clone, P> Clone for LocalKeys<S, P> {
         Self {
             signer: self.signer.clone(),
             slh_dsa_secret: self.slh_dsa_secret.clone(),
-            mceliece_secret: self.mceliece_secret.clone(),
+            kem_secret: self.kem_secret.clone(),
             public: self.public.clone(),
             _set: PhantomData,
         }
@@ -299,24 +243,20 @@ impl<S: Clone, P> Clone for LocalKeys<S, P> {
 }
 
 impl<S: Signer, P: SlhDsa> LocalKeys<S, P> {
-    /// Builds local keys from an identity signer, an SLH-DSA seed, and a McEliece key pair.
+    /// Builds local keys from an identity signer, an SLH-DSA seed, and a static KEM key pair.
     ///
     /// # Panics
     ///
     /// Panics if `slh_dsa_seed` is not [SlhDsa::SEED_BYTES] long.
-    pub fn new(
-        signer: S,
-        slh_dsa_seed: &[u8],
-        mceliece: (McEliecePublicKey, McElieceSecretKey),
-    ) -> Self {
+    pub fn new(signer: S, slh_dsa_seed: &[u8], kem: (KemPublicKey, KemSecretKey)) -> Self {
         let (slh_dsa_secret, slh_dsa) = P::keygen(slh_dsa_seed);
         Self {
             signer,
             slh_dsa_secret,
-            mceliece_secret: mceliece.1,
+            kem_secret: kem.1,
             public: PeerKeys {
                 slh_dsa,
-                mceliece: mceliece.0,
+                kem: kem.0,
             },
             _set: PhantomData,
         }
@@ -326,9 +266,9 @@ impl<S: Signer, P: SlhDsa> LocalKeys<S, P> {
     pub fn generate(signer: S, rng: &mut impl CryptoRng) -> Self {
         let mut slh_dsa_seed = Zeroizing::new(vec![0u8; P::SEED_BYTES]);
         rng.fill_bytes(&mut slh_dsa_seed);
-        let mut mceliece_seed = Zeroizing::new([0u8; 32]);
-        rng.fill_bytes(&mut mceliece_seed[..]);
-        Self::new(signer, &slh_dsa_seed, mceliece_keypair(&mceliece_seed))
+        let mut kem_seed = Zeroizing::new([0u8; HQC_SEED_BYTES]);
+        rng.fill_bytes(&mut kem_seed[..]);
+        Self::new(signer, &slh_dsa_seed, kem_keypair(&kem_seed))
     }
 
     /// Returns the identity signer.
@@ -430,30 +370,28 @@ pub mod devnet {
 
     const DEVNET_NAMESPACE: &[u8] = b"_COMMONWARE_STREAM_PQ_INSECURE_DEVNET_KEYS";
 
-    fn seeds<P: SlhDsa>(identity: &[u8]) -> (Zeroizing<Vec<u8>>, Zeroizing<[u8; 32]>) {
+    fn seeds<P: SlhDsa>(identity: &[u8]) -> (Zeroizing<Vec<u8>>, Zeroizing<[u8; HQC_SEED_BYTES]>) {
         let mut transcript = Transcript::new(DEVNET_NAMESPACE, transcript::Version::V1);
         transcript.commit(identity);
         let mut slh_dsa_seed = Zeroizing::new(vec![0u8; P::SEED_BYTES]);
         transcript.noise(b"slh_dsa").fill_bytes(&mut slh_dsa_seed);
-        let mut mceliece_seed = Zeroizing::new([0u8; 32]);
-        transcript
-            .noise(b"mceliece")
-            .fill_bytes(&mut mceliece_seed[..]);
-        (slh_dsa_seed, mceliece_seed)
+        let mut kem_seed = Zeroizing::new([0u8; HQC_SEED_BYTES]);
+        transcript.noise(b"hqc").fill_bytes(&mut kem_seed[..]);
+        (slh_dsa_seed, kem_seed)
     }
 
     /// Derives the local keys of `signer` from its public identity.
     pub fn local_keys<S: Signer, P: SlhDsa>(signer: S) -> LocalKeys<S, P> {
-        let (slh_dsa_seed, mceliece_seed) = seeds::<P>(&signer.public_key().encode());
-        LocalKeys::new(signer, &slh_dsa_seed, mceliece_keypair(&mceliece_seed))
+        let (slh_dsa_seed, kem_seed) = seeds::<P>(&signer.public_key().encode());
+        LocalKeys::new(signer, &slh_dsa_seed, kem_keypair(&kem_seed))
     }
 
     /// Derives the public keys of `identity`.
     pub fn peer_keys<K: Encode, P: SlhDsa>(identity: &K) -> PeerKeys {
-        let (slh_dsa_seed, mceliece_seed) = seeds::<P>(&identity.encode());
+        let (slh_dsa_seed, kem_seed) = seeds::<P>(&identity.encode());
         PeerKeys {
             slh_dsa: P::keygen(&slh_dsa_seed).1,
-            mceliece: mceliece_keypair(&mceliece_seed).0,
+            kem: kem_keypair(&kem_seed).0,
         }
     }
 
