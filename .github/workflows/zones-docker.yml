@@ -14,6 +14,8 @@ on:
       - 'crates/**'
       # The fuzzer and corpus crates are never linked into these images.
       - '!crates/corpus/**'
+      - '!crates/fuzz-engine/**'
+      - '!crates/zones/fuzz-harness/**'
       - '!crates/fuzz-harness/**'
       - '!crates/fuzz-types/**'
       - '!crates/invariants/**'
@@ -38,6 +40,8 @@ on:
       - '!crates/zones/node/tests/**'
       # The fuzzer and corpus crates are never linked into these images.
       - '!crates/corpus/**'
+      - '!crates/fuzz-engine/**'
+      - '!crates/zones/fuzz-harness/**'
       - '!crates/fuzz-harness/**'
       - '!crates/fuzz-types/**'
       - '!crates/invariants/**'
@@ -82,7 +86,7 @@ on:
       tempo_genesis_url:
         description: "Tempo genesis JSON URL to embed in the prover image"
         type: string
-        default: "https://devnet-assets.tempoxyz.dev/tempo-devnet-nextfork.json"
+        default: "https://devnet-assets.tempoxyz.net/tempo-devnet-nextfork.json"
       source_sha:
         description: "Deprecated compatibility input; ignored (images are built from the checked-out commit)"
         type: string
@@ -97,7 +101,7 @@ on:
         description: "Tempo genesis JSON URL to embed in the prover image"
         required: false
         type: string
-        default: "https://devnet-assets.tempoxyz.dev/tempo-devnet-nextfork.json"
+        default: "https://devnet-assets.tempoxyz.net/tempo-devnet-nextfork.json"
       source_sha:
         description: "Deprecated compatibility input; ignored (images are built from the checked-out commit)"
         required: false
@@ -123,7 +127,7 @@ concurrency:
 env:
   REGISTRY: ghcr.io/tempoxyz
   STAGING_REPOSITORY: ghcr.io/tempoxyz/tempo-zone-staging
-  TEMPO_DEVNET_GENESIS_URL: ${{ inputs.tempo_genesis_url || 'https://devnet-assets.tempoxyz.dev/tempo-devnet-nextfork.json' }}
+  TEMPO_DEVNET_GENESIS_URL: ${{ inputs.tempo_genesis_url || 'https://devnet-assets.tempoxyz.net/tempo-devnet-nextfork.json' }}
 
 jobs:
   detect-changes:
@@ -169,6 +173,8 @@ jobs:
               - '!crates/zones/node/tests/**'
               # The fuzzer and corpus crates are never linked into these images.
               - '!crates/corpus/**'
+              - '!crates/fuzz-engine/**'
+              - '!crates/zones/fuzz-harness/**'
               - '!crates/fuzz-harness/**'
               - '!crates/fuzz-types/**'
               - '!crates/invariants/**'
