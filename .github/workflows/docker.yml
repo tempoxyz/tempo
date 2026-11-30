@@ -280,11 +280,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Request Docker Hub token
+        id: docker-sts
+        uses: tempoxyz/gh-actions/actions/docker-sts@8efd99019fb561c683944543d254b30f9da07ca6 # 2026-11-30T06-59-06Z-8efd9901
+        with:
+          policy: docker
+          ttl: 55m
       - name: Log in to Docker Hub
         uses: tempoxyz/gh-actions/vendor/docker/login-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
         with:
-          username: ${{ vars.DOCKER_HUB_USER }}
-          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+          username: tempoxyz
+          password: ${{ steps.docker-sts.outputs.token }}
 
       # Runs that attest publish under the per-commit sha- tags only; tag-images moves
       # the tags deployments follow (edge, latest, nightly, stable, semver) once the
@@ -551,9 +557,8 @@ jobs:
       id-token: write
       attestations: write
     uses: ./.github/workflows/attest-images.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
-    secrets:
-      DOCKER_HUB_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
     with:
+      docker_sts_policy: docker
       image_refs: ${{ needs.build-and-push.outputs.image_refs }}
 
   # The mutable tags build-and-push held back reach the digests only once they are
@@ -585,11 +590,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Request Docker Hub token
+        id: docker-sts
+        uses: tempoxyz/gh-actions/actions/docker-sts@8efd99019fb561c683944543d254b30f9da07ca6 # 2026-11-30T06-59-06Z-8efd9901
+        with:
+          policy: docker
+          ttl: 15m
       - name: Log in to Docker Hub
         uses: tempoxyz/gh-actions/vendor/docker/login-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
         with:
-          username: ${{ vars.DOCKER_HUB_USER }}
-          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+          username: tempoxyz
+          password: ${{ steps.docker-sts.outputs.token }}
 
       - name: Move held tags to the attested digests
         env:
