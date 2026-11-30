@@ -267,6 +267,13 @@ pub(crate) struct Actor<TContext, TExecutionLayer, TMarshal, TReporter> {
     /// bodies until finality so a later build can deliver its selected parent.
     built_blocks: HashMap<Digest, Digested<Block>>,
 
+    /// Heights of blocks the execution layer answered VALID to a verification
+    /// delivery, until finality passes them. A build on one of them does not
+    /// deliver its parent again: the execution layer keeps every block it
+    /// executed above its finalized block, and a repeated delivery of a known
+    /// block costs the next leader time it could spend building.
+    verified_blocks: HashMap<Digest, Height>,
+
     /// The node's ed25519 public key if the node is participating in
     /// consensus. Not set if not, for example for followers.
     public_key: Option<PublicKey>,
@@ -463,6 +470,7 @@ where
             network_finalized_tip: finalized_tip,
             pending_head: PendingHead::finalized(finalized_tip),
             built_blocks: HashMap::new(),
+            verified_blocks: HashMap::new(),
 
             public_key,
             metrics,
@@ -724,6 +732,9 @@ where
             walk.reprobe();
             return Ok(());
         }
+        if status.is_valid() {
+            self.verified_blocks.insert(digest, walk.cursor.height());
+        }
         let verdict = match status {
             PayloadStatusEnum::Valid if walk.at_target() => Some(active.duration),
             PayloadStatusEnum::Valid => {
@@ -891,6 +902,8 @@ where
         let (round, height, digest) = self.network_finalized_tip;
         debug_assert!(self.local_state.finalized.0 <= height);
         self.built_blocks.retain(|_, block| block.height() > height);
+        self.verified_blocks
+            .retain(|_, verified_height| *verified_height > height);
         if self.pending_head.round <= round && self.pending_head.digest != digest {
             self.pending_head = PendingHead::finalized(self.network_finalized_tip);
         }
@@ -1763,6 +1776,7 @@ where
                     target,
                     build,
                     self.built_blocks.get(&parent).cloned(),
+                    self.verified_blocks.contains_key(&parent),
                 )
                 .map(ExecutionTaskOutcome::Build);
                 self.set_execution_task(ExecutionTask::new(ExecutionTaskType::Build, fut));
@@ -2527,7 +2541,9 @@ async fn execute_forkchoice(
 }
 
 /// Owns the execution slot while fetching and delivering the parent, then
-/// starts the payload build if the parent is VALID.
+/// starts the payload build if the parent is VALID. A parent that already
+/// returned VALID to a verification delivery (`parent_verified`) is not
+/// delivered again.
 ///
 /// A build with [`Build::deferred_ceremony_output`] resolves the DKG ceremony
 /// output between the VALID answer and the forkchoice update. The wait counts
@@ -2543,6 +2559,7 @@ async fn execute_build(
     mut target: LocalState,
     build: Box<Build>,
     retained_parent: Option<Digested<Block>>,
+    parent_verified: bool,
 ) -> BuildOutcome {
     let Build {
         context,
@@ -2575,24 +2592,23 @@ async fn execute_build(
         };
     };
     target.head = (block.height(), parent_digest);
-    let status = match deliver_block(&execution_node, block.clone())
-        .await
-        .wrap_err("failed delivering build parent")
-    {
-        Ok(status) => status,
-        Err(error) => return BuildOutcome::ParentDeliveryFailed(error),
-    };
-    if !status.is_valid() {
-        warn!(%status, "build parent was not VALID");
-        return BuildOutcome::Aborted {
-            delivery_attempted: true,
+    let delivery_attempted = !parent_verified;
+    if delivery_attempted {
+        let status = match deliver_block(&execution_node, block.clone())
+            .await
+            .wrap_err("failed delivering build parent")
+        {
+            Ok(status) => status,
+            Err(error) => return BuildOutcome::ParentDeliveryFailed(error),
         };
+        if !status.is_valid() {
+            warn!(%status, "build parent was not VALID");
+            return BuildOutcome::Aborted { delivery_attempted };
+        }
     }
     if response.is_canceled() {
         info!("build subscriber went away");
-        return BuildOutcome::Aborted {
-            delivery_attempted: true,
-        };
+        return BuildOutcome::Aborted { delivery_attempted };
     }
     if let Some(deferred) = deferred_ceremony_output {
         let output = select! {
@@ -2600,9 +2616,7 @@ async fn execute_build(
 
             () = response.cancellation() => {
                 info!("build subscriber went away while the build waited for the DKG ceremony output");
-                return BuildOutcome::Aborted {
-                    delivery_attempted: true,
-                };
+                return BuildOutcome::Aborted { delivery_attempted };
             },
             output = deferred.resolve(block) => output,
         };
@@ -2610,9 +2624,7 @@ async fn execute_build(
             Ok(output) => output,
             Err(error) => {
                 warn!(%error, "failed to get the DKG ceremony output of the proposal");
-                return BuildOutcome::Aborted {
-                    delivery_attempted: true,
-                };
+                return BuildOutcome::Aborted { delivery_attempted };
             }
         };
         attributes = attributes.with_dkg_ceremony_output(output);

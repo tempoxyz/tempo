@@ -269,12 +269,13 @@ fn build_falls_back_to_marshal_when_the_execution_layer_lookup_fails() {
 }
 
 #[test_traced]
-fn build_redelivers_its_known_parent_before_selecting_it_as_head() {
+fn build_selects_its_verified_parent_as_head_without_redelivering_it() {
     deterministic::Runner::default().start(|context| async move {
         let h = Harness::start_at_genesis(&context);
 
         // Validation alone does not make a1 the head. The subsequent build
-        // selects it as its parent and drives the execution layer onto it.
+        // selects it as its parent and drives the execution layer onto it,
+        // without delivering the block the execution layer already found VALID.
         let a1 = make_block(1, 1, GENESIS);
         let da1 = a1.digest();
         h.verify(round(1), a1)
@@ -289,7 +290,7 @@ fn build_redelivers_its_known_parent_before_selecting_it_as_head() {
         assert_eq!(h.execution.head(), da1);
         assert_eq!(h.execution.fcus(), vec![STARTUP_FCU, (da1, GENESIS, true)]);
         assert!(h.marshal.subscribe_log().is_empty());
-        assert_eq!(h.execution.new_payloads(), vec![da1, da1]);
+        assert_eq!(h.execution.new_payloads(), vec![da1]);
     });
 }
 

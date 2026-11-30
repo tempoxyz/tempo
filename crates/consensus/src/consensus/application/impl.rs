@@ -119,9 +119,9 @@ impl Inner {
         parent: &Digested<Block>,
         propose_start: Instant,
     ) -> eyre::Result<Block> {
-        self.executor
-            .report_pending_head(context.round, context.parent)?;
-
+        // The build request records the parent as the executor's convergence
+        // target itself. Reporting it here first would make the executor deliver
+        // the parent through convergence right before the build delivers it.
         let Context {
             round,
             leader,

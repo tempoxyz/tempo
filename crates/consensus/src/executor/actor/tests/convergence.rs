@@ -998,9 +998,8 @@ fn branch_flip_flop_reconverges_from_resident_bodies() {
         let fetches = h.marshal.subscribe_log().len();
 
         // Flip back to branch B using the locally available body. The build
-        // still delivers its parent before issuing the forkchoice update.
-        let mut expected_payloads = h.execution.new_payloads();
-        expected_payloads.push(d2);
+        // selects its verified parent without delivering it again.
+        let expected_payloads = h.execution.new_payloads();
         let proposal = make_block(5, 3, d2);
         h.execution.script_built_payload(built_payload(&proposal));
         h.build_on(round(5), 2, d2)
@@ -1015,7 +1014,7 @@ fn branch_flip_flop_reconverges_from_resident_bodies() {
         assert_eq!(
             h.execution.new_payloads(),
             expected_payloads,
-            "the build re-delivers the known parent before forkchoice",
+            "the build does not deliver its verified parent again",
         );
         assert!(h.execution.fcus().ends_with(&[(d2, GENESIS, true)]));
     });

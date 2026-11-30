@@ -24,8 +24,8 @@ pub(crate) struct Mailbox {
 }
 
 impl Mailbox {
-    /// Records consensus's parent before application validation or proposal
-    /// preparation can fail, so the executor can still converge onto it.
+    /// Records consensus's parent before application validation can fail, so
+    /// the executor can still converge onto it.
     pub(crate) fn report_pending_head(
         &self,
         round: Round,
@@ -76,7 +76,8 @@ impl Mailbox {
     /// Conversely, the executor dropping its sender means the build failed;
     /// the executor logs the cause.
     ///
-    /// Fetches and delivers the parent, then starts the build if it is VALID.
+    /// Fetches the parent and delivers it unless a verification already found
+    /// it VALID, then starts the build if the parent is VALID.
     /// If `deferred_ceremony_output` is set, the executor resolves it after the
     /// VALID answer and puts the result into `attributes`.
     /// A newer request can replace a queued build. Once started, the build
