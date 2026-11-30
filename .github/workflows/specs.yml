@@ -165,7 +165,8 @@ jobs:
 
       - name: Run Forge build
         working-directory: tips/verify
-        run: forge build --sizes
+        # Released Forge does not yet know new forks; execution tests use patched Forge below.
+        run: FOUNDRY_HARDFORK=tempo:T14 forge build --sizes
 
   abi-alignment-check:
     name: ABI Alignment Check
@@ -228,7 +229,8 @@ jobs:
 
       - name: Run Forge fmt check
         working-directory: tips/verify
-        run: forge fmt --check
+        # Formatting needs a parseable fork, not the new execution rules.
+        run: FOUNDRY_HARDFORK=tempo:T14 forge fmt --check
 
   foundry-build:
     name: Build patched Forge
