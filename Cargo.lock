@@ -14645,6 +14645,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tempo-ecrecover-batch"
+version = "1.19.2"
+dependencies = [
+ "alloy-primitives",
+ "codspeed-criterion-compat",
+ "rand 0.9.5",
+ "secp256k1 0.33.1",
+]
+
+[[package]]
 name = "tempo-evm"
 version = "1.19.2"
 dependencies = [
@@ -14863,6 +14873,7 @@ name = "tempo-node"
 version = "1.19.2"
 dependencies = [
  "alloy",
+ "alloy-consensus",
  "alloy-eips",
  "alloy-network",
  "alloy-primitives",
@@ -14923,6 +14934,7 @@ dependencies = [
  "reth-tracing",
  "reth-transaction-pool",
  "schnellru",
+ "secp256k1 0.33.1",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -14930,6 +14942,7 @@ dependencies = [
  "tempo-alloy",
  "tempo-chainspec",
  "tempo-contracts",
+ "tempo-ecrecover-batch",
  "tempo-evm",
  "tempo-payload-builder",
  "tempo-payload-types",

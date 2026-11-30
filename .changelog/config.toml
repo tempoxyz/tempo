@@ -15,6 +15,7 @@ ignore = [
     "tempo-corpus",
     "tempo-dkg-onchain-artifacts",
     "tempo-e2e",
+    "tempo-ecrecover-batch",
     "tempo-evm",
     "tempo-ext",
     "tempo-eyre",

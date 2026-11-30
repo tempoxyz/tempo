@@ -154,6 +154,11 @@ pub struct TempoNodeArgs {
     /// between 1.0 and 1.7.
     #[arg(long = "builder.build-time-multiplier", default_value_t)]
     pub builder_build_time_multiplier: BuildTimeMultiplier,
+
+    /// Recover the senders of `eth_sendRawTransaction` requests in batches on a worker thread
+    /// (AVX-512 IFMA; ignored on CPUs without it).
+    #[arg(long = "rpc.batch-sender-recovery", default_value_t = false)]
+    pub rpc_batch_sender_recovery: bool,
 }
 
 impl Default for TempoNodeArgs {
@@ -170,6 +175,7 @@ impl Default for TempoNodeArgs {
             builder_parallel: false,
             engine_disable_execution_cache_sharing_with_builder: false,
             builder_build_time_multiplier: BuildTimeMultiplier::default(),
+            rpc_batch_sender_recovery: false,
         }
     }
 }
@@ -272,6 +278,8 @@ pub struct TempoNode {
     network_builder: TempoNetworkBuilder,
     /// Filled with the engine's in-memory overlay when the node launches.
     executed_state: ExecutedState,
+    /// Batch `eth_sendRawTransaction` sender recovery.
+    batch_sender_recovery: bool,
 }
 
 impl TempoNode {
@@ -283,6 +291,7 @@ impl TempoNode {
             validator_key,
             network_builder: TempoNetworkBuilder::default(),
             executed_state: ExecutedState::default(),
+            batch_sender_recovery: args.rpc_batch_sender_recovery,
         }
     }
 
@@ -420,11 +429,16 @@ where
 {
     /// Creates a new instance from the inner `RpcAddOns`.
     ///
-    /// `executed_state` is filled when reth launches the engine.
-    pub fn new(validator_key: Option<B256>, executed_state: ExecutedState) -> Self {
+    /// `executed_state` is filled when reth launches the engine; `batch_sender_recovery` batches
+    /// `eth_sendRawTransaction` sender recovery.
+    pub fn new(
+        validator_key: Option<B256>,
+        executed_state: ExecutedState,
+        batch_sender_recovery: bool,
+    ) -> Self {
         Self {
             inner: RpcAddOns::new(
-                TempoEthApiBuilder::default(),
+                TempoEthApiBuilder::new(batch_sender_recovery),
                 TempoEngineValidatorBuilder,
                 NoopEngineApiBuilder::default(),
                 TempoEngineTreeValidatorBuilder::new(executed_state),
@@ -529,7 +543,11 @@ where
     }
 
     fn add_ons(&self) -> Self::AddOns {
-        TempoAddOns::new(self.validator_key, self.executed_state.clone())
+        TempoAddOns::new(
+            self.validator_key,
+            self.executed_state.clone(),
+            self.batch_sender_recovery,
+        )
     }
 }
 
