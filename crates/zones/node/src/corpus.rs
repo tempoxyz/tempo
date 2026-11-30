@@ -305,7 +305,7 @@ mod tests {
         constants::{EMPTY_OMMER_ROOT_HASH, EMPTY_WITHDRAWALS},
         proofs::{calculate_receipt_root, calculate_transaction_root},
     };
-    use alloy_eips::eip7685::EMPTY_REQUESTS_HASH;
+    use alloy_eips::{eip2935::HISTORY_STORAGE_ADDRESS, eip7685::EMPTY_REQUESTS_HASH};
     use alloy_primitives::{Bloom, U256};
     use alloy_sol_types::SolCall;
     use evm2::evm::InMemoryDB;
@@ -408,9 +408,13 @@ mod tests {
         ZoneChain::new(Arc::new(ZoneChainSpec::from_genesis(genesis).unwrap()))
     }
 
+    /// The sender of the transaction [`archive`] adds after a block's `advanceTempo`.
+    const CALLER: Address = Address::repeat_byte(0x42);
+
     /// Builds [`BLOCKS`] zone blocks, each opening with the `advanceTempo` that imports the next
-    /// Tempo block, so each reads the portal's L1 state at its own Tempo block.
-    fn archive(chain: &ZoneChain, l1: &MockL1Reader) -> Archive {
+    /// Tempo block, so each reads the portal's L1 state at its own Tempo block. With `call`, block 1
+    /// then calls `call` from [`CALLER`].
+    fn archive(chain: &ZoneChain, l1: &MockL1Reader, call: Option<Address>) -> Archive {
         let mut tempo = TempoHeader::default();
         let mut state = InMemoryDB::default();
         state.insert_account_info(&TEMPO_STATE_ADDRESS, Default::default());
@@ -420,6 +424,29 @@ mod tests {
             &tempo.hash_slow().into(),
         );
         state.insert_account_storage(&TEMPO_STATE_ADDRESS, &TEMPO_BLOCK_NUMBER_SLOT, &U256::ZERO);
+        // A regular transaction pays its fee in the token the zone genesis deploys.
+        if call.is_some() {
+            let genesis: alloy_genesis::Genesis =
+                serde_json::from_str(include_str!("../assets/zone-dev-genesis.json")).unwrap();
+            for (address, account) in &genesis.alloc {
+                state.insert_account_info(
+                    address,
+                    evm2::evm::AccountInfo {
+                        balance: account.balance,
+                        nonce: account.nonce.unwrap_or_default(),
+                        code_hash: account.code.as_ref().map_or(
+                            alloy_primitives::KECCAK256_EMPTY,
+                            alloy_primitives::keccak256,
+                        ),
+                        code: account.code.clone().map(evm2::bytecode::Bytecode::new_raw),
+                        ..Default::default()
+                    },
+                );
+                for (slot, value) in account.storage.iter().flatten() {
+                    state.insert_account_storage(address, &(*slot).into(), &(*value).into());
+                }
+            }
+        }
         let config = chain.config.with_l1_reader(l1.clone());
         let mut archive = Archive {
             blocks: Vec::new(),
@@ -450,6 +477,21 @@ mod tests {
                 }
                 .into_signed(TEMPO_SYSTEM_TX_SIGNATURE),
             );
+            let mut transactions = vec![tx];
+            let mut senders = vec![TEMPO_SYSTEM_TX_SENDER];
+            if let Some(to) = call.filter(|_| number == 1) {
+                transactions.push(TempoTxEnvelope::Legacy(
+                    TxLegacy {
+                        chain_id: Some(chain.chain_spec().chain_id()),
+                        gas_limit: 1_000_000,
+                        to: to.into(),
+                        input: B256::ZERO.0.to_vec().into(),
+                        ..Default::default()
+                    }
+                    .into_signed(alloy_primitives::Signature::test_signature()),
+                ));
+                senders.push(CALLER);
+            }
             let mut block = Block {
                 header: TempoHeader {
                     inner: Header {
@@ -459,7 +501,7 @@ mod tests {
                         gas_limit: 30_000_000,
                         base_fee_per_gas: Some(0),
                         ommers_hash: EMPTY_OMMER_ROOT_HASH,
-                        transactions_root: calculate_transaction_root(std::slice::from_ref(&tx)),
+                        transactions_root: calculate_transaction_root(&transactions),
                         withdrawals_root: Some(EMPTY_WITHDRAWALS),
                         parent_beacon_block_root: Some(B256::ZERO),
                         blob_gas_used: Some(0),
@@ -470,7 +512,7 @@ mod tests {
                     ..Default::default()
                 },
                 body: BlockBody {
-                    transactions: vec![tx],
+                    transactions,
                     ommers: Vec::new(),
                     withdrawals: Some(Default::default()),
                 },
@@ -479,9 +521,9 @@ mod tests {
             let sealed = SealedBlock::seal_slow(block.clone());
             let mut executor = config.executor_for_block(&mut state, &sealed).unwrap();
             executor.apply_pre_execution_changes().unwrap();
-            for tx in &sealed.body().transactions {
+            for (tx, sender) in sealed.body().transactions.iter().zip(&senders) {
                 executor
-                    .execute_transaction(Recovered::new_unchecked(tx, TEMPO_SYSTEM_TX_SENDER))
+                    .execute_transaction(Recovered::new_unchecked(tx, *sender))
                     .unwrap();
             }
             let output = executor.finish().unwrap();
@@ -538,7 +580,7 @@ mod tests {
             );
             state.commit_source(&BundleSource(&output.state));
             archive.states.push(state.clone());
-            let block = RecoveredBlock::new_unhashed(block, vec![TEMPO_SYSTEM_TX_SENDER]);
+            let block = RecoveredBlock::new_unhashed(block, senders);
             parent = block.hash();
             archive.blocks.push(block);
         }
@@ -554,24 +596,31 @@ mod tests {
 
     /// Captures every block of a fresh archive and publishes it as a fill would.
     fn capture_archive() -> (ZoneChain, Vec<Published>) {
+        capture_archive_calling(None).unwrap()
+    }
+
+    /// [`capture_archive`] of an archive whose block 1 also calls `call`.
+    fn capture_archive_calling(call: Option<Address>) -> eyre::Result<(ZoneChain, Vec<Published>)> {
         let chain = chain();
         let l1 = MockL1Reader::default();
-        let archive = archive(&chain, &l1);
+        let archive = archive(&chain, &l1, call);
         let source = ZoneSource::new(chain.clone(), l1);
         let consensus = ZoneConsensus::new(chain.config.chain_spec().clone());
         let published = archive
             .blocks
             .iter()
             .scan(0, |first_tx, block| {
-                let captured = capture::capture(
+                let captured = match capture::capture(
                     &source,
                     &consensus,
                     &archive.changesets,
                     |at| Ok(archive.states[at as usize].clone()),
                     block,
                     *first_tx,
-                )
-                .unwrap();
+                ) {
+                    Ok(captured) => captured,
+                    Err(error) => return Some(Err(error)),
+                };
                 let input = &captured.input;
                 assert!(
                     !input.l1.0.is_empty(),
@@ -604,14 +653,40 @@ mod tests {
                         .collect(),
                 };
                 *first_tx += record.transactions;
-                Some(Published {
+                Some(Ok(Published {
                     record,
                     bytes,
                     cases: cases.into_iter().map(Into::into).collect(),
-                })
+                }))
             })
-            .collect();
-        (chain, published)
+            .collect::<eyre::Result<_>>()?;
+        Ok((chain, published))
+    }
+
+    /// The block's pre-block EIP-2935 call loads the history-storage account before the block has
+    /// an L1 anchor, so the block's own call to it reads no L1 commitment. A standalone run of that
+    /// call has no pre-block call and reads one, so capture records it too.
+    #[test]
+    fn standalone_l1_reads_the_block_does_not_make_are_recorded() {
+        let (chain, published) = capture_archive_calling(Some(HISTORY_STORAGE_ADDRESS))
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        let consensus = ZoneConsensus::new(chain.config.chain_spec().clone());
+        let Published {
+            record,
+            bytes,
+            cases,
+        } = &published[0];
+        assert_eq!(cases.len(), 2, "block 1 holds advanceTempo and the call");
+        let input = store::decode(bytes, record).unwrap();
+        assert!(
+            input
+                .l1
+                .0
+                .contains_key(&l1_read(HISTORY_STORAGE_ADDRESS, None, record.number)),
+            "{:?}",
+            input.l1
+        );
+        replay::verify(&chain, &consensus, &input, cases, record).unwrap();
     }
 
     #[test]

@@ -174,6 +174,44 @@ where
         input.changeset()? == changeset,
         "changeset bitmap round trip mismatch"
     );
+    // Every transaction also runs standalone, each from the state the earlier ones leave, as
+    // replay runs it. A standalone run can read L1 state the block did not: a pre-block system
+    // call, made before the block has an L1 anchor, can load an account the block then reuses,
+    // which a standalone run loads afresh at the anchor. Those reads come from the source too and
+    // are stored with the block's, so standalone replay finds them.
+    let input = {
+        let input = Arc::new(input);
+        let phases = input.phases.as_ref().expect("set above");
+        let (standalone, standalone_reads) = source.capturing();
+        let mut view = View::new(input.clone());
+        view.apply(&phases.pre)?;
+        for (index, expected) in executed.transactions.iter().enumerate() {
+            let actual = run_standalone(
+                &standalone,
+                block,
+                &view,
+                expected.ordinal,
+                index,
+                &expected.before,
+            )?;
+            eyre::ensure!(
+                actual == *expected,
+                "standalone transaction {} differs from block execution",
+                expected.ordinal
+            );
+            view.apply(&expected.delta)?;
+        }
+        drop(view);
+        let mut input = Arc::into_inner(input).expect("the views are dropped");
+        for (read, value) in standalone_reads().0 {
+            let recorded = *input.l1.0.entry(read).or_insert(value);
+            eyre::ensure!(
+                recorded == value,
+                "L1 read {read:?} changed between the block and its standalone runs"
+            );
+        }
+        input
+    };
     let captured = Captured {
         input: Arc::new(input),
         executed,
@@ -196,7 +234,7 @@ where
         replayed.transactions == *transactions,
         "replay differs from capture"
     );
-    // Every transaction also replays standalone, each from the state the earlier ones leave.
+    // Every transaction also replays standalone from the stored record alone.
     let mut view = View::new(captured.input.clone());
     view.apply(&phases.pre)?;
     for (index, expected) in transactions.iter().enumerate() {
