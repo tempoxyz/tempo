@@ -17,6 +17,7 @@ use alloy_primitives::{
 use alloy_rpc_types_eth::{Log, ReceiptWithBloom, state::EvmOverrides};
 pub use consensus::{TempoConsensusApiServer, TempoConsensusRpc};
 pub use eth_ext::{TempoEthExt, TempoEthExtApiServer};
+use evm2::version::GasId;
 pub use fork_schedule::{TempoForkScheduleApiServer, TempoForkScheduleRpc};
 use futures::TryFutureExt;
 pub use operator::{TempoOperatorApiServer, TempoOperatorRpc};
@@ -52,7 +53,7 @@ use reth_provider::{
 };
 use reth_rpc::{DynRpcConverter, eth::EthApi};
 use reth_rpc_eth_api::{
-    EthApiTypes, RpcConverter, RpcNodeCore, RpcNodeCoreExt,
+    EthApiTypes, RpcConverter, RpcNodeCore, RpcNodeCoreExt, TryIntoTxEnv,
     helpers::{
         Call, EthApiSpec, EthBlocks, EthCall, EthFees, EthState, EthSubscriptions, EthTransactions,
         LoadBlock, LoadFee, LoadPendingBlock, LoadReceipt, LoadState, LoadTransaction,
@@ -71,7 +72,7 @@ use reth_rpc_eth_types::{
 };
 use tempo_alloy::{TempoNetwork, rpc::TempoTransactionReceipt};
 use tempo_evm::{
-    FeeTokenResolver, TempoEvmEnv, TempoEvmTypes, TempoStateAccess, account_access_gas,
+    FeeTokenResolver, TempoEvmEnv, TempoEvmTypes, TempoStateAccess, TempoTxEnv, account_access_gas,
 };
 use tempo_primitives::{
     TEMPO_GAS_PRICE_SCALING_FACTOR, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope,
@@ -460,7 +461,19 @@ where
         at: BlockId,
         overrides: EvmOverrides,
     ) -> Result<U256, Self::Error> {
-        let (evm_env, at) = self.evm_env_at(at).await?;
+        let (mut evm_env, at) = self.evm_env_at(at).await?;
+        if evm_env.spec.is_t17() && request.fee_payer_signature == Some(FEE_PAYER_SIGNATURE_MARKER)
+        {
+            let tx: Recovered<TempoTxEnv> = request.clone().try_into_tx_env(&evm_env)?;
+            let tx = tx.inner();
+            let is_payment = tempo_primitives::transaction::envelope::is_payment_v3(
+                tx,
+                tx.as_aa().map(|tx| tx.inner().tx()),
+            );
+            // The handler selects lane prices only when executing the transaction.
+            evm_env.version.gas_params[GasId::ColdAccountAdditionalCost] =
+                evm_env.spec.gas_cold_account_additional_cost(is_payment);
+        }
         let fee_payer_access = strip_fee_payer_marker(&mut request, &evm_env);
         let estimate = self
             .spawn_blocking_io_with_state(at, move |this, state| {

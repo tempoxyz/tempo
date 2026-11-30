@@ -13,6 +13,7 @@ use alloy::{
 };
 use alloy_eips::{Decodable2718, Encodable2718};
 use alloy_primitives::TxKind;
+use evm2::interpreter::gas::WARM_STORAGE_READ_COST;
 use p256::ecdsa::signature::hazmat::PrehashSigner;
 use reth_primitives_traits::transaction::TxHashRef;
 use sha2::{Digest, Sha256};
@@ -805,16 +806,20 @@ pub(super) async fn run_fill_transaction_matrix<E: TestEnv>(env: &mut E) -> eyre
                 ..request_context.request.clone()
             };
             let sponsored_tx = fill_request(env.provider(), &sponsored_request).await?;
+            let is_payment =
+                TempoTxEnvelope::AA(filled_tx.clone().into_signed(TempoSignature::default()))
+                    .is_payment_v3();
+            let fee_payer_access = u64::from(WARM_STORAGE_READ_COST)
+                + u64::from(env.hardfork().gas_cold_account_additional_cost(is_payment));
             assert_eq!(
                 sponsored_tx.gas_limit,
-                filled_tx.gas_limit + COLD_ACCOUNT_ACCESS_COST,
+                filled_tx.gas_limit + fee_payer_access,
                 "[{}] a sponsored fill should add one cold account access",
                 test_case.name
             );
             assert_eq!(
                 estimate_gas(env.provider(), &sponsored_request).await?,
-                estimate_gas(env.provider(), &request_context.request).await?
-                    + COLD_ACCOUNT_ACCESS_COST,
+                estimate_gas(env.provider(), &request_context.request).await? + fee_payer_access,
                 "[{}] a sponsored estimate should add one cold account access",
                 test_case.name
             );
