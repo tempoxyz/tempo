@@ -40,6 +40,8 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
         {
             let mut evm_config = self.clone();
             evm_config.parallel_state_provider = None;
+            let max_workers = std::thread::available_parallelism()
+                .map_or(8, |n| n.get().clamp(1, MAX_PARALLEL_VERIFY_WORKERS));
             Some(std::sync::Arc::new(ParallelVerifyCtx {
                 block_hash: block.hash(),
                 parent_hash: alloy_consensus::BlockHeader::parent_hash(block.header()),
@@ -47,7 +49,12 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
                 evm_config,
                 provider_fn,
                 read_cache: std::sync::Arc::new(VerifyReadCache::new()),
-                providers: std::sync::Mutex::new(Vec::new()),
+                providers: std::sync::Mutex::new(VerifyProviderPool {
+                    available: Vec::with_capacity(max_workers),
+                    created: 0,
+                    max_workers,
+                }),
+                provider_ready: std::sync::Condvar::new(),
             }))
         } else {
             None
@@ -78,21 +85,15 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
 
 const VERIFY_CACHE_SHARDS: usize = 64;
 
+type VerifyAccountShard =
+    std::sync::RwLock<alloy_primitives::map::AddressMap<Option<reth_evm::cached::AccountInfo>>>;
+type VerifyStorageShard = std::sync::RwLock<
+    alloy_primitives::map::HashMap<(Address, alloy_primitives::U256), alloy_primitives::U256>,
+>;
+
 struct VerifyReadCache {
-    accounts: Box<
-        [std::sync::RwLock<
-            alloy_primitives::map::AddressMap<Option<reth_evm::cached::AccountInfo>>,
-        >],
-    >,
-    storage: Box<
-        [std::sync::RwLock<
-            alloy_primitives::map::HashMap<
-                (Address, alloy_primitives::U256),
-                alloy_primitives::U256,
-            >,
-        >],
-    >,
-    contracts: std::sync::RwLock<alloy_primitives::map::B256Map<reth_evm::cached::Bytecode>>,
+    accounts: Box<[VerifyAccountShard]>,
+    storage: Box<[VerifyStorageShard]>,
 }
 
 impl VerifyReadCache {
@@ -106,7 +107,6 @@ impl VerifyReadCache {
                 .map(|_| std::sync::RwLock::new(Default::default()))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
-            contracts: std::sync::RwLock::new(Default::default()),
         }
     }
 
@@ -179,33 +179,29 @@ impl reth_evm::Database for BorrowedVerifyDb {
         &mut self,
         code_hash: &alloy_primitives::B256,
     ) -> Result<reth_evm::cached::Bytecode, Self::Error> {
-        let mut borrowed = self.slot.borrow_mut();
-        let BorrowedVerifySlot { cache, db } = &mut *borrowed;
-        let cache = cache.as_ref().ok_or_else(|| {
-            reth_storage_api::errors::ProviderError::other(std::io::Error::other(
-                "verify cache detached",
-            ))
-        })?;
-        if let Some(code) = cache
-            .contracts
+        static GLOBAL_VERIFY_CONTRACTS: std::sync::LazyLock<
+            std::sync::RwLock<alloy_primitives::map::B256Map<reth_evm::cached::Bytecode>>,
+        > = std::sync::LazyLock::new(|| std::sync::RwLock::new(Default::default()));
+        if let Some(code) = GLOBAL_VERIFY_CONTRACTS
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(code_hash)
         {
             return Ok(code.clone());
         }
-        let db = db.as_mut().ok_or_else(|| {
+        let mut borrowed = self.slot.borrow_mut();
+        let db = borrowed.db.as_mut().ok_or_else(|| {
             reth_storage_api::errors::ProviderError::other(std::io::Error::other(
                 "verify db detached",
             ))
         })?;
         let code = db.get_code_by_hash(code_hash)?;
-        cache
-            .contracts
+        let mut guard = GLOBAL_VERIFY_CONTRACTS
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(*code_hash)
-            .or_insert_with(|| code.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() < 16_384 {
+            guard.entry(*code_hash).or_insert_with(|| code.clone());
+        }
         Ok(code)
     }
 
@@ -257,6 +253,14 @@ impl reth_evm::Database for BorrowedVerifyDb {
     }
 }
 
+const MAX_PARALLEL_VERIFY_WORKERS: usize = 12;
+
+struct VerifyProviderPool {
+    available: Vec<VerifyStateDb>,
+    created: usize,
+    max_workers: usize,
+}
+
 struct ParallelVerifyCtx {
     block_hash: alloy_primitives::B256,
     parent_hash: alloy_primitives::B256,
@@ -264,8 +268,45 @@ struct ParallelVerifyCtx {
     evm_config: TempoEvmConfig,
     provider_fn: crate::ParentStateProviderFn,
     read_cache: std::sync::Arc<VerifyReadCache>,
-    /// Block-scoped pool of parent state providers; drops automatically with `ParallelVerifyCtx`.
-    providers: std::sync::Mutex<Vec<VerifyStateDb>>,
+    /// Block-scoped bounded pool of parent state providers; drops automatically with `ParallelVerifyCtx`.
+    providers: std::sync::Mutex<VerifyProviderPool>,
+    provider_ready: std::sync::Condvar,
+}
+
+impl ParallelVerifyCtx {
+    fn acquire_provider(&self) -> Option<VerifyStateDb> {
+        let mut guard = self
+            .providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(db) = guard.available.pop() {
+                return Some(db);
+            }
+            if guard.created < guard.max_workers {
+                guard.created += 1;
+                drop(guard);
+                match (self.provider_fn)(self.parent_hash) {
+                    Some(provider) => {
+                        return Some(reth_evm::database::StateProviderDatabase::new(provider));
+                    }
+                    None => {
+                        let mut guard = self
+                            .providers
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.created = guard.created.saturating_sub(1);
+                        self.provider_ready.notify_one();
+                        return None;
+                    }
+                }
+            }
+            guard = self
+                .provider_ready
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
 }
 
 struct WorkerVerifyEvm {
@@ -289,11 +330,13 @@ impl Drop for DetachVerifyDbGuard<'_> {
         let mut borrowed = self.db_slot.borrow_mut();
         borrowed.cache = None;
         if let Some(db) = borrowed.db.take() {
-            self.ctx
+            let mut guard = self
+                .ctx
                 .providers
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(db);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.available.push(db);
+            self.ctx.provider_ready.notify_one();
         }
     }
 }
@@ -324,19 +367,21 @@ fn speculative_replay_for_tx(
     if !is_parallel_verify_candidate(tx, spec) {
         return None;
     }
-    let db = ctx
-        .providers
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .pop()
-        .or_else(|| {
-            let provider = (ctx.provider_fn)(ctx.parent_hash)?;
-            Some(reth_evm::database::StateProviderDatabase::new(provider))
-        })?;
+    let db = ctx.acquire_provider()?;
     VERIFY_WORKER_EVM.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let needs_init = !matches!(&*slot, Some(worker) if worker.block_hash == ctx.block_hash);
-        if needs_init {
+        let needs_rebuild = match slot.as_mut() {
+            Some(worker) if worker.block_hash == ctx.block_hash => false,
+            Some(worker) if worker.evm.config_spec_id() == ctx.evm_env.spec => {
+                let reset =
+                    crate::reset_worker_evm_within_spec(&mut worker.evm, ctx.evm_env.clone());
+                debug_assert!(reset);
+                worker.block_hash = ctx.block_hash;
+                false
+            }
+            _ => true,
+        };
+        if needs_rebuild {
             let db_slot = std::rc::Rc::new(core::cell::RefCell::new(BorrowedVerifySlot::default()));
             let mut evm = ctx.evm_config.evm_with_database(
                 BorrowedVerifyDb {

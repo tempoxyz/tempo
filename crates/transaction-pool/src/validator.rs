@@ -112,6 +112,21 @@ const EXPIRING_NONCE_GAS: u64 = 2 * COLD_SLOAD_COST as u64 + 100 + 3 * WARM_SSTO
 const MAX_POOLED_STATE_PROVIDERS: usize = 16;
 /// Maximum age of a pooled tip state provider before its read transaction is dropped.
 const MAX_POOLED_PROVIDER_AGE: Duration = Duration::from_secs(2);
+const MAX_TXPOOL_VALIDATION_WORKERS: usize = 8;
+
+fn txpool_validation_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get().clamp(1, MAX_TXPOOL_VALIDATION_WORKERS));
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|idx| format!("txpool-val-{idx}"))
+            .build()
+            .expect("failed to build txpool validation rayon pool")
+    })
+}
+
 /// Minimum batch size to fan validation out across rayon worker threads.
 const PARALLEL_VALIDATION_MIN_BATCH: usize = 1024;
 /// Chunk size for parallel validation batches so epoch advances are observed promptly.
@@ -451,8 +466,9 @@ where
                 }
                 let evm_env = self.validation_evm_env();
                 let chunk_items = core::mem::take(&mut chunk);
+                let pool = txpool_validation_pool();
                 let subchunk_size =
-                    (chunk_items.len() / rayon::current_num_threads().max(1)).clamp(16, 128);
+                    (chunk_items.len() / pool.current_num_threads().max(1)).clamp(16, 128);
                 let mut buckets: Vec<Vec<(TTag, TransactionOrigin, TempoPooledTransaction)>> =
                     Vec::with_capacity(chunk_items.len().div_ceil(subchunk_size));
                 let mut it = chunk_items.into_iter();
@@ -465,10 +481,12 @@ where
                 }
                 let results: Vec<
                     Vec<(TTag, TransactionValidationOutcome<TempoPooledTransaction>)>,
-                > = buckets
-                    .into_par_iter()
-                    .map(|sub| self.validate_subchunk(admission_epoch, &evm_env, sub))
-                    .collect();
+                > = pool.install(|| {
+                    buckets
+                        .into_par_iter()
+                        .map(|sub| self.validate_subchunk(admission_epoch, &evm_env, sub))
+                        .collect()
+                });
                 for sub_results in results {
                     for (tag, outcome) in sub_results {
                         on_outcome(tag, admission_epoch, outcome);
@@ -1093,8 +1111,7 @@ where
         if spec.is_t14()
             && fee_token_addr.is_tip20()
             && !cached_state.has_fast_fee_token_entry(&fee_token_addr)
-        {
-            if let Ok(eligible) = evm.overlay_db_mut().with_read_only_storage_ctx(
+            && let Ok(eligible) = evm.overlay_db_mut().with_read_only_storage_ctx(
                 spec,
                 StorageActions::disabled(),
                 || {
@@ -1103,9 +1120,9 @@ where
                         !token.paused()? && token.transfer_policy_id()? == ALLOW_ALL_POLICY_ID,
                     )
                 },
-            ) {
-                cached_state.record_fast_fee_token(fee_token_addr, eligible);
-            }
+            )
+        {
+            cached_state.record_fast_fee_token(fee_token_addr, eligible);
         }
 
         // Cache the resolved fee token from EVM validation for pool maintenance.
@@ -1398,7 +1415,8 @@ where
 /// expected by the inner ETH transaction validator.
 /// Minimal [`AccountReader`]/[`BytecodeReader`] for the fast validation path where the
 /// sender account has already been loaded and confirmed to have empty bytecode.
-struct StateProviderPool(Mutex<(u64, B256, Vec<(Instant, StateProviderBox)>)>);
+type StateProviderPoolInner = (u64, B256, Vec<(Instant, StateProviderBox)>);
+struct StateProviderPool(Mutex<StateProviderPoolInner>);
 
 impl StateProviderPool {
     fn new(tip: B256) -> Self {
