@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn writes_are_traced_to_their_fields_and_stray_ones_or_stray_bits_break_the_layout() {
-        let (token, fees) = (
+        let (token, manager) = (
             TIP20Token::from_address_unchecked(TOKEN),
             TipFeeManager::new(),
         );
@@ -280,7 +280,7 @@ mod tests {
             (
                 HOLDER.mapping_slot(token.balances.slot()),
                 Address::ZERO.mapping_slot(HOLDER.mapping_slot(token.allowances.slot())),
-                HOLDER.mapping_slot(fees.validator_tokens.slot()),
+                HOLDER.mapping_slot(manager.validator_tokens.slot()),
             )
         });
         let keys = keys.into_inner();
@@ -288,7 +288,7 @@ mod tests {
         // `paused` is the only field of its slot, and a validator's token an address.
         let paused = change(token.paused.slot(), 0, 0x101);
         let validator = SlotChange {
-            address: fees.validator_tokens.address(),
+            address: manager.validator_tokens.address(),
             after: U256::ONE << 160 | U256::from_be_bytes(HOLDER.into_word().0),
             ..change(validator, 0, 0)
         };
@@ -317,7 +317,7 @@ mod tests {
         );
         assert_eq!(
             diff.contracts().collect::<Vec<_>>(),
-            [TOKEN, fees.validator_tokens.address()]
+            [TOKEN, manager.validator_tokens.address()]
         );
         let violations: Vec<_> = diff
             .check()
@@ -355,7 +355,7 @@ mod tests {
             })
         );
         assert_eq!(
-            fees.validator_tokens.changed(&diff),
+            manager.validator_tokens.changed(&diff),
             [(
                 HOLDER,
                 Change {
