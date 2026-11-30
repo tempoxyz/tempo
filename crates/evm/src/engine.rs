@@ -5,8 +5,8 @@ use alloy_consensus::{
 };
 use alloy_primitives::Address;
 use reth_evm::{
-    ConfigureEngineEvm, ConfigureEvm, EvmEnvFor, ExecutableTxIterator, ExecutableTxParts,
-    ExecutionCtxFor, RecoveredTx, SenderRecoveryCache,
+    BlockExecutorFactory, ConfigureEngineEvm, ConfigureEvm, EvmEnvFor, ExecutableTxIterator,
+    ExecutableTxParts, ExecutionCtxFor, RecoveredTx, SenderRecoveryCache,
 };
 use reth_primitives_traits::{SealedOrRecoveredBlock, SignedTransaction};
 use tempo_payload_types::TempoExecutionData;
@@ -34,6 +34,23 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
     ) -> Result<impl ExecutableTxIterator<Self>, Self::Error> {
         let block = payload.block.clone();
         let sender_recovery_cache = self.sender_recovery_cache.clone();
+        let parallel_ctx = if block.body().transactions.len() >= 32
+            && let Some(provider_fn) = self.parallel_state_provider.clone()
+            && let Ok(evm_env) = self.evm_env(block.header())
+        {
+            let mut evm_config = self.clone();
+            evm_config.parallel_state_provider = None;
+            Some(std::sync::Arc::new(ParallelVerifyCtx {
+                block_hash: block.hash(),
+                parent_hash: alloy_consensus::BlockHeader::parent_hash(block.header()),
+                evm_env,
+                evm_config,
+                provider_fn,
+                read_cache: std::sync::Arc::new(VerifyReadCache::new()),
+            }))
+        } else {
+            None
+        };
         let mut transactions = Vec::with_capacity(block.body().transactions.len());
         let mut expiring_nonce_idx = 0;
 
@@ -52,20 +69,206 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
                 index,
                 expiring_nonce_idx,
                 sender_recovery_cache.as_ref(),
+                parallel_ctx.clone(),
             )
         }))
     }
 }
 
-/// A [`reth_evm::execute::ExecutableTxFor`] implementation that contains a pointer to the
-/// block and the transaction index, allowing to prepare a [`TempoTxEnv`] without having to
-/// clone block or transaction.
+const VERIFY_CACHE_SHARDS: usize = 64;
+
+struct VerifyReadCache {
+    accounts: Box<
+        [std::sync::RwLock<
+            alloy_primitives::map::AddressMap<Option<reth_evm::cached::AccountInfo>>,
+        >],
+    >,
+    storage: Box<
+        [std::sync::RwLock<
+            alloy_primitives::map::HashMap<
+                (Address, alloy_primitives::U256),
+                alloy_primitives::U256,
+            >,
+        >],
+    >,
+    contracts: std::sync::RwLock<alloy_primitives::map::B256Map<reth_evm::cached::Bytecode>>,
+}
+
+impl VerifyReadCache {
+    fn new() -> Self {
+        Self {
+            accounts: (0..VERIFY_CACHE_SHARDS)
+                .map(|_| std::sync::RwLock::new(Default::default()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            storage: (0..VERIFY_CACHE_SHARDS)
+                .map(|_| std::sync::RwLock::new(Default::default()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            contracts: std::sync::RwLock::new(Default::default()),
+        }
+    }
+
+    #[inline]
+    fn addr_shard(addr: &Address) -> usize {
+        (addr.as_slice()[19] as usize ^ ((addr.as_slice()[18] as usize) << 2))
+            & (VERIFY_CACHE_SHARDS - 1)
+    }
+
+    #[inline]
+    fn slot_shard(addr: &Address, slot: &alloy_primitives::U256) -> usize {
+        let limbs = slot.as_limbs();
+        ((limbs[0] as usize) ^ (addr.as_slice()[19] as usize)) & (VERIFY_CACHE_SHARDS - 1)
+    }
+}
+
+struct VerifyReadCacheDb<DB> {
+    cache: std::sync::Arc<VerifyReadCache>,
+    db: DB,
+}
+
+impl<DB: reth_evm::Database> reth_evm::Database for VerifyReadCacheDb<DB> {
+    type Error = DB::Error;
+
+    fn get_account(
+        &mut self,
+        address: &Address,
+    ) -> Result<Option<reth_evm::cached::AccountInfo>, Self::Error> {
+        let shard = VerifyReadCache::addr_shard(address);
+        if let Ok(guard) = self.cache.accounts[shard].read()
+            && let Some(acc) = guard.get(address)
+        {
+            return Ok(acc.clone());
+        }
+        let acc = self.db.get_account(address)?;
+        if let Ok(mut guard) = self.cache.accounts[shard].write() {
+            guard.entry(*address).or_insert_with(|| acc.clone());
+        }
+        Ok(acc)
+    }
+
+    fn get_code_by_hash(
+        &mut self,
+        code_hash: &alloy_primitives::B256,
+    ) -> Result<reth_evm::cached::Bytecode, Self::Error> {
+        if let Ok(guard) = self.cache.contracts.read()
+            && let Some(code) = guard.get(code_hash)
+        {
+            return Ok(code.clone());
+        }
+        let code = self.db.get_code_by_hash(code_hash)?;
+        if let Ok(mut guard) = self.cache.contracts.write() {
+            guard.entry(*code_hash).or_insert_with(|| code.clone());
+        }
+        Ok(code)
+    }
+
+    fn get_storage(
+        &mut self,
+        address: &Address,
+        index: &alloy_primitives::U256,
+    ) -> Result<alloy_primitives::U256, Self::Error> {
+        let shard = VerifyReadCache::slot_shard(address, index);
+        if let Ok(guard) = self.cache.storage[shard].read()
+            && let Some(&val) = guard.get(&(*address, *index))
+        {
+            return Ok(val);
+        }
+        let val = self.db.get_storage(address, index)?;
+        if let Ok(mut guard) = self.cache.storage[shard].write() {
+            guard.entry((*address, *index)).or_insert(val);
+        }
+        Ok(val)
+    }
+
+    fn get_block_hash(
+        &mut self,
+        number: &alloy_primitives::U256,
+    ) -> Result<alloy_primitives::B256, Self::Error> {
+        self.db.get_block_hash(number)
+    }
+}
+
+struct ParallelVerifyCtx {
+    block_hash: alloy_primitives::B256,
+    parent_hash: alloy_primitives::B256,
+    evm_env: crate::TempoEvmEnv,
+    evm_config: TempoEvmConfig,
+    provider_fn: crate::ParentStateProviderFn,
+    read_cache: std::sync::Arc<VerifyReadCache>,
+}
+
+thread_local! {
+    static VERIFY_WORKER_EVM: core::cell::RefCell<Option<(alloy_primitives::B256, crate::evm::TempoEvm<'static>)>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+fn is_parallel_verify_candidate(
+    tx: &TempoTxEnvelope,
+    spec: tempo_chainspec::hardfork::TempoHardfork,
+) -> bool {
+    if tx.is_system_tx() {
+        return false;
+    }
+    let is_payment = if spec.is_t15() {
+        tx.is_payment_v3()
+    } else {
+        tx.is_payment_v2()
+    };
+    is_payment && tx.nonce_key().is_some_and(|key| !key.is_zero())
+}
+
+fn speculative_replay_for_tx(
+    ctx: &ParallelVerifyCtx,
+    tx: &TempoTxEnvelope,
+    tx_env: &Recovered<TempoTxEnv>,
+) -> Option<crate::StorageActionReplay> {
+    let spec = ctx.evm_env.spec;
+    if !is_parallel_verify_candidate(tx, spec) {
+        return None;
+    }
+    VERIFY_WORKER_EVM.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let needs_init = !matches!(&*slot, Some((hash, _)) if *hash == ctx.block_hash);
+        if needs_init {
+            let state_provider = (ctx.provider_fn)(ctx.parent_hash)?;
+            let db = VerifyReadCacheDb {
+                cache: ctx.read_cache.clone(),
+                db: reth_evm::database::StateProviderDatabase::new(state_provider),
+            };
+            let mut evm = ctx.evm_config.evm_with_database(db, ctx.evm_env.clone());
+            ctx.evm_config.record_storage_actions(&mut evm);
+            *slot = Some((ctx.block_hash, evm));
+        }
+        let (_, evm) = slot.as_mut()?;
+        let executed = match evm.transact(tx_env).map(|e| e.detach()) {
+            Ok(executed) => executed,
+            Err(_) => {
+                evm.ext().actions.clear();
+                return None;
+            }
+        };
+        let actions = evm.ext().actions.take_replay()?;
+        let expiring_nonce = tx
+            .is_expiring_nonce()
+            .then(|| {
+                let aa = tx.as_aa()?;
+                let valid_before = aa.tx().valid_before?.get();
+                let hash = tx_env.unique_tx_identifier();
+                Some(crate::ExpiringNonceReplay { hash, valid_before })
+            })
+            .flatten();
+        crate::StorageActionReplay::new(executed, actions, expiring_nonce, spec).ok()
+    })
+}
+
 #[derive(Clone)]
 struct RecoveredInBlock {
     block: SealedOrRecoveredBlock<Block>,
     index: usize,
     sender: Address,
     expiring_nonce_idx: Option<usize>,
+    parallel_ctx: Option<std::sync::Arc<ParallelVerifyCtx>>,
 }
 
 impl RecoveredInBlock {
@@ -74,6 +277,7 @@ impl RecoveredInBlock {
         index: usize,
         expiring_nonce_idx: Option<usize>,
         sender_recovery_cache: Option<&SenderRecoveryCache>,
+        parallel_ctx: Option<std::sync::Arc<ParallelVerifyCtx>>,
     ) -> Result<Self, RecoveryError> {
         let recovered_sender = block
             .recovered_block()
@@ -84,12 +288,9 @@ impl RecoveredInBlock {
         } else if tx.is_system_tx() {
             tx.try_recover()?
         } else if let Some(cache) = sender_recovery_cache
-            // Recovering keychain and configurable account signatures caches the access key id and
-            // verified owner quorums on the transaction, which execution reuses. A sender cache hit
-            // would skip that and leave the work to serial execution.
-            && !tx.as_aa().is_some_and(|aa| {
-                aa.signature().is_keychain() || aa.has_configurable_approvals()
-            })
+            && !tx
+                .as_aa()
+                .is_some_and(|aa| aa.signature().is_keychain() || aa.has_configurable_approvals())
         {
             cache.recover(tx)?
         } else {
@@ -100,6 +301,7 @@ impl RecoveredInBlock {
             index,
             sender,
             expiring_nonce_idx,
+            parallel_ctx,
         })
     }
 }
@@ -117,15 +319,21 @@ impl RecoveredTx<TempoTxEnvelope> for RecoveredInBlock {
 impl ExecutableTxParts<Recovered<TempoTxEnv>, TempoTxEnvelope> for RecoveredInBlock {
     type Recovered = Self;
 
-    fn into_parts(self) -> (Recovered<TempoTxEnv>, Self::Recovered) {
+    fn into_parts(mut self) -> (Recovered<TempoTxEnv>, Self::Recovered) {
         let signer = *self.signer();
-        // Populate the original envelope's lazy hash before cloning it into the EVM transaction
-        // environment so both copies carry the cached value.
         let _ = self.tx().tx_hash();
         let recovered = Recovered::new_unchecked(self.tx().clone(), signer);
         let mut tx_env = TempoTxEnv::from(recovered);
         tx_env.set_expiring_nonce_idx(self.expiring_nonce_idx);
-        (Recovered::new_unchecked(tx_env, signer), self)
+        let parallel_ctx = self.parallel_ctx.take();
+        let mut recovered_env = Recovered::new_unchecked(tx_env, signer);
+        if self.index >= 16
+            && let Some(ctx) = parallel_ctx.as_deref()
+            && let Some(replay) = speculative_replay_for_tx(ctx, self.tx(), &recovered_env)
+        {
+            recovered_env.inner_mut().set_parallel_replay(replay);
+        }
+        (recovered_env, self)
     }
 }
 
@@ -361,7 +569,7 @@ mod tests {
         let block: SealedOrRecoveredBlock<Block> =
             create_test_block(vec![keychain_tx, configurable_tx, legacy_tx]).into();
         let sender = |index| {
-            RecoveredInBlock::new(block.clone(), index, None, Some(&cache))
+            RecoveredInBlock::new(block.clone(), index, None, Some(&cache), None)
                 .unwrap()
                 .sender
         };

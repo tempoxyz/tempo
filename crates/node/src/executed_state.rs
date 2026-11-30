@@ -7,7 +7,8 @@ use eyre::{OptionExt as _, WrapErr as _};
 use reth_node_api::{AddOnsContext, FullNodeComponents, PrimitivesTy, TreeConfig};
 use reth_node_builder::rpc::{BasicEngineValidatorBuilder, EngineValidatorBuilder};
 use reth_storage_api::{
-    AccountReader as _, DatabaseProviderROFactory, StateProvider, StateProviderBox,
+    AccountReader as _, DatabaseProviderROFactory, EvmStateProviderBox, StateProvider,
+    StateProviderBox,
 };
 use reth_storage_overlay::{OverlayManager, OverlayStateProviderFactory};
 use tempo_primitives::TempoPrimitives;
@@ -28,9 +29,18 @@ use crate::{TempoNode, engine::EagerHeaderValidatorBuilder, node::TempoEngineVal
 /// reth creates the overlay when it launches the engine, and gives it only to
 /// the engine validator builder. [`TempoEngineTreeValidatorBuilder`] puts it
 /// into this handle. Until then, the handle is empty and all reads fail.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ExecutedState {
     overlay_manager: Arc<RwLock<Option<OverlayManager<TempoPrimitives>>>>,
+    state_provider_fn: Arc<RwLock<Option<tempo_evm::ParentStateProviderFn>>>,
+}
+
+impl core::fmt::Debug for ExecutedState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExecutedState")
+            .field("launched", &self.is_launched())
+            .finish()
+    }
 }
 
 impl ExecutedState {
@@ -76,11 +86,31 @@ impl ExecutedState {
         Ok(Box::new(state))
     }
 
-    fn set(&self, overlay_manager: OverlayManager<TempoPrimitives>) {
+    fn set(
+        &self,
+        overlay_manager: OverlayManager<TempoPrimitives>,
+        state_provider_fn: tempo_evm::ParentStateProviderFn,
+    ) {
         *self
             .overlay_manager
             .write()
             .expect("the lock is never held across a panic") = Some(overlay_manager);
+        *self
+            .state_provider_fn
+            .write()
+            .expect("the lock is never held across a panic") = Some(state_provider_fn);
+    }
+
+    /// Returns a lazy state provider callback using the engine overlay once launched.
+    pub fn parent_state_provider_fn(&self) -> tempo_evm::ParentStateProviderFn {
+        let slot = self.state_provider_fn.clone();
+        Arc::new(move |parent_hash| {
+            let f = slot
+                .read()
+                .expect("the lock is never held across a panic")
+                .clone()?;
+            f(parent_hash)
+        })
     }
 }
 
@@ -106,6 +136,8 @@ impl TempoEngineTreeValidatorBuilder {
 impl<Node> EngineValidatorBuilder<Node> for TempoEngineTreeValidatorBuilder
 where
     Node: FullNodeComponents<Types = TempoNode>,
+    OverlayStateProviderFactory<Node::Provider, TempoPrimitives>:
+        DatabaseProviderROFactory<Provider: StateProvider + Send + 'static>,
     EagerHeaderValidatorBuilder<BasicEngineValidatorBuilder<TempoEngineValidatorBuilder>>:
         EngineValidatorBuilder<Node>,
 {
@@ -119,7 +151,18 @@ where
         tree_config: TreeConfig,
         overlay_manager: OverlayManager<PrimitivesTy<Node::Types>>,
     ) -> eyre::Result<Self::EngineValidator> {
-        self.executed_state.set(overlay_manager.clone());
+        let provider = ctx.node.provider().clone();
+        let om = overlay_manager.clone();
+        let state_fn: tempo_evm::ParentStateProviderFn = Arc::new(move |parent_hash| {
+            OverlayStateProviderFactory::new(provider.clone(), om.overlay_builder(parent_hash))
+                .database_provider_ro()
+                .ok()
+                .map(|p| {
+                    Box::new((Box::new(p) as StateProviderBox).into_evm_state_provider())
+                        as EvmStateProviderBox
+                })
+        });
+        self.executed_state.set(overlay_manager.clone(), state_fn);
         self.inner
             .build_tree_validator(ctx, tree_config, overlay_manager)
             .await
