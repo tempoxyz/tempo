@@ -35,7 +35,8 @@ pub use checks::{
 pub use exit::Exit;
 
 /// Checks the fee manager's books when the scope selects them, and probes the exits of the pools
-/// the step changed or whose LP its events name, but none for a state checked on its own.
+/// the step changed or whose LP its events name. A state checked on its own has no step, so a
+/// defect in `burn` can't discredit a pre-state under judgment.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let fee_manager = TIP_FEE_MANAGER_ADDRESS;
     if !(scope.selected)(&fee_manager) {
@@ -62,12 +63,6 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         holders: scope.holders,
     };
     let books = reader.check::<Books>(at, fee_manager, VIEW);
-
-    // A state checked on its own is a pre-state under judgment, which a defect in `burn` must not
-    // discredit.
-    if scope.effects.is_none() {
-        return;
-    }
     let named = scope
         .logs()
         .iter()

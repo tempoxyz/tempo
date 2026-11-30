@@ -387,8 +387,10 @@ fn the_dev_genesis_holds_every_invariant_at_every_hardfork() {
             check_genesis(&Tempo, &ChainSpecInput::default(), context(hardfork, 0)).unwrap();
         assert_eq!(report.violations, [], "{hardfork:?}");
         // Every contract is checked, not only those a step changed.
-        let counts = report.counts["TEMPO-TIP20-SUPPLY-CAP"];
-        assert_eq!((counts.armed, counts.fired), (tokens, 0), "{hardfork:?}");
+        assert_eq!(
+            report.counts["TEMPO-TIP20-SUPPLY-CAP"].armed, tokens,
+            "{hardfork:?}"
+        );
     }
 }
 

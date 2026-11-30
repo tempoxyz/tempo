@@ -185,10 +185,9 @@ fn the_zone_genesis_holds_every_invariant_at_every_zone_hardfork() {
         let report = check_genesis(&Zone::new(l1(true)), &chain(fork), context(fork, 0)).unwrap();
         assert_eq!(report.violations, [], "{fork:?}");
         // Every token is checked, not only those a step changed.
-        let counts = report.counts["TEMPO-TIP20-SUPPLY-CAP"];
         assert!(
-            counts.armed > 0 && counts.fired == 0,
-            "{fork:?}: {counts:?}"
+            report.counts["TEMPO-TIP20-SUPPLY-CAP"].armed > 0,
+            "{fork:?}"
         );
     }
 }

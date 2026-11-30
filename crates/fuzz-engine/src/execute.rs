@@ -99,28 +99,24 @@ pub fn run<E: Engine>(
     }
 }
 
-/// The protocol invariants `engine`'s genesis breaks in an empty block at `context` on `chain`,
-/// checked over every account the genesis holds, and how many subjects each check judged.
-///
-/// Steps check only the contracts they change, so the checks of an input on a
-/// [`PreState::Genesis`] are sound only if the genesis itself holds every invariant, at every
-/// hardfork the engine supports. Errors when [`run`] would reject the chain or the block.
+/// The invariants `engine`'s genesis breaks in an empty block at `context` on `chain`, checked over
+/// every account it holds, with each check's counts. Steps check only what they change, so checks
+/// on a [`PreState::Genesis`] rely on this finding none. Errors when [`run`] would reject the input.
 pub fn check_genesis<E: Engine>(
     engine: &E,
     chain: &ChainSpecInput,
     context: BlockContextInput,
 ) -> Result<Report, Rejection> {
-    let block = TempoBlock {
-        header: BlockHeaderInput::Context(context),
-        txs: Vec::new(),
-        senders: Vec::new(),
-    };
     let (chain, blocks, db) = prepare(
         engine,
         HarnessInputKind::Blockchain,
         chain,
         &PreState::Genesis(StateInput::default()),
-        std::slice::from_ref(&block),
+        &[TempoBlock {
+            header: BlockHeaderInput::Context(context),
+            txs: Vec::new(),
+            senders: Vec::new(),
+        }],
     )?;
     let env = chain
         .evm_config

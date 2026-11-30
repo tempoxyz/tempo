@@ -195,11 +195,9 @@ pub(crate) fn catalog<E: Engine>() -> Vec<InvariantInfo> {
 /// and adds how many subjects each judged, was armed for and found broken to `report`; `holders`
 /// are read as balance holders too, but never checked as contracts. `env` is the block's
 /// environment, which the views run in. Only contracts for which `selected` holds are checked, and
-/// with `effects`, of those only the ones the step changed or named in its logs, as no other
-/// contract's invariants can have broken: the state the input starts from is taken to hold them,
-/// as an engine's genesis does ([`crate::check_genesis`]), and a pre-state found to break one is
-/// reported as broken instead (`broken_start`). With a transaction's `effects`, a model's step
-/// checks also run on it before the step against it after. Views are answered from `view_cache`,
+/// with `effects`, only those the step changed or named in its logs: the input's starting state is
+/// taken to hold every invariant ([`crate::check_genesis`], `broken_start`). With a transaction's
+/// `effects`, a model's step checks also run on it before the step against it after. Views are answered from `view_cache`,
 /// the calls the block's earlier steps made that this step left as they were.
 /// Only the protocol contracts `engine`'s chain runs are checked, and views run as it calls them.
 #[expect(clippy::too_many_arguments)]
@@ -225,10 +223,11 @@ pub(crate) fn check<E: Engine>(
         model::logged_addresses(effects.iter().flat_map(|effects| &effects.logs)).collect();
     // A contract's books include its balances in tokens, which a step changes in the tokens'
     // storage and names in their logs.
-    let changed = effects.as_ref().map(|effects| effects.net);
     let selected = |contract: &Address| {
         selected(contract)
-            && changed.is_none_or(|net| net.contains(contract) || logged.contains(contract))
+            && effects
+                .as_ref()
+                .is_none_or(|effects| effects.net.contains(contract) || logged.contains(contract))
     };
     // The fee AMM's and DEX's models apply only on a chain that runs them.
     let runs = |contract: &Address| {
