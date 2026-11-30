@@ -10,8 +10,7 @@ use evm2::{
     evm::{AccountInfo, CacheDB, DynDatabase, PendingState},
 };
 use reth_evm::{
-    BlockExecutionError, BlockExecutor, ExecutorTx, InternalBlockExecutionError, RecoveredTx,
-    execute::map_database_error,
+    BlockExecutionError, BlockExecutor, InternalBlockExecutionError, execute::map_database_error,
 };
 use tempo_precompiles::{
     NONCE_PRECOMPILE_ADDRESS,
@@ -23,19 +22,6 @@ use tempo_precompiles::{
 use tempo_primitives::account::encode_config_commitment;
 
 impl TempoBlockExecutor<'_> {
-    /// Commits a precomputed transaction by replaying recorded storage actions.
-    ///
-    /// `result_closure` observes the synthesized result before the replayed state is committed.
-    pub fn execute_transaction_with_actions(
-        &mut self,
-        tx: impl ExecutorTx<Self>,
-        replay: StorageActionReplay,
-        result_closure: impl FnOnce(&TempoTxResult),
-    ) -> Result<(), BlockExecutionError> {
-        let (_, recovered) = tx.into_parts();
-        self.execute_recovered_with_actions(recovered.tx(), replay, result_closure)
-    }
-
     /// Commits a precomputed transaction without constructing or cloning a [`crate::TempoTxEnv`].
     pub fn execute_recovered_with_actions(
         &mut self,
@@ -109,10 +95,10 @@ impl TempoBlockExecutor<'_> {
         {
             let cache = &self.inner.evm().overlay_db().cache.accounts;
             for read in accounts {
-                if let Some(cached) = cache.get(&read.address) {
-                    if AccountRead::new(read.address, cached.as_ref(), spec)? != *read {
-                        return Err(StorageActionReplayError::ActionConflict.into());
-                    }
+                if let Some(cached) = cache.get(&read.address)
+                    && AccountRead::new(read.address, cached.as_ref(), spec)? != *read
+                {
+                    return Err(StorageActionReplayError::ActionConflict.into());
                 }
             }
         }
@@ -156,6 +142,9 @@ impl TempoBlockExecutor<'_> {
                     let current =
                         self.replay_state
                             .sload_current_or(db, address, key, sload_value)?;
+                    if current.is_zero() && !sload_value.is_zero() {
+                        return Err(StorageActionReplayError::ActionConflict.into());
+                    }
                     let value = current
                         .checked_add(delta)
                         .ok_or(StorageActionReplayError::Overflow)?;
@@ -168,6 +157,9 @@ impl TempoBlockExecutor<'_> {
                     let value = current
                         .checked_sub(delta)
                         .ok_or(StorageActionReplayError::Underflow)?;
+                    if value.is_zero() && !sload_value.saturating_sub(delta).is_zero() {
+                        return Err(StorageActionReplayError::ActionConflict.into());
+                    }
                     self.replay_state.sstore(address, key, value)?;
                 }
                 StorageAction::FeeAmmSwap(key, sload_value, amount_in) => {
@@ -300,9 +292,7 @@ impl TempoBlockExecutor<'_> {
         let now = U256::from(block_timestamp);
         let ptr = self.replay_state.expiring_nonce.ring_ptr(db)?;
 
-        let seen_slot = expiring_nonce
-            .seen_slot
-            .unwrap_or_else(|| nonce_manager.expiring_nonce_seen[expiring_nonce.hash].slot());
+        let seen_slot = expiring_nonce.seen_slot;
         let seen_expiry = db
             .get_storage(&NONCE_PRECOMPILE_ADDRESS, &seen_slot)
             .map_err(map_database_error)?;
@@ -455,10 +445,12 @@ impl AccountRead {
 /// Replay data for expiring nonce transactions.
 #[derive(Debug, Clone, Copy)]
 pub struct ExpiringNonceReplay {
+    /// Expiring-nonce replay hash.
     pub hash: B256,
+    /// Transaction `valid_before` timestamp.
     pub valid_before: u64,
-    /// Precomputed `NonceManager::expiring_nonce_seen[hash].slot()` (computed on prewarm worker).
-    pub seen_slot: Option<U256>,
+    /// Precomputed `NonceManager::expiring_nonce_seen[hash].slot()`.
+    pub seen_slot: U256,
 }
 
 impl ExpiringNonceReplay {
@@ -468,7 +460,7 @@ impl ExpiringNonceReplay {
         Self {
             hash,
             valid_before,
-            seen_slot: Some(seen_slot),
+            seen_slot,
         }
     }
 }
@@ -819,11 +811,7 @@ mod tests {
                 actions: vec![StorageAction::ConfigCommitment(sender, recorded, recorded)],
                 expiring_nonce: None,
             };
-            let result = executor.execute_transaction_with_actions(
-                tx.clone().with_signer(sender),
-                replay,
-                |_| {},
-            );
+            let result = executor.execute_recovered_with_actions(&tx, replay, |_| {});
             let reason = result
                 .as_ref()
                 .err()
@@ -904,7 +892,7 @@ mod tests {
             expiring_nonce: None,
         };
         executor
-            .execute_transaction_with_actions(tx.with_signer(sender), replay, |_| {})
+            .execute_recovered_with_actions(&tx, replay, |_| {})
             .unwrap();
         let info = executor
             .evm_mut()
@@ -955,7 +943,7 @@ mod tests {
         };
 
         let err = executor
-            .execute_transaction_with_actions(tx.with_signer(sender), replay, |_| {})
+            .execute_recovered_with_actions(&tx, replay, |_| {})
             .unwrap_err();
         assert_eq!(err.to_string(), "transaction exceeds its gas lane");
         assert_eq!(executor.replay_state.expiring_nonce.pending_ring_ptr, None);
