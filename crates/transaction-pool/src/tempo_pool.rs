@@ -951,48 +951,211 @@ where
                 break;
             }
 
-            // Insert each transaction as soon as it is validated, so an epoch has to last
-            // through one validation, not the batch's.
-            while let Some((index, validated_in, outcome)) = validated.recv().await {
-                // An advance takes the write lock before the pool is repaired, so either this
-                // sees the advance or the repair sees what is inserted under this guard.
-                let epoch = validator.validator().admission_epoch.read();
-                results[index] = match outcome {
-                    TransactionValidationOutcome::Valid { transaction, .. }
-                        if validated_in != *epoch =>
-                    {
-                        let transaction = transaction.transaction();
-                        pending.push((index, origins[index], transaction.with_discarded_caches()));
-                        // Stands if this was the last attempt.
-                        Err(PoolError::other(
-                            *transaction.hash(),
-                            TempoPoolTransactionError::StateChangedDuringValidation,
-                        ))
+            // Drain validated transactions in ready chunks so batch admissions (gossip /
+            // payload-bench) acquire `admission_epoch` and `aa_2d_pool` once per chunk.
+            let mut ready = Vec::new();
+            while let Some(first) = validated.recv().await {
+                ready.clear();
+                ready.push(first);
+                while ready.len() < 256 {
+                    match validated.try_recv() {
+                        Ok(item) => ready.push(item),
+                        Err(_) => break,
                     }
-                    // Routed by the tip at insert time: the validator moves the tip before it
-                    // advances the epoch, so a transaction due by the epoch it was validated in
-                    // enters the live pool rather than waiting a block in the delayed one.
-                    TransactionValidationOutcome::Valid {
-                        transaction,
-                        propagate,
-                        authorities,
-                        ..
-                    } if delayed_pool::should_delay(
-                        transaction.transaction(),
-                        self.tip_timestamp(),
-                    ) =>
-                    {
-                        self.add_delayed_transaction(
-                            origins[index],
-                            transaction.into_transaction(),
+                }
+
+                if ready.len() == 1
+                    && let Some((index, validated_in, outcome)) = ready.pop()
+                {
+                    let epoch = validator.validator().admission_epoch.read();
+                    results[index] = match outcome {
+                        TransactionValidationOutcome::Valid { transaction, .. }
+                            if validated_in != *epoch =>
+                        {
+                            let transaction = transaction.transaction();
+                            pending.push((
+                                index,
+                                origins[index],
+                                transaction.with_discarded_caches(),
+                            ));
+                            Err(PoolError::other(
+                                *transaction.hash(),
+                                TempoPoolTransactionError::StateChangedDuringValidation,
+                            ))
+                        }
+                        TransactionValidationOutcome::Valid {
+                            transaction,
                             propagate,
                             authorities,
-                        )
+                            ..
+                        } if delayed_pool::should_delay(
+                            transaction.transaction(),
+                            self.tip_timestamp(),
+                        ) =>
+                        {
+                            self.add_delayed_transaction(
+                                origins[index],
+                                transaction.into_transaction(),
+                                propagate,
+                                authorities,
+                            )
+                        }
+                        outcome => self.add_validated_transaction(origins[index], outcome),
+                    };
+                    continue;
+                }
+
+                // Batch path: acquire admission_epoch + aa_2d_pool write lock once for all
+                // valid non-delayed same-epoch transactions in this chunk.
+                let epoch = validator.validator().admission_epoch.read();
+                let current_epoch = *epoch;
+                let tip_ts = self.tip_timestamp();
+                let hardfork = validator.validator().active_hardfork();
+                let now = Instant::now();
+                let mut to_insert = Vec::with_capacity(ready.len());
+                let mut fallbacks = Vec::new();
+                let delayed_guard = self.delayed_pool.read();
+                let delayed_non_empty = delayed_guard.len() > 0;
+                for (index, validated_in, outcome) in ready.drain(..) {
+                    match outcome {
+                        TransactionValidationOutcome::Valid { transaction, .. }
+                            if validated_in != current_epoch =>
+                        {
+                            let transaction = transaction.transaction();
+                            pending.push((
+                                index,
+                                origins[index],
+                                transaction.with_discarded_caches(),
+                            ));
+                            results[index] = Err(PoolError::other(
+                                *transaction.hash(),
+                                TempoPoolTransactionError::StateChangedDuringValidation,
+                            ));
+                        }
+                        TransactionValidationOutcome::Valid {
+                            transaction,
+                            propagate,
+                            authorities,
+                            ..
+                        } if delayed_pool::should_delay(transaction.transaction(), tip_ts) => {
+                            fallbacks.push((
+                                index,
+                                true,
+                                TransactionValidationOutcome::Valid {
+                                    balance: U256::ZERO,
+                                    state_nonce: 0,
+                                    bytecode_hash: None,
+                                    transaction,
+                                    propagate,
+                                    authorities,
+                                },
+                            ));
+                        }
+                        TransactionValidationOutcome::Valid {
+                            state_nonce,
+                            transaction,
+                            propagate,
+                            authorities,
+                            ..
+                        } => {
+                            let hash = *transaction.transaction().hash();
+                            if delayed_non_empty && delayed_guard.contains(&hash) {
+                                results[index] =
+                                    Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
+                                continue;
+                            }
+                            let transaction = transaction.into_transaction();
+                            let sender_id =
+                                self.reth_pool.inner().get_sender_id(transaction.sender());
+                            let transaction_id = TransactionId::new(sender_id, transaction.nonce());
+                            let tx = Arc::new(ValidPoolTransaction {
+                                transaction,
+                                transaction_id,
+                                propagate,
+                                timestamp: now,
+                                origin: origins[index],
+                                authority_ids: authorities
+                                    .map(|auths| self.reth_pool.inner().get_sender_ids(auths)),
+                            });
+                            to_insert.push((index, tx, state_nonce));
+                        }
+                        outcome => fallbacks.push((index, false, outcome)),
                     }
-                    // Only a valid transaction inserts: the rest is forwarded whatever the
-                    // epoch.
-                    outcome => self.add_validated_transaction(origins[index], outcome),
-                };
+                }
+                drop(delayed_guard);
+
+                let mut inserted = Vec::with_capacity(to_insert.len());
+                if !to_insert.is_empty() {
+                    let mut aa_2d_pool = self.aa_2d_pool.write();
+                    for (index, tx, state_nonce) in to_insert {
+                        match aa_2d_pool.add_transaction(tx, state_nonce, hardfork) {
+                            Ok(mut added) => {
+                                let discarded = match &mut added {
+                                    AddedTransaction::Pending(pending) => {
+                                        std::mem::take(&mut pending.discarded)
+                                    }
+                                    AddedTransaction::Parked { .. } => aa_2d_pool.discard(),
+                                };
+                                inserted.push((index, Ok((added, discarded))));
+                            }
+                            Err(err) => inserted.push((index, Err(err))),
+                        }
+                    }
+                }
+                for (index, is_delayed, outcome) in fallbacks {
+                    results[index] = if is_delayed {
+                        if let TransactionValidationOutcome::Valid {
+                            transaction,
+                            propagate,
+                            authorities,
+                            ..
+                        } = outcome
+                        {
+                            self.add_delayed_transaction(
+                                origins[index],
+                                transaction.into_transaction(),
+                                propagate,
+                                authorities,
+                            )
+                        } else {
+                            unreachable!()
+                        }
+                    } else {
+                        self.add_validated_transaction(origins[index], outcome)
+                    };
+                }
+                drop(epoch);
+
+                for (index, res) in inserted {
+                    results[index] = match res {
+                        Ok((added, mut discarded)) => {
+                            let hash = *added.hash();
+                            if discarded.iter().any(|tx| *tx.hash() == hash) {
+                                discarded.extend(added.replaced().cloned());
+                                self.reth_pool
+                                    .inner()
+                                    .notify_on_transaction_updates(Vec::new(), discarded);
+                                Err(PoolError::new(hash, PoolErrorKind::DiscardedOnInsert))
+                            } else {
+                                if let Some(pending) = added.as_pending() {
+                                    self.reth_pool.inner().on_new_pending_transaction(pending);
+                                }
+                                let state = added.transaction_state();
+                                self.reth_pool.inner().notify_event_listeners(&added);
+                                if !discarded.is_empty() {
+                                    self.reth_pool
+                                        .inner()
+                                        .notify_on_transaction_updates(Vec::new(), discarded);
+                                }
+                                self.reth_pool
+                                    .inner()
+                                    .on_new_transaction(added.into_new_transaction_event());
+                                Ok(AddedTransactionOutcome { hash, state })
+                            }
+                        }
+                        Err(err) => Err(err),
+                    };
+                }
             }
             self.admission_metrics
                 .validation_duration_seconds
