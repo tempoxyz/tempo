@@ -13,8 +13,8 @@ use tempo_contracts::precompiles::{STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRE
 use tempo_precompiles::{
     stablecoin_dex,
     storage::{
-        FieldLayout, FromWord, Mapping, Slot, Storable, StorableType,
-        packing::PackedSlot,
+        FieldLayout, FromWord, Layout, Mapping, Slot, StorableType,
+        packing::{create_element_mask, extract_from_word},
         slot_keys::{Derivation, SlotKeys},
     },
     tip_fee_manager, tip20,
@@ -23,7 +23,7 @@ use tempo_primitives::is_tip20_prefix;
 
 use crate::{Check, Checked, TempoHardfork};
 
-pub const UNMAPPED: &str = "TEMPO-STORAGE-UNMAPPED";
+pub const LAYOUT: &str = "TEMPO-STORAGE-LAYOUT";
 
 /// How many words below a slot the struct or array holding it may start.
 const MAX_WORDS: u64 = 256;
@@ -45,9 +45,12 @@ impl Diff {
         let mut writes: Vec<Write> = changes
             .iter()
             .filter_map(|change| {
+                let fields = layout(change.address)?;
+                let location = locate(change.slot, keys, fields);
                 Some(Write {
                     change: *change,
-                    location: locate(change.slot, keys, layout(change.address)?),
+                    location,
+                    unheld: location.map_or(U256::ZERO, |location| unheld(location, fields)),
                 })
             })
             .collect();
@@ -61,42 +64,46 @@ impl Diff {
             .chunk_by(|a, b| a.change.address == b.change.address)
             .map(|writes| writes[0].change.address)
     }
+}
 
-    /// The change to the value `slot` holds, `None` if the step left its slot as it was.
-    pub fn scalar<T: Storable + FromWord>(
-        &self,
-        slot: &Slot<T>,
-    ) -> Result<Option<Change<T>>, Undecodable> {
-        self.writes
+/// A storage handler, such as a contract's field, whose change a [`Diff`] tells. Bits outside a
+/// value's field are left out; [`LAYOUT`] flags them.
+pub trait Changed {
+    type Change;
+
+    /// What the step changed of it.
+    fn changed(&self, diff: &Diff) -> Self::Change;
+}
+
+/// The value's change, `None` if the step left its slot as it was.
+impl<T: StorableType + FromWord> Changed for Slot<T> {
+    type Change = Option<Change<T>>;
+
+    fn changed(&self, diff: &Diff) -> Self::Change {
+        diff.writes
             .iter()
             .find(|w| {
-                w.change.address == slot.address()
-                    && w.location == Some(Location::Field(slot.slot()))
+                w.change.address == self.address()
+                    && w.location == Some(Location::Field(self.slot()))
             })
-            .map(|w| w.decode(|word| T::load(&PackedSlot(word), slot.slot(), slot.ctx())))
-            .transpose()
+            .map(|w| w.decode(self.ctx().packed_offset().unwrap_or(0)))
     }
+}
 
-    /// The changes to `mapping`'s values, by key, for every key whose value the step changed.
-    pub fn mapping<K: FromWord, V: StorableType + FromWord>(
-        &self,
-        mapping: &Mapping<K, V>,
-    ) -> Result<Vec<(K, Change<V>)>, Undecodable> {
-        self.writes
+/// The values' changes, by key, for every key whose value the step changed.
+impl<K: StorableType + FromWord, V: StorableType + FromWord> Changed for Mapping<K, V> {
+    type Change = Vec<(K, Change<V>)>;
+
+    fn changed(&self, diff: &Diff) -> Self::Change {
+        diff.writes
             .iter()
             .filter_map(|w| match w.location? {
                 Location::Value { root, key }
-                    if w.change.address == mapping.address() && root == mapping.slot() =>
+                    if w.change.address == self.address() && root == self.slot() =>
                 {
-                    Some((w, key))
+                    Some((field(key, 0), w.decode(0)))
                 }
                 _ => None,
-            })
-            .map(|(w, key)| {
-                Ok((
-                    K::from_word(key).map_err(|_| w.undecodable())?,
-                    w.decode(V::from_word)?,
-                ))
             })
             .collect()
     }
@@ -109,48 +116,23 @@ pub struct Change<V> {
     pub after: V,
 }
 
-/// A changed slot whose words do not decode as the type its field holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Undecodable {
-    pub address: Address,
-    pub slot: U256,
-}
-
-impl fmt::Display for Undecodable {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} slot {:#x} does not decode as its field's type",
-            self.address, self.slot
-        )
-    }
-}
-
 /// A changed slot of a protocol contract, and where its layout holds it.
 #[derive(Debug)]
 struct Write {
     change: SlotChange,
     /// `None` when no field of the layout holds it.
     location: Option<Location>,
+    /// The bits of the slot no field holds.
+    unheld: U256,
 }
 
 impl Write {
-    fn undecodable(&self) -> Undecodable {
-        Undecodable {
-            address: self.change.address,
-            slot: self.change.slot,
+    /// The change to the field at byte `offset` of the slot.
+    fn decode<V: StorableType + FromWord>(&self, offset: usize) -> Change<V> {
+        Change {
+            before: field(self.change.before, offset),
+            after: field(self.change.after, offset),
         }
-    }
-
-    /// The change, each word decoded by `decode`.
-    fn decode<V, E>(
-        &self,
-        decode: impl Fn(U256) -> Result<V, E>,
-    ) -> Result<Change<V>, Undecodable> {
-        Ok(Change {
-            before: decode(self.change.before).map_err(|_| self.undecodable())?,
-            after: decode(self.change.after).map_err(|_| self.undecodable())?,
-        })
     }
 }
 
@@ -160,7 +142,7 @@ impl fmt::Display for Write {
     }
 }
 
-/// Where a field holds a slot, as far as the [`Diff`] accessors address it.
+/// Where a field holds a slot, as far as [`Changed`] addresses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Location {
     /// A field's own slot.
@@ -172,15 +154,18 @@ enum Location {
 }
 
 pub const CHECKS: &[Check<Diff>] = &[check! {
-    id: UNMAPPED,
-    doc: "Every slot a step changes in a protocol contract belongs to a field of the contract's storage layout.",
+    id: LAYOUT,
+    doc: "Every slot a step changes in a protocol contract belongs to a field of the contract's storage layout, and holds nothing outside its fields.",
     over: |diff: &Diff| diff.writes.iter(),
-    judge: |_, write| ensure!(
-        write.location.is_some(),
-        "{} -> {}: no field of the layout holds it",
-        write.change.before,
-        write.change.after
-    ),
+    judge: |_, write| match write.location {
+        None => ensure!(false, "{} -> {}: no field of the layout holds it", write.change.before, write.change.after),
+        Some(_) => ensure!(
+            (write.change.after & write.unheld).is_zero(),
+            "{:#x} holds bits {:#x} outside its fields",
+            write.change.after,
+            write.change.after & write.unheld
+        ),
+    },
 }];
 
 impl Checked<TempoHardfork> for Diff {
@@ -230,6 +215,38 @@ fn locate(slot: U256, keys: &SlotKeys, fields: &[FieldLayout]) -> Option<Locatio
     None
 }
 
+/// The bits of a slot at `location` that no field holds: those outside the primitives packed
+/// into a field's own slot, or outside a mapping's primitive value. None elsewhere, such as in
+/// a struct's or an array's words.
+fn unheld(location: Location, fields: &[FieldLayout]) -> U256 {
+    let bytes = |offset: usize, n: usize| create_element_mask(n) << (offset * 8);
+    let held =
+        match location {
+            Location::Field(root) => fields.iter().filter(|field| field.slot == root).try_fold(
+                U256::ZERO,
+                |held, field| match field.layout {
+                    Layout::Bytes(n) => Some(held | bytes(field.offset, n)),
+                    Layout::Slots(_) => None,
+                },
+            ),
+            Location::Value { root, .. } => match fields.iter().find(|field| field.slot == root) {
+                Some(FieldLayout {
+                    values: Some(Layout::Bytes(n)),
+                    ..
+                }) => Some(bytes(0, *n)),
+                _ => None,
+            },
+            Location::Nested => None,
+        };
+    held.filter(|held| !held.is_zero())
+        .map_or(U256::ZERO, |held| !held)
+}
+
+/// The primitive at byte `offset` of `word`, ignoring the bits outside it.
+fn field<V: StorableType + FromWord>(word: U256, offset: usize) -> V {
+    extract_from_word(word, offset, V::BYTES).expect("a field's bytes decode as its type")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,6 +255,7 @@ mod tests {
 
     use tempo_precompiles::{
         storage::{StorageKey, slot_keys},
+        tip_fee_manager::TipFeeManager,
         tip20::TIP20Token,
     };
 
@@ -291,17 +309,17 @@ mod tests {
         assert_eq!(violations.len(), 1);
         assert_eq!(
             (violations[0].id.as_ref(), violations[0].subject.clone()),
-            (UNMAPPED, format!("{TOKEN} slot {:#x}", u64::MAX))
+            (LAYOUT, format!("{TOKEN} slot {:#x}", u64::MAX))
         );
         assert_eq!(
-            diff.scalar(&token.total_supply).unwrap(),
+            token.total_supply.changed(&diff),
             Some(Change {
                 before: U256::from(10),
                 after: U256::from(15)
             })
         );
         assert_eq!(
-            diff.mapping(&token.balances).unwrap(),
+            token.balances.changed(&diff),
             [(
                 HOLDER,
                 Change {
@@ -310,24 +328,58 @@ mod tests {
                 }
             )]
         );
-        assert_eq!(diff.scalar(&token.supply_cap).unwrap(), None);
+        assert_eq!(token.supply_cap.changed(&diff), None);
     }
 
     #[test]
-    fn a_value_too_wide_for_its_type_is_undecodable() {
-        let reservations = Mapping::<Address, u128>::new(U256::from(3), TOKEN);
+    fn bits_outside_a_slots_fields_break_the_layout_and_are_left_out_of_its_values() {
+        let (token, fees) = (
+            TIP20Token::from_address_unchecked(TOKEN),
+            TipFeeManager::new(),
+        );
         let keys = RefCell::default();
-        let slot = slot_keys::record(&keys, || HOLDER.mapping_slot(reservations.slot()));
-        let wide = SlotChange {
-            after: U256::MAX,
-            ..change(slot, 0, 0)
-        };
+        let (balance, validator) = slot_keys::record(&keys, || {
+            (
+                HOLDER.mapping_slot(token.balances.slot()),
+                HOLDER.mapping_slot(fees.validator_tokens.slot()),
+            )
+        });
+        // `paused` is the only field of its slot, and a validator's token an address.
+        let wide = U256::ONE << 160 | U256::from_be_bytes(HOLDER.into_word().0);
+        let changes = [
+            change(token.paused.slot(), 0, 0x101),
+            SlotChange {
+                address: fees.validator_tokens.address(),
+                after: wide,
+                ..change(validator, 0, 0)
+            },
+            SlotChange {
+                after: U256::MAX,
+                ..change(balance, 0, 0)
+            },
+        ];
+        let diff = Diff::new(&changes, &keys.into_inner());
+        let broken: Vec<_> = diff.check().into_iter().map(|v| v.subject).collect();
         assert_eq!(
-            Diff::new(&[wide], &keys.into_inner()).mapping(&reservations),
-            Err(Undecodable {
-                address: TOKEN,
-                slot
+            broken,
+            [&changes[0], &changes[1]].map(|c| format!("{} slot {:#x}", c.address, c.slot))
+        );
+        assert_eq!(
+            token.paused.changed(&diff),
+            Some(Change {
+                before: false,
+                after: true
             })
+        );
+        assert_eq!(
+            fees.validator_tokens.changed(&diff),
+            [(
+                HOLDER,
+                Change {
+                    before: Address::ZERO,
+                    after: HOLDER
+                }
+            )]
         );
     }
 }

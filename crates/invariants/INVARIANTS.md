@@ -52,4 +52,4 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-KEYCHAIN-SPEND-LIMIT` |  |  |  |  |  | An access key with enforced limits never spends more than its remaining limit. |
 | `TEMPO-RECEIVE-POLICY-CLAIM-AUTHORITY` |  |  |  |  |  | Blocked value claimed to a third party is claimed under a recovery authority the receiver's root or an admin key set. |
 | `TEMPO-BLOCK-GAS-MONOTONIC` |  |  |  |  |  | A block's receipts never lower its cumulative gas used. |
-| `TEMPO-STORAGE-UNMAPPED` |  |  |  |  |  | Every slot a step changes in a protocol contract belongs to a field of the contract's storage layout. |
+| `TEMPO-STORAGE-LAYOUT` |  |  |  |  |  | Every slot a step changes in a protocol contract belongs to a field of the contract's storage layout, and holds nothing outside its fields. |

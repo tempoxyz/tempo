@@ -9,7 +9,8 @@ use tempo_primitives::is_tip20_prefix;
 
 use super::{Ledger, moves};
 use crate::{
-    Check, Checked, Ran, Replay, Step, StepChecked, TempoHardfork, Verdict, or_text, storage::Diff,
+    Check, Checked, Ran, Replay, Step, StepChecked, TempoHardfork, Verdict, or_text,
+    storage::{Changed, Diff},
 };
 
 /// A TIP-20's views answer. Counted by runners that read the model, not judged by a check here.
@@ -83,10 +84,7 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
         over: |diff: &Diff| diff.contracts().filter(|contract| is_tip20_prefix(*contract)),
         judge: |d, token| {
             let token = TIP20Token::from_address_unchecked(*token);
-            let (supply, balances) = match (d.scalar(&token.total_supply), d.mapping(&token.balances)) {
-                (Ok(supply), Ok(balances)) => (supply, balances),
-                (Err(e), _) | (_, Err(e)) => return Some(Verdict::Broken(e.to_string())),
-            };
+            let (supply, balances) = (token.total_supply.changed(d), token.balances.changed(d));
             if supply.is_none() && balances.is_empty() {
                 return None;
             }

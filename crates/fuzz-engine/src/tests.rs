@@ -1238,7 +1238,7 @@ fn every_slot_an_approval_a_dex_order_and_an_lp_mint_change_belongs_to_a_field()
         .flat_map(|changes| &changes.storage)
         .filter(|change| protocol(&change.address))
         .count() as u64;
-    assert_eq!(counts(&outcome, storage::UNMAPPED), (changed, changed, 0));
+    assert_eq!(counts(&outcome, storage::LAYOUT), (changed, changed, 0));
 }
 
 #[test]

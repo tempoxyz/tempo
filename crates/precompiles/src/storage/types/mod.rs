@@ -82,12 +82,15 @@ impl Layout {
     }
 }
 
-/// Where a field of a contract's storage layout lives: the slot it starts at and how it is laid
-/// out from there. Fields packed into one slot share it.
+/// Where a field of a contract's storage layout lives: the slot it starts at, its byte offset
+/// there, and how it is laid out. Fields packed into one slot share it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FieldLayout {
     pub slot: U256,
+    pub offset: usize,
     pub layout: Layout,
+    /// How a mapping lays out its values, `None` for any other field.
+    pub values: Option<Layout>,
 }
 
 /// Describes the context in which a storable value is being loaded or stored.
