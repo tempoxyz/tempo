@@ -45,9 +45,10 @@ pub(crate) struct Directive {
     /// Zone block the recovery leader builds on: the highest tip among the surviving quorum
     /// members, so every block another signer may have attested to is kept.
     pub(crate) recovery_block_hash: B256,
-    /// The outstanding directive this one replaces, when its recovery leader failed too. A
-    /// replacement applies only while that directive is still installed, so a delayed retry of a
-    /// superseded directive cannot undo it.
+    /// The outstanding directive this one replaces, when its recovery leader failed too. On a node
+    /// holding a different directive, a replacement applies only while the named one is still
+    /// installed, so a delayed retry of a superseded directive cannot undo it. A node holding none
+    /// installs it as a first directive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) replaces: Option<Replaced>,
 }
@@ -154,8 +155,8 @@ impl Store {
         });
         let installed = match (current, directive.replaces) {
             (Some(_), _) if already_installed => false,
-            (current, Some(replaced)) => {
-                let current = current
+            (Some(current), Some(replaced)) => {
+                let current = Some(current)
                     .filter(|current| {
                         current.epoch == recovery_epoch
                             && current.recovery_block_hash == replaced.recovery_block_hash
@@ -211,7 +212,9 @@ impl Store {
                 );
                 true
             }
-            (_, None) => schedule
+            // With nothing installed, such as on a restarted recovery leader that held back its
+            // own file, the fleet's current directive installs like any first one.
+            (None, _) | (_, None) => schedule
                 .install_forced_recovery(
                     recovery_epoch,
                     leader,
