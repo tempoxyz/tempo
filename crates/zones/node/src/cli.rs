@@ -4,7 +4,9 @@ use std::{net::SocketAddr, num::NonZeroU32, path::PathBuf, sync::Arc, time::Dura
 
 use alloy_primitives::Address;
 use alloy_provider::{Provider, ProviderBuilder};
+use alloy_rpc_client::RpcClient;
 use alloy_signer_local::PrivateKeySigner;
+use alloy_transport::layers::RetryBackoffLayer;
 use clap::{Arg, ArgAction, Args, CommandFactory, FromArgMatches};
 use eyre::OptionExt as _;
 use reth_chainspec::EthChainSpec as _;
@@ -321,15 +323,24 @@ pub(crate) fn cli_l1_provider(
     max_sync_attempts: Option<NonZeroU32>,
 ) -> L1StateProvider {
     let cache = L1StateCache::default();
-    let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
-        .connect_http(l1_rpc_url)
-        .erased();
-    let runtime_handle = tokio::runtime::Handle::current();
     let config = L1StateProviderConfig {
         portal_address,
         max_sync_attempts,
         ..Default::default()
     };
+    // Backs off between transport retries, as the node's provider does, so each sync attempt
+    // outlasts a brief outage or rate limit.
+    let client = RpcClient::builder()
+        .layer(RetryBackoffLayer::new(
+            config.max_retries,
+            config.initial_backoff_ms,
+            u64::MAX,
+        ))
+        .http(l1_rpc_url);
+    let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
+        .connect_client(client)
+        .erased();
+    let runtime_handle = tokio::runtime::Handle::current();
     L1StateProvider::new_raw(config, cache, provider, runtime_handle)
 }
 
