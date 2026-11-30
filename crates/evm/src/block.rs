@@ -2564,7 +2564,8 @@ mod tests {
     }
 
     #[test_case(TempoHardfork::T8)]
-    #[test_case(TempoHardfork::T15)]
+    #[test_case(TempoHardfork::T16)]
+    #[test_case(TempoHardfork::T17)]
     fn test_current_committee_system_call_writes_boundary_outcome(spec: TempoHardfork) {
         let chainspec = test_chainspec();
         let mut db = InMemoryDB::default();
@@ -2585,6 +2586,7 @@ mod tests {
             .deploy_precompile_at_boundary(CURRENT_COMMITTEE_ADDRESS, &[])
             .unwrap();
 
+        crate::handler::configure_tx_gas_params(executor.evm_mut(), false);
         let general = executor.evm().version().gas_params;
         crate::handler::configure_tx_gas_params(executor.evm_mut(), true);
         executor.apply_current_committee_system_call().unwrap();
@@ -3162,7 +3164,7 @@ mod tests {
                 .extra_fields
                 .insert_value("t13Time".into(), activation)
                 .unwrap();
-            for fork in ["t14Time", "t15Time"] {
+            for fork in ["t14Time", "t15Time", "t16Time", "t17Time"] {
                 genesis
                     .config
                     .extra_fields
@@ -3239,10 +3241,12 @@ mod tests {
         expected_runtimes: [Bytes; 3],
     ) {
         let mut genesis = DEV.genesis().clone();
-        genesis
-            .config
-            .extra_fields
-            .insert("t15Time".into(), serde_json::Value::Null);
+        for fork in ["t15Time", "t16Time", "t17Time"] {
+            genesis
+                .config
+                .extra_fields
+                .insert(fork.into(), serde_json::Value::Null);
+        }
         for (key, activation) in [("t13Time", t13_activation), ("t14Time", t14_activation)] {
             genesis
                 .config
@@ -3297,6 +3301,12 @@ mod tests {
         expected_runtimes: [Bytes; 3],
     ) {
         let mut genesis = DEV.genesis().clone();
+        for fork in ["t16Time", "t17Time"] {
+            genesis
+                .config
+                .extra_fields
+                .insert(fork.into(), serde_json::Value::Null);
+        }
         for (fork, activation) in ["t13Time", "t14Time", "t15Time"].into_iter().zip(schedule) {
             genesis
                 .config

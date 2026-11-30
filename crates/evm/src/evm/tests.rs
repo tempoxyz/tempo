@@ -4698,12 +4698,13 @@ fn test_fee_fallback_records_affordability_instead_of_exact_balances(
     Ok(())
 }
 
-#[test_case(TempoHardfork::T14, TempoTxType::Legacy)]
 #[test_case(TempoHardfork::T15, TempoTxType::Legacy)]
-#[test_case(TempoHardfork::T15, TempoTxType::Eip2930)]
-#[test_case(TempoHardfork::T15, TempoTxType::Eip1559)]
-#[test_case(TempoHardfork::T15, TempoTxType::Eip7702)]
-#[test_case(TempoHardfork::T15, TempoTxType::AA)]
+#[test_case(TempoHardfork::T16, TempoTxType::Legacy)]
+#[test_case(TempoHardfork::T17, TempoTxType::Legacy)]
+#[test_case(TempoHardfork::T17, TempoTxType::Eip2930)]
+#[test_case(TempoHardfork::T17, TempoTxType::Eip1559)]
+#[test_case(TempoHardfork::T17, TempoTxType::Eip7702)]
+#[test_case(TempoHardfork::T17, TempoTxType::AA)]
 fn test_handler_selects_payment_gas_params(
     spec: TempoHardfork,
     tx_type: TempoTxType,
@@ -4749,10 +4750,11 @@ fn test_handler_selects_payment_gas_params(
             evm.validate_tx(&tx)?;
         }
         let mut expected = general;
-        if spec.is_t15() && is_payment {
-            expected[GasId::ColdStorageAdditionalCost] = 1_000;
-            expected[GasId::ColdStorageCost] = 1_100;
-            expected[GasId::ColdAccountAdditionalCost] = 1_000;
+        if spec.is_t17() {
+            let cold = if is_payment { 2_100 } else { 5_000 };
+            expected[GasId::ColdStorageAdditionalCost] = cold - 100;
+            expected[GasId::ColdStorageCost] = cold;
+            expected[GasId::ColdAccountAdditionalCost] = cold - 100;
         }
         assert_eq!(evm.version().gas_params, expected);
         if tx_type != TempoTxType::Eip7702 {
@@ -4767,7 +4769,7 @@ fn test_handler_selects_payment_gas_params(
 #[test]
 fn test_zone_handler_keeps_gas_params() -> eyre::Result<()> {
     let caller = Address::repeat_byte(0x11);
-    let spec = TempoHardfork::T15;
+    let spec = TempoHardfork::T17;
     let mut evm = configured_evm(spec, 0, false, InMemoryDB::default());
     evm.ext_mut().kind = TempoEvmKind::Zone;
     let mut storage = EvmPrecompileStorageProvider::new_max_gas(&mut evm, spec);

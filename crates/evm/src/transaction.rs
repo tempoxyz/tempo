@@ -350,7 +350,7 @@ impl TempoTxEnv {
         Some(env)
     }
 
-    /// Returns whether the transaction qualifies for T15 payment-lane pricing.
+    /// Returns whether the transaction qualifies for T17 payment-lane pricing.
     pub(crate) fn is_payment_v3(&self) -> bool {
         is_payment_v3(self, self.as_aa().map(|tx| tx.inner().tx()))
     }

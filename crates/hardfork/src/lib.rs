@@ -253,6 +253,14 @@ tempo_hardfork!(
         ///
         /// See <https://docs.tempo.xyz/docs/protocol/upgrades/t15>.
         T15,
+        /// T16 hardfork.
+        ///
+        /// See <https://docs.tempo.xyz/docs/protocol/upgrades/t16>.
+        T16,
+        /// T17 hardfork.
+        ///
+        /// See <https://docs.tempo.xyz/docs/protocol/upgrades/t17>.
+        T17,
     }
 );
 
@@ -339,21 +347,19 @@ impl TempoHardfork {
         gas::TEMPO_T1_NEW_NONCE_KEY_GAS
     }
 
-    /// Cold storage slot surcharge, discounted for payment transactions from T15.
+    /// Cold storage read surcharge. T17 uses TIP-1174 lane prices, excluding the 100 warm cost.
     pub const fn gas_cold_storage_additional_cost(&self, is_payment: bool) -> u32 {
-        // TODO: replace the draft payment price when lane pricing is specified.
-        if self.is_t15() && is_payment {
-            1_000
+        if self.is_t17() {
+            if is_payment { 2_000 } else { 4_900 }
         } else {
             2_000
         }
     }
 
-    /// Cold account surcharge, discounted for payment transactions from T15.
+    /// Cold account read surcharge. T17 uses TIP-1174 lane prices, excluding the 100 warm cost.
     pub const fn gas_cold_account_additional_cost(&self, is_payment: bool) -> u32 {
-        // TODO: replace the draft payment price when lane pricing is specified.
-        if self.is_t15() && is_payment {
-            1_000
+        if self.is_t17() {
+            if is_payment { 2_000 } else { 4_900 }
         } else {
             2_500
         }
@@ -431,6 +437,8 @@ impl TempoHardfork {
             Self::T13 => None,
             Self::T14 => None,
             Self::T15 => None,
+            Self::T16 => None,
+            Self::T17 => None,
         }
     }
 
@@ -458,6 +466,8 @@ impl TempoHardfork {
             Self::T13 => Some(MAINNET_T13_TIMESTAMP),
             Self::T14 => Some(MAINNET_T14_TIMESTAMP),
             Self::T15 => None,
+            Self::T16 => None,
+            Self::T17 => None,
         }
     }
 
@@ -485,6 +495,8 @@ impl TempoHardfork {
             Self::T13 => None,
             Self::T14 => None,
             Self::T15 => None,
+            Self::T16 => None,
+            Self::T17 => None,
         }
     }
 
@@ -512,6 +524,8 @@ impl TempoHardfork {
             Self::T13 => Some(MODERATO_T13_TIMESTAMP),
             Self::T14 => Some(MODERATO_T14_TIMESTAMP),
             Self::T15 => None,
+            Self::T16 => None,
+            Self::T17 => None,
         }
     }
 }
@@ -545,16 +559,24 @@ mod gas_pricing_tests {
     use super::*;
 
     #[test]
-    fn payment_prices_activate_at_t15() {
-        let t14 = TempoHardfork::T14;
-        let t15 = TempoHardfork::T15;
-        assert_eq!(t14.gas_cold_storage_additional_cost(false), 2_000);
-        assert_eq!(t14.gas_cold_storage_additional_cost(true), 2_000);
-        assert_eq!(t15.gas_cold_storage_additional_cost(false), 2_000);
-        assert_eq!(t15.gas_cold_storage_additional_cost(true), 1_000);
-        assert_eq!(t14.gas_cold_account_additional_cost(false), 2_500);
-        assert_eq!(t14.gas_cold_account_additional_cost(true), 2_500);
-        assert_eq!(t15.gas_cold_account_additional_cost(false), 2_500);
-        assert_eq!(t15.gas_cold_account_additional_cost(true), 1_000);
+    fn payment_prices_activate_at_t17() {
+        assert_eq!(
+            TempoHardfork::T15.gas_cold_storage_additional_cost(true),
+            2_000
+        );
+        assert_eq!(
+            TempoHardfork::T15.gas_cold_account_additional_cost(true),
+            2_500
+        );
+        let t16 = TempoHardfork::T16;
+        let t17 = TempoHardfork::T17;
+        assert_eq!(t16.gas_cold_storage_additional_cost(false), 2_000);
+        assert_eq!(t16.gas_cold_storage_additional_cost(true), 2_000);
+        assert_eq!(t17.gas_cold_storage_additional_cost(false), 4_900);
+        assert_eq!(t17.gas_cold_storage_additional_cost(true), 2_000);
+        assert_eq!(t16.gas_cold_account_additional_cost(false), 2_500);
+        assert_eq!(t16.gas_cold_account_additional_cost(true), 2_500);
+        assert_eq!(t17.gas_cold_account_additional_cost(false), 4_900);
+        assert_eq!(t17.gas_cold_account_additional_cost(true), 2_000);
     }
 }

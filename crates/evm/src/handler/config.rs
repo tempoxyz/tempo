@@ -515,10 +515,10 @@ fn settle_storage_credit_refunds(
     Ok(())
 }
 
-/// Selects T15 L1 cold-access prices for a transaction or a general-priced system call.
+/// Selects T17 L1 cold-access prices for a transaction or a general-priced system call.
 pub(crate) fn configure_tx_gas_params(host: &mut Evm<'_, TempoEvmTypes>, is_payment: bool) {
     let spec = host.config_spec_id();
-    if !spec.is_t15() || host.ext().kind == TempoEvmKind::Zone {
+    if !spec.is_t17() || host.ext().kind == TempoEvmKind::Zone {
         return;
     }
 

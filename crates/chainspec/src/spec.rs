@@ -683,6 +683,36 @@ mod tests {
         assert_eq!(chainspec.tempo_hardfork_at(u64::MAX), latest);
     }
 
+    #[test_case::test_case(0 => TempoHardfork::T15)]
+    #[test_case::test_case(99 => TempoHardfork::T15)]
+    #[test_case::test_case(100 => TempoHardfork::T16)]
+    #[test_case::test_case(199 => TempoHardfork::T16)]
+    #[test_case::test_case(200 => TempoHardfork::T17)]
+    #[test_case::test_case(u64::MAX => TempoHardfork::T17)]
+    fn t16_t17_activation_boundaries(timestamp: u64) -> TempoHardfork {
+        let genesis: Genesis = serde_json::from_value(serde_json::json!({
+            "config": {
+                "chainId": 1234,
+                "t15Time": 0,
+                "t16Time": 100,
+                "t17Time": 200
+            },
+            "alloc": {}
+        }))
+        .unwrap();
+        let chainspec = super::TempoChainSpec::from_genesis(genesis);
+
+        assert_eq!(
+            chainspec.is_t16_active_at_timestamp(timestamp),
+            timestamp >= 100
+        );
+        assert_eq!(
+            chainspec.is_t17_active_at_timestamp(timestamp),
+            timestamp >= 200
+        );
+        chainspec.tempo_hardfork_at(timestamp)
+    }
+
     #[test]
     fn test_general_gas_limit_at_uses_genesis_override() {
         let genesis: alloy_genesis::Genesis = serde_json::from_value(serde_json::json!({
@@ -958,6 +988,8 @@ mod tests {
             assert_eq!(cs.tempo_hardfork_at(1796742000), TempoHardfork::T14);
             assert_eq!(cs.tempo_hardfork_at(1796742001), TempoHardfork::T14);
             assert!(!cs.is_t15_active_at_timestamp(u64::MAX));
+            assert!(!cs.is_t16_active_at_timestamp(u64::MAX));
+            assert!(!cs.is_t17_active_at_timestamp(u64::MAX));
             assert_eq!(cs.tempo_hardfork_at(u64::MAX), TempoHardfork::T14);
         }
 
@@ -1095,6 +1127,8 @@ mod tests {
             assert_eq!(cs.tempo_hardfork_at(1795532400), TempoHardfork::T14);
             assert_eq!(cs.tempo_hardfork_at(1795532401), TempoHardfork::T14);
             assert!(!cs.is_t15_active_at_timestamp(u64::MAX));
+            assert!(!cs.is_t16_active_at_timestamp(u64::MAX));
+            assert!(!cs.is_t17_active_at_timestamp(u64::MAX));
             assert_eq!(cs.tempo_hardfork_at(u64::MAX), TempoHardfork::T14);
         }
 
