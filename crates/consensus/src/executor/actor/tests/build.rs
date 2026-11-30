@@ -295,6 +295,29 @@ fn build_selects_its_verified_parent_as_head_without_redelivering_it() {
 }
 
 #[test_traced]
+fn build_on_a_verified_finalized_tip_does_not_redeliver_it() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut h = Harness::start_at_genesis(&context);
+
+        // The network finalizes the verified block before this node builds
+        // on it. The execution layer still holds it.
+        let b1 = make_block(1, 1, GENESIS);
+        let d1 = b1.digest();
+        h.verify(round(1), b1)
+            .await
+            .expect("verification should complete")
+            .expect("block should be valid");
+        h.deliver_tip(round(1), 1, d1);
+
+        let proposal = make_block(2, 2, d1);
+        h.execution.script_built_payload(built_payload(&proposal));
+        h.build(round(2), d1).await.expect("build should complete");
+        assert!(h.execution.fcus().contains(&(d1, GENESIS, true)));
+        assert_eq!(h.execution.new_payloads(), vec![d1]);
+    });
+}
+
+#[test_traced]
 fn non_valid_parent_delivery_fails_the_build_without_walking_ancestors() {
     for status in [
         Ok(PayloadStatusEnum::Syncing),

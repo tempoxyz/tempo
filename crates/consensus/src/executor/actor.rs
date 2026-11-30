@@ -268,7 +268,7 @@ pub(crate) struct Actor<TContext, TExecutionLayer, TMarshal, TReporter> {
     built_blocks: HashMap<Digest, Digested<Block>>,
 
     /// Heights of blocks the execution layer answered VALID to a verification
-    /// delivery, until finality passes them. A build on one of them does not
+    /// delivery, until finality passes their height. A build on one of them does not
     /// deliver its parent again: the execution layer keeps every block it
     /// executed above its finalized block, and a repeated delivery of a known
     /// block costs the next leader time it could spend building.
@@ -902,8 +902,13 @@ where
         let (round, height, digest) = self.network_finalized_tip;
         debug_assert!(self.local_state.finalized.0 <= height);
         self.built_blocks.retain(|_, block| block.height() > height);
+        // The execution layer prunes executed blocks at or below its finalized
+        // height that are not canonical, so keep only the finalized tip itself,
+        // which a build may still select as its parent.
         self.verified_blocks
-            .retain(|_, verified_height| *verified_height > height);
+            .retain(|verified_digest, verified_height| {
+                *verified_height > height || *verified_digest == digest
+            });
         if self.pending_head.round <= round && self.pending_head.digest != digest {
             self.pending_head = PendingHead::finalized(self.network_finalized_tip);
         }
