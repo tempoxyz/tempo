@@ -149,7 +149,9 @@ impl reth_evm::Database for BorrowedVerifyDb {
         let mut borrowed = self.slot.borrow_mut();
         let BorrowedVerifySlot { cache, db } = &mut *borrowed;
         let cache = cache.as_ref().ok_or_else(|| {
-            reth_storage_api::errors::ProviderError::other("verify cache detached")
+            reth_storage_api::errors::ProviderError::other(std::io::Error::other(
+                "verify cache detached",
+            ))
         })?;
         let shard = VerifyReadCache::addr_shard(address);
         if let Some(acc) = cache.accounts[shard]
@@ -159,9 +161,11 @@ impl reth_evm::Database for BorrowedVerifyDb {
         {
             return Ok(acc.clone());
         }
-        let db = db
-            .as_mut()
-            .ok_or_else(|| reth_storage_api::errors::ProviderError::other("verify db detached"))?;
+        let db = db.as_mut().ok_or_else(|| {
+            reth_storage_api::errors::ProviderError::other(std::io::Error::other(
+                "verify db detached",
+            ))
+        })?;
         let acc = db.get_account(address)?;
         cache.accounts[shard]
             .write()
@@ -178,7 +182,9 @@ impl reth_evm::Database for BorrowedVerifyDb {
         let mut borrowed = self.slot.borrow_mut();
         let BorrowedVerifySlot { cache, db } = &mut *borrowed;
         let cache = cache.as_ref().ok_or_else(|| {
-            reth_storage_api::errors::ProviderError::other("verify cache detached")
+            reth_storage_api::errors::ProviderError::other(std::io::Error::other(
+                "verify cache detached",
+            ))
         })?;
         if let Some(code) = cache
             .contracts
@@ -188,9 +194,11 @@ impl reth_evm::Database for BorrowedVerifyDb {
         {
             return Ok(code.clone());
         }
-        let db = db
-            .as_mut()
-            .ok_or_else(|| reth_storage_api::errors::ProviderError::other("verify db detached"))?;
+        let db = db.as_mut().ok_or_else(|| {
+            reth_storage_api::errors::ProviderError::other(std::io::Error::other(
+                "verify db detached",
+            ))
+        })?;
         let code = db.get_code_by_hash(code_hash)?;
         cache
             .contracts
@@ -209,7 +217,9 @@ impl reth_evm::Database for BorrowedVerifyDb {
         let mut borrowed = self.slot.borrow_mut();
         let BorrowedVerifySlot { cache, db } = &mut *borrowed;
         let cache = cache.as_ref().ok_or_else(|| {
-            reth_storage_api::errors::ProviderError::other("verify cache detached")
+            reth_storage_api::errors::ProviderError::other(std::io::Error::other(
+                "verify cache detached",
+            ))
         })?;
         let shard = VerifyReadCache::slot_shard(address, index);
         if let Some(&val) = cache.storage[shard]
@@ -219,9 +229,11 @@ impl reth_evm::Database for BorrowedVerifyDb {
         {
             return Ok(val);
         }
-        let db = db
-            .as_mut()
-            .ok_or_else(|| reth_storage_api::errors::ProviderError::other("verify db detached"))?;
+        let db = db.as_mut().ok_or_else(|| {
+            reth_storage_api::errors::ProviderError::other(std::io::Error::other(
+                "verify db detached",
+            ))
+        })?;
         let val = db.get_storage(address, index)?;
         cache.storage[shard]
             .write()
@@ -236,10 +248,11 @@ impl reth_evm::Database for BorrowedVerifyDb {
         number: &alloy_primitives::U256,
     ) -> Result<alloy_primitives::B256, Self::Error> {
         let mut borrowed = self.slot.borrow_mut();
-        let db = borrowed
-            .db
-            .as_mut()
-            .ok_or_else(|| reth_storage_api::errors::ProviderError::other("verify db detached"))?;
+        let db = borrowed.db.as_mut().ok_or_else(|| {
+            reth_storage_api::errors::ProviderError::other(std::io::Error::other(
+                "verify db detached",
+            ))
+        })?;
         db.get_block_hash(number)
     }
 }
