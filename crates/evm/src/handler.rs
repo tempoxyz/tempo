@@ -981,6 +981,7 @@ struct AppliedAuthorization {
 fn apply_one_authorization(
     host: &mut Evm<'_, TempoEvmTypes>,
     authorization: &tempo_primitives::transaction::TempoSignedAuthorization,
+    authority: Option<Address>,
 ) -> HandlerResult<Option<AppliedAuthorization>> {
     if !authorization.chain_id.is_zero()
         && authorization.chain_id != U256::from(host.version().chain_id)
@@ -990,7 +991,7 @@ fn apply_one_authorization(
     if authorization.nonce == u64::MAX {
         return Ok(None);
     }
-    let Ok(authority) = authorization.recover_authority() else {
+    let Some(authority) = authority else {
         return Ok(None);
     };
     let mut account = host.state_mut().account(&authority)?;
@@ -1020,7 +1021,7 @@ fn apply_one_authorization(
 
 fn apply_authorization_list(
     host: &mut Evm<'_, TempoEvmTypes>,
-    authorizations: &[tempo_primitives::transaction::TempoSignedAuthorization],
+    aa: &TempoAaTx,
     spec: TempoHardfork,
 ) -> HandlerResult<(u64, u64)> {
     let eip8037 = host.feature(EvmFeatures::EIP8037);
@@ -1030,11 +1031,11 @@ fn apply_authorization_list(
     let mut state_refund = 0u64;
     let mut regular_refund = 0u64;
 
-    for authorization in authorizations
-        .iter()
-        .filter(|authorization| !(spec.is_t0() && authorization.signature().is_keychain()))
+    for (authorization, authority) in aa
+        .authorizations()
+        .filter(|(authorization, _)| !(spec.is_t0() && authorization.signature().is_keychain()))
     {
-        let Some(applied) = apply_one_authorization(host, authorization)? else {
+        let Some(applied) = apply_one_authorization(host, authorization, authority)? else {
             if eip8037 {
                 state_refund = state_refund.saturating_add(new_account + auth_base);
                 regular_refund = regular_refund.saturating_add(regular_per_auth);
@@ -1597,7 +1598,7 @@ fn prepare_aa(
             .saturating_sub(initial_state_gas),
     )?;
     let (state_refund, regular_refund) =
-        apply_authorization_list(request.host, &tx.tempo_authorization_list, spec)?;
+        apply_authorization_list(request.host, request.tx.inner(), spec)?;
     let result = if key_auth_gas == u64::MAX
         || key_auth_gas
             > tx.gas_limit
