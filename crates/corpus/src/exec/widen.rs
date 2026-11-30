@@ -96,7 +96,7 @@ where
             })
             .build(),
     )?;
-    let state = BlockchainProvider::new(provider_factory.clone())?;
+    let state = BlockchainProvider::new(provider_factory)?;
     let widen_block = |block: u64, dir: &PathBuf| -> eyre::Result<()> {
         eyre::ensure!(
             !lease.expiring(),
