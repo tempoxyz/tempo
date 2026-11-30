@@ -93,7 +93,7 @@ impl Corpus {
             let extra = if extra
                 && store
                     .objects
-                    .list(Some(&store.extra()))
+                    .list(Some(&store.extra().join("manifest")))
                     .try_next()
                     .await?
                     .is_some()
