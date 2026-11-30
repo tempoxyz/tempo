@@ -215,6 +215,9 @@ fn init_engine_defaults() {
         // Defer persistence I/O during active payload builds.
         .with_suppress_persistence_during_build(true)
         .with_share_sparse_trie_with_payload_builder(true)
+        // Keep the sparse trie cache across persisted blocks until it holds this many nodes,
+        // instead of pruning it to the in-memory blocks. 8M nodes took ~1.1 GiB of RSS.
+        .with_sparse_trie_max_retained_nodes(Some(12_000_000))
         .with_share_execution_cache_with_payload_builder(true)
         .try_init()
         .expect("failed to initialize engine defaults");
