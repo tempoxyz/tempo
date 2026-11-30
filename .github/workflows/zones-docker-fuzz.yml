@@ -7,6 +7,12 @@ on:
   schedule:
     - cron: "5 9 * * *"
   workflow_dispatch:
+    inputs:
+      nightly:
+        description: "Tag fuzz, as the nightly does"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -38,8 +44,9 @@ jobs:
       - id: shortsha
         run: echo "shortsha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
 
-      # The floating fuzz tag moves only with main, so corpus jobs read reviewed code; any
-      # dispatch also gets its own sha-<short>-fuzz tag.
+      # As docker.yml's tempo-fuzz: every build gets sha-<short>-fuzz, and the floating fuzz tag
+      # moves only with the nightly. tempo-zone's default features already carry asm-keccak, and
+      # it has no otlp feature.
       - name: Docker metadata for tempo-zone-fuzz
         id: meta-tempo-zone-fuzz
         uses: tempoxyz/gh-actions/vendor/docker/metadata-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
@@ -47,7 +54,7 @@ jobs:
           images: ${{ env.REGISTRY }}/tempo-zone
           bake-target: tempo-zone-fuzz
           tags: |
-            type=raw,value=fuzz,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=fuzz,enable=${{ github.event_name == 'schedule' || inputs.nightly == true }}
             type=raw,value=sha-${{ steps.shortsha.outputs.shortsha }}-fuzz
 
       - name: Log in to Container Registry
