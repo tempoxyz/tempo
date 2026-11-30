@@ -1781,16 +1781,13 @@ async fn stage_db<const N: usize, const P: usize>(
             Vec::new(),
         ));
     }
-    let (staged, range, values) = staged.expand(&new, db).await?;
-    // Creating a key rewrites its predecessor, whose operation merkleize then reads: read it now,
-    // while the block executes, so building the block finds it cached.
+    let (mut staged, range, values) = staged.expand(&new, db).await?;
+    // Creating or deleting a key rewrites its predecessor, which merkleize looks up and reads:
+    // look up every staged key's predecessors now, while the block executes, and read them for
+    // the keys a write would create, so merkleize reuses both.
     if *WARM_PREDECESSORS {
-        let spans = new
-            .iter()
-            .zip(&values)
-            .filter(|(_, value)| value.is_none())
-            .map(|(key, _)| db.get_span(key));
-        futures::future::try_join_all(spans).await?;
+        let missing: Vec<bool> = values.iter().map(Option::is_none).collect();
+        staged.prefetch_predecessors(&new, &missing, db).await?;
     }
     for (key, slot) in new.into_iter().zip(range) {
         index.insert(key.clone(), slot);
