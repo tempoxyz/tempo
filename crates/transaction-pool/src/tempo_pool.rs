@@ -1013,6 +1013,18 @@ where
                 let hardfork = validator.validator().active_hardfork();
                 let now = Instant::now();
                 let mut to_insert = Vec::with_capacity(ready.len());
+                enum BatchFallback {
+                    Delayed {
+                        index: usize,
+                        transaction: TempoPooledTransaction,
+                        propagate: bool,
+                        authorities: Option<Vec<Address>>,
+                    },
+                    Other {
+                        index: usize,
+                        outcome: TransactionValidationOutcome<TempoPooledTransaction>,
+                    },
+                }
                 let mut fallbacks = Vec::new();
                 let delayed_guard = self.delayed_pool.read();
                 let delayed_non_empty = delayed_guard.len() > 0;
@@ -1038,18 +1050,12 @@ where
                             authorities,
                             ..
                         } if delayed_pool::should_delay(transaction.transaction(), tip_ts) => {
-                            fallbacks.push((
+                            fallbacks.push(BatchFallback::Delayed {
                                 index,
-                                true,
-                                TransactionValidationOutcome::Valid {
-                                    balance: U256::ZERO,
-                                    state_nonce: 0,
-                                    bytecode_hash: None,
-                                    transaction,
-                                    propagate,
-                                    authorities,
-                                },
-                            ));
+                                transaction: transaction.into_transaction(),
+                                propagate,
+                                authorities,
+                            });
                         }
                         TransactionValidationOutcome::Valid {
                             state_nonce,
@@ -1079,7 +1085,7 @@ where
                             });
                             to_insert.push((index, tx, state_nonce));
                         }
-                        outcome => fallbacks.push((index, false, outcome)),
+                        outcome => fallbacks.push(BatchFallback::Other { index, outcome }),
                     }
                 }
                 drop(delayed_guard);
@@ -1102,30 +1108,30 @@ where
                         }
                     }
                 }
-                for (index, is_delayed, outcome) in fallbacks {
-                    results[index] = if is_delayed {
-                        if let TransactionValidationOutcome::Valid {
+                for fallback in fallbacks {
+                    match fallback {
+                        BatchFallback::Delayed {
+                            index,
                             transaction,
                             propagate,
                             authorities,
-                            ..
-                        } = outcome
-                        {
-                            self.add_delayed_transaction(
+                        } => {
+                            results[index] = self.add_delayed_transaction(
                                 origins[index],
-                                transaction.into_transaction(),
+                                transaction,
                                 propagate,
                                 authorities,
-                            )
-                        } else {
-                            unreachable!()
+                            );
                         }
-                    } else {
-                        self.add_validated_transaction(origins[index], outcome)
-                    };
+                        BatchFallback::Other { index, outcome } => {
+                            results[index] =
+                                self.add_validated_transaction(origins[index], outcome);
+                        }
+                    }
                 }
-                drop(epoch);
 
+                // Keep `admission_epoch` read guard held across notifications so block
+                // repair cannot reorder eviction events ahead of these insert events.
                 for (index, res) in inserted {
                     results[index] = match res {
                         Ok((added, mut discarded)) => {
@@ -1156,6 +1162,7 @@ where
                         Err(err) => Err(err),
                     };
                 }
+                drop(epoch);
             }
             self.admission_metrics
                 .validation_duration_seconds
