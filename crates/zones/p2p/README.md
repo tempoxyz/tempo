@@ -10,27 +10,26 @@ from finalized Tempo L1 state — the `ZonePortal`'s `leader`, `leaderEpoch`, an
 `leaderActivationTempoBlock` fields and its `LeaderUpdated` event. Every observed transition
 is retained in an activation-indexed `LeadershipSchedule`.
 
-For manual crashed-leader recovery, the operator stops the nodes, selects a canonical tip shared by
-the survivors, adds the same `[forced_recovery]` directive to every manifest, and restarts them.
-Each node verifies that the configured hash remains in its local canonical chain before any role
-task starts. On the initial recovery start it should be the canonical head shared by every
-survivor. On a later restart it may be an ancestor of the local head; the node reconstructs the
-original recovery anchor and epoch instead of starting a new recovery window. The selected
-replacement governs from the next Tempo anchor until the first subsequent finalized portal
-transition reaches its activation anchor. Nodes never submit that transition automatically: the
-operator may call the ordinary `zone_setLeader` RPC whenever the zone is ready to return to the
-on-chain schedule.
+To recover from a crashed leader, the operator sends the same `zone_forceRecovery` directive to
+every surviving node (see [the manifest section](#manifest-example)). Each node checks that the
+named block is persisted and in its local canonical chain, installs the override without a
+restart and persists it, so a later restart reconstructs the original recovery anchor and epoch
+instead of starting a new window. The selected replacement governs from the next Tempo anchor until
+the first subsequent finalized portal transition reaches its activation anchor. Nodes never submit
+that transition automatically: the operator calls the ordinary `zone_setLeader` RPC when the zone
+is ready to return to the on-chain schedule. If the recovery leader fails too before then, a
+directive for the same recovery epoch whose block descends from the installed one replaces it.
 
-Restarting during recovery assumes every participating node's descendants of
-`recovery_block_hash` belong to the same chain produced by the selected, non-equivocating recovery
-leader. Canonical ancestry is local evidence and cannot prove cross-node convergence; operators
-must compare the survivors' heads before restarting if that assumption is in doubt. The configured
-L1 RPC must also serve historical Portal state at the Tempo block embedded in the recovery
-checkpoint. A node fails closed if the checkpoint is unknown or non-canonical, historical state is
-unavailable, or skipped Portal epochs make the recovery boundary ambiguous.
+Recovery assumes every participating node's descendants of the recovery block belong to the same
+chain produced by the selected, non-equivocating recovery leader. Canonical ancestry is local
+evidence and cannot prove cross-node convergence; operators must compare the survivors' tips
+before sending the directive if that assumption is in doubt. The configured L1 RPC must also serve
+historical Portal state at the Tempo block embedded in the recovery block. A node rejects the
+directive if the block is unknown, non-canonical or not yet persisted, or historical state is
+unavailable.
 
-After a normal Portal transition ends recovery, a restart skips the completed stale directive and
-logs a removal warning. Operators should still remove the directive from every manifest promptly.
+After a normal Portal transition ends recovery, the next restart deletes the completed directive
+without validating it again.
 
 If a manifest is not specified, `tempo-zone` retains its existing single-sequencer startup
 behavior.

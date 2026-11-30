@@ -26,6 +26,7 @@ use tracing::{info, warn};
 use zone_l1::TempoStateExt as _;
 use zone_p2p::{LeadershipSchedule, P2pPeerId, ZoneManifest};
 use zone_rpc::types::ForceRecoveryStatus;
+use zone_sequencer::DurableBlockReader;
 
 use crate::{deposit_allowlist::persist_json, role::canonical_recovery_height};
 
@@ -69,6 +70,7 @@ struct Persisted {
 
 /// Schedule override for a directive that is not completed yet.
 struct Pending {
+    recovery_zone_height: u64,
     leader: P2pPeerId,
     recovery_epoch: u64,
     recovery_start_tempo_block: u64,
@@ -93,10 +95,12 @@ impl Store {
 
     /// Validate and install `directive`, then persist it.
     ///
-    /// Validation reads run before the lock. The schedule rejects a conflicting outstanding
-    /// directive and one a transition already completed, so the file is never overwritten with
-    /// one the node refused. A failed write leaves the directive installed but not durable; the
-    /// operator retries, and reinstalling is a no-op.
+    /// Validation reads run before the lock. A directive for the same recovery epoch replaces the
+    /// outstanding one when its recovery block descends from the installed one, which recovers
+    /// from a recovery leader that failed too; any other different directive is rejected. The
+    /// schedule also refuses one a transition already completed, so the file is never overwritten
+    /// with one the node refused. A failed write leaves the directive installed but not durable;
+    /// the operator retries, and reinstalling is a no-op.
     pub(crate) async fn accept<P>(
         &self,
         provider: &P,
@@ -107,9 +111,13 @@ impl Store {
         directive: Directive,
     ) -> Result<ForceRecoveryStatus, Error>
     where
-        P: BlockNumReader + HeaderProvider<Header = TempoHeader> + StateProviderFactory,
+        P: BlockNumReader
+            + DurableBlockReader
+            + HeaderProvider<Header = TempoHeader>
+            + StateProviderFactory,
     {
         let Some(Pending {
+            recovery_zone_height,
             leader,
             recovery_epoch,
             recovery_start_tempo_block,
@@ -118,14 +126,53 @@ impl Store {
             return Ok(ForceRecoveryStatus::Completed);
         };
         let _guard = self.write_lock.lock().await;
-        let installed = schedule
-            .install_forced_recovery(
-                recovery_epoch,
-                leader,
-                directive.recovery_block_hash,
-                recovery_start_tempo_block,
-            )
-            .map_err(Error::Rejected)?;
+        let installed = match schedule.forced_recovery() {
+            Some(current)
+                if current.epoch == recovery_epoch
+                    && (current.leader != leader
+                        || current.recovery_block_hash != directive.recovery_block_hash) =>
+            {
+                let current_height = canonical_recovery_height(
+                    provider,
+                    current.recovery_block_hash,
+                )
+                .map_err(|err| {
+                    Error::Rejected(err.wrap_err("the installed recovery block is not canonical"))
+                })?;
+                // Both blocks are canonical here, so the lower one is an ancestor of the other.
+                if current_height > recovery_zone_height {
+                    return Err(Error::Rejected(eyre::eyre!(
+                        "replacement recovery block at height {recovery_zone_height} precedes the \
+                         installed one at {current_height}"
+                    )));
+                }
+                schedule
+                    .replace_forced_recovery(
+                        &current,
+                        leader,
+                        directive.recovery_block_hash,
+                        recovery_start_tempo_block,
+                    )
+                    .map_err(Error::Rejected)?;
+                warn!(
+                    target: "zone::recovery",
+                    leader = %directive.leader,
+                    recovery_zone_hash = %directive.recovery_block_hash,
+                    replaced_zone_hash = %current.recovery_block_hash,
+                    recovery_epoch,
+                    "Replaced forced recovery directive"
+                );
+                true
+            }
+            _ => schedule
+                .install_forced_recovery(
+                    recovery_epoch,
+                    leader,
+                    directive.recovery_block_hash,
+                    recovery_start_tempo_block,
+                )
+                .map_err(Error::Rejected)?,
+        };
         if !installed && schedule.forced_recovery().is_none() {
             return Ok(ForceRecoveryStatus::Completed);
         }
@@ -165,7 +212,10 @@ pub(crate) async fn restore<P>(
     schedule: &LeadershipSchedule,
 ) -> eyre::Result<()>
 where
-    P: BlockNumReader + HeaderProvider<Header = TempoHeader> + StateProviderFactory,
+    P: BlockNumReader
+        + DurableBlockReader
+        + HeaderProvider<Header = TempoHeader>
+        + StateProviderFactory,
 {
     let persisted: Persisted = match std::fs::read(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -198,6 +248,7 @@ where
         leader,
         recovery_epoch,
         recovery_start_tempo_block,
+        ..
     }) = validate(provider, l1_provider, portal_address, manifest, directive).await?
     else {
         // The seeded schedule lagged the local anchor's portal state; the next restart removes it.
@@ -229,7 +280,9 @@ where
 /// Check `directive` against local and portal state. `None` means a transition past it is
 /// already applied locally.
 ///
-/// The recovery block must be in the local canonical chain. Its embedded Tempo anchor and the
+/// The recovery block must be in the local canonical chain and already persisted, so the
+/// directive file never names a block a crash could drop before it reaches the database. Its
+/// embedded Tempo anchor and the
 /// portal epoch at that anchor fix the recovery window, so every node derives the same window
 /// from the same hash, including after a restart on a longer chain. The directive is complete
 /// once a transition past it is applied locally, not when one is merely finalized: a finalized
@@ -242,7 +295,10 @@ async fn validate<P>(
     directive: Directive,
 ) -> Result<Option<Pending>, Error>
 where
-    P: BlockNumReader + HeaderProvider<Header = TempoHeader> + StateProviderFactory,
+    P: BlockNumReader
+        + DurableBlockReader
+        + HeaderProvider<Header = TempoHeader>
+        + StateProviderFactory,
 {
     let leader = manifest
         .node_by_secp256k1_address(directive.leader)
@@ -257,6 +313,16 @@ where
         .clone();
     let recovery_zone_height = canonical_recovery_height(provider, directive.recovery_block_hash)
         .map_err(Error::Rejected)?;
+    let durable_height = provider
+        .last_durable_block_num_hash()
+        .map_err(|err| Error::Unavailable(err.into()))?
+        .number;
+    if recovery_zone_height > durable_height {
+        return Err(Error::Rejected(eyre::eyre!(
+            "recovery block at height {recovery_zone_height} is not persisted yet (durable height \
+             {durable_height}); retry"
+        )));
+    }
     let local_state = || -> eyre::Result<(u64, u64)> {
         let recovery_anchor = provider
             .history_by_block_number(recovery_zone_height)?
@@ -306,6 +372,7 @@ where
         .ok_or_eyre("forced recovery Tempo anchor overflow")
         .map_err(Error::Rejected)?;
     Ok(Some(Pending {
+        recovery_zone_height,
         leader,
         recovery_epoch,
         recovery_start_tempo_block,

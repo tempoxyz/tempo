@@ -2148,7 +2148,10 @@ async fn force_recovery<P>(
     directive: forced_recovery::Directive,
 ) -> Result<ForceRecoveryResponse, JsonRpcError>
 where
-    P: HeaderProvider<Header = TempoHeader> + BlockNumReader + StateProviderFactory,
+    P: HeaderProvider<Header = TempoHeader>
+        + BlockNumReader
+        + DurableBlockReader
+        + StateProviderFactory,
 {
     let Some(context) = sequencer.get() else {
         return Err(JsonRpcError::invalid_params(

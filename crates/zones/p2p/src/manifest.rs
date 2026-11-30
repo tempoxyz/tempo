@@ -439,6 +439,43 @@ impl LeadershipSchedule {
         Ok(true)
     }
 
+    /// Replace the outstanding directive `current` with one for the same recovery epoch, for
+    /// when its recovery leader failed too.
+    ///
+    /// The caller must check that the new recovery block descends from `current`'s, so blocks
+    /// the first recovery leader produced are kept. Fails when `current` is no longer the
+    /// outstanding directive.
+    pub fn replace_forced_recovery(
+        &self,
+        current: &ForcedRecoveryState,
+        leader: PublicKey,
+        recovery_block_hash: B256,
+        recovery_start_tempo_block: u64,
+    ) -> eyre::Result<()> {
+        let mut state = self.inner.write().expect("poisoned");
+        eyre::ensure!(
+            state.forced_recovery.as_ref() == Some(current),
+            "the forced recovery directive changed while it was being replaced"
+        );
+        eyre::ensure!(
+            recovery_start_tempo_block >= current.recovery_start_tempo_block,
+            "a replacement forced recovery cannot start before the directive it replaces"
+        );
+        state.forced_recovery = Some(ForcedRecoveryState {
+            epoch: current.epoch,
+            leader,
+            recovery_block_hash,
+            recovery_start_tempo_block,
+            portal_activation_tempo_block: None,
+        });
+        state.maybe_bound_forced_recovery();
+        drop(state);
+        self.changed.send_replace(());
+        metrics::counter!("zone_forced_recovery_directives_total", "result" => "replaced")
+            .increment(1);
+        Ok(())
+    }
+
     /// Return the current forced-recovery directive, if any.
     pub fn forced_recovery(&self) -> Option<ForcedRecoveryState> {
         self.inner.read().expect("poisoned").forced_recovery.clone()
@@ -1408,6 +1445,40 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(schedule.forced_recovery(), None);
+    }
+
+    #[test]
+    fn forced_recovery_is_replaced_only_from_the_current_directive() {
+        let schedule = LeadershipSchedule::seeded(LeadershipState::new(7, public_key(1), 0));
+        schedule
+            .install_forced_recovery(8, public_key(2), recovery_block_hash(), 51)
+            .unwrap();
+        let current = schedule.forced_recovery().unwrap();
+        let replacement_hash = B256::repeat_byte(0x44);
+
+        assert!(
+            schedule
+                .replace_forced_recovery(&current, public_key(3), replacement_hash, 50)
+                .is_err()
+        );
+        schedule
+            .replace_forced_recovery(&current, public_key(3), replacement_hash, 55)
+            .unwrap();
+        let replaced = schedule.forced_recovery().unwrap();
+        assert_eq!(
+            (
+                replaced.epoch,
+                replaced.recovery_block_hash,
+                replaced.recovery_start_tempo_block
+            ),
+            (8, replacement_hash, 55)
+        );
+        assert_eq!(schedule.leader_for(55).unwrap().leader, public_key(3));
+        assert!(
+            schedule
+                .replace_forced_recovery(&current, public_key(2), recovery_block_hash(), 60)
+                .is_err()
+        );
     }
 
     #[test]
