@@ -9,17 +9,14 @@ use std::fmt;
 
 use alloy_primitives::{Address, U256};
 use invariants_core::{SlotChange, check, ensure};
-use tempo_contracts::precompiles::{STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS};
 use tempo_precompiles::{
-    stablecoin_dex,
     storage::{
         FieldLayout, FromWord, Layout, Mapping, Slot, StorableType,
         packing::{create_element_mask, extract_from_word},
         slot_keys::{Derivation, SlotKeys},
     },
-    tip_fee_manager, tip20,
+    storage_layout,
 };
-use tempo_primitives::is_tip20_prefix;
 
 use crate::{Check, Checked, TempoHardfork, Verdict};
 
@@ -62,7 +59,7 @@ impl Diff {
         let mut writes: Vec<Write> = changes
             .iter()
             .filter_map(|change| {
-                let fields = layout(change.address)?;
+                let fields = storage_layout(change.address)?;
                 let location = locate(change.slot, keys, fields);
                 Some(Write {
                     change: *change,
@@ -175,19 +172,6 @@ enum Location {
     Nested,
 }
 
-/// The storage layout of the protocol contract at `address`, `None` for any other contract.
-fn layout(address: Address) -> Option<&'static [FieldLayout]> {
-    if is_tip20_prefix(address) {
-        Some(tip20::slots::FIELDS)
-    } else if address == TIP_FEE_MANAGER_ADDRESS {
-        Some(tip_fee_manager::slots::FIELDS)
-    } else if address == STABLECOIN_DEX_ADDRESS {
-        Some(stablecoin_dex::slots::FIELDS)
-    } else {
-        None
-    }
-}
-
 /// Where `fields` hold `slot`, traced back through `keys`. `None` when no field holds it.
 fn locate(slot: U256, keys: &SlotKeys, fields: &[FieldLayout]) -> Option<Location> {
     // The key of the hop last taken, when it was a mapping's.
@@ -257,7 +241,7 @@ mod tests {
     use tempo_precompiles::{
         storage::{StorageKey, slot_keys},
         tip_fee_manager::TipFeeManager,
-        tip20::TIP20Token,
+        tip20::{self, TIP20Token},
     };
 
     const TOKEN: Address = Address::new([

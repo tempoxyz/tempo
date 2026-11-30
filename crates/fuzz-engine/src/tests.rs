@@ -39,6 +39,7 @@ use tempo_fuzz_types::{
 use tempo_invariants::{dex, storage, tip20};
 use tempo_precompiles::{
     storage::StorageKey as _,
+    storage_layout,
     tip20::{
         slots::{SUPPLY_CAP, TOTAL_SUPPLY},
         tip20_slots,
@@ -1227,16 +1228,12 @@ fn every_slot_an_approval_a_dex_order_and_an_lp_mint_change_belongs_to_a_field()
             .all(|receipt| receipt.outcome == TxOutcome::Success)
     );
     assert_eq!(outcome.invariant_failures, []);
-    let protocol = |address: &Address| {
-        is_tip20_prefix(*address)
-            || [TIP_FEE_MANAGER_ADDRESS, STABLECOIN_DEX_ADDRESS].contains(address)
-    };
     let block = &outcome.state_diff.blocks[0];
     let changed = [&block.pre_block, &block.post_block]
         .into_iter()
         .chain(&block.txs)
         .flat_map(|changes| &changes.storage)
-        .filter(|change| protocol(&change.address))
+        .filter(|change| storage_layout(change.address).is_some())
         .count() as u64;
     assert_eq!(counts(&outcome, storage::LAYOUT), (changed, changed, 0));
 }
