@@ -20,9 +20,10 @@ that transition automatically: the operator calls the ordinary `zone_setLeader` 
 is ready to return to the on-chain schedule. If the recovery leader fails too before then, sending
 a different directive replaces the installed one on every node that receives it.
 
-Before sending a directive, confirm the crashed leader's process is stopped. A leader that is
-still running can finish a block it started, which conflicts with the replacement leader's first
-block; if it is alive, use `zone_setLeader` instead.
+Before sending a directive, confirm the process of the leader it replaces, the crashed leader or a
+failed recovery leader, is stopped. A leader that is still running can finish a block it started,
+which conflicts with the replacement leader's first block; if the crashed leader is alive, use
+`zone_setLeader` instead.
 
 A node that was down while a directive was sent has none, or a superseded one, and would lead or
 follow the wrong schedule. Before starting it, unwind it to the recovery block if it built past
@@ -166,13 +167,14 @@ members included:
 ```
 
 `leader` is the `secp256k1_address` of a quorum member. The hash must be the highest live canonical
-head among all nodes, RPC-only members included (`eth_getBlockByNumber("latest")`), not
-`zone_getSequencerInfo`'s `localTip`, which reports the persisted tip and can trail it. A node
-rejects the directive until the block is persisted and in its canonical chain, so retry a node
-that is still backfilling or persisting. The recovery anchor and Portal epoch are derived from the
-zone state and historical Portal state at that block, so no independently supplied height or
-epoch can disagree with the hash. Repeating the directive is a no-op and a different one replaces
-it.
+head among the surviving quorum members (`eth_getBlockByNumber("latest")`), not
+`zone_getSequencerInfo`'s `localTip`, which reports the persisted tip and can trail it. Nodes
+backfill only from quorum members, so unwind any node, RPC-only members included, whose head is
+past that block. A node rejects the directive until the block is persisted and in its canonical
+chain, so retry a node that is still backfilling or persisting. The recovery anchor and Portal
+epoch are derived from the zone state and historical Portal state at that block, so no
+independently supplied height or epoch can disagree with the hash. Repeating the directive is a
+no-op and a different one replaces it.
 
 The replacement leader produces from the anchor after the recovery block. Each node persists the
 directive in `<datadir>/forced-recovery.json` and reinstalls it on restart. Call `zone_setLeader`

@@ -46,8 +46,8 @@ const L1_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct Directive {
     /// Individual secp256k1 address of the quorum member that leads during recovery.
     pub(crate) leader: Address,
-    /// Zone block the recovery leader builds on: the highest canonical head among the nodes, so
-    /// every block another node may have imported is kept.
+    /// Zone block the recovery leader builds on: the highest canonical head among the surviving
+    /// quorum members, so every block another signer may have attested to is kept.
     pub(crate) recovery_block_hash: B256,
 }
 
