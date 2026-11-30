@@ -196,7 +196,7 @@ impl TempoNodeArgs {
 
         TempoPayloadBuilderBuilder {
             state_provider_metrics: self.builder_state_provider_metrics,
-            enable_prewarming: !self.builder_disable_prewarming,
+            enable_prewarming: !self.builder_disable_prewarming || self.builder_parallel,
             enable_parallel: self.builder_parallel,
             build_time_multiplier: self.builder_build_time_multiplier,
             estimator: None,

@@ -766,3 +766,49 @@ mod tests {
         assert!(evm.precompiles_as::<NoPrecompiles>().is_some());
     }
 }
+
+/// Resets a worker [`evm::TempoEvm`] for a new block without dropping its `CacheDB` allocations
+/// or contract cache, provided the spec hardfork is unchanged.
+///
+/// Returns `true` if the EVM was reset in place, or `false` if the caller must rebuild it.
+pub fn reset_worker_evm_within_spec(evm: &mut evm::TempoEvm<'_>, evm_env: TempoEvmEnv) -> bool {
+    if evm.config_spec_id() != evm_env.spec {
+        return false;
+    }
+    let cache = &mut evm.overlay_db_mut().cache;
+    cache.accounts.clear();
+    for storage in cache.storage.values_mut() {
+        storage.slots.clear();
+        storage.wiped = false;
+    }
+    cache.block_hashes.clear();
+    evm.ext().actions.clear();
+    evm.set_block_and_execution_config_within_spec(
+        evm_env.block,
+        evm2::ExecutionConfig::for_spec_and_version(evm_env.spec, evm_env.version),
+    );
+    true
+}
+
+/// Resets a worker [`evm::TempoEvm`] for a new block without dropping its `CacheDB` allocations
+/// or contract cache, provided the spec hardfork is unchanged.
+///
+/// Returns `true` if the EVM was reset in place, or `false` if the caller must rebuild it.
+pub fn reset_worker_evm_within_spec(evm: &mut evm::TempoEvm<'_>, evm_env: TempoEvmEnv) -> bool {
+    if evm.config_spec_id() != evm_env.spec {
+        return false;
+    }
+    let cache = &mut evm.overlay_db_mut().cache;
+    cache.accounts.clear();
+    for storage in cache.storage.values_mut() {
+        storage.slots.clear();
+        storage.wiped = false;
+    }
+    cache.block_hashes.clear();
+    evm.ext().actions.clear();
+    evm.set_block_and_execution_config_within_spec(
+        evm_env.block,
+        evm2::ExecutionConfig::for_spec_and_version(evm_env.spec, evm_env.version),
+    );
+    true
+}
