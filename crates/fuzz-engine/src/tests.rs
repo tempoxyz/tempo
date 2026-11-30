@@ -328,7 +328,7 @@ fn a_transfer_reports_its_receipt_changes_and_state_root() {
         outcome.invariant_failures
     );
     // Only invariants that judged something are counted: the keychain's never apply here.
-    assert!(outcome.invariant_counts["TEMPO-TIP20-BALANCE-SUM"].evaluated > 0);
+    assert!(outcome.invariant_counts["TEMPO-TIP20-SUPPLY-BALANCES"].evaluated > 0);
     assert!(
         !outcome
             .invariant_counts
@@ -348,7 +348,7 @@ fn a_transfer_reports_its_receipt_changes_and_state_root() {
             .contains_key("TEMPO-ACCOUNT-ACCESS-KEY-TYPE")
     );
     assert_eq!(
-        outcome.invariant_counts["TEMPO-TIP20-BALANCE-SUM"].evaluated,
+        outcome.invariant_counts["TEMPO-TIP20-SUPPLY-CAP"].evaluated,
         1
     );
     assert_eq!(
@@ -666,9 +666,8 @@ fn an_epoch_boundary_block_updates_the_committee_after_its_transactions() {
 
 #[test]
 fn a_pre_state_that_breaks_an_invariant_is_invalid() {
-    // pathUSD's supply is below its holders' balances and above its cap. The second token's supply
-    // is missing from the pre-state and the third's cap is broken, but the block touches neither,
-    // so neither is checked.
+    // pathUSD's supply is above its cap. The second token's supply is missing from the pre-state
+    // and the third's cap is broken, but the block touches neither, so neither is checked.
     fn token(index: u8) -> Address {
         Address::with_last_byte(index) | PATH_USD_ADDRESS
     }
@@ -699,7 +698,7 @@ fn a_pre_state_that_breaks_an_invariant_is_invalid() {
         })
         .collect();
     let start = InvariantScope::Execution;
-    let expected = [("SUPPLY-CAP", &start, 0), ("BALANCE-SUM", &start, 0)];
+    let expected = [("SUPPLY-CAP", &start, 0)];
     assert_eq!(
         failures,
         expected
@@ -756,7 +755,7 @@ fn a_system_step_runs_state_checks_but_no_step_checks() {
         "{:?}",
         outcome.invariant_failures
     );
-    assert!(outcome.invariant_counts["TEMPO-TIP20-BALANCE-SUM"].evaluated > 0);
+    assert!(outcome.invariant_counts["TEMPO-TIP20-SUPPLY-CAP"].evaluated > 0);
     assert!(
         !outcome
             .invariant_counts

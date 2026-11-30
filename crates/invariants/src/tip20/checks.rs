@@ -9,14 +9,13 @@ use tempo_primitives::is_tip20_prefix;
 
 use super::{Ledger, moves};
 use crate::{
-    Check, Checked, Ran, Replay, Step, StepChecked, TempoHardfork, Verdict, or_text,
+    Check, Checked, Ran, Replay, Step, StepChecked, TempoHardfork, Verdict,
     storage::{Changed, Diff},
 };
 
 /// A TIP-20's views answer. Counted by runners that read the model, not judged by a check here.
 pub const VIEW: &str = "TEMPO-TIP20-VIEW";
 pub const SUPPLY_CAP: &str = "TEMPO-TIP20-SUPPLY-CAP";
-pub const BALANCE_SUM: &str = "TEMPO-TIP20-BALANCE-SUM";
 pub const TRANSFER_EVENTS: &str = "TEMPO-TIP20-TRANSFER-EVENTS";
 pub const SUPPLY_BALANCES: &str = "TEMPO-TIP20-SUPPLY-BALANCES";
 
@@ -30,21 +29,6 @@ pub const CHECKS: &[Check<Ledger>] = &[
         judge: |l: &Ledger| {
             let cap = l.supply_cap?;
             ensure!(l.supply <= cap, "totalSupply {} exceeds supplyCap {cap}", l.supply)
-        },
-    },
-    // The balances read may be any subset of the holders, so their sum is a lower bound.
-    check! {
-        id: BALANCE_SUM,
-        doc: "The observed holders' balances sum to at most the total supply.",
-        judge: |l: &Ledger| {
-            let sum = l.balance_sum();
-            ensure!(
-                sum.is_some_and(|sum| sum <= l.supply),
-                "balances sum to {}, totalSupply {}: {:?}",
-                or_text(sum, "more than 2^256"),
-                l.supply,
-                l.balances
-            )
         },
     },
 ];

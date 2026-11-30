@@ -32,8 +32,7 @@ pub(crate) struct Db {
     pub(crate) pre: PreStateDb,
     /// The accounts execution read or changed.
     touched: RefCell<BTreeSet<Address>>,
-    /// The derivations of the hashed slots execution computed, recorded while invariants are
-    /// checked.
+    /// The derivations of the hashed slots execution computed, recorded for invariant checks.
     pub(crate) slot_keys: RefCell<SlotKeys>,
 }
 

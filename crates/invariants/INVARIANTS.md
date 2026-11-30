@@ -5,7 +5,6 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | ID | Severity | Since | Until | Spec | Covers | Invariant |
 |---|---|---|---|---|---|---|
 | `TEMPO-TIP20-SUPPLY-CAP` |  |  |  |  |  | A token's total supply never exceeds its supply cap. |
-| `TEMPO-TIP20-BALANCE-SUM` |  |  |  |  |  | The observed holders' balances sum to at most the total supply. |
 | `TEMPO-TIP20-TRANSFER-EVENTS` |  |  |  |  |  | Each observed balance moves by exactly the step's `Transfer` events into and out of it, and the supply by its mints and burns. |
 | `TEMPO-TIP20-ROLE-AUTHZ` |  |  |  |  |  | Only an account holding a token's role calls the token directly for what the role gates: mint, pause, unpause, burnBlocked and burnAt. |
 | `TEMPO-TIP20-SUPPLY-BALANCES` |  |  |  |  |  | A token's total supply moves by exactly the sum of its balances' moves. |

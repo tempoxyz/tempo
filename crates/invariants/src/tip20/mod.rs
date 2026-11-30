@@ -23,8 +23,7 @@ mod checks;
 pub mod roles;
 
 pub use checks::{
-    BALANCE_SUM, CHECKS, DIFF_CHECKS, STEP_CHECKS, SUPPLY_BALANCES, SUPPLY_CAP, TRANSFER_EVENTS,
-    VIEW,
+    CHECKS, DIFF_CHECKS, STEP_CHECKS, SUPPLY_BALANCES, SUPPLY_CAP, TRANSFER_EVENTS, VIEW,
 };
 pub use roles::{ROLE_AUTHZ, Roles};
 
@@ -78,13 +77,6 @@ impl Ledger {
         that.balances
             .retain(|account, _| self.balances.contains_key(account));
         (Cow::Owned(this), Cow::Owned(that))
-    }
-
-    /// The sum of the observed balances, or `None` if it overflows.
-    pub fn balance_sum(&self) -> Option<U256> {
-        self.balances
-            .values()
-            .try_fold(U256::ZERO, |sum, balance| sum.checked_add(*balance))
     }
 
     /// Fields of `self` that differ in `other`, as `field: self -> other`.
