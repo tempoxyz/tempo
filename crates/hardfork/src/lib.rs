@@ -328,6 +328,17 @@ impl TempoHardfork {
         }
     }
 
+    /// Returns the runtime contract code limit: 24 KiB before T17, 256 KiB from T17.
+    pub const fn max_code_size(&self) -> usize {
+        if self.is_t17() { 256 * 1024 } else { 24 * 1024 }
+    }
+
+    /// Returns the consensus initcode limit, twice the runtime code limit.
+    /// Transaction-pool input-size limits may impose a lower admission bound.
+    pub const fn max_initcode_size(&self) -> usize {
+        2 * self.max_code_size()
+    }
+
     /// Returns the per-transaction gas limit cap.
     /// - Pre-T1A: EIP-7825 Osaka limit (16,777,216 gas)
     /// - T1A+: 30M gas (allows maximum-sized contract deployments under [TIP-1000] state creation)

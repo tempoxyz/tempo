@@ -25,6 +25,7 @@ paste.workspace = true
 serde = { workspace = true, optional = true }
 
 [dev-dependencies]
+test-case.workspace = true
 serde_json.workspace = true
 
 [features]

@@ -36,7 +36,7 @@ use tempo_primitives::TempoTxEnvelope;
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 const GAS_LIMIT: u64 = 16_000_000;
-const CODE_SIZE: usize = 256 * 1024;
+const CODE_SIZE: usize = TempoHardfork::T17.max_code_size();
 const DRIVER: Address = Address::repeat_byte(0x72);
 const INTRINSIC_GAS: u64 = 21_000;
 
