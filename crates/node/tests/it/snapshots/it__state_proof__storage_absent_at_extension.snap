@@ -1,6 +1,6 @@
 ---
 source: crates/node/tests/it/state_proof.rs
-expression: "serde_json::to_string_pretty(&response)?"
+expression: "serde_json::to_string_pretty(response)?"
 ---
 [
   {
@@ -20,7 +20,8 @@ expression: "serde_json::to_string_pretty(&response)?"
         "key": "0x000000000000000000000000000000000000000000000000000000000000427e",
         "proof": [
           "0xf85180a038959eb533094c4763ca9d88743bb78c7b108fd1efaf31c929ddd4c15c1d3c9aa0e89e8f7c6453a0aae06efa0609955d8d967b15cf05df7043b72402a104f45c128080808080808080808080808080",
-          "0xe4820023a0012efae907d79bbe02bc14ca329811847dbb84136587db726c2cf95d1ced2168"
+          "0xe4820023a0012efae907d79bbe02bc14ca329811847dbb84136587db726c2cf95d1ced2168",
+          "0xf851a071c6a539193bafcfc9352edddba5b212a9b273185f9268f6009757d474bdf77aa0a2fd936f26de97a14a57cdb1b79121f3b9f78f1ca599ceb63faa5241c82de935808080808080808080808080808080"
         ],
         "value": "0x0"
       }

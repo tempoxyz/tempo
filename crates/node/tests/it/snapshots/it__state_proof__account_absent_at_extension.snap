@@ -1,12 +1,13 @@
 ---
 source: crates/node/tests/it/state_proof.rs
-expression: "serde_json::to_string_pretty(&response)?"
+expression: "serde_json::to_string_pretty(response)?"
 ---
 [
   {
     "accountProof": [
       "0xf85180a0bcbc01be6a185a4a9f9cc36659fba9339bd411da659c56dbdbb56cb02b2a97dba0d1eff53eceaaad6a9c2f85f357c174d5cd3fa8eb436e4ca19352a5b289b1079d8080808080808080808080808080",
-      "0xe4820023a025b009f7414119f906ac924c5d39f7db8da38ac9941764bc0cca6f950751e8ec"
+      "0xe4820023a025b009f7414119f906ac924c5d39f7db8da38ac9941764bc0cca6f950751e8ec",
+      "0xf851a07302c349f322da3500537ccaeca541cf3094fa131e1e491f9db2a7c4c383d346a0b22e2490d0ebadaa6c7814f52521e432a5cb898048715ee0aab7a3ce535ac890808080808080808080808080808080"
     ],
     "address": "0x000000000000000000000000000000000000018e",
     "balance": "0x0",
