@@ -1560,58 +1560,62 @@ impl Actor {
                 };
                 (accounts_parent, slots_parent, stage.reads.take())
             };
-            // The databases, then the stage, in finalize's order, like spawn_stage.
-            let accounts_db = accounts_db.read().await;
-            let slots_db = slots_db.read().await;
-            let (Some(accounts_db), Some(slots_db)) = (accounts_db.as_ref(), slots_db.as_ref())
-            else {
-                return;
-            };
-            let (accounts_reads, slots_reads) = reads.unzip();
-            let started = Instant::now();
-            let merkleized = try_join!(
-                merkleize_db(
-                    accounts_db,
-                    accounts_parent.as_ref(),
-                    accounts_reads,
-                    writes.accounts,
-                    None
-                ),
-                merkleize_db(
-                    slots_db,
-                    slots_parent.as_ref(),
-                    slots_reads,
-                    writes.slots,
-                    None
-                ),
-            );
-            let (accounts, slots) = match merkleized {
-                Ok(heads) => heads,
-                Err(err) => {
-                    debug!(%err, index, "failed merkleizing a QMDB chunk");
+            // The databases, released before the stage is locked again: a staging read holds the
+            // stage while it waits for the databases.
+            let (accounts, slots, fresh) = {
+                let accounts_guard = accounts_db.read().await;
+                let slots_guard = slots_db.read().await;
+                let (Some(accounts_db), Some(slots_db)) =
+                    (accounts_guard.as_ref(), slots_guard.as_ref())
+                else {
                     return;
-                }
+                };
+                let (accounts_reads, slots_reads) = reads.unzip();
+                let started = Instant::now();
+                let merkleized = try_join!(
+                    merkleize_db(
+                        accounts_db,
+                        accounts_parent.as_ref(),
+                        accounts_reads,
+                        writes.accounts,
+                        None
+                    ),
+                    merkleize_db(
+                        slots_db,
+                        slots_parent.as_ref(),
+                        slots_reads,
+                        writes.slots,
+                        None
+                    ),
+                );
+                let (accounts, slots) = match merkleized {
+                    Ok(heads) => heads,
+                    Err(err) => {
+                        debug!(%err, index, "failed merkleizing a QMDB chunk");
+                        return;
+                    }
+                };
+                metrics::histogram!("qmdb_state_chunk_seconds").record(started.elapsed());
+                let fresh = try_join!(
+                    async {
+                        Ok::<_, Error>(
+                            accounts
+                                .new_batch::<Sha256>()
+                                .stage(&[] as &[Key], accounts_db)
+                                .await?,
+                        )
+                    },
+                    async {
+                        Ok::<_, Error>(
+                            slots
+                                .new_batch::<Sha256>()
+                                .stage(&[] as &[Key], slots_db)
+                                .await?,
+                        )
+                    },
+                );
+                (accounts, slots, fresh)
             };
-            metrics::histogram!("qmdb_state_chunk_seconds").record(started.elapsed());
-            let fresh = try_join!(
-                async {
-                    Ok::<_, Error>(
-                        accounts
-                            .new_batch::<Sha256>()
-                            .stage(&[] as &[Key], accounts_db)
-                            .await?,
-                    )
-                },
-                async {
-                    Ok::<_, Error>(
-                        slots
-                            .new_batch::<Sha256>()
-                            .stage(&[] as &[Key], slots_db)
-                            .await?,
-                    )
-                },
-            );
-            drop((accounts_db, slots_db));
             let mut stage = stage.lock().await;
             if stage.heads.len() != index {
                 return;
