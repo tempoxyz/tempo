@@ -57,7 +57,7 @@ from the manifest, and restart.
 A manifest with a `[consensus]` section replaces the portal schedule with simplex BFT consensus
 among the quorum members, keyed by their Ed25519 identities:
 
-```toml
+```text
 [consensus]
 term_length = 100000
 ```
