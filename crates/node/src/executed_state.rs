@@ -153,14 +153,31 @@ where
     ) -> eyre::Result<Self::EngineValidator> {
         let provider = ctx.node.provider().clone();
         let om = overlay_manager.clone();
+        type CachedOverlayFactory<P> =
+            std::sync::Mutex<Option<(B256, OverlayStateProviderFactory<P, TempoPrimitives>)>>;
+        let cached_factory: Arc<CachedOverlayFactory<Node::Provider>> =
+            Arc::new(std::sync::Mutex::new(None));
         let state_fn: tempo_evm::ParentStateProviderFn = Arc::new(move |parent_hash| {
-            OverlayStateProviderFactory::new(provider.clone(), om.overlay_builder(parent_hash))
-                .database_provider_ro()
-                .ok()
-                .map(|p| {
-                    Box::new((Box::new(p) as StateProviderBox).into_evm_state_provider())
-                        as EvmStateProviderBox
-                })
+            let factory = {
+                let mut guard = cached_factory
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match &*guard {
+                    Some((hash, factory)) if *hash == parent_hash => factory.clone(),
+                    _ => {
+                        let factory = OverlayStateProviderFactory::new(
+                            provider.clone(),
+                            om.overlay_builder(parent_hash),
+                        );
+                        *guard = Some((parent_hash, factory.clone()));
+                        factory
+                    }
+                }
+            };
+            factory.database_provider_ro().ok().map(|p| {
+                Box::new((Box::new(p) as StateProviderBox).into_evm_state_provider())
+                    as EvmStateProviderBox
+            })
         });
         self.executed_state.set(overlay_manager.clone(), state_fn);
         self.inner
