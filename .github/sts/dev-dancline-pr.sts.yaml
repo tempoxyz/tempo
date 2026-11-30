@@ -1,0 +1,9 @@
+# Allow Dan Cline's dev box (dev-dancline) to mint a short-lived token for
+# opening and updating pull requests. The subject pins the box's Tailscale node
+# ID rather than tag:dev-metal, which matches every dev box.
+subject:
+  - node:niCGuK9aXj11CNTRL
+permissions:
+  contents: read
+  pull_requests: write
+max_ttl: 1h
