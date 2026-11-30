@@ -12,10 +12,10 @@ use bincode::Options as _;
 use eyre::{OptionExt, WrapErr};
 use reth_evm::database::StateProviderDatabase;
 use reth_provider::{
-    BlockHashReader, DatabaseProviderFactory, ProviderFactory,
+    BlockHashReader, ProviderFactory,
     providers::{BlockchainProvider, ProviderNodeTypes},
 };
-use reth_storage_api::{DBProvider, StateProvider};
+use reth_storage_api::StateProvider;
 use slatedb::{Db, WriteBatch, config::Settings};
 use std::{
     fs,
@@ -124,16 +124,14 @@ where
                 hash: base.block.hash,
                 ..Default::default()
             });
-        let provider = provider_factory
-            .database_provider_ro()?
-            .disable_long_read_transaction_safety();
+        let provider = state.long_read_consistent_provider()?;
         eyre::ensure!(
             provider.block_hash(block)? == Some(B256::from(base.block.hash)),
             "the archive's block {block} is not the corpus's"
         );
         let mut db = StateProviderDatabase(
-            state
-                .state_provider_from_database(provider, base.parent.into())?
+            provider
+                .state_by_hash(base.parent.into(), false)?
                 .into_evm_state_provider(),
         );
         let size = |found: &ExtraPreState| {
