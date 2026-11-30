@@ -14,7 +14,7 @@ use std::{borrow::Borrow, ops::Deref, sync::Arc};
 use tempo_chainspec::{
     constants::gas::TEMPO_T1_TX_GAS_LIMIT_CAP, gas_params::EIP7702_PER_EMPTY_ACCOUNT_COST_T1,
 };
-use tempo_primitives::{AASigned, TempoTxEnvelope};
+use tempo_primitives::{AASigned, TempoTxEnvelope, transaction::envelope::is_payment_v3};
 
 /// Identifies the kind of execution represented by a transaction environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,7 +296,6 @@ pub struct TempoTxEnv {
     tx_hash: B256,
     unique_tx_identifier: B256,
     fee_payer_override: Option<Address>,
-    is_payment_v3_without_access_list: bool,
 }
 
 impl TempoTxEnv {
@@ -342,7 +341,6 @@ impl TempoTxEnv {
                     tx_hash: *envelope.tx_hash(),
                     unique_tx_identifier: envelope.unique_tx_identifier(signer),
                     fee_payer_override: None,
-                    is_payment_v3_without_access_list: envelope.is_payment_v3_without_access_list(),
                 });
             }
         };
@@ -354,8 +352,7 @@ impl TempoTxEnv {
 
     /// Returns whether the transaction qualifies for T15 payment-lane pricing.
     pub(crate) fn is_payment_v3(&self) -> bool {
-        self.is_payment_v3_without_access_list
-            && self.access_list().is_none_or(|list| list.is_empty())
+        is_payment_v3(self, self.as_aa().map(|tx| tx.inner().tx()))
     }
 
     /// Returns the transaction consumed by EVM2.
@@ -551,8 +548,6 @@ impl Transaction for TempoTxEnv {
 
 impl From<Recovered<TempoTxEnvelope>> for TempoTxEnv {
     fn from(recovered: Recovered<TempoTxEnvelope>) -> Self {
-        let is_payment_v3_without_access_list =
-            recovered.inner().is_payment_v3_without_access_list();
         let tx_hash = *recovered.inner().tx_hash();
         let unique_tx_identifier = recovered.inner().unique_tx_identifier(recovered.signer());
         Self {
@@ -561,7 +556,6 @@ impl From<Recovered<TempoTxEnvelope>> for TempoTxEnv {
             tx_hash,
             unique_tx_identifier,
             fee_payer_override: None,
-            is_payment_v3_without_access_list,
         }
     }
 }
@@ -1272,6 +1266,48 @@ mod tests {
         assert_eq!(env.is_payment_v3(), payment);
         env.set_access_list(AccessList::default());
         assert_eq!(env.is_payment_v3(), payment);
+    }
+
+    #[test_matrix([false, true])]
+    fn payment_classification_rejects_eip7702_authorizations(recovered: bool) {
+        let envelope = TempoTxEnvelope::Eip7702(
+            TxEip7702 {
+                to: PATH_USD_ADDRESS,
+                input: ITIP20::transferCall {
+                    to: SIGNER,
+                    amount: U256::ONE,
+                }
+                .abi_encode()
+                .into(),
+                gas_limit: if recovered {
+                    u64::from(EIP7702_PER_EMPTY_ACCOUNT_COST_T1)
+                } else {
+                    0
+                },
+                authorization_list: vec![SignedAuthorization::new_unchecked(
+                    Authorization {
+                        chain_id: U256::ZERO,
+                        address: SIGNER,
+                        nonce: 0,
+                    },
+                    0,
+                    U256::ONE,
+                    U256::ONE,
+                )],
+                ..Default::default()
+            }
+            .into_signed(Signature::test_signature()),
+        );
+        assert!(!envelope.is_payment_v3());
+        let env = TempoTxEnv::from(Recovered::new_unchecked(envelope, SIGNER));
+        assert_eq!(
+            env.as_eip7702()
+                .unwrap()
+                .authorizations()
+                .all(|authorization| matches!(authorization, LazyAuthorization::Recovered { .. })),
+            recovered
+        );
+        assert!(!env.is_payment_v3());
     }
 
     #[test_matrix([false, true])]

@@ -142,7 +142,7 @@ jobs:
       build-script: zones/scripts/reproducible-eif-build.sh
       eif-builder-image: ${{ needs.measurements.outputs.builder_image }}
       # Zones Docker Build's default genesis, which the images job embeds.
-      build-input-url: https://devnet-assets.tempoxyz.dev/tempo-devnet-nextfork.json
+      build-input-url: https://devnet-assets.tempoxyz.net/tempo-devnet-nextfork.json
       build-input-sha256: ${{ needs.measurements.outputs.genesis_sha256 }}
       depot-project: 0c6tg19qsp
       artifact-name: prover-release-eif-verification

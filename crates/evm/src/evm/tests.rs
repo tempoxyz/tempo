@@ -4751,6 +4751,7 @@ fn test_handler_selects_payment_gas_params(
         let mut expected = general;
         if spec.is_t15() && is_payment {
             expected[GasId::ColdStorageAdditionalCost] = 1_000;
+            expected[GasId::ColdStorageCost] = 1_100;
             expected[GasId::ColdAccountAdditionalCost] = 1_000;
         }
         assert_eq!(evm.version().gas_params, expected);

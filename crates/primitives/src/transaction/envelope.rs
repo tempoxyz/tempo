@@ -280,7 +280,7 @@ impl TempoTxEnvelope {
     ///
     /// [TIP-20 payment]: <https://docs.tempo.xyz/protocol/tip20/overview#get-predictable-payment-fees>
     pub fn is_payment_v2(&self) -> bool {
-        self.is_tip1045_payment(PaymentRules::V2)
+        is_tip1045_payment(self, self.as_aa().map(|tx| tx.tx()), PaymentRules::V2)
     }
 
     /// T15+ [TIP-20 payment] (TIP-1045) classification.
@@ -292,53 +292,7 @@ impl TempoTxEnvelope {
     ///
     /// [TIP-20 payment]: <https://docs.tempo.xyz/protocol/tip20/overview#get-predictable-payment-fees>
     pub fn is_payment_v3(&self) -> bool {
-        self.is_tip1045_payment(PaymentRules::V3)
-    }
-
-    /// Returns T15+ payment eligibility without checking whether the access list is empty.
-    ///
-    /// All other [`Self::is_payment_v3`] checks still apply. Callers caching this result must
-    /// check the current access list separately before selecting payment-lane pricing.
-    pub fn is_payment_v3_without_access_list(&self) -> bool {
-        self.is_tip1045_payment_without_access_list(PaymentRules::V3)
-    }
-
-    /// TIP-1045 classification under `rules`.
-    fn is_tip1045_payment(&self, rules: PaymentRules) -> bool {
-        self.access_list().is_none_or(|list| list.is_empty())
-            && self.is_tip1045_payment_without_access_list(rules)
-    }
-
-    /// TIP-1045 classification under `rules`, apart from the access list.
-    fn is_tip1045_payment_without_access_list(&self, rules: PaymentRules) -> bool {
-        match self {
-            Self::Legacy(tx) => is_tip1045_call(tx.tx().to.to(), &tx.tx().input, rules),
-            Self::Eip2930(tx) => {
-                let tx = tx.tx();
-                is_tip1045_call(tx.to.to(), &tx.input, rules)
-            }
-            Self::Eip1559(tx) => {
-                let tx = tx.tx();
-                is_tip1045_call(tx.to.to(), &tx.input, rules)
-            }
-            Self::Eip7702(tx) => {
-                let tx = tx.tx();
-                tx.authorization_list.is_empty() && is_tip1045_call(Some(&tx.to), &tx.input, rules)
-            }
-            Self::AA(tx) => {
-                let tx = tx.tx();
-                !tx.calls.is_empty()
-                    && tx.tempo_authorization_list.is_empty()
-                    && tx
-                        .key_authorization
-                        .as_ref()
-                        .is_none_or(|auth| auth.length() <= KEY_AUTHORIZATION_MAX_RLP_LEN)
-                    && tx
-                        .calls
-                        .iter()
-                        .all(|call| is_tip1045_call(call.to.to(), &call.input, rules))
-            }
-        }
+        is_payment_v3(self, self.as_aa().map(|tx| tx.tx()))
     }
 
     /// Returns whether this transaction uses the reserved subblock nonce prefix.
@@ -625,6 +579,43 @@ impl PaymentRules {
             || (self == Self::V3
                 && super::tt_signature::TempoSignature::from_bytes(signature)
                     .is_ok_and(|signature| signature.as_configurable_account().is_some()))
+    }
+}
+
+/// Returns whether a borrowed transaction qualifies for the T15+ payment lane.
+///
+/// Checks the current access list, authorization lists, calls and key authorization without
+/// caching eligibility. `tempo_tx` must be the same underlying AA transaction when `tx` is AA,
+/// and must be `None` for other transaction types.
+pub fn is_payment_v3(tx: &impl Transaction, tempo_tx: Option<&TempoTransaction>) -> bool {
+    is_tip1045_payment(tx, tempo_tx, PaymentRules::V3)
+}
+
+/// TIP-1045 classification under `rules`.
+fn is_tip1045_payment(
+    tx: &impl Transaction,
+    tempo_tx: Option<&TempoTransaction>,
+    rules: PaymentRules,
+) -> bool {
+    if tx.access_list().is_some_and(|list| !list.is_empty())
+        || tx.authorization_list().is_some_and(|list| !list.is_empty())
+    {
+        return false;
+    }
+    match tempo_tx {
+        Some(tx) => {
+            !tx.calls.is_empty()
+                && tx.tempo_authorization_list.is_empty()
+                && tx
+                    .key_authorization
+                    .as_ref()
+                    .is_none_or(|auth| auth.length() <= KEY_AUTHORIZATION_MAX_RLP_LEN)
+                && tx
+                    .calls
+                    .iter()
+                    .all(|call| is_tip1045_call(call.to.to(), &call.input, rules))
+        }
+        None => is_tip1045_call(tx.kind().to(), tx.input(), rules),
     }
 }
 
@@ -985,7 +976,7 @@ mod tests {
             for envelope in payment_envelopes(calldata) {
                 assert!(envelope.is_payment_v1(), "V1 must accept valid calldata");
                 assert!(envelope.is_payment_v2(), "V2 must accept valid calldata");
-                assert!(envelope.is_payment_v3_without_access_list());
+                assert!(envelope.is_payment_v3());
             }
         }
     }
@@ -1129,7 +1120,6 @@ mod tests {
                 {
                     assert!(!envelope.is_payment_v2());
                     assert_eq!(envelope.is_payment_v3(), v3);
-                    assert_eq!(envelope.is_payment_v3_without_access_list(), v3);
                 }
             }
         }
@@ -1244,7 +1234,7 @@ mod tests {
             !envelope.is_payment_v2(),
             "V2 must reject EIP-7702 tx with non-empty authorization_list"
         );
-        assert!(!envelope.is_payment_v3_without_access_list());
+        assert!(!envelope.is_payment_v3());
     }
 
     fn aa_with_key_authorization(limits: Option<Vec<TokenLimit>>) -> TempoTxEnvelope {
@@ -1281,6 +1271,7 @@ mod tests {
         let envelope = aa_with_key_authorization(None);
         assert!(envelope.is_payment_v1());
         assert!(envelope.is_payment_v2(), "V2 must accept bounded key auth");
+        assert!(envelope.is_payment_v3());
 
         // Pad `limits` with enough entries to push the RLP encoding past the 1 KB cap.
         let limits = (0..32)
@@ -1293,6 +1284,7 @@ mod tests {
         let envelope = aa_with_key_authorization(Some(limits));
         assert!(envelope.is_payment_v1(), "V1 ignores key auth size");
         assert!(!envelope.is_payment_v2(), "V2 must reject huge key auth");
+        assert!(!envelope.is_payment_v3());
 
         let tx = envelope.as_aa().unwrap().tx();
         let key_auth = tx.key_authorization.as_ref().unwrap();
@@ -1328,7 +1320,7 @@ mod tests {
             !envelope.is_payment_v2(),
             "V2 must reject AA tx with tempo_authorization_list"
         );
-        assert!(!envelope.is_payment_v3_without_access_list());
+        assert!(!envelope.is_payment_v3());
     }
 
     #[test]
@@ -1348,7 +1340,6 @@ mod tests {
             assert!(envelope.is_payment_v1(), "V1 must ignore access_list");
             assert!(!envelope.is_payment_v2(), "V2 must reject access_list");
             assert!(!envelope.is_payment_v3(), "V3 must reject access_list");
-            assert!(envelope.is_payment_v3_without_access_list());
         }
     }
 
