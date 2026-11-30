@@ -110,7 +110,7 @@ impl<K: StorableType + FromWord, V: StorableType + FromWord> Changed for Mapping
 }
 
 /// A value before and after a step.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Change<V> {
     pub before: V,
     pub after: V,
@@ -229,15 +229,13 @@ fn unheld(location: Location, fields: &[FieldLayout]) -> U256 {
                     Layout::Slots(_) => None,
                 },
             ),
-            Location::Value { root, .. } => match fields.iter().find(|field| field.slot == root) {
-                Some(FieldLayout {
-                    values: Some(Layout::Bytes(n)),
-                    ..
-                }) => Some(bytes(0, *n)),
+            Location::Value { root, .. } => fields.iter().find_map(|field| match field.values {
+                Some(Layout::Bytes(n)) if field.slot == root => Some(bytes(0, n)),
                 _ => None,
-            },
+            }),
             Location::Nested => None,
         };
+    // No field starting at a field's slot leaves it to a multi-slot field's later words.
     held.filter(|held| !held.is_zero())
         .map_or(U256::ZERO, |held| !held)
 }
@@ -274,29 +272,44 @@ mod tests {
     }
 
     #[test]
-    fn writes_are_traced_to_their_fields_and_a_stray_one_is_unmapped() {
-        let token = TIP20Token::from_address_unchecked(TOKEN);
+    fn writes_are_traced_to_their_fields_and_stray_ones_or_stray_bits_break_the_layout() {
+        let (token, fees) = (
+            TIP20Token::from_address_unchecked(TOKEN),
+            TipFeeManager::new(),
+        );
         let keys = RefCell::default();
-        let (balance, allowance) = slot_keys::record(&keys, || {
+        let (balance, allowance, validator) = slot_keys::record(&keys, || {
             (
                 HOLDER.mapping_slot(token.balances.slot()),
                 Address::ZERO.mapping_slot(HOLDER.mapping_slot(token.allowances.slot())),
+                HOLDER.mapping_slot(fees.validator_tokens.slot()),
             )
         });
         let keys = keys.into_inner();
         let stray = change(U256::from(u64::MAX), 0, 1);
-        let other = SlotChange {
-            address: Address::repeat_byte(0x33),
-            ..stray
+        // `paused` is the only field of its slot, and a validator's token an address.
+        let paused = change(token.paused.slot(), 0, 0x101);
+        let validator = SlotChange {
+            address: fees.validator_tokens.address(),
+            after: U256::ONE << 160 | U256::from_be_bytes(HOLDER.into_word().0),
+            ..change(validator, 0, 0)
         };
         let diff = Diff::new(
             &[
                 change(token.total_supply.slot(), 10, 15),
-                change(balance, 1, 6),
+                SlotChange {
+                    after: U256::MAX,
+                    ..change(balance, 1, 0)
+                },
                 change(allowance, 0, 3),
                 change(balance + U256::from(2), 0, 1),
+                paused,
                 stray,
-                other,
+                validator,
+                SlotChange {
+                    address: Address::repeat_byte(0x33),
+                    ..stray
+                },
             ],
             &keys,
         );
@@ -304,12 +317,19 @@ mod tests {
             locate(balance + U256::from(2), &keys, tip20::slots::FIELDS),
             Some(Location::Nested)
         );
-        assert_eq!(diff.contracts().collect::<Vec<_>>(), [TOKEN]);
-        let violations = diff.check();
-        assert_eq!(violations.len(), 1);
         assert_eq!(
-            (violations[0].id.as_ref(), violations[0].subject.clone()),
-            (LAYOUT, format!("{TOKEN} slot {:#x}", u64::MAX))
+            diff.contracts().collect::<Vec<_>>(),
+            [TOKEN, fees.validator_tokens.address()]
+        );
+        let violations: Vec<_> = diff
+            .check()
+            .into_iter()
+            .map(|v| (v.id, v.subject))
+            .collect();
+        assert_eq!(
+            violations,
+            [paused, stray, validator]
+                .map(|c| (LAYOUT.into(), format!("{} slot {:#x}", c.address, c.slot)))
         );
         assert_eq!(
             token.total_supply.changed(&diff),
@@ -324,46 +344,11 @@ mod tests {
                 HOLDER,
                 Change {
                     before: U256::from(1),
-                    after: U256::from(6)
+                    after: U256::MAX
                 }
             )]
         );
         assert_eq!(token.supply_cap.changed(&diff), None);
-    }
-
-    #[test]
-    fn bits_outside_a_slots_fields_break_the_layout_and_are_left_out_of_its_values() {
-        let (token, fees) = (
-            TIP20Token::from_address_unchecked(TOKEN),
-            TipFeeManager::new(),
-        );
-        let keys = RefCell::default();
-        let (balance, validator) = slot_keys::record(&keys, || {
-            (
-                HOLDER.mapping_slot(token.balances.slot()),
-                HOLDER.mapping_slot(fees.validator_tokens.slot()),
-            )
-        });
-        // `paused` is the only field of its slot, and a validator's token an address.
-        let wide = U256::ONE << 160 | U256::from_be_bytes(HOLDER.into_word().0);
-        let changes = [
-            change(token.paused.slot(), 0, 0x101),
-            SlotChange {
-                address: fees.validator_tokens.address(),
-                after: wide,
-                ..change(validator, 0, 0)
-            },
-            SlotChange {
-                after: U256::MAX,
-                ..change(balance, 0, 0)
-            },
-        ];
-        let diff = Diff::new(&changes, &keys.into_inner());
-        let broken: Vec<_> = diff.check().into_iter().map(|v| v.subject).collect();
-        assert_eq!(
-            broken,
-            [&changes[0], &changes[1]].map(|c| format!("{} slot {:#x}", c.address, c.slot))
-        );
         assert_eq!(
             token.paused.changed(&diff),
             Some(Change {
