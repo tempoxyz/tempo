@@ -36,7 +36,7 @@ use reth_evm_ethereum::EthBlockExecutionCtx;
 use reth_primitives_traits::{SealedBlock, SealedHeader};
 use std::{
     borrow::Cow,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt,
     num::NonZeroU32,
     sync::{Arc, Mutex},
@@ -187,6 +187,11 @@ where
     /// Returns the underlying chain specification used by Tempo execution.
     pub fn tempo_chain_spec(&self) -> &Arc<TempoChainSpec> {
         self.inner.chain_spec()
+    }
+
+    /// Returns the zone portal on Tempo L1 this configuration's zone reads.
+    pub fn portal_address(&self) -> Address {
+        self.zone_factory.portal_address
     }
 
     /// Returns the Tempo L1 storage reader.
@@ -410,24 +415,43 @@ where
     }
 }
 
-/// An [`L1StorageReader`] wrapper that records successful Tempo storage reads.
+/// An [`L1StorageReader`] wrapper that records successful Tempo storage reads, with the L1 block
+/// each was anchored at and the value it returned.
 #[derive(Clone, Debug)]
 pub struct RecordingL1StorageReader<L1> {
     inner: L1,
-    reads: Arc<Mutex<HashSet<TempoStorageRead>>>,
+    reads: Arc<Mutex<HashMap<(TempoStorageRead, u64), B256>>>,
 }
 
 impl<L1> RecordingL1StorageReader<L1> {
-    fn new(inner: L1) -> Self {
+    /// Records the successful reads made through `inner`.
+    pub fn new(inner: L1) -> Self {
         Self {
             inner,
-            reads: Arc::new(Mutex::new(HashSet::new())),
+            reads: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Takes and returns the deduplicated storage reads recorded so far.
+    /// Takes and returns the deduplicated storage reads recorded so far, whatever L1 block they
+    /// were anchored at.
     pub fn take_reads(&self) -> HashSet<TempoStorageRead> {
+        self.take_values()
+            .into_keys()
+            .map(|(read, _)| read)
+            .collect()
+    }
+
+    /// Takes and returns the reads recorded so far, each with the L1 block it was anchored at
+    /// and the value it returned.
+    pub fn take_values(&self) -> HashMap<(TempoStorageRead, u64), B256> {
         std::mem::take(&mut self.reads.lock().expect("L1 read recorder lock poisoned"))
+    }
+
+    fn record(&self, read: TempoStorageRead, block_number: u64, value: B256) {
+        self.reads
+            .lock()
+            .expect("L1 read recorder lock poisoned")
+            .insert((read, block_number), value);
     }
 }
 
@@ -439,13 +463,11 @@ impl<L1: L1StorageReader> L1StorageReader for RecordingL1StorageReader<L1> {
         block_number: u64,
     ) -> Result<B256, zone_precompiles::L1StateError> {
         let value = self.inner.read_l1_storage(account, slot, block_number)?;
-        self.reads
-            .lock()
-            .expect("L1 read recorder lock poisoned")
-            .insert(TempoStorageRead {
-                account,
-                slot: Some(slot),
-            });
+        let read = TempoStorageRead {
+            account,
+            slot: Some(slot),
+        };
+        self.record(read, block_number, value);
         Ok(value)
     }
 
@@ -455,13 +477,11 @@ impl<L1: L1StorageReader> L1StorageReader for RecordingL1StorageReader<L1> {
         block_number: u64,
     ) -> Result<B256, zone_precompiles::L1StateError> {
         let commitment = self.inner.read_l1_commitment(account, block_number)?;
-        self.reads
-            .lock()
-            .expect("L1 read recorder lock poisoned")
-            .insert(TempoStorageRead {
-                account,
-                slot: None,
-            });
+        let read = TempoStorageRead {
+            account,
+            slot: None,
+        };
+        self.record(read, block_number, commitment);
         Ok(commitment)
     }
 }
@@ -524,6 +544,18 @@ mod tests {
                 account,
                 slot: Some(slot)
             }])
+        );
+
+        // Values are kept per L1 anchor; take_reads above already took them.
+        assert_eq!(reader.read_l1_storage(account, slot, 10).unwrap(), value);
+        assert_eq!(reader.read_l1_storage(account, slot, 11).unwrap(), value);
+        let read = TempoStorageRead {
+            account,
+            slot: Some(slot),
+        };
+        assert_eq!(
+            reader.take_values(),
+            HashMap::from_iter([((read, 10), value), ((read, 11), value)])
         );
 
         let failing = RecordingL1StorageReader::new(MockL1Reader::failing_storage());

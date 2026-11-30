@@ -2,7 +2,11 @@
 
 use crate::{
     code,
-    exec::{capture, chain::Source, replay},
+    exec::{
+        capture,
+        chain::{Chain, Source},
+        replay,
+    },
     store::{self, CONTEXT_KEY, CaseRecord, Catalog, Context, MAX_RECORD_BYTES, Record, Store},
 };
 use alloy_consensus::BlockHeader;
@@ -110,7 +114,7 @@ where
         start: args.from,
         parent: canonical_hash(args.from - 1)?.to_string(),
         first_tx: first_tx(args.from)?,
-        portal: source.portal(),
+        portal: source.chain().portal(),
     };
     let tip = canonical_hash(end - 1)?;
     // Where an overwriting fill restarts. The catalog keeps its published cursor, which its
@@ -206,7 +210,7 @@ where
                     |record, bytes, cases| {
                         eyre::ensure!(!cancellation.is_cancelled(), "capture cancelled");
                         let input = store::decode(&bytes, record)?;
-                        replay::verify(source, consensus, &input, &cases, record).map(drop)
+                        replay::verify(source.chain(), consensus, &input, &cases, record).map(drop)
                     },
                 ))
             })

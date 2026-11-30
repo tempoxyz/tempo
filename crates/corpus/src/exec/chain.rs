@@ -1,13 +1,17 @@
 //! The chains the corpus captures and replays. Tempo L1 is implemented here; a zone implements
 //! these traits where its EVM lives.
 
-use crate::{exec::block::executor, types::L1Reads};
+use crate::{
+    exec::block::executor,
+    types::{Input, L1Reads},
+};
 use alloy_primitives::Address;
 use evm2::evm::Database;
 use reth_chainspec::EthChainSpec;
 use reth_evm::execute::BlockExecutor;
 use reth_primitives_traits::RecoveredBlock;
 use serde::{Serialize, de::DeserializeOwned};
+use std::sync::Arc;
 use tempo_chainspec::spec::TempoChainSpec;
 use tempo_evm::{ExecutorState, TempoBlockExecutor, TempoEvm, TempoEvmConfig};
 use tempo_primitives::{Block, TempoReceipt, TempoTxEnvelope};
@@ -29,17 +33,6 @@ pub trait Evm: Send + Sync {
         db: DB,
         block: &'a RecoveredBlock<Block>,
     ) -> eyre::Result<Self::Executor<'a>>;
-
-    /// An executor as [`Self::executor`] builds it, that also records the storage actions its
-    /// precompiles take. Chains that cannot record them fail.
-    fn recording_executor<'a, DB: Database + 'a>(
-        &'a self,
-        db: DB,
-        block: &'a RecoveredBlock<Block>,
-    ) -> eyre::Result<Self::Executor<'a>> {
-        let _ = (db, block);
-        eyre::bail!("this chain does not record storage actions")
-    }
 
     /// The block-level state after the transactions `executor` has committed.
     fn boundary(executor: &Self::Executor<'_>) -> Self::Boundary;
@@ -63,22 +56,26 @@ pub trait Chain: Send + Sync {
     /// The zone portal on Tempo L1 whose zone this chain is, or `None` for Tempo L1 itself.
     fn portal(&self) -> Option<Address>;
 
-    /// Executes a block from its record, serving L1 reads only from `reads`, the ones it
-    /// recorded. A read outside them fails the block. Fails if the chain reads no L1 state but
-    /// `reads` is not empty.
-    fn replaying(&self, reads: &L1Reads) -> eyre::Result<Self::Evm>;
+    /// Executes `input`'s block from its record, serving L1 reads only from the ones it recorded.
+    /// A read outside them fails the block. Fails if the chain reads no L1 state but `input`
+    /// recorded some.
+    fn replaying(&self, input: &Arc<Input>) -> eyre::Result<Self::Evm>;
 }
 
 /// A chain the corpus captures blocks of from an archive, reading L1 state from the source.
-pub trait Source: Chain {
+pub trait Source: Send + Sync {
+    /// The chain the captured blocks replay on.
+    type Chain: Chain;
+
     /// Executes a block during capture.
     type Capture: Evm;
 
-    /// Executes one block, recording the L1 reads it makes for [`Self::recorded`].
-    fn capturing(&self) -> Self::Capture;
+    /// The chain the captured blocks replay on.
+    fn chain(&self) -> &Self::Chain;
 
-    /// Takes the L1 reads `evm` has recorded since [`Self::capturing`] created it.
-    fn recorded(evm: &Self::Capture) -> L1Reads;
+    /// Executes one block, recording the L1 reads it makes, which the returned function takes
+    /// once the block executed.
+    fn capturing(&self) -> (Self::Capture, impl FnOnce() -> L1Reads + Send + 'static);
 }
 
 impl Evm for TempoEvmConfig {
@@ -91,14 +88,6 @@ impl Evm for TempoEvmConfig {
         block: &'a RecoveredBlock<Block>,
     ) -> eyre::Result<TempoBlockExecutor<'a>> {
         executor(self, db, block, false)
-    }
-
-    fn recording_executor<'a, DB: Database + 'a>(
-        &'a self,
-        db: DB,
-        block: &'a RecoveredBlock<Block>,
-    ) -> eyre::Result<TempoBlockExecutor<'a>> {
-        executor(self, db, block, true)
     }
 
     fn boundary(executor: &TempoBlockExecutor<'_>) -> ExecutorState {
@@ -122,41 +111,47 @@ impl Chain for TempoEvmConfig {
         None
     }
 
-    fn replaying(&self, reads: &L1Reads) -> eyre::Result<Self> {
-        eyre::ensure!(reads.0.is_empty(), "Tempo L1 block records L1 reads");
+    fn replaying(&self, input: &Arc<Input>) -> eyre::Result<Self> {
+        eyre::ensure!(input.l1.0.is_empty(), "Tempo L1 block records L1 reads");
         Ok(self.clone())
     }
 }
 
 impl Source for TempoEvmConfig {
+    type Chain = Self;
     type Capture = Self;
 
-    fn capturing(&self) -> Self {
-        self.clone()
+    fn chain(&self) -> &Self {
+        self
     }
 
-    fn recorded(_: &Self) -> L1Reads {
-        L1Reads::default()
+    fn capturing(&self) -> (Self, impl FnOnce() -> L1Reads + Send + 'static) {
+        (self.clone(), L1Reads::default)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::L1Read;
+    use crate::{exec::db::tests::input, types::L1Read};
     use tempo_chainspec::spec::DEV;
 
     #[test]
     fn tempo_replay_rejects_l1_reads() {
         let config = TempoEvmConfig::new(DEV.clone());
-        assert!(config.replaying(&L1Reads::default()).is_ok());
+        let mut zone_block = input(&[], &[]);
+        assert!(config.replaying(&zone_block).is_ok());
         let read = L1Read {
             block: 1,
             account: [1; 20],
             slot: None,
         };
-        let reads = L1Reads([(read, [2; 32])].into_iter().collect());
-        let err = config.replaying(&reads).unwrap_err();
+        Arc::get_mut(&mut zone_block)
+            .unwrap()
+            .l1
+            .0
+            .insert(read, [2; 32]);
+        let err = config.replaying(&zone_block).unwrap_err();
         assert_eq!(err.to_string(), "Tempo L1 block records L1 reads");
     }
 }

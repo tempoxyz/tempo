@@ -312,7 +312,7 @@ pub fn change_from_update(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::types::{Block, Info};
+    use crate::types::{Block, Info, StoredInput};
     use reth_primitives_traits::Account;
 
     /// An input whose pre-state holds `accounts` (`None` for one known not to exist) and `storage`.
@@ -321,33 +321,35 @@ pub(crate) mod tests {
         storage: &[(Address, U256, U256)],
     ) -> Arc<Input> {
         Arc::new(Input {
-            number: 1,
-            parent: [0; 32],
-            block: Block {
-                hash: [0; 32],
-                rlp: Vec::new(),
-                senders: Vec::new(),
-                changed_accounts: Vec::new(),
-                changed_storage: Vec::new(),
+            stored: StoredInput {
+                number: 1,
+                parent: [0; 32],
+                block: Block {
+                    hash: [0; 32],
+                    rlp: Vec::new(),
+                    senders: Vec::new(),
+                    changed_accounts: Vec::new(),
+                    changed_storage: Vec::new(),
+                },
+                accounts: accounts
+                    .iter()
+                    .map(|(address, account)| {
+                        (address.into_array(), account.as_ref().map(Info::capture))
+                    })
+                    .collect(),
+                storage: storage
+                    .iter()
+                    .map(|(address, key, value)| {
+                        (
+                            (address.into_array(), key.to_be_bytes()),
+                            value.to_be_bytes(),
+                        )
+                    })
+                    .collect(),
+                code: BTreeSet::new(),
+                hashes: BTreeMap::new(),
+                phases: None,
             },
-            accounts: accounts
-                .iter()
-                .map(|(address, account)| {
-                    (address.into_array(), account.as_ref().map(Info::capture))
-                })
-                .collect(),
-            storage: storage
-                .iter()
-                .map(|(address, key, value)| {
-                    (
-                        (address.into_array(), key.to_be_bytes()),
-                        value.to_be_bytes(),
-                    )
-                })
-                .collect(),
-            code: BTreeSet::new(),
-            hashes: BTreeMap::new(),
-            phases: None,
             l1: Default::default(),
         })
     }

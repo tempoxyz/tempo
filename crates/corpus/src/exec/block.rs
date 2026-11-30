@@ -26,6 +26,7 @@ use reth_evm::{
 use reth_execution_types::StateUpdate;
 use reth_primitives_traits::{Account, RecoveredBlock};
 use reth_trie_common::bundle_state::{AccountInfoRevert, BundleState, RevertToSlot};
+use serde::de::DeserializeOwned;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -221,9 +222,8 @@ where
 }
 
 /// Executes one transaction alone: a fresh executor over `view` (the state before it),
-/// restored from its `before` boundary, without pre-execution changes. Returns its record and the
-/// storage actions it recorded, none without `record_actions`; the caller applies its delta to
-/// carry the state forward.
+/// restored from its `before` boundary, without pre-execution changes. Returns its record; the
+/// caller applies its delta to carry the state forward.
 pub fn run_standalone<E: Evm>(
     evm: &E,
     block: &RecoveredBlock<Block>,
@@ -231,16 +231,35 @@ pub fn run_standalone<E: Evm>(
     ordinal: u64,
     index: usize,
     before: &[u8],
-    record_actions: bool,
+) -> eyre::Result<Transaction> {
+    let executor = evm.executor(view, block)?;
+    Ok(standalone::<E>(executor, block, ordinal, index, before)?.0)
+}
+
+/// [`run_standalone`] on Tempo L1, also returning the storage actions the transaction's precompiles
+/// took.
+pub fn run_standalone_recording(
+    config: &TempoEvmConfig,
+    block: &RecoveredBlock<Block>,
+    view: &View<'_>,
+    ordinal: u64,
+    index: usize,
+    before: &[u8],
 ) -> eyre::Result<(Transaction, Vec<StorageAction>)> {
-    let mut executor = match record_actions {
-        true => evm.recording_executor(view, block)?,
-        false => evm.executor(view, block)?,
-    };
-    let state = boundary()
-        .deserialize(before)
-        .wrap_err("invalid transaction boundary")?;
-    E::restore(&mut executor, state);
+    let executor = executor(config, view, block, true)?;
+    standalone::<TempoEvmConfig>(executor, block, ordinal, index, before)
+}
+
+/// Executes `block`'s transaction `index` alone on `executor`, restored from its `before`
+/// boundary. Returns its record and the storage actions `executor` recorded, if it records them.
+fn standalone<E: Evm>(
+    mut executor: E::Executor<'_>,
+    block: &RecoveredBlock<Block>,
+    ordinal: u64,
+    index: usize,
+    before: &[u8],
+) -> eyre::Result<(Transaction, Vec<StorageAction>)> {
+    E::restore(&mut executor, boundary_state(before)?);
     let updates = hooked(&mut executor)?;
     let tx = block
         .transactions_recovered()
@@ -292,7 +311,7 @@ pub fn run_post_block(
 }
 
 /// Decodes a stored transaction boundary.
-pub fn boundary_state(bytes: &[u8]) -> eyre::Result<ExecutorState> {
+pub fn boundary_state<T: DeserializeOwned>(bytes: &[u8]) -> eyre::Result<T> {
     boundary()
         .deserialize(bytes)
         .wrap_err("invalid transaction boundary")
@@ -313,8 +332,7 @@ pub fn standalone_cases<E: Evm>(
     view.apply(&phases.pre)?;
     for (index, case) in cases.iter().enumerate() {
         if select(case) {
-            let (actual, _) =
-                run_standalone(evm, block, &view, case.ordinal, index, &case.before, false)?;
+            let actual = run_standalone(evm, block, &view, case.ordinal, index, &case.before)?;
             case.check(&actual)?;
         }
         view.apply(&case.delta)?;

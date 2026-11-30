@@ -42,19 +42,25 @@ use tracing::info;
 /// state, SlateDB scan/cache buffers and SDK allocations are excluded.
 const REPLAY_BUDGET: usize = 2 * MAX_RECORD_BYTES;
 
-/// What a `corpus replay` command selects to replay.
+/// What a `corpus replay` command replays.
 #[derive(Debug)]
 pub struct Request {
-    /// First block; `None` starts at the corpus start.
-    pub from: Option<u64>,
-    /// Exclusive end; `None` ends after the published blocks.
-    pub to: Option<u64>,
-    /// Replays only the transactions with ordinals in `[from, to)`, each independently.
-    pub transactions: Option<(u64, u64)>,
-    /// Replays only the blocks this block list file names, such as a fuzz corpus minimizer's.
-    pub blocks: Option<PathBuf>,
+    /// The blocks or transactions it replays.
+    pub selection: Selection,
     /// Execution worker threads.
     pub workers: usize,
+}
+
+/// The part of a corpus a [`Request`] replays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selection {
+    /// Blocks from `from`, or the corpus start, to the exclusive `to`, or the end of the
+    /// published blocks.
+    Range { from: Option<u64>, to: Option<u64> },
+    /// Only the transactions with ordinals in `[from, to)`, each independently.
+    Transactions { from: u64, to: u64 },
+    /// Only the blocks this block list file names, such as a fuzz corpus minimizer's.
+    Blocks(PathBuf),
 }
 
 struct Ready {
@@ -68,7 +74,8 @@ struct Ready {
 }
 
 /// Replays what `request` selects of the published corpus `catalog` describes, after checking it
-/// was captured from `chain`. Only a range replay stops on `cancellation`.
+/// was captured from `chain`, and passes each verified block, its input and its execution to
+/// `on_block` (not called for a transaction replay). Only a range replay stops on `cancellation`.
 ///
 /// Blocking: run it on a blocking thread.
 pub fn run_request<C: Chain, K: FullConsensus<TempoPrimitives>>(
@@ -78,49 +85,55 @@ pub fn run_request<C: Chain, K: FullConsensus<TempoPrimitives>>(
     consensus: K,
     request: Request,
     cancellation: CancellationToken,
+    on_block: impl Fn(&Arc<Input>, &RecoveredBlock<Block>, &Executed) -> eyre::Result<()> + Sync,
 ) -> eyre::Result<()> {
     // run and run_blocks check the chain context themselves.
     let context = &catalog.context;
     let published = &catalog.cursor;
-    let from = request.from.unwrap_or(context.start);
-    let end = request.to.unwrap_or(published.next).min(published.next);
-    if let Some((from, to)) = request.transactions {
-        eyre::ensure!(
-            from >= context.first_tx && from < to && to <= published.tx,
-            "transaction ordinal range outside the corpus"
-        );
-    } else {
-        eyre::ensure!(
-            from >= context.start && from < end,
-            "corpus block range mismatch"
-        );
-    }
-    let on_block = |_: &Arc<Input>, _: &RecoveredBlock<Block>, _: &Executed| Ok(());
-    if let Some(path) = &request.blocks {
-        let blocks = fuzz::read_blocks(path, &catalog)?;
-        eyre::ensure!(
-            !blocks.is_empty(),
-            "{} lists no block of the corpus",
-            path.display()
-        );
-        return run_blocks(
-            store,
-            catalog,
-            &blocks,
-            chain,
-            consensus,
-            request.workers,
-            on_block,
-        );
-    }
+    let (range, transactions) = match request.selection {
+        Selection::Blocks(path) => {
+            let blocks = fuzz::read_blocks(&path, &catalog)?;
+            eyre::ensure!(
+                !blocks.is_empty(),
+                "{} lists no block of the corpus",
+                path.display()
+            );
+            return run_blocks(
+                store,
+                catalog,
+                &blocks,
+                chain,
+                consensus,
+                request.workers,
+                on_block,
+            );
+        }
+        Selection::Range { from, to } => {
+            let from = from.unwrap_or(context.start);
+            let end = to.unwrap_or(published.next).min(published.next);
+            eyre::ensure!(
+                from >= context.start && from < end,
+                "corpus block range mismatch"
+            );
+            (from..end, None)
+        }
+        Selection::Transactions { from, to } => {
+            eyre::ensure!(
+                from >= context.first_tx && from < to && to <= published.tx,
+                "transaction ordinal range outside the corpus"
+            );
+            // run replaces the range with the blocks holding these transactions.
+            (context.start..published.next, Some((from, to)))
+        }
+    };
     run(
         store,
         catalog,
-        from..end,
+        range,
         chain,
         consensus,
         request.workers,
-        request.transactions,
+        transactions,
         cancellation,
         on_block,
     )
@@ -267,7 +280,7 @@ pub fn run<C: Chain, K: FullConsensus<TempoPrimitives>>(
                                 decode_record(&input, &ready.cases, &ready.record)?;
                             let (mut transactions, mut gas) = (0, 0);
                             standalone_cases(
-                                &chain.replaying(&input.l1)?,
+                                &chain.replaying(&input)?,
                                 &block,
                                 View::new(input.clone()),
                                 phases,
@@ -738,7 +751,7 @@ where
 {
     let (expected, block, phases) = decode_record(input, cases, record)?;
     let executed = execute_block(
-        &chain.replaying(&input.l1)?,
+        &chain.replaying(input)?,
         consensus,
         &View::new(input.clone()),
         &block,

@@ -2,7 +2,7 @@
 
 use crate::{
     code,
-    types::{Case, Input},
+    types::{Case, Input, L1Reads, StoredInput},
 };
 use alloy_consensus::BlockHeader;
 use alloy_primitives::{Address, B256};
@@ -583,7 +583,7 @@ pub async fn published_payload(reader: &DbReader, block: u64) -> eyre::Result<(R
 /// Encodes a block payload: the input, followed by its L1 reads when it has any. A Tempo L1 block
 /// reads no L1 state, so its payload is the input alone, unchanged from before zone corpora.
 pub fn encode(input: &Input) -> eyre::Result<Vec<u8>> {
-    let mut bytes = wincode::config::serialize(input, WINCODE)?;
+    let mut bytes = wincode::config::serialize(&input.stored, WINCODE)?;
     if !input.l1.0.is_empty() {
         wincode::config::serialize_into(&mut bytes, &input.l1, WINCODE)?;
     }
@@ -597,7 +597,11 @@ pub fn decode(bytes: &[u8], record: &Record) -> eyre::Result<Arc<Input>> {
         "corpus record size mismatch"
     );
     let mut rest = bytes;
-    let mut input = <Input as SchemaRead<'_, Wincode>>::get(&mut rest)?;
+    let stored = <StoredInput as SchemaRead<'_, Wincode>>::get(&mut rest)?;
+    let mut input = Input {
+        stored,
+        l1: L1Reads::default(),
+    };
     if !rest.is_empty() {
         input.l1 = wincode::config::deserialize_exact(rest, WINCODE)?;
         // `encode` writes no section for a block without L1 reads.
@@ -941,7 +945,7 @@ fn scan_options() -> ScanOptions {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::types::{self, L1Read, L1Reads};
+    use crate::types::{self, L1Read};
     use object_store::memory::InMemory;
     use proptest::prelude::*;
 
@@ -1352,20 +1356,22 @@ pub mod tests {
     #[test]
     fn payload_carries_l1_reads_only_when_present() {
         let mut input = Input {
-            number: 1,
-            parent: [0; 32],
-            block: types::Block {
-                hash: [1; 32],
-                rlp: Vec::new(),
-                senders: Vec::new(),
-                changed_accounts: Vec::new(),
-                changed_storage: Vec::new(),
+            stored: StoredInput {
+                number: 1,
+                parent: [0; 32],
+                block: types::Block {
+                    hash: [1; 32],
+                    rlp: Vec::new(),
+                    senders: Vec::new(),
+                    changed_accounts: Vec::new(),
+                    changed_storage: Vec::new(),
+                },
+                accounts: Default::default(),
+                storage: Default::default(),
+                code: Default::default(),
+                hashes: Default::default(),
+                phases: None,
             },
-            accounts: Default::default(),
-            storage: Default::default(),
-            code: Default::default(),
-            hashes: Default::default(),
-            phases: None,
             l1: L1Reads::default(),
         };
         let record = |bytes: &[u8]| Record {
@@ -1381,7 +1387,10 @@ pub mod tests {
         };
         // Without L1 reads the payload is the input alone, as every Tempo L1 payload is.
         let bytes = encode(&input).unwrap();
-        assert_eq!(bytes, wincode::config::serialize(&input, WINCODE).unwrap());
+        assert_eq!(
+            bytes,
+            wincode::config::serialize(&input.stored, WINCODE).unwrap()
+        );
         assert_eq!(decode(&bytes, &record(&bytes)).unwrap().l1, input.l1);
 
         let account = [2; 20];
@@ -1405,7 +1414,7 @@ pub mod tests {
         assert_eq!(decode(&bytes, &record(&bytes)).unwrap().l1, input.l1);
 
         // `encode` writes no section for a block without L1 reads, so an empty one is corrupt.
-        let mut empty = wincode::config::serialize(&input, WINCODE).unwrap();
+        let mut empty = wincode::config::serialize(&input.stored, WINCODE).unwrap();
         wincode::config::serialize_into(&mut empty, &L1Reads::default(), WINCODE).unwrap();
         assert_eq!(
             decode(&empty, &record(&empty)).unwrap_err().to_string(),

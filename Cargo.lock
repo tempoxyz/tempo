@@ -14539,6 +14539,7 @@ dependencies = [
  "alloy-sol-types",
  "bincode",
  "bytes",
+ "clap",
  "crossbeam-channel",
  "evm2",
  "eyre",

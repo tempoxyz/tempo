@@ -5,27 +5,27 @@ use crate::{ZoneConsensus, ZoneNode, cli::cli_l1_provider};
 use alloy_primitives::{Address, B256};
 use clap::{Parser, Subcommand};
 use evm2::evm::Database;
-use parking_lot::Mutex;
 use reth_cli::chainspec::ChainSpecParser;
 use reth_cli_commands::common::{AccessRights, Environment, EnvironmentArgs};
 use reth_cli_util::cancellation::CancellationToken;
 use reth_evm::ConfigureEvm;
 use reth_primitives_traits::RecoveredBlock;
 use reth_tasks::Runtime;
-use std::{num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashMap, num::NonZeroU32, sync::Arc, time::Duration};
 use tempo_corpus::{
+    cli::{FillOptions, GcCommand, ReplayOptions},
     exec::{
         chain::{Chain, Evm, Source},
-        fill, replay, workers,
+        fill, replay,
     },
-    gc,
-    store::Store,
-    types::{L1Read, L1Reads},
+    types::{Input, L1Read, L1Reads},
 };
 use tempo_precompiles::zone_factory::portal_address;
 use tempo_primitives::Block;
 use zone_chainspec::{ZoneChainSpec, ZoneChainSpecParser};
-use zone_evm::{ZoneBlockExecutor, ZoneEvmConfig, ZoneExecutorState};
+use zone_evm::{
+    RecordingL1StorageReader, TempoStorageRead, ZoneBlockExecutor, ZoneEvmConfig, ZoneExecutorState,
+};
 use zone_precompiles::{L1StateError, L1StorageReader};
 
 /// Why replay refused an L1 read.
@@ -72,56 +72,26 @@ pub struct FillCommand {
     /// attempt.
     #[arg(long = "l1.request-timeout-secs", default_value = "30")]
     l1_request_timeout_secs: u64,
-    /// First block of a new corpus (genesis is context, not a captured block); an existing
-    /// corpus must start here, unless `--overwrite` is set.
-    #[arg(long, default_value = "1")]
-    from: u64,
-    /// Exclusive end, clamped to the available head; defaults to the head.
-    #[arg(long)]
-    to: Option<u64>,
-    /// Recapture an existing corpus from `--from` on, overwriting the blocks it already
-    /// published from there. `--from` must be within the published range, and the fill must
-    /// reach the published tip.
-    #[arg(long)]
-    overwrite: bool,
-    /// Destination s3://bucket/prefix. Existing incompatible data is rejected.
-    #[arg(long)]
-    corpus: String,
-    /// Optional S3-compatible endpoint. Credentials come from AWS env vars, web identity, ECS or IMDS.
-    #[arg(long)]
-    s3_endpoint: Option<String>,
-    /// Re-read and fully replay published records instead of checking metadata only.
-    #[arg(long)]
-    verify_existing: bool,
-    /// Capture worker threads; defaults to the available parallelism.
-    #[arg(long)]
-    workers: Option<usize>,
+    #[command(flatten)]
+    options: FillOptions,
 }
 
 impl FillCommand {
     async fn execute(self, runtime: Runtime) -> eyre::Result<()> {
-        let store = Store::open(&self.corpus, self.s3_endpoint.as_deref()).await?;
+        let store = self.options.store().await?;
         let Environment {
             provider_factory, ..
         } = self.env.init::<ZoneNode>(AccessRights::RO, runtime)?;
         let chain = ZoneChain::new(self.env.chain.clone());
-        let source = ZoneSource {
-            l1: cli_l1_provider(
-                chain.portal,
-                self.l1_http_rpc_url,
-                Some(self.l1_max_sync_attempts),
-                Duration::from_secs(self.l1_request_timeout_secs),
-            ),
-            chain,
-        };
+        let l1 = cli_l1_provider(
+            chain.portal(),
+            self.l1_http_rpc_url,
+            Some(self.l1_max_sync_attempts),
+            Duration::from_secs(self.l1_request_timeout_secs),
+        );
+        let source = ZoneSource::new(chain, l1);
         let consensus = ZoneConsensus::new(self.env.chain.clone());
-        let args = fill::FillArgs {
-            from: self.from,
-            to: self.to,
-            overwrite: self.overwrite,
-            verify_existing: self.verify_existing,
-            workers: workers(self.workers),
-        };
+        let args = self.options.args();
         let cancellation = CancellationToken::new();
         let _guard = cancellation.drop_guard();
         let handle = tokio::runtime::Handle::current();
@@ -146,99 +116,50 @@ pub struct ReplayCommand {
     /// The zone genesis the corpus was captured from.
     #[arg(long, value_name = "CHAIN_OR_PATH", value_parser = ZoneChainSpecParser::parser())]
     chain: Arc<ZoneChainSpec>,
-    /// Source s3://bucket/prefix.
-    #[arg(long)]
-    corpus: String,
-    /// Optional S3-compatible endpoint. Credentials come from AWS env vars, web identity, ECS or IMDS.
-    #[arg(long)]
-    s3_endpoint: Option<String>,
-    /// First block; defaults to the corpus start.
-    #[arg(long)]
-    from: Option<u64>,
-    /// Exclusive end; defaults to the end of the published blocks.
-    #[arg(long)]
-    to: Option<u64>,
-    /// Replay only transactions with ordinal in [tx-from, tx-to), each independently.
-    #[arg(long, requires = "tx_to")]
-    tx_from: Option<u64>,
-    /// Exclusive end of the standalone transaction ordinal range.
-    #[arg(long, requires = "tx_from")]
-    tx_to: Option<u64>,
-    /// Execution worker threads; defaults to the available parallelism.
-    #[arg(long)]
-    workers: Option<usize>,
-    /// Replay only the blocks a block list file names, such as a fuzz corpus minimizer's.
-    #[arg(long, conflicts_with_all = ["from", "to", "tx_from"])]
-    blocks: Option<PathBuf>,
+    #[command(flatten)]
+    options: ReplayOptions,
 }
 
 impl ReplayCommand {
     async fn execute(self) -> eyre::Result<()> {
-        let store = Store::open(&self.corpus, self.s3_endpoint.as_deref()).await?;
-        let (catalog, _) = store
-            .catalog()
-            .await?
-            .ok_or_else(|| eyre::eyre!("no corpus catalog at {}", self.corpus))?;
-        let request = replay::Request {
-            from: self.from,
-            to: self.to,
-            transactions: self.tx_from.zip(self.tx_to),
-            blocks: self.blocks,
-            workers: workers(self.workers),
-        };
+        let (store, catalog) = self.options.open().await?;
+        let request = self.options.request();
         let consensus = ZoneConsensus::new(self.chain.clone());
         let chain = ZoneChain::new(self.chain);
         let cancellation = CancellationToken::new();
         let _guard = cancellation.drop_guard();
         tokio::task::spawn_blocking(move || {
-            replay::run_request(store, catalog, chain, consensus, request, cancellation)
+            replay::run_request(
+                store,
+                catalog,
+                chain,
+                consensus,
+                request,
+                cancellation,
+                |_, _, _| Ok(()),
+            )
         })
         .await?
     }
 }
 
-/// Shrink a complete corpus to its published checkpoint.
-#[derive(Debug, Parser)]
-pub struct GcCommand {
-    /// Corpus s3://bucket/prefix or file:///directory; must be complete.
-    #[arg(long)]
-    corpus: String,
-    /// Optional S3-compatible endpoint. Credentials come from AWS env vars, web identity, ECS or IMDS.
-    #[arg(long)]
-    s3_endpoint: Option<String>,
-    /// Take over a corpus an interrupted gc left marked as collecting. Only when no gc is
-    /// still running on it.
-    #[arg(long)]
-    force: bool,
-}
-
-impl GcCommand {
-    async fn execute(self) -> eyre::Result<()> {
-        let store = Store::open(&self.corpus, self.s3_endpoint.as_deref()).await?;
-        gc::gc(&store, self.force).await
-    }
-}
-
-/// A zone whose blocks a corpus replays.
+/// A zone whose blocks a corpus replays, each serving its L1 reads from the ones it recorded.
 #[derive(Clone, Debug)]
 struct ZoneChain {
-    chain_spec: Arc<ZoneChainSpec>,
-    /// The portal the zone ID in `chain_spec` derives.
-    portal: Address,
+    config: ZoneEvmConfig<RecordedReader>,
 }
 
 impl ZoneChain {
     fn new(chain_spec: Arc<ZoneChainSpec>) -> Self {
         let portal = portal_address(chain_spec.zone_id());
-        Self { chain_spec, portal }
+        Self {
+            config: ZoneEvmConfig::new(chain_spec, RecordedReader(None), portal),
+        }
     }
 
-    /// Zone execution reading Tempo L1 state through `reader`.
-    fn evm<R: L1StorageReader>(&self, reader: R) -> CorpusEvm<R> {
-        CorpusEvm {
-            config: ZoneEvmConfig::new(self.chain_spec.clone(), reader.clone(), self.portal),
-            reader,
-        }
+    /// The portal the zone ID in the chain spec derives.
+    fn portal(&self) -> Address {
+        self.config.portal_address()
     }
 }
 
@@ -247,62 +168,51 @@ impl Chain for ZoneChain {
     type Spec = ZoneChainSpec;
 
     fn chain_spec(&self) -> &ZoneChainSpec {
-        &self.chain_spec
+        self.config.chain_spec()
     }
 
     fn portal(&self) -> Option<Address> {
-        Some(self.portal)
+        Some(Self::portal(self))
     }
 
-    fn replaying(&self, reads: &L1Reads) -> eyre::Result<Self::Evm> {
-        Ok(self.evm(RecordedReader(Arc::new(reads.clone()))))
+    fn replaying(&self, input: &Arc<Input>) -> eyre::Result<Self::Evm> {
+        Ok(CorpusEvm(
+            self.config
+                .with_l1_reader(RecordedReader(Some(input.clone()))),
+        ))
     }
 }
 
-/// A zone whose blocks a corpus captures, reading Tempo L1 state through `l1`.
+/// A zone whose blocks a corpus captures, reading Tempo L1 state through `L1`.
 #[derive(Clone, Debug)]
 struct ZoneSource<L1> {
     chain: ZoneChain,
-    l1: L1,
+    config: ZoneEvmConfig<L1>,
 }
 
-impl<L1: L1StorageReader + Unpin> Chain for ZoneSource<L1> {
-    type Evm = CorpusEvm<RecordedReader>;
-    type Spec = ZoneChainSpec;
-
-    fn chain_spec(&self) -> &ZoneChainSpec {
-        self.chain.chain_spec()
-    }
-
-    fn portal(&self) -> Option<Address> {
-        self.chain.portal()
-    }
-
-    fn replaying(&self, reads: &L1Reads) -> eyre::Result<Self::Evm> {
-        self.chain.replaying(reads)
+impl<L1: L1StorageReader> ZoneSource<L1> {
+    fn new(chain: ZoneChain, l1: L1) -> Self {
+        let config = chain.config.with_l1_reader(l1);
+        Self { chain, config }
     }
 }
 
-impl<L1: L1StorageReader + Unpin> Source for ZoneSource<L1> {
-    type Capture = CorpusEvm<RecordingReader<L1>>;
+impl<L1: L1StorageReader + Unpin + 'static> Source for ZoneSource<L1> {
+    type Chain = ZoneChain;
+    type Capture = CorpusEvm<RecordingL1StorageReader<L1>>;
 
-    fn capturing(&self) -> Self::Capture {
-        self.chain.evm(RecordingReader {
-            l1: self.l1.clone(),
-            reads: Default::default(),
-        })
+    fn chain(&self) -> &ZoneChain {
+        &self.chain
     }
 
-    fn recorded(evm: &Self::Capture) -> L1Reads {
-        std::mem::take(&mut evm.reader.reads.lock())
+    fn capturing(&self) -> (Self::Capture, impl FnOnce() -> L1Reads + Send + 'static) {
+        let (config, recorder) = self.config.with_l1_storage_recorder();
+        (CorpusEvm(config), move || l1_reads(recorder.take_values()))
     }
 }
 
-/// Zone block execution over `reader`, kept to take the L1 reads it recorded.
-struct CorpusEvm<R> {
-    config: ZoneEvmConfig<R>,
-    reader: R,
-}
+/// Zone block execution over `config`'s L1 reader.
+struct CorpusEvm<R>(ZoneEvmConfig<R>);
 
 impl<R: L1StorageReader + Unpin> Evm for CorpusEvm<R> {
     type Executor<'a> = ZoneBlockExecutor<'a>;
@@ -313,7 +223,7 @@ impl<R: L1StorageReader + Unpin> Evm for CorpusEvm<R> {
         db: DB,
         block: &'a RecoveredBlock<Block>,
     ) -> eyre::Result<ZoneBlockExecutor<'a>> {
-        Ok(self.config.executor_for_block(db, block.sealed_block())?)
+        Ok(self.0.executor_for_block(db, block.sealed_block())?)
     }
 
     fn boundary(executor: &ZoneBlockExecutor<'_>) -> ZoneExecutorState {
@@ -325,45 +235,27 @@ impl<R: L1StorageReader + Unpin> Evm for CorpusEvm<R> {
     }
 }
 
-/// Reads Tempo L1 state from `l1`, recording every successful read and its value.
-#[derive(Clone, Debug)]
-struct RecordingReader<L1> {
-    l1: L1,
-    reads: Arc<Mutex<L1Reads>>,
+/// The corpus form of the L1 reads a block recorded, each with its anchor block and value.
+fn l1_reads(values: HashMap<(TempoStorageRead, u64), B256>) -> L1Reads {
+    L1Reads(
+        values
+            .into_iter()
+            .map(|((read, block), value)| (l1_read(read.account, read.slot, block), value.0))
+            .collect(),
+    )
 }
 
-impl<L1: L1StorageReader> L1StorageReader for RecordingReader<L1> {
-    fn read_l1_storage(
-        &self,
-        account: Address,
-        slot: B256,
-        block_number: u64,
-    ) -> Result<B256, L1StateError> {
-        let value = self.l1.read_l1_storage(account, slot, block_number)?;
-        self.reads
-            .lock()
-            .0
-            .insert(l1_read(account, Some(slot), block_number), value.0);
-        Ok(value)
-    }
+/// Serves Tempo L1 reads only from the ones a block's input recorded; any other read fails, as
+/// does every read without an input.
+#[derive(Clone, Debug)]
+struct RecordedReader(Option<Arc<Input>>);
 
-    fn read_l1_commitment(
-        &self,
-        account: Address,
-        block_number: u64,
-    ) -> Result<B256, L1StateError> {
-        let commitment = self.l1.read_l1_commitment(account, block_number)?;
-        self.reads
-            .lock()
-            .0
-            .insert(l1_read(account, None, block_number), commitment.0);
-        Ok(commitment)
+impl RecordedReader {
+    fn get(&self, read: &L1Read) -> Option<B256> {
+        let input = self.0.as_ref()?;
+        input.l1.0.get(read).map(|value| B256::from(*value))
     }
 }
-
-/// Serves Tempo L1 reads only from the ones a block recorded; any other read fails.
-#[derive(Clone, Debug)]
-struct RecordedReader(Arc<L1Reads>);
 
 impl L1StorageReader for RecordedReader {
     fn read_l1_storage(
@@ -372,10 +264,7 @@ impl L1StorageReader for RecordedReader {
         slot: B256,
         block_number: u64,
     ) -> Result<B256, L1StateError> {
-        self.0
-            .0
-            .get(&l1_read(account, Some(slot), block_number))
-            .map(|value| B256::from(*value))
+        self.get(&l1_read(account, Some(slot), block_number))
             .ok_or_else(|| L1StateError::StorageUnavailable {
                 account,
                 slot,
@@ -389,10 +278,7 @@ impl L1StorageReader for RecordedReader {
         account: Address,
         block_number: u64,
     ) -> Result<B256, L1StateError> {
-        self.0
-            .0
-            .get(&l1_read(account, None, block_number))
-            .map(|value| B256::from(*value))
+        self.get(&l1_read(account, None, block_number))
             .ok_or_else(|| L1StateError::AccountUnavailable {
                 account,
                 block_number,
@@ -534,13 +420,13 @@ mod tests {
             &tempo.hash_slow().into(),
         );
         state.insert_account_storage(&TEMPO_STATE_ADDRESS, &TEMPO_BLOCK_NUMBER_SLOT, &U256::ZERO);
-        let config = ZoneEvmConfig::new(chain.chain_spec.clone(), l1.clone(), chain.portal);
+        let config = chain.config.with_l1_reader(l1.clone());
         let mut archive = Archive {
             blocks: Vec::new(),
             states: vec![state.clone()],
             changesets: Changesets::default(),
         };
-        let mut parent = chain.chain_spec.genesis_hash();
+        let mut parent = chain.chain_spec().genesis_hash();
         for number in 1..=BLOCKS {
             tempo = TempoHeader {
                 inner: Header {
@@ -671,11 +557,8 @@ mod tests {
         let chain = chain();
         let l1 = MockL1Reader::default();
         let archive = archive(&chain, &l1);
-        let source = ZoneSource {
-            chain: chain.clone(),
-            l1,
-        };
-        let consensus = ZoneConsensus::new(chain.chain_spec.clone());
+        let source = ZoneSource::new(chain.clone(), l1);
+        let consensus = ZoneConsensus::new(chain.config.chain_spec().clone());
         let published = archive
             .blocks
             .iter()
@@ -735,7 +618,7 @@ mod tests {
     fn captured_zone_blocks_replay_from_their_recorded_l1_reads() {
         let (chain, published) = capture_archive();
         // The replaying chain has no L1 reader: every L1 read is served from the record.
-        let consensus = ZoneConsensus::new(chain.chain_spec.clone());
+        let consensus = ZoneConsensus::new(chain.config.chain_spec().clone());
         for Published {
             record,
             bytes,
@@ -755,7 +638,7 @@ mod tests {
     #[test]
     fn unrecorded_l1_read_fails_replay() {
         let (chain, published) = capture_archive();
-        let consensus = ZoneConsensus::new(chain.chain_spec.clone());
+        let consensus = ZoneConsensus::new(chain.config.chain_spec().clone());
         let Published {
             record,
             bytes,
@@ -769,7 +652,7 @@ mod tests {
 
     #[test]
     fn corpus_commands_parse_without_l1_access() {
-        let genesis = serde_json::to_string(chain().chain_spec.genesis()).unwrap();
+        let genesis = serde_json::to_string(chain().chain_spec().genesis()).unwrap();
         let corpus = "s3://bucket/zone";
         let l1 = "http://127.0.0.1:8545";
         for args in [
@@ -861,7 +744,10 @@ mod tests {
     fn recorded_reader_serves_only_recorded_reads() {
         let account = Address::repeat_byte(1);
         let slot = B256::repeat_byte(2);
-        let reads = L1Reads(
+        let (_, published) = capture_archive();
+        let Published { record, bytes, .. } = &published[0];
+        let mut input = store::decode(bytes, record).unwrap();
+        Arc::get_mut(&mut input).unwrap().l1 = L1Reads(
             [
                 (l1_read(account, Some(slot), 7), [3; 32]),
                 (l1_read(account, None, 7), [4; 32]),
@@ -869,7 +755,7 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        let reader = RecordedReader(Arc::new(reads));
+        let reader = RecordedReader(Some(input));
         assert_eq!(
             reader.read_l1_storage(account, slot, 7).unwrap(),
             B256::repeat_byte(3)
@@ -885,6 +771,11 @@ mod tests {
         ));
         assert!(matches!(
             reader.read_l1_commitment(account, 8),
+            Err(L1StateError::AccountUnavailable { reason, .. }) if reason == UNRECORDED
+        ));
+        // Without a block's input, nothing was recorded.
+        assert!(matches!(
+            RecordedReader(None).read_l1_commitment(account, 7),
             Err(L1StateError::AccountUnavailable { reason, .. }) if reason == UNRECORDED
         ));
     }

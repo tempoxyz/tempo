@@ -4,10 +4,10 @@ use crate::{
     code,
     exec::{
         block::{Executed, execute_block, run_standalone, verify_changesets},
-        chain::Source,
+        chain::{Chain, Source},
         db::{Keys, Recording, View},
     },
-    types::{Block as BlockInput, Case, ChangeSet, Info, Input},
+    types::{Block as BlockInput, Case, ChangeSet, Info, Input, StoredInput},
 };
 use alloy_consensus::BlockHeader;
 use alloy_primitives::{KECCAK256_EMPTY, U256};
@@ -62,7 +62,7 @@ where
     let number = block.number();
     eyre::ensure!(number > 0, "genesis is context, not a captured block");
     let mut keys = Keys::default();
-    let capturing = source.capturing();
+    let (capturing, recorded) = source.capturing();
     let mut executed = execute_block(
         &capturing,
         consensus,
@@ -130,15 +130,17 @@ where
 
     let mut initial = db_at(number - 1)?;
     let mut input = Input {
-        number,
-        parent: block.parent_hash().0,
-        block: block_input,
-        accounts: BTreeMap::new(),
-        storage: BTreeMap::new(),
-        code: Default::default(),
-        hashes: BTreeMap::new(),
-        phases: Some(std::mem::take(&mut executed.phases)),
-        l1: S::recorded(&capturing),
+        stored: StoredInput {
+            number,
+            parent: block.parent_hash().0,
+            block: block_input,
+            accounts: BTreeMap::new(),
+            storage: BTreeMap::new(),
+            code: Default::default(),
+            hashes: BTreeMap::new(),
+            phases: Some(std::mem::take(&mut executed.phases)),
+        },
+        l1: recorded(),
     };
     let mut code_hashes = keys.code;
     for address in &keys.accounts {
@@ -181,7 +183,7 @@ where
     let cases = captured.cases()?;
     let transactions = &captured.executed.transactions;
     let phases = captured.input.phases.as_ref().expect("set above");
-    let replaying = source.replaying(&captured.input.l1)?;
+    let replaying = source.chain().replaying(&captured.input)?;
     let replayed = execute_block(
         &replaying,
         consensus,
@@ -198,14 +200,13 @@ where
     let mut view = View::new(captured.input.clone());
     view.apply(&phases.pre)?;
     for (index, expected) in transactions.iter().enumerate() {
-        let (actual, _) = run_standalone(
+        let actual = run_standalone(
             &replaying,
             block,
             &view,
             expected.ordinal,
             index,
             &expected.before,
-            false,
         )?;
         eyre::ensure!(
             actual == *expected,
