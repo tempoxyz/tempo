@@ -563,3 +563,12 @@ assert equal ($gas_mix | get weight | math sum) 100
 let names = { |entries| $entries | each { |entry| $entry | get -o template | default ($entry | get -o sequence) } | sort }
 assert equal (do $names $gas_mix) (do $names $mix)
 print "public-mix-gas checks passed"
+# public-mix runs as transaction shares; public-mix-gas as gas shares.
+assert equal (txgen-mix-weighting $public_mix.spec_path) tx
+assert equal (txgen-mix-weighting $gas_spec.spec_path) gas
+let pm_out = (mktemp -d)
+let pm_rendered = (txgen-prepare-public-mix-preset $public_mix.spec_path 1000 4 2 1337 --out-dir $pm_out)
+assert ((txgen-workload-metadata-args public-mix $pm_rendered) | any { |arg| $arg == "workload_mix_weighting=tx" })
+assert equal (^uv run --no-project --with yq==3.4.3 yq -c '.templates.keychain_spend.call.args[0]' $public_mix.spec_path | from json) {address_pool: {pool: existing_recipients, select: random}}
+rm -rf $pm_out
+print "public-mix weighting checks passed"

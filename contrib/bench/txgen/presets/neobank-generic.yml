@@ -147,6 +147,26 @@ templates:
       args:
         - pool: {pool: users, select: random}
         - 1
+  keychain_merchant_pull:
+    type: tempo
+    from: {pool: users, select: random}
+    gas_limit: 3000000
+    fee_token: "0x20c0000000000000000000000000000000000000"
+    expiring_nonce: true
+    nonce: { uniform: [0, 18446744073709551615] } # TIP-1106, requires T12+
+    valid_for_secs: 25
+    auth:
+      mode: keychain
+      access_key:
+        from_setup: authorize_keychain_users
+        pair: same_index
+    call:
+      to: "0x20c0000000000000000000000000000000000000"
+      abi: ERC20
+      function: transfer
+      args:
+        - "0x0000000000000000000000000000000000005e77"
+        - 1
   keychain_agent_spend:
     type: tempo
     from: {pool: users, select: random}

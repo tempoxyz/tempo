@@ -10,7 +10,7 @@
 #                                       deposits 1
 #   vault_deposit              17        4                          35
 #   vault_withdraw              7        2                          14
-#   keychain_merchant_pull     15        5                          28
+#   keychain_spend             15        5                          28
 #   public_transfer            12        9                          13
 #   public_transfer_memo        4        6                          0
 #   dex_swap                    4        4                          0
@@ -19,7 +19,7 @@
 #   mpp_open_only               1      0.4                          0
 #
 # Mainnet's other general-lane contract calls (~15% of gas) are spread across the rest.
-# Run it with gas weighting (the e2e runners' default; multi-region needs --gas-weighted-mix).
+# The tempo harness runs it gas-weighted; the multi-region runner needs --gas-weighted-mix.
 # Same fixtures and requirements as public-mix: chain 1337, T12+ and nonzero state bloat.
 include: public-mix.yml
 
@@ -32,7 +32,7 @@ mix:
     weight: 17
   - template: vault_withdraw
     weight: 7
-  - template: keychain_merchant_pull
+  - template: keychain_spend
     weight: 15
   - template: public_transfer
     weight: 12

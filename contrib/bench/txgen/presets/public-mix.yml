@@ -4,7 +4,7 @@
 #
 #   template                 tx %  mainnet now  projected  notes
 #   public_transfer            32      26          36       receives, top-ups, treasury payouts
-#   keychain_merchant_pull     26      13          49       access-key spend: card pulls, agent spend
+#   keychain_spend             26      13          49       access-key spend: card pulls, agent spend
 #   public_transfer_memo       12      22           0       mainnet memo traffic is 99% sub-$1 test/bot sends
 #   vault_deposit               7       3           9       Earn deposits and redemptions
 #   vault_withdraw              3       1           3
@@ -19,7 +19,7 @@
 # Uses native MPP and explicit setup dependencies (tempoxyz/txgen#214).
 # Transfers and mints target prepopulated state-bloat accounts; requires nonzero bloat.
 # The helper combines fixture setup and expands per-user/portal templates, plus DEX liquidity
-# (dex/walls.yml) and per-user keychain setup (access-key-mix.yml) for dex_swap and keychain_ pulls.
+# (dex/walls.yml) and per-user keychain setup (access-key-mix.yml) for dex_swap and keychain_spend.
 # All workload templates use expiring nonces with a 25-second validity window;
 # setup retains ordered nonces and explicit dependencies.
 include:
@@ -146,7 +146,9 @@ templates:
           # 1-5 tokens per swap, so dex.yml's 1,000,000-token walls last ~200,000 swaps per side.
           - uniform: [1000000, 5000000]
           - 0
-  keychain_merchant_pull:
+  # Access-key spend (card pulls, agent spend) to recipients spread across existing accounts,
+  # unlike neobank-generic's keychain_merchant_pull, which models one hot merchant slot.
+  keychain_spend:
     type: tempo
     from: {pool: users, select: random}
     gas_limit: 3000000
@@ -164,7 +166,7 @@ templates:
       abi: ERC20
       function: transfer
       args:
-        - "0x0000000000000000000000000000000000005e77"
+        - {address_pool: {pool: existing_recipients, select: random}}
         - 1
 
 # Each selection emits one transaction, including MPP.
@@ -172,7 +174,7 @@ templates:
 mix:
   - template: public_transfer
     weight: 32
-  - template: keychain_merchant_pull
+  - template: keychain_spend
     weight: 26
   - template: public_transfer_memo
     weight: 12
