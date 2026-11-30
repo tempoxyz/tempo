@@ -3,6 +3,7 @@
 mod error;
 
 use alloy_consensus::{BlockHeader, Transaction, transaction::TxHashRef};
+use alloy_primitives::B256;
 pub use error::TempoConsensusError;
 use reth_chainspec::EthChainSpec;
 use reth_consensus::{Consensus, ConsensusError, FullConsensus, HeaderValidator, ReceiptRootBloom};
@@ -12,7 +13,9 @@ use reth_consensus_common::validation::{
 };
 use reth_ethereum_consensus::EthBeaconConsensus;
 use reth_execution_types::BlockExecutionResult;
-use reth_primitives_traits::{RecoveredBlock, SealedBlock, SealedHeader};
+use reth_primitives_traits::{
+    BlockBody as _, GotExpected, RecoveredBlock, SealedBlock, SealedHeader,
+};
 use std::sync::Arc;
 use tempo_chainspec::{
     TempoChainSpec, TempoConsensusSpec,
@@ -39,7 +42,57 @@ pub fn validate_body_against_header(
     body: &BlockBody,
     header: &TempoHeader,
 ) -> Result<(), ConsensusError> {
-    reth_consensus_common::validation::validate_body_against_header(body, header)
+    validate_body_against_header_with_transactions_root(body, header, body.calculate_tx_root())
+}
+
+/// Validates that an execution block body matches the commitments in its header, like
+/// [`validate_body_against_header`], given the root of the body's transactions.
+///
+/// `transactions_root` must be the ordered trie root of the EIP-2718 encodings of
+/// `body.transactions`, for example computed from the encodings a block was decoded from.
+pub fn validate_body_against_header_with_transactions_root(
+    body: &BlockBody,
+    header: &TempoHeader,
+    transactions_root: B256,
+) -> Result<(), ConsensusError> {
+    let ommers_hash = body.calculate_ommers_root();
+    if header.ommers_hash() != ommers_hash {
+        return Err(ConsensusError::BodyOmmersHashDiff(
+            GotExpected {
+                got: ommers_hash,
+                expected: header.ommers_hash(),
+            }
+            .into(),
+        ));
+    }
+
+    if header.transactions_root() != transactions_root {
+        return Err(ConsensusError::BodyTransactionRootDiff(
+            GotExpected {
+                got: transactions_root,
+                expected: header.transactions_root(),
+            }
+            .into(),
+        ));
+    }
+
+    match (header.withdrawals_root(), body.calculate_withdrawals_root()) {
+        (Some(header_withdrawals_root), Some(withdrawals_root)) => {
+            if withdrawals_root != header_withdrawals_root {
+                return Err(ConsensusError::BodyWithdrawalsRootDiff(
+                    GotExpected {
+                        got: withdrawals_root,
+                        expected: header_withdrawals_root,
+                    }
+                    .into(),
+                ));
+            }
+        }
+        (None, None) => {}
+        _ => return Err(ConsensusError::WithdrawalsRootUnexpected),
+    }
+
+    Ok(())
 }
 
 /// Tempo consensus implementation.
@@ -1062,6 +1115,33 @@ mod tests {
         };
 
         let result = consensus.validate_body_against_header(&body, &sealed);
+        assert!(
+            matches!(result, Err(ConsensusError::BodyTransactionRootDiff(_))),
+            "Expected BodyTransactionRootDiff error, got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_body_against_header_with_transactions_root_uses_given_root() {
+        let header = TestHeaderBuilder::default()
+            .gas_limit(30_000_000)
+            .timestamp(current_timestamp_millis())
+            .build();
+        let body = BlockBody {
+            transactions: vec![create_tx(MODERATO.chain_id())],
+            withdrawals: Some(Default::default()),
+            ..Default::default()
+        };
+
+        let result = validate_body_against_header_with_transactions_root(
+            &body,
+            &header,
+            header.transactions_root(),
+        );
+        assert!(matches!(result, Ok(())), "unexpected result: {result:?}");
+
+        let result =
+            validate_body_against_header_with_transactions_root(&body, &header, B256::ZERO);
         assert!(
             matches!(result, Err(ConsensusError::BodyTransactionRootDiff(_))),
             "Expected BodyTransactionRootDiff error, got: {result:?}"
