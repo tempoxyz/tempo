@@ -35,8 +35,8 @@ pub trait Reader {
     fn after(&mut self) -> &mut Self::Views;
 
     /// Reads the model `at` names at `contract` after the step and, with a step, before it, and
-    /// runs its checks and step checks. A read that fails breaks `view`. Returns the model before
-    /// and after the step when its step checks ran, `None` otherwise.
+    /// runs its checks and step checks, returning the step they judged. A read that fails breaks
+    /// `view`.
     fn check<M>(
         &mut self,
         at: M::At<'_>,

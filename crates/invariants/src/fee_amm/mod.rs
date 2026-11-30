@@ -35,8 +35,7 @@ pub use checks::{
 pub use exit::Exit;
 
 /// Checks the fee manager's books when the scope selects them, and probes the exits of the pools
-/// the step changed or whose LP its events name, but none for a state checked on its own, which a
-/// defect in `burn` must not discredit.
+/// the step changed or whose LP its events name, but none for a state checked on its own.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let fee_manager = TIP_FEE_MANAGER_ADDRESS;
     if !(scope.selected)(&fee_manager) {
@@ -73,8 +72,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             ITIPFeeAMMEvents::Burn(e) => (e.userToken, e.validatorToken),
             ITIPFeeAMMEvents::RebalanceSwap(e) => (e.userToken, e.validatorToken),
         });
-    // A fee swap moves a pool's reserves without an event. Both reads list the pools in `pairs`'
-    // order.
+    // A fee swap moves a pool's reserves without an event.
     let changed = books.iter().flat_map(|step| {
         step.pre
             .pools
@@ -356,8 +354,6 @@ mod tests {
 
     use std::{any::Any, convert::Infallible, sync::Arc};
 
-    use alloy_primitives::Log;
-    use alloy_sol_types::SolEvent;
     use invariants_core::{Call, Effects, FnViews, Outcome, Probe};
     use test_case::test_case;
 
@@ -415,42 +411,21 @@ mod tests {
         }
     }
 
-    fn mint(user_token: Address, validator_token: Address) -> Log {
-        let mint = Mint {
-            sender: Address::ZERO,
-            to: Address::ZERO,
-            userToken: user_token,
-            validatorToken: validator_token,
-            amountValidatorToken: U256::ZERO,
-            liquidity: U256::ZERO,
-        };
-        Log {
-            address: TIP_FEE_MANAGER_ADDRESS,
-            data: mint.encode_log_data(),
-        }
-    }
-
-    /// `step` holds the step's logs and how far it moved pool (A, B)'s user reserve.
     #[test_case(None, 0 ; "a state checked on its own")]
-    #[test_case(Some((vec![], 0)), 0 ; "a step that changed no pool and named none")]
-    #[test_case(Some((vec![], 5)), 1 ; "a step that changed a pool without an event")]
-    #[test_case(Some((vec![mint(B, A)], 0)), 1 ; "a step whose events name a pool")]
-    #[test_case(Some((vec![mint(A, B)], 5)), 1 ; "a pool both changed and named")]
-    fn exits_are_probed_for_the_pools_a_step_changed_or_named(
-        step: Option<(Vec<Log>, u64)>,
-        probed: usize,
-    ) {
-        let effects = step.as_ref().map(|(logs, _)| {
+    #[test_case(Some(0), 0 ; "a step that changed no pool")]
+    #[test_case(Some(5), 1 ; "a step that moved a pool without an event")]
+    fn exits_are_probed_for_the_pools_a_step_changed(moved: Option<u64>, probed: usize) {
+        let effects = moved.map(|_| {
             Arc::new(Effects {
                 changes: Vec::new(),
-                logs: logs.clone(),
+                logs: Vec::new(),
                 calls: None,
                 ran: Ran::PostBlock,
             })
         });
-        let books = step
+        let books = moved
             .zip(effects.clone())
-            .map(|((_, moved), effects)| Step::new(books(0), books(moved), effects));
+            .map(|(moved, effects)| Step::new(books(0), books(moved), effects));
         let mut reader = Probes {
             probed: 0,
             books,

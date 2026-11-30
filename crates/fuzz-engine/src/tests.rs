@@ -12,8 +12,9 @@ use alloy_sol_types::SolCall;
 use bincode::Options as _;
 use commonware_codec::Encode as _;
 use evm2::evm::{AccountInfo, Cache, Database as _};
+use invariants_core::Report;
 use reth_consensus::HeaderValidator as _;
-use reth_evm::BlockExecutionError;
+use reth_evm::{BlockExecutionError, ConfigureEvm as _};
 use reth_execution_types::{AccountUpdate, StateUpdate};
 use reth_trie_common::{
     TrieAccount,
@@ -55,7 +56,7 @@ use tempo_primitives::{
 use test_case::test_case;
 
 use crate::{
-    Chain, Engine, Rejection, Tempo, chain, check_genesis, execute,
+    Chain, Engine, Rejection, Tempo, chain, execute,
     ffi::bincode_options,
     invariants,
     state::{self, Contracts, Net},
@@ -345,7 +346,6 @@ fn a_transfer_reports_its_receipt_changes_and_state_root() {
             .invariant_counts
             .contains_key("TEMPO-ACCOUNT-ACCESS-KEY-TYPE")
     );
-    // Each step checks only what it changed: the transfer pathUSD, the system steps nothing.
     assert_eq!(
         outcome.invariant_counts["TEMPO-TIP20-BALANCE-SUM"].evaluated,
         1
@@ -377,16 +377,35 @@ fn a_transfer_reports_its_receipt_changes_and_state_root() {
 
 #[test]
 fn the_dev_genesis_holds_every_invariant_at_every_hardfork() {
+    let Chain {
+        spec, evm_config, ..
+    } = Tempo.chain(&ChainSpecInput::default()).unwrap();
+    let db = state::seed(&genesis(), Tempo.genesis()).unwrap();
     let tokens = genesis_state()
         .accounts
         .keys()
         .filter(|address| is_tip20_prefix(**address))
         .count() as u64;
     for &hardfork in Tempo::HARDFORKS {
-        let report =
-            check_genesis(&Tempo, &ChainSpecInput::default(), context(hardfork, 0)).unwrap();
-        assert_eq!(report.violations, [], "{hardfork:?}");
-        // Every token is checked, not only those a step changed.
+        let context = BlockHeaderInput::Context(context(hardfork, 0));
+        let env = evm_config
+            .evm_env(&chain::header(spec.as_ref(), &context).unwrap())
+            .unwrap();
+        let (mut failures, mut report) = (Vec::new(), Report::default());
+        invariants::check(
+            &Tempo,
+            &db,
+            &evm_config,
+            env,
+            &InvariantScope::Execution,
+            |_| true,
+            &[],
+            None,
+            &invariants::ViewCache::default(),
+            &mut failures,
+            &mut report,
+        );
+        assert_eq!(failures, [], "{hardfork:?}");
         assert_eq!(
             report.counts["TEMPO-TIP20-SUPPLY-CAP"].armed, tokens,
             "{hardfork:?}"
@@ -396,7 +415,6 @@ fn the_dev_genesis_holds_every_invariant_at_every_hardfork() {
 
 #[test]
 fn a_contract_a_step_names_in_its_logs_is_checked_though_unchanged() {
-    // The DEX's books hold its pathUSD balance, which a transfer to it changes only in pathUSD.
     let dex_custody = |to| {
         let block = t4_block(vec![tip20_transfer(0, to, U256::from(7), 1_000_000)]);
         let outcome = run(genesis(), vec![block]);
@@ -1182,7 +1200,6 @@ fn only_the_pools_a_step_changed_or_named_are_exited_after_it() {
         assert_eq!(outcome.invariant_failures, []);
         counts(&outcome, "TEMPO-AMM-EXIT").0
     };
-    // The mint's pool is exited once, and the second block's start exits none.
     assert_eq!(exits(Vec::new()), 1);
     let burn_lp = ITIPFeeAMM::burnCall {
         userToken: Address::with_last_byte(1) | PATH_USD_ADDRESS,

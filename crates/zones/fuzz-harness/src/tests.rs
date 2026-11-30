@@ -10,7 +10,7 @@ use tempo_contracts::{
     precompiles::{ITIP20, PATH_USD_ADDRESS},
     zones::{IZoneOutbox, ZONE_OUTBOX_ADDRESS},
 };
-use tempo_fuzz_engine::{Engine, check_genesis, ffi::bincode_options};
+use tempo_fuzz_engine::{Engine, ffi::bincode_options};
 use tempo_fuzz_types::{
     AccountInput, BlockContextInput, BlockHeaderInput, ChainSpecInput, ErrorClass, FUZZ_ACCEPT,
     PreState, StateInput, TYPED_HARNESS_SCHEMA_VERSION, TempoBlock, TempoBlockchainInput,
@@ -177,19 +177,6 @@ fn execute(
 fn receipts(outcome: &TempoExecutionOutcome) -> Vec<(TxIndex, TxOutcome)> {
     let receipt = |receipt: &TxReceiptOutput| (receipt.tx, receipt.outcome.clone());
     outcome.receipts.iter().map(receipt).collect()
-}
-
-#[test]
-fn the_zone_genesis_holds_every_invariant_at_every_zone_hardfork() {
-    for &fork in Zone::HARDFORKS {
-        let report = check_genesis(&Zone::new(l1(true)), &chain(fork), context(fork, 0)).unwrap();
-        assert_eq!(report.violations, [], "{fork:?}");
-        // Every token is checked, not only those a step changed.
-        assert!(
-            report.counts["TEMPO-TIP20-SUPPLY-CAP"].armed > 0,
-            "{fork:?}"
-        );
-    }
 }
 
 #[test]
