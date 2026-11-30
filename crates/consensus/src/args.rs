@@ -406,6 +406,13 @@ pub struct Args {
     #[arg(long = "consensus.handshake-timeout", default_value = "5s")]
     pub handshake_timeout: PositiveDuration,
 
+    /// Directory with the keys of the post-quantum p2p handshake: `local.seed` holds the hex
+    /// SLH-DSA and Classic McEliece seeds, and `peers/<identity>.pq` each peer's published public
+    /// keys. When unset, every key derives from the public identity, which is insecure and only
+    /// fit for devnets.
+    #[arg(long = "consensus.pq-p2p-keys")]
+    pub pq_p2p_keys: Option<PathBuf>,
+
     /// Timeout for resolving, connecting to, and handshaking with a peer.
     #[arg(long = "consensus.dial-timeout", default_value = "15s")]
     pub dial_timeout: PositiveDuration,

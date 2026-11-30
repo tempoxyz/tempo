@@ -1,5 +1,5 @@
 //! The consensus p2p network and the size limit of its messages.
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, sync::Arc};
 
 use commonware_consensus::{
     marshal::{self, standard::Standard},
@@ -13,17 +13,20 @@ use commonware_cryptography::{
 use commonware_p2p::{authenticated::lookup, utils::mux};
 use commonware_runtime::Supervisor as _;
 use commonware_stream::{
-    SakeCups,
+    PqSakeCups,
     cups::{self, Cups},
-    sake::{self, Sake},
+    pq::PqSake,
 };
-use eyre::OptionExt as _;
+use eyre::{OptionExt as _, WrapErr as _};
 
 use crate::{
     Args,
     consensus::{Digest, block::Block},
-    dkg,
+    dkg, pq_keys,
 };
+
+/// Authenticates consensus p2p connections with the post-quantum hybrid handshake.
+type Upgrader = PqSakeCups<PrivateKey, ChaCha20Poly1305, pq_keys::SlhDsa>;
 
 /// Returns the p2p payload limit admitting every message consensus sends for committees of at
 /// most `max_participants`.
@@ -49,23 +52,26 @@ pub(crate) fn max_message_size(max_participants: NonZeroU32) -> u32 {
     ])
 }
 
-/// Pins the v2026.9.0 wire protocol (SAKE V0, CUPS V0) so that validators on
-/// either commonware release can talk during a rolling upgrade. Versions are
-/// not negotiated: moving to V1 needs every validator to switch together.
+/// Runs the post-quantum hybrid handshake (X25519, Classic McEliece and HQC, signed with ed25519
+/// and SLH-DSA), then CUPS V1 records. Neither speaks the v2026.9.0 wire protocol (SAKE V0, CUPS
+/// V0), so every validator must switch together.
 fn p2p_upgrader(
     signing_key: PrivateKey,
     synchrony_bound: std::time::Duration,
     max_handshake_age: std::time::Duration,
-) -> SakeCups<PrivateKey, ChaCha20Poly1305> {
-    Cups::new(
-        Sake {
-            signer: signing_key,
+    pq_keys_dir: Option<&std::path::Path>,
+) -> eyre::Result<Upgrader> {
+    let (keys, directory) =
+        pq_keys::load(pq_keys_dir, signing_key).wrap_err("failed to load post-quantum p2p keys")?;
+    Ok(Cups::new(
+        PqSake {
+            keys: Arc::new(keys),
+            directory: Arc::new(directory),
             synchrony_bound,
             max_handshake_age,
-            version: sake::Version::V0,
         },
-        cups::Version::V0,
-    )
+        cups::Version::V1,
+    ))
 }
 
 /// Starts the consensus p2p network with every message size limited to `max_message_size`.
@@ -75,7 +81,7 @@ pub(crate) async fn instantiate(
     signing_key: PrivateKey,
     max_message_size: u32,
 ) -> eyre::Result<(
-    lookup::Network<commonware_runtime::tokio::Context, SakeCups<PrivateKey, ChaCha20Poly1305>>,
+    lookup::Network<commonware_runtime::tokio::Context, Upgrader>,
     lookup::Oracle<PublicKey>,
 )> {
     // TODO: Find out why `union_unique` should be used. This is the only place
@@ -87,7 +93,8 @@ pub(crate) async fn instantiate(
             signing_key,
             config.synchrony_bound.into_duration(),
             config.handshake_stale_after.into_duration(),
-        ),
+            config.pq_p2p_keys.as_deref(),
+        )?,
         listen: config.listen_address,
         max_message_size,
         mailbox_size: config.mailbox_size,
