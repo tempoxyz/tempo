@@ -553,3 +553,13 @@ for vault_preset in ["vault-deposit" "vault-withdraw"] {
     rm -rf ($prepared_vault_path | path dirname)
 }
 print "Preset, policy setup, state-bloat, and workload metadata checks passed"
+# public-mix-gas reuses public-mix's fixtures and templates with gas-share weights.
+let gas_spec = (txgen-resolve-bench-spec public-mix-gas)
+assert equal ($gas_spec.spec_path | path basename) public-mix-gas.yml
+assert ("public-mix-gas" in $TXGEN_HELPER_PUBLIC_MIX_PRESETS)
+assert ("public-mix-gas" in $TXGEN_HELPER_ALWAYS_FUND_PRESETS)
+let gas_mix = (^uv run --no-project --with yq==3.4.3 yq -c .mix $gas_spec.spec_path | from json)
+assert equal ($gas_mix | get weight | math sum) 100
+let names = { |entries| $entries | each { |entry| $entry | get -o template | default ($entry | get -o sequence) } | sort }
+assert equal (do $names $gas_mix) (do $names $mix)
+print "public-mix-gas checks passed"

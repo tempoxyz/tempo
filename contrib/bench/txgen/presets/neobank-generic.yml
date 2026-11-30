@@ -51,9 +51,6 @@ accounts:
       - 0
       - 16
 
-artifacts:
-  StablecoinDEX: ../stablecoin-dex.abi.json
-
 templates:
   card_refund:
     type: tempo
@@ -70,56 +67,6 @@ templates:
       function: transfer
       args:
         - {pool: {pool: users, select: random}}
-        - 1
-  dex_swap:
-    type: tempo
-    from: {pool: users, select: random}
-    # ~100K used warm, ~350K cold. The general lane admits a transaction only while used gas plus
-    # its limit fits, so an 8M limit never lands beside 2.5M vault and zone transactions.
-    gas_limit: 1000000
-    fee_token: "0x20c0000000000000000000000000000000000000"
-    expiring_nonce: true
-    # No explicit nonce: see reward_distribution in batch-payout.yml.
-    valid_for_secs: 25
-    call:
-      to: "0xdec0000000000000000000000000000000000000"
-      abi: StablecoinDEX
-      function: swapExactAmountIn
-      args:
-        vars:
-          base_token:
-            choice:
-              - "0x20c0000000000000000000000000000000000001"
-              - "0x20c0000000000000000000000000000000000002"
-              - "0x20c0000000000000000000000000000000000003"
-          base_to_quote:
-            choice: [true, false]
-        values:
-          - if:
-              cond: { var: base_to_quote }
-              then: { var: base_token }
-              else: "0x20c0000000000000000000000000000000000000"
-          - if:
-              cond: { var: base_to_quote }
-              then: "0x20c0000000000000000000000000000000000000"
-              else: { var: base_token }
-          # 1-5 tokens per swap, so dex.yml's 1,000,000-token walls last ~200,000 swaps per side.
-          - uniform: [1000000, 5000000]
-          - 0
-  account_first_receive:
-    type: tempo
-    from: {pool: users, select: random}
-    gas_limit: 1000000
-    fee_token: "0x20c0000000000000000000000000000000000000"
-    expiring_nonce: true
-    nonce: { uniform: [0, 18446744073709551615] } # TIP-1106, requires T12+
-    valid_for_secs: 25
-    call:
-      to: "0x20c0000000000000000000000000000000000000"
-      abi: ERC20
-      function: transfer
-      args:
-        - random
         - 1
   card_spend:
     type: tempo
@@ -199,26 +146,6 @@ templates:
       function: transfer
       args:
         - pool: {pool: users, select: random}
-        - 1
-  keychain_merchant_pull:
-    type: tempo
-    from: {pool: users, select: random}
-    gas_limit: 3000000
-    fee_token: "0x20c0000000000000000000000000000000000000"
-    expiring_nonce: true
-    nonce: { uniform: [0, 18446744073709551615] } # TIP-1106, requires T12+
-    valid_for_secs: 25
-    auth:
-      mode: keychain
-      access_key:
-        from_setup: authorize_keychain_users
-        pair: same_index
-    call:
-      to: "0x20c0000000000000000000000000000000000000"
-      abi: ERC20
-      function: transfer
-      args:
-        - "0x0000000000000000000000000000000000005e77"
         - 1
   keychain_agent_spend:
     type: tempo

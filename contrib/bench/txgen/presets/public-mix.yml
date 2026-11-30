@@ -1,10 +1,25 @@
-# Forward-looking public workload, weighted by submitted transactions (not gas).
-# Transaction shares: plain transfer 25%, memo transfer 40%, mint 1%, MPP 15%,
-# zone deposit 5%, zone withdrawal 4%, vault deposit 6%, vault withdrawal 4%.
-# These are benchmark assumptions, not a replay of mainnet activity.
+# Public workload, weighted by submitted transactions (not gas): mainnet's mix in the 30 days to
+# 2026-11-29 (successful transactions classed by their first call), blended 50/50 with a
+# projection of mid-2027 traffic. public-mix-gas.yml is the same blend weighted by gas.
+#
+#   template                 tx %  mainnet now  projected  notes
+#   public_transfer            32      26          36       receives, top-ups, treasury payouts
+#   keychain_merchant_pull     26      13          49       access-key spend: card pulls, agent spend
+#   public_transfer_memo       12      22           0       mainnet memo traffic is 99% sub-$1 test/bot sends
+#   vault_deposit               7       3           9       Earn deposits and redemptions
+#   vault_withdraw              3       1           3
+#   dex_swap                    6       9           0       mainnet share is mostly one propAMM bot
+#   zone_withdraw               4      1.8          1.4
+#   zone_deposit                3      0.9          1.4      zone batch settles (7.8%) settle inside these
+#   mpp_open_only               3      0.3          0
+#   public_mint                 2      0.2          0       stands in for bridge/issuer mint and burn (5%)
+#   account_first_receive       2       -           -       new balance slots (migrations, new payees)
+#
+# Not modelled: bridge contract calls and other general-lane contract calls (~12% of mainnet txs).
 # Uses native MPP and explicit setup dependencies (tempoxyz/txgen#214).
 # Transfers and mints target prepopulated state-bloat accounts; requires nonzero bloat.
-# The helper combines fixture setup and expands per-user/portal templates.
+# The helper combines fixture setup and expands per-user/portal templates, plus DEX liquidity
+# (dex/walls.yml) and per-user keychain setup (access-key-mix.yml) for dex_swap and keychain_ pulls.
 # All workload templates use expiring nonces with a 25-second validity window;
 # setup retains ordered nonces and explicit dependencies.
 include:
@@ -28,6 +43,7 @@ address_pools:
 
 artifacts:
   ERC20: ../tip20.abi.json
+  StablecoinDEX: ../stablecoin-dex.abi.json
 
 templates:
   public_transfer:
@@ -80,22 +96,99 @@ templates:
         - {address_pool: {pool: existing_recipients, select: random}}
         - 1
 
+  account_first_receive:
+    type: tempo
+    from: {pool: users, select: random}
+    gas_limit: 1000000
+    fee_token: "0x20c0000000000000000000000000000000000000"
+    expiring_nonce: true
+    nonce: { uniform: [0, 18446744073709551615] } # TIP-1106, requires T12+
+    valid_for_secs: 25
+    call:
+      to: "0x20c0000000000000000000000000000000000000"
+      abi: ERC20
+      function: transfer
+      args:
+        - random
+        - 1
+  dex_swap:
+    type: tempo
+    from: {pool: users, select: random}
+    # ~100K used warm, ~350K cold. The general lane admits a transaction only while used gas plus
+    # its limit fits, so an 8M limit never lands beside 2.5M vault and zone transactions.
+    gas_limit: 1000000
+    fee_token: "0x20c0000000000000000000000000000000000000"
+    expiring_nonce: true
+    # No explicit nonce: see reward_distribution in batch-payout.yml.
+    valid_for_secs: 25
+    call:
+      to: "0xdec0000000000000000000000000000000000000"
+      abi: StablecoinDEX
+      function: swapExactAmountIn
+      args:
+        vars:
+          base_token:
+            choice:
+              - "0x20c0000000000000000000000000000000000001"
+              - "0x20c0000000000000000000000000000000000002"
+              - "0x20c0000000000000000000000000000000000003"
+          base_to_quote:
+            choice: [true, false]
+        values:
+          - if:
+              cond: { var: base_to_quote }
+              then: { var: base_token }
+              else: "0x20c0000000000000000000000000000000000000"
+          - if:
+              cond: { var: base_to_quote }
+              then: "0x20c0000000000000000000000000000000000000"
+              else: { var: base_token }
+          # 1-5 tokens per swap, so dex.yml's 1,000,000-token walls last ~200,000 swaps per side.
+          - uniform: [1000000, 5000000]
+          - 0
+  keychain_merchant_pull:
+    type: tempo
+    from: {pool: users, select: random}
+    gas_limit: 3000000
+    fee_token: "0x20c0000000000000000000000000000000000000"
+    expiring_nonce: true
+    nonce: { uniform: [0, 18446744073709551615] } # TIP-1106, requires T12+
+    valid_for_secs: 25
+    auth:
+      mode: keychain
+      access_key:
+        from_setup: authorize_keychain_users
+        pair: same_index
+    call:
+      to: "0x20c0000000000000000000000000000000000000"
+      abi: ERC20
+      function: transfer
+      args:
+        - "0x0000000000000000000000000000000000005e77"
+        - 1
+
 # Each selection emits one transaction, including MPP.
 # Zone operations include synthetic settlement through the existing dummy verifier.
 mix:
   - template: public_transfer
-    weight: 25
+    weight: 32
+  - template: keychain_merchant_pull
+    weight: 26
   - template: public_transfer_memo
-    weight: 40
-  - template: public_mint
-    weight: 1
-  - sequence: mpp_open_only
-    weight: 15
-  - template: zone_deposit
-    weight: 5
+    weight: 12
+  - template: vault_deposit
+    weight: 7
+  - template: vault_withdraw
+    weight: 3
+  - template: dex_swap
+    weight: 6
   - template: zone_withdraw
     weight: 4
-  - template: vault_deposit
-    weight: 6
-  - template: vault_withdraw
-    weight: 4
+  - template: zone_deposit
+    weight: 3
+  - sequence: mpp_open_only
+    weight: 3
+  - template: public_mint
+    weight: 2
+  - template: account_first_receive
+    weight: 2

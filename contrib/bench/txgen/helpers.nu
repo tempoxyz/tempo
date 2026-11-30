@@ -24,6 +24,7 @@ const TXGEN_HELPER_ALWAYS_FUND_PRESETS = [
     "neobank-swap"
     "neobank-withdraw"
     "public-mix"
+    "public-mix-gas"
     "tip20-policy"
     "institutional"
     "vault-deposit"
@@ -40,7 +41,7 @@ const TXGEN_HELPER_ALWAYS_FUND_PRESETS = [
     "state-read-cold-disk"
 ]
 # Presets composed by txgen-prepare-public-mix-preset from the public-mix fixtures.
-const TXGEN_HELPER_PUBLIC_MIX_PRESETS = ["public-mix" "vault-throughput" "zone-portal-throughput" "zone-earn-mix" "zone-earn-hot" "zone-earn-serial" "zone-portal-hot" "card-settlement" "neobank-generic" "neobank-multi" "projected-pipeline" "batch-payout"]
+const TXGEN_HELPER_PUBLIC_MIX_PRESETS = ["public-mix" "public-mix-gas" "vault-throughput" "zone-portal-throughput" "zone-earn-mix" "zone-earn-hot" "zone-earn-serial" "zone-portal-hot" "card-settlement" "neobank-generic" "neobank-multi" "projected-pipeline" "batch-payout"]
 # Presets that pin the zone portal count instead of sizing it by TPS (TXGEN_ZONE_COUNT still overrides).
 const TXGEN_HELPER_PRESET_ZONE_COUNTS = {"zone-earn-hot": 1, "zone-portal-hot": 1}
 # Zone -> zone presets (presets/zone-to-zone.yml); the hot variant pins one source and one target portal.

@@ -1,0 +1,48 @@
+# public-mix weighted by gas instead of transactions, so zone settlement and Earn take the block
+# share they take on mainnet: zone portal transactions are 10.5% of mainnet's transactions but
+# 44% of its gas (batch settles ~968K gas each), in the 30 days to 2026-11-29.
+# Same blend as public-mix.yml: mainnet now, 50/50 with a projection of mid-2027 traffic,
+# using mainnet's measured gas per transaction.
+#
+#   template                 gas %  mainnet now  projected
+#   zone_withdraw              20       44 for both zone rows:      7
+#   zone_deposit               15       settles 39, withdrawals 5,  2
+#                                       deposits 1
+#   vault_deposit              17        4                          35
+#   vault_withdraw              7        2                          14
+#   keychain_merchant_pull     15        5                          28
+#   public_transfer            12        9                          13
+#   public_transfer_memo        4        6                          0
+#   dex_swap                    4        4                          0
+#   public_mint                 3        6 (bridge/issuer/mint)     1
+#   account_first_receive       2        -                          -
+#   mpp_open_only               1      0.4                          0
+#
+# Mainnet's other general-lane contract calls (~15% of gas) are spread across the rest.
+# Run it with gas weighting (the e2e runners' default; multi-region needs --gas-weighted-mix).
+# Same fixtures and requirements as public-mix: chain 1337, T12+ and nonzero state bloat.
+include: public-mix.yml
+
+mix:
+  - template: zone_withdraw
+    weight: 20
+  - template: zone_deposit
+    weight: 15
+  - template: vault_deposit
+    weight: 17
+  - template: vault_withdraw
+    weight: 7
+  - template: keychain_merchant_pull
+    weight: 15
+  - template: public_transfer
+    weight: 12
+  - template: public_transfer_memo
+    weight: 4
+  - template: dex_swap
+    weight: 4
+  - template: public_mint
+    weight: 3
+  - template: account_first_receive
+    weight: 2
+  - sequence: mpp_open_only
+    weight: 1
