@@ -1,6 +1,6 @@
 //! Tempo Zone CLI.
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{net::SocketAddr, num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
 
 use alloy_primitives::Address;
 use alloy_provider::{Provider, ProviderBuilder};
@@ -308,13 +308,18 @@ fn cli_evm_config(chain_spec: Arc<ZoneChainSpec>, l1_rpc_url: Option<url::Url>) 
     };
 
     let portal_address = portal_address(chain_spec.zone_id());
-    let l1_provider = cli_l1_provider(portal_address, l1_rpc_url);
+    let l1_provider = cli_l1_provider(portal_address, l1_rpc_url, None);
     ZoneEvmConfig::new(chain_spec, l1_provider, portal_address)
 }
 
 /// Reads the L1 state of the zone behind `portal_address` over `l1_rpc_url`, for CLI
-/// subcommands that execute zone blocks.
-pub(crate) fn cli_l1_provider(portal_address: Address, l1_rpc_url: url::Url) -> L1StateProvider {
+/// subcommands that execute zone blocks. A read that misses the cache fails after
+/// `max_sync_attempts` RPC attempts, or retries indefinitely with `None`.
+pub(crate) fn cli_l1_provider(
+    portal_address: Address,
+    l1_rpc_url: url::Url,
+    max_sync_attempts: Option<NonZeroU32>,
+) -> L1StateProvider {
     let cache = L1StateCache::default();
     let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
         .connect_http(l1_rpc_url)
@@ -322,6 +327,7 @@ pub(crate) fn cli_l1_provider(portal_address: Address, l1_rpc_url: url::Url) -> 
     let runtime_handle = tokio::runtime::Handle::current();
     let config = L1StateProviderConfig {
         portal_address,
+        max_sync_attempts,
         ..Default::default()
     };
     L1StateProvider::new_raw(config, cache, provider, runtime_handle)

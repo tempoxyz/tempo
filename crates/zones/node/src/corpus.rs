@@ -12,7 +12,7 @@ use reth_cli_util::cancellation::CancellationToken;
 use reth_evm::ConfigureEvm;
 use reth_primitives_traits::RecoveredBlock;
 use reth_tasks::Runtime;
-use std::{path::PathBuf, sync::Arc};
+use std::{num::NonZeroU32, path::PathBuf, sync::Arc};
 use tempo_corpus::{
     exec::{
         chain::{Chain, Evm, Source},
@@ -64,6 +64,10 @@ pub struct FillCommand {
     /// Tempo L1 HTTP RPC URL the L1 state blocks read is read from.
     #[arg(long = "l1.http-rpc-url", env = "L1_HTTP_RPC_URL")]
     l1_http_rpc_url: url::Url,
+    /// RPC attempts per L1 read before the block's capture fails, such as when the RPC serves
+    /// no historical state at the block's L1 anchor.
+    #[arg(long = "l1.max-sync-attempts", default_value = "5")]
+    l1_max_sync_attempts: NonZeroU32,
     /// First block of a new corpus (genesis is context, not a captured block); an existing
     /// corpus must start here, unless `--overwrite` is set.
     #[arg(long, default_value = "1")]
@@ -98,7 +102,11 @@ impl FillCommand {
         } = self.env.init::<ZoneNode>(AccessRights::RO, runtime)?;
         let chain = ZoneChain::new(self.env.chain.clone());
         let source = ZoneSource {
-            l1: cli_l1_provider(chain.portal, self.l1_http_rpc_url),
+            l1: cli_l1_provider(
+                chain.portal,
+                self.l1_http_rpc_url,
+                Some(self.l1_max_sync_attempts),
+            ),
             chain,
         };
         let consensus = ZoneConsensus::new(self.env.chain.clone());
@@ -787,6 +795,24 @@ mod tests {
                 Commands::Ext(ZoneSubcommand::Corpus(_))
             ));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fill_l1_reads_fail_once_their_attempts_run_out() {
+        // Nothing listens here, so every RPC attempt fails at once.
+        let url: url::Url = "http://127.0.0.1:1".parse().unwrap();
+        let reader = cli_l1_provider(Address::repeat_byte(1), url, NonZeroU32::new(2));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(reader.read_l1_storage(Address::repeat_byte(2), B256::ZERO, 7));
+        });
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("an L1 read with bounded attempts returns");
+        assert!(
+            matches!(&result, Err(L1StateError::StorageUnavailable { reason, .. }) if reason.contains("after 2 attempts")),
+            "{result:?}"
+        );
     }
 
     #[test]
