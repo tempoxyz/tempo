@@ -93,14 +93,14 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
                     .map(|(pool, _)| pool),
             )
             .collect();
-        let paused: Vec<Address> = tokens
-            .iter()
-            .copied()
-            .filter(|&token| {
-                TIP20Token::from_address_unchecked(token)
-                    .paused
-                    .changed(diff)
-                    .is_some_and(|paused| paused.before != paused.after)
+        let paused: Vec<Address> = diff
+            .contracts()
+            .filter(|token| {
+                tokens.contains(token)
+                    && TIP20Token::from_address_unchecked(*token)
+                        .paused
+                        .changed(diff)
+                        .is_some_and(|paused| paused.before != paused.after)
             })
             .collect();
         pairs.iter().copied().filter(move |&(user, validator)| {
