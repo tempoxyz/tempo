@@ -79,8 +79,8 @@ pub fn run_request<C: Chain, K: FullConsensus<TempoPrimitives>>(
     request: Request,
     cancellation: CancellationToken,
 ) -> eyre::Result<()> {
+    // run and run_blocks check the chain context themselves.
     let context = &catalog.context;
-    ensure_context(context, &chain)?;
     let published = &catalog.cursor;
     let from = request.from.unwrap_or(context.start);
     let end = request.to.unwrap_or(published.next).min(published.next);
@@ -141,6 +141,7 @@ pub fn run<C: Chain, K: FullConsensus<TempoPrimitives>>(
     cancellation: CancellationToken,
     on_block: impl Fn(&Arc<Input>, &RecoveredBlock<Block>, &Executed) -> eyre::Result<()> + Sync,
 ) -> eyre::Result<()> {
+    ensure_context(&catalog.context, &chain)?;
     eyre::ensure!(workers > 0, "num-tasks must be positive");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(env_usize("TEMPO_CORPUS_IO_THREADS").unwrap_or((workers * 3 / 4).max(4)))
@@ -381,6 +382,7 @@ pub fn run_blocks<C: Chain, K: FullConsensus<TempoPrimitives>>(
     workers: usize,
     on_block: impl Fn(&Arc<Input>, &RecoveredBlock<Block>, &Executed) -> eyre::Result<()> + Sync,
 ) -> eyre::Result<()> {
+    ensure_context(&catalog.context, &chain)?;
     eyre::ensure!(workers > 0, "num-tasks must be positive");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -781,6 +783,46 @@ mod tests {
         context.chain_id += 1;
         assert_eq!(
             ensure_context(&context, &chain).unwrap_err().to_string(),
+            "corpus chain context mismatch"
+        );
+    }
+
+    /// Both entry points the replay CLIs call refuse a corpus of the other kind before reading it.
+    #[test]
+    fn range_and_block_replay_refuse_a_zone_corpus_on_tempo() {
+        let chain = TempoEvmConfig::new(DEV.clone());
+        let consensus = tempo_evm::consensus::TempoConsensus::new(DEV.clone());
+        let mut catalog = store::tests::catalog(1, 1, 0);
+        catalog.context.chain_id = DEV.chain_id();
+        catalog.context.genesis = DEV.genesis_hash().to_string();
+        catalog.context.portal = Some(Address::repeat_byte(1));
+        let on_block = |_: &Arc<Input>, _: &RecoveredBlock<Block>, _: &Executed| Ok(());
+        let range = run(
+            store::tests::in_memory("zone"),
+            catalog.clone(),
+            1..2,
+            chain.clone(),
+            consensus.clone(),
+            1,
+            None,
+            CancellationToken::new(),
+            on_block,
+        );
+        assert_eq!(
+            range.unwrap_err().to_string(),
+            "corpus chain context mismatch"
+        );
+        let blocks = run_blocks(
+            store::tests::in_memory("zone"),
+            catalog,
+            &[1],
+            chain,
+            consensus,
+            1,
+            on_block,
+        );
+        assert_eq!(
+            blocks.unwrap_err().to_string(),
             "corpus chain context mismatch"
         );
     }
