@@ -35,8 +35,8 @@ pub use checks::{
 pub use exit::Exit;
 
 /// Checks the fee manager's books when the scope selects them, and probes the exits of the pools
-/// the step changed or whose LP its events name. A state checked on its own has no step, so a
-/// defect in `burn` can't discredit a pre-state under judgment.
+/// the step changed or whose LP its events name, but none for a state checked on its own, which a
+/// defect in `burn` must not discredit.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let fee_manager = TIP_FEE_MANAGER_ADDRESS;
     if !(scope.selected)(&fee_manager) {
@@ -368,7 +368,7 @@ mod tests {
     const A: Address = Address::with_last_byte(1);
     const B: Address = Address::with_last_byte(2);
 
-    /// Counts the exits a check probes, and answers its read of the books with `books`.
+    /// Counts the exits a check probes.
     struct Probes {
         probed: usize,
         books: Option<Step<Books, Ran>>,
@@ -398,7 +398,6 @@ mod tests {
         }
     }
 
-    /// The books of pools (A, B), whose user reserve is `reserve`, and (B, A).
     fn books(reserve: u64) -> Books {
         let pool = |user_token, validator_token, reserve| PoolState {
             user_token,
@@ -416,7 +415,6 @@ mod tests {
         }
     }
 
-    /// A `Mint` into the pool of `user_token` and `validator_token`.
     fn mint(user_token: Address, validator_token: Address) -> Log {
         let mint = Mint {
             sender: Address::ZERO,
@@ -432,8 +430,7 @@ mod tests {
         }
     }
 
-    /// Probes after a step that emitted `logs` and moved pool (A, B)'s user reserve by `moved`, and
-    /// with no step, for a state checked on its own.
+    /// `step` holds the step's logs and how far it moved pool (A, B)'s user reserve.
     #[test_case(None, 0 ; "a state checked on its own")]
     #[test_case(Some((vec![], 0)), 0 ; "a step that changed no pool and named none")]
     #[test_case(Some((vec![], 5)), 1 ; "a step that changed a pool without an event")]

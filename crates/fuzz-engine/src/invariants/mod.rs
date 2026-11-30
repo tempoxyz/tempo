@@ -197,8 +197,9 @@ pub(crate) fn catalog<E: Engine>() -> Vec<InvariantInfo> {
 /// environment, which the views run in. Only contracts for which `selected` holds are checked, and
 /// with `effects`, only those the step changed or named in its logs: the input's starting state is
 /// taken to hold every invariant ([`crate::check_genesis`], `broken_start`). With a transaction's
-/// `effects`, a model's step checks also run on it before the step against it after. Views are answered from `view_cache`,
-/// the calls the block's earlier steps made that this step left as they were.
+/// `effects`, a model's step checks also run on it before the step against it after. Views are
+/// answered from `view_cache`, the calls the block's earlier steps made that this step left as
+/// they were.
 /// Only the protocol contracts `engine`'s chain runs are checked, and views run as it calls them.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn check<E: Engine>(
