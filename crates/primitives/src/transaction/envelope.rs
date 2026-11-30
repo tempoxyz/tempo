@@ -381,16 +381,22 @@ impl alloy_consensus::transaction::SignerRecoverable for TempoTxEnvelope {
     ) -> Result<alloy_primitives::Address, alloy_consensus::crypto::RecoveryError> {
         match self {
             Self::Legacy(tx) if tx.signature() == &TEMPO_SYSTEM_TX_SIGNATURE => Ok(Address::ZERO),
-            Self::Legacy(tx) => alloy_consensus::transaction::SignerRecoverable::recover_signer(tx),
-            Self::Eip2930(tx) => {
-                alloy_consensus::transaction::SignerRecoverable::recover_signer(tx)
-            }
-            Self::Eip1559(tx) => {
-                alloy_consensus::transaction::SignerRecoverable::recover_signer(tx)
-            }
-            Self::Eip7702(tx) => {
-                alloy_consensus::transaction::SignerRecoverable::recover_signer(tx)
-            }
+            Self::Legacy(tx) => crate::transaction::tt_signature::recover_secp256k1_cached(
+                tx.signature(),
+                alloy_consensus::SignableTransaction::signature_hash(tx.tx()),
+            ),
+            Self::Eip2930(tx) => crate::transaction::tt_signature::recover_secp256k1_cached(
+                tx.signature(),
+                alloy_consensus::SignableTransaction::signature_hash(tx.tx()),
+            ),
+            Self::Eip1559(tx) => crate::transaction::tt_signature::recover_secp256k1_cached(
+                tx.signature(),
+                alloy_consensus::SignableTransaction::signature_hash(tx.tx()),
+            ),
+            Self::Eip7702(tx) => crate::transaction::tt_signature::recover_secp256k1_cached(
+                tx.signature(),
+                alloy_consensus::SignableTransaction::signature_hash(tx.tx()),
+            ),
             Self::AA(tx) => alloy_consensus::transaction::SignerRecoverable::recover_signer(tx),
         }
     }

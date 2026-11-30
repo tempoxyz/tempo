@@ -266,11 +266,7 @@ impl PrimitiveSignature {
         sig_hash: &B256,
     ) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
         match self {
-            Self::Secp256k1(sig) => {
-                // Standard secp256k1 recovery using alloy's built-in methods
-                // This simultaneously verifies the signature AND recovers the address
-                alloy_consensus::crypto::secp256k1::recover_signer(sig, *sig_hash)
-            }
+            Self::Secp256k1(sig) => recover_secp256k1_cached(sig, *sig_hash),
             Self::P256(p256_sig) => {
                 // Some P256 implementations (like Web Crypto) require pre-hashing
                 let message_hash = P256SignatureWithPreHash::digest(sig_hash, p256_sig.pre_hash);
@@ -1094,6 +1090,83 @@ where
     S: serde::Serializer,
 {
     serde::Serialize::serialize(&value.get(), serializer)
+}
+
+#[cfg(feature = "std")]
+const SECP256K1_CACHE_SHARDS: usize = 256;
+#[cfg(feature = "std")]
+const SECP256K1_CACHE_SLOTS_PER_SHARD: usize = 1024;
+
+#[cfg(feature = "std")]
+#[derive(Clone, Copy)]
+struct Secp256k1CacheEntry {
+    sig_hash: B256,
+    sig_bytes: [u8; 65],
+    signer: Address,
+}
+
+#[cfg(feature = "std")]
+type Secp256k1CacheShard = std::sync::RwLock<Option<Box<[Option<Secp256k1CacheEntry>]>>>;
+
+#[cfg(feature = "std")]
+static SECP256K1_RECOVERY_CACHE: std::sync::OnceLock<Box<[Secp256k1CacheShard]>> =
+    std::sync::OnceLock::new();
+
+/// Memoizes exact `(sig_hash, sig_bytes) -> Address` secp256k1 recoveries across RPC,
+/// P2P gossip, and block validation.
+///
+/// Shards are allocated lazily on first write so lightweight clients only commit memory
+/// proportional to distinct signatures recovered while nodes stay bounded at ~32 MiB.
+#[inline]
+pub(crate) fn recover_secp256k1_cached(
+    sig: &alloy_primitives::Signature,
+    sig_hash: B256,
+) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
+    #[cfg(feature = "std")]
+    {
+        let shards = SECP256K1_RECOVERY_CACHE.get_or_init(|| {
+            (0..SECP256K1_CACHE_SHARDS)
+                .map(|_| std::sync::RwLock::new(None))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+
+        let sig_bytes = sig.as_bytes();
+        let b = sig_hash.as_slice();
+        let h = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let shard_idx = (h as usize) & (SECP256K1_CACHE_SHARDS - 1);
+        let slot_idx = ((h >> 8) as usize) & (SECP256K1_CACHE_SLOTS_PER_SHARD - 1);
+
+        {
+            let guard = shards[shard_idx]
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(slots) = guard.as_ref()
+                && let Some(entry) = slots[slot_idx]
+                && entry.sig_hash == sig_hash
+                && entry.sig_bytes == sig_bytes
+            {
+                return Ok(entry.signer);
+            }
+        }
+
+        let signer = alloy_consensus::crypto::secp256k1::recover_signer(sig, sig_hash)?;
+        let mut guard = shards[shard_idx]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slots = guard
+            .get_or_insert_with(|| vec![None; SECP256K1_CACHE_SLOTS_PER_SHARD].into_boxed_slice());
+        slots[slot_idx] = Some(Secp256k1CacheEntry {
+            sig_hash,
+            sig_bytes,
+            signer,
+        });
+        Ok(signer)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        alloy_consensus::crypto::secp256k1::recover_signer(sig, sig_hash)
+    }
 }
 
 #[cfg(test)]
@@ -2056,5 +2129,50 @@ mod compact_tests {
 
         let (decoded, _) = WebAuthnSignature::from_compact(&expected, expected.len());
         assert_eq!(decoded, sig);
+    }
+
+    #[test]
+    fn test_recover_secp256k1_cached_hit_collision_and_error() {
+        use alloy_signer::SignerSync;
+        use alloy_signer_local::PrivateKeySigner;
+
+        let signer1 = PrivateKeySigner::random();
+        let signer2 = PrivateKeySigner::random();
+        let mut hash1 = B256::repeat_byte(0x42);
+        // Same lower 18 bits -> guaranteed same shard and slot for collision test.
+        let mut hash2 = B256::repeat_byte(0x99);
+        hash2.as_mut_slice()[0..3].copy_from_slice(&hash1.as_slice()[0..3]);
+
+        let sig1 = signer1.sign_hash_sync(&hash1).unwrap();
+        let sig2 = signer2.sign_hash_sync(&hash2).unwrap();
+
+        // Miss + repeat hit.
+        assert_eq!(
+            recover_secp256k1_cached(&sig1, hash1).unwrap(),
+            signer1.address()
+        );
+        assert_eq!(
+            recover_secp256k1_cached(&sig1, hash1).unwrap(),
+            signer1.address()
+        );
+
+        // Same slot, different hash must not return cached signer1.
+        assert_eq!(
+            recover_secp256k1_cached(&sig2, hash2).unwrap(),
+            signer2.address()
+        );
+
+        // Same hash, different sig must not return cached signer.
+        let sig1_alt = signer2.sign_hash_sync(&hash1).unwrap();
+        assert_eq!(
+            recover_secp256k1_cached(&sig1_alt, hash1).unwrap(),
+            signer2.address()
+        );
+
+        // Invalid / zero signature stays an error on repeat calls.
+        let invalid_sig = alloy_primitives::Signature::new(U256::ZERO, U256::ZERO, false);
+        hash1.as_mut_slice()[31] ^= 1;
+        assert!(recover_secp256k1_cached(&invalid_sig, hash1).is_err());
+        assert!(recover_secp256k1_cached(&invalid_sig, hash1).is_err());
     }
 }
