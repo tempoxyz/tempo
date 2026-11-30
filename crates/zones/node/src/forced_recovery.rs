@@ -116,6 +116,7 @@ impl Store {
         let leader = recovery_leader(manifest, directive.leader).map_err(Error::Rejected)?;
         let persisted = validate(provider, l1_provider, portal_address, directive).await?;
         let _guard = self.write_lock.lock().expect("poisoned");
+        let previous = read_persisted(&self.path).map_err(Error::Unavailable)?;
         persist_json(&self.path, &persisted).map_err(Error::Unavailable)?;
         if schedule.install_forced_recovery(
             persisted.recovery_epoch,
@@ -140,6 +141,14 @@ impl Store {
         }) {
             return Ok(ForceRecoveryStatus::AlreadyInstalled);
         }
+        // The schedule refused a completed directive: put back the file of the one it still holds,
+        // or the next restart would delete that one along with this.
+        match previous {
+            Some(previous) => persist_json(&self.path, &previous),
+            None => std::fs::remove_file(&self.path)
+                .wrap_err_with(|| format!("failed to remove {}", self.path.display())),
+        }
+        .map_err(Error::Unavailable)?;
         metrics::counter!("zone_forced_recovery_directives_total", "result" => "completed")
             .increment(1);
         Ok(ForceRecoveryStatus::Completed)
