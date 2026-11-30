@@ -42,6 +42,7 @@ jobs:
     outputs:
       rust: ${{ contains(fromJSON(steps.filter.outputs.changes), 'rust') }}
       node: ${{ contains(fromJSON(steps.filter.outputs.changes), 'node') }}
+      e2e: ${{ contains(fromJSON(steps.filter.outputs.changes), 'e2e') }}
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
@@ -74,6 +75,17 @@ jobs:
               - '!crates/fuzz-harness/**'
               - '!crates/fuzz-types/**'
               - '!crates/invariants/**'
+              - '!crates/nitro-attestation/fuzz/**'
+            # Changes that can reach the tempo-e2e test binaries: the workspace crates tempo-e2e
+            # depends on, directly or transitively. Keep in sync with crates/e2e/Cargo.toml.
+            e2e:
+              - 'crates/{alloy,chainspec,consensus,consensus-config,contracts,dkg-onchain-artifacts,e2e,evm,eyre,hardfork,nitro-attestation,node,node-launcher,payload,precompiles,precompiles-macros,primitives,telemetry-util,transaction-pool}/**'
+              - 'Cargo.lock'
+              - '*-network-identity.json'
+              - '*.toml'
+              - '{.cargo,.config,.github/actions}/**'
+              - '.github/scripts/{native-libs.sh,warn_flaky_e2e.py,test_warn_flaky_e2e.py}'
+              - '.github/workflows/test.yml'
               - '!crates/nitro-attestation/fuzz/**'
 
   zones-artifacts:
@@ -234,7 +246,7 @@ jobs:
   e2e:
     name: e2e (${{ matrix.partition }}/4)
     needs: changes
-    if: needs.changes.outputs.node == 'true'
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: depot-ubuntu-latest-32
     timeout-minutes: 30
     permissions:
@@ -436,5 +448,5 @@ jobs:
       - name: Decide whether the needed jobs succeeded or failed
         uses: tempoxyz/gh-actions/actions/check-needs@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
         with:
-          allowed-skips: ${{ needs.changes.outputs.rust != 'true' && 'genesis,test,e2e,cli,msrv' || needs.changes.outputs.node != 'true' && 'genesis,e2e,cli' || '' }}
+          allowed-skips: ${{ needs.changes.outputs.rust != 'true' && 'genesis,test,e2e,cli,msrv' || needs.changes.outputs.node != 'true' && 'genesis,e2e,cli' || needs.changes.outputs.e2e != 'true' && 'e2e' || '' }}
           jobs: ${{ toJSON(needs) }}
