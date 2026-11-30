@@ -58,6 +58,11 @@ pub fn configure_version(
         }
     }
 
+    if spec.is_t17() {
+        version.max_code_size = 256 * 1024;
+        version.max_initcode_size = 2 * version.max_code_size;
+    }
+
     version
 }
 
@@ -149,6 +154,24 @@ fn apply_amsterdam(version: &mut Version) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contract_size_limit_increases_at_t17() {
+        let configured = version(SpecId::OSAKA, TempoHardfork::T17, false);
+        assert_eq!(configured.max_code_size, 256 * 1024);
+        assert_eq!(configured.max_initcode_size, 512 * 1024);
+    }
+
+    #[test]
+    fn contract_size_limit_is_unchanged_before_t17() {
+        let configured = version(SpecId::OSAKA, TempoHardfork::T16, false);
+        assert_eq!(configured.max_code_size, 24 * 1024);
+        assert_eq!(configured.max_initcode_size, 48 * 1024);
+        // Enabling the gas split for a test does not activate future size limits.
+        let configured = version(SpecId::OSAKA, TempoHardfork::T16, true);
+        assert_eq!(configured.max_code_size, 24 * 1024);
+        assert_eq!(configured.max_initcode_size, 48 * 1024);
+    }
 
     #[test]
     fn tip1016_preserves_t7_sstore_prices() {
