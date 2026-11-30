@@ -694,11 +694,6 @@ fn warm_payment_keccak_slots<'a>(
     }
 }
 
-/// Tempo-specific transaction pool rejection reasons.
-///
-/// These errors can be returned by RPC after transaction submission when the
-/// transaction pool rejects a transaction. Variant docs describe when each
-/// rejection is thrown.
 /// Counter behind [`TempoPooledTransaction::record_failed_inclusion`].
 ///
 /// A clone is a separate transaction instance and starts from the current count.
@@ -711,6 +706,11 @@ impl Clone for FailedInclusions {
     }
 }
 
+/// Tempo-specific transaction pool rejection reasons.
+///
+/// These errors can be returned by RPC after transaction submission when the
+/// transaction pool rejects a transaction. Variant docs describe when each
+/// rejection is thrown.
 #[derive(Debug, Error)]
 pub enum TempoPoolTransactionError {
     /// A non-payment transaction no longer fits in the block's general gas lane.
