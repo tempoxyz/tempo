@@ -8,19 +8,38 @@ use std::{
 };
 
 use alloy_consensus::transaction::Recovered;
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256, U256};
+use metrics::Counter;
 use reth_engine_tree::tree::{CachedStateProvider, SavedCache};
+use reth_errors::ProviderResult;
 use reth_evm::{BlockExecutorFactory, EvmEnv, EvmEnvFor, database::StateProviderDatabase};
-use reth_storage_api::{EvmStateProviderBox, StateProvider as _, StateProviderFactory};
+use reth_metrics::Metrics;
+use reth_storage_api::{
+    EvmStateProvider, EvmStateProviderBox, StateProvider as _, StateProviderFactory,
+};
 use reth_tasks::{TaskExecutor, WorkerStatefulPool};
 use reth_transaction_pool::{
     BestTransactions, PoolTransaction, error::InvalidPoolTransactionError,
 };
+use tempo_chainspec::hardfork::TempoHardfork;
+use tempo_contracts::precompiles::PaymentSlots;
 use tempo_evm::{ExpiringNonceReplay, StorageActionReplay, TempoEvmConfig, evm::TempoEvm};
-use tempo_transaction_pool::{AASequenceId, StateAwarePoolTransaction, best::BestTransaction};
+use tempo_precompiles::{
+    NONCE_PRECOMPILE_ADDRESS, TIP_FEE_MANAGER_ADDRESS, TIP403_REGISTRY_ADDRESS,
+    nonce::NonceManager,
+    storage::{StorableType, StorageKey},
+    tip_fee_manager::TipFeeManager,
+    tip20::{rewards::UserRewardInfo, tip20_slots},
+    tip403_registry::tip403_registry_slots,
+};
+use tempo_transaction_pool::{
+    AASequenceId, StateAwarePoolTransaction, best::BestTransaction,
+    transaction::TempoPooledTransaction,
+};
 use tracing::{instrument, trace};
 
-pub(crate) type PrewarmEvmState = Option<TempoEvm<'static>>;
+/// Provider that fills the shared execution cache on misses.
+type PrefetchStateProvider = CachedStateProvider<EvmStateProviderBox>;
 
 /// Prewarming orchestrator that consumes source [`BestTransactions`] with bounded
 /// lookahead, prewarms buffered transactions in parallel, and produces a new
@@ -90,7 +109,7 @@ impl BestTransactionsPrewarming {
         pool.in_place_scope(|scope| {
             let prewarm = ctx.prewarm.clone();
             scope.spawn(move |_| {
-                pool.init::<PrewarmEvmState>(|_| prewarm.evm_for_ctx());
+                pool.init::<PrewarmWorker>(|_| prewarm.worker());
             });
 
             let advance = |ctx: &mut BestTransactionsPrewarmingContext<Txs, Provider>| {
@@ -159,7 +178,9 @@ impl BestTransactionsPrewarming {
         });
     }
 
-    /// Prewarms a transaction by executing it on top of the latest state.
+    /// Prewarms a transaction on top of the latest state, by reading the state it touches into
+    /// the shared execution cache when its shape is known (see [`prefetch_payment`]), and by
+    /// executing it otherwise.
     ///
     /// If [`PrewarmingExecutionContext::parallel`] is enabled and prewarming was successful,
     /// a [`PrewarmedTransaction`] with populated replay data is returned.
@@ -178,13 +199,40 @@ impl BestTransactionsPrewarming {
         }
 
         let replay = pool.get_or_init(
-            || prewarm.evm_for_ctx(),
-            |evm| {
-                let evm = evm.as_mut()?;
-
+            || prewarm.worker(),
+            |worker: &mut PrewarmWorker| {
                 if prewarm.is_stopped() {
                     return None;
                 }
+
+                if let Some(state) = &worker.prefetch {
+                    match prefetch_payment(
+                        state,
+                        &tx.transaction,
+                        prewarm.evm_env.spec,
+                        expiring_nonce_offset,
+                    ) {
+                        Ok(true) => {
+                            prewarm.metrics.prefetched_transactions.increment(1);
+                            return None;
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            trace!(
+                                target: "payload_builder",
+                                %err,
+                                "Failed to prewarm transaction by prefetching"
+                            );
+                            return None;
+                        }
+                    }
+                }
+
+                if worker.evm.is_none() {
+                    worker.evm = prewarm.evm_for_ctx();
+                }
+                let evm = worker.evm.as_mut()?;
+                prewarm.metrics.executed_transactions.increment(1);
 
                 let mut tx_env = tx.transaction.clone_tx_env();
                 tx_env.set_expiring_nonce_idx(expiring_nonce_offset);
@@ -364,12 +412,20 @@ pub(crate) struct PrewarmingExecutionContext<Provider> {
     evm_config: TempoEvmConfig,
     stop: Arc<AtomicBool>,
     parallel: bool,
+    /// Prewarm every transaction by executing it, instead of prefetching the state of known
+    /// transaction shapes.
+    full_prewarming: bool,
+    metrics: PrewarmMetrics,
 }
 
 impl<Provider> PrewarmingExecutionContext<Provider>
 where
     Provider: StateProviderFactory + Clone + 'static,
 {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the payload builder's prewarming configuration"
+    )]
     pub(crate) fn new(
         provider: Provider,
         executor: TaskExecutor,
@@ -378,6 +434,7 @@ where
         evm_env: EvmEnvFor<TempoEvmConfig>,
         evm_config: TempoEvmConfig,
         parallel: bool,
+        full_prewarming: bool,
     ) -> Self {
         Self {
             provider,
@@ -388,12 +445,34 @@ where
             evm_config,
             stop: Arc::new(AtomicBool::new(false)),
             parallel,
+            full_prewarming,
+            metrics: PrewarmMetrics::default(),
         }
     }
 
-    pub(crate) fn evm_for_ctx(&self) -> PrewarmEvmState {
-        let state_provider = match self.provider.state_by_block_hash(self.parent_hash) {
-            Ok(provider) => provider,
+    /// Creates a worker's prewarming state. Prefetching needs the shared execution cache and is
+    /// off in parallel mode, whose replays come from execution.
+    fn worker(&self) -> PrewarmWorker {
+        let prefetch = (!self.parallel && !self.full_prewarming)
+            .then_some(self.cache.as_ref())
+            .flatten()
+            .and_then(|cache| {
+                Some(CachedStateProvider::new_prewarm(
+                    self.state_provider()?,
+                    cache.cache().clone(),
+                ))
+            });
+        let evm = if prefetch.is_some() {
+            None
+        } else {
+            self.evm_for_ctx()
+        };
+        PrewarmWorker { prefetch, evm }
+    }
+
+    fn state_provider(&self) -> Option<EvmStateProviderBox> {
+        match self.provider.state_by_block_hash(self.parent_hash) {
+            Ok(provider) => Some(Box::new(provider.into_evm_state_provider())),
             Err(err) => {
                 trace!(
                     target: "payload_builder",
@@ -401,11 +480,13 @@ where
                     parent_hash = ?self.parent_hash,
                     "failed to build state provider for transaction prewarming"
                 );
-                return None;
+                None
             }
-        };
-        let mut state_provider: EvmStateProviderBox =
-            Box::new(state_provider.into_evm_state_provider());
+        }
+    }
+
+    pub(crate) fn evm_for_ctx(&self) -> Option<TempoEvm<'static>> {
+        let mut state_provider = self.state_provider()?;
 
         if let Some(cache) = &self.cache {
             state_provider = Box::new(CachedStateProvider::new_prewarm(
@@ -449,6 +530,24 @@ impl<Provider> PrewarmingExecutionContext<Provider> {
     }
 }
 
+/// Prewarming state of one worker thread, created once per payload build.
+struct PrewarmWorker {
+    /// Provider for prefetching, `None` when prefetching is off.
+    prefetch: Option<PrefetchStateProvider>,
+    /// EVM for prewarming by execution, created on first use when prefetching is on.
+    evm: Option<TempoEvm<'static>>,
+}
+
+/// Prewarming metrics.
+#[derive(Metrics, Clone)]
+#[metrics(scope = "payload_builder.prewarm")]
+struct PrewarmMetrics {
+    /// Transactions prewarmed by prefetching their state.
+    prefetched_transactions: Counter,
+    /// Transactions prewarmed by execution.
+    executed_transactions: Counter,
+}
+
 /// Command sent by [`BestTransactionsPrewarming`] consumer.
 #[derive(Debug)]
 enum BestTransactionsCommand {
@@ -490,6 +589,131 @@ impl InvalidatedLanes {
     }
 }
 
+/// Reads the state a TIP-20 payment touches into the shared execution cache, without executing
+/// it: the sender and fee payer accounts, its nonce slots, the fee payer's fee token balance and
+/// preference, and each call's token account, balances, allowance and recipient receive policy,
+/// with the parties' reward accounting before T8.
+/// Contract-wide slots (token configuration, fee AMM, nonce ring pointer) are read by every
+/// transaction and stay cached.
+///
+/// For an expiring nonce, `expiring_nonce_offset` is the transaction's position among the
+/// expiring nonce transactions of the build, which selects the ring entry it will evict.
+///
+/// Returns `false` without reading anything when a call is not a TIP-20 payment or a signature
+/// or authorization brings state this does not cover (keychain keys, key and EIP-7702
+/// authorizations); the transaction is then prewarmed by execution.
+fn prefetch_payment(
+    state: &impl EvmStateProvider,
+    tx: &TempoPooledTransaction,
+    spec: TempoHardfork,
+    expiring_nonce_offset: Option<usize>,
+) -> ProviderResult<bool> {
+    let envelope = tx.inner();
+    // TIP-1045 payments carry no access list or EIP-7702 authorization list.
+    if !tx.is_payment_v3()
+        || envelope.as_aa().is_some_and(|aa| {
+            aa.signature().is_keychain()
+                || aa.tx().key_authorization.is_some()
+                || !aa.tx().tempo_authorization_list.is_empty()
+        })
+        || !envelope
+            .calls()
+            .all(|(kind, input)| kind.is_call() && PaymentSlots::classify(input).is_some())
+    {
+        return Ok(false);
+    }
+    let Ok(fee_payer) = tx.fee_payer() else {
+        return Ok(false);
+    };
+    let sender = tx.sender();
+    let read = |address: Address, slot: U256| state.storage(address, B256::from(slot));
+    // Before T8, fee collection and transfers settle the TIP-20 rewards of both parties.
+    let read_reward_info = |token: Address, holder: Address| -> ProviderResult<()> {
+        if spec.is_t8() {
+            return Ok(());
+        }
+        let info = holder.mapping_slot(tip20_slots::USER_REWARD_INFO);
+        for offset in 0..UserRewardInfo::SLOTS {
+            read(token, info + U256::from(offset))?;
+        }
+        Ok(())
+    };
+
+    state.basic_account(&sender)?;
+    if fee_payer != sender {
+        state.basic_account(&fee_payer)?;
+    }
+
+    let nonces = NonceManager::new();
+    if tx.is_expiring_nonce()
+        && let Some(seen) = tx.expiring_nonce_slot()
+    {
+        read(NONCE_PRECOMPILE_ADDRESS, seen)?;
+        let pointer = read(
+            NONCE_PRECOMPILE_ADDRESS,
+            nonces.expiring_nonce_ring_ptr.slot(),
+        )?
+        .unwrap_or_default()
+        .saturating_to::<u32>();
+        // Same index as the handler's `apply_nonce`, which then reads `seen[ring[index]]` to
+        // evict the entry it overwrites.
+        let offset = expiring_nonce_offset.unwrap_or_default() as u32;
+        let index = pointer.wrapping_add(offset) % spec.expiring_nonce_set_capacity();
+        let evicted = read(
+            NONCE_PRECOMPILE_ADDRESS,
+            nonces.expiring_nonce_ring[index].slot(),
+        )?;
+        if let Some(evicted) = evicted.filter(|hash| !hash.is_zero()) {
+            read(
+                NONCE_PRECOMPILE_ADDRESS,
+                nonces.expiring_nonce_seen[B256::from(evicted)].slot(),
+            )?;
+        }
+    } else if tx.nonce_key_ref().is_some_and(|key| !key.is_zero())
+        && let Some(slot) = tx.nonce_key_slot()
+    {
+        read(NONCE_PRECOMPILE_ADDRESS, slot)?;
+    }
+
+    if envelope.fee_token().is_none() {
+        read(
+            TIP_FEE_MANAGER_ADDRESS,
+            TipFeeManager::new().user_tokens[fee_payer].slot(),
+        )?;
+    }
+    if let Some((fee_token, slot)) = tx.fee_balance_slot() {
+        read(fee_token, slot)?;
+        read_reward_info(fee_token, fee_payer)?;
+    }
+
+    for (kind, input) in envelope.calls() {
+        let (Some(&token), Some(payment)) = (kind.to(), PaymentSlots::classify(input)) else {
+            continue;
+        };
+        state.basic_account(&token)?;
+        if payment.from().is_none() {
+            read(token, sender.mapping_slot(tip20_slots::BALANCES))?;
+            read_reward_info(token, sender)?;
+        }
+        for &addr in payment.addresses() {
+            read(token, addr.mapping_slot(tip20_slots::BALANCES))?;
+            read_reward_info(token, addr)?;
+        }
+        if let Some(to) = payment.to() {
+            read(
+                TIP403_REGISTRY_ADDRESS,
+                to.mapping_slot(tip403_registry_slots::RECEIVE_POLICIES),
+            )?;
+        }
+        if let Some(from) = payment.from() {
+            let owner_slot = from.mapping_slot(tip20_slots::ALLOWANCES);
+            read(token, sender.mapping_slot(owner_slot))?;
+        }
+    }
+
+    Ok(true)
+}
+
 /// Returns true if the transaction is a candidate for parallel prewarming.
 fn is_parallel_candidate(tx: &BestTransaction) -> bool {
     // Payment lane transactions
@@ -509,7 +733,7 @@ mod tests {
     use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
     use reth_evm::{ConfigureEvm, NextBlockEnvAttributes};
     use reth_primitives_traits::{
-        Recovered, SealedHeader, transaction::error::InvalidTransactionError,
+        Account, Bytecode, Recovered, SealedHeader, transaction::error::InvalidTransactionError,
     };
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::WorkerPool;
@@ -517,7 +741,7 @@ mod tests {
         TransactionOrigin, ValidPoolTransaction, identifier::TransactionId,
     };
     use std::{
-        collections::VecDeque,
+        collections::{HashSet, VecDeque},
         num::NonZeroU64,
         sync::{Arc, Mutex},
         thread,
@@ -534,6 +758,7 @@ mod tests {
         TempoHeader, TempoPrimitives, TempoTransaction, TempoTxEnvelope, transaction::Call,
     };
     use tempo_transaction_pool::transaction::TempoPooledTransaction;
+    use test_case::test_case;
 
     #[derive(Debug, Default)]
     struct TestLog {
@@ -660,6 +885,74 @@ mod tests {
         })
     }
 
+    /// A TIP-20 `transfer` of 100 pathUSD paying fees in pathUSD.
+    fn test_transfer(sender: Address, recipient: Address, nonce_key: U256) -> BestTransaction {
+        let mut input = vec![0xa9, 0x05, 0x9c, 0xbb];
+        input.extend_from_slice(&recipient.into_word().0);
+        input.extend_from_slice(B256::with_last_byte(100).as_slice());
+        let tx = TempoTransaction {
+            chain_id: 42431,
+            fee_token: Some(PATH_USD_ADDRESS),
+            max_fee_per_gas: 20_000_000_000,
+            gas_limit: 1_000_000,
+            calls: vec![Call::new(PATH_USD_ADDRESS, input)],
+            nonce_key,
+            valid_before: (nonce_key == U256::MAX).then_some(NonZeroU64::new(10).unwrap()),
+            ..Default::default()
+        };
+        let envelope = TempoTxEnvelope::AA(tx.into_signed(Signature::test_signature().into()));
+        let pooled = TempoPooledTransaction::new(Recovered::new_unchecked(envelope, sender));
+        Arc::new(ValidPoolTransaction {
+            transaction_id: TransactionId::new(0u64.into(), 0),
+            transaction: pooled,
+            propagate: true,
+            timestamp: Instant::now(),
+            origin: TransactionOrigin::External,
+            authority_ids: None,
+        })
+    }
+
+    /// Accounts and storage slots read from a [`RecordingState`].
+    #[derive(Debug, Default)]
+    struct Reads {
+        accounts: HashSet<Address>,
+        storage: HashSet<(Address, B256)>,
+    }
+
+    /// Empty state that records every read.
+    #[derive(Clone, Default)]
+    struct RecordingState(Arc<Mutex<Reads>>);
+
+    impl RecordingState {
+        fn take(&self) -> Reads {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    impl EvmStateProvider for RecordingState {
+        fn basic_account(&self, address: &Address) -> ProviderResult<Option<Account>> {
+            self.0.lock().unwrap().accounts.insert(*address);
+            Ok(None)
+        }
+
+        fn block_hash(&self, _number: u64) -> ProviderResult<Option<B256>> {
+            Ok(None)
+        }
+
+        fn bytecode_by_hash(&self, _code_hash: &B256) -> ProviderResult<Option<Bytecode>> {
+            Ok(None)
+        }
+
+        fn storage(&self, account: Address, storage_key: B256) -> ProviderResult<Option<U256>> {
+            self.0
+                .lock()
+                .unwrap()
+                .storage
+                .insert((account, storage_key));
+            Ok(None)
+        }
+    }
+
     struct TestPrewarming {
         prewarming: Option<BestTransactionsPrewarming>,
         executor: TaskExecutor,
@@ -755,6 +1048,8 @@ mod tests {
             evm_config,
             stop: Arc::default(),
             parallel,
+            full_prewarming: false,
+            metrics: PrewarmMetrics::default(),
         }
     }
 
@@ -1131,15 +1426,15 @@ mod tests {
         context.evm_env.block.basefee = U256::ZERO;
 
         let pool = WorkerStatefulPool::new(Arc::new(WorkerPool::new(1, "prewarm-actions-test")));
-        pool.init::<PrewarmEvmState>(|_| context.evm_for_ctx());
+        pool.init::<PrewarmWorker>(|_| context.worker());
 
         pool.install_fn(|| {
             let failed_action =
                 StorageAction::Sstore(Address::random(), U256::ONE, U256::from(2), U256::from(3));
             pool.get_or_init(
-                || context.evm_for_ctx(),
-                |evm| {
-                    let evm = evm.as_mut().expect("prewarm EVM");
+                || context.worker(),
+                |worker: &mut PrewarmWorker| {
+                    let evm = worker.evm.as_mut().expect("prewarm EVM");
                     // Model an action recorded before the failed execution returned an error.
                     assert_eq!(
                         evm.ext().actions.replace(vec![failed_action]),
@@ -1157,9 +1452,9 @@ mod tests {
             );
             assert!(failed.replay.is_none());
             pool.get_or_init(
-                || context.evm_for_ctx(),
-                |evm| {
-                    let evm = evm.as_mut().expect("prewarm EVM");
+                || context.worker(),
+                |worker: &mut PrewarmWorker| {
+                    let evm = worker.evm.as_mut().expect("prewarm EVM");
                     assert_eq!(evm.ext().actions.take(), Some(Vec::new()));
                 },
             );
@@ -1182,14 +1477,14 @@ mod tests {
         context.evm_env.block.basefee = U256::ZERO;
 
         let pool = WorkerStatefulPool::new(Arc::new(WorkerPool::new(1, "prewarm-replay-test")));
-        pool.init::<PrewarmEvmState>(|_| context.evm_for_ctx());
+        pool.init::<PrewarmWorker>(|_| context.worker());
 
         pool.install_fn(|| {
             // Model a transaction whose precompile makes a nested call: none does yet.
             pool.get_or_init(
-                || context.evm_for_ctx(),
-                |evm| {
-                    let evm = evm.as_mut().expect("prewarm EVM");
+                || context.worker(),
+                |worker: &mut PrewarmWorker| {
+                    let evm = worker.evm.as_mut().expect("prewarm EVM");
                     evm.ext().actions.mark_unreplayable();
                 },
             );
@@ -1386,5 +1681,88 @@ mod tests {
         for expected in remaining {
             assert_eq!(prewarming.next().unwrap().tx.hash(), expected.hash());
         }
+    }
+    #[test_case(U256::ONE; "2d nonce")]
+    #[test_case(U256::MAX; "expiring nonce")]
+    fn prefetch_reads_the_state_a_payment_reads(nonce_key: U256) {
+        let context = prewarming_context(TaskExecutor::test(), false);
+        let state = RecordingState::default();
+        let db: EvmStateProviderBox = Box::new(state.clone());
+        let mut evm = context
+            .evm_config
+            .evm_with_database(StateProviderDatabase::new(db), context.evm_env.clone());
+        let admin = Address::repeat_byte(0x30);
+        let first = test_transfer(
+            Address::repeat_byte(0x31),
+            Address::repeat_byte(0x32),
+            nonce_key,
+        );
+        let second = test_transfer(
+            Address::repeat_byte(0x41),
+            Address::repeat_byte(0x42),
+            nonce_key,
+        );
+        StorageCtx::enter_evm_without_tip1060_accounting(&mut evm, || {
+            let mut token = TIP20Token::from_address(PATH_USD_ADDRESS).unwrap();
+            token
+                .initialize(admin, "pathUSD", "pathUSD", "USD", Address::ZERO, admin)
+                .unwrap();
+            for tx in [&first, &second] {
+                token
+                    .increment_balance(tx.sender(), U256::from(10u64.pow(18)))
+                    .unwrap();
+            }
+        });
+        evm.state_mut().commit_transaction();
+        evm.state_mut().clear_transaction_state();
+
+        // The first payment loads the state every payment reads, so the second reads only its own.
+        for tx in [&first, &second] {
+            state.take();
+            let tx_env = Recovered::new_unchecked(tx.transaction.clone_tx_env(), tx.sender());
+            let result = evm.transact(&tx_env).expect("payment").commit();
+            assert!(result.status, "payment failed: {result:?}");
+        }
+        let executed = state.take();
+
+        let prefetch = RecordingState::default();
+        assert!(
+            prefetch_payment(
+                &prefetch,
+                &second.transaction,
+                context.evm_env.spec,
+                Some(1)
+            )
+            .unwrap()
+        );
+        let prefetched = prefetch.take();
+        let missing_storage = executed
+            .storage
+            .difference(&prefetched.storage)
+            .collect::<Vec<_>>();
+        let missing_accounts = executed
+            .accounts
+            .difference(&prefetched.accounts)
+            .collect::<Vec<_>>();
+        assert!(
+            missing_storage.is_empty(),
+            "not prefetched: {missing_storage:?}"
+        );
+        assert!(
+            missing_accounts.is_empty(),
+            "not prefetched: {missing_accounts:?}"
+        );
+    }
+
+    #[test]
+    fn prefetch_skips_transactions_that_are_not_payments() {
+        let state = RecordingState::default();
+        let tx = test_tx(Address::random(), 0);
+
+        assert!(
+            !prefetch_payment(&state, &tx.transaction, TempoHardfork::default(), None).unwrap()
+        );
+        let reads = state.take();
+        assert!(reads.accounts.is_empty() && reads.storage.is_empty());
     }
 }
