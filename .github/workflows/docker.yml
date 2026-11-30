@@ -62,6 +62,10 @@ jobs:
     # Stay under the 55-minute Docker Hub token requested before the bake, so an
     # overrun fails here rather than at the final push. Builds take under 15 minutes.
     timeout-minutes: 50
+    env:
+      # Only docker.yml's own runs publish to Docker Hub. Reusable callers (Network E2E,
+      # the reth bump image) push per-build tags to GHCR only, which their consumers pull.
+      DOCKER_HUB: ${{ startsWith(github.workflow_ref, format('{0}/.github/workflows/docker.yml@', github.repository)) }}
     permissions:
       actions: read
       contents: read
@@ -170,7 +174,7 @@ jobs:
         with:
           images: |
             ${{ env.REGISTRY }}/tempo
-            docker.io/tempoxyz/tempo
+            ${{ env.DOCKER_HUB == 'true' && 'docker.io/tempoxyz/tempo' || '' }}
           bake-target: tempo
           labels: |
             ${{ steps.docker-labels.outputs.value }}
@@ -194,7 +198,7 @@ jobs:
         with:
           images: |
             ${{ env.REGISTRY }}/tempo-devnet
-            docker.io/tempoxyz/tempo-devnet
+            ${{ env.DOCKER_HUB == 'true' && 'docker.io/tempoxyz/tempo-devnet' || '' }}
           bake-target: tempo-devnet
           labels: |
             ${{ steps.docker-labels.outputs.value }}
@@ -218,7 +222,7 @@ jobs:
         with:
           images: |
             ${{ env.REGISTRY }}/tempo-localnet
-            docker.io/tempoxyz/tempo-localnet
+            ${{ env.DOCKER_HUB == 'true' && 'docker.io/tempoxyz/tempo-localnet' || '' }}
           bake-target: tempo-localnet
           labels: |
             ${{ steps.docker-labels.outputs.value }}
@@ -242,7 +246,7 @@ jobs:
         with:
           images: |
             ${{ env.REGISTRY }}/tempo-xtask
-            docker.io/tempoxyz/tempo-xtask
+            ${{ env.DOCKER_HUB == 'true' && 'docker.io/tempoxyz/tempo-xtask' || '' }}
           bake-target: tempo-xtask
           labels: |
             ${{ steps.docker-labels.outputs.value }}
@@ -283,11 +287,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Reusable callers get a pull-only token for the base images.
       - name: Request Docker Hub token
         id: docker-sts
         uses: tempoxyz/gh-actions/actions/docker-sts@8efd99019fb561c683944543d254b30f9da07ca6 # 2026-11-30T06-59-06Z-8efd9901
         with:
-          policy: docker
+          policy: ${{ env.DOCKER_HUB == 'true' && 'docker' || 'docker-pull' }}
           ttl: 55m
       - name: Log in to Docker Hub
         uses: tempoxyz/gh-actions/vendor/docker/login-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
