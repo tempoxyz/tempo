@@ -1,13 +1,15 @@
 //! Configurable account management and protocol account code.
 
 pub mod dispatch;
+pub mod recovery;
 pub mod shim;
 
 use crate::{
     error::{Result, TempoPrecompileError},
-    storage::{ConfigCommitmentWriteGas, Handler, account_config_commitment},
+    storage::{ConfigCommitmentWriteGas, Handler, Mapping, account_config_commitment},
 };
 use alloy::primitives::{Address, B256, KECCAK256_EMPTY};
+use recovery::{RecoveryParams, RecoveryRequest, satisfies_recovery_constraints};
 pub use tempo_chainspec::is_valid_native_account as valid_account;
 use tempo_contracts::precompiles::{
     CONFIGURABLE_ACCOUNT_ADDRESS, ConfigurableAccountError, ConfigurableAccountEvent,
@@ -26,6 +28,12 @@ pub use tempo_primitives::account::{CONFIGURABLE_ACCOUNT_CODE, CONFIGURABLE_ACCO
 /// Every field is transient transaction context, seeded by the handler before execution.
 #[contract(addr = CONFIGURABLE_ACCOUNT_ADDRESS)]
 pub struct ConfigurableAccount {
+    /// TIP-1183 recovery set commitment per account. Zero when the account has none.
+    recovery_commitment: Mapping<Address, B256>,
+    /// TIP-1183 recovery parameters per account.
+    recovery_params: Mapping<Address, RecoveryParams>,
+    /// TIP-1183 request record per (account, recovery owner).
+    recovery_requests: Mapping<Address, Mapping<Address, RecoveryRequest>>,
     // WARNING: transient storage slots must always be placed at the very end until the `contract`
     // macro is refactored and has 2 independent layouts (persistent and transient).
     // If new (persistent) storage fields need to be added to the precompile, they must go above
@@ -113,6 +121,11 @@ impl ConfigurableAccount {
             .ok_or_else(ConfigurableAccountError::invalid_config)?;
         let next = config(current.salt, version, threshold, &owners);
         next.validate_for_account(sender)?;
+        // TIP-1183: owners alone must still reach the cancel threshold, and no recovery owner may
+        // reach the threshold alone. Reads nothing before T16.
+        if !satisfies_recovery_constraints(&next, &self.recovery_params_for_update(sender)?) {
+            return Err(ConfigurableAccountError::recovery_constraint_violated().into());
+        }
         let hash = self.storage.keccak256(&next.commitment_preimage()?)?;
         if hash.is_zero() {
             return Err(ConfigurableAccountError::invalid_config().into());

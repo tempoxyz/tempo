@@ -27,13 +27,19 @@ impl CallRules for ConfigurableAccountRules {
         // Intentionally exhaustive: an upstream ABI addition must be classified here.
         match call {
             IConfigurableAccountCalls::updateConfig(_)
-            | IConfigurableAccountCalls::upgradeAccount(_) => CallCheck::Revert(
+            | IConfigurableAccountCalls::upgradeAccount(_)
+            | IConfigurableAccountCalls::setRecoverySet(_)
+            | IConfigurableAccountCalls::requestRecovery(_)
+            | IConfigurableAccountCalls::cancelRecovery(_)
+            | IConfigurableAccountCalls::applyRecovery(_) => CallCheck::Revert(
                 IConfigurableAccount::UnsupportedOnZone {}
                     .abi_encode()
                     .into(),
             ),
             IConfigurableAccountCalls::deriveAccount(_)
-            | IConfigurableAccountCalls::getConfigCommitment(_) => CallCheck::Continue,
+            | IConfigurableAccountCalls::getConfigCommitment(_)
+            | IConfigurableAccountCalls::getRecoverySet(_)
+            | IConfigurableAccountCalls::getRecoveryRequest(_) => CallCheck::Continue,
         }
     }
 }
