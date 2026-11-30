@@ -138,6 +138,11 @@ pub struct TempoNodeArgs {
     #[arg(long = "builder.parallel", default_value_t = false, hide = true)]
     pub builder_parallel: bool,
 
+    /// Prewarm every pool transaction by executing it, instead of only reading the state of
+    /// TIP-20 payments into the execution cache.
+    #[arg(long = "builder.full-prewarming", default_value_t = false, hide = true)]
+    pub builder_full_prewarming: bool,
+
     /// Disable sharing the execution cache with the payload builder.
     #[arg(
         long = "engine.disable-execution-cache-sharing-with-builder",
@@ -168,6 +173,7 @@ impl Default for TempoNodeArgs {
             builder_disable_prewarming: false,
             builder_enable_prewarming: true,
             builder_parallel: false,
+            builder_full_prewarming: false,
             engine_disable_execution_cache_sharing_with_builder: false,
             builder_build_time_multiplier: BuildTimeMultiplier::default(),
         }
@@ -197,6 +203,7 @@ impl TempoNodeArgs {
             state_provider_metrics: self.builder_state_provider_metrics,
             enable_prewarming: !self.builder_disable_prewarming,
             enable_parallel: self.builder_parallel,
+            full_prewarming: self.builder_full_prewarming,
             build_time_multiplier: self.builder_build_time_multiplier,
             estimator: None,
         }
@@ -1062,6 +1069,9 @@ pub struct TempoPayloadBuilderBuilder {
     pub enable_prewarming: bool,
     /// Enable speculative parallel payload-builder planning.
     pub enable_parallel: bool,
+    /// Prewarm every pool transaction by executing it, instead of only reading the state of
+    /// TIP-20 payments into the execution cache.
+    pub full_prewarming: bool,
     /// Initial estimate of total replayable payload build work divided by work
     /// at transaction cutoff.
     ///
@@ -1079,6 +1089,7 @@ impl Default for TempoPayloadBuilderBuilder {
             state_provider_metrics: false,
             enable_prewarming: true,
             enable_parallel: false,
+            full_prewarming: false,
             build_time_multiplier: BuildTimeMultiplier::default(),
             estimator: None,
         }
@@ -1143,6 +1154,7 @@ where
                 enable_prewarming: self.enable_prewarming,
                 skip_state_root: ctx.config().tree_config().skip_state_root(),
                 enable_parallel: self.enable_parallel,
+                full_prewarming: self.full_prewarming,
             },
             estimator,
         ))

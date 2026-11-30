@@ -95,6 +95,11 @@ pub struct PayloadBench {
     #[arg(long)]
     parallel: bool,
 
+    /// Prewarm every transaction by executing it, instead of only reading the state of TIP-20
+    /// payments into the execution cache.
+    #[arg(long)]
+    full_prewarming: bool,
+
     /// Skip state-root computation.
     #[arg(long)]
     skip_state_root: bool,
@@ -203,6 +208,7 @@ impl PayloadBench {
                 enable_prewarming: !self.disable_prewarming,
                 skip_state_root: self.skip_state_root,
                 enable_parallel: self.parallel,
+                full_prewarming: self.full_prewarming,
             },
             Estimator::new(EstimatorConfig::default()),
         );

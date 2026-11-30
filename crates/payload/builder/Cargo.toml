@@ -17,7 +17,9 @@ workspace = true
 
 [dependencies]
 tempo-chainspec = { workspace = true, features = ["reth"] }
+tempo-contracts.workspace = true
 tempo-evm.workspace = true
+tempo-precompiles.workspace = true
 tempo-primitives = { workspace = true, features = ["reth"] }
 tempo-transaction-pool.workspace = true
 tempo-payload-types.workspace = true
@@ -55,7 +57,6 @@ antithesis_sdk = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
-tempo-precompiles.workspace = true
 test-case.workspace = true
 
 [features]

@@ -152,6 +152,9 @@ pub struct TempoPayloadBuilderConfig {
     pub skip_state_root: bool,
     /// Whether to enable speculative parallel payload-builder planning.
     pub enable_parallel: bool,
+    /// Whether prewarming executes every transaction instead of only reading the state of
+    /// TIP-20 payments into the execution cache.
+    pub full_prewarming: bool,
 }
 
 impl TempoPayloadBuilderConfig {
@@ -470,6 +473,7 @@ where
             prewarm_evm_env,
             self.evm_config.clone(),
             self.config.enable_parallel,
+            self.config.full_prewarming,
         );
         let mut best_txs = if self.config.enable_prewarming {
             if self.config.enable_parallel {
