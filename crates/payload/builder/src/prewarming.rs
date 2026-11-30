@@ -105,12 +105,10 @@ impl BestTransactionsPrewarming {
         let pool = &stateful_pool;
 
         pool.in_place_scope(|scope| {
-            if ctx.prewarm.parallel {
-                let prewarm = ctx.prewarm.clone();
-                scope.spawn(move |_| {
-                    pool.init::<PrewarmEvmState>(|_| prewarm.evm_for_ctx());
-                });
-            }
+            let prewarm = ctx.prewarm.clone();
+            scope.spawn(move |_| {
+                pool.init::<PrewarmEvmState>(|_| prewarm.evm_for_ctx());
+            });
 
             let advance = |ctx: &mut BestTransactionsPrewarmingContext<Txs, Provider>| {
                 if !ctx.prewarm.parallel {
