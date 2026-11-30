@@ -286,12 +286,25 @@ fn spawn_prefetch(
         let mut rounds = 0u64;
         let mut keys = PrefetchKeys::default();
         let mut finished = false;
+        // A chunked build cuts the block every chunk_txs transactions: the builder and the
+        // validators see the same stream, so they cut it alike.
+        let chunk_txs = stage.map_or(0, |_| store.chunk_txs());
+        let mut chunk = ChunkWriter::default();
+        let mut prefetching = true;
         while !finished && let Ok(message) = updates_rx.recv() {
             for message in std::iter::once(message).chain(updates_rx.try_iter()) {
+                if chunk_txs > 0
+                    && let (Some(stage), StateRootMessage::StateUpdate(update)) = (stage, &message)
+                {
+                    chunk.add(update);
+                    if chunk.txs >= chunk_txs {
+                        store.chunk(stage, chunk.take());
+                    }
+                }
                 finished |= keys.add(message);
             }
             let (accounts, slots) = keys.take();
-            if accounts.is_empty() && slots.is_empty() {
+            if !prefetching || (accounts.is_empty() && slots.is_empty()) {
                 continue;
             }
             rounds += 1;
@@ -309,9 +322,16 @@ fn spawn_prefetch(
             };
             if let Err(err) = result {
                 debug!(target: "qmdb", %err, "QMDB prefetch failed");
-                return;
+                // Chunks still follow the stream to its end, or the block's build would differ.
+                prefetching = false;
+                continue;
             }
             metrics.prefetch_duration.record(started.elapsed());
+        }
+        if chunk_txs > 0
+            && let Some(stage) = stage
+        {
+            store.seal_chunks(stage);
         }
         block_span.record("rounds", rounds);
     };
@@ -322,6 +342,73 @@ fn spawn_prefetch(
         warn!(target: "qmdb", %err, "failed spawning the QMDB prefetch");
     }
     handle
+}
+
+/// The writes of a chunk of a block's transactions: the latest value of every account and slot
+/// they changed, encoded as [`diff::block_writes`] encodes a block's.
+#[derive(Default)]
+struct ChunkWriter {
+    accounts: std::collections::HashMap<layout::Key, Option<layout::AccountValue>>,
+    slots: std::collections::HashMap<layout::Key, Option<layout::SlotValue>>,
+    /// Transactions added since the last chunk.
+    txs: usize,
+}
+
+impl ChunkWriter {
+    /// Adds one transaction's committed changes.
+    fn add(&mut self, update: &reth_execution_types::StateUpdate) {
+        for account in &update.accounts {
+            let hashed_address = alloy_primitives::keccak256(account.address);
+            if account.current != account.original {
+                // An account the layout cannot encode reads as deleted here; the block's own
+                // writes correct it at finish, and every node encodes it alike.
+                let value = account.current.as_ref().and_then(|info| {
+                    AccountRecord::new(
+                        info.nonce,
+                        info.balance,
+                        Some(info.code_hash),
+                        info.extension.as_ref(),
+                    )
+                    .ok()
+                    .map(|record| record.encode())
+                });
+                self.accounts
+                    .insert(layout::account_key(hashed_address), value);
+            }
+            if account.current.is_some() {
+                for (slot, entry) in &account.storage {
+                    let key = layout::slot_key(
+                        hashed_address,
+                        alloy_primitives::keccak256(slot.to_be_bytes::<32>()),
+                    );
+                    let present = entry.present_value;
+                    self.slots.insert(
+                        key,
+                        (!present.is_zero()).then(|| layout::slot_value(present)),
+                    );
+                }
+            }
+        }
+        self.txs += 1;
+    }
+
+    /// Takes the chunk's writes, sorted by key.
+    fn take(&mut self) -> layout::Writes {
+        self.txs = 0;
+        let mut accounts: Vec<_> = self
+            .accounts
+            .drain()
+            .map(|(key, value)| layout::Write { key, value })
+            .collect();
+        let mut slots: Vec<_> = self
+            .slots
+            .drain()
+            .map(|(key, value)| layout::Write { key, value })
+            .collect();
+        accounts.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        slots.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        layout::Writes { accounts, slots }
+    }
 }
 
 /// Keys of one block that the prefetch has yet to read, and those it already queued.

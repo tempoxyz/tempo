@@ -5,12 +5,12 @@ use std::{
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread::JoinHandle,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use alloy_primitives::B256;
@@ -165,6 +165,9 @@ pub struct QmdbBatch {
     parent_hash: B256,
     accounts: Batch<ACCOUNT_LEN>,
     slots: Batch<SLOT_LEN>,
+    /// A chunked block's chunk batches, unapplied ancestors of its own that must outlive it so
+    /// children can still build on it.
+    chunks: Arc<Vec<(Batch<ACCOUNT_LEN>, Batch<SLOT_LEN>)>>,
 }
 
 impl QmdbBatch {
@@ -259,6 +262,9 @@ pub enum Error {
     /// A block was built before the applied block's hash was bound.
     #[error("the applied block's hash is not bound; call set_base first")]
     NoBase,
+    /// A chunked block was built before its execution stream ended, so its chunks are unknown.
+    #[error("the block's execution stream did not end, so its chunks are unknown")]
+    ChunksUnsealed,
     /// The two databases end at different blocks and the commit journal has no block both can
     /// rewind to, such as after a crash during the import.
     #[error("the accounts database is at block {accounts:?} and the slots database at {slots:?}")]
@@ -299,6 +305,13 @@ pub struct Store {
     /// The latest stage the payload builder opened on each parent, which
     /// [`Self::build_unregistered`] builds with.
     builder_stages: Mutex<HashMap<B256, StageId>>,
+    /// Transactions per chunk of a chunked build, 0 when blocks build in one batch. See
+    /// [`Self::set_chunk_txs`].
+    chunk_txs: AtomicUsize,
+    /// Each open stage's chunks, in order, and whether its execution stream ended.
+    chunk_logs: Mutex<HashMap<StageId, ChunkLog>>,
+    /// Signalled when a chunk log is sealed.
+    chunk_sealed: Condvar,
     /// Records the store's calls, see [`crate::record`].
     recorder: Option<Arc<Recorder>>,
 }
@@ -387,6 +400,9 @@ impl Store {
             readers,
             next_stage: AtomicU64::new(0),
             builder_stages: Mutex::new(HashMap::new()),
+            chunk_txs: AtomicUsize::new(0),
+            chunk_logs: Mutex::new(HashMap::new()),
+            chunk_sealed: Condvar::new(),
             recorder: None,
         })
     }
@@ -477,12 +493,14 @@ impl Store {
         writes: Writes,
         stage: Option<StageId>,
     ) -> Result<QmdbBatch, Error> {
+        let chunks = self.take_chunks(stage)?;
         let start = Instant::now();
         let recorded = self.recorder.as_ref().map(|_| writes.clone());
         let result = self.call(|reply| Command::Build {
             block,
             writes,
             stage,
+            chunks,
             reply,
         });
         if let Some(writes) = recorded {
@@ -511,6 +529,7 @@ impl Store {
             .lock()
             .expect("never poisoned")
             .remove(&parent_hash);
+        let chunks = self.take_chunks(stage)?;
         let start = Instant::now();
         let recorded = self.recorder.as_ref().map(|_| writes.clone());
         let result = self.call(|reply| Command::BuildUnregistered {
@@ -518,6 +537,7 @@ impl Store {
             parent_hash,
             writes,
             stage,
+            chunks,
             span: Span::current(),
             sent: start,
             reply,
@@ -561,6 +581,7 @@ impl Store {
             block,
             writes,
             stage: None,
+            chunks: Vec::new(),
             reply: Box::new(move |result| {
                 let root = result.map(|batch| batch.root());
                 if let Some((recorder, writes)) = recorded {
@@ -673,6 +694,84 @@ impl Store {
         result
     }
 
+    /// Builds blocks in chunks of `txs` transactions, 0 for one batch per block.
+    ///
+    /// A chunked block's batch is a chain: each chunk's writes, the latest value of every key its
+    /// transactions changed, merkleized on the previous chunk while the block executes, then the
+    /// writes that bring the chain to the block's state at finish. Its root differs from the
+    /// root of the same block built in one batch, so every node of a chain must use the same
+    /// `txs`. The chunks come from the block's execution stream through [`Self::chunk`] and
+    /// [`Self::seal_chunks`]; a block built without that stream, as by [`Self::build`], builds in
+    /// one batch.
+    pub fn set_chunk_txs(&self, txs: usize) {
+        self.chunk_txs.store(txs, Ordering::Relaxed);
+    }
+
+    /// Transactions per chunk, see [`Self::set_chunk_txs`].
+    pub fn chunk_txs(&self) -> usize {
+        self.chunk_txs.load(Ordering::Relaxed)
+    }
+
+    /// Appends the next chunk of the block `stage` is open for, and starts merkleizing it.
+    pub fn chunk(&self, stage: StageId, writes: Writes) {
+        let index = {
+            let mut logs = self.chunk_logs.lock().expect("never poisoned");
+            let Some(log) = logs.get_mut(&stage) else {
+                return;
+            };
+            log.chunks.push(writes.clone());
+            log.chunks.len() - 1
+        };
+        if self
+            .send(Command::Chunk {
+                stage,
+                index,
+                writes,
+            })
+            .is_err()
+        {
+            debug!("QMDB store stopped before a chunk");
+        }
+    }
+
+    /// Records that the execution stream of the block `stage` is open for ended, so its
+    /// chunks are complete.
+    pub fn seal_chunks(&self, stage: StageId) {
+        if let Some(log) = self
+            .chunk_logs
+            .lock()
+            .expect("never poisoned")
+            .get_mut(&stage)
+        {
+            log.sealed = true;
+        }
+        self.chunk_sealed.notify_all();
+    }
+
+    /// Takes the chunks of `stage`'s block once its execution stream ended; none when the
+    /// block builds in one batch.
+    fn take_chunks(&self, stage: Option<StageId>) -> Result<Vec<Writes>, Error> {
+        let Some(stage) = stage else {
+            return Ok(Vec::new());
+        };
+        let logs = self.chunk_logs.lock().expect("never poisoned");
+        if !logs.contains_key(&stage) {
+            return Ok(Vec::new());
+        }
+        let (mut logs, _) = self
+            .chunk_sealed
+            .wait_timeout_while(logs, CHUNK_SEAL_TIMEOUT, |logs| {
+                logs.get(&stage).is_some_and(|log| !log.sealed)
+            })
+            .expect("never poisoned");
+        match logs.remove(&stage) {
+            Some(log) if log.sealed => Ok(log.chunks),
+            Some(_) => Err(Error::ChunksUnsealed),
+            // Dropped while waiting, by stages opened after it.
+            None => Err(Error::ChunksUnsealed),
+        }
+    }
+
     /// Opens a stage for a block on `parent_hash`: [`Self::stage`] reads keys into it while
     /// the block executes, so building the block resolves them without reading them again.
     ///
@@ -682,6 +781,15 @@ impl Store {
     pub fn open_stage(&self, parent_hash: B256, builder: bool) -> Result<StageId, Error> {
         let start = Instant::now();
         let id = StageId(self.next_stage.fetch_add(1, Ordering::Relaxed));
+        if self.chunk_txs() > 0 {
+            let mut logs = self.chunk_logs.lock().expect("never poisoned");
+            // Stages whose block was never built, such as replaced payload jobs, are dropped.
+            while logs.len() >= MAX_CHUNK_LOGS {
+                let oldest = *logs.keys().min().expect("not empty");
+                logs.remove(&oldest);
+            }
+            logs.insert(id, ChunkLog::default());
+        }
         self.send(Command::OpenStage { id, parent_hash })?;
         if builder {
             self.builder_stages
@@ -855,6 +963,7 @@ enum Command {
         block: BlockRef,
         writes: Writes,
         stage: Option<StageId>,
+        chunks: Vec<Writes>,
         reply: Reply<QmdbBatch>,
     },
     BuildUnregistered {
@@ -862,6 +971,7 @@ enum Command {
         parent_hash: B256,
         writes: Writes,
         stage: Option<StageId>,
+        chunks: Vec<Writes>,
         /// The caller's span, which the build's span joins so it shows in the caller's trace.
         span: Span,
         /// When the command was sent, to report how long it queued behind others.
@@ -905,6 +1015,31 @@ enum Command {
         slots: Vec<Key>,
         reply: Reply<()>,
     },
+    Chunk {
+        stage: StageId,
+        index: usize,
+        writes: Writes,
+    },
+}
+
+/// Stages whose chunk logs are kept; older ones belong to blocks that were never built.
+const MAX_CHUNK_LOGS: usize = 64;
+
+/// How long a chunked build waits for its block's execution stream to end.
+const CHUNK_SEAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One stage's chunks, see [`Store::chunk`].
+#[derive(Debug, Default)]
+struct ChunkLog {
+    chunks: Vec<Writes>,
+    sealed: bool,
+}
+
+/// What building a block takes from its stage: the reads staged on its newest chunk, or on its
+/// parent before any chunk, and the chunks merkleized so far, in order.
+struct Taken {
+    reads: Option<(StagedDb<ACCOUNT_LEN>, StagedDb<SLOT_LEN>)>,
+    heads: Vec<(Batch<ACCOUNT_LEN>, Batch<SLOT_LEN>)>,
 }
 
 /// Identifies a block's stage, opened with [`Store::open_stage`].
@@ -924,6 +1059,18 @@ struct StagedDb<const N: usize> {
     speculated: usize,
 }
 
+impl<const N: usize> StagedDb<N> {
+    fn new(staged: Staged<Family, Sha256, Update<Key, FixedBytes<N>>, CHUNK, Rayon>) -> Self {
+        Self {
+            staged,
+            index: Default::default(),
+            floor_read: 0,
+            speculation: None,
+            speculated: 0,
+        }
+    }
+}
+
 /// The staged reads of a block on `parent_hash`.
 struct Stage {
     parent_hash: B256,
@@ -932,6 +1079,10 @@ struct Stage {
     on_applied: Option<Option<u64>>,
     /// `None` once reading into it failed.
     reads: Option<(StagedDb<ACCOUNT_LEN>, StagedDb<SLOT_LEN>)>,
+    /// The parent's batches, `None` on the applied state.
+    parent: Option<QmdbBatch>,
+    /// The block's chunks merkleized so far, in order, each on the one before.
+    heads: Vec<(Batch<ACCOUNT_LEN>, Batch<SLOT_LEN>)>,
 }
 
 type SharedStage = Arc<tokio::sync::Mutex<Stage>>;
@@ -1100,16 +1251,18 @@ impl Actor {
                     block,
                     writes,
                     stage,
+                    chunks,
                     reply,
                 } => {
-                    let reads = self.take_stage(stage, block.parent_hash).await;
-                    reply(self.build(block, writes, reads).await)
+                    let taken = self.take_stage(stage, block.parent_hash).await;
+                    reply(self.build(block, writes, taken, chunks).await)
                 }
                 Command::BuildUnregistered {
                     number,
                     parent_hash,
                     writes,
                     stage,
+                    chunks,
                     span,
                     sent,
                     reply,
@@ -1121,10 +1274,10 @@ impl Actor {
                         queue_us = sent.elapsed().as_micros() as u64,
                         staged = tracing::field::Empty,
                     );
-                    let reads = self.take_stage(stage, parent_hash).await;
-                    span.record("staged", reads.is_some());
+                    let taken = self.take_stage(stage, parent_hash).await;
+                    span.record("staged", taken.as_ref().is_some_and(|t| t.reads.is_some()));
                     reply(
-                        self.merkleize(number, parent_hash, writes, reads)
+                        self.merkleize(number, parent_hash, writes, taken, chunks)
                             .instrument(span)
                             .await,
                     )
@@ -1179,6 +1332,15 @@ impl Actor {
                     Some(stage) => self.spawn_stage(stage.clone(), accounts, slots, reply),
                     None => self.spawn_prefetch(accounts, slots, reply),
                 },
+                Command::Chunk {
+                    stage,
+                    index,
+                    writes,
+                } => {
+                    if let Some(stage) = self.stages.get(&stage) {
+                        self.spawn_chunk(stage.clone(), index, writes);
+                    }
+                }
             }
         }
         if let Some(db) = self.accounts.write().await.take()
@@ -1253,8 +1415,11 @@ impl Actor {
         while self.stages.len() >= MAX_STAGES {
             self.stages.pop_first();
         }
+        let parent_batch = parent.cloned();
         let stage = Stage {
             parent_hash,
+            parent: parent_batch,
+            heads: Vec::new(),
             on_applied: parent.is_none().then_some(self.applied),
             reads: Some((
                 StagedDb {
@@ -1284,11 +1449,7 @@ impl Actor {
     /// The block's execution streams its last keys into the stage while the block finishes, so
     /// a read is often still running when the block's batch is built. Waiting for it costs at
     /// most that read, while building without the stage resolves every key again.
-    async fn take_stage(
-        &mut self,
-        id: Option<StageId>,
-        parent_hash: B256,
-    ) -> Option<(StagedDb<ACCOUNT_LEN>, StagedDb<SLOT_LEN>)> {
+    async fn take_stage(&mut self, id: Option<StageId>, parent_hash: B256) -> Option<Taken> {
         let stage = self.stages.remove(&id?)?;
         // The stage's reader locks the stage before the databases, and nothing here holds a
         // database lock, so this cannot deadlock with it.
@@ -1299,7 +1460,85 @@ impl Actor {
                 // A batch's reads hold once its ancestors, or it, are applied.
                 None => self.pending.contains_key(&parent_hash) || self.base == Some(parent_hash),
             };
-        holds.then(|| stage.reads.take()).flatten()
+        holds.then(|| Taken {
+            reads: stage.reads.take(),
+            heads: std::mem::take(&mut stage.heads),
+        })
+    }
+
+    /// Merkleizes chunk `index` of `stage`'s block on its previous chunk, with the reads
+    /// staged since, on its own task, then stages further reads on it. Skips a chunk whose
+    /// predecessor is missing; building the block merkleizes it then.
+    fn spawn_chunk(&self, stage: SharedStage, index: usize, writes: Writes) {
+        let (accounts_db, slots_db) = (self.accounts.clone(), self.slots.clone());
+        self.context.child("chunk").spawn(move |_| async move {
+            // The stage before the databases, in finalize's order, like `spawn_stage`.
+            let mut stage = stage.lock().await;
+            let accounts_db = accounts_db.read().await;
+            let slots_db = slots_db.read().await;
+            let (Some(accounts_db), Some(slots_db)) = (accounts_db.as_ref(), slots_db.as_ref())
+            else {
+                return;
+            };
+            if stage.heads.len() != index {
+                return;
+            }
+            let (accounts_parent, slots_parent) = match stage.heads.last() {
+                Some((accounts, slots)) => (Some(accounts.clone()), Some(slots.clone())),
+                None => (
+                    stage.parent.as_ref().map(|parent| parent.accounts.clone()),
+                    stage.parent.as_ref().map(|parent| parent.slots.clone()),
+                ),
+            };
+            let (accounts_reads, slots_reads) = stage.reads.take().unzip();
+            let started = Instant::now();
+            let merkleized = try_join!(
+                merkleize_db(
+                    accounts_db,
+                    accounts_parent.as_ref(),
+                    accounts_reads,
+                    writes.accounts,
+                    None
+                ),
+                merkleize_db(
+                    slots_db,
+                    slots_parent.as_ref(),
+                    slots_reads,
+                    writes.slots,
+                    None
+                ),
+            );
+            let (accounts, slots) = match merkleized {
+                Ok(heads) => heads,
+                Err(err) => {
+                    debug!(%err, index, "failed merkleizing a QMDB chunk");
+                    return;
+                }
+            };
+            metrics::histogram!("qmdb_state_chunk_seconds").record(started.elapsed());
+            let fresh = try_join!(
+                async {
+                    Ok::<_, Error>(
+                        accounts
+                            .new_batch::<Sha256>()
+                            .stage(&[] as &[Key], accounts_db)
+                            .await?,
+                    )
+                },
+                async {
+                    Ok::<_, Error>(
+                        slots
+                            .new_batch::<Sha256>()
+                            .stage(&[] as &[Key], slots_db)
+                            .await?,
+                    )
+                },
+            );
+            stage.reads = fresh
+                .ok()
+                .map(|((accounts, _), (slots, _))| (StagedDb::new(accounts), StagedDb::new(slots)));
+            stage.heads.push((accounts, slots));
+        });
     }
 
     /// Reads `accounts` and `slots` into `stage` on its own task, then prefetches what
@@ -1380,10 +1619,11 @@ impl Actor {
         &mut self,
         block: BlockRef,
         writes: Writes,
-        reads: Option<(StagedDb<ACCOUNT_LEN>, StagedDb<SLOT_LEN>)>,
+        taken: Option<Taken>,
+        chunks: Vec<Writes>,
     ) -> Result<QmdbBatch, Error> {
         let batch = self
-            .merkleize(block.number, block.parent_hash, writes, reads)
+            .merkleize(block.number, block.parent_hash, writes, taken, chunks)
             .await
             .map_err(|err| match err {
                 Error::UnknownParent {
@@ -1408,7 +1648,8 @@ impl Actor {
         number: u64,
         parent_hash: B256,
         writes: Writes,
-        reads: Option<(StagedDb<ACCOUNT_LEN>, StagedDb<SLOT_LEN>)>,
+        taken: Option<Taken>,
+        chunks: Vec<Writes>,
     ) -> Result<QmdbBatch, Error> {
         let base = self.base.ok_or(Error::NoBase)?;
         if let Some(applied) = self.applied
@@ -1426,21 +1667,80 @@ impl Actor {
             })?)
         };
         let (accounts_db, slots_db) = (self.accounts(), self.slots());
+        let (mut reads, mut heads) = match taken {
+            Some(Taken { reads, heads }) => (reads, heads),
+            None => (None, Vec::new()),
+        };
+        if !chunks.is_empty() {
+            // Reads hold only when staged on the newest chunk, after every chunk merkleized.
+            if heads.len() > chunks.len() {
+                heads.clear();
+            }
+            if heads.len() != chunks.len() {
+                reads = None;
+            }
+            for chunk in &chunks[heads.len()..] {
+                let (accounts_parent, slots_parent) = match heads.last() {
+                    Some((accounts, slots)) => (Some(accounts), Some(slots)),
+                    None => (
+                        parent.map(|parent| &parent.accounts),
+                        parent.map(|parent| &parent.slots),
+                    ),
+                };
+                let head = try_join!(
+                    merkleize_db(
+                        &accounts_db,
+                        accounts_parent,
+                        None,
+                        chunk.accounts.clone(),
+                        None
+                    ),
+                    merkleize_db(&slots_db, slots_parent, None, chunk.slots.clone(), None),
+                )?;
+                heads.push(head);
+            }
+        }
+        let writes = if chunks.is_empty() {
+            writes
+        } else {
+            let (accounts, slots) = try_join!(
+                reconcile(
+                    &accounts_db,
+                    parent.map(|parent| &parent.accounts),
+                    chunks.iter().map(|chunk| &chunk.accounts),
+                    writes.accounts,
+                ),
+                reconcile(
+                    &slots_db,
+                    parent.map(|parent| &parent.slots),
+                    chunks.iter().map(|chunk| &chunk.slots),
+                    writes.slots,
+                ),
+            )?;
+            Writes { accounts, slots }
+        };
+        let (accounts_on, slots_on) = match heads.last() {
+            Some((accounts, slots)) => (Some(accounts), Some(slots)),
+            None => (
+                parent.map(|parent| &parent.accounts),
+                parent.map(|parent| &parent.slots),
+            ),
+        };
         let (staged_accounts, staged_slots) = reads.unzip();
         let (accounts, slots) = try_join!(
             merkleize_db(
                 &accounts_db,
-                parent.map(|parent| &parent.accounts),
+                accounts_on,
                 staged_accounts,
                 writes.accounts,
                 Some(number),
             ),
             merkleize_db(
                 &slots_db,
-                parent.map(|parent| &parent.slots),
+                slots_on,
                 staged_slots,
                 writes.slots,
-                Some(number),
+                Some(number)
             ),
         )?;
         Ok(QmdbBatch {
@@ -1448,6 +1748,7 @@ impl Actor {
             parent_hash,
             accounts,
             slots,
+            chunks: Arc::new(heads),
         })
     }
 
@@ -1692,6 +1993,48 @@ async fn applied_block<const N: usize, const P: usize>(
         .await?
         .as_ref()
         .map(layout::decode_block_metadata))
+}
+
+/// Returns the writes that take a chunked block's chain from its chunks' values to the block's
+/// state: `writes`, the block's net changes, less those the chunks already left in place, plus
+/// the pre-block value of every key the chunks changed that the block leaves unchanged, read on
+/// `parent` or the applied state. Sorted by key.
+async fn reconcile<'a, const N: usize, const P: usize>(
+    db: &Db<N, P>,
+    parent: Option<&Batch<N>>,
+    chunks: impl Iterator<Item = &'a Vec<Write<FixedBytes<N>>>>,
+    writes: Vec<Write<FixedBytes<N>>>,
+) -> Result<Vec<Write<FixedBytes<N>>>, Error> {
+    let mut chunked: HashMap<Key, Option<FixedBytes<N>>> = HashMap::new();
+    for chunk in chunks {
+        for write in chunk {
+            chunked.insert(write.key.clone(), write.value.clone());
+        }
+    }
+    let mut tail = Vec::with_capacity(writes.len());
+    for write in writes {
+        match chunked.remove(&write.key) {
+            Some(value) if value == write.value => {}
+            _ => tail.push(write),
+        }
+    }
+    if !chunked.is_empty() {
+        let keys: Vec<Key> = chunked.keys().cloned().collect();
+        let originals = match parent {
+            Some(parent) => parent.new_batch::<Sha256>().get_many(&keys, db).await?,
+            None => db.get_many(&keys).await?,
+        };
+        for (key, original) in keys.into_iter().zip(originals) {
+            if chunked.get(&key) != Some(&original) {
+                tail.push(Write {
+                    key,
+                    value: original,
+                });
+            }
+        }
+        tail.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    }
+    Ok(tail)
 }
 
 /// Merkleizes `writes` on `parent`, or on the database's applied state, committing to block
@@ -2107,6 +2450,97 @@ mod tests {
                 .root(),
             plain.build(block(1, 1, 0), writes()).unwrap().root()
         );
+    }
+
+    /// Builds two blocks in chunks on `store`, block 2 on block 1's unapplied batch, and returns
+    /// their roots. `evict` evicts each stage before its chunks merkleize, so the build replays
+    /// them all.
+    fn chunked_roots(store: &Store, evict: bool) -> (B256, B256) {
+        let mut roots = Vec::new();
+        for (number, chunks, writes) in [
+            (
+                1u64,
+                vec![
+                    vec![write(1, Some(10)), write(4, Some(40))],
+                    vec![write(2, Some(20)), write(4, None), write(5, Some(50))],
+                ],
+                // Key 2 went back to its value, key 4 was created and deleted.
+                vec![write(1, Some(10)), write(5, Some(50)), write(6, Some(60))],
+            ),
+            (
+                2u64,
+                vec![vec![write(3, None), write(7, Some(70))]],
+                vec![write(1, None), write(3, None), write(7, Some(71))],
+            ),
+        ] {
+            let parent = number as u8 - 1;
+            let stage = store.open_stage(B256::repeat_byte(parent), false).unwrap();
+            store
+                .stage(
+                    stage,
+                    Vec::new(),
+                    (1..8).map(|key| Key::new([key; 32])).collect(),
+                )
+                .unwrap();
+            if evict {
+                for _ in 0..MAX_STAGES {
+                    store.open_stage(B256::repeat_byte(parent), false).unwrap();
+                }
+            }
+            for chunk in chunks {
+                store.chunk(stage, chunk.into());
+            }
+            store.seal_chunks(stage);
+            let batch = store
+                .build_staged(
+                    block(number, number as u8, parent),
+                    writes.into(),
+                    Some(stage),
+                )
+                .unwrap_or_else(|err| panic!("evict={evict} number={number}: {err:?}"));
+            roots.push(batch.root());
+        }
+        (roots[0], roots[1])
+    }
+
+    #[test]
+    fn chunked_builds_agree_and_reach_the_block_state() {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let eager = imported(dirs[0].path(), 8);
+        let replayed = imported(dirs[1].path(), 8);
+        let plain = imported(dirs[2].path(), 8);
+        eager.set_chunk_txs(2);
+        replayed.set_chunk_txs(2);
+
+        let replayed_roots = chunked_roots(&replayed, true);
+        let eager_roots = chunked_roots(&eager, false);
+        assert_eq!(eager_roots, replayed_roots);
+
+        plain
+            .build(
+                block(1, 1, 0),
+                vec![write(1, Some(10)), write(5, Some(50)), write(6, Some(60))].into(),
+            )
+            .unwrap();
+        plain
+            .build(
+                block(2, 2, 1),
+                vec![write(1, None), write(3, None), write(7, Some(71))].into(),
+            )
+            .unwrap();
+        assert_ne!(
+            eager_roots.1,
+            plain.root(B256::repeat_byte(2)).unwrap().unwrap()
+        );
+
+        let keys: Vec<Key> = (1..9).map(|key| Key::new([key; 32])).collect();
+        for store in [&eager, &replayed, &plain] {
+            store.finalize(B256::repeat_byte(2)).unwrap();
+        }
+        let state = plain.get_slots(keys.clone()).unwrap();
+        assert_eq!(eager.get_slots(keys.clone()).unwrap(), state);
+        assert_eq!(replayed.get_slots(keys).unwrap(), state);
+        assert_eq!(eager.status().unwrap().root, eager_roots.1);
     }
 
     #[test]

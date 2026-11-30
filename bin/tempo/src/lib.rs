@@ -642,7 +642,19 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
         let qmdb_dir = builder.config().datadir().data_dir().join("qmdb");
         let state_backend = args.node_args.qmdb_state_backend;
         let qmdb = (state_backend || args.node_args.qmdb_snapshot_block.is_some())
-            .then(|| Store::open(qmdb_import::store_config(&qmdb_dir)).map(Arc::new))
+            .then(|| {
+                Store::open(qmdb_import::store_config(&qmdb_dir)).map(|store| {
+                    // Blocks build in chunks of this many transactions while they execute, so
+                    // finish merkleizes only the last; every node of a chain must agree on it.
+                    store.set_chunk_txs(
+                        std::env::var("TEMPO_QMDB_CHUNK_TXS")
+                            .ok()
+                            .and_then(|txs| txs.parse().ok())
+                            .unwrap_or(1000),
+                    );
+                    Arc::new(store)
+                })
+            })
             .transpose()
             .wrap_err("failed opening the QMDB state")?;
         let qmdb_activation_timestamp = if state_backend {
