@@ -201,7 +201,8 @@ impl<Provider> TempoPayloadBuilder<Provider> {
             metrics: TempoPayloadBuilderMetrics::default(),
             cache_metrics: CachedStateMetrics::zeroed(CachedStateMetricsSource::Builder),
             estimator,
-            tx_warm_pool: config.enable_prewarming.then(TxWarmPool::new),
+            // Bench only: builder warming off, engine warming stays on.
+            tx_warm_pool: config.enable_prewarming.then(TxWarmPool::new).filter(|_| false),
         }
     }
 }
