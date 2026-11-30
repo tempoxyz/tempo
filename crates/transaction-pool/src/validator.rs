@@ -501,7 +501,6 @@ where
             let evm_env = self.validation_evm_env();
             let mut lazy_evm: Option<TempoEvm<'_>> = None;
             let mut had_error = false;
-            let mut had_error = false;
 
             for (tag, origin, transaction) in transactions.by_ref() {
                 let outcome = match self.try_validate_fast(
@@ -529,6 +528,9 @@ where
                         self.validate_one_with_evm(origin, transaction, evm, &cached_state)
                     }
                 };
+                if matches!(outcome, TransactionValidationOutcome::Error(..)) {
+                    had_error = true;
+                }
                 on_outcome(tag, admission_epoch, outcome);
                 if *self.admission_epoch.read_recursive() != admission_epoch {
                     break;
