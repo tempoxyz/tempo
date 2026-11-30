@@ -11,10 +11,10 @@ use alloy_primitives::{Address, U256};
 use invariants_core::{SlotChange, check, ensure};
 use tempo_contracts::precompiles::{STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS};
 use tempo_precompiles::{
-    error::{self, TempoPrecompileError},
     stablecoin_dex,
     storage::{
-        FieldLayout, FromWord, Mapping, Slot, Storable, StorableType, StorageKey, StorageOps,
+        FieldLayout, FromWord, Mapping, Slot, Storable, StorableType,
+        packing::PackedSlot,
         slot_keys::{Derivation, SlotKeys},
     },
     tip_fee_manager, tip20,
@@ -32,8 +32,9 @@ const MAX_WORDS: u64 = 256;
 const MAX_HOPS: usize = 8;
 
 /// A step's changed slots of protocol contracts, each with where its contract's layout holds it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Diff {
+    /// Sorted by contract.
     writes: Vec<Write>,
 }
 
@@ -41,81 +42,68 @@ impl Diff {
     /// The protocol contracts' slots among `changes`, traced through `keys`, the derivations
     /// recorded while they were made. Slots of other contracts are left out.
     pub fn new(changes: &[SlotChange], keys: &SlotKeys) -> Self {
-        let writes = changes
+        let mut writes: Vec<Write> = changes
             .iter()
             .filter_map(|change| {
-                let fields = layout(change.address)?;
                 Some(Write {
                     change: *change,
-                    location: locate(change.slot, keys, fields),
+                    location: locate(change.slot, keys, layout(change.address)?),
                 })
             })
             .collect();
+        writes.sort_by_key(|write| write.change.address);
         Self { writes }
     }
 
     /// The contracts with a changed slot, in order.
     pub fn contracts(&self) -> impl Iterator<Item = Address> + '_ {
-        let mut contracts: Vec<Address> = self.writes.iter().map(|w| w.change.address).collect();
-        contracts.sort_unstable();
-        contracts.dedup();
-        contracts.into_iter()
+        self.writes
+            .chunk_by(|a, b| a.change.address == b.change.address)
+            .map(|writes| writes[0].change.address)
     }
 
     /// The change to the value `slot` holds, `None` if the step left its slot as it was.
-    pub fn scalar<T: Storable>(&self, slot: &Slot<T>) -> Result<Option<Change<T>>, Undecodable> {
-        let Some(write) = self.writes.iter().find(|write| {
-            write.change.address == slot.address()
-                && write
-                    .location
-                    .as_ref()
-                    .is_some_and(|l| l.root == slot.slot() && l.hops.is_empty())
-        }) else {
-            return Ok(None);
-        };
-        let decode = |word| {
-            T::load(&Word(slot.slot(), word), slot.slot(), slot.ctx())
-                .map_err(|_| write.undecodable())
-        };
-        Ok(Some(Change {
-            before: decode(write.change.before)?,
-            after: decode(write.change.after)?,
-        }))
+    pub fn scalar<T: Storable + FromWord>(
+        &self,
+        slot: &Slot<T>,
+    ) -> Result<Option<Change<T>>, Undecodable> {
+        self.writes
+            .iter()
+            .find(|w| {
+                w.change.address == slot.address()
+                    && w.location == Some(Location::Field(slot.slot()))
+            })
+            .map(|w| w.decode(|word| T::load(&PackedSlot(word), slot.slot(), slot.ctx())))
+            .transpose()
     }
 
     /// The changes to `mapping`'s values, by key, for every key whose value the step changed.
-    pub fn mapping<K, V>(&self, mapping: &Mapping<K, V>) -> Result<Vec<(K, Change<V>)>, Undecodable>
-    where
-        K: StorageKey + FromWord,
-        V: StorableType + FromWord,
-    {
+    pub fn mapping<K: FromWord, V: StorableType + FromWord>(
+        &self,
+        mapping: &Mapping<K, V>,
+    ) -> Result<Vec<(K, Change<V>)>, Undecodable> {
         self.writes
             .iter()
-            .filter(|write| write.change.address == mapping.address())
-            .filter_map(|write| match write.location.as_ref()? {
-                Location { root, hops } if *root == mapping.slot() => match hops[..] {
-                    [Hop::Key(key)] => Some((write, key)),
-                    _ => None,
-                },
+            .filter_map(|w| match w.location? {
+                Location::Value { root, key }
+                    if w.change.address == mapping.address() && root == mapping.slot() =>
+                {
+                    Some((w, key))
+                }
                 _ => None,
             })
-            .map(|(write, key)| {
-                let decoded = (
-                    K::from_word(key),
-                    V::from_word(write.change.before),
-                    V::from_word(write.change.after),
-                );
-                match decoded {
-                    (Ok(key), Ok(before), Ok(after)) => Ok((key, Change { before, after })),
-                    _ => Err(write.undecodable()),
-                }
+            .map(|(w, key)| {
+                Ok((
+                    K::from_word(key).map_err(|_| w.undecodable())?,
+                    w.decode(V::from_word)?,
+                ))
             })
             .collect()
     }
 }
 
 /// A value before and after a step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Change<V> {
     pub before: V,
     pub after: V,
@@ -139,7 +127,7 @@ impl fmt::Display for Undecodable {
 }
 
 /// A changed slot of a protocol contract, and where its layout holds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 struct Write {
     change: SlotChange,
     /// `None` when no field of the layout holds it.
@@ -153,6 +141,17 @@ impl Write {
             slot: self.change.slot,
         }
     }
+
+    /// The change, each word decoded by `decode`.
+    fn decode<V, E>(
+        &self,
+        decode: impl Fn(U256) -> Result<V, E>,
+    ) -> Result<Change<V>, Undecodable> {
+        Ok(Change {
+            before: decode(self.change.before).map_err(|_| self.undecodable())?,
+            after: decode(self.change.after).map_err(|_| self.undecodable())?,
+        })
+    }
 }
 
 impl fmt::Display for Write {
@@ -161,43 +160,15 @@ impl fmt::Display for Write {
     }
 }
 
-/// Where a slot sits: a slot of a field, and the hops from it to the slot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Location {
-    root: U256,
-    hops: Vec<Hop>,
-}
-
-/// One step from a slot to a slot derived from it.
+/// Where a field holds a slot, as far as the [`Diff`] accessors address it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Hop {
-    /// The value of a mapping for this key, as the word it was hashed as.
-    Key(U256),
-    /// The start of dynamic data.
-    Data,
-    /// This many words further, inside a struct or array.
-    Word(u64),
-}
-
-/// One word of storage, answering loads of its own slot only.
-struct Word(U256, U256);
-
-impl StorageOps for Word {
-    fn store(&mut self, _: U256, _: U256) -> error::Result<()> {
-        Err(TempoPrecompileError::Fatal(
-            "a recorded word is read-only".into(),
-        ))
-    }
-
-    fn load(&self, slot: U256) -> error::Result<U256> {
-        if slot == self.0 {
-            Ok(self.1)
-        } else {
-            Err(TempoPrecompileError::Fatal(
-                "only one word is recorded".into(),
-            ))
-        }
-    }
+enum Location {
+    /// A field's own slot.
+    Field(U256),
+    /// The value a mapping at `root` holds for `key`, the word it was hashed as.
+    Value { root: U256, key: U256 },
+    /// Any slot further from its field, such as a nested mapping's value or a struct's word.
+    Nested,
 }
 
 pub const CHECKS: &[Check<Diff>] = &[check! {
@@ -231,32 +202,30 @@ fn layout(address: Address) -> Option<&'static [FieldLayout]> {
 
 /// Where `fields` hold `slot`, traced back through `keys`. `None` when no field holds it.
 fn locate(slot: U256, keys: &SlotKeys, fields: &[FieldLayout]) -> Option<Location> {
-    let mut hops = Vec::new();
-    let mut at = slot;
-    for _ in 0..=MAX_HOPS {
+    // The key of the hop last taken, when it was a mapping's.
+    let (mut at, mut key) = (slot, None);
+    for hops in 0..=MAX_HOPS {
         if let Some(derivation) = keys.get(&at) {
-            let (hop, base) = match derivation {
-                Derivation::Mapping { base, key } => (Hop::Key(key), base),
-                Derivation::Dynamic { base } => (Hop::Data, base),
+            (at, key) = match derivation {
+                Derivation::Mapping { base, key } => (base, Some(key)),
+                Derivation::Dynamic { base } => (base, None),
             };
-            hops.push(hop);
-            at = base;
             continue;
         }
-        let in_field = |field: &FieldLayout| {
+        if fields.iter().any(|field| {
             at.checked_sub(field.slot)
                 .is_some_and(|word| word < U256::from(field.layout.slots()))
-        };
-        if fields.iter().any(in_field) {
-            hops.reverse();
-            return Some(Location { root: at, hops });
+        }) {
+            return Some(match (hops, key) {
+                (0, _) => Location::Field(at),
+                (1, Some(key)) => Location::Value { root: at, key },
+                _ => Location::Nested,
+            });
         }
-        let (word, base) = (1..=MAX_WORDS).find_map(|word| {
+        (at, key) = (1..=MAX_WORDS).find_map(|word| {
             let base = at.checked_sub(U256::from(word))?;
-            keys.get(&base).map(|_| (word, base))
+            keys.get(&base).map(|_| (base, None))
         })?;
-        hops.push(Hop::Word(word));
-        at = base;
     }
     None
 }
@@ -267,7 +236,10 @@ mod tests {
 
     use std::cell::RefCell;
 
-    use tempo_precompiles::{storage::slot_keys, tip20::TIP20Token};
+    use tempo_precompiles::{
+        storage::{StorageKey, slot_keys},
+        tip20::TIP20Token,
+    };
 
     const TOKEN: Address = Address::new([
         0x20, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
@@ -283,32 +255,44 @@ mod tests {
         }
     }
 
-    /// The slots of `HOLDER`'s balance and allowance to `spender`, and their derivations.
-    fn derived(spender: Address) -> (U256, U256, SlotKeys) {
+    #[test]
+    fn writes_are_traced_to_their_fields_and_a_stray_one_is_unmapped() {
         let token = TIP20Token::from_address_unchecked(TOKEN);
         let keys = RefCell::default();
         let (balance, allowance) = slot_keys::record(&keys, || {
             (
                 HOLDER.mapping_slot(token.balances.slot()),
-                spender.mapping_slot(HOLDER.mapping_slot(token.allowances.slot())),
+                Address::ZERO.mapping_slot(HOLDER.mapping_slot(token.allowances.slot())),
             )
         });
-        (balance, allowance, keys.into_inner())
-    }
-
-    #[test]
-    fn a_mapping_value_is_traced_to_its_key_and_a_scalar_to_its_field() {
-        let token = TIP20Token::from_address_unchecked(TOKEN);
-        let (balance, allowance, keys) = derived(Address::repeat_byte(0x22));
+        let keys = keys.into_inner();
+        let stray = change(U256::from(u64::MAX), 0, 1);
+        let other = SlotChange {
+            address: Address::repeat_byte(0x33),
+            ..stray
+        };
         let diff = Diff::new(
             &[
                 change(token.total_supply.slot(), 10, 15),
                 change(balance, 1, 6),
                 change(allowance, 0, 3),
+                change(balance + U256::from(2), 0, 1),
+                stray,
+                other,
             ],
             &keys,
         );
-        assert_eq!(diff.check(), []);
+        assert_eq!(
+            locate(balance + U256::from(2), &keys, tip20::slots::FIELDS),
+            Some(Location::Nested)
+        );
+        assert_eq!(diff.contracts().collect::<Vec<_>>(), [TOKEN]);
+        let violations = diff.check();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(
+            (violations[0].id.as_ref(), violations[0].subject.clone()),
+            (UNMAPPED, format!("{TOKEN} slot {:#x}", u64::MAX))
+        );
         assert_eq!(
             diff.scalar(&token.total_supply).unwrap(),
             Some(Change {
@@ -345,30 +329,5 @@ mod tests {
                 slot
             })
         );
-    }
-
-    #[test]
-    fn a_struct_word_is_traced_to_the_recorded_slot_it_starts_at() {
-        let fields = tip20::slots::FIELDS;
-        let (balance, _, keys) = derived(Address::ZERO);
-        let location = locate(balance + U256::from(2), &keys, fields).unwrap();
-        assert_eq!(location.hops.last(), Some(&Hop::Word(2)));
-    }
-
-    #[test]
-    fn a_slot_no_field_holds_is_unmapped() {
-        let diff = Diff::new(&[change(U256::from(u64::MAX), 0, 1)], &SlotKeys::default());
-        let violations = diff.check();
-        assert_eq!(violations.len(), 1);
-        assert_eq!(violations[0].id, UNMAPPED);
-    }
-
-    #[test]
-    fn other_contracts_are_left_out() {
-        let other = SlotChange {
-            address: Address::repeat_byte(0x33),
-            ..change(U256::from(u64::MAX), 0, 1)
-        };
-        assert_eq!(Diff::new(&[other], &SlotKeys::default()), Diff::default());
     }
 }

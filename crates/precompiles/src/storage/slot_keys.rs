@@ -39,13 +39,12 @@ pub fn record<R>(keys: &std::cell::RefCell<SlotKeys>, f: impl FnOnce() -> R) -> 
 
 /// Notes that `slot` was derived as `derivation`, when recording.
 #[inline]
+#[cfg_attr(not(feature = "slot-keys"), expect(unused_variables))]
 pub(crate) fn note(slot: U256, derivation: Derivation) {
     #[cfg(feature = "slot-keys")]
     if RECORDER.is_set() {
         RECORDER.with(|keys| keys.borrow_mut().0.insert(slot, derivation));
     }
-    #[cfg(not(feature = "slot-keys"))]
-    let _ = (slot, derivation);
 }
 
 #[cfg(all(test, feature = "slot-keys"))]

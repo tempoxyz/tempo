@@ -2,15 +2,14 @@
 
 use std::fmt;
 
-use alloy_primitives::{U256, U512};
+use alloy_primitives::U512;
 use invariants_core::{check, ensure, ensure_eq};
 use tempo_precompiles::tip20::TIP20Token;
 use tempo_primitives::is_tip20_prefix;
 
 use super::{Ledger, moves};
 use crate::{
-    Check, Checked, Ran, Replay, Step, StepChecked, TempoHardfork, Verdict, or_text,
-    storage::{Change, Diff},
+    Check, Checked, Ran, Replay, Step, StepChecked, TempoHardfork, Verdict, or_text, storage::Diff,
 };
 
 /// A TIP-20's views answer. Counted by runners that read the model, not judged by a check here.
@@ -91,18 +90,18 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
             if supply.is_none() && balances.is_empty() {
                 return None;
             }
-            // `supply_after - supply_before == Σ after - Σ before`, moved to sides that only add,
-            // in `U512` so no sum of `U256`s overflows.
-            let (supply_before, supply_after) =
-                supply.map_or((U256::ZERO, U256::ZERO), |c| (c.before, c.after));
-            let sum = |side: fn(&Change<U256>) -> U256| {
-                balances.iter().fold(U512::ZERO, |sum, (_, c)| sum + U512::from(side(c)))
-            };
-            let (before, after) = (sum(|c| c.before), sum(|c| c.after));
+            // `supply.after + Σ before == supply.before + Σ after`, in `U512` so no sum overflows.
+            let supply = supply.unwrap_or_default();
+            let (lhs, rhs) = balances.iter().fold(
+                (U512::from(supply.after), U512::from(supply.before)),
+                |(lhs, rhs), (_, c)| (lhs + U512::from(c.before), rhs + U512::from(c.after)),
+            );
             ensure_eq!(
-                U512::from(supply_after) + before,
-                U512::from(supply_before) + after,
-                "totalSupply {supply_before} -> {supply_after}, {} balances {before} -> {after}",
+                lhs,
+                rhs,
+                "totalSupply {} -> {}, {} balances",
+                supply.before,
+                supply.after,
                 balances.len()
             )
         },
