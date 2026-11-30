@@ -6,7 +6,24 @@
 # Each subject is the stable Tailscale node ID of one dev box (`sts whoami`).
 # Do not use tag:dev-metal, because that tag matches every dev-metal node.
 subject:
-  - node:nDDipVaKQP11CNTRL
+  - node:nfpN72xapA21CNTRL # dev-alexey
+  - node:nafWiedhCe11CNTRL # dev-brian
+  - node:niCGuK9aXj11CNTRL # dev-dancline
+  - node:niMnJsYsMy11CNTRL # dev-danipopes
+  - node:n9wtc78YXa11CNTRL # dev-dankrad
+  - node:ncMK63xP7V11CNTRL # dev-dst
+  - node:nnjq2tM6Mq11CNTRL # dev-emma
+  - node:nvbN6N85G821CNTRL # dev-georgen
+  - node:nBPGKUxsaZ11CNTRL # dev-georgios
+  - node:nfMQUArBue11CNTRL # dev-janis
+  - node:nYj9XLgs6421CNTRL # dev-jen
+  - node:npJQdLfP4E11CNTRL # dev-joshie
+  - node:nNtP7SWJw611CNTRL # dev-klkvr
+  - node:nSwNZwrioS11CNTRL # dev-liam
+  - node:nDDipVaKQP11CNTRL # dev-marc
+  - node:ngfpJxTpPF11CNTRL # dev-onbjerg
+  - node:nFUDPE6wiA21CNTRL # dev-pep
+  - node:nxm2sdJbg411CNTRL # dev-uddhav
 permissions:
   contents: write
   pull_requests: write
