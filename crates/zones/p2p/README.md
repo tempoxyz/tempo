@@ -17,11 +17,14 @@ restart and persists it, so a later restart reconstructs the original recovery a
 instead of starting a new window. The selected replacement governs from the next Tempo anchor until
 the first subsequent finalized portal transition reaches its activation anchor. Nodes never submit
 that transition automatically: the operator calls the ordinary `zone_setLeader` RPC when the zone
-is ready to return to the on-chain schedule. If the recovery leader fails too before then, send a
-directive with `replaces` naming the installed one (its `leader` and `recoveryBlockHash`) and a
-block that descends from it; a node applies it only while that directive is still installed. A
-restarted node does not lead on a directive restored from its own datadir: it waits for the
-operator to send the fleet's current directive again.
+is ready to return to the on-chain schedule. If the recovery leader fails too before then, a
+different directive for the same recovery epoch whose block descends from the installed one
+replaces it.
+
+A node that was down during recovery has no directive and would lead or follow the old schedule.
+Before starting it, unwind it to the recovery block if it built past it, and copy
+`<datadir>/forced-recovery.json` from a survivor: it is read before any role task starts. Once
+the closing transition has activated, the node needs neither step.
 
 Recovery assumes every participating node's descendants of the recovery block belong to the same
 chain produced by the selected, non-equivocating recovery leader. Canonical ancestry is local

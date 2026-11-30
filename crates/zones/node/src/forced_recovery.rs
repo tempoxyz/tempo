@@ -45,22 +45,6 @@ pub(crate) struct Directive {
     /// Zone block the recovery leader builds on: the highest tip among the surviving quorum
     /// members, so every block another signer may have attested to is kept.
     pub(crate) recovery_block_hash: B256,
-    /// The outstanding directive this one replaces, when its recovery leader failed too. On a node
-    /// holding a different directive, a replacement applies only while the named one is still
-    /// installed, so a delayed retry of a superseded directive cannot undo it. A node holding none
-    /// installs it as a first directive.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) replaces: Option<Replaced>,
-}
-
-/// Identity of the directive a replacement supersedes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Replaced {
-    /// Recovery leader the outstanding directive names.
-    pub(crate) leader: Address,
-    /// Recovery block the outstanding directive names.
-    pub(crate) recovery_block_hash: B256,
 }
 
 /// Why a directive was not accepted.
@@ -111,9 +95,9 @@ impl Store {
 
     /// Validate and install `directive`, then persist it.
     ///
-    /// Validation reads run before the lock. A directive for the same recovery epoch replaces the
-    /// outstanding one when its recovery block descends from the installed one, which recovers
-    /// from a recovery leader that failed too; any other different directive is rejected. The
+    /// Validation reads run before the lock. A different directive for the same recovery epoch
+    /// replaces the outstanding one when its recovery block descends from the installed one, which
+    /// recovers from a recovery leader that failed too. The
     /// schedule also refuses one a transition already completed, so the file is never overwritten
     /// with one the node refused. A failed write leaves the directive installed but not durable;
     /// the operator retries, and reinstalling is a no-op.
@@ -153,24 +137,11 @@ impl Store {
                 && current.leader == leader
                 && current.recovery_block_hash == directive.recovery_block_hash
         });
-        let installed = match (current, directive.replaces) {
-            (Some(_), _) if already_installed => false,
-            (Some(current), Some(replaced)) => {
-                let current = Some(current)
-                    .filter(|current| {
-                        current.epoch == recovery_epoch
-                            && current.recovery_block_hash == replaced.recovery_block_hash
-                            && manifest
-                                .node_by_secp256k1_address(replaced.leader)
-                                .is_some_and(|node| node.ed25519_public_key() == &current.leader)
-                    })
-                    .ok_or_else(|| {
-                        Error::Rejected(eyre::eyre!(
-                            "the directive to replace (leader {}, block {}) is not installed",
-                            replaced.leader,
-                            replaced.recovery_block_hash
-                        ))
-                    })?;
+        let installed = match current {
+            Some(_) if already_installed => false,
+            // A different directive for the same window replaces the installed one when its
+            // recovery leader failed too.
+            Some(current) if current.epoch == recovery_epoch => {
                 let current_height = canonical_recovery_height(
                     provider,
                     current.recovery_block_hash,
@@ -187,6 +158,7 @@ impl Store {
                 }
                 // Persist first: a live replacement whose write failed would make a restart
                 // reinstall the superseded directive while peers hold the new one.
+                let previous = read_persisted(&self.path).map_err(Error::Unavailable)?;
                 persist_json(&self.path, &persisted).map_err(Error::Unavailable)?;
                 if let Err(err) = schedule.replace_forced_recovery(
                     &current,
@@ -194,12 +166,9 @@ impl Store {
                     directive.recovery_block_hash,
                     recovery_start_tempo_block,
                 ) {
-                    let previous = Persisted {
-                        leader: replaced.leader,
-                        recovery_block_hash: replaced.recovery_block_hash,
-                        recovery_epoch,
-                    };
-                    persist_json(&self.path, &previous).map_err(Error::Unavailable)?;
+                    if let Some(previous) = previous {
+                        persist_json(&self.path, &previous).map_err(Error::Unavailable)?;
+                    }
                     return Err(Error::Rejected(err));
                 }
                 warn!(
@@ -212,9 +181,7 @@ impl Store {
                 );
                 true
             }
-            // With nothing installed, such as on a restarted recovery leader that held back its
-            // own file, the fleet's current directive installs like any first one.
-            (None, _) | (_, None) => schedule
+            _ => schedule
                 .install_forced_recovery(
                     recovery_epoch,
                     leader,
@@ -249,9 +216,8 @@ impl Store {
 /// that epoch has passed is completed: its file is removed without reading anything else, so a
 /// later manifest change or pruned history cannot block startup.
 ///
-/// A directive naming `local` as the recovery leader is kept on disk but not installed. While
-/// this node was down the operator may have replaced it with another leader, so it leads again
-/// only once `zone_forceRecovery` confirms the fleet's current directive.
+/// To bring back a node that was down during a recovery, unwind it to the recovery block if it
+/// built past it, and copy the file from a survivor before starting it.
 pub(crate) async fn restore<P>(
     path: &Path,
     provider: &P,
@@ -259,7 +225,6 @@ pub(crate) async fn restore<P>(
     portal_address: Address,
     manifest: &ZoneManifest,
     schedule: &LeadershipSchedule,
-    local: &P2pPeerId,
 ) -> eyre::Result<()>
 where
     P: BlockNumReader
@@ -267,13 +232,8 @@ where
         + HeaderProvider<Header = TempoHeader>
         + StateProviderFactory,
 {
-    let persisted: Persisted = match std::fs::read(path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(err).wrap_err_with(|| format!("failed to read {}", path.display()));
-        }
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .wrap_err_with(|| format!("failed to parse {}", path.display()))?,
+    let Some(persisted) = read_persisted(path)? else {
+        return Ok(());
     };
     if schedule
         .latest()
@@ -290,24 +250,9 @@ where
         );
         return Ok(());
     }
-    if manifest
-        .node_by_secp256k1_address(persisted.leader)
-        .is_some_and(|node| node.ed25519_public_key() == local)
-    {
-        warn!(
-            target: "zone::recovery",
-            leader = %persisted.leader,
-            recovery_block_hash = %persisted.recovery_block_hash,
-            recovery_epoch = persisted.recovery_epoch,
-            "Not leading on a restored forced recovery directive; waiting for zone_forceRecovery \
-             to confirm it"
-        );
-        return Ok(());
-    }
     let directive = Directive {
         leader: persisted.leader,
         recovery_block_hash: persisted.recovery_block_hash,
-        replaces: None,
     };
     let Some(Pending {
         leader,
@@ -340,6 +285,17 @@ where
         "Restored forced recovery"
     );
     Ok(())
+}
+
+/// Read the persisted directive, `None` when the file does not exist.
+fn read_persisted(path: &Path) -> eyre::Result<Option<Persisted>> {
+    match std::fs::read(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).wrap_err_with(|| format!("failed to read {}", path.display())),
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .wrap_err_with(|| format!("failed to parse {}", path.display())),
+    }
 }
 
 /// Check `directive` against local and portal state. `None` means a transition past it is
