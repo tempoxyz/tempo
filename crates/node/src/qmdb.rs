@@ -303,6 +303,14 @@ fn spawn_prefetch(
                 }
                 finished |= keys.add(message);
             }
+            // The chunks are complete once the stream ends: seal them before the last prefetch,
+            // so the block's build does not wait for it.
+            if finished
+                && chunk_txs > 0
+                && let Some(stage) = stage
+            {
+                store.seal_chunks(stage);
+            }
             let (accounts, slots) = keys.take();
             if !prefetching || (accounts.is_empty() && slots.is_empty()) {
                 continue;

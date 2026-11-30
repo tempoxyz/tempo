@@ -1472,25 +1472,31 @@ impl Actor {
     fn spawn_chunk(&self, stage: SharedStage, index: usize, writes: Writes) {
         let (accounts_db, slots_db) = (self.accounts.clone(), self.slots.clone());
         self.context.child("chunk").spawn(move |_| async move {
-            // The stage before the databases, in finalize's order, like `spawn_stage`.
-            let mut stage = stage.lock().await;
+            // Take what the chunk builds on, then release the stage while it merkleizes, so
+            // staging reads and the block's build never wait on it. Reads arriving meanwhile
+            // only prefetch.
+            let (accounts_parent, slots_parent, reads) = {
+                let mut stage = stage.lock().await;
+                if stage.heads.len() != index {
+                    return;
+                }
+                let (accounts_parent, slots_parent) = match stage.heads.last() {
+                    Some((accounts, slots)) => (Some(accounts.clone()), Some(slots.clone())),
+                    None => (
+                        stage.parent.as_ref().map(|parent| parent.accounts.clone()),
+                        stage.parent.as_ref().map(|parent| parent.slots.clone()),
+                    ),
+                };
+                (accounts_parent, slots_parent, stage.reads.take())
+            };
+            // The databases, then the stage, in finalize's order, like spawn_stage.
             let accounts_db = accounts_db.read().await;
             let slots_db = slots_db.read().await;
             let (Some(accounts_db), Some(slots_db)) = (accounts_db.as_ref(), slots_db.as_ref())
             else {
                 return;
             };
-            if stage.heads.len() != index {
-                return;
-            }
-            let (accounts_parent, slots_parent) = match stage.heads.last() {
-                Some((accounts, slots)) => (Some(accounts.clone()), Some(slots.clone())),
-                None => (
-                    stage.parent.as_ref().map(|parent| parent.accounts.clone()),
-                    stage.parent.as_ref().map(|parent| parent.slots.clone()),
-                ),
-            };
-            let (accounts_reads, slots_reads) = stage.reads.take().unzip();
+            let (accounts_reads, slots_reads) = reads.unzip();
             let started = Instant::now();
             let merkleized = try_join!(
                 merkleize_db(
@@ -1534,6 +1540,11 @@ impl Actor {
                     )
                 },
             );
+            drop((accounts_db, slots_db));
+            let mut stage = stage.lock().await;
+            if stage.heads.len() != index {
+                return;
+            }
             stage.reads = fresh
                 .ok()
                 .map(|((accounts, _), (slots, _))| (StagedDb::new(accounts), StagedDb::new(slots)));
