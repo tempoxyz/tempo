@@ -43,10 +43,8 @@ ignore = [
   # transitively (reth, object_store, humantime-serde) with no safe upgrade available.
   "RUSTSEC-2026-0542",
   # https://rustsec.org/advisories/RUSTSEC-2026-0620 curve25519-dalek AVX-512 backend bug, patched
-  # in 5.1.0, which is younger than the dependency scanner's seven-day minimum. 4.1.3 comes in only
-  # through age -> x25519-dalek 2, whose x-only multiplication is unaffected. 5.0.0 is affected only
-  # with the avx512 backend cfg or avx512ifma/avx512vl target features, which no shipped build
-  # enables. Bump to 5.1.0 and drop this once it clears the minimum.
+  # only in 5.1.0. 4.1.3 still comes in through age -> x25519-dalek 2, whose x-only multiplication
+  # is unaffected and which never enables the nightly AVX-512 backend.
   "RUSTSEC-2026-0620",
 ]
 
