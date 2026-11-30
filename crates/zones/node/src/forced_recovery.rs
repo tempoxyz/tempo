@@ -45,6 +45,21 @@ pub(crate) struct Directive {
     /// Zone block the recovery leader builds on: the highest tip among the surviving quorum
     /// members, so every block another signer may have attested to is kept.
     pub(crate) recovery_block_hash: B256,
+    /// The outstanding directive this one replaces, when its recovery leader failed too. A
+    /// replacement applies only while that directive is still installed, so a delayed retry of a
+    /// superseded directive cannot undo it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) replaces: Option<Replaced>,
+}
+
+/// Identity of the directive a replacement supersedes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Replaced {
+    /// Recovery leader the outstanding directive names.
+    pub(crate) leader: Address,
+    /// Recovery block the outstanding directive names.
+    pub(crate) recovery_block_hash: B256,
 }
 
 /// Why a directive was not accepted.
@@ -126,12 +141,35 @@ impl Store {
             return Ok(ForceRecoveryStatus::Completed);
         };
         let _guard = self.write_lock.lock().await;
-        let installed = match schedule.forced_recovery() {
-            Some(current)
-                if current.epoch == recovery_epoch
-                    && (current.leader != leader
-                        || current.recovery_block_hash != directive.recovery_block_hash) =>
-            {
+        let persisted = Persisted {
+            leader: directive.leader,
+            recovery_block_hash: directive.recovery_block_hash,
+            recovery_epoch,
+        };
+        let current = schedule.forced_recovery();
+        let already_installed = current.as_ref().is_some_and(|current| {
+            current.epoch == recovery_epoch
+                && current.leader == leader
+                && current.recovery_block_hash == directive.recovery_block_hash
+        });
+        let installed = match (current, directive.replaces) {
+            (Some(_), _) if already_installed => false,
+            (current, Some(replaced)) => {
+                let current = current
+                    .filter(|current| {
+                        current.epoch == recovery_epoch
+                            && current.recovery_block_hash == replaced.recovery_block_hash
+                            && manifest
+                                .node_by_secp256k1_address(replaced.leader)
+                                .is_some_and(|node| node.ed25519_public_key() == &current.leader)
+                    })
+                    .ok_or_else(|| {
+                        Error::Rejected(eyre::eyre!(
+                            "the directive to replace (leader {}, block {}) is not installed",
+                            replaced.leader,
+                            replaced.recovery_block_hash
+                        ))
+                    })?;
                 let current_height = canonical_recovery_height(
                     provider,
                     current.recovery_block_hash,
@@ -146,14 +184,23 @@ impl Store {
                          installed one at {current_height}"
                     )));
                 }
-                schedule
-                    .replace_forced_recovery(
-                        &current,
-                        leader,
-                        directive.recovery_block_hash,
-                        recovery_start_tempo_block,
-                    )
-                    .map_err(Error::Rejected)?;
+                // Persist first: a live replacement whose write failed would make a restart
+                // reinstall the superseded directive while peers hold the new one.
+                persist_json(&self.path, &persisted).map_err(Error::Unavailable)?;
+                if let Err(err) = schedule.replace_forced_recovery(
+                    &current,
+                    leader,
+                    directive.recovery_block_hash,
+                    recovery_start_tempo_block,
+                ) {
+                    let previous = Persisted {
+                        leader: replaced.leader,
+                        recovery_block_hash: replaced.recovery_block_hash,
+                        recovery_epoch,
+                    };
+                    persist_json(&self.path, &previous).map_err(Error::Unavailable)?;
+                    return Err(Error::Rejected(err));
+                }
                 warn!(
                     target: "zone::recovery",
                     leader = %directive.leader,
@@ -164,7 +211,7 @@ impl Store {
                 );
                 true
             }
-            _ => schedule
+            (_, None) => schedule
                 .install_forced_recovery(
                     recovery_epoch,
                     leader,
@@ -176,11 +223,6 @@ impl Store {
         if !installed && schedule.forced_recovery().is_none() {
             return Ok(ForceRecoveryStatus::Completed);
         }
-        let persisted = Persisted {
-            leader: directive.leader,
-            recovery_block_hash: directive.recovery_block_hash,
-            recovery_epoch,
-        };
         persist_json(&self.path, &persisted).map_err(Error::Unavailable)?;
         if installed {
             info!(
@@ -203,6 +245,10 @@ impl Store {
 /// `schedule` must already be seeded from the portal state at the local Tempo anchor. A directive
 /// that epoch has passed is completed: its file is removed without reading anything else, so a
 /// later manifest change or pruned history cannot block startup.
+///
+/// A directive naming `local` as the recovery leader is kept on disk but not installed. While
+/// this node was down the operator may have replaced it with another leader, so it leads again
+/// only once `zone_forceRecovery` confirms the fleet's current directive.
 pub(crate) async fn restore<P>(
     path: &Path,
     provider: &P,
@@ -210,6 +256,7 @@ pub(crate) async fn restore<P>(
     portal_address: Address,
     manifest: &ZoneManifest,
     schedule: &LeadershipSchedule,
+    local: &P2pPeerId,
 ) -> eyre::Result<()>
 where
     P: BlockNumReader
@@ -240,9 +287,24 @@ where
         );
         return Ok(());
     }
+    if manifest
+        .node_by_secp256k1_address(persisted.leader)
+        .is_some_and(|node| node.ed25519_public_key() == local)
+    {
+        warn!(
+            target: "zone::recovery",
+            leader = %persisted.leader,
+            recovery_block_hash = %persisted.recovery_block_hash,
+            recovery_epoch = persisted.recovery_epoch,
+            "Not leading on a restored forced recovery directive; waiting for zone_forceRecovery \
+             to confirm it"
+        );
+        return Ok(());
+    }
     let directive = Directive {
         leader: persisted.leader,
         recovery_block_hash: persisted.recovery_block_hash,
+        replaces: None,
     };
     let Some(Pending {
         leader,

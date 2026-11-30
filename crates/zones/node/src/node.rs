@@ -737,6 +737,7 @@ where
                     self.portal_address,
                     p2p.manifest(),
                     &schedule,
+                    &p2p.ed25519_public_key(),
                 )
                 .await?;
                 Some(Arc::new(ScheduleLeadershipSink {
