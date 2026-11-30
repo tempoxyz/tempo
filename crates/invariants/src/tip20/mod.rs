@@ -469,8 +469,7 @@ mod tests {
         );
     }
 
-    /// How `TEMPO-TIP20-SUPPLY-BALANCES` judges a step that moves the supply by `supply` and
-    /// `HOLDER`'s balance by `balance`: as (armed, fired).
+    /// (armed, fired) when the supply moves by `supply` and `HOLDER`'s balance by `balance`.
     #[test_case(0, 0 => (0, 0))]
     #[test_case(5, 5 => (1, 0))]
     #[test_case(5, 4 => (1, 1))]

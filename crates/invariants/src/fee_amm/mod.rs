@@ -76,8 +76,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             ITIPFeeAMMEvents::Burn(e) => (e.userToken, e.validatorToken),
             ITIPFeeAMMEvents::RebalanceSwap(e) => (e.userToken, e.validatorToken),
         });
-    // A fee swap moves a pool's reserves without an event, and a pause decides whether its LP
-    // can exit.
+    // Fee swaps move reserves without an event, and pauses decide whether LP can exit.
     let written = scope.diff.into_iter().flat_map(|diff| {
         let manager = TipFeeManager::new();
         let pools: Vec<B256> = manager

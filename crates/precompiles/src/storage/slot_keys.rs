@@ -9,8 +9,7 @@ use alloy::primitives::{U256, map::U256Map};
 /// How a hashed slot was derived from the slot it lives under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Derivation {
-    /// `keccak256(key ‖ base)`: the value a mapping at `base` holds for `key`, with `key` as the
-    /// left-padded word it was hashed as.
+    /// `keccak256(key ‖ base)`: the value of the mapping at `base` for `key`, as the word hashed.
     Mapping { base: U256, key: U256 },
     /// `keccak256(base)`: where the data of the dynamic array, bytes or string at `base` starts.
     Dynamic { base: U256 },

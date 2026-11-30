@@ -53,8 +53,7 @@ pub struct Diff {
 }
 
 impl Diff {
-    /// The protocol contracts' slots among `changes`, traced through `keys`, the derivations
-    /// recorded while they were made. Slots of other contracts are left out.
+    /// The protocol contracts' slots among `changes`, traced through the derivations in `keys`.
     pub fn new(changes: &[SlotChange], keys: &SlotKeys) -> Self {
         let mut writes: Vec<Write> = changes
             .iter()
@@ -202,9 +201,7 @@ fn locate(slot: U256, keys: &SlotKeys, fields: &[FieldLayout]) -> Option<Locatio
     None
 }
 
-/// The bits of a slot at `location` that no field holds: those outside the primitives packed
-/// into a field's own slot, or outside a mapping's primitive value. None elsewhere, such as in
-/// a struct's or an array's words.
+/// The bits no field holds of a slot at `location`, zero where the layout doesn't tell.
 fn unheld(location: Location, fields: &[FieldLayout]) -> U256 {
     let bytes = |offset: usize, n: usize| create_element_mask(n) << (offset * 8);
     let held =
