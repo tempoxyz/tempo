@@ -788,7 +788,6 @@ mod tests {
     use alloy_consensus::{SignableTransaction, TxLegacy};
     use alloy_primitives::{Signature, TxKind};
     use evm2::evm::{InMemoryDB, precompile::NoPrecompiles};
-    use reth_primitives_traits::SignedTransaction;
     use std::sync::Arc;
     use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork};
     use tempo_primitives::TempoTxEnvelope;
@@ -829,7 +828,6 @@ mod tests {
     #[test]
     fn config_commitment_replays_only_when_unchanged() {
         let chainspec = test_chainspec();
-        let sender = Address::repeat_byte(0x11);
         let current = B256::repeat_byte(0x77);
         let tx = TempoTxEnvelope::Legacy(
             TxLegacy {
@@ -911,7 +909,6 @@ mod tests {
     #[test]
     fn config_commitment_write_replays_registration() {
         let chainspec = test_chainspec();
-        let sender = Address::repeat_byte(0x11);
         let commitment = B256::repeat_byte(0x77);
         let tx = TempoTxEnvelope::Legacy(
             TxLegacy {
@@ -964,7 +961,6 @@ mod tests {
     #[test]
     fn rejected_replay_does_not_leak_expiring_nonce_pointer() {
         let chainspec = chainspec_with_general_gas_limit(&test_chainspec(), 30_000);
-        let sender = Address::repeat_byte(0x11);
         let tx = TempoTxEnvelope::Legacy(
             TxLegacy {
                 chain_id: Some(1),
