@@ -10,6 +10,7 @@ use alloy_provider::{
     fillers::{FillerControlFlow, GasFillable, GasFiller, TxFiller},
 };
 use alloy_transport::TransportResult;
+use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_primitives::transaction::{FEE_PAYER_SIGNATURE_MARKER, SignedKeyAuthorization};
 
 use crate::{
@@ -17,8 +18,7 @@ use crate::{
     rpc::TempoTransactionRequest,
 };
 
-/// Gas that a fee payer signature adds from T14: one cold account access, equal to the cost the
-/// protocol charges for reading the fee payer's account.
+/// Gas that a fee payer signature adds from T14 until T17: one cold account access.
 const FEE_PAYER_ACCESS_GAS: u64 = 2_600;
 
 /// Gas estimation for Tempo transactions.
@@ -37,27 +37,6 @@ pub struct TempoGasFiller {
 pub struct TempoGasFillable {
     gas: GasFillable,
     key_authorization: Option<Option<SignedKeyAuthorization>>,
-}
-
-impl TempoGasFillable {
-    /// Adds the fee payer access to the prepared gas limit when `request` carries the fee payer
-    /// marker and no gas limit.
-    ///
-    /// The marker is stripped for the estimate because a node before T14 rejects it. From T14 the
-    /// fee payer signature costs one cold account access that the estimate cannot see. The fork is
-    /// not known here, so the access is added at every fork: a node before T14 does not charge it
-    /// and the unused gas is refunded.
-    fn with_fee_payer_access(mut self, request: Option<&TempoTransactionRequest>) -> Self {
-        if let Some(request) = request
-            && request.fee_payer_signature == Some(FEE_PAYER_SIGNATURE_MARKER)
-            && request.gas_limit().is_none()
-        {
-            let (GasFillable::Legacy { gas_limit, .. } | GasFillable::Eip1559 { gas_limit, .. }) =
-                &mut self.gas;
-            *gas_limit = gas_limit.saturating_add(FEE_PAYER_ACCESS_GAS);
-        }
-        self
-    }
 }
 
 impl TxFiller<TempoNetwork> for TempoGasFiller {
@@ -96,13 +75,21 @@ impl TxFiller<TempoNetwork> for TempoGasFiller {
                 KeyAuthorizationError::LegacyGasPriceUnsupported,
             ));
         }
-        let mut estimate_request = request_for_gas_estimation(request);
+        let mut estimate_request = request.clone();
+        let sponsored_estimate = request.fee_payer_signature == Some(FEE_PAYER_SIGNATURE_MARKER)
+            && request.gas_limit().is_none();
+        let add_fee_payer_access =
+            sponsored_estimate && !provider.is_hardfork_active(TempoHardfork::T17).await?;
+        if add_fee_payer_access {
+            // Nodes before T14 reject the marker. Until T17, add its cold access below instead;
+            // from T17, the node prices the marker using the transaction's gas lane.
+            estimate_request.fee_payer_signature = None;
+        }
         let key_authorization = resolve_key_authorization(provider, request).await?;
         if let Some(resolved) = &key_authorization {
             estimate_request.key_authorization = resolved.clone();
         }
-        if request.fee_payer_signature == Some(FEE_PAYER_SIGNATURE_MARKER)
-            && request.gas_limit().is_none()
+        if sponsored_estimate
             && (request.max_fee_per_gas().is_some() || request.max_priority_fee_per_gas().is_some())
         {
             // The sponsor pays the fees, so the estimate is unpriced: a priced one is capped by the
@@ -113,12 +100,17 @@ impl TxFiller<TempoNetwork> for TempoGasFiller {
             unpriced.inner.max_priority_fee_per_gas = None;
             estimate_request.set_gas_limit(provider.estimate_gas(unpriced).await?);
         }
-        let gas = <GasFiller as TxFiller<TempoNetwork>>::prepare(
+        let mut gas = <GasFiller as TxFiller<TempoNetwork>>::prepare(
             &self.inner,
             provider,
             &estimate_request,
         )
         .await?;
+        if add_fee_payer_access {
+            let (GasFillable::Legacy { gas_limit, .. } | GasFillable::Eip1559 { gas_limit, .. }) =
+                &mut gas;
+            *gas_limit = gas_limit.saturating_add(FEE_PAYER_ACCESS_GAS);
+        }
         Ok(TempoGasFillable {
             gas,
             key_authorization,
@@ -130,7 +122,6 @@ impl TxFiller<TempoNetwork> for TempoGasFiller {
         fillable: Self::Fillable,
         tx: SendableTx<TempoNetwork>,
     ) -> TransportResult<SendableTx<TempoNetwork>> {
-        let fillable = fillable.with_fee_payer_access(tx.as_builder());
         let mut tx =
             <GasFiller as TxFiller<TempoNetwork>>::fill(&self.inner, fillable.gas, tx).await?;
         if let Some(request) = tx.as_mut_builder()
@@ -140,14 +131,6 @@ impl TxFiller<TempoNetwork> for TempoGasFiller {
         }
         Ok(tx)
     }
-}
-
-fn request_for_gas_estimation(request: &TempoTransactionRequest) -> TempoTransactionRequest {
-    let mut estimate_request = request.clone();
-    if estimate_request.fee_payer_signature == Some(FEE_PAYER_SIGNATURE_MARKER) {
-        estimate_request.fee_payer_signature = None;
-    }
-    estimate_request
 }
 
 /// Resolve a persisted one-time authorization against the Account Keychain.
@@ -287,6 +270,7 @@ mod tests {
         SignatureType, TempoTxType,
         transaction::{KeyAuthorization, PrimitiveSignature},
     };
+    use test_case::test_case;
     use tower::ServiceExt;
 
     use super::*;
@@ -327,45 +311,38 @@ mod tests {
         assert!(filler.status(&request).is_ready());
     }
 
-    #[test]
-    fn strips_only_the_sponsor_marker_before_estimation() {
-        let mut request = TempoTransactionRequest {
-            fee_payer_signature: Some(FEE_PAYER_SIGNATURE_MARKER),
-            ..Default::default()
-        };
-
-        let estimate_request = request_for_gas_estimation(&request);
-        assert!(estimate_request.fee_payer_signature.is_none());
-        assert_eq!(
-            request.fee_payer_signature,
-            Some(FEE_PAYER_SIGNATURE_MARKER)
-        );
-
-        let signature = Signature::test_signature();
-        request.fee_payer_signature = Some(signature);
-        assert_eq!(
-            request_for_gas_estimation(&request).fee_payer_signature,
-            Some(signature)
-        );
-    }
-
+    #[test_case(TempoHardfork::T13, 21_000, 23_600)]
+    #[test_case(TempoHardfork::T16, 21_000, 23_600)]
+    #[test_case(TempoHardfork::T17, 23_100, 23_100)]
+    #[test_case(TempoHardfork::T17, 26_000, 26_000)]
     #[tokio::test]
-    async fn estimates_sponsored_requests_unpriced() {
+    async fn estimates_sponsored_requests_unpriced(
+        fork: TempoHardfork,
+        estimated_gas: u64,
+        expected_gas: u64,
+    ) {
         let asserter = Asserter::new();
-        asserter.push_success(&U64::from(21_000));
-        let transport = MockTransport::new(asserter).map_request(|packet: RequestPacket| {
-            let request = packet
-                .as_single()
-                .expect("expected a single estimate request");
-            assert_eq!(request.method(), "eth_estimateGas");
-            let params: serde_json::Value =
-                serde_json::from_str(request.params().unwrap().get()).unwrap();
-            let estimated = &params[0];
-            assert!(estimated.get("maxFeePerGas").is_none());
-            assert!(estimated.get("maxPriorityFeePerGas").is_none());
-            assert!(estimated.get("feePayerSignature").is_none());
-            packet
-        });
+        asserter.push_success(&serde_json::json!({ "active": fork.to_string(), "schedule": [] }));
+        asserter.push_success(&U64::from(estimated_gas));
+        let transport =
+            MockTransport::new(asserter.clone()).map_request(move |packet: RequestPacket| {
+                let request = packet.as_single().expect("expected a single request");
+                if request.method() == "tempo_forkSchedule" {
+                    return packet;
+                }
+                assert_eq!(request.method(), "eth_estimateGas");
+                let params: serde_json::Value =
+                    serde_json::from_str(request.params().unwrap().get()).unwrap();
+                let estimated = &params[0];
+                assert!(estimated.get("maxFeePerGas").is_none());
+                assert!(estimated.get("maxPriorityFeePerGas").is_none());
+                assert_eq!(
+                    estimated.get("feePayerSignature").cloned(),
+                    (fork >= TempoHardfork::T17)
+                        .then(|| serde_json::to_value(FEE_PAYER_SIGNATURE_MARKER).unwrap())
+                );
+                packet
+            });
         let provider = ProviderBuilder::<_, _, TempoNetwork>::default()
             .filler(SponsorFiller)
             .filler(TempoGasFiller::default())
@@ -385,9 +362,87 @@ mod tests {
         let filled = filled.as_builder().unwrap();
 
         assert_eq!(filled.fee_payer_signature, Some(FEE_PAYER_SIGNATURE_MARKER));
-        assert_eq!(filled.gas_limit(), Some(21_000 + FEE_PAYER_ACCESS_GAS));
+        assert_eq!(filled.gas_limit(), Some(expected_gas));
         assert_eq!(filled.max_fee_per_gas(), Some(2_000_000_000));
         assert_eq!(filled.max_priority_fee_per_gas(), Some(1_000_000_000));
+        assert!(asserter.read_q().is_empty());
+    }
+
+    #[test_case(FEE_PAYER_SIGNATURE_MARKER, Some(42_000))]
+    #[test_case(Signature::test_signature(), Some(42_000))]
+    #[test_case(Signature::test_signature(), None)]
+    #[tokio::test]
+    async fn preserves_signed_sponsorship_and_explicit_gas_without_a_fork_query(
+        signature: Signature,
+        gas: Option<u64>,
+    ) {
+        let asserter = Asserter::new();
+        if gas.is_none() {
+            asserter.push_success(&U64::from(21_000));
+        }
+        let transport =
+            MockTransport::new(asserter.clone()).map_request(move |packet: RequestPacket| {
+                let request = packet
+                    .as_single()
+                    .expect("expected a single estimate request");
+                assert_eq!(request.method(), "eth_estimateGas");
+                let params: serde_json::Value =
+                    serde_json::from_str(request.params().unwrap().get()).unwrap();
+                assert_eq!(
+                    params[0]["feePayerSignature"],
+                    serde_json::to_value(signature).unwrap()
+                );
+                packet
+            });
+        let provider = ProviderBuilder::<_, _, TempoNetwork>::default()
+            .connect_client(RpcClient::new(transport, true));
+        let request = TempoTransactionRequest {
+            inner: TransactionRequest {
+                from: Some(Address::repeat_byte(0x11)),
+                chain_id: Some(4217),
+                gas,
+                max_fee_per_gas: Some(2_000_000_000),
+                max_priority_fee_per_gas: Some(1_000_000_000),
+                ..Default::default()
+            },
+            fee_payer_signature: Some(signature),
+            ..Default::default()
+        };
+
+        let filler = TempoGasFiller::default();
+        let prepared = filler.prepare(&provider, &request).await.unwrap();
+        let filled = filler
+            .fill(prepared, SendableTx::Builder(request))
+            .await
+            .unwrap();
+        let filled = filled.as_builder().unwrap();
+
+        assert_eq!(filled.fee_payer_signature, Some(signature));
+        assert_eq!(filled.gas_limit(), Some(gas.unwrap_or(21_000)));
+        assert!(asserter.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn propagates_sponsored_estimation_fork_query_errors() {
+        let asserter = Asserter::new();
+        asserter.push_failure_msg("fork schedule unavailable");
+        let provider = ProviderBuilder::<_, _, TempoNetwork>::default()
+            .connect_mocked_client(asserter.clone());
+        let request = TempoTransactionRequest {
+            fee_payer_signature: Some(FEE_PAYER_SIGNATURE_MARKER),
+            ..Default::default()
+        };
+
+        let error = TempoGasFiller::default()
+            .prepare(&provider, &request)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.as_error_resp().unwrap().message,
+            "fork schedule unavailable"
+        );
+        assert!(asserter.read_q().is_empty());
     }
 
     #[tokio::test]
