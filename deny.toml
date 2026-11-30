@@ -127,6 +127,7 @@ allow-git = [
   "https://github.com/alloy-rs/evm2",
   "https://github.com/awslabs/shuttle",
   "https://github.com/DaniPopes/evm2",
+  "https://github.com/rakita/evm2",
   "https://github.com/paradigmxyz/reth",
   "https://github.com/paradigmxyz/reth-core",
   "https://github.com/sigp/discv5",
