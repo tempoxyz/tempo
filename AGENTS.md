@@ -6,6 +6,21 @@ Tempo is a blockchain node built on [Reth SDK](https://github.com/paradigmxyz/re
 
 Before writing, changing, or reviewing Rust, load the `tempo-rust-style` skill ([`.agents/skills/tempo-rust-style/SKILL.md`](.agents/skills/tempo-rust-style/SKILL.md)).
 
+## GitHub access
+
+Do not use a personal `gh` login or a static token. Run every `gh` command and every authenticated `git` command
+with a short-lived token from [`sts`](https://github.com/tempoxyz/sts):
+
+```sh
+sts gh -r tempoxyz/tempo -p dev-boxes exec sh -c 'GH_TOKEN=$STS_TOKEN git push -u origin HEAD'
+sts gh -r tempoxyz/tempo -p dev-boxes exec sh -c 'GH_TOKEN=$STS_TOKEN gh pr create --fill'
+```
+
+`sts` uses the Tailscale identity of the dev box. The policy `.github/sts/dev-boxes.sts.yaml` lists the boxes that
+can get a token. The token can push branches and write pull requests. When the command exits, `sts` revokes the
+token. To run other `gh pr` or `git` commands, replace the command inside `sh -c`. If `sts` refuses the request, run
+`sts whoami` and give the output to the user.
+
 ## Pull Requests
 
 - Format Rust code with `cargo +nightly fmt`.

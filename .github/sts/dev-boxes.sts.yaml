@@ -1,0 +1,13 @@
+# Lets dev boxes push branches and open pull requests on this repository
+# through github-sts, without a long-lived token on the box:
+#
+#   sts gh -r tempoxyz/tempo -p dev-boxes exec sh -c 'GH_TOKEN=$STS_TOKEN gh pr create --fill'
+#
+# Each subject is the stable Tailscale node ID of one dev box (`sts whoami`).
+# Do not use tag:dev-metal, because that tag matches every dev-metal node.
+subject:
+  - node:nDDipVaKQP11CNTRL
+permissions:
+  contents: write
+  pull_requests: write
+max_ttl: 1h
