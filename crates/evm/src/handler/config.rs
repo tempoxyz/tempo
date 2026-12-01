@@ -111,7 +111,7 @@ pub struct TempoEvmExt {
     /// Access-key expiry resolved for the most recently handled transaction.
     pub key_expiry: Option<u64>,
     /// When true (Reth `PrewarmCacheTask` workers with `--validator.parallel`), AA execution
-    /// records [`crate::TxReplay`] entries into the transaction's shared prewarm replay table.
+    /// records [`crate::StorageActionReplay`] entries into the transaction's shared prewarm replay table.
     #[cfg(feature = "engine")]
     pub record_prewarm_replay: bool,
 }
