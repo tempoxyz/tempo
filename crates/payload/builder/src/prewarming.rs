@@ -16,7 +16,10 @@ use reth_tasks::{TaskExecutor, WorkerStatefulPool};
 use reth_transaction_pool::{
     BestTransactions, PoolTransaction, error::InvalidPoolTransactionError,
 };
-use tempo_evm::{ExpiringNonceReplay, StorageActionReplay, TempoEvmConfig, evm::TempoEvm};
+use tempo_evm::{
+    ExpiringNonceReplay, SpeculativeEvmReplay, StorageActionReplay, TempoEvmConfig, TxReplay,
+    evm::TempoEvm,
+};
 use tempo_transaction_pool::{AASequenceId, StateAwarePoolTransaction, best::BestTransaction};
 use tracing::{instrument, trace};
 
@@ -175,7 +178,7 @@ impl BestTransactionsPrewarming {
     where
         Provider: StateProviderFactory + Clone + 'static,
     {
-        if prewarm.parallel && !is_parallel_candidate(&tx) {
+        if prewarm.parallel && !is_parallel_candidate(&tx, prewarm.evm_env.spec) {
             return PrewarmedTransaction::without_replay(tx);
         }
 
@@ -226,24 +229,32 @@ impl BestTransactionsPrewarming {
                     })
                     .flatten();
 
-                trace!(
-                    target: "payload_builder",
-                    actions = actions.len(),
-                    expiring_nonce = expiring_nonce.is_some(),
-                    "Generated replay for transaction"
-                );
-
                 let spec = evm.config_spec_id();
-                match StorageActionReplay::new(result, actions, expiring_nonce, spec) {
-                    Ok(replay) => Some(Box::new(replay)),
-                    Err(err) => {
-                        trace!(
-                            target: "payload_builder",
-                            %err,
-                            "Failed to generate replay for transaction"
-                        );
-                        None
+                let is_pure_precompile = tempo_evm::is_parallel_precompile_candidate(
+                    tx.transaction.inner(),
+                    prewarm.evm_env.spec,
+                );
+                if is_pure_precompile {
+                    match StorageActionReplay::new(result, actions, expiring_nonce, spec) {
+                        Ok(replay) => Some(Box::new(TxReplay::Actions(replay))),
+                        Err(err) => {
+                            trace!(
+                                target: "payload_builder",
+                                %err,
+                                "Failed to generate replay for transaction"
+                            );
+                            None
+                        }
                     }
+                } else {
+                    SpeculativeEvmReplay::from_executed(
+                        result,
+                        actions,
+                        expiring_nonce,
+                        expiring_nonce_offset,
+                        prewarm.evm_env.spec,
+                    )
+                    .map(|replay| Box::new(TxReplay::Speculative(replay)))
                 }
             },
         );
@@ -340,7 +351,7 @@ struct BestTransactionsPrewarmingContext<Txs, Provider> {
 #[derive(Debug)]
 pub(crate) struct PrewarmedTransaction {
     pub(crate) tx: BestTransaction,
-    pub(crate) replay: Option<Box<StorageActionReplay>>,
+    pub(crate) replay: Option<Box<TxReplay>>,
 }
 
 impl PrewarmedTransaction {
@@ -493,15 +504,13 @@ impl InvalidatedLanes {
 }
 
 /// Returns true if the transaction is a candidate for parallel prewarming.
-fn is_parallel_candidate(tx: &BestTransaction) -> bool {
-    // Payment lane transactions
-    // TODO: switch to `is_payment_v3` after T15 is active.
-    tx.transaction.is_payment_v2()
-        // 2D or expiring nonces, no protocol nonces
-        && tx
-            .transaction
-            .nonce_key_ref()
-            .is_some_and(|nonce_key| !nonce_key.is_zero())
+fn is_parallel_candidate(
+    tx: &BestTransaction,
+    spec: tempo_chainspec::hardfork::TempoHardfork,
+) -> bool {
+    let inner = tx.transaction.inner();
+    tempo_evm::is_parallel_precompile_candidate(inner, spec)
+        || tempo_evm::is_speculative_evm_candidate(inner, spec)
 }
 
 #[cfg(test)]
@@ -1173,6 +1182,9 @@ mod tests {
                 None,
             );
             let replay = successful.replay.expect("successful prewarm replay");
+            let TxReplay::Actions(replay) = replay.as_ref() else {
+                panic!("expected actions replay");
+            };
             assert!(!replay.actions.is_empty());
             assert!(!replay.actions.contains(&failed_action));
         });

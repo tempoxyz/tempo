@@ -652,7 +652,7 @@ where
 
             let execution_result = if let Some(replay) = pool_tx.replay.take() {
                 parallel_transactions_executed += 1;
-                executor.execute_transaction_with_actions(
+                executor.execute_transaction_with_replay(
                     tx.transaction.executable(),
                     *replay,
                     result_closure,
