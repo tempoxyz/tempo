@@ -21,6 +21,7 @@ use alloy_primitives::{Address, B256};
 use alloy_provider::DynProvider;
 use alloy_rpc_types_eth::BlockId;
 use eyre::{OptionExt as _, WrapErr as _};
+use reth_provider::ProviderError;
 use reth_storage_api::{BlockNumReader, HeaderProvider, StateProviderFactory};
 use serde::{Deserialize, Serialize};
 use tempo_alloy::TempoNetwork;
@@ -54,11 +55,12 @@ pub(crate) struct Directive {
 /// Why a directive was not accepted.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
-    /// The directive does not fit this node: an unknown leader, or a recovery block that is not
-    /// canonical or persisted here (yet).
+    /// The directive does not fit this node: an unknown leader, or a recovery block that is
+    /// unknown or not canonical here.
     #[error("{0:#}")]
     Rejected(eyre::Report),
-    /// Reading local or L1 state, or writing the file, failed. Retrying may succeed.
+    /// The recovery block is not persisted yet, or reading local or L1 state or writing the file
+    /// failed. Retrying may succeed.
     #[error("{0:#}")]
     Unavailable(eyre::Report),
 }
@@ -240,13 +242,19 @@ where
         + StateProviderFactory,
 {
     let recovery_zone_height = canonical_recovery_height(provider, directive.recovery_block_hash)
-        .map_err(Error::Rejected)?;
+        .map_err(|err| {
+        if err.downcast_ref::<ProviderError>().is_some() {
+            Error::Unavailable(err)
+        } else {
+            Error::Rejected(err)
+        }
+    })?;
     let durable_height = provider
         .last_durable_block_num_hash()
         .map_err(|err| Error::Unavailable(err.into()))?
         .number;
     if recovery_zone_height > durable_height {
-        return Err(Error::Rejected(eyre::eyre!(
+        return Err(Error::Unavailable(eyre::eyre!(
             "recovery block at height {recovery_zone_height} is not persisted yet (durable height \
              {durable_height}); retry"
         )));

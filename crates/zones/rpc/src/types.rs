@@ -407,7 +407,8 @@ pub struct SequencerInfoResponse {
     /// Active finalized leader (multi-sequencer mode only, once observed).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_leader: Option<ActiveLeaderInfo>,
-    /// Exact local canonical tip usable as a forced-recovery point.
+    /// Highest locally persisted canonical block. It can trail the live head, so it is not a
+    /// forced-recovery point; pick that from the live heads of the surviving quorum members.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_tip: Option<PeerTipInfo>,
     /// All configured manifest members with observed tip evidence.
