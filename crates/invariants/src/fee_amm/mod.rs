@@ -99,7 +99,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
                     && TIP20Token::from_address_unchecked(*token)
                         .paused
                         .changed(diff)
-                        .is_some_and(|paused| paused.before != paused.after)
+                        .is_some()
             })
             .collect();
         pairs.iter().copied().filter(move |&(user, validator)| {

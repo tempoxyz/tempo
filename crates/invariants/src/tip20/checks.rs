@@ -74,9 +74,9 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
             }
             // `supply.after + Σ before == supply.before + Σ after`, in `U512` so no sum overflows.
             let supply = supply.unwrap_or_default();
-            let (lhs, rhs) = balances.iter().fold(
+            let (lhs, rhs) = balances.iter().filter_map(|(_, balance)| balance.changed(diff)).fold(
                 (U512::from(supply.after), U512::from(supply.before)),
-                |(lhs, rhs), (_, c)| (lhs + U512::from(c.before), rhs + U512::from(c.after)),
+                |(lhs, rhs), c| (lhs + U512::from(c.before), rhs + U512::from(c.after)),
             );
             ensure_eq!(
                 lhs,

@@ -21,4 +21,5 @@ tempo-primitives.workspace = true
 
 [dev-dependencies]
 tempo-precompiles = { workspace = true, features = ["slot-keys"] }
+tempo-primitives = { workspace = true, features = ["test-utils"] }
 test-case.workspace = true
