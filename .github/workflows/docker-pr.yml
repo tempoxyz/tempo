@@ -178,6 +178,6 @@ jobs:
       actions: read
       pull-requests: write
     # Pinned CI actionlint 1.7.12 does not support the newer $/ syntax yet.
-    uses: ./.github/workflows/docker-pr-status.yml # zizmor: ignore[self-repository]
+    uses: $/.github/workflows/docker-pr-status.yml
     with:
       run_id: ${{ needs.dispatch.outputs.run-id }}

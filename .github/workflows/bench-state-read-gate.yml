@@ -50,7 +50,7 @@ jobs:
   cold:
     needs: refs
     name: state-read-cold
-    uses: ./.github/workflows/bench-e2e-multi-region.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    uses: $/.github/workflows/bench-e2e-multi-region.yml
     permissions:
       actions: read
       contents: read
@@ -85,7 +85,7 @@ jobs:
     needs: [refs, cold]
     if: always() && needs.refs.result == 'success'
     name: state-read-dependent
-    uses: ./.github/workflows/bench-e2e-multi-region.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    uses: $/.github/workflows/bench-e2e-multi-region.yml
     permissions:
       actions: read
       contents: read

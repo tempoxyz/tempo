@@ -116,7 +116,7 @@ jobs:
       id-token: write
       attestations: write
     # Pinned CI actionlint 1.7.12 does not support the newer $/ syntax yet.
-    uses: ./.github/workflows/docker.yml # zizmor: ignore[self-repository]
+    uses: $/.github/workflows/docker.yml
     secrets: inherit # zizmor: ignore[secrets-inherit]
 
   dispatch:

@@ -63,7 +63,7 @@ jobs:
   images:
     name: Build prover images
     needs: resolve
-    uses: ./.github/workflows/zones-docker.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    uses: $/.github/workflows/zones-docker.yml
     permissions:
       contents: read
       packages: write
