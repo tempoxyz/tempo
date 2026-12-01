@@ -18,8 +18,8 @@ use reth_tasks::WorkerStatefulPool;
 use reth_transaction_pool::{
     BestTransactions, PoolTransaction, error::InvalidPoolTransactionError,
 };
-use tempo_precompiles::NONCE_PRECOMPILE_ADDRESS;
 use tempo_evm::{ExpiringNonceReplay, StorageActionReplay, TempoEvmConfig, evm::TempoEvm};
+use tempo_precompiles::NONCE_PRECOMPILE_ADDRESS;
 use tempo_transaction_pool::{AASequenceId, StateAwarePoolTransaction, best::BestTransaction};
 use tracing::{instrument, trace};
 
@@ -89,7 +89,11 @@ impl BestTransactionsPrewarming {
     {
         const MAX_PREWARM_WORKERS: usize = 12;
         const PARALLEL_BATCH_SIZE: usize = 16;
-        type PrewarmBatch = Vec<(BestTransaction, Option<usize>)>;
+        const NON_CANDIDATE_BATCH_SIZE: usize = 4;
+        struct PrewarmBatch {
+            items: Vec<(BestTransaction, Option<usize>, bool)>,
+            tracks_in_flight: bool,
+        }
 
         let pool = executor.prewarming_pool();
         let num_workers = pool.current_num_threads().clamp(1, MAX_PREWARM_WORKERS);
@@ -107,36 +111,47 @@ impl BestTransactionsPrewarming {
                     let mut init_attempted = false;
 
                     while let Ok(batch) = batch_rx.recv() {
-                        if prewarm.is_stopped() {
-                            break;
-                        }
-                        for (tx, expiring_nonce_offset) in batch {
-                            if prewarm.is_stopped() {
-                                break;
-                            }
-                            if prewarm.parallel && !is_parallel_candidate(&tx, prewarm.evm_env.spec)
-                            {
-                                if let Some(transactions_tx) = transactions_tx.as_ref() {
-                                    let _ = transactions_tx
-                                        .send(Some(PrewarmedTransaction::without_replay(tx)));
+                        let tracks_in_flight = batch.tracks_in_flight;
+                        if !prewarm.is_stopped() {
+                            for (tx, expiring_nonce_offset, send_from_worker) in batch.items {
+                                if prewarm.is_stopped() {
+                                    break;
                                 }
-                                continue;
-                            }
-                            if !init_attempted {
-                                init_attempted = true;
-                                worker_guard.attach(&prewarm);
-                            }
-                            let prewarmed = Self::prewarm_transaction_with_evm(
-                                &worker_guard,
-                                &prewarm,
-                                tx,
-                                expiring_nonce_offset,
-                            );
-                            if let Some(transactions_tx) = transactions_tx.as_ref() {
-                                let _ = transactions_tx.send(Some(prewarmed));
+                                if !init_attempted {
+                                    init_attempted = true;
+                                    worker_guard.attach(&prewarm);
+                                }
+                                if prewarm.parallel
+                                    && !is_parallel_candidate(&tx, prewarm.evm_env.spec)
+                                {
+                                    Self::prewarm_only_with_evm(
+                                        &worker_guard,
+                                        &prewarm,
+                                        &tx,
+                                        expiring_nonce_offset,
+                                    );
+                                    if send_from_worker
+                                        && let Some(transactions_tx) = transactions_tx.as_ref()
+                                    {
+                                        let _ = transactions_tx
+                                            .send(Some(PrewarmedTransaction::without_replay(tx)));
+                                    }
+                                    continue;
+                                }
+                                let prewarmed = Self::prewarm_transaction_with_evm(
+                                    &worker_guard,
+                                    &prewarm,
+                                    tx,
+                                    expiring_nonce_offset,
+                                );
+                                if send_from_worker
+                                    && let Some(transactions_tx) = transactions_tx.as_ref()
+                                {
+                                    let _ = transactions_tx.send(Some(prewarmed));
+                                }
                             }
                         }
-                        let _ = commands_tx.send(if prewarm.parallel {
+                        let _ = commands_tx.send(if tracks_in_flight {
                             BestTransactionsCommand::WorkerDone
                         } else {
                             BestTransactionsCommand::Advance
@@ -149,79 +164,109 @@ impl BestTransactionsPrewarming {
             let mut batch_tx = Some(batch_tx);
             let mut in_flight_parallel_jobs: usize = 0;
             let mut deferred_empty_replies: usize = 0;
-            let advance =
-                |ctx: &mut BestTransactionsPrewarmingContext<Txs, Provider>,
-                 batch_tx: &Option<crossbeam_channel::Sender<PrewarmBatch>>,
-                 in_flight_parallel_jobs: &mut usize,
-                 deferred_empty_replies: &mut usize| {
-                    let Some(tx_chan) = batch_tx.as_ref() else {
-                        return;
-                    };
-                    if tx_chan.is_full() {
-                        return;
-                    }
-                    let parallel = ctx.prewarm.parallel;
-                    let batch_cap = if parallel { PARALLEL_BATCH_SIZE } else { 1 };
-                    let block_ts: u64 = ctx.prewarm.evm_env.block.timestamp.saturating_to();
-                    let mut batch = Vec::with_capacity(batch_cap);
-                    while batch.len() < batch_cap {
-                        let Some(tx) = ctx.best_txs.next() else {
-                            break;
-                        };
-                        if let Some(cache) = ctx.prewarm.cache.as_ref()
-                            && let Some(seen_slot) = tx.transaction.expiring_nonce_slot()
-                            && matches!(
-                                cache.cache().get_or_try_insert_storage_with(
-                                    NONCE_PRECOMPILE_ADDRESS,
-                                    seen_slot.into(),
-                                    || Err(()),
-                                ),
-                                Ok(reth_execution_cache::CachedStatus::Cached(val))
-                                    if val.saturating_to::<u64>() > block_ts
-                            )
-                        {
-                            continue;
-                        }
-                        let expiring_nonce_offset = if tx.transaction.is_expiring_nonce() {
-                            let offset = ctx.next_expiring_nonce_offset;
-                            ctx.next_expiring_nonce_offset += 1;
-                            Some(offset)
-                        } else {
-                            None
-                        };
-                        if !parallel {
-                            let _ = ctx
-                                .transactions_tx
-                                .send(Some(PrewarmedTransaction::without_replay(tx.clone())));
-                        }
-                        batch.push((tx, expiring_nonce_offset));
-                    }
-                    if batch.is_empty() {
-                        if parallel && *in_flight_parallel_jobs > 0 {
-                            *deferred_empty_replies += 1;
-                        } else {
-                            let _ = ctx.transactions_tx.send(None);
-                        }
-                        return;
-                    }
-                    if tx_chan.try_send(batch).is_ok() && parallel {
-                        *in_flight_parallel_jobs += 1;
-                    }
+            let advance = |ctx: &mut BestTransactionsPrewarmingContext<Txs, Provider>,
+                           batch_tx: &Option<crossbeam_channel::Sender<PrewarmBatch>>,
+                           in_flight_parallel_jobs: &mut usize,
+                           deferred_empty_replies: &mut usize| {
+                let Some(tx_chan) = batch_tx.as_ref() else {
+                    return;
                 };
+                if tx_chan.is_full() {
+                    return;
+                }
+                let parallel = ctx.prewarm.parallel;
+                let spec = ctx.prewarm.evm_env.spec;
+                let mut batch_cap = if parallel { PARALLEL_BATCH_SIZE } else { 1 };
+                let block_ts: u64 = ctx.prewarm.evm_env.block.timestamp.saturating_to();
+                let mut items = Vec::with_capacity(batch_cap);
+                let mut any_worker_send = false;
+                while items.len() < batch_cap {
+                    let Some(tx) = ctx.best_txs.next() else {
+                        break;
+                    };
+                    if let Some(cache) = ctx.prewarm.cache.as_ref()
+                        && let Some(seen_slot) = tx.transaction.expiring_nonce_slot()
+                        && matches!(
+                            cache.cache().get_or_try_insert_storage_with(
+                                NONCE_PRECOMPILE_ADDRESS,
+                                seen_slot.into(),
+                                || Err(()),
+                            ),
+                            Ok(reth_execution_cache::CachedStatus::Cached(val))
+                                if val.saturating_to::<u64>() > block_ts
+                        )
+                    {
+                        continue;
+                    }
+                    let expiring_nonce_offset = if tx.transaction.is_expiring_nonce() {
+                        let offset = ctx.next_expiring_nonce_offset;
+                        ctx.next_expiring_nonce_offset += 1;
+                        Some(offset)
+                    } else {
+                        None
+                    };
+                    let is_candidate = !parallel || is_parallel_candidate(&tx, spec);
+                    let forward_immediately = !parallel
+                        || (!is_candidate
+                            && (tx.transaction.nonce_key().is_none_or(|k| k.is_zero())
+                                || *in_flight_parallel_jobs == 0));
+                    if forward_immediately {
+                        let _ = ctx
+                            .transactions_tx
+                            .send(Some(PrewarmedTransaction::without_replay(tx.clone())));
+                    } else {
+                        any_worker_send = true;
+                    }
+                    if parallel && !is_candidate {
+                        batch_cap = batch_cap.min(NON_CANDIDATE_BATCH_SIZE);
+                    }
+                    items.push((tx, expiring_nonce_offset, !forward_immediately));
+                }
+                if items.is_empty() {
+                    if parallel && *in_flight_parallel_jobs > 0 {
+                        *deferred_empty_replies += 1;
+                    } else {
+                        let _ = ctx.transactions_tx.send(None);
+                    }
+                    return;
+                }
+                let batch = PrewarmBatch {
+                    items,
+                    tracks_in_flight: any_worker_send,
+                };
+                if tx_chan.try_send(batch).is_ok() && any_worker_send {
+                    *in_flight_parallel_jobs += 1;
+                }
+            };
 
             // Fill the initial batches so workers stay busy without waking excess pool threads.
             for _ in 0..num_workers * 2 {
-                advance(&mut ctx, &batch_tx, &mut in_flight_parallel_jobs, &mut deferred_empty_replies);
+                advance(
+                    &mut ctx,
+                    &batch_tx,
+                    &mut in_flight_parallel_jobs,
+                    &mut deferred_empty_replies,
+                );
             }
 
             while let Ok(command) = ctx.commands_rx.recv() {
                 match command {
                     BestTransactionsCommand::Advance => {
-                        advance(&mut ctx, &batch_tx, &mut in_flight_parallel_jobs, &mut deferred_empty_replies);
+                        advance(
+                            &mut ctx,
+                            &batch_tx,
+                            &mut in_flight_parallel_jobs,
+                            &mut deferred_empty_replies,
+                        );
                     }
                     BestTransactionsCommand::WorkerDone => {
                         in_flight_parallel_jobs = in_flight_parallel_jobs.saturating_sub(1);
-                        advance(&mut ctx, &batch_tx, &mut in_flight_parallel_jobs, &mut deferred_empty_replies);
+                        advance(
+                            &mut ctx,
+                            &batch_tx,
+                            &mut in_flight_parallel_jobs,
+                            &mut deferred_empty_replies,
+                        );
                         if in_flight_parallel_jobs == 0 && deferred_empty_replies > 0 {
                             for _ in 0..deferred_empty_replies {
                                 let _ = ctx.transactions_tx.send(None);
@@ -255,6 +300,27 @@ impl BestTransactionsPrewarming {
     /// If [`PrewarmingExecutionContext::parallel`] is enabled and prewarming was successful,
     /// a [`PrewarmedTransaction`] with populated replay data is returned.
     #[instrument(level = "trace", skip_all, fields(parallel = prewarm.parallel, tx_hash = ?tx.hash()))]
+    fn prewarm_only_with_evm<Provider>(
+        worker_guard: &PrewarmWorkerEvmGuard,
+        prewarm: &PrewarmingExecutionContext<Provider>,
+        tx: &BestTransaction,
+        expiring_nonce_offset: Option<usize>,
+    ) where
+        Provider: StateProviderFactory + Clone + 'static,
+    {
+        let _ = worker_guard.with_evm(|evm| {
+            if prewarm.is_stopped() {
+                return None;
+            }
+            let mut tx_env = tx.transaction.clone_tx_env();
+            tx_env.set_expiring_nonce_idx(expiring_nonce_offset);
+            let tx_env = Recovered::new_unchecked(tx_env, tx.transaction.sender());
+            let _ = evm.transact(&tx_env);
+            evm.ext().actions.clear();
+            None
+        });
+    }
+
     fn prewarm_transaction_with_evm<Provider>(
         worker_guard: &PrewarmWorkerEvmGuard,
         prewarm: &PrewarmingExecutionContext<Provider>,
