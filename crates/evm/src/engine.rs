@@ -1,4 +1,4 @@
-use crate::{TempoEvmConfig, TempoTxEnv};
+use crate::{TempoEvmConfig, TempoTxEnv, transaction::ParallelReplayHandle};
 use alloy_consensus::{
     crypto::RecoveryError,
     transaction::{Recovered, TxHashRef},
@@ -9,77 +9,102 @@ use reth_evm::{
     ExecutableTxParts, ExecutionCtxFor, RecoveredTx, SenderRecoveryCache,
 };
 use reth_primitives_traits::{SealedOrRecoveredBlock, SignedTransaction};
+use std::sync::{
+    Arc, LazyLock, Mutex,
+    atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+};
 use tempo_payload_types::TempoExecutionData;
 use tempo_primitives::{Block, TempoTxEnvelope};
 
-impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
-    fn evm_env_for_payload(
-        &self,
-        payload: &TempoExecutionData,
-    ) -> Result<EvmEnvFor<Self>, Self::Error> {
-        self.evm_env(payload.block.header())
+/// Minimum block transaction count before spawning asynchronous speculative replay workers.
+const MIN_PARALLEL_VERIFY_TXS: usize = 32;
+
+/// Number of leading transactions skipped by workers so the main executor runs without waiting.
+const PARALLEL_VERIFY_HEAD_START: usize = 24;
+
+/// Number of transactions claimed per atomic cursor advance by each worker.
+const PARALLEL_VERIFY_BATCH_SIZE: usize = 4;
+
+/// Upper bound on validator speculative replay worker threads to keep cores available for
+/// sequential commit, prewarming, sparse-trie hashing, and consensus.
+const MAX_PARALLEL_VERIFY_WORKERS: usize = 8;
+
+const SLOT_PENDING: u8 = 0;
+const SLOT_READY_SOME: u8 = 1;
+const SLOT_READY_NONE: u8 = 2;
+
+/// Dedicated reusable thread pool for non-blocking validator speculative replay.
+static VALIDATOR_REPLAY_POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let num_threads = (cpus / 2).clamp(2, MAX_PARALLEL_VERIFY_WORKERS);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(num_threads)
+        .thread_name(|i| format!("tempo-val-replay-{i}"))
+        .build()
+        .ok()
+});
+
+/// Stops the asynchronous speculative replay workers for a block once all executor/iterator
+/// references are dropped or [`Self::stop_now`] is called.
+pub(crate) struct ParallelVerifyStopGuard {
+    stop: Arc<AtomicBool>,
+}
+
+impl ParallelVerifyStopGuard {
+    fn new(stop: Arc<AtomicBool>) -> Self {
+        Self { stop }
     }
 
-    fn context_for_payload<'a>(
-        &self,
-        payload: &'a TempoExecutionData,
-    ) -> Result<ExecutionCtxFor<'a, Self>, Self::Error> {
-        let TempoExecutionData { block } = payload;
-        self.context_for_block(block)
+    /// Signals all background workers for this block to exit immediately.
+    pub(crate) fn stop_now(&self) {
+        self.stop.store(true, Ordering::Release);
     }
+}
 
-    fn tx_iterator_for_payload(
-        &self,
-        payload: &TempoExecutionData,
-    ) -> Result<impl ExecutableTxIterator<Self>, Self::Error> {
-        let block = payload.block.clone();
-        let sender_recovery_cache = self.sender_recovery_cache.clone();
-        let parallel_ctx = if block.body().transactions.len() >= 32
-            && let Some(provider_fn) = self.parallel_state_provider.clone()
-            && let Ok(evm_env) = self.evm_env(block.header())
-        {
-            let mut evm_config = self.clone();
-            evm_config.parallel_state_provider = None;
-            let max_workers = std::thread::available_parallelism()
-                .map_or(8, |n| n.get().clamp(1, MAX_PARALLEL_VERIFY_WORKERS));
-            Some(std::sync::Arc::new(ParallelVerifyCtx {
-                block_hash: block.hash(),
-                parent_hash: alloy_consensus::BlockHeader::parent_hash(block.header()),
-                evm_env,
-                evm_config,
-                provider_fn,
-                read_cache: std::sync::Arc::new(VerifyReadCache::new()),
-                providers: std::sync::Mutex::new(VerifyProviderPool {
-                    available: Vec::with_capacity(max_workers),
-                    created: 0,
-                    max_workers,
-                }),
-                provider_ready: std::sync::Condvar::new(),
-            }))
-        } else {
-            None
-        };
-        let mut transactions = Vec::with_capacity(block.body().transactions.len());
-        let mut expiring_nonce_idx = 0;
+impl Drop for ParallelVerifyStopGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
 
-        for (idx, tx) in block.body().transactions.iter().enumerate() {
-            if tx.is_expiring_nonce() {
-                transactions.push((idx, Some(expiring_nonce_idx)));
-                expiring_nonce_idx += 1;
-            } else {
-                transactions.push((idx, None));
-            }
+struct ReplaySlot {
+    state: AtomicU8,
+    replay: Mutex<Option<crate::StorageActionReplay>>,
+}
+
+impl ReplaySlot {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(SLOT_PENDING),
+            replay: Mutex::new(None),
         }
+    }
 
-        Ok((transactions, move |(index, expiring_nonce_idx)| {
-            RecoveredInBlock::new(
-                block.clone(),
-                index,
-                expiring_nonce_idx,
-                sender_recovery_cache.as_ref(),
-                parallel_ctx.clone(),
-            )
-        }))
+    #[inline]
+    fn store_some(&self, replay: crate::StorageActionReplay) {
+        let mut guard = self
+            .replay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(replay);
+        drop(guard);
+        self.state.store(SLOT_READY_SOME, Ordering::Release);
+    }
+
+    #[inline]
+    fn store_none(&self) {
+        self.state.store(SLOT_READY_NONE, Ordering::Release);
+    }
+
+    #[inline]
+    fn try_take(&self) -> Option<crate::StorageActionReplay> {
+        if self.state.load(Ordering::Acquire) != SLOT_READY_SOME {
+            return None;
+        }
+        self.replay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 }
 
@@ -128,13 +153,13 @@ type VerifyStateDb =
 
 #[derive(Default)]
 struct BorrowedVerifySlot {
-    cache: Option<std::sync::Arc<VerifyReadCache>>,
+    cache: Option<Arc<VerifyReadCache>>,
     db: Option<VerifyStateDb>,
 }
 
 /// Per-worker database adapter whose parent state provider and block read cache are attached
-/// only while a single transaction executes and returned to [`ParallelVerifyCtx`] immediately
-/// afterward so no MDBX read transaction or block cache outlives the block.
+/// only while a worker runs for a block and cleared immediately on exit so no MDBX read
+/// transaction or block cache outlives the block.
 struct BorrowedVerifyDb {
     slot: std::rc::Rc<core::cell::RefCell<BorrowedVerifySlot>>,
 }
@@ -179,9 +204,9 @@ impl reth_evm::Database for BorrowedVerifyDb {
         &mut self,
         code_hash: &alloy_primitives::B256,
     ) -> Result<reth_evm::cached::Bytecode, Self::Error> {
-        static GLOBAL_VERIFY_CONTRACTS: std::sync::LazyLock<
+        static GLOBAL_VERIFY_CONTRACTS: LazyLock<
             std::sync::RwLock<alloy_primitives::map::B256Map<reth_evm::cached::Bytecode>>,
-        > = std::sync::LazyLock::new(|| std::sync::RwLock::new(Default::default()));
+        > = LazyLock::new(|| std::sync::RwLock::new(Default::default()));
         if let Some(code) = GLOBAL_VERIFY_CONTRACTS
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -253,62 +278,6 @@ impl reth_evm::Database for BorrowedVerifyDb {
     }
 }
 
-const MAX_PARALLEL_VERIFY_WORKERS: usize = 12;
-
-struct VerifyProviderPool {
-    available: Vec<VerifyStateDb>,
-    created: usize,
-    max_workers: usize,
-}
-
-struct ParallelVerifyCtx {
-    block_hash: alloy_primitives::B256,
-    parent_hash: alloy_primitives::B256,
-    evm_env: crate::TempoEvmEnv,
-    evm_config: TempoEvmConfig,
-    provider_fn: crate::ParentStateProviderFn,
-    read_cache: std::sync::Arc<VerifyReadCache>,
-    /// Block-scoped bounded pool of parent state providers; drops automatically with `ParallelVerifyCtx`.
-    providers: std::sync::Mutex<VerifyProviderPool>,
-    provider_ready: std::sync::Condvar,
-}
-
-impl ParallelVerifyCtx {
-    fn acquire_provider(&self) -> Option<VerifyStateDb> {
-        let mut guard = self
-            .providers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if let Some(db) = guard.available.pop() {
-                return Some(db);
-            }
-            if guard.created < guard.max_workers {
-                guard.created += 1;
-                drop(guard);
-                match (self.provider_fn)(self.parent_hash) {
-                    Some(provider) => {
-                        return Some(reth_evm::database::StateProviderDatabase::new(provider));
-                    }
-                    None => {
-                        let mut guard = self
-                            .providers
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.created = guard.created.saturating_sub(1);
-                        self.provider_ready.notify_one();
-                        return None;
-                    }
-                }
-            }
-            guard = self
-                .provider_ready
-                .wait(guard)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-}
-
 struct WorkerVerifyEvm {
     block_hash: alloy_primitives::B256,
     evm: crate::evm::TempoEvm<'static>,
@@ -321,7 +290,6 @@ thread_local! {
 }
 
 struct DetachVerifyDbGuard<'a> {
-    ctx: &'a ParallelVerifyCtx,
     db_slot: &'a std::rc::Rc<core::cell::RefCell<BorrowedVerifySlot>>,
 }
 
@@ -329,15 +297,166 @@ impl Drop for DetachVerifyDbGuard<'_> {
     fn drop(&mut self) {
         let mut borrowed = self.db_slot.borrow_mut();
         borrowed.cache = None;
-        if let Some(db) = borrowed.db.take() {
-            let mut guard = self
-                .ctx
-                .providers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.available.push(db);
-            self.ctx.provider_ready.notify_one();
+        borrowed.db = None;
+    }
+}
+
+/// Shared state for asynchronous non-blocking validator speculative replay of one block.
+pub(crate) struct AsyncParallelVerify {
+    block: SealedOrRecoveredBlock<Block>,
+    block_hash: alloy_primitives::B256,
+    parent_hash: alloy_primitives::B256,
+    evm_env: crate::TempoEvmEnv,
+    evm_config: TempoEvmConfig,
+    provider_fn: crate::ParentStateProviderFn,
+    sender_recovery_cache: Option<SenderRecoveryCache>,
+    expiring_nonce_offsets: Box<[Option<usize>]>,
+    read_cache: Arc<VerifyReadCache>,
+    slots: Box<[ReplaySlot]>,
+    next_idx: AtomicUsize,
+    executor_idx: AtomicUsize,
+    stop: Arc<AtomicBool>,
+}
+
+impl AsyncParallelVerify {
+    #[inline]
+    pub(crate) fn mark_executor_at(&self, index: usize) {
+        self.executor_idx.store(index, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn try_take_replay(&self, index: usize) -> Option<crate::StorageActionReplay> {
+        self.slots.get(index)?.try_take()
+    }
+
+    fn claim_batch(&self, len: usize) -> Option<(usize, usize)> {
+        let min_start = self
+            .executor_idx
+            .load(Ordering::Relaxed)
+            .saturating_add(PARALLEL_VERIFY_HEAD_START);
+        loop {
+            let cur = self.next_idx.load(Ordering::Relaxed);
+            let start = cur.max(min_start);
+            if start >= len {
+                return None;
+            }
+            let end = (start + PARALLEL_VERIFY_BATCH_SIZE).min(len);
+            if self
+                .next_idx
+                .compare_exchange_weak(cur, end, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Some((start, end));
+            }
         }
+    }
+
+    fn run_worker(&self) {
+        if self.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(provider) = (self.provider_fn)(self.parent_hash) else {
+            return;
+        };
+        let db = reth_evm::database::StateProviderDatabase::new(provider);
+        let spec = self.evm_env.spec;
+        let txs = &self.block.body().transactions;
+        let len = txs.len();
+
+        VERIFY_WORKER_EVM.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let needs_rebuild = match slot.as_mut() {
+                Some(worker) if worker.block_hash == self.block_hash => false,
+                Some(worker) if worker.evm.config_spec_id() == spec => {
+                    let reset =
+                        crate::reset_worker_evm_within_spec(&mut worker.evm, self.evm_env.clone());
+                    debug_assert!(reset);
+                    worker.block_hash = self.block_hash;
+                    false
+                }
+                _ => true,
+            };
+            if needs_rebuild {
+                let db_slot =
+                    std::rc::Rc::new(core::cell::RefCell::new(BorrowedVerifySlot::default()));
+                let mut evm = self.evm_config.evm_with_database(
+                    BorrowedVerifyDb {
+                        slot: db_slot.clone(),
+                    },
+                    self.evm_env.clone(),
+                );
+                self.evm_config.record_storage_actions(&mut evm);
+                *slot = Some(WorkerVerifyEvm {
+                    block_hash: self.block_hash,
+                    evm,
+                    db_slot,
+                });
+            }
+            let Some(worker) = slot.as_mut() else {
+                return;
+            };
+            {
+                let mut borrowed = worker.db_slot.borrow_mut();
+                borrowed.cache = Some(self.read_cache.clone());
+                borrowed.db = Some(db);
+            }
+            let _detach = DetachVerifyDbGuard {
+                db_slot: &worker.db_slot,
+            };
+
+            while !self.stop.load(Ordering::Acquire) {
+                let Some((start, end)) = self.claim_batch(len) else {
+                    break;
+                };
+                for idx in start..end {
+                    if self.stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let tx = &txs[idx];
+                    if !is_parallel_verify_candidate(tx, spec) {
+                        self.slots[idx].store_none();
+                        continue;
+                    }
+                    let Ok(sender) = recover_sender_for_tx(
+                        &self.block,
+                        idx,
+                        self.sender_recovery_cache.as_ref(),
+                    ) else {
+                        self.slots[idx].store_none();
+                        continue;
+                    };
+                    let recovered = Recovered::new_unchecked(tx.clone(), sender);
+                    let mut tx_env = TempoTxEnv::from(recovered);
+                    tx_env.set_expiring_nonce_idx(self.expiring_nonce_offsets[idx]);
+                    let recovered_env = Recovered::new_unchecked(tx_env, sender);
+                    let executed = match worker.evm.transact(&recovered_env).map(|e| e.detach()) {
+                        Ok(executed) => executed,
+                        Err(_) => {
+                            worker.evm.ext().actions.clear();
+                            self.slots[idx].store_none();
+                            continue;
+                        }
+                    };
+                    let Some(actions) = worker.evm.ext().actions.take_replay() else {
+                        self.slots[idx].store_none();
+                        continue;
+                    };
+                    let expiring_nonce = tx
+                        .is_expiring_nonce()
+                        .then(|| {
+                            let aa = tx.as_aa()?;
+                            let valid_before = aa.tx().valid_before?.get();
+                            let hash = recovered_env.unique_tx_identifier();
+                            Some(crate::ExpiringNonceReplay::new(hash, valid_before))
+                        })
+                        .flatten();
+                    match crate::StorageActionReplay::new(executed, actions, expiring_nonce, spec) {
+                        Ok(replay) => self.slots[idx].store_some(replay),
+                        Err(_) => self.slots[idx].store_none(),
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -347,7 +466,7 @@ fn is_parallel_verify_candidate(
 ) -> bool {
     // Expiring-nonce replay hashes and 2D-nonce semantics changed at T1/T1B; keep historical
     // pre-T1B blocks on serial execution.
-    if !spec.is_t1b() || tx.is_system_tx() {
+    if !spec.is_t1b() {
         return false;
     }
     let is_payment = if spec.is_t15() {
@@ -360,73 +479,121 @@ fn is_parallel_verify_candidate(
     is_payment && tx.nonce_key().is_some_and(|key| !key.is_zero())
 }
 
-fn speculative_replay_for_tx(
-    ctx: &ParallelVerifyCtx,
-    tx: &TempoTxEnvelope,
-    tx_env: &Recovered<TempoTxEnv>,
-) -> Option<crate::StorageActionReplay> {
-    let spec = ctx.evm_env.spec;
-    if !is_parallel_verify_candidate(tx, spec) {
-        return None;
+fn recover_sender_for_tx(
+    block: &SealedOrRecoveredBlock<Block>,
+    index: usize,
+    sender_recovery_cache: Option<&SenderRecoveryCache>,
+) -> Result<Address, RecoveryError> {
+    let recovered_sender = block
+        .recovered_block()
+        .and_then(|block| block.senders().get(index).copied());
+    let tx = &block.body().transactions[index];
+    if let Some(sender) = recovered_sender {
+        Ok(sender)
+    } else if tx.is_system_tx() {
+        tx.try_recover()
+    } else if let Some(cache) = sender_recovery_cache
+        && !tx
+            .as_aa()
+            .is_some_and(|aa| aa.signature().is_keychain() || aa.has_configurable_approvals())
+    {
+        cache.recover(tx)
+    } else {
+        tx.try_recover()
     }
-    let db = ctx.acquire_provider()?;
-    VERIFY_WORKER_EVM.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let needs_rebuild = match slot.as_mut() {
-            Some(worker) if worker.block_hash == ctx.block_hash => false,
-            Some(worker) if worker.evm.config_spec_id() == ctx.evm_env.spec => {
-                let reset =
-                    crate::reset_worker_evm_within_spec(&mut worker.evm, ctx.evm_env.clone());
-                debug_assert!(reset);
-                worker.block_hash = ctx.block_hash;
-                false
+}
+
+impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
+    fn evm_env_for_payload(
+        &self,
+        payload: &TempoExecutionData,
+    ) -> Result<EvmEnvFor<Self>, Self::Error> {
+        self.evm_env(payload.block.header())
+    }
+
+    fn context_for_payload<'a>(
+        &self,
+        payload: &'a TempoExecutionData,
+    ) -> Result<ExecutionCtxFor<'a, Self>, Self::Error> {
+        let TempoExecutionData { block } = payload;
+        self.context_for_block(block)
+    }
+
+    fn tx_iterator_for_payload(
+        &self,
+        payload: &TempoExecutionData,
+    ) -> Result<impl ExecutableTxIterator<Self>, Self::Error> {
+        let block = payload.block.clone();
+        let sender_recovery_cache = self.sender_recovery_cache.clone();
+        let tx_count = block.body().transactions.len();
+        let mut transactions = Vec::with_capacity(tx_count);
+        let mut expiring_nonce_offsets = Vec::with_capacity(tx_count);
+        let mut expiring_nonce_idx = 0usize;
+
+        for (idx, tx) in block.body().transactions.iter().enumerate() {
+            if tx.is_expiring_nonce() {
+                transactions.push((idx, Some(expiring_nonce_idx)));
+                expiring_nonce_offsets.push(Some(expiring_nonce_idx));
+                expiring_nonce_idx += 1;
+            } else {
+                transactions.push((idx, None));
+                expiring_nonce_offsets.push(None);
             }
-            _ => true,
-        };
-        if needs_rebuild {
-            let db_slot = std::rc::Rc::new(core::cell::RefCell::new(BorrowedVerifySlot::default()));
-            let mut evm = ctx.evm_config.evm_with_database(
-                BorrowedVerifyDb {
-                    slot: db_slot.clone(),
-                },
-                ctx.evm_env.clone(),
-            );
-            ctx.evm_config.record_storage_actions(&mut evm);
-            *slot = Some(WorkerVerifyEvm {
-                block_hash: ctx.block_hash,
-                evm,
-                db_slot,
-            });
         }
-        let worker = slot.as_mut()?;
+
+        let async_verify = if tx_count >= MIN_PARALLEL_VERIFY_TXS
+            && let Some(provider_fn) = self.parallel_state_provider.clone()
+            && let Some(pool) = VALIDATOR_REPLAY_POOL.as_ref()
+            && let Ok(evm_env) = self.evm_env(block.header())
         {
-            let mut borrowed = worker.db_slot.borrow_mut();
-            borrowed.cache = Some(ctx.read_cache.clone());
-            borrowed.db = Some(db);
-        }
-        let _detach = DetachVerifyDbGuard {
-            ctx,
-            db_slot: &worker.db_slot,
-        };
-        let executed = match worker.evm.transact(tx_env).map(|e| e.detach()) {
-            Ok(executed) => executed,
-            Err(_) => {
-                worker.evm.ext().actions.clear();
-                return None;
+            let mut evm_config = self.clone().with_jit_support();
+            evm_config.parallel_state_provider = None;
+            let stop = Arc::new(AtomicBool::new(false));
+            let guard = Arc::new(ParallelVerifyStopGuard::new(stop.clone()));
+            let slots = (0..tx_count)
+                .map(|_| ReplaySlot::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let ctx = Arc::new(AsyncParallelVerify {
+                block: block.clone(),
+                block_hash: block.hash(),
+                parent_hash: alloy_consensus::BlockHeader::parent_hash(block.header()),
+                evm_env,
+                evm_config,
+                provider_fn,
+                sender_recovery_cache: sender_recovery_cache.clone(),
+                expiring_nonce_offsets: expiring_nonce_offsets.into_boxed_slice(),
+                read_cache: Arc::new(VerifyReadCache::new()),
+                slots,
+                next_idx: AtomicUsize::new(PARALLEL_VERIFY_HEAD_START),
+                executor_idx: AtomicUsize::new(0),
+                stop,
+            });
+            let num_workers = pool.current_num_threads().min(
+                tx_count
+                    .saturating_sub(PARALLEL_VERIFY_HEAD_START)
+                    .div_ceil(PARALLEL_VERIFY_BATCH_SIZE)
+                    .max(1),
+            );
+            for _ in 0..num_workers {
+                let worker_ctx = ctx.clone();
+                pool.spawn(move || worker_ctx.run_worker());
             }
+            Some((ctx, guard))
+        } else {
+            None
         };
-        let actions = worker.evm.ext().actions.take_replay()?;
-        let expiring_nonce = tx
-            .is_expiring_nonce()
-            .then(|| {
-                let aa = tx.as_aa()?;
-                let valid_before = aa.tx().valid_before?.get();
-                let hash = tx_env.unique_tx_identifier();
-                Some(crate::ExpiringNonceReplay { hash, valid_before })
-            })
-            .flatten();
-        crate::StorageActionReplay::new(executed, actions, expiring_nonce, spec).ok()
-    })
+
+        Ok((transactions, move |(index, expiring_nonce_idx)| {
+            RecoveredInBlock::new(
+                block.clone(),
+                index,
+                expiring_nonce_idx,
+                sender_recovery_cache.as_ref(),
+                async_verify.clone(),
+            )
+        }))
+    }
 }
 
 #[derive(Clone)]
@@ -435,7 +602,7 @@ struct RecoveredInBlock {
     index: usize,
     sender: Address,
     expiring_nonce_idx: Option<usize>,
-    parallel_ctx: Option<std::sync::Arc<ParallelVerifyCtx>>,
+    async_verify: Option<(Arc<AsyncParallelVerify>, Arc<ParallelVerifyStopGuard>)>,
 }
 
 impl RecoveredInBlock {
@@ -444,31 +611,15 @@ impl RecoveredInBlock {
         index: usize,
         expiring_nonce_idx: Option<usize>,
         sender_recovery_cache: Option<&SenderRecoveryCache>,
-        parallel_ctx: Option<std::sync::Arc<ParallelVerifyCtx>>,
+        async_verify: Option<(Arc<AsyncParallelVerify>, Arc<ParallelVerifyStopGuard>)>,
     ) -> Result<Self, RecoveryError> {
-        let recovered_sender = block
-            .recovered_block()
-            .and_then(|block| block.senders().get(index).copied());
-        let tx = &block.body().transactions[index];
-        let sender = if let Some(sender) = recovered_sender {
-            sender
-        } else if tx.is_system_tx() {
-            tx.try_recover()?
-        } else if let Some(cache) = sender_recovery_cache
-            && !tx
-                .as_aa()
-                .is_some_and(|aa| aa.signature().is_keychain() || aa.has_configurable_approvals())
-        {
-            cache.recover(tx)?
-        } else {
-            tx.try_recover()?
-        };
+        let sender = recover_sender_for_tx(&block, index, sender_recovery_cache)?;
         Ok(Self {
             block,
             index,
             sender,
             expiring_nonce_idx,
-            parallel_ctx,
+            async_verify,
         })
     }
 }
@@ -492,14 +643,16 @@ impl ExecutableTxParts<Recovered<TempoTxEnv>, TempoTxEnvelope> for RecoveredInBl
         let recovered = Recovered::new_unchecked(self.tx().clone(), signer);
         let mut tx_env = TempoTxEnv::from(recovered);
         tx_env.set_expiring_nonce_idx(self.expiring_nonce_idx);
-        let parallel_ctx = self.parallel_ctx.take();
-        let mut recovered_env = Recovered::new_unchecked(tx_env, signer);
-        if self.index >= 16
-            && let Some(ctx) = parallel_ctx.as_deref()
-            && let Some(replay) = speculative_replay_for_tx(ctx, self.tx(), &recovered_env)
+        if self.index >= PARALLEL_VERIFY_HEAD_START
+            && let Some((ctx, guard)) = self.async_verify.take()
         {
-            recovered_env.inner_mut().set_parallel_replay(replay);
+            tx_env.set_parallel_replay_handle(ParallelReplayHandle {
+                ctx,
+                guard,
+                index: self.index,
+            });
         }
+        let recovered_env = Recovered::new_unchecked(tx_env, signer);
         (recovered_env, self)
     }
 }
