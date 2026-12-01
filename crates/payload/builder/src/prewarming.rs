@@ -175,7 +175,7 @@ impl BestTransactionsPrewarming {
     where
         Provider: StateProviderFactory + Clone + 'static,
     {
-        if prewarm.parallel && !is_parallel_candidate(&tx) {
+        if prewarm.parallel && !is_parallel_candidate(&tx, prewarm.evm_env.spec) {
             return PrewarmedTransaction::without_replay(tx);
         }
 
@@ -493,15 +493,11 @@ impl InvalidatedLanes {
 }
 
 /// Returns true if the transaction is a candidate for parallel prewarming.
-fn is_parallel_candidate(tx: &BestTransaction) -> bool {
-    // Payment lane transactions
-    // TODO: switch to `is_payment_v3` after T15 is active.
-    tx.transaction.is_payment_v2()
-        // 2D or expiring nonces, no protocol nonces
-        && tx
-            .transaction
-            .nonce_key_ref()
-            .is_some_and(|nonce_key| !nonce_key.is_zero())
+fn is_parallel_candidate(
+    tx: &BestTransaction,
+    spec: tempo_chainspec::hardfork::TempoHardfork,
+) -> bool {
+    tempo_evm::is_parallel_precompile_candidate(tx.transaction.inner(), spec)
 }
 
 #[cfg(test)]

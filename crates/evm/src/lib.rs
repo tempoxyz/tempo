@@ -26,7 +26,7 @@ pub mod transaction_error;
 
 pub use action_replay::{
     AccountRead, ExpiringNonceReplay, StorageActionReplay, StorageActionReplayError,
-    StorageActionReplayOutcome, StorageActionReplayState,
+    StorageActionReplayOutcome, StorageActionReplayState, is_parallel_precompile_candidate,
 };
 pub use assemble::TempoBlockAssembler;
 pub use block::{

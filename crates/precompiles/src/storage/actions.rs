@@ -142,6 +142,19 @@ impl StorageActions {
         matches!(self, Self::Enabled(_))
     }
 
+    /// Returns the number of recorded actions so far.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Disabled => 0,
+            Self::Enabled(state) => state.borrow().actions.len(),
+        }
+    }
+
+    /// Returns true if no actions have been recorded.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Clears recorded storage actions without releasing the backing allocation.
     pub fn clear(&self) {
         match self {
