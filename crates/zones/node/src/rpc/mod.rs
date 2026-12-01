@@ -56,7 +56,9 @@ use reth_rpc_eth_types::{
     logs_utils,
 };
 use reth_rpc_server_types::constants::DEFAULT_MAX_PROOF_SLOTS;
-use reth_storage_api::{BlockReaderIdExt, StateProvider as _, StateProviderFactory};
+use reth_storage_api::{
+    BlockNumReader, BlockReaderIdExt, StateProvider as _, StateProviderFactory,
+};
 use reth_trie_common::{ExecutionWitnessMode, HashedPostState, HashedStorage};
 use tempo_alloy::{
     TempoNetwork,
@@ -110,14 +112,14 @@ use zone_rpc::{
     types::{
         ActiveLeaderInfo, AuthorizationTokenInfoResponse, BoundDecryptionKey, BoxEyreFut, BoxFut,
         DecryptionKeyCandidate, DecryptionKeyStatus, DeriveDepositAddressesRequest,
-        DeriveDepositAddressesResponse, JsonRpcError, LocalSequencerInfo,
+        DeriveDepositAddressesResponse, ForceRecoveryResponse, JsonRpcError, LocalSequencerInfo,
         MAX_DERIVE_DEPOSIT_ADDRESSES, PeerTipInfo, SequencerInfoResponse, SequencerPeerInfo,
         SequencerProgress, SequencerReadiness, SetLeaderResponse, ZoneExecutionWitness,
         ZoneInfoResponse, internal, raw_null, raw_zero, to_raw,
     },
 };
 
-use crate::{follower::PeerTipRegistry, role::SharedRoleStatus};
+use crate::{follower::PeerTipRegistry, forced_recovery, role::SharedRoleStatus};
 
 mod read_access;
 
@@ -160,6 +162,10 @@ pub struct SequencerRpcContext {
     pub local_ed25519_public_key: zone_p2p::P2pPeerId,
     /// Wallet-backed L1 provider signing with the individual key, when this node holds one.
     pub relayer: Option<DynProvider<TempoNetwork>>,
+    /// Read-only L1 provider, used to validate forced recovery against historical portal state.
+    pub(crate) l1_provider: DynProvider<TempoNetwork>,
+    /// Persisted forced recovery directive accepted through `zone_forceRecovery`.
+    pub(crate) forced_recovery: forced_recovery::Store,
     /// Publicly reportable view of locally loaded deposit-decryption keys.
     pub encryption_keys: zone_l1::EncryptionKeyRing,
 }
@@ -175,6 +181,8 @@ impl SequencerRpcContext {
         local_secp256k1_address: Option<Address>,
         local_ed25519_public_key: zone_p2p::P2pPeerId,
         relayer: Option<DynProvider<TempoNetwork>>,
+        l1_provider: DynProvider<TempoNetwork>,
+        forced_recovery: forced_recovery::Store,
         encryption_keys: zone_l1::EncryptionKeyRing,
     ) -> Self {
         Self {
@@ -186,6 +194,8 @@ impl SequencerRpcContext {
             local_secp256k1_address,
             local_ed25519_public_key,
             relayer,
+            l1_provider,
+            forced_recovery,
             encryption_keys,
         }
     }
@@ -269,7 +279,8 @@ pub(crate) fn operator_zone_rpc_module<P>(
     provider: P,
 ) -> Result<RpcModule<()>, jsonrpsee::core::RegisterMethodError>
 where
-    P: HeaderProvider
+    P: HeaderProvider<Header = TempoHeader>
+        + BlockNumReader
         + DurableBlockReader
         + StateProviderFactory
         + ChainSpecProvider<ChainSpec: Hardforks + TempoHardforks>
@@ -284,6 +295,18 @@ where
         async move {
             let (target,) = params.parse::<(Address,)>()?;
             set_leader(portal_address, sequencer.as_ref(), target)
+                .await
+                .map_err(operator_rpc_error)
+        }
+    })?;
+    let force_recovery_sequencer = sequencer.clone();
+    let force_recovery_provider = provider.clone();
+    module.register_async_method("zone_forceRecovery", move |params, _| {
+        let sequencer = force_recovery_sequencer.clone();
+        let provider = force_recovery_provider.clone();
+        async move {
+            let (directive,) = params.parse::<(forced_recovery::Directive,)>()?;
+            force_recovery(portal_address, sequencer.as_ref(), &provider, directive)
                 .await
                 .map_err(operator_rpc_error)
         }
@@ -2130,6 +2153,54 @@ async fn set_leader(
     })
 }
 
+/// Install a crashed-leader recovery directive on this node and persist it.
+///
+/// The operator sends the same directive to every zone node, RPC-only members included, since each
+/// node checks block producers against the schedule the directive overrides.
+async fn force_recovery<P>(
+    portal_address: Address,
+    sequencer: &std::sync::OnceLock<SequencerRpcContext>,
+    provider: &P,
+    directive: forced_recovery::Directive,
+) -> Result<ForceRecoveryResponse, JsonRpcError>
+where
+    P: HeaderProvider<Header = TempoHeader>
+        + BlockNumReader
+        + DurableBlockReader
+        + StateProviderFactory,
+{
+    let Some(context) = sequencer.get() else {
+        return Err(JsonRpcError::invalid_params(
+            "zone_forceRecovery requires multi-sequencer mode",
+        ));
+    };
+    if portal_address.is_zero() {
+        return Err(JsonRpcError::invalid_params(
+            "zone_forceRecovery requires a nonzero portal",
+        ));
+    }
+    let status = context
+        .forced_recovery
+        .accept(
+            provider,
+            &context.l1_provider,
+            portal_address,
+            &context.manifest,
+            &context.schedule,
+            directive,
+        )
+        .await
+        .map_err(|err| match err {
+            forced_recovery::Error::Rejected(_) => JsonRpcError::invalid_params(err.to_string()),
+            forced_recovery::Error::Unavailable(_) => internal(err),
+        })?;
+    Ok(ForceRecoveryResponse {
+        status,
+        leader: directive.leader,
+        recovery_block_hash: directive.recovery_block_hash,
+    })
+}
+
 /// Clear RPC header fields that reveal private execution state from the header
 fn redact_header(header: &mut TempoHeaderResponse) {
     header.inner.size = header.inner.size.map(|_| U256::ZERO);
@@ -2551,9 +2622,10 @@ mod tests {
         .expect("operator zone RPC module should register");
 
         let methods = module.method_names().collect::<HashSet<_>>();
-        assert_eq!(methods.len(), 3);
+        assert_eq!(methods.len(), 4);
         assert!(methods.contains("zone_getSequencerInfo"));
         assert!(methods.contains("zone_setLeader"));
+        assert!(methods.contains("zone_forceRecovery"));
         assert!(methods.contains("tempo_forkSchedule"));
 
         for (timestamp, active, next) in [(999, "T12", Some(("T13", 1_000))), (1_000, "T13", None)]
@@ -2618,6 +2690,22 @@ mod tests {
         .await
         .expect_err("zone_setLeader no longer accepts runtime recovery options");
         assert!(error.to_string().contains("Invalid params"));
+
+        let error = rpc_call::<ForceRecoveryResponse>(
+            &module,
+            "zone_forceRecovery",
+            serde_json::json!([{
+                "leader": Address::repeat_byte(0x22),
+                "recoveryBlockHash": B256::repeat_byte(0x33),
+            }]),
+        )
+        .await
+        .expect_err("an uninitialized sequencer context should reject the call");
+        assert!(
+            error
+                .to_string()
+                .contains("zone_forceRecovery requires multi-sequencer mode")
+        );
     }
 
     #[test]

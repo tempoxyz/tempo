@@ -900,6 +900,9 @@ mod tests {
 
         let excluded = dispatch(&request("zone_getSequencerInfo", json!([])), &auth(), &api).await;
         assert_eq!(excluded.error.unwrap().code, -32601);
+
+        let excluded = dispatch(&request("zone_forceRecovery", json!([])), &auth(), &api).await;
+        assert_eq!(excluded.error.unwrap().code, -32601);
     }
 
     #[tokio::test]
