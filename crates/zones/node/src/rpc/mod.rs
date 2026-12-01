@@ -101,7 +101,7 @@ use zone_evm::ZoneEvmConfig;
 use zone_p2p::{LeadershipSchedule, PeerTip, ZoneManifest};
 use zone_precompiles::{
     is_zone_precompile,
-    zone_identity::{DelegatedRead, audit_reads},
+    zone_identity::{Audit, DelegatedRead, audit_reads},
 };
 use zone_primitives::constants::MAX_WS_FRAME_AND_MESSAGE_SIZE;
 use zone_rpc::{
@@ -974,15 +974,40 @@ fn filter_earlier_block(block: Option<BlockId>) -> Option<BlockId> {
     block.filter(|block| !block.is_latest() && !block.is_pending())
 }
 
-/// Fails with `E`'s `Unauthorized()` revert unless `ZoneIdentity.canRead` allows all `reads`.
+/// Fails with `E`'s `Unauthorized()` revert unless `ZoneIdentity.canRead` allows all of `audit`'s
+/// reads at the latest block. A call `caller` simulates as `simulated` also fails if it consulted
+/// `simulated`'s org admin, registrar or sequencer rights, or unless `caller` may read `simulated`
+/// and make each read `simulated` made.
 fn ensure_can_read<E, P>(
     provider: &P,
-    reads: alloy_map::HashSet<DelegatedRead>,
+    audit: Audit,
+    caller: Address,
+    simulated: Option<Address>,
 ) -> Result<(), JsonRpcError>
 where
     E: FromRevert + std::fmt::Display,
     P: BlockReaderIdExt + StateProviderFactory + ChainSpecProvider<ChainSpec: TempoHardforks>,
 {
+    let unauthorized = || internal(E::from_revert(Unauthorized {}.abi_encode().into()));
+    let mut reads = audit.reads;
+    if let Some(simulated) = simulated {
+        if audit.privileged.contains(&simulated) {
+            return Err(unauthorized());
+        }
+        let by_caller = reads
+            .iter()
+            .filter(|read| read.reader == simulated)
+            .map(|read| DelegatedRead {
+                reader: caller,
+                ..*read
+            })
+            .collect::<Vec<_>>();
+        reads.extend(by_caller);
+        reads.insert(DelegatedRead {
+            reader: caller,
+            account: simulated,
+        });
+    }
     if reads.is_empty() {
         return Ok(());
     }
@@ -996,32 +1021,9 @@ where
     })
     .map_err(eyre_internal)?
     {
-        None => Err(internal(E::from_revert(
-            Unauthorized {}.abi_encode().into(),
-        ))),
+        None => Err(unauthorized()),
         Some(_) => Ok(()),
     }
-}
-
-/// Adds each read by `simulated` again as a read by `caller`, so simulating as an account reads
-/// nothing the caller may not.
-fn add_caller_reads(
-    reads: &mut alloy_map::HashSet<DelegatedRead>,
-    caller: Address,
-    simulated: Option<Address>,
-) {
-    let Some(simulated) = simulated else {
-        return;
-    };
-    let by_caller = reads
-        .iter()
-        .filter(|read| read.reader == simulated)
-        .map(|read| DelegatedRead {
-            reader: caller,
-            ..*read
-        })
-        .collect::<Vec<_>>();
-    reads.extend(by_caller);
 }
 
 fn stale_filter_owner_ids(
@@ -1079,8 +1081,9 @@ async fn prune_filter_owners<Api: EthApiTypes + 'static>(
 /// - **Account-scoped access** — `null`, `0x0` or no logs unless the authenticated caller may read
 ///   the account, or the org whose `ZoneIdentity` events it queries.
 /// - **`from`-enforcement** — `eth_call` / `eth_estimateGas` may only
-///   simulate from the authenticated account (`-32004` on mismatch,
-///   auto-set when omitted); state overrides are rejected (`-32602`).
+///   simulate from the authenticated account or, from T15, an account it may
+///   read at the latest block (`-32004` on mismatch, auto-set when omitted);
+///   state overrides are rejected (`-32602`).
 /// - **Sender verification** — `eth_sendRawTransaction` checks that the
 ///   recovered transaction sender matches the authenticated account
 ///   (`-32003` on mismatch).
@@ -1542,10 +1545,14 @@ where
                     move |db, evm_env, tx_env| {
                         let _permit = permit;
                         // `block` is resolved by now, so reads are never checked at an older block.
-                        let (result, mut reads) = audit_reads(|| api.transact(db, evm_env, tx_env));
-                        add_caller_reads(&mut reads, caller, simulated);
-                        Ok(ensure_can_read::<Api::Error, _>(api.provider(), reads)
-                            .and_then(|()| result.map_err(internal)))
+                        let (result, audit) = audit_reads(|| api.transact(db, evm_env, tx_env));
+                        Ok(ensure_can_read::<Api::Error, _>(
+                            api.provider(),
+                            audit,
+                            caller,
+                            simulated,
+                        )
+                        .and_then(|()| result.map_err(internal)))
                     },
                 )
                 .await
@@ -1596,7 +1603,7 @@ where
                 .eth
                 .api
                 .spawn_blocking_io_with_state(block, move |api, state| {
-                    let (result, mut reads) = audit_reads(|| {
+                    let (result, audit) = audit_reads(|| {
                         api.estimate_gas_with(
                             evm_env,
                             request,
@@ -1604,9 +1611,10 @@ where
                             EvmOverrides::default(),
                         )
                     });
-                    add_caller_reads(&mut reads, caller, simulated);
-                    Ok(ensure_can_read::<Api::Error, _>(api.provider(), reads)
-                        .and_then(|()| result.map_err(internal)))
+                    Ok(
+                        ensure_can_read::<Api::Error, _>(api.provider(), audit, caller, simulated)
+                            .and_then(|()| result.map_err(internal)),
+                    )
                 })
                 .await
                 .map_err(internal)??;

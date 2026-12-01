@@ -7,7 +7,7 @@ mod dispatch;
 #[cfg(feature = "std")]
 mod reads;
 #[cfg(feature = "std")]
-pub use reads::{DelegatedRead, audit_reads};
+pub use reads::{Audit, DelegatedRead, audit_reads};
 
 use alloy_primitives::Address;
 use tempo_contracts::zones::{IZoneIdentity, ZoneIdentityError};
@@ -315,7 +315,11 @@ impl ZoneIdentity {
     /// The org `account` is in, for a caller that may read it, or the registrar.
     pub fn org_of(&self, caller: Address, registrar: Address, account: Address) -> ZoneResult<u64> {
         // Checked first so an audit never records these reads as delegated.
-        if caller == account || !registrar.is_zero() && caller == registrar {
+        if caller == account {
+            return Ok(self.member_org(account)?);
+        }
+        record_privileged(caller);
+        if !registrar.is_zero() && caller == registrar {
             return Ok(self.member_org(account)?);
         }
         let (org, may_read) = self.read_member(caller, account)?;
@@ -334,6 +338,7 @@ impl ZoneIdentity {
         to: u64,
         token: Address,
     ) -> ZoneResult<bool> {
+        record_privileged(caller);
         if caller != self.org_admin(from)? && caller != self.org_admin(to)? {
             ensure_caller(caller, registrar)?;
         }
@@ -380,11 +385,13 @@ impl ZoneIdentity {
 
     /// Whether `caller` administers `org`; never for org 0.
     fn is_edge_admin(&self, caller: Address, org: u64) -> ZoneResult<bool> {
+        record_privileged(caller);
         Ok(org != 0 && !caller.is_zero() && caller == self.orgs[org].admin.read()?)
     }
 
     /// `account`'s org if the caller administers it, at the same cost and error for any account.
     fn ensure_member_admin(&self, caller: Address, account: Address) -> ZoneResult<u64> {
+        record_privileged(caller);
         let (org, admin) = self.storage.with_cold_pricing(|| -> ZoneResult<_> {
             let org = self.members[account].read()?;
             Ok((org, self.orgs[org].admin.read()?))
@@ -410,6 +417,7 @@ impl ZoneIdentity {
 
     /// Rejects a caller that is neither `org`'s admin nor the registrar.
     fn ensure_org_reader(&self, caller: Address, registrar: Address, org: u64) -> ZoneResult<()> {
+        record_privileged(caller);
         if caller != self.org_admin(org)? {
             ensure_caller(caller, registrar)?;
         }
@@ -502,8 +510,18 @@ pub enum TransferKind {
     Withdrawal,
 }
 
+/// Records, while audited, that a check consulted `sender`'s org admin, registrar or sequencer
+/// rights, so a simulation as `sender` for another caller can be refused.
+pub(crate) fn record_privileged(sender: Address) {
+    #[cfg(feature = "std")]
+    reads::record_privileged(sender);
+    #[cfg(not(feature = "std"))]
+    let _ = sender;
+}
+
 /// Rejects a call unless `caller` is the nonzero `expected` address.
 fn ensure_caller(caller: Address, expected: Address) -> ZoneResult<()> {
+    record_privileged(caller);
     if expected.is_zero() || caller != expected {
         return Err(ZoneIdentityError::unauthorized().into());
     }
@@ -939,7 +957,7 @@ mod tests {
                 reader,
                 account: ALICE,
             };
-            let ((), reads) = audit_reads(|| {
+            let ((), audit) = audit_reads(|| {
                 assert!(identity.can_read(ALICE, ALICE).unwrap());
                 assert!(identity.can_read(admin, ALICE).unwrap());
                 assert!(identity.can_read(stray, ALICE).unwrap());
@@ -948,9 +966,11 @@ mod tests {
                 assert_eq!(identity.org_of(BOB, registrar, ALICE), Ok(org));
             });
             assert_eq!(
-                reads,
+                audit.reads,
                 HashSet::from_iter([read(admin), read(stray), read(BOB)])
             );
+            // Every caller but the account itself had its registrar rights consulted.
+            assert_eq!(audit.privileged, HashSet::from_iter([registrar, BOB]));
             assert!(!identity.can_read(stray, ALICE).unwrap());
 
             identity.set_reader(admin, org, auditor, false).unwrap();

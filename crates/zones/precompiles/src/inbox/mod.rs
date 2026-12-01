@@ -652,16 +652,18 @@ impl ZoneInbox {
         token: Address,
         owner: Address,
     ) -> ZoneResult<u128> {
-        if msg_sender != owner
-            && !l1.has_portal_role(
+        if msg_sender != owner {
+            crate::zone_identity::record_privileged(msg_sender);
+            if !l1.has_portal_role(
                 msg_sender,
                 tempo_contracts::zones::ZonePortal::Role::Sequencer,
-            )?
-            && !(self.storage.spec().is_t15() && ZoneIdentity::new().can_read(msg_sender, owner)?)
-        {
-            return Err(ZonePrecompileError::Inbox(ZoneInboxError::Unauthorized(
-                IZoneInbox::Unauthorized {},
-            )));
+            )? && !(self.storage.spec().is_t15()
+                && ZoneIdentity::new().can_read(msg_sender, owner)?)
+            {
+                return Err(ZonePrecompileError::Inbox(ZoneInboxError::Unauthorized(
+                    IZoneInbox::Unauthorized {},
+                )));
+            }
         }
         Ok(self.withdrawal_bounce_backs[token][owner].read()?)
     }

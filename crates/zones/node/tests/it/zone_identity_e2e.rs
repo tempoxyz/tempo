@@ -740,6 +740,53 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
             );
         }
     }
+    // Simulating as Bob, admin of org C, lends neither his admin rights nor his reads of C.
+    let erin = Party::new(&zone, 171);
+    fixture.seed_no_commitment(erin.address);
+    let create = IZoneIdentity::createOrgCall { admin: bob.address };
+    let pending = registrar.send(ZONE_IDENTITY_ADDRESS, create).await?;
+    assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
+    let org_c = org_b + 1;
+    let add_erin = IZoneIdentity::addMembersCall {
+        orgId: org_c,
+        accounts: vec![erin.address],
+    };
+    let pending = bob.send(ZONE_IDENTITY_ADDRESS, add_erin).await?;
+    assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
+    let balance_of = |account| {
+        let call = ITIP20::balanceOfCall { account };
+        (PATH_USD_ADDRESS, Bytes::from(call.abi_encode()))
+    };
+    let policy_of_c = IZoneIdentity::l1PolicyCall {
+        orgId: org_c,
+        token: PATH_USD_ADDRESS,
+    };
+    let policy_of_c = (ZONE_IDENTITY_ADDRESS, Bytes::from(policy_of_c.abi_encode()));
+    let simulate_as_bob = async |method: &str, index: u32, (to, input): &(Address, Bytes)| {
+        let call = serde_json::json!({ "from": bob.address, "to": to, "input": input });
+        let body = rpc(index, method, serde_json::json!([call, "latest"])).await?;
+        eyre::Ok(
+            body["error"]["message"]
+                .as_str()
+                .map(|message| message.contains(&unauthorized)),
+        )
+    };
+    for method in ["eth_call", "eth_estimateGas"] {
+        for (index, call, denied) in [
+            (164, &policy_of_c, false),
+            (164, &balance_of(erin.address), false),
+            (170, &balance_of(bob.address), false),
+            (170, &policy_of_c, true),
+            (170, &balance_of(erin.address), true),
+            (161, &balance_of(erin.address), true),
+        ] {
+            assert_eq!(
+                simulate_as_bob(method, index, call).await?,
+                denied.then_some(true),
+                "{method} as Bob by signer {index}"
+            );
+        }
+    }
 
     // Removing the reader revokes its reads of every block.
     let remove_reader = IZoneIdentity::setReaderCall {
