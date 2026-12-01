@@ -13,6 +13,7 @@ use reth_evm::{
     BlockExecutionError, BlockExecutor, ExecutorTx, InternalBlockExecutionError, RecoveredTx,
     execute::map_database_error,
 };
+use std::sync::LazyLock;
 use tempo_precompiles::{
     NONCE_PRECOMPILE_ADDRESS,
     configurable_account::CONFIGURABLE_ACCOUNT_CODE,
@@ -21,6 +22,9 @@ use tempo_precompiles::{
     tip_fee_manager::amm::{Pool, compute_amount_out},
 };
 use tempo_primitives::account::encode_config_commitment;
+
+static EXPIRING_NONCE_RING_PTR_SLOT: LazyLock<U256> =
+    LazyLock::new(|| NonceManager::new().expiring_nonce_ring_ptr.slot());
 
 impl TempoBlockExecutor<'_> {
     /// Commits a precomputed transaction by replaying recorded storage actions.
@@ -737,9 +741,6 @@ impl ExpiringNonceReplayState {
     }
 }
 
-static EXPIRING_NONCE_RING_PTR_SLOT: std::sync::LazyLock<U256> =
-    std::sync::LazyLock::new(|| NonceManager::new().expiring_nonce_ring_ptr.slot());
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,6 +755,7 @@ mod tests {
     use std::sync::Arc;
     use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork};
     use tempo_primitives::TempoTxEnvelope;
+    use test_case::test_case;
 
     fn empty_evm(database: InMemoryDB) -> TempoEvm<'static> {
         build_tempo_evm(
@@ -1222,9 +1224,15 @@ mod tests {
         assert!(change.written);
     }
 
-    #[test_case::test_case(false ; "cold_ring_slot")]
-    #[test_case::test_case(true ; "evicting_expired_ring_entry")]
-    fn expiring_nonce_replay_fast_path_handles_cache_and_eviction(with_expired_entry: bool) {
+    #[test_case(false, false, false)]
+    #[test_case(true, false, false)]
+    #[test_case(true, true, false)]
+    #[test_case(false, false, true)]
+    fn expiring_nonce_replay_fast_path_handles_cache_and_eviction(
+        with_expired_entry: bool,
+        prewarm_cache: bool,
+        wiped_storage: bool,
+    ) {
         let chainspec = test_chainspec();
         let mut db = InMemoryDB::default();
         db.insert_account_info(&NONCE_PRECOMPILE_ADDRESS, AccountInfo::default());
@@ -1240,6 +1248,23 @@ mod tests {
             .with_spec(TempoHardfork::T15)
             .build(db, &chainspec);
         let new_hash = B256::repeat_byte(0x99);
+        let new_seen_slot = nm.expiring_nonce_seen[new_hash].slot();
+        if prewarm_cache {
+            let db_overlay = exec.inner.evm_mut().overlay_db_mut();
+            let _ = db_overlay.get_storage(&NONCE_PRECOMPILE_ADDRESS, &new_seen_slot);
+            let _ = db_overlay.get_storage(&NONCE_PRECOMPILE_ADDRESS, &ring_slot0);
+            let _ = db_overlay.get_storage(&NONCE_PRECOMPILE_ADDRESS, &old_seen_slot);
+        } else if wiped_storage {
+            let entry = exec
+                .inner
+                .evm_mut()
+                .overlay_db_mut()
+                .cache
+                .storage
+                .entry(NONCE_PRECOMPILE_ADDRESS)
+                .or_default();
+            entry.wiped = true;
+        }
         let en = ExpiringNonceReplay {
             hash: new_hash,
             valid_before: 100,
