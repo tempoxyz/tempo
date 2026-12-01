@@ -12,7 +12,9 @@ use alloy_primitives::B256;
 use reth_engine_tree::tree::{CachedStateProvider, SavedCache};
 use reth_evm::{BlockExecutorFactory, EvmEnv, EvmEnvFor, database::StateProviderDatabase};
 use reth_storage_api::{EvmStateProviderBox, StateProvider as _, StateProviderFactory};
-use reth_tasks::{TaskExecutor, WorkerStatefulPool};
+use reth_tasks::TaskExecutor;
+#[cfg(test)]
+use reth_tasks::WorkerStatefulPool;
 use reth_transaction_pool::{
     BestTransactions, PoolTransaction, error::InvalidPoolTransactionError,
 };
@@ -84,111 +86,126 @@ impl BestTransactionsPrewarming {
         Txs: BestTransactions<Item = BestTransaction>,
         Provider: StateProviderFactory + Clone + 'static,
     {
-        let stateful_pool = WorkerStatefulPool::new(executor.prewarming_pool().clone());
-        let pool = &stateful_pool;
+        const MAX_PREWARM_WORKERS: usize = 12;
+        const PARALLEL_BATCH_SIZE: usize = 16;
+        type PrewarmBatch = Vec<(BestTransaction, Option<usize>)>;
+
+        let pool = executor.prewarming_pool();
+        let num_workers = pool.current_num_threads().clamp(1, MAX_PREWARM_WORKERS);
+        let (batch_tx, batch_rx) = crossbeam_channel::bounded::<PrewarmBatch>(num_workers * 2);
 
         pool.in_place_scope(|scope| {
-            if ctx.prewarm.parallel {
-                let prewarm = ctx.prewarm.clone();
-                scope.spawn(move |_| {
-                    pool.init::<PrewarmEvmState>(|_| prewarm.evm_for_ctx());
-                });
-            }
-
-            const PARALLEL_BATCH_SIZE: usize = 16;
-            let mut in_flight_parallel_jobs: usize = 0;
-            let mut deferred_empty_replies: usize = 0;
-            let advance = |ctx: &mut BestTransactionsPrewarmingContext<Txs, Provider>,
-                           in_flight_parallel_jobs: &mut usize,
-                           deferred_empty_replies: &mut usize| {
-                let parallel = ctx.prewarm.parallel;
-                let batch_cap = if parallel { PARALLEL_BATCH_SIZE } else { 1 };
-                let mut batch = Vec::with_capacity(batch_cap);
-                for _ in 0..batch_cap {
-                    let Some(tx) = ctx.best_txs.next() else {
-                        break;
-                    };
-                    let expiring_nonce_offset = if tx.transaction.is_expiring_nonce() {
-                        let offset = ctx.next_expiring_nonce_offset;
-                        ctx.next_expiring_nonce_offset += 1;
-                        Some(offset)
-                    } else {
-                        None
-                    };
-                    if !parallel {
-                        let _ = ctx
-                            .transactions_tx
-                            .send(Some(PrewarmedTransaction::without_replay(tx.clone())));
-                    }
-                    batch.push((tx, expiring_nonce_offset));
-                }
-                if batch.is_empty() {
-                    if parallel && *in_flight_parallel_jobs > 0 {
-                        *deferred_empty_replies += 1;
-                    } else {
-                        let _ = ctx.transactions_tx.send(None);
-                    }
-                    return;
-                }
-
-                if parallel {
-                    *in_flight_parallel_jobs += 1;
-                }
+            for _ in 0..num_workers {
+                let batch_rx = batch_rx.clone();
                 let prewarm = ctx.prewarm.clone();
                 let commands_tx = ctx.commands_tx.clone();
-                let transactions_tx = parallel.then(|| ctx.transactions_tx.clone());
+                let transactions_tx = prewarm.parallel.then(|| ctx.transactions_tx.clone());
 
                 scope.spawn(move |_| {
-                    for (tx, expiring_nonce_offset) in batch {
+                    let mut worker_guard = PrewarmWorkerEvmGuard::default();
+                    let mut init_attempted = false;
+
+                    while let Ok(batch) = batch_rx.recv() {
                         if prewarm.is_stopped() {
                             break;
                         }
-                        let tx = Self::prewarm_transaction(
-                            pool,
-                            prewarm.clone(),
-                            tx,
-                            expiring_nonce_offset,
-                        );
-                        if let Some(transactions_tx) = transactions_tx.as_ref() {
-                            let _ = transactions_tx.send(Some(tx));
+                        for (tx, expiring_nonce_offset) in batch {
+                            if prewarm.is_stopped() {
+                                break;
+                            }
+                            if prewarm.parallel && !is_parallel_candidate(&tx, prewarm.evm_env.spec)
+                            {
+                                if let Some(transactions_tx) = transactions_tx.as_ref() {
+                                    let _ = transactions_tx
+                                        .send(Some(PrewarmedTransaction::without_replay(tx)));
+                                }
+                                continue;
+                            }
+                            if !init_attempted {
+                                init_attempted = true;
+                                worker_guard.attach(&prewarm);
+                            }
+                            let prewarmed = Self::prewarm_transaction_with_evm(
+                                &worker_guard,
+                                &prewarm,
+                                tx,
+                                expiring_nonce_offset,
+                            );
+                            if let Some(transactions_tx) = transactions_tx.as_ref() {
+                                let _ = transactions_tx.send(Some(prewarmed));
+                            }
                         }
+                        let _ = commands_tx.send(if prewarm.parallel {
+                            BestTransactionsCommand::WorkerDone
+                        } else {
+                            BestTransactionsCommand::Advance
+                        });
                     }
-                    let next_cmd = if transactions_tx.is_some() {
-                        BestTransactionsCommand::WorkerDone
-                    } else {
-                        BestTransactionsCommand::Advance
-                    };
-                    let _ = commands_tx.send(next_cmd);
                 });
-            };
+            }
+            drop(batch_rx);
 
-            // Fill the initial batch of transactions to execute and prewarm.
-            //
-            // We schedule 2x the number of threads to make sure that workers are never idle.
-            for _ in 0..pool.current_num_threads() * 2 {
-                advance(
-                    &mut ctx,
-                    &mut in_flight_parallel_jobs,
-                    &mut deferred_empty_replies,
-                );
+            let mut batch_tx = Some(batch_tx);
+            let mut in_flight_parallel_jobs: usize = 0;
+            let mut deferred_empty_replies: usize = 0;
+            let advance =
+                |ctx: &mut BestTransactionsPrewarmingContext<Txs, Provider>,
+                 batch_tx: &Option<crossbeam_channel::Sender<PrewarmBatch>>,
+                 in_flight_parallel_jobs: &mut usize,
+                 deferred_empty_replies: &mut usize| {
+                    let Some(tx_chan) = batch_tx.as_ref() else {
+                        return;
+                    };
+                    if tx_chan.is_full() {
+                        return;
+                    }
+                    let parallel = ctx.prewarm.parallel;
+                    let batch_cap = if parallel { PARALLEL_BATCH_SIZE } else { 1 };
+                    let mut batch = Vec::with_capacity(batch_cap);
+                    while batch.len() < batch_cap {
+                        let Some(tx) = ctx.best_txs.next() else {
+                            break;
+                        };
+                        let expiring_nonce_offset = if tx.transaction.is_expiring_nonce() {
+                            let offset = ctx.next_expiring_nonce_offset;
+                            ctx.next_expiring_nonce_offset += 1;
+                            Some(offset)
+                        } else {
+                            None
+                        };
+                        if !parallel {
+                            let _ = ctx
+                                .transactions_tx
+                                .send(Some(PrewarmedTransaction::without_replay(tx.clone())));
+                        }
+                        batch.push((tx, expiring_nonce_offset));
+                    }
+                    if batch.is_empty() {
+                        if parallel && *in_flight_parallel_jobs > 0 {
+                            *deferred_empty_replies += 1;
+                        } else {
+                            let _ = ctx.transactions_tx.send(None);
+                        }
+                        return;
+                    }
+                    if tx_chan.try_send(batch).is_ok() && parallel {
+                        *in_flight_parallel_jobs += 1;
+                    }
+                };
+
+            // Fill the initial batches so workers stay busy without waking excess pool threads.
+            for _ in 0..num_workers * 2 {
+                advance(&mut ctx, &batch_tx, &mut in_flight_parallel_jobs, &mut deferred_empty_replies);
             }
 
             while let Ok(command) = ctx.commands_rx.recv() {
                 match command {
                     BestTransactionsCommand::Advance => {
-                        advance(
-                            &mut ctx,
-                            &mut in_flight_parallel_jobs,
-                            &mut deferred_empty_replies,
-                        );
+                        advance(&mut ctx, &batch_tx, &mut in_flight_parallel_jobs, &mut deferred_empty_replies);
                     }
                     BestTransactionsCommand::WorkerDone => {
                         in_flight_parallel_jobs = in_flight_parallel_jobs.saturating_sub(1);
-                        advance(
-                            &mut ctx,
-                            &mut in_flight_parallel_jobs,
-                            &mut deferred_empty_replies,
-                        );
+                        advance(&mut ctx, &batch_tx, &mut in_flight_parallel_jobs, &mut deferred_empty_replies);
                         if in_flight_parallel_jobs == 0 && deferred_empty_replies > 0 {
                             for _ in 0..deferred_empty_replies {
                                 let _ = ctx.transactions_tx.send(None);
@@ -207,11 +224,13 @@ impl BestTransactionsPrewarming {
                     }
                     BestTransactionsCommand::Stop { drain_rx } => {
                         ctx.prewarm.stop();
+                        batch_tx.take();
                         drop(drain_rx);
                         return;
                     }
                 }
             }
+            batch_tx.take();
         });
     }
 
@@ -220,8 +239,95 @@ impl BestTransactionsPrewarming {
     /// If [`PrewarmingExecutionContext::parallel`] is enabled and prewarming was successful,
     /// a [`PrewarmedTransaction`] with populated replay data is returned.
     #[instrument(level = "trace", skip_all, fields(parallel = prewarm.parallel, tx_hash = ?tx.hash()))]
+    fn prewarm_transaction_with_evm<Provider>(
+        worker_guard: &PrewarmWorkerEvmGuard,
+        prewarm: &PrewarmingExecutionContext<Provider>,
+        tx: BestTransaction,
+        expiring_nonce_offset: Option<usize>,
+    ) -> PrewarmedTransaction
+    where
+        Provider: StateProviderFactory + Clone + 'static,
+    {
+        let replay = worker_guard.with_evm(|evm| {
+            Self::execute_prewarm_with_evm(evm, prewarm, &tx, expiring_nonce_offset)
+        });
+        PrewarmedTransaction { tx, replay }
+    }
+
+    fn execute_prewarm_with_evm<Provider>(
+        evm: &mut TempoEvm<'static>,
+        prewarm: &PrewarmingExecutionContext<Provider>,
+        tx: &BestTransaction,
+        expiring_nonce_offset: Option<usize>,
+    ) -> Option<Box<StorageActionReplay>>
+    where
+        Provider: StateProviderFactory + Clone + 'static,
+    {
+        if prewarm.is_stopped() {
+            return None;
+        }
+
+        let mut tx_env = tx.transaction.clone_tx_env();
+        tx_env.set_expiring_nonce_idx(expiring_nonce_offset);
+        let tx_env = Recovered::new_unchecked(tx_env, tx.transaction.sender());
+
+        let result = match evm.transact(&tx_env).map(|executed| executed.detach()) {
+            Ok(executed) => executed,
+            Err(err) => {
+                // Discard actions recorded by the failed transaction before reusing this worker.
+                evm.ext().actions.clear();
+                trace!(
+                    target: "payload_builder",
+                    %err,
+                    "Failed to prewarm transaction by execution"
+                );
+
+                return None;
+            }
+        };
+
+        trace!(target: "payload_builder", "Prewarmed transaction");
+
+        if !prewarm.parallel {
+            return None;
+        }
+
+        let actions = evm.ext().actions.take_replay()?;
+        let expiring_nonce = tx
+            .transaction
+            .is_expiring_nonce()
+            .then(|| {
+                let valid_before = tx.transaction.inner().as_aa()?.tx().valid_before?.get();
+                Some(ExpiringNonceReplay {
+                    hash: tx.transaction.expiring_nonce_hash()?,
+                    valid_before,
+                })
+            })
+            .flatten();
+
+        trace!(
+            target: "payload_builder",
+            actions = actions.len(),
+            expiring_nonce = expiring_nonce.is_some(),
+            "Generated replay for transaction"
+        );
+
+        let spec = evm.config_spec_id();
+        match StorageActionReplay::new(result, actions, expiring_nonce, spec) {
+            Ok(replay) => Some(Box::new(replay)),
+            Err(err) => {
+                trace!(
+                    target: "payload_builder",
+                    %err,
+                    "Failed to generate replay for transaction"
+                );
+                None
+            }
+        }
+    }
+    #[cfg(test)]
     fn prewarm_transaction<Provider>(
-        pool: &WorkerStatefulPool,
+        pool: &reth_tasks::WorkerStatefulPool,
         prewarm: PrewarmingExecutionContext<Provider>,
         tx: BestTransaction,
         expiring_nonce_offset: Option<usize>,
@@ -232,76 +338,13 @@ impl BestTransactionsPrewarming {
         if prewarm.parallel && !is_parallel_candidate(&tx, prewarm.evm_env.spec) {
             return PrewarmedTransaction::without_replay(tx);
         }
-
         let replay = pool.get_or_init(
             || prewarm.evm_for_ctx(),
             |evm| {
                 let evm = evm.as_mut()?;
-
-                if prewarm.is_stopped() {
-                    return None;
-                }
-
-                let mut tx_env = tx.transaction.clone_tx_env();
-                tx_env.set_expiring_nonce_idx(expiring_nonce_offset);
-                let tx_env = Recovered::new_unchecked(tx_env, tx.transaction.sender());
-
-                let result = match evm.transact(&tx_env).map(|executed| executed.detach()) {
-                    Ok(executed) => executed,
-                    Err(err) => {
-                        // Discard actions recorded by the failed transaction before reusing this worker.
-                        evm.ext().actions.clear();
-                        trace!(
-                            target: "payload_builder",
-                            %err,
-                            "Failed to prewarm transaction by execution"
-                        );
-
-                        return None;
-                    }
-                };
-
-                trace!(target: "payload_builder", "Prewarmed transaction");
-
-                if !prewarm.parallel {
-                    return None;
-                }
-
-                let actions = evm.ext().actions.take_replay()?;
-                let expiring_nonce = tx
-                    .transaction
-                    .is_expiring_nonce()
-                    .then(|| {
-                        let valid_before = tx.transaction.inner().as_aa()?.tx().valid_before?.get();
-                        Some(ExpiringNonceReplay::new(
-                            tx.transaction.expiring_nonce_hash()?,
-                            valid_before,
-                        ))
-                    })
-                    .flatten();
-
-                trace!(
-                    target: "payload_builder",
-                    actions = actions.len(),
-                    expiring_nonce = expiring_nonce.is_some(),
-                    "Generated replay for transaction"
-                );
-
-                let spec = evm.config_spec_id();
-                match StorageActionReplay::new(result, actions, expiring_nonce, spec) {
-                    Ok(replay) => Some(Box::new(replay)),
-                    Err(err) => {
-                        trace!(
-                            target: "payload_builder",
-                            %err,
-                            "Failed to generate replay for transaction"
-                        );
-                        None
-                    }
-                }
+                Self::execute_prewarm_with_evm(evm, &prewarm, &tx, expiring_nonce_offset)
             },
         );
-
         PrewarmedTransaction { tx, replay }
     }
 
@@ -447,6 +490,33 @@ where
         }
     }
 
+    pub(crate) fn state_db_for_ctx(&self) -> Option<PrewarmStateDb> {
+        let state_provider = match self.provider.state_by_block_hash(self.parent_hash) {
+            Ok(provider) => provider,
+            Err(err) => {
+                trace!(
+                    target: "payload_builder",
+                    %err,
+                    parent_hash = ?self.parent_hash,
+                    "failed to build state provider for transaction prewarming"
+                );
+                return None;
+            }
+        };
+        let mut state_provider: EvmStateProviderBox =
+            Box::new(state_provider.into_evm_state_provider());
+
+        if let Some(cache) = &self.cache {
+            state_provider = Box::new(CachedStateProvider::new_prewarm(
+                state_provider,
+                cache.cache().clone(),
+            ));
+        }
+
+        Some(StateProviderDatabase::new(state_provider))
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn evm_for_ctx(&self) -> PrewarmEvmState {
         let state_provider = match self.provider.state_by_block_hash(self.parent_hash) {
             Ok(provider) => provider,
@@ -509,7 +579,6 @@ impl<Provider> PrewarmingExecutionContext<Provider> {
 #[derive(Debug)]
 enum BestTransactionsCommand {
     Advance,
-    /// Internal notification that a worker finished its prewarm batch.
     WorkerDone,
     Invalid(InvalidTransaction),
     NoUpdates,
@@ -564,6 +633,160 @@ fn is_parallel_candidate(
             .transaction
             .nonce_key_ref()
             .is_some_and(|nonce_key| !nonce_key.is_zero())
+}
+
+type PrewarmStateDb = StateProviderDatabase<EvmStateProviderBox>;
+
+/// Detachable backing DB so prewarming workers reuse their `TempoEvm` and `CacheDB` HashMap
+/// allocations across blocks while dropping the MDBX state provider at the end of every block.
+struct BorrowedPrewarmDb {
+    slot: std::rc::Rc<core::cell::RefCell<Option<PrewarmStateDb>>>,
+}
+
+impl reth_evm::Database for BorrowedPrewarmDb {
+    type Error = reth_storage_api::errors::ProviderError;
+
+    fn get_account(
+        &mut self,
+        address: &alloy_primitives::Address,
+    ) -> Result<Option<reth_evm::cached::AccountInfo>, Self::Error> {
+        let mut borrowed = self.slot.borrow_mut();
+        let db = borrowed.as_mut().ok_or_else(|| {
+            reth_storage_api::errors::ProviderError::other(std::io::Error::other(
+                "prewarm db detached",
+            ))
+        })?;
+        db.get_account(address)
+    }
+
+    fn get_code_by_hash(
+        &mut self,
+        code_hash: &B256,
+    ) -> Result<reth_evm::cached::Bytecode, Self::Error> {
+        let mut borrowed = self.slot.borrow_mut();
+        let db = borrowed.as_mut().ok_or_else(|| {
+            reth_storage_api::errors::ProviderError::other(std::io::Error::other(
+                "prewarm db detached",
+            ))
+        })?;
+        db.get_code_by_hash(code_hash)
+    }
+
+    fn get_storage(
+        &mut self,
+        address: &alloy_primitives::Address,
+        index: &alloy_primitives::U256,
+    ) -> Result<alloy_primitives::U256, Self::Error> {
+        let mut borrowed = self.slot.borrow_mut();
+        let db = borrowed.as_mut().ok_or_else(|| {
+            reth_storage_api::errors::ProviderError::other(std::io::Error::other(
+                "prewarm db detached",
+            ))
+        })?;
+        db.get_storage(address, index)
+    }
+
+    fn get_block_hash(&mut self, number: &alloy_primitives::U256) -> Result<B256, Self::Error> {
+        let mut borrowed = self.slot.borrow_mut();
+        let db = borrowed.as_mut().ok_or_else(|| {
+            reth_storage_api::errors::ProviderError::other(std::io::Error::other(
+                "prewarm db detached",
+            ))
+        })?;
+        db.get_block_hash(number)
+    }
+}
+
+struct WorkerPrewarmEvm {
+    parallel: bool,
+    evm: TempoEvm<'static>,
+    db_slot: std::rc::Rc<core::cell::RefCell<Option<PrewarmStateDb>>>,
+}
+
+thread_local! {
+    static PREWARM_WORKER_EVM: core::cell::RefCell<Option<WorkerPrewarmEvm>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+#[derive(Default)]
+struct PrewarmWorkerEvmGuard {
+    attached: bool,
+}
+
+impl PrewarmWorkerEvmGuard {
+    fn attach<Provider>(&mut self, prewarm: &PrewarmingExecutionContext<Provider>)
+    where
+        Provider: StateProviderFactory + Clone + 'static,
+    {
+        let Some(db) = prewarm.state_db_for_ctx() else {
+            return;
+        };
+        let mut db = Some(db);
+        let mut evm_env = prewarm.evm_env.clone();
+        if !prewarm.parallel {
+            evm_env = evm_env
+                .with_nonce_check_disabled()
+                .with_balance_check_disabled();
+        }
+        PREWARM_WORKER_EVM.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let needs_rebuild = match slot.as_mut() {
+                Some(worker)
+                    if worker.parallel == prewarm.parallel
+                        && worker.evm.config_spec_id() == evm_env.spec =>
+                {
+                    let reset =
+                        tempo_evm::reset_worker_evm_within_spec(&mut worker.evm, evm_env.clone());
+                    debug_assert!(reset);
+                    *worker.db_slot.borrow_mut() = db.take();
+                    false
+                }
+                _ => true,
+            };
+            if needs_rebuild {
+                let db_slot = std::rc::Rc::new(core::cell::RefCell::new(db.take()));
+                let mut evm = prewarm.evm_config.evm_with_database(
+                    BorrowedPrewarmDb {
+                        slot: db_slot.clone(),
+                    },
+                    evm_env,
+                );
+                if prewarm.parallel {
+                    prewarm.evm_config.record_storage_actions(&mut evm);
+                }
+                *slot = Some(WorkerPrewarmEvm {
+                    parallel: prewarm.parallel,
+                    evm,
+                    db_slot,
+                });
+            }
+        });
+        self.attached = true;
+    }
+
+    fn with_evm<R>(&self, f: impl FnOnce(&mut TempoEvm<'static>) -> Option<R>) -> Option<R> {
+        if !self.attached {
+            return None;
+        }
+        PREWARM_WORKER_EVM.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let worker = slot.as_mut()?;
+            f(&mut worker.evm)
+        })
+    }
+}
+
+impl Drop for PrewarmWorkerEvmGuard {
+    fn drop(&mut self) {
+        if self.attached {
+            PREWARM_WORKER_EVM.with(|cell| {
+                if let Some(worker) = cell.borrow().as_ref() {
+                    *worker.db_slot.borrow_mut() = None;
+                }
+            });
+            self.attached = false;
+        }
+    }
 }
 
 #[cfg(test)]
