@@ -63,8 +63,6 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
             )
         },
     },
-    // The executor drops a system call's logs, so a system step's writes would be judged against
-    // none. A (-T3) mint to the zero address credits its balance and a burn from it debits it.
     check! {
         id: TRANSFER_EVENTS,
         doc: "Each balance moves by exactly the step's `Transfer` events into and out of it, and the supply by its mints and burns.",
