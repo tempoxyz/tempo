@@ -482,20 +482,23 @@ mod tests {
         let (listed, extra_account, code) = ([1; 20], [2; 20], vec![0x60, 0x00]);
         let hash = keccak256(&code).0;
         let input = Input {
-            number: 5,
-            parent: [0; 32],
-            block: types::Block {
-                hash: [9; 32],
-                rlp: Vec::new(),
-                senders: Vec::new(),
-                changed_accounts: Vec::new(),
-                changed_storage: Vec::new(),
+            stored: types::StoredInput {
+                number: 5,
+                parent: [0; 32],
+                block: types::Block {
+                    hash: [9; 32],
+                    rlp: Vec::new(),
+                    senders: Vec::new(),
+                    changed_accounts: Vec::new(),
+                    changed_storage: Vec::new(),
+                },
+                accounts: BTreeMap::from([(listed, None)]),
+                storage: BTreeMap::new(),
+                code: BTreeSet::new(),
+                hashes: BTreeMap::from([(4, [4; 32])]),
+                phases: None,
             },
-            accounts: BTreeMap::from([(listed, None)]),
-            storage: BTreeMap::new(),
-            code: BTreeSet::new(),
-            hashes: BTreeMap::from([(4, [4; 32])]),
-            phases: None,
+            l1: Default::default(),
         };
         let account = Account {
             nonce: 1,

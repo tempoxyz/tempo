@@ -8,9 +8,12 @@ use reth_cli_commands::common::{AccessRights, Environment, EnvironmentArgs};
 use reth_cli_util::cancellation::CancellationToken;
 use reth_ethereum::tasks::Runtime;
 use reth_primitives_traits::RecoveredBlock;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tempo_chainspec::{
     hardfork::TempoHardfork,
@@ -22,8 +25,9 @@ use tempo_corpus::{
         block::Executed,
         fill, replay,
         shadow::{ReplayOutcome, ShadowReplayer},
-        widen,
+        widen, workers,
     },
+    store::Store,
     types::Input,
 };
 use tempo_evm::{TempoEvmConfig, consensus::TempoConsensus};
