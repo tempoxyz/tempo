@@ -41,7 +41,7 @@ jobs:
       id-token: write
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
       # Never check out or execute candidate code in this privileged publisher.
       - name: Resolve candidate and seed owned pending status
         id: candidate
@@ -90,7 +90,7 @@ jobs:
       - name: Detect merge-queue changes
         id: paths
         if: github.event_name == 'merge_group' && matrix.lane == 'main'
-        uses: tempoxyz/gh-actions/actions/changed-paths@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/changed-paths@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           base: ${{ steps.candidate.outputs.base }}
           head: ${{ steps.candidate.outputs.sha }}
