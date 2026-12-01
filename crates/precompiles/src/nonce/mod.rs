@@ -178,7 +178,7 @@ impl NonceManager {
 }
 
 const RING_SLOT_CHUNK_SIZE: usize = 1024;
-const RING_SLOT_CHUNKS: usize = 512;
+const RING_SLOT_CHUNKS: usize = 3072;
 
 static EXPIRING_NONCE_RING_SLOTS: [std::sync::OnceLock<Box<[U256; RING_SLOT_CHUNK_SIZE]>>;
     RING_SLOT_CHUNKS] = [const { std::sync::OnceLock::new() }; RING_SLOT_CHUNKS];

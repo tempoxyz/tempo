@@ -1836,7 +1836,13 @@ fn record_prewarm_replay(
         .then(|| {
             let valid_before = inner_tx.valid_before?.get();
             let hash = envelope.unique_tx_identifier();
-            Some(crate::ExpiringNonceReplay::new(hash, valid_before))
+            Some(crate::ExpiringNonceReplay::from_overlay_cache(
+                hash,
+                valid_before,
+                &host.state().overlay_db().cache,
+                aa.expiring_nonce_idx(),
+                spec,
+            ))
         })
         .flatten();
     if is_precompile {

@@ -572,7 +572,8 @@ where
                 break stop_reason;
             };
             let tx = pool_tx.tx.clone();
-            if let Some(cache) = parent_exec_cache.as_ref()
+            if pool_tx.replay.is_none()
+                && let Some(cache) = parent_exec_cache.as_ref()
                 && let Some(seen_slot) = tx.transaction.expiring_nonce_slot()
                 && matches!(
                     cache.get_or_try_insert_storage_with(

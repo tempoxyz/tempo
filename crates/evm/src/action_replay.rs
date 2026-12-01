@@ -424,6 +424,32 @@ impl TempoBlockExecutor<'_> {
             .map_err(BlockExecutionError::other)
     }
 
+    #[inline]
+    fn resolve_nonce_slot<TDb: DynDatabase>(
+        db: &mut CacheDB<TDb>,
+        slot: U256,
+        parent_hint: Option<U256>,
+    ) -> Result<U256, BlockExecutionError> {
+        if let Some(cached_account) = db.cache.accounts.get(&NONCE_PRECOMPILE_ADDRESS)
+            && cached_account.is_none()
+        {
+            return Ok(U256::ZERO);
+        }
+        if let Some(cached_storage) = db.cache.storage.get(&NONCE_PRECOMPILE_ADDRESS) {
+            if let Some(&val) = cached_storage.slots.get(&slot) {
+                return Ok(val);
+            }
+            if cached_storage.wiped {
+                return Ok(U256::ZERO);
+            }
+        }
+        if let Some(parent_val) = parent_hint {
+            return Ok(parent_val);
+        }
+        db.get_storage(&NONCE_PRECOMPILE_ADDRESS, &slot)
+            .map_err(map_database_error)
+    }
+
     fn apply_expiring_nonce_replay(
         &mut self,
         expiring_nonce: ExpiringNonceReplay,
@@ -440,7 +466,6 @@ impl TempoBlockExecutor<'_> {
 
         let db = self.inner.evm_mut().overlay_db_mut();
 
-        let nonce_manager = NonceManager::new();
         let now = U256::from(block_timestamp);
         let ptr = self.replay_state.expiring_nonce.ring_ptr(db)?;
 
@@ -450,56 +475,31 @@ impl TempoBlockExecutor<'_> {
             .map_err(|_| StorageActionReplayError::ActionConflict)?;
         let ring_slot = tempo_precompiles::nonce::expiring_nonce_ring_slot(ptr_u32);
 
-        let (seen_expiry, old_hash) = {
-            let cached_pair = db
-                .cache
-                .storage
-                .get(&NONCE_PRECOMPILE_ADDRESS)
-                .and_then(|s| {
-                    let seen = s
-                        .slots
-                        .get(&seen_slot)
-                        .copied()
-                        .or_else(|| s.wiped.then_some(U256::ZERO))?;
-                    let ring = s
-                        .slots
-                        .get(&ring_slot)
-                        .copied()
-                        .or_else(|| s.wiped.then_some(U256::ZERO))?;
-                    Some((seen, ring))
-                });
-            match cached_pair {
-                Some(pair) => pair,
-                None => (
-                    db.get_storage(&NONCE_PRECOMPILE_ADDRESS, &seen_slot)
-                        .map_err(map_database_error)?,
-                    db.get_storage(&NONCE_PRECOMPILE_ADDRESS, &ring_slot)
-                        .map_err(map_database_error)?,
-                ),
-            }
-        };
+        let seen_expiry =
+            Self::resolve_nonce_slot(db, seen_slot, expiring_nonce.parent_seen_expiry)?;
         if !seen_expiry.is_zero() && seen_expiry > now {
             return Err(StorageActionReplayError::ActionConflict.into());
         }
 
+        let matching_ring_read = expiring_nonce
+            .parent_ring_read
+            .filter(|read| read.ring_ptr == ptr_u32);
+        let old_hash =
+            Self::resolve_nonce_slot(db, ring_slot, matching_ring_read.map(|read| read.old_hash))?;
+
         let mut evicted_seen_slot: Option<U256> = None;
         if !old_hash.is_zero() {
-            let old_seen_slot = nonce_manager.expiring_nonce_seen[B256::from(old_hash)].slot();
-            let old_expiry = db
-                .cache
-                .storage
-                .get(&NONCE_PRECOMPILE_ADDRESS)
-                .and_then(|s| {
-                    s.slots
-                        .get(&old_seen_slot)
-                        .copied()
-                        .or_else(|| s.wiped.then_some(U256::ZERO))
-                })
-                .map(Ok)
+            let matching_eviction = matching_ring_read.filter(|read| read.old_hash == old_hash);
+            let old_seen_slot = matching_eviction
+                .and_then(|read| read.old_seen_slot)
                 .unwrap_or_else(|| {
-                    db.get_storage(&NONCE_PRECOMPILE_ADDRESS, &old_seen_slot)
-                        .map_err(map_database_error)
-                })?;
+                    NonceManager::new().expiring_nonce_seen[B256::from(old_hash)].slot()
+                });
+            let old_expiry = Self::resolve_nonce_slot(
+                db,
+                old_seen_slot,
+                matching_eviction.and_then(|read| read.old_seen_expiry),
+            )?;
             if !old_expiry.is_zero() && old_expiry > now {
                 return Err(StorageActionReplayError::ActionConflict.into());
             }
@@ -671,25 +671,188 @@ impl AccountRead {
     }
 }
 
+/// Parent-state expiring-nonce ring slot values observed by a prewarm worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpiringNonceRingRead {
+    /// Ring buffer index read by the prewarm worker.
+    pub ring_ptr: u32,
+    /// Existing hash stored at `expiring_nonce_ring[ring_ptr]` in parent state.
+    pub old_hash: U256,
+    /// Precomputed `expiring_nonce_seen[old_hash]` storage slot when `old_hash` is non-zero.
+    pub old_seen_slot: Option<U256>,
+    /// Existing expiry stored at `old_seen_slot` in parent state when `old_hash` is non-zero.
+    pub old_seen_expiry: Option<U256>,
+}
+
 /// Replay data for expiring nonce transactions.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpiringNonceReplay {
-    /// Expiring-nonce replay hash.
+    /// Expiring nonce replay hash (`unique_tx_identifier` in T1B+, else `tx_hash`).
     pub hash: B256,
+    /// Precomputed `expiring_nonce_seen[hash]` storage slot.
+    pub seen_slot: U256,
     /// Transaction `valid_before` timestamp.
     pub valid_before: u64,
-    /// Precomputed `NonceManager::expiring_nonce_seen[hash].slot()`.
-    pub seen_slot: U256,
+    /// Parent-state expiry value at `seen_slot` observed by a prewarm worker, if known.
+    pub parent_seen_expiry: Option<U256>,
+    /// Parent-state ring-slot values observed by a prewarm worker, if known.
+    pub parent_ring_read: Option<ExpiringNonceRingRead>,
 }
 
 impl ExpiringNonceReplay {
-    /// Creates replay data with `seen_slot` precomputed.
+    /// Creates replay data without parent-state slot hints.
     pub fn new(hash: B256, valid_before: u64) -> Self {
         let seen_slot = NonceManager::new().expiring_nonce_seen[hash].slot();
         Self {
             hash,
-            valid_before,
             seen_slot,
+            valid_before,
+            parent_seen_expiry: None,
+            parent_ring_read: None,
+        }
+    }
+
+    /// Creates replay data populated with parent-state slot values captured in `pending_state`
+    /// during builder prewarm execution.
+    pub fn from_pending_state(
+        hash: B256,
+        valid_before: u64,
+        pending_state: &PendingState,
+        expiring_nonce_idx: Option<usize>,
+        spec: TempoHardfork,
+    ) -> Self {
+        let nonce_manager = NonceManager::new();
+        let seen_slot = nonce_manager.expiring_nonce_seen[hash].slot();
+        let Some(nonce_changes) = pending_state.account_changes_for(&NONCE_PRECOMPILE_ADDRESS)
+        else {
+            return Self {
+                hash,
+                seen_slot,
+                valid_before,
+                parent_seen_expiry: None,
+                parent_ring_read: None,
+            };
+        };
+
+        let slots = &nonce_changes.storage.slots;
+        let parent_seen_expiry = slots.get(&seen_slot).map(|slot| slot.value.original);
+        let parent_ring_read = slots
+            .get(&EXPIRING_NONCE_RING_PTR_SLOT)
+            .and_then(|slot| u32::try_from(slot.value.original).ok())
+            .and_then(|parent_ptr| {
+                let capacity = u64::from(spec.expiring_nonce_set_capacity());
+                if capacity == 0 {
+                    return None;
+                }
+                let effective_ptr = ((u64::from(parent_ptr)
+                    + expiring_nonce_idx.unwrap_or(0) as u64)
+                    % capacity) as u32;
+                let ring_slot = tempo_precompiles::nonce::expiring_nonce_ring_slot(effective_ptr);
+                let old_hash = slots.get(&ring_slot)?.value.original;
+                let (old_seen_slot, old_seen_expiry) = if old_hash.is_zero() {
+                    (None, None)
+                } else {
+                    let evicted_slot =
+                        nonce_manager.expiring_nonce_seen[B256::from(old_hash)].slot();
+                    let evicted_expiry = slots.get(&evicted_slot).map(|slot| slot.value.original);
+                    (Some(evicted_slot), evicted_expiry)
+                };
+                Some(ExpiringNonceRingRead {
+                    ring_ptr: effective_ptr,
+                    old_hash,
+                    old_seen_slot,
+                    old_seen_expiry,
+                })
+            });
+
+        Self {
+            hash,
+            seen_slot,
+            valid_before,
+            parent_seen_expiry,
+            parent_ring_read,
+        }
+    }
+
+    /// Creates replay data populated with parent-state slot values from a prewarm worker's
+    /// uncommitted overlay cache.
+    #[cfg(feature = "engine")]
+    pub(crate) fn from_overlay_cache(
+        hash: B256,
+        valid_before: u64,
+        cache: &evm2::evm::Cache,
+        expiring_nonce_idx: Option<usize>,
+        spec: TempoHardfork,
+    ) -> Self {
+        let nonce_manager = NonceManager::new();
+        let seen_slot = nonce_manager.expiring_nonce_seen[hash].slot();
+        if let Some(cached_account) = cache.accounts.get(&NONCE_PRECOMPILE_ADDRESS)
+            && cached_account.is_none()
+        {
+            return Self {
+                hash,
+                seen_slot,
+                valid_before,
+                parent_seen_expiry: None,
+                parent_ring_read: None,
+            };
+        }
+        let Some(nonce_storage) = cache.storage.get(&NONCE_PRECOMPILE_ADDRESS) else {
+            return Self {
+                hash,
+                seen_slot,
+                valid_before,
+                parent_seen_expiry: None,
+                parent_ring_read: None,
+            };
+        };
+        if nonce_storage.wiped {
+            return Self {
+                hash,
+                seen_slot,
+                valid_before,
+                parent_seen_expiry: None,
+                parent_ring_read: None,
+            };
+        }
+
+        let slots = &nonce_storage.slots;
+        let parent_seen_expiry = slots.get(&seen_slot).copied();
+        let parent_ring_read = slots
+            .get(&EXPIRING_NONCE_RING_PTR_SLOT)
+            .and_then(|&ptr| u32::try_from(ptr).ok())
+            .and_then(|parent_ptr| {
+                let capacity = u64::from(spec.expiring_nonce_set_capacity());
+                if capacity == 0 {
+                    return None;
+                }
+                let effective_ptr = ((u64::from(parent_ptr)
+                    + expiring_nonce_idx.unwrap_or(0) as u64)
+                    % capacity) as u32;
+                let ring_slot = tempo_precompiles::nonce::expiring_nonce_ring_slot(effective_ptr);
+                let old_hash = slots.get(&ring_slot).copied()?;
+                let (old_seen_slot, old_seen_expiry) = if old_hash.is_zero() {
+                    (None, None)
+                } else {
+                    let evicted_slot =
+                        nonce_manager.expiring_nonce_seen[B256::from(old_hash)].slot();
+                    let evicted_expiry = slots.get(&evicted_slot).copied();
+                    (Some(evicted_slot), evicted_expiry)
+                };
+                Some(ExpiringNonceRingRead {
+                    ring_ptr: effective_ptr,
+                    old_hash,
+                    old_seen_slot,
+                    old_seen_expiry,
+                })
+            });
+
+        Self {
+            hash,
+            seen_slot,
+            valid_before,
+            parent_seen_expiry,
+            parent_ring_read,
         }
     }
 }
@@ -1134,15 +1297,47 @@ impl<'a> StorageCacheCursor<'a> {
     }
 }
 
-const CONTENDED_CONFLICT_THRESHOLD: u8 = 4;
+const CONTENDED_MIN_SAMPLES: u8 = 8;
+const CONTENDED_WINDOW_SIZE: u8 = 32;
 const MAX_TRACKED_CONTENDED_TARGETS: usize = 32;
 
-/// Per-block adaptive circuit breaker for heavily contended contract targets.
+#[derive(Debug, Clone, Copy)]
+struct ContendedTargetEntry {
+    address: Address,
+    history: u32,
+    samples: u8,
+    contended: bool,
+}
+
+impl ContendedTargetEntry {
+    #[inline]
+    fn record(&mut self, conflict: bool) -> bool {
+        if self.contended {
+            return true;
+        }
+        self.history = (self.history << 1) | u32::from(conflict);
+        self.samples = self.samples.saturating_add(1).min(CONTENDED_WINDOW_SIZE);
+        if self.samples >= CONTENDED_MIN_SAMPLES {
+            let mask = if self.samples >= CONTENDED_WINDOW_SIZE {
+                u32::MAX
+            } else {
+                (1u32 << self.samples) - 1
+            };
+            // Mark contended once the sliding window reaches >= 87.5% conflicts (7/8, 28/32).
+            if (self.history & mask).count_ones() * 8 >= u32::from(self.samples) * 7 {
+                self.contended = true;
+            }
+        }
+        self.contended
+    }
+}
+
+/// Per-block adaptive sliding-window circuit breaker for heavily contended contract targets.
 #[derive(Debug, Default)]
 pub struct ContendedTargetTracker {
     has_tracked: AtomicBool,
     has_contended: AtomicBool,
-    entries: RwLock<Vec<(Address, u8)>>,
+    entries: RwLock<Vec<ContendedTargetEntry>>,
 }
 
 impl ContendedTargetTracker {
@@ -1151,7 +1346,7 @@ impl ContendedTargetTracker {
         Self::default()
     }
 
-    /// Returns `true` if `target` has reached the per-block contention threshold.
+    /// Returns `true` if `target` has crossed the per-block contention threshold.
     #[inline]
     pub fn is_contended(&self, target: Address) -> bool {
         if !self.has_contended.load(Ordering::Acquire) {
@@ -1163,10 +1358,10 @@ impl ContendedTargetTracker {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         entries
             .iter()
-            .any(|&(addr, count)| addr == target && count >= CONTENDED_CONFLICT_THRESHOLD)
+            .any(|entry| entry.address == target && entry.contended)
     }
 
-    /// Resets the consecutive-conflict streak for `target` after a successful replay commit.
+    /// Records a successful replay commit against `target` in its sliding window.
     #[inline]
     pub fn record_success(&self, target: Address) {
         if !self.has_tracked.load(Ordering::Acquire) {
@@ -1176,10 +1371,8 @@ impl ContendedTargetTracker {
             .entries
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, count)) = entries.iter_mut().find(|(addr, _)| *addr == target)
-            && *count < CONTENDED_CONFLICT_THRESHOLD
-        {
-            *count = 0;
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.address == target) {
+            entry.record(false);
         }
     }
 
@@ -1190,23 +1383,28 @@ impl ContendedTargetTracker {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.has_tracked.store(true, Ordering::Release);
-        if let Some((_, count)) = entries.iter_mut().find(|(addr, _)| *addr == target) {
-            *count = count.saturating_add(1);
-            if *count >= CONTENDED_CONFLICT_THRESHOLD {
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.address == target) {
+            let tripped = entry.record(true);
+            if tripped {
                 self.has_contended.store(true, Ordering::Release);
-                return true;
             }
-            return false;
+            return tripped;
         }
+        let new_entry = ContendedTargetEntry {
+            address: target,
+            history: 1,
+            samples: 1,
+            contended: false,
+        };
         if entries.len() < MAX_TRACKED_CONTENDED_TARGETS {
-            entries.push((target, 1));
+            entries.push(new_entry);
         } else if let Some((idx, _)) = entries
             .iter()
             .enumerate()
-            .filter(|(_, (_, count))| *count < CONTENDED_CONFLICT_THRESHOLD)
-            .min_by_key(|(_, (_, count))| *count)
+            .filter(|(_, entry)| !entry.contended)
+            .min_by_key(|(_, entry)| entry.history.count_ones())
         {
-            entries[idx] = (target, 1);
+            entries[idx] = new_entry;
         }
         false
     }
