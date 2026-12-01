@@ -328,10 +328,10 @@ impl BestTransactionsPrewarming {
             .is_expiring_nonce()
             .then(|| {
                 let valid_before = tx.transaction.inner().as_aa()?.tx().valid_before?.get();
-                Some(ExpiringNonceReplay {
-                    hash: tx.transaction.expiring_nonce_hash()?,
+                Some(ExpiringNonceReplay::new(
+                    tx.transaction.expiring_nonce_hash()?,
                     valid_before,
-                })
+                ))
             })
             .flatten();
 
