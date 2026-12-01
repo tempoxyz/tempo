@@ -63,6 +63,18 @@ impl<T: Storable> BytesLikeHandler<T> {
         }
     }
 
+    /// Returns the slot holding the value, or its length when it is long.
+    #[inline]
+    pub const fn base_slot(&self) -> U256 {
+        self.base_slot
+    }
+
+    /// Returns the address of the contract whose storage holds the value.
+    #[inline]
+    pub const fn address(&self) -> Address {
+        self.address
+    }
+
     #[inline]
     fn as_slot(&self) -> Slot<T> {
         Slot::new(self.base_slot, self.address)

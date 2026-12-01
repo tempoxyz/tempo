@@ -15,7 +15,7 @@ use alloy::{
     primitives,
     primitives::{Address, U256},
 };
-use std::ops::{Index, IndexMut};
+use std::ops::{Index, IndexMut, Range};
 
 use crate::{
     error::{Result, TempoPrecompileError},
@@ -223,6 +223,23 @@ where
     #[inline]
     pub fn len_slot(&self) -> ::alloy::primitives::U256 {
         self.len_slot
+    }
+
+    /// Returns the address of the contract whose storage holds this vector.
+    #[inline]
+    pub const fn address(&self) -> Address {
+        self.address
+    }
+
+    /// Returns the indices of the elements stored in the data slot `word` slots past the first.
+    #[inline]
+    pub const fn indices_at(word: usize) -> Range<usize> {
+        if T::BYTES <= 16 {
+            let per_slot = 32 / T::BYTES;
+            word * per_slot..(word + 1) * per_slot
+        } else {
+            word / T::SLOTS..word / T::SLOTS + 1
+        }
     }
 
     /// Returns the base storage slot where this array's data is stored.

@@ -3,7 +3,7 @@
 //!
 //! A hashed slot is traced through the derivations the storage types recorded while the step ran
 //! ([`SlotKeys`]): a mapping value to its key and the mapping's slot, dynamic data to the slot it
-//! hangs off, and a later word of a struct or array to the recorded slot it starts at.
+//! hangs off, and a later word of a value to the recorded slot it starts at.
 
 use std::{collections::BTreeSet, fmt};
 
@@ -11,8 +11,10 @@ use alloy_primitives::{Address, U256};
 use invariants_core::{SlotChange, check, ensure};
 use tempo_precompiles::storage::{
     FieldLayout, FromWord, Layout, LayoutCtx, Mapping, Slot, Storable, StorableType, StorageKey,
+    bytes_like::BytesLikeHandler,
     packing::{PackedSlot, create_element_mask, create_packed_element_mask},
     slot_keys::{Derivation, SlotKeys},
+    vec::VecHandler,
 };
 
 use crate::{Check, Checked, TempoHardfork, Verdict};
@@ -47,8 +49,8 @@ pub const CHECKS: &[Check<Diff>] = &[check! {
 pub struct Diff {
     /// Sorted by contract and slot, one per slot.
     writes: Vec<Write>,
-    /// The mapping entries the writes lie under, at any depth.
-    entries: BTreeSet<MappingEntry>,
+    /// The mapping entries and dynamic data words the writes lie under, at any depth.
+    entries: BTreeSet<Entry>,
 }
 
 impl Diff {
@@ -72,6 +74,25 @@ impl Diff {
             .chunk_by(|a, b| a.change.address == b.change.address)
             .map(|writes| writes[0].change.address)
     }
+
+    /// The write to `address`'s `slot`, `None` if the step left it as it was.
+    fn write(&self, address: Address, slot: U256) -> Option<&Write> {
+        self.writes
+            .binary_search_by_key(&(address, slot), Write::key)
+            .ok()
+            .map(|index| &self.writes[index])
+    }
+
+    /// The entries the step wrote under `address`'s mapping or data at `base_slot`, in order.
+    fn entries(&self, address: Address, base_slot: U256) -> impl Iterator<Item = &Entry> {
+        let bound = |key| Entry {
+            address,
+            base_slot,
+            key,
+            value_slot: key,
+        };
+        self.entries.range(bound(U256::ZERO)..=bound(U256::MAX))
+    }
 }
 
 impl Checked<TempoHardfork> for Diff {
@@ -79,8 +100,8 @@ impl Checked<TempoHardfork> for Diff {
 }
 
 /// A storage handler, such as a contract's field, whose change a [`Diff`] tells: a value's own
-/// change, or the handlers of a mapping's changed entries to walk further. A struct's handler has
-/// a handler per field, so its change is its fields' changes.
+/// change, or the entries of a mapping or vec the step wrote under, to walk further. A struct's
+/// handler has a handler per field, so its change is its fields' changes.
 pub trait Changed {
     type Change;
 
@@ -94,10 +115,7 @@ impl<T: Storable> Changed for Slot<T> {
 
     fn changed(&self, diff: &Diff) -> Self::Change {
         let held = create_packed_element_mask(self.offset().unwrap_or(0), T::BYTES);
-        diff.writes
-            .binary_search_by_key(&(self.address(), self.slot()), Write::key)
-            .ok()
-            .map(|index| &diff.writes[index])
+        diff.write(self.address(), self.slot())
             .filter(|write| !((write.change.before ^ write.change.after) & held).is_zero())
             .map(|write| Change {
                 before: value(write.change.before, self.ctx()),
@@ -111,14 +129,7 @@ impl<K: StorageKey + FromWord, V: StorableType> Changed for Mapping<K, V> {
     type Change = Vec<(K, V::Handler)>;
 
     fn changed(&self, diff: &Diff) -> Self::Change {
-        let bound = |key, value_slot| MappingEntry {
-            address: self.address(),
-            base_slot: self.slot(),
-            key,
-            value_slot,
-        };
-        diff.entries
-            .range(bound(U256::ZERO, U256::ZERO)..=bound(U256::MAX, U256::MAX))
+        diff.entries(self.address(), self.slot())
             .map(|entry| {
                 (
                     K::from_word(entry.key).expect("a hashed key decodes as its type"),
@@ -126,6 +137,35 @@ impl<K: StorageKey + FromWord, V: StorableType> Changed for Mapping<K, V> {
                 )
             })
             .collect()
+    }
+}
+
+/// The length's change, and the index of each element the step wrote under, in order, to walk
+/// further. Packed elements share a slot, so an element listed may have kept its bits.
+impl<T: Storable> Changed for VecHandler<T> {
+    type Change = (Option<Change<U256>>, Vec<usize>);
+
+    fn changed(&self, diff: &Diff) -> Self::Change {
+        let mut indices: Vec<usize> = diff
+            .entries(self.address(), self.len_slot())
+            .flat_map(|entry| Self::indices_at(entry.key.to()))
+            .collect();
+        indices.dedup();
+        let len = Slot::<U256>::new(self.len_slot(), self.address()).changed(diff);
+        (len, indices)
+    }
+}
+
+/// Whether the step changed the value: its slot or, when long, its data.
+impl<T: Storable> Changed for BytesLikeHandler<T> {
+    type Change = bool;
+
+    fn changed(&self, diff: &Diff) -> Self::Change {
+        diff.write(self.address(), self.base_slot()).is_some()
+            || diff
+                .entries(self.address(), self.base_slot())
+                .next()
+                .is_some()
     }
 }
 
@@ -151,34 +191,33 @@ impl Write {
         (self.change.address, self.change.slot)
     }
 
-    /// `change` traced through `keys` to its field, recording the mapping entries it lies under.
+    /// `change` traced through `keys` to its field, recording the entries it lies under.
     fn new(
         change: SlotChange,
         keys: &SlotKeys,
         fields: &[FieldLayout],
-        entries: &mut BTreeSet<MappingEntry>,
+        entries: &mut BTreeSet<Entry>,
     ) -> Self {
-        // Whether the hop last taken was a mapping's.
-        let (mut at, mut mapped) = (change.slot, false);
+        // Whether the hop last taken was a mapping's, and how many words it stepped down.
+        let (mut at, mut mapped, mut offset) = (change.slot, false, U256::ZERO);
         for hops in 0..=MAX_HOPS {
             if let Some(derivation) = keys.get(&at) {
-                (at, mapped) = match derivation {
-                    Derivation::Mapping { base, key } => {
-                        entries.insert(MappingEntry {
-                            address: change.address,
-                            base_slot: base,
-                            key,
-                            value_slot: at,
-                        });
-                        (base, true)
-                    }
-                    Derivation::Dynamic { base } => (base, false),
+                let (base, key, by_key) = match derivation {
+                    Derivation::Mapping { base, key } => (base, key, true),
+                    Derivation::Dynamic { base } => (base, offset, false),
                 };
+                entries.insert(Entry {
+                    address: change.address,
+                    base_slot: base,
+                    key,
+                    value_slot: at,
+                });
+                (at, mapped, offset) = (base, by_key, U256::ZERO);
                 continue;
             }
             if fields.iter().any(|field| {
                 at.checked_sub(field.slot)
-                    .is_some_and(|word| word < U256::from(field.layout.slots()))
+                    .is_some_and(|offset| offset < U256::from(field.layout.slots()))
             }) {
                 let held = match (hops, mapped) {
                     // A field's own slot.
@@ -212,7 +251,7 @@ impl Write {
             let Some(base) = keys.last_below(&at).filter(|base| at - base <= MAX_WORDS) else {
                 break;
             };
-            (at, mapped) = (base, false);
+            (at, mapped, offset) = (base, false, at - base);
         }
         Self {
             change,
@@ -227,9 +266,11 @@ impl fmt::Display for Write {
     }
 }
 
-/// A key of the mapping at `base_slot` that a step wrote under, whose value starts at `value_slot`.
+/// What a step wrote through a slot hashed from `base_slot`, a field or a value within one:
+/// - a mapping's entry: `key` is the mapping key, and `value_slot` where its value starts.
+/// - a dynamic value's data word: `key` is the word's index, and `value_slot` where data starts.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct MappingEntry {
+struct Entry {
     address: Address,
     base_slot: U256,
     key: U256,
@@ -260,7 +301,7 @@ mod tests {
 
     use tempo_precompiles::{
         stablecoin_dex::StablecoinDEX, storage::slot_keys, tip_fee_manager::TipFeeManager,
-        tip20::TIP20Token,
+        tip20::TIP20Token, validator_config_v2::ValidatorConfigV2,
     };
     use tempo_primitives::test_utils::{actors, salts, tokens};
 
@@ -290,6 +331,7 @@ mod tests {
             TipFeeManager::new(),
             StablecoinDEX::new(),
         );
+        let active_indices = ValidatorConfigV2::new().active_indices;
         let tick = -5i16;
         let keys = RefCell::default();
         let (balance, allowance, validator, liquidity, dex_balance, book_key_slot) =
@@ -303,7 +345,12 @@ mod tests {
                     dex.book_keys[300].slot(),
                 )
             });
+        slot_keys::record(&keys, || active_indices.data_slot());
+        let logo_data = slot_keys::record(&keys, || {
+            VecHandler::<u8>::new(token.logo_uri.base_slot(), token_address).data_slot()
+        });
         let keys = keys.into_inner();
+        let element = &active_indices[6];
         let beyond = change(dex.address(), book_key_slot + MAX_WORDS, 0, 1);
         let book = &dex.books[book_key];
         let (tail, best_bid) = (&book.bids[tick].links.tail, &book.best_bid_tick);
@@ -346,6 +393,13 @@ mod tests {
                 change(dex.address(), dex_balance, 4, 0),
                 change(dex.address(), book_key_slot, 0, 1),
                 beyond,
+                change(active_indices.address(), active_indices.len_slot(), 0, 7),
+                SlotChange {
+                    after: packed(element.offset(), 9),
+                    ..change(active_indices.address(), element.slot(), 0, 0)
+                },
+                change(token_address, token.name.base_slot(), 0, 6),
+                change(token_address, logo_data + U256::ONE, 0, 1),
             ],
             &keys,
         );
@@ -353,6 +407,7 @@ mod tests {
             diff.contracts().collect::<Vec<_>>(),
             [
                 token_address,
+                active_indices.address(),
                 dex.address(),
                 manager.validator_tokens.address()
             ]
@@ -456,6 +511,31 @@ mod tests {
                     after: 0
                 }
             )]
+        );
+
+        assert_eq!(dex.book_keys.changed(&diff), (None, vec![300]));
+        // Index 6 shares its slot with 4, 5 and 7.
+        assert_eq!(
+            active_indices.changed(&diff),
+            (
+                Some(Change {
+                    before: U256::ZERO,
+                    after: U256::from(7)
+                }),
+                vec![4, 5, 6, 7]
+            )
+        );
+        assert_eq!(
+            element.changed(&diff),
+            Some(Change {
+                before: 0,
+                after: 9
+            })
+        );
+        assert_eq!(active_indices[5].changed(&diff), None);
+        assert_eq!(
+            [&token.name, &token.logo_uri, &token.symbol].map(|text| text.changed(&diff)),
+            [true, true, false]
         );
     }
 }
