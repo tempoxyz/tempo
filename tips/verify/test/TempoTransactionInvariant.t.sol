@@ -1395,11 +1395,14 @@ contract TempoTransactionInvariantTest is InvariantChecker {
     }
 
     /// @notice Handler: Attempt CREATE with oversized initcode (invalid - C8)
-    /// @dev C8: Initcode must not exceed max_initcode_size (EIP-3860: 49152 bytes)
+    /// @dev C8: Initcode is capped at 48 KiB before T17 and 512 KiB from T17.
     function handler_createOversized(uint256 actorSeed, uint256 nonceKeySeed) external {
         CreateContext memory ctx = _setupCreateContext(actorSeed, nonceKeySeed);
 
-        bytes memory initcode = InitcodeHelper.largeInitcode(50_000);
+        // Byte-by-byte RLP encoding of the 512 KiB fixture exceeds the test harness gas cap.
+        vm.pauseGasMetering();
+        uint256 maxInitcodeSize = _isTempoForkOrLater(17) ? 512 * 1024 : 48 * 1024;
+        bytes memory initcode = new bytes(maxInitcodeSize + 1);
 
         bytes memory signedTx = TxBuilder.buildTempoCreateWithGas(
             vmRlp,
@@ -1410,6 +1413,7 @@ contract TempoTransactionInvariantTest is InvariantChecker {
             5_000_000,
             actorKeys[ctx.senderIdx]
         );
+        vm.resumeGasMetering();
 
         vm.coinbase(validator);
         ghost_createOversizedAttempted++;
@@ -1422,6 +1426,22 @@ contract TempoTransactionInvariantTest is InvariantChecker {
             _recordCreateRejectedSize();
             ghost_totalTxReverted++;
         }
+    }
+
+    /// @notice Replay the oversized CREATE counterexample without consuming either nonce.
+    function test_createOversizedPreservesNonces() public {
+        address sender = actors[0];
+        uint64 protocolNonce = vm.getNonce(sender);
+        uint64 nonce2d = nonce.getNonce(sender, 1);
+
+        this.handler_createOversized(0, 0);
+
+        assertEq(ghost_createOversizedAttempted, 1, "C8: Oversized CREATE not attempted");
+        assertEq(ghost_createRejectedSize, 1, "C8: Oversized CREATE not rejected");
+        assertEq(ghost_createOversizedAllowed, 0, "C8: Oversized initcode unexpectedly allowed");
+        assertEq(vm.getNonce(sender), protocolNonce, "C8: Protocol nonce changed");
+        assertEq(nonce.getNonce(sender, 1), nonce2d, "C8: 2D nonce changed");
+        invariant_tempoTransaction();
     }
 
     /// @notice Handler: Track gas for CREATE with different initcode sizes (C9)

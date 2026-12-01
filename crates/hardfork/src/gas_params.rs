@@ -58,6 +58,11 @@ pub fn configure_version(
         }
     }
 
+    if spec.is_t17() {
+        version.max_code_size = spec.max_code_size();
+        version.max_initcode_size = spec.max_initcode_size();
+    }
+
     version
 }
 
@@ -149,6 +154,16 @@ fn apply_amsterdam(version: &mut Version) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test_case::test_case(TempoHardfork::T17, false => (256 * 1024, 512 * 1024))]
+    #[test_case::test_case(TempoHardfork::T16, false => (24 * 1024, 48 * 1024))]
+    #[test_case::test_case(TempoHardfork::T16, true => (24 * 1024, 48 * 1024))]
+    fn contract_size_limit(spec: TempoHardfork, gas_split: bool) -> (usize, usize) {
+        let configured = version(SpecId::OSAKA, spec, gas_split);
+        assert_eq!(configured.max_code_size, spec.max_code_size());
+        assert_eq!(configured.max_initcode_size, spec.max_initcode_size());
+        (configured.max_code_size, configured.max_initcode_size)
+    }
 
     #[test]
     fn tip1016_preserves_t7_sstore_prices() {
