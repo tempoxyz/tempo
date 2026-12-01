@@ -1,7 +1,7 @@
 //! Which models a step could have changed, read and checked through a runner's [`Reader`].
 
 use alloy_primitives::{Address, Log};
-use invariants_core::{Effects, Probe};
+use invariants_core::Probe;
 
 use crate::{
     Checked, Observe, Ran, StepChecked, TempoHardfork, Views, dex, fee_amm, storage::Diff, tip20,
@@ -15,9 +15,8 @@ pub struct Scope<'a> {
     pub holders: &'a [Address],
     /// The block's fee recipient.
     pub beneficiary: Address,
-    /// What the step did, `None` for a state checked on its own.
-    pub effects: Option<&'a Effects<Ran>>,
-    /// What the step wrote to the protocol contracts, `None` for a state checked on its own.
+    /// What the step did and wrote to the protocol contracts, `None` for a state checked on its
+    /// own.
     pub diff: Option<&'a Diff>,
     /// Whether to check the contract at an address.
     pub selected: &'a dyn Fn(&Address) -> bool,
@@ -26,7 +25,7 @@ pub struct Scope<'a> {
 impl Scope<'_> {
     /// The step's logs, none for a state checked on its own.
     pub fn logs(&self) -> &[Log] {
-        self.effects.map_or(&[], |effects| &effects.logs)
+        self.diff.map_or(&[], |diff| &diff.logs)
     }
 }
 

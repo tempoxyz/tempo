@@ -301,7 +301,6 @@ pub(crate) fn check<E: Engine>(
                 tokens: &tokens,
                 holders: &all_holders,
                 beneficiary: env.block.beneficiary,
-                effects: effects.as_deref(),
                 diff: diff.as_ref(),
                 selected: &runs,
             },

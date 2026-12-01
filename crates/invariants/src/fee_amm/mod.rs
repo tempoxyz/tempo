@@ -468,7 +468,6 @@ mod tests {
             tokens: &[A, B],
             holders: &[],
             beneficiary: Address::ZERO,
-            effects: diff.as_deref(),
             diff: diff.as_ref(),
             selected: &|_| true,
         };

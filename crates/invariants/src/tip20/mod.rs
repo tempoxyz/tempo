@@ -29,8 +29,8 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             reader.check::<Ledger>(token, token, VIEW);
         }
         let queries = scope
-            .effects
-            .map(|effects| roles::queries(effects, token))
+            .diff
+            .map(|diff| roles::queries(diff, token))
             .unwrap_or_default();
         if !queries.is_empty() {
             let at = roles::At {
