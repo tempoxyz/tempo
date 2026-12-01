@@ -385,12 +385,14 @@ jobs:
           # recipe, so hash only the bootstrap inputs main tracks.
           docker buildx bake -f zones/docker/docker-bake.hcl --print \
             tempo-zone-prover-eif-builder | jq -cS . > "$RUNNER_TEMP/eif-toolchain-recipe.json"
-          recipe_sha=$( {
-            cat zones/docker/Dockerfile.prover-eif-builder
-            git ls-files -z -- zones/docker/Dockerfile.nitro-enclaves-bootstrap zones/docker/nitro |
-              xargs -0 -r cat
-            cat "$RUNNER_TEMP/eif-toolchain-recipe.json"
-          } | sha256sum | cut -d' ' -f1)
+          # git ls-files -s records each tracked input's path and blob hash; each write is its own
+          # command so a failure stops the step instead of shortening the key.
+          inputs="$RUNNER_TEMP/eif-toolchain-inputs"
+          cat zones/docker/Dockerfile.prover-eif-builder > "$inputs"
+          git ls-files -s -- zones/docker/Dockerfile.nitro-enclaves-bootstrap \
+            zones/docker/Dockerfile.nitro-enclaves-bootstrap.dockerignore zones/docker/nitro >> "$inputs"
+          cat "$RUNNER_TEMP/eif-toolchain-recipe.json" >> "$inputs"
+          recipe_sha=$(sha256sum "$inputs" | cut -d' ' -f1)
           image_ref="$TOOLCHAIN_REPOSITORY:inputs-$recipe_sha"
           digest=$(docker buildx imagetools inspect "$image_ref" \
             --format '{{.Manifest.Digest}}' 2>/dev/null || true)
@@ -769,9 +771,12 @@ jobs:
             exit 0
           fi
           # Include every bootstrap input and the CLI recipe in the cache identity.
-          key=$(cat zones/docker/Dockerfile.prover-eif-builder zones/docker/docker-bake.hcl \
-            zones/docker/Dockerfile.nitro-enclaves-bootstrap zones/docker/nitro/kernel.patch \
-            zones/docker/nitro/zones-hardening-x86_64.config | sha256sum | cut -d' ' -f1)
+          inputs="$RUNNER_TEMP/eif-builder-inputs"
+          cat zones/docker/Dockerfile.prover-eif-builder zones/docker/docker-bake.hcl > "$inputs"
+          git ls-files -s --error-unmatch -- zones/docker/Dockerfile.nitro-enclaves-bootstrap \
+            zones/docker/Dockerfile.nitro-enclaves-bootstrap.dockerignore \
+            zones/docker/nitro/kernel.patch zones/docker/nitro/zones-hardening-x86_64.config >> "$inputs"
+          key=$(sha256sum "$inputs" | cut -d' ' -f1)
           ref="$REGISTRY/tempo-zone-prover-eif-builder:inputs-$key"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
           if [[ "$REFRESH_BUILDER" != 'true' ]] && docker pull --platform linux/amd64 "$ref"; then
