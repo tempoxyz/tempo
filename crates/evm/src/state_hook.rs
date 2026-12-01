@@ -7,11 +7,14 @@ use reth_evm::cached::AccountInfo;
 
 /// Maximum number of per-transaction state updates coalesced before flushing to the
 /// underlying sparse-trie state-root hook.
-const COALESCE_MAX_TXS: usize = 16;
+const COALESCE_MAX_TXS: usize = 64;
 
 /// Maximum number of distinct dirty storage slots buffered before flushing so the
 /// sparse-trie pipeline stays fed early on heavy transactions.
-const COALESCE_MAX_STORAGE_SLOTS: usize = 128;
+const COALESCE_MAX_STORAGE_SLOTS: usize = 512;
+
+/// Maximum number of cleared storage maps kept in the reuse pool across flushes.
+const MAX_POOLED_STORAGE_MAPS: usize = 16;
 
 struct CoalescedAccount {
     original: Option<AccountInfo>,
@@ -32,6 +35,7 @@ struct CoalescedAccount {
 /// before the inner hook drops and emits its end-of-block marker.
 pub(crate) struct CoalescingStateHook<THook: FnMut(StateUpdate)> {
     pending: AddressMap<CoalescedAccount>,
+    storage_pool: Vec<HashMap<U256, StorageSlot>>,
     pending_txs: usize,
     pending_slots: usize,
     // Declared last so `CoalescingStateHook::drop` flushes before `inner` drops.
@@ -43,6 +47,7 @@ impl<THook: FnMut(StateUpdate)> CoalescingStateHook<THook> {
     pub(crate) fn new(inner: THook) -> Self {
         Self {
             pending: AddressMap::default(),
+            storage_pool: Vec::with_capacity(4),
             pending_txs: 0,
             pending_slots: 0,
             inner,
@@ -65,18 +70,21 @@ impl<THook: FnMut(StateUpdate)> CoalescingStateHook<THook> {
             self.pending_slots = 0;
             return;
         }
-        let accounts = self
-            .pending
-            .drain()
-            .map(|(address, acc)| AccountUpdate {
+        let mut accounts = Vec::with_capacity(self.pending.len());
+        for (address, mut acc) in self.pending.drain() {
+            let storage = acc.storage.drain().collect();
+            if self.storage_pool.len() < MAX_POOLED_STORAGE_MAPS {
+                self.storage_pool.push(acc.storage);
+            }
+            accounts.push(AccountUpdate {
                 address,
                 original: acc.original,
                 current: acc.current,
                 created: false,
                 wiped: false,
-                storage: acc.storage.into_iter().collect(),
-            })
-            .collect();
+                storage,
+            });
+        }
         self.pending_txs = 0;
         self.pending_slots = 0;
         (self.inner)(StateUpdate { accounts });
@@ -102,10 +110,8 @@ impl<THook: FnMut(StateUpdate)> CoalescingStateHook<THook> {
         for account in state.accounts {
             match self.pending.entry(account.address) {
                 Entry::Vacant(entry) => {
-                    let mut storage = HashMap::with_capacity_and_hasher(
-                        account.storage.len(),
-                        Default::default(),
-                    );
+                    let mut storage = self.storage_pool.pop().unwrap_or_default();
+                    storage.reserve(account.storage.len());
                     for (key, slot) in account.storage {
                         storage.insert(key, slot);
                     }
@@ -234,7 +240,8 @@ mod tests {
         }
 
         let emitted = updates.lock().unwrap().clone();
-        assert_eq!(emitted.len(), 10);
+        // 150 txs with COALESCE_MAX_TXS = 64 -> flushes at 64, 128, and remaining 22 on drop.
+        assert_eq!(emitted.len(), 3);
         let last_hot = emitted
             .last()
             .unwrap()
@@ -329,10 +336,58 @@ mod tests {
         let mut hook = CoalescingStateHook::new(move |u: StateUpdate| {
             u_clone.lock().unwrap().push(u);
         });
-        hook.on_state(make_update(0, 80));
+        hook.on_state(make_update(0, 300));
         assert_eq!(updates.lock().unwrap().len(), 0);
-        hook.on_state(make_update(80, 48));
+        hook.on_state(make_update(300, 212));
         assert_eq!(updates.lock().unwrap().len(), 1);
-        assert_eq!(updates.lock().unwrap()[0].accounts[0].storage.len(), 128);
+        assert_eq!(updates.lock().unwrap()[0].accounts[0].storage.len(), 512);
+    }
+
+    #[test]
+    fn reuses_pooled_storage_maps_across_flushes_without_leaking_stale_slots() {
+        let addr = Address::repeat_byte(0x44);
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let u_clone = updates.clone();
+        let mut hook = CoalescingStateHook::new(move |u: StateUpdate| {
+            u_clone.lock().unwrap().push(u);
+        });
+
+        hook.on_state(StateUpdate {
+            accounts: vec![AccountUpdate {
+                address: addr,
+                original: Some(acct(0)),
+                current: Some(acct(1)),
+                created: false,
+                wiped: false,
+                storage: vec![(
+                    U256::from(1),
+                    StorageSlot::new_changed(U256::ZERO, U256::from(10)),
+                )],
+            }],
+        });
+        hook.flush();
+        assert_eq!(hook.storage_pool.len(), 1);
+
+        hook.on_state(StateUpdate {
+            accounts: vec![AccountUpdate {
+                address: addr,
+                original: Some(acct(1)),
+                current: Some(acct(2)),
+                created: false,
+                wiped: false,
+                storage: vec![(
+                    U256::from(2),
+                    StorageSlot::new_changed(U256::ZERO, U256::from(20)),
+                )],
+            }],
+        });
+        hook.flush();
+
+        let emitted = updates.lock().unwrap();
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0].accounts[0].storage.len(), 1);
+        assert_eq!(emitted[0].accounts[0].storage[0].0, U256::from(1));
+        assert_eq!(emitted[1].accounts[0].storage.len(), 1);
+        assert_eq!(emitted[1].accounts[0].storage[0].0, U256::from(2));
     }
 }
