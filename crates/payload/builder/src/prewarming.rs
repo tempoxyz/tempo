@@ -308,7 +308,7 @@ impl BestTransactionsPrewarming {
     ) where
         Provider: StateProviderFactory + Clone + 'static,
     {
-        let _ = worker_guard.with_evm(|evm| {
+        let _: Option<()> = worker_guard.with_evm(|evm| {
             if prewarm.is_stopped() {
                 return None;
             }
