@@ -22,10 +22,107 @@ use tempo_precompiles::{
 };
 use tempo_primitives::account::encode_config_commitment;
 
+/// Returns `true` if `address` is a stateful Tempo precompile whose storage accesses are
+/// completely captured by [`StorageAction`]s and safe for parallel [`StorageActionReplay`].
+#[inline]
+pub(crate) fn is_replayable_tempo_precompile(address: Address, spec: TempoHardfork) -> bool {
+    use tempo_contracts::precompiles::{
+        ADDRESS_REGISTRY_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, STABLECOIN_DEX_ADDRESS,
+        STORAGE_CREDITS_ADDRESS, TIP_FEE_MANAGER_ADDRESS, TIP20_CHANNEL_RESERVE_ADDRESS,
+        TIP403_REGISTRY_ADDRESS,
+    };
+    use tempo_primitives::TempoAddressExt as _;
+    address.is_tip20()
+        || (address.is_precompile(spec)
+            && matches!(
+                address,
+                TIP20_CHANNEL_RESERVE_ADDRESS
+                    | STABLECOIN_DEX_ADDRESS
+                    | TIP_FEE_MANAGER_ADDRESS
+                    | TIP403_REGISTRY_ADDRESS
+                    | ADDRESS_REGISTRY_ADDRESS
+                    | STORAGE_CREDITS_ADDRESS
+                    | RECEIVE_POLICY_GUARD_ADDRESS
+            ))
+}
+
+/// Returns `true` if `tx` is an AA transaction with a 2D or expiring nonce whose calls target
+/// only replayable Tempo precompiles and carry no EIP-7702 or inline key authorizations.
+///
+/// Covers TIP-20 transfers/mints/approvals, native TIP-20 Channel Reserve (`MPP`) opens/settles,
+/// StablecoinDEX, FeeManager, and TIP-403 calls.
+pub fn is_parallel_precompile_candidate(
+    tx: &tempo_primitives::TempoTxEnvelope,
+    spec: TempoHardfork,
+) -> bool {
+    let Some(aa) = tx.as_aa() else {
+        return false;
+    };
+    let inner = aa.tx();
+    if inner.nonce_key.is_zero()
+        || !inner.tempo_authorization_list.is_empty()
+        || inner.key_authorization.is_some()
+        || inner.calls.is_empty()
+    {
+        return false;
+    }
+    inner.calls.iter().all(|call| {
+        matches!(
+            call.to,
+            alloy_primitives::TxKind::Call(to) if is_replayable_tempo_precompile(to, spec)
+        )
+    })
+}
+
 impl TempoBlockExecutor<'_> {
     /// Commits a precomputed transaction by replaying recorded storage actions.
     ///
     /// `result_closure` observes the synthesized result before the replayed state is committed.
+    /// Commits a precomputed transaction by replaying recorded storage actions and returns its
+    /// [`reth_evm::GasOutput`].
+    #[cfg(feature = "engine")]
+    pub(crate) fn execute_recovered_with_actions_gas(
+        &mut self,
+        original: &tempo_primitives::TempoTxEnvelope,
+        replay: StorageActionReplay,
+    ) -> Result<reth_evm::GasOutput, BlockExecutionError> {
+        let StorageActionReplay {
+            result,
+            accounts,
+            actions,
+            expiring_nonce,
+        } = replay;
+        self.replay_state.reset_tx_changes();
+        let is_system_tx = self.validate_tx_pre_execution(original)?;
+        let state = self
+            .replay_actions(&accounts, actions, expiring_nonce)
+            .inspect_err(|_| self.replay_state.reset_tx_changes())?;
+        let cfg = self.evm().version();
+        let block_gas_used = if cfg.feature(evm2::EvmFeatures::EIP8037) {
+            result.execution_gas_spent()
+        } else {
+            result.tx_gas_used()
+        };
+        let is_payment = self.is_payment(original);
+        self.validate_tx(
+            *original.tx_hash(),
+            is_system_tx,
+            is_payment,
+            block_gas_used,
+        )
+        .inspect_err(|_| self.replay_state.reset_tx_changes())?;
+        let tx_result = TempoTxResult::new_precomputed(
+            original,
+            result,
+            state,
+            is_system_tx,
+            is_payment,
+            block_gas_used,
+        );
+        self.commit_transaction(tx_result)
+            .inspect_err(|_| self.replay_state.reset_tx_changes())
+    }
+
     pub fn execute_transaction_with_actions(
         &mut self,
         tx: impl ExecutorTx<Self>,
@@ -414,7 +511,7 @@ pub struct AccountRead {
 
 impl AccountRead {
     /// Reads `info`, where `None` is an absent account.
-    fn new(
+    pub(crate) fn new(
         address: Address,
         info: Option<&AccountInfo>,
         spec: TempoHardfork,
@@ -1184,5 +1281,73 @@ mod tests {
         assert_eq!(change.original, U256::from(11));
         assert_eq!(change.current, U256::from(14));
         assert!(change.written);
+    }
+
+    #[test_case::test_case(tempo_contracts::precompiles::PATH_USD_ADDRESS, true ; "tip20")]
+    #[test_case::test_case(tempo_contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS, true ; "mpp_channel_reserve")]
+    #[test_case::test_case(tempo_contracts::precompiles::STABLECOIN_DEX_ADDRESS, true ; "stablecoin_dex")]
+    #[test_case::test_case(tempo_contracts::precompiles::NONCE_PRECOMPILE_ADDRESS, false ; "nonce_precompile_excluded")]
+    #[test_case::test_case(Address::repeat_byte(0x99), false ; "arbitrary_evm_contract_excluded")]
+    fn parallel_precompile_candidate_classification(target: Address, expected: bool) {
+        let tx = TempoTxEnvelope::AA(tempo_primitives::AASigned::new_unhashed(
+            tempo_primitives::TempoTransaction {
+                chain_id: 1,
+                nonce_key: tempo_primitives::transaction::TEMPO_EXPIRING_NONCE_KEY,
+                gas_limit: 300_000,
+                calls: vec![tempo_primitives::transaction::Call {
+                    to: TxKind::Call(target),
+                    value: U256::ZERO,
+                    input: alloy_primitives::Bytes::new(),
+                }],
+                ..Default::default()
+            },
+            tempo_primitives::transaction::TempoSignature::Primitive(
+                tempo_primitives::transaction::PrimitiveSignature::Secp256k1(
+                    Signature::test_signature(),
+                ),
+            ),
+        ));
+        assert_eq!(
+            is_parallel_precompile_candidate(&tx, TempoHardfork::T15),
+            expected
+        );
+    }
+
+    #[test]
+    fn parallel_precompile_candidate_rejects_protocol_nonce_and_create() {
+        let make_tx = |nonce_key: U256, to: TxKind| {
+            TempoTxEnvelope::AA(tempo_primitives::AASigned::new_unhashed(
+                tempo_primitives::TempoTransaction {
+                    chain_id: 1,
+                    nonce_key,
+                    gas_limit: 300_000,
+                    calls: vec![tempo_primitives::transaction::Call {
+                        to,
+                        value: U256::ZERO,
+                        input: alloy_primitives::Bytes::new(),
+                    }],
+                    ..Default::default()
+                },
+                tempo_primitives::transaction::TempoSignature::Primitive(
+                    tempo_primitives::transaction::PrimitiveSignature::Secp256k1(
+                        Signature::test_signature(),
+                    ),
+                ),
+            ))
+        };
+        assert!(!is_parallel_precompile_candidate(
+            &make_tx(
+                U256::ZERO,
+                TxKind::Call(tempo_contracts::precompiles::PATH_USD_ADDRESS)
+            ),
+            TempoHardfork::T15,
+        ));
+        assert!(!is_parallel_precompile_candidate(
+            &make_tx(
+                tempo_primitives::transaction::TEMPO_EXPIRING_NONCE_KEY,
+                TxKind::Create
+            ),
+            TempoHardfork::T15,
+        ));
     }
 }

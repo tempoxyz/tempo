@@ -288,6 +288,33 @@ impl From<Recovered<TempoTxEnvelope>> for TempoEvmTx {
     }
 }
 
+#[cfg(feature = "engine")]
+/// Handle to a single transaction slot in a block's shared prewarm replay table.
+#[derive(Clone)]
+pub(crate) struct ParallelReplayHandle {
+    pub(crate) table: Arc<crate::engine::PrewarmReplayTable>,
+    pub(crate) index: usize,
+}
+
+#[cfg(feature = "engine")]
+impl core::fmt::Debug for ParallelReplayHandle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ParallelReplayHandle")
+            .field("index", &self.index)
+            .finish()
+    }
+}
+
+#[cfg(feature = "engine")]
+impl PartialEq for ParallelReplayHandle {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+#[cfg(feature = "engine")]
+impl Eq for ParallelReplayHandle {}
+
 /// Cached EVM2 transaction plus the identity of the signed transaction it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TempoTxEnv {
@@ -296,6 +323,8 @@ pub struct TempoTxEnv {
     tx_hash: B256,
     unique_tx_identifier: B256,
     fee_payer_override: Option<Address>,
+    #[cfg(feature = "engine")]
+    parallel_replay: Option<ParallelReplayHandle>,
 }
 
 impl TempoTxEnv {
@@ -341,6 +370,8 @@ impl TempoTxEnv {
                     tx_hash: *envelope.tx_hash(),
                     unique_tx_identifier: envelope.unique_tx_identifier(signer),
                     fee_payer_override: None,
+                    #[cfg(feature = "engine")]
+                    parallel_replay: None,
                 });
             }
         };
@@ -440,6 +471,24 @@ impl TempoTxEnv {
         if let TempoEvmTx::AA(transaction) = &mut self.evm_tx {
             transaction.set_expiring_nonce_idx(index);
         }
+    }
+
+    #[cfg(feature = "engine")]
+    /// Attaches a handle to the asynchronous speculative replay slot for this transaction.
+    pub(crate) fn set_parallel_replay_handle(&mut self, handle: ParallelReplayHandle) {
+        self.parallel_replay = Some(handle);
+    }
+
+    #[cfg(feature = "engine")]
+    /// Takes the asynchronous speculative replay handle for this transaction, if any.
+    pub(crate) fn take_parallel_replay_handle(&mut self) -> Option<ParallelReplayHandle> {
+        self.parallel_replay.take()
+    }
+
+    #[cfg(feature = "engine")]
+    /// Returns a reference to the shared prewarm replay handle for this transaction, if any.
+    pub(crate) fn parallel_replay_handle(&self) -> Option<&ParallelReplayHandle> {
+        self.parallel_replay.as_ref()
     }
 }
 
@@ -551,6 +600,8 @@ impl From<Recovered<TempoTxEnvelope>> for TempoTxEnv {
             tx_hash,
             unique_tx_identifier,
             fee_payer_override: None,
+            #[cfg(feature = "engine")]
+            parallel_replay: None,
         }
     }
 }

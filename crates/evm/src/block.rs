@@ -985,6 +985,22 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         f: impl FnOnce(&TxResult<TempoEvmTypes>, TxStateChanges<'_>) -> CommitChanges,
     ) -> Result<Option<GasOutput>, BlockExecutionError> {
         let (mut tx_env, recovered) = tx.into_parts();
+        #[cfg(feature = "engine")]
+        if let Some(handle) = tx_env.inner_mut().take_parallel_replay_handle()
+            && self.evm().state().bal_builder().is_none()
+            && let Some(replay) = handle.table.try_take(handle.index)
+        {
+            match self.execute_recovered_with_actions_gas(recovered.tx(), replay) {
+                Ok(gas_output) => return Ok(Some(gas_output)),
+                Err(err)
+                    if crate::StorageActionReplayError::from_block_execution_error(&err)
+                        .is_some() =>
+                {
+                    // Conflict or replayable precondition changed: fall through to serial execution.
+                }
+                Err(err) => return Err(err),
+            }
+        }
         // Remove any prewarming-specific context that was added to the tx env.
         tx_env.inner_mut().set_expiring_nonce_idx(None);
         let original = recovered.tx();

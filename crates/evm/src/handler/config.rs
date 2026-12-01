@@ -110,6 +110,10 @@ pub struct TempoEvmExt {
     pub resolved_fee_token: Option<ResolvedFeeToken>,
     /// Access-key expiry resolved for the most recently handled transaction.
     pub key_expiry: Option<u64>,
+    /// When true (Reth `PrewarmCacheTask` workers with `--validator.parallel`), AA execution
+    /// records [`crate::TxReplay`] entries into the transaction's shared prewarm replay table.
+    #[cfg(feature = "engine")]
+    pub record_prewarm_replay: bool,
 }
 
 impl Default for TempoEvmExt {
@@ -131,6 +135,8 @@ impl TempoEvmExt {
             skip_liquidity_check: false,
             resolved_fee_token: None,
             key_expiry: None,
+            #[cfg(feature = "engine")]
+            record_prewarm_replay: false,
         }
     }
 }
@@ -366,14 +372,26 @@ impl TempoHandlerHooks {
         }
         let balance =
             host.get_token_balance(fee_token, fee_payer, spec, StorageActions::disabled())?;
-        if host.feature(EvmFeatures::FEE_CHARGE) && balance < max_fee {
-            return Err(TempoInvalidTransaction::from(
-                FeePaymentError::InsufficientFeeTokenBalance {
-                    fee: max_fee,
-                    balance,
-                },
-            )
-            .into());
+        if host.feature(EvmFeatures::FEE_CHARGE) {
+            if balance < max_fee {
+                return Err(TempoInvalidTransaction::from(
+                    FeePaymentError::InsufficientFeeTokenBalance {
+                        fee: max_fee,
+                        balance,
+                    },
+                )
+                .into());
+            }
+            if max_fee > collected && host.ext().actions.is_enabled() {
+                let slot = tempo_precompiles::tip20::TIP20Token::from_address_unchecked(fee_token)
+                    .balances[fee_payer]
+                    .slot();
+                host.ext().actions.record(
+                    tempo_precompiles::storage::StorageAction::FeeTokenBalanceCheck(
+                        fee_token, slot, balance, max_fee, true,
+                    ),
+                );
+            }
         }
 
         Ok(TempoFeeContext {
