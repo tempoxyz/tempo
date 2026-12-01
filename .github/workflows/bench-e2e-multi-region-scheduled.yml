@@ -11,14 +11,6 @@ on:
     - cron: "0 2 * * *"
   workflow_dispatch:
     inputs:
-      cloud:
-        description: Cloud provider used for disposable benchmark infrastructure.
-        type: choice
-        required: true
-        default: gcp
-        options:
-          - aws
-          - gcp
       force:
         description: Force a run when Tempo main has not changed.
         type: boolean
@@ -45,7 +37,7 @@ on:
         required: true
         default: "10"
       regions:
-        description: Comma-separated cloud regions. Empty uses the selected cloud's defaults.
+        description: Comma-separated GCP regions. Empty uses the default regions.
         type: string
         required: false
         default: ""
@@ -88,7 +80,7 @@ jobs:
       should-run: ${{ steps.refs.outputs.should-run }}
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Checkout Tempo main
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -153,14 +145,13 @@ jobs:
     needs: resolve-refs
     if: needs.resolve-refs.outputs.should-run == 'true'
     name: bench-e2e-multi-region-scheduled
-    uses: ./.github/workflows/bench-e2e-multi-region.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    uses: $/.github/workflows/bench-e2e-multi-region.yml
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
     with:
-      cloud: ${{ inputs.cloud || 'gcp' }}
       baseline: ${{ needs.resolve-refs.outputs.baseline-ref }}
       baseline-name: ${{ needs.resolve-refs.outputs.baseline-name }}
       feature: ${{ needs.resolve-refs.outputs.feature-ref }}
@@ -203,7 +194,7 @@ jobs:
       contents: read
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Write successful Tempo main ref
         env:
@@ -232,7 +223,7 @@ jobs:
       id-token: write
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Alert reth on-call
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
