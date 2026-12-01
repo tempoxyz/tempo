@@ -219,11 +219,20 @@ impl SpeculativeEvmReplay {
         let mut commutative_expected: HashMap<(Address, U256), (U256, U256)> = HashMap::default();
 
         for changes in executed.pending_state.account_changes() {
+            let metadata_unchanged = match (changes.original, changes.current) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.nonce == b.nonce
+                        && a.balance == b.balance
+                        && a.code_hash == b.code_hash
+                        && a.extension == b.extension
+                }
+                _ => false,
+            };
             if changes.created
                 || changes.selfdestructed
                 || changes.storage.wiped
-                || changes.code.is_some()
-                || changes.original != changes.current
+                || !metadata_unchanged
             {
                 return None;
             }
@@ -290,18 +299,11 @@ impl SpeculativeEvmReplay {
                         return None;
                     }
                 }
-                StorageAction::Sinc(_, _, sload_val, delta) => {
-                    if cur.is_zero() && !sload_val.is_zero() {
-                        return None;
-                    }
+                StorageAction::Sinc(_, _, _, delta) => {
                     *cur = cur.checked_add(delta)?;
                 }
-                StorageAction::Sdec(_, _, sload_val, delta) => {
-                    let next = cur.checked_sub(delta)?;
-                    if next.is_zero() && !sload_val.saturating_sub(delta).is_zero() {
-                        return None;
-                    }
-                    *cur = next;
+                StorageAction::Sdec(_, _, _, delta) => {
+                    *cur = cur.checked_sub(delta)?;
                 }
                 StorageAction::FeeAmmSwap(_, _, amount_in) => {
                     let mut pool = Pool::decode_from_slot(*cur);

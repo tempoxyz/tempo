@@ -212,7 +212,7 @@ impl BestTransactionsPrewarming {
 
                 trace!(target: "payload_builder", "Prewarmed transaction");
 
-                if !prewarm.parallel {
+                if !prewarm.parallel || !result.result.status {
                     return None;
                 }
 
@@ -1135,14 +1135,79 @@ mod tests {
         });
     }
 
+    fn test_valid_payment_tx(
+        sender: Address,
+        recipient: Address,
+        gas_limit: u64,
+    ) -> BestTransaction {
+        let mut input = vec![0xa9, 0x05, 0x9c, 0xbb];
+        input.extend_from_slice(&recipient.into_word().0);
+        input.extend_from_slice(B256::with_last_byte(1).as_slice());
+        let tx = TempoTransaction {
+            chain_id: 42431,
+            fee_token: Some(PATH_USD_ADDRESS),
+            gas_limit,
+            calls: vec![Call::new(PATH_USD_ADDRESS, input)],
+            nonce_key: U256::ONE,
+            ..Default::default()
+        };
+        let envelope = TempoTxEnvelope::AA(tx.into_signed(Signature::test_signature().into()));
+        let pooled = TempoPooledTransaction::new(Recovered::new_unchecked(envelope, sender));
+        Arc::new(ValidPoolTransaction {
+            transaction_id: TransactionId::new(0u64.into(), 0),
+            transaction: pooled,
+            propagate: true,
+            timestamp: Instant::now(),
+            origin: TransactionOrigin::External,
+            authority_ids: None,
+        })
+    }
+
+    fn seed_path_usd(evm: &mut TempoEvm<'_>, sender: Address) {
+        StorageCtx::enter_evm_without_tip1060_accounting(evm, || {
+            let mut token = TIP20Token::from_address(PATH_USD_ADDRESS).unwrap();
+            token
+                .initialize(sender, "pathUSD", "pathUSD", "USD", Address::ZERO, sender)
+                .unwrap();
+            token
+                .increment_balance(sender, U256::from(1_000_000))
+                .unwrap();
+        });
+        evm.state_mut().commit_transaction();
+        evm.state_mut().clear_transaction_state();
+        evm.ext().actions.clear();
+    }
+
+    #[test]
+    fn reverted_prewarm_yields_no_replay() {
+        let mut context = prewarming_context(TaskExecutor::test(), true);
+        context.evm_env.block.basefee = U256::ZERO;
+        let pool = WorkerStatefulPool::new(Arc::new(WorkerPool::new(1, "prewarm-revert-test")));
+        pool.init::<PrewarmEvmState>(|_| context.evm_for_ctx());
+        pool.install_fn(|| {
+            let prewarmed = BestTransactionsPrewarming::prewarm_transaction(
+                &pool,
+                context.clone(),
+                test_payment_tx(Address::random(), 500_000),
+                None,
+            );
+            assert!(prewarmed.replay.is_none());
+        });
+    }
+
     #[test]
     fn failed_prewarm_clears_actions_before_same_worker_is_reused() {
         let executor = TaskExecutor::test();
         let mut context = prewarming_context(executor, true);
         context.evm_env.block.basefee = U256::ZERO;
 
+        let sender = Address::random();
         let pool = WorkerStatefulPool::new(Arc::new(WorkerPool::new(1, "prewarm-actions-test")));
-        pool.init::<PrewarmEvmState>(|_| context.evm_for_ctx());
+        pool.init::<PrewarmEvmState>(|_| {
+            let mut evm = context.evm_for_ctx()?;
+            seed_path_usd(&mut evm, sender);
+            Some(evm)
+        });
 
         pool.install_fn(|| {
             let failed_action =
@@ -1159,7 +1224,6 @@ mod tests {
                 },
             );
 
-            let sender = Address::random();
             let failed = BestTransactionsPrewarming::prewarm_transaction(
                 &pool,
                 context.clone(),
@@ -1178,7 +1242,7 @@ mod tests {
             let successful = BestTransactionsPrewarming::prewarm_transaction(
                 &pool,
                 context,
-                test_payment_tx(sender, 500_000),
+                test_valid_payment_tx(sender, Address::repeat_byte(0x32), 500_000),
                 None,
             );
             let replay = successful.replay.expect("successful prewarm replay");
@@ -1195,8 +1259,13 @@ mod tests {
         let mut context = prewarming_context(TaskExecutor::test(), true);
         context.evm_env.block.basefee = U256::ZERO;
 
+        let sender = Address::random();
         let pool = WorkerStatefulPool::new(Arc::new(WorkerPool::new(1, "prewarm-replay-test")));
-        pool.init::<PrewarmEvmState>(|_| context.evm_for_ctx());
+        pool.init::<PrewarmEvmState>(|_| {
+            let mut evm = context.evm_for_ctx()?;
+            seed_path_usd(&mut evm, sender);
+            Some(evm)
+        });
 
         pool.install_fn(|| {
             // Model a transaction whose precompile makes a nested call: none does yet.
@@ -1213,7 +1282,7 @@ mod tests {
                 let prewarmed = BestTransactionsPrewarming::prewarm_transaction(
                     &pool,
                     context.clone(),
-                    test_payment_tx(Address::random(), 500_000),
+                    test_valid_payment_tx(sender, Address::repeat_byte(0x32), 500_000),
                     None,
                 );
                 assert_eq!(prewarmed.replay.is_some(), replayed);
