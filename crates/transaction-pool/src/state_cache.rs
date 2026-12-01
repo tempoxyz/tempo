@@ -6,7 +6,8 @@ use reth_evm::{
     Database,
     cached::{AccountInfo, Bytecode},
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use reth_storage_api::{StateProvider, errors::ProviderResult};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Concurrent cache of raw state reads anchored to a specific tip.
 ///
@@ -30,6 +31,11 @@ pub(crate) struct StateCache {
     account_count: AtomicUsize,
     storage_count: AtomicUsize,
     contract_count: AtomicUsize,
+    /// TIP-20 tokens confirmed for this tip to be valid USD tokens, unpaused, and using
+    /// `ALLOW_ALL_POLICY_ID` so pool admission can skip EVM setup.
+    fast_fee_tokens: DashMap<Address, bool, DefaultHashBuilder>,
+    /// Whether the expiring-nonce ring slot at the tip has been confirmed free/evictable.
+    expiring_nonce_ring_ready: AtomicBool,
 }
 
 impl StateCache {
@@ -42,6 +48,80 @@ impl StateCache {
     const MAX_STORAGE_SLOTS: usize = 1 << 18;
     /// Maximum number of cached contracts.
     const MAX_CONTRACTS: usize = 1 << 12;
+    /// Maximum number of cached fast-path fee-token eligibility entries.
+    const MAX_FAST_FEE_TOKENS: usize = 1024;
+
+    /// Returns whether `token` is confirmed eligible for the zero-EVM fast path at this tip.
+    #[inline]
+    pub(crate) fn is_fast_fee_token(&self, token: &Address) -> bool {
+        self.fast_fee_tokens.get(token).is_some_and(|v| *v)
+    }
+
+    /// Returns whether fast-path eligibility has already been checked for `token` at this tip.
+    #[inline]
+    pub(crate) fn has_fast_fee_token_entry(&self, token: &Address) -> bool {
+        self.fast_fee_tokens.contains_key(token)
+    }
+
+    /// Records whether `token` is eligible for zero-EVM fast validation at this tip.
+    #[inline]
+    pub(crate) fn record_fast_fee_token(&self, token: Address, eligible: bool) {
+        if self.fast_fee_tokens.len() < Self::MAX_FAST_FEE_TOKENS {
+            self.fast_fee_tokens.entry(token).or_insert(eligible);
+        }
+    }
+
+    /// Returns whether the expiring-nonce ring has been confirmed free/evictable at this tip.
+    #[inline]
+    pub(crate) fn is_expiring_nonce_ring_ready(&self) -> bool {
+        self.expiring_nonce_ring_ready.load(Ordering::Relaxed)
+    }
+
+    /// Marks the expiring-nonce ring as confirmed free/evictable for this tip.
+    #[inline]
+    pub(crate) fn mark_expiring_nonce_ring_ready(&self) {
+        self.expiring_nonce_ring_ready
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Reads an account from the shared cache, falling back to `provider` and populating the cache.
+    pub(crate) fn get_account_or_load(
+        &self,
+        address: &Address,
+        provider: &dyn StateProvider,
+    ) -> ProviderResult<Option<AccountInfo>> {
+        if let Some(account) = self.accounts.get(address) {
+            return Ok(account.clone());
+        }
+        let account = provider.basic_account(address)?.map(AccountInfo::from);
+        if self.account_count.load(Ordering::Relaxed) < Self::MAX_ACCOUNTS
+            && self.accounts.insert(*address, account.clone()).is_none()
+        {
+            self.account_count.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(account)
+    }
+
+    /// Reads a storage slot from the shared cache, falling back to `provider` and populating the cache.
+    pub(crate) fn get_storage_or_load(
+        &self,
+        address: Address,
+        slot: U256,
+        provider: &dyn StateProvider,
+    ) -> ProviderResult<U256> {
+        if let Some(value) = self.storage.get(&(address, slot)) {
+            return Ok(*value);
+        }
+        let value = provider
+            .storage(address, slot.into())?
+            .unwrap_or(U256::ZERO);
+        if self.storage_count.load(Ordering::Relaxed) < Self::MAX_STORAGE_SLOTS
+            && self.storage.insert((address, slot), value).is_none()
+        {
+            self.storage_count.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(value)
+    }
 }
 
 /// A [`Database`] adapter that serves reads from a shared [`StateCache`], falling back

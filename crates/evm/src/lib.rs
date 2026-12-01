@@ -108,6 +108,12 @@ impl FeeTokenResolver for TempoEvmConfig {
 }
 
 impl TempoEvmConfig {
+    /// Returns `true` when this config uses the default L1 fee manager and precompiles,
+    /// making zero-EVM transaction pool fast-path validation sound.
+    pub fn supports_fast_pool_validation(&self) -> bool {
+        self.evm_factory.supports_fast_pool_validation()
+    }
+
     /// Creates a Tempo EVM config for `chain_spec`.
     pub fn new(chain_spec: Arc<TempoChainSpec>) -> Self {
         Self {

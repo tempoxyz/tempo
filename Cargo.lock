@@ -15174,6 +15174,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "proptest",
  "proptest-arbitrary-interop",
+ "rayon",
  "reth-chainspec",
  "reth-eth-wire-types",
  "reth-ethereum-primitives",
