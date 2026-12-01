@@ -147,7 +147,8 @@ build_tempo() {
 
   echo "Building $label tempo ($ref) with features: $build_features"
   cd "$src_dir"
-  RUSTFLAGS="-C target-cpu=native -C force-frame-pointers=yes" \
+  # Same CPU flags as the release binaries, so the benchmark measures what ships.
+  RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+aes,+pclmulqdq,+adx -C force-frame-pointers=yes" \
     cargo build --profile profiling --bin tempo --no-default-features --features "$build_features"
   cd -
 }

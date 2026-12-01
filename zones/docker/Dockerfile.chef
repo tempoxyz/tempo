@@ -36,6 +36,11 @@ ARG CACHE_FAMILY=node
 ARG RUST_PROFILE=profiling
 ARG RUST_FEATURES="jemalloc"
 ARG EXTRA_RUSTFLAGS=""
+# CPU flags for the shipped binaries, such as x86-64-v4 for the node family; the prover family
+# leaves them empty. Set CARGO_TARGET with them, so build scripts and proc-macros, which run on
+# the build host, are compiled without them.
+ARG CPU_RUSTFLAGS=""
+ARG CARGO_TARGET=""
 ARG RUST_BINARIES="tempo-zone tempo-zone-xtask"
 
 COPY --from=planner /app/recipe.json recipe.json
@@ -45,6 +50,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked,id=zones-
     --mount=type=cache,target=$SCCACHE_DIR,sharing=locked,id=zones-${TARGETARCH}-${RUST_PROFILE}-${CACHE_FAMILY}-sccache \
     set -eu; set --; \
     for binary in $RUST_BINARIES; do set -- "$@" --bin "$binary"; done; \
-    RUSTFLAGS="-C link-arg=-fuse-ld=mold ${EXTRA_RUSTFLAGS}" \
+    if [ -n "$CARGO_TARGET" ]; then set -- "$@" --target "$CARGO_TARGET"; fi; \
+    RUSTFLAGS="-C link-arg=-fuse-ld=mold ${CPU_RUSTFLAGS} ${EXTRA_RUSTFLAGS}" \
     cargo chef cook --locked --profile ${RUST_PROFILE} --features "${RUST_FEATURES}" --recipe-path recipe.json "$@" \
     && sccache --show-stats

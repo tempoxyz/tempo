@@ -72,6 +72,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    tempo::ensure_cpu_features();
     let args = Args::parse();
     if args.health {
         return health().await;

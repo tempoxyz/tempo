@@ -8,7 +8,6 @@ source contrib/bench/txgen/helpers.nu
 const BENCH_DIR = "contrib/bench"
 const LOCALNET_DIR = "localnet"
 const LOGS_DIR = "contrib/bench/logs"
-const RUSTFLAGS = "-C target-cpu=native -C force-frame-pointers=yes"
 const DEFAULT_PROFILE = "profiling"
 const DEFAULT_FEATURES = "jemalloc,asm-keccak"
 const BENCH_WORKTREES_DIR = ".bench-worktrees"
@@ -94,6 +93,17 @@ def validate-mode [mode: string] {
     }
 }
 
+# Base RUSTFLAGS for benchmark builds. x86_64 builds use the release binaries' CPU flags, so
+# benchmarks measure what ships; other hosts build for their native CPU.
+def bench-rustflags [] {
+    let cpu = if $nu.os-info.arch == "x86_64" {
+        "-C target-cpu=x86-64-v4 -C target-feature=+aes,+pclmulqdq,+adx"
+    } else {
+        "-C target-cpu=native"
+    }
+    $"($cpu) -C force-frame-pointers=yes"
+}
+
 # Build tempo binary with cargo
 def build-tempo [bins: list<string>, profile: string, features: string, --no-default-features, --extra-rustflags: string = ""] {
     let bin_args = ($bins | each { |bin| ["--bin" $bin] } | flatten)
@@ -101,7 +111,7 @@ def build-tempo [bins: list<string>, profile: string, features: string, --no-def
     let build_cmd = ["cargo" "build" "--profile" $profile]
         | append $feature_args
         | append $bin_args
-    let rustflags = $"($RUSTFLAGS)($extra_rustflags)"
+    let rustflags = $"(bench-rustflags)($extra_rustflags)"
     print $"Building ($bins | str join ', '): `($build_cmd | str join ' ')`..."
     with-env { RUSTFLAGS: $rustflags } {
         run-external ($build_cmd | first) ...($build_cmd | skip 1)
@@ -537,7 +547,7 @@ def cache-upload [worktree_dir: string, profile: string, commit_sha: string, cac
 
 # Build tempo binary in a git worktree (with optional MinIO cache)
 def build-in-worktree [worktree_dir: string, ref: string, profile: string, features: string, commit_sha: string, --no-cache, --no-default-features, --extra-rustflags: string = "", --bench-features: string = ""] {
-    let rustflags = $"($RUSTFLAGS)($extra_rustflags)"
+    let rustflags = $"(bench-rustflags)($extra_rustflags)"
     let cache_key = (bench-cache-key $commit_sha $features $no_default_features $profile $rustflags)
 
     # Try cache first
