@@ -137,6 +137,8 @@ const MULTI_PROOF_MIN_CHUNK: usize = 128;
 /// Most `eth_getMultiProof` requests in flight per witness. Each holds one of the L1 node's shared
 /// tracing permits.
 const MULTI_PROOF_MAX_PARALLEL: usize = 8;
+/// Scales a Tempo gas cost to zone token units, as `ZonePortal.TEMPO_BASE_FEE_SCALE`.
+const TEMPO_BASE_FEE_SCALE: u128 = 1_000_000_000_000;
 
 /// Multi-sequencer handles for the sequencer RPC methods.
 ///
@@ -787,79 +789,6 @@ async fn zone_info(
         sequencers,
         chain_id: U64::from(chain_id),
         tempo_block_number: U64::from(tempo_block_number),
-    })
-}
-
-/// Scales a Tempo gas cost to zone token units, as `ZonePortal.TEMPO_BASE_FEE_SCALE`.
-const TEMPO_BASE_FEE_SCALE: u128 = 1_000_000_000_000;
-
-/// The portal's fees at the current Tempo L1 head, with the zone's outbox fees left at zero for
-/// the caller to fill.
-async fn portal_fee_schedule(
-    portal_address: Address,
-    l1_provider: &DynProvider<TempoNetwork>,
-) -> Result<FeeScheduleResponse, JsonRpcError> {
-    let block = l1_provider
-        .get_block_by_number(BlockNumberOrTag::Latest)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| JsonRpcError::internal("no latest Tempo block"))?;
-    let block_number = block.header.number();
-    let base_fee = block.header.base_fee_per_gas().unwrap_or_default();
-    let at = BlockId::number(block_number);
-
-    let portal = ZonePortal::new(portal_address, l1_provider);
-    let (zone_gas_rate, fixed_deposit_gas, deposit_fee, bounceback_gas) = tokio::try_join!(
-        async {
-            portal
-                .zoneGasRate()
-                .block(at)
-                .call()
-                .await
-                .map_err(internal)
-        },
-        async {
-            portal
-                .FIXED_DEPOSIT_GAS()
-                .block(at)
-                .call()
-                .await
-                .map_err(internal)
-        },
-        async {
-            portal
-                .calculateDepositFee()
-                .block(at)
-                .call()
-                .await
-                .map_err(internal)
-        },
-        async {
-            portal
-                .bouncebackGas()
-                .block(at)
-                .call()
-                .await
-                .map_err(internal)
-        },
-    )?;
-    // Matches `ZonePortal.calculateBouncebackFee`, which reads `block.basefee` and so cannot be
-    // priced by an `eth_call` that sets no gas price.
-    let bounceback_fee =
-        (u128::from(bounceback_gas) * u128::from(base_fee)).div_ceil(TEMPO_BASE_FEE_SCALE);
-
-    Ok(FeeScheduleResponse {
-        tempo_block_number: U64::from(block_number),
-        tempo_base_fee: U64::from(base_fee),
-        zone_gas_rate: U128::from(zone_gas_rate),
-        deposit_fee: U128::from(deposit_fee),
-        callback_deposit_fee: U128::from(u128::from(fixed_deposit_gas) * zone_gas_rate),
-        bounceback_gas: U64::from(bounceback_gas),
-        bounceback_fee: U128::from(bounceback_fee),
-        tempo_gas_rate: U128::ZERO,
-        withdrawal_base_gas: U64::from(WITHDRAWAL_BASE_GAS),
-        max_withdrawal_gas_limit: U64::from(MAX_WITHDRAWAL_GAS_LIMIT),
-        zone_base_fee: U64::ZERO,
     })
 }
 
@@ -1936,8 +1865,60 @@ where
 
     fn zone_get_fee_schedule(&self, _auth: AuthContext) -> BoxFut<'_> {
         Box::pin(async move {
-            let mut schedule =
-                portal_fee_schedule(self.config.zone_portal, &self.l1_provider).await?;
+            let block = self
+                .l1_provider
+                .get_block_by_number(BlockNumberOrTag::Latest)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| JsonRpcError::internal("no latest Tempo block"))?;
+            let tempo_block_number = block.header.number();
+            let tempo_base_fee = block.header.base_fee_per_gas().unwrap_or_default();
+            let at = BlockId::number(tempo_block_number);
+            let portal = ZonePortal::new(self.config.zone_portal, &self.l1_provider);
+            let (zone_gas_rate, fixed_deposit_gas, deposit_fee, bounceback_gas) = tokio::try_join!(
+                async {
+                    portal
+                        .zoneGasRate()
+                        .block(at)
+                        .call()
+                        .await
+                        .map_err(internal)
+                },
+                async {
+                    portal
+                        .FIXED_DEPOSIT_GAS()
+                        .block(at)
+                        .call()
+                        .await
+                        .map_err(internal)
+                },
+                async {
+                    portal
+                        .calculateDepositFee()
+                        .block(at)
+                        .call()
+                        .await
+                        .map_err(internal)
+                },
+                async {
+                    portal
+                        .bouncebackGas()
+                        .block(at)
+                        .call()
+                        .await
+                        .map_err(internal)
+                },
+            )?;
+            let overflow = || JsonRpcError::internal("fee overflow");
+            let callback_deposit_fee = u128::from(fixed_deposit_gas)
+                .checked_mul(zone_gas_rate)
+                .ok_or_else(overflow)?;
+            // Matches `ZonePortal.calculateBouncebackFee`, which reads `block.basefee` and so cannot
+            // be priced by an `eth_call` that sets no gas price.
+            let bounceback_fee = u128::from(bounceback_gas)
+                .checked_mul(u128::from(tempo_base_fee))
+                .ok_or_else(overflow)?
+                .div_ceil(TEMPO_BASE_FEE_SCALE);
 
             let header = self
                 .eth
@@ -1946,8 +1927,6 @@ where
                 .latest_header()
                 .map_err(internal)?
                 .ok_or_else(|| JsonRpcError::internal("zone has no latest header"))?;
-            schedule.zone_base_fee = U64::from(header.base_fee_per_gas().unwrap_or_default());
-
             let request = TempoTransactionRequest {
                 inner: TransactionRequest {
                     to: Some(ZONE_OUTBOX_ADDRESS.into()),
@@ -1966,9 +1945,20 @@ where
             .map_err(internal)?;
             let tempo_gas_rate = IZoneOutbox::tempoGasRateCall::abi_decode_returns(output.as_ref())
                 .map_err(internal)?;
-            schedule.tempo_gas_rate = U128::from(tempo_gas_rate);
 
-            to_raw(&schedule)
+            to_raw(&FeeScheduleResponse {
+                tempo_block_number: U64::from(tempo_block_number),
+                tempo_base_fee: U64::from(tempo_base_fee),
+                zone_gas_rate: U128::from(zone_gas_rate),
+                deposit_fee: U128::from(deposit_fee),
+                callback_deposit_fee: U128::from(callback_deposit_fee),
+                bounceback_gas: U64::from(bounceback_gas),
+                bounceback_fee: U128::from(bounceback_fee),
+                tempo_gas_rate: U128::from(tempo_gas_rate),
+                withdrawal_base_gas: U64::from(WITHDRAWAL_BASE_GAS),
+                max_withdrawal_gas_limit: U64::from(MAX_WITHDRAWAL_GAS_LIMIT),
+                zone_base_fee: U64::from(header.base_fee_per_gas().unwrap_or_default()),
+            })
         })
     }
 

@@ -16,7 +16,7 @@ use alloy::{
     signers::local::PrivateKeySigner,
 };
 use alloy_eips::eip2718::Encodable2718;
-use alloy_provider::ProviderBuilder;
+use alloy_provider::{Provider, ProviderBuilder};
 use alloy_signer::SignerSync;
 use alloy_sol_types::{SolCall, SolError};
 use futures::{SinkExt, StreamExt};
@@ -31,8 +31,8 @@ use tempo_contracts::{
         account_keychain::IAccountKeychain::SignatureType as KeyInfoSignatureType,
     },
     zones::{
-        IZoneInbox, TEMPO_STATE_ADDRESS, TempoState, Unauthorized, ZONE_INBOX_ADDRESS,
-        ZONE_TOKEN_ADDRESS, ZonePortal,
+        IZoneInbox, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState, Unauthorized, ZONE_INBOX_ADDRESS,
+        ZONE_OUTBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZonePortal,
     },
 };
 use tempo_precompiles::{
@@ -1531,7 +1531,8 @@ async fn test_zone_get_fee_schedule() -> eyre::Result<()> {
     );
     assert_eq!(
         schedule.callback_deposit_fee.to::<u128>(),
-        100_000 * schedule.zone_gas_rate.to::<u128>()
+        u128::from(portal.FIXED_DEPOSIT_GAS().block(at).call().await?)
+            * schedule.zone_gas_rate.to::<u128>()
     );
     assert_eq!(
         schedule.bounceback_gas.to::<u64>(),
@@ -1541,15 +1542,32 @@ async fn test_zone_get_fee_schedule() -> eyre::Result<()> {
         schedule.bounceback_gas.to::<u128>() * schedule.tempo_base_fee.to::<u128>();
     assert_eq!(
         schedule.bounceback_fee.to::<u128>(),
+        // `ZonePortal.TEMPO_BASE_FEE_SCALE` is internal, so the test restates it.
         bounceback_cost.div_ceil(1_000_000_000_000)
     );
-    assert_eq!(schedule.withdrawal_base_gas.to::<u64>(), 50_000);
+
+    let zone_provider = ctx.zone.provider();
+    let outbox = IZoneOutbox::new(ZONE_OUTBOX_ADDRESS, &zone_provider);
+    assert_eq!(
+        schedule.withdrawal_base_gas.to::<u64>(),
+        outbox.WITHDRAWAL_BASE_GAS().call().await?
+    );
     assert_eq!(
         schedule.max_withdrawal_gas_limit.to::<u64>(),
         zone_primitives::constants::MAX_WITHDRAWAL_GAS_LIMIT
     );
-    assert_eq!(schedule.tempo_gas_rate.to::<u128>(), 0);
-    assert_eq!(schedule.zone_base_fee.to::<u64>(), 0);
+    assert_eq!(
+        schedule.tempo_gas_rate.to::<u128>(),
+        outbox.tempoGasRate().call().await?
+    );
+    let zone_block = zone_provider
+        .get_block_by_number(alloy_eips::BlockNumberOrTag::Latest)
+        .await?
+        .ok_or_else(|| eyre::eyre!("zone has no latest block"))?;
+    assert_eq!(
+        schedule.zone_base_fee.to::<u64>(),
+        alloy_consensus::BlockHeader::base_fee_per_gas(&zone_block.header).unwrap_or_default()
+    );
 
     Ok(())
 }
