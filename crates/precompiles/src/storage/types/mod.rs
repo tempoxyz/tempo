@@ -374,20 +374,20 @@ pub trait StorageKey: sealed::OnlyPrimitives {
     /// Compute storage slot for a mapping with this key.
     ///
     /// Left-pads the key to 32 bytes, concatenates with the slot, and hashes.
-    fn mapping_slot(&self, slot: U256) -> U256 {
+    fn mapping_slot(&self, base_slot: U256) -> U256 {
         let key_bytes = self.as_storage_bytes();
         let key_bytes = key_bytes.as_ref();
         debug_assert!(key_bytes.len() <= 32);
 
         let mut buf = [0u8; 64];
         buf[32 - key_bytes.len()..32].copy_from_slice(key_bytes);
-        buf[32..].copy_from_slice(&slot.to_be_bytes::<32>());
+        buf[32..].copy_from_slice(&base_slot.to_be_bytes::<32>());
 
         let derived = keccak256(buf).into();
         slot_keys::note(
             derived,
             Derivation::Mapping {
-                base: slot,
+                base: base_slot,
                 key: U256::from_be_slice(&buf[..32]),
             },
         );
