@@ -20,6 +20,7 @@ mod instructions;
 pub mod jit;
 mod signature_gas;
 mod state_hook;
+pub use state_hook::CoalescingStateHook;
 #[cfg(test)]
 mod test_utils;
 mod transaction;

@@ -6,7 +6,7 @@ use evm2::block::{AccountUpdate, StateUpdate, bundle_state::StorageSlot};
 use reth_evm::cached::AccountInfo;
 
 /// Maximum number of per-transaction state updates coalesced before flushing to the
-/// underlying state hook (background sparse-trie state-root task).
+/// underlying sparse-trie state-root hook.
 const COALESCE_MAX_TXS: usize = 64;
 
 /// Maximum number of distinct dirty storage slots buffered before flushing so the
@@ -19,7 +19,7 @@ struct CoalescedAccount {
     storage: HashMap<U256, StorageSlot>,
 }
 
-/// Wraps an execution state-hook closure and coalesces consecutive per-transaction
+/// Wraps a sparse-trie state-hook closure and coalesces consecutive per-transaction
 /// [`StateUpdate`]s before forwarding them downstream.
 ///
 /// On high-throughput blocks, thousands of transactions mutate the same hot shared
@@ -30,16 +30,17 @@ struct CoalescedAccount {
 ///
 /// Any remaining buffered updates are flushed on [`Drop`] (unless unwinding from a panic)
 /// before the inner hook drops and emits its end-of-block marker.
-pub(crate) struct CoalescingStateHook<F: FnMut(StateUpdate)> {
+pub struct CoalescingStateHook<THook: FnMut(StateUpdate)> {
     pending: AddressMap<CoalescedAccount>,
     pending_txs: usize,
     pending_slots: usize,
     // Declared last so `CoalescingStateHook::drop` flushes before `inner` drops.
-    inner: F,
+    inner: THook,
 }
 
-impl<F: FnMut(StateUpdate)> CoalescingStateHook<F> {
-    pub(crate) fn new(inner: F) -> Self {
+impl<THook: FnMut(StateUpdate)> CoalescingStateHook<THook> {
+    /// Wraps `inner` in a coalescing batch buffer.
+    pub fn new(inner: THook) -> Self {
         Self {
             pending: AddressMap::default(),
             pending_txs: 0,
@@ -53,13 +54,12 @@ impl<F: FnMut(StateUpdate)> CoalescingStateHook<F> {
         if account.current.is_none() || account.wiped || account.created {
             return true;
         }
-        // Forward bytecode deployments/updates immediately so boundary deploys are
-        // observable without waiting for batch flush.
         account.original.as_ref().map(|a| a.code_hash)
             != account.current.as_ref().map(|a| a.code_hash)
     }
 
-    pub(crate) fn flush(&mut self) {
+    /// Flushes any buffered updates to the inner hook.
+    pub fn flush(&mut self) {
         if self.pending.is_empty() {
             self.pending_txs = 0;
             self.pending_slots = 0;
@@ -82,7 +82,9 @@ impl<F: FnMut(StateUpdate)> CoalescingStateHook<F> {
         (self.inner)(StateUpdate { accounts });
     }
 
-    pub(crate) fn on_state(&mut self, state: StateUpdate) {
+    /// Buffers `state` into the current batch, flushing on lifecycle transitions or
+    /// once the batch reaches its transaction or dirty-slot limit.
+    pub fn on_state(&mut self, state: StateUpdate) {
         if state.is_empty() {
             return;
         }
@@ -140,7 +142,7 @@ impl<F: FnMut(StateUpdate)> CoalescingStateHook<F> {
     }
 }
 
-impl<F: FnMut(StateUpdate)> Drop for CoalescingStateHook<F> {
+impl<THook: FnMut(StateUpdate)> Drop for CoalescingStateHook<THook> {
     fn drop(&mut self) {
         if !std::thread::panicking() {
             self.flush();
@@ -153,6 +155,7 @@ mod tests {
     use super::*;
     use alloy_primitives::{Address, B256};
     use std::sync::{Arc, Mutex};
+    use test_case::test_case;
 
     struct DropTracker {
         events: Arc<Mutex<Vec<String>>>,
@@ -231,9 +234,7 @@ mod tests {
         }
 
         let emitted = updates.lock().unwrap().clone();
-        // 150 txs with batch size 64 -> 3 batches (64, 64, 22) instead of 150.
         assert_eq!(emitted.len(), 3);
-        // Verify final hot slot value matches tx 150.
         let last_hot = emitted
             .last()
             .unwrap()
@@ -241,14 +242,21 @@ mod tests {
             .expect("hot account in final batch");
         assert_eq!(last_hot.current.as_ref().unwrap().nonce, 150);
         assert_eq!(last_hot.storage[0].1.present_value, U256::from(150));
-        // Verify flush ran BEFORE inner Drop.
         let ev = events.lock().unwrap();
         assert_eq!(ev.last().map(String::as_str), Some("drop"));
         assert!(ev[ev.len() - 2].starts_with("update:"));
     }
 
-    #[test]
-    fn passes_through_created_wiped_destroyed_and_code_deploy_immediately() {
+    #[test_case(true, false, false, false ; "created")]
+    #[test_case(false, true, false, false ; "wiped")]
+    #[test_case(false, false, true, false ; "destroyed")]
+    #[test_case(false, false, false, true ; "code_hash_changed")]
+    fn passes_through_special_transitions_immediately(
+        created: bool,
+        wiped: bool,
+        destroyed: bool,
+        code_changed: bool,
+    ) {
         let addr = Address::repeat_byte(0x22);
         let u1 = StateUpdate {
             accounts: vec![AccountUpdate {
@@ -263,15 +271,22 @@ mod tests {
                 )],
             }],
         };
-        let mut deployed = acct(2);
-        deployed.code_hash = B256::repeat_byte(0xaa);
+        let current = if destroyed {
+            None
+        } else {
+            let mut info = acct(2);
+            if code_changed {
+                info.code_hash = B256::repeat_byte(0xaa);
+            }
+            Some(info)
+        };
         let u2 = StateUpdate {
             accounts: vec![AccountUpdate {
                 address: addr,
-                original: Some(acct(2)),
-                current: Some(deployed),
-                created: false,
-                wiped: false,
+                original: if created { None } else { Some(acct(2)) },
+                current,
+                created,
+                wiped,
                 storage: vec![],
             }],
         };
@@ -280,10 +295,44 @@ mod tests {
         let mut hook = CoalescingStateHook::new(move |u: StateUpdate| {
             u_clone.lock().unwrap().push(u);
         });
-        hook.on_state(u1);
+        hook.on_state(u1.clone());
         assert_eq!(updates.lock().unwrap().len(), 0);
-        hook.on_state(u2);
-        // Code deployment flushed u1 and passed u2 immediately without waiting for drop.
-        assert_eq!(updates.lock().unwrap().len(), 2);
+        hook.on_state(u2.clone());
+        let emitted = updates.lock().unwrap();
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0], u1);
+        assert_eq!(emitted[1], u2);
+    }
+
+    #[test]
+    fn flushes_when_storage_slot_threshold_is_reached() {
+        let addr = Address::repeat_byte(0x33);
+        let make_update = |offset: u64, count: u64| StateUpdate {
+            accounts: vec![AccountUpdate {
+                address: addr,
+                original: Some(acct(0)),
+                current: Some(acct(1)),
+                created: false,
+                wiped: false,
+                storage: (offset..offset + count)
+                    .map(|k| {
+                        (
+                            U256::from(k),
+                            StorageSlot::new_changed(U256::ZERO, U256::from(k + 1)),
+                        )
+                    })
+                    .collect(),
+            }],
+        };
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let u_clone = updates.clone();
+        let mut hook = CoalescingStateHook::new(move |u: StateUpdate| {
+            u_clone.lock().unwrap().push(u);
+        });
+        hook.on_state(make_update(0, 300));
+        assert_eq!(updates.lock().unwrap().len(), 0);
+        hook.on_state(make_update(300, 212));
+        assert_eq!(updates.lock().unwrap().len(), 1);
+        assert_eq!(updates.lock().unwrap()[0].accounts[0].storage.len(), 512);
     }
 }
