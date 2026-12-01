@@ -288,25 +288,61 @@ impl TempoBlockExecutor<'_> {
         let ptr = self.replay_state.expiring_nonce.ring_ptr(db)?;
 
         let seen_slot = nonce_manager.expiring_nonce_seen[expiring_nonce.hash].slot();
-        let seen_expiry = db
-            .get_storage(&NONCE_PRECOMPILE_ADDRESS, &seen_slot)
-            .map_err(map_database_error)?;
-        if !seen_expiry.is_zero() && seen_expiry > now {
-            return Err(StorageActionReplayError::ActionConflict.into());
-        }
-
         let ptr_u32 = ptr
             .try_into()
             .map_err(|_| StorageActionReplayError::ActionConflict)?;
         let ring_slot = nonce_manager.expiring_nonce_ring[ptr_u32].slot();
-        let old_hash = db
-            .get_storage(&NONCE_PRECOMPILE_ADDRESS, &ring_slot)
-            .map_err(map_database_error)?;
+
+        // Fast path: probe the NONCE_PRECOMPILE storage map once when both slots are cached.
+        let (seen_expiry, old_hash) = {
+            let cached_pair = db
+                .cache
+                .storage
+                .get(&NONCE_PRECOMPILE_ADDRESS)
+                .and_then(|s| {
+                    let seen = s
+                        .slots
+                        .get(&seen_slot)
+                        .copied()
+                        .or_else(|| s.wiped.then_some(U256::ZERO))?;
+                    let ring = s
+                        .slots
+                        .get(&ring_slot)
+                        .copied()
+                        .or_else(|| s.wiped.then_some(U256::ZERO))?;
+                    Some((seen, ring))
+                });
+            match cached_pair {
+                Some(pair) => pair,
+                None => (
+                    db.get_storage(&NONCE_PRECOMPILE_ADDRESS, &seen_slot)
+                        .map_err(map_database_error)?,
+                    db.get_storage(&NONCE_PRECOMPILE_ADDRESS, &ring_slot)
+                        .map_err(map_database_error)?,
+                ),
+            }
+        };
+        if !seen_expiry.is_zero() && seen_expiry > now {
+            return Err(StorageActionReplayError::ActionConflict.into());
+        }
+
         if !old_hash.is_zero() {
             let old_seen_slot = nonce_manager.expiring_nonce_seen[B256::from(old_hash)].slot();
             let old_expiry = db
-                .get_storage(&NONCE_PRECOMPILE_ADDRESS, &old_seen_slot)
-                .map_err(map_database_error)?;
+                .cache
+                .storage
+                .get(&NONCE_PRECOMPILE_ADDRESS)
+                .and_then(|s| {
+                    s.slots
+                        .get(&old_seen_slot)
+                        .copied()
+                        .or_else(|| s.wiped.then_some(U256::ZERO))
+                })
+                .map(Ok)
+                .unwrap_or_else(|| {
+                    db.get_storage(&NONCE_PRECOMPILE_ADDRESS, &old_seen_slot)
+                        .map_err(map_database_error)
+                })?;
             if !old_expiry.is_zero() && old_expiry > now {
                 return Err(StorageActionReplayError::ActionConflict.into());
             }
@@ -337,7 +373,7 @@ impl TempoBlockExecutor<'_> {
             .unwrap_or(U256::ZERO);
         self.replay_state.record_sstore(
             NONCE_PRECOMPILE_ADDRESS,
-            nonce_manager.expiring_nonce_ring_ptr.slot(),
+            *EXPIRING_NONCE_RING_PTR_SLOT,
             ptr,
             next,
         );
@@ -688,10 +724,7 @@ impl ExpiringNonceReplayState {
             Some(ptr) => ptr,
             None => {
                 let ptr = db
-                    .get_storage(
-                        &NONCE_PRECOMPILE_ADDRESS,
-                        &NonceManager::new().expiring_nonce_ring_ptr.slot(),
-                    )
+                    .get_storage(&NONCE_PRECOMPILE_ADDRESS, &EXPIRING_NONCE_RING_PTR_SLOT)
                     .map_err(map_database_error)?;
                 self.ring_ptr = Some(ptr);
                 ptr
@@ -703,6 +736,9 @@ impl ExpiringNonceReplayState {
         self.pending_ring_ptr = Some(next);
     }
 }
+
+static EXPIRING_NONCE_RING_PTR_SLOT: std::sync::LazyLock<U256> =
+    std::sync::LazyLock::new(|| NonceManager::new().expiring_nonce_ring_ptr.slot());
 
 #[cfg(test)]
 mod tests {
@@ -1184,5 +1220,61 @@ mod tests {
         assert_eq!(change.original, U256::from(11));
         assert_eq!(change.current, U256::from(14));
         assert!(change.written);
+    }
+
+    #[test_case::test_case(false ; "cold_ring_slot")]
+    #[test_case::test_case(true ; "evicting_expired_ring_entry")]
+    fn expiring_nonce_replay_fast_path_handles_cache_and_eviction(with_expired_entry: bool) {
+        let chainspec = test_chainspec();
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(&NONCE_PRECOMPILE_ADDRESS, AccountInfo::default());
+        let nm = NonceManager::new();
+        let ring_slot0 = nm.expiring_nonce_ring[0].slot();
+        let old_hash = B256::repeat_byte(0x42);
+        let old_seen_slot = nm.expiring_nonce_seen[old_hash].slot();
+        if with_expired_entry {
+            db.insert_account_storage(&NONCE_PRECOMPILE_ADDRESS, &ring_slot0, &old_hash.into());
+            db.insert_account_storage(&NONCE_PRECOMPILE_ADDRESS, &old_seen_slot, &U256::from(1));
+        }
+        let mut exec = TestExecutorBuilder::default()
+            .with_spec(TempoHardfork::T15)
+            .build(db, &chainspec);
+        let new_hash = B256::repeat_byte(0x99);
+        let en = ExpiringNonceReplay {
+            hash: new_hash,
+            valid_before: 100,
+        };
+        let state = exec
+            .replay_actions(&[], [], Some(en))
+            .expect("replay succeeds");
+        let changes = state
+            .account_changes_for(&NONCE_PRECOMPILE_ADDRESS)
+            .expect("nonce precompile changes");
+        assert_eq!(
+            changes
+                .storage
+                .slots
+                .get(&ring_slot0)
+                .map(|s| s.value.current),
+            Some(new_hash.into())
+        );
+        assert_eq!(
+            changes
+                .storage
+                .slots
+                .get(&EXPIRING_NONCE_RING_PTR_SLOT)
+                .map(|s| s.value.current),
+            Some(U256::ONE)
+        );
+        if with_expired_entry {
+            assert_eq!(
+                changes
+                    .storage
+                    .slots
+                    .get(&old_seen_slot)
+                    .map(|s| s.value.current),
+                Some(U256::ZERO)
+            );
+        }
     }
 }
