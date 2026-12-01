@@ -17,7 +17,7 @@ use alloy_consensus::{BlockHeader, Sealable as _, Transaction as _, transaction:
 use alloy_eips::eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS};
 use alloy_network::{ReceiptResponse, TransactionBuilder, TransactionResponse};
 use alloy_primitives::{
-    Address, B256, Bloom, Bytes, KECCAK256_EMPTY, U64, U256, keccak256, map as alloy_map,
+    Address, B256, Bloom, Bytes, KECCAK256_EMPTY, U64, U128, U256, keccak256, map as alloy_map,
 };
 use alloy_provider::{DynProvider, Provider};
 use alloy_rpc_types_eth::{
@@ -94,23 +94,25 @@ use zone_sequencer::DurableBlockReader;
 
 use alloy_rpc_client::{ConnectionConfig, WebSocketConfig};
 use tempo_contracts::zones::{
-    IZoneInbox, Unauthorized, ZONE_INBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZonePortal,
+    IZoneInbox, IZoneOutbox, Unauthorized, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS,
+    ZONE_TOKEN_ADDRESS, ZonePortal,
 };
 use tempo_evm::TempoEvmEnv;
 use zone_evm::ZoneEvmConfig;
 use zone_p2p::{LeadershipSchedule, PeerTip, ZoneManifest};
 use zone_precompiles::{
     is_zone_precompile,
+    outbox::WITHDRAWAL_BASE_GAS,
     zone_identity::{DelegatedRead, audit_reads},
 };
-use zone_primitives::constants::MAX_WS_FRAME_AND_MESSAGE_SIZE;
+use zone_primitives::constants::{MAX_WITHDRAWAL_GAS_LIMIT, MAX_WS_FRAME_AND_MESSAGE_SIZE};
 use zone_rpc::{
     auth::AuthContext,
     filter::LogScope,
     types::{
         ActiveLeaderInfo, AuthorizationTokenInfoResponse, BoundDecryptionKey, BoxEyreFut, BoxFut,
         DecryptionKeyCandidate, DecryptionKeyStatus, DeriveDepositAddressesRequest,
-        DeriveDepositAddressesResponse, JsonRpcError, LocalSequencerInfo,
+        DeriveDepositAddressesResponse, FeeScheduleResponse, JsonRpcError, LocalSequencerInfo,
         MAX_DERIVE_DEPOSIT_ADDRESSES, PeerTipInfo, SequencerInfoResponse, SequencerPeerInfo,
         SequencerProgress, SequencerReadiness, SetLeaderResponse, ZoneExecutionWitness,
         ZoneInfoResponse, internal, raw_null, raw_zero, to_raw,
@@ -785,6 +787,79 @@ async fn zone_info(
         sequencers,
         chain_id: U64::from(chain_id),
         tempo_block_number: U64::from(tempo_block_number),
+    })
+}
+
+/// Scales a Tempo gas cost to zone token units, as `ZonePortal.TEMPO_BASE_FEE_SCALE`.
+const TEMPO_BASE_FEE_SCALE: u128 = 1_000_000_000_000;
+
+/// The portal's fees at the current Tempo L1 head, with the zone's outbox fees left at zero for
+/// the caller to fill.
+async fn portal_fee_schedule(
+    portal_address: Address,
+    l1_provider: &DynProvider<TempoNetwork>,
+) -> Result<FeeScheduleResponse, JsonRpcError> {
+    let block = l1_provider
+        .get_block_by_number(BlockNumberOrTag::Latest)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| JsonRpcError::internal("no latest Tempo block"))?;
+    let block_number = block.header.number();
+    let base_fee = block.header.base_fee_per_gas().unwrap_or_default();
+    let at = BlockId::number(block_number);
+
+    let portal = ZonePortal::new(portal_address, l1_provider);
+    let (zone_gas_rate, fixed_deposit_gas, deposit_fee, bounceback_gas) = tokio::try_join!(
+        async {
+            portal
+                .zoneGasRate()
+                .block(at)
+                .call()
+                .await
+                .map_err(internal)
+        },
+        async {
+            portal
+                .FIXED_DEPOSIT_GAS()
+                .block(at)
+                .call()
+                .await
+                .map_err(internal)
+        },
+        async {
+            portal
+                .calculateDepositFee()
+                .block(at)
+                .call()
+                .await
+                .map_err(internal)
+        },
+        async {
+            portal
+                .bouncebackGas()
+                .block(at)
+                .call()
+                .await
+                .map_err(internal)
+        },
+    )?;
+    // Matches `ZonePortal.calculateBouncebackFee`, which reads `block.basefee` and so cannot be
+    // priced by an `eth_call` that sets no gas price.
+    let bounceback_fee =
+        (u128::from(bounceback_gas) * u128::from(base_fee)).div_ceil(TEMPO_BASE_FEE_SCALE);
+
+    Ok(FeeScheduleResponse {
+        tempo_block_number: U64::from(block_number),
+        tempo_base_fee: U64::from(base_fee),
+        zone_gas_rate: U128::from(zone_gas_rate),
+        deposit_fee: U128::from(deposit_fee),
+        callback_deposit_fee: U128::from(u128::from(fixed_deposit_gas) * zone_gas_rate),
+        bounceback_gas: U64::from(bounceback_gas),
+        bounceback_fee: U128::from(bounceback_fee),
+        tempo_gas_rate: U128::ZERO,
+        withdrawal_base_gas: U64::from(WITHDRAWAL_BASE_GAS),
+        max_withdrawal_gas_limit: U64::from(MAX_WITHDRAWAL_GAS_LIMIT),
+        zone_base_fee: U64::ZERO,
     })
 }
 
@@ -1856,6 +1931,44 @@ where
         Box::pin(async move {
             let key = encryption_key(self.config.zone_portal, &self.l1_provider).await?;
             to_raw(&key)
+        })
+    }
+
+    fn zone_get_fee_schedule(&self, _auth: AuthContext) -> BoxFut<'_> {
+        Box::pin(async move {
+            let mut schedule =
+                portal_fee_schedule(self.config.zone_portal, &self.l1_provider).await?;
+
+            let header = self
+                .eth
+                .api
+                .provider()
+                .latest_header()
+                .map_err(internal)?
+                .ok_or_else(|| JsonRpcError::internal("zone has no latest header"))?;
+            schedule.zone_base_fee = U64::from(header.base_fee_per_gas().unwrap_or_default());
+
+            let request = TempoTransactionRequest {
+                inner: TransactionRequest {
+                    to: Some(ZONE_OUTBOX_ADDRESS.into()),
+                    input: IZoneOutbox::tempoGasRateCall {}.abi_encode().into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let output = EthCall::call(
+                &self.eth.api,
+                request,
+                Some(BlockId::hash(header.hash())),
+                EvmOverrides::default(),
+            )
+            .await
+            .map_err(internal)?;
+            let tempo_gas_rate = IZoneOutbox::tempoGasRateCall::abi_decode_returns(output.as_ref())
+                .map_err(internal)?;
+            schedule.tempo_gas_rate = U128::from(tempo_gas_rate);
+
+            to_raw(&schedule)
         })
     }
 

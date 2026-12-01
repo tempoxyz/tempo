@@ -31,7 +31,8 @@ use crate::{
 
 /// Maximum callback payload accepted by the Zone Outbox.
 pub const MAX_CALLBACK_DATA_SIZE: usize = 1024;
-const WITHDRAWAL_BASE_GAS: u64 = 50_000;
+/// Gas every withdrawal pays for on Tempo before its callback gas.
+pub const WITHDRAWAL_BASE_GAS: u64 = 50_000;
 
 #[contract(addr = ZONE_OUTBOX_ADDRESS)]
 pub struct ZoneOutbox {

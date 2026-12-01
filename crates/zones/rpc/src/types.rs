@@ -2,7 +2,7 @@
 
 use std::{future::Future, pin::Pin};
 
-use alloy_primitives::{Address, B256, Bytes, FixedBytes, U64, U256};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, U64, U128, U256};
 use alloy_rpc_types_debug::ExecutionWitness;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, value::RawValue};
@@ -232,6 +232,37 @@ pub struct ZoneInfoResponse {
     pub chain_id: U64,
     /// The latest Tempo block imported into the zone.
     pub tempo_block_number: U64,
+}
+
+/// Response payload for `zone_getFeeSchedule`: every fee a deposit or withdrawal pays.
+///
+/// Fees are in zone token units. A withdrawal with callback gas `gasLimit` pays
+/// `(withdrawalBaseGas + gasLimit) * tempoGasRate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeeScheduleResponse {
+    /// The Tempo block the portal's fees are read at.
+    pub tempo_block_number: U64,
+    /// The base fee of that Tempo block, which prices bounce-backs.
+    pub tempo_base_fee: U64,
+    /// The portal's zone token units per gas, which prices deposits.
+    pub zone_gas_rate: U128,
+    /// The fee for a deposit, as `ZonePortal.calculateDepositFee`, including any congestion premium.
+    pub deposit_fee: U128,
+    /// The fee for the deposit a withdrawal callback makes, which pays no congestion premium.
+    pub callback_deposit_fee: U128,
+    /// The gas a failed deposit's bounce-back is priced at.
+    pub bounceback_gas: U64,
+    /// The fee reserved for a failed deposit's bounce-back at `tempoBaseFee`.
+    pub bounceback_fee: U128,
+    /// The outbox's zone token units per Tempo gas, which prices withdrawals.
+    pub tempo_gas_rate: U128,
+    /// The gas every withdrawal pays for on Tempo before its callback gas.
+    pub withdrawal_base_gas: U64,
+    /// The largest callback gas limit a withdrawal may request.
+    pub max_withdrawal_gas_limit: U64,
+    /// The zone's latest base fee.
+    pub zone_base_fee: U64,
 }
 
 /// Most user tags one `zone_deriveDepositAddresses` call accepts.
@@ -493,6 +524,7 @@ define_methods! {
     ZoneGetAuthorizationTokenInfo => "zone_getAuthorizationTokenInfo",
     ZoneGetZoneInfo => "zone_getZoneInfo",
     ZoneGetEncryptionKey => "zone_getEncryptionKey",
+    ZoneGetFeeSchedule => "zone_getFeeSchedule",
     ZoneDeriveDepositAddresses => "zone_deriveDepositAddresses",
     EthGetTransactionByHash => "eth_getTransactionByHash",
     EthGetTransactionReceipt => "eth_getTransactionReceipt",

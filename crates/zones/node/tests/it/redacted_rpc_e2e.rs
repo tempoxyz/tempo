@@ -32,7 +32,7 @@ use tempo_contracts::{
     },
     zones::{
         IZoneInbox, TEMPO_STATE_ADDRESS, TempoState, Unauthorized, ZONE_INBOX_ADDRESS,
-        ZONE_TOKEN_ADDRESS,
+        ZONE_TOKEN_ADDRESS, ZonePortal,
     },
 };
 use tempo_precompiles::{
@@ -1495,6 +1495,61 @@ async fn test_zone_get_encryption_key_reads_latest_l1_key() -> eyre::Result<()> 
             "keyIndex": "0x1",
         })
     );
+
+    Ok(())
+}
+
+/// `zone_getFeeSchedule` returns the portal's fees at the Tempo head and the outbox's withdrawal
+/// fee inputs.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_zone_get_fee_schedule() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let ctx = start_zone_with_redacted_rpc_l1().await?;
+    let caller = ctx.l1().user_signer();
+
+    let response = ctx
+        .call_as_user("zone_getFeeSchedule", serde_json::json!([]), &caller)
+        .await?;
+    assert!(
+        response.get("error").is_none(),
+        "unexpected response: {response}"
+    );
+    let schedule: zone_rpc::types::FeeScheduleResponse =
+        serde_json::from_value(response["result"].clone())?;
+
+    let l1_provider = ctx.l1().provider();
+    let portal = ZonePortal::new(ctx.portal_address(), &l1_provider);
+    let at = alloy_eips::BlockId::number(schedule.tempo_block_number.to());
+    assert_eq!(
+        schedule.zone_gas_rate.to::<u128>(),
+        portal.zoneGasRate().block(at).call().await?
+    );
+    assert_eq!(
+        schedule.deposit_fee.to::<u128>(),
+        portal.calculateDepositFee().block(at).call().await?
+    );
+    assert_eq!(
+        schedule.callback_deposit_fee.to::<u128>(),
+        100_000 * schedule.zone_gas_rate.to::<u128>()
+    );
+    assert_eq!(
+        schedule.bounceback_gas.to::<u64>(),
+        portal.bouncebackGas().block(at).call().await?
+    );
+    let bounceback_cost =
+        schedule.bounceback_gas.to::<u128>() * schedule.tempo_base_fee.to::<u128>();
+    assert_eq!(
+        schedule.bounceback_fee.to::<u128>(),
+        bounceback_cost.div_ceil(1_000_000_000_000)
+    );
+    assert_eq!(schedule.withdrawal_base_gas.to::<u64>(), 50_000);
+    assert_eq!(
+        schedule.max_withdrawal_gas_limit.to::<u64>(),
+        zone_primitives::constants::MAX_WITHDRAWAL_GAS_LIMIT
+    );
+    assert_eq!(schedule.tempo_gas_rate.to::<u128>(), 0);
+    assert_eq!(schedule.zone_base_fee.to::<u64>(), 0);
 
     Ok(())
 }

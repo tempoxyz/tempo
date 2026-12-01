@@ -201,6 +201,12 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
     ) -> BoxFut<'_> {
         Box::pin(async { Err(JsonRpcError::method_disabled()) })
     }
+
+    /// `zone_getFeeSchedule()` — returns every fee a deposit or withdrawal pays, with the Tempo
+    /// portal's fees read at the current Tempo L1 head.
+    fn zone_get_fee_schedule(&self, _auth: AuthContext) -> BoxFut<'_> {
+        Box::pin(async { Err(JsonRpcError::method_disabled()) })
+    }
 }
 
 /// Deserialize JSON-RPC params, returning an error response on failure.
@@ -343,6 +349,9 @@ pub async fn dispatch(
         }
         Method::ZoneGetEncryptionKey => {
             api_result(id, method, api.zone_get_encryption_key(auth.clone()).await)
+        }
+        Method::ZoneGetFeeSchedule => {
+            api_result(id, method, api.zone_get_fee_schedule(auth.clone()).await)
         }
         Method::ZoneDeriveDepositAddresses => {
             let (request,) = match parse_params::<(crate::types::DeriveDepositAddressesRequest,)>(
@@ -872,6 +881,7 @@ mod tests {
         }
 
         stub!(zone_get_encryption_key, _auth: AuthContext);
+        stub!(zone_get_fee_schedule, _auth: AuthContext);
     }
 
     fn auth() -> AuthContext {
