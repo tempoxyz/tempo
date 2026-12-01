@@ -139,6 +139,10 @@ pub struct TempoNodeArgs {
     #[arg(long = "builder.parallel", default_value_t = false, hide = true)]
     pub builder_parallel: bool,
 
+    /// Enable speculative parallel validator block verification.
+    #[arg(long = "validator.parallel", default_value_t = false, hide = true)]
+    pub validator_parallel: bool,
+
     /// Disable sharing the execution cache with the payload builder.
     #[arg(
         long = "engine.disable-execution-cache-sharing-with-builder",
@@ -169,6 +173,7 @@ impl Default for TempoNodeArgs {
             builder_disable_prewarming: false,
             builder_enable_prewarming: true,
             builder_parallel: false,
+            validator_parallel: false,
             engine_disable_execution_cache_sharing_with_builder: false,
             builder_build_time_multiplier: BuildTimeMultiplier::default(),
         }
@@ -277,6 +282,8 @@ pub struct TempoNode {
     network_builder: TempoNetworkBuilder,
     /// Filled with the engine's in-memory overlay when the node launches.
     executed_state: ExecutedState,
+    /// Whether speculative parallel validator verification is enabled.
+    validator_parallel: bool,
 }
 
 impl TempoNode {
@@ -288,6 +295,7 @@ impl TempoNode {
             validator_key,
             network_builder: TempoNetworkBuilder::default(),
             executed_state: ExecutedState::default(),
+            validator_parallel: args.validator_parallel,
         }
     }
 
@@ -531,6 +539,10 @@ where
             self.payload_builder_builder.clone(),
             self.network_builder.clone(),
         )
+        .executor(TempoExecutorBuilder {
+            executed_state: self.executed_state.clone(),
+            parallel_validator: self.validator_parallel,
+        })
     }
 
     fn add_ons(&self) -> Self::AddOns {
@@ -684,9 +696,14 @@ pub fn build_evm_config(
 }
 
 /// A regular ethereum evm and executor builder.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 #[non_exhaustive]
-pub struct TempoExecutorBuilder;
+pub struct TempoExecutorBuilder {
+    /// Shared canonical executed-state handle used to build parent state providers.
+    pub(crate) executed_state: ExecutedState,
+    /// Whether speculative parallel block validation replay is enabled.
+    pub(crate) parallel_validator: bool,
+}
 
 impl<Node> ExecutorBuilder<Node> for TempoExecutorBuilder
 where
@@ -703,6 +720,10 @@ where
         let (mut evm_config, jit_metrics) = build_evm_config(ctx.chain_spec(), jit, dump_dir)?;
         if let Some(cache) = ctx.sender_recovery_cache() {
             evm_config = evm_config.with_sender_recovery_cache(cache.clone());
+        }
+        if self.parallel_validator {
+            evm_config = evm_config
+                .with_parallel_state_provider(self.executed_state.parent_state_provider_fn());
         }
 
         #[cfg(not(feature = "jit"))]

@@ -979,6 +979,33 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         Ok(gas_output)
     }
 
+    fn execute_transaction(
+        &mut self,
+        tx: impl ExecutorTx<Self>,
+    ) -> Result<GasOutput, BlockExecutionError> {
+        let (mut tx_env, recovered) = tx.into_parts();
+        if self.evm().state().bal_builder().is_none()
+            && let Some(replay) = tx_env.inner_mut().take_parallel_replay()
+        {
+            match self.execute_recovered_with_actions_gas(recovered.tx(), replay) {
+                Ok(gas_output) => return Ok(gas_output),
+                Err(err)
+                    if crate::StorageActionReplayError::from_block_execution_error(&err)
+                        .is_some() =>
+                {
+                    self.invalidate_expiring_nonce_cache();
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            self.invalidate_expiring_nonce_cache();
+        }
+        self.execute_transaction_with_commit_condition((tx_env, recovered), |_, _| {
+            CommitChanges::Yes
+        })
+        .map(|gas| gas.expect("commit condition always commits"))
+    }
+
     fn execute_transaction_with_commit_condition(
         &mut self,
         tx: impl ExecutorTx<Self>,
