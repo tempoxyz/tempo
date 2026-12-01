@@ -471,6 +471,7 @@ where
             self.evm_config.clone(),
             self.config.enable_parallel,
         );
+        let contended_targets = prewarm_ctx.contended_targets();
         let mut best_txs = if self.config.enable_prewarming {
             if self.config.enable_parallel {
                 PayloadTransactions::Parallel(BestTransactionsPrewarming::new(
@@ -715,6 +716,14 @@ where
                         if let Some(err) =
                             StorageActionReplayError::from_internal_block_execution_error(&err)
                         {
+                            if matches!(err, StorageActionReplayError::ActionConflict)
+                                && let Some(target) = tempo_evm::primary_replay_target(
+                                    tx.transaction.inner(),
+                                    hardfork,
+                                )
+                            {
+                                contended_targets.record_conflict(target);
+                            }
                             invalid_pool_transaction_execution_attempts += 1;
                             best_txs.mark_invalid(
                                 &pool_tx,
