@@ -171,7 +171,10 @@ impl BestTransactionsPrewarming {
                  in_flight_worker_sends: &mut usize,
                  deferred_empty_replies: &mut usize| {
                     let Some(tx) = ctx.best_txs.next() else {
-                        if ctx.prewarm.parallel && *in_flight_worker_sends > 0 {
+                        if ctx.prewarm.parallel
+                            && *in_flight_worker_sends > 0
+                            && !ctx.prewarm.yield_on_pending_workers
+                        {
                             *deferred_empty_replies += 1;
                         } else {
                             let _ = ctx.transactions_tx.send(None);
@@ -473,6 +476,7 @@ pub(crate) struct PrewarmingExecutionContext<Provider> {
     evm_config: TempoEvmConfig,
     stop: Arc<AtomicBool>,
     parallel: bool,
+    yield_on_pending_workers: bool,
 }
 
 impl<Provider> PrewarmingExecutionContext<Provider>
@@ -497,7 +501,13 @@ where
             evm_config,
             stop: Arc::new(AtomicBool::new(false)),
             parallel,
+            yield_on_pending_workers: false,
         }
+    }
+
+    pub(crate) fn with_yield_on_pending_workers(mut self, enabled: bool) -> Self {
+        self.yield_on_pending_workers = enabled;
+        self
     }
 
     pub(crate) fn evm_for_ctx(&self) -> PrewarmEvmState {
@@ -884,6 +894,7 @@ mod tests {
             evm_config,
             stop: Arc::default(),
             parallel,
+            yield_on_pending_workers: false,
         }
     }
 
@@ -1610,5 +1621,61 @@ mod tests {
             origin: reth_transaction_pool::TransactionOrigin::External,
             authority_ids: None,
         })
+    }
+
+    #[test]
+    fn parallel_yield_on_pending_workers_returns_none_before_worker_finishes() {
+        use std::sync::{Barrier, OnceLock};
+        static STARTED: OnceLock<Barrier> = OnceLock::new();
+        static RELEASE: OnceLock<Barrier> = OnceLock::new();
+        static BLOCKED_ONCE: AtomicBool = AtomicBool::new(false);
+
+        let started = STARTED.get_or_init(|| Barrier::new(2));
+        let release = RELEASE.get_or_init(|| Barrier::new(2));
+
+        let factory = tempo_evm::TempoEvmFactory::new_with_precompiles(|env, ext| {
+            if ext.actions.is_enabled() && !BLOCKED_ONCE.swap(true, Ordering::SeqCst) {
+                STARTED.get().expect("started barrier").wait();
+                RELEASE.get().expect("release barrier").wait();
+            }
+            Box::new(tempo_precompiles::TempoPrecompiles::new(
+                env.spec,
+                ext.actions.clone(),
+                ext.non_creditable_slots.clone(),
+            ))
+        });
+
+        let sender = Address::random();
+        let candidate = test_payment_tx_with_nonce_key(sender, 1_000, U256::from(7));
+        let expected_hash = *candidate.hash();
+
+        let executor = TaskExecutor::test();
+        let mut context =
+            prewarming_context(executor.clone(), true).with_yield_on_pending_workers(true);
+        context.evm_config = context.evm_config.with_evm_factory(factory);
+
+        let log = Arc::new(Mutex::new(TestLog::default()));
+        let mut prewarming = TestPrewarming {
+            prewarming: Some(BestTransactionsPrewarming::new(
+                context,
+                TestBestTransactions::new(vec![candidate], log),
+            )),
+            executor,
+        };
+
+        started.wait();
+        assert!(prewarming.next().is_none());
+
+        release.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = None;
+        while Instant::now() < deadline {
+            if let Some(tx) = prewarming.next() {
+                received = Some(*tx.tx.hash());
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(received, Some(expected_hash));
     }
 }
