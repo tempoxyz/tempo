@@ -47,7 +47,7 @@ pub use handler::{
     TempoTxResultExt, build_tempo_evm, configurable_account::account_access_gas,
     tempo_execution_config, tempo_opcode_config, tempo_tx_registry,
 };
-pub use state_hook::CoalescingStateHook;
+pub(crate) use state_hook::CoalescingStateHook;
 pub use transaction::{ExecutionContext, RecoveredTxEnvelope, TempoAaTx, TempoEvmTx, TempoTxEnv};
 pub use transaction_error::{FeePaymentError, TempoInvalidTransaction};
 #[cfg(feature = "genesis")]
@@ -89,6 +89,7 @@ pub struct TempoEvmConfig {
     chain_spec: Arc<TempoChainSpec>,
     evm_factory: TempoEvmFactory,
     sender_recovery_cache: Option<SenderRecoveryCache>,
+    coalesce_state_hook: bool,
     /// Block assembler used by payload construction.
     pub block_assembler: TempoBlockAssembler,
 }
@@ -115,6 +116,7 @@ impl TempoEvmConfig {
         Self {
             evm_factory: TempoEvmFactory::default(),
             sender_recovery_cache: None,
+            coalesce_state_hook: false,
             block_assembler: TempoBlockAssembler::new(chain_spec.clone()),
             chain_spec,
         }
@@ -123,6 +125,15 @@ impl TempoEvmConfig {
     /// Uses the provided sender recovery cache.
     pub fn with_sender_recovery_cache(mut self, cache: SenderRecoveryCache) -> Self {
         self.sender_recovery_cache = Some(cache);
+        self
+    }
+
+    /// Enables batch coalescing for sparse-trie state hooks installed on executors.
+    ///
+    /// Leaves callers that observe per-transaction state updates (such as corpus and
+    /// fuzz harnesses) unbuffered by default.
+    pub const fn with_state_hook_coalescing(mut self, enabled: bool) -> Self {
+        self.coalesce_state_hook = enabled;
         self
     }
 
@@ -214,6 +225,7 @@ impl BlockExecutorFactory for TempoEvmConfig {
         Self: 'a,
     {
         TempoBlockExecutor::new(evm, ctx, self.chain_spec())
+            .with_state_hook_coalescing(self.coalesce_state_hook)
     }
 
     fn evm_factory(&self) -> &Self::EvmFactory {

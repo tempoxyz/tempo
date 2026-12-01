@@ -30,7 +30,7 @@ struct CoalescedAccount {
 ///
 /// Any remaining buffered updates are flushed on [`Drop`] (unless unwinding from a panic)
 /// before the inner hook drops and emits its end-of-block marker.
-pub struct CoalescingStateHook<THook: FnMut(StateUpdate)> {
+pub(crate) struct CoalescingStateHook<THook: FnMut(StateUpdate)> {
     pending: AddressMap<CoalescedAccount>,
     pending_txs: usize,
     pending_slots: usize,
@@ -40,7 +40,7 @@ pub struct CoalescingStateHook<THook: FnMut(StateUpdate)> {
 
 impl<THook: FnMut(StateUpdate)> CoalescingStateHook<THook> {
     /// Wraps `inner` in a coalescing batch buffer.
-    pub fn new(inner: THook) -> Self {
+    pub(crate) fn new(inner: THook) -> Self {
         Self {
             pending: AddressMap::default(),
             pending_txs: 0,
@@ -59,7 +59,7 @@ impl<THook: FnMut(StateUpdate)> CoalescingStateHook<THook> {
     }
 
     /// Flushes any buffered updates to the inner hook.
-    pub fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) {
         if self.pending.is_empty() {
             self.pending_txs = 0;
             self.pending_slots = 0;
@@ -84,7 +84,7 @@ impl<THook: FnMut(StateUpdate)> CoalescingStateHook<THook> {
 
     /// Buffers `state` into the current batch, flushing on lifecycle transitions or
     /// once the batch reaches its transaction or dirty-slot limit.
-    pub fn on_state(&mut self, state: StateUpdate) {
+    pub(crate) fn on_state(&mut self, state: StateUpdate) {
         if state.is_empty() {
             return;
         }
