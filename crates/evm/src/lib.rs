@@ -19,6 +19,7 @@ mod instructions;
 #[cfg(feature = "jit")]
 pub mod jit;
 mod signature_gas;
+mod state_hook;
 #[cfg(test)]
 mod test_utils;
 mod transaction;
@@ -46,6 +47,7 @@ pub use handler::{
     TempoTxResultExt, build_tempo_evm, configurable_account::account_access_gas,
     tempo_execution_config, tempo_opcode_config, tempo_tx_registry,
 };
+pub use state_hook::CoalescingStateHook;
 pub use transaction::{ExecutionContext, RecoveredTxEnvelope, TempoAaTx, TempoEvmTx, TempoTxEnv};
 pub use transaction_error::{FeePaymentError, TempoInvalidTransaction};
 #[cfg(feature = "genesis")]
