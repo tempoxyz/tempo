@@ -145,7 +145,7 @@ jobs:
     needs: resolve-refs
     if: needs.resolve-refs.outputs.should-run == 'true'
     name: bench-e2e-multi-region-scheduled
-    uses: ./.github/workflows/bench-e2e-multi-region.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    uses: $/.github/workflows/bench-e2e-multi-region.yml
     permissions:
       actions: read
       contents: read

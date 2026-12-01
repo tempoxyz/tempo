@@ -683,7 +683,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: ./.github/workflows/bench-e2e.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    uses: $/.github/workflows/bench-e2e.yml
     with:
       pr: ${{ needs.tempo-bench-ack.outputs.pr }}
       actor: ${{ needs.tempo-bench-ack.outputs.actor }}
@@ -747,7 +747,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: ./.github/workflows/bench-replay.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    uses: $/.github/workflows/bench-replay.yml
     with:
       chain: ${{ needs.tempo-bench-ack.outputs.chain }}
       pr: ${{ needs.tempo-bench-ack.outputs.pr }}
@@ -786,7 +786,7 @@ jobs:
       id-token: write
       issues: write
       pull-requests: write
-    uses: ./.github/workflows/zones-prover-benchmark.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    uses: $/.github/workflows/zones-prover-benchmark.yml
     with:
       pr: ${{ needs.tempo-bench-ack.outputs.pr }}
       actor: ${{ needs.tempo-bench-ack.outputs.actor }}

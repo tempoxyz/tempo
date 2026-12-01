@@ -26,7 +26,7 @@ jobs:
       packages: write
       id-token: write
       attestations: write
-    uses: ./.github/workflows/docker.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    uses: $/.github/workflows/docker.yml
     # docker.yml does not declare a workflow_call secret interface.
     secrets: inherit # zizmor: ignore[secrets-inherit]
 
