@@ -976,25 +976,32 @@ fn eyre_internal(error: eyre::Report) -> JsonRpcError {
 fn map_eth_filter_error(err: EthFilterError) -> JsonRpcError {
     match err {
         EthFilterError::FilterNotFound(_) => filter_not_found_error(),
-        other => internal(other),
+        other => eth_api_error(other),
     }
 }
 
 /// Maps a transaction submission error, dropping the balance and cost from insufficient-funds
 /// rejections because they belong to the fee payer, which can be a sponsor other than the caller.
-fn map_send_raw_transaction_error(err: impl AsEthApiError + std::fmt::Display) -> JsonRpcError {
-    if let Some(EthApiError::PoolError(RpcPoolError::Invalid(
-        RpcInvalidTransactionError::InsufficientFunds { .. },
-    ))) = err.as_err()
-    {
-        return JsonRpcError::internal("insufficient funds for gas * price + value");
+fn map_send_raw_transaction_error(
+    err: impl AsEthApiError + Into<ErrorObjectOwned>,
+) -> JsonRpcError {
+    let redact = matches!(
+        err.as_err(),
+        Some(EthApiError::PoolError(RpcPoolError::Invalid(
+            RpcInvalidTransactionError::InsufficientFunds { .. },
+        )))
+    );
+    let mut error = eth_api_error(err);
+    if redact {
+        error.message = "insufficient funds for gas * price + value".to_owned();
+        error.data = None;
     }
-    internal(err)
+    error
 }
 
-/// Maps an `eth_call`, `eth_estimateGas` or `eth_fillTransaction` failure, keeping its JSON-RPC
-/// code and data, so a reverted simulation answers with code 3 and its revert data as on Tempo.
-fn simulation_error(err: impl Into<ErrorObjectOwned>) -> JsonRpcError {
+/// Maps an `EthApi` error with reth's own JSON-RPC conversion, keeping its code, message and data,
+/// so the zone RPC answers as Tempo's RPC does (for example code 3 and revert data for a revert).
+fn eth_api_error(err: impl Into<ErrorObjectOwned>) -> JsonRpcError {
     JsonRpcError::from(err.into())
 }
 
@@ -1025,7 +1032,7 @@ where
     })
     .map_err(eyre_internal)?
     {
-        None => Err(simulation_error(E::from_revert(
+        None => Err(eth_api_error(E::from_revert(
             Unauthorized {}.abi_encode().into(),
         ))),
         Some(_) => Ok(()),
@@ -1212,7 +1219,7 @@ where
         Box::pin(async move {
             let block = EthBlocks::rpc_block(&self.eth.api, id, false)
                 .await
-                .map_err(internal)?;
+                .map_err(eth_api_error)?;
 
             let Some(mut block) = block else {
                 return Ok(raw_null());
@@ -1371,7 +1378,7 @@ where
         Box::pin(async move {
             let header = EthBlocks::rpc_block_header(&self.eth.api, BlockId::latest())
                 .await
-                .map_err(internal)?
+                .map_err(eth_api_error)?
                 .ok_or_else(|| JsonRpcError::internal("latest block not found"))?;
             to_raw(&header.beneficiary())
         })
@@ -1395,7 +1402,7 @@ where
             let mut history =
                 EthFees::fee_history(&self.eth.api, block_count, newest_block, reward_percentiles)
                     .await
-                    .map_err(internal)?;
+                    .map_err(eth_api_error)?;
             // Redact gas fields (like `gas_used_ratio`) that can be used to guess tx counts
             redact_fee_history(&mut history);
             to_raw(&history)
@@ -1415,7 +1422,7 @@ where
             };
             let balance = EthState::balance(&self.eth.api, address, Some(block))
                 .await
-                .map_err(internal)?;
+                .map_err(eth_api_error)?;
             to_raw(&balance)
         })
     }
@@ -1433,7 +1440,7 @@ where
             };
             let count = EthState::transaction_count(&self.eth.api, address, Some(block))
                 .await
-                .map_err(internal)?;
+                .map_err(eth_api_error)?;
             to_raw(&count)
         })
     }
@@ -1455,10 +1462,10 @@ where
         Box::pin(async move {
             let tx = EthTransactions::transaction_by_hash(&self.eth.api, hash)
                 .await
-                .map_err(internal)?
+                .map_err(eth_api_error)?
                 .map(|src| src.into_transaction(self.eth.api.converter()))
                 .transpose()
-                .map_err(internal)?;
+                .map_err(eth_api_error)?;
 
             let Some(mut tx) = tx else {
                 return Ok(raw_null());
@@ -1479,7 +1486,7 @@ where
         Box::pin(async move {
             let receipt = EthTransactions::transaction_receipt(&self.eth.api, hash)
                 .await
-                .map_err(internal)?;
+                .map_err(eth_api_error)?;
 
             let Some(mut receipt) = receipt else {
                 return Ok(raw_null());
@@ -1518,7 +1525,7 @@ where
                     EvmOverrides::state(state_override),
                 )
                 .await
-                .map_err(simulation_error)?;
+                .map_err(eth_api_error)?;
                 return to_raw(&result);
             };
             let api = self.eth.api.clone();
@@ -1535,15 +1542,15 @@ where
                         // `block` is resolved by now, so reads are never checked at an older block.
                         let (result, reads) = audit_reads(|| api.transact(db, evm_env, tx_env));
                         Ok(ensure_can_read::<Api::Error, _>(api.provider(), reads)
-                            .and_then(|()| result.map_err(simulation_error)))
+                            .and_then(|()| result.map_err(eth_api_error)))
                     },
                 )
                 .await
-                .map_err(internal)??;
+                .map_err(eth_api_error)??;
             let output = <Api::Error as FromEvmError<Api::Evm>>::ensure_success::<
                 EvmTypesFor<Api::Evm>,
             >(result.result)
-            .map_err(simulation_error)?;
+            .map_err(eth_api_error)?;
             to_raw(&output)
         })
     }
@@ -1571,10 +1578,15 @@ where
                     EvmOverrides::state(state_override),
                 )
                 .await
-                .map_err(simulation_error)?;
+                .map_err(eth_api_error)?;
                 return to_raw(&result);
             };
-            let (evm_env, block) = self.eth.api.evm_env_at(block).await.map_err(internal)?;
+            let (evm_env, block) = self
+                .eth
+                .api
+                .evm_env_at(block)
+                .await
+                .map_err(eth_api_error)?;
             let fee_payer_access = strip_fee_payer_marker(&mut request, &evm_env);
             let result = self
                 .eth
@@ -1589,10 +1601,10 @@ where
                         )
                     });
                     Ok(ensure_can_read::<Api::Error, _>(api.provider(), reads)
-                        .and_then(|()| result.map_err(simulation_error)))
+                        .and_then(|()| result.map_err(eth_api_error)))
                 })
                 .await
-                .map_err(internal)??;
+                .map_err(eth_api_error)??;
             to_raw(&result.saturating_add(U256::from(fee_payer_access)))
         })
     }
@@ -1640,7 +1652,7 @@ where
 
             let result = EthTransactions::fill_transaction(&self.eth.api, request)
                 .await
-                .map_err(simulation_error)?;
+                .map_err(eth_api_error)?;
             to_raw(&result)
         })
     }
@@ -1649,7 +1661,7 @@ where
         Box::pin(async move {
             let scope =
                 zone_rpc::filter::scope_log_filter(&mut filter, &auth.caller, &self.zone_tokens())?;
-            let query = EthFilterApiServer::logs(&self.eth.filter, filter).map_err(internal);
+            let query = EthFilterApiServer::logs(&self.eth.filter, filter).map_err(eth_api_error);
             to_raw(&self.readable_logs(auth.caller, scope, query).await?)
         })
     }
@@ -1660,7 +1672,7 @@ where
                 zone_rpc::filter::scope_log_filter(&mut filter, &auth.caller, &self.zone_tokens())?;
             let id = EthFilterApiServer::new_filter(&self.eth.filter, filter)
                 .await
-                .map_err(internal)?;
+                .map_err(eth_api_error)?;
             self.filter_owners.lock().await.insert(
                 id.clone(),
                 FilterOwner {
@@ -1706,7 +1718,7 @@ where
         Box::pin(async move {
             let id = EthFilterApiServer::new_block_filter(&self.eth.filter)
                 .await
-                .map_err(internal)?;
+                .map_err(eth_api_error)?;
             self.filter_owners.lock().await.insert(
                 id.clone(),
                 FilterOwner {
@@ -1724,7 +1736,7 @@ where
 
             let result = EthFilterApiServer::uninstall_filter(&self.eth.filter, id.clone())
                 .await
-                .map_err(internal)?;
+                .map_err(eth_api_error)?;
 
             if result || !self.filter_is_active(&id).await {
                 self.filter_owners.lock().await.remove(&id);

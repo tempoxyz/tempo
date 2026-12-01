@@ -284,7 +284,7 @@ async fn test_send_raw_transaction_requires_enabled_token_balance() -> eyre::Res
         let response = ctx.call_as_user(method, json!([raw]), &user_signer).await?;
         assert_eq!(
             response["error"]["code"].as_i64(),
-            Some(-32603),
+            Some(-32000),
             "{method} should reject a sender without enabled-token balance: {response}",
         );
         assert_eq!(
