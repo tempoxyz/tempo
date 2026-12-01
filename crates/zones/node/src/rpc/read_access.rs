@@ -48,6 +48,7 @@ where
         LogScope::Org(org) => {
             identity_allows(provider, |identity| identity.can_read_org(reader, org))?.is_some()
         }
+        LogScope::OutboxConfig => true,
     })
 }
 

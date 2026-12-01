@@ -2,8 +2,9 @@
 //!
 //! Each query returns one scope the caller may read: an account's whitelisted TIP-20,
 //! receipt-recovery, TIP-1094 virtual deposit result and withdrawal request logs, where it is in an
-//! eligible indexed topic or, for `TransferBlocked`, a stakeholder in the claim receipt, or an
-//! org's `ZoneIdentity` events. This prevents users from observing other users' activity.
+//! eligible indexed topic or, for `TransferBlocked`, a stakeholder in the claim receipt, an
+//! org's `ZoneIdentity` events, or the zone outbox's configuration events, which any caller may
+//! read. This prevents users from observing other users' activity.
 
 use alloy_consensus::TxReceipt;
 use alloy_network::ReceiptResponse;
@@ -103,6 +104,13 @@ const ORG_IN_TOPIC2: [B256; 3] = [
     IZoneIdentity::EdgeUpdated::SIGNATURE_HASH,
 ];
 
+/// `ZoneOutbox` configuration events. Their values are public through the outbox's views, so any
+/// caller may read them.
+const OUTBOX_CONFIG_TOPICS: [B256; 2] = [
+    IZoneOutbox::TempoGasRateUpdated::SIGNATURE_HASH,
+    IZoneOutbox::MaxWithdrawalsPerBlockUpdated::SIGNATURE_HASH,
+];
+
 const ORG_SCOPED_FILTER_ERROR: &str =
     "ZoneIdentity log filter must name one org in topic1 or topic2";
 
@@ -113,6 +121,8 @@ pub enum LogScope {
     Account(Address),
     /// The `ZoneIdentity` events that name an org.
     Org(u64),
+    /// The zone outbox's configuration events, readable by any caller.
+    OutboxConfig,
 }
 
 impl LogScope {
@@ -127,6 +137,12 @@ impl LogScope {
                         ORG_IN_TOPIC1.contains(topic0) && topics.get(1) == Some(&org)
                             || ORG_IN_TOPIC2.contains(topic0) && topics.get(2) == Some(&org)
                     })
+            }
+            Self::OutboxConfig => {
+                log.address() == ZONE_OUTBOX_ADDRESS
+                    && log
+                        .topic0()
+                        .is_some_and(|topic0| OUTBOX_CONFIG_TOPICS.contains(topic0))
             }
         }
     }
@@ -363,12 +379,25 @@ fn scope_filter_to_account(filter: &mut Filter, caller: &Address) -> Result<Addr
     Err(JsonRpcError::invalid_params(ACCOUNT_SCOPED_FILTER_ERROR))
 }
 
-/// Scopes a filter to one org's `ZoneIdentity` events or one account's logs; access is unchecked.
+/// Scopes a filter to one org's `ZoneIdentity` events, the zone outbox's configuration events or
+/// one account's logs; access is unchecked.
+///
+/// A filter is scoped to the outbox's configuration events when it names only the outbox and only
+/// configuration events in topic0.
 pub fn scope_log_filter(
     filter: &mut Filter,
     caller: &Address,
     zone_tokens: &[Address],
 ) -> Result<LogScope, JsonRpcError> {
+    if filter.address.len() == 1
+        && filter.address.contains(&ZONE_OUTBOX_ADDRESS)
+        && !filter.topics[0].is_empty()
+        && filter.topics[0]
+            .iter()
+            .all(|topic| OUTBOX_CONFIG_TOPICS.contains(topic))
+    {
+        return Ok(LogScope::OutboxConfig);
+    }
     if filter.address.len() != 1 || !filter.address.contains(&ZONE_IDENTITY_ADDRESS) {
         scope_filter_addresses(filter, zone_tokens)?;
         return scope_filter_to_account(filter, caller).map(LogScope::Account);
@@ -1288,5 +1317,46 @@ mod tests {
     ) -> bool {
         let log = make_log(emitter, vec![topic0, org_word(orgs[0]), org_word(orgs[1])]);
         LogScope::Org(7).includes(&log)
+    }
+
+    fn outbox_filter(topic0: Vec<B256>) -> Filter {
+        let mut filter = Filter::new().address(ZONE_OUTBOX_ADDRESS);
+        filter.topics[0] = FilterSet::from(topic0);
+        filter
+    }
+
+    #[test_case(vec![IZoneOutbox::TempoGasRateUpdated::SIGNATURE_HASH])]
+    #[test_case(OUTBOX_CONFIG_TOPICS.to_vec())]
+    fn scope_log_filter_scopes_outbox_config(topic0: Vec<B256>) {
+        let mut filter = outbox_filter(topic0);
+
+        let scope = scope_log_filter(&mut filter, &Address::with_last_byte(1), &[]).unwrap();
+
+        assert_eq!(scope, LogScope::OutboxConfig);
+    }
+
+    #[test_case(vec![])]
+    #[test_case(vec![WITHDRAWAL_REQUESTED_TOPIC])]
+    #[test_case(vec![IZoneOutbox::TempoGasRateUpdated::SIGNATURE_HASH, WITHDRAWAL_REQUESTED_TOPIC])]
+    fn scope_log_filter_keeps_other_outbox_filters_account_scoped(topic0: Vec<B256>) {
+        let caller = Address::with_last_byte(1);
+        let mut filter = outbox_filter(topic0);
+        filter.topics[2] = FilterSet::from(caller.into_word());
+
+        let scope = scope_log_filter(&mut filter, &caller, &[]).unwrap();
+
+        assert_eq!(scope, LogScope::Account(caller));
+    }
+
+    #[test_case(ZONE_OUTBOX_ADDRESS, IZoneOutbox::TempoGasRateUpdated::SIGNATURE_HASH => true)]
+    #[test_case(ZONE_OUTBOX_ADDRESS, IZoneOutbox::MaxWithdrawalsPerBlockUpdated::SIGNATURE_HASH => true)]
+    #[test_case(ZONE_OUTBOX_ADDRESS, WITHDRAWAL_REQUESTED_TOPIC => false)]
+    #[test_case(ZONE_OUTBOX_ADDRESS, IZoneOutbox::BatchFinalized::SIGNATURE_HASH => false)]
+    #[test_case(Address::with_last_byte(0xaa), IZoneOutbox::TempoGasRateUpdated::SIGNATURE_HASH => false)]
+    fn outbox_config_scope_includes_only_outbox_config_events(
+        emitter: Address,
+        topic0: B256,
+    ) -> bool {
+        LogScope::OutboxConfig.includes(&make_log(emitter, vec![topic0]))
     }
 }
