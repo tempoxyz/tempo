@@ -315,6 +315,28 @@ pub fn deploy_precompile_at_boundary(
 /// Wraps an inner [`EthBlockExecutor`] and layers Tempo-specific block execution
 /// logic on top: section-based transaction ordering (`BlockSection`), system transaction
 /// validation, shared/non-shared gas accounting, and gas incentive tracking.
+/// Returns the EIP-2935 `(HISTORY_STORAGE_ADDRESS, slot, parent_hash)` storage write
+/// performed by [`TempoBlockExecutor::apply_pre_execution_changes`] for a T13+ post-Prague
+/// non-genesis block.
+pub fn eip2935_pre_execution_storage(
+    spec: TempoHardfork,
+    prague_active: bool,
+    block_number: u64,
+    parent_hash: B256,
+) -> Option<(Address, U256, U256)> {
+    if spec.is_t13() && prague_active && block_number > 0 {
+        let slot =
+            U256::from((block_number - 1) % (alloy_eips::eip2935::HISTORY_SERVE_WINDOW as u64));
+        Some((
+            alloy_eips::eip2935::HISTORY_STORAGE_ADDRESS,
+            slot,
+            U256::from_be_bytes(parent_hash.0),
+        ))
+    } else {
+        None
+    }
+}
+
 #[expect(missing_debug_implementations)]
 pub struct TempoBlockExecutor<'a> {
     pub(crate) inner: EthBlockExecutor<'a, TempoEvmTypes, TempoReceiptBuilder>,
@@ -665,6 +687,19 @@ impl<'a> TempoBlockExecutor<'a> {
     ///
     /// Reject reserved subblock nonces and restrict system transactions to explicitly
     /// allowed actions, since they bypass regular block gas limit checks.
+    /// Returns storage slots populated during [`BlockExecutor::apply_pre_execution_changes`]
+    /// so parallel prewarm workers observe the same pre-execution storage state (such as
+    /// the EIP-2935 block-hash ring buffer slot) without mutating shared parent caches.
+    pub fn pre_execution_storage_overrides(&self) -> Arc<[(Address, U256, U256)]> {
+        let mut overrides = Vec::new();
+        for (&address, storage) in &self.inner.evm().overlay_db().cache.storage {
+            for (&slot, &value) in &storage.slots {
+                overrides.push((address, slot, value));
+            }
+        }
+        overrides.into()
+    }
+
     pub(crate) fn validate_tx_pre_execution(
         &self,
         tx: &TempoTxEnvelope,
@@ -3635,5 +3670,35 @@ mod tests {
         let (output, _bal) = sealed.into_output();
         assert!(output.state.state().contains_key(&addr));
         assert_eq!(updates.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pre_execution_storage_overrides_captures_eip2935_slot() {
+        let parent_hash = B256::repeat_byte(0x42);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &HISTORY_STORAGE_ADDRESS,
+            AccountInfo::default().with_code(Bytecode::new_raw(HISTORY_STORAGE_CODE.clone())),
+        );
+        let mut builder = TestExecutorBuilder::default()
+            .with_spec(TempoHardfork::T15)
+            .with_block_number(13);
+        builder.parent_hash = parent_hash;
+        let chainspec = test_chainspec();
+        let mut executor = builder.build(&mut db, &chainspec);
+        executor.apply_pre_execution_changes().unwrap();
+
+        let expected = eip2935_pre_execution_storage(TempoHardfork::T15, true, 13, parent_hash)
+            .expect("T15 post-Prague block 13 writes EIP-2935 slot");
+        let overrides = executor.pre_execution_storage_overrides();
+        assert!(overrides.contains(&expected));
+        assert_eq!(
+            eip2935_pre_execution_storage(TempoHardfork::T15, true, 0, parent_hash),
+            None
+        );
+        assert_eq!(
+            eip2935_pre_execution_storage(TempoHardfork::T12, true, 13, parent_hash),
+            None
+        );
     }
 }

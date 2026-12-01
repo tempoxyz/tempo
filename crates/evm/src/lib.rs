@@ -31,7 +31,7 @@ pub use action_replay::{
 pub use assemble::TempoBlockAssembler;
 pub use block::{
     ExecutorState, TempoBlockExecutor, TempoReceiptBuilder, TempoTxResult,
-    deploy_precompile_at_boundary,
+    deploy_precompile_at_boundary, eip2935_pre_execution_storage,
 };
 pub use common::{DkgCeremonyConfig, TempoStateAccess, TempoTx};
 pub use context::{TempoBlockExecutionCtx, TempoNextBlockEnvAttributes};
