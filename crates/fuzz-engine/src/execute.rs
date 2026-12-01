@@ -609,6 +609,7 @@ impl<E: Engine> BlockRun<'_, E> {
         basefee: Option<u64>,
     ) -> Result<StateChanges, BlockExecutionError> {
         let sender = tx.signer();
+        let envelope = Arc::new(TempoTxEnvelope::clone(tx.inner()));
         let effective_gas_price = tx.effective_gas_price(basefee);
         let authority = invariants::authority(tx.inner(), sender);
         let result = executor.execute_transaction_without_commit(tx)?;
@@ -643,8 +644,10 @@ impl<E: Engine> BlockRun<'_, E> {
             logs: receipt.logs.clone(),
         };
         let tx = Tx {
+            envelope,
             sender,
             success: receipt.outcome == TxOutcome::Success,
+            gas_spent: receipt.gas.total_gas_spent,
             authority,
         };
         let scope = InvariantScope::Transaction {

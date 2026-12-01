@@ -36,7 +36,7 @@ use tempo_fuzz_types::{
     StorageChangeOutput, TempoBlock, TempoBlockchainInput, TempoExecutionOutcome,
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TxIndex, TxOutcome,
 };
-use tempo_invariants::{dex, storage, tip20};
+use tempo_invariants::{dex, storage, tip20, tx};
 use tempo_precompiles::{
     storage::StorageKey as _,
     storage_layout,
@@ -355,6 +355,7 @@ fn a_transfer_reports_its_receipt_changes_and_state_root() {
         outcome.invariant_counts["TEMPO-TIP20-TRANSFER-EVENTS"].evaluated,
         1
     );
+    assert_eq!(counts(&outcome, tx::GAS_LIMIT), (1, 1, 0));
 
     // The transfer moves two pathUSD balances and creates the sender, which
     // the dev genesis funds only with pathUSD; the block's total includes it all.

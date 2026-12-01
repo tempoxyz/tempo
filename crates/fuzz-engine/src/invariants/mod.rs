@@ -19,7 +19,7 @@ use tempo_fuzz_types::{InvariantFailure, InvariantInfo, InvariantScope, TxReceip
 use tempo_invariants::{
     Area, Checked as _, Ran, block, model,
     storage::{self, Changed, Diff},
-    tip20,
+    tip20, tx,
 };
 use tempo_precompiles::tip20::TIP20Token;
 use tempo_primitives::is_tip20_prefix;
@@ -47,11 +47,12 @@ pub(crate) use configurable_account::authority;
 const TRACE: &str = "TEMPO-TRACE";
 
 /// The areas whose checks the harness runs.
-const CHECKED: [Area; 6] = [
+const CHECKED: [Area; 7] = [
     Area::Tip20,
     Area::FeeAmm,
     Area::Dex,
     Area::ConfigurableAccount,
+    Area::Tx,
     Area::Block,
     Area::Storage,
 ];
@@ -297,8 +298,9 @@ pub(crate) fn check<E: Engine>(
         }
     }
     if let Some(effects) = &effects
-        && effects.ran.tx().is_some()
+        && let Some(tx) = effects.ran.tx()
     {
+        report.run(tx::CHECKS, tx, Some(&env.spec));
         let traced = report.counts.entry(TRACE).or_default();
         traced.evaluated += 1;
         traced.armed += u64::from(effects.calls.is_some());

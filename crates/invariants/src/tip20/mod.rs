@@ -134,7 +134,7 @@ mod tests {
     use tempo_precompiles::{storage::slot_keys, tip20::TIP20Token};
     use test_case::test_case;
 
-    use crate::{Ran, Report, Tx, storage::Diff};
+    use crate::{Ran, Report, storage::Diff, tx};
 
     const TOKEN: Address = address!("0x20C0000000000000000000000000000000000000");
     const HOLDER: Address = address!("0x0000000000000000000000000000000000001234");
@@ -177,11 +177,7 @@ mod tests {
                 .collect()
         });
         let ran = if tx {
-            Ran::Tx(Tx {
-                sender: HOLDER,
-                success: true,
-                authority: Default::default(),
-            })
+            Ran::Tx(tx::tests::tx(21_000, 21_000))
         } else {
             Ran::PostBlock
         };

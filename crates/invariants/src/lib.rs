@@ -9,6 +9,9 @@
 //! executed. Invariant IDs follow the Tempo fuzz harness's
 //! `TEMPO-<AREA>-<NAME>` scheme, though not every ID exists in the harness.
 
+use std::{fmt, sync::Arc};
+
+use alloy_consensus::transaction::TxHashRef as _;
 use alloy_primitives::{Address, U256};
 pub use invariants_core::{
     AnyCheck, Checked, Observe, ObserveError, Replay, Report, Step, StepChecked, Verdict, Views,
@@ -16,6 +19,7 @@ pub use invariants_core::{
 };
 use invariants_core::{Batch, optional, view_many};
 pub use tempo_hardfork::TempoHardfork;
+use tempo_primitives::TempoTxEnvelope;
 
 pub mod block;
 pub mod configurable_account;
@@ -26,6 +30,7 @@ pub mod model;
 pub mod receive_policy;
 pub mod storage;
 pub mod tip20;
+pub mod tx;
 
 /// A Tempo check, applying from and until the hardforks its metadata names.
 pub type Check<C> = invariants_core::Check<C, TempoHardfork>;
@@ -33,11 +38,22 @@ pub type Check<C> = invariants_core::Check<C, TempoHardfork>;
 /// The transaction a step ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tx {
+    /// The transaction as its block carries it.
+    pub envelope: Arc<TempoTxEnvelope>,
+    /// Who sent it.
     pub sender: Address,
     /// Whether execution succeeded (not reverted or halted).
     pub success: bool,
+    /// The gas it spent before the refund, execution and state gas together.
+    pub gas_spent: u64,
     /// Who its signatures authorize it for.
     pub authority: configurable_account::Authority,
+}
+
+impl fmt::Display for Tx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "tx {}", self.envelope.tx_hash())
+    }
 }
 
 /// What a step ran.
@@ -108,6 +124,7 @@ areas! {
         view: configurable_account::VIEW => "The configurable account precompile's views answer.";
     Keychain: [keychain::CHECKS];
     ReceivePolicy: [receive_policy::CHECKS];
+    Tx: [tx::CHECKS];
     Block: [block::CHECKS];
     Storage: [storage::CHECKS];
 }
