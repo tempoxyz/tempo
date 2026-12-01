@@ -96,7 +96,11 @@ impl BestTransactionsPrewarming {
             }
 
             const PARALLEL_BATCH_SIZE: usize = 16;
-            let advance = |ctx: &mut BestTransactionsPrewarmingContext<Txs, Provider>| {
+            let mut in_flight_parallel_jobs: usize = 0;
+            let mut deferred_empty_replies: usize = 0;
+            let advance = |ctx: &mut BestTransactionsPrewarmingContext<Txs, Provider>,
+                           in_flight_parallel_jobs: &mut usize,
+                           deferred_empty_replies: &mut usize| {
                 let parallel = ctx.prewarm.parallel;
                 let batch_cap = if parallel { PARALLEL_BATCH_SIZE } else { 1 };
                 let mut batch = Vec::with_capacity(batch_cap);
@@ -119,10 +123,17 @@ impl BestTransactionsPrewarming {
                     batch.push((tx, expiring_nonce_offset));
                 }
                 if batch.is_empty() {
-                    let _ = ctx.transactions_tx.send(None);
+                    if parallel && *in_flight_parallel_jobs > 0 {
+                        *deferred_empty_replies += 1;
+                    } else {
+                        let _ = ctx.transactions_tx.send(None);
+                    }
                     return;
                 }
 
+                if parallel {
+                    *in_flight_parallel_jobs += 1;
+                }
                 let prewarm = ctx.prewarm.clone();
                 let commands_tx = ctx.commands_tx.clone();
                 let transactions_tx = parallel.then(|| ctx.transactions_tx.clone());
@@ -142,7 +153,12 @@ impl BestTransactionsPrewarming {
                             let _ = transactions_tx.send(Some(tx));
                         }
                     }
-                    let _ = commands_tx.send(BestTransactionsCommand::Advance);
+                    let next_cmd = if transactions_tx.is_some() {
+                        BestTransactionsCommand::WorkerDone
+                    } else {
+                        BestTransactionsCommand::Advance
+                    };
+                    let _ = commands_tx.send(next_cmd);
                 });
             };
 
@@ -150,13 +166,35 @@ impl BestTransactionsPrewarming {
             //
             // We schedule 2x the number of threads to make sure that workers are never idle.
             for _ in 0..pool.current_num_threads() * 2 {
-                advance(&mut ctx);
+                advance(
+                    &mut ctx,
+                    &mut in_flight_parallel_jobs,
+                    &mut deferred_empty_replies,
+                );
             }
 
             while let Ok(command) = ctx.commands_rx.recv() {
                 match command {
                     BestTransactionsCommand::Advance => {
-                        advance(&mut ctx);
+                        advance(
+                            &mut ctx,
+                            &mut in_flight_parallel_jobs,
+                            &mut deferred_empty_replies,
+                        );
+                    }
+                    BestTransactionsCommand::WorkerDone => {
+                        in_flight_parallel_jobs = in_flight_parallel_jobs.saturating_sub(1);
+                        advance(
+                            &mut ctx,
+                            &mut in_flight_parallel_jobs,
+                            &mut deferred_empty_replies,
+                        );
+                        if in_flight_parallel_jobs == 0 && deferred_empty_replies > 0 {
+                            for _ in 0..deferred_empty_replies {
+                                let _ = ctx.transactions_tx.send(None);
+                            }
+                            deferred_empty_replies = 0;
+                        }
                     }
                     BestTransactionsCommand::Invalid(invalid) => {
                         ctx.best_txs.mark_invalid(&invalid.tx, invalid.kind);
@@ -471,6 +509,8 @@ impl<Provider> PrewarmingExecutionContext<Provider> {
 #[derive(Debug)]
 enum BestTransactionsCommand {
     Advance,
+    /// Internal notification that a worker finished its prewarm batch.
+    WorkerDone,
     Invalid(InvalidTransaction),
     NoUpdates,
     SkipBlobs(bool),

@@ -503,10 +503,16 @@ impl From<StorageActionReplayError> for BlockExecutionError {
     }
 }
 
+/// Threshold above which `tx_changes` builds an `(Address, U256)` lookup index to avoid
+/// quadratic linear scans on transactions touching many distinct storage slots.
+const TX_SLOT_INDEX_THRESHOLD: usize = 16;
+
 #[derive(Debug, Default)]
 pub struct StorageActionReplayState {
     /// Changes for the current transaction (flat reusable buffer; typical tx touches ~6 slots).
     tx_changes: Vec<TxSlotChange>,
+    /// Optional `(address, slot) -> index` index populated only when `tx_changes.len() > TX_SLOT_INDEX_THRESHOLD`.
+    tx_change_index: alloy_primitives::map::HashMap<(Address, U256), usize>,
     /// Expiring nonce replay state.
     expiring_nonce: ExpiringNonceReplayState,
 }
@@ -520,9 +526,28 @@ impl StorageActionReplayState {
     /// Stores the value of a slot that has already been loaded for this transaction.
     #[inline]
     fn find_slot_mut(&mut self, address: Address, slot: U256) -> Option<&mut TxSlotChange> {
+        if !self.tx_change_index.is_empty() {
+            let idx = *self.tx_change_index.get(&(address, slot))?;
+            return Some(&mut self.tx_changes[idx]);
+        }
         self.tx_changes
             .iter_mut()
             .find(|c| c.slot == slot && c.address == address)
+    }
+
+    #[inline]
+    fn push_slot(&mut self, change: TxSlotChange) {
+        let idx = self.tx_changes.len();
+        let key = (change.address, change.slot);
+        self.tx_changes.push(change);
+        if !self.tx_change_index.is_empty() {
+            self.tx_change_index.insert(key, idx);
+        } else if self.tx_changes.len() > TX_SLOT_INDEX_THRESHOLD {
+            self.tx_change_index.reserve(self.tx_changes.len());
+            for (i, entry) in self.tx_changes.iter().enumerate() {
+                self.tx_change_index.insert((entry.address, entry.slot), i);
+            }
+        }
     }
 
     fn sstore(
@@ -559,7 +584,7 @@ impl StorageActionReplayState {
         if current != expected {
             return Err(StorageActionReplayError::ActionConflict.into());
         }
-        self.tx_changes.push(TxSlotChange {
+        self.push_slot(TxSlotChange {
             address,
             slot,
             original: current,
@@ -575,7 +600,7 @@ impl StorageActionReplayState {
             change.current = current;
             change.written = true;
         } else {
-            self.tx_changes.push(TxSlotChange {
+            self.push_slot(TxSlotChange {
                 address,
                 slot,
                 original,
@@ -626,7 +651,7 @@ impl StorageActionReplayState {
         if current != expected {
             return Err(StorageActionReplayError::ActionConflict.into());
         }
-        self.tx_changes.push(TxSlotChange {
+        self.push_slot(TxSlotChange {
             address,
             slot,
             original: current,
@@ -647,7 +672,7 @@ impl StorageActionReplayState {
             return Ok(change.current);
         }
         let current = Self::cached_storage_value(db, address, slot).unwrap_or(fallback);
-        self.tx_changes.push(TxSlotChange {
+        self.push_slot(TxSlotChange {
             address,
             slot,
             original: current,
@@ -660,12 +685,18 @@ impl StorageActionReplayState {
     /// Resets the accumulated transaction changes.
     fn reset_tx_changes(&mut self) {
         self.tx_changes.clear();
+        if !self.tx_change_index.is_empty() {
+            self.tx_change_index.clear();
+        }
         self.expiring_nonce.reset_pending_ring_ptr();
     }
 
     /// Commits the accumulated transaction changes to the state.
     pub(crate) fn commit_tx_changes(&mut self) {
         self.tx_changes.clear();
+        if !self.tx_change_index.is_empty() {
+            self.tx_change_index.clear();
+        }
         self.expiring_nonce.commit_pending_ring_ptr();
     }
 }
