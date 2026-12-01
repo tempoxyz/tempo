@@ -1,18 +1,13 @@
-//! TIP-20: a token's supply, its supply cap, and the balances of a known set
-//! of accounts, alone and against the `Transfer` events that changed them.
-//!
-//! The accounts need not be every holder, so [`CHECKS`] and [`STEP_CHECKS`]
-//! assert only what holds for any subset of them.
-
-use std::{borrow::Cow, collections::BTreeMap, fmt};
+//! TIP-20: a token's supply and supply cap, and the balances and supply a step wrote against the
+//! `Transfer` events it emitted.
 
 use alloy_primitives::{Address, Log, LogData, U256};
 use alloy_sol_types::SolEvent;
 
 use crate::{
-    Batch, Observe, ObserveError, Replay, Views,
+    Batch, Observe, ObserveError, Views,
     model::{Reader, Scope},
-    optional, or_text,
+    optional,
 };
 
 use tempo_contracts::precompiles::ITIP20::{Burn, BurnAt, BurnBlocked, Mint};
@@ -22,9 +17,7 @@ pub use tempo_contracts::precompiles::ITIP20::{self, Transfer};
 mod checks;
 pub mod roles;
 
-pub use checks::{
-    CHECKS, DIFF_CHECKS, STEP_CHECKS, SUPPLY_BALANCES, SUPPLY_CAP, TRANSFER_EVENTS, VIEW,
-};
+pub use checks::{CHECKS, DIFF_CHECKS, SUPPLY_BALANCES, SUPPLY_CAP, TRANSFER_EVENTS, VIEW};
 pub use roles::{ROLE_AUTHZ, Roles};
 
 /// Checks the ledger of each token the scope selects and, when the step's calls were traced, the
@@ -33,11 +26,7 @@ pub use roles::{ROLE_AUTHZ, Roles};
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     for &token in scope.tokens {
         if (scope.selected)(&token) {
-            let at = At {
-                token,
-                holders: scope.holders,
-            };
-            reader.check::<Ledger>(at, token, VIEW);
+            reader.check::<Ledger>(token, token, VIEW);
         }
         let queries = scope
             .effects
@@ -60,269 +49,69 @@ pub struct Ledger {
     pub supply: U256,
     /// `None` when nothing answered it.
     pub supply_cap: Option<U256>,
-    /// Balances of the observed accounts.
-    pub balances: BTreeMap<Address, U256>,
-}
-
-impl Ledger {
-    /// `self` and `other` over only the accounts both read.
-    fn common<'a>(&'a self, other: &'a Self) -> (Cow<'a, Self>, Cow<'a, Self>) {
-        if self.balances.keys().eq(other.balances.keys()) {
-            return (Cow::Borrowed(self), Cow::Borrowed(other));
-        }
-        let mut this = self.clone();
-        let mut that = other.clone();
-        this.balances
-            .retain(|account, _| other.balances.contains_key(account));
-        that.balances
-            .retain(|account, _| self.balances.contains_key(account));
-        (Cow::Owned(this), Cow::Owned(that))
-    }
-
-    /// Fields of `self` that differ in `other`, as `field: self -> other`.
-    pub fn diff(&self, other: &Self) -> String {
-        let mut out: Vec<String> = self
-            .balances
-            .iter()
-            .filter(|(account, balance)| other.balances.get(*account) != Some(*balance))
-            .map(|(account, balance)| {
-                format!("{account}: {balance} -> {:?}", other.balances.get(account))
-            })
-            .collect();
-        if self.supply != other.supply {
-            out.push(format!("supply: {} -> {}", self.supply, other.supply));
-        }
-        if self.supply_cap != other.supply_cap {
-            out.push(format!(
-                "supplyCap: {} -> {}",
-                or_text(self.supply_cap, "?"),
-                or_text(other.supply_cap, "?")
-            ));
-        }
-        out.join(", ")
-    }
-
-    fn mint(&mut self, amount: U256) -> Result<(), Unapplied> {
-        self.supply = self
-            .supply
-            .checked_add(amount)
-            .ok_or(Unapplied::MintOverflows {
-                amount,
-                supply: self.supply,
-            })?;
-        Ok(())
-    }
-
-    fn burn(&mut self, amount: U256) -> Result<(), Unapplied> {
-        self.supply = self
-            .supply
-            .checked_sub(amount)
-            .ok_or(Unapplied::BurnExceeds {
-                amount,
-                supply: self.supply,
-            })?;
-        Ok(())
-    }
-
-    /// Debits `from` if it is observed.
-    fn debit(&mut self, from: Address, amount: U256) -> Result<(), Unapplied> {
-        if let Some(balance) = self.balances.get_mut(&from) {
-            *balance = balance.checked_sub(amount).ok_or(Unapplied::Overspends {
-                from,
-                amount,
-                balance: *balance,
-            })?;
-        }
-        Ok(())
-    }
-
-    /// Credits `to` if it is observed.
-    fn credit(&mut self, to: Address, amount: U256) -> Result<(), Unapplied> {
-        if let Some(balance) = self.balances.get_mut(&to) {
-            *balance = balance
-                .checked_add(amount)
-                .ok_or(Unapplied::ReceiveOverflows {
-                    to,
-                    amount,
-                    balance: *balance,
-                })?;
-        }
-        Ok(())
-    }
 }
 
 impl Observe for Ledger {
-    type At<'a> = At<'a>;
+    type At<'a> = Address;
 
-    /// Reads the token's supply, supply cap and the holders' balances, in one batch of view
-    /// calls. Over partial views a supply cap or balance nothing answers is left out; the supply
-    /// must answer.
-    fn observe<V: Views>(views: &mut V, at: At<'_>) -> Result<Self, ObserveError<V::Error>> {
-        let At {
-            token,
-            holders: accounts,
-        } = at;
+    /// Reads the token's supply and supply cap in one batch of view calls. Over partial views a
+    /// supply cap nothing answers is left out; the supply must answer.
+    fn observe<V: Views>(views: &mut V, token: Address) -> Result<Self, ObserveError<V::Error>> {
         let mut batch = Batch::default();
         let supply = batch.push(None, token, &ITIP20::totalSupplyCall {});
         let supply_cap = batch.push(None, token, &ITIP20::supplyCapCall {});
-        let reads: Vec<_> = accounts
-            .iter()
-            .map(|&account| batch.push(None, token, &ITIP20::balanceOfCall { account }))
-            .collect();
         let answers = batch.run(views)?;
-        let supply = answers.decode(&supply)?;
-        let supply_cap = optional(views, answers.decode(&supply_cap))?;
-        let mut balances = BTreeMap::new();
-        for (&account, read) in accounts.iter().zip(&reads) {
-            if let Some(balance) = optional(views, answers.decode(read))? {
-                balances.insert(account, balance);
-            }
-        }
         Ok(Self {
             token,
-            supply,
-            supply_cap,
-            balances,
+            supply: answers.decode(&supply)?,
+            supply_cap: optional(views, answers.decode(&supply_cap))?,
         })
     }
 }
 
-/// What one of a token's `Transfer` events moved.
+/// What one of a token's `Transfer` events moved: `amount` from `from` to `to`, `None` being the
+/// supply, which a mint comes from and a burn goes to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Move {
-    /// A transfer, a mint (from the zero address) or a burn (to it).
-    Transfer(Transfer),
-    /// (-T3) A mint to the zero address, which credits its balance.
-    ZeroMint(U256),
-    /// A burn from the zero address' balance, which only a (-T3) [`Move::ZeroMint`] fills.
-    ZeroBurn(U256),
+pub(crate) struct Move {
+    from: Option<Address>,
+    to: Option<Address>,
+    amount: U256,
 }
 
-/// The `Transfer`s in a token's `logs`, in order. A `Transfer` from and to the zero address
-/// is a mint to it or a burn from it, which only the `Mint` or `Burn*` event to or from the
-/// zero address that follows it, before the next `Transfer`, tells apart.
+/// The `Transfer`s in a token's `logs`, in order. A `Transfer` from the zero address is a mint and
+/// one to it a burn, except that one from and to it is a (-T3) mint to the zero address' balance or
+/// a burn from it, which only the `Mint` or `Burn*` event to or from the zero address that follows
+/// it, before the next `Transfer`, tells apart.
 pub(crate) fn moves<'a>(logs: impl IntoIterator<Item = &'a Log>) -> Vec<Move> {
     let logs: Vec<&LogData> = logs.into_iter().map(|log| &log.data).collect();
+    let account = |address: Address| (!address.is_zero()).then_some(address);
     logs.iter()
         .enumerate()
         .filter_map(|(i, log)| {
-            let t = transfer(log)?;
-            if !(t.from.is_zero() && t.to.is_zero()) {
-                return Some(Move::Transfer(t));
-            }
-            let kind = logs[i + 1..]
-                .iter()
-                .take_while(|log| transfer(log).is_none())
-                .find_map(|log| {
-                    if Mint::decode_log_data(log).is_ok_and(|e| e.to.is_zero()) {
-                        Some(Move::ZeroMint(t.amount))
-                    } else if Burn::decode_log_data(log).is_ok_and(|e| e.from.is_zero())
-                        || BurnBlocked::decode_log_data(log).is_ok_and(|e| e.from.is_zero())
-                        || BurnAt::decode_log_data(log).is_ok_and(|e| e.from.is_zero())
-                    {
-                        Some(Move::ZeroBurn(t.amount))
-                    } else {
-                        None
-                    }
-                });
-            Some(kind.unwrap_or(Move::Transfer(t)))
+            let Transfer { from, to, amount } = transfer(log)?;
+            let (from, to) = if from.is_zero() && to.is_zero() {
+                logs[i + 1..]
+                    .iter()
+                    .take_while(|log| transfer(log).is_none())
+                    .find_map(|log| {
+                        if Mint::decode_log_data(log).is_ok_and(|e| e.to.is_zero()) {
+                            Some((None, Some(Address::ZERO)))
+                        } else if Burn::decode_log_data(log).is_ok_and(|e| e.from.is_zero())
+                            || BurnBlocked::decode_log_data(log).is_ok_and(|e| e.from.is_zero())
+                            || BurnAt::decode_log_data(log).is_ok_and(|e| e.from.is_zero())
+                        {
+                            Some((Some(Address::ZERO), None))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or((None, None))
+            } else {
+                (account(from), account(to))
+            };
+            Some(Move { from, to, amount })
         })
         .collect()
-}
-
-/// The ledger after a step is the ledger before it with the step's `Move`s replayed: each
-/// observed balance moves by the transfers into and out of it, and the supply by the mints (from
-/// the zero address) and burns (to it). The zero address' own balance moves only by
-/// `Move::ZeroMint` and `Move::ZeroBurn`. A transfer between an observed and an unobserved
-/// account moves only the observed side.
-impl Replay<Move> for Ledger {
-    type Error = Unapplied;
-
-    fn replay(&self, moves: &[Move]) -> Result<Self, Unapplied> {
-        let mut next = self.clone();
-        for m in moves {
-            match m {
-                Move::Transfer(t) => {
-                    if t.from.is_zero() {
-                        next.mint(t.amount)?;
-                    } else {
-                        next.debit(t.from, t.amount)?;
-                    }
-                    if t.to.is_zero() {
-                        next.burn(t.amount)?;
-                    } else {
-                        next.credit(t.to, t.amount)?;
-                    }
-                }
-                Move::ZeroMint(amount) => {
-                    next.mint(*amount)?;
-                    next.credit(Address::ZERO, *amount)?;
-                }
-                Move::ZeroBurn(amount) => {
-                    next.debit(Address::ZERO, *amount)?;
-                    next.burn(*amount)?;
-                }
-            }
-        }
-        Ok(next)
-    }
-}
-
-/// A token and the accounts whose balances to read.
-#[derive(Debug, Clone, Copy)]
-pub struct At<'a> {
-    pub token: Address,
-    pub holders: &'a [Address],
-}
-
-/// Why `Transfer`s do not apply to a [`Ledger`]: a balance or the supply would leave `U256`.
-#[derive(Debug, Clone, Copy)]
-pub enum Unapplied {
-    MintOverflows {
-        amount: U256,
-        supply: U256,
-    },
-    Overspends {
-        from: Address,
-        amount: U256,
-        balance: U256,
-    },
-    BurnExceeds {
-        amount: U256,
-        supply: U256,
-    },
-    ReceiveOverflows {
-        to: Address,
-        amount: U256,
-        balance: U256,
-    },
-}
-
-impl fmt::Display for Unapplied {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MintOverflows { amount, supply } => {
-                write!(f, "minting {amount} overflows the supply {supply}")
-            }
-            Self::Overspends {
-                from,
-                amount,
-                balance,
-            } => {
-                write!(f, "{from} spends {amount} of {balance}")
-            }
-            Self::BurnExceeds { amount, supply } => {
-                write!(f, "burning {amount} exceeds the supply {supply}")
-            }
-            Self::ReceiveOverflows {
-                to,
-                amount,
-                balance,
-            } => {
-                write!(f, "{to} receives {amount} on {balance}")
-            }
-        }
-    }
 }
 
 /// Decodes a `Transfer` event. Returns `None` for any other log, including
@@ -338,37 +127,23 @@ pub fn transfer(log: &LogData) -> Option<Transfer> {
 mod tests {
     use super::*;
 
-    use std::cell::RefCell;
+    use std::{cell::RefCell, iter};
 
     use alloy_primitives::address;
-    use invariants_core::SlotChange;
-    use tempo_precompiles::{
-        storage::{StorageKey, slot_keys},
-        tip20::TIP20Token,
-    };
+    use invariants_core::{Effects, SlotChange};
+    use tempo_precompiles::{storage::slot_keys, tip20::TIP20Token};
     use test_case::test_case;
 
-    use crate::{Report, storage::Diff};
+    use crate::{Ran, Report, Tx, storage::Diff};
 
     const TOKEN: Address = address!("0x20C0000000000000000000000000000000000000");
     const HOLDER: Address = address!("0x0000000000000000000000000000000000001234");
+    const OTHER: Address = address!("0x0000000000000000000000000000000000005678");
 
     fn log(event: &impl SolEvent) -> Log {
         Log {
             address: TOKEN,
             data: event.encode_log_data(),
-        }
-    }
-
-    fn ledger(supply: u64, zero: u64, holder: u64) -> Ledger {
-        Ledger {
-            token: TOKEN,
-            supply: U256::from(supply),
-            supply_cap: None,
-            balances: BTreeMap::from([
-                (Address::ZERO, U256::from(zero)),
-                (HOLDER, U256::from(holder)),
-            ]),
         }
     }
 
@@ -380,93 +155,74 @@ mod tests {
         }
     }
 
-    #[test]
-    fn common_borrows_ledgers_over_the_same_accounts_and_trims_the_others() {
-        let pre = ledger(10, 0, 10);
-        let (this, that) = pre.common(&pre);
-        assert!(matches!((this, that), (Cow::Borrowed(_), Cow::Borrowed(_))));
-
-        let mut wider = ledger(11, 0, 10);
-        wider.balances.insert(TOKEN, U256::from(1));
-        let (this, that) = pre.common(&wider);
-        assert!(matches!(this, Cow::Owned(_)));
-        assert_eq!(this.balances, pre.balances);
-        assert_eq!(that.balances, ledger(11, 0, 10).balances);
-        assert_eq!(that.supply, U256::from(11));
+    /// A step that emitted `logs` and moved `TOKEN`'s supply and the `balances` from 10 by the
+    /// amounts given, in a transaction when `tx`.
+    fn diff(tx: bool, logs: Vec<Log>, supply: i64, balances: &[(Address, i64)]) -> Diff {
+        let token = TIP20Token::from_address_unchecked(TOKEN);
+        let keys = RefCell::default();
+        let changes = slot_keys::record(&keys, || {
+            iter::once((token.total_supply.slot(), supply))
+                .chain(
+                    balances
+                        .iter()
+                        .map(|&(holder, by)| (token.balances[holder].slot(), by)),
+                )
+                .filter(|(_, by)| *by != 0)
+                .map(|(slot, by)| SlotChange {
+                    address: TOKEN,
+                    slot,
+                    before: U256::from(10),
+                    after: U256::from(10u64.checked_add_signed(by).unwrap()),
+                })
+                .collect()
+        });
+        let ran = if tx {
+            Ran::Tx(Tx {
+                sender: HOLDER,
+                success: true,
+                authority: Default::default(),
+            })
+        } else {
+            Ran::PostBlock
+        };
+        let effects = Effects {
+            changes,
+            logs,
+            calls: None,
+            ran,
+        };
+        Diff::new(effects, &keys.into_inner())
     }
 
-    #[test]
-    fn mint_to_zero_credits_zero() {
-        let one = U256::from(1);
-        let logs = [
-            log(&transfer(Address::ZERO, Address::ZERO, 1)),
-            log(&Mint {
-                to: Address::ZERO,
-                amount: one,
-            }),
-        ];
-        let moves = moves(&logs);
-        assert_eq!(moves, [Move::ZeroMint(one)]);
-        assert_eq!(ledger(10, 0, 5).replay(&moves).unwrap(), ledger(11, 1, 5));
+    /// (armed, fired) of the diff check `id` on `diff`.
+    fn judged(id: &str, diff: &Diff) -> (u64, u64) {
+        let mut report = Report::default();
+        report.run(DIFF_CHECKS, diff, None);
+        let counts = report.counts[id];
+        (counts.armed, counts.fired)
     }
 
-    #[test_case(log(&Burn { from: Address::ZERO, amount: U256::from(2) }) ; "burn")]
-    #[test_case(log(&BurnBlocked { from: Address::ZERO, amount: U256::from(2) }) ; "burn blocked")]
-    #[test_case(log(&BurnAt { burner: HOLDER, from: Address::ZERO, amount: U256::from(2) }) ; "burn at")]
-    fn burn_from_zero_debits_zero(burn: Log) {
-        let logs = [log(&transfer(Address::ZERO, Address::ZERO, 2)), burn];
-        let moves = moves(&logs);
-        assert_eq!(moves, [Move::ZeroBurn(U256::from(2))]);
-        assert_eq!(ledger(10, 3, 5).replay(&moves).unwrap(), ledger(8, 1, 5));
-    }
-
-    #[test]
-    fn burn_from_zero_overspends() {
-        let result = ledger(10, 1, 5).replay(&[Move::ZeroBurn(U256::from(2))]);
-        assert!(
-            matches!(
-                result,
-                Err(Unapplied::Overspends { from, amount, balance })
-                    if from.is_zero() && amount == U256::from(2) && balance == U256::from(1)
-            ),
-            "{result:?}"
-        );
-    }
-
-    #[test]
-    fn mint_burn_and_transfer() {
-        let logs = [
-            log(&transfer(Address::ZERO, HOLDER, 4)),
-            log(&Mint {
-                to: HOLDER,
-                amount: U256::from(4),
-            }),
-            log(&transfer(HOLDER, Address::ZERO, 3)),
-            log(&Burn {
-                from: HOLDER,
-                amount: U256::from(3),
-            }),
-        ];
-        let moves = moves(&logs);
-        assert_eq!(moves.len(), 2);
-        assert_eq!(ledger(10, 0, 5).replay(&moves).unwrap(), ledger(11, 0, 6));
-    }
-
-    #[test]
-    fn mint_to_holder_after_zero_transfer_is_not_a_zero_mint() {
-        // The `Mint` belongs to the second `Transfer`, so the first stays a plain one.
-        let logs = [
-            log(&transfer(Address::ZERO, Address::ZERO, 1)),
-            log(&transfer(Address::ZERO, HOLDER, 1)),
-            log(&Mint {
-                to: Address::ZERO,
-                amount: U256::from(1),
-            }),
-        ];
-        assert_eq!(
-            moves(&logs)[0],
-            Move::Transfer(transfer(Address::ZERO, Address::ZERO, 1))
-        );
+    #[test_case(true, vec![log(&transfer(Address::ZERO, HOLDER, 4)), log(&Mint { to: HOLDER, amount: U256::from(4) }), log(&transfer(HOLDER, Address::ZERO, 3)), log(&Burn { from: HOLDER, amount: U256::from(3) })], 1, &[(HOLDER, 1)] => (1, 0) ; "mint burn")]
+    #[test_case(true, vec![log(&transfer(HOLDER, OTHER, 3))], 0, &[(HOLDER, -3), (OTHER, 3)] => (1, 0) ; "transfer")]
+    #[test_case(true, vec![], 0, &[(HOLDER, -3), (OTHER, 3)] => (1, 1) ; "transfer without event")]
+    #[test_case(true, vec![log(&transfer(HOLDER, OTHER, 3))], 0, &[] => (1, 1) ; "event without transfer")]
+    #[test_case(true, vec![log(&transfer(HOLDER, OTHER, 3))], 0, &[(HOLDER, -3), (OTHER, 2)] => (1, 1) ; "wrong amount")]
+    #[test_case(true, vec![log(&transfer(Address::ZERO, HOLDER, 4))], 3, &[(HOLDER, 4)] => (1, 1) ; "wrong supply")]
+    #[test_case(true, vec![log(&transfer(Address::ZERO, Address::ZERO, 1)), log(&Mint { to: Address::ZERO, amount: U256::from(1) })], 1, &[(Address::ZERO, 1)] => (1, 0) ; "mint to zero")]
+    #[test_case(true, vec![log(&transfer(Address::ZERO, Address::ZERO, 2)), log(&Burn { from: Address::ZERO, amount: U256::from(2) })], -2, &[(Address::ZERO, -2)] => (1, 0) ; "burn from zero")]
+    #[test_case(true, vec![log(&transfer(Address::ZERO, Address::ZERO, 2)), log(&BurnBlocked { from: Address::ZERO, amount: U256::from(2) })], -2, &[(Address::ZERO, -2)] => (1, 0) ; "burn blocked from zero")]
+    #[test_case(true, vec![log(&transfer(Address::ZERO, Address::ZERO, 2)), log(&BurnAt { burner: HOLDER, from: Address::ZERO, amount: U256::from(2) })], -2, &[(Address::ZERO, -2)] => (1, 0) ; "burn at from zero")]
+    // The `Mint` belongs to the second `Transfer`, so the first stays a plain one.
+    #[test_case(true, vec![log(&transfer(Address::ZERO, Address::ZERO, 1)), log(&transfer(Address::ZERO, HOLDER, 1)), log(&Mint { to: Address::ZERO, amount: U256::from(1) })], 1, &[(HOLDER, 1)] => (1, 0) ; "mint after zero transfer")]
+    #[test_case(true, vec![log(&ITIP20::Approval { owner: HOLDER, spender: OTHER, amount: U256::from(3) })], 0, &[] => (0, 0) ; "approval")]
+    #[test_case(false, vec![], 0, &[(HOLDER, -3), (OTHER, 3)] => (0, 0) ; "system step")]
+    fn balances_and_supply_move_by_their_events(
+        tx: bool,
+        logs: Vec<Log>,
+        supply: i64,
+        balances: &[(Address, i64)],
+    ) -> (u64, u64) {
+        judged(TRANSFER_EVENTS, &diff(tx, logs, supply, balances))
     }
 
     /// (armed, fired) when the supply moves by `supply` and `HOLDER`'s balance by `balance`.
@@ -474,25 +230,10 @@ mod tests {
     #[test_case(5, 5 => (1, 0))]
     #[test_case(5, 4 => (1, 1))]
     #[test_case(0, 4 => (1, 1))]
-    fn the_supply_moves_by_the_balances_moves(supply: u64, balance: u64) -> (u64, u64) {
-        let token = TIP20Token::from_address_unchecked(TOKEN);
-        let keys = RefCell::default();
-        let balance_slot = slot_keys::record(&keys, || HOLDER.mapping_slot(token.balances.slot()));
-        let change = |slot, by: u64| SlotChange {
-            address: TOKEN,
-            slot,
-            before: U256::from(10),
-            after: U256::from(10 + by),
-        };
-        let changes: Vec<SlotChange> =
-            [(token.total_supply.slot(), supply), (balance_slot, balance)]
-                .into_iter()
-                .filter(|(_, by)| *by > 0)
-                .map(|(slot, by)| change(slot, by))
-                .collect();
-        let mut report = Report::default();
-        report.run(DIFF_CHECKS, &Diff::new(&changes, &keys.borrow()), None);
-        let counts = report.counts[SUPPLY_BALANCES];
-        (counts.armed, counts.fired)
+    fn the_supply_moves_by_the_balances_moves(supply: i64, balance: i64) -> (u64, u64) {
+        judged(
+            SUPPLY_BALANCES,
+            &diff(false, Vec::new(), supply, &[(HOLDER, balance)]),
+        )
     }
 }

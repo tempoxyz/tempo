@@ -5,10 +5,10 @@
 //! ([`SlotKeys`]): a mapping value to its key and the mapping's slot, dynamic data to the slot it
 //! hangs off, and a later word of a value to the recorded slot it starts at.
 
-use std::{collections::BTreeSet, fmt};
+use std::{collections::BTreeSet, fmt, ops::Deref, sync::Arc};
 
 use alloy_primitives::{Address, U256};
-use invariants_core::{SlotChange, check, ensure};
+use invariants_core::{Effects, SlotChange, check, ensure};
 use tempo_precompiles::storage::{
     FieldLayout, FromWord, Layout, LayoutCtx, Mapping, Slot, Storable, StorableType, StorageKey,
     bytes_like::BytesLikeHandler,
@@ -17,7 +17,7 @@ use tempo_precompiles::storage::{
     vec::VecHandler,
 };
 
-use crate::{Check, Checked, TempoHardfork, Verdict};
+use crate::{Check, Checked, Ran, TempoHardfork, Verdict};
 
 pub const LAYOUT: &str = "TEMPO-STORAGE-LAYOUT";
 
@@ -45,19 +45,25 @@ pub const CHECKS: &[Check<Diff>] = &[check! {
 }];
 
 /// A step's changed slots of protocol contracts, each with where its contract's layout holds it.
+/// Derefs to the step's [`Effects`].
 #[derive(Debug)]
 pub struct Diff {
     /// Sorted by contract and slot, one per slot.
     writes: Vec<Write>,
     /// The mapping entries and dynamic data words the writes lie under, at any depth.
     entries: BTreeSet<Entry>,
+    /// What the step did.
+    effects: Arc<Effects<Ran>>,
 }
 
 impl Diff {
-    /// The protocol contracts' slots among `changes` (each slot once), traced through `keys`.
-    pub fn new(changes: &[SlotChange], keys: &SlotKeys) -> Self {
+    /// The protocol contracts' slots among the step's changes (each slot once), traced through
+    /// `keys`.
+    pub fn new(effects: impl Into<Arc<Effects<Ran>>>, keys: &SlotKeys) -> Self {
+        let effects = effects.into();
         let mut entries = BTreeSet::new();
-        let mut writes: Vec<Write> = changes
+        let mut writes: Vec<Write> = effects
+            .changes
             .iter()
             .filter_map(|change| {
                 let fields = tempo_precompiles::storage_layout(change.address)?;
@@ -65,7 +71,11 @@ impl Diff {
             })
             .collect();
         writes.sort_unstable_by_key(Write::key);
-        Self { writes, entries }
+        Self {
+            writes,
+            entries,
+            effects,
+        }
     }
 
     /// The contracts with a changed slot, in order.
@@ -92,6 +102,14 @@ impl Diff {
             value_slot: key,
         };
         self.entries.range(bound(U256::ZERO)..=bound(U256::MAX))
+    }
+}
+
+impl Deref for Diff {
+    type Target = Effects<Ran>;
+
+    fn deref(&self) -> &Effects<Ran> {
+        &self.effects
     }
 }
 
@@ -314,6 +332,15 @@ mod tests {
         }
     }
 
+    fn post_block(changes: Vec<SlotChange>) -> Effects<Ran> {
+        Effects {
+            changes,
+            logs: Vec::new(),
+            calls: None,
+            ran: Ran::PostBlock,
+        }
+    }
+
     /// The changes of the values `entries` hold, by key.
     fn values<K, V: Storable>(entries: Vec<(K, Slot<V>)>, diff: &Diff) -> Vec<(K, Change<V>)> {
         entries
@@ -365,7 +392,7 @@ mod tests {
             ..change(manager.validator_tokens.address(), validator, 0, 0)
         };
         let diff = Diff::new(
-            &[
+            post_block(vec![
                 change(token_address, token.total_supply.slot(), 10, 15),
                 SlotChange {
                     after: U256::MAX,
@@ -400,7 +427,7 @@ mod tests {
                 },
                 change(token_address, token.name.base_slot(), 0, 6),
                 change(token_address, logo_data + U256::ONE, 0, 1),
-            ],
+            ]),
             &keys,
         );
         assert_eq!(

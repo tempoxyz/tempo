@@ -5,9 +5,9 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | ID | Severity | Since | Until | Spec | Covers | Invariant |
 |---|---|---|---|---|---|---|
 | `TEMPO-TIP20-SUPPLY-CAP` |  |  |  |  |  | A token's total supply never exceeds its supply cap. |
-| `TEMPO-TIP20-TRANSFER-EVENTS` |  |  |  |  |  | Each observed balance moves by exactly the step's `Transfer` events into and out of it, and the supply by its mints and burns. |
 | `TEMPO-TIP20-ROLE-AUTHZ` |  |  |  |  |  | Only an account holding a token's role calls the token directly for what the role gates: mint, pause, unpause, burnBlocked and burnAt. |
 | `TEMPO-TIP20-SUPPLY-BALANCES` |  |  |  |  |  | A token's total supply moves by exactly the sum of its balances' moves. |
+| `TEMPO-TIP20-TRANSFER-EVENTS` |  |  |  |  |  | Each balance moves by exactly the step's `Transfer` events into and out of it, and the supply by its mints and burns. |
 | `TEMPO-FEE5` |  |  |  |  |  | The fee manager holds, of each token, at least its pools' reserves of it plus the fees it collected in it. |
 | `TEMPO-AMM30` |  |  |  |  |  | A pool is uninitialized (no LP supply, reserves or LP) or has at least the locked minimum LP supply. |
 | `TEMPO-AMM14` |  |  |  |  |  | An initialized pool's LP holders hold at most its LP supply less the locked minimum. |

@@ -446,13 +446,17 @@ mod tests {
                 after: U256::ONE,
             }],
         });
-        let effects = changes.as_ref().map(|_| Effects {
-            changes: Vec::new(),
-            logs: Vec::new(),
-            calls: None,
-            ran: Ran::PostBlock,
+        let diff = changes.map(|changes| {
+            Diff::new(
+                Effects {
+                    changes,
+                    logs: Vec::new(),
+                    calls: None,
+                    ran: Ran::PostBlock,
+                },
+                &keys.borrow(),
+            )
         });
-        let diff = changes.map(|changes| Diff::new(&changes, &keys.borrow()));
         let mut reader = Probes(
             0,
             FnViews {
@@ -464,7 +468,7 @@ mod tests {
             tokens: &[A, B],
             holders: &[],
             beneficiary: Address::ZERO,
-            effects: effects.as_ref(),
+            effects: diff.as_deref(),
             diff: diff.as_ref(),
             selected: &|_| true,
         };

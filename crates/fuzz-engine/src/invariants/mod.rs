@@ -178,7 +178,6 @@ pub(crate) fn catalog<E: Engine>() -> Vec<InvariantInfo> {
         E::DEX.is_none().then_some(dex::VIEW),
     ];
     infos(tip20::CHECKS)
-        .chain(infos(tip20::STEP_CHECKS))
         .chain(infos(tip20::roles::STEP_CHECKS))
         .chain(infos(tip20::DIFF_CHECKS))
         .chain(fee_amm)
@@ -228,7 +227,7 @@ pub(crate) fn check<E: Engine>(
         model::logged_addresses(effects.iter().flat_map(|effects| &effects.logs)).collect();
     let diff = effects
         .as_ref()
-        .map(|effects| Diff::new(&effects.changes, &db.slot_keys.borrow()));
+        .map(|effects| Diff::new(Arc::clone(&effects.shared), &db.slot_keys.borrow()));
     // A step moves a contract's token balances in the tokens' storage.
     let moved: Vec<Address> = diff
         .iter()

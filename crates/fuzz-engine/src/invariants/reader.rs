@@ -93,7 +93,8 @@ impl<'a, E: Engine> model::Reader for EvmReader<'a, E> {
             return;
         };
         self.report.run(M::CHECKS, &post, Some(&self.spec));
-        let Some((effects, before)) = &mut self.before else {
+        let Some((effects, before)) = self.before.as_mut().filter(|_| !M::STEP_CHECKS.is_empty())
+        else {
             return;
         };
         // The executor drops a system call's logs, so a system step's step checks would judge its

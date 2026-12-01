@@ -1,15 +1,15 @@
 //! The TIP-20 invariants.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
-use alloy_primitives::U512;
+use alloy_primitives::{Address, U256, U512};
 use invariants_core::{check, ensure, ensure_eq};
 use tempo_precompiles::tip20::TIP20Token;
 use tempo_primitives::is_tip20_prefix;
 
 use super::{Ledger, moves};
 use crate::{
-    Check, Checked, Ran, Replay, Step, StepChecked, TempoHardfork, Verdict,
+    Check, Checked, Ran, Step, StepChecked, TempoHardfork,
     storage::{Changed, Diff},
 };
 
@@ -19,7 +19,7 @@ pub const SUPPLY_CAP: &str = "TEMPO-TIP20-SUPPLY-CAP";
 pub const TRANSFER_EVENTS: &str = "TEMPO-TIP20-TRANSFER-EVENTS";
 pub const SUPPLY_BALANCES: &str = "TEMPO-TIP20-SUPPLY-BALANCES";
 
-/// A token's supply and the balances read of it.
+/// A token's supply and supply cap.
 pub const CHECKS: &[Check<Ledger>] = &[
     // A zero cap is not exempt: minting checks the cap with no exception, and `setSupplyCap`
     // rejects a cap below the supply.
@@ -29,31 +29,6 @@ pub const CHECKS: &[Check<Ledger>] = &[
         judge: |l: &Ledger| {
             let cap = l.supply_cap?;
             ensure!(l.supply <= cap, "totalSupply {} exceeds supplyCap {cap}", l.supply)
-        },
-    },
-];
-
-/// A step's effect on one token, its ledgers read over the same accounts before and after it.
-pub const STEP_CHECKS: &[Check<Step<Ledger, Ran>>] = &[
-    // Balances never go negative, the supply moves by the mints (from the zero address) and burns
-    // (to it), a (-T3) mint to the zero address credits its balance and a burn from it debits it,
-    // and a transfer between an observed and an unobserved account moves only the observed side.
-    check! {
-        id: TRANSFER_EVENTS,
-        doc: "Each observed balance moves by exactly the step's `Transfer` events into and out of it, and the supply by its mints and burns.",
-        over: |step: &Step<Ledger, Ran>| [&step.post],
-        judge: |s, _| {
-            let transfers = moves(s.logs_from(s.post.token));
-            let (pre, post) = s.pre.common(&s.post);
-            let detail = match pre.replay(&transfers) {
-                // `Transfer` events say nothing of the cap.
-                Ok(want) if want.balances == post.balances && want.supply == post.supply => {
-                    return Some(Verdict::Holds);
-                }
-                Ok(want) => format!("expected -> read: {}", want.diff(&post)),
-                Err(e) => format!("on the earlier balances: {e}"),
-            };
-            Some(Verdict::Broken(format!("{} transfers; {detail}", transfers.len())))
         },
     },
 ];
@@ -88,6 +63,58 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
             )
         },
     },
+    // The executor drops a system call's logs, so a system step's writes would be judged against
+    // none. A (-T3) mint to the zero address credits its balance and a burn from it debits it.
+    check! {
+        id: TRANSFER_EVENTS,
+        doc: "Each balance moves by exactly the step's `Transfer` events into and out of it, and the supply by its mints and burns.",
+        when: |diff: &Diff| diff.ran.tx().is_some(),
+        over: |diff: &Diff| {
+            let mut tokens: Vec<Address> = diff
+                .contracts()
+                .chain(diff.logs.iter().map(|log| log.address))
+                .filter(|contract| is_tip20_prefix(*contract))
+                .collect();
+            tokens.sort_unstable();
+            tokens.dedup();
+            tokens
+        },
+        judge: |diff, address| {
+            let token = TIP20Token::from_address_unchecked(*address);
+            // `before + inflow` and `after + outflow` of each balance and, as `None`, of the
+            // supply, which moves the other way: a mint draws from it and raises it.
+            let mut sides = BTreeMap::<Option<Address>, (U512, U512)>::new();
+            let mut add = |account, lhs, rhs| {
+                let side = sides.entry(account).or_default();
+                side.0 += U512::from(lhs);
+                side.1 += U512::from(rhs);
+            };
+            if let Some(supply) = token.total_supply.changed(diff) {
+                add(None, supply.after, supply.before);
+            }
+            for (holder, balance) in token.balances.changed(diff) {
+                if let Some(balance) = balance.changed(diff) {
+                    add(Some(holder), balance.before, balance.after);
+                }
+            }
+            for m in moves(diff.logs_from(*address)) {
+                add(m.from, U256::ZERO, m.amount);
+                add(m.to, m.amount, U256::ZERO);
+            }
+            if sides.is_empty() {
+                return None;
+            }
+            let mismatches: Vec<String> = sides
+                .iter()
+                .filter(|(_, (lhs, rhs))| lhs != rhs)
+                .map(|(account, (lhs, rhs))| {
+                    let account = account.map_or("totalSupply".to_string(), |a| a.to_string());
+                    format!("{account} and its events disagree: {lhs} != {rhs}")
+                })
+                .collect();
+            ensure!(mismatches.is_empty(), "{}", mismatches.join(", "))
+        },
+    },
 ];
 
 impl fmt::Display for Ledger {
@@ -100,6 +127,7 @@ impl Checked<TempoHardfork> for Ledger {
     const CHECKS: &'static [Check<Self>] = CHECKS;
 }
 
+/// [`DIFF_CHECKS`] judge what a step wrote of a token, so its ledger has no step checks.
 impl StepChecked<Ran, TempoHardfork> for Ledger {
-    const STEP_CHECKS: &'static [Check<Step<Self, Ran>>] = STEP_CHECKS;
+    const STEP_CHECKS: &'static [Check<Step<Self, Ran>>] = &[];
 }
