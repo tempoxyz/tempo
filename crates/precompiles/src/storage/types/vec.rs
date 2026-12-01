@@ -402,7 +402,7 @@ fn load_checked_len<S: StorageOps>(storage: &S, slot: U256) -> Result<usize> {
 #[inline]
 pub(crate) fn calc_data_slot(len_slot: U256) -> U256 {
     let data = primitives::keccak256(len_slot.to_be_bytes::<32>()).into();
-    slot_keys::note(data, Derivation::Dynamic { base: len_slot });
+    slot_keys::track(data, Derivation::Dynamic { base: len_slot });
     data
 }
 

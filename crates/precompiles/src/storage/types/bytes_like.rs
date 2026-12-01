@@ -286,7 +286,7 @@ fn delete_bytes_like<S: StorageOps>(storage: &mut S, base_slot: U256) -> Result<
 #[inline]
 fn calc_data_slot(base_slot: U256) -> U256 {
     let data = keccak256(base_slot.to_be_bytes::<32>()).into();
-    slot_keys::note(data, Derivation::Dynamic { base: base_slot });
+    slot_keys::track(data, Derivation::Dynamic { base: base_slot });
     data
 }
 

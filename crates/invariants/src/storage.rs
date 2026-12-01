@@ -19,14 +19,14 @@ use crate::{Check, Checked, TempoHardfork, Verdict};
 
 pub const LAYOUT: &str = "TEMPO-STORAGE-LAYOUT";
 
-/// How far below a slot the struct or array holding it may start, in words.
-const MAX_WORDS: u64 = 256;
+/// How far below a word its value may start, while stray slots lie far beyond any derived one.
+const MAX_WORDS: U256 = U256::from_limbs([u32::MAX as u64, 0, 0, 0]);
 /// How many derivations and word offsets a slot may be from its field's slot.
 const MAX_HOPS: usize = 8;
 
 pub const CHECKS: &[Check<Diff>] = &[check! {
     id: LAYOUT,
-    doc: "Every slot a step changes in a protocol contract belongs to a field of the contract's storage layout, and holds nothing outside its fields.",
+    doc: "Every slot a step changes in a protocol contract belongs to a field of the contract's storage layout, and a field's own slot or a mapping's value holds nothing outside its fields.",
     over: |diff: &Diff| diff.writes.iter(),
     judge: |_, write| match write.unheld {
         None => Some(Verdict::Broken(format!(
@@ -94,11 +94,10 @@ impl<T: Storable> Changed for Slot<T> {
 
     fn changed(&self, diff: &Diff) -> Self::Change {
         let held = create_packed_element_mask(self.offset().unwrap_or(0), T::BYTES);
-        let writes = &diff.writes;
-        writes
+        diff.writes
             .binary_search_by_key(&(self.address(), self.slot()), Write::key)
             .ok()
-            .map(|index| &writes[index])
+            .map(|index| &diff.writes[index])
             .filter(|write| !((write.change.before ^ write.change.after) & held).is_zero())
             .map(|write| Change {
                 before: value(write.change.before, self.ctx()),
@@ -161,64 +160,64 @@ impl Write {
     ) -> Self {
         // Whether the hop last taken was a mapping's.
         let (mut at, mut mapped) = (change.slot, false);
-        let unheld = 'unheld: {
-            for hops in 0..=MAX_HOPS {
-                if let Some(derivation) = keys.get(&at) {
-                    (at, mapped) = match derivation {
-                        Derivation::Mapping { base, key } => {
-                            entries.insert(MappingEntry {
-                                address: change.address,
-                                base_slot: base,
-                                key,
-                                value_slot: at,
-                            });
-                            (base, true)
-                        }
-                        Derivation::Dynamic { base } => (base, false),
-                    };
-                    continue;
-                }
-                if fields.iter().any(|field| {
-                    at.checked_sub(field.slot)
-                        .is_some_and(|word| word < U256::from(field.layout.slots()))
-                }) {
-                    let held = match (hops, mapped) {
-                        // A field's own slot.
-                        (0, _) => fields.iter().filter(|field| field.slot == at).try_fold(
-                            U256::ZERO,
-                            |held, field| match field.layout {
-                                Layout::Bytes(n) => {
-                                    Some(held | create_packed_element_mask(field.offset, n))
-                                }
-                                Layout::Slots(_) => None,
-                            },
-                        ),
-                        // A mapping's value.
-                        (1, true) => fields.iter().find_map(|field| match field.values {
-                            Some(Layout::Bytes(n)) if field.slot == at => {
-                                Some(create_packed_element_mask(0, n))
-                            }
-                            _ => None,
-                        }),
-                        _ => None,
-                    };
-                    // No field starting at the slot means it's a later word of a multi-slot field.
-                    break 'unheld Some(
-                        held.filter(|held| !held.is_zero())
-                            .map_or(U256::ZERO, |held| !held),
-                    );
-                }
-                let Some(base) = (1..=MAX_WORDS).find_map(|word| {
-                    let base = at.checked_sub(U256::from(word))?;
-                    keys.get(&base).map(|_| base)
-                }) else {
-                    break;
+        for hops in 0..=MAX_HOPS {
+            if let Some(derivation) = keys.get(&at) {
+                (at, mapped) = match derivation {
+                    Derivation::Mapping { base, key } => {
+                        entries.insert(MappingEntry {
+                            address: change.address,
+                            base_slot: base,
+                            key,
+                            value_slot: at,
+                        });
+                        (base, true)
+                    }
+                    Derivation::Dynamic { base } => (base, false),
                 };
-                (at, mapped) = (base, false);
+                continue;
             }
-            None
-        };
-        Self { change, unheld }
+            if fields.iter().any(|field| {
+                at.checked_sub(field.slot)
+                    .is_some_and(|word| word < U256::from(field.layout.slots()))
+            }) {
+                let held = match (hops, mapped) {
+                    // A field's own slot.
+                    (0, _) => fields.iter().filter(|field| field.slot == at).try_fold(
+                        U256::ZERO,
+                        |held, field| match field.layout {
+                            Layout::Bytes(n) => {
+                                Some(held | create_packed_element_mask(field.offset, n))
+                            }
+                            Layout::Slots(_) => None,
+                        },
+                    ),
+                    // A mapping's value.
+                    (1, true) => fields.iter().find_map(|field| match field.values {
+                        Some(Layout::Bytes(n)) if field.slot == at => {
+                            Some(create_packed_element_mask(0, n))
+                        }
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                // No field starting at the slot means it's a later word of a multi-slot field.
+                let unheld = held
+                    .filter(|held| !held.is_zero())
+                    .map_or(U256::ZERO, |held| !held);
+                return Self {
+                    change,
+                    unheld: Some(unheld),
+                };
+            }
+            let Some(base) = keys.last_below(&at).filter(|base| at - base <= MAX_WORDS) else {
+                break;
+            };
+            (at, mapped) = (base, false);
+        }
+        Self {
+            change,
+            unheld: None,
+        }
     }
 }
 
@@ -249,8 +248,8 @@ fn value<V: Storable>(word: U256, ctx: LayoutCtx) -> V {
         None => word & create_element_mask(V::BYTES),
         Some(_) => word,
     };
-    // The storage types write only valid values, such as an enum's own discriminants.
-    V::load(&PackedSlot(word), U256::ZERO, ctx).expect("a stored value decodes as its type")
+    // Every primitive decodes from any bits of its width, and loading keeps only those.
+    V::load(&PackedSlot(word), U256::ZERO, ctx).expect("a value decodes from any bits of its width")
 }
 
 #[cfg(test)]
@@ -283,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn writes_are_traced_through_mappings_and_structs_and_stray_ones_or_bits_break_the_layout() {
+    fn writes_are_traced_to_their_fields_and_stray_ones_or_bits_break_the_layout() {
         let ([token_address], [holder, spender, outsider], [book_key]) =
             (tokens(), actors(), salts());
         let (token, manager, dex) = (
@@ -293,7 +292,7 @@ mod tests {
         );
         let tick = -5i16;
         let keys = RefCell::default();
-        let (balance, allowance, validator, liquidity, dex_balance) =
+        let (balance, allowance, validator, liquidity, dex_balance, book_key_slot) =
             slot_keys::record(&keys, || {
                 (
                     token.balances[holder].slot(),
@@ -301,9 +300,11 @@ mod tests {
                     manager.validator_tokens[holder].slot(),
                     dex.books[book_key].bids[tick].total_liquidity.slot(),
                     dex.balances[holder][token_address].slot(),
+                    dex.book_keys[300].slot(),
                 )
             });
         let keys = keys.into_inner();
+        let beyond = change(dex.address(), book_key_slot + MAX_WORDS, 0, 1);
         let book = &dex.books[book_key];
         let (tail, best_bid) = (&book.bids[tick].links.tail, &book.best_bid_tick);
         let packed = |offset: Option<usize>, word: u64| {
@@ -343,6 +344,8 @@ mod tests {
                     ..change(dex.address(), best_bid.slot(), 0, 0)
                 },
                 change(dex.address(), dex_balance, 4, 0),
+                change(dex.address(), book_key_slot, 0, 1),
+                beyond,
             ],
             &keys,
         );
@@ -361,7 +364,7 @@ mod tests {
             .collect();
         assert_eq!(
             violations,
-            [paused, stray, validator]
+            [paused, stray, beyond, validator]
                 .map(|c| (LAYOUT.into(), format!("{} slot {:#x}", c.address, c.slot)))
         );
 

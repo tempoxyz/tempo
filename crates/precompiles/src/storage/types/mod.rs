@@ -384,7 +384,7 @@ pub trait StorageKey: sealed::OnlyPrimitives {
         buf[32..].copy_from_slice(&base_slot.to_be_bytes::<32>());
 
         let derived = keccak256(buf).into();
-        slot_keys::note(
+        slot_keys::track(
             derived,
             Derivation::Mapping {
                 base: base_slot,
