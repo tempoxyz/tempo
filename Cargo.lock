@@ -14825,6 +14825,7 @@ dependencies = [
 name = "tempo-invariants"
 version = "1.19.2"
 dependencies = [
+ "alloy-consensus",
  "alloy-primitives",
  "alloy-sol-types",
  "invariants-core",

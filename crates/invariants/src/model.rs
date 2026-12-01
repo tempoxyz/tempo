@@ -1,10 +1,18 @@
 //! Which models a step could have changed, read and checked through a runner's [`Reader`].
 
-use alloy_primitives::{Address, Log};
-use invariants_core::{Effects, Probe};
+use alloy_primitives::{Address, Log, U256};
+use invariants_core::Probe;
+use tempo_precompiles::{
+    storage::{Slot, Storable},
+    tip20::TIP20Token,
+};
+use tempo_primitives::is_tip20_prefix;
 
 use crate::{
-    Checked, Observe, Ran, StepChecked, TempoHardfork, Views, dex, fee_amm, storage::Diff, tip20,
+    Check, Checked, Observe, Ran, StepChecked, TempoHardfork, Views,
+    configurable_account::LeafChange,
+    fee_amm::TIP_FEE_MANAGER_ADDRESS,
+    storage::{self, Changed, Diff},
 };
 
 /// What a runner checks: the accounts its state holds, and the step that led to it.
@@ -15,9 +23,10 @@ pub struct Scope<'a> {
     pub holders: &'a [Address],
     /// The block's fee recipient.
     pub beneficiary: Address,
-    /// What the step did, `None` for a state checked on its own.
-    pub effects: Option<&'a Effects<Ran>>,
-    /// What the step wrote to the protocol contracts, `None` for a state checked on its own.
+    /// The accounts the step changed, sorted.
+    pub changed: &'a [Address],
+    /// What the step did and wrote to the protocol contracts, `None` for a state checked on its
+    /// own.
     pub diff: Option<&'a Diff>,
     /// Whether to check the contract at an address.
     pub selected: &'a dyn Fn(&Address) -> bool,
@@ -26,7 +35,7 @@ pub struct Scope<'a> {
 impl Scope<'_> {
     /// The step's logs, none for a state checked on its own.
     pub fn logs(&self) -> &[Log] {
-        self.effects.map_or(&[], |effects| &effects.logs)
+        self.diff.map_or(&[], |diff| &diff.logs)
     }
 }
 
@@ -44,6 +53,24 @@ pub trait Reader {
     where
         M: Observe + Checked<TempoHardfork> + StepChecked<Ran, TempoHardfork>;
 
+    /// The word at `address`'s `slot` after the step, `None` when the state lacks it.
+    fn sload(&mut self, address: Address, slot: U256) -> Option<U256>;
+
+    /// The value `slot` holds after the step, `None` when the state lacks it.
+    fn read<T: Storable>(&mut self, slot: &Slot<T>) -> Option<T> {
+        Some(storage::value(
+            self.sload(slot.address(), slot.slot())?,
+            slot.ctx(),
+        ))
+    }
+
+    /// An account's leaf before and after the step, `None` for a state checked on its own or one
+    /// that lacks the account.
+    fn leaf(&mut self, account: Address) -> Option<LeafChange>;
+
+    /// Runs `checks` on `ctx`, a model the area built itself.
+    fn run<C>(&mut self, checks: &[Check<C>], ctx: &C);
+
     /// Probes the model `at` names at `contract` on a throwaway copy of the state after the step,
     /// and runs its checks. A probe that fails breaks `view`.
     fn probe<M>(&mut self, at: M::At<'_>, contract: Address, view: &'static str)
@@ -51,11 +78,22 @@ pub trait Reader {
         M: Probe + Checked<TempoHardfork>;
 }
 
-/// Reads and checks every model the step could have changed.
-pub fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
-    tip20::check(reader, scope);
-    fee_amm::check(reader, scope);
-    dex::check(reader, scope);
+/// Whether `diff` wrote `contract`'s storage or moved its balance of a TIP-20, the only ways a step
+/// can break the invariants of a contract's model, or, for the fee manager, paused or unpaused a
+/// token, which decides whether its pools' LP can exit.
+pub fn touched(diff: &Diff, contract: Address) -> bool {
+    diff.contracts().any(|written| {
+        written == contract
+            || is_tip20_prefix(written) && {
+                let token = TIP20Token::from_address_unchecked(written);
+                token
+                    .balances
+                    .changed(diff)
+                    .iter()
+                    .any(|(holder, _)| *holder == contract)
+                    || contract == TIP_FEE_MANAGER_ADDRESS && token.paused.changed(diff).is_some()
+            }
+    })
 }
 
 /// The addresses in the topics of `logs`, such as the holders a `Transfer` names.

@@ -445,11 +445,6 @@ impl Net {
         }
     }
 
-    /// Whether the span changed the account at `address`.
-    pub(crate) fn contains(&self, address: &Address) -> bool {
-        self.0.contains_key(address)
-    }
-
     /// The accounts the span changed.
     pub(crate) fn addresses(&self) -> impl Iterator<Item = &Address> {
         self.0.keys()
