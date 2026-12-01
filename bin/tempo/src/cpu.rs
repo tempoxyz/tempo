@@ -1,11 +1,11 @@
 //! Startup check for the x86 CPU features this binary was compiled for.
 
 /// Exits with an error that names the missing features when the host CPU lacks an x86 feature this
-/// binary was compiled for, such as AVX-512 in an `x86-64-v4› build, instead of crashing later
+/// binary was compiled for, such as AVX-512 in an `x86-64-v4` build, instead of crashing later
 /// with an illegal instruction.
 ///
-/// `is_x86_feature_detected!› can't be used: it returns `true› at compile time for features
-/// enabled with `-C target-feature›. This reads CPUID directly and only compares bit masks, so the
+/// `is_x86_feature_detected!` can't be used: it returns `true` at compile time for features
+/// enabled with `-C target-feature`. This reads CPUID directly and only compares bit masks, so the
 /// check itself doesn't need any of the features it checks.
 pub fn ensure_cpu_features() {
     #[cfg(target_arch = "x86_64")]
@@ -62,7 +62,14 @@ mod x86_64 {
         #[allow(unused_unsafe)]
         let (ecx1, ebx7) = unsafe {
             let max_leaf = __get_cpuid_max(0).0;
-            (__cpuid(1).ecx, if max_leaf >= 7 { __cpuid_count(7, 0).ebx } else { 0 })
+            (
+                __cpuid(1).ecx,
+                if max_leaf >= 7 {
+                    __cpuid_count(7, 0).ebx
+                } else {
+                    0
+                },
+            )
         };
         let (missing1, missing7) = (REQUIRED1 & !ecx1, REQUIRED7 & !ebx7);
         if missing1 != 0 || missing7 != 0 {
@@ -76,7 +83,11 @@ mod x86_64 {
         let missing = LEAF1_ECX
             .iter()
             .filter(|(_, bit, _)| missing1 & (1 << bit) != 0)
-            .chain(LEAF7_EBX.iter().filter(|(_, bit, _)| missing7 & (1 << bit) != 0))
+            .chain(
+                LEAF7_EBX
+                    .iter()
+                    .filter(|(_, bit, _)| missing7 & (1 << bit) != 0),
+            )
             .map(|(name, _, _)| *name)
             .collect::<Vec<_>>()
             .join(", ");

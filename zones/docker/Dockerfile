@@ -69,6 +69,7 @@ WORKDIR /data
 # tempo-zone
 FROM base AS tempo-zone
 ARG RUST_PROFILE=profiling
+ARG CARGO_TARGET=x86_64-unknown-linux-gnu
 COPY --from=node-builder /app/target/${CARGO_TARGET}/${RUST_PROFILE}/tempo-zone /usr/local/bin/tempo-zone
 ENTRYPOINT ["/usr/local/bin/tempo-zone"]
 
@@ -76,6 +77,7 @@ ENTRYPOINT ["/usr/local/bin/tempo-zone"]
 # Ships the compiled contract artifacts used by provisioning and router deployment.
 FROM base AS tempo-zone-xtask
 ARG RUST_PROFILE=profiling
+ARG CARGO_TARGET=x86_64-unknown-linux-gnu
 RUN apt-get update && apt-get install -y --no-install-recommends \
     jq \
     && rm -rf /var/lib/apt/lists/*
