@@ -735,8 +735,39 @@ async fn test_tip403_zero_caller_is_operator_only() -> eyre::Result<()> {
             &user,
         )
         .await?;
-    assert_eq!(response["error"]["code"], -32603);
+    assert_eq!(response["error"]["code"], 3);
     assert_eq!(response["error"]["message"], "execution reverted");
+    Ok(())
+}
+
+/// A reverted `eth_call` or `eth_estimateGas` answers with code 3 and its revert data.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_simulation_returns_revert_data() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let ctx = start_zone_with_redacted_rpc_l1().await?;
+    let user = PrivateKeySigner::random();
+
+    // Reading another account's nonce reverts with `Unauthorized()`.
+    let get_nonce = INonce::getNonceCall {
+        account: PrivateKeySigner::random().address(),
+        nonceKey: U256::ONE,
+    };
+    let expected = hex::encode_prefixed(Unauthorized::SELECTOR);
+    for method in ["eth_call", "eth_estimateGas"] {
+        let response = ctx
+            .call_as_user(
+                method,
+                json!([{
+                    "to": NONCE_PRECOMPILE_ADDRESS,
+                    "data": hex::encode_prefixed(get_nonce.abi_encode()),
+                }, "latest"]),
+                &user,
+            )
+            .await?;
+        assert_eq!(response["error"]["code"], 3, "{method}: {response}");
+        assert_eq!(response["error"]["data"], expected, "{method}: {response}");
+    }
     Ok(())
 }
 
@@ -874,9 +905,9 @@ async fn test_tip20_nonce_eth_call_privacy() -> eyre::Result<()> {
             &outsider_signer,
         )
         .await?;
-    let outsider_error = outsider["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        outsider_error.contains(&hex::encode_prefixed(Unauthorized::SELECTOR)),
+    assert_eq!(
+        outsider["error"]["data"],
+        hex::encode_prefixed(Unauthorized::SELECTOR),
         "non-owner nonces(owner) should revert with Unauthorized(): {outsider}"
     );
 
@@ -935,12 +966,9 @@ async fn test_zone_inbox_refunds_eth_call_privacy() -> eyre::Result<()> {
             &outsider_signer,
         )
         .await?;
-    let outsider_error = outsider_refunds["error"]["message"]
-        .as_str()
-        .expect("non-owner refund read should return an RPC error message");
-    let unauthorized_selector = hex::encode_prefixed(Unauthorized::SELECTOR);
-    assert!(
-        outsider_error.contains("Unauthorized") && outsider_error.contains(&unauthorized_selector),
+    assert_eq!(
+        outsider_refunds["error"]["data"],
+        hex::encode_prefixed(Unauthorized::SELECTOR),
         "the ZoneInbox getter must reject a direct non-owner refund read with Unauthorized(): {outsider_refunds}"
     );
 
@@ -1024,9 +1052,9 @@ async fn test_native_account_getter_eth_call_privacy() -> eyre::Result<()> {
                 &outsider_signer,
             )
             .await?;
-        let direct_error = direct["error"]["message"].as_str().unwrap_or_default();
-        assert!(
-            direct_error.contains(&hex::encode_prefixed(Unauthorized::SELECTOR)),
+        assert_eq!(
+            direct["error"]["data"],
+            hex::encode_prefixed(Unauthorized::SELECTOR),
             "outsider direct {label} should revert with Unauthorized(): {direct}"
         );
 

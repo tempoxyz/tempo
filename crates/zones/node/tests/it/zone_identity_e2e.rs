@@ -712,9 +712,9 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
             "input": input,
         });
         let body = rpc(index, method, serde_json::json!([call, block])).await?;
-        let error = body["error"]["message"].as_str();
+        let error = body["error"]["data"].as_str();
         assert_eq!(
-            error.map(|message| message.contains(&unauthorized)),
+            error.map(|data| data == unauthorized),
             (!allowed).then_some(true),
             "{method} as signer {index} at {block}: {body}"
         );

@@ -992,6 +992,19 @@ fn map_send_raw_transaction_error(err: impl AsEthApiError + std::fmt::Display) -
     internal(err)
 }
 
+/// Maps an `eth_call` or `eth_estimateGas` failure, keeping its JSON-RPC code and data, so a
+/// reverted simulation answers with code 3 and its revert data as on Tempo.
+fn simulation_error(err: impl Into<ErrorObjectOwned>) -> JsonRpcError {
+    let err = err.into();
+    JsonRpcError {
+        code: err.code().into(),
+        message: err.message().to_owned(),
+        data: err
+            .data()
+            .and_then(|data| serde_json::from_str(data.get()).ok()),
+    }
+}
+
 /// `block` if it names a block other than the latest or pending one, else `None`.
 fn filter_earlier_block(block: Option<BlockId>) -> Option<BlockId> {
     block.filter(|block| !block.is_latest() && !block.is_pending())
@@ -1003,7 +1016,7 @@ fn ensure_can_read<E, P>(
     reads: alloy_map::HashSet<DelegatedRead>,
 ) -> Result<(), JsonRpcError>
 where
-    E: FromRevert + std::fmt::Display,
+    E: FromRevert + Into<ErrorObjectOwned>,
     P: BlockReaderIdExt + StateProviderFactory + ChainSpecProvider<ChainSpec: TempoHardforks>,
 {
     if reads.is_empty() {
@@ -1019,7 +1032,7 @@ where
     })
     .map_err(eyre_internal)?
     {
-        None => Err(internal(E::from_revert(
+        None => Err(simulation_error(E::from_revert(
             Unauthorized {}.abi_encode().into(),
         ))),
         Some(_) => Ok(()),
@@ -1512,7 +1525,7 @@ where
                     EvmOverrides::state(state_override),
                 )
                 .await
-                .map_err(internal)?;
+                .map_err(simulation_error)?;
                 return to_raw(&result);
             };
             let api = self.eth.api.clone();
@@ -1529,7 +1542,7 @@ where
                         // `block` is resolved by now, so reads are never checked at an older block.
                         let (result, reads) = audit_reads(|| api.transact(db, evm_env, tx_env));
                         Ok(ensure_can_read::<Api::Error, _>(api.provider(), reads)
-                            .and_then(|()| result.map_err(internal)))
+                            .and_then(|()| result.map_err(simulation_error)))
                     },
                 )
                 .await
@@ -1537,7 +1550,7 @@ where
             let output = <Api::Error as FromEvmError<Api::Evm>>::ensure_success::<
                 EvmTypesFor<Api::Evm>,
             >(result.result)
-            .map_err(internal)?;
+            .map_err(simulation_error)?;
             to_raw(&output)
         })
     }
@@ -1565,7 +1578,7 @@ where
                     EvmOverrides::state(state_override),
                 )
                 .await
-                .map_err(internal)?;
+                .map_err(simulation_error)?;
                 return to_raw(&result);
             };
             let (evm_env, block) = self.eth.api.evm_env_at(block).await.map_err(internal)?;
@@ -1583,7 +1596,7 @@ where
                         )
                     });
                     Ok(ensure_can_read::<Api::Error, _>(api.provider(), reads)
-                        .and_then(|()| result.map_err(internal)))
+                        .and_then(|()| result.map_err(simulation_error)))
                 })
                 .await
                 .map_err(internal)??;
