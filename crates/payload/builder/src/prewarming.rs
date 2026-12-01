@@ -10,7 +10,11 @@ use std::{
 use alloy_consensus::transaction::Recovered;
 use alloy_primitives::{Address, B256, U256};
 use reth_engine_tree::tree::{CachedStateProvider, SavedCache};
-use reth_evm::{BlockExecutorFactory, EvmEnv, EvmEnvFor, database::StateProviderDatabase};
+use reth_evm::{
+    BlockExecutorFactory, Database, EvmEnv, EvmEnvFor,
+    cached::{AccountInfo, Bytecode},
+    database::StateProviderDatabase,
+};
 use reth_storage_api::{EvmStateProviderBox, StateProvider as _, StateProviderFactory};
 use reth_tasks::{TaskExecutor, WorkerStatefulPool};
 use reth_transaction_pool::{
@@ -525,20 +529,14 @@ struct PreExecutionStorageDb<TDatabase> {
     overrides: Arc<[(Address, U256, U256)]>,
 }
 
-impl<TDatabase: reth_evm::Database> reth_evm::Database for PreExecutionStorageDb<TDatabase> {
+impl<TDatabase: Database> Database for PreExecutionStorageDb<TDatabase> {
     type Error = TDatabase::Error;
 
-    fn get_account(
-        &mut self,
-        address: &Address,
-    ) -> Result<Option<reth_evm::cached::AccountInfo>, Self::Error> {
+    fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
         self.inner.get_account(address)
     }
 
-    fn get_code_by_hash(
-        &mut self,
-        code_hash: &B256,
-    ) -> Result<reth_evm::cached::Bytecode, Self::Error> {
+    fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, Self::Error> {
         self.inner.get_code_by_hash(code_hash)
     }
 
@@ -562,6 +560,7 @@ impl<TDatabase: reth_evm::Database> reth_evm::Database for PreExecutionStorageDb
 mod tests {
     use super::*;
     use alloy_consensus::{BlockHeader, Header, SignableTransaction, TxLegacy};
+    use alloy_eips::eip2935::HISTORY_STORAGE_ADDRESS;
     use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
     use reth_evm::{ConfigureEvm, NextBlockEnvAttributes};
     use reth_primitives_traits::{
@@ -1447,26 +1446,17 @@ mod tests {
 
     #[test]
     fn pre_execution_storage_db_serves_overrides_and_falls_through() {
-        use reth_evm::Database as _;
-        use std::collections::HashMap;
-
         #[derive(Default)]
-        struct MapDb(HashMap<(Address, U256), U256>);
+        struct MapDb(std::collections::HashMap<(Address, U256), U256>);
 
-        impl reth_evm::Database for MapDb {
+        impl Database for MapDb {
             type Error = core::convert::Infallible;
 
-            fn get_account(
-                &mut self,
-                _: &Address,
-            ) -> Result<Option<reth_evm::cached::AccountInfo>, Self::Error> {
+            fn get_account(&mut self, _: &Address) -> Result<Option<AccountInfo>, Self::Error> {
                 Ok(None)
             }
 
-            fn get_code_by_hash(
-                &mut self,
-                _: &B256,
-            ) -> Result<reth_evm::cached::Bytecode, Self::Error> {
+            fn get_code_by_hash(&mut self, _: &B256) -> Result<Bytecode, Self::Error> {
                 Ok(Default::default())
             }
 
@@ -1483,7 +1473,7 @@ mod tests {
             }
         }
 
-        let history = alloy_eips::eip2935::HISTORY_STORAGE_ADDRESS;
+        let history = HISTORY_STORAGE_ADDRESS;
         let slot = U256::from(12);
         let parent_hash_val = U256::from(0xdead_beefu64);
         let untouched_slot = U256::from(99);

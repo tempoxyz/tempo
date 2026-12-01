@@ -4,6 +4,7 @@ use crate::{
 };
 use alloy_consensus::{Transaction, transaction::TxHashRef};
 use alloy_eip7928::{BlockAccessIndex, BlockAccessList};
+use alloy_eips::eip2935::HISTORY_STORAGE_ADDRESS;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_rlp::Decodable;
 use alloy_sol_types::SolCall;
@@ -315,28 +316,6 @@ pub fn deploy_precompile_at_boundary(
 /// Wraps an inner [`EthBlockExecutor`] and layers Tempo-specific block execution
 /// logic on top: section-based transaction ordering (`BlockSection`), system transaction
 /// validation, shared/non-shared gas accounting, and gas incentive tracking.
-/// Returns the EIP-2935 `(HISTORY_STORAGE_ADDRESS, slot, parent_hash)` storage write
-/// performed by [`TempoBlockExecutor::apply_pre_execution_changes`] for a T13+ post-Prague
-/// non-genesis block.
-pub fn eip2935_pre_execution_storage(
-    spec: TempoHardfork,
-    prague_active: bool,
-    block_number: u64,
-    parent_hash: B256,
-) -> Option<(Address, U256, U256)> {
-    if spec.is_t13() && prague_active && block_number > 0 {
-        let slot =
-            U256::from((block_number - 1) % (alloy_eips::eip2935::HISTORY_SERVE_WINDOW as u64));
-        Some((
-            alloy_eips::eip2935::HISTORY_STORAGE_ADDRESS,
-            slot,
-            U256::from_be_bytes(parent_hash.0),
-        ))
-    } else {
-        None
-    }
-}
-
 #[expect(missing_debug_implementations)]
 pub struct TempoBlockExecutor<'a> {
     pub(crate) inner: EthBlockExecutor<'a, TempoEvmTypes, TempoReceiptBuilder>,
@@ -895,10 +874,7 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
                 let parent_hash = self.inner.context().parent_hash;
                 let result = self
                     .evm_mut()
-                    .system_call(SystemTx::new(
-                        alloy_eips::eip2935::HISTORY_STORAGE_ADDRESS,
-                        parent_hash.0.into(),
-                    ))
+                    .system_call(SystemTx::new(HISTORY_STORAGE_ADDRESS, parent_hash.0.into()))
                     .map_err(map_handler_error)?
                     .detach();
                 self.inner.commit_pending_state(&result.pending_state);
@@ -3688,17 +3664,12 @@ mod tests {
         let mut executor = builder.build(&mut db, &chainspec);
         executor.apply_pre_execution_changes().unwrap();
 
-        let expected = eip2935_pre_execution_storage(TempoHardfork::T15, true, 13, parent_hash)
-            .expect("T15 post-Prague block 13 writes EIP-2935 slot");
+        let expected = (
+            HISTORY_STORAGE_ADDRESS,
+            U256::from(12 % (alloy_eips::eip2935::HISTORY_SERVE_WINDOW as u64)),
+            U256::from_be_bytes(parent_hash.0),
+        );
         let overrides = executor.pre_execution_storage_overrides();
         assert!(overrides.contains(&expected));
-        assert_eq!(
-            eip2935_pre_execution_storage(TempoHardfork::T15, true, 0, parent_hash),
-            None
-        );
-        assert_eq!(
-            eip2935_pre_execution_storage(TempoHardfork::T12, true, 13, parent_hash),
-            None
-        );
     }
 }
