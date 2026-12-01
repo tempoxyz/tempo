@@ -110,7 +110,7 @@ export L1_RPC_URL="wss://rpc.moderato.tempo.xyz"
 
 **Devnet:**
 ```bash
-export L1_RPC_URL="wss://rpc.devnet.tempoxyz.dev"
+export L1_RPC_URL="wss://rpc.devnet.tempoxyz.net"
 ```
 
 ### 2. Generate Admin and Sequencer Keys
