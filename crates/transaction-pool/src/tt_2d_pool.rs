@@ -9,6 +9,7 @@ use alloy_primitives::{
     Address, B256, TxHash, U256,
     map::{AddressMap, B256Map, HashMap, HashSet, U256Map, hash_map},
 };
+use parking_lot::RwLock;
 use reth_primitives_traits::{InMemorySize, transaction::error::InvalidTransactionError};
 use reth_tracing::tracing::trace;
 use reth_transaction_pool::{
@@ -36,6 +37,12 @@ use std::{
 };
 use tempo_precompiles::NONCE_PRECOMPILE_ADDRESS;
 use tokio::sync::broadcast;
+
+/// Number of expiring-nonce transactions snapshotted per page in [`BestAA2dTransactions`].
+///
+/// Exceeds the per-block transaction cap so typical block builds finish within the first
+/// contiguous page without cloning the full `expiring_nonce_eviction_order` `BTreeSet`.
+const EXPIRING_NONCE_SNAPSHOT_PAGE_SIZE: usize = 16_384;
 
 type TxOrdering = TempoTipOrdering<TempoPooledTransaction>;
 type PoolUpdateResult = (
@@ -799,20 +806,106 @@ impl AA2dPool {
     }
 
     /// Returns the best, executable transactions for this sub-pool
+    #[cfg(test)]
     pub(crate) fn best_transactions(&self) -> BestAA2dTransactions {
         self.best_transactions_with_base_fee(self.base_fee)
     }
 
+    /// Returns the best, executable transactions from a shared pool handle using lazy
+    /// expiring-nonce pagination to avoid cloning the full expiring-nonce index under the lock.
+    pub(crate) fn best_transactions_shared(pool: &Arc<RwLock<Self>>) -> BestAA2dTransactions {
+        let guard = pool.read();
+        let base_fee = guard.base_fee;
+        guard.best_transactions_with_base_fee_and_pool(
+            base_fee,
+            Some(Arc::clone(pool)),
+            EXPIRING_NONCE_SNAPSHOT_PAGE_SIZE,
+        )
+    }
+
+    /// Returns the best, executable transactions from a shared pool handle at `base_fee`
+    /// using lazy expiring-nonce pagination.
+    pub(crate) fn best_transactions_with_base_fee_shared(
+        pool: &Arc<RwLock<Self>>,
+        base_fee: u64,
+    ) -> BestAA2dTransactions {
+        let guard = pool.read();
+        guard.best_transactions_with_base_fee_and_pool(
+            base_fee,
+            Some(Arc::clone(pool)),
+            EXPIRING_NONCE_SNAPSHOT_PAGE_SIZE,
+        )
+    }
+
     /// Returns the best, executable transactions for this sub-pool at `base_fee`.
-    #[expect(clippy::mutable_key_type)]
+    #[cfg(test)]
     pub(crate) fn best_transactions_with_base_fee(&self, base_fee: u64) -> BestAA2dTransactions {
+        self.best_transactions_with_base_fee_and_pool(
+            base_fee,
+            None,
+            EXPIRING_NONCE_SNAPSHOT_PAGE_SIZE,
+        )
+    }
+
+    #[expect(clippy::mutable_key_type)]
+    fn best_transactions_with_base_fee_and_pool(
+        &self,
+        base_fee: u64,
+        pool: Option<Arc<RwLock<Self>>>,
+        page_size: usize,
+    ) -> BestAA2dTransactions {
         let expiring_nonce_order = if base_fee == self.base_fee {
-            self.expiring_nonce_eviction_order.clone()
+            let total = self.expiring_nonce_eviction_order.len();
+            if pool.is_some() && total > page_size {
+                let mut page: Vec<_> = self
+                    .expiring_nonce_eviction_order
+                    .iter()
+                    .rev()
+                    .take(page_size)
+                    .cloned()
+                    .collect();
+                page.reverse();
+                let cursor = page.first().map(|key| key.order.clone());
+                let remaining_hint = total.saturating_sub(page.len());
+                ExpiringNonceSnapshot {
+                    page,
+                    live: BTreeSet::new(),
+                    live_below_cursor: HashSet::default(),
+                    pool,
+                    cursor,
+                    remaining_hint,
+                    base_fee,
+                    page_size,
+                }
+            } else {
+                let page: Vec<_> = self.expiring_nonce_eviction_order.iter().cloned().collect();
+                ExpiringNonceSnapshot {
+                    page,
+                    live: BTreeSet::new(),
+                    live_below_cursor: HashSet::default(),
+                    pool: None,
+                    cursor: None,
+                    remaining_hint: 0,
+                    base_fee,
+                    page_size,
+                }
+            }
         } else {
-            self.expiring_nonce_txs
+            let live = self
+                .expiring_nonce_txs
                 .values()
                 .map(|tx| ExpiringNonceEvictionKey::from_pending_with_base_fee(tx, base_fee))
-                .collect()
+                .collect();
+            ExpiringNonceSnapshot {
+                page: Vec::new(),
+                live,
+                live_below_cursor: HashSet::default(),
+                pool: None,
+                cursor: None,
+                remaining_hint: 0,
+                base_fee,
+                page_size,
+            }
         };
 
         BestAA2dTransactions {
@@ -2422,6 +2515,144 @@ enum PoppedAA2dTransaction {
     Expiring(PendingTransaction<TxOrdering>),
 }
 
+/// Lazily paged expiring-nonce snapshot backed by an optional shared [`AA2dPool`] handle.
+///
+/// Stores the current snapshot page in a contiguous `Vec` sorted ascending so `pop()` yields
+/// the highest-priority expiring-nonce transaction in O(1), while merging any live broadcast
+/// arrivals from `live`. When the initial page is exhausted, additional pages are fetched
+/// lazily strictly below `cursor`.
+struct ExpiringNonceSnapshot {
+    page: Vec<ExpiringNonceEvictionKey>,
+    live: BTreeSet<ExpiringNonceEvictionKey>,
+    live_below_cursor: HashSet<u64>,
+    pool: Option<Arc<RwLock<AA2dPool>>>,
+    cursor: Option<EvictionOrderKey>,
+    remaining_hint: usize,
+    base_fee: u64,
+    page_size: usize,
+}
+
+impl std::fmt::Debug for ExpiringNonceSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExpiringNonceSnapshot")
+            .field("page_len", &self.page.len())
+            .field("live_len", &self.live.len())
+            .field("has_pool", &self.pool.is_some())
+            .field("cursor", &self.cursor)
+            .field("remaining_hint", &self.remaining_hint)
+            .field("base_fee", &self.base_fee)
+            .finish()
+    }
+}
+
+impl ExpiringNonceSnapshot {
+    fn refill_if_needed(&mut self) {
+        while self.page.is_empty() {
+            let (Some(pool), Some(cursor)) = (self.pool.as_ref(), self.cursor.clone()) else {
+                return;
+            };
+            let guard = pool.read();
+            if guard.base_fee != self.base_fee {
+                let mut rest: Vec<_> = guard
+                    .expiring_nonce_txs
+                    .values()
+                    .map(|tx| {
+                        ExpiringNonceEvictionKey::from_pending_with_base_fee(tx, self.base_fee)
+                    })
+                    .filter(|key| {
+                        key.order < cursor && !self.live_below_cursor.contains(&key.submission_id())
+                    })
+                    .collect();
+                drop(guard);
+                rest.sort_unstable();
+                self.page = rest;
+                self.pool = None;
+                self.cursor = None;
+                self.remaining_hint = 0;
+                return;
+            }
+            let mut raw_count = 0usize;
+            let mut lowest_seen = None;
+            let mut next_page = Vec::new();
+            for key in guard
+                .expiring_nonce_eviction_order
+                .range::<EvictionOrderKey, _>((Unbounded, Excluded(&cursor)))
+                .rev()
+                .take(self.page_size)
+            {
+                raw_count += 1;
+                lowest_seen = Some(key.order.clone());
+                if !self.live_below_cursor.contains(&key.submission_id()) {
+                    next_page.push(key.clone());
+                }
+            }
+            drop(guard);
+            next_page.reverse();
+            self.page = next_page;
+            if raw_count < self.page_size || lowest_seen.is_none() {
+                self.pool = None;
+                self.cursor = None;
+                self.remaining_hint = 0;
+            } else {
+                self.cursor = lowest_seen;
+                self.remaining_hint = self.remaining_hint.saturating_sub(raw_count);
+            }
+        }
+    }
+
+    fn peek_best(&mut self) -> Option<&ExpiringNonceEvictionKey> {
+        self.refill_if_needed();
+        match (self.page.last(), self.live.last()) {
+            (Some(page_best), Some(live_best)) => {
+                if page_best >= live_best {
+                    Some(page_best)
+                } else {
+                    Some(live_best)
+                }
+            }
+            (Some(page_best), None) => Some(page_best),
+            (None, Some(live_best)) => Some(live_best),
+            (None, None) => None,
+        }
+    }
+
+    fn pop_best(&mut self) -> Option<PendingTransaction<TxOrdering>> {
+        self.refill_if_needed();
+        let key = match (self.page.last(), self.live.last()) {
+            (Some(page_best), Some(live_best)) => {
+                if page_best >= live_best {
+                    self.page.pop()?
+                } else {
+                    self.live.pop_last()?
+                }
+            }
+            (Some(_), None) => self.page.pop()?,
+            (None, Some(_)) => self.live.pop_last()?,
+            (None, None) => return None,
+        };
+        Some(key.into_transaction())
+    }
+
+    fn insert_live(&mut self, key: ExpiringNonceEvictionKey) {
+        if self.pool.is_some()
+            && self
+                .cursor
+                .as_ref()
+                .is_some_and(|cursor| key.order < *cursor)
+        {
+            self.live_below_cursor.insert(key.submission_id());
+        }
+        self.live.insert(key);
+    }
+
+    fn len_hint(&self) -> usize {
+        self.page
+            .len()
+            .saturating_add(self.live.len())
+            .saturating_add(self.remaining_hint)
+    }
+}
+
 /// A snapshot of the sub-pool containing all executable transactions.
 #[derive(Debug)]
 pub(crate) struct BestAA2dTransactions {
@@ -2435,10 +2666,9 @@ pub(crate) struct BestAA2dTransactions {
     /// Expiring nonce transactions are not stored in `by_id`; they are tracked
     /// separately by `expiring_nonce_order`.
     by_id: BTreeMap<AA2dTransactionId, Arc<AA2dInternalTransaction>>,
-    /// Expiring nonce pending transactions in eviction order. The best
-    /// transaction is at the back of the set, and the key carries the pending
-    /// transaction so this snapshot does not clone the pool's expiring hash map.
-    expiring_nonce_order: BTreeSet<ExpiringNonceEvictionKey>,
+    /// Expiring nonce pending transactions in eviction order, lazily paged from the pool
+    /// when constructed from a shared handle.
+    expiring_nonce_order: ExpiringNonceSnapshot,
 
     /// There might be the case where a yielded transactions is invalid, this will track it.
     invalid: HashSet<AASequenceId>,
@@ -2466,15 +2696,15 @@ impl BestAA2dTransactions {
 
     /// Removes the best expiring nonce transaction from the set.
     fn pop_best_expiring_nonce(&mut self) -> Option<PendingTransaction<TxOrdering>> {
-        let key = self.expiring_nonce_order.pop_last()?;
-        Some(key.into_transaction())
+        self.expiring_nonce_order.pop_best()
     }
 
     /// Removes the best regular or expiring nonce transaction.
     fn pop_best(&mut self) -> Option<PoppedAA2dTransaction> {
+        let best_expiring = self.expiring_nonce_order.peek_best();
         match (
             self.independent.last_key_value().map(|(key, _)| key),
-            self.expiring_nonce_order.last(),
+            best_expiring,
         ) {
             (Some(regular), Some(expiring)) => {
                 if regular
@@ -2543,7 +2773,7 @@ impl BestAA2dTransactions {
                 if tx.transaction.transaction.is_expiring_nonce() {
                     if process && can_pay_base_fee(&tx, self.base_fee) {
                         self.expiring_nonce_order
-                            .insert(ExpiringNonceEvictionKey::from_pending_owned(tx));
+                            .insert_live(ExpiringNonceEvictionKey::from_pending_owned(tx));
                     }
                 } else {
                     let id = tx.transaction.transaction.lane_transaction_id();
@@ -2628,7 +2858,7 @@ impl Iterator for BestAA2dTransactions {
             0,
             self.by_id
                 .len()
-                .checked_add(self.expiring_nonce_order.len()),
+                .checked_add(self.expiring_nonce_order.len_hint()),
         )
     }
 }
@@ -8690,5 +8920,110 @@ mod tests {
         assert!(first.is_some(), "should yield the expiring nonce tx");
         assert_eq!(*first.unwrap().hash(), tx_hash);
         assert!(best.next().is_none());
+    }
+
+    #[test]
+    fn lazy_expiring_nonce_snapshot_matches_full_order_across_pages_and_live_updates() {
+        let mut pool = AA2dPool::default();
+        let now = 1_000u64;
+        for i in 0..15u64 {
+            let sender = Address::with_last_byte((i + 1) as u8);
+            let tx = crate::test_utils::TxBuilder::aa(sender)
+                .nonce_key(tempo_primitives::transaction::TEMPO_EXPIRING_NONCE_KEY)
+                .nonce(0)
+                .valid_before(now + 20)
+                .max_fee(100_000_000_000)
+                .max_priority_fee(u128::from(((i % 5) + 1) * 1_000_000))
+                .build();
+            let valid = ValidPoolTransaction {
+                transaction: tx,
+                transaction_id: reth_transaction_pool::identifier::TransactionId::new(
+                    reth_transaction_pool::identifier::SenderId::from(i + 1),
+                    0,
+                ),
+                propagate: true,
+                timestamp: std::time::Instant::now(),
+                origin: TransactionOrigin::External,
+                authority_ids: None,
+            };
+            pool.add_transaction(
+                Arc::new(valid),
+                0,
+                tempo_chainspec::hardfork::TempoHardfork::T15,
+            )
+            .expect("insert expiring nonce tx");
+        }
+
+        let expected: Vec<TxHash> = pool
+            .best_transactions_with_base_fee(0)
+            .map(|tx| *tx.hash())
+            .collect();
+        assert_eq!(expected.len(), 15);
+
+        let shared = Arc::new(RwLock::new(pool));
+        let mut paged =
+            shared
+                .read()
+                .best_transactions_with_base_fee_and_pool(0, Some(Arc::clone(&shared)), 4);
+        let actual: Vec<TxHash> = (&mut paged).map(|tx| *tx.hash()).collect();
+        assert_eq!(actual, expected);
+
+        // Test live broadcast arrival below cursor + deduplication across lazy page refill.
+        let mut paged_live =
+            shared
+                .read()
+                .best_transactions_with_base_fee_and_pool(0, Some(Arc::clone(&shared)), 4);
+        let first = paged_live.next().expect("first tx");
+        let live_tx = crate::test_utils::TxBuilder::aa(Address::repeat_byte(0xee))
+            .nonce_key(tempo_primitives::transaction::TEMPO_EXPIRING_NONCE_KEY)
+            .nonce(0)
+            .valid_before(now + 20)
+            .max_fee(100_000_000_000)
+            .max_priority_fee(1_000_000)
+            .build();
+        let live_hash = *live_tx.hash();
+        let live_valid = ValidPoolTransaction {
+            transaction: live_tx,
+            transaction_id: reth_transaction_pool::identifier::TransactionId::new(
+                reth_transaction_pool::identifier::SenderId::from(999u64),
+                0,
+            ),
+            propagate: true,
+            timestamp: std::time::Instant::now(),
+            origin: TransactionOrigin::External,
+            authority_ids: None,
+        };
+        shared
+            .write()
+            .add_transaction(
+                Arc::new(live_valid),
+                0,
+                tempo_chainspec::hardfork::TempoHardfork::T15,
+            )
+            .expect("insert live tx");
+
+        let mut all_live = vec![*first.hash()];
+        all_live.extend(paged_live.map(|tx| *tx.hash()));
+        assert_eq!(all_live.len(), 16);
+        assert_eq!(
+            all_live.iter().filter(|&&h| h == live_hash).count(),
+            1,
+            "live tx below cursor must be yielded exactly once"
+        );
+
+        // Test base_fee change mid-iteration before lazy refill.
+        let mut paged_bf =
+            shared
+                .read()
+                .best_transactions_with_base_fee_and_pool(0, Some(Arc::clone(&shared)), 4);
+        let mut bf_hashes = Vec::new();
+        for _ in 0..4 {
+            bf_hashes.push(*paged_bf.next().expect("page 1 tx").hash());
+        }
+        shared.write().set_base_fee(500_000);
+        bf_hashes.extend(paged_bf.map(|tx| *tx.hash()));
+        assert_eq!(bf_hashes.len(), 16);
+        let unique: HashSet<TxHash> = bf_hashes.iter().copied().collect();
+        assert_eq!(unique.len(), 16);
     }
 }
