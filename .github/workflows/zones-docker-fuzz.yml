@@ -120,9 +120,8 @@ jobs:
       packages: write
       id-token: write
       attestations: write
-    uses: ./.github/workflows/attest-images.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
-    secrets:
-      DOCKER_HUB_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
+    # The image is on ghcr.io only, so attestation needs no Docker STS policy.
+    uses: $/.github/workflows/attest-images.yml
     with:
       image_refs: ${{ needs.build-and-push.outputs.image_refs }}
 
