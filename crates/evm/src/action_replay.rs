@@ -16,7 +16,7 @@ use reth_evm::{
 use tempo_precompiles::{
     NONCE_PRECOMPILE_ADDRESS,
     configurable_account::CONFIGURABLE_ACCOUNT_CODE,
-    nonce::NonceManager,
+    nonce::{NonceManager, expiring_nonce_ring_slot},
     storage::{StorageAction, account_config_commitment},
     tip_fee_manager::amm::{Pool, compute_amount_out},
 };
@@ -267,6 +267,31 @@ impl TempoBlockExecutor<'_> {
             .map_err(BlockExecutionError::other)
     }
 
+    fn resolve_nonce_slot<TDb: DynDatabase>(
+        db: &mut CacheDB<TDb>,
+        slot: U256,
+        parent_hint: Option<U256>,
+    ) -> Result<U256, BlockExecutionError> {
+        if let Some(cached_account) = db.cache.accounts.get(&NONCE_PRECOMPILE_ADDRESS)
+            && cached_account.is_none()
+        {
+            return Ok(U256::ZERO);
+        }
+        if let Some(cached_storage) = db.cache.storage.get(&NONCE_PRECOMPILE_ADDRESS) {
+            if let Some(&val) = cached_storage.slots.get(&slot) {
+                return Ok(val);
+            }
+            if cached_storage.wiped {
+                return Ok(U256::ZERO);
+            }
+        }
+        if let Some(parent_val) = parent_hint {
+            return Ok(parent_val);
+        }
+        db.get_storage(&NONCE_PRECOMPILE_ADDRESS, &slot)
+            .map_err(map_database_error)
+    }
+
     fn apply_expiring_nonce_replay(
         &mut self,
         expiring_nonce: ExpiringNonceReplay,
@@ -283,14 +308,12 @@ impl TempoBlockExecutor<'_> {
 
         let db = self.inner.evm_mut().overlay_db_mut();
 
-        let nonce_manager = NonceManager::new();
         let now = U256::from(block_timestamp);
         let ptr = self.replay_state.expiring_nonce.ring_ptr(db)?;
 
-        let seen_slot = nonce_manager.expiring_nonce_seen[expiring_nonce.hash].slot();
-        let seen_expiry = db
-            .get_storage(&NONCE_PRECOMPILE_ADDRESS, &seen_slot)
-            .map_err(map_database_error)?;
+        let seen_slot = expiring_nonce.seen_slot;
+        let seen_expiry =
+            Self::resolve_nonce_slot(db, seen_slot, expiring_nonce.parent_seen_expiry)?;
         if !seen_expiry.is_zero() && seen_expiry > now {
             return Err(StorageActionReplayError::ActionConflict.into());
         }
@@ -298,15 +321,24 @@ impl TempoBlockExecutor<'_> {
         let ptr_u32 = ptr
             .try_into()
             .map_err(|_| StorageActionReplayError::ActionConflict)?;
-        let ring_slot = nonce_manager.expiring_nonce_ring[ptr_u32].slot();
-        let old_hash = db
-            .get_storage(&NONCE_PRECOMPILE_ADDRESS, &ring_slot)
-            .map_err(map_database_error)?;
+        let ring_slot = expiring_nonce_ring_slot(ptr_u32);
+        let matching_ring_read = expiring_nonce
+            .parent_ring_read
+            .filter(|read| read.ring_ptr == ptr_u32);
+        let old_hash =
+            Self::resolve_nonce_slot(db, ring_slot, matching_ring_read.map(|read| read.old_hash))?;
         if !old_hash.is_zero() {
-            let old_seen_slot = nonce_manager.expiring_nonce_seen[B256::from(old_hash)].slot();
-            let old_expiry = db
-                .get_storage(&NONCE_PRECOMPILE_ADDRESS, &old_seen_slot)
-                .map_err(map_database_error)?;
+            let matching_eviction = matching_ring_read.filter(|read| read.old_hash == old_hash);
+            let old_seen_slot = matching_eviction
+                .and_then(|read| read.old_seen_slot)
+                .unwrap_or_else(|| {
+                    NonceManager::new().expiring_nonce_seen[B256::from(old_hash)].slot()
+                });
+            let old_expiry = Self::resolve_nonce_slot(
+                db,
+                old_seen_slot,
+                matching_eviction.and_then(|read| read.old_seen_expiry),
+            )?;
             if !old_expiry.is_zero() && old_expiry > now {
                 return Err(StorageActionReplayError::ActionConflict.into());
             }
@@ -337,7 +369,7 @@ impl TempoBlockExecutor<'_> {
             .unwrap_or(U256::ZERO);
         self.replay_state.record_sstore(
             NONCE_PRECOMPILE_ADDRESS,
-            nonce_manager.expiring_nonce_ring_ptr.slot(),
+            *EXPIRING_NONCE_RING_PTR_SLOT,
             ptr,
             next,
         );
@@ -437,11 +469,112 @@ impl AccountRead {
     }
 }
 
+/// Cached storage slot for `NonceManager::expiring_nonce_ring_ptr`.
+static EXPIRING_NONCE_RING_PTR_SLOT: std::sync::LazyLock<U256> =
+    std::sync::LazyLock::new(|| NonceManager::new().expiring_nonce_ring_ptr.slot());
+
+/// Parent-state expiring-nonce ring slot values observed by a prewarm worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpiringNonceRingRead {
+    /// Ring buffer index read by the prewarm worker.
+    pub ring_ptr: u32,
+    /// Existing hash stored at `expiring_nonce_ring[ring_ptr]` in parent state.
+    pub old_hash: U256,
+    /// Precomputed `expiring_nonce_seen[old_hash]` storage slot when `old_hash` is non-zero.
+    pub old_seen_slot: Option<U256>,
+    /// Existing expiry stored at `old_seen_slot` in parent state when `old_hash` is non-zero.
+    pub old_seen_expiry: Option<U256>,
+}
+
 /// Replay data for expiring nonce transactions.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpiringNonceReplay {
+    /// Expiring nonce replay hash (`unique_tx_identifier` in T1B+, else `tx_hash`).
     pub hash: B256,
+    /// Precomputed `expiring_nonce_seen[hash]` storage slot.
+    pub seen_slot: U256,
+    /// Transaction `valid_before` timestamp.
     pub valid_before: u64,
+    /// Parent-state expiry value at `seen_slot` observed by a prewarm worker, if known.
+    pub parent_seen_expiry: Option<U256>,
+    /// Parent-state ring-slot values observed by a prewarm worker, if known.
+    pub parent_ring_read: Option<ExpiringNonceRingRead>,
+}
+
+impl ExpiringNonceReplay {
+    /// Creates replay data without parent-state slot hints.
+    pub fn new(hash: B256, valid_before: u64) -> Self {
+        let seen_slot = NonceManager::new().expiring_nonce_seen[hash].slot();
+        Self {
+            hash,
+            seen_slot,
+            valid_before,
+            parent_seen_expiry: None,
+            parent_ring_read: None,
+        }
+    }
+
+    /// Creates replay data populated with parent-state slot values captured in `pending_state`
+    /// during prewarm execution.
+    pub fn from_pending_state(
+        hash: B256,
+        valid_before: u64,
+        pending_state: &PendingState,
+        expiring_nonce_idx: Option<usize>,
+        spec: TempoHardfork,
+    ) -> Self {
+        let nonce_manager = NonceManager::new();
+        let seen_slot = nonce_manager.expiring_nonce_seen[hash].slot();
+        let Some(nonce_changes) = pending_state.account_changes_for(&NONCE_PRECOMPILE_ADDRESS)
+        else {
+            return Self {
+                hash,
+                seen_slot,
+                valid_before,
+                parent_seen_expiry: None,
+                parent_ring_read: None,
+            };
+        };
+
+        let slots = &nonce_changes.storage.slots;
+        let parent_seen_expiry = slots.get(&seen_slot).map(|slot| slot.value.original);
+        let parent_ring_read = slots
+            .get(&EXPIRING_NONCE_RING_PTR_SLOT)
+            .and_then(|slot| u32::try_from(slot.value.original).ok())
+            .and_then(|parent_ptr| {
+                let capacity = u64::from(spec.expiring_nonce_set_capacity());
+                if capacity == 0 {
+                    return None;
+                }
+                let effective_ptr = ((u64::from(parent_ptr)
+                    + expiring_nonce_idx.unwrap_or(0) as u64)
+                    % capacity) as u32;
+                let ring_slot = expiring_nonce_ring_slot(effective_ptr);
+                let old_hash = slots.get(&ring_slot)?.value.original;
+                let (old_seen_slot, old_seen_expiry) = if old_hash.is_zero() {
+                    (None, None)
+                } else {
+                    let evicted_slot =
+                        nonce_manager.expiring_nonce_seen[B256::from(old_hash)].slot();
+                    let evicted_expiry = slots.get(&evicted_slot).map(|slot| slot.value.original);
+                    (Some(evicted_slot), evicted_expiry)
+                };
+                Some(ExpiringNonceRingRead {
+                    ring_ptr: effective_ptr,
+                    old_hash,
+                    old_seen_slot,
+                    old_seen_expiry,
+                })
+            });
+
+        Self {
+            hash,
+            seen_slot,
+            valid_before,
+            parent_seen_expiry,
+            parent_ring_read,
+        }
+    }
 }
 
 /// Reason a precomputed storage-action replay cannot be used.
@@ -688,10 +821,7 @@ impl ExpiringNonceReplayState {
             Some(ptr) => ptr,
             None => {
                 let ptr = db
-                    .get_storage(
-                        &NONCE_PRECOMPILE_ADDRESS,
-                        &NonceManager::new().expiring_nonce_ring_ptr.slot(),
-                    )
+                    .get_storage(&NONCE_PRECOMPILE_ADDRESS, &EXPIRING_NONCE_RING_PTR_SLOT)
                     .map_err(map_database_error)?;
                 self.ring_ptr = Some(ptr);
                 ptr
@@ -917,10 +1047,10 @@ mod tests {
             },
             accounts: vec![],
             actions: vec![],
-            expiring_nonce: Some(ExpiringNonceReplay {
-                hash: B256::repeat_byte(0x99),
+            expiring_nonce: Some(ExpiringNonceReplay::new(
+                B256::repeat_byte(0x99),
                 valid_before,
-            }),
+            )),
         };
 
         let err = executor
@@ -1184,5 +1314,302 @@ mod tests {
         assert_eq!(change.original, U256::from(11));
         assert_eq!(change.current, U256::from(14));
         assert!(change.written);
+    }
+
+    #[test]
+    fn expiring_nonce_parent_hints_skip_db_reads_and_match_unhinted_state() {
+        use alloy_primitives::{Bytes, keccak256};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct CountingDb {
+            inner: InMemoryDB,
+            storage_reads: Arc<AtomicUsize>,
+        }
+
+        impl DynDatabase for CountingDb {
+            fn get_account(
+                &mut self,
+                address: &Address,
+            ) -> evm2::evm::DbResult<Option<AccountInfo>> {
+                self.inner.get_account(address)
+            }
+            fn get_code_by_hash(&mut self, code_hash: &B256) -> evm2::evm::DbResult<Bytecode> {
+                self.inner.get_code_by_hash(code_hash)
+            }
+            fn get_storage(
+                &mut self,
+                address: &Address,
+                index: &U256,
+            ) -> evm2::evm::DbResult<U256> {
+                self.storage_reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_storage(address, index)
+            }
+            fn get_block_hash(&mut self, number: &U256) -> evm2::evm::DbResult<B256> {
+                self.inner.get_block_hash(number)
+            }
+        }
+
+        let chainspec = test_chainspec();
+        let spec = TempoHardfork::T15;
+        let nonce_mgr = NonceManager::new();
+        let mut base_db = InMemoryDB::default();
+        base_db.insert_account_info(
+            &NONCE_PRECOMPILE_ADDRESS,
+            AccountInfo::default().with_code(Bytecode::new_raw(Bytes::from_static(&[0xef]))),
+        );
+        base_db.insert_account_storage(
+            &NONCE_PRECOMPILE_ADDRESS,
+            &EXPIRING_NONCE_RING_PTR_SLOT,
+            &U256::ZERO,
+        );
+
+        let tx_count = 8usize;
+        let mut hinted_replays = Vec::with_capacity(tx_count);
+        let mut unhinted_replays = Vec::with_capacity(tx_count);
+        for i in 0..tx_count {
+            let old_hash = keccak256((1000u64 + i as u64).to_be_bytes());
+            let ring_slot = expiring_nonce_ring_slot(i as u32);
+            let old_seen_slot = nonce_mgr.expiring_nonce_seen[old_hash].slot();
+            base_db.insert_account_storage(&NONCE_PRECOMPILE_ADDRESS, &ring_slot, &old_hash.into());
+            base_db.insert_account_storage(&NONCE_PRECOMPILE_ADDRESS, &old_seen_slot, &U256::ZERO);
+
+            let new_hash = keccak256((i as u64).to_be_bytes());
+            let seen_slot = nonce_mgr.expiring_nonce_seen[new_hash].slot();
+            let mut pending = PendingState::default();
+            pending.insert_account(
+                NONCE_PRECOMPILE_ADDRESS,
+                Some(AccountInfo::default()),
+                Some(AccountInfo::default()),
+            );
+            pending.insert_storage(
+                NONCE_PRECOMPILE_ADDRESS,
+                *EXPIRING_NONCE_RING_PTR_SLOT,
+                U256::ZERO,
+                U256::from(i as u64 + 1),
+            );
+            pending.insert_storage(
+                NONCE_PRECOMPILE_ADDRESS,
+                seen_slot,
+                U256::ZERO,
+                U256::from(25u64),
+            );
+            pending.insert_storage(
+                NONCE_PRECOMPILE_ADDRESS,
+                ring_slot,
+                old_hash.into(),
+                new_hash.into(),
+            );
+            pending.insert_storage(
+                NONCE_PRECOMPILE_ADDRESS,
+                old_seen_slot,
+                U256::ZERO,
+                U256::ZERO,
+            );
+
+            hinted_replays.push(ExpiringNonceReplay::from_pending_state(
+                new_hash,
+                25,
+                &pending,
+                Some(i),
+                spec,
+            ));
+            unhinted_replays.push(ExpiringNonceReplay::new(new_hash, 25));
+        }
+
+        let make_tx = |i: usize| {
+            TempoTxEnvelope::Legacy(
+                TxLegacy {
+                    chain_id: Some(1),
+                    nonce: i as u64,
+                    gas_price: 1,
+                    gas_limit: 21_000,
+                    to: TxKind::Call(Address::ZERO),
+                    ..Default::default()
+                }
+                .into_signed(Signature::test_signature()),
+            )
+            .with_signer(Address::repeat_byte(0x11))
+        };
+
+        let reads_unhinted = Arc::new(AtomicUsize::new(0));
+        let mut exec_unhinted = TestExecutorBuilder::default()
+            .with_spec(spec)
+            .with_epoch_length(100)
+            .build(
+                CountingDb {
+                    inner: base_db.clone(),
+                    storage_reads: reads_unhinted.clone(),
+                },
+                &chainspec,
+            );
+        for (i, exp) in unhinted_replays.into_iter().enumerate() {
+            let replay = StorageActionReplay {
+                result: TxResult::<TempoEvmTypes> {
+                    status: true,
+                    ..Default::default()
+                },
+                accounts: vec![],
+                actions: vec![],
+                expiring_nonce: Some(exp),
+            };
+            exec_unhinted
+                .execute_transaction_with_actions(make_tx(i), replay, |_| {})
+                .unwrap();
+        }
+        let (out_unhinted, _) = exec_unhinted.finish_with_block_access_list().unwrap();
+
+        let reads_hinted = Arc::new(AtomicUsize::new(0));
+        let mut exec_hinted = TestExecutorBuilder::default()
+            .with_spec(spec)
+            .with_epoch_length(100)
+            .build(
+                CountingDb {
+                    inner: base_db,
+                    storage_reads: reads_hinted.clone(),
+                },
+                &chainspec,
+            );
+        for (i, exp) in hinted_replays.into_iter().enumerate() {
+            let replay = StorageActionReplay {
+                result: TxResult::<TempoEvmTypes> {
+                    status: true,
+                    ..Default::default()
+                },
+                accounts: vec![],
+                actions: vec![],
+                expiring_nonce: Some(exp),
+            };
+            exec_hinted
+                .execute_transaction_with_actions(make_tx(i), replay, |_| {})
+                .unwrap();
+        }
+        let (out_hinted, _) = exec_hinted.finish_with_block_access_list().unwrap();
+
+        assert_eq!(reads_unhinted.load(Ordering::Relaxed), 3 * tx_count + 1);
+        assert_eq!(reads_hinted.load(Ordering::Relaxed), 1);
+        assert_eq!(out_hinted.state, out_unhinted.state);
+    }
+
+    #[test]
+    fn expiring_nonce_parent_hints_detect_same_block_duplicate_and_ptr_drift() {
+        use alloy_primitives::{Bytes, keccak256};
+
+        let chainspec = test_chainspec();
+        let spec = TempoHardfork::T15;
+        let nonce_mgr = NonceManager::new();
+        let mut base_db = InMemoryDB::default();
+        base_db.insert_account_info(
+            &NONCE_PRECOMPILE_ADDRESS,
+            AccountInfo::default().with_code(Bytecode::new_raw(Bytes::from_static(&[0xef]))),
+        );
+        base_db.insert_account_storage(
+            &NONCE_PRECOMPILE_ADDRESS,
+            &EXPIRING_NONCE_RING_PTR_SLOT,
+            &U256::ZERO,
+        );
+        let blocked_old = keccak256(b"blocked_old");
+        let blocked_old_slot = nonce_mgr.expiring_nonce_seen[blocked_old].slot();
+        base_db.insert_account_storage(
+            &NONCE_PRECOMPILE_ADDRESS,
+            &expiring_nonce_ring_slot(1),
+            &blocked_old.into(),
+        );
+        base_db.insert_account_storage(
+            &NONCE_PRECOMPILE_ADDRESS,
+            &blocked_old_slot,
+            &U256::from(100u64),
+        );
+
+        let mut executor = TestExecutorBuilder::default()
+            .with_spec(spec)
+            .with_epoch_length(100)
+            .build(base_db, &chainspec);
+
+        let dup_hash = keccak256(b"dup");
+        let make_hinted = |hash: B256, worker_ptr: u32| ExpiringNonceReplay {
+            hash,
+            seen_slot: nonce_mgr.expiring_nonce_seen[hash].slot(),
+            valid_before: 25,
+            parent_seen_expiry: Some(U256::ZERO),
+            parent_ring_read: Some(ExpiringNonceRingRead {
+                ring_ptr: worker_ptr,
+                old_hash: U256::ZERO,
+                old_seen_slot: None,
+                old_seen_expiry: None,
+            }),
+        };
+        let make_tx = |nonce: u64| {
+            TempoTxEnvelope::Legacy(
+                TxLegacy {
+                    chain_id: Some(1),
+                    nonce,
+                    gas_price: 1,
+                    gas_limit: 21_000,
+                    to: TxKind::Call(Address::ZERO),
+                    ..Default::default()
+                }
+                .into_signed(Signature::test_signature()),
+            )
+            .with_signer(Address::repeat_byte(0x22))
+        };
+
+        executor
+            .execute_transaction_with_actions(
+                make_tx(0),
+                StorageActionReplay {
+                    result: TxResult::<TempoEvmTypes> {
+                        status: true,
+                        ..Default::default()
+                    },
+                    accounts: vec![],
+                    actions: vec![],
+                    expiring_nonce: Some(make_hinted(dup_hash, 0)),
+                },
+                |_| {},
+            )
+            .unwrap();
+
+        let dup_err = executor
+            .execute_transaction_with_actions(
+                make_tx(1),
+                StorageActionReplay {
+                    result: TxResult::<TempoEvmTypes> {
+                        status: true,
+                        ..Default::default()
+                    },
+                    accounts: vec![],
+                    actions: vec![],
+                    expiring_nonce: Some(make_hinted(dup_hash, 1)),
+                },
+                |_| {},
+            )
+            .unwrap_err();
+        assert_eq!(
+            StorageActionReplayError::from_block_execution_error(&dup_err),
+            Some(StorageActionReplayError::ActionConflict)
+        );
+
+        let drift_err = executor
+            .execute_transaction_with_actions(
+                make_tx(2),
+                StorageActionReplay {
+                    result: TxResult::<TempoEvmTypes> {
+                        status: true,
+                        ..Default::default()
+                    },
+                    accounts: vec![],
+                    actions: vec![],
+                    expiring_nonce: Some(make_hinted(keccak256(b"fresh"), 5)),
+                },
+                |_| {},
+            )
+            .unwrap_err();
+        assert_eq!(
+            StorageActionReplayError::from_block_execution_error(&drift_err),
+            Some(StorageActionReplayError::ActionConflict)
+        );
     }
 }
