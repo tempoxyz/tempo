@@ -1,20 +1,34 @@
 //! `tempo corpus`: capture an archive range into an object-store corpus and replay it.
 
+use alloy_consensus::BlockHeader as _;
 use clap::{Parser, Subcommand};
-use reth_chainspec::EthChainSpec;
+use eyre::WrapErr as _;
 use reth_cli::chainspec::ChainSpecParser;
 use reth_cli_commands::common::{AccessRights, Environment, EnvironmentArgs};
 use reth_cli_util::cancellation::CancellationToken;
 use reth_ethereum::tasks::Runtime;
-use std::{path::PathBuf, sync::Arc};
-use tempo_chainspec::spec::{TempoChainSpec, TempoChainSpecParser};
+use reth_primitives_traits::RecoveredBlock;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use tempo_chainspec::{
+    hardfork::TempoHardfork,
+    spec::{TempoChainSpec, TempoChainSpecParser},
+};
 use tempo_corpus::{
-    exec::{fill, replay},
-    fuzz, gc,
-    store::Store,
+    cli::{FillOptions, GcCommand, ReplayOptions},
+    exec::{
+        block::Executed,
+        fill, replay,
+        shadow::{ReplayOutcome, ShadowReplayer},
+    },
+    types::Input,
 };
 use tempo_evm::{TempoEvmConfig, consensus::TempoConsensus};
 use tempo_node::node::TempoNode;
+use tempo_primitives::Block;
+use tracing::{info, warn};
 
 /// Historical execution corpus commands.
 #[derive(Debug, Subcommand)]
@@ -44,59 +58,24 @@ fn components(chain: Arc<TempoChainSpec>) -> (TempoEvmConfig, TempoConsensus) {
     )
 }
 
-/// `workers`, defaulting to the available parallelism; at least one.
-fn workers(workers: Option<usize>) -> usize {
-    workers
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
-        .max(1)
-}
-
 /// Capture archive blocks from an archive datadir up to a pinned exclusive end, appending
 /// after the blocks a corpus already published.
 #[derive(Debug, Parser)]
 pub struct FillCommand {
     #[command(flatten)]
     env: EnvironmentArgs<TempoChainSpecParser>,
-    /// First block of a new corpus (genesis is context, not a captured block); an existing
-    /// corpus must start here, unless `--overwrite` is set.
-    #[arg(long, default_value = "1")]
-    from: u64,
-    /// Exclusive end, clamped to the available head; defaults to the head.
-    #[arg(long)]
-    to: Option<u64>,
-    /// Recapture an existing corpus from `--from` on, overwriting the blocks it already
-    /// published from there. `--from` must be within the published range, and the fill must
-    /// reach the published tip.
-    #[arg(long)]
-    overwrite: bool,
-    /// Destination s3://bucket/prefix. Existing incompatible data is rejected.
-    #[arg(long)]
-    corpus: String,
-    /// Optional S3-compatible endpoint. Credentials come from AWS env vars, web identity, ECS or IMDS.
-    #[arg(long)]
-    s3_endpoint: Option<String>,
-    /// Re-read and fully replay published records instead of checking metadata only.
-    #[arg(long)]
-    verify_existing: bool,
-    /// Capture worker threads; defaults to the available parallelism.
-    #[arg(long)]
-    workers: Option<usize>,
+    #[command(flatten)]
+    options: FillOptions,
 }
 
 impl FillCommand {
     async fn execute(self, runtime: Runtime) -> eyre::Result<()> {
-        let store = Store::open(&self.corpus, self.s3_endpoint.as_deref()).await?;
+        let store = self.options.store().await?;
         let Environment {
             provider_factory, ..
         } = self.env.init::<TempoNode>(AccessRights::RO, runtime)?;
         let (config, consensus) = components(self.env.chain.clone());
-        let args = fill::FillArgs {
-            from: self.from,
-            to: self.to,
-            overwrite: self.overwrite,
-            verify_existing: self.verify_existing,
-            workers: workers(self.workers),
-        };
+        let args = self.options.args();
         let cancellation = CancellationToken::new();
         let _guard = cancellation.drop_guard();
         let handle = tokio::runtime::Handle::current();
@@ -121,110 +100,135 @@ pub struct ReplayCommand {
     /// The chain the corpus was captured from.
     #[arg(long, value_name = "CHAIN_OR_PATH", default_value = "mainnet", value_parser = TempoChainSpecParser::parser())]
     chain: Arc<TempoChainSpec>,
-    /// Source s3://bucket/prefix.
-    #[arg(long)]
-    corpus: String,
-    /// Optional S3-compatible endpoint. Credentials come from AWS env vars, web identity, ECS or IMDS.
-    #[arg(long)]
-    s3_endpoint: Option<String>,
-    /// First block; defaults to the corpus start.
-    #[arg(long)]
-    from: Option<u64>,
-    /// Exclusive end; defaults to the end of the published blocks.
-    #[arg(long)]
-    to: Option<u64>,
-    /// Replay only transactions with ordinal in [tx-from, tx-to), each independently.
-    #[arg(long, requires = "tx_to")]
-    tx_from: Option<u64>,
-    /// Exclusive end of the standalone transaction ordinal range.
-    #[arg(long, requires = "tx_from")]
-    tx_to: Option<u64>,
-    /// Execution worker threads; defaults to the available parallelism.
-    #[arg(long)]
-    workers: Option<usize>,
-    /// Replay only the blocks a block list file names, such as a fuzz corpus minimizer's.
-    #[arg(long, conflicts_with_all = ["from", "to", "tx_from"])]
-    blocks: Option<PathBuf>,
+    #[command(flatten)]
+    options: ReplayOptions,
+    /// Also replay each verified block under this candidate hardfork and compare the results.
+    #[arg(long, value_name = "HARDFORK", conflicts_with = "tx_from")]
+    shadow: Option<TempoHardfork>,
+    /// Exit unsuccessfully on unexplained shadow findings or inconclusive comparisons.
+    #[arg(long, requires = "shadow")]
+    fail_on_findings: bool,
 }
 
 impl ReplayCommand {
     async fn execute(self) -> eyre::Result<()> {
-        let store = Store::open(&self.corpus, self.s3_endpoint.as_deref()).await?;
-        let (catalog, _) = store
-            .catalog()
-            .await?
-            .ok_or_else(|| eyre::eyre!("no corpus catalog at {}", self.corpus))?;
-        let context = &catalog.context;
-        eyre::ensure!(
-            context.chain_id == self.chain.chain_id()
-                && context.genesis == self.chain.genesis_hash().to_string(),
-            "corpus chain context mismatch"
-        );
-        let published = &catalog.cursor;
-        let from = self.from.unwrap_or(context.start);
-        let end = self.to.unwrap_or(published.next).min(published.next);
-        let standalone = self.tx_from.zip(self.tx_to);
-        if let Some((from, to)) = standalone {
-            eyre::ensure!(
-                from >= context.first_tx && from < to && to <= published.tx,
-                "transaction ordinal range outside the corpus"
-            );
-        } else {
-            eyre::ensure!(
-                from >= context.start && from < end,
-                "corpus block range mismatch"
-            );
-        }
-        let workers = workers(self.workers);
+        let (store, catalog) = self.options.open().await?;
+        let request = self.options.request();
         let (config, consensus) = components(self.chain);
-        if let Some(path) = &self.blocks {
-            let blocks = fuzz::read_blocks(path, &catalog)?;
-            eyre::ensure!(
-                !blocks.is_empty(),
-                "{} lists no block of the corpus",
-                path.display()
-            );
-            return tokio::task::spawn_blocking(move || {
-                replay::run_blocks(store, catalog, &blocks, config, consensus, workers)
+        let shadow = self
+            .shadow
+            .map(|hardfork| {
+                eyre::Ok(Shadow {
+                    replayer: ShadowReplayer::new(config.clone(), hardfork)?,
+                    counts: Default::default(),
+                })
             })
-            .await?;
-        }
+            .transpose()?;
         let cancellation = CancellationToken::new();
         let _guard = cancellation.drop_guard();
         tokio::task::spawn_blocking(move || {
-            replay::run(
+            let on_block =
+                |input: &Arc<Input>, block: &RecoveredBlock<Block>, executed: &Executed| {
+                    shadow
+                        .as_ref()
+                        .map_or(Ok(()), |shadow| shadow.replay(input, block, executed))
+                };
+            replay::run_request(
                 store,
                 catalog,
-                from..end,
                 config,
                 consensus,
-                workers,
-                standalone,
+                request,
                 cancellation,
-            )
+                on_block,
+            )?;
+            shadow.map_or(Ok(()), |shadow| shadow.finish(self.fail_on_findings))
         })
         .await?
     }
 }
 
-/// Shrink a complete corpus to its published checkpoint.
-#[derive(Debug, Parser)]
-pub struct GcCommand {
-    /// Corpus s3://bucket/prefix or file:///directory; must be complete.
-    #[arg(long)]
-    corpus: String,
-    /// Optional S3-compatible endpoint. Credentials come from AWS env vars, web identity, ECS or IMDS.
-    #[arg(long)]
-    s3_endpoint: Option<String>,
-    /// Take over a corpus an interrupted gc left marked as collecting. Only when no gc is
-    /// still running on it.
-    #[arg(long)]
-    force: bool,
+/// Shadow replays verified corpus blocks under a candidate hardfork and counts their outcomes.
+struct Shadow {
+    replayer: ShadowReplayer,
+    /// Blocks matched, expected, inconclusive, with findings and skipped.
+    counts: [AtomicU64; 5],
 }
 
-impl GcCommand {
-    async fn execute(self) -> eyre::Result<()> {
-        let store = Store::open(&self.corpus, self.s3_endpoint.as_deref()).await?;
-        gc::gc(&store, self.force).await
+impl Shadow {
+    fn replay(
+        &self,
+        input: &Arc<Input>,
+        block: &RecoveredBlock<Block>,
+        executed: &Executed,
+    ) -> eyre::Result<()> {
+        let outcome = self
+            .replayer
+            .replay(input, block, executed)
+            .wrap_err_with(|| format!("shadow replay failed at block {}", block.number()))?;
+        let index = match outcome {
+            Some(ReplayOutcome::Match) => 0,
+            Some(ReplayOutcome::Expected) => 1,
+            Some(ReplayOutcome::Inconclusive) => 2,
+            Some(ReplayOutcome::Findings) => 3,
+            None => 4,
+        };
+        self.counts[index].fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn finish(self, fail_on_findings: bool) -> eyre::Result<()> {
+        let [matched, expected, inconclusive, findings, skipped] =
+            self.counts.map(AtomicU64::into_inner);
+        info!(
+            blocks = matched + expected + inconclusive + findings + skipped,
+            hardfork = %self.replayer.shadow_hardfork(),
+            matched,
+            expected,
+            inconclusive,
+            findings,
+            skipped,
+            "Corpus shadow replay completed"
+        );
+        if skipped > 0 {
+            warn!(
+                skipped,
+                "Skipped blocks where the candidate hardfork was already canonical"
+            );
+        }
+        if fail_on_findings && (findings > 0 || inconclusive > 0) {
+            eyre::bail!(
+                "corpus shadow replay needs review: {findings} blocks with unexplained differences, {inconclusive} inconclusive blocks"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn shadow_replay_requires_block_replay() {
+        let parse = |args: &[&str]| {
+            ReplayCommand::try_parse_from([&["replay", "--corpus", "s3://corpus"], args].concat())
+        };
+        let cmd = parse(&["--shadow", "T14", "--fail-on-findings"]).unwrap();
+        assert_eq!(
+            (cmd.shadow, cmd.fail_on_findings),
+            (Some(TempoHardfork::T14), true)
+        );
+        assert_eq!(
+            parse(&["--fail-on-findings"]).unwrap_err().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(
+            parse(&["--shadow", "T14", "--tx-from", "0", "--tx-to", "1"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ArgumentConflict
+        );
     }
 }
