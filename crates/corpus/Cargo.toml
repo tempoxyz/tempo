@@ -37,9 +37,11 @@ exec = [
   "dep:tempo-contracts",
   "dep:tempo-precompiles",
 ]
+# The arguments the node binaries' corpus subcommands share (the cli module).
+cli = ["exec", "dep:clap"]
 
 [dependencies]
-alloy-primitives.workspace = true
+alloy-primitives = { workspace = true, features = ["serde"] }
 reth-primitives-traits.workspace = true
 reth-execution-types = { workspace = true, optional = true }
 evm2 = { workspace = true, optional = true }
@@ -52,6 +54,7 @@ tempo-precompiles = { workspace = true, optional = true }
 reth-provider = { workspace = true, optional = true }
 reth-chainspec.workspace = true
 reth-cli-util = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
 crossbeam-channel = { workspace = true, optional = true }
 reth-consensus = { workspace = true, optional = true }
 reth-trie-common = { workspace = true, optional = true }
