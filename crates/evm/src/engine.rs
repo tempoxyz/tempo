@@ -1,9 +1,11 @@
 use crate::{TempoEvmConfig, TempoTxEnv, TxReplay, transaction::ParallelReplayHandle};
 use alloy_consensus::{
+    BlockHeader,
     crypto::RecoveryError,
     transaction::{Recovered, TxHashRef},
 };
-use alloy_primitives::Address;
+use alloy_primitives::{Address, U256};
+use reth_chainspec::EthereumHardforks as _;
 use reth_evm::{
     ConfigureEngineEvm, ConfigureEvm, EvmEnvFor, ExecutableTxIterator, ExecutableTxParts,
     ExecutionCtxFor, RecoveredTx, SenderRecoveryCache,
@@ -70,11 +72,21 @@ impl ReplaySlot {
 pub(crate) struct PrewarmReplayTable {
     slots: Box<[ReplaySlot]>,
     spec: TempoHardfork,
+    pre_exec_storage: Option<(Address, U256, U256)>,
     contended: crate::ContendedTargetTracker,
 }
 
 impl PrewarmReplayTable {
+    #[cfg(test)]
     pub(crate) fn new(tx_count: usize, spec: TempoHardfork) -> Self {
+        Self::with_pre_exec_storage(tx_count, spec, None)
+    }
+
+    pub(crate) fn with_pre_exec_storage(
+        tx_count: usize,
+        spec: TempoHardfork,
+        pre_exec_storage: Option<(Address, U256, U256)>,
+    ) -> Self {
         let slots = (0..tx_count)
             .map(|_| ReplaySlot::new())
             .collect::<Vec<_>>()
@@ -82,8 +94,14 @@ impl PrewarmReplayTable {
         Self {
             slots,
             spec,
+            pre_exec_storage,
             contended: crate::ContendedTargetTracker::new(),
         }
+    }
+
+    #[inline]
+    pub(crate) const fn pre_exec_storage(&self) -> Option<(Address, U256, U256)> {
+        self.pre_exec_storage
     }
 
     #[inline]
@@ -113,6 +131,10 @@ impl PrewarmReplayTable {
     #[inline]
     pub(crate) fn is_contended(&self, target: Address) -> bool {
         self.contended.is_contended(target)
+    }
+
+    pub(crate) fn record_success(&self, target: Address) {
+        self.contended.record_success(target);
     }
 
     pub(crate) fn record_conflict(&self, target: Address) {
@@ -184,7 +206,19 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
             && let Ok(evm_env) = self.evm_env(block.header())
             && evm_env.spec.is_t1b()
         {
-            Some(Arc::new(PrewarmReplayTable::new(tx_count, evm_env.spec)))
+            let header = block.header();
+            let pre_exec_storage = crate::eip2935_pre_execution_storage(
+                evm_env.spec,
+                self.chain_spec
+                    .is_prague_active_at_timestamp(header.timestamp()),
+                header.number(),
+                header.parent_hash(),
+            );
+            Some(Arc::new(PrewarmReplayTable::with_pre_exec_storage(
+                tx_count,
+                evm_env.spec,
+                pre_exec_storage,
+            )))
         } else {
             None
         };

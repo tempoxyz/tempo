@@ -315,6 +315,28 @@ pub fn deploy_precompile_at_boundary(
 /// Wraps an inner [`EthBlockExecutor`] and layers Tempo-specific block execution
 /// logic on top: section-based transaction ordering (`BlockSection`), system transaction
 /// validation, shared/non-shared gas accounting, and gas incentive tracking.
+/// Returns the EIP-2935 `(HISTORY_STORAGE_ADDRESS, slot, parent_hash)` storage write
+/// performed by [`TempoBlockExecutor::apply_pre_execution_changes`] for a T13+ post-Prague
+/// non-genesis block.
+pub fn eip2935_pre_execution_storage(
+    spec: TempoHardfork,
+    prague_active: bool,
+    block_number: u64,
+    parent_hash: B256,
+) -> Option<(Address, U256, U256)> {
+    if spec.is_t13() && prague_active && block_number > 0 {
+        let slot =
+            U256::from((block_number - 1) % (alloy_eips::eip2935::HISTORY_SERVE_WINDOW as u64));
+        Some((
+            alloy_eips::eip2935::HISTORY_STORAGE_ADDRESS,
+            slot,
+            U256::from_be_bytes(parent_hash.0),
+        ))
+    } else {
+        None
+    }
+}
+
 #[expect(missing_debug_implementations)]
 pub struct TempoBlockExecutor<'a> {
     pub(crate) inner: EthBlockExecutor<'a, TempoEvmTypes, TempoReceiptBuilder>,
@@ -329,6 +351,7 @@ pub struct TempoBlockExecutor<'a> {
     non_shared_gas_left: u64,
     non_payment_gas_left: u64,
     block_gas_used: u64,
+    coalesce_state_hook: bool,
 }
 
 impl<'a> TempoBlockExecutor<'a> {
@@ -361,7 +384,26 @@ impl<'a> TempoBlockExecutor<'a> {
             inner,
             section: BlockSection::StartOfBlock,
             replay_state: StorageActionReplayState::default(),
+            coalesce_state_hook: false,
         }
+    }
+
+    pub(crate) const fn with_state_hook_coalescing(mut self, enabled: bool) -> Self {
+        self.coalesce_state_hook = enabled;
+        self
+    }
+
+    /// Returns storage slots populated during [`BlockExecutor::apply_pre_execution_changes`]
+    /// so parallel prewarm workers observe the same pre-execution storage state (such as
+    /// the EIP-2935 block-hash ring buffer slot) without mutating shared parent caches.
+    pub fn pre_execution_storage_overrides(&self) -> Arc<[(Address, U256, U256)]> {
+        let mut overrides = Vec::new();
+        for (&address, storage) in &self.inner.evm().overlay_db().cache.storage {
+            for (&slot, &value) in &storage.slots {
+                overrides.push((address, slot, value));
+            }
+        }
+        overrides.into()
     }
 
     /// Block-level counters after all prior transactions were committed.
@@ -1009,7 +1051,14 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
                 && let Some(replay) = handle.table.try_take(handle.index)
             {
                 match self.execute_recovered_replay_gas(recovered.tx(), replay) {
-                    Ok(gas_output) => return Ok(gas_output),
+                    Ok(gas_output) => {
+                        if let Some(target) =
+                            crate::primary_replay_target(recovered.tx(), handle.table.spec())
+                        {
+                            handle.table.record_success(target);
+                        }
+                        return Ok(gas_output);
+                    }
                     Err(err)
                         if let Some(reason) =
                             crate::StorageActionReplayError::from_block_execution_error(&err) =>
@@ -1142,10 +1191,13 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
     }
 
     fn set_state_hook(&mut self, hook: impl FnMut(StateUpdate) + Send + 'static) -> bool {
-        let mut coalesced = crate::CoalescingStateHook::new(hook);
-        self.inner
-            .set_state_hook(move |state| coalesced.on_state(state));
-        true
+        if self.coalesce_state_hook {
+            let mut coalesced = crate::CoalescingStateHook::new(hook);
+            self.inner
+                .set_state_hook(move |state| coalesced.on_state(state))
+        } else {
+            self.inner.set_state_hook(hook)
+        }
     }
 
     fn validate_transaction_gas_limit(

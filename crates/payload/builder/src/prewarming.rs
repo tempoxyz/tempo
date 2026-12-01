@@ -8,7 +8,7 @@ use std::{
 };
 
 use alloy_consensus::{Transaction as _, transaction::Recovered};
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256, U256};
 use reth_engine_tree::tree::{CachedStateProvider, SavedCache};
 use reth_evm::{BlockExecutorFactory, EvmEnv, EvmEnvFor, database::StateProviderDatabase};
 use reth_storage_api::{EvmStateProviderBox, StateProvider as _, StateProviderFactory};
@@ -604,6 +604,7 @@ pub(crate) struct PrewarmingExecutionContext<Provider> {
     cache: Option<SavedCache>,
     evm_env: EvmEnvFor<TempoEvmConfig>,
     evm_config: TempoEvmConfig,
+    pre_execution_storage: Arc<[(Address, U256, U256)]>,
     stop: Arc<AtomicBool>,
     contended_targets: Arc<ContendedTargetTracker>,
     block_gas_remaining: Arc<AtomicU64>,
@@ -632,6 +633,7 @@ where
             cache,
             evm_env,
             evm_config,
+            pre_execution_storage: Arc::from([]),
             stop: Arc::new(AtomicBool::new(false)),
             contended_targets: Arc::new(ContendedTargetTracker::new()),
             block_gas_remaining: Arc::new(AtomicU64::new(u64::MAX)),
@@ -733,6 +735,14 @@ impl PrewarmGasBudget {
 }
 
 impl<Provider> PrewarmingExecutionContext<Provider> {
+    pub(crate) fn with_pre_execution_storage(
+        mut self,
+        pre_execution_storage: Arc<[(Address, U256, U256)]>,
+    ) -> Self {
+        self.pre_execution_storage = pre_execution_storage;
+        self
+    }
+
     pub(crate) fn with_yield_on_pending_workers(mut self, enabled: bool) -> Self {
         self.yield_on_pending_workers = enabled;
         self
@@ -811,11 +821,13 @@ fn is_parallel_candidate(
 }
 
 type PrewarmStateDb = StateProviderDatabase<EvmStateProviderBox>;
+type PreExecStorageSlot = std::rc::Rc<core::cell::RefCell<Arc<[(Address, U256, U256)]>>>;
 
 /// Detachable backing DB so prewarming workers reuse their `TempoEvm` and `CacheDB` HashMap
 /// allocations across blocks while dropping the MDBX state provider at the end of every block.
 struct BorrowedPrewarmDb {
     slot: std::rc::Rc<core::cell::RefCell<Option<PrewarmStateDb>>>,
+    overrides: PreExecStorageSlot,
 }
 
 impl reth_evm::Database for BorrowedPrewarmDb {
@@ -852,6 +864,14 @@ impl reth_evm::Database for BorrowedPrewarmDb {
         address: &alloy_primitives::Address,
         index: &alloy_primitives::U256,
     ) -> Result<alloy_primitives::U256, Self::Error> {
+        if let Some((_, _, value)) = self
+            .overrides
+            .borrow()
+            .iter()
+            .find(|(addr, slot, _)| addr == address && slot == index)
+        {
+            return Ok(*value);
+        }
         let mut borrowed = self.slot.borrow_mut();
         let db = borrowed.as_mut().ok_or_else(|| {
             reth_storage_api::errors::ProviderError::other(std::io::Error::other(
@@ -876,6 +896,7 @@ struct WorkerPrewarmEvm {
     parallel: bool,
     evm: TempoEvm<'static>,
     db_slot: std::rc::Rc<core::cell::RefCell<Option<PrewarmStateDb>>>,
+    overrides_slot: PreExecStorageSlot,
 }
 
 thread_local! {
@@ -914,15 +935,20 @@ impl PrewarmWorkerEvmGuard {
                         tempo_evm::reset_worker_evm_within_spec(&mut worker.evm, evm_env.clone());
                     debug_assert!(reset);
                     *worker.db_slot.borrow_mut() = db.take();
+                    *worker.overrides_slot.borrow_mut() = prewarm.pre_execution_storage.clone();
                     false
                 }
                 _ => true,
             };
             if needs_rebuild {
                 let db_slot = std::rc::Rc::new(core::cell::RefCell::new(db.take()));
+                let overrides_slot = std::rc::Rc::new(core::cell::RefCell::new(
+                    prewarm.pre_execution_storage.clone(),
+                ));
                 let mut evm = prewarm.evm_config.evm_with_database(
                     BorrowedPrewarmDb {
                         slot: db_slot.clone(),
+                        overrides: overrides_slot.clone(),
                     },
                     evm_env,
                 );
@@ -933,6 +959,7 @@ impl PrewarmWorkerEvmGuard {
                     parallel: prewarm.parallel,
                     evm,
                     db_slot,
+                    overrides_slot,
                 });
             }
         });
@@ -957,6 +984,7 @@ impl Drop for PrewarmWorkerEvmGuard {
             PREWARM_WORKER_EVM.with(|cell| {
                 if let Some(worker) = cell.borrow().as_ref() {
                     *worker.db_slot.borrow_mut() = None;
+                    *worker.overrides_slot.borrow_mut() = Arc::from([]);
                 }
             });
             self.attached = false;
@@ -1215,6 +1243,7 @@ mod tests {
             cache: None,
             evm_env,
             evm_config,
+            pre_execution_storage: Arc::from([]),
             stop: Arc::default(),
             contended_targets: Arc::new(ContendedTargetTracker::new()),
             block_gas_remaining: Arc::new(AtomicU64::new(u64::MAX)),

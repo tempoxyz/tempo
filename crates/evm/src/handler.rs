@@ -1410,6 +1410,28 @@ fn prepare_aa(
     #[cfg(feature = "engine")]
     if request.host.ext().record_prewarm_replay {
         request.host.ext().actions.clear();
+        if let Some(handle) = request.envelope.parallel_replay_handle()
+            && let Some((addr, slot, value)) = handle.table.pre_exec_storage()
+        {
+            let db = request.host.overlay_db_mut();
+            let already_seeded = db
+                .cache
+                .storage
+                .get(&addr)
+                .and_then(|s| s.slots.get(&slot))
+                .is_some_and(|v| *v == value);
+            if !already_seeded
+                && let Ok(Some(info)) = evm2::evm::Database::get_account(db, &addr)
+                && info.code_hash != alloy_primitives::KECCAK256_EMPTY
+            {
+                db.cache
+                    .storage
+                    .entry(addr)
+                    .or_default()
+                    .slots
+                    .insert(slot, value);
+            }
+        }
     }
     let caller = request.tx.signer();
     let signed = request.tx.inner();

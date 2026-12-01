@@ -721,6 +721,7 @@ where
         if self.parallel_validator {
             evm_config = evm_config.with_parallel_validator(true);
         }
+        evm_config = evm_config.with_state_hook_coalescing(true);
 
         #[cfg(not(feature = "jit"))]
         let _ = jit_metrics;

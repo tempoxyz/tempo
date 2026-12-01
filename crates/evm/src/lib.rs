@@ -21,7 +21,7 @@ pub mod jit;
 mod signature_gas;
 mod speculative_replay;
 mod state_hook;
-pub use state_hook::CoalescingStateHook;
+pub(crate) use state_hook::CoalescingStateHook;
 #[cfg(test)]
 mod test_utils;
 mod transaction;
@@ -35,7 +35,7 @@ pub use action_replay::{
 pub use assemble::TempoBlockAssembler;
 pub use block::{
     ExecutorState, TempoBlockExecutor, TempoReceiptBuilder, TempoTxResult,
-    deploy_precompile_at_boundary,
+    deploy_precompile_at_boundary, eip2935_pre_execution_storage,
 };
 pub use common::{DkgCeremonyConfig, TempoStateAccess, TempoTx};
 pub use context::{TempoBlockExecutionCtx, TempoNextBlockEnvAttributes};
@@ -92,6 +92,7 @@ pub struct TempoEvmConfig {
     evm_factory: TempoEvmFactory,
     sender_recovery_cache: Option<SenderRecoveryCache>,
     parallel_validator: bool,
+    coalesce_state_hook: bool,
     /// Block assembler used by payload construction.
     pub block_assembler: TempoBlockAssembler,
 }
@@ -103,6 +104,7 @@ impl core::fmt::Debug for TempoEvmConfig {
             .field("evm_factory", &self.evm_factory)
             .field("sender_recovery_cache", &self.sender_recovery_cache)
             .field("parallel_validator", &self.parallel_validator)
+            .field("coalesce_state_hook", &self.coalesce_state_hook)
             .field("block_assembler", &self.block_assembler)
             .finish()
     }
@@ -137,6 +139,7 @@ impl TempoEvmConfig {
             evm_factory: TempoEvmFactory::default(),
             sender_recovery_cache: None,
             parallel_validator: false,
+            coalesce_state_hook: false,
             block_assembler: TempoBlockAssembler::new(chain_spec.clone()),
             chain_spec,
         }
@@ -152,6 +155,12 @@ impl TempoEvmConfig {
     /// block validation.
     pub const fn with_parallel_validator(mut self, enabled: bool) -> Self {
         self.parallel_validator = enabled;
+        self
+    }
+
+    /// Enables or disables hot-slot state-hook coalescing on executors built from this config.
+    pub const fn with_state_hook_coalescing(mut self, enabled: bool) -> Self {
+        self.coalesce_state_hook = enabled;
         self
     }
 
@@ -243,6 +252,7 @@ impl BlockExecutorFactory for TempoEvmConfig {
         Self: 'a,
     {
         TempoBlockExecutor::new(evm, ctx, self.chain_spec())
+            .with_state_hook_coalescing(self.coalesce_state_hook)
     }
 
     fn evm_factory(&self) -> &Self::EvmFactory {

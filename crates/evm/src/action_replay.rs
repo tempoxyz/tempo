@@ -1134,12 +1134,13 @@ impl<'a> StorageCacheCursor<'a> {
     }
 }
 
-const CONTENDED_CONFLICT_THRESHOLD: u8 = 3;
+const CONTENDED_CONFLICT_THRESHOLD: u8 = 4;
 const MAX_TRACKED_CONTENDED_TARGETS: usize = 32;
 
 /// Per-block adaptive circuit breaker for heavily contended contract targets.
 #[derive(Debug, Default)]
 pub struct ContendedTargetTracker {
+    has_tracked: AtomicBool,
     has_contended: AtomicBool,
     entries: RwLock<Vec<(Address, u8)>>,
 }
@@ -1165,12 +1166,30 @@ impl ContendedTargetTracker {
             .any(|&(addr, count)| addr == target && count >= CONTENDED_CONFLICT_THRESHOLD)
     }
 
+    /// Resets the consecutive-conflict streak for `target` after a successful replay commit.
+    #[inline]
+    pub fn record_success(&self, target: Address) {
+        if !self.has_tracked.load(Ordering::Acquire) {
+            return;
+        }
+        let mut entries = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, count)) = entries.iter_mut().find(|(addr, _)| *addr == target)
+            && *count < CONTENDED_CONFLICT_THRESHOLD
+        {
+            *count = 0;
+        }
+    }
+
     /// Records one replay conflict against `target` and returns whether it is now contended.
     pub fn record_conflict(&self, target: Address) -> bool {
         let mut entries = self
             .entries
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.has_tracked.store(true, Ordering::Release);
         if let Some((_, count)) = entries.iter_mut().find(|(addr, _)| *addr == target) {
             *count = count.saturating_add(1);
             if *count >= CONTENDED_CONFLICT_THRESHOLD {
@@ -1181,35 +1200,34 @@ impl ContendedTargetTracker {
         }
         if entries.len() < MAX_TRACKED_CONTENDED_TARGETS {
             entries.push((target, 1));
+        } else if let Some((idx, _)) = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, count))| *count < CONTENDED_CONFLICT_THRESHOLD)
+            .min_by_key(|(_, (_, count))| *count)
+        {
+            entries[idx] = (target, 1);
         }
         false
     }
 }
 
-/// Returns the primary call target used for per-block contention tracking.
+/// Returns the primary non-precompile EVM contract target used for per-block contention tracking.
 #[inline]
 pub fn primary_replay_target(tx: &TempoTxEnvelope, spec: TempoHardfork) -> Option<Address> {
     primary_replay_target_from_calls(&tx.as_aa()?.tx().calls, spec)
 }
 
-/// Returns the primary call target from a slice of Tempo AA calls.
+/// Returns the primary non-precompile EVM contract target from a slice of Tempo AA calls.
 #[inline]
 pub(crate) fn primary_replay_target_from_calls(
     calls: &[tempo_primitives::transaction::Call],
     spec: TempoHardfork,
 ) -> Option<Address> {
-    let mut first_target = None;
-    for call in calls {
-        if let TxKind::Call(to) = call.to {
-            if first_target.is_none() {
-                first_target = Some(to);
-            }
-            if !to.is_tip20() && !to.is_precompile(spec) {
-                return Some(to);
-            }
-        }
-    }
-    first_target
+    calls.iter().find_map(|call| match call.to {
+        TxKind::Call(to) if !to.is_tip20() && !to.is_precompile(spec) => Some(to),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

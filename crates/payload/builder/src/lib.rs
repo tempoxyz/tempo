@@ -441,6 +441,7 @@ where
             warn!(%err, "failed to apply pre-execution changes");
             PayloadBuilderError::Internal(err.into())
         })?;
+        let pre_execution_storage = executor.pre_execution_storage_overrides();
         check_cancel!();
 
         debug!("building new payload");
@@ -475,7 +476,8 @@ where
             self.evm_config.clone().with_jit_support(),
             self.config.enable_parallel,
         )
-        .with_yield_on_pending_workers(payload_build_budget.is_some());
+        .with_yield_on_pending_workers(payload_build_budget.is_some())
+        .with_pre_execution_storage(pre_execution_storage);
         let prewarm_gas_budget = prewarm_ctx.gas_budget();
         let contended_targets = prewarm_ctx.contended_targets();
         prewarm_gas_budget.update(block_gas_limit, general_gas_limit);
@@ -684,6 +686,11 @@ where
                 ) {
                     Ok(()) => {
                         parallel_transactions_executed += 1;
+                        if let Some(target) =
+                            tempo_evm::primary_replay_target(tx.transaction.inner(), hardfork)
+                        {
+                            contended_targets.record_success(target);
+                        }
                         Ok(())
                     }
                     Err(err)
