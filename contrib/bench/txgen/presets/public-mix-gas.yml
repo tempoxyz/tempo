@@ -19,7 +19,7 @@
 #   mpp_open_only               1      0.4                          0
 #
 # Mainnet's other general-lane contract calls (~15% of gas) are spread across the rest.
-# The tempo harness runs it gas-weighted; the multi-region runner needs --gas-weighted-mix.
+# Both the tempo harness and the multi-region runner run it gas-weighted (only public-mix runs as tx shares).
 # Same fixtures and requirements as public-mix: chain 1337, T12+ and nonzero state bloat.
 include: public-mix.yml
 
