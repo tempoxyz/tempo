@@ -1402,7 +1402,7 @@ pub(crate) mod tests {
         );
 
         // s == 0 → rejected
-        let zero_bytes: [u8; 32] = alloy_primitives::U256::ZERO.to_be_bytes();
+        let zero_bytes: [u8; 32] = U256::ZERO.to_be_bytes();
         assert!(
             normalize_p256_s(&zero_bytes).is_err(),
             "s == 0 should be rejected"
@@ -2060,6 +2060,91 @@ pub(crate) mod tests {
         assert_eq!(sig, decoded);
         decoded.is_legacy_keychain()
     }
+
+    #[test]
+    fn test_recover_secp256k1_cached_hit_collision_and_error() {
+        use alloy_signer::SignerSync;
+        use alloy_signer_local::PrivateKeySigner;
+
+        let signer1 = PrivateKeySigner::random();
+        let signer2 = PrivateKeySigner::random();
+        let mut hash1 = B256::repeat_byte(0x42);
+        // Same lower 18 bits -> guaranteed same shard and slot for collision test.
+        let mut hash2 = B256::repeat_byte(0x99);
+        hash2.as_mut_slice()[0..3].copy_from_slice(&hash1.as_slice()[0..3]);
+
+        let sig1 = signer1.sign_hash_sync(&hash1).unwrap();
+        let sig1_alt = signer2.sign_hash_sync(&hash1).unwrap();
+        let sig2 = signer2.sign_hash_sync(&hash2).unwrap();
+
+        // Miss + repeat hit.
+        assert_eq!(
+            recover_secp256k1_cached(&sig1, hash1).unwrap(),
+            signer1.address()
+        );
+        assert_eq!(
+            recover_secp256k1_cached(&sig1, hash1).unwrap(),
+            signer1.address()
+        );
+
+        // Same hash in same slot, different signature bytes must not return cached signer1.
+        assert_eq!(
+            recover_secp256k1_cached(&sig1_alt, hash1).unwrap(),
+            signer2.address()
+        );
+
+        // Same slot, different hash must not return cached signer2.
+        let sig2_s1 = signer1.sign_hash_sync(&hash2).unwrap();
+        assert_eq!(
+            recover_secp256k1_cached(&sig2_s1, hash2).unwrap(),
+            signer1.address()
+        );
+        assert_eq!(
+            recover_secp256k1_cached(&sig2, hash2).unwrap(),
+            signer2.address()
+        );
+
+        // Invalid / zero signature stays an error on repeat calls.
+        let invalid_sig = alloy_primitives::Signature::new(U256::ZERO, U256::ZERO, false);
+        hash1.as_mut_slice()[31] ^= 1;
+        assert!(recover_secp256k1_cached(&invalid_sig, hash1).is_err());
+        assert!(recover_secp256k1_cached(&invalid_sig, hash1).is_err());
+    }
+
+    #[test]
+    fn test_envelope_recover_signer_all_ethereum_types() {
+        use crate::transaction::TempoTxEnvelope;
+        use alloy_consensus::{
+            SignableTransaction, Signed, TxEip1559, TxEip2930, TxEip7702, TxLegacy,
+            transaction::SignerRecoverable,
+        };
+        use alloy_signer::SignerSync;
+        use alloy_signer_local::PrivateKeySigner;
+
+        let signer = PrivateKeySigner::random();
+        let expected = signer.address();
+
+        let legacy = TxLegacy::default();
+        let sig = signer.sign_hash_sync(&legacy.signature_hash()).unwrap();
+        let env = TempoTxEnvelope::Legacy(Signed::new_unhashed(legacy, sig));
+        assert_eq!(env.recover_signer().unwrap(), expected);
+        assert_eq!(env.recover_signer().unwrap(), expected);
+
+        let eip2930 = TxEip2930::default();
+        let sig = signer.sign_hash_sync(&eip2930.signature_hash()).unwrap();
+        let env = TempoTxEnvelope::Eip2930(Signed::new_unhashed(eip2930, sig));
+        assert_eq!(env.recover_signer().unwrap(), expected);
+
+        let eip1559 = TxEip1559::default();
+        let sig = signer.sign_hash_sync(&eip1559.signature_hash()).unwrap();
+        let env = TempoTxEnvelope::Eip1559(Signed::new_unhashed(eip1559, sig));
+        assert_eq!(env.recover_signer().unwrap(), expected);
+
+        let eip7702 = TxEip7702::default();
+        let sig = signer.sign_hash_sync(&eip7702.signature_hash()).unwrap();
+        let env = TempoTxEnvelope::Eip7702(Signed::new_unhashed(eip7702, sig));
+        assert_eq!(env.recover_signer().unwrap(), expected);
+    }
 }
 
 #[cfg(all(test, feature = "reth-codec"))]
@@ -2129,54 +2214,5 @@ mod compact_tests {
 
         let (decoded, _) = WebAuthnSignature::from_compact(&expected, expected.len());
         assert_eq!(decoded, sig);
-    }
-
-    #[test]
-    fn test_recover_secp256k1_cached_hit_collision_and_error() {
-        use alloy_signer::SignerSync;
-        use alloy_signer_local::PrivateKeySigner;
-
-        let signer1 = PrivateKeySigner::random();
-        let signer2 = PrivateKeySigner::random();
-        let mut hash1 = B256::repeat_byte(0x42);
-        // Same lower 18 bits -> guaranteed same shard and slot for collision test.
-        let mut hash2 = B256::repeat_byte(0x99);
-        hash2.as_mut_slice()[0..3].copy_from_slice(&hash1.as_slice()[0..3]);
-
-        let sig1 = signer1.sign_hash_sync(&hash1).unwrap();
-        let sig2 = signer2.sign_hash_sync(&hash2).unwrap();
-
-        // Miss + repeat hit.
-        assert_eq!(
-            recover_secp256k1_cached(&sig1, hash1).unwrap(),
-            signer1.address()
-        );
-        assert_eq!(
-            recover_secp256k1_cached(&sig1, hash1).unwrap(),
-            signer1.address()
-        );
-
-        // Same slot, different hash must not return cached signer1.
-        assert_eq!(
-            recover_secp256k1_cached(&sig2, hash2).unwrap(),
-            signer2.address()
-        );
-
-        // Same hash, different sig must not return cached signer.
-        let sig1_alt = signer2.sign_hash_sync(&hash1).unwrap();
-        assert_eq!(
-            recover_secp256k1_cached(&sig1_alt, hash1).unwrap(),
-            signer2.address()
-        );
-
-        // Invalid / zero signature stays an error on repeat calls.
-        let invalid_sig = alloy_primitives::Signature::new(
-            alloy_primitives::U256::ZERO,
-            alloy_primitives::U256::ZERO,
-            false,
-        );
-        hash1.as_mut_slice()[31] ^= 1;
-        assert!(recover_secp256k1_cached(&invalid_sig, hash1).is_err());
-        assert!(recover_secp256k1_cached(&invalid_sig, hash1).is_err());
     }
 }
