@@ -1135,9 +1135,7 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
     }
 
     fn set_state_hook(&mut self, hook: impl FnMut(StateUpdate) + Send + 'static) -> bool {
-        let mut coalesced = crate::state_hook::CoalescingStateHook::new(hook);
-        self.inner
-            .set_state_hook(move |state| coalesced.on_state(state));
+        self.inner.set_state_hook(hook);
         true
     }
 
