@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -8,7 +8,7 @@ use std::{
 };
 
 use alloy_consensus::transaction::Recovered;
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256, U256};
 use reth_engine_tree::tree::{CachedStateProvider, SavedCache};
 use reth_evm::{BlockExecutorFactory, EvmEnv, EvmEnvFor, database::StateProviderDatabase};
 use reth_storage_api::{EvmStateProviderBox, StateProvider as _, StateProviderFactory};
@@ -17,6 +17,7 @@ use reth_transaction_pool::{
     BestTransactions, PoolTransaction, error::InvalidPoolTransactionError,
 };
 use tempo_evm::{ExpiringNonceReplay, StorageActionReplay, TempoEvmConfig, evm::TempoEvm};
+use tempo_primitives::transaction::TEMPO_EXPIRING_NONCE_KEY;
 use tempo_transaction_pool::{AASequenceId, StateAwarePoolTransaction, best::BestTransaction};
 use tracing::{instrument, trace};
 
@@ -95,13 +96,32 @@ impl BestTransactionsPrewarming {
                 });
             }
 
-            let mut in_flight_parallel_jobs: usize = 0;
-            let advance = |ctx: &mut BestTransactionsPrewarmingContext<Txs, Provider>,
-                           in_flight_parallel_jobs: &mut usize| {
-                let Some(tx) = ctx.best_txs.next() else {
-                    let _ = ctx.transactions_tx.send(None);
+            let mut in_flight_lanes: HashSet<(Address, U256)> = HashSet::new();
+            let mut deferred_by_lane: HashMap<(Address, U256), VecDeque<BestTransaction>> =
+                HashMap::new();
+            let mut in_flight_worker_sends: usize = 0;
+            let mut deferred_empty_replies: usize = 0;
+
+            let dispatch = |ctx: &mut BestTransactionsPrewarmingContext<Txs, Provider>,
+                            tx: BestTransaction,
+                            in_flight_lanes: &mut HashSet<(Address, U256)>,
+                            deferred_by_lane: &mut HashMap<
+                (Address, U256),
+                VecDeque<BestTransaction>,
+            >,
+                            in_flight_worker_sends: &mut usize| {
+                let parallel = ctx.prewarm.parallel;
+                let ordered_lane = parallel.then(|| ordered_2d_lane(&tx)).flatten();
+                // Serialize sequential transactions on the same 2D nonce lane so a faster
+                // later transaction (or an immediately forwarded non-candidate) can never
+                // overtake an earlier in-flight transaction on that lane.
+                if let Some(lane) = ordered_lane
+                    && in_flight_lanes.contains(&lane)
+                {
+                    deferred_by_lane.entry(lane).or_default().push_back(tx);
                     return;
-                };
+                }
+
                 let expiring_nonce_offset = if tx.transaction.is_expiring_nonce() {
                     let offset = ctx.next_expiring_nonce_offset;
                     ctx.next_expiring_nonce_offset += 1;
@@ -110,25 +130,23 @@ impl BestTransactionsPrewarming {
                     None
                 };
 
-                let parallel = ctx.prewarm.parallel;
                 let prewarm = ctx.prewarm.clone();
                 let commands_tx = ctx.commands_tx.clone();
                 let is_candidate = !parallel || is_parallel_candidate(&tx);
-                // Forward non-candidate transactions immediately when they cannot overtake an
-                // in-flight parallel candidate on the same 2D nonce lane, while still warming
-                // their storage slots and JIT bytecode on the worker pool.
-                let forward_immediately = !parallel
-                    || (!is_candidate
-                        && (tx.transaction.nonce_key().is_none_or(|k| k.is_zero())
-                            || *in_flight_parallel_jobs == 0));
+                let forward_immediately = !parallel || !is_candidate;
                 let transactions_tx = (!forward_immediately).then(|| ctx.transactions_tx.clone());
-                if forward_immediately {
+                let tracked_lane = if !forward_immediately {
+                    *in_flight_worker_sends += 1;
+                    if let Some(lane) = ordered_lane {
+                        in_flight_lanes.insert(lane);
+                    }
+                    ordered_lane
+                } else {
                     let _ = ctx
                         .transactions_tx
                         .send(Some(PrewarmedTransaction::without_replay(tx.clone())));
-                } else {
-                    *in_flight_parallel_jobs += 1;
-                }
+                    None
+                };
 
                 scope.spawn(move |_| {
                     let tx = Self::prewarm_transaction(pool, prewarm, tx, expiring_nonce_offset);
@@ -139,28 +157,96 @@ impl BestTransactionsPrewarming {
                         false
                     };
                     let _ = commands_tx.send(if sent_from_worker {
-                        BestTransactionsCommand::WorkerDone
+                        BestTransactionsCommand::WorkerDone(tracked_lane)
                     } else {
                         BestTransactionsCommand::Advance
                     });
                 });
             };
 
+            let advance =
+                |ctx: &mut BestTransactionsPrewarmingContext<Txs, Provider>,
+                 in_flight_lanes: &mut HashSet<(Address, U256)>,
+                 deferred_by_lane: &mut HashMap<(Address, U256), VecDeque<BestTransaction>>,
+                 in_flight_worker_sends: &mut usize,
+                 deferred_empty_replies: &mut usize| {
+                    let Some(tx) = ctx.best_txs.next() else {
+                        if ctx.prewarm.parallel && *in_flight_worker_sends > 0 {
+                            *deferred_empty_replies += 1;
+                        } else {
+                            let _ = ctx.transactions_tx.send(None);
+                        }
+                        return;
+                    };
+                    dispatch(
+                        ctx,
+                        tx,
+                        in_flight_lanes,
+                        deferred_by_lane,
+                        in_flight_worker_sends,
+                    );
+                };
+
             // Fill the initial batch of transactions to execute and prewarm.
             //
             // We schedule 2x the number of threads to make sure that workers are never idle.
             for _ in 0..pool.current_num_threads() * 2 {
-                advance(&mut ctx, &mut in_flight_parallel_jobs);
+                advance(
+                    &mut ctx,
+                    &mut in_flight_lanes,
+                    &mut deferred_by_lane,
+                    &mut in_flight_worker_sends,
+                    &mut deferred_empty_replies,
+                );
             }
 
             while let Ok(command) = ctx.commands_rx.recv() {
                 match command {
                     BestTransactionsCommand::Advance => {
-                        advance(&mut ctx, &mut in_flight_parallel_jobs);
+                        advance(
+                            &mut ctx,
+                            &mut in_flight_lanes,
+                            &mut deferred_by_lane,
+                            &mut in_flight_worker_sends,
+                            &mut deferred_empty_replies,
+                        );
                     }
-                    BestTransactionsCommand::WorkerDone => {
-                        in_flight_parallel_jobs = in_flight_parallel_jobs.saturating_sub(1);
-                        advance(&mut ctx, &mut in_flight_parallel_jobs);
+                    BestTransactionsCommand::WorkerDone(completed_lane) => {
+                        in_flight_worker_sends = in_flight_worker_sends.saturating_sub(1);
+                        if let Some(lane) = completed_lane {
+                            in_flight_lanes.remove(&lane);
+                            while let Some(next_tx) = deferred_by_lane
+                                .get_mut(&lane)
+                                .and_then(VecDeque::pop_front)
+                            {
+                                dispatch(
+                                    &mut ctx,
+                                    next_tx,
+                                    &mut in_flight_lanes,
+                                    &mut deferred_by_lane,
+                                    &mut in_flight_worker_sends,
+                                );
+                                if in_flight_lanes.contains(&lane) {
+                                    break;
+                                }
+                            }
+                            if deferred_by_lane.get(&lane).is_some_and(VecDeque::is_empty) {
+                                deferred_by_lane.remove(&lane);
+                            }
+                        }
+                        advance(
+                            &mut ctx,
+                            &mut in_flight_lanes,
+                            &mut deferred_by_lane,
+                            &mut in_flight_worker_sends,
+                            &mut deferred_empty_replies,
+                        );
+                        if in_flight_worker_sends == 0 && deferred_empty_replies > 0 {
+                            for _ in 0..deferred_empty_replies {
+                                let _ = ctx.transactions_tx.send(None);
+                            }
+                            deferred_empty_replies = 0;
+                        }
                     }
                     BestTransactionsCommand::Invalid(invalid) => {
                         ctx.best_txs.mark_invalid(&invalid.tx, invalid.kind);
@@ -476,7 +562,7 @@ impl<Provider> PrewarmingExecutionContext<Provider> {
 #[derive(Debug)]
 enum BestTransactionsCommand {
     Advance,
-    WorkerDone,
+    WorkerDone(Option<(Address, U256)>),
     Invalid(InvalidTransaction),
     NoUpdates,
     SkipBlobs(bool),
@@ -515,6 +601,14 @@ impl InvalidatedLanes {
 }
 
 /// Returns true if the transaction is a candidate for parallel prewarming.
+fn ordered_2d_lane(tx: &BestTransaction) -> Option<(Address, U256)> {
+    let key = tx.transaction.nonce_key()?;
+    if key.is_zero() || key == TEMPO_EXPIRING_NONCE_KEY {
+        return None;
+    }
+    Some((tx.transaction.sender(), key))
+}
+
 fn is_parallel_candidate(tx: &BestTransaction) -> bool {
     // Payment lane transactions
     // TODO: switch to `is_payment_v3` after T15 is active.
@@ -715,6 +809,17 @@ mod tests {
     fn prewarming(txs: Vec<BestTransaction>, log: Arc<Mutex<TestLog>>) -> TestPrewarming {
         let executor = TaskExecutor::test();
         prewarming_with_executor(executor, txs, log)
+    }
+
+    fn parallel_prewarming(txs: Vec<BestTransaction>, log: Arc<Mutex<TestLog>>) -> TestPrewarming {
+        let executor = TaskExecutor::test();
+        let context = prewarming_context(executor.clone(), true);
+        let prewarming =
+            BestTransactionsPrewarming::new(context, TestBestTransactions::new(txs, log));
+        TestPrewarming {
+            prewarming: Some(prewarming),
+            executor,
+        }
     }
 
     fn prewarming_with_executor(
@@ -1410,5 +1515,100 @@ mod tests {
         for expected in remaining {
             assert_eq!(prewarming.next().unwrap().tx.hash(), expected.hash());
         }
+    }
+
+    #[test_case::test_case(true ; "candidate_then_non_candidate_then_candidate")]
+    #[test_case::test_case(false ; "non_candidate_then_candidate_then_non_candidate")]
+    fn parallel_mode_preserves_same_2d_lane_order_across_candidate_and_non_candidate(
+        start_with_candidate: bool,
+    ) {
+        let sender = Address::random();
+        let other_sender = Address::random();
+        let lane = U256::from(7);
+        // Payment candidate on lane 7 followed by non-payment (non-candidate) on same lane 7,
+        // plus an independent lane-0 non-candidate and another sender.
+        let (tx0, tx1, tx2) = if start_with_candidate {
+            (
+                test_payment_tx_with_nonce_key(sender, 1_000, lane),
+                test_aa_non_payment_tx_with_nonce_key(sender, 1_001, lane),
+                test_payment_tx_with_nonce_key(sender, 1_002, lane),
+            )
+        } else {
+            (
+                test_aa_non_payment_tx_with_nonce_key(sender, 1_000, lane),
+                test_payment_tx_with_nonce_key(sender, 1_001, lane),
+                test_aa_non_payment_tx_with_nonce_key(sender, 1_002, lane),
+            )
+        };
+        let lane0_tx = test_tx(other_sender, 0);
+        let other_lane_tx =
+            test_aa_non_payment_tx_with_nonce_key(other_sender, 2_000, U256::from(9));
+        let txs = vec![
+            tx0.clone(),
+            tx1.clone(),
+            tx2.clone(),
+            lane0_tx,
+            other_lane_tx,
+        ];
+        let log = Arc::new(Mutex::new(TestLog::default()));
+        let mut prewarming = parallel_prewarming(txs, log);
+        let mut received = Vec::new();
+        for item in prewarming.by_ref() {
+            received.push(*item.tx.hash());
+        }
+        assert_eq!(received.len(), 5);
+        let pos = |h: &B256| received.iter().position(|x| x == h).unwrap();
+        assert!(
+            pos(tx0.hash()) < pos(tx1.hash()),
+            "tx1 overtook tx0 on same 2D lane"
+        );
+        assert!(
+            pos(tx1.hash()) < pos(tx2.hash()),
+            "tx2 overtook tx1 on same 2D lane"
+        );
+    }
+
+    fn test_aa_non_payment_tx_with_nonce_key(
+        sender: Address,
+        nonce: u64,
+        nonce_key: U256,
+    ) -> BestTransaction {
+        use alloy_primitives::{Bytes, Signature, TxKind};
+        use tempo_primitives::{
+            AASigned, TempoTransaction, TempoTxEnvelope,
+            transaction::{
+                tempo_transaction::Call,
+                tt_signature::{PrimitiveSignature, TempoSignature},
+            },
+        };
+        let tx = TempoTransaction {
+            chain_id: 1,
+            nonce,
+            nonce_key,
+            gas_limit: 500_000,
+            calls: vec![Call {
+                to: TxKind::Call(Address::repeat_byte(0xab)),
+                value: U256::ZERO,
+                input: Bytes::new(),
+            }],
+            ..Default::default()
+        };
+        let signed = AASigned::new_unhashed(
+            tx,
+            TempoSignature::Primitive(PrimitiveSignature::Secp256k1(Signature::test_signature())),
+        );
+        let recovered = alloy_consensus::transaction::Recovered::new_unchecked(
+            TempoTxEnvelope::AA(signed),
+            sender,
+        );
+        let pooled = tempo_transaction_pool::transaction::TempoPooledTransaction::new(recovered);
+        BestTransaction::new(reth_transaction_pool::ValidPoolTransaction {
+            transaction: pooled,
+            transaction_id: TransactionId::new(0.into(), nonce),
+            propagate: true,
+            timestamp: std::time::Instant::now(),
+            origin: reth_transaction_pool::TransactionOrigin::External,
+            authority_ids: None,
+        })
     }
 }
