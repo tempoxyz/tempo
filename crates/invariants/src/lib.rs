@@ -1,11 +1,12 @@
 //! Tempo protocol invariants as predicates over state read through view
-//! calls.
+//! calls, and over the storage writes a step made.
 //!
-//! Each module observes one contract's state through [`Views`] and checks
-//! it, alone or against the events that changed it. Nothing here decodes
-//! calldata or predicts a transaction's outcome, so a check runs unchanged
-//! wherever view calls can be answered and logs read: an in-process EVM, or a
-//! node at a block hash. Invariant IDs follow the Tempo fuzz harness's
+//! Each model module observes one contract's state through [`Views`] and
+//! checks it, alone or against the events that changed it, wherever view calls
+//! can be answered and logs read: an in-process EVM, or a node at a block hash.
+//! [`storage`] checks a step's writes traced to the fields of the contracts'
+//! storage layouts, which takes the slot derivations recorded while the step
+//! executed. Invariant IDs follow the Tempo fuzz harness's
 //! `TEMPO-<AREA>-<NAME>` scheme, though not every ID exists in the harness.
 
 use alloy_primitives::{Address, U256};
@@ -23,6 +24,7 @@ pub mod fee_amm;
 pub mod keychain;
 pub mod model;
 pub mod receive_policy;
+pub mod storage;
 pub mod tip20;
 
 /// A Tempo check, applying from and until the hardforks its metadata names.
@@ -79,6 +81,7 @@ pub fn all() -> impl Iterator<Item = &'static dyn AnyCheck<TempoHardfork>> {
     erased(tip20::CHECKS)
         .chain(erased(tip20::STEP_CHECKS))
         .chain(erased(tip20::roles::STEP_CHECKS))
+        .chain(erased(tip20::DIFF_CHECKS))
         .chain(erased(fee_amm::CHECKS))
         .chain(erased(fee_amm::STEP_CHECKS))
         .chain(erased(fee_amm::exit::CHECKS))
@@ -89,6 +92,7 @@ pub fn all() -> impl Iterator<Item = &'static dyn AnyCheck<TempoHardfork>> {
         .chain(erased(keychain::CHECKS))
         .chain(erased(receive_policy::CHECKS))
         .chain(erased(block::CHECKS))
+        .chain(erased(storage::CHECKS))
 }
 
 /// `value` as text, `missing` when there is none.

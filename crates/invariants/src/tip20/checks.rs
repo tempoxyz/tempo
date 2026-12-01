@@ -2,16 +2,22 @@
 
 use std::fmt;
 
-use invariants_core::{check, ensure};
+use alloy_primitives::U512;
+use invariants_core::{check, ensure, ensure_eq};
+use tempo_precompiles::tip20::TIP20Token;
+use tempo_primitives::is_tip20_prefix;
 
 use super::{Ledger, moves};
-use crate::{Check, Checked, Ran, Replay, Step, StepChecked, TempoHardfork, Verdict, or_text};
+use crate::{
+    Check, Checked, Ran, Replay, Step, StepChecked, TempoHardfork, Verdict,
+    storage::{Changed, Diff},
+};
 
 /// A TIP-20's views answer. Counted by runners that read the model, not judged by a check here.
 pub const VIEW: &str = "TEMPO-TIP20-VIEW";
 pub const SUPPLY_CAP: &str = "TEMPO-TIP20-SUPPLY-CAP";
-pub const BALANCE_SUM: &str = "TEMPO-TIP20-BALANCE-SUM";
 pub const TRANSFER_EVENTS: &str = "TEMPO-TIP20-TRANSFER-EVENTS";
+pub const SUPPLY_BALANCES: &str = "TEMPO-TIP20-SUPPLY-BALANCES";
 
 /// A token's supply and the balances read of it.
 pub const CHECKS: &[Check<Ledger>] = &[
@@ -23,21 +29,6 @@ pub const CHECKS: &[Check<Ledger>] = &[
         judge: |l: &Ledger| {
             let cap = l.supply_cap?;
             ensure!(l.supply <= cap, "totalSupply {} exceeds supplyCap {cap}", l.supply)
-        },
-    },
-    // The balances read may be any subset of the holders, so their sum is a lower bound.
-    check! {
-        id: BALANCE_SUM,
-        doc: "The observed holders' balances sum to at most the total supply.",
-        judge: |l: &Ledger| {
-            let sum = l.balance_sum();
-            ensure!(
-                sum.is_some_and(|sum| sum <= l.supply),
-                "balances sum to {}, totalSupply {}: {:?}",
-                or_text(sum, "more than 2^256"),
-                l.supply,
-                l.balances
-            )
         },
     },
 ];
@@ -63,6 +54,38 @@ pub const STEP_CHECKS: &[Check<Step<Ledger, Ran>>] = &[
                 Err(e) => format!("on the earlier balances: {e}"),
             };
             Some(Verdict::Broken(format!("{} transfers; {detail}", transfers.len())))
+        },
+    },
+];
+
+/// A step's writes to each token's storage.
+pub const DIFF_CHECKS: &[Check<Diff>] = &[
+    // Exact over every changed balance, so a supply equal to its balances' sum at genesis stays so.
+    check! {
+        id: SUPPLY_BALANCES,
+        doc: "A token's total supply moves by exactly the sum of its balances' moves.",
+        over: |diff: &Diff| diff.contracts().filter(|contract| is_tip20_prefix(*contract)),
+        judge: |diff, token| {
+            let token = TIP20Token::from_address_unchecked(*token);
+            let (supply, balances) =
+                (token.total_supply.changed(diff), token.balances.changed(diff));
+            if supply.is_none() && balances.is_empty() {
+                return None;
+            }
+            // `supply.after + Σ before == supply.before + Σ after`, in `U512` so no sum overflows.
+            let supply = supply.unwrap_or_default();
+            let (lhs, rhs) = balances.iter().filter_map(|(_, balance)| balance.changed(diff)).fold(
+                (U512::from(supply.after), U512::from(supply.before)),
+                |(lhs, rhs), c| (lhs + U512::from(c.before), rhs + U512::from(c.after)),
+            );
+            ensure_eq!(
+                lhs,
+                rhs,
+                "totalSupply {} -> {}, {} balances",
+                supply.before,
+                supply.after,
+                balances.len()
+            )
         },
     },
 ];

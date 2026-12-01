@@ -76,7 +76,7 @@ fn pre_state() -> StateInput {
     path_usd
         .storage
         .insert(SENDER.mapping_slot(BALANCES), U256::from(FUNDS));
-    // Mint, rather than conjure, the sender's funds: TEMPO-TIP20-BALANCE-SUM holds of the pre-state.
+    // Mint, rather than conjure, the sender's funds, so the chain can reach the pre-state.
     *path_usd.storage.entry(TOTAL_SUPPLY).or_default() += U256::from(FUNDS);
     StateInput {
         accounts: BTreeMap::from([(PATH_USD_ADDRESS, path_usd)]),
@@ -209,7 +209,7 @@ fn t15_transfers_follow_the_portal_opt_in() {
         [ADVANCED, (TxIndex::Input(0), TxOutcome::Success)]
     );
     // The Tempo protocol invariants judge zone steps, not only Tempo L1's.
-    for id in ["TEMPO-TIP20-TRANSFER-EVENTS", "TEMPO-TIP20-BALANCE-SUM"] {
+    for id in ["TEMPO-TIP20-TRANSFER-EVENTS", "TEMPO-TIP20-SUPPLY-BALANCES"] {
         let counts = &outcome.invariant_counts[id];
         assert!(counts.armed > 0, "{id} never armed: {counts:?}");
     }

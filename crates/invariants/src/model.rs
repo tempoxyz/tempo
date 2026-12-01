@@ -3,7 +3,9 @@
 use alloy_primitives::{Address, Log};
 use invariants_core::{Effects, Probe};
 
-use crate::{Checked, Observe, Ran, StepChecked, TempoHardfork, Views, dex, fee_amm, tip20};
+use crate::{
+    Checked, Observe, Ran, StepChecked, TempoHardfork, Views, dex, fee_amm, storage::Diff, tip20,
+};
 
 /// What a runner checks: the accounts its state holds, and the step that led to it.
 pub struct Scope<'a> {
@@ -15,6 +17,8 @@ pub struct Scope<'a> {
     pub beneficiary: Address,
     /// What the step did, `None` for a state checked on its own.
     pub effects: Option<&'a Effects<Ran>>,
+    /// What the step wrote to the protocol contracts, `None` for a state checked on its own.
+    pub diff: Option<&'a Diff>,
     /// Whether to check the contract at an address.
     pub selected: &'a dyn Fn(&Address) -> bool,
 }

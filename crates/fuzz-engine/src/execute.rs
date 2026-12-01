@@ -34,6 +34,7 @@ use tempo_fuzz_types::{
     TxOutcome, TxReceiptOutput,
 };
 use tempo_invariants::{Ran, Tx};
+use tempo_precompiles::storage::slot_keys;
 use tempo_primitives::{Block, BlockBody, TempoReceipt, TempoTxEnvelope};
 
 use crate::{
@@ -170,14 +171,22 @@ fn execute<E: Engine>(
 
     let pre = db.cache.borrow().clone();
     let mut outcome = TempoExecutionOutcome::default();
-    let (applied, failed_logs, rejection) = execute_blocks(
-        engine,
-        &chain.evm_config,
-        &chain.consensus,
-        &db,
-        &blocks,
-        &mut outcome,
-    );
+    let mut run_blocks = || {
+        execute_blocks(
+            engine,
+            &chain.evm_config,
+            &chain.consensus,
+            &db,
+            &blocks,
+            &mut outcome,
+        )
+    };
+    // Only invariant checks trace changed slots to the fields holding them.
+    let (applied, failed_logs, rejection) = if *invariants::ENABLED {
+        slot_keys::record(&db.slot_keys, run_blocks)
+    } else {
+        run_blocks()
+    };
     if !outcome.invariant_failures.is_empty() {
         let invariant_failures = broken_start(
             engine,

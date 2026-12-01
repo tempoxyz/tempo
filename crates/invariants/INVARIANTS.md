@@ -5,9 +5,9 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | ID | Severity | Since | Until | Spec | Covers | Invariant |
 |---|---|---|---|---|---|---|
 | `TEMPO-TIP20-SUPPLY-CAP` |  |  |  |  |  | A token's total supply never exceeds its supply cap. |
-| `TEMPO-TIP20-BALANCE-SUM` |  |  |  |  |  | The observed holders' balances sum to at most the total supply. |
 | `TEMPO-TIP20-TRANSFER-EVENTS` |  |  |  |  |  | Each observed balance moves by exactly the step's `Transfer` events into and out of it, and the supply by its mints and burns. |
 | `TEMPO-TIP20-ROLE-AUTHZ` |  |  |  |  |  | Only an account holding a token's role calls the token directly for what the role gates: mint, pause, unpause, burnBlocked and burnAt. |
+| `TEMPO-TIP20-SUPPLY-BALANCES` |  |  |  |  |  | A token's total supply moves by exactly the sum of its balances' moves. |
 | `TEMPO-FEE5` |  |  |  |  |  | The fee manager holds, of each token, at least its pools' reserves of it plus the fees it collected in it. |
 | `TEMPO-AMM30` |  |  |  |  |  | A pool is uninitialized (no LP supply, reserves or LP) or has at least the locked minimum LP supply. |
 | `TEMPO-AMM14` |  |  |  |  |  | An initialized pool's LP holders hold at most its LP supply less the locked minimum. |
@@ -51,3 +51,4 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-KEYCHAIN-SPEND-LIMIT` |  |  |  |  |  | An access key with enforced limits never spends more than its remaining limit. |
 | `TEMPO-RECEIVE-POLICY-CLAIM-AUTHORITY` |  |  |  |  |  | Blocked value claimed to a third party is claimed under a recovery authority the receiver's root or an admin key set. |
 | `TEMPO-BLOCK-GAS-MONOTONIC` |  |  |  |  |  | A block's receipts never lower its cumulative gas used. |
+| `TEMPO-STORAGE-LAYOUT` |  |  |  |  |  | Every slot a step changes in a protocol contract belongs to a field of the contract's storage layout, and a field's own slot or a mapping's value holds nothing outside its fields. |
