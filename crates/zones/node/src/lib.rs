@@ -6,6 +6,7 @@
 
 use eyre as _;
 
+mod bft;
 #[cfg(feature = "cli")]
 pub mod cli;
 mod consensus;
@@ -26,6 +27,7 @@ pub mod version;
 #[cfg(feature = "cli")]
 pub mod state_bloat;
 
+pub use bft::{ConsensusTimeouts, ConsensusTimeoutsError};
 pub use consensus::ZoneConsensus;
 pub use deposit_allowlist::{
     DepositAllowlist, DepositAllowlistAdmin, DepositAllowlistError, DepositAllowlistSnapshot,

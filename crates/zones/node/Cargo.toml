@@ -81,6 +81,19 @@ alloy-signer-local.workspace = true
 alloy-sol-types.workspace = true
 evm2.workspace = true
 
+# commonware
+commonware-actor.workspace = true
+commonware-broadcast.workspace = true
+commonware-codec.workspace = true
+commonware-consensus.workspace = true
+commonware-cryptography = { workspace = true, default-features = true }
+commonware-p2p.workspace = true
+commonware-parallel.workspace = true
+commonware-runtime.workspace = true
+commonware-storage.workspace = true
+commonware-utils.workspace = true
+rand_core.workspace = true
+
 # misc
 minicbor.workspace = true
 minicbor-serde.workspace = true
@@ -113,8 +126,6 @@ alloy-contract.workspace = true
 alloy-signer.workspace = true
 base64 = { workspace = true, default-features = true }
 const-hex.workspace = true
-commonware-codec.workspace = true
-commonware-cryptography = { workspace = true, default-features = true }
 p256 = { workspace = true, features = ["ecdsa"] }
 reth-ethereum = { workspace = true, features = ["node", "test-utils"] }
 reth-tracing.workspace = true
@@ -180,26 +191,29 @@ keccak-cache-global = [
   "zone-node/keccak-cache-global",
 ]
 test-utils = [
-  "reth-db-api?/test-utils",
-  "reth-trie?/test-utils",
-  "reth-trie-db?/test-utils",
-  "reth-chainspec/test-utils",
-  "reth-consensus/test-utils",
-  "reth-ethereum?/test-utils",
-  "reth-node-builder/test-utils",
-  "reth-payload-builder/test-utils",
-  "reth-primitives-traits/test-utils",
-  "reth-provider/test-utils",
-  "reth-transaction-pool/test-utils",
-  "tempo-precompiles/test-utils",
-  "tempo-transaction-pool/test-utils",
-  "reth-chain-state/test-utils",
-  "reth-evm/test-utils",
-  "reth-tasks/test-utils",
-  "reth-trie-common/test-utils",
-  "tempo-primitives/test-utils",
-  "zone-chainspec/test-utils",
-  "zone-node/test-utils",
-  "zone-precompiles/test-utils",
-  "tempo-alloy/test-utils",
+	"reth-db-api?/test-utils",
+	"reth-trie?/test-utils",
+	"reth-trie-db?/test-utils",
+	"reth-chainspec/test-utils",
+	"reth-consensus/test-utils",
+	"reth-ethereum?/test-utils",
+	"reth-node-builder/test-utils",
+	"reth-payload-builder/test-utils",
+	"reth-primitives-traits/test-utils",
+	"reth-provider/test-utils",
+	"reth-transaction-pool/test-utils",
+	"tempo-precompiles/test-utils",
+	"tempo-transaction-pool/test-utils",
+	"reth-chain-state/test-utils",
+	"reth-evm/test-utils",
+	"reth-tasks/test-utils",
+	"reth-trie-common/test-utils",
+	"tempo-primitives/test-utils",
+	"zone-chainspec/test-utils",
+	"zone-node/test-utils",
+	"zone-precompiles/test-utils",
+	"tempo-alloy/test-utils",
+	"commonware-parallel/test-utils",
+	"commonware-runtime/test-utils",
+	"commonware-storage/test-utils"
 ]

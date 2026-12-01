@@ -51,7 +51,10 @@ mod zone_transaction_pool_alias {
 
 use crate::{
     EngineExit, ProductionPermit, ZoneEngine, ZoneSequencerAddOnsConfig,
-    follower::{BlockSyncP2p, FollowerBlockSync, FollowerBlockSyncContext, PeerTipRegistry},
+    follower::{
+        BlockSyncP2p, FollowerBlockSync, FollowerBlockSyncContext, PeerTipRegistry,
+        sign_settlement_proposals,
+    },
     replication::{
         BroadcasterShutdown, broadcast_persisted_blocks, collect_follower_settlement_signatures,
     },
@@ -97,6 +100,9 @@ pub(crate) struct RoleControllerContext<P, Pool> {
     pub peer_tips: PeerTipRegistry,
     /// Live role/readiness snapshot shared with the status RPC.
     pub status: SharedRoleStatus,
+    /// Whether simplex consensus produces and imports blocks, so generations only run the
+    /// settlement and transaction tasks of their role.
+    pub consensus: bool,
 }
 
 /// Live role and promotion-readiness snapshot for observability and the status RPC.
@@ -859,35 +865,49 @@ where
             sinks.install(sync_tx, Some(transactions_tx), Some(backfill_tx));
 
             let follower_token = token.clone();
-            let sync_context = FollowerBlockSyncContext {
-                provider: context.provider.clone(),
-                engine: context.engine_handle.clone(),
-                l1_block_tracker: context.l1_block_tracker.clone(),
-                deposit_queue: context.deposit_queue.clone(),
-                attestation: context.attestation.clone(),
-                schedule: context.schedule.clone(),
-                peer_tips: context.peer_tips.clone(),
-                proof_collector: context
-                    .sequencer
-                    .as_ref()
-                    .and_then(|sequencer| sequencer.proof_collector.clone()),
-            };
-            let sync_p2p = BlockSyncP2p {
-                events: sync_rx,
-                commands: context.commands.clone(),
-                backfill_responses: backfill_rx,
-                backfill_commands: context.backfill_commands.clone(),
-            };
-            tasks.spawn(async move {
-                FollowerBlockSync::new(sync_context, sync_p2p, follower_token.clone())
-                    .run()
-                    .await;
-                if follower_token.is_cancelled() {
-                    TaskEnd::Ended("follower-block-sync (cancelled)")
-                } else {
-                    TaskEnd::Ended("follower-block-sync")
-                }
-            });
+            if context.consensus {
+                let provider = context.provider.clone();
+                let attestation = context.attestation.clone();
+                let commands = context.commands.clone();
+                tasks.spawn(async move {
+                    tokio::select! {
+                        () = follower_token.cancelled() => TaskEnd::Ended("settlement-signing (cancelled)"),
+                        () = sign_settlement_proposals(provider, attestation, commands, sync_rx) => {
+                            TaskEnd::Ended("settlement-signing")
+                        }
+                    }
+                });
+            } else {
+                let sync_context = FollowerBlockSyncContext {
+                    provider: context.provider.clone(),
+                    engine: context.engine_handle.clone(),
+                    l1_block_tracker: context.l1_block_tracker.clone(),
+                    deposit_queue: context.deposit_queue.clone(),
+                    attestation: context.attestation.clone(),
+                    schedule: context.schedule.clone(),
+                    peer_tips: context.peer_tips.clone(),
+                    proof_collector: context
+                        .sequencer
+                        .as_ref()
+                        .and_then(|sequencer| sequencer.proof_collector.clone()),
+                };
+                let sync_p2p = BlockSyncP2p {
+                    events: sync_rx,
+                    commands: context.commands.clone(),
+                    backfill_responses: backfill_rx,
+                    backfill_commands: context.backfill_commands.clone(),
+                };
+                tasks.spawn(async move {
+                    FollowerBlockSync::new(sync_context, sync_p2p, follower_token.clone())
+                        .run()
+                        .await;
+                    if follower_token.is_cancelled() {
+                        TaskEnd::Ended("follower-block-sync (cancelled)")
+                    } else {
+                        TaskEnd::Ended("follower-block-sync")
+                    }
+                });
+            }
 
             // Restarting this task performs a full txpool reconciliation on its first tick,
             // so pending transactions converge on the replacement leader.
@@ -928,7 +948,9 @@ where
             // Acquire every fallible prerequisite before installing sinks or spawning any
             // leader task. Otherwise a transient head-read failure could leave a partial
             // generation classified as Leader without its canonical head writer.
-            let last_header = latest_sealed_header(&context.provider)?;
+            let last_header = (!context.consensus)
+                .then(|| latest_sealed_header(&context.provider))
+                .transpose()?;
             let portal_anchor = resolve_portal_zone_anchor(
                 &context.provider,
                 context.portal_address,
@@ -958,33 +980,41 @@ where
             let (transactions_tx, transactions_rx) = mpsc::channel(GENERATION_EVENT_BACKLOG);
             sinks.install(sync_tx, Some(transactions_tx), None);
 
-            // Canonical head writer: the engine with the per-anchor production permit.
-            let engine = build_engine(context, sequencer, last_header);
-            let engine_token = token.clone();
-            let (engine_done_tx, engine_done_rx) = oneshot::channel();
-            tasks.spawn(async move {
-                let exit = engine.run_until(engine_token).await;
-                // Signalled before the task resolves so `stop` learns the canonical head is
-                // pinned without having to drain the JoinSet first.
-                let _ = engine_done_tx.send(());
-                TaskEnd::Engine(exit)
-            });
+            // Canonical head writer: the engine with the per-anchor production permit. Under
+            // consensus the finalized blocks write the head and marshal disseminates them.
+            if let Some(last_header) = last_header {
+                let engine = build_engine(context, sequencer, last_header);
+                let engine_token = token.clone();
+                let (engine_done_tx, engine_done_rx) = oneshot::channel();
+                tasks.spawn(async move {
+                    let exit = engine.run_until(engine_token).await;
+                    // Signalled before the task resolves so `stop` learns the canonical head is
+                    // pinned without having to drain the JoinSet first.
+                    let _ = engine_done_tx.send(());
+                    TaskEnd::Engine(exit)
+                });
 
-            // The broadcaster outlives the generation token on purpose: it must still be able to
-            // publish the engine's final blocks after every other task has been cancelled.
-            let (broadcaster_tx, broadcaster_rx) = oneshot::channel();
-            leader_shutdown = Some(LeaderShutdown {
-                engine_done: engine_done_rx,
-                broadcaster: broadcaster_tx,
-            });
-            let provider = context.provider.clone();
-            let commands = context.commands.clone();
-            let broadcast_proofs = sequencer.proof_collector.clone();
-            tasks.spawn(async move {
-                broadcast_persisted_blocks(provider, commands, broadcaster_rx, broadcast_proofs)
+                // The broadcaster outlives the generation token on purpose: it must still be able to
+                // publish the engine's final blocks after every other task has been cancelled.
+                let (broadcaster_tx, broadcaster_rx) = oneshot::channel();
+                leader_shutdown = Some(LeaderShutdown {
+                    engine_done: engine_done_rx,
+                    broadcaster: broadcaster_tx,
+                });
+                let provider = context.provider.clone();
+                let commands = context.commands.clone();
+                let broadcast_proofs = sequencer.proof_collector.clone();
+                tasks.spawn(async move {
+                    broadcast_persisted_blocks(
+                        provider,
+                        commands,
+                        broadcaster_rx,
+                        broadcast_proofs,
+                    )
                     .await;
-                TaskEnd::Ended("block-broadcast")
-            });
+                    TaskEnd::Ended("block-broadcast")
+                });
+            }
 
             let server_token = token.clone();
             let signature_settlements = settlements.clone();

@@ -9,7 +9,7 @@ use std::{
 use alloy_primitives::{Address as EthereumAddress, B256};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::{AddressableManager as _, Recipients, Sender as _, authenticated::lookup};
-use commonware_runtime::{IoBuf, Runner as _, Spawner as _};
+use commonware_runtime::{IoBuf, Runner as _, Spawner as _, Supervisor as _};
 use eyre::WrapErr as _;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -26,7 +26,9 @@ use crate::{
     identity::{Ed25519Identity, Secp256k1Identity},
     network::{
         self, ALLOWLIST_CHANNEL, BACKFILL_REQUEST_CHANNEL, BACKFILL_RESPONSE_CHANNEL,
-        BLOCK_CHANNEL, MAX_MESSAGE_SIZE, MAX_TRANSACTION_MESSAGE_SIZE, SETTLEMENT_PROPOSAL_CHANNEL,
+        BLOCK_CHANNEL, CONSENSUS_BROADCAST_CHANNEL, CONSENSUS_CERTIFICATES_CHANNEL,
+        CONSENSUS_MARSHAL_CHANNEL, CONSENSUS_RESOLVER_CHANNEL, CONSENSUS_VOTES_CHANNEL,
+        MAX_MESSAGE_SIZE, MAX_TRANSACTION_MESSAGE_SIZE, SETTLEMENT_PROPOSAL_CHANNEL,
         SETTLEMENT_SIGNATURE_CHANNEL, TRANSACTION_CHANNEL,
     },
     protocol::EncodedBlock,
@@ -41,6 +43,33 @@ const EVENT_BACKLOG: usize = 128;
 
 type CommonwareSender = lookup::Sender<PublicKey, commonware_runtime::tokio::Context>;
 type CommonwareReceiver = lookup::Receiver<PublicKey>;
+
+/// Sender and receiver of one Commonware channel on the zone network.
+pub type ConsensusChannel = (CommonwareSender, CommonwareReceiver);
+
+/// Zone network resources for a BFT consensus engine, handed over through
+/// [`P2pHandleParts::consensus`] once the network starts.
+pub struct ConsensusNetwork {
+    /// Context of the P2P thread's Commonware runtime. Actors spawned on it stop with the runtime.
+    pub context: commonware_runtime::tokio::Context,
+    /// This node's Ed25519 identity, which also signs its consensus votes.
+    pub signer: commonware_cryptography::ed25519::PrivateKey,
+    /// Peer-set provider and peer blocker of the zone network.
+    pub oracle: lookup::Oracle<PublicKey>,
+    /// Authenticated-network namespace, which also binds consensus signatures to this zone
+    /// deployment.
+    pub namespace: Vec<u8>,
+    /// Simplex votes.
+    pub votes: ConsensusChannel,
+    /// Simplex certificates.
+    pub certificates: ConsensusChannel,
+    /// Simplex certificate fetches.
+    pub resolver: ConsensusChannel,
+    /// Marshal's buffered block broadcast.
+    pub broadcast: ConsensusChannel,
+    /// Marshal's block backfill.
+    pub marshal: ConsensusChannel,
+}
 
 fn into_bounded_payload(bytes: IoBuf, max_size: usize) -> Result<Vec<u8>, usize> {
     let size = bytes.len();
@@ -286,6 +315,9 @@ pub struct P2pHandleParts {
     pub backfill: BackfillPorts,
     /// Deposit allowlist request client and relayed-request channel.
     pub allowlist: AllowlistPorts,
+    /// Resolves to the consensus channels once the network starts. `Some` exactly when the
+    /// manifest enables `[consensus]`.
+    pub consensus: Option<oneshot::Receiver<ConsensusNetwork>>,
 }
 
 impl P2pHandle {
@@ -308,12 +340,13 @@ impl P2pHandle {
             events,
             backfill,
             allowlist,
+            consensus,
         } = self.parts.take().expect("P2P handle already consumed");
         shutdown.cancel();
 
         let stopped_result = stopped.await;
         join_runtime_thread(thread).await?;
-        drop((commands, events, backfill, allowlist));
+        drop((commands, events, backfill, allowlist, consensus));
         stopped_result
             .map_err(|err| eyre::eyre!("P2P runtime dropped its completion channel: {err}"))?
             .map_err(|err| eyre::eyre!("P2P runtime failed: {err}"))
@@ -351,6 +384,11 @@ pub fn spawn_p2p(config: P2pConfig, network_id: P2pNetworkId) -> eyre::Result<P2
     let (backfill_requests_tx, backfill_requests) = mpsc::channel(EVENT_BACKLOG);
     let (backfill_responses_tx, backfill_responses) = mpsc::channel(EVENT_BACKLOG);
     let (allowlist, allowlist_channels) = allowlist_ports();
+    let (consensus_tx, consensus) = config
+        .manifest
+        .consensus()
+        .map(|_| oneshot::channel())
+        .unzip();
 
     let thread = std::thread::Builder::new()
         .name("zone-p2p".to_owned())
@@ -367,6 +405,7 @@ pub fn spawn_p2p(config: P2pConfig, network_id: P2pNetworkId) -> eyre::Result<P2
                     responses: backfill_responses_tx,
                 },
                 allowlist_channels,
+                consensus_tx,
             )
             .map_err(|err| format!("{err:?}"));
             let _ = stopped_tx.send(result);
@@ -386,10 +425,15 @@ pub fn spawn_p2p(config: P2pConfig, network_id: P2pNetworkId) -> eyre::Result<P2
                 responses: backfill_responses,
             },
             allowlist,
+            consensus,
         }),
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one end of a distinct cross-runtime channel"
+)]
 fn run(
     config: P2pConfig,
     network_id: P2pNetworkId,
@@ -398,6 +442,7 @@ fn run(
     events: mpsc::Sender<P2pEvent>,
     backfill: BackfillNodeChannels,
     allowlist: AllowlistNodeChannels,
+    consensus: Option<oneshot::Sender<ConsensusNetwork>>,
 ) -> eyre::Result<()> {
     let mut runtime_config = commonware_runtime::tokio::Config::default()
         .with_tcp_nodelay(Some(true))
@@ -409,11 +454,12 @@ fn run(
     commonware_runtime::tokio::Runner::new(runtime_config).start(|context| async move {
         let local_ed25519_public_key = config.ed25519_public_key();
         let leadership = config.leadership();
+        let ed25519_private_key = config.ed25519_identity.into_private_key();
         let (mut commonware, mut oracle, peers) = network::instantiate(
             &context,
             &config.manifest,
             config.zone_id,
-            config.ed25519_identity.into_private_key(),
+            ed25519_private_key.clone(),
             config.listen,
             config.bypass_ip_check,
             network_id,
@@ -444,7 +490,33 @@ fn run(
             network::transaction_quota(),
         );
         let allowlist_channel = commonware.register(ALLOWLIST_CHANNEL, network::allowlist_quota());
+        let consensus = consensus.map(|consensus| {
+            let consensus_network = ConsensusNetwork {
+                context: context.child("consensus"),
+                signer: ed25519_private_key,
+                oracle: oracle.clone(),
+                namespace: network::namespace(config.zone_id, network_id),
+                votes: commonware
+                    .register(CONSENSUS_VOTES_CHANNEL, network::consensus_quota()),
+                certificates: commonware
+                    .register(CONSENSUS_CERTIFICATES_CHANNEL, network::consensus_quota()),
+                resolver: commonware
+                    .register(CONSENSUS_RESOLVER_CHANNEL, network::consensus_quota()),
+                broadcast: commonware.register(
+                    CONSENSUS_BROADCAST_CHANNEL,
+                    network::consensus_block_quota(),
+                ),
+                marshal: commonware
+                    .register(CONSENSUS_MARSHAL_CHANNEL, network::consensus_block_quota()),
+            };
+            (consensus, consensus_network)
+        });
         let mut network_task = commonware.start();
+        if let Some((consensus, consensus_network)) = consensus
+            && consensus.send(consensus_network).is_err()
+        {
+            warn!(target: "zone::p2p", "Consensus channels were registered but nobody took them");
+        }
 
         if config.bypass_ip_check {
             warn!(
