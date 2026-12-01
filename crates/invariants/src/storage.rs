@@ -22,7 +22,7 @@ use crate::{Check, Checked, TempoHardfork, Verdict};
 pub const LAYOUT: &str = "TEMPO-STORAGE-LAYOUT";
 
 /// How far below a word its value may start, while stray slots lie far beyond any derived one.
-const MAX_WORDS: U256 = U256::from_limbs([u32::MAX as u64, 0, 0, 0]);
+const MAX_WORDS: U256 = U256::from_limbs([u64::MAX, 0, 0, 0]);
 /// How many derivations and word offsets a slot may be from its field's slot.
 const MAX_HOPS: usize = 8;
 
