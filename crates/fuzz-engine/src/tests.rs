@@ -989,8 +989,6 @@ impl Engine for Opening {
     const IMPLEMENTATION: &'static str = "opening";
     const HARDFORKS: &'static [TempoHardfork] = Tempo::HARDFORKS;
     const INPUTS: &'static [HarnessInputKind] = Tempo::INPUTS;
-    const FEE_AMM: Option<Address> = Tempo::FEE_AMM;
-    const DEX: Option<Address> = Tempo::DEX;
 
     fn chain(&self, input: &ChainSpecInput) -> Result<Chain<Self>, Rejection> {
         let Chain {

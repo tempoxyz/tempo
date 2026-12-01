@@ -17,7 +17,7 @@ use tempo_contracts::precompiles::{STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRE
 use tempo_evm::TempoEvmEnv;
 use tempo_fuzz_types::{InvariantFailure, InvariantInfo, InvariantScope, TxReceiptOutput};
 use tempo_invariants::{
-    Check, Checked as _, Ran, VIEWS, block, configurable_account as account, dex, fee_amm, model,
+    Area, Checked as _, Ran, block, model,
     storage::{self, Changed, Diff},
     tip20,
 };
@@ -45,6 +45,16 @@ pub(crate) use configurable_account::authority;
 
 /// Counts transactions, armed for each whose call trace was kept for the checks that read calls.
 const TRACE: &str = "TEMPO-TRACE";
+
+/// The areas whose checks the harness runs.
+const CHECKED: [Area; 6] = [
+    Area::Tip20,
+    Area::FeeAmm,
+    Area::Dex,
+    Area::ConfigurableAccount,
+    Area::Block,
+    Area::Storage,
+];
 
 /// What a step did: its net state changes, already written to the database, and what
 /// every model's step shares, which it derefs to.
@@ -138,60 +148,33 @@ fn take_failures(
     }));
 }
 
-/// Every invariant `E`'s harness checks, and each model's counter of reads that failed: the fee
-/// AMM's and DEX's only on a chain that runs them.
+/// Every invariant `E`'s harness checks, and each model's counter of reads that failed, of the areas
+/// its chain runs.
 pub(crate) fn catalog<E: Engine>() -> Vec<InvariantInfo> {
-    fn infos<C>(checks: &[Check<C>]) -> impl Iterator<Item = InvariantInfo> + '_ {
-        checks.iter().map(|check| InvariantInfo {
-            id: check.id.to_string(),
-            doc: check.meta.doc.to_string(),
-            tip: check.meta.tip.map(String::from),
-            covers: check.meta.covers.iter().map(|&id| id.to_string()).collect(),
-            since: check.meta.since,
-            until: check.meta.until,
-        })
-    }
-    let views = VIEWS
-        .into_iter()
-        .chain([(
-            TRACE,
-            "A transaction's call trace is kept for the checks that read its calls.",
-        )])
-        .map(|(id, doc)| InvariantInfo {
-            id: id.to_string(),
-            doc: doc.to_string(),
-            tip: None,
-            covers: Vec::new(),
-            since: None,
-            until: None,
-        });
-    let fee_amm = E::FEE_AMM.into_iter().flat_map(|_| {
-        infos(fee_amm::CHECKS)
-            .chain(infos(fee_amm::STEP_CHECKS))
-            .chain(infos(fee_amm::exit::CHECKS))
+    let info = |id: &str, doc: &str| InvariantInfo {
+        id: id.to_string(),
+        doc: doc.to_string(),
+        tip: None,
+        covers: Vec::new(),
+        since: None,
+        until: None,
+    };
+    let areas = CHECKED.into_iter().filter(|&area| E::runs(area));
+    let checks = areas.clone().flat_map(Area::checks).map(|check| {
+        let meta = check.meta();
+        InvariantInfo {
+            tip: meta.tip.map(String::from),
+            covers: meta.covers.iter().map(|&id| id.to_string()).collect(),
+            since: meta.since,
+            until: meta.until,
+            ..info(check.id(), meta.doc)
+        }
     });
-    let dex = E::DEX
-        .into_iter()
-        .flat_map(|_| infos(dex::CHECKS).chain(infos(dex::STEP_CHECKS)));
-    let skipped = [
-        E::FEE_AMM.is_none().then_some(fee_amm::VIEW),
-        E::DEX.is_none().then_some(dex::VIEW),
-    ];
-    infos(tip20::CHECKS)
-        .chain(infos(tip20::roles::STEP_CHECKS))
-        .chain(infos(tip20::DIFF_CHECKS))
-        .chain(fee_amm)
-        .chain(dex)
-        .chain(infos(account::STEP_CHECKS))
-        .chain(infos(account::LEAF_CHECKS))
-        .chain(infos(block::CHECKS))
-        .chain(infos(storage::CHECKS))
-        .chain(
-            views
-                .into_iter()
-                .filter(|info| !skipped.contains(&Some(info.id.as_str()))),
-        )
-        .collect()
+    let views = areas.filter_map(Area::view).chain([(
+        TRACE,
+        "A transaction's call trace is kept for the checks that read its calls.",
+    )]);
+    checks.chain(views.map(|(id, doc)| info(id, doc))).collect()
 }
 
 /// Appends to `failures` each invariant `db` breaks, at `scope`, over the accounts `db` holds,
@@ -250,10 +233,12 @@ pub(crate) fn check<E: Engine>(
     };
     // The fee AMM's and DEX's models apply only on a chain that runs them.
     let runs = |contract: &Address| {
-        let protocol = |runs: Option<Address>, at: Address| *contract != at || runs == Some(at);
         selected(contract)
-            && protocol(E::FEE_AMM, TIP_FEE_MANAGER_ADDRESS)
-            && protocol(E::DEX, STABLECOIN_DEX_ADDRESS)
+            && match *contract {
+                TIP_FEE_MANAGER_ADDRESS => E::runs(Area::FeeAmm),
+                STABLECOIN_DEX_ADDRESS => E::runs(Area::Dex),
+                _ => true,
+            }
     };
     let missed = db.pre.missed();
     if let Some(effects) = &effects {

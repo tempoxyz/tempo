@@ -58,40 +58,63 @@ impl Ran {
     }
 }
 
-/// The ID and doc of each model's counter of reads that failed.
-pub const VIEWS: [(&str, &str); 4] = [
-    (tip20::VIEW, "A TIP-20's views answer."),
-    (fee_amm::VIEW, "The fee manager's views answer."),
-    (dex::VIEW, "The stablecoin DEX's views answer."),
-    (
-        configurable_account::VIEW,
-        "The configurable account precompile's views answer.",
-    ),
-];
+/// Declares [`Area`]: each area's checks and, for an area read through views, the ID and doc of its
+/// counter of reads that failed.
+macro_rules! areas {
+    (@view) => { None };
+    (@view $view:expr, $doc:literal) => { Some(($view, $doc)) };
+    ($($area:ident: [$($checks:expr),+ $(,)?] $(, view: $view:expr => $view_doc:literal)?;)+) => {
+        /// A protocol area whose checks run together, such as one precompile's.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Area {
+            $($area,)+
+        }
+
+        impl Area {
+            /// Every area, in catalog order.
+            pub const ALL: &[Self] = &[$(Self::$area),+];
+
+            /// The checks the area declares.
+            pub fn checks(self) -> Vec<&'static dyn AnyCheck<TempoHardfork>> {
+                let mut checks = Vec::new();
+                match self {
+                    $(Self::$area => {
+                        $(checks.extend(
+                            $checks.iter().map(|check| check as &dyn AnyCheck<TempoHardfork>),
+                        );)+
+                    })+
+                }
+                checks
+            }
+
+            /// The ID and doc of the area's counter of reads that failed, `None` for an area that
+            /// reads no views.
+            pub const fn view(self) -> Option<(&'static str, &'static str)> {
+                match self {
+                    $(Self::$area => areas!(@view $($view, $view_doc)?),)+
+                }
+            }
+        }
+    };
+}
+
+areas! {
+    Tip20: [tip20::CHECKS, tip20::roles::STEP_CHECKS, tip20::DIFF_CHECKS],
+        view: tip20::VIEW => "A TIP-20's views answer.";
+    FeeAmm: [fee_amm::CHECKS, fee_amm::STEP_CHECKS, fee_amm::exit::CHECKS],
+        view: fee_amm::VIEW => "The fee manager's views answer.";
+    Dex: [dex::CHECKS, dex::STEP_CHECKS], view: dex::VIEW => "The stablecoin DEX's views answer.";
+    ConfigurableAccount: [configurable_account::STEP_CHECKS, configurable_account::LEAF_CHECKS],
+        view: configurable_account::VIEW => "The configurable account precompile's views answer.";
+    Keychain: [keychain::CHECKS];
+    ReceivePolicy: [receive_policy::CHECKS];
+    Block: [block::CHECKS];
+    Storage: [storage::CHECKS];
+}
 
 /// Every Tempo check, whatever its context.
 pub fn all() -> impl Iterator<Item = &'static dyn AnyCheck<TempoHardfork>> {
-    fn erased<C>(
-        checks: &'static [Check<C>],
-    ) -> impl Iterator<Item = &'static dyn AnyCheck<TempoHardfork>> {
-        checks
-            .iter()
-            .map(|check| check as &dyn AnyCheck<TempoHardfork>)
-    }
-    erased(tip20::CHECKS)
-        .chain(erased(tip20::roles::STEP_CHECKS))
-        .chain(erased(tip20::DIFF_CHECKS))
-        .chain(erased(fee_amm::CHECKS))
-        .chain(erased(fee_amm::STEP_CHECKS))
-        .chain(erased(fee_amm::exit::CHECKS))
-        .chain(erased(dex::CHECKS))
-        .chain(erased(dex::STEP_CHECKS))
-        .chain(erased(configurable_account::STEP_CHECKS))
-        .chain(erased(configurable_account::LEAF_CHECKS))
-        .chain(erased(keychain::CHECKS))
-        .chain(erased(receive_policy::CHECKS))
-        .chain(erased(block::CHECKS))
-        .chain(erased(storage::CHECKS))
+    Area::ALL.iter().flat_map(|area| area.checks())
 }
 
 /// `value` as text, `missing` when there is none.

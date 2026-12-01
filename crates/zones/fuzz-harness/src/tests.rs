@@ -10,7 +10,7 @@ use tempo_contracts::{
     precompiles::{ITIP20, PATH_USD_ADDRESS},
     zones::{IZoneOutbox, ZONE_OUTBOX_ADDRESS},
 };
-use tempo_fuzz_engine::{Engine, ffi::bincode_options};
+use tempo_fuzz_engine::{Area, Engine, ffi::bincode_options};
 use tempo_fuzz_types::{
     AccountInput, BlockContextInput, BlockHeaderInput, ChainSpecInput, ErrorClass, FUZZ_ACCEPT,
     PreState, StateInput, TYPED_HARNESS_SCHEMA_VERSION, TempoBlock, TempoBlockchainInput,
@@ -339,6 +339,15 @@ fn the_c_abi_takes_a_zone_input_and_reports_zone_capabilities() {
     assert_eq!(capabilities.schema_version, TYPED_HARNESS_SCHEMA_VERSION);
     assert_eq!(capabilities.implementation, "tempo-zone");
     assert_eq!(capabilities.supported_hardforks.as_slice(), Zone::HARDFORKS);
+    let listed = |id: &str| capabilities.invariants.iter().any(|info| info.id == id);
+    assert!(Area::Tip20.checks().iter().all(|check| listed(check.id())));
+    for area in [Area::FeeAmm, Area::Dex] {
+        let ids = area.checks().into_iter().map(|check| check.id());
+        assert!(
+            !ids.chain(area.view().map(|(id, _)| id)).any(listed),
+            "{area:?}"
+        );
+    }
     assert_eq!(
         Zone::HARDFORKS.first(),
         Some(&TempoHardfork::T13),
