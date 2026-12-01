@@ -63,7 +63,26 @@ for (const event of ['workflow_dispatch', 'push']) {
   });
 }
 
-for (const result of ['success', 'cancelled', 'skipped']) {
+test('alerts when the bench job is cancelled', async () => {
+  const { calls, error } = await run({
+    'resolve-refs': 'success', 'bench-e2e-multi-region': 'cancelled', 'save-state': 'skipped',
+  });
+  assert.equal(error, undefined);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.channel, 'C0AGD5Z83T6');
+  assert.match(calls[0].body.text, /Nightly multi-region benchmark was cancelled/);
+  assert.match(calls[0].body.text, /<!subteam\^S0C0784UDQF\|oncall-reth>/);
+  assert.match(calls[0].body.text, /35810193790\/attempts\/1/);
+  assert.doesNotMatch(calls[0].body.text, /Failed jobs/);
+});
+
+test('a failure alongside a cancelled bench reports the failure', async () => {
+  const { calls } = await run({ 'resolve-refs': 'failure', 'bench-e2e-multi-region': 'cancelled' });
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].body.text.includes('*Failed jobs:* resolve-refs'));
+});
+
+for (const result of ['success', 'skipped']) {
   test(`ignores ${result} jobs`, async () => {
     const { calls, error } = await run({ 'bench-e2e-multi-region': result });
     assert.equal(error, undefined);
