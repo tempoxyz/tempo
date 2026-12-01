@@ -476,7 +476,11 @@ fn is_parallel_verify_candidate(
     } else {
         tx.is_payment_v1()
     };
-    is_payment && tx.nonce_key().is_some_and(|key| !key.is_zero())
+    let has_auth_list = tx.authorization_list().is_some_and(|list| !list.is_empty())
+        || tx
+            .tempo_authorization_list()
+            .is_some_and(|list| !list.is_empty());
+    is_payment && !has_auth_list && tx.nonce_key().is_some_and(|key| !key.is_zero())
 }
 
 fn recover_sender_for_tx(
@@ -897,5 +901,57 @@ mod tests {
         assert_eq!(sender(0), holder);
         assert_eq!(sender(1), account);
         assert_eq!(sender(2), cached);
+    }
+
+    #[test_case::test_case(tempo_chainspec::TempoHardfork::T1B, true, false ; "t1b_with_auth_list_rejected")]
+    #[test_case::test_case(tempo_chainspec::TempoHardfork::T1B, false, true ; "t1b_without_auth_list_accepted")]
+    #[test_case::test_case(tempo_chainspec::TempoHardfork::T5, true, false ; "t5_with_auth_list_rejected")]
+    fn test_is_parallel_verify_candidate_rejects_authorization_list(
+        spec: tempo_chainspec::TempoHardfork,
+        with_auth: bool,
+        expected: bool,
+    ) {
+        use alloy_primitives::{Bytes, TxKind};
+        use tempo_primitives::transaction::{
+            TempoSignedAuthorization,
+            tempo_transaction::Call,
+            tt_signature::{PrimitiveSignature, TempoSignature},
+        };
+        let tip20 = Address::from([
+            0x20, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ]);
+        let calls = vec![Call {
+            to: TxKind::Call(tip20),
+            value: U256::ZERO,
+            input: Bytes::new(),
+        }];
+        let auth_list = if with_auth {
+            vec![TempoSignedAuthorization::new_unchecked(
+                alloy_eips::eip7702::Authorization {
+                    chain_id: U256::from(1),
+                    address: Address::repeat_byte(0x42),
+                    nonce: 0,
+                },
+                TempoSignature::Primitive(PrimitiveSignature::Secp256k1(
+                    alloy_primitives::Signature::test_signature(),
+                )),
+            )]
+        } else {
+            Vec::new()
+        };
+        let tx = TempoTxEnvelope::AA(AASigned::new_unhashed(
+            TempoTransaction {
+                chain_id: 1,
+                nonce_key: U256::from(1),
+                gas_limit: 1_000_000,
+                calls,
+                tempo_authorization_list: auth_list,
+                ..Default::default()
+            },
+            TempoSignature::Primitive(PrimitiveSignature::Secp256k1(
+                alloy_primitives::Signature::test_signature(),
+            )),
+        ));
+        assert_eq!(is_parallel_verify_candidate(&tx, spec), expected);
     }
 }
