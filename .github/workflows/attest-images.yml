@@ -11,9 +11,10 @@ on:
         type: string
         required: true
       docker_sts_policy:
-        description: Docker STS policy of the calling workflow, which grants push to its Docker Hub repositories
+        description: Docker STS policy of the calling workflow, which grants push to its Docker Hub repositories; needed only when image_refs holds docker.io references
         type: string
-        required: true
+        required: false
+        default: ""
 
 permissions: {}
 
@@ -40,13 +41,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Only Docker Hub references need a Docker Hub token, as in the attest job below, so a
+      # caller that publishes to ghcr.io alone needs no Docker STS policy.
       - name: Request Docker Hub token
+        if: contains(inputs.image_refs, 'docker.io/')
         id: docker-sts
         uses: tempoxyz/gh-actions/actions/docker-sts@8efd99019fb561c683944543d254b30f9da07ca6 # 2026-11-30T06-59-06Z-8efd9901
         with:
           policy: ${{ inputs.docker_sts_policy }}
           ttl: 15m
       - name: Log in to Docker Hub
+        if: contains(inputs.image_refs, 'docker.io/')
         uses: tempoxyz/gh-actions/vendor/docker/login-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           username: tempoxyz
