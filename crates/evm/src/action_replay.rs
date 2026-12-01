@@ -1,5 +1,5 @@
 use crate::{TempoBlockExecutor, TempoEvmTypes, TempoHardfork, TempoTxResult};
-use alloy_consensus::transaction::TxHashRef;
+use alloy_consensus::transaction::{Transaction as _, TxHashRef};
 use alloy_primitives::{
     Address, B256, KECCAK256_EMPTY, U256,
     map::{AddressMap, U256Map, hash_map::Entry},
@@ -106,6 +106,10 @@ impl TempoBlockExecutor<'_> {
         }
 
         let is_system_tx = self.validate_tx_pre_execution(original)?;
+        if !is_system_tx {
+            self.inner
+                .validate_transaction_gas_limit(original.gas_limit())?;
+        }
         let state = self
             .replay_actions(&accounts, actions.drain(..), expiring_nonce)
             .inspect_err(|_| self.replay_state.reset_tx_changes())?;

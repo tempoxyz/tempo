@@ -352,8 +352,10 @@ fn is_parallel_verify_candidate(
     }
     let is_payment = if spec.is_t15() {
         tx.is_payment_v3()
-    } else {
+    } else if spec.is_t5() {
         tx.is_payment_v2()
+    } else {
+        tx.is_payment_v1()
     };
     is_payment && tx.nonce_key().is_some_and(|key| !key.is_zero())
 }
@@ -420,7 +422,7 @@ fn speculative_replay_for_tx(
                 let aa = tx.as_aa()?;
                 let valid_before = aa.tx().valid_before?.get();
                 let hash = tx_env.unique_tx_identifier();
-                Some(crate::ExpiringNonceReplay::new(hash, valid_before))
+                Some(crate::ExpiringNonceReplay { hash, valid_before })
             })
             .flatten();
         crate::StorageActionReplay::new(executed, actions, expiring_nonce, spec).ok()
