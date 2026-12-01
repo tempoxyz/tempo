@@ -465,6 +465,7 @@ where
             ),
             executor.evm().block().timestamp.to(),
         );
+        let parent_exec_cache = execution_cache.as_ref().map(|c| c.cache().clone());
         let prewarm_ctx = PrewarmingExecutionContext::new(
             self.provider.clone(),
             self.executor.clone(),
@@ -565,6 +566,20 @@ where
                 break stop_reason;
             };
             let tx = pool_tx.tx.clone();
+            if let Some(cache) = parent_exec_cache.as_ref()
+                && let Some(seen_slot) = tx.transaction.expiring_nonce_slot()
+                && matches!(
+                    cache.get_or_try_insert_storage_with(
+                        tempo_precompiles::NONCE_PRECOMPILE_ADDRESS,
+                        seen_slot.into(),
+                        || Err(()),
+                    ),
+                    Ok(reth_execution_cache::CachedStatus::Cached(val))
+                        if val.saturating_to::<u64>() > attributes.timestamp
+                )
+            {
+                continue;
+            }
             pool_transactions_yielded += 1;
 
             let max_regular_gas_used =
