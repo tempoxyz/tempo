@@ -251,7 +251,7 @@ impl BestTransactionsPrewarming {
                     if sent_skipped > 0 {
                         return;
                     }
-                    if parallel && *in_flight_parallel_jobs > 0 {
+                    if parallel && *in_flight_parallel_jobs > 0 && !ctx.prewarm.yield_on_pending_workers {
                         *deferred_empty_replies += 1;
                     } else {
                         let _ = ctx.transactions_tx.send(None);
@@ -586,6 +586,7 @@ pub(crate) struct PrewarmingExecutionContext<Provider> {
     block_gas_remaining: Arc<AtomicU64>,
     general_gas_remaining: Arc<AtomicU64>,
     parallel: bool,
+    yield_on_pending_workers: bool,
 }
 
 impl<Provider> PrewarmingExecutionContext<Provider>
@@ -612,6 +613,7 @@ where
             block_gas_remaining: Arc::new(AtomicU64::new(u64::MAX)),
             general_gas_remaining: Arc::new(AtomicU64::new(u64::MAX)),
             parallel,
+            yield_on_pending_workers: false,
         }
     }
 
@@ -707,6 +709,11 @@ impl PrewarmGasBudget {
 }
 
 impl<Provider> PrewarmingExecutionContext<Provider> {
+    pub(crate) fn with_yield_on_pending_workers(mut self, enabled: bool) -> Self {
+        self.yield_on_pending_workers = enabled;
+        self
+    }
+
     pub(crate) fn gas_budget(&self) -> PrewarmGasBudget {
         PrewarmGasBudget {
             block_gas_remaining: self.block_gas_remaining.clone(),
@@ -1184,6 +1191,7 @@ mod tests {
             block_gas_remaining: Arc::new(AtomicU64::new(u64::MAX)),
             general_gas_remaining: Arc::new(AtomicU64::new(u64::MAX)),
             parallel,
+            yield_on_pending_workers: false,
         }
     }
 

@@ -476,7 +476,8 @@ where
             prewarm_evm_env,
             self.evm_config.clone().with_jit_support(),
             self.config.enable_parallel,
-        );
+        )
+        .with_yield_on_pending_workers(payload_build_budget.is_some());
         let prewarm_gas_budget = prewarm_ctx.gas_budget();
         prewarm_gas_budget.update(block_gas_limit, general_gas_limit);
         let mut best_txs = if self.config.enable_prewarming {
