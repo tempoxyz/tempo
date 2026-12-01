@@ -20,14 +20,14 @@ use tempo_primitives::{Block, TempoTxEnvelope};
 const MIN_PARALLEL_VERIFY_TXS: usize = 32;
 
 /// Number of leading transactions skipped by workers so the main executor runs without waiting.
-const PARALLEL_VERIFY_HEAD_START: usize = 16;
+const PARALLEL_VERIFY_HEAD_START: usize = 24;
 
 /// Number of transactions claimed per atomic cursor advance by each worker.
-const PARALLEL_VERIFY_BATCH_SIZE: usize = 8;
+const PARALLEL_VERIFY_BATCH_SIZE: usize = 4;
 
 /// Upper bound on validator speculative replay worker threads to keep cores available for
 /// sequential commit, prewarming, sparse-trie hashing, and consensus.
-const MAX_PARALLEL_VERIFY_WORKERS: usize = 10;
+const MAX_PARALLEL_VERIFY_WORKERS: usize = 8;
 
 const SLOT_PENDING: u8 = 0;
 const SLOT_READY_SOME: u8 = 1;
