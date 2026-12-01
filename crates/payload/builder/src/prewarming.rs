@@ -2,12 +2,12 @@ use std::{
     collections::HashSet,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
 };
 
-use alloy_consensus::transaction::Recovered;
+use alloy_consensus::{Transaction as _, transaction::Recovered};
 use alloy_primitives::B256;
 use reth_engine_tree::tree::{CachedStateProvider, SavedCache};
 use reth_evm::{BlockExecutorFactory, EvmEnv, EvmEnvFor, database::StateProviderDatabase};
@@ -100,6 +100,26 @@ impl BestTransactionsPrewarming {
                     let _ = ctx.transactions_tx.send(None);
                     return;
                 };
+                let max_regular_gas = tx
+                    .transaction
+                    .gas_limit()
+                    .min(ctx.prewarm.evm_env.version.tx_gas_limit_cap);
+                let block_rem = ctx.prewarm.block_gas_remaining.load(Ordering::Relaxed);
+                let general_rem = ctx.prewarm.general_gas_remaining.load(Ordering::Relaxed);
+                let spec = ctx.prewarm.evm_env.spec;
+                let is_payment = if spec.is_t15() {
+                    tx.transaction.is_payment_v3()
+                } else if spec.is_t5() {
+                    tx.transaction.is_payment_v2()
+                } else {
+                    tx.transaction.inner().is_payment_v1()
+                };
+                if max_regular_gas > block_rem || (!is_payment && max_regular_gas > general_rem) {
+                    let _ = ctx
+                        .transactions_tx
+                        .send(Some(PrewarmedTransaction::without_replay(tx)));
+                    return;
+                }
                 let expiring_nonce_offset = if tx.transaction.is_expiring_nonce() {
                     let offset = ctx.next_expiring_nonce_offset;
                     ctx.next_expiring_nonce_offset += 1;
@@ -365,6 +385,8 @@ pub(crate) struct PrewarmingExecutionContext<Provider> {
     evm_env: EvmEnvFor<TempoEvmConfig>,
     evm_config: TempoEvmConfig,
     stop: Arc<AtomicBool>,
+    block_gas_remaining: Arc<AtomicU64>,
+    general_gas_remaining: Arc<AtomicU64>,
     parallel: bool,
 }
 
@@ -389,6 +411,8 @@ where
             evm_env,
             evm_config,
             stop: Arc::new(AtomicBool::new(false)),
+            block_gas_remaining: Arc::new(AtomicU64::new(u64::MAX)),
+            general_gas_remaining: Arc::new(AtomicU64::new(u64::MAX)),
             parallel,
         }
     }
@@ -441,7 +465,30 @@ where
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PrewarmGasBudget {
+    block_gas_remaining: Arc<AtomicU64>,
+    general_gas_remaining: Arc<AtomicU64>,
+}
+
+impl PrewarmGasBudget {
+    #[inline]
+    pub(crate) fn update(&self, block_gas_remaining: u64, general_gas_remaining: u64) {
+        self.block_gas_remaining
+            .store(block_gas_remaining, Ordering::Relaxed);
+        self.general_gas_remaining
+            .store(general_gas_remaining, Ordering::Relaxed);
+    }
+}
+
 impl<Provider> PrewarmingExecutionContext<Provider> {
+    pub(crate) fn gas_budget(&self) -> PrewarmGasBudget {
+        PrewarmGasBudget {
+            block_gas_remaining: self.block_gas_remaining.clone(),
+            general_gas_remaining: self.general_gas_remaining.clone(),
+        }
+    }
+
     pub(crate) fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
@@ -756,6 +803,8 @@ mod tests {
             evm_env,
             evm_config,
             stop: Arc::default(),
+            block_gas_remaining: Arc::new(AtomicU64::new(u64::MAX)),
+            general_gas_remaining: Arc::new(AtomicU64::new(u64::MAX)),
             parallel,
         }
     }
