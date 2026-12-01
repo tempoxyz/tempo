@@ -204,6 +204,16 @@ on:
         type: string
         required: false
         default: ""
+      baseline-rustflags:
+        description: Extra RUSTFLAGS for the baseline build, appended after the bench defaults (later flags win).
+        type: string
+        required: false
+        default: ""
+      feature-rustflags:
+        description: Extra RUSTFLAGS for the feature build, appended after the bench defaults (later flags win).
+        type: string
+        required: false
+        default: ""
       txgen-ref:
         type: string
         required: false
@@ -389,6 +399,8 @@ jobs:
       BENCH_FEATURES: ${{ (inputs.otlp != false && inputs.otlp != 'false') && 'jemalloc,asm-keccak,keccak-cache-global,otlp,min-debug-logs' || 'jemalloc,asm-keccak,keccak-cache-global,min-debug-logs' }}
       BENCH_BASELINE_FEATURES: ${{ inputs.baseline-features }}
       BENCH_FEATURE_FEATURES: ${{ inputs.feature-features }}
+      BENCH_BASELINE_RUSTFLAGS: ${{ inputs.baseline-rustflags }}
+      BENCH_FEATURE_RUSTFLAGS: ${{ inputs.feature-rustflags }}
       BENCH_BASELINE_ARGS: ${{ inputs.baseline-args }}
       BENCH_FEATURE_ARGS: ${{ inputs.feature-args }}
       BENCH_SKIP_STATE_ROOT: ${{ inputs.skip-state-root == true || inputs.skip-state-root == 'true' }}
@@ -589,6 +601,8 @@ jobs:
             const featureHardfork = process.env.BENCH_FEATURE_HARDFORK || '';
             const baselineFeatureFlags = process.env.BENCH_BASELINE_FEATURES || '';
             const featureFeatureFlags = process.env.BENCH_FEATURE_FEATURES || '';
+            const baselineRustflags = process.env.BENCH_BASELINE_RUSTFLAGS || '';
+            const featureRustflags = process.env.BENCH_FEATURE_RUSTFLAGS || '';
             const baseline = process.env.INPUT_BASELINE_NAME;
             const feature = process.env.INPUT_FEATURE_NAME;
             const txgenRef = process.env.BENCH_TXGEN_REF || 'default';
@@ -610,8 +624,9 @@ jobs:
             const runSide = process.env.BENCH_RUN_SIDE || 'comparison';
             const hardforkNote = (baselineHardfork || featureHardfork) ? `, baseline-hardfork: \`${baselineHardfork}\`, feature-hardfork: \`${featureHardfork}\`` : '';
             const featureFlagsNote = `${baselineFeatureFlags ? `, baseline-features: \`${baselineFeatureFlags}\`` : ''}${featureFeatureFlags ? `, feature-features: \`${featureFeatureFlags}\`` : ''}`;
+            const rustflagsNote = `${baselineRustflags ? `, baseline-rustflags: \`${baselineRustflags}\`` : ''}${featureRustflags ? `, feature-rustflags: \`${featureRustflags}\`` : ''}`;
             const runSideNote = runSide !== 'comparison' ? `, run-side: \`${runSide}\`` : '';
-            core.exportVariable('BENCH_CONFIG', `**Config:** mode: \`${mode}\`, preset: \`${preset}\`, duration: \`${duration}s\`, bloat: \`${bloat} GiB\`, token-count: \`${tokenCount}\`, tps: \`${tps}\`, accounts: \`${accounts}\`, max-concurrent-requests: \`${maxConcurrentRequests}\`, gas-limit: \`${gasLimit}\`${generalGasLimitNote}, run-pairs: \`${runPairs}\`${runSideNote}, baseline: \`${baseline}\`, feature: \`${feature}\`, txgen-ref: \`${txgenRef}\`${hardforkNote}${featureFlagsNote}${samplyNote}${tracyNote}${otlpNote}${valscopeNote}${noCacheNote}`);
+            core.exportVariable('BENCH_CONFIG', `**Config:** mode: \`${mode}\`, preset: \`${preset}\`, duration: \`${duration}s\`, bloat: \`${bloat} GiB\`, token-count: \`${tokenCount}\`, tps: \`${tps}\`, accounts: \`${accounts}\`, max-concurrent-requests: \`${maxConcurrentRequests}\`, gas-limit: \`${gasLimit}\`${generalGasLimitNote}, run-pairs: \`${runPairs}\`${runSideNote}, baseline: \`${baseline}\`, feature: \`${feature}\`, txgen-ref: \`${txgenRef}\`${hardforkNote}${featureFlagsNote}${rustflagsNote}${samplyNote}${tracyNote}${otlpNote}${valscopeNote}${noCacheNote}`);
 
             const { buildBody } = require('./.github/scripts/bench-update-status.js');
             await github.rest.issues.updateComment({
@@ -847,6 +862,8 @@ jobs:
             const featureHardfork = process.env.BENCH_FEATURE_HARDFORK || '';
             const baselineFeatureFlags = process.env.BENCH_BASELINE_FEATURES || '';
             const featureFeatureFlags = process.env.BENCH_FEATURE_FEATURES || '';
+            const baselineRustflags = process.env.BENCH_BASELINE_RUSTFLAGS || '';
+            const featureRustflags = process.env.BENCH_FEATURE_RUSTFLAGS || '';
             const baseline = process.env.INPUT_BASELINE_NAME;
             const feature = process.env.INPUT_FEATURE_NAME;
             const txgenRef = process.env.BENCH_TXGEN_REF || 'default';
@@ -868,8 +885,9 @@ jobs:
             const runSide = process.env.BENCH_RUN_SIDE || 'comparison';
             const hardforkNote = (baselineHardfork || featureHardfork) ? `, baseline-hardfork: \`${baselineHardfork}\`, feature-hardfork: \`${featureHardfork}\`` : '';
             const featureFlagsNote = `${baselineFeatureFlags ? `, baseline-features: \`${baselineFeatureFlags}\`` : ''}${featureFeatureFlags ? `, feature-features: \`${featureFeatureFlags}\`` : ''}`;
+            const rustflagsNote = `${baselineRustflags ? `, baseline-rustflags: \`${baselineRustflags}\`` : ''}${featureRustflags ? `, feature-rustflags: \`${featureRustflags}\`` : ''}`;
             const runSideNote = runSide !== 'comparison' ? `, run-side: \`${runSide}\`` : '';
-            const config = `**Config:** mode: \`${mode}\`, preset: \`${preset}\`, duration: \`${duration}s\`, bloat: \`${bloat} GiB\`, token-count: \`${tokenCount}\`, tps: \`${tps}\`, accounts: \`${accounts}\`, max-concurrent-requests: \`${maxConcurrentRequests}\`, gas-limit: \`${gasLimit}\`${generalGasLimitNote}, run-pairs: \`${runPairs}\`${runSideNote}, baseline: \`${baseline}\`, feature: \`${feature}\`, txgen-ref: \`${txgenRef}\`${hardforkNote}${featureFlagsNote}${samplyNote}${tracyNote}${otlpNote}${valscopeNote}${noCacheNote}`;
+            const config = `**Config:** mode: \`${mode}\`, preset: \`${preset}\`, duration: \`${duration}s\`, bloat: \`${bloat} GiB\`, token-count: \`${tokenCount}\`, tps: \`${tps}\`, accounts: \`${accounts}\`, max-concurrent-requests: \`${maxConcurrentRequests}\`, gas-limit: \`${gasLimit}\`${generalGasLimitNote}, run-pairs: \`${runPairs}\`${runSideNote}, baseline: \`${baseline}\`, feature: \`${feature}\`, txgen-ref: \`${txgenRef}\`${hardforkNote}${featureFlagsNote}${rustflagsNote}${samplyNote}${tracyNote}${otlpNote}${valscopeNote}${noCacheNote}`;
             core.exportVariable('BENCH_CONFIG', config);
 
             const { data: comment } = await github.rest.issues.createComment({
@@ -959,6 +977,8 @@ jobs:
           [ -n "$BENCH_FEATURE_HARDFORK" ] && cmd+=(--feature-hardfork="$BENCH_FEATURE_HARDFORK")
           [ -n "$BENCH_BASELINE_FEATURES" ] && cmd+=(--baseline-features="$BENCH_BASELINE_FEATURES")
           [ -n "$BENCH_FEATURE_FEATURES" ] && cmd+=(--feature-features="$BENCH_FEATURE_FEATURES")
+          [ -n "$BENCH_BASELINE_RUSTFLAGS" ] && cmd+=(--baseline-rustflags="$BENCH_BASELINE_RUSTFLAGS")
+          [ -n "$BENCH_FEATURE_RUSTFLAGS" ] && cmd+=(--feature-rustflags="$BENCH_FEATURE_RUSTFLAGS")
           [ -n "$effective_baseline_args" ] && cmd+=(--baseline-args="$effective_baseline_args")
           [ -n "$effective_feature_args" ] && cmd+=(--feature-args="$effective_feature_args")
           [ -n "$BENCH_BENCH_ARGS" ] && cmd+=(--bench-args="$BENCH_BENCH_ARGS")
@@ -1031,6 +1051,8 @@ jobs:
           [ "$BENCH_SKIP_STATE_ROOT" = "true" ] && derek_cmd+=(skip-state-root)
           [ -n "$BENCH_BASELINE_FEATURES" ] && derek_cmd+=(baseline-features="$BENCH_BASELINE_FEATURES")
           [ -n "$BENCH_FEATURE_FEATURES" ] && derek_cmd+=(feature-features="$BENCH_FEATURE_FEATURES")
+          [ -n "$BENCH_BASELINE_RUSTFLAGS" ] && derek_cmd+=(baseline-rustflags="$BENCH_BASELINE_RUSTFLAGS")
+          [ -n "$BENCH_FEATURE_RUSTFLAGS" ] && derek_cmd+=(feature-rustflags="$BENCH_FEATURE_RUSTFLAGS")
           [ -n "$BENCH_BASELINE_ARGS" ] && derek_cmd+=(baseline-args="$BENCH_BASELINE_ARGS")
           [ -n "$BENCH_FEATURE_ARGS" ] && derek_cmd+=(feature-args="$BENCH_FEATURE_ARGS")
           [ -n "$BENCH_BENCH_ARGS" ] && derek_cmd+=(bench-args="$BENCH_BENCH_ARGS")
