@@ -485,17 +485,22 @@ impl RunningGeneration {
     }
 }
 
-/// Stop the active generation.
+/// Stop the active generation and keep the controller fenced if its teardown is unproven.
 ///
-/// Panics when its teardown is unproven, so no successor generation starts after a failed
-/// teardown. The role controller is a critical task: the panic shuts the node down for a restart
-/// instead of leaving it running without a controller.
-async fn stop_current_generation(current: &mut Option<RunningGeneration>, sinks: &EventSinks) {
+/// Returns `false` when the controller must exit rather than allow a successor generation to
+/// start after a failed teardown.
+async fn stop_current_generation(
+    current: &mut Option<RunningGeneration>,
+    sinks: &EventSinks,
+) -> bool {
     if let Some(generation) = current.take()
         && generation.stop(sinks).await == GenerationStopOutcome::Failed
     {
-        panic!("role generation teardown was not proven safe; shutting down the node");
+        error!(target: "zone::role", "Role controller exiting after an unproven generation teardown");
+        return false;
     }
+
+    true
 }
 
 /// Derive the desired role for the next anchor from local canonical state and the schedule.
@@ -690,7 +695,9 @@ pub(crate) async fn run_role_controller<P, Pool>(
             .as_ref()
             .is_some_and(|generation| generation.role.same_variant(desired))
         {
-            stop_current_generation(&mut current, &sinks).await;
+            if !stop_current_generation(&mut current, &sinks).await {
+                return;
+            }
             generation_id += 1;
             match start_generation(&context, &sinks, desired, generation_id).await {
                 Ok(generation) => {
@@ -788,7 +795,9 @@ pub(crate) async fn run_role_controller<P, Pool>(
                         // Stop here rather than letting the next iteration notice the role
                         // change, so the broadcaster drains this leader's final blocks before
                         // the successor starts producing.
-                        stop_current_generation(&mut current, &sinks).await;
+                        if !stop_current_generation(&mut current, &sinks).await {
+                            return;
+                        }
                         // The next loop iteration derives Follower from the same schedule.
                     }
                     Some(Ok(TaskEnd::Engine(EngineExit::Fenced { tempo_anchor }))) => {
@@ -797,7 +806,9 @@ pub(crate) async fn run_role_controller<P, Pool>(
                             tempo_anchor,
                             "Engine fenced on an ungoverned anchor"
                         );
-                        stop_current_generation(&mut current, &sinks).await;
+                        if !stop_current_generation(&mut current, &sinks).await {
+                            return;
+                        }
                         tokio::time::sleep(GENERATION_RESTART_BACKOFF).await;
                     }
                     Some(Ok(TaskEnd::Engine(EngineExit::Cancelled)))
@@ -806,12 +817,16 @@ pub(crate) async fn run_role_controller<P, Pool>(
                         // A generation task ended while its generation is still desired:
                         // restart the whole generation to keep the task graph coherent.
                         error!(target: "zone::role", task = name, "Generation task ended unexpectedly; restarting generation");
-                        stop_current_generation(&mut current, &sinks).await;
+                        if !stop_current_generation(&mut current, &sinks).await {
+                            return;
+                        }
                         tokio::time::sleep(GENERATION_RESTART_BACKOFF).await;
                     }
                     Some(Err(err)) => {
                         error!(target: "zone::role", %err, "Generation task panicked; restarting generation");
-                        stop_current_generation(&mut current, &sinks).await;
+                        if !stop_current_generation(&mut current, &sinks).await {
+                            return;
+                        }
                         tokio::time::sleep(GENERATION_RESTART_BACKOFF).await;
                     }
                     // Unreachable: join_next() is only polled while the set is non-empty.

@@ -701,6 +701,22 @@ impl<'a> TempoBlockExecutor<'a> {
     }
 
     /// Returns the section an executed transaction enters at the current position in the block.
+    pub(crate) fn commit_validated_transaction(
+        &mut self,
+        next_section: BlockSection,
+        output: TempoTxResult,
+    ) -> Result<GasOutput, BlockExecutionError> {
+        let TempoTxResult {
+            inner,
+            is_payment,
+            block_gas_used,
+            ..
+        } = output;
+        let gas_output = self.inner.commit_transaction(inner)?;
+        self.record_committed_tx(next_section, block_gas_used, is_payment);
+        Ok(gas_output)
+    }
+
     pub(crate) fn validate_tx(
         &self,
         tx_hash: B256,
