@@ -653,11 +653,19 @@ where
 
             let execution_result = if let Some(replay) = pool_tx.replay.take() {
                 parallel_transactions_executed += 1;
-                executor.execute_transaction_with_actions(
-                    tx.transaction.executable(),
-                    *replay,
-                    result_closure,
-                )
+                executor
+                    .execute_transaction_with_actions(
+                        tx.transaction.executable(),
+                        *replay,
+                        result_closure,
+                    )
+                    .inspect(|()| {
+                        if let Some(target) =
+                            tempo_evm::primary_replay_target(tx.transaction.inner(), hardfork)
+                        {
+                            contended_targets.record_success(target);
+                        }
+                    })
             } else {
                 executor.invalidate_expiring_nonce_cache();
                 executor

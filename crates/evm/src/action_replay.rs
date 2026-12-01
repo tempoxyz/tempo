@@ -26,9 +26,9 @@ use tempo_precompiles::{
 };
 use tempo_primitives::{TempoAddressExt as _, TempoTxEnvelope, account::encode_config_commitment};
 
-/// Number of per-block replay conflicts on a single contract target before switching
-/// background workers to prewarm-only mode for that target.
-const CONTENDED_CONFLICT_THRESHOLD: u8 = 3;
+/// Number of consecutive per-block replay conflicts on a single contract target before
+/// switching background workers to prewarm-only mode for that target.
+const CONTENDED_CONFLICT_THRESHOLD: u8 = 4;
 
 /// Maximum distinct targets tracked per block to keep contention lookups bounded.
 const MAX_TRACKED_CONTENDED_TARGETS: usize = 32;
@@ -717,12 +717,14 @@ impl ExpiringNonceReplayState {
 
 /// Per-block adaptive circuit breaker for heavily contended contract targets.
 ///
-/// Uses a single-instruction [`AtomicBool`] fast path so uncontended blocks pay no lock
-/// overhead. Once a target records `CONTENDED_CONFLICT_THRESHOLD` replay conflicts in the
-/// current block, background workers skip speculative replay construction for that target
-/// while continuing to warm its cold storage reads.
+/// Uses single-instruction [`AtomicBool`] fast paths so uncontended blocks pay no lock
+/// overhead. Once a target records `CONTENDED_CONFLICT_THRESHOLD` consecutive replay
+/// conflicts without an intervening successful replay in the current block, background
+/// workers skip speculative replay construction for that target while continuing to warm
+/// its cold storage reads.
 #[derive(Debug, Default)]
 pub struct ContendedTargetTracker {
+    has_tracked: AtomicBool,
     has_contended: AtomicBool,
     entries: RwLock<Vec<(Address, u8)>>,
 }
@@ -748,6 +750,26 @@ impl ContendedTargetTracker {
             .any(|&(addr, count)| addr == target && count >= CONTENDED_CONFLICT_THRESHOLD)
     }
 
+    /// Resets the consecutive-conflict streak for `target` after a successful replay commit.
+    ///
+    /// Prevents sparse random collisions on shared router/settlement contracts from tripping
+    /// the circuit breaker while preserving fast detection for genuinely serialized contracts.
+    #[inline]
+    pub fn record_success(&self, target: Address) {
+        if !self.has_tracked.load(Ordering::Acquire) {
+            return;
+        }
+        let mut entries = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, count)) = entries.iter_mut().find(|(addr, _)| *addr == target)
+            && *count < CONTENDED_CONFLICT_THRESHOLD
+        {
+            *count = 0;
+        }
+    }
+
     /// Records one replay conflict against `target` and returns whether `target` is now
     /// marked contended for the remainder of the block.
     pub fn record_conflict(&self, target: Address) -> bool {
@@ -755,6 +777,7 @@ impl ContendedTargetTracker {
             .entries
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.has_tracked.store(true, Ordering::Release);
         if let Some((_, count)) = entries.iter_mut().find(|(addr, _)| *addr == target) {
             *count = count.saturating_add(1);
             if *count >= CONTENDED_CONFLICT_THRESHOLD {
@@ -1283,12 +1306,33 @@ mod tests {
         let hot = Address::repeat_byte(0x7a);
         let cold = Address::repeat_byte(0x8b);
         assert!(!tracker.is_contended(hot));
-        assert!(!tracker.record_conflict(hot));
-        assert!(!tracker.record_conflict(hot));
-        assert!(!tracker.is_contended(hot));
+        for _ in 0..CONTENDED_CONFLICT_THRESHOLD - 1 {
+            assert!(!tracker.record_conflict(hot));
+            assert!(!tracker.is_contended(hot));
+        }
         assert!(tracker.record_conflict(hot));
         assert!(tracker.is_contended(hot));
         assert!(!tracker.is_contended(cold));
+    }
+
+    #[test]
+    fn contended_target_tracker_resets_streak_on_success() {
+        let tracker = ContendedTargetTracker::new();
+        let shared_router = Address::repeat_byte(0x9c);
+        for _ in 0..10 {
+            assert!(!tracker.record_conflict(shared_router));
+            assert!(!tracker.record_conflict(shared_router));
+            tracker.record_success(shared_router);
+            assert!(!tracker.is_contended(shared_router));
+        }
+        for _ in 0..CONTENDED_CONFLICT_THRESHOLD - 1 {
+            assert!(!tracker.record_conflict(shared_router));
+        }
+        assert!(tracker.record_conflict(shared_router));
+        assert!(tracker.is_contended(shared_router));
+        // Once tripped for the block, a stray success does not untrip it.
+        tracker.record_success(shared_router);
+        assert!(tracker.is_contended(shared_router));
     }
 
     #[test]
@@ -1298,8 +1342,9 @@ mod tests {
             assert!(!tracker.record_conflict(Address::with_last_byte(i as u8 + 1)));
         }
         let hot = Address::repeat_byte(0xee);
-        assert!(!tracker.record_conflict(hot));
-        assert!(!tracker.record_conflict(hot));
+        for _ in 0..CONTENDED_CONFLICT_THRESHOLD - 1 {
+            assert!(!tracker.record_conflict(hot));
+        }
         assert!(tracker.record_conflict(hot));
         assert!(tracker.is_contended(hot));
     }
