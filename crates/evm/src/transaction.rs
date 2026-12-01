@@ -288,19 +288,35 @@ impl From<Recovered<TempoTxEnvelope>> for TempoEvmTx {
     }
 }
 
-/// Cached EVM2 transaction plus the identity of the signed transaction it came from.
-/// Shared one-shot slot carrying a speculatively computed [`crate::StorageActionReplay`].
-#[derive(Clone, Debug, Default)]
-struct ParallelReplaySlot(Arc<std::sync::Mutex<Option<crate::StorageActionReplay>>>);
+#[cfg(feature = "engine")]
+/// Handle to a single transaction slot in an asynchronous block-level speculative replay pool.
+#[derive(Clone)]
+pub(crate) struct ParallelReplayHandle {
+    pub(crate) ctx: Arc<crate::engine::AsyncParallelVerify>,
+    pub(crate) guard: Arc<crate::engine::ParallelVerifyStopGuard>,
+    pub(crate) index: usize,
+}
 
-impl PartialEq for ParallelReplaySlot {
+#[cfg(feature = "engine")]
+impl core::fmt::Debug for ParallelReplayHandle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ParallelReplayHandle")
+            .field("index", &self.index)
+            .finish()
+    }
+}
+
+#[cfg(feature = "engine")]
+impl PartialEq for ParallelReplayHandle {
     fn eq(&self, _other: &Self) -> bool {
         true
     }
 }
 
-impl Eq for ParallelReplaySlot {}
+#[cfg(feature = "engine")]
+impl Eq for ParallelReplayHandle {}
 
+/// Cached EVM2 transaction plus the identity of the signed transaction it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TempoTxEnv {
     evm_tx: TempoEvmTx,
@@ -308,7 +324,8 @@ pub struct TempoTxEnv {
     tx_hash: B256,
     unique_tx_identifier: B256,
     fee_payer_override: Option<Address>,
-    parallel_replay: Option<ParallelReplaySlot>,
+    #[cfg(feature = "engine")]
+    parallel_replay: Option<ParallelReplayHandle>,
 }
 
 impl TempoTxEnv {
@@ -354,6 +371,8 @@ impl TempoTxEnv {
                     tx_hash: *envelope.tx_hash(),
                     unique_tx_identifier: envelope.unique_tx_identifier(signer),
                     fee_payer_override: None,
+                    #[cfg(feature = "engine")]
+                    #[cfg(feature = "engine")]
                     parallel_replay: None,
                 });
             }
@@ -456,18 +475,16 @@ impl TempoTxEnv {
         }
     }
 
-    /// Attaches a speculatively executed [`crate::StorageActionReplay`] for validator commit.
-    pub fn set_parallel_replay(&mut self, replay: crate::StorageActionReplay) {
-        self.parallel_replay = Some(ParallelReplaySlot(Arc::new(std::sync::Mutex::new(Some(
-            replay,
-        )))));
+    #[cfg(feature = "engine")]
+    /// Attaches a handle to the asynchronous speculative replay slot for this transaction.
+    pub(crate) fn set_parallel_replay_handle(&mut self, handle: ParallelReplayHandle) {
+        self.parallel_replay = Some(handle);
     }
 
-    /// Takes the attached speculative [`crate::StorageActionReplay`], if any.
-    pub fn take_parallel_replay(&mut self) -> Option<crate::StorageActionReplay> {
-        self.parallel_replay
-            .take()
-            .and_then(|slot| slot.0.lock().ok().and_then(|mut guard| guard.take()))
+    #[cfg(feature = "engine")]
+    /// Takes the asynchronous speculative replay handle for this transaction, if any.
+    pub(crate) fn take_parallel_replay_handle(&mut self) -> Option<ParallelReplayHandle> {
+        self.parallel_replay.take()
     }
 }
 
@@ -579,6 +596,7 @@ impl From<Recovered<TempoTxEnvelope>> for TempoTxEnv {
             tx_hash,
             unique_tx_identifier,
             fee_payer_override: None,
+            #[cfg(feature = "engine")]
             parallel_replay: None,
         }
     }
