@@ -162,6 +162,7 @@ on:
           - mpp
           - mix
           - public-mix
+          - public-mix-gas
           - dex
           - neobank-generic
           - agentic
