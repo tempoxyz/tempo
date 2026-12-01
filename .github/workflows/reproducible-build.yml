@@ -29,7 +29,7 @@ jobs:
     permissions:
       id-token: write
       contents: read
-    uses: tempoxyz/gh-actions/.github/workflows/reproducible-build.yml@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+    uses: tempoxyz/gh-actions/.github/workflows/reproducible-build.yml@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
     with:
       # `inputs.ref` is empty on push events (push has no inputs); checkout
       # falls back to github.sha, the pushed commit. On workflow_dispatch it's
