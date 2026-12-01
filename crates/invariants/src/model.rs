@@ -4,7 +4,8 @@ use alloy_primitives::{Address, Log};
 use invariants_core::Probe;
 
 use crate::{
-    Checked, Observe, Ran, StepChecked, TempoHardfork, Views, dex, fee_amm, storage::Diff, tip20,
+    Area, Checked, Observe, Ran, StepChecked, TempoHardfork, Views, dex, fee_amm, storage::Diff,
+    tip20,
 };
 
 /// What a runner checks: the accounts its state holds, and the step that led to it.
@@ -20,6 +21,8 @@ pub struct Scope<'a> {
     pub diff: Option<&'a Diff>,
     /// Whether to check the contract at an address.
     pub selected: &'a dyn Fn(&Address) -> bool,
+    /// Whether an area's checks apply.
+    pub runs: fn(Area) -> bool,
 }
 
 impl Scope<'_> {
@@ -50,11 +53,17 @@ pub trait Reader {
         M: Probe + Checked<TempoHardfork>;
 }
 
-/// Reads and checks every model the step could have changed.
+/// Reads and checks every model the step could have changed, of the areas that apply.
 pub fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
-    tip20::check(reader, scope);
-    fee_amm::check(reader, scope);
-    dex::check(reader, scope);
+    if (scope.runs)(Area::Tip20) {
+        tip20::check(reader, scope);
+    }
+    if (scope.runs)(Area::FeeAmm) {
+        fee_amm::check(reader, scope);
+    }
+    if (scope.runs)(Area::Dex) {
+        dex::check(reader, scope);
+    }
 }
 
 /// The addresses in the topics of `logs`, such as the holders a `Transfer` names.

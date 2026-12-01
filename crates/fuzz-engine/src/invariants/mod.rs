@@ -13,7 +13,6 @@ use std::{
     sync::{Arc, LazyLock},
 };
 use tempo_chainspec::hardfork::TempoHardfork;
-use tempo_contracts::precompiles::{STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS};
 use tempo_evm::TempoEvmEnv;
 use tempo_fuzz_types::{InvariantFailure, InvariantInfo, InvariantScope, TxReceiptOutput};
 use tempo_invariants::{
@@ -232,15 +231,6 @@ pub(crate) fn check<E: Engine>(
                 .as_ref()
                 .is_none_or(|effects| effects.net.contains(contract) || moved.contains(contract))
     };
-    // The fee AMM's and DEX's models apply only on a chain that runs them.
-    let runs = |contract: &Address| {
-        selected(contract)
-            && match *contract {
-                TIP_FEE_MANAGER_ADDRESS => E::runs(Area::FeeAmm),
-                STABLECOIN_DEX_ADDRESS => E::runs(Area::Dex),
-                _ => true,
-            }
-    };
     let missed = db.pre.missed();
     if let Some(effects) = &effects {
         view_cache.advance(effects.net);
@@ -288,7 +278,8 @@ pub(crate) fn check<E: Engine>(
                 holders: &all_holders,
                 beneficiary: env.block.beneficiary,
                 diff: diff.as_ref(),
-                selected: &runs,
+                selected: &selected,
+                runs: E::runs,
             },
         );
         if let Some(effects) = &effects

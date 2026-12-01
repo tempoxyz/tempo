@@ -215,10 +215,13 @@ fn t15_transfers_follow_the_portal_opt_in() {
     }
     // Zones run no fee AMM or DEX, so their invariants judge nothing.
     let counts = &outcome.invariant_counts;
-    let mut judged = counts.iter().filter(|(id, counts)| {
-        (id.contains("FEE-AMM") || id.contains("DEX")) && counts.evaluated > 0
-    });
-    assert!(judged.next().is_none(), "{counts:?}");
+    for area in [Area::FeeAmm, Area::Dex] {
+        let mut ids = area.checks().into_iter().map(|check| check.id());
+        assert!(
+            ids.all(|id| counts.get(id).is_none_or(|counts| counts.evaluated == 0)),
+            "{area:?}: {counts:?}"
+        );
+    }
 
     for (fork, enabled) in [(TempoHardfork::T14, true), (TempoHardfork::T15, false)] {
         let outcome = execute(fork, l1(enabled), vec![vec![transfer(0, RECIPIENT, 100)]]);

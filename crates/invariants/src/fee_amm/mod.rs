@@ -382,7 +382,7 @@ mod tests {
     use tempo_precompiles::storage::{StorageKey, slot_keys};
     use test_case::test_case;
 
-    use crate::{Checked, Observe, Ran, StepChecked, TempoHardfork, storage::Diff};
+    use crate::{Area, Checked, Observe, Ran, StepChecked, TempoHardfork, model, storage::Diff};
 
     type NoViews = FnViews<fn(&[Call]) -> Result<Vec<Option<Outcome>>, Infallible>>;
 
@@ -419,12 +419,14 @@ mod tests {
         Paused,
     }
 
-    #[test_case(None => 0)]
-    #[test_case(Some(Wrote::Nothing) => 0)]
-    #[test_case(Some(Wrote::Pool) => 1)]
-    #[test_case(Some(Wrote::Paused) => 2)]
+    #[test_case(None, true => 0)]
+    #[test_case(Some(Wrote::Nothing), true => 0)]
+    #[test_case(Some(Wrote::Pool), true => 1)]
+    #[test_case(Some(Wrote::Paused), true => 2)]
+    #[test_case(Some(Wrote::Paused), false => 0 ; "on a chain without a fee AMM")]
     fn exits_are_probed_for_the_pools_a_step_wrote_or_whose_tokens_it_paused(
         wrote: Option<Wrote>,
+        fee_amm: bool,
     ) -> usize {
         let manager = TipFeeManager::new();
         let keys = RefCell::default();
@@ -470,8 +472,13 @@ mod tests {
             beneficiary: Address::ZERO,
             diff: diff.as_ref(),
             selected: &|_| true,
+            runs: if fee_amm {
+                |area| area == Area::FeeAmm
+            } else {
+                |_| false
+            },
         };
-        check(&mut reader, &scope);
+        model::check(&mut reader, &scope);
         reader.0
     }
 }
