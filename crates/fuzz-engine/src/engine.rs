@@ -78,8 +78,7 @@ pub trait Engine {
     /// The chain `input` describes, or why it is not executable.
     fn chain(&self, input: &ChainSpecInput) -> Result<Chain<Self>, Rejection>;
 
-    /// Whether the chain runs `area`'s protocol contracts, so that its checks apply. Every area by
-    /// default.
+    /// Whether `area`'s checks apply to the chain, which runs its contracts. Every area by default.
     fn runs(_area: Area) -> bool {
         true
     }
