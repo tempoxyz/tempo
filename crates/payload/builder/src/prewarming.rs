@@ -1625,18 +1625,57 @@ mod tests {
 
     #[test]
     fn parallel_yield_on_pending_workers_returns_none_before_worker_finishes() {
-        use std::sync::{Barrier, OnceLock};
-        static STARTED: OnceLock<Barrier> = OnceLock::new();
-        static RELEASE: OnceLock<Barrier> = OnceLock::new();
-        static BLOCKED_ONCE: AtomicBool = AtomicBool::new(false);
+        use std::sync::{Condvar, OnceLock};
 
-        let started = STARTED.get_or_init(|| Barrier::new(2));
-        let release = RELEASE.get_or_init(|| Barrier::new(2));
+        struct Gate {
+            state: Mutex<(bool, bool)>, // (any_started, released)
+            cvar: Condvar,
+        }
+        impl Gate {
+            fn new() -> Self {
+                Self {
+                    state: Mutex::new((false, false)),
+                    cvar: Condvar::new(),
+                }
+            }
+            fn enter_and_wait(&self) {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.0 = true;
+                self.cvar.notify_all();
+                while !guard.1 {
+                    guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            fn wait_started(&self) {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                while !guard.0 {
+                    guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            fn release(&self) {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.1 = true;
+                self.cvar.notify_all();
+            }
+        }
+        struct ReleaseOnDrop(&'static Gate);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        static GATE: OnceLock<Gate> = OnceLock::new();
+        let gate = GATE.get_or_init(Gate::new);
+        {
+            let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = (false, false);
+        }
+        let _release_guard = ReleaseOnDrop(gate);
 
         let factory = tempo_evm::TempoEvmFactory::new_with_precompiles(|env, ext| {
-            if ext.actions.is_enabled() && !BLOCKED_ONCE.swap(true, Ordering::SeqCst) {
-                STARTED.get().expect("started barrier").wait();
-                RELEASE.get().expect("release barrier").wait();
+            if ext.actions.is_enabled() {
+                GATE.get().expect("gate initialized").enter_and_wait();
             }
             Box::new(tempo_precompiles::TempoPrecompiles::new(
                 env.spec,
@@ -1663,10 +1702,10 @@ mod tests {
             executor,
         };
 
-        started.wait();
+        gate.wait_started();
         assert!(prewarming.next().is_none());
 
-        release.wait();
+        gate.release();
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut received = None;
         while Instant::now() < deadline {
