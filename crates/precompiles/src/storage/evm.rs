@@ -12,7 +12,9 @@ use bitflags::bitflags;
 use evm2::{
     Evm, EvmFeatures, EvmTypes, ExecutionError, HostError, Version,
     bytecode::Bytecode,
-    evm::{AccountExtension, AccountInfo, SLoad, SStore, StateCheckpoint},
+    evm::{
+        AccountExtension, AccountInfo, SLoad, SStore, State, StateCheckpoint, StorageSlotHandle,
+    },
     interpreter::{GasTracker, Host, InstrStop, MessageExt, MessageKind, gas},
     version::{GasId, GasParams},
 };
@@ -167,22 +169,21 @@ where
         key: U256,
         skip_cold_load: bool,
     ) -> Result<SLoad, TempoPrecompileError> {
-        let mut account = self
-            .evm
-            .state_mut()
-            .account_with_skip(&address, skip_cold_load && self.spec.is_t15())?;
-        account.warm();
-        let storage = account.storage();
-        let (slot, is_cold) = if self.version.feature(EvmFeatures::EIP2929) {
-            storage.into_slot_with_skip_and_warm(key, skip_cold_load)?
-        } else {
-            (storage.into_slot_with_skip(key, skip_cold_load)?, false)
-        };
-        Ok(SLoad {
-            value: slot.current(),
-            is_cold,
-            _non_exhaustive: (),
-        })
+        with_storage_slot(
+            self.evm.state_mut(),
+            &self.version,
+            self.spec,
+            address,
+            key,
+            skip_cold_load,
+            |slot, is_cold| {
+                Ok(SLoad {
+                    value: slot.current(),
+                    is_cold,
+                    _non_exhaustive: (),
+                })
+            },
+        )
     }
 
     /// Performs a raw journaled SSTORE without metering gas or recording a storage action.
@@ -195,25 +196,24 @@ where
         skip_cold_load: bool,
     ) -> Result<SStore, TempoPrecompileError> {
         self.ensure_not_static()?;
-        let mut account = self
-            .evm
-            .state_mut()
-            .account_with_skip(&address, skip_cold_load && self.spec.is_t15())?;
-        account.warm();
-        let storage = account.storage();
-        let (mut slot, is_cold) = if self.version.feature(EvmFeatures::EIP2929) {
-            storage.into_slot_with_skip_and_warm(key, skip_cold_load)?
-        } else {
-            (storage.into_slot_with_skip(key, skip_cold_load)?, false)
-        };
-        let (original_value, present_value) = slot.write(value);
-        Ok(SStore {
-            original_value,
-            present_value,
-            new_value: value,
-            is_cold,
-            _non_exhaustive: (),
-        })
+        with_storage_slot(
+            self.evm.state_mut(),
+            &self.version,
+            self.spec,
+            address,
+            key,
+            skip_cold_load,
+            |mut slot, is_cold| {
+                let (original_value, present_value) = slot.write(value);
+                Ok(SStore {
+                    original_value,
+                    present_value,
+                    new_value: value,
+                    is_cold,
+                    _non_exhaustive: (),
+                })
+            },
+        )
     }
 
     /// Performs a metered precompile SLOAD, optionally recording the storage action.
@@ -224,18 +224,9 @@ where
         key: U256,
         record: bool,
     ) -> Result<U256, TempoPrecompileError> {
-        let additional_cost = self
-            .version
-            .gas_params
-            .get(GasId::ColdStorageAdditionalCost);
-
-        // T4+: pre-charge static gas to avoid cheap useless work.
-        let skip_cold_load = if self.spec.is_t4() {
-            self.deduct_gas(self.version.gas_params.get(GasId::WarmStorageReadCost))?;
-            self.gas_tracker.remaining() < additional_cost
-        } else {
-            false
-        };
+        let skip_cold_load = self
+            .gas_tracker
+            .charge_sload_before_load(&self.version.gas_params, self.spec)?;
 
         let result = self.sload_journal(address, key, skip_cold_load)?;
         if record {
@@ -243,14 +234,11 @@ where
                 .record(StorageAction::Sload(address, key, result.value));
         }
 
-        if !self.spec.is_t4() {
-            self.deduct_gas(self.version.gas_params.get(GasId::WarmStorageReadCost))?;
-        }
-
-        // dynamic gas
-        if result.is_cold || self.cold_pricing {
-            self.deduct_gas(additional_cost)?;
-        }
+        self.gas_tracker.charge_sload_after_load(
+            &self.version.gas_params,
+            self.spec,
+            result.is_cold || self.cold_pricing,
+        )?;
 
         Ok(result.value)
     }
@@ -264,28 +252,93 @@ where
         value: U256,
         action: impl FnOnce(&SStore) -> StorageAction,
     ) -> Result<(), TempoPrecompileError> {
-        // T12+: EIP-2200 sentry. SSTORE fails if the frame only has the call stipend remaining.
-        if self.spec.is_t12()
-            && self.gas_tracker.remaining() <= self.gas_params().get(GasId::CallStipend)
-        {
-            return Err(TempoPrecompileError::OutOfGas);
-        }
-
-        // T4+: pre-charge static gas before loading storage to avoid cheap useless work.
-        let skip_cold_load = if self.spec.is_t4() {
-            self.deduct_gas(self.version.gas_params.get(GasId::SstoreStatic))?;
-            self.gas_tracker.remaining()
-                < self
-                    .version
-                    .gas_params
-                    .get(GasId::ColdStorageAdditionalCost)
-        } else {
-            false
-        };
+        let skip_cold_load = self
+            .gas_tracker
+            .charge_sstore_before_load(&self.version.gas_params, self.spec)?;
 
         let result = self.sstore_journal(address, key, value, skip_cold_load)?;
         self.actions.record(action(&result));
 
+        self.charge_sstore_after_write(address, key, &result)
+    }
+
+    /// Performs a metered precompile read-modify-write of one slot, writing the value `apply`
+    /// computes from the current one, with a single account and slot lookup.
+    ///
+    /// Charges gas, fails, records storage actions and runs TIP-1060 accounting at the same points
+    /// as an unrecorded [`Self::sload_inner`] followed by [`Self::sstore_inner`]. `delta_action`
+    /// builds the action recorded for a write that keeps the slot on the same side of zero.
+    #[inline]
+    fn sdelta_inner(
+        &mut self,
+        address: Address,
+        key: U256,
+        apply: impl FnOnce(U256) -> Result<U256, TempoPrecompileError>,
+        delta_action: impl FnOnce(U256) -> StorageAction,
+    ) -> Result<(), TempoPrecompileError> {
+        self.ensure_not_static()?;
+
+        let skip_cold_load = self
+            .gas_tracker
+            .charge_sload_before_load(&self.version.gas_params, self.spec)?;
+
+        let (result, action) = with_storage_slot(
+            self.evm.state_mut(),
+            &self.version,
+            self.spec,
+            address,
+            key,
+            skip_cold_load,
+            |mut slot, is_cold| {
+                let current = slot.current();
+                self.gas_tracker.charge_sload_after_load(
+                    &self.version.gas_params,
+                    self.spec,
+                    is_cold || self.cold_pricing,
+                )?;
+                let value = apply(current)?;
+
+                // A write that crosses zero is not recorded as `delta_action`, because it requires
+                // special TIP-1060 gas credits accounting.
+                let action = if current.is_zero() != value.is_zero() {
+                    self.actions
+                        .record(StorageAction::Sload(address, key, current));
+                    StorageAction::Sstore(address, key, current, value)
+                } else {
+                    delta_action(current)
+                };
+
+                // The slot is already loaded and warm (every Tempo hardfork enables EIP-2929), so
+                // no cold load is left to skip.
+                self.gas_tracker
+                    .charge_sstore_before_load(&self.version.gas_params, self.spec)?;
+                let (original_value, present_value) = slot.write(value);
+                Ok((
+                    SStore {
+                        original_value,
+                        present_value,
+                        new_value: value,
+                        is_cold: false,
+                        _non_exhaustive: (),
+                    },
+                    action,
+                ))
+            },
+        )?;
+        self.actions.record(action);
+
+        self.charge_sstore_after_write(address, key, &result)
+    }
+
+    /// Charges the SSTORE gas due after the slot is written and runs TIP-1060 storage-credit
+    /// accounting for the write.
+    #[inline]
+    fn charge_sstore_after_write(
+        &mut self,
+        address: Address,
+        key: U256,
+        result: &SStore,
+    ) -> Result<(), TempoPrecompileError> {
         if !self.spec.is_t4() {
             self.deduct_gas(self.version.gas_params.get(GasId::SstoreStatic))?;
         }
@@ -293,18 +346,18 @@ where
         // TIP-1060 (T7+): run the storage credits policy so precompile-driven storage
         // writes honor the same accounting as the opcode-level SSTORE hook.
         if self.tip1060_storage_credits_enabled {
-            sstore_storage_credits(self, address, Some(key), &result)?
+            sstore_storage_credits(self, address, Some(key), result)?
         }
 
         // dynamic gas
-        self.deduct_gas(self.version.gas_params.sstore_dynamic_gas(true, &result))?;
+        self.deduct_gas(self.version.gas_params.sstore_dynamic_gas(true, result))?;
 
         // Track state gas (cold SSTORE zero->non-zero only)
-        self.deduct_state_gas(self.version.gas_params.sstore_state_gas(&result))?;
+        self.deduct_state_gas(self.version.gas_params.sstore_state_gas(result))?;
 
         // Native precompile storage did not surface SSTORE refunds before TIP-1016.
         if self.spec.is_t4() {
-            self.refund_gas(self.version.gas_params.sstore_refund(true, &result));
+            self.refund_gas(self.version.gas_params.sstore_refund(true, result));
         }
 
         Ok(())
@@ -521,24 +574,16 @@ where
         key: U256,
         delta: U256,
     ) -> Result<(), TempoPrecompileError> {
-        self.ensure_not_static()?;
-
-        let current = self.sload_inner(address, key, false)?;
-        let value = current
-            .checked_add(delta)
-            .ok_or_else(TempoPrecompileError::under_overflow)?;
-
-        // If the value goes from zero to non-zero, do not record it as `Sinc`,
-        // because it requires special TIP-1060 gas credits accounting.
-        let sstore_action = if current.is_zero() && !value.is_zero() {
-            self.actions
-                .record(StorageAction::Sload(address, key, current));
-            StorageAction::Sstore(address, key, current, value)
-        } else {
-            StorageAction::Sinc(address, key, current, delta)
-        };
-
-        self.sstore_inner(address, key, value, |_| sstore_action)
+        self.sdelta_inner(
+            address,
+            key,
+            |current| {
+                current
+                    .checked_add(delta)
+                    .ok_or_else(TempoPrecompileError::under_overflow)
+            },
+            |current| StorageAction::Sinc(address, key, current, delta),
+        )
     }
 
     #[inline]
@@ -548,24 +593,16 @@ where
         key: U256,
         delta: U256,
     ) -> Result<(), TempoPrecompileError> {
-        self.ensure_not_static()?;
-
-        let current = self.sload_inner(address, key, false)?;
-        let value = current
-            .checked_sub(delta)
-            .ok_or_else(|| TempoPrecompileError::storage_delta_underflow(current))?;
-
-        // If the value goes from non-zero to zero, do not record it as `Sdec`,
-        // because it requires special TIP-1060 gas credits accounting.
-        let sstore_action = if !current.is_zero() && value.is_zero() {
-            self.actions
-                .record(StorageAction::Sload(address, key, current));
-            StorageAction::Sstore(address, key, current, value)
-        } else {
-            StorageAction::Sdec(address, key, current, delta)
-        };
-
-        self.sstore_inner(address, key, value, |_| sstore_action)
+        self.sdelta_inner(
+            address,
+            key,
+            |current| {
+                current
+                    .checked_sub(delta)
+                    .ok_or_else(|| TempoPrecompileError::storage_delta_underflow(current))
+            },
+            |current| StorageAction::Sdec(address, key, current, delta),
+        )
     }
 
     #[inline]
@@ -985,6 +1022,65 @@ impl GasTrackerStorage<'_> {
                 .map_err(|_| TempoPrecompileError::OutOfGas)
         }
     }
+
+    /// Charges the precompile SLOAD gas due before the slot is loaded: from T4 on, the warm read
+    /// cost, to avoid cheap useless work.
+    ///
+    /// Returns whether the gas left can't pay for a cold access, so a cold load must be skipped.
+    #[inline]
+    fn charge_sload_before_load(
+        &mut self,
+        gas_params: &GasParams,
+        spec: TempoHardfork,
+    ) -> Result<bool, TempoPrecompileError> {
+        if !spec.is_t4() {
+            return Ok(false);
+        }
+        self.deduct_gas(gas_params.get(GasId::WarmStorageReadCost))?;
+        Ok(self.remaining() < gas_params.get(GasId::ColdStorageAdditionalCost))
+    }
+
+    /// Charges the precompile SLOAD gas due after the slot is loaded: before T4, the warm read
+    /// cost, then the cold access cost when `charge_cold` is set.
+    #[inline]
+    fn charge_sload_after_load(
+        &mut self,
+        gas_params: &GasParams,
+        spec: TempoHardfork,
+        charge_cold: bool,
+    ) -> Result<(), TempoPrecompileError> {
+        if !spec.is_t4() {
+            self.deduct_gas(gas_params.get(GasId::WarmStorageReadCost))?;
+        }
+
+        // dynamic gas
+        if charge_cold {
+            self.deduct_gas(gas_params.get(GasId::ColdStorageAdditionalCost))?;
+        }
+        Ok(())
+    }
+
+    /// Charges the precompile SSTORE gas due before the slot is loaded: from T12 on, the EIP-2200
+    /// sentry, and from T4 on, the static cost, to avoid cheap useless work.
+    ///
+    /// Returns whether the gas left can't pay for a cold access, so a cold load must be skipped.
+    #[inline]
+    fn charge_sstore_before_load(
+        &mut self,
+        gas_params: &GasParams,
+        spec: TempoHardfork,
+    ) -> Result<bool, TempoPrecompileError> {
+        // T12+: EIP-2200 sentry. SSTORE fails if the frame only has the call stipend remaining.
+        if spec.is_t12() && self.remaining() <= gas_params.get(GasId::CallStipend) {
+            return Err(TempoPrecompileError::OutOfGas);
+        }
+
+        if !spec.is_t4() {
+            return Ok(false);
+        }
+        self.deduct_gas(gas_params.get(GasId::SstoreStatic))?;
+        Ok(self.remaining() < gas_params.get(GasId::ColdStorageAdditionalCost))
+    }
 }
 
 impl Deref for GasTrackerStorage<'_> {
@@ -1009,6 +1105,31 @@ impl DerefMut for GasTrackerStorage<'_> {
     }
 }
 
+/// Loads `key` of `address`'s storage and runs `f` on its slot handle with whether the slot was
+/// cold, warming the account and, with EIP-2929, the slot.
+///
+/// With `skip_cold_load`, a cold slot, and from T15 on a cold account, fails without being loaded.
+#[inline(always)]
+fn with_storage_slot<R>(
+    state: &mut State<'_>,
+    version: &Version,
+    spec: TempoHardfork,
+    address: Address,
+    key: U256,
+    skip_cold_load: bool,
+    f: impl FnOnce(StorageSlotHandle<'_, '_>, bool) -> Result<R, TempoPrecompileError>,
+) -> Result<R, TempoPrecompileError> {
+    let mut account = state.account_with_skip(&address, skip_cold_load && spec.is_t15())?;
+    account.warm();
+    let storage = account.storage();
+    let (slot, is_cold) = if version.feature(EvmFeatures::EIP2929) {
+        storage.into_slot_with_skip_and_warm(key, skip_cold_load)?
+    } else {
+        (storage.into_slot_with_skip(key, skip_cold_load)?, false)
+    };
+    f(slot, is_cold)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1018,7 +1139,7 @@ mod tests {
         STORAGE_CREDITS_ADDRESS,
         error::TempoPrecompileError,
         storage::{CallOutcome, PrecompileStorageProvider, StorageActions, actions::StorageAction},
-        storage_credits::{NonCreditableSlots, StorageCredits},
+        storage_credits::{CreditMode, NonCreditableSlots, StorageCredits, TransientState},
     };
     use alloy::primitives::{
         Address, B256, Bytes, KECCAK256_EMPTY, LogData, U256, bytes, keccak256,
@@ -1028,7 +1149,7 @@ mod tests {
     use evm2::{
         BaseEvmConfigSelector, Evm, EvmTypesHost, ExecutionConfig, SpecId, Version,
         bytecode::Bytecode,
-        evm::{AccountInfo, InMemoryDB, precompile::NoPrecompiles},
+        evm::{AccountInfo, InMemoryDB, State, precompile::NoPrecompiles},
         interpreter::GasTracker,
         registry::TxRegistry,
         utils::b256_to_word,
@@ -1040,6 +1161,7 @@ mod tests {
     };
     use tempo_chainspec::hardfork::TempoHardfork;
     use tempo_primitives::{TempoBlockEnv, TempoBlockExt, TempoEvmKind};
+    use test_case::test_case;
 
     /// The precompile whose call frame the nested-call tests run in.
     const CALLING_PRECOMPILE: Address = Address::repeat_byte(0x7e);
@@ -2310,5 +2432,410 @@ mod tests {
         assert_eq!(outcome, CallOutcome::Success(Bytes::new()));
         assert_eq!(actions.take_replay(), None);
         Ok(())
+    }
+
+    /// The account whose slot the differential sinc/sdec tests update.
+    const RMW_OWNER: Address = Address::repeat_byte(0x55);
+    /// The slot the differential sinc/sdec tests update.
+    const RMW_KEY: U256 = U256::from_limbs([7, 0, 0, 0]);
+    /// Gas above the last charge that can still fail a call: the T12+ EIP-2200 sentry fails with up
+    /// to the call stipend left.
+    const RMW_GAS_MARGIN: u64 = 2_400;
+    /// Every gas limit up to this one is run on the latest hardfork, which has every cold-load skip,
+    /// to cover each charge made before the write without relying on the bisection.
+    const RMW_EXHAUSTIVE_GAS: u64 = 5_000;
+
+    /// How warm the account and slot are before a differential sinc/sdec call.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RmwWarmth {
+        /// Neither the account nor the slot is loaded.
+        Unloaded,
+        /// Both are loaded and cold, as after a reverted access.
+        LoadedCold,
+        /// The account is warm and the slot is loaded and cold.
+        AccountWarm,
+        /// Both are warm.
+        Warm,
+    }
+
+    /// The state a differential sinc/sdec call starts from.
+    #[derive(Clone, Copy, Debug)]
+    struct RmwSetup {
+        spec: TempoHardfork,
+        tip1016: bool,
+        reservoir: u64,
+        warmth: RmwWarmth,
+        cold_pricing: bool,
+        /// The owner's persistent storage credits.
+        credits: u64,
+        /// The owner's transaction-local storage credit state.
+        credit_state: TransientState,
+    }
+
+    /// Everything a sinc/sdec call can affect.
+    #[derive(Clone, Debug, PartialEq)]
+    struct RmwOutcome {
+        result: Result<(), TempoPrecompileError>,
+        gas_spent: u64,
+        gas_used: u64,
+        gas_refunded: i64,
+        state_gas_used: i64,
+        state_gas_spilled: u64,
+        reservoir: u64,
+        actions: Option<Vec<StorageAction>>,
+        /// The journal entries the call added, sorted: the fused call journals the account
+        /// warming when its account handle drops, after the slot write, and rollback does not
+        /// depend on the order of entries for different targets.
+        journal: Vec<String>,
+        state: Vec<LoadedAccount>,
+        transient_credit_state: U256,
+        /// The state after rolling the call back.
+        reverted_state: Vec<LoadedAccount>,
+    }
+
+    /// A loaded account's address and warmth, with each loaded slot's key, current value,
+    /// original value and warmth.
+    type LoadedAccount = (Address, bool, Vec<(U256, U256, U256, bool)>);
+
+    /// [`PrecompileStorageProvider::sinc`] as an unrecorded
+    /// [`EvmPrecompileStorageProvider::sload_inner`] followed by
+    /// [`EvmPrecompileStorageProvider::sstore_inner`], which the fused read-modify-write must match.
+    fn reference_sinc(
+        provider: &mut EvmPrecompileStorageProvider<'_, '_, '_, TestTypes>,
+        address: Address,
+        key: U256,
+        delta: U256,
+    ) -> Result<(), TempoPrecompileError> {
+        provider.ensure_not_static()?;
+
+        let current = provider.sload_inner(address, key, false)?;
+        let value = current
+            .checked_add(delta)
+            .ok_or_else(TempoPrecompileError::under_overflow)?;
+
+        let sstore_action = if current.is_zero() && !value.is_zero() {
+            provider
+                .actions
+                .record(StorageAction::Sload(address, key, current));
+            StorageAction::Sstore(address, key, current, value)
+        } else {
+            StorageAction::Sinc(address, key, current, delta)
+        };
+
+        provider.sstore_inner(address, key, value, |_| sstore_action)
+    }
+
+    /// [`PrecompileStorageProvider::sdec`] as an unrecorded
+    /// [`EvmPrecompileStorageProvider::sload_inner`] followed by
+    /// [`EvmPrecompileStorageProvider::sstore_inner`], which the fused read-modify-write must match.
+    fn reference_sdec(
+        provider: &mut EvmPrecompileStorageProvider<'_, '_, '_, TestTypes>,
+        address: Address,
+        key: U256,
+        delta: U256,
+    ) -> Result<(), TempoPrecompileError> {
+        provider.ensure_not_static()?;
+
+        let current = provider.sload_inner(address, key, false)?;
+        let value = current
+            .checked_sub(delta)
+            .ok_or_else(|| TempoPrecompileError::storage_delta_underflow(current))?;
+
+        let sstore_action = if !current.is_zero() && value.is_zero() {
+            provider
+                .actions
+                .record(StorageAction::Sload(address, key, current));
+            StorageAction::Sstore(address, key, current, value)
+        } else {
+            StorageAction::Sdec(address, key, current, delta)
+        };
+
+        provider.sstore_inner(address, key, value, |_| sstore_action)
+    }
+
+    /// Returns every loaded account and slot, sorted, without loading or journaling anything.
+    fn loaded_state(state: &mut State<'_>) -> Vec<LoadedAccount> {
+        let mut loaded: Vec<(Address, Vec<U256>)> = state
+            .loaded_accounts()
+            .map(|(address, keys)| (*address, keys.copied().collect()))
+            .collect();
+        loaded.sort();
+        loaded
+            .into_iter()
+            .map(|(address, mut keys)| {
+                keys.sort();
+                let account_warm = state.account(&address).unwrap().is_warm();
+                let slots = keys
+                    .into_iter()
+                    .map(|key| {
+                        let slot = state.storage_slot(&address, key).unwrap();
+                        (key, slot.current(), slot.original(), slot.is_warm())
+                    })
+                    .collect();
+                (address, account_warm, slots)
+            })
+            .collect()
+    }
+
+    /// Runs one sinc (`increment`) or sdec of [`RMW_KEY`] from `original`, set to `present` earlier
+    /// in the transaction, through the fused provider method or the reference.
+    fn run_rmw(
+        setup: &RmwSetup,
+        increment: bool,
+        original: U256,
+        present: U256,
+        delta: U256,
+        gas_limit: u64,
+        fused: bool,
+    ) -> RmwOutcome {
+        let credit_slot = StorageCredits::slot(RMW_OWNER);
+        let mut database = InMemoryDB::default();
+        database.insert_account_info(&RMW_OWNER, Default::default());
+        database.insert_account_storage(&RMW_OWNER, &RMW_KEY, &original);
+        database.insert_account_info(&STORAGE_CREDITS_ADDRESS, Default::default());
+        database.insert_account_storage(
+            &STORAGE_CREDITS_ADDRESS,
+            &credit_slot,
+            &U256::from(setup.credits),
+        );
+        let mut evm = TestEvm::with_database(setup.spec, setup.tip1016, database);
+
+        {
+            let mut provider = evm.provider_max_gas();
+            if present != original {
+                provider.sstore(RMW_OWNER, RMW_KEY, present).unwrap();
+            }
+            if setup.warmth != RmwWarmth::Unloaded {
+                provider.sload(RMW_OWNER, RMW_KEY).unwrap();
+            }
+            crate::storage_credits::StorageCreditsBackend::tstore(
+                &mut provider,
+                STORAGE_CREDITS_ADDRESS,
+                credit_slot,
+                setup.credit_state.into(),
+            )
+            .unwrap();
+        }
+        let state = evm.evm.state_mut();
+        let (account_warm, slot_warm) = match setup.warmth {
+            RmwWarmth::Unloaded | RmwWarmth::LoadedCold => (false, false),
+            RmwWarmth::AccountWarm => (true, false),
+            RmwWarmth::Warm => (true, true),
+        };
+        state.set_account_warm(&RMW_OWNER, account_warm);
+        state.set_storage_warm(&RMW_OWNER, RMW_KEY, slot_warm);
+        let checkpoint = state.checkpoint();
+
+        let mut provider = evm
+            .provider_with_gas_limit(gas_limit, setup.reservoir)
+            .with_actions(StorageActions::enabled());
+        provider.set_cold_pricing(setup.cold_pricing);
+        let result = match (increment, fused) {
+            (true, true) => provider.sinc(RMW_OWNER, RMW_KEY, delta),
+            (true, false) => reference_sinc(&mut provider, RMW_OWNER, RMW_KEY, delta),
+            (false, true) => provider.sdec(RMW_OWNER, RMW_KEY, delta),
+            (false, false) => reference_sdec(&mut provider, RMW_OWNER, RMW_KEY, delta),
+        };
+        let gas_spent = provider.gas_limit() - provider.gas_tracker.remaining();
+        let (gas_used, gas_refunded, state_gas_used, state_gas_spilled, reservoir) = (
+            provider.gas_used(),
+            provider.gas_refunded(),
+            provider.state_gas_used(),
+            provider.state_gas_spilled(),
+            provider.reservoir(),
+        );
+        let actions = provider.take_actions();
+        drop(provider);
+
+        let state = evm.evm.state_mut();
+        let mut journal: Vec<String> = state.journal()[checkpoint.journal_len()..]
+            .iter()
+            .map(|entry| format!("{entry:?}"))
+            .collect();
+        journal.sort();
+        let loaded = loaded_state(state);
+        let transient_credit_state = state.tload(&STORAGE_CREDITS_ADDRESS, &credit_slot);
+        state.rollback(checkpoint, evm.version.features);
+
+        RmwOutcome {
+            result,
+            gas_spent,
+            gas_used,
+            gas_refunded,
+            state_gas_used,
+            state_gas_spilled,
+            reservoir,
+            actions,
+            journal,
+            state: loaded,
+            transient_credit_state,
+            reverted_state: loaded_state(evm.evm.state_mut()),
+        }
+    }
+
+    /// Appends the first gas limit and outcome of every change in `run`'s outcome over
+    /// `(lo, hi]`, given its outcomes at both ends.
+    ///
+    /// A call's charges and checks come in an order the gas limit doesn't change, and a higher
+    /// limit only gets further, so an outcome that is the same at both ends is the same between.
+    fn rmw_outcome_changes(
+        run: &impl Fn(u64) -> RmwOutcome,
+        (lo, lo_outcome): (u64, &RmwOutcome),
+        (hi, hi_outcome): (u64, &RmwOutcome),
+        changes: &mut Vec<(u64, RmwOutcome)>,
+    ) {
+        if lo_outcome == hi_outcome {
+            return;
+        }
+        if hi == lo + 1 {
+            changes.push((hi, hi_outcome.clone()));
+            return;
+        }
+        let mid = lo + (hi - lo) / 2;
+        let mid_outcome = run(mid);
+        rmw_outcome_changes(run, (lo, lo_outcome), (mid, &mid_outcome), changes);
+        rmw_outcome_changes(run, (mid, &mid_outcome), (hi, hi_outcome), changes);
+    }
+
+    /// Asserts that the fused sinc/sdec matches the reference at every gas limit, for every
+    /// hardfork, warmth, TIP-1016 reservoir, cold pricing and TIP-1060 credit state.
+    #[test_case(true, U256::ZERO, U256::ZERO, U256::from(5))]
+    #[test_case(true, U256::from(5), U256::ZERO, U256::from(5))]
+    #[test_case(false, U256::from(5), U256::from(5), U256::from(5))]
+    #[test_case(false, U256::ZERO, U256::from(5), U256::from(5))]
+    #[test_case(true, U256::from(5), U256::from(5), U256::from(3))]
+    #[test_case(false, U256::from(5), U256::from(5), U256::from(2))]
+    #[test_case(true, U256::from(5), U256::from(7), U256::from(3))]
+    #[test_case(false, U256::from(5), U256::from(7), U256::from(2))]
+    #[test_case(true, U256::MAX, U256::MAX, U256::ONE)]
+    #[test_case(true, U256::from(5), U256::MAX, U256::ONE)]
+    #[test_case(false, U256::from(5), U256::from(5), U256::from(6))]
+    #[test_case(false, U256::ZERO, U256::ZERO, U256::ONE)]
+    #[test_case(true, U256::ZERO, U256::ZERO, U256::ZERO)]
+    #[test_case(false, U256::from(5), U256::from(5), U256::ZERO)]
+    fn test_fused_sinc_sdec_matches_sload_then_sstore(
+        increment: bool,
+        original: U256,
+        present: U256,
+        delta: U256,
+    ) {
+        let warmths = [
+            RmwWarmth::Unloaded,
+            RmwWarmth::LoadedCold,
+            RmwWarmth::AccountWarm,
+            RmwWarmth::Warm,
+        ];
+        let default_credit_state = TransientState::default();
+        for &spec in TempoHardfork::VARIANTS {
+            let credit_states: &[(u64, TransientState)] = if spec.is_t7() {
+                &[
+                    (0, default_credit_state),
+                    (
+                        2,
+                        TransientState {
+                            mode: CreditMode::Direct,
+                            budget: 1,
+                            pending_refunds: 0,
+                        },
+                    ),
+                    (
+                        2,
+                        TransientState {
+                            mode: CreditMode::Preserve,
+                            budget: 0,
+                            pending_refunds: 0,
+                        },
+                    ),
+                ]
+            } else {
+                &[(0, default_credit_state)]
+            };
+            for warmth in warmths {
+                // A slot written earlier in the transaction is loaded.
+                if present != original && warmth == RmwWarmth::Unloaded {
+                    continue;
+                }
+                // TIP-1016 has no gas schedule combined with TIP-1060 (T7) yet.
+                let tip1016_reservoirs: &[(bool, u64)] = if spec.is_t7() {
+                    &[(false, 0)]
+                } else {
+                    &[(false, 0), (true, 0), (true, 1_000_000)]
+                };
+                for &(tip1016, reservoir) in tip1016_reservoirs {
+                    for cold_pricing in [false, true] {
+                        for &(credits, credit_state) in credit_states {
+                            let setup = RmwSetup {
+                                spec,
+                                tip1016,
+                                reservoir,
+                                warmth,
+                                cold_pricing,
+                                credits,
+                                credit_state,
+                            };
+                            let fused = |gas_limit| {
+                                run_rmw(
+                                    &setup, increment, original, present, delta, gas_limit, true,
+                                )
+                            };
+                            let reference = |gas_limit| {
+                                run_rmw(
+                                    &setup, increment, original, present, delta, gas_limit, false,
+                                )
+                            };
+
+                            let unlimited = reference(u64::MAX);
+                            assert_eq!(fused(u64::MAX), unlimited, "{setup:?}");
+                            let hi = unlimited.gas_spent + RMW_GAS_MARGIN;
+                            let (lo_fused, lo_reference) = (fused(0), reference(0));
+                            assert_eq!(lo_fused, lo_reference, "{setup:?}");
+                            let (hi_fused, hi_reference) = (fused(hi), reference(hi));
+                            assert_eq!(hi_fused, hi_reference, "{setup:?}");
+
+                            let mut fused_changes = Vec::new();
+                            rmw_outcome_changes(
+                                &fused,
+                                (0, &lo_fused),
+                                (hi, &hi_fused),
+                                &mut fused_changes,
+                            );
+                            let mut reference_changes = Vec::new();
+                            rmw_outcome_changes(
+                                &reference,
+                                (0, &lo_reference),
+                                (hi, &hi_reference),
+                                &mut reference_changes,
+                            );
+                            // Every run fails out of gas without any gas, so each crosses at least
+                            // one out-of-gas point.
+                            assert!(!reference_changes.is_empty(), "{setup:?}");
+                            assert_eq!(fused_changes, reference_changes, "{setup:?}");
+                            // Pin the gas limit just below each change too.
+                            for &(gas_limit, _) in &reference_changes {
+                                assert_eq!(
+                                    fused(gas_limit - 1),
+                                    reference(gas_limit - 1),
+                                    "{setup:?} {gas_limit}"
+                                );
+                            }
+
+                            if spec == TempoHardfork::latest()
+                                && !cold_pricing
+                                && !tip1016
+                                && credits == 0
+                            {
+                                for gas_limit in 0..=RMW_EXHAUSTIVE_GAS.min(hi) {
+                                    assert_eq!(
+                                        fused(gas_limit),
+                                        reference(gas_limit),
+                                        "{setup:?} {gas_limit}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
