@@ -1800,6 +1800,14 @@ fn record_prewarm_replay(
         handle.table.store_none(handle.index);
         return;
     }
+    if is_speculative
+        && let Some(target) =
+            crate::action_replay::primary_replay_target_from_calls(&inner_tx.calls, spec)
+        && handle.table.is_contended(target)
+    {
+        handle.table.store_none(handle.index);
+        return;
+    }
     let mut cloned_result = result.clone();
     cloned_result.logs = host.state().logs().to_vec();
     let expiring_nonce = (inner_tx.nonce_key == TEMPO_EXPIRING_NONCE_KEY)

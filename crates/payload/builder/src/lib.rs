@@ -434,9 +434,7 @@ where
 
         if let Some(handle) = state_root_handle.as_mut() {
             let mut hook = handle.take_state_hook();
-            let mut coalesced =
-                tempo_evm::CoalescingStateHook::new(move |state| hook.on_state(state));
-            executor.set_state_hook(move |state| coalesced.on_state(state));
+            executor.set_state_hook(move |state| hook.on_state(state));
         }
 
         executor.apply_pre_execution_changes().map_err(|err| {
@@ -479,6 +477,7 @@ where
         )
         .with_yield_on_pending_workers(payload_build_budget.is_some());
         let prewarm_gas_budget = prewarm_ctx.gas_budget();
+        let contended_targets = prewarm_ctx.contended_targets();
         prewarm_gas_budget.update(block_gas_limit, general_gas_limit);
         let mut best_txs = if self.config.enable_prewarming {
             if self.config.enable_parallel {
@@ -688,8 +687,15 @@ where
                         Ok(())
                     }
                     Err(err)
-                        if StorageActionReplayError::from_block_execution_error(&err).is_some() =>
+                        if let Some(reason) =
+                            StorageActionReplayError::from_block_execution_error(&err) =>
                     {
+                        if matches!(reason, StorageActionReplayError::ActionConflict)
+                            && let Some(target) =
+                                tempo_evm::primary_replay_target(tx.transaction.inner(), hardfork)
+                        {
+                            contended_targets.record_conflict(target);
+                        }
                         self.metrics.inc_pool_tx_skipped("replay_fallback");
                         trace!(
                             target: "payload_builder",

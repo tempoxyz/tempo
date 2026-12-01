@@ -1011,9 +1011,15 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
                 match self.execute_recovered_replay_gas(recovered.tx(), replay) {
                     Ok(gas_output) => return Ok(gas_output),
                     Err(err)
-                        if crate::StorageActionReplayError::from_block_execution_error(&err)
-                            .is_some() =>
+                        if let Some(reason) =
+                            crate::StorageActionReplayError::from_block_execution_error(&err) =>
                     {
+                        if matches!(reason, crate::StorageActionReplayError::ActionConflict)
+                            && let Some(target) =
+                                crate::primary_replay_target(recovered.tx(), handle.table.spec())
+                        {
+                            handle.table.record_conflict(target);
+                        }
                         self.invalidate_expiring_nonce_cache();
                     }
                     Err(err) => return Err(err),
@@ -1037,6 +1043,7 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         tx: impl ExecutorTx<Self>,
         f: impl FnOnce(&TxResult<TempoEvmTypes>, TxStateChanges<'_>) -> CommitChanges,
     ) -> Result<Option<GasOutput>, BlockExecutionError> {
+        self.invalidate_expiring_nonce_cache();
         let (mut tx_env, recovered) = tx.into_parts();
         // Remove any prewarming-specific context that was added to the tx env.
         tx_env.inner_mut().set_expiring_nonce_idx(None);
@@ -1135,7 +1142,9 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
     }
 
     fn set_state_hook(&mut self, hook: impl FnMut(StateUpdate) + Send + 'static) -> bool {
-        self.inner.set_state_hook(hook);
+        let mut coalesced = crate::CoalescingStateHook::new(hook);
+        self.inner
+            .set_state_hook(move |state| coalesced.on_state(state));
         true
     }
 

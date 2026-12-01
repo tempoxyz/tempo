@@ -1,7 +1,7 @@
 use crate::{TempoBlockExecutor, TempoEvmTypes, TempoHardfork, TempoTxResult};
 use alloy_consensus::transaction::{Transaction as _, TxHashRef};
 use alloy_primitives::{
-    Address, B256, KECCAK256_EMPTY, U256,
+    Address, B256, KECCAK256_EMPTY, TxKind, U256,
     map::{AddressMap, hash_map::Entry},
 };
 use evm2::{
@@ -12,6 +12,10 @@ use evm2::{
 use reth_evm::{
     BlockExecutionError, BlockExecutor, InternalBlockExecutionError, execute::map_database_error,
 };
+use std::sync::{
+    RwLock,
+    atomic::{AtomicBool, Ordering},
+};
 use tempo_precompiles::{
     NONCE_PRECOMPILE_ADDRESS,
     configurable_account::CONFIGURABLE_ACCOUNT_CODE,
@@ -19,7 +23,7 @@ use tempo_precompiles::{
     storage::{StorageAction, account_config_commitment},
     tip_fee_manager::amm::{Pool, compute_amount_out},
 };
-use tempo_primitives::account::encode_config_commitment;
+use tempo_primitives::{TempoAddressExt as _, TempoTxEnvelope, account::encode_config_commitment};
 
 /// Returns `true` if `address` is a stateful Tempo precompile whose storage accesses are
 /// completely captured by [`StorageAction`]s and safe for parallel [`StorageActionReplay`].
@@ -169,13 +173,14 @@ impl TempoBlockExecutor<'_> {
             result.tx_gas_used()
         };
         let is_payment = self.is_payment(original);
-        self.validate_tx(
-            *original.tx_hash(),
-            is_system_tx,
-            is_payment,
-            block_gas_used,
-        )
-        .inspect_err(|_| self.replay_state.reset_tx_changes())?;
+        let next_section = self
+            .validate_tx(
+                *original.tx_hash(),
+                is_system_tx,
+                is_payment,
+                block_gas_used,
+            )
+            .inspect_err(|_| self.replay_state.reset_tx_changes())?;
 
         let tx_result = TempoTxResult::new_precomputed(
             original,
@@ -186,7 +191,7 @@ impl TempoBlockExecutor<'_> {
             block_gas_used,
         );
 
-        self.commit_transaction(tx_result)
+        self.commit_validated_transaction(next_section, tx_result)
             .inspect_err(|_| self.replay_state.reset_tx_changes())
     }
 
@@ -375,7 +380,7 @@ impl TempoBlockExecutor<'_> {
                         .map_err(map_database_error)?
                         .map(|info| clone_account_no_code(&info)),
                 };
-                let current = original.as_ref().map(clone_account_no_code);
+                let current = original.clone();
                 state.insert_account(address, original, current);
                 if inserted_len < inserted_accounts.len() {
                     inserted_accounts[inserted_len] = address;
@@ -440,59 +445,109 @@ impl TempoBlockExecutor<'_> {
         let ptr = self.replay_state.expiring_nonce.ring_ptr(db)?;
 
         let seen_slot = expiring_nonce.seen_slot;
-        let seen_expiry = db
-            .get_storage(&NONCE_PRECOMPILE_ADDRESS, &seen_slot)
-            .map_err(map_database_error)?;
-        if !seen_expiry.is_zero() && seen_expiry > now {
-            return Err(StorageActionReplayError::ActionConflict.into());
-        }
-
         let ptr_u32 = ptr
             .try_into()
             .map_err(|_| StorageActionReplayError::ActionConflict)?;
         let ring_slot = tempo_precompiles::nonce::expiring_nonce_ring_slot(ptr_u32);
-        let old_hash = db
-            .get_storage(&NONCE_PRECOMPILE_ADDRESS, &ring_slot)
-            .map_err(map_database_error)?;
+
+        let (seen_expiry, old_hash) = {
+            let cached_pair = db
+                .cache
+                .storage
+                .get(&NONCE_PRECOMPILE_ADDRESS)
+                .and_then(|s| {
+                    let seen = s
+                        .slots
+                        .get(&seen_slot)
+                        .copied()
+                        .or_else(|| s.wiped.then_some(U256::ZERO))?;
+                    let ring = s
+                        .slots
+                        .get(&ring_slot)
+                        .copied()
+                        .or_else(|| s.wiped.then_some(U256::ZERO))?;
+                    Some((seen, ring))
+                });
+            match cached_pair {
+                Some(pair) => pair,
+                None => (
+                    db.get_storage(&NONCE_PRECOMPILE_ADDRESS, &seen_slot)
+                        .map_err(map_database_error)?,
+                    db.get_storage(&NONCE_PRECOMPILE_ADDRESS, &ring_slot)
+                        .map_err(map_database_error)?,
+                ),
+            }
+        };
+        if !seen_expiry.is_zero() && seen_expiry > now {
+            return Err(StorageActionReplayError::ActionConflict.into());
+        }
+
+        let mut evicted_seen_slot: Option<U256> = None;
         if !old_hash.is_zero() {
             let old_seen_slot = nonce_manager.expiring_nonce_seen[B256::from(old_hash)].slot();
             let old_expiry = db
-                .get_storage(&NONCE_PRECOMPILE_ADDRESS, &old_seen_slot)
-                .map_err(map_database_error)?;
+                .cache
+                .storage
+                .get(&NONCE_PRECOMPILE_ADDRESS)
+                .and_then(|s| {
+                    s.slots
+                        .get(&old_seen_slot)
+                        .copied()
+                        .or_else(|| s.wiped.then_some(U256::ZERO))
+                })
+                .map(Ok)
+                .unwrap_or_else(|| {
+                    db.get_storage(&NONCE_PRECOMPILE_ADDRESS, &old_seen_slot)
+                        .map_err(map_database_error)
+                })?;
             if !old_expiry.is_zero() && old_expiry > now {
                 return Err(StorageActionReplayError::ActionConflict.into());
             }
-            self.replay_state.record_sstore(
-                NONCE_PRECOMPILE_ADDRESS,
-                old_seen_slot,
-                old_expiry,
-                U256::ZERO,
-            );
+            evicted_seen_slot = Some(old_seen_slot);
+            self.replay_state.push_slot(TxSlotChange {
+                address: NONCE_PRECOMPILE_ADDRESS,
+                slot: old_seen_slot,
+                original: old_expiry,
+                current: U256::ZERO,
+                written: true,
+            });
         }
 
-        self.replay_state.record_sstore(
-            NONCE_PRECOMPILE_ADDRESS,
-            ring_slot,
-            old_hash,
-            expiring_nonce.hash.into(),
-        );
-        self.replay_state.record_sstore(
-            NONCE_PRECOMPILE_ADDRESS,
-            seen_slot,
-            seen_expiry,
-            U256::from(expiring_nonce.valid_before),
-        );
+        self.replay_state.push_slot(TxSlotChange {
+            address: NONCE_PRECOMPILE_ADDRESS,
+            slot: ring_slot,
+            original: old_hash,
+            current: expiring_nonce.hash.into(),
+            written: true,
+        });
+        if evicted_seen_slot == Some(seen_slot) {
+            self.replay_state.record_sstore(
+                NONCE_PRECOMPILE_ADDRESS,
+                seen_slot,
+                seen_expiry,
+                U256::from(expiring_nonce.valid_before),
+            );
+        } else {
+            self.replay_state.push_slot(TxSlotChange {
+                address: NONCE_PRECOMPILE_ADDRESS,
+                slot: seen_slot,
+                original: seen_expiry,
+                current: U256::from(expiring_nonce.valid_before),
+                written: true,
+            });
+        }
 
         let next = ptr
             .checked_add(U256::ONE)
             .filter(|next| *next < capacity)
             .unwrap_or(U256::ZERO);
-        self.replay_state.record_sstore(
-            NONCE_PRECOMPILE_ADDRESS,
-            *EXPIRING_NONCE_RING_PTR_SLOT,
-            ptr,
-            next,
-        );
+        self.replay_state.push_slot(TxSlotChange {
+            address: NONCE_PRECOMPILE_ADDRESS,
+            slot: *EXPIRING_NONCE_RING_PTR_SLOT,
+            original: ptr,
+            current: next,
+            written: true,
+        });
         self.replay_state.expiring_nonce.set_next_ring_ptr(next);
 
         Ok(())
@@ -1004,10 +1059,7 @@ impl ExpiringNonceReplayState {
             Some(ptr) => ptr,
             None => {
                 let ptr = db
-                    .get_storage(
-                        &NONCE_PRECOMPILE_ADDRESS,
-                        &NonceManager::new().expiring_nonce_ring_ptr.slot(),
-                    )
+                    .get_storage(&NONCE_PRECOMPILE_ADDRESS, &EXPIRING_NONCE_RING_PTR_SLOT)
                     .map_err(map_database_error)?;
                 self.ring_ptr = Some(ptr);
                 ptr
@@ -1080,6 +1132,84 @@ impl<'a> StorageCacheCursor<'a> {
             CachedAccountStorage::Empty | CachedAccountStorage::Uncached => None,
         }
     }
+}
+
+const CONTENDED_CONFLICT_THRESHOLD: u8 = 3;
+const MAX_TRACKED_CONTENDED_TARGETS: usize = 32;
+
+/// Per-block adaptive circuit breaker for heavily contended contract targets.
+#[derive(Debug, Default)]
+pub struct ContendedTargetTracker {
+    has_contended: AtomicBool,
+    entries: RwLock<Vec<(Address, u8)>>,
+}
+
+impl ContendedTargetTracker {
+    /// Creates an empty per-block contention tracker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if `target` has reached the per-block contention threshold.
+    #[inline]
+    pub fn is_contended(&self, target: Address) -> bool {
+        if !self.has_contended.load(Ordering::Acquire) {
+            return false;
+        }
+        let entries = self
+            .entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries
+            .iter()
+            .any(|&(addr, count)| addr == target && count >= CONTENDED_CONFLICT_THRESHOLD)
+    }
+
+    /// Records one replay conflict against `target` and returns whether it is now contended.
+    pub fn record_conflict(&self, target: Address) -> bool {
+        let mut entries = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, count)) = entries.iter_mut().find(|(addr, _)| *addr == target) {
+            *count = count.saturating_add(1);
+            if *count >= CONTENDED_CONFLICT_THRESHOLD {
+                self.has_contended.store(true, Ordering::Release);
+                return true;
+            }
+            return false;
+        }
+        if entries.len() < MAX_TRACKED_CONTENDED_TARGETS {
+            entries.push((target, 1));
+        }
+        false
+    }
+}
+
+/// Returns the primary call target used for per-block contention tracking.
+#[inline]
+pub fn primary_replay_target(tx: &TempoTxEnvelope, spec: TempoHardfork) -> Option<Address> {
+    primary_replay_target_from_calls(&tx.as_aa()?.tx().calls, spec)
+}
+
+/// Returns the primary call target from a slice of Tempo AA calls.
+#[inline]
+pub(crate) fn primary_replay_target_from_calls(
+    calls: &[tempo_primitives::transaction::Call],
+    spec: TempoHardfork,
+) -> Option<Address> {
+    let mut first_target = None;
+    for call in calls {
+        if let TxKind::Call(to) = call.to {
+            if first_target.is_none() {
+                first_target = Some(to);
+            }
+            if !to.is_tip20() && !to.is_precompile(spec) {
+                return Some(to);
+            }
+        }
+    }
+    first_target
 }
 
 #[cfg(test)]

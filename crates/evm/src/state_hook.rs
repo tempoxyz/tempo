@@ -7,11 +7,11 @@ use reth_evm::cached::AccountInfo;
 
 /// Maximum number of per-transaction state updates coalesced before flushing to the
 /// underlying sparse-trie state-root hook.
-const COALESCE_MAX_TXS: usize = 64;
+const COALESCE_MAX_TXS: usize = 16;
 
 /// Maximum number of distinct dirty storage slots buffered before flushing so the
 /// sparse-trie pipeline stays fed early on heavy transactions.
-const COALESCE_MAX_STORAGE_SLOTS: usize = 512;
+const COALESCE_MAX_STORAGE_SLOTS: usize = 128;
 
 struct CoalescedAccount {
     original: Option<AccountInfo>,
@@ -234,7 +234,7 @@ mod tests {
         }
 
         let emitted = updates.lock().unwrap().clone();
-        assert_eq!(emitted.len(), 3);
+        assert_eq!(emitted.len(), 10);
         let last_hot = emitted
             .last()
             .unwrap()
@@ -329,10 +329,10 @@ mod tests {
         let mut hook = CoalescingStateHook::new(move |u: StateUpdate| {
             u_clone.lock().unwrap().push(u);
         });
-        hook.on_state(make_update(0, 300));
+        hook.on_state(make_update(0, 80));
         assert_eq!(updates.lock().unwrap().len(), 0);
-        hook.on_state(make_update(300, 212));
+        hook.on_state(make_update(80, 48));
         assert_eq!(updates.lock().unwrap().len(), 1);
-        assert_eq!(updates.lock().unwrap()[0].accounts[0].storage.len(), 512);
+        assert_eq!(updates.lock().unwrap()[0].accounts[0].storage.len(), 128);
     }
 }

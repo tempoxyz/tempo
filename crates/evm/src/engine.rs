@@ -70,6 +70,7 @@ impl ReplaySlot {
 pub(crate) struct PrewarmReplayTable {
     slots: Box<[ReplaySlot]>,
     spec: TempoHardfork,
+    contended: crate::ContendedTargetTracker,
 }
 
 impl PrewarmReplayTable {
@@ -78,7 +79,11 @@ impl PrewarmReplayTable {
             .map(|_| ReplaySlot::new())
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        Self { slots, spec }
+        Self {
+            slots,
+            spec,
+            contended: crate::ContendedTargetTracker::new(),
+        }
     }
 
     #[inline]
@@ -103,6 +108,15 @@ impl PrewarmReplayTable {
     #[inline]
     pub(crate) fn try_take(&self, index: usize) -> Option<TxReplay> {
         self.slots.get(index)?.try_take()
+    }
+
+    #[inline]
+    pub(crate) fn is_contended(&self, target: Address) -> bool {
+        self.contended.is_contended(target)
+    }
+
+    pub(crate) fn record_conflict(&self, target: Address) {
+        self.contended.record_conflict(target);
     }
 }
 
