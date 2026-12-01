@@ -110,21 +110,33 @@ const MAX_KEYCHAIN_RECIPIENTS_PER_SELECTOR: u8 = 64;
 const EXPIRING_NONCE_GAS: u64 = 2 * COLD_SLOAD_COST as u64 + 100 + 3 * WARM_SSTORE_RESET as u64;
 /// Maximum number of pooled tip state providers reused across validations in the same epoch.
 const MAX_POOLED_STATE_PROVIDERS: usize = 16;
-/// Maximum age of a pooled tip state provider before its read transaction is dropped.
+/// Maximum reuse age of a pooled tip state provider (expired entries are dropped on next
+/// checkout, release, or head advance).
 const MAX_POOLED_PROVIDER_AGE: Duration = Duration::from_secs(2);
 const MAX_TXPOOL_VALIDATION_WORKERS: usize = 8;
 
-fn txpool_validation_pool() -> &'static rayon::ThreadPool {
-    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+fn txpool_validation_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let threads = std::thread::available_parallelism()
             .map_or(4, |n| n.get().clamp(1, MAX_TXPOOL_VALIDATION_WORKERS));
-        rayon::ThreadPoolBuilder::new()
+        match rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|idx| format!("txpool-val-{idx}"))
             .build()
-            .expect("failed to build txpool validation rayon pool")
+        {
+            Ok(pool) => Some(pool),
+            Err(err) => {
+                tracing::warn!(
+                    target: "txpool",
+                    %err,
+                    "failed to build txpool validation rayon pool; falling back to sequential validation"
+                );
+                None
+            }
+        }
     })
+    .as_ref()
 }
 
 /// Minimum batch size to fan validation out across rayon worker threads.
@@ -456,17 +468,28 @@ where
     ) {
         let start = Instant::now();
         let mut transactions = transactions.into_iter().peekable();
-        if transactions.size_hint().0 >= PARALLEL_VALIDATION_MIN_BATCH {
-            let mut chunk = Vec::with_capacity(PARALLEL_VALIDATION_EPOCH_CHUNK);
-            while transactions.peek().is_some() {
+        if transactions.size_hint().0 >= PARALLEL_VALIDATION_MIN_BATCH
+            && let Some(pool) = txpool_validation_pool()
+        {
+            let rt_handle = tokio::runtime::Handle::try_current().ok();
+            let mut pending: std::collections::VecDeque<(
+                TTag,
+                TransactionOrigin,
+                TempoPooledTransaction,
+            )> = std::collections::VecDeque::new();
+            while !pending.is_empty() || transactions.peek().is_some() {
                 let admission_epoch = *self.admission_epoch.read_recursive();
-                chunk.clear();
-                for item in transactions.by_ref().take(PARALLEL_VALIDATION_EPOCH_CHUNK) {
-                    chunk.push(item);
+                let mut chunk_items = Vec::with_capacity(PARALLEL_VALIDATION_EPOCH_CHUNK);
+                while chunk_items.len() < PARALLEL_VALIDATION_EPOCH_CHUNK {
+                    if let Some(item) = pending.pop_front() {
+                        chunk_items.push(item);
+                    } else if let Some(item) = transactions.next() {
+                        chunk_items.push(item);
+                    } else {
+                        break;
+                    }
                 }
                 let evm_env = self.validation_evm_env();
-                let chunk_items = core::mem::take(&mut chunk);
-                let pool = txpool_validation_pool();
                 let subchunk_size =
                     (chunk_items.len() / pool.current_num_threads().max(1)).clamp(16, 128);
                 let mut buckets: Vec<Vec<(TTag, TransactionOrigin, TempoPooledTransaction)>> =
@@ -479,18 +502,20 @@ where
                     }
                     buckets.push(sub);
                 }
-                let results: Vec<
-                    Vec<(TTag, TransactionValidationOutcome<TempoPooledTransaction>)>,
-                > = pool.install(|| {
+                let results: Vec<_> = pool.install(|| {
                     buckets
                         .into_par_iter()
-                        .map(|sub| self.validate_subchunk(admission_epoch, &evm_env, sub))
+                        .map(|sub| {
+                            let _rt_guard = rt_handle.as_ref().map(|h| h.enter());
+                            self.validate_subchunk(admission_epoch, &evm_env, sub)
+                        })
                         .collect()
                 });
-                for sub_results in results {
+                for (sub_results, leftovers) in results {
                     for (tag, outcome) in sub_results {
                         on_outcome(tag, admission_epoch, outcome);
                     }
+                    pending.extend(leftovers);
                 }
             }
             self.metrics.batch_duration_seconds.record(start.elapsed());
@@ -570,47 +595,58 @@ where
         evm_env
     }
 
+    #[allow(clippy::type_complexity)]
     fn validate_subchunk<TTag>(
         &self,
         admission_epoch: u64,
         evm_env: &TempoEvmEnv,
         items: Vec<(TTag, TransactionOrigin, TempoPooledTransaction)>,
-    ) -> Vec<(TTag, TransactionValidationOutcome<TempoPooledTransaction>)> {
-        let (tip, opened_at, state_provider, cached_state) = match self
-            .acquire_provider_and_cache(admission_epoch)
-        {
-            Ok(v) => v,
-            Err(err) => {
-                return items
-                    .into_iter()
-                    .map(|(tag, _, tx)| {
-                        (
-                            tag,
-                            TransactionValidationOutcome::Error(*tx.hash(), Box::new(err.clone())),
-                        )
-                    })
-                    .collect();
-            }
-        };
+    ) -> (
+        Vec<(TTag, TransactionValidationOutcome<TempoPooledTransaction>)>,
+        Vec<(TTag, TransactionOrigin, TempoPooledTransaction)>,
+    ) {
+        let (tip, opened_at, state_provider, cached_state) =
+            match self.acquire_provider_and_cache(admission_epoch) {
+                Ok(v) => v,
+                Err(err) => {
+                    return (
+                        items
+                            .into_iter()
+                            .map(|(tag, _, tx)| {
+                                (
+                                    tag,
+                                    TransactionValidationOutcome::Error(
+                                        *tx.hash(),
+                                        Box::new(err.clone()),
+                                    ),
+                                )
+                            })
+                            .collect(),
+                        Vec::new(),
+                    );
+                }
+            };
 
         let mut out = Vec::with_capacity(items.len());
+        let mut leftovers = Vec::new();
         let mut lazy_evm: Option<TempoEvm<'_>> = None;
         let mut had_error = false;
+        let mut iter = items.into_iter();
 
-        for (tag, origin, transaction) in items {
-            match self.try_validate_fast(
+        while let Some((tag, origin, transaction)) = iter.next() {
+            if *self.admission_epoch.read_recursive() != admission_epoch {
+                leftovers.push((tag, origin, transaction));
+                leftovers.extend(iter);
+                break;
+            }
+            let outcome = match self.try_validate_fast(
                 origin,
                 transaction,
                 &*state_provider,
                 &cached_state,
                 evm_env,
             ) {
-                Ok(outcome) => {
-                    if matches!(outcome, TransactionValidationOutcome::Error(..)) {
-                        had_error = true;
-                    }
-                    out.push((tag, outcome));
-                }
+                Ok(outcome) => outcome,
                 Err(transaction) => {
                     let evm = lazy_evm.get_or_insert_with(|| {
                         let db = StateCacheDb::new(
@@ -624,31 +660,30 @@ where
                         evm.ext_mut().skip_liquidity_check = true;
                         evm
                     });
-                    let outcome =
-                        self.validate_one_with_evm(origin, transaction, evm, &cached_state);
-                    if matches!(outcome, TransactionValidationOutcome::Error(..)) {
-                        had_error = true;
-                    }
-                    out.push((tag, outcome));
+                    self.validate_one_with_evm(origin, transaction, evm, &cached_state)
                 }
+            };
+            if matches!(outcome, TransactionValidationOutcome::Error(..)) {
+                had_error = true;
             }
+            out.push((tag, outcome));
         }
 
         drop(lazy_evm);
         self.release_provider(admission_epoch, tip, opened_at, state_provider, had_error);
-        out
+        (out, leftovers)
     }
 
     fn acquire_provider_and_cache(
         &self,
         admission_epoch: u64,
     ) -> ProviderResult<(B256, Instant, StateProviderBox, Arc<StateCache>)> {
+        let tip = self.inner.client().chain_info()?.best_hash;
         {
             let mut pool = self.cached_providers.0.lock();
-            if pool.0 == admission_epoch {
+            if pool.0 == admission_epoch && pool.1 == tip {
                 while let Some((opened_at, provider)) = pool.2.pop() {
                     if opened_at.elapsed() <= MAX_POOLED_PROVIDER_AGE {
-                        let tip = pool.1;
                         drop(pool);
                         return Ok((tip, opened_at, provider, self.state_cache_for_tip(tip)));
                     }
@@ -656,7 +691,6 @@ where
             }
         }
         let opened_at = Instant::now();
-        let tip = self.inner.client().chain_info()?.best_hash;
         let tip_provider = self.inner.client().state_by_block_hash(tip);
         match tip_provider {
             Ok(provider) => Ok((tip, opened_at, provider, self.state_cache_for_tip(tip))),
@@ -719,7 +753,12 @@ where
     ) -> Result<TransactionValidationOutcome<TempoPooledTransaction>, TempoPooledTransaction> {
         // Only run the zero-EVM fast path for the standard L1 TempoEvmConfig; custom EVM
         // configurations (such as zone overlays) stay on the full EVM validation path.
-        if std::any::TypeId::of::<EvmConfig>() != std::any::TypeId::of::<TempoEvmConfig>() {
+        let Some(tempo_evm_config) =
+            (self.inner.evm_config() as &dyn std::any::Any).downcast_ref::<TempoEvmConfig>()
+        else {
+            return Err(transaction);
+        };
+        if !tempo_evm_config.supports_fast_pool_validation() {
             return Err(transaction);
         }
         let spec = self.active_hardfork();
@@ -870,6 +909,7 @@ where
         let account_reader = FastAccountReader {
             sender,
             account: sender_account.map(Account::from),
+            state_provider,
         };
         let inner_validation =
             self.inner
@@ -1117,7 +1157,9 @@ where
                 || {
                     let token = TIP20Token::from_address_unchecked(fee_token_addr);
                     Ok::<_, tempo_precompiles::error::TempoPrecompileError>(
-                        !token.paused()? && token.transfer_policy_id()? == ALLOW_ALL_POLICY_ID,
+                        !token.paused()?
+                            && token.transfer_policy_id()? == ALLOW_ALL_POLICY_ID
+                            && token.currency()?.as_str() == tempo_precompiles::tip20::USD_CURRENCY,
                     )
                 },
             )
@@ -1435,24 +1477,25 @@ impl std::fmt::Debug for StateProviderPool {
     }
 }
 
-struct FastAccountReader {
+struct FastAccountReader<'a> {
     sender: Address,
     account: Option<Account>,
+    state_provider: &'a dyn StateProvider,
 }
 
-impl AccountReader for FastAccountReader {
+impl AccountReader for FastAccountReader<'_> {
     fn basic_account(&self, address: &Address) -> ProviderResult<Option<Account>> {
-        Ok(if *address == self.sender {
-            self.account.clone()
+        if *address == self.sender {
+            Ok(self.account.clone())
         } else {
-            None
-        })
+            self.state_provider.basic_account(address)
+        }
     }
 }
 
-impl BytecodeReader for FastAccountReader {
-    fn bytecode_by_hash(&self, _code_hash: &B256) -> ProviderResult<Option<Bytecode>> {
-        Ok(None)
+impl BytecodeReader for FastAccountReader<'_> {
+    fn bytecode_by_hash(&self, code_hash: &B256) -> ProviderResult<Option<Bytecode>> {
+        self.state_provider.bytecode_by_hash(code_hash)
     }
 }
 

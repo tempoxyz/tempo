@@ -1176,4 +1176,52 @@ mod tests {
         assert!(cache.track_tokens(&[token_b, token_b]));
         assert_eq!(cache.inner.read().unique_tokens.len(), 2);
     }
+
+    #[test]
+    fn test_has_cached_liquidity_true_false_and_none() {
+        let user = Address::repeat_byte(0x11);
+        let validator = Address::repeat_byte(0x22);
+
+        let own = AmmLiquidityCache {
+            inner: Arc::new(RwLock::new(AmmLiquidityCacheInner {
+                unique_tokens: vec![user],
+                ..Default::default()
+            })),
+        };
+        assert_eq!(own.has_cached_liquidity(user, U256::from(100)), Some(true));
+
+        let missing = AmmLiquidityCache {
+            inner: Arc::new(RwLock::new(AmmLiquidityCacheInner {
+                unique_tokens: vec![validator],
+                ..Default::default()
+            })),
+        };
+        assert_eq!(missing.has_cached_liquidity(user, U256::from(100)), None);
+
+        let sufficient = AmmLiquidityCache {
+            inner: Arc::new(RwLock::new(AmmLiquidityCacheInner {
+                unique_tokens: vec![validator],
+                pool_cache: [((user, validator), U256::from(10_000))]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            })),
+        };
+        assert_eq!(
+            sufficient.has_cached_liquidity(user, U256::from(100)),
+            Some(true)
+        );
+
+        let insufficient = AmmLiquidityCache {
+            inner: Arc::new(RwLock::new(AmmLiquidityCacheInner {
+                unique_tokens: vec![validator],
+                pool_cache: [((user, validator), U256::from(1))].into_iter().collect(),
+                ..Default::default()
+            })),
+        };
+        assert_eq!(
+            insufficient.has_cached_liquidity(user, U256::from(100)),
+            Some(false)
+        );
+    }
 }

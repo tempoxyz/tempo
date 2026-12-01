@@ -21,6 +21,7 @@ pub type PrecompilesBuilder =
 #[derive(Clone, Debug)]
 pub struct TempoEvmFactory {
     fee_manager: Arc<dyn ProtocolFeeManager>,
+    uses_default_fee_manager: bool,
     /// Builds the precompiles in place of the built-in [`TempoPrecompiles`], if set.
     precompiles_builder: Option<PrecompilesBuilder>,
     #[cfg(feature = "jit")]
@@ -33,6 +34,7 @@ impl Default for TempoEvmFactory {
     fn default() -> Self {
         Self {
             fee_manager: Arc::new(TempoFeeManager::new()),
+            uses_default_fee_manager: true,
             precompiles_builder: None,
             #[cfg(feature = "jit")]
             jit: None,
@@ -100,7 +102,13 @@ impl TempoEvmFactory {
     /// Uses a custom protocol fee implementation for subsequently created EVMs.
     pub fn with_fee_manager(mut self, fee_manager: impl ProtocolFeeManager + 'static) -> Self {
         self.fee_manager = Arc::new(fee_manager);
+        self.uses_default_fee_manager = false;
         self
+    }
+
+    /// Returns `true` when using the built-in fee manager and built-in precompiles.
+    pub fn supports_fast_pool_validation(&self) -> bool {
+        self.uses_default_fee_manager && self.precompiles_builder.is_none()
     }
 
     pub(crate) fn evm_ext(&self, mut ext: TempoEvmExt) -> TempoEvmExt {
