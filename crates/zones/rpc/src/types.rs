@@ -379,7 +379,8 @@ pub struct SequencerInfoResponse {
     /// Active finalized leader (multi-sequencer mode only, once observed).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_leader: Option<ActiveLeaderInfo>,
-    /// Exact local canonical tip usable as a forced-recovery point.
+    /// Highest locally persisted canonical block. It can trail the live head, so it is not a
+    /// forced-recovery point; pick that from the live heads of the surviving quorum members.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_tip: Option<PeerTipInfo>,
     /// All configured manifest members with observed tip evidence.
@@ -405,6 +406,31 @@ pub struct SetLeaderResponse {
     pub relayer: Address,
     /// The requested leader's individual sequencer address.
     pub requested_leader: Address,
+}
+
+/// Response payload for `zone_forceRecovery`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForceRecoveryResponse {
+    /// What the node did with the directive.
+    pub status: ForceRecoveryStatus,
+    /// The recovery leader's individual sequencer address.
+    pub leader: Address,
+    /// Zone block the recovery leader builds on.
+    pub recovery_block_hash: B256,
+}
+
+/// Outcome of `zone_forceRecovery`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ForceRecoveryStatus {
+    /// The directive now governs the node's leadership schedule.
+    Installed,
+    /// The identical directive was already installed.
+    AlreadyInstalled,
+    /// A transition past the recovery epoch is already applied, so the directive no longer
+    /// applies.
+    Completed,
 }
 
 macro_rules! define_methods {

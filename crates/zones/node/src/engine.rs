@@ -1198,9 +1198,12 @@ mod tests {
         );
 
         let recovery_schedule = LeadershipSchedule::seeded(LeadershipState::new(7, me, 0));
-        recovery_schedule
-            .install_forced_recovery(8, other.clone(), B256::repeat_byte(0x11), 51)
-            .unwrap();
+        assert!(recovery_schedule.install_forced_recovery(
+            8,
+            other.clone(),
+            B256::repeat_byte(0x11),
+            51
+        ));
         recovery_schedule
             .publish(LeadershipState::new(8, other.clone(), 60))
             .unwrap();
