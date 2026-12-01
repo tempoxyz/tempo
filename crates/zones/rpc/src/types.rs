@@ -611,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn from_error_object_keeps_unparseable_data_as_text() {
+    fn from_error_object_keeps_unparsable_data_as_text() {
         // Nesting past serde_json's recursion limit serializes but can't be parsed back.
         let mut nested = Value::Null;
         for _ in 0..200 {
