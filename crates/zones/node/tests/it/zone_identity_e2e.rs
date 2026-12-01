@@ -721,6 +721,25 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         eyre::Ok(())
     };
     assert_call("eth_call", 170, &before_reader, &balance, true).await?;
+    // A reader simulates as a member it can read; anyone else gets an account mismatch.
+    let simulate_as_alice = async |method: &str, index: u32| {
+        let call = serde_json::json!({
+            "from": alice.address,
+            "to": PATH_USD_ADDRESS,
+            "input": balance.1,
+        });
+        let body = rpc(index, method, serde_json::json!([call, "latest"])).await?;
+        eyre::Ok(body["error"]["code"].as_i64())
+    };
+    for method in ["eth_call", "eth_estimateGas"] {
+        for (index, error) in [(170, None), (161, None), (162, Some(-32004))] {
+            assert_eq!(
+                simulate_as_alice(method, index).await?,
+                error,
+                "{method} as Alice by signer {index}"
+            );
+        }
+    }
 
     // Removing the reader revokes its reads of every block.
     let remove_reader = IZoneIdentity::setReaderCall {
@@ -731,6 +750,7 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     let pending = admin_a.send(ZONE_IDENTITY_ADDRESS, remove_reader).await?;
     assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
     assert_history(&before_reader, false).await?;
+    assert_eq!(simulate_as_alice("eth_call", 170).await?, Some(-32004));
     assert_tx(before_reader_tx, 170, false).await?;
     assert_tx(before_reader_tx, 161, true).await?;
     assert_eq!(alice_logs(170).await?, []);

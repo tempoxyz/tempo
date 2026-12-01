@@ -1003,6 +1003,27 @@ where
     }
 }
 
+/// Adds each read by `simulated` again as a read by `caller`, so simulating as an account reads
+/// nothing the caller may not.
+fn add_caller_reads(
+    reads: &mut alloy_map::HashSet<DelegatedRead>,
+    caller: Address,
+    simulated: Option<Address>,
+) {
+    let Some(simulated) = simulated else {
+        return;
+    };
+    let by_caller = reads
+        .iter()
+        .filter(|read| read.reader == simulated)
+        .map(|read| DelegatedRead {
+            reader: caller,
+            ..*read
+        })
+        .collect::<Vec<_>>();
+    reads.extend(by_caller);
+}
+
 fn stale_filter_owner_ids(
     owner_ids: impl IntoIterator<Item = FilterId>,
     active_ids: &HashSet<FilterId>,
@@ -1165,14 +1186,6 @@ impl<Api: EthApiTypes + 'static> ZoneRpc<Api> {
 
         self.enabled_tokens.read().iter().copied().collect()
     }
-
-    fn enforce_authorized(
-        &self,
-        request: &mut TempoTransactionRequest,
-        auth: &AuthContext,
-    ) -> Result<(), JsonRpcError> {
-        zone_rpc::policy::enforce_authorized(request, auth)
-    }
 }
 
 impl<Api> ZoneRpc<Api>
@@ -1224,6 +1237,25 @@ where
         account: Address,
     ) -> Result<Option<ReadAccess>, JsonRpcError> {
         ReadAccess::check(self.eth.api.provider(), reader, account).map_err(eyre_internal)
+    }
+
+    /// Enforces the redacted simulation rules, letting `auth.caller` simulate as a `from` that
+    /// `ZoneIdentity.canRead` allows it to read at the latest block. Returns that `from`, if any.
+    fn enforce_authorized(
+        &self,
+        request: &mut TempoTransactionRequest,
+        auth: &AuthContext,
+    ) -> Result<Option<Address>, JsonRpcError> {
+        let Some(from) = TransactionBuilder::from(&*request).filter(|from| *from != auth.caller)
+        else {
+            zone_rpc::policy::enforce_authorized(request, auth)?;
+            return Ok(None);
+        };
+        if self.read_access(auth.caller, from)?.is_none() {
+            return Err(JsonRpcError::account_mismatch());
+        }
+        zone_rpc::policy::enforce_contract_creation(request, auth.caller)?;
+        Ok(Some(from))
     }
 
     /// `scope`'s redacted logs from `query` if `reader` may read them, else none, unqueried.
@@ -1478,20 +1510,26 @@ where
                 return Err(JsonRpcError::invalid_params("state overrides not allowed"));
             }
 
-            self.enforce_authorized(&mut request, &auth)?;
+            let simulated = self.enforce_authorized(&mut request, &auth)?;
             zone_rpc::policy::enforce_registration_recipient(&request, auth.caller)?;
 
-            let Some(block) = filter_earlier_block(block) else {
-                let result = EthCall::call(
-                    &self.eth.api,
-                    request,
-                    block,
-                    EvmOverrides::state(state_override),
-                )
-                .await
-                .map_err(internal)?;
-                return to_raw(&result);
+            let block = match filter_earlier_block(block) {
+                Some(block) => block,
+                // A simulated account's reads are audited at every block.
+                None if simulated.is_some() => block.unwrap_or_default(),
+                None => {
+                    let result = EthCall::call(
+                        &self.eth.api,
+                        request,
+                        block,
+                        EvmOverrides::state(state_override),
+                    )
+                    .await
+                    .map_err(internal)?;
+                    return to_raw(&result);
+                }
             };
+            let caller = auth.caller;
             let api = self.eth.api.clone();
             let permit = api.acquire_owned_blocking_io().await.map_err(internal)?;
             let result = self
@@ -1504,7 +1542,8 @@ where
                     move |db, evm_env, tx_env| {
                         let _permit = permit;
                         // `block` is resolved by now, so reads are never checked at an older block.
-                        let (result, reads) = audit_reads(|| api.transact(db, evm_env, tx_env));
+                        let (result, mut reads) = audit_reads(|| api.transact(db, evm_env, tx_env));
+                        add_caller_reads(&mut reads, caller, simulated);
                         Ok(ensure_can_read::<Api::Error, _>(api.provider(), reads)
                             .and_then(|()| result.map_err(internal)))
                     },
@@ -1531,27 +1570,33 @@ where
                 return Err(JsonRpcError::invalid_params("state overrides not allowed"));
             }
 
-            self.enforce_authorized(&mut request, &auth)?;
+            let simulated = self.enforce_authorized(&mut request, &auth)?;
             zone_rpc::policy::enforce_registration_recipient(&request, auth.caller)?;
 
-            let Some(block) = filter_earlier_block(block) else {
-                let result = EthCall::estimate_gas_at(
-                    &self.eth.api,
-                    request,
-                    block.unwrap_or_default(),
-                    EvmOverrides::state(state_override),
-                )
-                .await
-                .map_err(internal)?;
-                return to_raw(&result);
+            let block = match filter_earlier_block(block) {
+                Some(block) => block,
+                // A simulated account's reads are audited at every block.
+                None if simulated.is_some() => block.unwrap_or_default(),
+                None => {
+                    let result = EthCall::estimate_gas_at(
+                        &self.eth.api,
+                        request,
+                        block.unwrap_or_default(),
+                        EvmOverrides::state(state_override),
+                    )
+                    .await
+                    .map_err(internal)?;
+                    return to_raw(&result);
+                }
             };
+            let caller = auth.caller;
             let (evm_env, block) = self.eth.api.evm_env_at(block).await.map_err(internal)?;
             let fee_payer_access = strip_fee_payer_marker(&mut request, &evm_env);
             let result = self
                 .eth
                 .api
                 .spawn_blocking_io_with_state(block, move |api, state| {
-                    let (result, reads) = audit_reads(|| {
+                    let (result, mut reads) = audit_reads(|| {
                         api.estimate_gas_with(
                             evm_env,
                             request,
@@ -1559,6 +1604,7 @@ where
                             EvmOverrides::default(),
                         )
                     });
+                    add_caller_reads(&mut reads, caller, simulated);
                     Ok(ensure_can_read::<Api::Error, _>(api.provider(), reads)
                         .and_then(|()| result.map_err(internal)))
                 })
@@ -1599,7 +1645,8 @@ where
         auth: AuthContext,
     ) -> BoxFut<'_> {
         Box::pin(async move {
-            self.enforce_authorized(&mut request, &auth)?;
+            // Filling estimates gas outside the read audit, so it never simulates another account.
+            zone_rpc::policy::enforce_authorized(&mut request, &auth)?;
             // Filling without a gas limit estimates gas, which simulates the call.
             if request.inner.gas.is_none() {
                 zone_rpc::policy::enforce_registration_recipient(&request, auth.caller)?;
