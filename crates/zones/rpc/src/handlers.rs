@@ -201,6 +201,16 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
     ) -> BoxFut<'_> {
         Box::pin(async { Err(JsonRpcError::method_disabled()) })
     }
+
+    /// `zone_estimateWithdrawalFee(request)` — estimates what a withdrawal with `gasLimit` of
+    /// callback gas pays, with the portal's fees read at the current Tempo head.
+    fn zone_estimate_withdrawal_fee(
+        &self,
+        _request: crate::types::EstimateWithdrawalFeeRequest,
+        _auth: AuthContext,
+    ) -> BoxFut<'_> {
+        Box::pin(async { Err(JsonRpcError::method_disabled()) })
+    }
 }
 
 /// Deserialize JSON-RPC params, returning an error response on failure.
@@ -357,6 +367,22 @@ pub async fn dispatch(
                 id,
                 method,
                 api.zone_derive_deposit_addresses(request, auth.clone())
+                    .await,
+            )
+        }
+        Method::ZoneEstimateWithdrawalFee => {
+            let (request,) = match parse_params::<(crate::types::EstimateWithdrawalFeeRequest,)>(
+                raw,
+                &id,
+                "expected [{gasLimit}]",
+            ) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            api_result(
+                id,
+                method,
+                api.zone_estimate_withdrawal_fee(request, auth.clone())
                     .await,
             )
         }

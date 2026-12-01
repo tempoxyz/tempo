@@ -2,7 +2,7 @@
 
 use std::{future::Future, pin::Pin};
 
-use alloy_primitives::{Address, B256, Bytes, FixedBytes, U64, U256};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, U64, U128, U256};
 use alloy_rpc_types_debug::ExecutionWitness;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, value::RawValue};
@@ -231,6 +231,41 @@ pub struct ZoneInfoResponse {
     /// The zone chain ID.
     pub chain_id: U64,
     /// The latest Tempo block imported into the zone.
+    pub tempo_block_number: U64,
+}
+
+/// Parameters of `zone_estimateWithdrawalFee`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EstimateWithdrawalFeeRequest {
+    /// Gas reserved for the withdrawal's callback on Tempo, or 0 for a plain withdrawal.
+    pub gas_limit: U64,
+}
+
+/// Response payload for `zone_estimateWithdrawalFee`, in units of the withdrawn token.
+///
+/// Fees are charged when the withdrawal is processed, so they can differ from the estimate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EstimateWithdrawalFeeResponse {
+    /// The fee the zone charges on top of the withdrawn amount.
+    pub withdrawal_fee: U128,
+    /// The deposit a callback makes back into the zone, or `None` for a plain withdrawal.
+    pub callback_deposit: Option<CallbackDepositEstimate>,
+}
+
+/// What a withdrawal callback's deposit back into the zone costs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallbackDepositEstimate {
+    /// Whether the callback must deposit back into the zone, as on a zone that enforces access.
+    pub required: bool,
+    /// The deposit fee, deducted from the deposited amount.
+    pub fee: U128,
+    /// The smallest deposit the portal accepts: the fee plus the bounce-back reserve at the Tempo
+    /// block's base fee.
+    pub min_amount: U128,
+    /// The Tempo block the portal's fees were read at.
     pub tempo_block_number: U64,
 }
 
@@ -520,6 +555,7 @@ define_methods! {
     ZoneGetZoneInfo => "zone_getZoneInfo",
     ZoneGetEncryptionKey => "zone_getEncryptionKey",
     ZoneDeriveDepositAddresses => "zone_deriveDepositAddresses",
+    ZoneEstimateWithdrawalFee => "zone_estimateWithdrawalFee",
     EthGetTransactionByHash => "eth_getTransactionByHash",
     EthGetTransactionReceipt => "eth_getTransactionReceipt",
     EthGetLogs => "eth_getLogs",

@@ -17,7 +17,7 @@ use alloy_consensus::{BlockHeader, Sealable as _, Transaction as _, transaction:
 use alloy_eips::eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS};
 use alloy_network::{ReceiptResponse, TransactionBuilder, TransactionResponse};
 use alloy_primitives::{
-    Address, B256, Bloom, Bytes, KECCAK256_EMPTY, U64, U256, keccak256, map as alloy_map,
+    Address, B256, Bloom, Bytes, KECCAK256_EMPTY, U64, U128, U256, keccak256, map as alloy_map,
 };
 use alloy_provider::{DynProvider, Provider};
 use alloy_rpc_types_eth::{
@@ -96,7 +96,8 @@ use zone_sequencer::DurableBlockReader;
 
 use alloy_rpc_client::{ConnectionConfig, WebSocketConfig};
 use tempo_contracts::zones::{
-    IZoneInbox, Unauthorized, ZONE_INBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZonePortal,
+    IZoneInbox, IZoneOutbox, Unauthorized, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS,
+    ZONE_TOKEN_ADDRESS, ZonePortal,
 };
 use tempo_evm::TempoEvmEnv;
 use zone_evm::ZoneEvmConfig;
@@ -105,17 +106,19 @@ use zone_precompiles::{
     is_zone_precompile,
     zone_identity::{DelegatedRead, audit_reads},
 };
-use zone_primitives::constants::MAX_WS_FRAME_AND_MESSAGE_SIZE;
+use zone_primitives::constants::{MAX_WITHDRAWAL_GAS_LIMIT, MAX_WS_FRAME_AND_MESSAGE_SIZE};
 use zone_rpc::{
     auth::AuthContext,
     filter::LogScope,
     types::{
         ActiveLeaderInfo, AuthorizationTokenInfoResponse, BoundDecryptionKey, BoxEyreFut, BoxFut,
-        DecryptionKeyCandidate, DecryptionKeyStatus, DeriveDepositAddressesRequest,
-        DeriveDepositAddressesResponse, ForceRecoveryResponse, JsonRpcError, LocalSequencerInfo,
-        MAX_DERIVE_DEPOSIT_ADDRESSES, PeerTipInfo, SequencerInfoResponse, SequencerPeerInfo,
-        SequencerProgress, SequencerReadiness, SetLeaderResponse, ZoneExecutionWitness,
-        ZoneInfoResponse, internal, raw_null, raw_zero, to_raw,
+        CallbackDepositEstimate, DecryptionKeyCandidate, DecryptionKeyStatus,
+        DeriveDepositAddressesRequest, DeriveDepositAddressesResponse,
+        EstimateWithdrawalFeeRequest, EstimateWithdrawalFeeResponse, ForceRecoveryResponse,
+        JsonRpcError, LocalSequencerInfo, MAX_DERIVE_DEPOSIT_ADDRESSES, PeerTipInfo,
+        SequencerInfoResponse, SequencerPeerInfo, SequencerProgress, SequencerReadiness,
+        SetLeaderResponse, ZoneExecutionWitness, ZoneInfoResponse, internal, raw_null, raw_zero,
+        to_raw,
     },
 };
 
@@ -137,6 +140,8 @@ const MULTI_PROOF_MIN_CHUNK: usize = 128;
 /// Most `eth_getMultiProof` requests in flight per witness. Each holds one of the L1 node's shared
 /// tracing permits.
 const MULTI_PROOF_MAX_PARALLEL: usize = 8;
+/// Scales a Tempo gas cost to token units, as `ZonePortal.TEMPO_BASE_FEE_SCALE`.
+const TEMPO_BASE_FEE_SCALE: u128 = 1_000_000_000_000;
 
 /// Multi-sequencer handles for the sequencer RPC methods.
 ///
@@ -1879,6 +1884,116 @@ where
         Box::pin(async move {
             let key = encryption_key(self.config.zone_portal, &self.l1_provider).await?;
             to_raw(&key)
+        })
+    }
+
+    fn zone_estimate_withdrawal_fee(
+        &self,
+        request: EstimateWithdrawalFeeRequest,
+        _auth: AuthContext,
+    ) -> BoxFut<'_> {
+        Box::pin(async move {
+            let gas_limit = request.gas_limit.to::<u64>();
+            if gas_limit > MAX_WITHDRAWAL_GAS_LIMIT {
+                return Err(JsonRpcError::invalid_params(format!(
+                    "gasLimit exceeds {MAX_WITHDRAWAL_GAS_LIMIT}"
+                )));
+            }
+
+            let fee_request = TempoTransactionRequest {
+                inner: TransactionRequest {
+                    to: Some(ZONE_OUTBOX_ADDRESS.into()),
+                    input: IZoneOutbox::calculateWithdrawalFeeCall {
+                        gasLimit: gas_limit,
+                    }
+                    .abi_encode()
+                    .into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let output = EthCall::call(&self.eth.api, fee_request, None, EvmOverrides::default())
+                .await
+                .map_err(internal)?;
+            let withdrawal_fee =
+                IZoneOutbox::calculateWithdrawalFeeCall::abi_decode_returns(output.as_ref())
+                    .map_err(internal)?;
+            if gas_limit == 0 {
+                return to_raw(&EstimateWithdrawalFeeResponse {
+                    withdrawal_fee: U128::from(withdrawal_fee),
+                    callback_deposit: None,
+                });
+            }
+
+            let block = self
+                .l1_provider
+                .get_block_by_number(BlockNumberOrTag::Latest)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| JsonRpcError::internal("no latest Tempo block"))?;
+            let base_fee = block
+                .header
+                .base_fee_per_gas()
+                .ok_or_else(|| JsonRpcError::internal("latest Tempo block has no base fee"))?;
+            let at = BlockId::number(block.header.number());
+            let portal = ZonePortal::new(self.config.zone_portal, &self.l1_provider);
+            let (zone_gas_rate, fixed_deposit_gas, bounceback_gas, required) = tokio::try_join!(
+                async {
+                    portal
+                        .zoneGasRate()
+                        .block(at)
+                        .call()
+                        .await
+                        .map_err(internal)
+                },
+                async {
+                    portal
+                        .FIXED_DEPOSIT_GAS()
+                        .block(at)
+                        .call()
+                        .await
+                        .map_err(internal)
+                },
+                async {
+                    portal
+                        .bouncebackGas()
+                        .block(at)
+                        .call()
+                        .await
+                        .map_err(internal)
+                },
+                async {
+                    portal
+                        .isAccessEnforced()
+                        .block(at)
+                        .call()
+                        .await
+                        .map_err(internal)
+                },
+            )?;
+
+            let overflow = || JsonRpcError::internal("fee overflow");
+            // A callback's deposit pays no congestion premium, as `ZonePortal._chargeDepositFee`.
+            let fee = u128::from(fixed_deposit_gas)
+                .checked_mul(zone_gas_rate)
+                .ok_or_else(overflow)?;
+            // As `ZonePortal.calculateBouncebackFee`, which an `eth_call` can't price because it
+            // reads `block.basefee`.
+            let bounceback_fee = u128::from(bounceback_gas)
+                .checked_mul(u128::from(base_fee))
+                .ok_or_else(overflow)?
+                .div_ceil(TEMPO_BASE_FEE_SCALE);
+            let min_amount = fee.checked_add(bounceback_fee).ok_or_else(overflow)?;
+
+            to_raw(&EstimateWithdrawalFeeResponse {
+                withdrawal_fee: U128::from(withdrawal_fee),
+                callback_deposit: Some(CallbackDepositEstimate {
+                    required,
+                    fee: U128::from(fee),
+                    min_amount: U128::from(min_amount),
+                    tempo_block_number: U64::from(block.header.number()),
+                }),
+            })
         })
     }
 

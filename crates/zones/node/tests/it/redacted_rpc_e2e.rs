@@ -16,7 +16,7 @@ use alloy::{
     signers::local::PrivateKeySigner,
 };
 use alloy_eips::eip2718::Encodable2718;
-use alloy_provider::ProviderBuilder;
+use alloy_provider::{Provider, ProviderBuilder};
 use alloy_signer::SignerSync;
 use alloy_sol_types::{SolCall, SolError};
 use futures::{SinkExt, StreamExt};
@@ -31,8 +31,8 @@ use tempo_contracts::{
         account_keychain::IAccountKeychain::SignatureType as KeyInfoSignatureType,
     },
     zones::{
-        IZoneInbox, TEMPO_STATE_ADDRESS, TempoState, Unauthorized, ZONE_INBOX_ADDRESS,
-        ZONE_TOKEN_ADDRESS,
+        IZoneInbox, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState, Unauthorized, ZONE_INBOX_ADDRESS,
+        ZONE_OUTBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZonePortal,
     },
 };
 use tempo_precompiles::{
@@ -1495,6 +1495,97 @@ async fn test_zone_get_encryption_key_reads_latest_l1_key() -> eyre::Result<()> 
             "keyIndex": "0x1",
         })
     );
+
+    Ok(())
+}
+
+/// `zone_estimateWithdrawalFee` prices a withdrawal from the outbox and, with a callback, the
+/// deposit the callback makes back into the zone from the portal at the Tempo head.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let ctx = start_zone_with_redacted_rpc_l1().await?;
+    let caller = ctx.l1().user_signer();
+    let admin = ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+        .wallet(ctx.l1().admin_signer())
+        .connect_http(ctx.l1().http_url().clone());
+    let admin_portal = ZonePortal::new(ctx.portal_address(), &admin);
+    let zone_gas_rate = 7;
+    admin_portal
+        .setZoneGasRate(zone_gas_rate)
+        .send()
+        .await?
+        .get_receipt()
+        .await?;
+
+    let zone_provider = ctx.zone.provider();
+    let outbox = IZoneOutbox::new(ZONE_OUTBOX_ADDRESS, &zone_provider);
+
+    let plain = ctx
+        .call_as_user(
+            "zone_estimateWithdrawalFee",
+            json!([{ "gasLimit": "0x0" }]),
+            &caller,
+        )
+        .await?;
+    assert_eq!(
+        plain["result"],
+        json!({
+            "withdrawalFee": U256::from(outbox.calculateWithdrawalFee(0).call().await?),
+            "callbackDeposit": null,
+        }),
+        "{plain}"
+    );
+
+    let gas_limit = 100_000;
+    let response = ctx
+        .call_as_user(
+            "zone_estimateWithdrawalFee",
+            json!([{ "gasLimit": U256::from(gas_limit) }]),
+            &caller,
+        )
+        .await?;
+    let estimate: zone_rpc::types::EstimateWithdrawalFeeResponse =
+        serde_json::from_value(response["result"].clone())
+            .map_err(|err| eyre::eyre!("{err}: {response}"))?;
+    assert_eq!(
+        estimate.withdrawal_fee.to::<u128>(),
+        outbox.calculateWithdrawalFee(gas_limit).call().await?
+    );
+
+    let deposit = estimate
+        .callback_deposit
+        .ok_or_else(|| eyre::eyre!("missing callback deposit: {response}"))?;
+    let l1_provider = ctx.l1().provider();
+    let portal = ZonePortal::new(ctx.portal_address(), &l1_provider);
+    let at = alloy_eips::BlockId::number(deposit.tempo_block_number.to());
+    let fee = u128::from(portal.FIXED_DEPOSIT_GAS().block(at).call().await?) * zone_gas_rate;
+    assert_eq!(deposit.fee.to::<u128>(), fee);
+    let block = l1_provider
+        .get_block_by_number(deposit.tempo_block_number.to::<u64>().into())
+        .await?
+        .ok_or_else(|| eyre::eyre!("missing Tempo block"))?;
+    let base_fee = alloy_consensus::BlockHeader::base_fee_per_gas(&block.header)
+        .ok_or_else(|| eyre::eyre!("Tempo block has no base fee"))?;
+    // `ZonePortal.TEMPO_BASE_FEE_SCALE` is internal, so the test restates it.
+    let bounceback_fee = (u128::from(portal.bouncebackGas().block(at).call().await?)
+        * u128::from(base_fee))
+    .div_ceil(1_000_000_000_000);
+    assert_eq!(deposit.min_amount.to::<u128>(), fee + bounceback_fee);
+    assert_eq!(
+        deposit.required,
+        portal.isAccessEnforced().block(at).call().await?
+    );
+
+    let too_high = ctx
+        .call_as_user(
+            "zone_estimateWithdrawalFee",
+            json!([{ "gasLimit": U256::from(zone_primitives::constants::MAX_WITHDRAWAL_GAS_LIMIT + 1) }]),
+            &caller,
+        )
+        .await?;
+    assert_eq!(too_high["error"]["code"], -32602, "{too_high}");
 
     Ok(())
 }
