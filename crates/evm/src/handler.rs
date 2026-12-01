@@ -1778,17 +1778,7 @@ fn record_prewarm_replay(
     }
     let spec = handle.table.spec();
     let inner_tx = aa.inner().tx();
-    let is_precompile = inner_tx.nonce_key != U256::ZERO
-        && inner_tx.tempo_authorization_list.is_empty()
-        && inner_tx.key_authorization.is_none()
-        && !inner_tx.calls.is_empty()
-        && inner_tx.calls.iter().all(|call| {
-            matches!(
-                call.to,
-                TxKind::Call(to) if crate::action_replay::is_replayable_tempo_precompile(to, spec)
-            )
-        });
-    if !is_precompile {
+    if !crate::action_replay::is_parallel_precompile_aa(inner_tx, spec) {
         handle.table.store_none(handle.index);
         return;
     }

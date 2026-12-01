@@ -1,7 +1,7 @@
 use crate::{TempoBlockExecutor, TempoEvmTypes, TempoHardfork, TempoTxResult};
-use alloy_consensus::transaction::TxHashRef;
+use alloy_consensus::transaction::{Transaction as _, TxHashRef};
 use alloy_primitives::{
-    Address, B256, KECCAK256_EMPTY, U256,
+    Address, B256, KECCAK256_EMPTY, TxKind, U256,
     map::{AddressMap, U256Map, hash_map::Entry},
 };
 use evm2::{
@@ -13,6 +13,11 @@ use reth_evm::{
     BlockExecutionError, BlockExecutor, ExecutorTx, InternalBlockExecutionError, RecoveredTx,
     execute::map_database_error,
 };
+use tempo_contracts::precompiles::{
+    ADDRESS_REGISTRY_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, STABLECOIN_DEX_ADDRESS,
+    STORAGE_CREDITS_ADDRESS, TIP_FEE_MANAGER_ADDRESS, TIP20_CHANNEL_RESERVE_ADDRESS,
+    TIP403_REGISTRY_ADDRESS,
+};
 use tempo_precompiles::{
     NONCE_PRECOMPILE_ADDRESS,
     configurable_account::CONFIGURABLE_ACCOUNT_CODE,
@@ -20,70 +25,15 @@ use tempo_precompiles::{
     storage::{StorageAction, account_config_commitment},
     tip_fee_manager::amm::{Pool, compute_amount_out},
 };
-use tempo_primitives::account::encode_config_commitment;
-
-/// Returns `true` if `address` is a stateful Tempo precompile whose storage accesses are
-/// completely captured by [`StorageAction`]s and safe for parallel [`StorageActionReplay`].
-#[inline]
-pub(crate) fn is_replayable_tempo_precompile(address: Address, spec: TempoHardfork) -> bool {
-    use tempo_contracts::precompiles::{
-        ADDRESS_REGISTRY_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, STABLECOIN_DEX_ADDRESS,
-        STORAGE_CREDITS_ADDRESS, TIP_FEE_MANAGER_ADDRESS, TIP20_CHANNEL_RESERVE_ADDRESS,
-        TIP403_REGISTRY_ADDRESS,
-    };
-    use tempo_primitives::TempoAddressExt as _;
-    address.is_tip20()
-        || (address.is_precompile(spec)
-            && matches!(
-                address,
-                TIP20_CHANNEL_RESERVE_ADDRESS
-                    | STABLECOIN_DEX_ADDRESS
-                    | TIP_FEE_MANAGER_ADDRESS
-                    | TIP403_REGISTRY_ADDRESS
-                    | ADDRESS_REGISTRY_ADDRESS
-                    | STORAGE_CREDITS_ADDRESS
-                    | RECEIVE_POLICY_GUARD_ADDRESS
-            ))
-}
-
-/// Returns `true` if `tx` is an AA transaction with a 2D or expiring nonce whose calls target
-/// only replayable Tempo precompiles and carry no EIP-7702 or inline key authorizations.
-///
-/// Covers TIP-20 transfers/mints/approvals, native TIP-20 Channel Reserve (`MPP`) opens/settles,
-/// StablecoinDEX, FeeManager, and TIP-403 calls.
-pub fn is_parallel_precompile_candidate(
-    tx: &tempo_primitives::TempoTxEnvelope,
-    spec: TempoHardfork,
-) -> bool {
-    let Some(aa) = tx.as_aa() else {
-        return false;
-    };
-    let inner = aa.tx();
-    if inner.nonce_key.is_zero()
-        || !inner.tempo_authorization_list.is_empty()
-        || inner.key_authorization.is_some()
-        || inner.calls.is_empty()
-    {
-        return false;
-    }
-    inner.calls.iter().all(|call| {
-        matches!(
-            call.to,
-            alloy_primitives::TxKind::Call(to) if is_replayable_tempo_precompile(to, spec)
-        )
-    })
-}
+use tempo_primitives::{TempoAddressExt as _, TempoTxEnvelope, account::encode_config_commitment};
 
 impl TempoBlockExecutor<'_> {
-    /// Commits a precomputed transaction by replaying recorded storage actions.
-    ///
-    /// `result_closure` observes the synthesized result before the replayed state is committed.
     /// Commits a precomputed transaction by replaying recorded storage actions and returns its
     /// [`reth_evm::GasOutput`].
     #[cfg(feature = "engine")]
     pub(crate) fn execute_recovered_with_actions_gas(
         &mut self,
-        original: &tempo_primitives::TempoTxEnvelope,
+        original: &TempoTxEnvelope,
         replay: StorageActionReplay,
     ) -> Result<reth_evm::GasOutput, BlockExecutionError> {
         let StorageActionReplay {
@@ -93,7 +43,14 @@ impl TempoBlockExecutor<'_> {
             expiring_nonce,
         } = replay;
         self.replay_state.reset_tx_changes();
+        if !result.status {
+            return Err(StorageActionReplayError::TransactionExecutionFailed.into());
+        }
         let is_system_tx = self.validate_tx_pre_execution(original)?;
+        if !is_system_tx {
+            self.inner
+                .validate_transaction_gas_limit(original.gas_limit())?;
+        }
         let state = self
             .replay_actions(&accounts, actions, expiring_nonce)
             .inspect_err(|_| self.replay_state.reset_tx_changes())?;
@@ -447,6 +404,51 @@ impl TempoBlockExecutor<'_> {
     pub fn invalidate_expiring_nonce_cache(&mut self) {
         self.replay_state.invalidate_expiring_nonce_cache();
     }
+}
+
+/// Returns true if `address` is a stateful Tempo precompile whose storage accesses are
+/// completely captured by [`StorageAction`]s and safe for parallel [`StorageActionReplay`].
+#[inline]
+pub(crate) fn is_replayable_tempo_precompile(address: Address, spec: TempoHardfork) -> bool {
+    address.is_tip20()
+        || (address.is_precompile(spec)
+            && matches!(
+                address,
+                TIP20_CHANNEL_RESERVE_ADDRESS
+                    | STABLECOIN_DEX_ADDRESS
+                    | TIP_FEE_MANAGER_ADDRESS
+                    | TIP403_REGISTRY_ADDRESS
+                    | ADDRESS_REGISTRY_ADDRESS
+                    | STORAGE_CREDITS_ADDRESS
+                    | RECEIVE_POLICY_GUARD_ADDRESS
+            ))
+}
+
+/// Returns true if `tx` is an AA transaction with a 2D or expiring nonce whose calls target
+/// only replayable Tempo precompiles and carry no EIP-7702 or inline key authorizations.
+pub(crate) fn is_parallel_precompile_aa(
+    inner: &tempo_primitives::TempoTransaction,
+    spec: TempoHardfork,
+) -> bool {
+    if inner.nonce_key.is_zero()
+        || !inner.tempo_authorization_list.is_empty()
+        || inner.key_authorization.is_some()
+        || inner.calls.is_empty()
+    {
+        return false;
+    }
+    inner.calls.iter().all(|call| {
+        matches!(
+            call.to,
+            TxKind::Call(to) if is_replayable_tempo_precompile(to, spec)
+        )
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn is_parallel_precompile_candidate(tx: &TempoTxEnvelope, spec: TempoHardfork) -> bool {
+    tx.as_aa()
+        .is_some_and(|aa| is_parallel_precompile_aa(aa.tx(), spec))
 }
 
 /// Result of replaying storage actions.

@@ -491,10 +491,7 @@ mod tests {
 
     #[test]
     fn unified_prewarm_cache_task_records_tip20_actions_bit_for_bit() {
-        use crate::{
-            TempoBlockEnv,
-            test_utils::{TestExecutorBuilder, test_chainspec},
-        };
+        use crate::{TempoBlockEnv, test_utils::test_chainspec};
         use alloy_sol_types::SolCall;
         use evm2::evm::InMemoryDB;
         use reth_evm::{
@@ -634,7 +631,7 @@ mod tests {
             envs.push(recovered_env);
         }
 
-        let mut par_exec = TestExecutorBuilder::default()
+        let mut par_exec = crate::test_utils::TestExecutorBuilder::default()
             .with_spec(spec)
             .with_epoch_length(100)
             .build(db.clone(), &chainspec);
@@ -647,7 +644,7 @@ mod tests {
         }
         let (par_out, _) = par_exec.finish_with_block_access_list().unwrap();
 
-        let mut serial_exec = TestExecutorBuilder::default()
+        let mut serial_exec = crate::test_utils::TestExecutorBuilder::default()
             .with_spec(spec)
             .with_epoch_length(100)
             .build(db, &chainspec);
@@ -660,5 +657,218 @@ mod tests {
         assert_eq!(par_out.result.gas_used, serial_out.result.gas_used);
         assert_eq!(par_out.result.receipts, serial_out.result.receipts);
         assert_eq!(par_out.state, serial_out.state);
+    }
+
+    #[test]
+    fn validator_replay_enforces_gas_limit_invalidates_nonce_cache_and_respects_commit_condition() {
+        use crate::{PrecompileCacheMap, TempoBlockEnv, test_utils::test_chainspec};
+        use alloy_primitives::{Signature, TxKind};
+        use alloy_sol_types::SolCall;
+        use evm2::{
+            bytecode::Bytecode,
+            evm::{AccountInfo, InMemoryDB},
+        };
+        use reth_evm::{BlockExecutor as _, CommitChanges, Evm as _, EvmEnv as _};
+        use std::num::NonZeroU64;
+        use tempo_contracts::precompiles::{
+            NONCE_PRECOMPILE_ADDRESS, PATH_USD_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+        };
+        use tempo_precompiles::tip20::{ITIP20, TIP20Token};
+        use tempo_primitives::{
+            TempoTransaction,
+            transaction::{AASigned, PrimitiveSignature, TEMPO_EXPIRING_NONCE_KEY, TempoSignature},
+        };
+
+        let chainspec = test_chainspec();
+        let spec = TempoHardfork::T15;
+        let mut db = InMemoryDB::default();
+        for addr in [
+            NONCE_PRECOMPILE_ADDRESS,
+            PATH_USD_ADDRESS,
+            TIP_FEE_MANAGER_ADDRESS,
+        ] {
+            db.insert_account_info(
+                &addr,
+                AccountInfo::default().with_code(Bytecode::new_raw(Bytes::from_static(&[0xef]))),
+            );
+        }
+        let path_usd = TIP20Token::from_address_unchecked(PATH_USD_ADDRESS);
+        let usd = alloy_primitives::uint!(
+            0x5553440000000000000000000000000000000000000000000000000000000006_U256
+        );
+        db.insert_account_storage(
+            &PATH_USD_ADDRESS,
+            &tempo_precompiles::tip20::slots::CURRENCY,
+            &usd,
+        );
+        let allow_policy = alloy_primitives::uint!(
+            0x0000000000000000000000010000000000000000000000000000000000000000_U256
+        );
+        db.insert_account_storage(
+            &PATH_USD_ADDRESS,
+            &tempo_precompiles::tip20::slots::TRANSFER_POLICY_ID,
+            &allow_policy,
+        );
+        db.insert_account_storage(
+            &PATH_USD_ADDRESS,
+            &path_usd.balances[TIP_FEE_MANAGER_ADDRESS].slot(),
+            &U256::from(1_000_000_000u64),
+        );
+        let fee_mgr = tempo_precompiles::tip_fee_manager::TipFeeManager::new();
+        db.insert_account_storage(
+            &TIP_FEE_MANAGER_ADDRESS,
+            &fee_mgr.collected_fees[Address::ZERO][PATH_USD_ADDRESS].slot(),
+            &U256::from(1_000_000_000u64),
+        );
+        for i in 1u8..=4 {
+            db.insert_account_storage(
+                &PATH_USD_ADDRESS,
+                &path_usd.balances[Address::repeat_byte(i)].slot(),
+                &U256::from(1_000_000_000_000u64),
+            );
+        }
+
+        let txs: Vec<Recovered<TempoTxEnvelope>> = (0..4u64)
+            .map(|i| {
+                let sender = Address::repeat_byte((i + 1) as u8);
+                let recip = Address::repeat_byte((i + 20) as u8);
+                let input = ITIP20::transferCall {
+                    to: recip,
+                    amount: U256::from(100 + i),
+                }
+                .abi_encode()
+                .into();
+                let tx = TempoTransaction {
+                    chain_id: 42431,
+                    max_fee_per_gas: 10,
+                    max_priority_fee_per_gas: 1,
+                    gas_limit: 500_000,
+                    calls: vec![tempo_primitives::transaction::Call {
+                        to: TxKind::Call(PATH_USD_ADDRESS),
+                        value: U256::ZERO,
+                        input,
+                    }],
+                    nonce_key: TEMPO_EXPIRING_NONCE_KEY,
+                    nonce: i + 1,
+                    fee_token: Some(PATH_USD_ADDRESS),
+                    valid_before: NonZeroU64::new(10),
+                    ..Default::default()
+                };
+                let envelope = TempoTxEnvelope::AA(AASigned::new_unhashed(
+                    tx,
+                    TempoSignature::Primitive(PrimitiveSignature::Secp256k1(
+                        Signature::test_signature(),
+                    )),
+                ));
+                Recovered::new_unchecked(envelope, sender)
+            })
+            .collect();
+
+        let evm_config = TempoEvmConfig::new(chainspec.clone()).with_parallel_validator(true);
+        let mut version = tempo_chainspec::gas_params::version(evm2::SpecId::OSAKA, spec, false);
+        version.chain_id = 42431;
+        version.features.remove(evm2::EvmFeatures::BALANCE_CHECK);
+        version.features.remove(evm2::EvmFeatures::BALANCE_TOP_UP);
+        let prewarm_env = crate::TempoEvmEnv {
+            spec,
+            version,
+            block: TempoBlockEnv {
+                number: U256::from(1),
+                gas_limit: U256::from(30_000_000),
+                basefee: U256::ONE,
+                ..Default::default()
+            },
+        }
+        .with_nonce_check_disabled()
+        .with_balance_check_disabled();
+
+        let prewarm_all = || {
+            let table = Arc::new(PrewarmReplayTable::new(txs.len(), spec));
+            let mut prewarm_evm = evm_config.evm_with_precompile_cache(
+                db.clone(),
+                prewarm_env.clone(),
+                PrecompileCacheMap::default(),
+                false,
+            );
+            let mut envs = Vec::with_capacity(txs.len());
+            for (idx, tx) in txs.iter().enumerate() {
+                let mut tx_env = TempoTxEnv::from(tx.clone());
+                tx_env.set_expiring_nonce_idx(Some(idx));
+                tx_env.set_parallel_replay_handle(ParallelReplayHandle {
+                    table: table.clone(),
+                    index: idx,
+                });
+                let recovered_env = Recovered::new_unchecked(tx_env, tx.signer());
+                prewarm_evm
+                    .transact_and_discard(&recovered_env, |_| ())
+                    .unwrap();
+                envs.push(recovered_env);
+            }
+            (table, envs)
+        };
+
+        // 1. Interleaved serial fallback invalidates cached expiring nonce ring pointer so
+        //    later expiring-nonce replays still succeed and match serial execution bit-for-bit.
+        let (table, envs) = prewarm_all();
+        let _ = table.try_take(1);
+        let mut par_exec = crate::test_utils::TestExecutorBuilder::default()
+            .with_spec(spec)
+            .with_epoch_length(100)
+            .build(db.clone(), &chainspec);
+        for (env, tx) in envs.into_iter().zip(txs.iter()) {
+            par_exec.execute_transaction((env, tx.clone())).unwrap();
+        }
+        let (par_out, _) = par_exec.finish_with_block_access_list().unwrap();
+
+        let mut serial_exec = crate::test_utils::TestExecutorBuilder::default()
+            .with_spec(spec)
+            .with_epoch_length(100)
+            .build(db.clone(), &chainspec);
+        for tx in &txs {
+            let env = Recovered::new_unchecked(TempoTxEnv::from(tx.clone()), tx.signer());
+            serial_exec.execute_transaction((env, tx.clone())).unwrap();
+        }
+        let (serial_out, _) = serial_exec.finish_with_block_access_list().unwrap();
+        assert_eq!(par_out.result.gas_used, serial_out.result.gas_used);
+        assert_eq!(par_out.result.receipts, serial_out.result.receipts);
+        assert_eq!(par_out.state, serial_out.state);
+
+        // 2. Ready replay enforces tx.gas_limit against remaining block gas.
+        let (_table2, envs2) = prewarm_all();
+        let mut tight_exec = crate::test_utils::TestExecutorBuilder::default()
+            .with_spec(spec)
+            .with_epoch_length(100)
+            .with_gas_limit(600_000)
+            .build(db.clone(), &chainspec);
+        tight_exec
+            .execute_transaction((envs2[0].clone(), txs[0].clone()))
+            .unwrap();
+        let err = tight_exec
+            .execute_transaction((envs2[1].clone(), txs[1].clone()))
+            .expect_err("second tx gas_limit exceeds remaining block gas");
+        assert!(
+            matches!(
+                err,
+                reth_evm::BlockExecutionError::Validation(
+                    reth_evm::BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas { .. }
+                )
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // 3. execute_transaction_with_commit_condition respects CommitChanges::No even when replay is ready.
+        let (_table3, envs3) = prewarm_all();
+        let mut cond_exec = crate::test_utils::TestExecutorBuilder::default()
+            .with_spec(spec)
+            .with_epoch_length(100)
+            .build(db, &chainspec);
+        let res = cond_exec
+            .execute_transaction_with_commit_condition(
+                (envs3[0].clone(), txs[0].clone()),
+                |_, _| CommitChanges::No,
+            )
+            .unwrap();
+        assert!(res.is_none());
+        assert!(cond_exec.receipts().is_empty());
     }
 }

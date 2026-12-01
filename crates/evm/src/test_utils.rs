@@ -34,6 +34,7 @@ pub(crate) struct TestExecutorBuilder {
     pub(crate) parent_hash: B256,
     pub(crate) general_gas_limit: u64,
     pub(crate) shared_gas_limit: u64,
+    pub(crate) gas_limit: u64,
     pub(crate) parent_beacon_block_root: Option<B256>,
     pub(crate) withdrawals: Option<alloy_eips::eip4895::Withdrawals>,
     /// Enables the Amsterdam EIP-8037 feature to gate TIP-1016 behavior in tests.
@@ -52,6 +53,7 @@ impl Default for TestExecutorBuilder {
             parent_hash: B256::ZERO,
             general_gas_limit: 10_000_000,
             shared_gas_limit: 10_000_000,
+            gas_limit: 30_000_000,
             parent_beacon_block_root: None,
             withdrawals: None,
             amsterdam_eip8037_enabled: false,
@@ -75,6 +77,13 @@ impl TestExecutorBuilder {
 
     pub(crate) fn with_extra_data(mut self, extra_data: Bytes) -> Self {
         self.extra_data = extra_data;
+        self
+    }
+
+    pub(crate) fn with_gas_limit(mut self, gas_limit: u64) -> Self {
+        self.gas_limit = gas_limit;
+        self.general_gas_limit = self.general_gas_limit.min(gas_limit / 2);
+        self.shared_gas_limit = self.shared_gas_limit.min(gas_limit / 2);
         self
     }
 
@@ -127,7 +136,7 @@ impl TestExecutorBuilder {
                 version,
                 block: TempoBlockEnv {
                     number: U256::from(self.block_number),
-                    gas_limit: U256::from(30_000_000),
+                    gas_limit: U256::from(self.gas_limit),
                     basefee: U256::ONE,
                     ext: TempoBlockExt {
                         epoch_length: self.epoch_length,
