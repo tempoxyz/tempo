@@ -567,7 +567,7 @@ where
             pool_transactions_yielded += 1;
 
             let max_regular_gas_used =
-                core::cmp::min(tx.gas_limit(), executor.evm().version().tx_gas_limit_cap);
+                prewarming::tx_max_regular_gas(&tx, executor.evm().version().tx_gas_limit_cap);
 
             // Ensure we still have capacity for this transaction within the block gas limit.
             if cumulative_gas_used + max_regular_gas_used > block_gas_limit {
@@ -584,13 +584,7 @@ where
                 continue;
             }
 
-            let is_payment = if hardfork.is_t15() {
-                tx.transaction.is_payment_v3()
-            } else if hardfork.is_t5() {
-                tx.transaction.is_payment_v2()
-            } else {
-                tx.transaction.inner().is_payment_v1()
-            };
+            let is_payment = prewarming::tx_is_payment(&tx, hardfork);
 
             // If the tx is not a payment and will exceed the general gas limit
             // mark the tx as invalid and continue
