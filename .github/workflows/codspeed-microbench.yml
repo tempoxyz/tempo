@@ -11,6 +11,13 @@ on:
       - "Cargo.lock"
       - "Cargo.toml"
       - "crates/**/Cargo.toml"
+      - "!crates/corpus/Cargo.toml"
+      - "!crates/fuzz-engine/Cargo.toml"
+      - "!crates/zones/fuzz-harness/Cargo.toml"
+      - "!crates/fuzz-harness/Cargo.toml"
+      - "!crates/fuzz-types/Cargo.toml"
+      - "!crates/invariants/Cargo.toml"
+      - "!crates/nitro-attestation/fuzz/Cargo.toml"
       - "crates/primitives/**"
       - "crates/alloy/**"
       - "crates/precompiles/**"
@@ -20,6 +27,13 @@ on:
       - "Cargo.lock"
       - "Cargo.toml"
       - "crates/**/Cargo.toml"
+      - "!crates/corpus/Cargo.toml"
+      - "!crates/fuzz-engine/Cargo.toml"
+      - "!crates/zones/fuzz-harness/Cargo.toml"
+      - "!crates/fuzz-harness/Cargo.toml"
+      - "!crates/fuzz-types/Cargo.toml"
+      - "!crates/invariants/Cargo.toml"
+      - "!crates/nitro-attestation/fuzz/Cargo.toml"
       - "crates/primitives/**"
       - "crates/alloy/**"
       - "crates/precompiles/**"
@@ -70,14 +84,14 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
-      - uses: tempoxyz/gh-actions/actions/setup-mold@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
-      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/actions/setup-mold@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
       - name: Install cargo-codspeed
         run: |
           cargo install cargo-codspeed \
@@ -155,7 +169,7 @@ jobs:
           # shellcheck disable=SC2086  # BUILD_ARGS must word-split into multiple cargo args
           cargo codspeed build $BUILD_ARGS
       - name: Run benchmark target(s)
-        uses: tempoxyz/gh-actions/vendor/CodSpeedHQ/action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/CodSpeedHQ/action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           mode: ${{ steps.args.outputs.measurement_modes }}
           run: cargo codspeed run ${{ steps.args.outputs.run_args }}

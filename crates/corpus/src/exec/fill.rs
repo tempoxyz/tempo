@@ -2,12 +2,17 @@
 
 use crate::{
     code,
-    exec::{capture, replay},
+    exec::{
+        capture,
+        chain::{Chain, Source},
+        replay,
+    },
     store::{self, CONTEXT_KEY, CaseRecord, Catalog, Context, MAX_RECORD_BYTES, Record, Store},
 };
 use alloy_consensus::BlockHeader;
 use eyre::OptionExt;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
+use reth_consensus::FullConsensus;
 use reth_evm::database::StateProviderDatabase;
 use reth_provider::{
     BlockHashReader, BlockNumReader, BlockReader, DatabaseProviderFactory, ProviderFactory,
@@ -25,7 +30,6 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
-use tempo_evm::{TempoEvmConfig, consensus::TempoConsensus};
 use tempo_primitives::TempoPrimitives;
 use tokio::runtime::Handle;
 use tracing::{info, warn};
@@ -33,30 +37,39 @@ use tracing::{info, warn};
 /// Range and options of a fill.
 #[derive(Debug, Clone)]
 pub struct FillArgs {
-    /// First block; genesis is context, not a captured block.
+    /// First block of a new corpus; genesis is context, not a captured block. An existing
+    /// corpus must start here, unless `overwrite` is set.
     pub from: u64,
-    /// Exclusive end, clamped to the available head.
-    pub to: u64,
+    /// Exclusive end, clamped to the available head; `None` fills up to the head.
+    pub to: Option<u64>,
+    /// Recapture an existing corpus from `from` on, overwriting the blocks it already published
+    /// from there. `from` must be within the published range, and the fill must reach the
+    /// published tip. No effect on a new corpus.
+    pub overwrite: bool,
     /// Re-read and fully replay published records instead of checking metadata only.
     pub verify_existing: bool,
     /// Capture worker threads.
     pub workers: usize,
 }
 
-/// Ensures a pinned exclusive-end range has a durable, verified corpus in `store`.
+/// Captures every block from `store`'s published cursor (`from` for a new corpus) up to the pinned
+/// exclusive end and publishes it as durable, verified corpus records, so an existing corpus
+/// grows to the archive's head.
 ///
 /// Blocking: run it on a blocking thread. `handle` drives the object-store I/O.
-pub fn fill<N>(
+pub fn fill<N, S, C>(
     provider_factory: ProviderFactory<N>,
     store: Store,
-    config: &TempoEvmConfig,
-    consensus: &TempoConsensus,
+    source: &S,
+    consensus: &C,
     args: FillArgs,
     cancellation: &reth_cli_util::cancellation::CancellationToken,
     handle: Handle,
 ) -> eyre::Result<()>
 where
     N: ProviderNodeTypes<Primitives = TempoPrimitives>,
+    S: Source,
+    C: FullConsensus<TempoPrimitives>,
 {
     eyre::ensure!(args.from > 0, "from must be positive");
     let chain = provider_factory.chain_spec();
@@ -67,13 +80,17 @@ where
     };
     let expected = read_only()?;
     let best = expected.best_block_number()?;
-    let end = args.to.min(best);
-    if args.to > best {
-        warn!(
-            requested = args.to,
-            best, "Clamping exclusive end to available head"
-        );
-    }
+    let end = match args.to {
+        Some(to) if to > best => {
+            warn!(
+                requested = to,
+                best, "Clamping exclusive end to available head"
+            );
+            best
+        }
+        Some(to) => to,
+        None => best,
+    };
     eyre::ensure!(end > args.from, "empty/reversed corpus range");
     let canonical_hash = |number| {
         expected
@@ -95,44 +112,91 @@ where
         genesis: chain.genesis_hash().to_string(),
         forks: chain.display_hardforks().to_string(),
         start: args.from,
-        end,
         parent: canonical_hash(args.from - 1)?.to_string(),
-        tip: canonical_hash(end - 1)?.to_string(),
         first_tx: first_tx(args.from)?,
-        end_tx: first_tx(end)?,
+        portal: source.chain().portal(),
     };
-    let tip_timestamp = expected
-        .header_by_number(end - 1)?
-        .ok_or_else(|| eyre::eyre!("missing header at {}", end - 1))?
-        .timestamp();
-    // Each worker opens its own transaction; holding this one through the capture would
-    // keep the archive from reusing pages for the whole fill.
-    drop(expected);
+    let tip = canonical_hash(end - 1)?;
+    // Where an overwriting fill restarts. The catalog keeps its published cursor, which its
+    // checkpoint stores, until the writer is claimed.
+    let mut rewind = None;
     let (mut catalog, prior) = match handle.block_on(store.catalog())? {
         Some((catalog, version)) => {
+            // Published blocks were captured under the stored fork schedule, so the current
+            // one must agree up to the published tip; later blocks are captured under it.
+            let published = catalog.cursor.next - 1;
+            let published_timestamp = expected
+                .header_by_number(published)?
+                .ok_or_else(|| eyre::eyre!("missing header at {published}"))?
+                .timestamp();
+            // An overwriting fill starts inside the corpus, not at its start.
+            let requested = if args.overwrite {
+                Context {
+                    forks: catalog.context.forks.clone(),
+                    start: catalog.context.start,
+                    parent: catalog.context.parent.clone(),
+                    first_tx: catalog.context.first_tx,
+                    ..context.clone()
+                }
+            } else {
+                Context {
+                    forks: catalog.context.forks.clone(),
+                    ..context.clone()
+                }
+            };
             eyre::ensure!(
-                catalog.context
-                    == Context {
-                        forks: catalog.context.forks.clone(),
-                        ..context.clone()
-                    }
-                    && store::forks_agree(&catalog.context.forks, &context.forks, tip_timestamp),
+                catalog.context == requested
+                    && store::forks_agree(
+                        &catalog.context.forks,
+                        &context.forks,
+                        published_timestamp
+                    ),
                 "corpus context conflicts with requested chain/range"
             );
+            eyre::ensure!(
+                canonical_hash(published)?.0 == catalog.cursor.parent,
+                "published corpus tip is not canonical in the source archive"
+            );
+            if args.overwrite {
+                eyre::ensure!(
+                    (catalog.context.start..=catalog.cursor.next).contains(&args.from),
+                    "overwrite start {} is outside the published corpus [{}, {}]",
+                    args.from,
+                    catalog.context.start,
+                    catalog.cursor.next
+                );
+                eyre::ensure!(
+                    end >= catalog.cursor.next,
+                    "an overwriting fill must reach the published tip {}",
+                    catalog.cursor.next
+                );
+                warn!(
+                    from = args.from,
+                    published = catalog.cursor.next,
+                    "Overwriting published corpus blocks"
+                );
+                rewind = Some(store::Cursor::initial(&context)?);
+            }
             (catalog, Some(version))
         }
         None => (
             Catalog {
                 cursor: store::Cursor::initial(&context)?,
-                context,
+                context: context.clone(),
                 checkpoint: None,
                 records: Vec::new(),
                 complete: false,
                 generation: 0,
+                collecting: false,
             },
             None,
         ),
     };
+    // Each worker opens its own transaction; holding this one through the capture would
+    // keep the archive from reusing pages for the whole fill.
+    drop(expected);
+    // Published blocks the fill keeps.
+    let kept = rewind.as_ref().unwrap_or(&catalog.cursor).clone();
     if catalog.checkpoint.is_some() {
         let reader = handle.block_on(store.reader(&catalog))?;
         // Errors must not skip closing the reader below.
@@ -141,12 +205,12 @@ where
                 handle.block_on(store::for_each_published(
                     &reader,
                     from,
-                    &catalog.cursor,
+                    &kept,
                     true,
                     |record, bytes, cases| {
                         eyre::ensure!(!cancellation.is_cancelled(), "capture cancelled");
                         let input = store::decode(&bytes, record)?;
-                        replay::verify(config, consensus, &input, &cases, record)
+                        replay::verify(source.chain(), consensus, &input, &cases, record).map(drop)
                     },
                 ))
             })
@@ -156,14 +220,19 @@ where
         handle.block_on(reader.close())?;
         verified?;
     }
-    if catalog.complete {
+    if end <= kept.next {
         info!(
             records = catalog.cursor.next - catalog.context.start,
             verified = args.verify_existing,
-            "Corpus already complete; no writes"
+            "Corpus already reaches the requested end; no writes"
         );
         return Ok(());
     }
+    eyre::ensure!(
+        !catalog.collecting,
+        "corpus gc is collecting this corpus; fill after it finishes, or rerun gc --force if it was interrupted"
+    );
+    catalog.complete = false;
     catalog.generation = catalog
         .generation
         .checked_add(1)
@@ -171,6 +240,8 @@ where
     // Claim before writer open: SlateDB fences database writes, while this
     // CAS token independently fences external catalog publication.
     let mut version = handle.block_on(store.publish(&catalog, prior))?;
+    // The first sealed page publishes the rewound cursor with a checkpoint that stores it.
+    catalog.cursor = kept;
     let db = handle.block_on(
         Db::builder(store.data(), store.objects.clone())
             .with_settings(Settings {
@@ -184,10 +255,15 @@ where
             .build(),
     )?;
     let result = (|| -> eyre::Result<()> {
-        let context_bytes = serde_json::to_vec(&catalog.context)?;
-        if let Some(stored) = handle.block_on(db.get(CONTEXT_KEY))? {
+        let stored = handle.block_on(db.get(CONTEXT_KEY))?;
+        if let Some(stored) = &stored {
+            // An interrupted extending fill may have stored its fork schedule already.
+            let stored: Context = serde_json::from_slice(stored)?;
             eyre::ensure!(
-                stored.as_ref() == context_bytes,
+                Context {
+                    forks: catalog.context.forks.clone(),
+                    ..stored
+                } == catalog.context,
                 "stored corpus context conflict"
             );
         } else {
@@ -195,6 +271,12 @@ where
                 catalog.cursor.next == catalog.context.start,
                 "published corpus has no stored context"
             );
+        }
+        // The claimed catalog still names the published checkpoint's context; the first
+        // sealed checkpoint publishes this one.
+        catalog.context.forks = context.forks;
+        let context_bytes = serde_json::to_vec(&catalog.context)?;
+        if stored.as_deref() != Some(&context_bytes[..]) {
             handle.block_on(db.put(CONTEXT_KEY, &context_bytes))?;
         }
         let state = BlockchainProvider::new(provider_factory.clone())?;
@@ -212,17 +294,17 @@ where
                 .recovered_block(start.into(), TransactionVariant::NoHash)?
                 .ok_or_else(|| eyre::eyre!("missing canonical block {start}"))?;
             let captured = capture::capture(
-                config,
+                source,
                 consensus,
                 &expected,
                 |at| {
-                    let provider = read_only()?;
+                    let provider = state.long_read_consistent_provider()?;
                     let hash = provider
                         .block_hash(at)?
                         .ok_or_else(|| eyre::eyre!("missing historical canonical block {at}"))?;
                     Ok(StateProviderDatabase(
-                        state
-                            .state_provider_from_database(provider, hash)
+                        provider
+                            .state_by_hash(hash, false)?
                             .into_evm_state_provider(),
                     ))
                 },
@@ -238,9 +320,9 @@ where
             let case_bytes = captured
                 .cases()?
                 .iter()
-                .map(|case| wincode::config::serialize(case, store::WINCODE))
-                .collect::<Result<Vec<_>, _>>()?;
-            let bytes = wincode::config::serialize(input.as_ref(), store::WINCODE)?;
+                .map(store::encode_case)
+                .collect::<eyre::Result<Vec<_>>>()?;
+            let bytes = store::encode(input)?;
             let total_bytes = case_bytes.iter().try_fold(bytes.len(), |sum, b| {
                 sum.checked_add(b.len())
                     .ok_or_eyre("serialized size overflow")
@@ -344,8 +426,14 @@ where
                 let mut pending = BTreeMap::new();
                 let mut metadata_bytes = 0;
                 // A superseded writer can only have written blocks of the page it
-                // never published, so reading keys back is needed for one page only.
-                let recheck_end = begin.saturating_add(PAGE_RECORDS_PER_PUBLISH as u64);
+                // never published, so reading keys back is needed for one page only. An
+                // overwriting fill replaces stored keys without comparing: past its cursor they
+                // may hold the blocks it overwrites, or an interrupted overwrite's leftovers.
+                let recheck_end = if args.overwrite {
+                    begin
+                } else {
+                    begin.saturating_add(PAGE_RECORDS_PER_PUBLISH as u64)
+                };
                 // One write per page (or per 64 MiB) instead of one durable write per
                 // block.
                 let mut batch = WriteBatch::new();
@@ -353,6 +441,8 @@ where
                 // Code is shared across blocks: write each hash once per run, after
                 // checking whether an earlier run already stored it.
                 let mut written_code = HashSet::new();
+                // First block, transactions and gas of the page being published.
+                let (mut page_start, mut page_transactions, mut page_gas) = (begin, 0u64, 0u64);
                 for start in begin..end {
                     let Produced {
                         record,
@@ -371,7 +461,12 @@ where
                         pending.insert(produced.record.number, produced);
                     };
                     let stop = start + 1;
-                    let (transactions, gas) = (record.transactions, record.gas);
+                    page_transactions = page_transactions
+                        .checked_add(record.transactions)
+                        .ok_or_eyre("page transaction count overflow")?;
+                    page_gas = page_gas
+                        .checked_add(record.gas)
+                        .ok_or_eyre("page gas overflow")?;
                     metadata_bytes += metadata.len();
                     for (hash, value) in &code {
                         if !written_code.insert(*hash) {
@@ -407,7 +502,7 @@ where
                         if let Some(stored) = stored {
                             eyre::ensure!(
                                 stored.as_ref() == value,
-                                "unpublished record conflicts with canonical capture"
+                                "unpublished record conflicts with canonical capture; rerun with --overwrite if an overwriting fill was interrupted"
                             );
                         } else {
                             batch_bytes += value.len();
@@ -443,8 +538,14 @@ where
                         provider_factory
                             .database_provider_ro()?
                             .block_hash(end - 1)?
-                            .is_some_and(|hash| hash.to_string() == catalog.context.tip),
+                            .is_some_and(|hash| hash == tip),
                         "canonical pin changed during capture"
+                    );
+                    // Records chain by parent hash from the canonical published tip, so ending
+                    // at the pinned tip proves every captured block canonical.
+                    eyre::ensure!(
+                        stop != end || catalog.cursor.parent == tip.0,
+                        "captured chain does not end at the pinned tip"
                     );
                     let superseded = catalog.checkpoint.replace(checkpoint);
                     catalog.complete = stop == end;
@@ -463,14 +564,19 @@ where
                         handle.block_on(store.retire_checkpoint(&superseded))?;
                     }
                     info!(
-                        start,
+                        start = page_start,
                         end = stop,
+                        transactions = page_transactions,
+                        gas = page_gas,
                         blocks = catalog.cursor.next - catalog.context.start,
-                        transactions,
-                        gas,
+                        progress = %format_args!(
+                            "{:.2}%",
+                            (stop - begin) as f64 * 100.0 / (end - begin) as f64
+                        ),
                         complete = catalog.complete,
                         "Published verified corpus blocks and transactions"
                     );
+                    (page_start, page_transactions, page_gas) = (stop, 0, 0);
                 }
                 Ok(())
             })()

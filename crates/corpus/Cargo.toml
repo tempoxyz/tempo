@@ -33,19 +33,28 @@ exec = [
   "dep:evm2",
   "dep:tempo-evm",
   "dep:schnellru",
+  "dep:alloy-sol-types",
+  "dep:tempo-contracts",
+  "dep:tempo-precompiles",
 ]
+# The arguments the node binaries' corpus subcommands share (the cli module).
+cli = ["exec", "dep:clap"]
 
 [dependencies]
-alloy-primitives.workspace = true
+alloy-primitives = { workspace = true, features = ["serde"] }
 reth-primitives-traits.workspace = true
 reth-execution-types = { workspace = true, optional = true }
 evm2 = { workspace = true, optional = true }
 tempo-evm = { workspace = true, features = ["default"], optional = true }
 tempo-primitives = { workspace = true, features = ["default"] }
 reth-evm = { workspace = true, optional = true }
+alloy-sol-types = { workspace = true, optional = true }
+tempo-contracts = { workspace = true, optional = true }
+tempo-precompiles = { workspace = true, optional = true }
 reth-provider = { workspace = true, optional = true }
 reth-chainspec.workspace = true
 reth-cli-util = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
 crossbeam-channel = { workspace = true, optional = true }
 reth-consensus = { workspace = true, optional = true }
 reth-trie-common = { workspace = true, optional = true }
@@ -54,13 +63,10 @@ alloy-consensus.workspace = true
 alloy-rlp.workspace = true
 alloy-eip7928 = { workspace = true, optional = true }
 alloy-eips.workspace = true
-tempo-chainspec = { workspace = true, features = ["reth"] }
+tempo-chainspec = { workspace = true, features = ["reth", "serde"] }
 tempo-fuzz-types.workspace = true
 
-async-trait.workspace = true
 bincode.workspace = true
-aws-config = "1.8"
-aws-credential-types = "1.2"
 bytes.workspace = true
 eyre.workspace = true
 futures.workspace = true
@@ -71,6 +77,7 @@ serde.workspace = true
 serde_json.workspace = true
 slatedb = { version = "=0.17.0", default-features = false, features = ["aws", "moka", "zstd"] }
 tokio.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 url.workspace = true
 wincode = { version = "0.6", features = ["derive"] }
@@ -79,3 +86,5 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
+test-case.workspace = true
+tempo-primitives = { workspace = true, features = ["test-utils"] }

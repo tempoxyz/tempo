@@ -20,10 +20,9 @@ use commonware_consensus::{
 };
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_runtime::{
-    BufferPooler, Clock, ContextCell, Handle, Metrics, Pacer, Spawner, Storage,
-    buffer::paged::CacheRef, spawn_cell,
+    Clock, ContextCell, Handle, Metrics, Pacer, Spawner, Storage, buffer::paged::CacheRef,
+    spawn_cell,
 };
-use commonware_utils::NZUsize;
 use eyre::{WrapErr as _, eyre};
 use futures::{StreamExt as _, stream::FuturesUnordered};
 use rand_core::{CryptoRng, Rng};
@@ -94,16 +93,7 @@ impl<TUpstream> Config<TUpstream> {
         context: TContext,
     ) -> eyre::Result<Engine<TContext, TUpstream>>
     where
-        TContext: Clock
-            + Rng
-            + CryptoRng
-            + Metrics
-            + Pacer
-            + Spawner
-            + Storage
-            + BufferPooler
-            + Send
-            + 'static,
+        TContext: Clock + Rng + CryptoRng + Metrics + Pacer + Spawner + Storage + Send + 'static,
     {
         let scheme_provider = SchemeProvider::new();
         // Pin the binary's identity before marshal or any actor registers an epoch scheme.
@@ -112,13 +102,15 @@ impl<TUpstream> Config<TUpstream> {
             Scheme::certificate_verifier(crate::config::NAMESPACE, self.network_identity.identity),
         );
 
-        let page_cache_ref = CacheRef::from_pooler(
-            &context,
+        let page_cache_ref = CacheRef::new(
             storage::BUFFER_POOL_PAGE_SIZE,
             storage::BUFFER_POOL_CAPACITY,
         );
 
         let epoch_strategy = self.epoch_strategy.clone();
+
+        // The executor acknowledges finalized blocks once reth persisted them.
+        let max_pending_acks = alias::marshal::max_pending_acks(&self.execution_node)?;
 
         let alias::marshal::Initialized {
             actor: marshal_actor,
@@ -134,7 +126,7 @@ impl<TUpstream> Config<TUpstream> {
                 partition_prefix: self.partition_prefix.clone(),
                 mailbox_size: self.mailbox_size,
                 view_retention_timeout: commonware_consensus::types::ViewDelta::new(1),
-                max_pending_acks: NZUsize!(1),
+                max_pending_acks,
                 finalized_blocks_retention: self.finalized_blocks_retention,
                 epoch_strategy: epoch_strategy.clone(),
                 scheme_provider: scheme_provider.clone(),
@@ -258,7 +250,7 @@ type FollowExecutionProvider =
 
 pub struct Engine<TContext, TUpstreamActor>
 where
-    TContext: Clock + Rng + CryptoRng + Metrics + Pacer + Spawner + Storage + BufferPooler,
+    TContext: Clock + Rng + CryptoRng + Metrics + Pacer + Spawner + Storage,
     TUpstreamActor:,
 {
     context: ContextCell<TContext>,
@@ -285,16 +277,7 @@ where
 
 impl<TContext, TUpstreamActor> Engine<TContext, TUpstreamActor>
 where
-    TContext: Clock
-        + Rng
-        + CryptoRng
-        + Metrics
-        + Pacer
-        + Spawner
-        + Storage
-        + BufferPooler
-        + Send
-        + 'static,
+    TContext: Clock + Rng + CryptoRng + Metrics + Pacer + Spawner + Storage + Send + 'static,
     TUpstreamActor: upstream::UpstreamActor,
 {
     pub fn start(mut self) -> Handle<eyre::Result<()>> {
@@ -332,7 +315,7 @@ where
                         // boundary block, any certificate retry it submits must be
                         // queued after the driver update that installs its scheme.
                         driver_mailbox.to_marshal_reporter(),
-                        Reporters::<_, feed::Mailbox, crate::gossip::Mailbox>::from((
+                        Reporters::<feed::Mailbox, crate::gossip::Mailbox>::from((
                             feed_mailbox,
                             gossip_mailbox,
                         )),

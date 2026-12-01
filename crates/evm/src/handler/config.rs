@@ -24,12 +24,12 @@ use tempo_precompiles::{
     STORAGE_CREDITS_ADDRESS,
     account_keychain::AccountKeychain,
     error::TempoPrecompileError,
-    storage::{FromWord, StorageActions, StorageCtx},
+    storage::{FeeHook, FromWord, StorageAction, StorageActions, StorageCtx},
     storage_credits::{NonCreditableSlots, TransientState},
     tip20::TIP20Error,
     tip20_channel_reserve::TIP20ChannelReserve,
 };
-use tempo_primitives::{TempoAddressExt, transaction::calc_gas_balance_spending};
+use tempo_primitives::{TempoAddressExt, TempoEvmKind, transaction::calc_gas_balance_spending};
 pub use tempo_primitives::{TempoBlockEnv, TempoBlockExt};
 
 /// EVM2 type family used by Tempo execution.
@@ -94,6 +94,8 @@ pub struct TempoTxResultExt {
 /// Tempo-specific state owned by an EVM2 instance.
 #[derive(Clone, Debug)]
 pub struct TempoEvmExt {
+    /// Kind of the EVM, whose rules every storage context over the EVM follows.
+    pub kind: TempoEvmKind,
     /// Protocol fee implementation used by transaction hooks.
     pub fee_manager: Arc<dyn ProtocolFeeManager>,
     /// Recorder for protocol storage accesses.
@@ -112,8 +114,17 @@ pub struct TempoEvmExt {
 
 impl Default for TempoEvmExt {
     fn default() -> Self {
+        Self::new(TempoEvmKind::L1, TempoFeeManager::new())
+    }
+}
+
+impl TempoEvmExt {
+    /// Creates the extension state of an EVM of `kind`, whose transaction hooks collect fees
+    /// through `fee_manager`.
+    pub fn new(kind: TempoEvmKind, fee_manager: impl ProtocolFeeManager + 'static) -> Self {
         Self {
-            fee_manager: Arc::new(TempoFeeManager::new()),
+            kind,
+            fee_manager: Arc::new(fee_manager),
             actions: StorageActions::disabled(),
             non_creditable_slots: Rc::new(RefCell::new(NonCreditableSlots::empty())),
             skip_valid_after_check: false,
@@ -124,14 +135,6 @@ impl Default for TempoEvmExt {
     }
 }
 
-impl TempoEvmExt {
-    /// Replaces the protocol fee implementation used by transaction hooks.
-    pub fn with_fee_manager(mut self, fee_manager: impl ProtocolFeeManager + 'static) -> Self {
-        self.fee_manager = Arc::new(fee_manager);
-        self
-    }
-}
-
 impl tempo_precompiles::storage::evm::EvmStorageExt for TempoEvmExt {
     fn storage_actions(&self) -> StorageActions {
         self.actions.clone()
@@ -139,6 +142,10 @@ impl tempo_precompiles::storage::evm::EvmStorageExt for TempoEvmExt {
 
     fn non_creditable_slots(&self) -> Rc<RefCell<NonCreditableSlots>> {
         self.non_creditable_slots.clone()
+    }
+
+    fn kind(&self) -> TempoEvmKind {
+        self.kind
     }
 }
 
@@ -206,8 +213,7 @@ impl TxHandlerHooks<TempoEvmTypes> for TempoHandlerHooks {
             TempoEvmTx::Eip7702(transaction) => (
                 transaction.nonce,
                 transaction
-                    .authorization_list
-                    .iter()
+                    .authorizations()
                     .filter(|authorization| authorization.nonce() == 0)
                     .count() as u64,
             ),
@@ -285,14 +291,20 @@ impl TxHandlerHooks<TempoEvmTypes> for TempoHandlerHooks {
         let validator_fee = if actual_spending.is_zero() && refund.is_zero() {
             U256::ZERO
         } else {
-            fee_manager.collect_fee_post_tx(
-                ProtocolFeeContext { host },
-                fee_payer,
-                actual_spending,
+            let marker = FeeHook::PostTx {
                 refund,
-                fee_token,
-                beneficiary,
-            )?
+                log: host.logs().len(),
+            };
+            fee_hook(host, marker, |host| {
+                fee_manager.collect_fee_post_tx(
+                    ProtocolFeeContext { host },
+                    fee_payer,
+                    actual_spending,
+                    refund,
+                    fee_token,
+                    beneficiary,
+                )
+            })?
         };
         result.ext.validator_fee = validator_fee;
         Ok(result)
@@ -354,7 +366,7 @@ impl TempoHandlerHooks {
         }
         let balance =
             host.get_token_balance(fee_token, fee_payer, spec, StorageActions::disabled())?;
-        if balance < max_fee {
+        if host.feature(EvmFeatures::FEE_CHARGE) && balance < max_fee {
             return Err(TempoInvalidTransaction::from(
                 FeePaymentError::InsufficientFeeTokenBalance {
                     fee: max_fee,
@@ -381,15 +393,22 @@ impl TempoHandlerHooks {
         let beneficiary = host.block().beneficiary;
         let skip_liquidity_check = host.ext().skip_liquidity_check;
         let fee_manager = host.ext().fee_manager.clone();
+        let marker = FeeHook::PreTx {
+            payer: context.fee_payer,
+            token: context.fee_token,
+            amount: context.collected,
+        };
         if !context.collected.is_zero()
-            && let Err(error) = fee_manager.collect_fee_pre_tx(
-                ProtocolFeeContext { host },
-                context.fee_payer,
-                context.fee_token,
-                context.collected,
-                beneficiary,
-                skip_liquidity_check,
-            )
+            && let Err(error) = fee_hook(host, marker, |host| {
+                fee_manager.collect_fee_pre_tx(
+                    ProtocolFeeContext { host },
+                    context.fee_payer,
+                    context.fee_token,
+                    context.collected,
+                    beneficiary,
+                    skip_liquidity_check,
+                )
+            })
         {
             host.state_mut().rollback(checkpoint, features);
             return Err(match error {
@@ -433,6 +452,22 @@ impl TempoHandlerHooks {
 
         Ok(())
     }
+}
+
+/// Runs a fee hook between `start` and [`FeeHook::End`], when storage actions are recorded.
+fn fee_hook<'a, T, E>(
+    host: &mut Evm<'a, TempoEvmTypes>,
+    start: FeeHook,
+    hook: impl FnOnce(&mut Evm<'a, TempoEvmTypes>) -> Result<T, E>,
+) -> Result<T, E> {
+    host.ext()
+        .actions
+        .record_always(StorageAction::Marker(start));
+    let out = hook(host)?;
+    host.ext()
+        .actions
+        .record_always(StorageAction::Marker(FeeHook::End));
+    Ok(out)
 }
 
 fn settle_storage_credit_refunds(

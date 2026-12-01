@@ -108,8 +108,9 @@ pub(crate) fn read_accounting_state<P: StateProviderFactory>(
             )));
         }
     }
+    // Read by hash: a by-number read could resolve a block that replaced this one after the check.
     let mut state = provider
-        .history_by_block_number(block.number)
+        .history_by_block_hash(block.hash)
         .map_err(|error| classify_provider_error(error, block.hash))?;
     state
         .with_read_only_storage_ctx(spec, StorageActions::disabled(), || {
@@ -163,7 +164,8 @@ fn classify_provider_error(error: ProviderError, block: B256) -> AttemptError {
         | ProviderError::UnknownBlockHash(_)
         | ProviderError::StateForHashNotFound(_)
         | ProviderError::StateForNumberNotFound(_)
-        | ProviderError::BlockNotExecuted { .. }) => AttemptError::retry(report(error)),
+        | ProviderError::BlockNotExecuted { .. }
+        | ProviderError::StateUnavailableDuringSync) => AttemptError::retry(report(error)),
         error @ ProviderError::StateAtBlockPruned(_) => AttemptError::disable(
             report(error).wrap_err("checker requires unpruned historical Zone state"),
         ),
@@ -181,6 +183,10 @@ mod tests {
         let block = B256::repeat_byte(1);
         assert!(matches!(
             classify_provider_error(ProviderError::StateForHashNotFound(block), block),
+            AttemptError::Retry(_)
+        ));
+        assert!(matches!(
+            classify_provider_error(ProviderError::StateUnavailableDuringSync, block),
             AttemptError::Retry(_)
         ));
 

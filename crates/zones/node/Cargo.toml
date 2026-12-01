@@ -1,7 +1,7 @@
 [package]
 name = "zone-node"
 description = "Tempo Zone node assembly"
-version = "0.4.0"
+version = "0.6.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -20,6 +20,7 @@ tempo-primitives.workspace = true
 tempo-transaction-pool.workspace = true
 tempo-alloy.workspace = true
 tempo-contracts = { workspace = true, features = ["std", "serde", "rpc"] }
+tempo-corpus = { workspace = true, optional = true }
 tempo-state-bloat = { workspace = true, optional = true }
 zone-chainspec.workspace = true
 zone-evm.workspace = true
@@ -53,14 +54,16 @@ reth-rpc-api.workspace = true
 reth-rpc-builder.workspace = true
 reth-rpc-eth-api.workspace = true
 reth-rpc-eth-types.workspace = true
+reth-rpc-server-types.workspace = true
 reth-storage-api.workspace = true
 reth-tasks.workspace = true
 reth-tracing = { workspace = true, optional = true }
 reth-transaction-pool.workspace = true
 reth-trie-common = { workspace = true, features = ["std"] }
+reth-cli = { workspace = true, optional = true }
 reth-cli-runner = { workspace = true, optional = true }
-reth-rpc-server-types = { workspace = true, optional = true }
 reth-cli-commands = { workspace = true, optional = true }
+reth-cli-util = { workspace = true, optional = true }
 reth-db-api = { workspace = true, optional = true }
 reth-trie = { workspace = true, optional = true }
 reth-trie-db = { workspace = true, optional = true }
@@ -75,11 +78,12 @@ alloy-primitives.workspace = true
 alloy-provider = { workspace = true, features = ["ws"] }
 alloy-rlp.workspace = true
 alloy-rpc-client = { workspace = true, default-features = true }
+alloy-transport.workspace = true
+reqwest.workspace = true
 alloy-rpc-types-engine.workspace = true
 alloy-rpc-types-eth.workspace = true
 alloy-signer-local.workspace = true
 alloy-sol-types.workspace = true
-alloy-transport.workspace = true
 evm2.workspace = true
 
 # misc
@@ -88,6 +92,7 @@ minicbor-serde.workspace = true
 clap = { workspace = true, optional = true }
 eyre.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
+backon.workspace = true
 futures.workspace = true
 jsonrpsee.workspace = true
 k256.workspace = true
@@ -103,9 +108,6 @@ tracing.workspace = true
 url = { version = "2", optional = true }
 zeroize = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
-
-[build-dependencies]
-smolgen.workspace = true
 
 [dev-dependencies]
 zone-chainspec = { workspace = true, features = ["test-utils"] }
@@ -125,9 +127,11 @@ reth-trie-common = { workspace = true, features = ["std"] }
 reqwest = { workspace = true, features = ["json", "rustls"] }
 serde = { workspace = true, features = ["alloc", "derive"] }
 sha2 = { workspace = true, default-features = true }
+tempo-alloy = { workspace = true, features = ["test-utils"] }
 tempo-payload-types.workspace = true
-tempo-precompiles = { workspace = true, features = ["test-utils"] }
+tempo-precompiles = { workspace = true, features = ["rpc-test-utils"] }
 tempfile.workspace = true
+test-case.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 tokio-tungstenite.workspace = true
 zone-spf.workspace = true
@@ -160,7 +164,6 @@ cli = [
   "dep:sha2",
   "dep:tempo-state-bloat",
   "dep:reth-cli-runner",
-  "dep:reth-rpc-server-types",
   "dep:clap",
   "dep:reth-ethereum",
   "dep:reth-tracing",
@@ -169,7 +172,10 @@ cli = [
   "dep:zone-checker",
   "zone-chainspec/cli",
 ]
+# Historical execution corpus commands (`tempo-zone corpus fill/replay/gc`).
+corpus = ["cli", "dep:tempo-corpus", "tempo-corpus/cli", "dep:reth-cli", "dep:reth-cli-util"]
 jemalloc = [
+  "reth-cli-util?/jemalloc",
   "reth-ethereum?/jemalloc",
   "reth-node-core/jemalloc",
   "tempo-node/jemalloc",
@@ -203,4 +209,5 @@ test-utils = [
   "zone-chainspec/test-utils",
   "zone-node/test-utils",
   "zone-precompiles/test-utils",
+  "tempo-alloy/test-utils",
 ]
