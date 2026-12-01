@@ -198,24 +198,29 @@ impl AA2dPool {
         self.independent_transactions.on_new_base_fee(base_fee);
     }
 
+    /// Rebuilds the eviction orders for the current base fee.
+    ///
+    /// Collecting sorts the keys and builds each set in one pass, which is cheaper than inserting
+    /// them one by one in `by_id` order.
     fn rebuild_eviction_order(&mut self) {
-        self.pending_eviction_order.clear();
-        self.queued_eviction_order.clear();
+        let mut pending = Vec::with_capacity(self.pending_eviction_order.len());
+        let mut queued = Vec::with_capacity(self.queued_eviction_order.len());
         for (id, tx) in &self.by_id {
             let key = EvictionKey::with_base_fee(&tx.inner, *id, self.base_fee);
             if tx.is_pending() {
-                self.pending_eviction_order.insert(key);
+                pending.push(key);
             } else {
-                self.queued_eviction_order.insert(key);
+                queued.push(key);
             }
         }
+        self.pending_eviction_order = pending.into_iter().collect();
+        self.queued_eviction_order = queued.into_iter().collect();
 
-        self.expiring_nonce_eviction_order.clear();
-        for tx in self.expiring_nonce_txs.values() {
-            self.expiring_nonce_eviction_order.insert(
-                ExpiringNonceEvictionKey::from_pending_with_base_fee(tx, self.base_fee),
-            );
-        }
+        self.expiring_nonce_eviction_order = self
+            .expiring_nonce_txs
+            .values()
+            .map(|tx| ExpiringNonceEvictionKey::from_pending_with_base_fee(tx, self.base_fee))
+            .collect();
     }
 
     /// Entrypoint for adding a transaction.
@@ -2085,13 +2090,17 @@ impl IndependentTransactions {
 
     fn on_new_base_fee(&mut self, base_fee: u64) {
         self.base_fee = base_fee;
-        self.order.clear();
-        for (seq_id, tx) in &self.transactions {
-            self.order.insert(
-                tx.eviction_key(base_fee),
-                AA2dTransactionId::new(*seq_id, tx.transaction.nonce()),
-            );
-        }
+        // Collecting builds the order in one pass, see `AA2dPool::rebuild_eviction_order`.
+        self.order = self
+            .transactions
+            .iter()
+            .map(|(seq_id, tx)| {
+                (
+                    tx.eviction_key(base_fee),
+                    AA2dTransactionId::new(*seq_id, tx.transaction.nonce()),
+                )
+            })
+            .collect();
     }
 
     fn eviction_order_for(&self, base_fee: u64) -> BTreeMap<EvictionOrderKey, AA2dTransactionId> {
