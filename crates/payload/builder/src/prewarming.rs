@@ -95,7 +95,9 @@ impl BestTransactionsPrewarming {
                 });
             }
 
-            let advance = |ctx: &mut BestTransactionsPrewarmingContext<Txs, Provider>| {
+            let mut in_flight_parallel_jobs: usize = 0;
+            let advance = |ctx: &mut BestTransactionsPrewarmingContext<Txs, Provider>,
+                           in_flight_parallel_jobs: &mut usize| {
                 let Some(tx) = ctx.best_txs.next() else {
                     let _ = ctx.transactions_tx.send(None);
                     return;
@@ -111,22 +113,36 @@ impl BestTransactionsPrewarming {
                 let parallel = ctx.prewarm.parallel;
                 let prewarm = ctx.prewarm.clone();
                 let commands_tx = ctx.commands_tx.clone();
-                // Only parallel jobs send their result; in sequential mode the transaction is
-                // forwarded below before its prewarm job runs.
-                let transactions_tx = parallel.then(|| ctx.transactions_tx.clone());
-
-                if !parallel {
+                let is_candidate = !parallel || is_parallel_candidate(&tx);
+                // Forward non-candidate transactions immediately when they cannot overtake an
+                // in-flight parallel candidate on the same 2D nonce lane, while still warming
+                // their storage slots and JIT bytecode on the worker pool.
+                let forward_immediately = !parallel
+                    || (!is_candidate
+                        && (tx.transaction.nonce_key().is_none_or(|k| k.is_zero())
+                            || *in_flight_parallel_jobs == 0));
+                let transactions_tx = (!forward_immediately).then(|| ctx.transactions_tx.clone());
+                if forward_immediately {
                     let _ = ctx
                         .transactions_tx
                         .send(Some(PrewarmedTransaction::without_replay(tx.clone())));
+                } else {
+                    *in_flight_parallel_jobs += 1;
                 }
 
                 scope.spawn(move |_| {
                     let tx = Self::prewarm_transaction(pool, prewarm, tx, expiring_nonce_offset);
-                    if let Some(transactions_tx) = transactions_tx {
+                    let sent_from_worker = if let Some(transactions_tx) = transactions_tx {
                         let _ = transactions_tx.send(Some(tx));
-                    }
-                    let _ = commands_tx.send(BestTransactionsCommand::Advance);
+                        true
+                    } else {
+                        false
+                    };
+                    let _ = commands_tx.send(if sent_from_worker {
+                        BestTransactionsCommand::WorkerDone
+                    } else {
+                        BestTransactionsCommand::Advance
+                    });
                 });
             };
 
@@ -134,13 +150,17 @@ impl BestTransactionsPrewarming {
             //
             // We schedule 2x the number of threads to make sure that workers are never idle.
             for _ in 0..pool.current_num_threads() * 2 {
-                advance(&mut ctx);
+                advance(&mut ctx, &mut in_flight_parallel_jobs);
             }
 
             while let Ok(command) = ctx.commands_rx.recv() {
                 match command {
                     BestTransactionsCommand::Advance => {
-                        advance(&mut ctx);
+                        advance(&mut ctx, &mut in_flight_parallel_jobs);
+                    }
+                    BestTransactionsCommand::WorkerDone => {
+                        in_flight_parallel_jobs = in_flight_parallel_jobs.saturating_sub(1);
+                        advance(&mut ctx, &mut in_flight_parallel_jobs);
                     }
                     BestTransactionsCommand::Invalid(invalid) => {
                         ctx.best_txs.mark_invalid(&invalid.tx, invalid.kind);
@@ -175,9 +195,7 @@ impl BestTransactionsPrewarming {
     where
         Provider: StateProviderFactory + Clone + 'static,
     {
-        if prewarm.parallel && !is_parallel_candidate(&tx) {
-            return PrewarmedTransaction::without_replay(tx);
-        }
+        let record_replay = prewarm.parallel && is_parallel_candidate(&tx);
 
         let replay = pool.get_or_init(
             || prewarm.evm_for_ctx(),
@@ -209,7 +227,10 @@ impl BestTransactionsPrewarming {
 
                 trace!(target: "payload_builder", "Prewarmed transaction");
 
-                if !prewarm.parallel {
+                if !record_replay {
+                    if prewarm.parallel {
+                        evm.ext().actions.clear();
+                    }
                     return None;
                 }
 
@@ -455,6 +476,7 @@ impl<Provider> PrewarmingExecutionContext<Provider> {
 #[derive(Debug)]
 enum BestTransactionsCommand {
     Advance,
+    WorkerDone,
     Invalid(InvalidTransaction),
     NoUpdates,
     SkipBlobs(bool),
