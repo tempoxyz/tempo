@@ -540,7 +540,6 @@ where
             self.network_builder.clone(),
         )
         .executor(TempoExecutorBuilder {
-            executed_state: self.executed_state.clone(),
             parallel_validator: self.validator_parallel,
         })
     }
@@ -699,8 +698,6 @@ pub fn build_evm_config(
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
 pub struct TempoExecutorBuilder {
-    /// Shared canonical executed-state handle used to build parent state providers.
-    pub(crate) executed_state: ExecutedState,
     /// Whether speculative parallel block validation replay is enabled.
     pub(crate) parallel_validator: bool,
 }
@@ -722,8 +719,7 @@ where
             evm_config = evm_config.with_sender_recovery_cache(cache.clone());
         }
         if self.parallel_validator {
-            evm_config = evm_config
-                .with_parallel_state_provider(self.executed_state.parent_state_provider_fn());
+            evm_config = evm_config.with_parallel_validator(true);
         }
 
         #[cfg(not(feature = "jit"))]

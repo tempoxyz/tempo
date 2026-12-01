@@ -475,6 +475,8 @@ where
             self.evm_config.clone().with_jit_support(),
             self.config.enable_parallel,
         );
+        let prewarm_gas_budget = prewarm_ctx.gas_budget();
+        prewarm_gas_budget.update(block_gas_limit, general_gas_limit);
         let mut best_txs = if self.config.enable_prewarming {
             if self.config.enable_parallel {
                 PayloadTransactions::Parallel(BestTransactionsPrewarming::new(
@@ -664,12 +666,16 @@ where
                 // FeeManager precompile actually wrote during this transaction.
                 total_fees += result.validator_fee();
 
-                // Notify transactions iterator about the new state.
+                // Notify transactions iterator about the new state and remaining gas budgets.
+                prewarm_gas_budget.update(
+                    block_gas_limit.saturating_sub(cumulative_gas_used),
+                    general_gas_limit.saturating_sub(non_payment_gas_used),
+                );
                 best_txs.on_new_result(result);
             };
 
             let execution_result = if let Some(replay) = pool_tx.replay.take() {
-                match executor.execute_recovered_with_actions(
+                match executor.execute_recovered_replay(
                     tx.transaction.inner(),
                     *replay,
                     &mut result_closure,

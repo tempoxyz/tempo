@@ -289,11 +289,10 @@ impl From<Recovered<TempoTxEnvelope>> for TempoEvmTx {
 }
 
 #[cfg(feature = "engine")]
-/// Handle to a single transaction slot in an asynchronous block-level speculative replay pool.
+/// Handle to a single transaction slot in a block's shared prewarm replay table.
 #[derive(Clone)]
 pub(crate) struct ParallelReplayHandle {
-    pub(crate) ctx: Arc<crate::engine::AsyncParallelVerify>,
-    pub(crate) guard: Arc<crate::engine::ParallelVerifyStopGuard>,
+    pub(crate) table: Arc<crate::engine::PrewarmReplayTable>,
     pub(crate) index: usize,
 }
 
@@ -485,6 +484,12 @@ impl TempoTxEnv {
     /// Takes the asynchronous speculative replay handle for this transaction, if any.
     pub(crate) fn take_parallel_replay_handle(&mut self) -> Option<ParallelReplayHandle> {
         self.parallel_replay.take()
+    }
+
+    #[cfg(feature = "engine")]
+    /// Returns a reference to the shared prewarm replay handle for this transaction, if any.
+    pub(crate) fn parallel_replay_handle(&self) -> Option<&ParallelReplayHandle> {
+        self.parallel_replay.as_ref()
     }
 }
 

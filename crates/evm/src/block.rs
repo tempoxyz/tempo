@@ -329,8 +329,6 @@ pub struct TempoBlockExecutor<'a> {
     non_shared_gas_left: u64,
     non_payment_gas_left: u64,
     block_gas_used: u64,
-    #[cfg(feature = "engine")]
-    parallel_verify_guard: Option<std::sync::Arc<crate::engine::ParallelVerifyStopGuard>>,
 }
 
 impl<'a> TempoBlockExecutor<'a> {
@@ -363,8 +361,6 @@ impl<'a> TempoBlockExecutor<'a> {
             inner,
             section: BlockSection::StartOfBlock,
             replay_state: StorageActionReplayState::default(),
-            #[cfg(feature = "engine")]
-            parallel_verify_guard: None,
         }
     }
 
@@ -1009,14 +1005,10 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         let (tx_env, recovered) = tx.into_parts();
         #[cfg(feature = "engine")]
         if let Some(handle) = tx_env.inner_mut().take_parallel_replay_handle() {
-            if self.parallel_verify_guard.is_none() {
-                self.parallel_verify_guard = Some(handle.guard.clone());
-            }
-            handle.ctx.mark_executor_at(handle.index);
             if self.evm().state().bal_builder().is_none()
-                && let Some(replay) = handle.ctx.try_take_replay(handle.index)
+                && let Some(replay) = handle.table.try_take(handle.index)
             {
-                match self.execute_recovered_with_actions_gas(recovered.tx(), replay) {
+                match self.execute_recovered_replay_gas(recovered.tx(), replay) {
                     Ok(gas_output) => return Ok(gas_output),
                     Err(err)
                         if crate::StorageActionReplayError::from_block_execution_error(&err)
@@ -1105,10 +1097,6 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         mut self,
     ) -> Result<(BlockExecutionOutput<TempoReceipt>, Option<BlockAccessList>), BlockExecutionError>
     {
-        #[cfg(feature = "engine")]
-        if let Some(guard) = self.parallel_verify_guard.take() {
-            guard.stop_now();
-        }
         self.set_post_execution_block_access_index();
         self.apply_current_committee_system_call()?;
 

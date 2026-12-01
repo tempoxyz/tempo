@@ -2,12 +2,12 @@ use std::{
     collections::HashSet,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
 };
 
-use alloy_consensus::transaction::Recovered;
+use alloy_consensus::{Transaction as _, transaction::Recovered};
 use alloy_primitives::B256;
 use reth_engine_tree::tree::{CachedStateProvider, SavedCache};
 use reth_evm::{BlockExecutorFactory, EvmEnv, EvmEnvFor, database::StateProviderDatabase};
@@ -18,7 +18,10 @@ use reth_tasks::WorkerStatefulPool;
 use reth_transaction_pool::{
     BestTransactions, PoolTransaction, error::InvalidPoolTransactionError,
 };
-use tempo_evm::{ExpiringNonceReplay, StorageActionReplay, TempoEvmConfig, evm::TempoEvm};
+use tempo_evm::{
+    ExpiringNonceReplay, SpeculativeEvmReplay, StorageActionReplay, TempoEvmConfig, TxReplay,
+    evm::TempoEvm,
+};
 use tempo_precompiles::NONCE_PRECOMPILE_ADDRESS;
 use tempo_transaction_pool::{AASequenceId, StateAwarePoolTransaction, best::BestTransaction};
 use tracing::{instrument, trace};
@@ -180,7 +183,8 @@ impl BestTransactionsPrewarming {
                 let block_ts: u64 = ctx.prewarm.evm_env.block.timestamp.saturating_to();
                 let mut items = Vec::with_capacity(batch_cap);
                 let mut any_worker_send = false;
-                while items.len() < batch_cap {
+                let mut sent_skipped = 0usize;
+                while items.len() + sent_skipped < batch_cap {
                     let Some(tx) = ctx.best_txs.next() else {
                         break;
                     };
@@ -196,6 +200,27 @@ impl BestTransactionsPrewarming {
                                 if val.saturating_to::<u64>() > block_ts
                         )
                     {
+                        continue;
+                    }
+                    let max_regular_gas = tx
+                        .transaction
+                        .gas_limit()
+                        .min(ctx.prewarm.evm_env.version.tx_gas_limit_cap);
+                    let block_rem = ctx.prewarm.block_gas_remaining.load(Ordering::Relaxed);
+                    let general_rem = ctx.prewarm.general_gas_remaining.load(Ordering::Relaxed);
+                    let is_payment = if spec.is_t15() {
+                        tx.transaction.is_payment_v3()
+                    } else if spec.is_t5() {
+                        tx.transaction.is_payment_v2()
+                    } else {
+                        tx.transaction.inner().is_payment_v1()
+                    };
+                    if max_regular_gas > block_rem || (!is_payment && max_regular_gas > general_rem)
+                    {
+                        let _ = ctx
+                            .transactions_tx
+                            .send(Some(PrewarmedTransaction::without_replay(tx)));
+                        sent_skipped += 1;
                         continue;
                     }
                     let expiring_nonce_offset = if tx.transaction.is_expiring_nonce() {
@@ -223,6 +248,9 @@ impl BestTransactionsPrewarming {
                     items.push((tx, expiring_nonce_offset, !forward_immediately));
                 }
                 if items.is_empty() {
+                    if sent_skipped > 0 {
+                        return;
+                    }
                     if parallel && *in_flight_parallel_jobs > 0 {
                         *deferred_empty_replies += 1;
                     } else {
@@ -341,7 +369,7 @@ impl BestTransactionsPrewarming {
         prewarm: &PrewarmingExecutionContext<Provider>,
         tx: &BestTransaction,
         expiring_nonce_offset: Option<usize>,
-    ) -> Option<Box<StorageActionReplay>>
+    ) -> Option<Box<TxReplay>>
     where
         Provider: StateProviderFactory + Clone + 'static,
     {
@@ -395,16 +423,27 @@ impl BestTransactionsPrewarming {
         );
 
         let spec = evm.config_spec_id();
-        match StorageActionReplay::new(result, actions, expiring_nonce, spec) {
-            Ok(replay) => Some(Box::new(replay)),
-            Err(err) => {
-                trace!(
-                    target: "payload_builder",
-                    %err,
-                    "Failed to generate replay for transaction"
-                );
-                None
+        if tempo_evm::is_parallel_precompile_candidate(tx.transaction.inner(), spec) {
+            match StorageActionReplay::new(result, actions, expiring_nonce, spec) {
+                Ok(replay) => Some(Box::new(TxReplay::Actions(replay))),
+                Err(err) => {
+                    trace!(
+                        target: "payload_builder",
+                        %err,
+                        "Failed to generate replay for transaction"
+                    );
+                    None
+                }
             }
+        } else {
+            SpeculativeEvmReplay::from_executed(
+                result,
+                actions,
+                expiring_nonce,
+                expiring_nonce_offset,
+                spec,
+            )
+            .map(|replay| Box::new(TxReplay::Speculative(replay)))
         }
     }
     #[cfg(test)]
@@ -519,7 +558,7 @@ struct BestTransactionsPrewarmingContext<Txs, Provider> {
 #[derive(Debug)]
 pub(crate) struct PrewarmedTransaction {
     pub(crate) tx: BestTransaction,
-    pub(crate) replay: Option<Box<StorageActionReplay>>,
+    pub(crate) replay: Option<Box<TxReplay>>,
 }
 
 impl PrewarmedTransaction {
@@ -544,6 +583,8 @@ pub(crate) struct PrewarmingExecutionContext<Provider> {
     evm_env: EvmEnvFor<TempoEvmConfig>,
     evm_config: TempoEvmConfig,
     stop: Arc<AtomicBool>,
+    block_gas_remaining: Arc<AtomicU64>,
+    general_gas_remaining: Arc<AtomicU64>,
     parallel: bool,
 }
 
@@ -568,6 +609,8 @@ where
             evm_env,
             evm_config,
             stop: Arc::new(AtomicBool::new(false)),
+            block_gas_remaining: Arc::new(AtomicU64::new(u64::MAX)),
+            general_gas_remaining: Arc::new(AtomicU64::new(u64::MAX)),
             parallel,
         }
     }
@@ -647,7 +690,30 @@ where
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PrewarmGasBudget {
+    block_gas_remaining: Arc<AtomicU64>,
+    general_gas_remaining: Arc<AtomicU64>,
+}
+
+impl PrewarmGasBudget {
+    #[inline]
+    pub(crate) fn update(&self, block_gas_remaining: u64, general_gas_remaining: u64) {
+        self.block_gas_remaining
+            .store(block_gas_remaining, Ordering::Relaxed);
+        self.general_gas_remaining
+            .store(general_gas_remaining, Ordering::Relaxed);
+    }
+}
+
 impl<Provider> PrewarmingExecutionContext<Provider> {
+    pub(crate) fn gas_budget(&self) -> PrewarmGasBudget {
+        PrewarmGasBudget {
+            block_gas_remaining: self.block_gas_remaining.clone(),
+            general_gas_remaining: self.general_gas_remaining.clone(),
+        }
+    }
+
     pub(crate) fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
@@ -704,17 +770,9 @@ fn is_parallel_candidate(
     tx: &BestTransaction,
     spec: tempo_chainspec::hardfork::TempoHardfork,
 ) -> bool {
-    let is_payment = if spec.is_t15() {
-        tx.transaction.is_payment_v3()
-    } else {
-        tx.transaction.is_payment_v2()
-    };
-    is_payment
-        // 2D or expiring nonces, no protocol nonces
-        && tx
-            .transaction
-            .nonce_key_ref()
-            .is_some_and(|nonce_key| !nonce_key.is_zero())
+    let inner = tx.transaction.inner();
+    tempo_evm::is_parallel_precompile_candidate(inner, spec)
+        || tempo_evm::is_speculative_evm_candidate(inner, spec)
 }
 
 type PrewarmStateDb = StateProviderDatabase<EvmStateProviderBox>;
@@ -1123,6 +1181,8 @@ mod tests {
             evm_env,
             evm_config,
             stop: Arc::default(),
+            block_gas_remaining: Arc::new(AtomicU64::new(u64::MAX)),
+            general_gas_remaining: Arc::new(AtomicU64::new(u64::MAX)),
             parallel,
         }
     }
@@ -1539,7 +1599,10 @@ mod tests {
                 test_payment_tx(sender, 500_000),
                 None,
             );
-            let replay = successful.replay.expect("successful prewarm replay");
+            let TxReplay::Actions(replay) = *successful.replay.expect("successful prewarm replay")
+            else {
+                panic!("expected action replay");
+            };
             assert!(!replay.actions.is_empty());
             assert!(!replay.actions.contains(&failed_action));
         });

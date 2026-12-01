@@ -19,6 +19,7 @@ mod instructions;
 #[cfg(feature = "jit")]
 pub mod jit;
 mod signature_gas;
+mod speculative_replay;
 mod state_hook;
 #[cfg(test)]
 mod test_utils;
@@ -27,7 +28,7 @@ pub mod transaction_error;
 
 pub use action_replay::{
     AccountRead, ExpiringNonceReplay, StorageActionReplay, StorageActionReplayError,
-    StorageActionReplayOutcome, StorageActionReplayState,
+    StorageActionReplayOutcome, StorageActionReplayState, is_parallel_precompile_candidate,
 };
 pub use assemble::TempoBlockAssembler;
 pub use block::{
@@ -46,6 +47,9 @@ pub use handler::{
     TempoBlockEnv, TempoBlockExt, TempoConfig, TempoConfigSelector, TempoEvmExt, TempoEvmTypes,
     TempoTxResultExt, build_tempo_evm, configurable_account::account_access_gas,
     tempo_execution_config, tempo_opcode_config, tempo_tx_registry,
+};
+pub use speculative_replay::{
+    ExactAccountRead, ExactSlotAccess, SpeculativeEvmReplay, TxReplay, is_speculative_evm_candidate,
 };
 pub use transaction::{ExecutionContext, RecoveredTxEnvelope, TempoAaTx, TempoEvmTx, TempoTxEnv};
 pub use transaction_error::{FeePaymentError, TempoInvalidTransaction};
@@ -76,16 +80,8 @@ use tempo_chainspec::{
 use tempo_precompiles::{error::Result as TempoResult, storage::StorageActions};
 use tempo_primitives::{Block, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope};
 
-#[cfg(feature = "engine")]
-use rayon as _;
-
 /// Fully resolved Tempo execution environment.
 pub type TempoEvmEnv = EthEvmEnv<TempoEvmTypes>;
-
-/// Factory returning a read-only state provider for a parent block hash.
-pub type ParentStateProviderFn = Arc<
-    dyn Fn(alloy_primitives::B256) -> Option<reth_storage_api::EvmStateProviderBox> + Send + Sync,
->;
 
 /// Tempo-related EVM configuration.
 #[derive(Clone)]
@@ -93,7 +89,7 @@ pub struct TempoEvmConfig {
     chain_spec: Arc<TempoChainSpec>,
     evm_factory: TempoEvmFactory,
     sender_recovery_cache: Option<SenderRecoveryCache>,
-    parallel_state_provider: Option<ParentStateProviderFn>,
+    parallel_validator: bool,
     /// Block assembler used by payload construction.
     pub block_assembler: TempoBlockAssembler,
 }
@@ -104,10 +100,7 @@ impl core::fmt::Debug for TempoEvmConfig {
             .field("chain_spec", &self.chain_spec)
             .field("evm_factory", &self.evm_factory)
             .field("sender_recovery_cache", &self.sender_recovery_cache)
-            .field(
-                "parallel_state_provider",
-                &self.parallel_state_provider.is_some(),
-            )
+            .field("parallel_validator", &self.parallel_validator)
             .field("block_assembler", &self.block_assembler)
             .finish()
     }
@@ -141,7 +134,7 @@ impl TempoEvmConfig {
         Self {
             evm_factory: TempoEvmFactory::default(),
             sender_recovery_cache: None,
-            parallel_state_provider: None,
+            parallel_validator: false,
             block_assembler: TempoBlockAssembler::new(chain_spec.clone()),
             chain_spec,
         }
@@ -153,9 +146,10 @@ impl TempoEvmConfig {
         self
     }
 
-    /// Enables parallel speculative block verification using `provider` to read parent state.
-    pub fn with_parallel_state_provider(mut self, provider: ParentStateProviderFn) -> Self {
-        self.parallel_state_provider = Some(provider);
+    /// Enables unified single-pass parallel replay inside Reth's prewarming workers during
+    /// block validation.
+    pub const fn with_parallel_validator(mut self, enabled: bool) -> Self {
+        self.parallel_validator = enabled;
         self
     }
 
@@ -294,7 +288,13 @@ impl ConfigureEvm for TempoEvmConfig {
     where
         DB: Database + 'a,
     {
-        let ext = self.evm_factory.evm_ext(TempoEvmExt::default());
+        #[cfg_attr(not(feature = "engine"), allow(unused_mut))]
+        let mut ext = self.evm_factory.evm_ext(TempoEvmExt::default());
+        #[cfg(feature = "engine")]
+        if !metrics_enabled && self.parallel_validator {
+            ext.record_prewarm_replay = true;
+            ext.actions.enable();
+        }
         let precompiles =
             self.evm_factory
                 .cached_precompiles(&evm_env, &ext, cache_map, metrics_enabled);

@@ -1,75 +1,32 @@
-use crate::{TempoEvmConfig, TempoTxEnv, transaction::ParallelReplayHandle};
+use crate::{TempoEvmConfig, TempoTxEnv, TxReplay, transaction::ParallelReplayHandle};
 use alloy_consensus::{
     crypto::RecoveryError,
     transaction::{Recovered, TxHashRef},
 };
 use alloy_primitives::Address;
 use reth_evm::{
-    BlockExecutorFactory, ConfigureEngineEvm, ConfigureEvm, EvmEnvFor, ExecutableTxIterator,
-    ExecutableTxParts, ExecutionCtxFor, RecoveredTx, SenderRecoveryCache,
+    ConfigureEngineEvm, ConfigureEvm, EvmEnvFor, ExecutableTxIterator, ExecutableTxParts,
+    ExecutionCtxFor, RecoveredTx, SenderRecoveryCache,
 };
 use reth_primitives_traits::{SealedOrRecoveredBlock, SignedTransaction};
 use std::sync::{
-    Arc, LazyLock, Mutex,
-    atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+    Arc, Mutex,
+    atomic::{AtomicU8, Ordering},
 };
+use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_payload_types::TempoExecutionData;
 use tempo_primitives::{Block, TempoTxEnvelope};
 
-/// Minimum block transaction count before spawning asynchronous speculative replay workers.
-const MIN_PARALLEL_VERIFY_TXS: usize = 32;
-
-/// Number of leading transactions skipped by workers so the main executor runs without waiting.
-const PARALLEL_VERIFY_HEAD_START: usize = 24;
-
-/// Number of transactions claimed per atomic cursor advance by each worker.
-const PARALLEL_VERIFY_BATCH_SIZE: usize = 4;
-
-/// Upper bound on validator speculative replay worker threads to keep cores available for
-/// sequential commit, prewarming, sparse-trie hashing, and consensus.
-const MAX_PARALLEL_VERIFY_WORKERS: usize = 8;
+/// Minimum block transaction count before allocating a shared prewarm replay table.
+const MIN_PARALLEL_VERIFY_TXS: usize = 16;
 
 const SLOT_PENDING: u8 = 0;
 const SLOT_READY_SOME: u8 = 1;
 const SLOT_READY_NONE: u8 = 2;
 
-/// Dedicated reusable thread pool for non-blocking validator speculative replay.
-static VALIDATOR_REPLAY_POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
-    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let num_threads = (cpus / 2).clamp(2, MAX_PARALLEL_VERIFY_WORKERS);
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(num_threads)
-        .thread_name(|i| format!("tempo-val-replay-{i}"))
-        .build()
-        .ok()
-});
-
-/// Stops the asynchronous speculative replay workers for a block once all executor/iterator
-/// references are dropped or [`Self::stop_now`] is called.
-pub(crate) struct ParallelVerifyStopGuard {
-    stop: Arc<AtomicBool>,
-}
-
-impl ParallelVerifyStopGuard {
-    fn new(stop: Arc<AtomicBool>) -> Self {
-        Self { stop }
-    }
-
-    /// Signals all background workers for this block to exit immediately.
-    pub(crate) fn stop_now(&self) {
-        self.stop.store(true, Ordering::Release);
-    }
-}
-
-impl Drop for ParallelVerifyStopGuard {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-    }
-}
-
 struct ReplaySlot {
     state: AtomicU8,
-    replay: Mutex<Option<crate::StorageActionReplay>>,
+    replay: Mutex<Option<TxReplay>>,
 }
 
 impl ReplaySlot {
@@ -81,7 +38,7 @@ impl ReplaySlot {
     }
 
     #[inline]
-    fn store_some(&self, replay: crate::StorageActionReplay) {
+    fn store_some(&self, replay: TxReplay) {
         let mut guard = self
             .replay
             .lock()
@@ -97,7 +54,7 @@ impl ReplaySlot {
     }
 
     #[inline]
-    fn try_take(&self) -> Option<crate::StorageActionReplay> {
+    fn try_take(&self) -> Option<TxReplay> {
         if self.state.load(Ordering::Acquire) != SLOT_READY_SOME {
             return None;
         }
@@ -108,375 +65,45 @@ impl ReplaySlot {
     }
 }
 
-const VERIFY_CACHE_SHARDS: usize = 64;
-
-type VerifyAccountShard =
-    std::sync::RwLock<alloy_primitives::map::AddressMap<Option<reth_evm::cached::AccountInfo>>>;
-type VerifyStorageShard = std::sync::RwLock<
-    alloy_primitives::map::HashMap<(Address, alloy_primitives::U256), alloy_primitives::U256>,
->;
-
-struct VerifyReadCache {
-    accounts: Box<[VerifyAccountShard]>,
-    storage: Box<[VerifyStorageShard]>,
-}
-
-impl VerifyReadCache {
-    fn new() -> Self {
-        Self {
-            accounts: (0..VERIFY_CACHE_SHARDS)
-                .map(|_| std::sync::RwLock::new(Default::default()))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            storage: (0..VERIFY_CACHE_SHARDS)
-                .map(|_| std::sync::RwLock::new(Default::default()))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        }
-    }
-
-    #[inline]
-    fn addr_shard(addr: &Address) -> usize {
-        (addr.as_slice()[19] as usize ^ ((addr.as_slice()[18] as usize) << 2))
-            & (VERIFY_CACHE_SHARDS - 1)
-    }
-
-    #[inline]
-    fn slot_shard(addr: &Address, slot: &alloy_primitives::U256) -> usize {
-        let limbs = slot.as_limbs();
-        ((limbs[0] as usize) ^ (addr.as_slice()[19] as usize)) & (VERIFY_CACHE_SHARDS - 1)
-    }
-}
-
-type VerifyStateDb =
-    reth_evm::database::StateProviderDatabase<reth_storage_api::EvmStateProviderBox>;
-
-#[derive(Default)]
-struct BorrowedVerifySlot {
-    cache: Option<Arc<VerifyReadCache>>,
-    db: Option<VerifyStateDb>,
-}
-
-/// Per-worker database adapter whose parent state provider and block read cache are attached
-/// only while a worker runs for a block and cleared immediately on exit so no MDBX read
-/// transaction or block cache outlives the block.
-struct BorrowedVerifyDb {
-    slot: std::rc::Rc<core::cell::RefCell<BorrowedVerifySlot>>,
-}
-
-impl reth_evm::Database for BorrowedVerifyDb {
-    type Error = reth_storage_api::errors::ProviderError;
-
-    fn get_account(
-        &mut self,
-        address: &Address,
-    ) -> Result<Option<reth_evm::cached::AccountInfo>, Self::Error> {
-        let mut borrowed = self.slot.borrow_mut();
-        let BorrowedVerifySlot { cache, db } = &mut *borrowed;
-        let cache = cache.as_ref().ok_or_else(|| {
-            reth_storage_api::errors::ProviderError::other(std::io::Error::other(
-                "verify cache detached",
-            ))
-        })?;
-        let shard = VerifyReadCache::addr_shard(address);
-        if let Some(acc) = cache.accounts[shard]
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(address)
-        {
-            return Ok(acc.clone());
-        }
-        let db = db.as_mut().ok_or_else(|| {
-            reth_storage_api::errors::ProviderError::other(std::io::Error::other(
-                "verify db detached",
-            ))
-        })?;
-        let acc = db.get_account(address)?;
-        cache.accounts[shard]
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(*address)
-            .or_insert_with(|| acc.clone());
-        Ok(acc)
-    }
-
-    fn get_code_by_hash(
-        &mut self,
-        code_hash: &alloy_primitives::B256,
-    ) -> Result<reth_evm::cached::Bytecode, Self::Error> {
-        static GLOBAL_VERIFY_CONTRACTS: LazyLock<
-            std::sync::RwLock<alloy_primitives::map::B256Map<reth_evm::cached::Bytecode>>,
-        > = LazyLock::new(|| std::sync::RwLock::new(Default::default()));
-        if let Some(code) = GLOBAL_VERIFY_CONTRACTS
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(code_hash)
-        {
-            return Ok(code.clone());
-        }
-        let mut borrowed = self.slot.borrow_mut();
-        let db = borrowed.db.as_mut().ok_or_else(|| {
-            reth_storage_api::errors::ProviderError::other(std::io::Error::other(
-                "verify db detached",
-            ))
-        })?;
-        let code = db.get_code_by_hash(code_hash)?;
-        let mut guard = GLOBAL_VERIFY_CONTRACTS
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() < 16_384 {
-            guard.entry(*code_hash).or_insert_with(|| code.clone());
-        }
-        Ok(code)
-    }
-
-    fn get_storage(
-        &mut self,
-        address: &Address,
-        index: &alloy_primitives::U256,
-    ) -> Result<alloy_primitives::U256, Self::Error> {
-        let mut borrowed = self.slot.borrow_mut();
-        let BorrowedVerifySlot { cache, db } = &mut *borrowed;
-        let cache = cache.as_ref().ok_or_else(|| {
-            reth_storage_api::errors::ProviderError::other(std::io::Error::other(
-                "verify cache detached",
-            ))
-        })?;
-        let shard = VerifyReadCache::slot_shard(address, index);
-        if let Some(&val) = cache.storage[shard]
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&(*address, *index))
-        {
-            return Ok(val);
-        }
-        let db = db.as_mut().ok_or_else(|| {
-            reth_storage_api::errors::ProviderError::other(std::io::Error::other(
-                "verify db detached",
-            ))
-        })?;
-        let val = db.get_storage(address, index)?;
-        cache.storage[shard]
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry((*address, *index))
-            .or_insert(val);
-        Ok(val)
-    }
-
-    fn get_block_hash(
-        &mut self,
-        number: &alloy_primitives::U256,
-    ) -> Result<alloy_primitives::B256, Self::Error> {
-        let mut borrowed = self.slot.borrow_mut();
-        let db = borrowed.db.as_mut().ok_or_else(|| {
-            reth_storage_api::errors::ProviderError::other(std::io::Error::other(
-                "verify db detached",
-            ))
-        })?;
-        db.get_block_hash(number)
-    }
-}
-
-struct WorkerVerifyEvm {
-    block_hash: alloy_primitives::B256,
-    evm: crate::evm::TempoEvm<'static>,
-    db_slot: std::rc::Rc<core::cell::RefCell<BorrowedVerifySlot>>,
-}
-
-thread_local! {
-    static VERIFY_WORKER_EVM: core::cell::RefCell<Option<WorkerVerifyEvm>> =
-        const { core::cell::RefCell::new(None) };
-}
-
-struct DetachVerifyDbGuard<'a> {
-    db_slot: &'a std::rc::Rc<core::cell::RefCell<BorrowedVerifySlot>>,
-}
-
-impl Drop for DetachVerifyDbGuard<'_> {
-    fn drop(&mut self) {
-        let mut borrowed = self.db_slot.borrow_mut();
-        borrowed.cache = None;
-        borrowed.db = None;
-    }
-}
-
-/// Shared state for asynchronous non-blocking validator speculative replay of one block.
-pub(crate) struct AsyncParallelVerify {
-    block: SealedOrRecoveredBlock<Block>,
-    block_hash: alloy_primitives::B256,
-    parent_hash: alloy_primitives::B256,
-    evm_env: crate::TempoEvmEnv,
-    evm_config: TempoEvmConfig,
-    provider_fn: crate::ParentStateProviderFn,
-    sender_recovery_cache: Option<SenderRecoveryCache>,
-    expiring_nonce_offsets: Box<[Option<usize>]>,
-    read_cache: Arc<VerifyReadCache>,
+/// Lock-free per-block replay table populated directly by Reth's parallel `PrewarmCacheTask`
+/// workers and consumed opportunistically (zero blocking) by [`crate::TempoBlockExecutor`].
+pub(crate) struct PrewarmReplayTable {
     slots: Box<[ReplaySlot]>,
-    next_idx: AtomicUsize,
-    executor_idx: AtomicUsize,
-    stop: Arc<AtomicBool>,
+    spec: TempoHardfork,
 }
 
-impl AsyncParallelVerify {
-    #[inline]
-    pub(crate) fn mark_executor_at(&self, index: usize) {
-        self.executor_idx.store(index, Ordering::Relaxed);
+impl PrewarmReplayTable {
+    pub(crate) fn new(tx_count: usize, spec: TempoHardfork) -> Self {
+        let slots = (0..tx_count)
+            .map(|_| ReplaySlot::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self { slots, spec }
     }
 
     #[inline]
-    pub(crate) fn try_take_replay(&self, index: usize) -> Option<crate::StorageActionReplay> {
+    pub(crate) const fn spec(&self) -> TempoHardfork {
+        self.spec
+    }
+
+    #[inline]
+    pub(crate) fn store(&self, index: usize, replay: TxReplay) {
+        if let Some(slot) = self.slots.get(index) {
+            slot.store_some(replay);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn store_none(&self, index: usize) {
+        if let Some(slot) = self.slots.get(index) {
+            slot.store_none();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_take(&self, index: usize) -> Option<TxReplay> {
         self.slots.get(index)?.try_take()
     }
-
-    fn claim_batch(&self, len: usize) -> Option<(usize, usize)> {
-        let min_start = self
-            .executor_idx
-            .load(Ordering::Relaxed)
-            .saturating_add(PARALLEL_VERIFY_HEAD_START);
-        loop {
-            let cur = self.next_idx.load(Ordering::Relaxed);
-            let start = cur.max(min_start);
-            if start >= len {
-                return None;
-            }
-            let end = (start + PARALLEL_VERIFY_BATCH_SIZE).min(len);
-            if self
-                .next_idx
-                .compare_exchange_weak(cur, end, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-            {
-                return Some((start, end));
-            }
-        }
-    }
-
-    fn run_worker(&self) {
-        if self.stop.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(provider) = (self.provider_fn)(self.parent_hash) else {
-            return;
-        };
-        let db = reth_evm::database::StateProviderDatabase::new(provider);
-        let spec = self.evm_env.spec;
-        let txs = &self.block.body().transactions;
-        let len = txs.len();
-
-        VERIFY_WORKER_EVM.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            let needs_rebuild = match slot.as_mut() {
-                Some(worker) if worker.block_hash == self.block_hash => false,
-                Some(worker) if worker.evm.config_spec_id() == spec => {
-                    let reset =
-                        crate::reset_worker_evm_within_spec(&mut worker.evm, self.evm_env.clone());
-                    debug_assert!(reset);
-                    worker.block_hash = self.block_hash;
-                    false
-                }
-                _ => true,
-            };
-            if needs_rebuild {
-                let db_slot =
-                    std::rc::Rc::new(core::cell::RefCell::new(BorrowedVerifySlot::default()));
-                let mut evm = self.evm_config.evm_with_database(
-                    BorrowedVerifyDb {
-                        slot: db_slot.clone(),
-                    },
-                    self.evm_env.clone(),
-                );
-                self.evm_config.record_storage_actions(&mut evm);
-                *slot = Some(WorkerVerifyEvm {
-                    block_hash: self.block_hash,
-                    evm,
-                    db_slot,
-                });
-            }
-            let Some(worker) = slot.as_mut() else {
-                return;
-            };
-            {
-                let mut borrowed = worker.db_slot.borrow_mut();
-                borrowed.cache = Some(self.read_cache.clone());
-                borrowed.db = Some(db);
-            }
-            let _detach = DetachVerifyDbGuard {
-                db_slot: &worker.db_slot,
-            };
-
-            while !self.stop.load(Ordering::Acquire) {
-                let Some((start, end)) = self.claim_batch(len) else {
-                    break;
-                };
-                for idx in start..end {
-                    if self.stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let tx = &txs[idx];
-                    if !is_parallel_verify_candidate(tx, spec) {
-                        self.slots[idx].store_none();
-                        continue;
-                    }
-                    let Ok(sender) = recover_sender_for_tx(
-                        &self.block,
-                        idx,
-                        self.sender_recovery_cache.as_ref(),
-                    ) else {
-                        self.slots[idx].store_none();
-                        continue;
-                    };
-                    let recovered = Recovered::new_unchecked(tx.clone(), sender);
-                    let mut tx_env = TempoTxEnv::from(recovered);
-                    tx_env.set_expiring_nonce_idx(self.expiring_nonce_offsets[idx]);
-                    let recovered_env = Recovered::new_unchecked(tx_env, sender);
-                    let executed = match worker.evm.transact(&recovered_env).map(|e| e.detach()) {
-                        Ok(executed) => executed,
-                        Err(_) => {
-                            worker.evm.ext().actions.clear();
-                            self.slots[idx].store_none();
-                            continue;
-                        }
-                    };
-                    let Some(actions) = worker.evm.ext().actions.take_replay() else {
-                        self.slots[idx].store_none();
-                        continue;
-                    };
-                    let expiring_nonce = tx
-                        .is_expiring_nonce()
-                        .then(|| {
-                            let aa = tx.as_aa()?;
-                            let valid_before = aa.tx().valid_before?.get();
-                            let hash = recovered_env.unique_tx_identifier();
-                            Some(crate::ExpiringNonceReplay::new(hash, valid_before))
-                        })
-                        .flatten();
-                    match crate::StorageActionReplay::new(executed, actions, expiring_nonce, spec) {
-                        Ok(replay) => self.slots[idx].store_some(replay),
-                        Err(_) => self.slots[idx].store_none(),
-                    }
-                }
-            }
-        });
-    }
-}
-
-fn is_parallel_verify_candidate(
-    tx: &TempoTxEnvelope,
-    spec: tempo_chainspec::hardfork::TempoHardfork,
-) -> bool {
-    // Expiring-nonce replay hashes and 2D-nonce semantics changed at T1/T1B; keep historical
-    // pre-T1B blocks on serial execution.
-    if !spec.is_t1b() {
-        return false;
-    }
-    let is_payment = if spec.is_t15() {
-        tx.is_payment_v3()
-    } else if spec.is_t5() {
-        tx.is_payment_v2()
-    } else {
-        tx.is_payment_v1()
-    };
-    is_payment && tx.nonce_key().is_some_and(|key| !key.is_zero())
 }
 
 fn recover_sender_for_tx(
@@ -527,59 +154,23 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
         let sender_recovery_cache = self.sender_recovery_cache.clone();
         let tx_count = block.body().transactions.len();
         let mut transactions = Vec::with_capacity(tx_count);
-        let mut expiring_nonce_offsets = Vec::with_capacity(tx_count);
         let mut expiring_nonce_idx = 0usize;
 
         for (idx, tx) in block.body().transactions.iter().enumerate() {
             if tx.is_expiring_nonce() {
                 transactions.push((idx, Some(expiring_nonce_idx)));
-                expiring_nonce_offsets.push(Some(expiring_nonce_idx));
                 expiring_nonce_idx += 1;
             } else {
                 transactions.push((idx, None));
-                expiring_nonce_offsets.push(None);
             }
         }
 
-        let async_verify = if tx_count >= MIN_PARALLEL_VERIFY_TXS
-            && let Some(provider_fn) = self.parallel_state_provider.clone()
-            && let Some(pool) = VALIDATOR_REPLAY_POOL.as_ref()
+        let replay_table = if self.parallel_validator
+            && tx_count >= MIN_PARALLEL_VERIFY_TXS
             && let Ok(evm_env) = self.evm_env(block.header())
+            && evm_env.spec.is_t1b()
         {
-            let mut evm_config = self.clone().with_jit_support();
-            evm_config.parallel_state_provider = None;
-            let stop = Arc::new(AtomicBool::new(false));
-            let guard = Arc::new(ParallelVerifyStopGuard::new(stop.clone()));
-            let slots = (0..tx_count)
-                .map(|_| ReplaySlot::new())
-                .collect::<Vec<_>>()
-                .into_boxed_slice();
-            let ctx = Arc::new(AsyncParallelVerify {
-                block: block.clone(),
-                block_hash: block.hash(),
-                parent_hash: alloy_consensus::BlockHeader::parent_hash(block.header()),
-                evm_env,
-                evm_config,
-                provider_fn,
-                sender_recovery_cache: sender_recovery_cache.clone(),
-                expiring_nonce_offsets: expiring_nonce_offsets.into_boxed_slice(),
-                read_cache: Arc::new(VerifyReadCache::new()),
-                slots,
-                next_idx: AtomicUsize::new(PARALLEL_VERIFY_HEAD_START),
-                executor_idx: AtomicUsize::new(0),
-                stop,
-            });
-            let num_workers = pool.current_num_threads().min(
-                tx_count
-                    .saturating_sub(PARALLEL_VERIFY_HEAD_START)
-                    .div_ceil(PARALLEL_VERIFY_BATCH_SIZE)
-                    .max(1),
-            );
-            for _ in 0..num_workers {
-                let worker_ctx = ctx.clone();
-                pool.spawn(move || worker_ctx.run_worker());
-            }
-            Some((ctx, guard))
+            Some(Arc::new(PrewarmReplayTable::new(tx_count, evm_env.spec)))
         } else {
             None
         };
@@ -590,7 +181,7 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
                 index,
                 expiring_nonce_idx,
                 sender_recovery_cache.as_ref(),
-                async_verify.clone(),
+                replay_table.clone(),
             )
         }))
     }
@@ -602,7 +193,7 @@ struct RecoveredInBlock {
     index: usize,
     sender: Address,
     expiring_nonce_idx: Option<usize>,
-    async_verify: Option<(Arc<AsyncParallelVerify>, Arc<ParallelVerifyStopGuard>)>,
+    replay_table: Option<Arc<PrewarmReplayTable>>,
 }
 
 impl RecoveredInBlock {
@@ -611,7 +202,7 @@ impl RecoveredInBlock {
         index: usize,
         expiring_nonce_idx: Option<usize>,
         sender_recovery_cache: Option<&SenderRecoveryCache>,
-        async_verify: Option<(Arc<AsyncParallelVerify>, Arc<ParallelVerifyStopGuard>)>,
+        replay_table: Option<Arc<PrewarmReplayTable>>,
     ) -> Result<Self, RecoveryError> {
         let sender = recover_sender_for_tx(&block, index, sender_recovery_cache)?;
         Ok(Self {
@@ -619,7 +210,7 @@ impl RecoveredInBlock {
             index,
             sender,
             expiring_nonce_idx,
-            async_verify,
+            replay_table,
         })
     }
 }
@@ -643,12 +234,11 @@ impl ExecutableTxParts<Recovered<TempoTxEnv>, TempoTxEnvelope> for RecoveredInBl
         let recovered = Recovered::new_unchecked(self.tx().clone(), signer);
         let mut tx_env = TempoTxEnv::from(recovered);
         tx_env.set_expiring_nonce_idx(self.expiring_nonce_idx);
-        if self.index >= PARALLEL_VERIFY_HEAD_START
-            && let Some((ctx, guard)) = self.async_verify.take()
+        if self.index > 0
+            && let Some(table) = self.replay_table.take()
         {
             tx_env.set_parallel_replay_handle(ParallelReplayHandle {
-                ctx,
-                guard,
+                table,
                 index: self.index,
             });
         }

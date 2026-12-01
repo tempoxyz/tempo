@@ -1237,8 +1237,23 @@ fn apply_nonce(
     }
 
     // 2D nonce transaction
+    #[cfg(feature = "engine")]
+    let prewarm_actions =
+        (!nonce_check && host.ext().record_prewarm_replay).then(|| host.ext().actions.clone());
     StorageCtx::enter_evm_without_tip1060_accounting(host, || {
         let mut nonces = NonceManager::new();
+        #[cfg(feature = "engine")]
+        if let Some(actions) = &prewarm_actions {
+            let state = nonces
+                .get_nonce(getNonceCall {
+                    account: caller,
+                    nonceKey: tx.nonce_key,
+                })
+                .map_err(nonce_error)?;
+            if tx.nonce != state {
+                actions.mark_unreplayable();
+            }
+        }
         if nonce_check {
             let state = nonces
                 .get_nonce(getNonceCall {
@@ -1392,6 +1407,10 @@ struct PreparedAa {
 fn prepare_aa(
     request: &mut TxRequest<'_, '_, TempoEvmTypes, TempoAaTx>,
 ) -> HandlerResult<PreparedAa> {
+    #[cfg(feature = "engine")]
+    if request.host.ext().record_prewarm_replay {
+        request.host.ext().actions.clear();
+    }
     let caller = request.tx.signer();
     let signed = request.tx.inner();
     let tx = signed.tx();
@@ -1732,7 +1751,101 @@ fn execute_aa(
     // The authorization state-gas refund was credited to the reservoir, so it is not state gas
     // spent.
     result.state_gas_spent = result.state_gas_spent.saturating_sub(state_refund);
+    #[cfg(feature = "engine")]
+    if request.host.ext().record_prewarm_replay
+        && let Some(handle) = request.envelope.parallel_replay_handle()
+    {
+        record_prewarm_replay(request.host, request.envelope, &request.tx, &result, handle);
+    }
     Ok(result)
+}
+
+#[cfg(feature = "engine")]
+fn record_prewarm_replay(
+    host: &mut evm2::Evm<'_, TempoEvmTypes>,
+    envelope: &TempoTxEnv,
+    aa: &TempoAaTx,
+    result: &TxResult<TempoEvmTypes>,
+    handle: &crate::transaction::ParallelReplayHandle,
+) {
+    let Some(actions) = host.ext().actions.take_replay() else {
+        handle.table.store_none(handle.index);
+        return;
+    };
+    if !result.status {
+        handle.table.store_none(handle.index);
+        return;
+    }
+    let spec = handle.table.spec();
+    let inner_tx = aa.inner().tx();
+    let is_precompile = inner_tx.nonce_key != U256::ZERO
+        && inner_tx.tempo_authorization_list.is_empty()
+        && inner_tx.key_authorization.is_none()
+        && !inner_tx.calls.is_empty()
+        && inner_tx.calls.iter().all(|call| {
+            matches!(
+                call.to,
+                TxKind::Call(to) if crate::action_replay::is_replayable_tempo_precompile(to, spec)
+            )
+        });
+    let is_speculative = !is_precompile
+        && inner_tx.nonce_key != U256::ZERO
+        && inner_tx.tempo_authorization_list.is_empty()
+        && inner_tx.key_authorization.is_none()
+        && !inner_tx.calls.is_empty()
+        && inner_tx.calls.iter().all(|call| {
+            matches!(call.to, TxKind::Call(to) if to != tempo_precompiles::NONCE_PRECOMPILE_ADDRESS)
+        });
+    if !is_precompile && !is_speculative {
+        handle.table.store_none(handle.index);
+        return;
+    }
+    let mut cloned_result = result.clone();
+    cloned_result.logs = host.state().logs().to_vec();
+    let expiring_nonce = (inner_tx.nonce_key == TEMPO_EXPIRING_NONCE_KEY)
+        .then(|| {
+            let valid_before = inner_tx.valid_before?.get();
+            let hash = envelope.unique_tx_identifier();
+            Some(crate::ExpiringNonceReplay::new(hash, valid_before))
+        })
+        .flatten();
+    if is_precompile {
+        let cache = &host.state().overlay_db().cache.accounts;
+        let mut accounts = Vec::with_capacity(6);
+        for (&addr, _) in host.state().loaded_accounts() {
+            let Some(orig) = cache.get(&addr) else {
+                handle.table.store_none(handle.index);
+                return;
+            };
+            let Ok(read) = crate::AccountRead::new(addr, orig.as_ref(), spec) else {
+                handle.table.store_none(handle.index);
+                return;
+            };
+            accounts.push(read);
+        }
+        handle.table.store(
+            handle.index,
+            crate::TxReplay::Actions(crate::StorageActionReplay {
+                result: cloned_result,
+                accounts,
+                actions,
+                expiring_nonce,
+            }),
+        );
+    } else if let Some(replay) = crate::SpeculativeEvmReplay::from_prewarm_state(
+        host.state_mut(),
+        cloned_result,
+        actions,
+        expiring_nonce,
+        aa.expiring_nonce_idx(),
+        spec,
+    ) {
+        handle
+            .table
+            .store(handle.index, crate::TxReplay::Speculative(replay));
+    } else {
+        handle.table.store_none(handle.index);
+    }
 }
 
 #[cfg(test)]
