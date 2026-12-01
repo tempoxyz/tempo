@@ -994,6 +994,8 @@ jobs:
       github.event_name != 'pull_request' && github.event_name != 'merge_group' &&
       (github.event_name != 'workflow_dispatch' || inputs.production_image_verify_only != true))
     runs-on: ubuntu-latest
+    # Stays under the job's 15-minute Docker Hub token; the job takes a few minutes.
+    timeout-minutes: 15
     permissions:
       packages: write
       id-token: write
@@ -1015,11 +1017,17 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Request Docker Hub token
+        id: docker-sts
+        uses: tempoxyz/gh-actions/actions/docker-sts@8efd99019fb561c683944543d254b30f9da07ca6 # 2026-11-30T06-59-06Z-8efd9901
+        with:
+          policy: zones-docker
+          ttl: 15m
       - name: Log in to Docker Hub
         uses: tempoxyz/gh-actions/vendor/docker/login-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
-          username: ${{ vars.DOCKER_HUB_USER }}
-          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+          username: tempoxyz
+          password: ${{ steps.docker-sts.outputs.token }}
       - name: Docker metadata for tempo-zone-xtask
         id: meta-tempo-zone-xtask
         uses: tempoxyz/gh-actions/vendor/docker/metadata-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
@@ -1154,9 +1162,8 @@ jobs:
       id-token: write
       attestations: write
     uses: $/.github/workflows/attest-images.yml
-    secrets:
-      DOCKER_HUB_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
     with:
+      docker_sts_policy: zones-docker
       image_refs: ${{ needs.publish-companion-images.outputs.image_refs }}
 
   # The mutable companion tags reach their digests only once they are attested.
@@ -1184,11 +1191,17 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Request Docker Hub token
+        id: docker-sts
+        uses: tempoxyz/gh-actions/actions/docker-sts@8efd99019fb561c683944543d254b30f9da07ca6 # 2026-11-30T06-59-06Z-8efd9901
+        with:
+          policy: zones-docker
+          ttl: 15m
       - name: Log in to Docker Hub
         uses: tempoxyz/gh-actions/vendor/docker/login-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
-          username: ${{ vars.DOCKER_HUB_USER }}
-          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+          username: tempoxyz
+          password: ${{ steps.docker-sts.outputs.token }}
       - name: Move held tags to the attested digests
         env:
           DEFERRED_TAGS: ${{ needs.publish-companion-images.outputs.deferred_tags }}
@@ -1430,6 +1443,8 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.reproducible_verify != true && inputs.reproducible_eif_verify != true && inputs.production_image_verify_only != true)))
     # Pinned with production-reproducible-verify: .Id must mean the same here.
     runs-on: ubuntu-24.04
+    # Stays under the job's 15-minute Docker Hub token; the job takes a few minutes.
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
@@ -1450,11 +1465,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Request Docker Hub token
+        id: docker-sts
+        uses: tempoxyz/gh-actions/actions/docker-sts@8efd99019fb561c683944543d254b30f9da07ca6 # 2026-11-30T06-59-06Z-8efd9901
+        with:
+          policy: zones-docker
+          ttl: 15m
       - name: Log in to Docker Hub
         uses: tempoxyz/gh-actions/vendor/docker/login-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
-          username: ${{ vars.DOCKER_HUB_USER }}
-          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+          username: tempoxyz
+          password: ${{ steps.docker-sts.outputs.token }}
 
       - name: Docker metadata for promoted tempo-zone
         id: meta-tempo-zone
