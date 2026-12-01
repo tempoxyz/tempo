@@ -992,17 +992,10 @@ fn map_send_raw_transaction_error(err: impl AsEthApiError + std::fmt::Display) -
     internal(err)
 }
 
-/// Maps an `eth_call` or `eth_estimateGas` failure, keeping its JSON-RPC code and data, so a
-/// reverted simulation answers with code 3 and its revert data as on Tempo.
+/// Maps an `eth_call`, `eth_estimateGas` or `eth_fillTransaction` failure, keeping its JSON-RPC
+/// code and data, so a reverted simulation answers with code 3 and its revert data as on Tempo.
 fn simulation_error(err: impl Into<ErrorObjectOwned>) -> JsonRpcError {
-    let err = err.into();
-    JsonRpcError {
-        code: err.code().into(),
-        message: err.message().to_owned(),
-        data: err
-            .data()
-            .and_then(|data| serde_json::from_str(data.get()).ok()),
-    }
+    JsonRpcError::from(err.into())
 }
 
 /// `block` if it names a block other than the latest or pending one, else `None`.
@@ -1647,7 +1640,7 @@ where
 
             let result = EthTransactions::fill_transaction(&self.eth.api, request)
                 .await
-                .map_err(internal)?;
+                .map_err(simulation_error)?;
             to_raw(&result)
         })
     }

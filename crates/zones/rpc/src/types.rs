@@ -4,6 +4,7 @@ use std::{future::Future, pin::Pin};
 
 use alloy_primitives::{Address, B256, Bytes, FixedBytes, U64, U256};
 use alloy_rpc_types_debug::ExecutionWitness;
+use jsonrpsee::types::ErrorObjectOwned;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, value::RawValue};
 use tempo_primitives::TempoHeader;
@@ -104,6 +105,22 @@ pub struct JsonRpcError {
     /// Optional additional data.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
+}
+
+/// Keeps an EthApi error's code, message and data, so a reverted simulation answers with code 3
+/// and its revert data. Data that isn't valid JSON is kept as its raw text in a JSON string.
+impl From<ErrorObjectOwned> for JsonRpcError {
+    fn from(error: ErrorObjectOwned) -> Self {
+        let data = error.data().map(|data| {
+            serde_json::from_str(data.get())
+                .unwrap_or_else(|_| Value::String(data.get().to_owned()))
+        });
+        Self {
+            code: error.code().into(),
+            message: error.message().to_owned(),
+            data,
+        }
+    }
 }
 
 impl std::fmt::Display for JsonRpcError {
@@ -564,5 +581,50 @@ fn deserialize_request_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<
         _ => Err(de::Error::custom(format_args!(
             "request id must be null, a number, or a string of at most {MAX_REQUEST_ID_LEN} bytes"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_error_object_keeps_code_message_and_data() {
+        let error = JsonRpcError::from(ErrorObjectOwned::owned(
+            3,
+            "execution reverted",
+            Some("0x82b42900"),
+        ));
+
+        assert_eq!(error.code, 3);
+        assert_eq!(error.message, "execution reverted");
+        assert_eq!(error.data, Some(Value::String("0x82b42900".into())));
+    }
+
+    #[test]
+    fn from_error_object_without_data_has_none() {
+        let error =
+            JsonRpcError::from(ErrorObjectOwned::owned(-32000, "nonce too low", None::<()>));
+
+        assert_eq!(error.code, -32000);
+        assert_eq!(error.data, None);
+    }
+
+    #[test]
+    fn from_error_object_keeps_unparseable_data_as_text() {
+        // Nesting past serde_json's recursion limit serializes but can't be parsed back.
+        let mut nested = Value::Null;
+        for _ in 0..200 {
+            nested = Value::Array(vec![nested]);
+        }
+        let raw = serde_json::to_string(&nested).unwrap();
+
+        let error = JsonRpcError::from(ErrorObjectOwned::owned(
+            3,
+            "execution reverted",
+            Some(nested),
+        ));
+
+        assert_eq!(error.data, Some(Value::String(raw)));
     }
 }

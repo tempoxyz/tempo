@@ -740,7 +740,8 @@ async fn test_tip403_zero_caller_is_operator_only() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A reverted `eth_call` or `eth_estimateGas` answers with code 3 and its revert data.
+/// A reverted `eth_call`, `eth_estimateGas` or `eth_fillTransaction` answers with code 3 and its
+/// revert data.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulation_returns_revert_data() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -768,6 +769,26 @@ async fn test_simulation_returns_revert_data() -> eyre::Result<()> {
         assert_eq!(response["error"]["code"], 3, "{method}: {response}");
         assert_eq!(response["error"]["data"], expected, "{method}: {response}");
     }
+
+    // Filling without a gas limit estimates gas, so the same revert reaches the caller.
+    let response = ctx
+        .call_as_user(
+            "eth_fillTransaction",
+            json!([{
+                "to": NONCE_PRECOMPILE_ADDRESS,
+                "data": hex::encode_prefixed(get_nonce.abi_encode()),
+            }]),
+            &user,
+        )
+        .await?;
+    assert_eq!(
+        response["error"]["code"], 3,
+        "eth_fillTransaction: {response}"
+    );
+    assert_eq!(
+        response["error"]["data"], expected,
+        "eth_fillTransaction: {response}"
+    );
     Ok(())
 }
 
