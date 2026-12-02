@@ -989,6 +989,23 @@ fn map_send_raw_transaction_error(
     error
 }
 
+/// Maps a gas estimation failure, dropping the gas allowance from `GasRequiredExceedsAllowance`
+/// because it is derived from the fee payer's balance, which can be a sponsor other than the caller.
+fn map_estimate_gas_error(err: impl AsEthApiError + Into<ErrorObjectOwned>) -> JsonRpcError {
+    let redact = matches!(
+        err.as_err(),
+        Some(EthApiError::InvalidTransaction(
+            RpcInvalidTransactionError::GasRequiredExceedsAllowance { .. },
+        ))
+    );
+    let mut error = JsonRpcError::from(err);
+    if redact {
+        error.message = "gas required exceeds allowance".to_owned();
+        error.data = None;
+    }
+    error
+}
+
 /// `block` if it names a block other than the latest or pending one, else `None`.
 fn filter_earlier_block(block: Option<BlockId>) -> Option<BlockId> {
     block.filter(|block| !block.is_latest() && !block.is_pending())
@@ -1546,7 +1563,8 @@ where
                     block.unwrap_or_default(),
                     EvmOverrides::state(state_override),
                 )
-                .await?;
+                .await
+                .map_err(map_estimate_gas_error)?;
                 return to_raw(&result);
             };
             let (evm_env, block) = self.eth.api.evm_env_at(block).await?;
@@ -1564,7 +1582,7 @@ where
                         )
                     });
                     Ok(ensure_can_read::<Api::Error, _>(api.provider(), reads)
-                        .and_then(|()| Ok(result?)))
+                        .and_then(|()| result.map_err(map_estimate_gas_error)))
                 })
                 .await??;
             to_raw(&result.saturating_add(U256::from(fee_payer_access)))
@@ -1612,7 +1630,9 @@ where
             // missing fee fields.
             apply_public_fee_policy(&mut request);
 
-            let result = EthTransactions::fill_transaction(&self.eth.api, request).await?;
+            let result = EthTransactions::fill_transaction(&self.eth.api, request)
+                .await
+                .map_err(map_estimate_gas_error)?;
             to_raw(&result)
         })
     }
