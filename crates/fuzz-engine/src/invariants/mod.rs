@@ -199,11 +199,12 @@ pub(crate) fn catalog<E: Engine>() -> Vec<InvariantInfo> {
 /// and adds how many subjects each judged, was armed for and found broken to `report`; `holders`
 /// are read as balance holders too, but never checked as contracts. `env` is the block's
 /// environment, which the views run in. Only contracts for which `selected` holds are checked, and
-/// of those only the ones the step changed or whose token balances it moved, as no other
-/// contract's invariants can have broken. With a transaction's `effects`, a model's step checks
-/// also run on it before the step against it after. With any step's `effects`, the storage checks
-/// judge its writes, traced through `db`'s slot keys. Views are answered from `view_cache`, the
-/// calls the block's earlier steps made that this step left as they were.
+/// of those only the ones the step changed or whose token balances it moved, and the fee manager
+/// when it paused or unpaused a token, as no other contract's invariants can have broken. With a
+/// transaction's `effects`, a model's step checks also run on it before the step against it after.
+/// With any step's `effects`, the storage checks judge its writes to the protocol contracts the
+/// chain runs, traced through `db`'s slot keys. Views are answered from `view_cache`, the calls
+/// the block's earlier steps made that this step left as they were.
 /// Only the protocol contracts `engine`'s chain runs are checked, and views run as it calls them.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn check<E: Engine>(
@@ -226,28 +227,49 @@ pub(crate) fn check<E: Engine>(
     // such as a transfer's recipient.
     let logged: Vec<Address> =
         model::logged_addresses(effects.iter().flat_map(|effects| &effects.logs)).collect();
-    let diff = effects
-        .as_ref()
-        .map(|effects| Diff::new(&effects.changes, &db.slot_keys.borrow()));
-    // A step moves a contract's token balances in the tokens' storage.
-    let moved: Vec<Address> = diff
+    let missed = db.pre.missed();
+    if let Some(effects) = &effects {
+        view_cache.advance(effects.net);
+    }
+    let start = report.violations.len();
+    let mut reader = EvmReader::new(
+        engine,
+        db,
+        evm_config,
+        &env,
+        effects.as_ref(),
+        view_cache,
+        report,
+    );
+    let diff = effects.as_ref().map(|effects| {
+        // Code a pre-state puts at an address the chain doesn't run as a precompile writes freely.
+        let views = model::Reader::after(&mut reader);
+        let changes = effects.changes.iter();
+        Diff::new(
+            changes.filter(|change| views.is_precompile(&change.address)),
+            &db.slot_keys.borrow(),
+        )
+    });
+    // A step moves a contract's token balances in the tokens' storage, and a token's pause decides
+    // whether its fee AMM pools' LP can exit.
+    let affected: Vec<Address> = diff
         .iter()
         .flat_map(|diff| {
             diff.contracts()
                 .filter(|contract| is_tip20_prefix(*contract))
                 .flat_map(|token| {
-                    TIP20Token::from_address_unchecked(token)
-                        .balances
-                        .changed(diff)
+                    let token = TIP20Token::from_address_unchecked(token);
+                    let paused = token.paused.changed(diff).map(|_| TIP_FEE_MANAGER_ADDRESS);
+                    let moved = token.balances.changed(diff).into_iter();
+                    moved.map(|(holder, _)| holder).chain(paused)
                 })
         })
-        .map(|(holder, _)| holder)
         .collect();
     let selected = |contract: &Address| {
         selected(contract)
             && effects
                 .as_ref()
-                .is_none_or(|effects| effects.net.contains(contract) || moved.contains(contract))
+                .is_none_or(|effects| effects.net.contains(contract) || affected.contains(contract))
     };
     // The fee AMM's and DEX's models apply only on a chain that runs them.
     let runs = |contract: &Address| {
@@ -256,10 +278,6 @@ pub(crate) fn check<E: Engine>(
             && protocol(E::FEE_AMM, TIP_FEE_MANAGER_ADDRESS)
             && protocol(E::DEX, STABLECOIN_DEX_ADDRESS)
     };
-    let missed = db.pre.missed();
-    if let Some(effects) = &effects {
-        view_cache.advance(effects.net);
-    }
     let accounts = db.held();
     let mut all_holders: Vec<Address> = accounts
         .iter()
@@ -281,38 +299,27 @@ pub(crate) fn check<E: Engine>(
             .collect()
     };
 
-    let start = report.violations.len();
     if let Some(diff) = &diff {
-        report.run(storage::CHECKS, diff, Some(&env.spec));
-        report.run(tip20::DIFF_CHECKS, diff, Some(&env.spec));
+        reader.run(storage::CHECKS, diff);
+        reader.run(tip20::DIFF_CHECKS, diff);
     }
+    model::check(
+        &mut reader,
+        &model::Scope {
+            tokens: &tokens,
+            holders: &all_holders,
+            beneficiary: env.block.beneficiary,
+            effects: effects.as_deref(),
+            diff: diff.as_ref(),
+            selected: &runs,
+        },
+    );
+    if let Some(effects) = &effects
+        && let Some(tx) = effects.ran.tx()
     {
-        let mut reader = EvmReader::new(
-            engine,
-            db,
-            evm_config,
-            &env,
-            effects.as_ref(),
-            view_cache,
-            report,
-        );
-        model::check(
-            &mut reader,
-            &model::Scope {
-                tokens: &tokens,
-                holders: &all_holders,
-                beneficiary: env.block.beneficiary,
-                effects: effects.as_deref(),
-                diff: diff.as_ref(),
-                selected: &runs,
-            },
-        );
-        if let Some(effects) = &effects
-            && let Some(tx) = effects.ran.tx()
-        {
-            configurable_account::check(&mut reader, db, effects, tx);
-        }
+        configurable_account::check(&mut reader, db, effects, tx);
     }
+    drop(reader);
     if let Some(effects) = &effects
         && effects.ran.tx().is_some()
     {

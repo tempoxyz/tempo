@@ -25,8 +25,8 @@ use tempo_chainspec::{
     hardfork::{TempoHardfork, TempoHardforks},
 };
 use tempo_contracts::precompiles::{
-    CURRENT_COMMITTEE_ADDRESS, IStablecoinDEX, ITIP20, ITIPFeeAMM, PATH_USD_ADDRESS,
-    STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+    CURRENT_COMMITTEE_ADDRESS, IRolesAuth, IStablecoinDEX, ITIP20, ITIPFeeAMM, PATH_USD_ADDRESS,
+    STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS, ZONE_VERIFIER_ADDRESS,
 };
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_evm::{TempoEvm, TempoEvmConfig, consensus::TempoConsensus};
@@ -41,6 +41,7 @@ use tempo_precompiles::{
     storage::StorageKey as _,
     storage_layout,
     tip20::{
+        PAUSE_ROLE,
         slots::{SUPPLY_CAP, TOTAL_SUPPLY},
         tip20_slots,
     },
@@ -1260,6 +1261,42 @@ fn only_the_pools_a_step_changed_or_named_are_exited_after_it() {
     );
     assert_eq!(exits(vec![burn]), 2, "a burn changes its pool");
     assert_eq!(exits(vec![transfer(1, 7)]), 1, "a transfer changes none");
+    let path_usd = |nonce, input: Vec<u8>| call(nonce, PATH_USD_ADDRESS, input.into(), 1_000_000);
+    let grant = IRolesAuth::grantRoleCall {
+        role: PAUSE_ROLE,
+        account: SENDER,
+    };
+    let pause = vec![
+        path_usd(1, grant.abi_encode()),
+        path_usd(2, ITIP20::pauseCall {}.abi_encode()),
+    ];
+    assert_eq!(exits(pause), 3, "a pause changes its pools' exits");
+}
+
+#[test]
+fn writes_at_a_protocol_address_the_chain_does_not_run_are_not_judged() {
+    // SSTORE(0x1234, 1) at the zone verifier, which T4 runs as code.
+    let code = Bytes::from_static(&[0x60, 0x01, 0x61, 0x12, 0x34, 0x55, 0x00]);
+    let verifier = AccountInput {
+        code,
+        ..Default::default()
+    };
+    let block = t4_block(vec![call(
+        0,
+        ZONE_VERIFIER_ADDRESS,
+        Bytes::new(),
+        1_000_000,
+    )]);
+    let state = exact_genesis(
+        one_account(ZONE_VERIFIER_ADDRESS, verifier),
+        std::slice::from_ref(&block),
+    );
+    let outcome = run(exact(state), vec![block]);
+    assert_eq!(
+        storage_at(&outcome.state_diff.total, ZONE_VERIFIER_ADDRESS).count(),
+        1
+    );
+    assert_eq!(outcome.invariant_failures, []);
 }
 
 #[test]

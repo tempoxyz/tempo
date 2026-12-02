@@ -28,18 +28,19 @@ const MAX_HOPS: usize = 8;
 
 pub const CHECKS: &[Check<Diff>] = &[check! {
     id: LAYOUT,
-    doc: "Every slot a step changes in a protocol contract belongs to a field of the contract's storage layout, and a field's own slot or a mapping's value holds nothing outside its fields.",
+    doc: "Every slot a step changes in a protocol contract belongs to a field of the contract's storage layout, and a step changes no bits of a field's own slot or a mapping's value outside its fields.",
     over: |diff: &Diff| diff.writes.iter(),
     judge: |_, write| match write.unheld {
         None => Some(Verdict::Broken(format!(
             "{} -> {}: no field of the layout holds it",
             write.change.before, write.change.after
         ))),
+        // Bits the step kept are the pre-state's, which a packed field's write leaves as they were.
         Some(unheld) => ensure!(
-            (write.change.after & unheld).is_zero(),
-            "{:#x} holds bits {:#x} outside its fields",
-            write.change.after,
-            write.change.after & unheld
+            ((write.change.before ^ write.change.after) & unheld).is_zero(),
+            "{:#x} -> {:#x} changes bits outside its fields",
+            write.change.before,
+            write.change.after
         ),
     },
 }];
@@ -55,10 +56,10 @@ pub struct Diff {
 
 impl Diff {
     /// The protocol contracts' slots among `changes` (each slot once), traced through `keys`.
-    pub fn new(changes: &[SlotChange], keys: &SlotKeys) -> Self {
+    pub fn new<'a>(changes: impl IntoIterator<Item = &'a SlotChange>, keys: &SlotKeys) -> Self {
         let mut entries = BTreeSet::new();
         let mut writes: Vec<Write> = changes
-            .iter()
+            .into_iter()
             .filter_map(|change| {
                 let fields = tempo_precompiles::storage_layout(change.address)?;
                 Some(Write::new(*change, keys, fields, &mut entries))
@@ -148,6 +149,8 @@ impl<T: Storable> Changed for VecHandler<T> {
     fn changed(&self, diff: &Diff) -> Self::Change {
         let mut indices: Vec<usize> = diff
             .entries(self.address(), self.len_slot())
+            // No element of a vec at most `u32::MAX` long lies so far out that `indices_at` overflows.
+            .filter(|entry| entry.key <= U256::from(usize::MAX / 32))
             .flat_map(|entry| Self::indices_at(entry.key.to()))
             .collect();
         indices.dedup();
@@ -219,17 +222,22 @@ impl Write {
                 at.checked_sub(field.slot)
                     .is_some_and(|offset| offset < U256::from(field.layout.slots()))
             }) {
+                // `None` when every bit is held, as by a later word of a multi-slot field.
                 let held = match (hops, mapped) {
                     // A field's own slot.
-                    (0, _) => fields.iter().filter(|field| field.slot == at).try_fold(
-                        U256::ZERO,
-                        |held, field| match field.layout {
-                            Layout::Bytes(n) => {
-                                Some(held | create_packed_element_mask(field.offset, n))
+                    (0, _) => fields
+                        .iter()
+                        .filter(|field| field.slot == at)
+                        .map(|field| match (field.layout, field.values) {
+                            // A mapping's slot only seeds its entries' slots.
+                            (_, Some(_)) => Some(U256::ZERO),
+                            (Layout::Bytes(n), None) => {
+                                Some(create_packed_element_mask(field.offset, n))
                             }
-                            Layout::Slots(_) => None,
-                        },
-                    ),
+                            (Layout::Slots(_), None) => None,
+                        })
+                        .reduce(|a, b| Some(a? | b?))
+                        .flatten(),
                     // A mapping's value.
                     (1, true) => fields.iter().find_map(|field| match field.values {
                         Some(Layout::Bytes(n)) if field.slot == at => {
@@ -239,13 +247,9 @@ impl Write {
                     }),
                     _ => None,
                 };
-                // No field starting at the slot means it's a later word of a multi-slot field.
-                let unheld = held
-                    .filter(|held| !held.is_zero())
-                    .map_or(U256::ZERO, |held| !held);
                 return Self {
                     change,
-                    unheld: Some(unheld),
+                    unheld: Some(held.map_or(U256::ZERO, |held| !held)),
                 };
             }
             let Some(base) = keys.last_below(&at).filter(|base| at - base <= MAX_WORDS) else {
@@ -345,7 +349,7 @@ mod tests {
                     dex.book_keys[300].slot(),
                 )
             });
-        slot_keys::record(&keys, || active_indices.data_slot());
+        let active_data = slot_keys::record(&keys, || active_indices.data_slot());
         let logo_data = slot_keys::record(&keys, || {
             VecHandler::<u8>::new(token.logo_uri.base_slot(), token_address).data_slot()
         });
@@ -358,9 +362,12 @@ mod tests {
             U256::from(word) << (8 * offset.expect("a packed field"))
         };
         let stray = change(token_address, U256::from(u64::MAX), 0, 1);
-        // `paused` is the only field of its slot, and a validator's token an address.
+        // `paused` is the only field of its slot, and a validator's token an address: changing a
+        // bit beside them breaks the layout, keeping one doesn't.
         let paused = change(token_address, token.paused.slot(), 0, 0x101);
+        let seed = change(token_address, token.balances.slot(), 0, 1);
         let validator = SlotChange {
+            before: U256::ONE << 160,
             after: U256::ONE << 160 | U256::from_be_bytes(holder.into_word().0),
             ..change(manager.validator_tokens.address(), validator, 0, 0)
         };
@@ -374,6 +381,7 @@ mod tests {
                 change(token_address, allowance, 0, 3),
                 change(token_address, balance + U256::from(2), 0, 1),
                 paused,
+                seed,
                 stray,
                 validator,
                 SlotChange {
@@ -398,6 +406,13 @@ mod tests {
                     after: packed(element.offset(), 9),
                     ..change(active_indices.address(), element.slot(), 0, 0)
                 },
+                // Past any element, where indices would overflow.
+                change(
+                    active_indices.address(),
+                    active_data + U256::from(usize::MAX / 32 + 1),
+                    0,
+                    1,
+                ),
                 change(token_address, token.name.base_slot(), 0, 6),
                 change(token_address, logo_data + U256::ONE, 0, 1),
             ],
@@ -419,7 +434,7 @@ mod tests {
             .collect();
         assert_eq!(
             violations,
-            [paused, stray, beyond, validator]
+            [seed, paused, stray, beyond]
                 .map(|c| (LAYOUT.into(), format!("{} slot {:#x}", c.address, c.slot)))
         );
 
