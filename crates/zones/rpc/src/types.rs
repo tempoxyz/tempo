@@ -366,7 +366,9 @@ pub struct SequencerProgress {
     /// Portal is configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finalized_tempo_block_number: Option<U64>,
-    /// Whether finalized Portal state pauses zone block production.
+    /// Whether finalized Portal state pauses zone block production. Absent from nodes that predate
+    /// the field, which read as not paused.
+    #[serde(default)]
     pub portal_paused: bool,
 }
 

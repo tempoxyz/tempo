@@ -1459,21 +1459,16 @@ async fn test_sequencer_info_reports_l1_progress_and_portal_pause() -> eyre::Res
     let info = || {
         let follower = follower.clone();
         async move {
-            let info: serde_json::Value = follower
+            let info: zone_rpc::types::SequencerInfoResponse = follower
                 .raw_request("zone_getSequencerInfo".into(), ())
                 .await?;
-            let progress = &info["progress"];
-            let quantity = |key: &str| {
-                progress[key]
-                    .as_str()
-                    .and_then(|value| u64::from_str_radix(value.trim_start_matches("0x"), 16).ok())
-            };
+            let progress = info.progress.ok_or_eyre("missing sequencer progress")?;
             eyre::Ok((
-                quantity("zoneHeight").ok_or_eyre("missing zoneHeight")?,
-                quantity("finalizedTempoBlockNumber"),
-                progress["portalPaused"]
-                    .as_bool()
-                    .ok_or_eyre("missing portalPaused")?,
+                progress.zone_height.to::<u64>(),
+                progress
+                    .finalized_tempo_block_number
+                    .map(|number| number.to::<u64>()),
+                progress.portal_paused,
             ))
         }
     };

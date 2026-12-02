@@ -893,6 +893,8 @@ where
     let local_node = context
         .manifest
         .node_by_ed25519_public_key(&context.local_ed25519_public_key);
+    // One read, so the reported block and pause state come from the same observation.
+    let portal_pause = context.l1_block_tracker.latest_portal_pause_state();
     Ok(SequencerInfoResponse {
         mode: "multi".to_owned(),
         portal: portal_address,
@@ -949,11 +951,8 @@ where
                 .locally_applied_epoch()
                 .map(U64::from),
             pending_transitions: U64::from(context.schedule.pending_transitions() as u64),
-            finalized_tempo_block_number: context
-                .l1_block_tracker
-                .latest_portal_pause_state()
-                .map(|(block, _)| U64::from(block.number)),
-            portal_paused: context.l1_block_tracker.portal_paused(),
+            finalized_tempo_block_number: portal_pause.map(|(block, _)| U64::from(block.number)),
+            portal_paused: portal_pause.is_some_and(|(_, paused)| paused),
         }),
         readiness: Some(SequencerReadiness {
             ready_for_promotion: status.ready_for_promotion,
