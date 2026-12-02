@@ -12,6 +12,7 @@ use crate::{Check, Verdict};
 /// The fee manager's views answer. Counted by runners that probe exits, not judged by a check here.
 pub const VIEW: &str = "TEMPO-FEE-VIEW";
 pub const FEE_CUSTODY: &str = "TEMPO-FEE-CUSTODY";
+pub const POOL_PAIR: &str = "TEMPO-AMM-POOL-PAIR";
 pub const POOL_SHAPE: &str = "TEMPO-AMM-POOL-SHAPE";
 pub const LP_SUPPLY: &str = "TEMPO-AMM-LP-SUPPLY";
 pub const POOL_FLOW: &str = "TEMPO-AMM-POOL-FLOW";
@@ -29,7 +30,7 @@ pub const CHECKS: &[Check<Flows>] = &[
         covers: ["TEMPO-FEE5", "TEMPO-AMM13"],
         over: |flows: &Flows| flows.tokens(),
         judge: |f, token| {
-            // A pool no known pair names owes tokens nobody can tell.
+            // A pool no known pair names owes tokens nobody can tell, which `POOL_PAIR` fails.
             if f.unknown_pools > 0 {
                 return None;
             }
@@ -44,6 +45,12 @@ pub const CHECKS: &[Check<Flows>] = &[
             }
             ensure!(kept >= due, "token {token} kept {kept}, owes {due} more")
         },
+    },
+    // Every pool the fee manager writes is created for a pair of tokens, which its writes name.
+    check! {
+        id: POOL_PAIR,
+        doc: "Every pool a step writes is of a pair of the chain's tokens.",
+        judge: |f: &Flows| ensure!(f.unknown_pools == 0, "wrote {} pools of no known token pair", f.unknown_pools),
     },
     // Judged only on a pool shaped well before the step, so a malformed pre-state is not
     // reported as the step's.
@@ -102,25 +109,34 @@ pub const CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: LP_BALANCE,
-        doc: "Each LP balance of a pool moves by exactly the liquidity its `Mint`s gave and its `Burn`s took.",
+        doc: "Each LP balance of a pool moves by exactly the liquidity its `Mint`s gave and its `Burn`s took, in order, and never burns more than it holds.",
         covers: ["TEMPO-AMM3", "TEMPO-AMM7"],
         over: |flows: &Flows| flows.pools.iter().filter(|_| flows.logged),
         judge: |_, p| {
-            // Each holder's `(before + minted, after + burned)`, zero for one the step left as it was.
-            let mut sides = BTreeMap::<Address, (U512, U512)>::new();
-            for (&holder, lp) in &p.lp {
-                sides.insert(holder, (U512::from(lp.before), U512::from(lp.after)));
-            }
-            for event in &p.events {
+            // Each holder's LP replayed from before the step through the events, in order.
+            let mut lp: BTreeMap<Address, U512> =
+                p.lp.iter().map(|(&holder, c)| (holder, U512::from(c.before))).collect();
+            for (i, event) in p.events.iter().enumerate() {
                 match event {
-                    ITIPFeeAMMEvents::Mint(m) => sides.entry(m.to).or_default().0 += U512::from(m.liquidity),
-                    ITIPFeeAMMEvents::Burn(b) => sides.entry(b.sender).or_default().1 += U512::from(b.liquidity),
+                    ITIPFeeAMMEvents::Mint(m) => *lp.entry(m.to).or_default() += U512::from(m.liquidity),
+                    ITIPFeeAMMEvents::Burn(b) => {
+                        let held = lp.entry(b.sender).or_default();
+                        let Some(left) = held.checked_sub(U512::from(b.liquidity)) else {
+                            return Some(Verdict::Broken(format!(
+                                "event {i}: {} burned {} LP holding {held}",
+                                b.sender, b.liquidity
+                            )));
+                        };
+                        *held = left;
+                    }
                     ITIPFeeAMMEvents::RebalanceSwap(_) => {}
                 }
             }
-            let wrong: Vec<String> = sides
+            let wrong: Vec<String> = lp
                 .iter()
-                .filter(|(_, (gained, kept))| gained != kept)
+                .filter(|(holder, replayed)| {
+                    U512::from(p.lp.get(*holder).map_or(U256::ZERO, |c| c.after)) != **replayed
+                })
                 .map(|(holder, _)| holder.to_string())
                 .collect();
             ensure!(wrong.is_empty(), "LP balances of {} disagree with the mints and burns", wrong.join(", "))

@@ -38,8 +38,8 @@ mod checks;
 pub mod exit;
 
 pub use checks::{
-    CHECKS, DISTRIBUTE, FEE_CUSTODY, LP_BALANCE, LP_SUPPLY, POOL_FLOW, POOL_SHAPE, TOKEN_SET,
-    TRANSIENT, VIEW,
+    CHECKS, DISTRIBUTE, FEE_CUSTODY, LP_BALANCE, LP_SUPPLY, POOL_FLOW, POOL_PAIR, POOL_SHAPE,
+    TOKEN_SET, TRANSIENT, VIEW,
 };
 pub use exit::Exit;
 
@@ -50,7 +50,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let Some(diff) = scope.diff.filter(|_| (scope.selected)(&fee_manager)) else {
         return;
     };
-    let flows = Flows::read(reader, diff, scope.beneficiary);
+    let flows = Flows::read(reader, diff, scope.beneficiary, scope.tokens);
     reader.run(CHECKS, &flows);
     // Pauses decide whether LP can exit.
     let paused: Vec<Address> = diff
@@ -109,7 +109,7 @@ pub struct Flows {
     /// The pools the step wrote or its AMM events name, of a pair it moved, collected, named or
     /// swapped fees through.
     pub pools: Vec<PoolFlow>,
-    /// How many pools the step wrote that no such pair names.
+    /// How many pools the step wrote that no pair of its tokens or the chain's names.
     pub unknown_pools: usize,
     /// The collected fees the step changed or distributed.
     pub fees: Vec<FeeFlow>,
@@ -128,8 +128,14 @@ pub struct Flows {
 
 impl Flows {
     /// What `diff` wrote of the fee manager's books in a block `beneficiary` receives the fees of,
-    /// reading the storage around the writes through `reader`.
-    pub fn read<R: Reader>(reader: &R, diff: &Diff, beneficiary: Address) -> Self {
+    /// reading the storage around the writes through `reader`. A written pool no token of the step
+    /// names is looked up among `known`, the chain's tokens.
+    pub fn read<R: Reader>(
+        reader: &R,
+        diff: &Diff,
+        beneficiary: Address,
+        known: &[Address],
+    ) -> Self {
         let manager = TipFeeManager::new();
         let fee_manager = TIP_FEE_MANAGER_ADDRESS;
         let held = model::held(diff, fee_manager);
@@ -239,31 +245,37 @@ impl Flows {
             .collect();
         // A fee swap's route runs through the fee token's quote token, which the step may rotate.
         // The fee manager's balance of the fee token can net to zero, but the fee payer's moves,
-        // so the route is found through every token the step wrote.
-        let written_tokens: Vec<Address> =
-            diff.contracts().filter(|&t| is_tip20_prefix(t)).collect();
-        tokens.extend(written_tokens.iter().copied());
-        tokens.extend(
-            written_tokens
-                .iter()
-                .filter_map(|&token| {
-                    model::around(
-                        reader,
-                        diff,
-                        &TIP20Token::from_address_unchecked(token).quote_token,
-                    )
-                })
-                .flat_map(|quote| [quote.before, quote.after]),
-        );
-        let pairs: BTreeMap<B256, (Address, Address)> = tokens
+        // so the route is found through every token the step wrote or named, and their quote tokens.
+        tokens.extend(diff.contracts().filter(|&t| is_tip20_prefix(t)));
+        let quotes: Vec<Address> = tokens
             .iter()
-            .flat_map(|&user| tokens.iter().map(move |&validator| (user, validator)))
-            .filter(|(user, validator)| user != validator)
-            .map(|(user, validator)| (manager.pool_id(user, validator), (user, validator)))
+            .filter(|&&token| is_tip20_prefix(token))
+            .filter_map(|&token| {
+                model::around(
+                    reader,
+                    diff,
+                    &TIP20Token::from_address_unchecked(token).quote_token,
+                )
+            })
+            .flat_map(|quote| [quote.before, quote.after])
             .collect();
+        tokens.extend(quotes);
+        let pairs = |tokens: &BTreeSet<Address>| -> BTreeMap<B256, (Address, Address)> {
+            tokens
+                .iter()
+                .flat_map(|&user| tokens.iter().map(move |&validator| (user, validator)))
+                .filter(|(user, validator)| user != validator)
+                .map(|(user, validator)| (manager.pool_id(user, validator), (user, validator)))
+                .collect()
+        };
+        let mut found = pairs(&tokens);
+        // Only a pool none of the step's tokens names pays for pairing the chain's.
+        if written.iter().any(|id| !found.contains_key(id)) {
+            found = pairs(&tokens.iter().chain(known).copied().collect());
+        }
         let named: BTreeSet<(Address, Address)> = written
             .iter()
-            .filter_map(|id| pairs.get(id).copied())
+            .filter_map(|id| found.get(id).copied())
             .chain(amm.iter().map(pair))
             .collect();
         let pools: Vec<PoolFlow> = named
@@ -271,6 +283,11 @@ impl Flows {
             .map(|(user_token, validator_token)| {
                 let id = manager.pool_id(user_token, validator_token);
                 let pool = &manager.pools[id];
+                let events: Vec<ITIPFeeAMMEvents> = amm
+                    .iter()
+                    .filter(|event| pair(event) == (user_token, validator_token))
+                    .cloned()
+                    .collect();
                 PoolFlow {
                     user_token,
                     validator_token,
@@ -281,12 +298,22 @@ impl Flows {
                         .changed(diff)
                         .into_iter()
                         .filter_map(|(holder, lp)| Some((holder, lp.changed(diff)?)))
+                        .chain(events.iter().filter_map(|event| {
+                            // A holder an event names whose LP the step left as it was.
+                            let holder = match event {
+                                ITIPFeeAMMEvents::Mint(m) => m.to,
+                                ITIPFeeAMMEvents::Burn(b) => b.sender,
+                                ITIPFeeAMMEvents::RebalanceSwap(_) => return None,
+                            };
+                            let lp = model::around(
+                                reader,
+                                diff,
+                                &manager.liquidity_balances[id][holder],
+                            )?;
+                            Some((holder, lp))
+                        }))
                         .collect(),
-                    events: amm
-                        .iter()
-                        .filter(|event| pair(event) == (user_token, validator_token))
-                        .cloned()
-                        .collect(),
+                    events,
                 }
             })
             .collect();
@@ -375,7 +402,7 @@ pub struct PoolFlow {
     /// The LP supply, `None` when the state lacks it, which it can only for one the step left as it
     /// was.
     pub total_supply: Option<Change<U256>>,
-    /// The LP balances it changed.
+    /// The LP balances it changed or its events name.
     pub lp: BTreeMap<Address, Change<U256>>,
     /// Its `Mint`, `Burn` and `RebalanceSwap` events, in order.
     pub events: Vec<ITIPFeeAMMEvents>,

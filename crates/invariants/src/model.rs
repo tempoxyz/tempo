@@ -80,22 +80,24 @@ pub trait Reader {
         M: Probe + Checked<TempoHardfork>;
 }
 
-/// Whether `diff` wrote `contract`'s storage or moved its balance of a TIP-20, the only ways a step
-/// can break the invariants of a contract's model, or, for the fee manager, paused or unpaused a
-/// token, which decides whether its pools' LP can exit.
+/// Whether `diff` wrote `contract`'s storage, moved its balance of a TIP-20 or logged its events,
+/// the only ways a step can break the invariants of a contract's model, or, for the fee manager,
+/// paused or unpaused a token, which decides whether its pools' LP can exit.
 pub fn touched(diff: &Diff, contract: Address) -> bool {
-    diff.contracts().any(|written| {
-        written == contract
-            || is_tip20_prefix(written) && {
-                let token = TIP20Token::from_address_unchecked(written);
-                token
-                    .balances
-                    .changed(diff)
-                    .iter()
-                    .any(|(holder, _)| *holder == contract)
-                    || contract == TIP_FEE_MANAGER_ADDRESS && token.paused.changed(diff).is_some()
-            }
-    })
+    diff.logs_from(contract).next().is_some()
+        || diff.contracts().any(|written| {
+            written == contract
+                || is_tip20_prefix(written) && {
+                    let token = TIP20Token::from_address_unchecked(written);
+                    token
+                        .balances
+                        .changed(diff)
+                        .iter()
+                        .any(|(holder, _)| *holder == contract)
+                        || contract == TIP_FEE_MANAGER_ADDRESS
+                            && token.paused.changed(diff).is_some()
+                }
+        })
 }
 
 /// `contract`'s balance of each TIP-20 whose balance of it `diff` changed.
