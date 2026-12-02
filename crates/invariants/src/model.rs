@@ -122,3 +122,18 @@ pub fn logged_addresses<'a>(
         .filter(|topic| topic[..12] == [0; 12])
         .map(|topic| Address::from_word(*topic))
 }
+
+/// `slot`'s value before and after the step, `None` when the state lacks it.
+pub(crate) fn around<R: Reader, T: Storable + Copy>(
+    reader: &R,
+    diff: &Diff,
+    slot: &Slot<T>,
+) -> Option<Change<T>> {
+    slot.changed(diff).or_else(|| {
+        let value = reader.read(slot)?;
+        Some(Change {
+            before: value,
+            after: value,
+        })
+    })
+}

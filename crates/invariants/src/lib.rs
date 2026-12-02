@@ -11,7 +11,7 @@
 
 use std::fmt;
 
-use alloy_primitives::{Address, TxHash, U256};
+use alloy_primitives::{Address, TxHash};
 pub use invariants_core::{
     AnyCheck, Checked, Observe, ObserveError, Replay, Report, Step, StepChecked, Verdict, Views,
     Violation, view,
@@ -172,7 +172,7 @@ areas! {
         model: tip20::check => [tip20::CHECKS, tip20::roles::CHECKS],
     }
     FeeAmm {
-        model: fee_amm::check => [fee_amm::CHECKS, fee_amm::FLOW_CHECKS, fee_amm::exit::CHECKS],
+        model: fee_amm::check => [fee_amm::CHECKS, fee_amm::exit::CHECKS],
         view: fee_amm::VIEW => "The fee manager's views answer.",
     }
     Dex {
@@ -206,11 +206,6 @@ areas! {
 /// Every Tempo check, whatever its context.
 pub fn all() -> impl Iterator<Item = &'static dyn AnyCheck<TempoHardfork>> {
     Area::ALL.iter().flat_map(|area| area.checks())
-}
-
-/// `value` as text, `missing` when there is none.
-fn or_text(value: Option<U256>, missing: &str) -> String {
-    value.map_or_else(|| missing.to_string(), |value| value.to_string())
 }
 
 #[cfg(test)]
