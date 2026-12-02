@@ -22,7 +22,7 @@ use reth_evm::{
 };
 use reth_evm_ethereum::{EthBlockExecutor, EthTransactionResultWithState};
 use reth_execution_types::StateUpdate;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tempo_chainspec::{
     TempoChainSpec,
     hardfork::{TempoHardfork, TempoHardforks},
@@ -266,6 +266,35 @@ impl AsRef<TxResult<TempoEvmTypes>> for TempoTxResult {
     }
 }
 
+/// Cached `0xEF` marker bytecode (with precomputed code hash) deployed to precompile addresses.
+static PRECOMPILE_MARKER_BYTECODE: LazyLock<Bytecode> = LazyLock::new(|| {
+    let code = Bytecode::new_raw(Bytes::from_static(&[0xef]));
+    let _ = code.hash_slow();
+    code
+});
+
+/// Precomputed `(address, code_hash, bytecode)` for a set of shared Zone runtimes.
+type CachedZoneRuntimes = [(Address, B256, Bytecode); 3];
+
+fn cache_zone_runtimes(
+    [_, portal, verifier, messenger]: [InitialZoneFactoryAccount; 4],
+) -> CachedZoneRuntimes {
+    [portal, verifier, messenger].map(|runtime| {
+        let bytecode = Bytecode::new_raw(runtime.code);
+        let code_hash = bytecode.hash_slow();
+        (runtime.address, code_hash, bytecode)
+    })
+}
+
+static INITIAL_ZONE_RUNTIMES: LazyLock<CachedZoneRuntimes> =
+    LazyLock::new(|| cache_zone_runtimes(initial_zone_factory_state(INITIAL_FACTORY_OWNER)));
+static T13_ZONE_RUNTIMES: LazyLock<CachedZoneRuntimes> =
+    LazyLock::new(|| cache_zone_runtimes(t13_zone_factory_state(INITIAL_FACTORY_OWNER)));
+static T14_ZONE_RUNTIMES: LazyLock<CachedZoneRuntimes> =
+    LazyLock::new(|| cache_zone_runtimes(t14_zone_factory_state(INITIAL_FACTORY_OWNER)));
+static T15_ZONE_RUNTIMES: LazyLock<CachedZoneRuntimes> =
+    LazyLock::new(|| cache_zone_runtimes(t15_zone_factory_state(INITIAL_FACTORY_OWNER)));
+
 /// Deploys `0xEF` marker bytecode and initializes storage at a precompile address, unless the
 /// account already has code.
 ///
@@ -291,7 +320,7 @@ pub fn deploy_precompile_at_boundary(
         return Ok(());
     }
 
-    let code = Bytecode::new_raw(Bytes::from_static(&[0xef]));
+    let code = PRECOMPILE_MARKER_BYTECODE.clone();
     let current = original.clone().unwrap_or_default().with_code(code);
     let mut state = PendingState::default();
     state.insert_account(address, original, Some(current));
@@ -412,8 +441,7 @@ impl<'a> TempoBlockExecutor<'a> {
 
     /// Installs and initializes the complete TIP-1091 state when T10 first becomes active.
     fn deploy_zone_factory_at_boundary(&mut self) -> Result<(), BlockExecutionError> {
-        let [factory, portal, verifier, messenger] =
-            initial_zone_factory_state(INITIAL_FACTORY_OWNER);
+        let [factory, ..] = initial_zone_factory_state(INITIAL_FACTORY_OWNER);
 
         let original = match self
             .evm_mut()
@@ -433,50 +461,49 @@ impl<'a> TempoBlockExecutor<'a> {
         }
 
         self.deploy_precompile_at_boundary(factory.address, factory.storage.as_slice())?;
-        self.install_zone_runtimes([portal, verifier, messenger])?;
+        self.install_zone_runtimes(&INITIAL_ZONE_RUNTIMES)?;
         Ok(())
     }
 
     /// Installs the shared Zone runtime set for `fork`, as returned by [`zone_runtime_fork`].
     /// T14 pause-gates refund claims, and T15 adds the transfer opt-in and unbounded deposit queue.
     fn upgrade_zone_runtimes(&mut self, fork: TempoHardfork) -> Result<(), BlockExecutionError> {
-        let [_, portal, verifier, messenger] = if fork.is_t15() {
-            t15_zone_factory_state(INITIAL_FACTORY_OWNER)
+        let runtimes = if fork.is_t15() {
+            &*T15_ZONE_RUNTIMES
         } else if fork.is_t14() {
-            t14_zone_factory_state(INITIAL_FACTORY_OWNER)
+            &*T14_ZONE_RUNTIMES
         } else {
-            t13_zone_factory_state(INITIAL_FACTORY_OWNER)
+            &*T13_ZONE_RUNTIMES
         };
-        self.install_zone_runtimes([portal, verifier, messenger])
+        self.install_zone_runtimes(runtimes)
     }
 
     /// Installs shared Zone runtimes without modifying their existing storage.
     fn install_zone_runtimes(
         &mut self,
-        runtimes: [InitialZoneFactoryAccount; 3],
+        runtimes: &CachedZoneRuntimes,
     ) -> Result<(), BlockExecutionError> {
         let mut state = PendingState::default();
-        for runtime in runtimes {
-            let destination = runtime.address;
+        for (destination, code_hash, bytecode) in runtimes {
             let original = match self
                 .evm_mut()
                 .state_mut()
-                .account_info_untracked(&destination)
+                .account_info_untracked(destination)
             {
                 Ok(info) => info,
                 Err(error) => return Err(map_database_error(error)),
             };
-            let current = original
-                .clone()
-                .unwrap_or_default()
-                .with_code(Bytecode::new_raw(runtime.code));
             if original
                 .as_ref()
-                .is_some_and(|info| info.code_hash == current.code_hash)
+                .is_some_and(|info| info.code_hash == *code_hash)
             {
                 continue;
             }
-            state.insert_account(destination, original, Some(current));
+            let current = original
+                .clone()
+                .unwrap_or_default()
+                .with_code(bytecode.clone());
+            state.insert_account(*destination, original, Some(current));
         }
         if !state.is_empty() {
             self.inner.commit_pending_state(&state);
@@ -928,7 +955,7 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         tx_env.inner_mut().set_expiring_nonce_idx(None);
         let original = recovered.tx();
         let is_system_tx = self.validate_tx_pre_execution(original)?;
-        let tx_hash = *original.tx_hash();
+        let tx_hash = tx_env.inner().tx_hash();
         let tx_type = original.tx_type();
         let is_payment = self.is_payment(original);
         let inner = self
@@ -989,7 +1016,7 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         tx_env.inner_mut().set_expiring_nonce_idx(None);
         let original = recovered.tx();
         let is_system_tx = self.validate_tx_pre_execution(original)?;
-        let tx_hash = *original.tx_hash();
+        let tx_hash = tx_env.inner().tx_hash();
         let is_payment = self.is_payment(original);
         let use_regular_gas = self.evm().version().feature(evm2::EvmFeatures::EIP8037);
         let (section, non_shared_gas_left, non_payment_gas_left) = (
