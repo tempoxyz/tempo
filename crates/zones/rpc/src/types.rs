@@ -104,23 +104,19 @@ pub struct JsonRpcError {
     pub message: String,
     /// Optional additional data.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
+    pub data: Option<Box<RawValue>>,
 }
 
 /// Converts any error with a jsonrpsee conversion (such as reth's `EthApiError`) keeping its code,
 /// message and data, so `?` answers as Tempo's RPC does, for example code 3 and revert data for a
-/// revert. Data that isn't valid JSON is kept as its raw text in a JSON string.
+/// revert.
 impl<E: Into<ErrorObjectOwned>> From<E> for JsonRpcError {
     fn from(error: E) -> Self {
         let error: ErrorObjectOwned = error.into();
-        let data = error.data().map(|data| {
-            serde_json::from_str(data.get())
-                .unwrap_or_else(|_| Value::String(data.get().to_owned()))
-        });
         Self {
             code: error.code().into(),
             message: error.message().to_owned(),
-            data,
+            data: error.data().map(ToOwned::to_owned),
         }
     }
 }
@@ -137,7 +133,7 @@ impl JsonRpcError {
         Self {
             code: -32008,
             message: "Response is too big".to_string(),
-            data: Some(Value::String(format!("Exceeded max limit of {limit}"))),
+            data: serde_json::value::to_raw_value(&format!("Exceeded max limit of {limit}")).ok(),
         }
     }
 
@@ -146,7 +142,7 @@ impl JsonRpcError {
         Self {
             code: -32011,
             message: "The batch response was too large".to_string(),
-            data: Some(Value::String(format!("Exceeded max limit of {limit}"))),
+            data: serde_json::value::to_raw_value(&format!("Exceeded max limit of {limit}")).ok(),
         }
     }
 
@@ -600,7 +596,10 @@ mod tests {
 
         assert_eq!(error.code, 3);
         assert_eq!(error.message, "execution reverted");
-        assert_eq!(error.data, Some(Value::String("0x82b42900".into())));
+        assert_eq!(
+            error.data.as_deref().map(RawValue::get),
+            Some(r#""0x82b42900""#)
+        );
     }
 
     #[test]
@@ -609,24 +608,6 @@ mod tests {
             JsonRpcError::from(ErrorObjectOwned::owned(-32000, "nonce too low", None::<()>));
 
         assert_eq!(error.code, -32000);
-        assert_eq!(error.data, None);
-    }
-
-    #[test]
-    fn from_error_object_keeps_unparsable_data_as_text() {
-        // Nesting past serde_json's recursion limit serializes but can't be parsed back.
-        let mut nested = Value::Null;
-        for _ in 0..200 {
-            nested = Value::Array(vec![nested]);
-        }
-        let raw = serde_json::to_string(&nested).unwrap();
-
-        let error = JsonRpcError::from(ErrorObjectOwned::owned(
-            3,
-            "execution reverted",
-            Some(nested),
-        ));
-
-        assert_eq!(error.data, Some(Value::String(raw)));
+        assert!(error.data.is_none());
     }
 }
