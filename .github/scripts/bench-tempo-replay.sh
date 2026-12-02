@@ -147,13 +147,7 @@ build_tempo() {
 
   echo "Building $label tempo ($ref) with features: $build_features"
   cd "$src_dir"
-  # x86-64-v4 (AVX-512) on hosts that have it, for faster keccak. The release binaries use
-  # x86-64-v3, so they also run on CPUs without AVX-512.
-  local cpu_flags="-C target-cpu=native"
-  if [[ "$(uname -m)" == x86_64 ]] && grep -m1 '^flags' /proc/cpuinfo | grep -qw avx512bw; then
-    cpu_flags="-C target-cpu=x86-64-v4 -C target-feature=+aes,+pclmulqdq,+adx"
-  fi
-  RUSTFLAGS="$cpu_flags -C force-frame-pointers=yes" \
+  RUSTFLAGS="-C target-cpu=native -C force-frame-pointers=yes" \
     cargo build --profile profiling --bin tempo --no-default-features --features "$build_features"
   cd -
 }
