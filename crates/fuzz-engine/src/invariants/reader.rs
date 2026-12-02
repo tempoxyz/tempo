@@ -2,42 +2,54 @@
 
 use std::fmt::{self, Display};
 
-use alloy_primitives::{Address, KECCAK256_EMPTY};
-use invariants_core::{
-    Check, Checked, Observe, ObserveError, Probe, Report, StepChecked, Violation,
+use alloy_primitives::{Address, KECCAK256_EMPTY, U256};
+use evm2::evm::{AccountInfo, Database as _};
+use invariants_core::{Checked, Observe, ObserveError, Probe, Report, StepChecked, Violation};
+use tempo_evm::TempoEvmEnv;
+use tempo_invariants::{
+    Check, Ran, TempoHardfork,
+    configurable_account::{Leaf, LeafChange},
+    model,
 };
-use tempo_evm::{TempoEvmConfig, TempoEvmEnv};
-use tempo_invariants::{Ran, TempoHardfork, model};
+use tempo_precompiles::storage::account_config_commitment;
 
 use super::{
     StepEffects,
     views::{EvmViews, PreView, ViewCache, ViewFailed},
 };
-use crate::state::Db;
+use crate::{
+    engine::Engine,
+    state::{Db, Net},
+};
 
 /// Reads models from the state after a step and, with its `effects`, from the state before it, and
-/// checks them into a report at the step's hardfork.
-pub(super) struct EvmReader<'a> {
+/// checks them into a report at the step's hardfork. Views run as `E` calls them.
+pub(super) struct EvmReader<'a, E> {
+    db: &'a Db,
     /// Views of the state after the step.
-    after: EvmViews<'a>,
+    after: EvmViews<'a, E>,
     /// The step's effects and views of the state before it, which undo them.
-    before: Option<(&'a StepEffects<'a>, EvmViews<'a>)>,
+    before: Option<(&'a StepEffects<'a>, EvmViews<'a, E>)>,
     report: &'a mut Report,
     spec: TempoHardfork,
 }
 
-impl<'a> EvmReader<'a> {
-    /// Reads `db` in `env`, answering views from `view_cache`, and checks into `report`.
+impl<'a, E: Engine> EvmReader<'a, E> {
+    /// Reads `db` in `env` on `engine`'s chain, answering views from `view_cache`, and checks
+    /// into `report`.
     pub(super) fn new(
+        engine: &'a E,
         db: &'a Db,
-        evm_config: &TempoEvmConfig,
+        evm_config: &E::EvmConfig,
         env: &TempoEvmEnv,
         effects: Option<&'a StepEffects<'a>>,
         view_cache: &'a ViewCache,
         report: &'a mut Report,
     ) -> Self {
         Self {
+            db,
             after: EvmViews::new(
+                engine,
                 db.view(),
                 evm_config,
                 env.clone(),
@@ -53,6 +65,7 @@ impl<'a> EvmReader<'a> {
                 (
                     effects,
                     EvmViews::new(
+                        engine,
                         db_before,
                         evm_config,
                         env.clone(),
@@ -66,17 +79,12 @@ impl<'a> EvmReader<'a> {
             spec: env.spec,
         }
     }
-
-    /// Runs `checks` on `ctx` at the step's hardfork.
-    pub(super) fn run<C>(&mut self, checks: &[Check<C, TempoHardfork>], ctx: &C) {
-        self.report.run(checks, ctx, Some(&self.spec));
-    }
 }
 
-impl<'a> model::Reader for EvmReader<'a> {
-    type Views = EvmViews<'a>;
+impl<'a, E: Engine> model::Reader for EvmReader<'a, E> {
+    type Views = EvmViews<'a, E>;
 
-    fn after(&mut self) -> &mut EvmViews<'a> {
+    fn after(&mut self) -> &mut EvmViews<'a, E> {
         &mut self.after
     }
 
@@ -89,7 +97,8 @@ impl<'a> model::Reader for EvmReader<'a> {
             return;
         };
         self.report.run(M::CHECKS, &post, Some(&self.spec));
-        let Some((effects, before)) = &mut self.before else {
+        let Some((effects, before)) = self.before.as_mut().filter(|_| !M::STEP_CHECKS.is_empty())
+        else {
             return;
         };
         // The executor drops a system call's logs, so a system step's step checks would judge its
@@ -121,6 +130,25 @@ impl<'a> model::Reader for EvmReader<'a> {
         };
         self.report
             .run(M::STEP_CHECKS, &effects.step(pre, post), Some(&self.spec));
+    }
+
+    fn sload(&self, address: Address, slot: U256) -> Option<U256> {
+        self.db.pre.restore_missed(false);
+        let word = self.db.view().get_storage(&address, &slot).ok()?;
+        (!self.db.pre.missed()).then_some(word)
+    }
+
+    fn leaf(&mut self, account: Address) -> Option<LeafChange> {
+        let (effects, _) = self.before.as_ref()?;
+        let before = account_at(self.db, Some(effects.net), account)?;
+        Some(LeafChange {
+            before: leaf(before, self.spec)?,
+            after: leaf(account_at(self.db, None, account)?, self.spec)?,
+        })
+    }
+
+    fn run<C>(&mut self, checks: &[Check<C>], ctx: &C) {
+        self.report.run(checks, ctx, Some(&self.spec));
     }
 
     fn probe<M>(&mut self, at: M::At<'_>, contract: Address, view: &'static str)
@@ -161,4 +189,25 @@ fn observed<T>(
             None
         }
     }
+}
+
+/// The account at `address` after the step, or before it with `net`; `None` if the pre-state lacks it.
+fn account_at(db: &Db, net: Option<&Net>, address: Address) -> Option<Option<AccountInfo>> {
+    if let Some(change) = net.and_then(|net| net.get(&address)) {
+        return Some(change.original().cloned());
+    }
+    db.pre.restore_missed(false);
+    let info = db.view().get_account(&address).ok()?;
+    (!db.pre.missed()).then_some(info)
+}
+
+/// The commitment and code hash of `info`, an account at `spec`.
+fn leaf(info: Option<AccountInfo>, spec: TempoHardfork) -> Option<Leaf> {
+    let Some(info) = info else {
+        return Some(Leaf::EMPTY);
+    };
+    Some(Leaf {
+        commitment: account_config_commitment(&info, spec).ok()?,
+        code_hash: info.code_hash,
+    })
 }

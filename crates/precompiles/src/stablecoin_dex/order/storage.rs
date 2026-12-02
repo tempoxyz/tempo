@@ -319,19 +319,16 @@ impl OrderHandler {
 
     /// Reads this order, skipping V2 index resolution when a book key is provided.
     fn read_with_book_key(&self, known_book: Option<B256>) -> StorageResult<Order> {
-        match self.version()? {
-            OrderVersion::Legacy => LegacyOrder::load(self, self.base_slot, LayoutCtx::FULL),
-            OrderVersion::V1 => V1Order::load(self, self.base_slot, LayoutCtx::FULL)
-                .map(|res| res.into_order(self.order_id)),
-            OrderVersion::V2 => {
-                let order = V2Order::load(self, self.base_slot, LayoutCtx::FULL)?;
-                let book_key = match known_book {
-                    None => StablecoinDEX::new().book_key_for_index(order.book_index)?,
-                    Some(book_key) => book_key,
-                };
-                Ok(order.into_order(self.order_id, book_key))
-            }
-        }
+        load_record(
+            self,
+            self.base_slot,
+            self.order_id,
+            self.version()?,
+            |index| match known_book {
+                None => StablecoinDEX::new().book_key_for_index(index),
+                Some(book_key) => Ok(book_key),
+            },
+        )
     }
 
     /// Writes this order using a known owning book ID, skipping index resolution.
@@ -432,6 +429,32 @@ impl Handler<Order> for OrderHandler {
     }
 }
 
+impl Order {
+    /// Loads order `order_id` from the stablecoin DEX's storage as `storage` reads it, whichever
+    /// layout its record has, resolving a V2 record's book through the `book_keys` it holds.
+    /// `None` when the ID holds no order, as once the order is filled or cancelled.
+    ///
+    /// The layout comes from the record's version byte, which a legacy record leaves zero, so a
+    /// record written at any hardfork decodes.
+    ///
+    /// # Errors
+    /// - `Fatal` — the version byte names no layout
+    /// - `PairDoesNotExist` — a V2 record's book index lies past the end of `book_keys`
+    /// - whatever `storage` fails to load a slot with
+    pub fn load_stored(storage: &impl StorageOps, order_id: u128) -> StorageResult<Option<Self>> {
+        let base_slot = order_id.mapping_slot(OrderMapping::base_slot());
+        let version = OrderVersion::try_from(storage.load(base_slot)?)?;
+        let order = load_record(storage, base_slot, order_id, version, |index| {
+            let book_keys = &StablecoinDEX::new().book_keys;
+            if U256::from(index) >= storage.load(book_keys.len_slot())? {
+                return Err(stablecoin_dex::StablecoinDEXError::pair_does_not_exist().into());
+            }
+            B256::load(storage, book_keys[index as usize].slot(), LayoutCtx::FULL)
+        })?;
+        Ok((!order.maker.is_zero()).then_some(order))
+    }
+}
+
 /// Specialized `Mapping<u128, Order>` wrapper for stablecoin DEX `orders`.
 ///
 /// Unlike generic storage mappings, this wrapper is tied to the stablecoin DEX storage layout and
@@ -517,6 +540,26 @@ impl StorableType for OrderMapping {
     }
 }
 
+/// Decodes the `version` record at `base_slot` of `storage` as order `order_id`, resolving a V2
+/// record's book key from its book index through `book_key`.
+fn load_record<S: StorageOps>(
+    storage: &S,
+    base_slot: U256,
+    order_id: u128,
+    version: OrderVersion,
+    book_key: impl FnOnce(u32) -> StorageResult<B256>,
+) -> StorageResult<Order> {
+    match version {
+        OrderVersion::Legacy => LegacyOrder::load(storage, base_slot, LayoutCtx::FULL),
+        OrderVersion::V1 => V1Order::load(storage, base_slot, LayoutCtx::FULL)
+            .map(|order| order.into_order(order_id)),
+        OrderVersion::V2 => {
+            let order = V2Order::load(storage, base_slot, LayoutCtx::FULL)?;
+            Ok(order.into_order(order_id, book_key(order.book_index)?))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -535,6 +578,7 @@ mod tests {
     use alloy::primitives::address;
     use proptest::prelude::*;
     use tempo_chainspec::hardfork::TempoHardfork;
+    use test_case::test_matrix;
 
     const TEST_MAKER: Address = Address::repeat_byte(0x11);
     const TEST_BASE: Address = Address::repeat_byte(0x22);
@@ -838,6 +882,84 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    /// A record of any layout loads as the order it stores, at any hardfork, and an emptied one
+    /// as none.
+    #[test_matrix(
+        [OrderVersion::Legacy, OrderVersion::V1, OrderVersion::V2],
+        [TempoHardfork::T7, TempoHardfork::T8]
+    )]
+    fn test_load_stored_decodes_any_order_layout(
+        version: OrderVersion,
+        hardfork: TempoHardfork,
+    ) -> eyre::Result<()> {
+        let (test, mut storage) = DexTestSetup::new(MIN_ORDER_AMOUNT, 100).setup(TempoHardfork::T8);
+        StorageCtx::enter(&mut storage, || -> eyre::Result<()> {
+            let mut exchange = StablecoinDEX::new();
+            let (_, book_key) = test.pair(version);
+            let id = u128::MAX - 1;
+            let mut order = Order::new_flip(
+                id,
+                TEST_MAKER,
+                book_key,
+                MIN_ORDER_AMOUNT,
+                5,
+                true,
+                10,
+                TempoHardfork::T8,
+            )?;
+            order.set_prev(id - 1);
+            store_versioned_order(&mut exchange, version, order)?;
+            assert_eq!(exchange.orders[id].version()?, version);
+            StorageCtx.set_spec(hardfork);
+
+            let handler = &exchange.orders[id];
+            assert_eq!(Order::load_stored(handler, id)?, Some(order));
+            exchange.orders[id].delete()?;
+            assert_eq!(Order::load_stored(&exchange.orders[id], id)?, None);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_load_stored_rejects_an_unknown_version_and_a_missing_book() -> eyre::Result<()> {
+        with_storage(TempoHardfork::T8, || {
+            let mut exchange = StablecoinDEX::new();
+            let (unknown, unbooked) = (42, 43);
+            let mut slot0 = packing::PackedSlot(U256::ZERO);
+            <u8 as Storable>::store(
+                &3,
+                &mut slot0,
+                U256::ZERO,
+                LayoutCtx::packed(__packing_v1_order::VERSION_LOC.offset_bytes),
+            )?;
+            let base_slot = exchange.orders[unknown].base_slot;
+            StorageCtx.sstore(exchange.address(), base_slot, slot0.0)?;
+            assert!(matches!(
+                Order::load_stored(&exchange.orders[unknown], unknown),
+                Err(TempoPrecompileError::Fatal(_))
+            ));
+
+            // A V2 record naming book index 0 while `book_keys` is empty.
+            let order = Order::new_bid(unbooked, TEST_MAKER, TEST_BOOK_KEY, 1000, 5);
+            let handler = &exchange.orders[unbooked];
+            V2Order::new(order, 0).store(
+                &mut handler.clone(),
+                handler.base_slot,
+                LayoutCtx::FULL,
+            )?;
+            assert_eq!(
+                Order::load_stored(&exchange.orders[unbooked], unbooked),
+                Err(StablecoinDEXError::pair_does_not_exist().into())
+            );
+            exchange.book_keys.push(TEST_BOOK_KEY)?;
+            assert_eq!(
+                Order::load_stored(&exchange.orders[unbooked], unbooked)?,
+                Some(order)
+            );
+            Ok(())
+        })
     }
 
     #[test]

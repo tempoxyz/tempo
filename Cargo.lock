@@ -14623,9 +14623,11 @@ version = "1.19.2"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
+ "evm2",
  "invariants-core",
  "tempo-contracts",
  "tempo-hardfork",
+ "tempo-precompiles",
  "tempo-primitives",
  "test-case",
 ]
