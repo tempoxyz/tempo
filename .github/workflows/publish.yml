@@ -52,34 +52,32 @@ jobs:
       # The publish job skips crates whose version is already on crates.io and
       # uploads the others against those registry versions, so the dry run
       # leaves them out too: cargo then builds the dependents against the
-      # crates.io versions instead of the local copies.
+      # crates.io versions instead of the local copies. cargo-publish's own plan
+      # finds them, with the same registry check the publish job runs, so the
+      # two jobs can't disagree; it fails on an unreadable index response.
+      # With dry-run false the plan step only computes the plan: it neither
+      # authenticates nor uploads.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: tempoxyz/gh-actions
+          ref: ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+          path: .gh-actions
+          persist-credentials: false
+
       - name: Find crates already on crates.io
         id: registered
         working-directory: ${{ runner.temp }}/crates
-        run: |
-          set -euo pipefail
-          registered=()
-          while read -r name version; do
-            index="$RUNNER_TEMP/index-$name.json"
-            status=$(curl -sS --retry 5 -o "$index" -w '%{http_code}' \
-              -H "User-Agent: tempoxyz/tempo publish.yml" \
-              "https://index.crates.io/${name:0:2}/${name:2:2}/$name")
-            case "$status" in
-              200) jq -se --arg v "$version" 'any(.[]; .vers == $v)' "$index" >/dev/null && registered+=("$name") ;;
-              404) ;;
-              *) echo "::error::index.crates.io returned HTTP $status for $name"; exit 1 ;;
-            esac
-          done < <(cargo metadata --format-version 1 --no-deps --locked | jq -r '.packages[] | "\(.name) \(.version)"')
-          if ((${#registered[@]})); then
-            echo "::notice::Already on crates.io, so the dry run builds against the registry versions: ${registered[*]}"
-          fi
-          echo "crates=${registered[*]}" >> "$GITHUB_OUTPUT"
+        env:
+          CARGO_PUBLISH: ${{ github.workspace }}/.gh-actions/actions/cargo-publish/publish.cjs
+          INPUT_DRY_RUN: "false"
+          INPUT_SKIP_PUBLISHED: "true"
+        run: node "$CARGO_PUBLISH" plan
 
       - uses: tempoxyz/gh-actions/actions/cargo-publish@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           working-directory: ${{ runner.temp }}/crates
           dry-run: true
-          exclude: ${{ steps.registered.outputs.crates }}
+          exclude: ${{ steps.registered.outputs.skipped }}
 
   publish:
     name: Publish
