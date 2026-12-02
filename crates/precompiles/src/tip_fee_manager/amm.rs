@@ -30,6 +30,11 @@ pub fn compute_amount_out(amount_in: U256) -> Result<U256> {
     // multiplied by M, so the result is computed exactly with native integer arithmetic.
     let limbs = amount_in.as_limbs();
     if limbs[1] == 0 && limbs[2] == 0 && limbs[3] == 0 {
+        // Below this bound the product fits in u64, whose division by a constant compiles to a
+        // multiply and shift instead of a call to the 128-bit division routine.
+        if limbs[0] <= u64::MAX / 9970 {
+            return Ok(U256::from(limbs[0] * 9970 / 10000));
+        }
         return Ok(U256::from(u128::from(limbs[0]) * 9970 / 10000));
     }
     amount_in
