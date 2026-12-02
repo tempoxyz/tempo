@@ -7,8 +7,8 @@ use crate::{Check, Checked, Ran, Step, StepChecked, TempoHardfork};
 
 /// The DEX's views answer. Counted by runners that read the model, not judged by a check here.
 pub const VIEW: &str = "TEMPO-DEX-VIEW";
-pub const DEX_CUSTODY: &str = "TEMPO-DEX10";
-pub const CUSTODY_STEP: &str = "TEMPO-DEX10-STEP";
+pub const DEX_CUSTODY: &str = "TEMPO-DEX-CUSTODY";
+pub const CUSTODY_STEP: &str = "TEMPO-DEX-CUSTODY-STEP";
 
 pub const CHECKS: &[Check<Books>] = &[check! {
     id: DEX_CUSTODY,

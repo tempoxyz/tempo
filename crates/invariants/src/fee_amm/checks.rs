@@ -10,18 +10,19 @@ use crate::{Check, Checked, Ran, Step, StepChecked, TempoHardfork, Verdict, or_t
 
 /// The fee manager's views answer. Counted by runners that read the model, not judged by a check here.
 pub const VIEW: &str = "TEMPO-FEE-VIEW";
-pub const FEE_CUSTODY: &str = "TEMPO-FEE5";
-pub const LP_SUPPLY: &str = "TEMPO-AMM14";
-pub const POOL_SHAPE: &str = "TEMPO-AMM30";
-pub const MINT_SUPPLY: &str = "TEMPO-AMM2";
-pub const MINT_BALANCE: &str = "TEMPO-AMM3";
-pub const MINT_RESERVE: &str = "TEMPO-AMM4";
-pub const CUSTODY_STEP: &str = "TEMPO-FEE5-STEP";
+pub const FEE_CUSTODY: &str = "TEMPO-FEE-CUSTODY";
+pub const LP_SUPPLY: &str = "TEMPO-AMM-LP-SUPPLY";
+pub const POOL_SHAPE: &str = "TEMPO-AMM-POOL-SHAPE";
+pub const MINT_SUPPLY: &str = "TEMPO-AMM-MINT-SUPPLY";
+pub const MINT_BALANCE: &str = "TEMPO-AMM-MINT-BALANCE";
+pub const MINT_RESERVE: &str = "TEMPO-AMM-MINT-RESERVE";
+pub const CUSTODY_STEP: &str = "TEMPO-FEE-CUSTODY-STEP";
 
 pub const CHECKS: &[Check<Books>] = &[
     check! {
         id: FEE_CUSTODY,
         doc: "The fee manager holds, of each token, at least its pools' reserves of it plus the fees it collected in it.",
+        covers: ["TEMPO-FEE5"],
         over: |books: &Books| books.holdings.keys(),
         judge: |b, token| {
             let held = b.holdings[*token];
@@ -39,6 +40,7 @@ pub const CHECKS: &[Check<Books>] = &[
     check! {
         id: POOL_SHAPE,
         doc: "A pool is uninitialized (no LP supply, reserves or LP) or has at least the locked minimum LP supply.",
+        covers: ["TEMPO-AMM30"],
         over: |books: &Books| &books.pools,
         judge: |_, p| {
             if p.total_supply.is_zero() {
@@ -106,6 +108,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: MINT_SUPPLY,
         doc: "The LP supply grows by exactly the minted liquidity, plus `MIN_LIQUIDITY` on a pool's first mint.",
+        covers: ["TEMPO-AMM2"],
         over: |flows: &Flows| flows.only_minted(),
         judge: |_, pool| {
             let minted: U512 = pool.mints.iter().map(|m| U512::from(m.liquidity)).sum();
@@ -123,6 +126,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: MINT_BALANCE,
         doc: "Each LP balance of a pool grows by exactly the liquidity minted to it.",
+        covers: ["TEMPO-AMM3"],
         over: |flows: &Flows| flows.only_minted(),
         judge: |_, pool| {
             let mut minted = BTreeMap::<Address, U512>::new();
@@ -146,6 +150,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: MINT_RESERVE,
         doc: "The validator reserve grows by exactly the validator tokens deposited.",
+        covers: ["TEMPO-AMM4"],
         over: |flows: &Flows| flows.only_minted(),
         judge: |_, pool| {
             let deposited: U512 = pool.mints.iter().map(|m| U512::from(m.amountValidatorToken)).sum();

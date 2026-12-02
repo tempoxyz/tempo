@@ -1191,7 +1191,7 @@ fn mock_signatures_verify_end_to_end() {
 #[test_case(
     mint_lp(0),
     &[
-        "TEMPO-AMM5",
+        "TEMPO-AMM-BURN-PRO-RATA",
         "TEMPO-AMM-EXIT",
         fee_amm::MINT_SUPPLY,
         fee_amm::MINT_BALANCE,
@@ -1315,7 +1315,7 @@ fn an_exit_that_reads_outside_an_exact_pre_state_is_not_answered() {
     let state = exact_genesis(StateInput::default(), std::slice::from_ref(&block));
     let outcome = run(exact(state), vec![block]);
     assert_eq!(outcome.error, ErrorClass::None);
-    for id in ["TEMPO-AMM5", "TEMPO-AMM-EXIT"] {
+    for id in ["TEMPO-AMM-BURN-PRO-RATA", "TEMPO-AMM-EXIT"] {
         assert_eq!(counts(&outcome, id), (1, 0, 0), "{id}");
     }
     assert_eq!(outcome.invariant_failures, []);
