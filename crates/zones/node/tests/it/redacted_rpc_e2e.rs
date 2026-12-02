@@ -316,6 +316,62 @@ async fn test_simulation_omits_fee_payer_allowance() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A gas estimate that runs out of gas at the fee payer's allowance doesn't reveal the allowance,
+/// which is derived from the fee payer's balance, through the out-of-gas error.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_simulation_omits_fee_payer_allowance_from_out_of_gas() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let user = PrivateKeySigner::random();
+    let fee_payer = PrivateKeySigner::random();
+    ctx.inject_deposit(PATH_USD_ADDRESS, user.address(), user.address(), 1_000_000)
+        .await?;
+    ctx.inject_deposit(
+        PATH_USD_ADDRESS,
+        fee_payer.address(),
+        fee_payer.address(),
+        300_000_000,
+    )
+    .await?;
+
+    // At this fee the fee payer's balance covers 300,000 gas: past the intrinsic gas, but short of
+    // what the ecrecover precompile call needs, so execution halts at the allowance.
+    let mut request = tempo_alloy::rpc::TempoTransactionRequest {
+        inner: alloy::rpc::types::TransactionRequest {
+            from: Some(user.address()),
+            to: Some(TxKind::Call(Address::with_last_byte(1))),
+            nonce: Some(0),
+            gas: Some(500_000),
+            input: alloy::rpc::types::TransactionInput::new(vec![1u8; 128].into()),
+            max_fee_per_gas: Some(1_000_000_000_000_000),
+            max_priority_fee_per_gas: Some(1_000_000_000_000_000),
+            chain_id: Some(ctx.config.chain_id),
+            ..Default::default()
+        },
+        fee_token: Some(PATH_USD_ADDRESS),
+        ..Default::default()
+    };
+    let transaction = request
+        .clone()
+        .build_aa()
+        .map_err(|err| eyre::eyre!("{err}"))?;
+    let fee_payer_hash = transaction.fee_payer_signature_hash(user.address());
+    request.fee_payer_signature = Some(fee_payer.sign_hash_sync(&fee_payer_hash)?);
+
+    let response = ctx
+        .call_as_user("eth_estimateGas", json!([request, "latest"]), &user)
+        .await?;
+    assert_eq!(response["error"]["code"], -32003, "{response}");
+    assert_eq!(
+        response["error"]["message"],
+        "out of gas: gas exhausted during precompiled contract execution",
+        "{response}"
+    );
+    assert!(response["error"].get("data").is_none(), "{response}");
+    Ok(())
+}
+
 /// Pool admission requires the transaction sender to hold an enabled zone token.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_send_raw_transaction_requires_enabled_token_balance() -> eyre::Result<()> {
