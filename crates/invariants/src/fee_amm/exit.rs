@@ -10,7 +10,7 @@ use invariants_core::{Outcome, Probe, Simulate, check, ensure_eq};
 use super::{ITIPFeeAMM, MIN_LIQUIDITY};
 use crate::{Batch, Check, Checked, ObserveError, TempoHardfork, Verdict, optional};
 
-pub const BURN_PRO_RATA: &str = "TEMPO-AMM5";
+pub const BURN_PRO_RATA: &str = "TEMPO-AMM-BURN-PRO-RATA";
 pub const EXIT: &str = "TEMPO-AMM-EXIT";
 
 /// A pool before its observed LP holders exit it, and how each exit ended, in order.

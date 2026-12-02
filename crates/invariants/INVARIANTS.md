@@ -4,21 +4,21 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 
 | ID | Severity | Since | Until | Spec | Covers | Invariant |
 |---|---|---|---|---|---|---|
-| `TEMPO-TIP20-SUPPLY-CAP` |  |  |  |  |  | A token's total supply never exceeds its supply cap. |
-| `TEMPO-TIP20-TRANSFER-EVENTS` |  |  |  |  |  | Each observed balance moves by exactly the step's `Transfer` events into and out of it, and the supply by its mints and burns. |
-| `TEMPO-TIP20-ROLE-AUTHZ` |  |  |  |  |  | Only an account holding a token's role calls the token directly for what the role gates: mint, pause, unpause, burnBlocked and burnAt. |
 | `TEMPO-TIP20-SUPPLY-BALANCES` |  |  |  |  |  | A token's total supply moves by exactly the sum of its balances' moves. |
-| `TEMPO-FEE5` |  |  |  |  |  | The fee manager holds, of each token, at least its pools' reserves of it plus the fees it collected in it. |
-| `TEMPO-AMM30` |  |  |  |  |  | A pool is uninitialized (no LP supply, reserves or LP) or has at least the locked minimum LP supply. |
-| `TEMPO-AMM14` |  |  |  |  |  | An initialized pool's LP holders hold at most its LP supply less the locked minimum. |
-| `TEMPO-FEE5-STEP` |  |  |  |  |  | The fee manager's holdings of each token never fall by more than what it owes in it. |
-| `TEMPO-AMM2` |  |  |  |  |  | The LP supply grows by exactly the minted liquidity, plus `MIN_LIQUIDITY` on a pool's first mint. |
-| `TEMPO-AMM3` |  |  |  |  |  | The recipient's LP balance grows by exactly the liquidity minted to it. |
-| `TEMPO-AMM4` |  |  |  |  |  | The validator reserve grows by exactly the validator tokens deposited. |
-| `TEMPO-AMM5` |  |  |  |  |  | A burn pays `liquidity * reserve / totalSupply` of each token, rounded down. |
+| `TEMPO-TIP20-TRANSFER-EVENTS` |  |  |  |  |  | Each balance moves by exactly the step's `Transfer` events into and out of it, and the supply by its mints and burns, never leaving `U256` between them. |
+| `TEMPO-TIP20-SUPPLY-CAP` |  |  |  |  |  | A token's total supply never exceeds its supply cap. |
+| `TEMPO-TIP20-ROLE-AUTHZ` |  |  |  |  |  | Only an account holding a token's role calls the token directly for what the role gates: mint, pause, unpause, burnBlocked and burnAt. |
+| `TEMPO-FEE-CUSTODY` |  |  |  |  | TEMPO-FEE5 | The fee manager holds, of each token, at least its pools' reserves of it plus the fees it collected in it. |
+| `TEMPO-AMM-POOL-SHAPE` |  |  |  |  | TEMPO-AMM30 | A pool is uninitialized (no LP supply, reserves or LP) or has at least the locked minimum LP supply. |
+| `TEMPO-AMM-LP-SUPPLY` |  |  |  |  |  | An initialized pool's LP holders hold at most its LP supply less the locked minimum. |
+| `TEMPO-FEE-CUSTODY-STEP` |  |  |  |  |  | The fee manager's holdings of each token never fall by more than what it owes in it. |
+| `TEMPO-AMM-MINT-SUPPLY` |  |  |  |  | TEMPO-AMM2 | The LP supply grows by exactly the minted liquidity, plus `MIN_LIQUIDITY` on a pool's first mint. |
+| `TEMPO-AMM-MINT-BALANCE` |  |  |  |  | TEMPO-AMM3 | Each LP balance of a pool grows by exactly the liquidity minted to it. |
+| `TEMPO-AMM-MINT-RESERVE` |  |  |  |  | TEMPO-AMM4 | The validator reserve grows by exactly the validator tokens deposited. |
+| `TEMPO-AMM-BURN-PRO-RATA` |  |  |  |  |  | A burn pays `liquidity * reserve / totalSupply` of each token, rounded down. |
 | `TEMPO-AMM-EXIT` |  |  |  |  |  | An LP holder burning its whole position never halts or panics. |
-| `TEMPO-DEX10` |  |  |  |  |  | The DEX holds, of each token, at least its users' internal balances of it plus its live orders' escrow in it. |
-| `TEMPO-DEX10-STEP` |  |  |  |  |  | The DEX's holdings of each token never fall by more than what it owes in it. |
+| `TEMPO-DEX-CUSTODY` |  |  |  |  |  | The DEX holds, of each token, at least its users' internal balances of it plus its live orders' escrow in it. |
+| `TEMPO-DEX-CUSTODY-STEP` |  |  |  |  |  | The DEX's holdings of each token never fall by more than what it owes in it. |
 | `TEMPO-ACCOUNT-COMMITMENT-KEPT` |  |  |  | TIP-1107 |  | A commitment is never cleared. |
 | `TEMPO-ACCOUNT-COMMITMENT-BY-SELF` |  |  |  | TIP-1107 |  | Only registration, the account's own owner update or its migration changes its commitment. |
 | `TEMPO-ACCOUNT-COMMITMENT-EVENT` |  |  |  | TIP-1107 |  | A changed commitment is announced, registration included. |
@@ -50,5 +50,6 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-KEYCHAIN-EXPIRED-KEY-SPENDS` |  |  |  |  |  | An access key never spends at or past its expiry. |
 | `TEMPO-KEYCHAIN-SPEND-LIMIT` |  |  |  |  |  | An access key with enforced limits never spends more than its remaining limit. |
 | `TEMPO-RECEIVE-POLICY-CLAIM-AUTHORITY` |  |  |  |  |  | Blocked value claimed to a third party is claimed under a recovery authority the receiver's root or an admin key set. |
+| `TEMPO-TX-GAS-LIMIT` |  |  |  |  |  | A transaction never spends more gas than its gas limit. |
 | `TEMPO-BLOCK-GAS-MONOTONIC` |  |  |  |  |  | A block's receipts never lower its cumulative gas used. |
 | `TEMPO-STORAGE-LAYOUT` |  |  |  |  |  | Every slot a step changes in a protocol contract belongs to a field of the contract's storage layout, and a step sets no bits of a field's own slot or a mapping's value outside its fields. |

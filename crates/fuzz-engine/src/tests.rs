@@ -36,7 +36,7 @@ use tempo_fuzz_types::{
     StorageChangeOutput, TempoBlock, TempoBlockchainInput, TempoExecutionOutcome,
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TxIndex, TxOutcome,
 };
-use tempo_invariants::{dex, storage, tip20};
+use tempo_invariants::{dex, fee_amm, storage, tip20, tx};
 use tempo_precompiles::{
     storage::StorageKey as _,
     storage_layout,
@@ -356,6 +356,7 @@ fn a_transfer_reports_its_receipt_changes_and_state_root() {
         outcome.invariant_counts["TEMPO-TIP20-TRANSFER-EVENTS"].evaluated,
         1
     );
+    assert_eq!(counts(&outcome, tx::GAS_LIMIT), (1, 1, 0));
 
     // The transfer moves two pathUSD balances and creates the sender, which
     // the dev genesis funds only with pathUSD; the block's total includes it all.
@@ -990,8 +991,6 @@ impl Engine for Opening {
     const IMPLEMENTATION: &'static str = "opening";
     const HARDFORKS: &'static [TempoHardfork] = Tempo::HARDFORKS;
     const INPUTS: &'static [HarnessInputKind] = Tempo::INPUTS;
-    const FEE_AMM: Option<Address> = Tempo::FEE_AMM;
-    const DEX: Option<Address> = Tempo::DEX;
 
     fn chain(&self, input: &ChainSpecInput) -> Result<Chain<Self>, Rejection> {
         let Chain {
@@ -1189,7 +1188,17 @@ fn mock_signatures_verify_end_to_end() {
     "a role-gated call with no effect"
 )]
 // Minting LP names its pool, whose holders then each burn it all on a throwaway state.
-#[test_case(mint_lp(0), &["TEMPO-AMM5", "TEMPO-AMM-EXIT"]; "an LP mint")]
+#[test_case(
+    mint_lp(0),
+    &[
+        "TEMPO-AMM-BURN-PRO-RATA",
+        "TEMPO-AMM-EXIT",
+        fee_amm::MINT_SUPPLY,
+        fee_amm::MINT_BALANCE,
+        fee_amm::MINT_RESERVE,
+    ];
+    "an LP mint"
+)]
 fn a_call_is_judged_by_the_checks_it_arms_and_holds(tx: Bytes, ids: &[&str]) {
     let outcome = run(genesis(), vec![t4_block(vec![tx])]);
     assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
@@ -1306,7 +1315,7 @@ fn an_exit_that_reads_outside_an_exact_pre_state_is_not_answered() {
     let state = exact_genesis(StateInput::default(), std::slice::from_ref(&block));
     let outcome = run(exact(state), vec![block]);
     assert_eq!(outcome.error, ErrorClass::None);
-    for id in ["TEMPO-AMM5", "TEMPO-AMM-EXIT"] {
+    for id in ["TEMPO-AMM-BURN-PRO-RATA", "TEMPO-AMM-EXIT"] {
         assert_eq!(counts(&outcome, id), (1, 0, 0), "{id}");
     }
     assert_eq!(outcome.invariant_failures, []);

@@ -1,25 +1,23 @@
 //! The TIP-20 invariants.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
-use alloy_primitives::U512;
+use alloy_primitives::{Address, U256, U512};
 use invariants_core::{check, ensure, ensure_eq};
 use tempo_precompiles::tip20::TIP20Token;
 use tempo_primitives::is_tip20_prefix;
 
 use super::{Ledger, moves};
 use crate::{
-    Check, Checked, Ran, Replay, Step, StepChecked, TempoHardfork, Verdict,
-    storage::{Changed, Diff},
+    Check, Checked, TempoHardfork,
+    storage::{Change, Changed, Diff},
 };
 
-/// A TIP-20's views answer. Counted by runners that read the model, not judged by a check here.
-pub const VIEW: &str = "TEMPO-TIP20-VIEW";
 pub const SUPPLY_CAP: &str = "TEMPO-TIP20-SUPPLY-CAP";
 pub const TRANSFER_EVENTS: &str = "TEMPO-TIP20-TRANSFER-EVENTS";
 pub const SUPPLY_BALANCES: &str = "TEMPO-TIP20-SUPPLY-BALANCES";
 
-/// A token's supply and the balances read of it.
+/// A token's supply and supply cap.
 pub const CHECKS: &[Check<Ledger>] = &[
     // A zero cap is not exempt: minting checks the cap with no exception, and `setSupplyCap`
     // rejects a cap below the supply.
@@ -27,33 +25,12 @@ pub const CHECKS: &[Check<Ledger>] = &[
         id: SUPPLY_CAP,
         doc: "A token's total supply never exceeds its supply cap.",
         judge: |l: &Ledger| {
-            let cap = l.supply_cap?;
-            ensure!(l.supply <= cap, "totalSupply {} exceeds supplyCap {cap}", l.supply)
-        },
-    },
-];
-
-/// A step's effect on one token, its ledgers read over the same accounts before and after it.
-pub const STEP_CHECKS: &[Check<Step<Ledger, Ran>>] = &[
-    // Balances never go negative, the supply moves by the mints (from the zero address) and burns
-    // (to it), a (-T3) mint to the zero address credits its balance and a burn from it debits it,
-    // and a transfer between an observed and an unobserved account moves only the observed side.
-    check! {
-        id: TRANSFER_EVENTS,
-        doc: "Each observed balance moves by exactly the step's `Transfer` events into and out of it, and the supply by its mints and burns.",
-        over: |step: &Step<Ledger, Ran>| [&step.post],
-        judge: |s, _| {
-            let transfers = moves(s.logs_from(s.post.token));
-            let (pre, post) = s.pre.common(&s.post);
-            let detail = match pre.replay(&transfers) {
-                // `Transfer` events say nothing of the cap.
-                Ok(want) if want.balances == post.balances && want.supply == post.supply => {
-                    return Some(Verdict::Holds);
-                }
-                Ok(want) => format!("expected -> read: {}", want.diff(&post)),
-                Err(e) => format!("on the earlier balances: {e}"),
-            };
-            Some(Verdict::Broken(format!("{} transfers; {detail}", transfers.len())))
+            ensure!(
+                l.supply <= l.supply_cap,
+                "totalSupply {} exceeds supplyCap {}",
+                l.supply,
+                l.supply_cap
+            )
         },
     },
 ];
@@ -88,6 +65,61 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
             )
         },
     },
+    // A balance or the supply the step left unchanged is judged on its net alone, as the diff
+    // holds no value for it to replay from.
+    check! {
+        id: TRANSFER_EVENTS,
+        doc: "Each balance moves by exactly the step's `Transfer` events into and out of it, and the supply by its mints and burns, never leaving `U256` between them.",
+        when: |diff: &Diff| diff.ran.tx().is_some(),
+        over: |diff: &Diff| {
+            let mut tokens: Vec<Address> = diff
+                .contracts()
+                .chain(diff.logs.iter().map(|log| log.address))
+                .filter(|contract| is_tip20_prefix(*contract))
+                .collect();
+            tokens.sort_unstable();
+            tokens.dedup();
+            tokens
+        },
+        judge: |diff, address| {
+            let token = TIP20Token::from_address_unchecked(*address);
+            // Each balance and, as `None`, the supply, which a mint draws from and raises.
+            let mut replays = BTreeMap::<Option<Address>, Replayed>::new();
+            if let Some(supply) = token.total_supply.changed(diff) {
+                replays.entry(None).or_default().change = Some(supply);
+            }
+            for (holder, balance) in token.balances.changed(diff) {
+                if let Some(balance) = balance.changed(diff) {
+                    replays.entry(Some(holder)).or_default().change = Some(balance);
+                }
+            }
+            for (index, m) in moves(diff.logs_from(*address)).into_iter().enumerate() {
+                replays.entry(m.from).or_default().apply(index, m.amount, m.from.is_none());
+                replays.entry(m.to).or_default().apply(index, m.amount, m.to.is_some());
+            }
+            if replays.is_empty() {
+                return None;
+            }
+            let mismatches: Vec<String> = replays
+                .iter()
+                .filter_map(|(account, replay)| {
+                    let account = account.map_or("totalSupply".to_string(), |a| a.to_string());
+                    let (before, after) = replay.change.map_or((U512::ZERO, U512::ZERO), |c| {
+                        (U512::from(c.before), U512::from(c.after))
+                    });
+                    let (lhs, rhs) = (before + replay.added, after + replay.taken);
+                    if lhs != rhs {
+                        Some(format!("{account} and its events disagree: {lhs} != {rhs}"))
+                    } else {
+                        replay
+                            .left_u256_at
+                            .map(|index| format!("{account} leaves U256 at transfer {index}"))
+                    }
+                })
+                .collect();
+            ensure!(mismatches.is_empty(), "{}", mismatches.join(", "))
+        },
+    },
 ];
 
 impl fmt::Display for Ledger {
@@ -100,6 +132,37 @@ impl Checked<TempoHardfork> for Ledger {
     const CHECKS: &'static [Check<Self>] = CHECKS;
 }
 
-impl StepChecked<Ran, TempoHardfork> for Ledger {
-    const STEP_CHECKS: &'static [Check<Step<Self, Ran>>] = STEP_CHECKS;
+/// A balance or the supply, replayed through a token's `Transfer` events in order.
+#[derive(Debug, Default)]
+struct Replayed {
+    /// What the step wrote of it, `None` when it left it unchanged.
+    change: Option<Change<U256>>,
+    /// What the events replayed so far added to it.
+    added: U512,
+    /// What the events replayed so far took from it.
+    taken: U512,
+    /// The first transfer that took it below zero or above `U256::MAX`, `None` while none did or
+    /// its value is unknown.
+    left_u256_at: Option<usize>,
+}
+
+impl Replayed {
+    /// Replays the `index`th transfer, moving it by `amount`, up when `adds`.
+    fn apply(&mut self, index: usize, amount: U256, adds: bool) {
+        let amount = U512::from(amount);
+        if adds {
+            self.added += amount;
+        } else {
+            self.taken += amount;
+        }
+        let Some(change) = &self.change else {
+            return;
+        };
+        let held = U512::from(change.before) + self.added;
+        if self.left_u256_at.is_none()
+            && (held < self.taken || held > self.taken + U512::from(U256::MAX))
+        {
+            self.left_u256_at = Some(index);
+        }
+    }
 }
