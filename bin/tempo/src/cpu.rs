@@ -170,7 +170,7 @@ mod x86_64 {
         eprintln!(
             "error: this binary was built for x86 CPU features this CPU lacks: {missing}. \
              The x86_64 Linux release binaries and images require x86-64-v3 (AVX2) with \
-             AES-NI, PCLMULQDQ and ADX. Build from source for this CPU instead."
+             PCLMULQDQ. Build from source for this CPU instead."
         );
         std::process::exit(1);
     }

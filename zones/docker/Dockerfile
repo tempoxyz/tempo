@@ -12,7 +12,7 @@ ARG EXTRA_RUSTFLAGS=""
 # Same CPU flags as the tempo images (x86-64-v3). They must match the chef stage's, so
 # its dependency layer is reused. The explicit --target keeps them off build scripts and
 # proc-macros, which run on the build host.
-ARG CPU_RUSTFLAGS="-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+adx"
+ARG CPU_RUSTFLAGS="-C target-cpu=x86-64-v3 -C target-feature=+pclmulqdq"
 ARG CARGO_TARGET=x86_64-unknown-linux-gnu
 
 # .cargo/config.toml makes smolgen idempotent by default; images keep the real build timestamp.

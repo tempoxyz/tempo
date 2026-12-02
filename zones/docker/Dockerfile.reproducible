@@ -48,7 +48,7 @@ ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
 FROM reproducible-builder-base AS builder
 # tempo-zone gets the same CPU flags as the tempo images (x86-64-v3). The prover
 # enclave below keeps the baseline flags, so its measurements do not change.
-RUN RUSTFLAGS="${RUSTFLAGS} -C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+adx" \
+RUN RUSTFLAGS="${RUSTFLAGS} -C target-cpu=x86-64-v3 -C target-feature=+pclmulqdq" \
     cargo build --locked --bin tempo-zone \
         --features jemalloc \
         --profile zones-reproducible \
