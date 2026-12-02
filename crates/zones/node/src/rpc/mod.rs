@@ -989,6 +989,40 @@ fn map_send_raw_transaction_error(
     error
 }
 
+/// Maps an `eth_call`, `eth_estimateGas` or `eth_fillTransaction` failure, dropping the gas limit
+/// from allowance and out-of-gas errors. Without a requested gas limit the simulation caps gas at
+/// the fee payer's allowance, which is derived from the fee payer's balance, and the fee payer can
+/// be a sponsor other than the caller.
+fn map_simulation_error(err: impl AsEthApiError + Into<ErrorObjectOwned>) -> JsonRpcError {
+    let redacted = match err.as_err() {
+        Some(EthApiError::InvalidTransaction(error)) => match error {
+            RpcInvalidTransactionError::GasRequiredExceedsAllowance { .. } => {
+                Some("gas required exceeds allowance")
+            }
+            RpcInvalidTransactionError::BasicOutOfGas(_) => {
+                Some("out of gas: gas required exceeds")
+            }
+            RpcInvalidTransactionError::MemoryOutOfGas(_) => {
+                Some("out of gas: gas exhausted during memory expansion")
+            }
+            RpcInvalidTransactionError::PrecompileOutOfGas(_) => {
+                Some("out of gas: gas exhausted during precompiled contract execution")
+            }
+            RpcInvalidTransactionError::InvalidOperandOutOfGas(_) => {
+                Some("out of gas: invalid operand to an opcode")
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut error = JsonRpcError::from(err);
+    if let Some(message) = redacted {
+        error.message = message.to_owned();
+        error.data = None;
+    }
+    error
+}
+
 /// `block` if it names a block other than the latest or pending one, else `None`.
 fn filter_earlier_block(block: Option<BlockId>) -> Option<BlockId> {
     block.filter(|block| !block.is_latest() && !block.is_pending())
@@ -1496,7 +1530,8 @@ where
                     block,
                     EvmOverrides::state(state_override),
                 )
-                .await?;
+                .await
+                .map_err(map_simulation_error)?;
                 return to_raw(&result);
             };
             let api = self.eth.api.clone();
@@ -1513,13 +1548,14 @@ where
                         // `block` is resolved by now, so reads are never checked at an older block.
                         let (result, reads) = audit_reads(|| api.transact(db, evm_env, tx_env));
                         Ok(ensure_can_read::<Api::Error, _>(api.provider(), reads)
-                            .and_then(|()| Ok(result?)))
+                            .and_then(|()| result.map_err(map_simulation_error)))
                     },
                 )
                 .await??;
             let output = <Api::Error as FromEvmError<Api::Evm>>::ensure_success::<
                 EvmTypesFor<Api::Evm>,
-            >(result.result)?;
+            >(result.result)
+            .map_err(map_simulation_error)?;
             to_raw(&output)
         })
     }
@@ -1546,7 +1582,8 @@ where
                     block.unwrap_or_default(),
                     EvmOverrides::state(state_override),
                 )
-                .await?;
+                .await
+                .map_err(map_simulation_error)?;
                 return to_raw(&result);
             };
             let (evm_env, block) = self.eth.api.evm_env_at(block).await?;
@@ -1564,7 +1601,7 @@ where
                         )
                     });
                     Ok(ensure_can_read::<Api::Error, _>(api.provider(), reads)
-                        .and_then(|()| Ok(result?)))
+                        .and_then(|()| result.map_err(map_simulation_error)))
                 })
                 .await??;
             to_raw(&result.saturating_add(U256::from(fee_payer_access)))
@@ -1612,7 +1649,9 @@ where
             // missing fee fields.
             apply_public_fee_policy(&mut request);
 
-            let result = EthTransactions::fill_transaction(&self.eth.api, request).await?;
+            let result = EthTransactions::fill_transaction(&self.eth.api, request)
+                .await
+                .map_err(map_simulation_error)?;
             to_raw(&result)
         })
     }
