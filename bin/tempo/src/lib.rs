@@ -35,7 +35,6 @@ use antithesis_instrumentation as _;
 pub mod cli;
 #[cfg(feature = "corpus")]
 pub mod corpus;
-mod cpu;
 mod defaults;
 mod follow;
 mod overrides;
@@ -46,8 +45,6 @@ mod snapshot_download;
 mod snapshot_manifest;
 pub mod tempo_cmd;
 mod utils;
-
-pub use cpu::ensure_cpu_features;
 
 pub use crate::{
     cli::{TempoArgs, TempoCli, TempoRpcModuleValidator},
@@ -181,8 +178,6 @@ pub fn tempo_main() -> eyre::Result<()> {
 /// launched. See [`TempoOverrides`] for the currently supported hooks and an
 /// example that injects additional transaction pool validation.
 pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
-    cpu::ensure_cpu_features();
-
     #[cfg(feature = "fuzz-execution")]
     antithesis_sdk::antithesis_init();
 

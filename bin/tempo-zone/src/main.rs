@@ -5,9 +5,6 @@
 #[cfg(all(target_os = "linux", feature = "antithesis-coverage"))]
 use antithesis_instrumentation as _;
 
-#[path = "../../tempo/src/cpu.rs"]
-#[allow(unreachable_pub)]
-mod cpu;
 mod defaults;
 
 use zone_node::cli::ZoneCli;
@@ -16,8 +13,6 @@ use zone_node::cli::ZoneCli;
 static ALLOC: reth_cli_util::allocator::Allocator = reth_cli_util::allocator::new_allocator();
 
 fn main() {
-    cpu::ensure_cpu_features();
-
     #[cfg(feature = "fuzz")]
     antithesis_sdk::antithesis_init();
     reth_cli_util::sigsegv_handler::install();

@@ -70,17 +70,8 @@ struct Args {
     health: bool,
 }
 
-fn main() -> Result<()> {
-    // Before the tokio runtime starts, so no x86-64-v3 code runs on an unsupported CPU.
-    tempo::ensure_cpu_features();
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .wrap_err("failed to build tokio runtime")?
-        .block_on(run())
-}
-
-async fn run() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let args = Args::parse();
     if args.health {
         return health().await;
