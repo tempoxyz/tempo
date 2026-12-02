@@ -107,10 +107,12 @@ pub struct JsonRpcError {
     pub data: Option<Value>,
 }
 
-/// Keeps an EthApi error's code, message and data, so a reverted simulation answers with code 3
-/// and its revert data. Data that isn't valid JSON is kept as its raw text in a JSON string.
-impl From<ErrorObjectOwned> for JsonRpcError {
-    fn from(error: ErrorObjectOwned) -> Self {
+/// Converts any error with a jsonrpsee conversion (such as reth's `EthApiError`) keeping its code,
+/// message and data, so `?` answers as Tempo's RPC does, for example code 3 and revert data for a
+/// revert. Data that isn't valid JSON is kept as its raw text in a JSON string.
+impl<E: Into<ErrorObjectOwned>> From<E> for JsonRpcError {
+    fn from(error: E) -> Self {
+        let error: ErrorObjectOwned = error.into();
         let data = error.data().map(|data| {
             serde_json::from_str(data.get())
                 .unwrap_or_else(|_| Value::String(data.get().to_owned()))

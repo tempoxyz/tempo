@@ -93,8 +93,8 @@ fn assert_filter_not_found_error(response: &serde_json::Value) {
         .unwrap_or_else(|| panic!("expected filter-not-found error, got {response}"));
     assert_eq!(
         error["code"].as_i64().unwrap(),
-        -32602,
-        "filter-not-found should surface as invalid params",
+        -32000,
+        "filter-not-found should answer as reth does",
     );
     assert_eq!(
         error["message"].as_str().unwrap(),
@@ -284,7 +284,7 @@ async fn test_send_raw_transaction_requires_enabled_token_balance() -> eyre::Res
         let response = ctx.call_as_user(method, json!([raw]), &user_signer).await?;
         assert_eq!(
             response["error"]["code"].as_i64(),
-            Some(-32603),
+            Some(-32000),
             "{method} should reject a sender without enabled-token balance: {response}",
         );
         assert_eq!(
