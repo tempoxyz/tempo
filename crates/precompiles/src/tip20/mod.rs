@@ -209,9 +209,14 @@ impl TIP20Token {
 
     /// Returns the TIP-403 transfer policy ID governing this token's transfers.
     pub fn transfer_policy_id(&self) -> Result<u64> {
+        self.transfer_policy_id_in(&TIP403Registry::new())
+    }
+
+    /// Returns the TIP-403 transfer policy ID, reading the (+T9) registry binding through
+    /// `registry` so callers that go on to check authorization reuse one registry handle.
+    fn transfer_policy_id_in(&self, registry: &TIP403Registry) -> Result<u64> {
         if StorageCtx.spec().is_t9()
-            && let Some(policy_id) =
-                TIP403Registry::new().registered_token_transfer_policy_id(self.address)?
+            && let Some(policy_id) = registry.registered_token_transfer_policy_id(self.address)?
         {
             return Ok(policy_id);
         }
@@ -1318,8 +1323,8 @@ impl TIP20Token {
     ///
     /// [TIP-1015]: <https://docs.tempo.xyz/protocol/tips/tip-1015>
     pub fn is_transfer_authorized(&self, from: Address, to: Address) -> Result<bool> {
-        let policy_id = self.transfer_policy_id()?;
         let registry = TIP403Registry::new();
+        let policy_id = self.transfer_policy_id_in(&registry)?;
 
         // (spec: +T2) short-circuit and skip recipient check if sender fails
         let sender_auth = registry.is_authorized_as(policy_id, from, AuthRole::sender())?;
@@ -1366,8 +1371,8 @@ impl TIP20Token {
     /// # Errors
     /// - `PolicyForbids` — a user is not authorized for the requested role by the active transfer policy
     pub fn ensure_authorized_as(&self, user_auth: &[(Address, AuthRole)]) -> Result<()> {
-        let policy_id = self.transfer_policy_id()?;
         let registry = TIP403Registry::new();
+        let policy_id = self.transfer_policy_id_in(&registry)?;
         for &(user, role) in user_auth {
             if !registry.is_authorized_as(policy_id, user, role)? {
                 return Err(TIP20Error::policy_forbids().into());
