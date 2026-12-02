@@ -9,13 +9,23 @@ std::thread_local! {
     static AUDIT: RefCell<Option<HashSet<DelegatedRead>>> = const { RefCell::new(None) };
 }
 
-/// A read of `account`'s state by another address, `reader`.
+/// A read of state that `reader` may read only through `ZoneIdentity`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DelegatedRead {
-    /// The address reading.
-    pub reader: Address,
-    /// The account read.
-    pub account: Address,
+pub enum DelegatedRead {
+    /// `reader` reads `account`'s state; it stands if `canRead(reader, account)` holds.
+    Account {
+        /// The address reading.
+        reader: Address,
+        /// The account read.
+        account: Address,
+    },
+    /// `reader` reads an org's configuration; it stands if `reader` may read any of `orgs`.
+    Org {
+        /// The address reading.
+        reader: Address,
+        /// The orgs whose configuration it is: both ends of an edge, or one org twice.
+        orgs: [u64; 2],
+    },
 }
 
 /// Runs `f` allowing and returning every delegated read; its output stands if latest allows them.
