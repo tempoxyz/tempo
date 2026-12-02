@@ -120,7 +120,13 @@ impl AmmLiquidityCache {
                                     return Ok(true);
                                 }
                                 (Some(_), Some(_)) => {} // Both cached and not enough liquidity.
-                                _ => defer = true,       // A leg's reserve is missing.
+                                // A cached leg without enough liquidity rules out the route,
+                                // whatever the other leg holds. The planner stops at a short
+                                // first leg without reading the second, so the second leg is
+                                // often never cached.
+                                (Some(r1), None) if r1 < out1 => {}
+                                (None, Some(r2)) if r2 < out2 => {}
+                                _ => defer = true, // A leg's reserve is missing.
                             }
                         }
                     } else {
@@ -619,6 +625,44 @@ mod tests {
         assert!(
             result.unwrap(),
             "two-hop primitives cached should resolve from hot path",
+        );
+    }
+
+    #[test]
+    fn test_has_enough_liquidity_two_hop_short_first_leg_cached() {
+        let user = Address::repeat_byte(0x11);
+        let hop = Address::repeat_byte(0x22);
+        let validator = Address::repeat_byte(0x33);
+
+        // The direct pool and the first leg are cached without enough liquidity; the second leg
+        // was never read (the planner stops at a short first leg).
+        let cache = AmmLiquidityCache {
+            inner: Arc::new(RwLock::new(AmmLiquidityCacheInner {
+                hardfork: TempoHardfork::T5,
+                unique_tokens: vec![validator],
+                pool_cache: {
+                    let mut m = HashMap::default();
+                    m.insert((user, validator), U256::from(10));
+                    m.insert((user, hop), U256::from(10));
+                    m
+                },
+                quote_token_cache: {
+                    let mut m = AddressMap::default();
+                    m.insert(user, hop);
+                    m
+                },
+                ..Default::default()
+            })),
+        };
+
+        // `user` has no TIP-20 prefix, so reaching the slow path would return an error.
+        let provider = create_mock_provider();
+        let state = provider.latest().unwrap();
+
+        let result = cache.has_enough_liquidity(user, U256::from(1_000), &state);
+        assert!(
+            !result.unwrap(),
+            "a cached short first leg should rule out the two-hop route without the slow path",
         );
     }
 
