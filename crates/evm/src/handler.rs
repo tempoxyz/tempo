@@ -1008,6 +1008,17 @@ impl eip7702::Eip7702Authorization for RecoveredTempoAuthorization<'_> {
     }
 }
 
+/// Returns the prepaid state gas for an authorization, including the nonce-zero surcharge.
+/// Callers must gate state refunds on T17 and EIP-8037.
+fn authorization_state_gas(version: &Version, nonce: u64) -> HandlerResult<u64> {
+    let params = &version.gas_params;
+    let account_state = params.new_account_state_gas();
+    account_state
+        .checked_add(params.get(GasId::TxEip7702PerAuthState))
+        .and_then(|state| state.checked_add(if nonce == 0 { account_state } else { 0 }))
+        .ok_or_else(|| HandlerError::Fatal("authorization state refund exceeds prepaid gas".into()))
+}
+
 fn apply_authorization_list(
     host: &mut Evm<'_, TempoEvmTypes>,
     authorizations: &[tempo_primitives::transaction::TempoSignedAuthorization],
@@ -1015,11 +1026,24 @@ fn apply_authorization_list(
 ) -> HandlerResult<(u64, u64)> {
     let chain_id = host.version().chain_id;
     let regular_per_auth = host.version().gas_params.get(GasId::TxEip7702AuthRefund);
+    let refund_state_gas = spec.is_t17() && host.feature(EvmFeatures::EIP8037);
+    let mut state_refund = 0u64;
     let mut regular_refund = 0u64;
-    for authorization in authorizations
-        .iter()
-        .filter(|authorization| !(spec.is_t0() && authorization.signature().is_keychain()))
-    {
+    for authorization in authorizations {
+        let authorization_state_gas = if refund_state_gas {
+            authorization_state_gas(host.version(), authorization.nonce)?
+        } else {
+            0
+        };
+        // Assume rejection until the shared validator accepts this entry.
+        state_refund = state_refund
+            .checked_add(authorization_state_gas)
+            .ok_or_else(|| {
+                HandlerError::Fatal("authorization state refund exceeds prepaid gas".into())
+            })?;
+        if spec.is_t0() && authorization.signature().is_keychain() {
+            continue;
+        }
         // Keep cheap rejections ahead of Tempo's signature recovery. The shared validator
         // handles account warming, code eligibility, and the current account nonce.
         if (!authorization.chain_id.is_zero() && authorization.chain_id != U256::from(chain_id))
@@ -1044,10 +1068,11 @@ fn apply_authorization_list(
             regular_refund = regular_refund.saturating_add(regular_per_auth);
         }
         account.set_delegation(authorization.address);
+        // This entry's charge was added above; accepted repeats, redelegations and clears pay it.
+        state_refund -= authorization_state_gas;
     }
-    // TIP-1016 prices every authorization, including redelegations, upfront.
-    // These state changes survive failure of the subsequent execution batch.
-    Ok((0, regular_refund))
+    // Authorization processing precedes the batch checkpoint, so its refunds survive failure.
+    Ok((state_refund, regular_refund))
 }
 
 fn prevalidate_call_scopes(
@@ -1670,7 +1695,10 @@ fn execute_aa(
                 initial_state_gas,
             )
         };
-    reservoir += state_refund;
+    // Refund only the reservoir: the full intrinsic state charge still limits execution gas.
+    reservoir = reservoir.checked_add(state_refund).ok_or_else(|| {
+        HandlerError::Fatal("authorization state refund exceeds prepaid gas".into())
+    })?;
     configurable_account::register_commitments(request.host, request.tx.inner())?;
     // The calls run one level below the transaction, as under revm's batch checkpoint, so
     // tracers nest them under one root and see them as internal calls.
@@ -1692,7 +1720,7 @@ fn execute_aa(
     result
         .gas
         .record_refund(i64::try_from(regular_refund).unwrap_or(i64::MAX));
-    let mut result = TempoHandlerHooks::settle_transaction(
+    TempoHandlerHooks::settle_transaction(
         request.host,
         request.envelope,
         GasSettlement {
@@ -1700,14 +1728,12 @@ fn execute_aa(
             gas_price,
             gas_limit: tx.gas_limit,
             floor_gas,
-            initial_state_gas,
+            initial_state_gas: initial_state_gas.checked_sub(state_refund).ok_or_else(|| {
+                HandlerError::Fatal("authorization state refund exceeds prepaid gas".into())
+            })?,
             result,
         },
-    )?;
-    // The authorization state-gas refund was credited to the reservoir, so it is not state gas
-    // spent.
-    result.state_gas_spent = result.state_gas_spent.saturating_sub(state_refund);
-    Ok(result)
+    )
 }
 
 #[cfg(test)]

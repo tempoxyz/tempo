@@ -322,9 +322,9 @@ alloy = { version = "2.5.0", default-features = false }
 alloy-consensus = { version = "2.5.0", default-features = false }
 alloy-contract = { version = "2.5.0", default-features = false }
 alloy-eips = { version = "2.5.0", default-features = false }
-evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "5ee1db674fe56911dd03f2da11cfb483b1cf287f", default-features = false }
-evm2-macros = { git = "https://github.com/alloy-rs/evm2", rev = "5ee1db674fe56911dd03f2da11cfb483b1cf287f" }
-evm2-jit = { git = "https://github.com/alloy-rs/evm2", rev = "5ee1db674fe56911dd03f2da11cfb483b1cf287f", default-features = false }
+evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "b2d22abfa069f693e21f0bccb04b29d36ef63fb6", default-features = false }
+evm2-macros = { git = "https://github.com/alloy-rs/evm2", rev = "b2d22abfa069f693e21f0bccb04b29d36ef63fb6" }
+evm2-jit = { git = "https://github.com/alloy-rs/evm2", rev = "b2d22abfa069f693e21f0bccb04b29d36ef63fb6", default-features = false }
 alloy-genesis = { version = "2.5.0", default-features = false }
 alloy-hardforks = "0.4.11"
 alloy-json-rpc = "2.5.0"
@@ -456,13 +456,13 @@ reth-primitives-traits = { git = "https://github.com/paradigmxyz/reth-core", rev
 reth-rpc-traits = { git = "https://github.com/paradigmxyz/reth-core", rev = "15c627dace6027a01c3bc5effe5f1a777f162a9d" }
 reth-zstd-compressors = { git = "https://github.com/paradigmxyz/reth-core", rev = "15c627dace6027a01c3bc5effe5f1a777f162a9d" }
 
-# Unify Reth and reth-core evm2 revisions at an unmodified upstream commit. Cargo requires a
-# distinct patch source, so use the pre-transfer URL that redirects to alloy-rs/evm2.
+# Unify Reth and reth-core evm2 revisions with the PreparedTx field-visibility patch.
+# Cargo requires a distinct patch source, so use the pre-transfer URL that redirects to alloy-rs/evm2.
 [patch."https://github.com/alloy-rs/evm2"]
-evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "5ee1db674fe56911dd03f2da11cfb483b1cf287f" }
-evm2-inspectors = { git = "https://github.com/DaniPopes/evm2", rev = "5ee1db674fe56911dd03f2da11cfb483b1cf287f" }
-evm2-jit = { git = "https://github.com/DaniPopes/evm2", rev = "5ee1db674fe56911dd03f2da11cfb483b1cf287f" }
-evm2-macros = { git = "https://github.com/DaniPopes/evm2", rev = "5ee1db674fe56911dd03f2da11cfb483b1cf287f" }
+evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "b2d22abfa069f693e21f0bccb04b29d36ef63fb6" }
+evm2-inspectors = { git = "https://github.com/DaniPopes/evm2", rev = "b2d22abfa069f693e21f0bccb04b29d36ef63fb6" }
+evm2-jit = { git = "https://github.com/DaniPopes/evm2", rev = "b2d22abfa069f693e21f0bccb04b29d36ef63fb6" }
+evm2-macros = { git = "https://github.com/DaniPopes/evm2", rev = "b2d22abfa069f693e21f0bccb04b29d36ef63fb6" }
 
 # [patch."https://github.com/paradigmxyz/reth"]
 # reth-basic-payload-builder = { path = "../reth/crates/payload/basic" }

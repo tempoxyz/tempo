@@ -11,9 +11,11 @@ use alloy_primitives::{Address, TxKind, U256};
 use evm2::{
     Evm, EvmConfig, EvmConfigSelector, EvmFeatures, EvmTypesHost, ExecutionConfig, OpcodeConfig,
     SpecId, TxResult,
-    ethereum::{LazyTxEip7702, PreparedTx, eip1559, eip2930, eip7702, finalize_gas, legacy},
+    env::TxEnvExt,
+    ethereum::{self, LazyTxEip7702, PreparedTx, eip1559, eip2930, eip7702, finalize_gas, legacy},
     evm::{DynDatabase, SystemTx, precompile::PrecompileProvider},
     handler::{GasSettlement, TxHandlerHooks},
+    interpreter::GasTracker,
     registry::{HandlerError, HandlerResult, TxRegistry, TxRequest, handler},
     version::GasId,
 };
@@ -235,7 +237,7 @@ impl TxHandlerHooks<TempoEvmTypes> for TempoHandlerHooks {
             new_accounts.saturating_mul(host.version().gas_params.new_account_state_gas()),
         );
         if host.feature(EvmFeatures::EIP8037) {
-            // T17 keeps Osaka's authorization handler and zero refunds; state is prepaid here.
+            // Authorization state is prepaid even when execution later skips the tuple.
             *initial_state_gas = initial_state_gas.saturating_add(
                 authorizations.saturating_mul(
                     host.version()
@@ -606,6 +608,90 @@ fn prepare_eip7702(
     eip7702::prepare_with_hooks::<TempoEvmTypes, TempoHandlerHooks>(request)
 }
 
+fn execute_eip7702(
+    request: TxRequest<'_, '_, TempoEvmTypes, LazyTxEip7702>,
+    prepared: PreparedTx,
+) -> HandlerResult<TxResult<TempoEvmTypes>> {
+    if !request.host.config_spec_id().is_t17() || !request.host.feature(EvmFeatures::EIP8037) {
+        return eip7702::execute_prepared::<TempoEvmTypes, TempoHandlerHooks>(request, prepared);
+    }
+    let PreparedTx {
+        caller,
+        gas_price,
+        intrinsic,
+        initial_state_gas,
+        floor_gas,
+        ..
+    } = prepared;
+    let TxRequest {
+        envelope, tx, host, ..
+    } = request;
+    let tx = tx.inner();
+    let chain_id = host.version().chain_id;
+    *host.tx_env_mut() = TxEnvExt {
+        origin: caller,
+        gas_price,
+        chain_id: U256::from(chain_id),
+        ..TxEnvExt::default()
+    };
+    let (execution_gas_limit, reservoir) = ethereum::initial_gas_and_reservoir(
+        host.version(),
+        tx.gas_limit,
+        intrinsic,
+        initial_state_gas,
+    );
+    // T17 keeps zero authorization execution refunds. Only skipped tuples refill state gas.
+    // Admission and the execution budget remain pessimistic; only the reservoir gets refilled.
+    let mut state_refund = 0_u64;
+    for authorization in tx.authorizations() {
+        if let Some((authority, _)) = eip7702::validate_one_auth(host, chain_id, &authorization)? {
+            host.state_mut()
+                .account(&authority)?
+                .set_delegation(*authorization.address());
+        } else {
+            state_refund = state_refund
+                .checked_add(super::authorization_state_gas(
+                    host.version(),
+                    authorization.nonce(),
+                )?)
+                .ok_or_else(|| {
+                    HandlerError::Fatal("authorization state refund exceeds prepaid gas".into())
+                })?;
+        }
+    }
+    let reservoir = reservoir.checked_add(state_refund).ok_or_else(|| {
+        HandlerError::Fatal("authorization state refund exceeds prepaid gas".into())
+    })?;
+    let initial_state_gas = initial_state_gas.checked_sub(state_refund).ok_or_else(|| {
+        HandlerError::Fatal("authorization state refund exceeds prepaid gas".into())
+    })?;
+    let mut tx_gas =
+        GasTracker::new_with_execution_gas_and_reservoir(execution_gas_limit, reservoir);
+    let frame = ethereum::prepare_initial_frame(
+        host,
+        caller,
+        tx.nonce,
+        tx.to.into(),
+        &tx.input,
+        tx.value,
+        &mut tx_gas,
+    )?;
+    let result =
+        ethereum::execute_initial_frame(host, frame, &mut tx_gas, execution_gas_limit, reservoir)?;
+    TempoHandlerHooks::settle_transaction(
+        host,
+        envelope,
+        GasSettlement {
+            caller,
+            gas_price,
+            gas_limit: tx.gas_limit,
+            floor_gas,
+            initial_state_gas,
+            result,
+        },
+    )
+}
+
 fn validate_no_native_value(envelope: &TempoTxEnv) -> Result<(), TempoInvalidTransaction> {
     if envelope.value().is_zero() {
         Ok(())
@@ -646,10 +732,7 @@ pub fn tempo_tx_registry(spec_id: SpecId) -> TxRegistry<TempoEvmTypes, TxResult<
         registry.register(
             4,
             TempoTxEnv::as_eip7702,
-            handler(
-                prepare_eip7702,
-                eip7702::execute_prepared::<TempoEvmTypes, TempoHandlerHooks>,
-            ),
+            handler(prepare_eip7702, execute_eip7702),
         );
     }
     registry.register(
