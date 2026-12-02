@@ -1,16 +1,14 @@
 use crate::{
     error::{Result, TempoPrecompileError},
     storage::{
-        ContractStorage, Handler, StorageAction, StorageCtx, StorageKey, packing::insert_into_word,
+        ContractStorage, Handler, Slot, StorageAction, StorageCtx, StorageKey,
+        packing::insert_into_word,
     },
     tip_fee_manager::{ITIPFeeAMM, TIPFeeAMMError, TIPFeeAMMEvent, TipFeeManager},
     tip20::{ITIP20, TIP20Token, validate_usd_currency},
     tip403_registry::AuthRole,
 };
-use alloy::{
-    primitives::{Address, B256, U256, keccak256, uint},
-    sol_types::SolValue,
-};
+use alloy::primitives::{Address, B256, U256, keccak256, uint};
 use tempo_precompiles_macros::Storable;
 
 /// Fee multiplier for fee swaps: 0.9970 scaled by 10000 (30 bps fee).
@@ -28,6 +26,12 @@ pub const MIN_LIQUIDITY: U256 = uint!(1000_U256);
 /// - `UnderOverflow` — multiplication of `amount_in * M` overflows
 #[inline]
 pub fn compute_amount_out(amount_in: U256) -> Result<U256> {
+    // Fast path: amounts that fit in u64 (all realistic fees) cannot overflow u128 when
+    // multiplied by M, so the result is computed exactly with native integer arithmetic.
+    let limbs = amount_in.as_limbs();
+    if limbs[1] == 0 && limbs[2] == 0 && limbs[3] == 0 {
+        return Ok(U256::from(u128::from(limbs[0]) * 9970 / 10000));
+    }
     amount_in
         .checked_mul(M)
         .map(|product| product / SCALE)
@@ -138,7 +142,12 @@ impl PoolKey {
     /// Generates a unique pool ID by hashing the token pair addresses.
     /// Uses keccak256 to create a deterministic identifier for this pool.
     pub fn get_id(&self) -> B256 {
-        keccak256((self.user_token, self.validator_token).abi_encode())
+        // Equivalent to keccak256((user_token, validator_token).abi_encode()): each address is
+        // left-padded to a 32-byte word. Encoded on the stack to avoid a heap allocation.
+        let mut buf = [0u8; 64];
+        buf[12..32].copy_from_slice(self.user_token.as_slice());
+        buf[44..64].copy_from_slice(self.validator_token.as_slice());
+        keccak256(buf)
     }
 }
 
@@ -157,6 +166,23 @@ pub enum FeeRoute {
 /// Pools read during planning, paired with their observed validator-token reserve.
 pub type PoolData = ((Address, Address), u128);
 
+/// Result of [`TipFeeManager::plan_fee_route_inner`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PlannedRoute {
+    /// Selected route, `None` when no path has sufficient liquidity.
+    pub(crate) route: Option<FeeRoute>,
+    /// `userToken.quoteToken()` whenever it was read.
+    pub(crate) intermediate: Option<Address>,
+    /// Pool id of the direct pool (direct route) or of the first leg (two-hop route).
+    pub(crate) first_pool: B256,
+    /// Pool id of the second leg (two-hop route only).
+    pub(crate) second_pool: B256,
+    /// Output of the first swap for `max_amount`.
+    pub(crate) amount_out: U256,
+    /// Output of the second swap (two-hop route only).
+    pub(crate) amount_out2: U256,
+}
+
 impl TipFeeManager {
     /// Returns the deterministic pool ID for a directional token pair. Note that the pool id is
     /// order-dependent: `(A, B)` produces a different ID than `(B, A)`.
@@ -167,13 +193,13 @@ impl TipFeeManager {
     /// Returns the [`Pool`] reserves for the given user/validator token pair.
     pub fn get_pool(&self, call: ITIPFeeAMM::getPoolCall) -> Result<Pool> {
         let pool_id = self.pool_id(call.userToken, call.validatorToken);
-        self.pools[pool_id].read()
+        self.pool_handler(pool_id).read()
     }
 
     /// Reserves pool liquidity in transient storage for a pending fee swap.
     #[inline]
     pub fn reserve_pool_liquidity(&mut self, pool_id: B256, amount: u128) -> Result<()> {
-        self.pending_fee_swap_reservation[pool_id].t_write(amount)
+        self.reservation_slot(pool_id).t_write(amount)
     }
 
     /// Executes a rebalance swap: sells `amount_out` of user-token from the pool in exchange for
@@ -197,7 +223,8 @@ impl TipFeeManager {
         }
 
         let pool_id = self.pool_id(user_token, validator_token);
-        let mut pool = self.pools[pool_id].read()?;
+        let mut pool_handler = self.pool_handler(pool_id);
+        let mut pool = pool_handler.read()?;
 
         // Rebalancing swaps are always from validatorToken to userToken
         // Calculate input and update reserves
@@ -225,13 +252,13 @@ impl TipFeeManager {
             .ok_or(TIPFeeAMMError::invalid_amount())?;
 
         if self.storage.spec().is_t1c() {
-            let reserved = self.pending_fee_swap_reservation[pool_id].t_read()?;
+            let reserved = self.reservation_slot(pool_id).t_read()?;
             if pool.reserve_validator_token < reserved {
                 return Err(TIPFeeAMMError::insufficient_liquidity().into());
             }
         }
 
-        self.pools[pool_id].write(pool)?;
+        pool_handler.write(pool)?;
 
         let amount_in = U256::from(amount_in);
         let amount_out = U256::from(amount_out);
@@ -310,8 +337,10 @@ impl TipFeeManager {
         }
 
         let pool_id = self.pool_id(user_token.address(), validator_token.address());
-        let mut pool = self.pools[pool_id].read()?;
-        let mut total_supply = self.get_total_supply(pool_id)?;
+        let mut pool_handler = self.pool_handler(pool_id);
+        let mut pool = pool_handler.read()?;
+        let mut total_supply_slot = self.total_supply_slot(pool_id);
+        let mut total_supply = total_supply_slot.read()?;
 
         let liquidity = if pool.reserve_user_token == 0 && pool.reserve_validator_token == 0 {
             let half_amount = amount_validator_token
@@ -325,7 +354,7 @@ impl TipFeeManager {
             total_supply = total_supply
                 .checked_add(MIN_LIQUIDITY)
                 .ok_or(TempoPrecompileError::under_overflow())?;
-            self.set_total_supply(pool_id, total_supply)?;
+            total_supply_slot.write(total_supply)?;
 
             half_amount
                 .checked_sub(MIN_LIQUIDITY)
@@ -373,20 +402,18 @@ impl TipFeeManager {
             .checked_add(validator_amount)
             .ok_or(TIPFeeAMMError::invalid_amount())?;
 
-        self.pools[pool_id].write(pool)?;
+        pool_handler.write(pool)?;
 
         // Mint LP tokens
-        self.set_total_supply(
-            pool_id,
+        total_supply_slot.write(
             total_supply
                 .checked_add(liquidity)
                 .ok_or(TempoPrecompileError::under_overflow())?,
         )?;
 
-        let balance = self.get_liquidity_balances(pool_id, to)?;
-        self.set_liquidity_balances(
-            pool_id,
-            to,
+        let mut balance_slot = self.liquidity_balance_slot(pool_id, to);
+        let balance = balance_slot.read()?;
+        balance_slot.write(
             balance
                 .checked_add(liquidity)
                 .ok_or(TempoPrecompileError::under_overflow())?,
@@ -447,15 +474,18 @@ impl TipFeeManager {
 
         let pool_id = self.pool_id(user_token.address(), validator_token.address());
         // Check user has sufficient liquidity
-        let balance = self.get_liquidity_balances(pool_id, msg_sender)?;
+        let mut balance_slot = self.liquidity_balance_slot(pool_id, msg_sender);
+        let balance = balance_slot.read()?;
         if balance < liquidity {
             return Err(TIPFeeAMMError::insufficient_liquidity().into());
         }
 
-        let mut pool = self.pools[pool_id].read()?;
+        let mut pool_handler = self.pool_handler(pool_id);
+        let mut pool = pool_handler.read()?;
         // Calculate amounts to return
+        let mut total_supply_slot = self.total_supply_slot(pool_id);
         let (amount_user_token, amount_validator_token) =
-            self.calculate_burn_amounts(&pool, pool_id, liquidity)?;
+            Self::calculate_burn_amounts(&pool, total_supply_slot.read()?, liquidity)?;
 
         // T1C+: Check that burn leaves enough liquidity for pending fee swaps
         // Reservation is set by reserve_pool_liquidity() in collect_fee_pre_tx
@@ -467,21 +497,19 @@ impl TipFeeManager {
             .checked_sub(validator_amount)
             .ok_or(TIPFeeAMMError::insufficient_reserves())?;
         if self.storage.spec().is_t1c() {
-            let reserved = self.pending_fee_swap_reservation[pool_id].t_read()?;
+            let reserved = self.reservation_slot(pool_id).t_read()?;
             if available_after_burn < reserved {
                 return Err(TIPFeeAMMError::insufficient_liquidity().into());
             }
         }
 
         // Burn LP tokens
-        self.set_liquidity_balances(
-            pool_id,
-            msg_sender,
+        balance_slot.write(
             balance
                 .checked_sub(liquidity)
                 .ok_or(TempoPrecompileError::under_overflow())?,
         )?;
-        let total_supply = self.get_total_supply(pool_id)?;
+        let total_supply = total_supply_slot.read()?;
         #[cfg(feature = "fuzz")]
         antithesis_sdk::assert_always_or_unreachable!(
             liquidity <= total_supply,
@@ -492,8 +520,7 @@ impl TipFeeManager {
                 "total_supply": total_supply.to_string(),
             })
         );
-        self.set_total_supply(
-            pool_id,
+        total_supply_slot.write(
             total_supply
                 .checked_sub(liquidity)
                 .ok_or(TempoPrecompileError::under_overflow())?,
@@ -515,7 +542,7 @@ impl TipFeeManager {
             .reserve_validator_token
             .checked_sub(validator_amount)
             .ok_or(TIPFeeAMMError::insufficient_reserves())?;
-        self.pools[pool_id].write(pool)?;
+        pool_handler.write(pool)?;
 
         // Transfer tokens to user
         let _ = user_token.transfer(
@@ -548,14 +575,12 @@ impl TipFeeManager {
         Ok((amount_user_token, amount_validator_token))
     }
 
-    /// Calculate burn amounts for liquidity withdrawal
+    /// Calculate burn amounts for withdrawing `liquidity` out of `total_supply` LP tokens
     fn calculate_burn_amounts(
-        &self,
         pool: &Pool,
-        pool_id: B256,
+        total_supply: U256,
         liquidity: U256,
     ) -> Result<(U256, U256)> {
-        let total_supply = self.get_total_supply(pool_id)?;
         let amount_user_token = liquidity
             .checked_mul(U256::from(pool.reserve_user_token))
             .and_then(|product| product.checked_div(total_supply))
@@ -591,79 +616,156 @@ impl TipFeeManager {
         max_amount: U256,
     ) -> Result<(Option<FeeRoute>, Option<Address>, Vec<PoolData>)> {
         let mut data = Vec::new();
+        let (route, intermediate) =
+            self.plan_fee_route_with(user_token, validator_token, max_amount, |pool, _| {
+                data.push(pool)
+            })?;
+        Ok((route, intermediate, data))
+    }
+
+    /// Same as [`Self::plan_fee_route`], but instead of collecting the pools read into a `Vec`,
+    /// reports each one to `on_pool` together with its storage slot (the slot of
+    /// `self.pools[pool_id]`), so callers that index pools by slot need not re-hash the pool id.
+    pub fn plan_fee_route_with(
+        &self,
+        user_token: Address,
+        validator_token: Address,
+        max_amount: U256,
+        on_pool: impl FnMut(PoolData, U256),
+    ) -> Result<(Option<FeeRoute>, Option<Address>)> {
+        let plan = self.plan_fee_route_inner(user_token, validator_token, max_amount, on_pool)?;
+        Ok((plan.route, plan.intermediate))
+    }
+
+    /// Shared implementation of [`Self::plan_fee_route`].
+    ///
+    /// Performs exactly the same storage reads and recorded actions, reports every pool read
+    /// (with its slot) to `on_pool` and returns the pool ids and swap outputs of the selected
+    /// route, so callers can reserve liquidity without re-hashing.
+    pub(crate) fn plan_fee_route_inner(
+        &self,
+        user_token: Address,
+        validator_token: Address,
+        max_amount: U256,
+        mut on_pool: impl FnMut(PoolData, U256),
+    ) -> Result<PlannedRoute> {
+        let mut plan = PlannedRoute::default();
 
         if user_token == validator_token {
-            return Ok((Some(FeeRoute::SameToken), None, data));
+            plan.route = Some(FeeRoute::SameToken);
+            return Ok(plan);
         }
 
         let actions = self.storage.actions();
 
         actions.unrecorded(|| {
             let amount_out = compute_amount_out(max_amount)?;
+            plan.amount_out = amount_out;
 
             // Direct (single-hop) path — always checked.
-            let direct_slot = &self.pools[self.pool_id(user_token, validator_token)];
-            let direct = direct_slot.read()?;
-            data.push((
-                (user_token, validator_token),
-                direct.reserve_validator_token,
-            ));
+            let direct_id = self.pool_id(user_token, validator_token);
+            let (direct_slot, direct) = self.read_pool_for_planning(direct_id)?;
+            on_pool(
+                (
+                    (user_token, validator_token),
+                    direct.reserve_validator_token,
+                ),
+                direct_slot,
+            );
             let has_enough_liquidity = direct.has_enough_reserve_validator_token(amount_out);
             actions.record_always(StorageAction::FeeAmmLiquidityCheck(
-                direct_slot.as_slot().slot(),
+                direct_slot,
                 direct.encode_to_slot()?,
                 amount_out,
                 has_enough_liquidity,
             ));
             if has_enough_liquidity {
-                return Ok((Some(FeeRoute::Direct), None, data));
+                plan.route = Some(FeeRoute::Direct);
+                plan.first_pool = direct_id;
+                return Ok(plan);
             }
 
             // T5+: two-hop fallback through `userToken.quoteToken()`.
             if !self.storage.spec().is_t5() {
-                return Ok((None, None, data));
+                return Ok(plan);
             }
 
             // TIP-20 token graph forbids self-quoting, so `intermediate == user_token` is unreachable.
             let mid_token =
                 actions.recorded(|| TIP20Token::from_address(user_token)?.quote_token())?;
+            plan.intermediate = Some(mid_token);
             if mid_token.is_zero() || mid_token == validator_token {
-                return Ok((None, Some(mid_token), data));
+                return Ok(plan);
             }
 
             // First leg: user_token -> intermediate.
-            let leg1_slot = &self.pools[self.pool_id(user_token, mid_token)];
-            let leg1 = leg1_slot.read()?;
-            data.push(((user_token, mid_token), leg1.reserve_validator_token));
+            let leg1_id = self.pool_id(user_token, mid_token);
+            let (leg1_slot, leg1) = self.read_pool_for_planning(leg1_id)?;
+            on_pool(
+                ((user_token, mid_token), leg1.reserve_validator_token),
+                leg1_slot,
+            );
             let has_enough_liquidity = leg1.has_enough_reserve_validator_token(amount_out);
             actions.record_always(StorageAction::FeeAmmLiquidityCheck(
-                leg1_slot.as_slot().slot(),
+                leg1_slot,
                 leg1.encode_to_slot()?,
                 amount_out,
                 has_enough_liquidity,
             ));
             if !has_enough_liquidity {
-                return Ok((None, Some(mid_token), data));
+                return Ok(plan);
             }
 
             // Second leg: intermediate -> validator_token.
             let amount_out2 = compute_amount_out(amount_out)?;
-            let leg2_slot = &self.pools[self.pool_id(mid_token, validator_token)];
-            let leg2 = leg2_slot.read()?;
-            data.push(((mid_token, validator_token), leg2.reserve_validator_token));
+            let leg2_id = self.pool_id(mid_token, validator_token);
+            let (leg2_slot, leg2) = self.read_pool_for_planning(leg2_id)?;
+            on_pool(
+                ((mid_token, validator_token), leg2.reserve_validator_token),
+                leg2_slot,
+            );
             let has_enough_liquidity = leg2.has_enough_reserve_validator_token(amount_out2);
             actions.record_always(StorageAction::FeeAmmLiquidityCheck(
-                leg2_slot.as_slot().slot(),
+                leg2_slot,
                 leg2.encode_to_slot()?,
                 amount_out2,
                 has_enough_liquidity,
             ));
             if !has_enough_liquidity {
-                return Ok((None, Some(mid_token), data));
+                return Ok(plan);
             }
 
-            Ok((Some(FeeRoute::TwoHop(mid_token)), Some(mid_token), data))
+            plan.route = Some(FeeRoute::TwoHop(mid_token));
+            plan.first_pool = leg1_id;
+            plan.second_pool = leg2_id;
+            plan.amount_out2 = amount_out2;
+            Ok(plan)
         })
+    }
+
+    /// Reads a pool during route planning, returning its storage slot and value.
+    #[inline]
+    fn read_pool_for_planning(&self, pool_id: B256) -> Result<(U256, Pool)> {
+        let handler = self.pool_handler(pool_id);
+        Ok((handler.base_slot(), handler.read()?))
+    }
+
+    /// Returns a storage handler for the pool with the given id without going through the
+    /// `pools` mapping's handler cache (no heap allocation for one-shot accesses). Reads and
+    /// writes hit exactly the same slot as `self.pools[pool_id]`.
+    #[inline]
+    pub(crate) fn pool_handler(&self, pool_id: B256) -> PoolHandler {
+        PoolHandler::new(pool_id.mapping_slot(self.pools.slot()), self.address)
+    }
+
+    /// Returns the transient reservation slot of the given pool, without going through the
+    /// `pending_fee_swap_reservation` mapping's handler cache.
+    #[inline]
+    pub(crate) fn reservation_slot(&self, pool_id: B256) -> Slot<u128> {
+        Slot::new(
+            pool_id.mapping_slot(self.pending_fee_swap_reservation.slot()),
+            self.address,
+        )
     }
 
     /// Executes a fee swap, converting `user_token` to `validator_token` at a fixed rate m = 0.997
@@ -685,13 +787,14 @@ impl TipFeeManager {
             let amount_out = compute_amount_out(amount_in)?;
 
             let pool_id = self.pool_id(user_token, validator_token);
-            let mut pool = self.pools[pool_id].read()?;
+            let mut handler = self.pool_handler(pool_id);
+            let mut pool = handler.read()?;
             let pool_slot = pool.encode_to_slot()?;
             pool.apply_swap(amount_in, amount_out)?;
-            self.pools[pool_id].write(pool)?;
+            handler.write(pool)?;
 
             actions.record_always(StorageAction::FeeAmmSwap(
-                pool_id.mapping_slot(self.pools.slot()),
+                handler.base_slot(),
                 pool_slot,
                 amount_in,
             ));
@@ -702,27 +805,27 @@ impl TipFeeManager {
 
     /// Returns the total supply of LP tokens for the given pool.
     pub fn get_total_supply(&self, pool_id: B256) -> Result<U256> {
-        self.total_supply[pool_id].read()
-    }
-
-    /// Set total supply of LP tokens for a pool
-    fn set_total_supply(&mut self, pool_id: B256, total_supply: U256) -> Result<()> {
-        self.total_supply[pool_id].write(total_supply)
+        self.total_supply_slot(pool_id).read()
     }
 
     /// Returns the LP token balance for `user` in the given pool.
     pub fn get_liquidity_balances(&self, pool_id: B256, user: Address) -> Result<U256> {
-        self.liquidity_balances[pool_id][user].read()
+        self.liquidity_balance_slot(pool_id, user).read()
     }
 
-    /// Set user's LP token balance
-    fn set_liquidity_balances(
-        &mut self,
-        pool_id: B256,
-        user: Address,
-        balance: U256,
-    ) -> Result<()> {
-        self.liquidity_balances[pool_id][user].write(balance)
+    /// Returns the slot of `self.total_supply[pool_id]`, without going through the mapping's
+    /// handler cache (no heap allocation for one-shot accesses).
+    #[inline]
+    pub(crate) fn total_supply_slot(&self, pool_id: B256) -> Slot<U256> {
+        Slot::new(pool_id.mapping_slot(self.total_supply.slot()), self.address)
+    }
+
+    /// Returns the slot of `self.liquidity_balances[pool_id][user]`, without going through the
+    /// nested mappings' handler caches.
+    #[inline]
+    pub(crate) fn liquidity_balance_slot(&self, pool_id: B256, user: Address) -> Slot<U256> {
+        let pool_balances = pool_id.mapping_slot(self.liquidity_balances.slot());
+        Slot::new(user.mapping_slot(pool_balances), self.address)
     }
 }
 
@@ -952,16 +1055,20 @@ mod tests {
         let mut storage = HashMapStorageProvider::new(1);
 
         StorageCtx::enter(&mut storage, || {
-            let mut amm = TipFeeManager::new();
+            let amm = TipFeeManager::new();
 
             let pool = Pool {
                 reserve_user_token: 1000,
                 reserve_validator_token: 1000,
             };
-            amm.set_total_supply(B256::ZERO, uint!(1000000000000000_U256))?;
+            amm.total_supply_slot(B256::ZERO)
+                .write(uint!(1000000000000000_U256))?;
 
-            let (amount_user, amount_validator) =
-                amm.calculate_burn_amounts(&pool, B256::ZERO, uint!(1_U256))?;
+            let (amount_user, amount_validator) = TipFeeManager::calculate_burn_amounts(
+                &pool,
+                amm.get_total_supply(B256::ZERO)?,
+                uint!(1_U256),
+            )?;
             assert_eq!(amount_user, U256::ZERO);
             assert_eq!(amount_validator, U256::ZERO);
 
