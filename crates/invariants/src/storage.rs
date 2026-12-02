@@ -134,12 +134,16 @@ pub trait Changed {
     fn changed(&self, diff: &Diff) -> Self::Change;
 }
 
-/// The value's change, `None` if the step left its bits as they were. The value fits in one slot.
+/// The value's change, `None` if the step left the bits its contract loads it from as they were:
+/// the whole word for a full-slot value, its own bytes for a packed one. The value fits in one
+/// slot.
 impl<T: Storable> Changed for Slot<T> {
     type Change = Option<Change<T>>;
 
     fn changed(&self, diff: &Diff) -> Self::Change {
-        let held = create_packed_element_mask(self.offset().unwrap_or(0), T::BYTES);
+        let held = self.offset().map_or(U256::MAX, |offset| {
+            create_packed_element_mask(offset, T::BYTES)
+        });
         diff.write(self.address(), self.slot())
             .filter(|write| !((write.change.before ^ write.change.after) & held).is_zero())
             .map(|write| Change {
@@ -349,6 +353,8 @@ mod tests {
 
     use std::cell::RefCell;
 
+    use alloy_primitives::B256;
+
     use tempo_precompiles::{
         stablecoin_dex::StablecoinDEX, storage::slot_keys, tip_fee_manager::TipFeeManager,
         tip20::TIP20Token, validator_config_v2::ValidatorConfigV2,
@@ -388,6 +394,45 @@ mod tests {
         assert!(!value::<bool>(U256::from(0x100), LayoutCtx::packed(0)));
         // A full-slot integer too wide to load keeps the bits of its width.
         assert_eq!(value::<u8>(U256::from(0x1ff), LayoutCtx::FULL), 0xff);
+    }
+
+    #[test]
+    fn a_full_slot_value_changes_with_any_bit_and_a_packed_one_with_its_own() {
+        let ([token_address], [holder], [book_key]) = (tokens(), actors(), salts());
+        let (token, dex) = (
+            TIP20Token::from_address_unchecked(token_address),
+            StablecoinDEX::new(),
+        );
+        let keys = RefCell::default();
+        let (role, best_bid) = slot_keys::record(&keys, || {
+            (
+                token.roles[holder][B256::ZERO].slot(),
+                dex.books[book_key].best_bid_tick.clone(),
+            )
+        });
+        let role = Slot::<bool>::new(role, token_address);
+        let beside = best_bid.offset().expect("a packed field") + 2;
+        let diff = Diff::new(
+            post_block(vec![
+                // A role the contract loads as held, then cleared.
+                change(token_address, role.slot(), 0x100, 0),
+                // The best ask's bits beside the best bid's.
+                SlotChange {
+                    after: U256::ONE << (8 * beside),
+                    ..change(dex.address(), best_bid.slot(), 0, 0)
+                },
+            ]),
+            &keys.into_inner(),
+            |_| true,
+        );
+        assert_eq!(
+            role.changed(&diff),
+            Some(Change {
+                before: true,
+                after: false
+            })
+        );
+        assert_eq!(best_bid.changed(&diff), None);
     }
 
     #[test]

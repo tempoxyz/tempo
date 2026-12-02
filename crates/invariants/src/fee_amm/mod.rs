@@ -671,6 +671,15 @@ mod tests {
             [MINT_SUPPLY]
         );
         assert_eq!(broken(&|f| f.pools[0].total_supply = None), [MINT_SUPPLY]);
+        // A mint reporting no liquidity still moves the supply.
+        assert_eq!(
+            broken(&|f| {
+                f.pools[0].total_supply = None;
+                f.pools[0].lp.clear();
+                f.pools[0].mints[0].liquidity = U256::ZERO;
+            }),
+            [MINT_SUPPLY]
+        );
         assert_eq!(
             broken(&|f| _ = f.pools[0].lp.insert(Address::ZERO, change(0, 1))),
             [MINT_BALANCE]

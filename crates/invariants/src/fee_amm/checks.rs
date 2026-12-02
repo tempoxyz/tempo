@@ -112,9 +112,9 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         over: |flows: &Flows| flows.only_minted(),
         judge: |_, pool| {
             let minted: U512 = pool.mints.iter().map(|m| U512::from(m.liquidity)).sum();
+            // A mint of no liquidity reverts, so every mint moves the supply.
             let Some(supply) = &pool.total_supply else {
-                return (!minted.is_zero())
-                    .then(|| Verdict::Broken(format!("LP supply unchanged after minting {minted}")));
+                return Some(Verdict::Broken(format!("LP supply unchanged after minting {minted}")));
             };
             let locked = if supply.before.is_zero() { MIN_LIQUIDITY } else { U256::ZERO };
             ensure_eq!(
