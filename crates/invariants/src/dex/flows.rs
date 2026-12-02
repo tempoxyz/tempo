@@ -2,17 +2,15 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt,
+    fmt, io,
 };
 
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, U256, U512};
 use evm2::DatabaseError;
 use tempo_precompiles::{
     error::{Result as StorageResult, TempoPrecompileError},
-    stablecoin_dex::{
-        MAX_TICK, MIN_TICK, Order, StablecoinDEX, TickLevel, orderbook::TickLevelLinks, slots,
-    },
-    storage::{Mapping, StorageOps},
+    stablecoin_dex::{MAX_TICK, MIN_TICK, Order, StablecoinDEX, TickLevel, slots},
+    storage::{LayoutCtx, Mapping, Storable, StorageOps},
 };
 
 use super::{Escrow, STABLECOIN_DEX_ADDRESS};
@@ -48,7 +46,6 @@ impl Flows {
     pub fn read<R: Reader>(reader: &R, diff: &Diff) -> Option<Self> {
         let dex = StablecoinDEX::new();
         let address = STABLECOIN_DEX_ADDRESS;
-        let held = model::held(diff, address);
         let internal = dex
             .balances
             .changed(diff)
@@ -63,13 +60,11 @@ impl Flows {
             })
             .collect();
 
-        let (before, after) = (
-            Words {
-                reader,
-                undo: Some(diff),
-            },
-            Words { reader, undo: None },
-        );
+        let before = Words {
+            reader,
+            undo: Some(diff),
+        };
+        let after = Words { reader, undo: None };
         let mut orders = BTreeMap::new();
         let mut undecodable = BTreeMap::new();
         // Only the keys: an order's record has a versioned layout, which `Order::load_stored` reads.
@@ -84,8 +79,8 @@ impl Flows {
 
         // The levels the step wrote, flipped the bitmap bit of, or moved a written order into or
         // out of.
-        let mut levels: BTreeSet<Level> = BTreeSet::new();
-        let mut keys: BTreeSet<B256> = BTreeSet::new();
+        let mut levels = BTreeSet::new();
+        let mut keys = BTreeSet::new();
         for (key, book) in dex.books.changed(diff) {
             keys.insert(key);
             for is_bid in [true, false] {
@@ -94,25 +89,25 @@ impl Flows {
                 } else {
                     (&book.asks, &book.ask_bitmap)
                 };
-                levels.extend(written.changed(diff).into_iter().map(|(tick, _)| Level {
+                let level = |tick| Level {
                     book: key,
                     is_bid,
                     tick,
-                }));
+                };
+                levels.extend(
+                    written
+                        .changed(diff)
+                        .into_iter()
+                        .map(|(tick, _)| level(tick)),
+                );
                 for (word, slot) in bitmap.changed(diff) {
-                    let Some(bits) = slot.changed(diff) else {
-                        continue;
-                    };
-                    let flipped = bits.before ^ bits.after;
-                    levels.extend((0..256).filter(|&bit| flipped.bit(bit)).map(|bit| Level {
-                        book: key,
-                        is_bid,
-                        tick: (word << 8) | bit as i16,
-                    }));
+                    if let Some(bits) = slot.changed(diff) {
+                        levels.extend(ticks(word, bits.before ^ bits.after).map(level));
+                    }
                 }
             }
         }
-        for order in orders.values().flat_map(|c| [c.before, c.after]).flatten() {
+        for order in sides(&orders) {
             keys.insert(order.book_key);
             levels.insert(Level::of(&order));
         }
@@ -120,55 +115,47 @@ impl Flows {
         let mut books = BTreeMap::new();
         for key in keys {
             let book = &dex.books[key];
-            let mut read = Book {
-                base: reader.read(&book.base)?,
-                quote: reader.read(&book.quote)?,
-                best_bid_tick: reader.read(&book.best_bid_tick)?,
-                best_ask_tick: reader.read(&book.best_ask_tick)?,
-                bitmap: BTreeMap::new(),
-                levels: BTreeMap::new(),
-            };
-            for is_bid in [true, false] {
-                let bitmap = if is_bid {
-                    &book.bid_bitmap
-                } else {
-                    &book.ask_bitmap
-                };
-                for word in MIN_TICK >> 8..=MAX_TICK >> 8 {
-                    read.bitmap
-                        .insert((is_bid, word), reader.read(&bitmap[word])?);
-                }
-            }
-            for level in levels.iter().filter(|level| level.book == key) {
-                let handler = book.tick_level_handler(level.tick, level.is_bid);
-                let (head, tail, total_liquidity) = (
-                    model::around(reader, diff, &handler.links.head)?,
-                    model::around(reader, diff, &handler.links.tail)?,
-                    model::around(reader, diff, &handler.total_liquidity)?,
-                );
-                let at = |side: fn(&Change<u128>) -> u128| TickLevel {
-                    links: TickLevelLinks {
-                        head: side(&head),
-                        tail: side(&tail),
-                    },
-                    total_liquidity: side(&total_liquidity),
-                };
-                read.levels.insert(
-                    (level.is_bid, level.tick),
-                    Change {
-                        before: at(|c| c.before),
-                        after: at(|c| c.after),
-                    },
-                );
-            }
-            books.insert(key, read);
+            let bitmap = [true, false]
+                .into_iter()
+                .flat_map(|is_bid| {
+                    let bitmap = if is_bid {
+                        &book.bid_bitmap
+                    } else {
+                        &book.ask_bitmap
+                    };
+                    (MIN_TICK >> 8..=MAX_TICK >> 8)
+                        .map(move |word| Some(((is_bid, word), reader.read(&bitmap[word])?)))
+                })
+                .collect::<Option<_>>()?;
+            let levels = levels
+                .iter()
+                .filter(|level| level.book == key)
+                .map(|level| {
+                    let slot = book
+                        .tick_level_handler(level.tick, level.is_bid)
+                        .base_slot();
+                    let load = |words| TickLevel::load(words, slot, LayoutCtx::FULL).ok();
+                    let change = Change {
+                        before: load(&before)?,
+                        after: load(&after)?,
+                    };
+                    Some(((level.is_bid, level.tick), change))
+                })
+                .collect::<Option<_>>()?;
+            books.insert(
+                key,
+                Book {
+                    base: reader.read(&book.base)?,
+                    quote: reader.read(&book.quote)?,
+                    best_bid_tick: reader.read(&book.best_bid_tick)?,
+                    best_ask_tick: reader.read(&book.best_ask_tick)?,
+                    bitmap,
+                    levels,
+                },
+            );
         }
 
-        let mut linked = BTreeMap::new();
-        let links = orders
-            .values()
-            .flat_map(|c| [c.before, c.after])
-            .flatten()
+        let links: BTreeSet<u128> = sides(&orders)
             .flat_map(|order| [order.prev, order.next])
             .chain(books.values().flat_map(|book| {
                 book.levels
@@ -176,16 +163,15 @@ impl Flows {
                     .flat_map(|c| [c.before, c.after])
                     .flat_map(|level| [level.links.head, level.links.tail])
             }))
-            .collect::<BTreeSet<u128>>();
-        for id in links {
-            if id == 0 || orders.contains_key(&id) || undecodable.contains_key(&id) {
-                continue;
-            }
-            linked.insert(id, Order::load_stored(&after, id).ok()?);
-        }
+            .collect();
+        let linked = links
+            .into_iter()
+            .filter(|id| *id != 0 && !orders.contains_key(id) && !undecodable.contains_key(id))
+            .map(|id| Some((id, Order::load_stored(&after, id).ok()?)))
+            .collect::<Option<_>>()?;
 
         Some(Self {
-            held,
+            held: model::held(diff, address),
             internal,
             next_order_id: dex.next_order_id.changed(diff),
             orders,
@@ -226,55 +212,41 @@ impl Flows {
             .keys()
             .copied()
             .chain(self.internal.keys().map(|(_, token)| *token))
-            .chain(
-                self.orders
-                    .values()
-                    .flat_map(|c| [c.before, c.after])
-                    .flatten()
-                    .filter_map(|order| Some(self.escrow(&order)?.0)),
-            )
+            .chain(sides(&self.orders).filter_map(|order| Some(self.escrow(&order)?.0)))
             .collect()
     }
 
-    /// The changes to what the DEX owes in `token`: internal balances and the escrow of the orders
-    /// the step wrote, zero on a side where an order holds none of it.
-    pub(super) fn owed(&self, token: Address) -> impl Iterator<Item = Change<U256>> + '_ {
-        let internal = self
-            .internal
-            .iter()
-            .filter(move |((_, t), _)| *t == token)
-            .map(|(_, balance)| Change {
-                before: U256::from(balance.before),
-                after: U256::from(balance.after),
-            });
-        let escrow = move |order: &Option<Order>| {
-            order
-                .as_ref()
-                .and_then(|order| self.escrow(order))
-                .filter(|(t, _)| *t == token)
-                .map_or(U256::ZERO, |(_, amount)| amount)
-        };
-        internal.chain(self.orders.values().map(move |order| Change {
-            before: escrow(&order.before),
-            after: escrow(&order.after),
-        }))
-    }
-
-    /// Whether a written order lies, before or after the step, in a book that holds no pair.
-    pub(super) fn unattributed(&self) -> bool {
-        self.orders
-            .values()
-            .flat_map(|c| [c.before, c.after])
-            .flatten()
-            .any(|order| self.escrow(&order).is_none())
+    /// What the DEX owes in `token` before and after the step, over the internal balances and the
+    /// escrow of the orders it wrote. `None` when a written order lies in a book with no pair, so
+    /// nobody can tell the token it escrows.
+    pub(super) fn owed(&self, token: Address) -> Option<Change<U512>> {
+        let mut owed = Change::<U512>::default();
+        for (_, balance) in self.internal.iter().filter(|((_, t), _)| *t == token) {
+            owed.before += U512::from(balance.before);
+            owed.after += U512::from(balance.after);
+        }
+        for change in self.orders.values() {
+            for (side, order) in [
+                (&mut owed.before, change.before),
+                (&mut owed.after, change.after),
+            ] {
+                if let Some(order) = order {
+                    let (escrowed, amount) = self.escrow(&order)?;
+                    if escrowed == token {
+                        *side += U512::from(amount);
+                    }
+                }
+            }
+        }
+        Some(owed)
     }
 
     /// The token `order` escrows and how much of it, `None` when its book holds no pair.
     fn escrow(&self, order: &Order) -> Option<(Address, U256)> {
-        let book = self.books.get(&order.book_key)?;
-        if book.base.is_zero() {
-            return None;
-        }
+        let book = self
+            .books
+            .get(&order.book_key)
+            .filter(|book| !book.base.is_zero())?;
         Some(if order.is_bid {
             (book.quote, Escrow::bid(order.remaining, order.tick))
         } else {
@@ -322,11 +294,7 @@ impl Book {
             .bitmap
             .iter()
             .filter(|((side, _), _)| *side == is_bid)
-            .flat_map(|(&(_, word), bits)| {
-                (0..256)
-                    .filter(|&bit| bits.bit(bit))
-                    .map(move |bit| (word << 8) | bit as i16)
-            });
+            .flat_map(|(&(_, word), &bits)| ticks(word, bits));
         if is_bid { marked.max() } else { marked.min() }
     }
 }
@@ -375,23 +343,24 @@ impl<R: Reader> StorageOps for Words<'_, R> {
 
     fn load(&self, slot: U256) -> StorageResult<U256> {
         let address = STABLECOIN_DEX_ADDRESS;
-        if let Some(word) = self.undo.and_then(|diff| diff.word(address, slot)) {
-            return Ok(word.before);
-        }
-        self.reader
-            .sload(address, slot)
-            .ok_or_else(|| DatabaseError::new(Unanswered(slot), false).into())
+        self.undo
+            .and_then(|diff| diff.word_before(address, slot))
+            .or_else(|| self.reader.sload(address, slot))
+            .ok_or_else(|| {
+                let lacks = io::Error::other(format!("the state lacks slot {slot:#x}"));
+                DatabaseError::new(lacks, false).into()
+            })
     }
 }
 
-/// A slot the state lacks.
-#[derive(Debug)]
-struct Unanswered(U256);
-
-impl fmt::Display for Unanswered {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the state lacks slot {:#x}", self.0)
-    }
+/// The orders of `orders` on either side of the step.
+fn sides(orders: &BTreeMap<u128, Change<Option<Order>>>) -> impl Iterator<Item = Order> + '_ {
+    orders.values().flat_map(|c| [c.before, c.after]).flatten()
 }
 
-impl std::error::Error for Unanswered {}
+/// The ticks whose bits `bits`, bitmap word `word`, sets.
+fn ticks(word: i16, bits: U256) -> impl Iterator<Item = i16> {
+    (0..256)
+        .filter(move |&bit| bits.bit(bit))
+        .map(move |bit| (word << 8) | bit as i16)
+}

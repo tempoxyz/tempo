@@ -9,11 +9,13 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-TIP20-SUPPLY-CAP` |  |  |  |  |  | A token's total supply never exceeds its supply cap. |
 | `TEMPO-TIP20-ROLE-AUTHZ` |  |  |  |  |  | Only an account holding a token's role calls the token directly for what the role gates: mint, pause, unpause, burnBlocked and burnAt. |
 | `TEMPO-FEE-CUSTODY` |  |  |  |  | TEMPO-FEE5, TEMPO-AMM13 | The fee manager's holdings of each token never fall by more than what it owes in it (its pools' reserves and the fees it collected), so they keep covering what it owes. |
+| `TEMPO-AMM-POOL-PAIR` |  |  |  |  |  | Every pool a step writes is of a pair of the chain's tokens. |
 | `TEMPO-AMM-POOL-SHAPE` |  |  |  |  | TEMPO-AMM15, TEMPO-AMM30 | A pool is uninitialized (no LP supply or reserves) or has at least the locked minimum LP supply. |
 | `TEMPO-AMM-LP-SUPPLY` |  |  |  |  | TEMPO-AMM14, TEMPO-AMM28 | The LP supply moves by exactly what the LP balances move, plus the locked minimum when a pool is initialized. |
 | `TEMPO-AMM-POOL-FLOW` |  |  |  |  | TEMPO-AMM1, TEMPO-AMM2, TEMPO-AMM4, TEMPO-AMM5, TEMPO-AMM6, TEMPO-AMM9, TEMPO-AMM10, TEMPO-AMM11, TEMPO-AMM18, TEMPO-AMM19, TEMPO-AMM22, TEMPO-AMM23, TEMPO-AMM25, TEMPO-AMM26, TEMPO-FEE6 | A pool's reserves and LP supply move exactly as its `Mint`, `Burn` and `RebalanceSwap` events say, in order and at the AMM's rates, and then by at most one fee swap at `M`. |
-| `TEMPO-AMM-LP-BALANCE` |  |  |  |  | TEMPO-AMM3, TEMPO-AMM7 | Each LP balance of a pool moves by exactly the liquidity its `Mint`s gave and its `Burn`s took. |
-| `TEMPO-FEE-DISTRIBUTE` |  |  |  |  | TEMPO-FEE3, TEMPO-AMM31 | Distributing a validator's collected fees in a token pays them in full and zeroes them, and nothing else lowers them. |
+| `TEMPO-AMM-LP-BALANCE` |  |  |  |  | TEMPO-AMM3, TEMPO-AMM7 | Each LP balance of a pool moves by exactly the liquidity its `Mint`s gave and its `Burn`s took, in order, and never burns more than it holds. |
+| `TEMPO-FEE-DISTRIBUTE` |  |  |  |  | TEMPO-FEE3 | Distributing a validator's collected fees in a token pays them in full and zeroes them, and nothing else lowers them. |
+| `TEMPO-FEE-SETTLE` |  |  |  |  | TEMPO-AMM31 | A transaction's fee swaps run only through its route, direct or through one intermediate, and add exactly what they pay out (or the fee itself in the validator's token) to the beneficiary's collected fees, which nothing else raises. |
 | `TEMPO-FEE-TOKEN-SET` |  |  |  |  | TEMPO-FEE1, TEMPO-FEE2 | A user's or validator's fee token changes only through its `UserTokenSet` or `ValidatorTokenSet` event, to the token that event names. |
 | `TEMPO-FEE-TRANSIENT` |  |  |  |  | TEMPO-FEE13, TEMPO-FEE14 | No step writes the fee manager's transient fee swap reservations or two-hop intermediate to persistent storage. |
 | `TEMPO-AMM-BURN-PRO-RATA` |  |  |  |  |  | A burn pays `liquidity * reserve / totalSupply` of each token, rounded down. |
