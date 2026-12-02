@@ -127,21 +127,25 @@ impl<T> Slot<T> {
 }
 
 impl<T> StorageOps for Slot<T> {
+    #[inline]
     fn load(&self, slot: U256) -> Result<U256> {
         let storage = StorageCtx;
         storage.sload(self.address, slot)
     }
 
+    #[inline]
     fn store(&mut self, slot: U256, value: U256) -> Result<()> {
         let mut storage = StorageCtx;
         storage.sstore(self.address, slot, value)
     }
 
+    #[inline]
     fn sinc(&mut self, slot: U256, delta: U256) -> Result<()> {
         let mut storage = StorageCtx;
         storage.sinc(self.address, slot, delta)
     }
 
+    #[inline]
     fn sdec(&mut self, slot: U256, delta: U256) -> Result<()> {
         let mut storage = StorageCtx;
         storage.sdec(self.address, slot, delta)
@@ -170,11 +174,13 @@ struct TransientOps {
 }
 
 impl StorageOps for TransientOps {
+    #[inline]
     fn load(&self, slot: U256) -> Result<U256> {
         let storage = StorageCtx;
         storage.tload(self.address, slot)
     }
 
+    #[inline]
     fn store(&mut self, slot: U256, value: U256) -> Result<()> {
         let mut storage = StorageCtx;
         storage.tstore(self.address, slot, value)
@@ -183,6 +189,7 @@ impl StorageOps for TransientOps {
 
 impl<T: Storable> Slot<T> {
     /// Returns a transient storage operations wrapper for this slot's address.
+    #[inline]
     fn transient(&self) -> TransientOps {
         TransientOps {
             address: self.address,

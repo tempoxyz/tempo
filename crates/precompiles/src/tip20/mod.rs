@@ -33,8 +33,8 @@ use crate::{
     zone_factory::{ZoneFactory, portal_address},
 };
 use alloy::{
-    primitives::{Address, B256, U256, uint},
-    sol_types::{SolCall, SolValue},
+    primitives::{Address, B256, LogData, U256, uint},
+    sol_types::{SolCall, SolEvent, SolValue},
 };
 use keccak_const::Keccak256;
 use tempo_chainspec::hardfork::TempoHardfork;
@@ -166,6 +166,7 @@ impl TIP20Token {
     }
 
     /// Returns the token decimals (always 6 for TIP-20).
+    #[inline]
     pub fn decimals(&self) -> Result<u8> {
         Ok(TIP20_DECIMALS)
     }
@@ -183,6 +184,7 @@ impl TIP20Token {
     }
 
     /// Returns the current total supply.
+    #[inline]
     pub fn total_supply(&self) -> Result<U256> {
         self.total_supply.read()
     }
@@ -198,11 +200,13 @@ impl TIP20Token {
     }
 
     /// Returns the maximum mintable supply.
+    #[inline]
     pub fn supply_cap(&self) -> Result<U256> {
         self.supply_cap.read()
     }
 
     /// Returns whether the token is currently paused.
+    #[inline]
     pub fn paused(&self) -> Result<bool> {
         self.paused.read()
     }
@@ -267,13 +271,18 @@ impl TIP20Token {
     }
 
     /// Returns the token balance of `account`.
+    #[inline]
     pub fn balance_of(&self, call: ITIP20::balanceOfCall) -> Result<U256> {
-        self.balances[call.account].read()
+        self.balances.entry(&call.account).read()
     }
 
     /// Returns the remaining allowance that `spender` can transfer on behalf of `owner`.
+    #[inline]
     pub fn allowance(&self, call: ITIP20::allowanceCall) -> Result<U256> {
-        self.allowances[call.owner][call.spender].read()
+        self.allowances
+            .entry(&call.owner)
+            .entry(&call.spender)
+            .read()
     }
 
     /// Updates the [`TIP403Registry`] transfer policy governing this token's transfers.
@@ -533,7 +542,7 @@ impl TIP20Token {
         };
 
         self._mint(&to, total_supply, call.amount)?;
-        self.emit_event(TIP20Event::mint(call.to, call.amount))?;
+        self.emit_event(mint_log(call.to, call.amount))?;
         if let Some(hop) = to.build_virtual_transfer_event(call.amount) {
             self.emit_event(hop)?;
         }
@@ -554,13 +563,13 @@ impl TIP20Token {
         };
 
         self._mint(&to, total_supply, call.amount)?;
-        self.emit_event(TIP20Event::transfer_with_memo(
+        self.emit_event(transfer_with_memo_log(
             Address::ZERO,
             call.to,
             call.amount,
             call.memo,
         ))?;
-        self.emit_event(TIP20Event::mint(call.to, call.amount))?;
+        self.emit_event(mint_log(call.to, call.amount))?;
         if let Some(hop) = to.build_virtual_transfer_event(call.amount) {
             self.emit_event(hop)?;
         }
@@ -594,7 +603,7 @@ impl TIP20Token {
     /// - `InsufficientBalance` — caller balance lower than burn amount
     pub fn burn(&mut self, msg_sender: Address, call: ITIP20::burnCall) -> Result<()> {
         self._burn(msg_sender, call.amount)?;
-        self.emit_event(TIP20Event::burn(msg_sender, call.amount))
+        self.emit_event(burn_log(msg_sender, call.amount))
     }
 
     /// Like [`Self::burn`], but attaches a 32-byte memo.
@@ -605,13 +614,13 @@ impl TIP20Token {
     ) -> Result<()> {
         self._burn(msg_sender, call.amount)?;
 
-        self.emit_event(TIP20Event::transfer_with_memo(
+        self.emit_event(transfer_with_memo_log(
             msg_sender,
             Address::ZERO,
             call.amount,
             call.memo,
         ))?;
-        self.emit_event(TIP20Event::burn(msg_sender, call.amount))
+        self.emit_event(burn_log(msg_sender, call.amount))
     }
 
     /// Burns tokens from addresses blocked by [`TIP403Registry`] policy. Where `owner` refers to
@@ -746,18 +755,19 @@ impl TIP20Token {
     /// # Errors
     /// - `SpendingLimitExceeded` — new allowance exceeds access key spending limit
     pub fn approve(&mut self, msg_sender: Address, call: ITIP20::approveCall) -> Result<bool> {
+        let mut allowance_slot = self.allowances.entry(&msg_sender).entry(&call.spender);
         // Check and update spending limits for access keys
         AccountKeychain::new().authorize_approve(
             msg_sender,
             self.address,
-            self.get_allowance(msg_sender, call.spender)?,
+            allowance_slot.read()?,
             call.amount,
         )?;
 
         // Set the new allowance
-        self.set_allowance(msg_sender, call.spender, call.amount)?;
+        allowance_slot.write(call.amount)?;
 
-        self.emit_event(TIP20Event::approval(msg_sender, call.spender, call.amount))?;
+        self.emit_event(approval_log(msg_sender, call.spender, call.amount))?;
 
         Ok(true)
     }
@@ -766,7 +776,7 @@ impl TIP20Token {
 
     /// Returns the current nonce for an address (EIP-2612)
     pub fn nonces(&self, call: ITIP20::noncesCall) -> Result<U256> {
-        self.permit_nonces[call.owner].read()
+        self.permit_nonces.entry(&call.owner).read()
     }
 
     /// Returns the EIP-712 domain separator, computed dynamically from the token name and chain ID.
@@ -804,7 +814,8 @@ impl TIP20Token {
         }
 
         // 2. Construct EIP-712 struct hash
-        let nonce = self.permit_nonces[call.owner].read()?;
+        let mut nonce_slot = self.permit_nonces.entry(&call.owner);
+        let nonce = nonce_slot.read()?;
         let struct_hash = self.storage.keccak256(
             &(
                 PERMIT_TYPEHASH,
@@ -844,7 +855,7 @@ impl TIP20Token {
         }
 
         // 5. Increment nonce
-        self.permit_nonces[call.owner].write(
+        nonce_slot.write(
             nonce
                 .checked_add(U256::ONE)
                 .ok_or(TempoPrecompileError::under_overflow())?,
@@ -854,7 +865,7 @@ impl TIP20Token {
         self.set_allowance(call.owner, call.spender, call.value)?;
 
         // 7. Emit Approval event
-        self.emit_event(TIP20Event::approval(call.owner, call.spender, call.value))
+        self.emit_event(approval_log(call.owner, call.spender, call.value))
     }
 
     /// Transfers `amount` tokens from the caller to `to`. Enforces compliance via the
@@ -930,7 +941,7 @@ impl TIP20Token {
         };
 
         self._transfer(call.from, &to, call.amount)?;
-        self.emit_event(TIP20Event::transfer_with_memo(
+        self.emit_event(transfer_with_memo_log(
             call.from,
             call.to,
             call.amount,
@@ -1028,7 +1039,8 @@ impl TIP20Token {
 
     /// Debits `spender`'s allowance on `owner`. No-op when unlimited.
     fn consume_allowance(&mut self, owner: Address, spender: Address, amount: U256) -> Result<()> {
-        let allowed = self.get_allowance(owner, spender)?;
+        let mut allowance_slot = self.allowances.entry(&owner).entry(&spender);
+        let allowed = allowance_slot.read()?;
         if amount > allowed {
             return Err(TIP20Error::insufficient_allowance().into());
         }
@@ -1037,7 +1049,7 @@ impl TIP20Token {
             let new_allowance = allowed
                 .checked_sub(amount)
                 .ok_or(TIP20Error::insufficient_allowance())?;
-            self.set_allowance(owner, spender, new_allowance)?;
+            allowance_slot.write(new_allowance)?;
         }
         Ok(())
     }
@@ -1054,7 +1066,7 @@ impl TIP20Token {
         };
 
         self._transfer(msg_sender, &to, call.amount)?;
-        self.emit_event(TIP20Event::transfer_with_memo(
+        self.emit_event(transfer_with_memo_log(
             msg_sender,
             call.to,
             call.amount,
@@ -1185,16 +1197,19 @@ impl TIP20Token {
         })
     }
 
+    #[inline]
     fn get_balance(&self, account: Address) -> Result<U256> {
-        self.balances[account].read()
+        self.balances.entry(&account).read()
     }
 
+    #[inline]
     fn set_balance(&mut self, account: Address, amount: U256) -> Result<()> {
-        self.balances[account].write(amount)
+        self.balances.entry(&account).write(amount)
     }
 
+    #[inline]
     pub fn increment_balance(&mut self, account: Address, amount: U256) -> Result<()> {
-        self.balances[account].sinc(amount).map_err(|err| {
+        self.balances.entry(&account).sinc(amount).map_err(|err| {
             if err == TempoPrecompileError::under_overflow() {
                 TIP20Error::supply_cap_exceeded().into()
             } else {
@@ -1203,8 +1218,10 @@ impl TIP20Token {
         })
     }
 
+    #[inline]
     pub fn decrement_balance(&mut self, account: Address, amount: U256) -> Result<()> {
-        self.balances[account]
+        self.balances
+            .entry(&account)
             .sdec(amount)
             .map_err(|err| match err {
                 TempoPrecompileError::StorageDeltaUnderflow(current) => {
@@ -1214,18 +1231,15 @@ impl TIP20Token {
             })
     }
 
-    fn get_allowance(&self, owner: Address, spender: Address) -> Result<U256> {
-        self.allowances[owner][spender].read()
-    }
-
     fn set_allowance(&mut self, owner: Address, spender: Address, amount: U256) -> Result<()> {
-        self.allowances[owner][spender].write(amount)
+        self.allowances.entry(&owner).entry(&spender).write(amount)
     }
 
     fn set_total_supply(&mut self, amount: U256) -> Result<()> {
         self.total_supply.write(amount)
     }
 
+    #[inline]
     pub fn check_not_paused(&self) -> Result<()> {
         if self.paused()? {
             return Err(TIP20Error::contract_paused().into());
@@ -1318,15 +1332,7 @@ impl TIP20Token {
     /// [TIP-1015]: <https://docs.tempo.xyz/protocol/tips/tip-1015>
     pub fn is_transfer_authorized(&self, from: Address, to: Address) -> Result<bool> {
         let policy_id = self.transfer_policy_id()?;
-        let registry = TIP403Registry::new();
-
-        // (spec: +T2) short-circuit and skip recipient check if sender fails
-        let sender_auth = registry.is_authorized_as(policy_id, from, AuthRole::sender())?;
-        if self.storage.spec().is_t2() && !sender_auth {
-            return Ok(false);
-        }
-        let recipient_auth = registry.is_authorized_as(policy_id, to, AuthRole::recipient())?;
-        Ok(sender_auth && recipient_auth)
+        TIP403Registry::new().is_transfer_authorized(policy_id, from, to)
     }
 
     /// Ensures the transfer is authorized by the token's [`TIP403Registry`] policy.
@@ -1379,6 +1385,7 @@ impl TIP20Token {
     ///
     /// # Errors
     /// - `SpendingLimitExceeded` — access key spending limit exceeded
+    #[inline]
     pub fn check_and_update_spending_limit(&mut self, from: Address, amount: U256) -> Result<()> {
         AccountKeychain::new().authorize_transfer(from, self.address, amount)
     }
@@ -1461,7 +1468,7 @@ impl TIP20Token {
         let guard = Recipient::direct(RECEIVE_POLICY_GUARD_ADDRESS);
         let kind = if let Some(total_supply) = mint_total_supply {
             self._mint(&guard, total_supply, amount)?;
-            self.emit_event(TIP20Event::mint(guard.target, amount))?;
+            self.emit_event(mint_log(guard.target, amount))?;
             InboundKind::MINT
         } else {
             self._transfer(originator, &guard, amount)?;
@@ -1561,11 +1568,7 @@ impl TIP20Token {
         refund: U256,
         actual_spending: U256,
     ) -> Result<()> {
-        self.emit_event(TIP20Event::transfer(
-            to,
-            TIP_FEE_MANAGER_ADDRESS,
-            actual_spending,
-        ))?;
+        self.emit_event(transfer_log(to, TIP_FEE_MANAGER_ADDRESS, actual_spending))?;
 
         // Exit early if there is no refund
         if refund.is_zero() {
@@ -1660,6 +1663,10 @@ impl Recipient {
         if StorageCtx.spec().is_t15() && ZoneDepositAddress::is_reserved(&addr) {
             return Err(TIP20Error::invalid_recipient().into());
         }
+        // `resolve_recipient` returns a non-virtual address unchanged at every fork.
+        if !addr.is_virtual() {
+            return Ok(Self::direct(addr));
+        }
         let effective = AddressRegistry::new().resolve_recipient(addr)?;
         Ok(if effective == addr {
             Self::direct(addr)
@@ -1718,16 +1725,67 @@ impl Recipient {
     ///
     /// For virtual recipients `to` is the virtual address (first hop); for regular
     /// recipients this is the only `Transfer` event needed.
-    pub(crate) fn build_transfer_event(&self, from: Address, amount: U256) -> TIP20Event {
-        TIP20Event::transfer(from, self.original_address(), amount)
+    pub(crate) fn build_transfer_event(&self, from: Address, amount: U256) -> LogData {
+        transfer_log(from, self.original_address(), amount)
     }
 
     /// Builds the forwarding `Transfer(virtual, master, amount)` event for virtual recipients.
     /// Returns `None` for non-virtual recipients.
-    pub(crate) fn build_virtual_transfer_event(&self, amount: U256) -> Option<TIP20Event> {
+    pub(crate) fn build_virtual_transfer_event(&self, amount: U256) -> Option<LogData> {
         self.virtual_addr
-            .map(|virtual_addr| TIP20Event::transfer(virtual_addr, self.target, amount))
+            .map(|virtual_addr| transfer_log(virtual_addr, self.target, amount))
     }
+}
+
+// The builders below produce the same logs as `TIP20Event::*(..).into_log_data()` without the
+// generic event enum and ABI encoder, which run on every transfer, mint and burn.
+
+fn transfer_log(from: Address, to: Address, amount: U256) -> LogData {
+    LogData::new_unchecked(
+        vec![
+            ITIP20::Transfer::SIGNATURE_HASH,
+            from.into_word(),
+            to.into_word(),
+        ],
+        amount.to_be_bytes::<32>().into(),
+    )
+}
+
+fn transfer_with_memo_log(from: Address, to: Address, amount: U256, memo: B256) -> LogData {
+    LogData::new_unchecked(
+        vec![
+            ITIP20::TransferWithMemo::SIGNATURE_HASH,
+            from.into_word(),
+            to.into_word(),
+            memo,
+        ],
+        amount.to_be_bytes::<32>().into(),
+    )
+}
+
+fn approval_log(owner: Address, spender: Address, amount: U256) -> LogData {
+    LogData::new_unchecked(
+        vec![
+            ITIP20::Approval::SIGNATURE_HASH,
+            owner.into_word(),
+            spender.into_word(),
+        ],
+        amount.to_be_bytes::<32>().into(),
+    )
+}
+
+fn mint_log(to: Address, amount: U256) -> LogData {
+    LogData::new_unchecked(
+        vec![ITIP20::Mint::SIGNATURE_HASH, to.into_word()],
+        amount.to_be_bytes::<32>().into(),
+    )
+}
+
+fn burn_log(from: Address, amount: U256) -> LogData {
+    LogData::new_unchecked(
+        vec![ITIP20::Burn::SIGNATURE_HASH, from.into_word()],
+        amount.to_be_bytes::<32>().into(),
+    )
 }
 
 #[cfg(test)]
@@ -1739,7 +1797,7 @@ mod recipient_tests {
         storage::hashmap::HashMapStorageProvider,
         test_util::{VIRTUAL_MASTER, register_virtual_master, with_storage},
     };
-    use alloy::primitives::{Address, U256};
+    use alloy::primitives::{Address, IntoLogData, U256};
     use tempo_chainspec::hardfork::TempoHardfork;
 
     #[test]
@@ -1868,17 +1926,21 @@ mod recipient_tests {
         };
 
         // transfer event uses virtual_addr when present, target otherwise
-        assert!(matches!(direct.build_transfer_event(from, amount),
-            TIP20Event::Transfer(ITIP20::Transfer { to, .. }) if to == target));
-        assert!(matches!(virt.build_transfer_event(from, amount),
-            TIP20Event::Transfer(ITIP20::Transfer { to, .. }) if to == vaddr));
+        assert_eq!(
+            direct.build_transfer_event(from, amount),
+            TIP20Event::transfer(from, target, amount).into_log_data()
+        );
+        assert_eq!(
+            virt.build_transfer_event(from, amount),
+            TIP20Event::transfer(from, vaddr, amount).into_log_data()
+        );
 
         // virtual transfer event: None for direct, Some(virtual→master) for virtual
         assert!(direct.build_virtual_transfer_event(amount).is_none());
-        let hop = virt.build_virtual_transfer_event(amount).unwrap();
-        assert!(matches!(hop,
-            TIP20Event::Transfer(ITIP20::Transfer { from, to, .. })
-            if from == vaddr && to == target));
+        assert_eq!(
+            virt.build_virtual_transfer_event(amount),
+            Some(TIP20Event::transfer(vaddr, target, amount).into_log_data())
+        );
     }
 }
 
@@ -4766,5 +4828,33 @@ pub(crate) mod tests {
             })?;
         }
         Ok(())
+    }
+
+    proptest! {
+        #[test]
+        fn log_builders_match_tip20_event(
+            a in any::<[u8; 20]>(),
+            b in any::<[u8; 20]>(),
+            amount in any::<[u8; 32]>(),
+            memo in any::<[u8; 32]>(),
+        ) {
+            let (a, b) = (Address::from(a), Address::from(b));
+            let (amount, memo) = (U256::from_be_bytes(amount), B256::from(memo));
+
+            prop_assert_eq!(
+                transfer_log(a, b, amount),
+                TIP20Event::transfer(a, b, amount).into_log_data()
+            );
+            prop_assert_eq!(
+                transfer_with_memo_log(a, b, amount, memo),
+                TIP20Event::transfer_with_memo(a, b, amount, memo).into_log_data()
+            );
+            prop_assert_eq!(
+                approval_log(a, b, amount),
+                TIP20Event::approval(a, b, amount).into_log_data()
+            );
+            prop_assert_eq!(mint_log(a, amount), TIP20Event::mint(a, amount).into_log_data());
+            prop_assert_eq!(burn_log(a, amount), TIP20Event::burn(a, amount).into_log_data());
+        }
     }
 }

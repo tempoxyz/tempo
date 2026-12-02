@@ -106,6 +106,17 @@ pub trait PrecompileStorageProvider {
         f: &mut dyn FnMut(&AccountInfo),
     ) -> Result<()>;
 
+    /// Returns whether the account at `address` has non-empty bytecode, charging normal
+    /// account-access gas.
+    #[inline]
+    fn has_code(&mut self, address: Address) -> Result<bool> {
+        let mut has_code = false;
+        self.with_account_info(address, &mut |info| {
+            has_code = !info.is_empty_code_hash();
+        })?;
+        Ok(has_code)
+    }
+
     /// Reads the warm transaction caller without a second account-access charge.
     /// Normal transaction setup has already loaded this caller. Production rejects a cold
     /// account; this is not a generic cache-only read, and callers must have checked that
@@ -369,9 +380,9 @@ pub trait ContractStorage {
     fn storage_mut(&mut self) -> &mut StorageCtx;
 
     /// Returns true if the contract has been initialized (has bytecode deployed).
+    #[inline]
     fn is_initialized(&self) -> Result<bool> {
-        self.storage()
-            .with_account_info(self.address(), |info| Ok(!info.is_empty_code_hash()))
+        self.storage().has_code(self.address())
     }
 }
 
