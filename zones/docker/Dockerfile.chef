@@ -36,7 +36,7 @@ ARG CACHE_FAMILY=node
 ARG RUST_PROFILE=profiling
 ARG RUST_FEATURES="jemalloc"
 ARG EXTRA_RUSTFLAGS=""
-# CPU flags for the shipped binaries, such as x86-64-v4 for the node family; the prover family
+# CPU flags for the shipped binaries, such as x86-64-v3 for the node family; the prover family
 # leaves them empty. Set CARGO_TARGET with them, so build scripts and proc-macros, which run on
 # the build host, are compiled without them.
 ARG CPU_RUSTFLAGS=""

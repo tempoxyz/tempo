@@ -71,7 +71,7 @@ struct Args {
 }
 
 fn main() -> Result<()> {
-    // Before the tokio runtime starts, so no x86-64-v4 code runs on an unsupported CPU.
+    // Before the tokio runtime starts, so no x86-64-v3 code runs on an unsupported CPU.
     tempo::ensure_cpu_features();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -61,10 +61,10 @@ jobs:
         env:
           BINARY: ${{ matrix.binary }}
           PROFILE: ${{ inputs.profile || 'dev' }}
-          # Same CPU flags as the release binaries and images (requires AVX-512 hosts); the zone
+          # Same CPU flags as the release binaries and images (x86-64-v3); the zone
           # prover binaries keep the baseline. The explicit --target keeps them off build scripts
           # and proc-macros.
-          RUSTFLAGS: ${{ !startsWith(matrix.binary, 'tempo-zone-prover') && matrix.binary != 'tempo-vsock-proxy' && '-C target-cpu=x86-64-v4 -C target-feature=+aes,+pclmulqdq,+adx' || '' }}
+          RUSTFLAGS: ${{ !startsWith(matrix.binary, 'tempo-zone-prover') && matrix.binary != 'tempo-vsock-proxy' && '-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+adx' || '' }}
         run: cargo build --locked --bin "$BINARY" --profile "$PROFILE" --target x86_64-unknown-linux-gnu
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         id: binary_upload

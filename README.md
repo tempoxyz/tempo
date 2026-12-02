@@ -91,7 +91,7 @@ We provide three different installation paths: installing a pre-built binary, bu
 - [Build from Source](https://tempo.com/developers/docs/guide/node/installation#build-from-source)
 - [Docker](https://tempo.com/developers/docs/guide/node/installation#docker)
 
-The x86_64 Linux binaries and Docker images require a CPU with AVX-512 (x86-64-v4) plus AES-NI, PCLMULQDQ and ADX, such as AMD Zen 4 or newer or Intel Xeon Skylake-SP or newer. On other x86_64 CPUs, build from source.
+The x86_64 Linux binaries and Docker images require an x86-64-v3 CPU (AVX2, BMI2, FMA) with AES-NI, PCLMULQDQ and ADX, such as AMD Zen or newer or Intel Broadwell or newer. On other x86_64 CPUs, build from source.
 
 See the [Tempo documentation](https://tempo.com/developers/docs/guide/node) for instructions on how to install and run Tempo.
 

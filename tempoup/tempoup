@@ -393,18 +393,18 @@ detect_arch() {
     esac
 }
 
-# The x86_64 Linux release binaries are built for x86-64-v4 with AES-NI, PCLMULQDQ and ADX, and
-# crash with an illegal instruction on CPUs without them (such as AMD Zen 3 and Intel client CPUs).
+# The x86_64 Linux release binaries are built for x86-64-v3 with AES-NI, PCLMULQDQ and ADX, and
+# crash with an illegal instruction on CPUs without them (such as Intel before Broadwell or Atom).
 check_x86_64_linux_cpu() {
     local flags
     flags="$(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null)" || return 0
     local missing=()
     local feature
-    for feature in avx512f avx512bw avx512cd avx512dq avx512vl aes pclmulqdq adx; do
+    for feature in avx avx2 bmi1 bmi2 fma f16c movbe abm aes pclmulqdq adx; do
         [[ " $flags " == *" $feature "* ]] || missing+=("$feature")
     done
     if [[ ${#missing[@]} -gt 0 ]]; then
-        error "This CPU lacks ${missing[*]}, which the x86_64 Linux release binaries require (x86-64-v4 with AES-NI, PCLMULQDQ and ADX). Build tempo from source instead: https://github.com/tempoxyz/tempo"
+        error "This CPU lacks ${missing[*]}, which the x86_64 Linux release binaries require (x86-64-v3 with AES-NI, PCLMULQDQ and ADX). Build tempo from source instead: https://github.com/tempoxyz/tempo"
     fi
 }
 
@@ -586,7 +586,7 @@ main() {
     PLATFORM=$(detect_platform)
     ARCH=$(detect_arch)
     TARGET=$(detect_target "$PLATFORM" "$ARCH")
-    # Only the latest release is known to need x86-64-v4; an explicit -i can install an older one.
+    # Only the latest release is known to need x86-64-v3; an explicit -i can install an older one.
     if [[ "$TARGET" == "x86_64-unknown-linux-gnu" && -z "$VERSION" ]]; then
         check_x86_64_linux_cpu
     fi

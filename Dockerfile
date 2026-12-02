@@ -8,11 +8,11 @@ ARG RUST_FEATURES="asm-keccak,jemalloc,otlp"
 ARG VERGEN_GIT_SHA
 ARG VERGEN_GIT_SHA_SHORT
 ARG EXTRA_RUSTFLAGS=""
-# Applied to linux/amd64 builds only, and requires AVX-512 hosts. x86-64-v4 enables faster keccak
-# and other vectorized paths; it lacks AES-NI, PCLMULQDQ and ADX, which rocksdb's crc32c needs.
+# Applied to linux/amd64 builds only. x86-64-v3 (AVX2, BMI2) with ADX runs on Intel Broadwell, AMD
+# Zen and newer. The target lacks AES-NI, PCLMULQDQ and ADX, which rocksdb's crc32c needs.
 # Cargo runs with an explicit --target so these flags reach only the shipped binaries, not build
 # scripts or proc-macros, which run on the build host.
-ARG AMD64_RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+aes,+pclmulqdq,+adx"
+ARG AMD64_RUSTFLAGS="-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+adx"
 
 # .cargo/config.toml makes smolgen idempotent by default; images keep the real build timestamp.
 ENV VERGEN_IDEMPOTENT=0

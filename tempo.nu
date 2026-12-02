@@ -93,14 +93,14 @@ def validate-mode [mode: string] {
     }
 }
 
-# Whether this Linux host has the x86-64-v4 features the release binaries need.
+# Whether this Linux host has the x86-64-v4 (AVX-512) features the benchmark builds use.
 def host-supports-x86-64-v4 [] {
     let flags = (try { open /proc/cpuinfo | lines | where { |l| $l starts-with "flags" } | first | split row ":" | last | split row " " } catch { [] })
     ["avx512f" "avx512bw" "avx512cd" "avx512dq" "avx512vl" "aes" "pclmulqdq" "adx"] | all { |f| $f in $flags }
 }
 
-# Base RUSTFLAGS for benchmark builds. x86_64 builds use the release binaries' CPU flags, so
-# benchmarks measure what ships; other hosts build for their native CPU.
+# Base RUSTFLAGS for benchmark builds: x86-64-v4 (AVX-512) on x86_64 hosts that have it, for faster
+# keccak, and the native CPU elsewhere. The release binaries use x86-64-v3, which runs without AVX-512.
 def bench-rustflags [] {
     let cpu = if $nu.os-info.arch == "x86_64" and (host-supports-x86-64-v4) {
         "-C target-cpu=x86-64-v4 -C target-feature=+aes,+pclmulqdq,+adx"

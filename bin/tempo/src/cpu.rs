@@ -1,7 +1,7 @@
 //! Startup check for the x86 CPU features this binary was compiled for.
 
 /// Exits with an error that names the missing features when the host CPU lacks an x86 feature this
-/// binary was compiled for, such as AVX-512 in an `x86-64-v4` build, instead of crashing later
+/// binary was compiled for, such as AVX2 in an `x86-64-v3` build, instead of crashing later
 /// with an illegal instruction.
 ///
 /// `is_x86_feature_detected!` can't be used: it returns `true` at compile time for features
@@ -169,7 +169,7 @@ mod x86_64 {
             .join(", ");
         eprintln!(
             "error: this binary was built for x86 CPU features this CPU lacks: {missing}. \
-             The x86_64 Linux release binaries and images require x86-64-v4 (AVX-512) with \
+             The x86_64 Linux release binaries and images require x86-64-v3 (AVX2) with \
              AES-NI, PCLMULQDQ and ADX. Build from source for this CPU instead."
         );
         std::process::exit(1);
