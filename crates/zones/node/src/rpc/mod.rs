@@ -1783,6 +1783,13 @@ where
 
             let scope =
                 zone_rpc::filter::scope_log_filter(&mut filter, &caller, &self.zone_tokens())?;
+            // Checked up front, like `eth_getLogs`, so a reader without access is refused rather
+            // than subscribed to logs it can never receive.
+            if !read_access::can_read_logs(&provider, caller, scope).map_err(eyre_internal)? {
+                return Err(JsonRpcError::invalid_params(
+                    "no read access to the filtered logs",
+                ));
+            }
 
             let stream = provider
                 .canonical_state_stream()
@@ -1820,20 +1827,16 @@ where
                     }
                     // Rechecked per update; a revoked reader's subscription fails, which closes
                     // the session, at the first logs it may no longer read.
-                    if !all_logs.is_empty()
-                        && !read_access::can_read_logs(api.provider(), caller, scope)
-                            .unwrap_or_else(|error| {
-                                tracing::error!(
-                                    target: "rpc",
-                                    %error,
-                                    "Failed to check subscription log read access"
-                                );
-                                false
-                            })
-                    {
-                        return futures::stream::iter(vec![Err(JsonRpcError::internal(
-                            "log read access revoked",
-                        ))]);
+                    if !all_logs.is_empty() {
+                        let denied = match read_access::can_read_logs(api.provider(), caller, scope)
+                        {
+                            Ok(true) => None,
+                            Ok(false) => Some(JsonRpcError::internal("log read access revoked")),
+                            Err(error) => Some(eyre_internal(error)),
+                        };
+                        if let Some(error) = denied {
+                            return futures::stream::iter(vec![Err(error)]);
+                        }
                     }
                     futures::stream::iter(all_logs.into_iter().map(Ok).collect::<Vec<_>>())
                 });
