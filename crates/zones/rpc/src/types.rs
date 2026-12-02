@@ -361,15 +361,10 @@ pub struct SequencerProgress {
     pub locally_applied_leadership_epoch: Option<U64>,
     /// Observed transitions whose activation boundary is still ahead of local consumption.
     pub pending_transitions: U64,
-    /// Finalized Tempo block of the latest applied Portal pause observation, the block
-    /// [`Self::portal_paused`] is read at. It advances while Tempo L1 finalizes, independently of
-    /// zone block production, and stops while Portal state reads fail, so a stalled value means the
-    /// pause gate's view of L1 is not progressing. `None` until the first observation, or when no
-    /// Portal is configured.
+    /// Finalized Tempo block of the latest Portal pause observation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finalized_tempo_block_number: Option<U64>,
-    /// Whether the Portal was paused at that observation, which gates zone block production. Absent
-    /// from nodes that predate the field, which read as not paused.
+    /// Whether the Portal was paused at that observation.
     #[serde(default)]
     pub portal_paused: bool,
 }

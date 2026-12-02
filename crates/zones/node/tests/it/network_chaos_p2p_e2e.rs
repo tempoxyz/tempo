@@ -1446,9 +1446,7 @@ async fn test_force_recovery_rpc_resumes_after_leader_crash() -> eyre::Result<()
     Ok(())
 }
 
-/// `zone_getSequencerInfo` reports finalized L1 progress and the Portal pause separately from zone
-/// progress: with the leader down, finalized L1 keeps advancing while the zone head is stalled, and
-/// a Portal pause is reported once it finalizes.
+/// `zone_getSequencerInfo` reports finalized L1 progress while the zone stalls, and Portal pause.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_sequencer_info_reports_l1_progress_and_portal_pause() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();

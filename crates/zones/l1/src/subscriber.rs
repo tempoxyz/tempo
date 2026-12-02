@@ -106,8 +106,7 @@ impl L1BlockTracker {
             .is_some_and(|(_, paused)| paused)
     }
 
-    /// Return the newest applied Portal pause observation: the finalized L1 block it was read at
-    /// and whether the Portal was paused there. `None` until the first observation.
+    /// Return the finalized L1 block and pause state of the newest Portal pause observation.
     pub fn latest_portal_pause_state(&self) -> Option<(NumHash, bool)> {
         self.state.read().portal_pause
     }

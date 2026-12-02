@@ -893,7 +893,6 @@ where
     let local_node = context
         .manifest
         .node_by_ed25519_public_key(&context.local_ed25519_public_key);
-    // One read, so the reported block and pause state come from the same observation.
     let portal_pause = context.l1_block_tracker.latest_portal_pause_state();
     Ok(SequencerInfoResponse {
         mode: "multi".to_owned(),
