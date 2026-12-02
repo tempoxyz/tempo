@@ -8,6 +8,7 @@ Publishes `tempo-hardfork`, `tempo-contracts`, `tempo-primitives`, `tempo-chains
 ./scripts/publish-crates.sh                # dry-run (default)
 ./scripts/publish-crates.sh --publish      # actually publish
 ./scripts/publish-crates.sh --semver-check # dry-run + check for breaking changes
+./scripts/publish-crates.sh --prepare DIR  # leave the verified, sanitized workspace in DIR (outside git)
 ```
 
 ## Architecture
@@ -113,4 +114,4 @@ Triggered on push to `main`. Uses `wevm/changelogs` to create/update a "Version 
 
 ### `publish.yml`
 
-Triggered when the RC PR (from `changelog-release/*` branch) is merged. Runs `publish-crates.sh --publish` to sanitize and publish crates to crates.io via the `CARGO_REGISTRY_TOKEN` secret. The sanitize pipeline is the only publisher — `wevm/changelogs` handles versioning only.
+Triggered when the RC PR (from `changelog-release/*` branch) is merged. The `verify` job runs `publish-crates.sh --prepare` and a `cargo-publish` dry run on the sanitized workspace, then uploads it as an artifact. The `publish` job, in the `crates-io` environment, uploads that workspace with `tempoxyz/gh-actions/actions/cargo-publish` (`verify: false`) using crates.io trusted publishing, building nothing. `wevm/changelogs` handles versioning only.

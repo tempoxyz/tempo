@@ -530,6 +530,22 @@ def main():
 
         text = '\n'.join(result)
 
+    elif action == "link_local":
+        # Add a local path next to the version of each listed sibling dep, so
+        # cargo (and tools that read cargo metadata) treat them as workspace
+        # crates. cargo strips the path when packaging, so the published
+        # manifest stays the same.
+        #
+        # Usage: sanitize_toml.py link_local <toml> name=path[,name=path...]
+        paths = dict(item.split('=', 1) for item in sys.argv[3].split(','))
+        names = '|'.join(re.escape(n) for n in paths)
+        text = re.sub(
+            rf'^({names})\s*=\s*\{{\s*(version\s*=)',
+            lambda m: f'{m.group(1)} = {{ path = "{paths[m.group(1)]}", {m.group(2)}',
+            text,
+            flags=re.MULTILINE,
+        )
+
     elif action == "gen_workspace":
         # Generate a temporary workspace Cargo.toml with workspace deps,
         # filtering out reth-* and internal path-only deps dynamically.

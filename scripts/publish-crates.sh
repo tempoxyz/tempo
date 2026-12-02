@@ -4,20 +4,26 @@
 # by stripping node-specific code and dependencies.
 #
 # Usage:
-#   ./scripts/publish-crates.sh              # dry-run (default)
-#   ./scripts/publish-crates.sh --publish    # actually publish
+#   ./scripts/publish-crates.sh                  # dry-run (default)
+#   ./scripts/publish-crates.sh --publish        # actually publish
+#   ./scripts/publish-crates.sh --prepare <dir>  # write the verified workspace to <dir>
+#
+# --prepare leaves the sanitized, compile-checked workspace in <dir> (new or
+# empty, outside any git repository) for CI to publish with cargo-publish.
 #
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DRY_RUN=true
 SEMVER_CHECK=false
+PREPARE_DIR=""
 
 case "${1:-}" in
     "")              DRY_RUN=true ;;
     --publish)       DRY_RUN=false ;;
     --semver-check)  SEMVER_CHECK=true ;;
-    *)               echo "Usage: $0 [--publish|--semver-check]" >&2; exit 1 ;;
+    --prepare)       PREPARE_DIR="${2:?Usage: $0 --prepare <dir>}" ;;
+    *)               echo "Usage: $0 [--publish|--semver-check|--prepare <dir>]" >&2; exit 1 ;;
 esac
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -107,8 +113,17 @@ EOF
 }
 
 # ── Create temp workspace ──────────────────────────────────────────────────────
-TMP_WORK_DIR=$(mktemp -d)
-trap 'rm -rf "$TMP_WORK_DIR"' EXIT
+if [ -n "$PREPARE_DIR" ]; then
+    mkdir -p "$PREPARE_DIR"
+    [ -z "$(ls -A "$PREPARE_DIR")" ] || err "$PREPARE_DIR is not empty"
+    # cargo package checks the enclosing git repository, where these files would be untracked.
+    git -C "$PREPARE_DIR" rev-parse --git-dir >/dev/null 2>&1 && \
+        err "$PREPARE_DIR is inside a git repository; pick a directory outside it"
+    TMP_WORK_DIR="$(cd "$PREPARE_DIR" && pwd)"
+else
+    TMP_WORK_DIR=$(mktemp -d)
+    trap 'rm -rf "$TMP_WORK_DIR"' EXIT
+fi
 
 log "Copying crates to temporary directory …"
 cp -R "$REPO_ROOT/crates/hardfork"   "$TMP_WORK_DIR/hardfork"
@@ -297,6 +312,31 @@ if ! cargo check --manifest-path "$TMP_WORK_DIR/Cargo.toml" --all-features 2>&1;
 fi
 
 log "Final build check passed ✓"
+
+# ── Prepare only: hand the workspace to cargo-publish ─────────────────────────
+# Replace the [patch.crates-io] overrides with path + version deps, so
+# cargo-publish orders the crates by their dependencies and cargo publishes
+# each against its siblings. cargo strips the paths when packaging.
+if [ -n "$PREPARE_DIR" ]; then
+    log "Linking sibling crates by path …"
+    LOCAL_PATHS="tempo-hardfork=../hardfork,tempo-contracts=../contracts,tempo-primitives=../primitives,tempo-chainspec=../chainspec,tempo-alloy=../alloy"
+    for crate_toml in "${CRATE_TOMLS[@]}"; do
+        python3 "$SANITIZE_PY" link_local "$crate_toml" "$LOCAL_PATHS"
+    done
+
+    cat > "$TMP_WORK_DIR/Cargo.toml" <<EOF
+[workspace]
+members = ["hardfork", "contracts", "primitives", "chainspec", "alloy"]
+resolver = "3"
+EOF
+
+    # The lockfile from the final check must still match, so publishing can use --locked.
+    cargo metadata --manifest-path "$TMP_WORK_DIR/Cargo.toml" --format-version 1 --locked >/dev/null || \
+        err "Cargo.lock no longer matches the path-linked workspace"
+    rm -rf "$TMP_WORK_DIR/target"
+    log "Prepared workspace in $TMP_WORK_DIR ✓"
+    exit 0
+fi
 
 # ── 9. Semver check (optional) ────────────────────────────────────────────────
 # Runs cargo-semver-checks against the last published version on crates.io.
