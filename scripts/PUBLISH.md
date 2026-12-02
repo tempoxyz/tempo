@@ -8,7 +8,7 @@ Publishes `tempo-hardfork`, `tempo-contracts`, `tempo-primitives`, `tempo-chains
 ./scripts/publish-crates.sh                # dry-run (default)
 ./scripts/publish-crates.sh --publish      # actually publish
 ./scripts/publish-crates.sh --semver-check # dry-run + check for breaking changes
-./scripts/publish-crates.sh --prepare DIR  # leave the verified, sanitized workspace in DIR (outside git)
+./scripts/publish-crates.sh --prepare DIR  # leave the verified, sanitized workspace in DIR (new or empty, outside git)
 ```
 
 ## Architecture
@@ -75,7 +75,7 @@ Strips reth/node-specific code from `.rs` files using two strategies:
 
 ### `sanitize_toml.py`
 
-Transforms `Cargo.toml` files. Uses depth-aware brace/bracket tracking for robust multi-line dependency and feature block handling. String-aware comment stripping to avoid corrupting lines with `#` in quoted values. Six actions:
+Transforms `Cargo.toml` files. Uses depth-aware brace/bracket tracking for robust multi-line dependency and feature block handling. String-aware comment stripping to avoid corrupting lines with `#` in quoted values. Seven actions:
 
 **`sanitize_base <toml> <version> [ws_toml]`** — Resolves inherited workspace package metadata to concrete values read from the workspace root `Cargo.toml`. Removes `[lints]` section and `publish.workspace = true`.
 
@@ -91,6 +91,8 @@ Transforms `Cargo.toml` files. Uses depth-aware brace/bracket tracking for robus
 **`resolve_deps <toml> <ws_toml>`** — Replaces `workspace = true` references with concrete versions parsed from the workspace root. Preserves `default-features = false` (from both workspace and local specs), `features`, `optional`, and `package` flags. Uses depth-aware multi-line collection. Fails immediately if a dep has no version (git-only or missing).
 
 **`gen_workspace <ws_toml> <out_toml> [crate1,crate2,...]`** — Generates a temporary workspace `Cargo.toml` for the compilation check step. Dynamically discovers internal path-only crates from the workspace root (no hardcoded list) and filters them out along with `reth-*` deps. Re-adds the specified publish crates as local path overrides and preserves workspace package metadata for inherited package fields.
+
+**`link_local <toml> name=path[,name=path...]`** — Adds `path = "<dir>"` to the listed sibling dependencies (`--prepare` only), on key lines in dependency tables only, so `cargo-publish` orders the crates by their dependencies. `cargo publish` strips the paths when packaging.
 
 **`get_version <ws_toml>`** — Prints the workspace package version to stdout. Used by `publish-crates.sh` to avoid duplicating version extraction logic.
 
@@ -115,3 +117,5 @@ Triggered on push to `main`. Uses `wevm/changelogs` to create/update a "Version 
 ### `publish.yml`
 
 Triggered when the RC PR (from `changelog-release/*` branch) is merged. The `verify` job runs `publish-crates.sh --prepare` and a `cargo-publish` dry run on the sanitized workspace, then uploads it as an artifact. The `publish` job, in the `crates-io` environment, uploads that workspace with `tempoxyz/gh-actions/actions/cargo-publish` (`verify: false`) using crates.io trusted publishing, building nothing. `wevm/changelogs` handles versioning only.
+
+The dry run leaves out crates whose version is already on crates.io (the publish job skips them too), so the crates that depend on them are built against the crates.io versions. The artifact is kept for 7 days: approve or re-run the `publish` job within that time, or re-run the whole workflow afterwards. The `publish` job waits 30 seconds between crates so each upload reaches the index before the next crate needs it; if a crate still fails, re-run the job, which skips the crates already published.
