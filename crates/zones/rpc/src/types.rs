@@ -130,20 +130,22 @@ impl std::fmt::Display for JsonRpcError {
 impl JsonRpcError {
     /// Serialized response exceeded the configured response limit (-32008).
     pub fn response_too_large(limit: usize) -> Self {
-        Self {
-            code: -32008,
-            message: "Response is too big".to_string(),
-            data: serde_json::value::to_raw_value(&format!("Exceeded max limit of {limit}")).ok(),
-        }
+        ErrorObjectOwned::owned(
+            -32008,
+            "Response is too big",
+            Some(format!("Exceeded max limit of {limit}")),
+        )
+        .into()
     }
 
     /// Serialized batch response exceeded the configured response limit (-32011).
     pub fn batch_response_too_large(limit: usize) -> Self {
-        Self {
-            code: -32011,
-            message: "The batch response was too large".to_string(),
-            data: serde_json::value::to_raw_value(&format!("Exceeded max limit of {limit}")).ok(),
-        }
+        ErrorObjectOwned::owned(
+            -32011,
+            "The batch response was too large",
+            Some(format!("Exceeded max limit of {limit}")),
+        )
+        .into()
     }
 
     /// Method not found (-32601).
