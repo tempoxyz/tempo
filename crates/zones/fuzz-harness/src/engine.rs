@@ -15,7 +15,7 @@ use tempo_contracts::{
     zones::{IZoneInbox, IZoneOutbox, tempo_state::TempoState},
 };
 use tempo_evm::TempoEvm;
-use tempo_fuzz_engine::{Chain, Engine, Rejection, chain_spec_on, genesis_cache};
+use tempo_fuzz_engine::{Area, Chain, Engine, Rejection, chain_spec_on, genesis_cache};
 use tempo_fuzz_types::{ChainSpecInput, ErrorClass, HarnessInputKind};
 use tempo_precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, STORAGE_CREDITS_ADDRESS,
@@ -75,8 +75,6 @@ impl Engine for Zone {
         .1;
     const INPUTS: &'static [HarnessInputKind] =
         &[HarnessInputKind::State, HarnessInputKind::Blockchain];
-    const FEE_AMM: Option<Address> = None;
-    const DEX: Option<Address> = None;
 
     fn chain(&self, input: &ChainSpecInput) -> Result<Chain<Self>, Rejection> {
         let (_, zone_id) = decode_zone_chain_id(input.chain_id)
@@ -92,6 +90,11 @@ impl Engine for Zone {
             evm_config: ZoneEvmConfig::new(Arc::clone(&spec), self.l1.clone(), portal),
             consensus: ZoneConsensus::new(spec),
         })
+    }
+
+    /// A zone runs no fee AMM or stablecoin DEX.
+    fn runs(area: Area) -> bool {
+        !matches!(area, Area::FeeAmm | Area::Dex)
     }
 
     fn genesis(&self) -> &Cache {
