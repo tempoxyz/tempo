@@ -18,9 +18,9 @@ Summarize the change, its purpose, and its main limitation in 2–4 sentences.
 
 Explain the problem or capability, alternatives considered, and why the change is needed. Link prerequisite specifications.
 
-## Assumptions
+## Assumptions (optional)
 
-State the assumptions and consequences of violating them, including relevant upstream invariants, trust boundaries, deployment order, and backward compatibility.
+Omit this section unless the design depends on a condition it does not enforce itself, such as an upstream invariant or a deployment order. For each, state the condition and what breaks if it is false. Trust boundaries belong in the Overview and Threat Model; compatibility belongs in Compatibility.
 
 ---
 
@@ -56,7 +56,18 @@ List each event that MUST be emitted, its fields, and the operational question i
 
 # Threat Model
 
-Lead with the most consequential attack supported by the design. For each actor, state what they control, what the design trusts them to do, the enforcing check, and the consequence of failure or compromise. Use a concise table when comparing actors helps.
+List each real attack path in this table, most consequential first. One row per attack; an actor with several attacks gets several rows.
+
+| Actor | Controls | Attack | Enforcing check | Residual risk |
+|---|---|---|---|---|
+
+- Actor: who acts, such as the zone sequencer, a TIP-20 issuer or any sender.
+- Controls: the inputs, keys or state they can set.
+- Attack: what they try, stated as the outcome they want.
+- Enforcing check: the exact check that stops it, linked to its Mechanics section.
+- Residual risk: what still happens if the check holds, or `None`. If the design trusts the actor instead of checking, say so here and what breaks if that trust fails.
+
+Explain an attack in prose below the table only when one row can't hold it.
 
 Name residual risks and excluded threats. A meta TIP owns shared actors and attacks spanning components; each component TIP still explains its local boundary and checks and links shared assumptions.
 
