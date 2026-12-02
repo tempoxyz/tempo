@@ -1981,14 +1981,13 @@ fn local_recovery_tip<P>(provider: &P) -> Result<PeerTip, JsonRpcError>
 where
     P: HeaderProvider + DurableBlockReader + StateProviderFactory,
 {
-    // Both come from the database, so the tip is the block this node keeps after a restart.
-    let durable = provider
-        .last_durable_block_num_hash()
-        .map_err(EthApiError::from)?;
+    // Both come from the database, so the tip is the block this node keeps after a restart. A
+    // missing block here is a local inconsistency, not a caller error, so it stays internal.
+    let durable = provider.last_durable_block_num_hash().map_err(internal)?;
     let tempo_tip = provider
         .state_by_block_hash(durable.hash)
         .and_then(|state| state.tempo_num_hash())
-        .map_err(EthApiError::from)?;
+        .map_err(internal)?;
     Ok(PeerTip {
         zone_height: durable.number,
         zone_hash: durable.hash,
