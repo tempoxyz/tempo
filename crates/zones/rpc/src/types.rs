@@ -361,6 +361,13 @@ pub struct SequencerProgress {
     pub locally_applied_leadership_epoch: Option<U64>,
     /// Observed transitions whose activation boundary is still ahead of local consumption.
     pub pending_transitions: U64,
+    /// Latest finalized Tempo block the Portal pause poller observed. It advances while Tempo L1
+    /// finalizes, independently of zone block production. `None` until the first poll, or when no
+    /// Portal is configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finalized_tempo_block_number: Option<U64>,
+    /// Whether finalized Portal state pauses zone block production.
+    pub portal_paused: bool,
 }
 
 /// Promotion-readiness snapshot for `zone_getSequencerInfo`.

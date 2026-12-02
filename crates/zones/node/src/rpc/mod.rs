@@ -90,7 +90,7 @@ use tokio::{
     time::{MissedTickBehavior, interval},
 };
 use zone_l1::{
-    TempoStateExt as _,
+    L1BlockTracker, TempoStateExt as _,
     state::{EnabledTokenRegistry, L1StateCache, L1StateProvider, L1StateProviderConfig},
 };
 use zone_sequencer::DurableBlockReader;
@@ -169,6 +169,8 @@ pub struct SequencerRpcContext {
     pub(crate) forced_recovery: forced_recovery::Store,
     /// Publicly reportable view of locally loaded deposit-decryption keys.
     pub encryption_keys: zone_l1::EncryptionKeyRing,
+    /// Finalized L1 progress and Portal pause state, reported by `zone_getSequencerInfo`.
+    pub(crate) l1_block_tracker: L1BlockTracker,
 }
 
 impl SequencerRpcContext {
@@ -185,6 +187,7 @@ impl SequencerRpcContext {
         l1_provider: DynProvider<TempoNetwork>,
         forced_recovery: forced_recovery::Store,
         encryption_keys: zone_l1::EncryptionKeyRing,
+        l1_block_tracker: L1BlockTracker,
     ) -> Self {
         Self {
             schedule,
@@ -198,6 +201,7 @@ impl SequencerRpcContext {
             l1_provider,
             forced_recovery,
             encryption_keys,
+            l1_block_tracker,
         }
     }
 }
@@ -945,6 +949,11 @@ where
                 .locally_applied_epoch()
                 .map(U64::from),
             pending_transitions: U64::from(context.schedule.pending_transitions() as u64),
+            finalized_tempo_block_number: context
+                .l1_block_tracker
+                .portal_pause_block()
+                .map(|block| U64::from(block.number)),
+            portal_paused: context.l1_block_tracker.portal_paused(),
         }),
         readiness: Some(SequencerReadiness {
             ready_for_promotion: status.ready_for_promotion,

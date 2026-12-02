@@ -1445,3 +1445,82 @@ async fn test_force_recovery_rpc_resumes_after_leader_crash() -> eyre::Result<()
     .await?;
     Ok(())
 }
+
+/// `zone_getSequencerInfo` reports finalized L1 progress and the Portal pause separately from zone
+/// progress: with the leader down, finalized L1 keeps advancing while the zone head is stalled, and
+/// a Portal pause is reported once it finalizes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_sequencer_info_reports_l1_progress_and_portal_pause() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (cluster, _network, _l1_proxies) = start_cluster(4, L1_BLOCK_TIME).await?;
+    synchronized_head(&cluster).await?;
+    let follower = cluster.nodes[FOLLOWER].provider();
+    let info = || {
+        let follower = follower.clone();
+        async move {
+            let info: serde_json::Value = follower
+                .raw_request("zone_getSequencerInfo".into(), ())
+                .await?;
+            let progress = &info["progress"];
+            let quantity = |key: &str| {
+                progress[key]
+                    .as_str()
+                    .and_then(|value| u64::from_str_radix(value.trim_start_matches("0x"), 16).ok())
+            };
+            eyre::Ok((
+                quantity("zoneHeight").ok_or_eyre("missing zoneHeight")?,
+                quantity("finalizedTempoBlockNumber"),
+                progress["portalPaused"]
+                    .as_bool()
+                    .ok_or_eyre("missing portalPaused")?,
+            ))
+        }
+    };
+
+    cluster.nodes[OUTGOING_LEADER].crash();
+    let (stalled_height, stalled_finalized) = poll_until(
+        NETWORK_TIMEOUT,
+        POLL_INTERVAL,
+        "the follower's zone head to stall with finalized L1 known",
+        || async {
+            let (height, finalized, paused) = info().await?;
+            eyre::ensure!(!paused, "the Portal is not paused");
+            tokio::time::sleep(L1_BLOCK_TIME * 8).await;
+            let (after, _, _) = info().await?;
+            Ok((height == after)
+                .then_some(finalized)
+                .flatten()
+                .map(|f| (height, f)))
+        },
+    )
+    .await?;
+    poll_until(
+        NETWORK_TIMEOUT,
+        POLL_INTERVAL,
+        "finalized L1 to keep advancing while the zone head is stalled",
+        || async {
+            let (height, finalized, _) = info().await?;
+            eyre::ensure!(
+                height == stalled_height,
+                "the zone head moved without a leader"
+            );
+            Ok(finalized.filter(|&finalized| finalized > stalled_finalized))
+        },
+    )
+    .await?;
+
+    let admin = cluster.l1.admin_provider();
+    let receipt = ZonePortal::new(cluster.portal_address, &admin)
+        .pause()
+        .mined()
+        .await?;
+    eyre::ensure!(receipt.status(), "pause transaction reverted");
+    poll_until(
+        NETWORK_TIMEOUT,
+        POLL_INTERVAL,
+        "the follower to report the finalized Portal pause",
+        || async { Ok(info().await?.2.then_some(())) },
+    )
+    .await
+}
