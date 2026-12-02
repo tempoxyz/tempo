@@ -45,19 +45,28 @@ pub const CHECKS: &[Check<Flows>] = &[
             ensure!(kept >= due, "token {token} kept {kept}, owes {due} more")
         },
     },
+    // Judged only on a pool shaped well before the step, so a malformed pre-state is not
+    // reported as the step's.
     check! {
         id: POOL_SHAPE,
         doc: "A pool is uninitialized (no LP supply or reserves) or has at least the locked minimum LP supply.",
         covers: ["TEMPO-AMM15", "TEMPO-AMM30"],
         over: |flows: &Flows| &flows.pools,
         judge: |_, p| {
-            let (user, validator, supply) =
-                (p.reserve_user?.after, p.reserve_validator?.after, p.total_supply?.after);
-            if supply.is_zero() {
-                ensure!(user == 0 && validator == 0, "LP supply 0 with reserves ({user}, {validator})")
-            } else {
-                ensure!(supply >= MIN_LIQUIDITY, "LP supply {supply} below MIN_LIQUIDITY {MIN_LIQUIDITY}")
+            let (user, validator, supply) = (p.reserve_user?, p.reserve_validator?, p.total_supply?);
+            let shaped = |user: u128, validator: u128, supply: U256| {
+                if supply.is_zero() { user == 0 && validator == 0 } else { supply >= MIN_LIQUIDITY }
+            };
+            if !shaped(user.before, validator.before, supply.before) {
+                return None;
             }
+            ensure!(
+                shaped(user.after, validator.after, supply.after),
+                "reserves ({}, {}) over LP supply {} (MIN_LIQUIDITY {MIN_LIQUIDITY})",
+                user.after,
+                validator.after,
+                supply.after
+            )
         },
     },
     // An initialized pool's supply is the locked minimum plus every holder's LP, so it holds of
@@ -124,7 +133,7 @@ pub const CHECKS: &[Check<Flows>] = &[
         over: |flows: &Flows| flows.fees.iter().filter(|_| flows.logged),
         judge: |f, fee| {
             // The transaction's fee swap credits the beneficiary after any distribution.
-            let credited = fee.validator == f.beneficiary;
+            let credited = fee.validator == f.beneficiary && f.validator_token == Some(fee.token);
             match (fee.distributed, fee.change) {
                 (Some(amount), Some(c)) => ensure!(
                     c.before == amount && (c.after.is_zero() || credited),

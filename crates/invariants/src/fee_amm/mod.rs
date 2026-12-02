@@ -118,6 +118,8 @@ pub struct Flows {
     pub transient: usize,
     /// The block's fee recipient, whose collected fees a transaction's fee swap credits.
     pub beneficiary: Address,
+    /// The token the fee swap credits the beneficiary in, `None` when the state lacks it.
+    pub validator_token: Option<Address>,
     /// Whether the step ran a transaction: a system step's logs are dropped, so events are judged
     /// only on a transaction's.
     pub logged: bool,
@@ -215,6 +217,15 @@ impl Flows {
             .collect();
         // A fee swap moves the fee manager's balance of the user token, swaps through its quote
         // token on a two-hop route, and credits the validator's token, which may round to nothing.
+        let validator_token = reader
+            .read(&manager.validator_tokens[beneficiary])
+            .map(|token| {
+                if token.is_zero() {
+                    DEFAULT_FEE_TOKEN
+                } else {
+                    token
+                }
+            });
         let mut tokens: BTreeSet<Address> = held
             .keys()
             .copied()
@@ -223,21 +234,20 @@ impl Flows {
                 amm.iter()
                     .flat_map(|event| <[Address; 2]>::from(pair(event))),
             )
-            .chain(
-                reader
-                    .read(&manager.validator_tokens[beneficiary])
-                    .map(|token| {
-                        if token.is_zero() {
-                            DEFAULT_FEE_TOKEN
-                        } else {
-                            token
-                        }
-                    }),
-            )
+            .chain(validator_token)
             .collect();
-        tokens.extend(held.keys().filter_map(|&token| {
-            reader.read(&TIP20Token::from_address_unchecked(token).quote_token)
-        }));
+        // The route was planned with the quote token before the step, which the step may rotate.
+        tokens.extend(
+            held.keys()
+                .filter_map(|&token| {
+                    model::around(
+                        reader,
+                        diff,
+                        &TIP20Token::from_address_unchecked(token).quote_token,
+                    )
+                })
+                .flat_map(|quote| [quote.before, quote.after]),
+        );
         let pairs: BTreeMap<B256, (Address, Address)> = tokens
             .iter()
             .flat_map(|&user| tokens.iter().map(move |&validator| (user, validator)))
@@ -291,6 +301,7 @@ impl Flows {
             tokens_set: tokens_set.into_values().collect(),
             transient,
             beneficiary,
+            validator_token,
             logged: diff.ran.tx().is_some(),
         }
     }
@@ -372,7 +383,9 @@ impl fmt::Display for PoolFlow {
 /// A validator's collected fees in one token that a step changed or distributed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeeFlow {
+    /// The validator they are collected for.
     pub validator: Address,
+    /// The token they are collected in.
     pub token: Address,
     /// Their change, `None` if unchanged.
     pub change: Option<Change<U256>>,
@@ -402,6 +415,7 @@ impl fmt::Display for FeeFlow {
 pub struct TokenSet {
     /// Whether it is a validator's, rather than a user's.
     pub validator: bool,
+    /// The user or validator whose fee token it is.
     pub account: Address,
     /// Whether the step wrote it.
     pub written: bool,
