@@ -114,12 +114,55 @@ EOF
 
 # ── Create temp workspace ──────────────────────────────────────────────────────
 if [ -n "$PREPARE_DIR" ]; then
-    mkdir -p "$PREPARE_DIR"
-    [ -z "$(ls -A "$PREPARE_DIR")" ] || err "$PREPARE_DIR is not empty"
+    # Every later step writes to TMP_WORK_DIR, so the checks below run on the
+    # physical directory it names. Newlines are rejected because command
+    # substitution drops trailing ones.
+    case "$PREPARE_DIR" in
+        *$'\n'*) err "--prepare: the directory name must not contain a newline" ;;
+    esac
+    command -v git >/dev/null || err "--prepare needs git"
+    unset CDPATH
     # cargo package checks the enclosing git repository, where these files would be untracked.
-    git -C "$PREPARE_DIR" rev-parse --git-dir >/dev/null 2>&1 && \
-        err "$PREPARE_DIR is inside a git repository; pick a directory outside it"
-    TMP_WORK_DIR="$(cd "$PREPARE_DIR" && pwd)"
+    inside_git() { git -C "$1" rev-parse --git-dir >/dev/null 2>&1; }
+
+    PREPARE_CREATED=false
+    if [ ! -e "$PREPARE_DIR" ] && [ ! -L "$PREPARE_DIR" ]; then
+        prepare_parent=$(dirname -- "$PREPARE_DIR")
+        [ -d "$prepare_parent" ] || err "--prepare: parent directory $prepare_parent does not exist"
+        inside_git "$prepare_parent" && \
+            err "--prepare: $PREPARE_DIR is inside a git repository; pick a directory outside it"
+        mkdir -- "$PREPARE_DIR"
+        PREPARE_CREATED=true
+    fi
+    [ -d "$PREPARE_DIR" ] || err "--prepare: $PREPARE_DIR is not a directory"
+
+    # Remove what this run created when a check rejects it.
+    reject_prepare_dir() {
+        if $PREPARE_CREATED; then rmdir -- "$PREPARE_DIR" 2>/dev/null || true; fi
+        err "$@"
+    }
+    if ! TMP_WORK_DIR=$(cd -P -- "$PREPARE_DIR" && pwd -P) || \
+        [[ "$TMP_WORK_DIR" == *$'\n'* ]] || ! [ "$TMP_WORK_DIR" -ef "$PREPARE_DIR" ]; then
+        reject_prepare_dir "--prepare: cannot resolve $PREPARE_DIR to a directory path without newlines"
+    fi
+    inside_git "$TMP_WORK_DIR" && \
+        reject_prepare_dir "--prepare: $TMP_WORK_DIR is inside a git repository; pick a directory outside it"
+    if ! prepare_entry=$(find "$TMP_WORK_DIR" -mindepth 1 -maxdepth 1 -print -quit); then
+        reject_prepare_dir "--prepare: cannot list $TMP_WORK_DIR"
+    fi
+    [ -z "$prepare_entry" ] || reject_prepare_dir "--prepare: $TMP_WORK_DIR is not empty"
+
+    # On failure, leave the directory as it was: removed if this run created
+    # it, empty otherwise, so a retry with the same path works.
+    cleanup_prepare_dir() {
+        if $PREPARE_CREATED; then
+            rm -rf -- "$TMP_WORK_DIR"
+        else
+            find "$TMP_WORK_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+        fi
+    }
+    trap cleanup_prepare_dir EXIT
+    trap 'exit 1' HUP INT TERM
 else
     TMP_WORK_DIR=$(mktemp -d)
     trap 'rm -rf "$TMP_WORK_DIR"' EXIT
@@ -334,6 +377,7 @@ EOF
     cargo metadata --manifest-path "$TMP_WORK_DIR/Cargo.toml" --format-version 1 --locked >/dev/null || \
         err "Cargo.lock no longer matches the path-linked workspace"
     rm -rf "$TMP_WORK_DIR/target"
+    trap - EXIT
     log "Prepared workspace in $TMP_WORK_DIR ✓"
     exit 0
 fi
