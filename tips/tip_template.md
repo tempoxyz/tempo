@@ -48,17 +48,17 @@ Describe changes to existing flows and adoption work, linking relevant scope lim
 
 When a table helps, use `Integration | What changes` for recognizable flows, concrete behavior and consequences, and links to owning sections.
 
-Cite specification sections or pinned implementation revisions. Distinguish specified behavior, observed implementation, deductions, and unverified partner risks. If no compatibility or tooling changes are required, write `N/A` and explain why.
+Cite specification sections or pinned implementation revisions. Distinguish specified behavior, observed implementation, deductions, and unverified partner risks. If no compatibility or tooling changes are required, write `N/A`.
 
 # Observability
 
-List each event that MUST be emitted, its fields, and the operational question it answers. Explain the evidence for failures and recovery. If no new events are required, write `N/A` and explain why existing observability is sufficient.
+List each event that MUST be emitted, its fields, and the operational question it answers. Explain the evidence for failures and recovery. If no new events are required, write `N/A`.
 
 # Threat Model
 
 Lead with the most consequential attack supported by the design. For each actor, state what they control, what the design trusts them to do, the enforcing check, and the consequence of failure or compromise. Use a concise table when comparing actors helps.
 
-Name residual risks and excluded threats. A meta TIP owns shared actors and attacks spanning components; each component TIP still explains its local boundary and checks and links shared assumptions.
+Name residual risks. A meta TIP owns shared actors and attacks spanning components; each component TIP still explains its local boundary and checks and links shared assumptions.
 
 # Invariants
 

@@ -22,6 +22,23 @@ When creating a new TIP:
 - Follow the template in `tips/tip_template.md`.
 - Follow the process and quality gates in `tips/tip-0000.md`.
 
+### Writing TIPs
+
+These rules apply to every TIP edit.
+
+**What a spec contains.** Only how the change works and the constructive reasoning for it (why this design, why these parameters). Never add text to show something was considered:
+
+- Don't confirm existing behavior is unchanged; unchanged is the default.
+- Don't reassure that an attack fails or a rule can't be bypassed ("X still cannot do Y", "this is not a way around the limit").
+- Don't restate behavior another spec defines; link it.
+- Don't spell out consequences that follow from the rules.
+
+A guarantee that matters is an invariant: a property that holds in every reachable state, written so a test can falsify it. A real attack path and its enforcing check go in Threat Model.
+
+**Edit by subtraction.** Keep a section, paragraph or sentence only if removing it changes what an implementer builds or leaves a design choice unexplained. Cut whole units; never trim a clause out of a passage that stays, since the rest depends on it. If a passage can't be cut whole, rewrite it whole or leave it. State each rule once, in the section that owns it. After cutting, reread from the top so every reference and term still resolves.
+
+**Rewriting an existing TIP.** Preserve every requirement: authority, check order, state reads and writes, encodings, gas, limits, activation, errors and normative strength. Raise design issues separately instead of fixing them in an editorial change.
+
 ### Titles
 
 Use [Conventional Commits](https://www.conventionalcommits.org/) with an optional scope:
