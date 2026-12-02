@@ -6,7 +6,7 @@ set -e
 
 # NOTE: if you make modifications to this script, please increment the version number.
 # WARNING: the SemVer pattern: major.minor.patch must be followed as we use it to determine if the script is up to date.
-TEMPOUP_INSTALLER_VERSION="0.0.18"
+TEMPOUP_INSTALLER_VERSION="0.0.19"
 
 REPO="tempoxyz/tempo"
 # GPG key fingerprint for release signing verification
@@ -586,7 +586,8 @@ main() {
     PLATFORM=$(detect_platform)
     ARCH=$(detect_arch)
     TARGET=$(detect_target "$PLATFORM" "$ARCH")
-    if [[ "$TARGET" == "x86_64-unknown-linux-gnu" ]]; then
+    # Only the latest release is known to need x86-64-v4; an explicit -i can install an older one.
+    if [[ "$TARGET" == "x86_64-unknown-linux-gnu" && -z "$VERSION" ]]; then
         check_x86_64_linux_cpu
     fi
     info "Detected platform: $PLATFORM ($ARCH)"

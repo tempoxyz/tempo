@@ -93,10 +93,16 @@ def validate-mode [mode: string] {
     }
 }
 
+# Whether this Linux host has the x86-64-v4 features the release binaries need.
+def host-supports-x86-64-v4 [] {
+    let flags = (try { open /proc/cpuinfo | lines | where { |l| $l starts-with "flags" } | first | split row ":" | last | split row " " } catch { [] })
+    ["avx512f" "avx512bw" "avx512cd" "avx512dq" "avx512vl" "aes" "pclmulqdq" "adx"] | all { |f| $f in $flags }
+}
+
 # Base RUSTFLAGS for benchmark builds. x86_64 builds use the release binaries' CPU flags, so
 # benchmarks measure what ships; other hosts build for their native CPU.
 def bench-rustflags [] {
-    let cpu = if $nu.os-info.arch == "x86_64" {
+    let cpu = if $nu.os-info.arch == "x86_64" and (host-supports-x86-64-v4) {
         "-C target-cpu=x86-64-v4 -C target-feature=+aes,+pclmulqdq,+adx"
     } else {
         "-C target-cpu=native"
