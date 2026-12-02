@@ -30,7 +30,10 @@ use crate::{
     stablecoin_dex::orderbook::{
         Fill, MAX_PRICE, MIN_PRICE, compute_book_key, walk_resting_orders_with,
     },
-    storage::{Handler, Mapping, StorageCtx, StorageKey},
+    storage::{
+        Handler, Mapping, StorageCtx, StorageKey,
+        slot_keys::{self, Derivation},
+    },
     storage_credits::{CreditMode, TransientState},
     tip20::{ITIP20, Recipient, TIP20Error, TIP20Token, tip20_slots, validate_usd_currency},
     tip20_factory::TIP20Factory,
@@ -83,6 +86,20 @@ const fn const_address_mapping_slot(addr: Address, base_slot: U256) -> U256 {
 /// Precomputed TIP-20 `balances[STABLECOIN_DEX_ADDRESS]` slot (shared across all TIP-20 tokens).
 const DEX_TIP20_BALANCE_SLOT: U256 =
     const_address_mapping_slot(STABLECOIN_DEX_ADDRESS, tip20_slots::BALANCES);
+
+/// Records that [`DEX_TIP20_BALANCE_SLOT`] is TIP-20 `balances[STABLECOIN_DEX_ADDRESS]`, as
+/// `mapping_slot` would had it derived the slot, so storage-write tracing (the `slot-keys`
+/// feature) can attribute writes to it. A no-op without that feature.
+#[inline]
+fn track_dex_tip20_balance_slot() {
+    slot_keys::track(
+        DEX_TIP20_BALANCE_SLOT,
+        Derivation::Mapping {
+            base: tip20_slots::BALANCES,
+            key: STABLECOIN_DEX_ADDRESS.into_word().into(),
+        },
+    );
+}
 
 /// Precomputed TIP-403 `receive_policies[STABLECOIN_DEX_ADDRESS]` slot.
 const DEX_RECEIVE_POLICY_SLOT: U256 = const_address_mapping_slot(
@@ -558,6 +575,7 @@ fn tip20_system_transfer_from_fast(
             }
             err => err,
         })?;
+    track_dex_tip20_balance_slot();
     StorageCtx
         .sinc(token, DEX_TIP20_BALANCE_SLOT, amount_u256)
         .map_err(|err| {
@@ -610,6 +628,7 @@ fn tip20_transfer_fast(
     )? {
         return Ok(());
     }
+    track_dex_tip20_balance_slot();
     StorageCtx
         .sdec(token, DEX_TIP20_BALANCE_SLOT, amount_u256)
         .map_err(|err| match err {

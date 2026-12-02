@@ -1124,7 +1124,8 @@ pub fn tick_to_price(tick: i16) -> u32 {
 #[inline]
 pub fn price_to_tick(price: u32) -> Result<i16> {
     if !(MIN_PRICE..=MAX_PRICE).contains(&price) {
-        let invalid_tick = (price as i32 - PRICE_SCALE as i32) as i16;
+        // Wrapping, as release builds do: a price above `i32::MAX` must not panic in debug builds.
+        let invalid_tick = (price as i32).wrapping_sub(PRICE_SCALE as i32) as i16;
         return Err(StablecoinDEXError::tick_out_of_bounds(invalid_tick).into());
     }
     Ok((price as i32 - PRICE_SCALE as i32) as i16)
