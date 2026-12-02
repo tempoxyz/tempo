@@ -30,7 +30,7 @@ use crate::{
 pub use tempo_contracts::precompiles::{
     IFeeManager::{self, IFeeManagerEvents},
     ITIPFeeAMM::{self, ITIPFeeAMMEvents},
-    TIP_FEE_MANAGER_ADDRESS,
+    RECEIVE_POLICY_GUARD_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
 };
 pub use tempo_precompiles::tip_fee_manager::amm::MIN_LIQUIDITY;
 
@@ -453,11 +453,16 @@ impl fmt::Display for TokenSet {
     }
 }
 
-/// Whether `token` emitted a `Transfer` of `amount` from the fee manager to `validator` in `diff`.
+/// Whether `token` emitted a `Transfer` of `amount` from the fee manager to `validator` in `diff`,
+/// or to the receive policy guard, which holds a payout the validator's receive policy blocks.
 fn paid(diff: &Diff, validator: Address, token: Address, amount: U256) -> bool {
     diff.logs_from(token)
         .filter_map(|log| tip20::transfer(&log.data))
-        .any(|t| t.from == TIP_FEE_MANAGER_ADDRESS && t.to == validator && t.amount == amount)
+        .any(|t| {
+            t.from == TIP_FEE_MANAGER_ADDRESS
+                && (t.to == validator || t.to == RECEIVE_POLICY_GUARD_ADDRESS)
+                && t.amount == amount
+        })
 }
 
 /// The `(userToken, validatorToken)` pool an AMM event names.
