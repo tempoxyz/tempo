@@ -100,6 +100,15 @@ impl Diff {
             .map(|index| &self.writes[index])
     }
 
+    /// The words `address`'s `slot` held before and after the step, `None` if it left the slot as
+    /// it was.
+    pub(crate) fn word(&self, address: Address, slot: U256) -> Option<Change<U256>> {
+        self.write(address, slot).map(|write| Change {
+            before: write.change.before,
+            after: write.change.after,
+        })
+    }
+
     /// The entries the step wrote under `address`'s mapping or data at `base_slot`, in order.
     fn entries(&self, address: Address, base_slot: U256) -> impl Iterator<Item = &Entry> {
         let bound = |key| Entry {

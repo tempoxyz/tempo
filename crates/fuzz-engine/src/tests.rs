@@ -1247,6 +1247,107 @@ fn every_slot_an_approval_a_dex_order_and_an_lp_mint_change_belongs_to_a_field()
     assert_eq!(counts(&outcome, storage::LAYOUT), (changed, changed, 0));
 }
 
+/// A book's life: orders placed at a shared and a fresh level, filled across levels, a flip order
+/// flipping, and a cancel. T4 keeps legacy records, strict flips and level totals, T8 writes V2
+/// records and flips in place, and T12 stops keeping level totals.
+#[test_case(TempoHardfork::T4)]
+#[test_case(TempoHardfork::T8)]
+#[test_case(TempoHardfork::T12)]
+fn a_dex_books_changes_hold_every_check_they_arm(hardfork: TempoHardfork) {
+    let base = Address::with_last_byte(1) | PATH_USD_ADDRESS;
+    let approve = ITIP20::approveCall {
+        spender: STABLECOIN_DEX_ADDRESS,
+        amount: U256::MAX,
+    };
+    let place = |is_bid, tick| IStablecoinDEX::placeCall {
+        token: base,
+        amount: 100_000_000,
+        isBid: is_bid,
+        tick,
+    };
+    let swap = |token_in, token_out, amount| IStablecoinDEX::swapExactAmountInCall {
+        tokenIn: token_in,
+        tokenOut: token_out,
+        amountIn: amount,
+        minAmountOut: 0,
+    };
+    let calls: Vec<(Address, Vec<u8>)> = vec![
+        (base, approve.abi_encode()),
+        (PATH_USD_ADDRESS, approve.abi_encode()),
+        (
+            STABLECOIN_DEX_ADDRESS,
+            IStablecoinDEX::createPairCall { base }.abi_encode(),
+        ),
+        // Orders 1 and 4 share an ask level, 2 and 3 rest at bid levels of their own.
+        (STABLECOIN_DEX_ADDRESS, place(false, 10).abi_encode()),
+        (STABLECOIN_DEX_ADDRESS, place(true, -10).abi_encode()),
+        (
+            STABLECOIN_DEX_ADDRESS,
+            IStablecoinDEX::placeFlipCall {
+                token: base,
+                amount: 100_000_000,
+                isBid: true,
+                tick: -20,
+                flipTick: -10,
+            }
+            .abi_encode(),
+        ),
+        (STABLECOIN_DEX_ADDRESS, place(false, 10).abi_encode()),
+        // Fills ask 1 and part of ask 4, then bid 2 and flip bid 3.
+        (
+            STABLECOIN_DEX_ADDRESS,
+            swap(PATH_USD_ADDRESS, base, 150_000_000).abi_encode(),
+        ),
+        (
+            STABLECOIN_DEX_ADDRESS,
+            swap(base, PATH_USD_ADDRESS, 200_000_000).abi_encode(),
+        ),
+        (
+            STABLECOIN_DEX_ADDRESS,
+            IStablecoinDEX::cancelCall { orderId: 4 }.abi_encode(),
+        ),
+    ];
+    let txs = calls
+        .into_iter()
+        .enumerate()
+        .map(|(nonce, (to, input))| call(nonce as u64, to, input.into(), 5_000_000))
+        .collect();
+    let header = BlockHeaderInput::Context(context(hardfork, 0));
+    let outcome = run(genesis(), vec![block(header, txs)]);
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success),
+        "{:?}",
+        outcome.receipts
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    let mut armed = vec![
+        dex::CUSTODY_STEP,
+        dex::ORDER_ID,
+        dex::ORDER_RECORD,
+        dex::ORDER_LINKS,
+        dex::LEVEL_ENDS,
+        dex::BITMAP,
+        dex::BEST_TICK,
+        dex::FLIP_TICK,
+    ];
+    if hardfork < TempoHardfork::T5 {
+        armed.push(dex::FLIP_TICK_STRICT);
+    }
+    if hardfork < TempoHardfork::T12 {
+        armed.push(dex::LEVEL_LIQUIDITY);
+    }
+    for id in armed {
+        let (_, armed, fired) = counts(&outcome, id);
+        assert!(
+            armed > 0 && fired == 0,
+            "{id}: armed {armed}, fired {fired}"
+        );
+    }
+}
+
 #[test]
 fn only_the_pools_a_step_changed_or_named_are_exited_after_it() {
     // The exits judged over a block minting LP and then one holding `txs`.

@@ -1,5 +1,7 @@
 //! Which models a step could have changed, read and checked through a runner's [`Reader`].
 
+use std::collections::BTreeMap;
+
 use alloy_primitives::{Address, Log, U256};
 use invariants_core::Probe;
 use tempo_precompiles::{
@@ -12,7 +14,7 @@ use crate::{
     Check, Checked, Observe, Ran, StepChecked, TempoHardfork, Views,
     configurable_account::LeafChange,
     fee_amm::TIP_FEE_MANAGER_ADDRESS,
-    storage::{self, Changed, Diff},
+    storage::{self, Change, Changed, Diff},
 };
 
 /// What a runner checks: the accounts its state holds, and the step that led to it.
@@ -54,10 +56,10 @@ pub trait Reader {
         M: Observe + Checked<TempoHardfork> + StepChecked<Ran, TempoHardfork>;
 
     /// The word at `address`'s `slot` after the step, `None` when the state lacks it.
-    fn sload(&mut self, address: Address, slot: U256) -> Option<U256>;
+    fn sload(&self, address: Address, slot: U256) -> Option<U256>;
 
     /// The value `slot` holds after the step, `None` when the state lacks it.
-    fn read<T: Storable>(&mut self, slot: &Slot<T>) -> Option<T> {
+    fn read<T: Storable>(&self, slot: &Slot<T>) -> Option<T> {
         Some(storage::value(
             self.sload(slot.address(), slot.slot())?,
             slot.ctx(),
@@ -94,6 +96,21 @@ pub fn touched(diff: &Diff, contract: Address) -> bool {
                     || contract == TIP_FEE_MANAGER_ADDRESS && token.paused.changed(diff).is_some()
             }
     })
+}
+
+/// `contract`'s balance of each TIP-20 whose balance of it `diff` changed.
+pub fn held(diff: &Diff, contract: Address) -> BTreeMap<Address, Change<U256>> {
+    diff.contracts()
+        .filter(|&token| is_tip20_prefix(token))
+        .filter_map(|token| {
+            let (_, balance) = TIP20Token::from_address_unchecked(token)
+                .balances
+                .changed(diff)
+                .into_iter()
+                .find(|(holder, _)| *holder == contract)?;
+            Some((token, balance.changed(diff)?))
+        })
+        .collect()
 }
 
 /// The addresses in the topics of `logs`, such as the holders a `Transfer` names.
