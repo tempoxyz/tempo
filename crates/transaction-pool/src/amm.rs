@@ -3,9 +3,9 @@ use std::{collections::VecDeque, sync::Arc};
 use alloy_consensus::BlockHeader;
 use alloy_primitives::{
     Address, U256,
-    map::{AddressMap, HashMap, U256Map},
+    map::{AddressMap, FbBuildHasher, HashMap, U256Map},
 };
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockWriteGuard};
 use reth_chainspec::EthChainSpec;
 use reth_primitives_traits::SealedHeader;
 use reth_provider::{
@@ -97,6 +97,10 @@ impl AmmLiquidityCache {
             let out1 = calc_swap(fee)?;
             let out2 = hardfork.is_t5().then(|| calc_swap(out1)).transpose()?;
 
+            // The user token's quote token and the first two-hop leg `(user_token, hop)` are the
+            // same for every validator token: look them up once, when first needed.
+            let mut first_leg: Option<Option<(Address, Option<U256>)>> = None;
+
             for &validator_token in &inner.unique_tokens {
                 let direct = inner
                     .pool_cache
@@ -110,9 +114,14 @@ impl AmmLiquidityCache {
                 };
 
                 if let Some(out2) = out2 {
-                    if let Some(hop) = inner.quote_token_cache.get(&user_token).copied() {
+                    let leg = *first_leg.get_or_insert_with(|| {
+                        inner
+                            .quote_token_cache
+                            .get(&user_token)
+                            .map(|&hop| (hop, inner.pool_cache.get(&(user_token, hop)).copied()))
+                    });
+                    if let Some((hop, r1)) = leg {
                         if !hop.is_zero() && hop != validator_token {
-                            let r1 = inner.pool_cache.get(&(user_token, hop)).copied();
                             let r2 = inner.pool_cache.get(&(hop, validator_token)).copied();
                             match (r1, r2) {
                                 (Some(r1), Some(r2)) if r1 >= out1 && r2 >= out2 => {
@@ -248,13 +257,23 @@ impl AmmLiquidityCache {
             }
         }
 
-        // Process TIP-20 quote token updates: invalidate stale entries.
-        inner.quote_token_cache.retain(|token, _| {
-            execution_outcome
-                .account_state(token)
-                .and_then(|acc| acc.storage.get(&tip20::slots::QUOTE_TOKEN))
-                .is_none()
-        });
+        // Process TIP-20 quote token updates: invalidate stale entries. Walk whichever side is
+        // smaller: the cached tokens (looking each up in the bundle) or the bundle's accounts
+        // (dropping each that wrote its `quoteToken` slot). Both remove exactly the same entries.
+        let accounts = &execution_outcome.bundle.state;
+        if accounts.len() < inner.quote_token_cache.len() {
+            for (token, acc) in accounts {
+                if acc.storage.contains_key(&tip20::slots::QUOTE_TOKEN) {
+                    inner.quote_token_cache.remove(token);
+                }
+            }
+        } else if !inner.quote_token_cache.is_empty() {
+            inner.quote_token_cache.retain(|token, _| {
+                accounts
+                    .get(token)
+                    .is_none_or(|acc| !acc.storage.contains_key(&tip20::slots::QUOTE_TOKEN))
+            });
+        }
     }
 
     /// Processes new blocks and records recent validators and their fee token preferences in the cache.
@@ -266,45 +285,52 @@ impl AmmLiquidityCache {
     where
         P: StateProviderFactory + ChainSpecProvider<ChainSpec: TempoHardforks>,
     {
-        let headers = headers.into_iter().collect::<Vec<_>>();
-        let (latest_hash, latest_timestamp) = if let Some(header) = headers.last() {
-            (header.hash(), header.timestamp())
-        } else {
+        // Split off the first header so the common single-header call allocates nothing
+        // (collecting an empty iterator does not allocate).
+        let mut headers = headers.into_iter();
+        let Some(first) = headers.next() else {
             return Ok(());
         };
+        let rest = headers.collect::<Vec<_>>();
+        let latest = rest.last().copied().unwrap_or(first);
+        let (latest_hash, latest_timestamp) = (latest.hash(), latest.timestamp());
+        // The active hardfork only depends on the latest header; it is stored once every header
+        // was processed.
+        let hardfork = client.chain_spec().tempo_hardfork_at(latest_timestamp);
 
         let mut state = None;
-        let manager = TipFeeManager::new();
+        let mut guard = self.inner.write();
 
-        for header in headers {
+        for header in std::iter::once(first).chain(rest) {
             let beneficiary = header.beneficiary();
-            let validator_token_slot = manager.validator_token_slot(beneficiary);
 
-            let cached_preference = self
-                .inner
-                .read()
-                .validator_preferences
-                .get(&beneficiary)
-                .copied();
-
-            let preference = if let Some(cached) = cached_preference {
+            let preference = if let Some(&cached) = guard.validator_preferences.get(&beneficiary) {
                 cached
             } else {
-                // If no cached preference, load from state
+                // If no cached preference, load it from state without holding the lock.
+                let validator_token_slot = TipFeeManager::new().validator_token_slot(beneficiary);
+                let preference = RwLockWriteGuard::unlocked(&mut guard, || {
+                    // Lazily initialize the state provider for the latest block in the set
+                    if state.is_none() {
+                        state = Some(client.state_by_block_hash(latest_hash)?);
+                    }
 
-                // Lazily initialize the state provider for the latest block in the set
-                if state.is_none() {
-                    state = Some(client.state_by_block_hash(latest_hash)?);
-                }
+                    ProviderResult::Ok(Address::from_word(
+                        state
+                            .as_mut()
+                            .expect("initialized above")
+                            .storage(TIP_FEE_MANAGER_ADDRESS, validator_token_slot.into())?
+                            .unwrap_or_default()
+                            .into(),
+                    ))
+                })?;
 
-                Address::from_word(
-                    state
-                        .as_mut()
-                        .expect("initialized above")
-                        .storage(TIP_FEE_MANAGER_ADDRESS, validator_token_slot.into())?
-                        .unwrap_or_default()
-                        .into(),
-                )
+                // Track the new fee token preference
+                guard.validator_preferences.insert(beneficiary, preference);
+                guard
+                    .slot_to_validator
+                    .insert(validator_token_slot, beneficiary);
+                preference
             };
 
             // Get the actual fee token, accounting for defaults.
@@ -314,16 +340,7 @@ impl AmmLiquidityCache {
                 preference
             };
 
-            let mut guard = self.inner.write();
             let inner = &mut *guard;
-
-            // Track the new fee token preference, if any
-            if cached_preference.is_none() {
-                inner.validator_preferences.insert(beneficiary, preference);
-                inner
-                    .slot_to_validator
-                    .insert(validator_token_slot, beneficiary);
-            }
 
             // Track the new observed fee token
             inner.last_seen_tokens.push_back(fee_token);
@@ -341,7 +358,7 @@ impl AmmLiquidityCache {
         }
 
         // Refresh the cached active hardfork from the latest seen header.
-        self.inner.write().hardfork = client.chain_spec().tempo_hardfork_at(latest_timestamp);
+        guard.hardfork = hardfork;
 
         Ok(())
     }
@@ -358,13 +375,20 @@ fn dedup_into(window: &VecDeque<Address>, out: &mut Vec<Address>) {
     }
 }
 
+/// Map keyed by a pair of addresses.
+///
+/// Hashing `(Address, Address)` only ever writes two 20-byte arrays (each address hashes as its
+/// `[u8; 20]`), which is exactly the input [`FbBuildHasher<20>`] is built for, as in
+/// [`AddressMap`]; it avoids the generic byte-slice hashing of the default hasher.
+type PairMap<V> = HashMap<(Address, Address), V, FbBuildHasher<20>>;
+
 #[derive(Debug, Default)]
 struct AmmLiquidityCacheInner {
     /// Hardfork active at the most recently observed canonical header.
     hardfork: TempoHardfork,
 
     /// Cache for (user_token, validator_token) -> liquidity
-    pool_cache: HashMap<(Address, Address), U256>,
+    pool_cache: PairMap<U256>,
 
     /// Cached `userToken.quoteToken()` lookups.
     quote_token_cache: AddressMap<Address>,
