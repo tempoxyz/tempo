@@ -28,17 +28,18 @@ const MAX_HOPS: usize = 8;
 
 pub const CHECKS: &[Check<Diff>] = &[check! {
     id: LAYOUT,
-    doc: "Every slot a step changes in a protocol contract belongs to a field of the contract's storage layout, and a step changes no bits of a field's own slot or a mapping's value outside its fields.",
+    doc: "Every slot a step changes in a protocol contract belongs to a field of the contract's storage layout, and a step sets no bits of a field's own slot or a mapping's value outside its fields.",
     over: |diff: &Diff| diff.writes.iter(),
     judge: |_, write| match write.unheld {
         None => Some(Verdict::Broken(format!(
             "{} -> {}: no field of the layout holds it",
             write.change.before, write.change.after
         ))),
-        // Bits the step kept are the pre-state's, which a packed field's write leaves as they were.
+        // A pre-state's bits outside fields are kept by a packed field's write and cleared by a
+        // full-slot one.
         Some(unheld) => ensure!(
-            ((write.change.before ^ write.change.after) & unheld).is_zero(),
-            "{:#x} -> {:#x} changes bits outside its fields",
+            (write.change.after & !write.change.before & unheld).is_zero(),
+            "{:#x} -> {:#x} sets bits outside its fields",
             write.change.before,
             write.change.after
         ),
@@ -362,12 +363,12 @@ mod tests {
             U256::from(word) << (8 * offset.expect("a packed field"))
         };
         let stray = change(token_address, U256::from(u64::MAX), 0, 1);
-        // `paused` is the only field of its slot, and a validator's token an address: changing a
-        // bit beside them breaks the layout, keeping one doesn't.
+        // `paused` is the only field of its slot, and a validator's token an address: setting a bit
+        // beside them breaks the layout, keeping or clearing one doesn't.
         let paused = change(token_address, token.paused.slot(), 0, 0x101);
         let seed = change(token_address, token.balances.slot(), 0, 1);
         let validator = SlotChange {
-            before: U256::ONE << 160,
+            before: U256::from(3) << 160,
             after: U256::ONE << 160 | U256::from_be_bytes(holder.into_word().0),
             ..change(manager.validator_tokens.address(), validator, 0, 0)
         };
