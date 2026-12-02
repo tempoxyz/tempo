@@ -1,6 +1,5 @@
 //! A transaction, checked once it has run.
 
-use alloy_consensus::Transaction as _;
 use invariants_core::{check, ensure_le};
 
 use crate::{Check, Checked, TempoHardfork, Tx};
@@ -10,7 +9,7 @@ pub const GAS_LIMIT: &str = "TEMPO-TX-GAS-LIMIT";
 pub const CHECKS: &[Check<Tx>] = &[check! {
     id: GAS_LIMIT,
     doc: "A transaction never spends more gas than its gas limit.",
-    judge: |tx: &Tx| ensure_le!(tx.gas_spent, tx.envelope.gas_limit()),
+    judge: |tx: &Tx| ensure_le!(tx.gas_spent, tx.gas_limit),
 }];
 
 impl Checked<TempoHardfork> for Tx {
@@ -21,22 +20,11 @@ impl Checked<TempoHardfork> for Tx {
 pub(crate) mod tests {
     use super::*;
 
-    use std::sync::Arc;
-
-    use alloy_consensus::{SignableTransaction as _, TxLegacy};
-    use alloy_primitives::Signature;
-    use tempo_primitives::TempoTxEnvelope;
-
-    /// A successful legacy transaction with `gas_limit` that spent `gas_spent`.
+    /// A successful transaction with `gas_limit` that spent `gas_spent`.
     pub(crate) fn tx(gas_limit: u64, gas_spent: u64) -> Tx {
-        let legacy = TxLegacy {
-            gas_limit,
-            ..Default::default()
-        };
         Tx {
-            envelope: Arc::new(TempoTxEnvelope::Legacy(
-                legacy.into_signed(Signature::test_signature()),
-            )),
+            hash: Default::default(),
+            gas_limit,
             sender: Default::default(),
             success: true,
             gas_spent,

@@ -202,6 +202,13 @@ mod tests {
     #[test_case(true, vec![log(&transfer(Address::ZERO, Address::ZERO, 2)), log(&BurnAt { burner: HOLDER, from: Address::ZERO, amount: U256::from(2) })], -2, &[(Address::ZERO, -2)] => (1, 0) ; "burn at from zero")]
     // The `Mint` belongs to the second `Transfer`, so the first stays a plain one.
     #[test_case(true, vec![log(&transfer(Address::ZERO, Address::ZERO, 1)), log(&transfer(Address::ZERO, HOLDER, 1)), log(&Mint { to: Address::ZERO, amount: U256::from(1) })], 1, &[(HOLDER, 1)] => (1, 0) ; "mint after zero transfer")]
+    #[test_case(true, vec![log(&transfer(OTHER, HOLDER, 10)), log(&transfer(HOLDER, OTHER, 13))], 0, &[(HOLDER, -3), (OTHER, 3)] => (1, 0) ; "credit before debit")]
+    #[test_case(true, vec![log(&transfer(HOLDER, OTHER, 13)), log(&transfer(OTHER, HOLDER, 10))], 0, &[(HOLDER, -3), (OTHER, 3)] => (1, 1) ; "debit overdraws before credit")]
+    #[test_case(true, vec![log(&transfer(HOLDER, Address::ZERO, 10)), log(&transfer(Address::ZERO, HOLDER, 2)), log(&transfer(OTHER, Address::ZERO, 2))], -10, &[(HOLDER, -8), (OTHER, -2)] => (1, 0) ; "mint before burn")]
+    #[test_case(true, vec![log(&transfer(HOLDER, Address::ZERO, 10)), log(&transfer(OTHER, Address::ZERO, 2)), log(&transfer(Address::ZERO, HOLDER, 2))], -10, &[(HOLDER, -8), (OTHER, -2)] => (1, 1) ; "burn below zero supply before mint")]
+    #[test_case(true, vec![log(&Transfer { from: Address::ZERO, to: HOLDER, amount: U256::MAX }), log(&Transfer { from: HOLDER, to: Address::ZERO, amount: U256::MAX - U256::ONE })], 1, &[(HOLDER, 1)] => (1, 1) ; "mint above max")]
+    // An unchanged balance has no value to replay from, so only its net counts.
+    #[test_case(true, vec![log(&transfer(HOLDER, OTHER, 13)), log(&transfer(OTHER, HOLDER, 13))], 0, &[] => (1, 0) ; "unchanged balances")]
     #[test_case(true, vec![log(&ITIP20::Approval { owner: HOLDER, spender: OTHER, amount: U256::from(3) })], 0, &[] => (0, 0) ; "approval")]
     #[test_case(false, vec![], 0, &[(HOLDER, -3), (OTHER, 3)] => (0, 0) ; "system step")]
     fn balances_and_supply_move_by_their_events(

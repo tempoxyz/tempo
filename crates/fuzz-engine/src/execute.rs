@@ -9,7 +9,7 @@ use std::{
 use alloy_consensus::{
     BlockHeader as _,
     proofs::calculate_transaction_root,
-    transaction::{Recovered, Transaction as _},
+    transaction::{Recovered, Transaction as _, TxHashRef as _},
 };
 use alloy_eips::Decodable2718 as _;
 use alloy_primitives::{Address, Log};
@@ -605,7 +605,9 @@ impl<E: Engine> BlockRun<'_, E> {
         basefee: Option<u64>,
     ) -> Result<StateChanges, BlockExecutionError> {
         let sender = tx.signer();
-        let envelope = Arc::new(TempoTxEnvelope::clone(tx.inner()));
+        // The executor hashes it too, and the envelope caches the hash.
+        let hash = *tx.tx_hash();
+        let gas_limit = tx.gas_limit();
         let effective_gas_price = tx.effective_gas_price(basefee);
         // Recovering every signer is costly, and only the invariants read it.
         let authority = if *invariants::ENABLED {
@@ -645,7 +647,8 @@ impl<E: Engine> BlockRun<'_, E> {
             logs: receipt.logs.clone(),
         };
         let tx = Tx {
-            envelope,
+            hash,
+            gas_limit,
             sender,
             success: receipt.outcome == TxOutcome::Success,
             gas_spent: receipt.gas.total_gas_spent,

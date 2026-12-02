@@ -10,7 +10,7 @@ use tempo_primitives::is_tip20_prefix;
 use super::{Ledger, moves};
 use crate::{
     Check, Checked, TempoHardfork,
-    storage::{Changed, Diff},
+    storage::{Change, Changed, Diff},
 };
 
 pub const SUPPLY_CAP: &str = "TEMPO-TIP20-SUPPLY-CAP";
@@ -65,9 +65,11 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
             )
         },
     },
+    // A balance or the supply the step left unchanged is judged on its net alone, as the diff
+    // holds no value for it to replay from.
     check! {
         id: TRANSFER_EVENTS,
-        doc: "Each balance moves by exactly the step's `Transfer` events into and out of it, and the supply by its mints and burns.",
+        doc: "Each balance moves by exactly the step's `Transfer` events into and out of it, and the supply by its mints and burns, never leaving `U256` between them.",
         when: |diff: &Diff| diff.ran.tx().is_some(),
         over: |diff: &Diff| {
             let mut tokens: Vec<Address> = diff
@@ -81,35 +83,38 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
         },
         judge: |diff, address| {
             let token = TIP20Token::from_address_unchecked(*address);
-            // `before + inflow` and `after + outflow` of each balance and, as `None`, of the
-            // supply, which moves the other way: a mint draws from it and raises it.
-            let mut sides = BTreeMap::<Option<Address>, (U512, U512)>::new();
-            let mut add = |account, lhs, rhs| {
-                let side = sides.entry(account).or_default();
-                side.0 += U512::from(lhs);
-                side.1 += U512::from(rhs);
-            };
+            // Each balance and, as `None`, the supply, which a mint draws from and raises.
+            let mut replays = BTreeMap::<Option<Address>, Replayed>::new();
             if let Some(supply) = token.total_supply.changed(diff) {
-                add(None, supply.after, supply.before);
+                replays.entry(None).or_default().change = Some(supply);
             }
             for (holder, balance) in token.balances.changed(diff) {
                 if let Some(balance) = balance.changed(diff) {
-                    add(Some(holder), balance.before, balance.after);
+                    replays.entry(Some(holder)).or_default().change = Some(balance);
                 }
             }
-            for m in moves(diff.logs_from(*address)) {
-                add(m.from, U256::ZERO, m.amount);
-                add(m.to, m.amount, U256::ZERO);
+            for (index, m) in moves(diff.logs_from(*address)).into_iter().enumerate() {
+                replays.entry(m.from).or_default().apply(index, m.amount, m.from.is_none());
+                replays.entry(m.to).or_default().apply(index, m.amount, m.to.is_some());
             }
-            if sides.is_empty() {
+            if replays.is_empty() {
                 return None;
             }
-            let mismatches: Vec<String> = sides
+            let mismatches: Vec<String> = replays
                 .iter()
-                .filter(|(_, (lhs, rhs))| lhs != rhs)
-                .map(|(account, (lhs, rhs))| {
+                .filter_map(|(account, replay)| {
                     let account = account.map_or("totalSupply".to_string(), |a| a.to_string());
-                    format!("{account} and its events disagree: {lhs} != {rhs}")
+                    let (before, after) = replay.change.map_or((U512::ZERO, U512::ZERO), |c| {
+                        (U512::from(c.before), U512::from(c.after))
+                    });
+                    let (lhs, rhs) = (before + replay.added, after + replay.taken);
+                    if lhs != rhs {
+                        Some(format!("{account} and its events disagree: {lhs} != {rhs}"))
+                    } else {
+                        replay
+                            .left_u256_at
+                            .map(|index| format!("{account} leaves U256 at transfer {index}"))
+                    }
                 })
                 .collect();
             ensure!(mismatches.is_empty(), "{}", mismatches.join(", "))
@@ -125,4 +130,39 @@ impl fmt::Display for Ledger {
 
 impl Checked<TempoHardfork> for Ledger {
     const CHECKS: &'static [Check<Self>] = CHECKS;
+}
+
+/// A balance or the supply, replayed through a token's `Transfer` events in order.
+#[derive(Debug, Default)]
+struct Replayed {
+    /// What the step wrote of it, `None` when it left it unchanged.
+    change: Option<Change<U256>>,
+    /// What the events replayed so far added to it.
+    added: U512,
+    /// What the events replayed so far took from it.
+    taken: U512,
+    /// The first transfer that took it below zero or above `U256::MAX`, `None` while none did or
+    /// its value is unknown.
+    left_u256_at: Option<usize>,
+}
+
+impl Replayed {
+    /// Replays the `index`th transfer, moving it by `amount`, up when `adds`.
+    fn apply(&mut self, index: usize, amount: U256, adds: bool) {
+        let amount = U512::from(amount);
+        if adds {
+            self.added += amount;
+        } else {
+            self.taken += amount;
+        }
+        let Some(change) = &self.change else {
+            return;
+        };
+        let held = U512::from(change.before) + self.added;
+        if self.left_u256_at.is_none()
+            && (held < self.taken || held > self.taken + U512::from(U256::MAX))
+        {
+            self.left_u256_at = Some(index);
+        }
+    }
 }

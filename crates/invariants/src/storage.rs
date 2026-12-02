@@ -305,7 +305,8 @@ struct Entry {
     value_slot: U256,
 }
 
-/// The single-slot value `word` holds at `ctx`, ignoring the bits outside it.
+/// The single-slot value `word` holds at `ctx`, as its contract loads it. A full-slot value its
+/// contract fails to load, an integer with bits above its width, keeps only the bits of its width.
 pub(crate) fn value<V: Storable>(word: U256, ctx: LayoutCtx) -> V {
     const {
         assert!(
@@ -313,12 +314,16 @@ pub(crate) fn value<V: Storable>(word: U256, ctx: LayoutCtx) -> V {
             "only a single-slot value decodes from one word"
         )
     };
-    let word = match ctx.packed_offset() {
-        None => word & create_element_mask(V::BYTES),
-        Some(_) => word,
-    };
-    // Every primitive decodes from any bits of its width, and loading keeps only those.
-    V::load(&PackedSlot(word), U256::ZERO, ctx).expect("a value decodes from any bits of its width")
+    // Only a full-slot integer with bits above its width fails to load, and the masked word fits.
+    V::load(&PackedSlot(word), U256::ZERO, ctx)
+        .or_else(|_| {
+            V::load(
+                &PackedSlot(word & create_element_mask(V::BYTES)),
+                U256::ZERO,
+                ctx,
+            )
+        })
+        .expect("a value decodes from any bits of its width")
 }
 
 #[cfg(test)]
@@ -357,6 +362,15 @@ mod tests {
             .into_iter()
             .map(|(key, value)| (key, value.changed(diff).expect("an entry's value changed")))
             .collect()
+    }
+
+    #[test]
+    fn a_value_decodes_as_its_contract_loads_it() {
+        // Any set bit holds a full-slot `bool`, and only its own byte a packed one.
+        assert!(value::<bool>(U256::from(0x100), LayoutCtx::FULL));
+        assert!(!value::<bool>(U256::from(0x100), LayoutCtx::packed(0)));
+        // A full-slot integer too wide to load keeps the bits of its width.
+        assert_eq!(value::<u8>(U256::from(0x1ff), LayoutCtx::FULL), 0xff);
     }
 
     #[test]

@@ -9,17 +9,15 @@
 //! executed. Invariant IDs follow the Tempo fuzz harness's
 //! `TEMPO-<AREA>-<NAME>` scheme, though not every ID exists in the harness.
 
-use std::{fmt, sync::Arc};
+use std::fmt;
 
-use alloy_consensus::transaction::TxHashRef as _;
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, TxHash, U256};
 pub use invariants_core::{
     AnyCheck, Checked, Observe, ObserveError, Replay, Report, Step, StepChecked, Verdict, Views,
     Violation, view,
 };
 use invariants_core::{Batch, optional, view_many};
 pub use tempo_hardfork::TempoHardfork;
-use tempo_primitives::TempoTxEnvelope;
 
 use crate::storage::Diff;
 
@@ -40,8 +38,10 @@ pub type Check<C> = invariants_core::Check<C, TempoHardfork>;
 /// The transaction a step ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tx {
-    /// The transaction as its block carries it.
-    pub envelope: Arc<TempoTxEnvelope>,
+    /// Its hash.
+    pub hash: TxHash,
+    /// The most gas it may spend.
+    pub gas_limit: u64,
     /// Who sent it.
     pub sender: Address,
     /// Whether execution succeeded (not reverted or halted).
@@ -54,7 +54,7 @@ pub struct Tx {
 
 impl fmt::Display for Tx {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "tx {}", self.envelope.tx_hash())
+        write!(f, "tx {}", self.hash)
     }
 }
 
