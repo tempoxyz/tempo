@@ -24,6 +24,7 @@ use tempo_primitives::is_tip20_prefix;
 use crate::{
     model::{self, Reader, Scope},
     storage::{Change, Changed, Diff},
+    tip20,
 };
 
 pub use tempo_contracts::precompiles::{
@@ -169,7 +170,7 @@ impl Flows {
                 IFeeManagerEvents::FeesDistributed(e) => {
                     fees.entry((e.validator, e.token))
                         .or_insert_with(|| FeeFlow::new(e.validator, e.token))
-                        .distributed = Some(e.amount);
+                        .distributed = Some((e.amount, paid(diff, e.validator, e.token, e.amount)));
                 }
                 IFeeManagerEvents::UserTokenSet(e) => {
                     let set = tokens_set
@@ -236,9 +237,15 @@ impl Flows {
             )
             .chain(validator_token)
             .collect();
-        // The route was planned with the quote token before the step, which the step may rotate.
+        // A fee swap's route runs through the fee token's quote token, which the step may rotate.
+        // The fee manager's balance of the fee token can net to zero, but the fee payer's moves,
+        // so the route is found through every token the step wrote.
+        let written_tokens: Vec<Address> =
+            diff.contracts().filter(|&t| is_tip20_prefix(t)).collect();
+        tokens.extend(written_tokens.iter().copied());
         tokens.extend(
-            held.keys()
+            written_tokens
+                .iter()
                 .filter_map(|&token| {
                     model::around(
                         reader,
@@ -389,8 +396,9 @@ pub struct FeeFlow {
     pub token: Address,
     /// Their change, `None` if unchanged.
     pub change: Option<Change<U256>>,
-    /// The amount its `FeesDistributed` event paid, `None` without one.
-    pub distributed: Option<U256>,
+    /// The amount its `FeesDistributed` event paid, and whether the token emitted a `Transfer` of it
+    /// from the fee manager to the validator, `None` without one.
+    pub distributed: Option<(U256, bool)>,
 }
 
 impl FeeFlow {
@@ -443,6 +451,13 @@ impl fmt::Display for TokenSet {
         let role = if self.validator { "validator" } else { "user" };
         write!(f, "fee token of {role} {}", self.account)
     }
+}
+
+/// Whether `token` emitted a `Transfer` of `amount` from the fee manager to `validator` in `diff`.
+fn paid(diff: &Diff, validator: Address, token: Address, amount: U256) -> bool {
+    diff.logs_from(token)
+        .filter_map(|log| tip20::transfer(&log.data))
+        .any(|t| t.from == TIP_FEE_MANAGER_ADDRESS && t.to == validator && t.amount == amount)
 }
 
 /// The `(userToken, validatorToken)` pool an AMM event names.

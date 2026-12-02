@@ -135,14 +135,17 @@ pub const CHECKS: &[Check<Flows>] = &[
             // The transaction's fee swap credits the beneficiary after any distribution.
             let credited = fee.validator == f.beneficiary && f.validator_token == Some(fee.token);
             match (fee.distributed, fee.change) {
-                (Some(amount), Some(c)) => ensure!(
+                (Some((amount, false)), _) => Some(Verdict::Broken(format!(
+                    "distributed {amount} without transferring it to the validator"
+                ))),
+                (Some((amount, true)), Some(c)) => ensure!(
                     c.before == amount && (c.after.is_zero() || credited),
                     "distributed {amount}, collected fees {} -> {}",
                     c.before,
                     c.after
                 ),
                 (Some(_), None) if credited => None,
-                (Some(amount), None) => Some(Verdict::Broken(format!(
+                (Some((amount, true)), None) => Some(Verdict::Broken(format!(
                     "distributed {amount}, collected fees unchanged"
                 ))),
                 (None, Some(c)) => ensure!(
@@ -188,7 +191,15 @@ fn replay(pool: &PoolFlow) -> Option<Verdict> {
                 let supply = s?;
                 let (liquidity, locked) = if u.is_zero() && v.is_zero() {
                     (
-                        (m.amountValidatorToken / U256::from(2)).checked_sub(MIN_LIQUIDITY)?,
+                        match (m.amountValidatorToken / U256::from(2)).checked_sub(MIN_LIQUIDITY) {
+                            Some(liquidity) => liquidity,
+                            None => {
+                                return broken(format!(
+                                    "first mint of {} is below the locked minimum",
+                                    m.amountValidatorToken
+                                ));
+                            }
+                        },
                         MIN_LIQUIDITY,
                     )
                 } else {
