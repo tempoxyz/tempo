@@ -951,8 +951,8 @@ where
             pending_transitions: U64::from(context.schedule.pending_transitions() as u64),
             finalized_tempo_block_number: context
                 .l1_block_tracker
-                .portal_pause_block()
-                .map(|block| U64::from(block.number)),
+                .latest_portal_pause_state()
+                .map(|(block, _)| U64::from(block.number)),
             portal_paused: context.l1_block_tracker.portal_paused(),
         }),
         readiness: Some(SequencerReadiness {
