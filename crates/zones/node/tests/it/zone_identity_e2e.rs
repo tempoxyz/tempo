@@ -712,12 +712,18 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
             "input": input,
         });
         let body = rpc(index, method, serde_json::json!([call, block])).await?;
-        let error = body["error"]["data"].as_str();
-        assert_eq!(
-            error.map(|data| data == unauthorized),
-            (!allowed).then_some(true),
-            "{method} as signer {index} at {block}: {body}"
-        );
+        if allowed {
+            assert!(
+                body.get("error").is_none(),
+                "{method} as signer {index} at {block}: {body}"
+            );
+        } else {
+            assert_eq!(
+                body["error"]["data"].as_str(),
+                Some(unauthorized.as_str()),
+                "{method} as signer {index} at {block}: {body}"
+            );
+        }
         eyre::Ok(())
     };
     assert_call("eth_call", 170, &before_reader, &balance, true).await?;

@@ -313,6 +313,52 @@ async fn test_send_raw_transaction_requires_enabled_token_balance() -> eyre::Res
     Ok(())
 }
 
+/// A sponsored transaction whose fee payer can't cover the fee is rejected without the fee payer's
+/// balance or the fee, which belong to the sponsor rather than the caller.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_raw_transaction_redacts_fee_payer_insufficient_funds() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let user_signer = PrivateKeySigner::random();
+    let fee_payer = PrivateKeySigner::random();
+    ctx.inject_deposit(
+        PATH_USD_ADDRESS,
+        user_signer.address(),
+        user_signer.address(),
+        1_000_000,
+    )
+    .await?;
+    ctx.inject_deposit(
+        PATH_USD_ADDRESS,
+        fee_payer.address(),
+        fee_payer.address(),
+        1,
+    )
+    .await?;
+    let raw = signed_sponsored_raw_transaction(&user_signer, &fee_payer, ctx.config.chain_id)?;
+
+    for method in ["eth_sendRawTransaction", "eth_sendRawTransactionSync"] {
+        let response = ctx.call_as_user(method, json!([raw]), &user_signer).await?;
+        assert_eq!(
+            response["error"]["code"].as_i64(),
+            Some(-32003),
+            "{method}: {response}"
+        );
+        assert_eq!(
+            response["error"]["message"].as_str(),
+            Some("insufficient funds for gas * price + value"),
+            "{method} should drop the fee payer's balance and cost: {response}",
+        );
+        assert!(
+            response["error"].get("data").is_none(),
+            "{method} should not return error data: {response}",
+        );
+    }
+
+    Ok(())
+}
+
 /// Real P256 and WebAuthn auth tokens are accepted by the redacted RPC.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_non_secp_auth_tokens() -> eyre::Result<()> {
