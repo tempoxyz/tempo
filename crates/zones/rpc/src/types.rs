@@ -4,6 +4,7 @@ use std::{future::Future, pin::Pin};
 
 use alloy_primitives::{Address, B256, Bytes, FixedBytes, U64, U256};
 use alloy_rpc_types_debug::ExecutionWitness;
+use jsonrpsee::types::ErrorObjectOwned;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, value::RawValue};
 use tempo_primitives::TempoHeader;
@@ -103,7 +104,21 @@ pub struct JsonRpcError {
     pub message: String,
     /// Optional additional data.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
+    pub data: Option<Box<RawValue>>,
+}
+
+/// Converts any error with a jsonrpsee conversion (such as reth's `EthApiError`) keeping its code,
+/// message and data, so `?` answers as Tempo's RPC does, for example code 3 and revert data for a
+/// revert.
+impl<E: Into<ErrorObjectOwned>> From<E> for JsonRpcError {
+    fn from(error: E) -> Self {
+        let error: ErrorObjectOwned = error.into();
+        Self {
+            code: error.code().into(),
+            message: error.message().to_owned(),
+            data: error.data().map(ToOwned::to_owned),
+        }
+    }
 }
 
 impl std::fmt::Display for JsonRpcError {
@@ -115,20 +130,22 @@ impl std::fmt::Display for JsonRpcError {
 impl JsonRpcError {
     /// Serialized response exceeded the configured response limit (-32008).
     pub fn response_too_large(limit: usize) -> Self {
-        Self {
-            code: -32008,
-            message: "Response is too big".to_string(),
-            data: Some(Value::String(format!("Exceeded max limit of {limit}"))),
-        }
+        ErrorObjectOwned::owned(
+            -32008,
+            "Response is too big",
+            Some(format!("Exceeded max limit of {limit}")),
+        )
+        .into()
     }
 
     /// Serialized batch response exceeded the configured response limit (-32011).
     pub fn batch_response_too_large(limit: usize) -> Self {
-        Self {
-            code: -32011,
-            message: "The batch response was too large".to_string(),
-            data: Some(Value::String(format!("Exceeded max limit of {limit}"))),
-        }
+        ErrorObjectOwned::owned(
+            -32011,
+            "The batch response was too large",
+            Some(format!("Exceeded max limit of {limit}")),
+        )
+        .into()
     }
 
     /// Method not found (-32601).
@@ -564,5 +581,35 @@ fn deserialize_request_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<
         _ => Err(de::Error::custom(format_args!(
             "request id must be null, a number, or a string of at most {MAX_REQUEST_ID_LEN} bytes"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_error_object_keeps_code_message_and_data() {
+        let error = JsonRpcError::from(ErrorObjectOwned::owned(
+            3,
+            "execution reverted",
+            Some("0x82b42900"),
+        ));
+
+        assert_eq!(error.code, 3);
+        assert_eq!(error.message, "execution reverted");
+        assert_eq!(
+            error.data.as_deref().map(RawValue::get),
+            Some(r#""0x82b42900""#)
+        );
+    }
+
+    #[test]
+    fn from_error_object_without_data_has_none() {
+        let error =
+            JsonRpcError::from(ErrorObjectOwned::owned(-32000, "nonce too low", None::<()>));
+
+        assert_eq!(error.code, -32000);
+        assert!(error.data.is_none());
     }
 }

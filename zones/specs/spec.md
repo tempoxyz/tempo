@@ -1150,15 +1150,17 @@ There are no state-changing methods via authorization token. Withdrawals require
 
 ### Error Codes
 
+Authentication failures are HTTP errors with an empty body, not JSON-RPC errors: a missing token is `401 Unauthorized`, and an invalid, expired or revoked token is `403 Forbidden`.
+
 | Code | Message | When |
 |------|---------|------|
-| `-32001` | Authorization token required | No token provided |
-| `-32002` | Authorization token expired | Token has expired |
 | `-32003` | Transaction rejected | Sender mismatch on `eth_sendRawTransaction` |
 | `-32004` | Account mismatch | `from` mismatch on `eth_call` / `eth_estimateGas` |
 | `-32005` | Sequencer only | Full block transactions require the unrestricted operator RPC |
 | `-32006` | Method disabled | WebSocket subscription kind is not available on zones |
 | `-32601` | Method not found | Method is not exposed by the redacted RPC allowlist |
+
+Other errors from the node use the codes Tempo's RPC returns for the same methods (reth's standard JSON-RPC codes), with their messages and data: for example `3` and the revert data for a reverted `eth_call` or `eth_estimateGas`, `-32000` for invalid input, `-32001` for a missing block, and `-32003` for other transaction pool rejections. A `-32003` from `eth_sendRawTransaction` is therefore told apart by its message, not its code. An insufficient-funds rejection omits the fee payer's balance and the fee, because the fee payer can be a sponsor other than the caller.
 
 Methods where the user explicitly supplies a mismatched parameter return explicit errors (the user already knows the address they provided). Methods that query about other accounts return silent dummy values (`0x0`, `null`, empty results) to avoid revealing "data exists but you can't see it."
 
