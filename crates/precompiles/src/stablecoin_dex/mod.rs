@@ -11,8 +11,8 @@ pub mod order;
 pub mod orderbook;
 
 pub use order::Order;
-use order::OrderMapping;
-use orderbook::BookId;
+use order::{OrderMapping, OrderSlot};
+use orderbook::{BookId, BookSlot, OrderbookData};
 pub use orderbook::{
     MAX_TICK, MIN_TICK, OrderStep, Orderbook, PRICE_SCALE, RoundingDirection, TickLevel,
     base_to_quote, quote_to_base, step_exact_in, step_exact_out, taker_output, tick_to_price,
@@ -22,26 +22,873 @@ use tempo_contracts::precompiles::PATH_USD_ADDRESS;
 pub use tempo_contracts::precompiles::{IStablecoinDEX, StablecoinDEXError, StablecoinDEXEvents};
 
 use crate::{
-    STABLECOIN_DEX_ADDRESS,
+    ACCOUNT_KEYCHAIN_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, STABLECOIN_DEX_ADDRESS,
+    STORAGE_CREDITS_ADDRESS, TIP403_REGISTRY_ADDRESS,
+    account_keychain::{self, AccountKeychain},
     error::{Result, TempoPrecompileError},
+    receive_policy_guard::{InboundKind, ReceivePolicyGuard},
     stablecoin_dex::orderbook::{
-        Fill, MAX_PRICE, MIN_PRICE, compute_book_key, walk_resting_orders,
+        Fill, MAX_PRICE, MIN_PRICE, compute_book_key, walk_resting_orders_with,
     },
-    storage::{Handler, Mapping},
-    storage_credits::{StorageCreditDeltas, StorageCredits},
-    tip20::{ITIP20, TIP20Token, validate_usd_currency},
+    storage::{Handler, Mapping, StorageCtx, StorageKey},
+    storage_credits::{CreditMode, TransientState},
+    tip20::{ITIP20, Recipient, TIP20Error, TIP20Token, tip20_slots, validate_usd_currency},
     tip20_factory::TIP20Factory,
-    tip403_registry::{AuthRole, TIP403Registry, is_policy_lookup_error},
+    tip403_registry::{
+        ALLOW_ALL_POLICY_ID, AuthRole, ITIP403Registry, REJECT_ALL_POLICY_ID, TIP403Registry,
+        is_policy_lookup_error, tip403_registry_slots,
+    },
 };
-use alloy::primitives::{Address, B256, U256, map::AddressSet};
+use alloy::{
+    primitives::{Address, B256, Bytes, LogData, U256, map::AddressSet},
+    sol_types::SolEvent,
+};
+use keccak_const::Keccak256;
+use std::collections::BTreeMap;
+use tempo_chainspec::hardfork::TempoHardfork;
+use tempo_contracts::{precompiles::TIP403RegistryError, zones::ZoneDepositAddress};
 use tempo_precompiles_macros::contract;
-use tempo_primitives::TempoAddressExt;
+use tempo_primitives::{TempoAddressExt, TempoEvmKind};
 
 /// Minimum order size of $100 USD
 pub const MIN_ORDER_AMOUNT: u128 = 100_000_000;
 
 /// Allowed tick spacing for order placement
 pub const TICK_SPACING: i16 = 10;
+
+/// Precomputed keccak256(slots::BOOK_KEYS) for direct `book_keys` element slot lookup.
+const BOOK_KEYS_DATA_SLOT: U256 = U256::from_be_bytes(
+    Keccak256::new()
+        .update(&slots::BOOK_KEYS.to_be_bytes::<32>())
+        .finalize(),
+);
+
+const fn const_address_mapping_slot(addr: Address, base_slot: U256) -> U256 {
+    let mut buf = [0u8; 64];
+    let addr_bytes = addr.0.0;
+    let slot_bytes = base_slot.to_be_bytes::<32>();
+    let mut i = 0;
+    while i < 20 {
+        buf[12 + i] = addr_bytes[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < 32 {
+        buf[32 + j] = slot_bytes[j];
+        j += 1;
+    }
+    U256::from_be_bytes(Keccak256::new().update(&buf).finalize())
+}
+
+/// Precomputed TIP-20 `balances[STABLECOIN_DEX_ADDRESS]` slot (shared across all TIP-20 tokens).
+const DEX_TIP20_BALANCE_SLOT: U256 =
+    const_address_mapping_slot(STABLECOIN_DEX_ADDRESS, tip20_slots::BALANCES);
+
+/// Precomputed TIP-403 `receive_policies[STABLECOIN_DEX_ADDRESS]` slot.
+const DEX_RECEIVE_POLICY_SLOT: U256 = const_address_mapping_slot(
+    STABLECOIN_DEX_ADDRESS,
+    tip403_registry_slots::RECEIVE_POLICIES,
+);
+
+/// Precomputed TIP-403 `token_transfer_policies[PATH_USD_ADDRESS]` slot.
+const PATH_USD_POLICY_SLOT: U256 = const_address_mapping_slot(
+    PATH_USD_ADDRESS,
+    tip403_registry_slots::TOKEN_TRANSFER_POLICIES,
+);
+
+/// Precomputed `StorageCredits::slot(STABLECOIN_DEX_ADDRESS)` key.
+const fn const_address_to_u256(addr: Address) -> U256 {
+    let mut buf = [0u8; 32];
+    let bytes = addr.0.0;
+    let mut i = 0;
+    while i < 20 {
+        buf[12 + i] = bytes[i];
+        i += 1;
+    }
+    U256::from_be_bytes(buf)
+}
+
+const DEX_STORAGE_CREDITS_ACCOUNT_SLOT: U256 = const_address_to_u256(STABLECOIN_DEX_ADDRESS);
+
+static ZERO_WORD: [u8; 32] = [0u8; 32];
+
+const _: () = {
+    assert!(tip20_slots::QUOTE_TOKEN_OFFSET == 0);
+    assert!(tip20_slots::PAUSED_OFFSET == 0);
+    assert!(tip20_slots::TRANSFER_POLICY_ID_OFFSET == 20);
+    assert!(account_keychain::slots::TRANSACTION_KEY_OFFSET == 0);
+    assert!(account_keychain::slots::TX_ORIGIN_OFFSET == 0);
+};
+
+/// Sets the DEX TIP-1060 storage-creation mode to `Preserve` directly in transient storage.
+#[inline]
+pub(crate) fn set_dex_preserve_mode() -> Result<()> {
+    let raw = StorageCtx.tload(STORAGE_CREDITS_ADDRESS, DEX_STORAGE_CREDITS_ACCOUNT_SLOT)?;
+    let mut state = TransientState::try_from(raw)?;
+    state.mode = CreditMode::Preserve;
+    state.budget = 0;
+    StorageCtx.tstore(
+        STORAGE_CREDITS_ADDRESS,
+        DEX_STORAGE_CREDITS_ACCOUNT_SLOT,
+        state.into(),
+    )
+}
+
+#[inline]
+fn read_dex_credit_balance() -> Result<u64> {
+    let word = StorageCtx.sload(STORAGE_CREDITS_ADDRESS, DEX_STORAGE_CREDITS_ACCOUNT_SLOT)?;
+    word.try_into()
+        .map_err(|_| TempoPrecompileError::under_overflow())
+}
+
+#[inline]
+fn with_dex_credit_budget<T>(
+    limit: u64,
+    spec: TempoHardfork,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<(T, i128)> {
+    if !spec.is_t7() {
+        return f().map(|value| (value, 0));
+    }
+
+    if limit == 0 {
+        let before = read_dex_credit_balance()?;
+        let value = f()?;
+        let after = read_dex_credit_balance()?;
+        return Ok((value, i128::from(after) - i128::from(before)));
+    }
+
+    let raw = StorageCtx.tload(STORAGE_CREDITS_ADDRESS, DEX_STORAGE_CREDITS_ACCOUNT_SLOT)?;
+    let mut state = TransientState::try_from(raw)?;
+    state.mode = CreditMode::Direct;
+    state.budget = limit;
+    StorageCtx.tstore(
+        STORAGE_CREDITS_ADDRESS,
+        DEX_STORAGE_CREDITS_ACCOUNT_SLOT,
+        state.into(),
+    )?;
+
+    let before = read_dex_credit_balance()?;
+    let result = f();
+    let after = read_dex_credit_balance()?;
+    let delta = i128::from(after) - i128::from(before);
+
+    let current_raw =
+        StorageCtx.tload(STORAGE_CREDITS_ADDRESS, DEX_STORAGE_CREDITS_ACCOUNT_SLOT)?;
+    let current_state = TransientState::try_from(current_raw)?;
+    let reset_state = TransientState {
+        budget: 0,
+        mode: CreditMode::Preserve,
+        pending_refunds: current_state.pending_refunds,
+    };
+    StorageCtx.tstore(
+        STORAGE_CREDITS_ADDRESS,
+        DEX_STORAGE_CREDITS_ACCOUNT_SLOT,
+        reset_state.into(),
+    )?;
+
+    result.map(|value| (value, delta))
+}
+
+#[inline]
+fn balance_slot(user: Address, token: Address) -> U256 {
+    token.mapping_slot(user.mapping_slot(slots::BALANCES))
+}
+
+#[inline]
+fn dex_storage_credits_slot(user: Address) -> U256 {
+    user.mapping_slot(slots::DEX_STORAGE_CREDITS)
+}
+
+#[inline]
+fn token_policy_slot(token: Address) -> U256 {
+    if token == PATH_USD_ADDRESS {
+        PATH_USD_POLICY_SLOT
+    } else {
+        token.mapping_slot(tip403_registry_slots::TOKEN_TRANSFER_POLICIES)
+    }
+}
+
+#[inline]
+fn tip20_quote_token_unchecked(token: Address) -> Result<Address> {
+    let word = StorageCtx.sload(token, tip20_slots::QUOTE_TOKEN)?;
+    Ok(Address::from_word(word.into()))
+}
+
+#[inline]
+fn tip20_quote_token(token: Address) -> Result<Address> {
+    if !token.is_tip20() {
+        return Err(TIP20Error::invalid_token().into());
+    }
+    tip20_quote_token_unchecked(token)
+}
+
+#[inline]
+fn tip20_check_not_paused_unchecked(token: Address) -> Result<()> {
+    let word = StorageCtx.sload(token, tip20_slots::PAUSED)?;
+    if !word.is_zero() {
+        return Err(TIP20Error::contract_paused().into());
+    }
+    Ok(())
+}
+
+#[inline]
+fn tip20_transfer_policy_id_with_slot(
+    token: Address,
+    reg_slot: U256,
+    spec: TempoHardfork,
+) -> Result<u64> {
+    if spec.is_t9() {
+        let word = StorageCtx.sload(TIP403_REGISTRY_ADDRESS, reg_slot)?;
+        let limbs = word.as_limbs();
+        // TokenTransferPolicy: policy_id: u64 at byte 0..8, is_set: bool at byte 8.
+        if (limbs[1] & 0xFF) != 0 {
+            return Ok(limbs[0]);
+        }
+    }
+
+    // Legacy slot: transfer_policy_id is packed at byte offset 20 (bits 160..224).
+    let word = StorageCtx.sload(token, tip20_slots::TRANSFER_POLICY_ID)?;
+    let limbs = word.as_limbs();
+    Ok((limbs[2] >> 32) | (limbs[3] << 32))
+}
+
+#[inline]
+fn tip20_transfer_policy_id_unchecked(token: Address, spec: TempoHardfork) -> Result<u64> {
+    let reg_slot = if spec.is_t9() {
+        token_policy_slot(token)
+    } else {
+        U256::ZERO
+    };
+    tip20_transfer_policy_id_with_slot(token, reg_slot, spec)
+}
+
+#[inline]
+fn is_always_authorized(user: Address, spec: TempoHardfork) -> bool {
+    spec.is_t6() && user == RECEIVE_POLICY_GUARD_ADDRESS
+}
+
+#[inline]
+fn tip20_ensure_transfer_authorized_with_slot(
+    token: Address,
+    reg_slot: U256,
+    from: Address,
+    to: Address,
+    spec: TempoHardfork,
+) -> Result<()> {
+    let policy_id = tip20_transfer_policy_id_with_slot(token, reg_slot, spec)?;
+    if policy_id == ALLOW_ALL_POLICY_ID {
+        return Ok(());
+    }
+    if policy_id == REJECT_ALL_POLICY_ID {
+        let sender_auth = is_always_authorized(from, spec);
+        if spec.is_t2() && !sender_auth {
+            return Err(TIP20Error::policy_forbids().into());
+        }
+        let recipient_auth = is_always_authorized(to, spec);
+        if !(sender_auth && recipient_auth) {
+            return Err(TIP20Error::policy_forbids().into());
+        }
+        return Ok(());
+    }
+
+    ensure_custom_transfer_authorized(policy_id, from, to, spec)
+}
+
+#[inline]
+fn tip20_ensure_transfer_authorized_unchecked(
+    token: Address,
+    from: Address,
+    to: Address,
+    spec: TempoHardfork,
+) -> Result<()> {
+    let reg_slot = if spec.is_t9() {
+        token_policy_slot(token)
+    } else {
+        U256::ZERO
+    };
+    tip20_ensure_transfer_authorized_with_slot(token, reg_slot, from, to, spec)
+}
+
+#[cold]
+#[inline(never)]
+fn ensure_custom_transfer_authorized(
+    policy_id: u64,
+    from: Address,
+    to: Address,
+    spec: TempoHardfork,
+) -> Result<()> {
+    let registry = TIP403Registry::new();
+    let sender_role = if spec.is_t2() {
+        AuthRole::Sender
+    } else {
+        AuthRole::Transfer
+    };
+    let sender_auth = registry.is_authorized_as(policy_id, from, sender_role)?;
+    if spec.is_t2() && !sender_auth {
+        return Err(TIP20Error::policy_forbids().into());
+    }
+    let recipient_role = if spec.is_t2() {
+        AuthRole::Recipient
+    } else {
+        AuthRole::Transfer
+    };
+    let recipient_auth = registry.is_authorized_as(policy_id, to, recipient_role)?;
+    if !(sender_auth && recipient_auth) {
+        return Err(TIP20Error::policy_forbids().into());
+    }
+    Ok(())
+}
+
+#[inline]
+fn tip20_ensure_transfer_authorized(
+    token: Address,
+    from: Address,
+    to: Address,
+    spec: TempoHardfork,
+) -> Result<()> {
+    if !token.is_tip20() {
+        return Err(TIP20Error::invalid_token().into());
+    }
+    tip20_ensure_transfer_authorized_unchecked(token, from, to, spec)
+}
+
+#[inline]
+fn emit_tip20_transfer(token: Address, from: Address, to: Address, amount: u128) -> Result<()> {
+    let topics = vec![
+        ITIP20::Transfer::SIGNATURE_HASH,
+        from.into_word(),
+        to.into_word(),
+    ];
+    let data = if amount == 0 {
+        Bytes::from_static(&ZERO_WORD)
+    } else {
+        let mut buf = [0u8; 32];
+        buf[16..32].copy_from_slice(&amount.to_be_bytes());
+        Bytes::copy_from_slice(&buf)
+    };
+    StorageCtx.emit_event(token, LogData::new_unchecked(topics, data))
+}
+
+#[inline]
+fn keychain_authorize_transfer_fast(account: Address, token: Address, amount: U256) -> Result<()> {
+    let tx_key_word = StorageCtx.tload(
+        ACCOUNT_KEYCHAIN_ADDRESS,
+        account_keychain::slots::TRANSACTION_KEY,
+    )?;
+    if tx_key_word.is_zero() {
+        return Ok(());
+    }
+    keychain_authorize_transfer_non_zero(account, tx_key_word, token, amount)
+}
+
+#[cold]
+#[inline(never)]
+fn keychain_authorize_transfer_non_zero(
+    account: Address,
+    tx_key_word: U256,
+    token: Address,
+    amount: U256,
+) -> Result<()> {
+    let tx_origin_word =
+        StorageCtx.tload(ACCOUNT_KEYCHAIN_ADDRESS, account_keychain::slots::TX_ORIGIN)?;
+    if account != Address::from_word(tx_origin_word.into()) {
+        return Ok(());
+    }
+    AccountKeychain::new().verify_and_update_spending(
+        account,
+        Address::from_word(tx_key_word.into()),
+        token,
+        amount,
+    )
+}
+
+#[inline]
+fn tip20_check_receive_policy_fast(
+    token: Address,
+    from: Address,
+    to: Address,
+    recv_policy_slot: U256,
+    amount: U256,
+    spec: TempoHardfork,
+) -> Result<bool> {
+    let word = StorageCtx.sload(TIP403_REGISTRY_ADDRESS, recv_policy_slot)?;
+    if word.is_zero() {
+        return Ok(false);
+    }
+    let limbs = word.as_limbs();
+    // ReceivePolicyConfig layout: byte 0 is has_receive_policy, byte 19 is recovery_mode (0..=2).
+    if (limbs[0] & 0xFF) == 0 && ((limbs[2] >> 24) & 0xFF) <= 2 {
+        return Ok(false);
+    }
+    tip20_check_receive_policy_cold(token, from, to, recv_policy_slot, word, amount, spec)
+}
+
+#[cold]
+#[inline(never)]
+fn tip20_check_receive_policy_cold(
+    token: Address,
+    from: Address,
+    to: Address,
+    recv_policy_slot: U256,
+    word: U256,
+    amount: U256,
+    spec: TempoHardfork,
+) -> Result<bool> {
+    let limbs = word.as_limbs();
+    let has_rp_byte = (limbs[0] & 0xFF) as u8;
+    if has_rp_byte > 1 {
+        return Err(TempoPrecompileError::under_overflow());
+    }
+    let recovery_mode = ((limbs[2] >> 24) & 0xFF) as u8;
+    if recovery_mode > 2 {
+        return Err(TempoPrecompileError::under_overflow());
+    }
+    if has_rp_byte == 0 {
+        return Ok(false);
+    }
+
+    let sender_policy_id = (limbs[0] >> 8) | (limbs[1] << 56);
+    let sender_policy_type = ((limbs[1] >> 8) & 0xFF) as u8;
+    let token_filter_id = (limbs[1] >> 16) | (limbs[2] << 48);
+    let token_filter_type = ((limbs[2] >> 16) & 0xFF) as u8;
+
+    let check_simple = |policy_id: u64, policy_type: u8, addr: Address| -> Result<bool> {
+        if policy_id == REJECT_ALL_POLICY_ID {
+            return Ok(false);
+        }
+        if policy_id == ALLOW_ALL_POLICY_ID {
+            return Ok(true);
+        }
+        let set_slot = addr.mapping_slot(policy_id.mapping_slot(tip403_registry_slots::POLICY_SET));
+        let w = StorageCtx.sload(TIP403_REGISTRY_ADDRESS, set_slot)?;
+        let in_set = match w.as_limbs() {
+            [0, 0, 0, 0] => false,
+            [1, 0, 0, 0] => true,
+            _ => return Err(TempoPrecompileError::under_overflow()),
+        };
+        match policy_type {
+            0 => Ok(in_set),
+            1 => Ok(!in_set),
+            2 if spec.is_t2() => Err(TIP403RegistryError::incompatible_policy_type().into()),
+            _ => Err(if spec.is_t2() {
+                TIP403RegistryError::invalid_policy_type().into()
+            } else {
+                TempoPrecompileError::under_overflow()
+            }),
+        }
+    };
+
+    let blocked_reason = if !check_simple(token_filter_id, token_filter_type, token)? {
+        Some(ITIP403Registry::BlockedReason::TOKEN_FILTER)
+    } else if !check_simple(sender_policy_id, sender_policy_type, from)? {
+        Some(ITIP403Registry::BlockedReason::RECEIVE_POLICY)
+    } else {
+        None
+    };
+
+    let Some(reason) = blocked_reason else {
+        return Ok(false);
+    };
+
+    let recovery_address = match recovery_mode {
+        0 => Address::ZERO,
+        1 => to,
+        2 => {
+            let rec_slot = recv_policy_slot.wrapping_add(U256::from_limbs([1, 0, 0, 0]));
+            let w = StorageCtx.sload(TIP403_REGISTRY_ADDRESS, rec_slot)?;
+            Address::from_word(w.into())
+        }
+        _ => unreachable!(),
+    };
+
+    if matches!(StorageCtx.kind(), TempoEvmKind::Zone) {
+        return Err(TIP20Error::policy_forbids().into());
+    }
+
+    let guard = Recipient::direct(RECEIVE_POLICY_GUARD_ADDRESS);
+    TIP20Token::from_address_unchecked(token)._transfer(from, &guard, amount)?;
+    ReceivePolicyGuard::new().store_blocked(
+        token,
+        from,
+        &Recipient::direct(to),
+        recovery_address,
+        amount,
+        reason,
+        InboundKind::TRANSFER,
+        B256::ZERO,
+    )?;
+    Ok(true)
+}
+
+#[inline]
+fn tip20_system_transfer_from_fast(
+    token: Address,
+    from: Address,
+    amount: u128,
+    policy_slot: U256,
+    from_tip20_bal_slot: U256,
+    spec: TempoHardfork,
+) -> Result<()> {
+    tip20_check_not_paused_unchecked(token)?;
+    tip20_ensure_transfer_authorized_with_slot(
+        token,
+        policy_slot,
+        from,
+        STABLECOIN_DEX_ADDRESS,
+        spec,
+    )?;
+    let amount_u256 = U256::from(amount);
+    keychain_authorize_transfer_fast(from, token, amount_u256)?;
+    if tip20_check_receive_policy_fast(
+        token,
+        from,
+        STABLECOIN_DEX_ADDRESS,
+        DEX_RECEIVE_POLICY_SLOT,
+        amount_u256,
+        spec,
+    )? {
+        return Ok(());
+    }
+    StorageCtx
+        .sdec(token, from_tip20_bal_slot, amount_u256)
+        .map_err(|err| match err {
+            TempoPrecompileError::StorageDeltaUnderflow(current) => {
+                TIP20Error::insufficient_balance(current, amount_u256, token).into()
+            }
+            err => err,
+        })?;
+    StorageCtx
+        .sinc(token, DEX_TIP20_BALANCE_SLOT, amount_u256)
+        .map_err(|err| {
+            if err == TempoPrecompileError::under_overflow() {
+                TIP20Error::supply_cap_exceeded().into()
+            } else {
+                err
+            }
+        })?;
+    emit_tip20_transfer(token, from, STABLECOIN_DEX_ADDRESS, amount)
+}
+
+#[inline]
+fn tip20_transfer_fast(
+    token: Address,
+    to: Address,
+    amount: u128,
+    to_tip20_bal_slot: Option<U256>,
+    spec: TempoHardfork,
+) -> Result<()> {
+    if !spec.is_t8()
+        || to.is_zero()
+        || to.is_tip20()
+        || to == RECEIVE_POLICY_GUARD_ADDRESS
+        || to.is_virtual()
+        || (spec.is_t15() && ZoneDepositAddress::is_reserved(&to))
+    {
+        return tip20_transfer_slow(token, to, amount);
+    }
+
+    tip20_check_not_paused_unchecked(token)?;
+    let policy_slot = token_policy_slot(token);
+    tip20_ensure_transfer_authorized_with_slot(
+        token,
+        policy_slot,
+        STABLECOIN_DEX_ADDRESS,
+        to,
+        spec,
+    )?;
+    let amount_u256 = U256::from(amount);
+    keychain_authorize_transfer_fast(STABLECOIN_DEX_ADDRESS, token, amount_u256)?;
+    let to_recv_slot = to.mapping_slot(tip403_registry_slots::RECEIVE_POLICIES);
+    if tip20_check_receive_policy_fast(
+        token,
+        STABLECOIN_DEX_ADDRESS,
+        to,
+        to_recv_slot,
+        amount_u256,
+        spec,
+    )? {
+        return Ok(());
+    }
+    StorageCtx
+        .sdec(token, DEX_TIP20_BALANCE_SLOT, amount_u256)
+        .map_err(|err| match err {
+            TempoPrecompileError::StorageDeltaUnderflow(current) => {
+                TIP20Error::insufficient_balance(current, amount_u256, token).into()
+            }
+            err => err,
+        })?;
+    let to_bal_slot = to_tip20_bal_slot.unwrap_or_else(|| to.mapping_slot(tip20_slots::BALANCES));
+    StorageCtx
+        .sinc(token, to_bal_slot, amount_u256)
+        .map_err(|err| {
+            if err == TempoPrecompileError::under_overflow() {
+                TIP20Error::supply_cap_exceeded().into()
+            } else {
+                err
+            }
+        })?;
+    emit_tip20_transfer(token, STABLECOIN_DEX_ADDRESS, to, amount)
+}
+
+#[cold]
+#[inline(never)]
+fn tip20_transfer_slow(token: Address, to: Address, amount: u128) -> Result<()> {
+    TIP20Token::from_address_unchecked(token).transfer(
+        STABLECOIN_DEX_ADDRESS,
+        ITIP20::transferCall {
+            to,
+            amount: U256::from(amount),
+        },
+    )?;
+    Ok(())
+}
+
+/// Resolves a book key by index without constructing `StablecoinDEX` or allocating a handler cache.
+#[inline]
+pub(crate) fn book_key_for_index_direct(index: u32) -> Result<B256> {
+    let len_word = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slots::BOOK_KEYS)?;
+    let len = usize::try_from(len_word).map_err(|_| {
+        TempoPrecompileError::Fatal(format!("stored length {len_word} exceeds usize::MAX"))
+    })?;
+    if (index as usize) >= len {
+        return Err(StablecoinDEXError::pair_does_not_exist().into());
+    }
+    let elem_slot = BOOK_KEYS_DATA_SLOT.wrapping_add(U256::from_limbs([u64::from(index), 0, 0, 0]));
+    let word = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, elem_slot)?;
+    Ok(B256::from(word))
+}
+
+/// Resolves a book key's persisted index without constructing `StablecoinDEX`.
+#[inline]
+pub(crate) fn book_key_index_direct(book_key: B256) -> Result<Option<u32>> {
+    let book = BookSlot::for_key(book_key).read_data()?;
+    if !book.is_initialized() {
+        return Err(StablecoinDEXError::pair_does_not_exist().into());
+    }
+    Ok(book.id().index())
+}
+
+#[inline]
+fn u128_topic(v: u128) -> B256 {
+    let mut word = [0u8; 32];
+    word[16..32].copy_from_slice(&v.to_be_bytes());
+    B256::new(word)
+}
+
+#[inline]
+fn write_i16_word(dst: &mut [u8], v: i16) {
+    if v < 0 {
+        dst[..30].fill(0xff);
+    }
+    dst[30..32].copy_from_slice(&v.to_be_bytes());
+}
+
+const INLINE_PATH_CAP: usize = 8;
+
+/// Small-buffer address list avoiding heap allocation for typical quote-token paths.
+enum SmallAddrBuf {
+    Inline {
+        buf: [Address; INLINE_PATH_CAP],
+        len: usize,
+    },
+    Heap(Vec<Address>),
+}
+
+impl SmallAddrBuf {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            buf: [Address::ZERO; INLINE_PATH_CAP],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn with_first(first: Address) -> Self {
+        let mut buf = [Address::ZERO; INLINE_PATH_CAP];
+        buf[0] = first;
+        Self::Inline { buf, len: 1 }
+    }
+
+    #[inline]
+    fn push(&mut self, addr: Address) {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len < INLINE_PATH_CAP {
+                    buf[*len] = addr;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::new();
+                    v.extend_from_slice(buf);
+                    v.push(addr);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(addr),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Address] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+const INLINE_ROUTE_CAP: usize = 4;
+
+#[derive(Clone, Copy)]
+struct RouteHop {
+    book_key: B256,
+    book_slot: BookSlot,
+    is_base_for_quote: bool,
+}
+
+impl RouteHop {
+    const ZERO: Self = Self {
+        book_key: B256::ZERO,
+        book_slot: BookSlot(U256::ZERO),
+        is_base_for_quote: false,
+    };
+}
+
+/// Small-buffer trade route avoiding heap allocation for 1..=4 hop routes.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline variant avoids a heap allocation per call and lives on the stack for one call"
+)]
+enum TradeRoute {
+    Inline {
+        hops: [RouteHop; INLINE_ROUTE_CAP],
+        len: usize,
+    },
+    Heap(Vec<RouteHop>),
+}
+
+impl TradeRoute {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            hops: [RouteHop::ZERO; INLINE_ROUTE_CAP],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn single(hop: RouteHop) -> Self {
+        let mut hops = [RouteHop::ZERO; INLINE_ROUTE_CAP];
+        hops[0] = hop;
+        Self::Inline { hops, len: 1 }
+    }
+
+    #[inline]
+    fn push(&mut self, hop: RouteHop) {
+        match self {
+            Self::Inline { hops, len } => {
+                if *len < INLINE_ROUTE_CAP {
+                    hops[*len] = hop;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::new();
+                    v.extend_from_slice(hops);
+                    v.push(hop);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(hop),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[RouteHop] {
+        match self {
+            Self::Inline { hops, len } => &hops[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+const INLINE_CREDIT_DELTAS_CAP: usize = 16;
+
+/// Stack-allocated sorted map for per-swap TIP-1060 storage credit deltas.
+/// Preserves the exact ascending `Address` flush order of `StorageCreditDeltas`.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline variant avoids a heap allocation per call and lives on the stack for one call"
+)]
+enum SmallCreditDeltas {
+    Inline {
+        entries: [(Address, u64); INLINE_CREDIT_DELTAS_CAP],
+        len: usize,
+    },
+    Heap(BTreeMap<Address, u64>),
+}
+
+impl SmallCreditDeltas {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            entries: [(Address::ZERO, 0); INLINE_CREDIT_DELTAS_CAP],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn credit_slots(&mut self, user: Address, slots: u64) {
+        if slots == 0 {
+            return;
+        }
+        match self {
+            Self::Inline { entries, len } => {
+                let slice = &mut entries[..*len];
+                match slice.binary_search_by_key(&user, |&(addr, _)| addr) {
+                    Ok(idx) => {
+                        slice[idx].1 = slice[idx].1.saturating_add(slots);
+                    }
+                    Err(idx) => {
+                        if *len < INLINE_CREDIT_DELTAS_CAP {
+                            entries.copy_within(idx..*len, idx + 1);
+                            entries[idx] = (user, slots);
+                            *len += 1;
+                        } else {
+                            let mut map: BTreeMap<Address, u64> = entries.iter().copied().collect();
+                            map.entry(user)
+                                .and_modify(|t| *t = t.saturating_add(slots))
+                                .or_insert(slots);
+                            *self = Self::Heap(map);
+                        }
+                    }
+                }
+            }
+            Self::Heap(map) => {
+                map.entry(user)
+                    .and_modify(|total| *total = total.saturating_add(slots))
+                    .or_insert(slots);
+            }
+        }
+    }
+
+    #[inline]
+    fn flush(self, mut apply: impl FnMut(Address, u64) -> Result<()>) -> Result<()> {
+        match self {
+            Self::Inline { entries, len } => {
+                for &(user, slots) in &entries[..len] {
+                    apply(user, slots)?;
+                }
+                Ok(())
+            }
+            Self::Heap(map) => {
+                for (user, slots) in map {
+                    apply(user, slots)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
 
 /// On-chain CLOB (Central Limit Order Book) for stablecoin trading.
 ///
@@ -81,45 +928,87 @@ impl StablecoinDEX {
     }
 
     /// Read next order ID (always at least 1)
-    fn next_order_id(&self) -> Result<u128> {
-        Ok(self.next_order_id.read()?.max(1))
+    #[inline]
+    pub(crate) fn next_order_id(&self) -> Result<u128> {
+        let word = self.storage.sload(self.address, slots::NEXT_ORDER_ID)?;
+        let val: u128 = word
+            .try_into()
+            .map_err(|_| TempoPrecompileError::under_overflow())?;
+        Ok(val.max(1))
+    }
+
+    /// Write next order ID directly
+    #[inline]
+    fn write_next_order_id(&mut self, id: u128) -> Result<()> {
+        self.storage
+            .sstore(self.address, slots::NEXT_ORDER_ID, U256::from(id))
     }
 
     /// Increment next order ID
+    #[inline]
     fn increment_next_order_id(&mut self) -> Result<()> {
         let next_order_id = self.next_order_id()?;
-        self.next_order_id.write(next_order_id + 1)
+        self.write_next_order_id(next_order_id + 1)
     }
 
     /// Returns the user's DEX balance for `token`.
+    #[inline]
     pub fn balance_of(&self, user: Address, token: Address) -> Result<u128> {
-        self.balances[user][token].read()
+        self.read_balance_at(balance_slot(user, token))
+    }
+
+    #[inline]
+    fn read_balance_at(&self, slot: U256) -> Result<u128> {
+        let word = self.storage.sload(self.address, slot)?;
+        word.try_into()
+            .map_err(|_| TempoPrecompileError::under_overflow())
+    }
+
+    #[inline]
+    fn write_balance_at(&mut self, slot: U256, amount: u128) -> Result<()> {
+        self.storage.sstore(self.address, slot, U256::from(amount))
     }
 
     /// Returns the number of reusable order storage credits owned by `user`.
+    #[inline]
     pub fn storage_credits(&self, user: Address) -> Result<u64> {
-        self.dex_storage_credits[user].read()
+        self.read_storage_credits_at(dex_storage_credits_slot(user))
     }
 
-    /// Adds reusable-order storage credits for `user`.
-    fn credit_dex_storage_slots(&mut self, user: Address, slots: u64) -> Result<()> {
-        if slots == 0 || !self.storage.spec().is_t7() {
+    #[inline]
+    fn read_storage_credits_at(&self, slot: U256) -> Result<u64> {
+        let word = self.storage.sload(self.address, slot)?;
+        word.try_into()
+            .map_err(|_| TempoPrecompileError::under_overflow())
+    }
+
+    /// Adds reusable-order storage credits for `user` at an already-derived slot.
+    #[inline]
+    fn credit_dex_storage_slots_at(
+        &mut self,
+        credits_slot: U256,
+        slots: u64,
+        spec: TempoHardfork,
+    ) -> Result<()> {
+        if slots == 0 || !spec.is_t7() {
             return Ok(());
         }
 
-        let current = self.dex_storage_credits[user].read()?;
+        let current = self.read_storage_credits_at(credits_slot)?;
         let updated = current.saturating_add(slots);
 
         if current != 0 {
-            return self.dex_storage_credits[user].write(updated);
+            return self
+                .storage
+                .sstore(self.address, credits_slot, U256::from(updated));
         }
 
         // Initializing this counter spends one DEX-owned credit from the newly granted slots.
         // We still store the full logical balance: the DEX balance is one credit short while the
         // counter exists, then gets that credit back when the counter is cleared.
-        let mut storage_credits = StorageCredits::new();
-        let (_, delta) = storage_credits.with_budget(self.address, 1, || {
-            self.dex_storage_credits[user].write(updated)
+        let (_, delta) = with_dex_credit_budget(1, spec, || {
+            self.storage
+                .sstore(self.address, credits_slot, U256::from(updated))
         })?;
 
         if delta != -1 {
@@ -131,45 +1020,88 @@ impl StablecoinDEX {
         Ok(())
     }
 
+    /// Adds reusable-order storage credits for `user`.
+    #[inline]
+    fn credit_dex_storage_slots(
+        &mut self,
+        user: Address,
+        slots: u64,
+        spec: TempoHardfork,
+    ) -> Result<()> {
+        if slots == 0 || !spec.is_t7() {
+            return Ok(());
+        }
+        self.credit_dex_storage_slots_at(dex_storage_credits_slot(user), slots, spec)
+    }
+
+    #[inline]
+    fn track_minted_credits<T>(
+        &mut self,
+        spec: TempoHardfork,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(T, u64)> {
+        if !spec.is_t7() {
+            return f(self).map(|v| (v, 0));
+        }
+        let before = read_dex_credit_balance()?;
+        let value = f(self)?;
+        let after = read_dex_credit_balance()?;
+        if after < before {
+            return Err(TempoPrecompileError::Fatal(format!(
+                "storage credit operation for owner {} consumed credits (before: {before}, after: {after})",
+                self.address
+            )));
+        }
+        Ok((value, after - before))
+    }
+
     /// Deletes an order and returns the number of DEX TIP-1060 credits minted.
-    fn delete_order(&mut self, order: &Order) -> Result<u64> {
-        StorageCredits::new()
-            .track_minted_credits(self.address, || self.orders[order.order_id()].delete())
+    #[inline]
+    fn delete_order(&mut self, order_slot: OrderSlot, spec: TempoHardfork) -> Result<u64> {
+        self.track_minted_credits(spec, |_| order_slot.delete(spec))
             .map(|(_, credits)| credits)
     }
 
     /// Rewrites an order and returns the number of DEX TIP-1060 credits minted.
-    fn rewrite_order(&mut self, order: Order, id: BookId) -> Result<u64> {
-        StorageCredits::new()
-            .track_minted_credits(self.address, || {
-                self.orders[order.order_id()].write_in_book(order, id)
-            })
+    #[inline]
+    fn rewrite_order(
+        &mut self,
+        order: Order,
+        order_slot: OrderSlot,
+        id: BookId,
+        spec: TempoHardfork,
+    ) -> Result<u64> {
+        self.track_minted_credits(spec, |_| order_slot.write_in_book(order, id, spec))
             .map(|(_, credits)| credits)
     }
 
     /// Updates an unlinked neighbor order-record and credits its maker for any minted credits.
+    #[inline]
     fn unlink_neighbor_and_credit_maker(
         &mut self,
-        order_id: u128,
+        neighbor_slot: OrderSlot,
+        spec: TempoHardfork,
         update: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
-        let (_, credits) =
-            StorageCredits::new().track_minted_credits(self.address, || update(self))?;
+        let (_, credits) = self.track_minted_credits(spec, update)?;
         if credits == 0 {
             return Ok(());
         }
 
-        let maker = self.orders[order_id].maker()?;
-        self.credit_dex_storage_slots(maker, credits)
+        let maker = neighbor_slot.maker(spec)?;
+        self.credit_dex_storage_slots(maker, credits, spec)
     }
 
     /// Deletes an order and tracks the maker's minted DEX TIP-1060 credits for deferred flush.
+    #[inline]
     fn delete_order_and_track_deltas(
         &mut self,
-        storage_credits: &mut StorageCreditDeltas,
+        storage_credits: &mut SmallCreditDeltas,
         order: &Order,
+        order_slot: OrderSlot,
+        spec: TempoHardfork,
     ) -> Result<()> {
-        let credits = self.delete_order(order)?;
+        let credits = self.delete_order(order_slot, spec)?;
         storage_credits.credit_slots(order.maker(), credits);
         Ok(())
     }
@@ -178,40 +1110,55 @@ impl StablecoinDEX {
     ///
     /// Credits are scoped to the physical `Order` record. Shared book metadata writes performed by
     /// `commit_order_to_book` remain outside this budget and stay in preserve mode.
-    fn write_order_spending_dex_storage_credits(&mut self, order: Order, id: BookId) -> Result<()> {
+    #[inline]
+    fn write_order_spending_dex_storage_credits(
+        &mut self,
+        order: Order,
+        order_slot: OrderSlot,
+        id: BookId,
+        spec: TempoHardfork,
+    ) -> Result<()> {
         let user = order.maker();
-        let user_credits = self.dex_storage_credits[user].read()?;
+        let credits_slot = dex_storage_credits_slot(user);
+        let user_credits = self.read_storage_credits_at(credits_slot)?;
         if user_credits == 0 {
-            return self.orders[order.order_id()].write_in_book(order, id);
+            return order_slot.write_in_book(order, id, spec);
         }
 
         // Clear the user's bookkeeping slot before writing the order record. This makes the
         // TIP-1060 credit represented by that bookkeeping slot available to the direct budget.
-        self.dex_storage_credits[user].delete()?;
+        self.storage
+            .sstore(self.address, credits_slot, U256::ZERO)?;
 
-        let mut storage_credits = StorageCredits::new();
-        let (_, delta) = storage_credits.with_budget(self.address, user_credits, || {
-            self.orders[order.order_id()].write_in_book(order, id)
+        let (_, delta) = with_dex_credit_budget(user_credits, spec, || {
+            order_slot.write_in_book(order, id, spec)
         })?;
         let spent_credits = if delta < 0 { (-delta) as u64 } else { 0 };
 
-        self.credit_dex_storage_slots(user, user_credits.saturating_sub(spent_credits))?;
+        self.credit_dex_storage_slots_at(
+            credits_slot,
+            user_credits.saturating_sub(spent_credits),
+            spec,
+        )?;
 
         Ok(())
     }
 
     /// Returns the minimum representable scaled price (`MIN_PRICE`).
+    #[inline]
     pub fn min_price(&self) -> u32 {
         MIN_PRICE
     }
 
     /// Returns the maximum representable scaled price (`MAX_PRICE`).
+    #[inline]
     pub fn max_price(&self) -> u32 {
         MAX_PRICE
     }
 
     /// Validates that a trading pair exists or creates the pair
-    fn validate_or_create_pair(&mut self, book: &Orderbook, token: Address) -> Result<()> {
+    #[inline]
+    fn validate_or_create_pair(&mut self, book: OrderbookData, token: Address) -> Result<()> {
         if !book.is_initialized() {
             self.create_pair(token)?;
         }
@@ -224,7 +1171,12 @@ impl StablecoinDEX {
     /// - `OrderDoesNotExist` — order has a zero maker (already filled/deleted) or has not yet
     ///   been assigned (ID ≥ next order ID)
     pub fn get_order(&self, order_id: u128) -> Result<Order> {
-        let order = self.orders[order_id].read()?;
+        self.get_order_with_spec(order_id, self.storage.spec())
+    }
+
+    #[inline]
+    pub(crate) fn get_order_with_spec(&self, order_id: u128, spec: TempoHardfork) -> Result<Order> {
+        let order = OrderSlot::for_id(order_id).read(spec)?;
 
         // If the order is not filled and currently active
         if !order.maker().is_zero() && order.order_id() < self.next_order_id()? {
@@ -235,35 +1187,52 @@ impl StablecoinDEX {
     }
 
     /// Set user's balance for a specific token
+    #[cfg(test)]
+    #[inline]
     fn set_balance(&mut self, user: Address, token: Address, amount: u128) -> Result<()> {
-        self.balances[user][token].write(amount)
+        self.write_balance_at(balance_slot(user, token), amount)
     }
 
-    /// Add to user's balance
-    fn increment_balance(&mut self, user: Address, token: Address, amount: u128) -> Result<()> {
-        let current = self.balance_of(user, token)?;
-        self.set_balance(
-            user,
-            token,
+    /// Add to user's balance and return the derived balance slot for reuse.
+    #[inline]
+    fn increment_balance_returning_slot(
+        &mut self,
+        user: Address,
+        token: Address,
+        amount: u128,
+    ) -> Result<U256> {
+        let slot = balance_slot(user, token);
+        let current = self.read_balance_at(slot)?;
+        self.write_balance_at(
+            slot,
             current
                 .checked_add(amount)
                 .ok_or(TempoPrecompileError::under_overflow())?,
-        )
+        )?;
+        Ok(slot)
     }
 
-    /// Subtract from user's balance.
-    fn sub_balance(&mut self, user: Address, token: Address, amount: u128) -> Result<()> {
-        let current = self.balance_of(user, token)?;
-        self.set_balance(
-            user,
-            token,
+    /// Add to user's balance
+    #[inline]
+    fn increment_balance(&mut self, user: Address, token: Address, amount: u128) -> Result<()> {
+        let _ = self.increment_balance_returning_slot(user, token, amount)?;
+        Ok(())
+    }
+
+    /// Subtract from user's balance at an already-derived slot.
+    #[inline]
+    fn sub_balance_at(&mut self, slot: U256, amount: u128) -> Result<()> {
+        let current = self.read_balance_at(slot)?;
+        self.write_balance_at(
+            slot,
             current
                 .checked_sub(amount)
                 .ok_or(TempoPrecompileError::under_overflow())?,
         )
     }
 
-    /// Emit the appropriate OrderFilled event
+    /// Emit the OrderFilled event directly as LogData.
+    #[inline]
     fn emit_order_filled(
         &mut self,
         order_id: u128,
@@ -272,39 +1241,174 @@ impl StablecoinDEX {
         amount_filled: u128,
         partial_fill: bool,
     ) -> Result<()> {
-        self.emit_event(StablecoinDEXEvents::order_filled(
-            order_id,
-            maker,
-            taker,
-            amount_filled,
-            partial_fill,
-        ))?;
+        let topics = vec![
+            IStablecoinDEX::OrderFilled::SIGNATURE_HASH,
+            u128_topic(order_id),
+            maker.into_word(),
+            taker.into_word(),
+        ];
+        let mut data = [0u8; 64];
+        data[16..32].copy_from_slice(&amount_filled.to_be_bytes());
+        data[63] = u8::from(partial_fill);
+        self.storage.emit_event(
+            self.address,
+            LogData::new_unchecked(topics, Bytes::copy_from_slice(&data)),
+        )
+    }
 
-        Ok(())
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_order_placed(
+        &mut self,
+        order_id: u128,
+        maker: Address,
+        token: Address,
+        amount: u128,
+        is_bid: bool,
+        tick: i16,
+        is_flip: bool,
+        flip_tick: i16,
+    ) -> Result<()> {
+        let topics = vec![
+            IStablecoinDEX::OrderPlaced::SIGNATURE_HASH,
+            u128_topic(order_id),
+            maker.into_word(),
+            token.into_word(),
+        ];
+        let mut data = [0u8; 160];
+        data[16..32].copy_from_slice(&amount.to_be_bytes());
+        data[63] = u8::from(is_bid);
+        write_i16_word(&mut data[64..96], tick);
+        data[127] = u8::from(is_flip);
+        write_i16_word(&mut data[128..160], flip_tick);
+        self.storage.emit_event(
+            self.address,
+            LogData::new_unchecked(topics, Bytes::copy_from_slice(&data)),
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_order_flipped(
+        &mut self,
+        order_id: u128,
+        maker: Address,
+        token: Address,
+        amount: u128,
+        is_bid: bool,
+        tick: i16,
+        flip_tick: i16,
+    ) -> Result<()> {
+        let topics = vec![
+            IStablecoinDEX::OrderFlipped::SIGNATURE_HASH,
+            u128_topic(order_id),
+            maker.into_word(),
+            token.into_word(),
+        ];
+        let mut data = [0u8; 128];
+        data[16..32].copy_from_slice(&amount.to_be_bytes());
+        data[63] = u8::from(is_bid);
+        write_i16_word(&mut data[64..96], tick);
+        write_i16_word(&mut data[96..128], flip_tick);
+        self.storage.emit_event(
+            self.address,
+            LogData::new_unchecked(topics, Bytes::copy_from_slice(&data)),
+        )
+    }
+
+    #[inline]
+    fn emit_order_cancelled(&mut self, order_id: u128) -> Result<()> {
+        let topics = vec![
+            IStablecoinDEX::OrderCancelled::SIGNATURE_HASH,
+            u128_topic(order_id),
+        ];
+        self.storage
+            .emit_event(self.address, LogData::new_unchecked(topics, Bytes::new()))
+    }
+
+    #[inline]
+    fn emit_pair_created(&mut self, book_key: B256, base: Address, quote: Address) -> Result<()> {
+        let topics = vec![
+            IStablecoinDEX::PairCreated::SIGNATURE_HASH,
+            book_key,
+            base.into_word(),
+            quote.into_word(),
+        ];
+        self.storage
+            .emit_event(self.address, LogData::new_unchecked(topics, Bytes::new()))
+    }
+
+    #[inline]
+    fn emit_flip_failed(&mut self, order_id: u128, maker: Address, reason: [u8; 4]) -> Result<()> {
+        let topics = vec![
+            IStablecoinDEX::FlipFailed::SIGNATURE_HASH,
+            u128_topic(order_id),
+            maker.into_word(),
+        ];
+        let mut data = [0u8; 32];
+        data[0..4].copy_from_slice(&reason);
+        self.storage.emit_event(
+            self.address,
+            LogData::new_unchecked(topics, Bytes::copy_from_slice(&data)),
+        )
     }
 
     /// Transfer tokens, accounting for pathUSD
-    fn transfer(&mut self, token: Address, to: Address, amount: u128) -> Result<()> {
-        TIP20Token::from_address(token)?.transfer(
-            self.address,
-            ITIP20::transferCall {
-                to,
-                amount: U256::from(amount),
-            },
-        )?;
-        Ok(())
+    #[inline]
+    fn transfer_with_spec(
+        &mut self,
+        token: Address,
+        to: Address,
+        amount: u128,
+        spec: TempoHardfork,
+    ) -> Result<()> {
+        if !token.is_tip20() {
+            return Err(TIP20Error::invalid_token().into());
+        }
+        tip20_transfer_fast(token, to, amount, None, spec)
     }
 
-    /// Transfer tokens from user, accounting for pathUSD
-    fn transfer_from(&mut self, token: Address, sender: Address, amount: u128) -> Result<()> {
-        if self.storage.spec().is_t5() {
-            TIP20Token::from_address(token)?.system_transfer_from(
-                self.address,
+    /// Transfer tokens when caller has already verified `token.is_tip20()`.
+    #[inline]
+    fn transfer_unchecked_with_slot(
+        &mut self,
+        token: Address,
+        to: Address,
+        amount: u128,
+        to_tip20_bal_slot: Option<U256>,
+        spec: TempoHardfork,
+    ) -> Result<()> {
+        tip20_transfer_fast(token, to, amount, to_tip20_bal_slot, spec)
+    }
+
+    /// Transfer tokens from user when caller has already verified `token.is_tip20()`.
+    #[inline]
+    fn transfer_from_unchecked_with_policy_slot(
+        &mut self,
+        token: Address,
+        sender: Address,
+        amount: u128,
+        policy_slot: U256,
+        spec: TempoHardfork,
+    ) -> Result<Option<U256>> {
+        if spec.is_t8() {
+            let sender_tip20_bal_slot = sender.mapping_slot(tip20_slots::BALANCES);
+            tip20_system_transfer_from_fast(
+                token,
                 sender,
-                U256::from(amount),
+                amount,
+                policy_slot,
+                sender_tip20_bal_slot,
+                spec,
             )?;
+            return Ok(Some(sender_tip20_bal_slot));
+        }
+
+        let mut tip20 = TIP20Token::from_address_unchecked(token);
+        if spec.is_t5() {
+            tip20.system_transfer_from(self.address, sender, U256::from(amount))?;
         } else {
-            TIP20Token::from_address(token)?.transfer_from(
+            tip20.transfer_from(
                 self.address,
                 ITIP20::transferFromCall {
                     from: sender,
@@ -313,7 +1417,7 @@ impl StablecoinDEX {
                 },
             )?;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Decrement user's internal balance or transfer from external wallet.
@@ -322,32 +1426,50 @@ impl StablecoinDEX {
     /// verifies the token is not paused (T4+). Callers that already check pause state
     /// (e.g. swaps via `validate_and_build_route`) should pass `false` to avoid a
     /// redundant SLOAD.
+    #[inline]
     fn decrement_balance_or_transfer_from(
         &mut self,
         sender: Address,
         token: Address,
         amount: u128,
         check_pause: bool,
-    ) -> Result<()> {
+        spec: TempoHardfork,
+    ) -> Result<Option<U256>> {
         // Ensure that the token can be transferred
-        let tip20 = TIP20Token::from_address(token)?;
-        tip20.ensure_transfer_authorized(sender, self.address)?;
+        if !token.is_tip20() {
+            return Err(TIP20Error::invalid_token().into());
+        }
+        let policy_slot = if spec.is_t9() {
+            token_policy_slot(token)
+        } else {
+            U256::ZERO
+        };
+        tip20_ensure_transfer_authorized_with_slot(token, policy_slot, sender, self.address, spec)?;
 
-        let user_balance = self.balance_of(sender, token)?;
+        let bal_slot = balance_slot(sender, token);
+        let user_balance = self.read_balance_at(bal_slot)?;
         if user_balance >= amount {
             // When fully covered by internal balance, TIP-20 transferFrom won't run,
             // so we must check the pause state ourselves (spec: T4+).
-            if check_pause && self.storage.spec().is_t4() {
-                tip20.check_not_paused()?;
+            if check_pause && spec.is_t4() {
+                tip20_check_not_paused_unchecked(token)?;
             }
-            self.sub_balance(sender, token, amount)
+            self.sub_balance_at(bal_slot, amount)?;
+            Ok(None)
         } else {
             let remaining = amount
                 .checked_sub(user_balance)
                 .ok_or(TempoPrecompileError::under_overflow())?;
 
-            self.transfer_from(token, sender, remaining)?;
-            self.set_balance(sender, token, 0)
+            let sender_tip20_bal_slot = self.transfer_from_unchecked_with_policy_slot(
+                token,
+                sender,
+                remaining,
+                policy_slot,
+                spec,
+            )?;
+            self.write_balance_at(bal_slot, 0)?;
+            Ok(sender_tip20_bal_slot)
         }
     }
 
@@ -365,13 +1487,35 @@ impl StablecoinDEX {
         token_out: Address,
         amount_out: u128,
     ) -> Result<u128> {
+        self.quote_swap_exact_amount_out_with_spec(
+            token_in,
+            token_out,
+            amount_out,
+            self.storage.spec(),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn quote_swap_exact_amount_out_with_spec(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        amount_out: u128,
+        spec: TempoHardfork,
+    ) -> Result<u128> {
         // Find and validate the trade route (book keys + direction for each hop)
-        let route = self.find_trade_path(token_in, token_out)?;
+        let route = self.find_trade_path_fast(token_in, token_out, spec)?;
 
         // Execute quotes backwards from output to input
         let mut current_amount = amount_out;
-        for (book_key, base_for_quote) in route.iter().rev() {
-            current_amount = self.quote_exact_out(*book_key, current_amount, *base_for_quote)?;
+        for hop in route.as_slice().iter().rev() {
+            current_amount = self.quote_exact_out(
+                hop.book_key,
+                hop.book_slot,
+                current_amount,
+                hop.is_base_for_quote,
+                spec,
+            )?;
         }
 
         Ok(current_amount)
@@ -391,13 +1535,35 @@ impl StablecoinDEX {
         token_out: Address,
         amount_in: u128,
     ) -> Result<u128> {
+        self.quote_swap_exact_amount_in_with_spec(
+            token_in,
+            token_out,
+            amount_in,
+            self.storage.spec(),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn quote_swap_exact_amount_in_with_spec(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        amount_in: u128,
+        spec: TempoHardfork,
+    ) -> Result<u128> {
         // Find and validate the trade route (book keys + direction for each hop)
-        let route = self.find_trade_path(token_in, token_out)?;
+        let route = self.find_trade_path_fast(token_in, token_out, spec)?;
 
         // Execute quotes for each hop using precomputed book keys and directions
         let mut current_amount = amount_in;
-        for (book_key, base_for_quote) in route {
-            current_amount = self.quote_exact_in(book_key, current_amount, base_for_quote)?;
+        for hop in route.as_slice() {
+            current_amount = self.quote_exact_in_fast(
+                hop.book_key,
+                hop.book_slot,
+                current_amount,
+                hop.is_base_for_quote,
+                spec,
+            )?;
         }
 
         Ok(current_amount)
@@ -420,24 +1586,47 @@ impl StablecoinDEX {
         amount_in: u128,
         min_amount_out: u128,
     ) -> Result<u128> {
+        self.swap_exact_amount_in_with_spec(
+            sender,
+            token_in,
+            token_out,
+            amount_in,
+            min_amount_out,
+            self.storage.spec(),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn swap_exact_amount_in_with_spec(
+        &mut self,
+        sender: Address,
+        token_in: Address,
+        token_out: Address,
+        amount_in: u128,
+        min_amount_out: u128,
+        spec: TempoHardfork,
+    ) -> Result<u128> {
         // Find and validate the trade route (book keys + direction for each hop)
-        let route = self.find_trade_path(token_in, token_out)?;
+        let route = self.find_trade_path_fast(token_in, token_out, spec)?;
 
         // Deduct input tokens from sender (only once, at the start)
         // Pause already checked in validate_and_build_route
-        self.decrement_balance_or_transfer_from(sender, token_in, amount_in, false)?;
+        let sender_tip20_bal_slot =
+            self.decrement_balance_or_transfer_from(sender, token_in, amount_in, false, spec)?;
 
         // Execute swaps for each hop - intermediate balances are transitory
         let mut amount = amount_in;
-        let mut storage_credits = StorageCreditDeltas::new();
-        for (book_key, base_for_quote) in route {
+        let mut storage_credits = SmallCreditDeltas::new();
+        for hop in route.as_slice() {
             // Fill orders for this hop - no min check on intermediate hops
             amount = self.fill_orders_exact_in(
                 &mut storage_credits,
-                book_key,
-                base_for_quote,
+                hop.book_key,
+                hop.book_slot,
+                hop.is_base_for_quote,
                 amount,
                 sender,
+                spec,
             )?;
         }
 
@@ -446,8 +1635,9 @@ impl StablecoinDEX {
             return Err(StablecoinDEXError::insufficient_output().into());
         }
 
-        self.transfer(token_out, sender, amount)?;
-        storage_credits.flush(|user, slots| self.credit_dex_storage_slots(user, slots))?;
+        // token_out.is_tip20() was already verified in find_trade_path
+        self.transfer_unchecked_with_slot(token_out, sender, amount, sender_tip20_bal_slot, spec)?;
+        storage_credits.flush(|user, slots| self.credit_dex_storage_slots(user, slots, spec))?;
 
         Ok(amount)
     }
@@ -469,19 +1659,41 @@ impl StablecoinDEX {
         amount_out: u128,
         max_amount_in: u128,
     ) -> Result<u128> {
+        self.swap_exact_amount_out_with_spec(
+            sender,
+            token_in,
+            token_out,
+            amount_out,
+            max_amount_in,
+            self.storage.spec(),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn swap_exact_amount_out_with_spec(
+        &mut self,
+        sender: Address,
+        token_in: Address,
+        token_out: Address,
+        amount_out: u128,
+        max_amount_in: u128,
+        spec: TempoHardfork,
+    ) -> Result<u128> {
         // Find and validate the trade route (book keys + direction for each hop)
-        let route = self.find_trade_path(token_in, token_out)?;
+        let route = self.find_trade_path_fast(token_in, token_out, spec)?;
 
         // Work backwards from output to calculate input needed - intermediate amounts are TRANSITORY
         let mut amount = amount_out;
-        let mut storage_credits = StorageCreditDeltas::new();
-        for (book_key, base_for_quote) in route.iter().rev() {
+        let mut storage_credits = SmallCreditDeltas::new();
+        for hop in route.as_slice().iter().rev() {
             amount = self.fill_orders_exact_out(
                 &mut storage_credits,
-                *book_key,
-                *base_for_quote,
+                hop.book_key,
+                hop.book_slot,
+                hop.is_base_for_quote,
                 amount,
                 sender,
+                spec,
             )?;
         }
 
@@ -491,11 +1703,19 @@ impl StablecoinDEX {
 
         // Deduct input tokens ONCE at end
         // Pause already checked in validate_and_build_route
-        self.decrement_balance_or_transfer_from(sender, token_in, amount, false)?;
+        let sender_tip20_bal_slot =
+            self.decrement_balance_or_transfer_from(sender, token_in, amount, false, spec)?;
 
         // Transfer only final output ONCE at end
-        self.transfer(token_out, sender, amount_out)?;
-        storage_credits.flush(|user, slots| self.credit_dex_storage_slots(user, slots))?;
+        // token_out.is_tip20() was already verified in find_trade_path
+        self.transfer_unchecked_with_slot(
+            token_out,
+            sender,
+            amount_out,
+            sender_tip20_bal_slot,
+            spec,
+        )?;
+        storage_credits.flush(|user, slots| self.credit_dex_storage_slots(user, slots, spec))?;
 
         Ok(amount)
     }
@@ -506,25 +1726,35 @@ impl StablecoinDEX {
     /// # Errors
     /// - `InvalidBaseToken` — `base` address does not resolve to a valid [`TIP20Token`]
     pub fn get_price_level(&self, base: Address, tick: i16, is_bid: bool) -> Result<TickLevel> {
-        let quote = TIP20Token::from_address(base)?.quote_token()?;
-        let book_key = compute_book_key(base, quote);
-        let mut level = if is_bid {
-            self.books[book_key].bids[tick].read()?
-        } else {
-            self.books[book_key].asks[tick].read()?
-        };
+        self.get_price_level_with_spec(base, tick, is_bid, self.storage.spec())
+    }
 
-        if self.storage.spec().is_t12() {
+    #[inline]
+    pub(crate) fn get_price_level_with_spec(
+        &self,
+        base: Address,
+        tick: i16,
+        is_bid: bool,
+        spec: TempoHardfork,
+    ) -> Result<TickLevel> {
+        let quote = tip20_quote_token(base)?;
+        let book_key = compute_book_key(base, quote);
+        let book_slot = BookSlot::for_key(book_key);
+        let level_slot = book_slot.tick_level_slot(tick, is_bid);
+        let mut level = BookSlot::read_tick_level(level_slot, spec)?;
+
+        if spec.is_t12() {
             // Sum the remaining amount of every order reachable from the tick's head.
             let mut order_id = level.links.head;
             level.total_liquidity = 0;
             while order_id != 0 {
-                let order = self.orders[order_id].read_in_book(book_key)?;
+                let (remaining, next) =
+                    OrderSlot::for_id(order_id).read_remaining_and_next_in_book(book_key, spec)?;
                 level.total_liquidity = level
                     .total_liquidity
-                    .checked_add(order.remaining())
+                    .checked_add(remaining)
                     .ok_or(TempoPrecompileError::under_overflow())?;
-                order_id = order.next();
+                order_id = next;
             }
         }
 
@@ -533,7 +1763,14 @@ impl StablecoinDEX {
 
     /// Returns the [`Orderbook`] for a given pair key.
     pub fn books(&self, pair_key: B256) -> Result<Orderbook> {
-        self.books[pair_key].read()
+        BookSlot::for_key(pair_key)
+            .read_data()
+            .map(OrderbookData::into_orderbook)
+    }
+
+    #[inline]
+    pub(crate) fn book_data(&self, pair_key: B256) -> Result<OrderbookData> {
+        BookSlot::for_key(pair_key).read_data()
     }
 
     /// Returns all registered orderbook keys.
@@ -542,35 +1779,33 @@ impl StablecoinDEX {
     }
 
     /// Returns the zero-based `book_keys` index persisted for `book_key`, if one is set.
+    #[inline]
     pub(crate) fn book_key_index(&self, book_key: B256) -> Result<Option<u32>> {
-        let book = self.books[book_key].read()?;
-        if !book.is_initialized() {
-            return Err(StablecoinDEXError::pair_does_not_exist().into());
-        }
-        Ok(book.id().index())
+        book_key_index_direct(book_key)
     }
 
     /// Resolves a book key by index from the append-only `book_keys` vector.
+    #[inline]
     pub fn book_key_for_index(&self, index: u32) -> Result<B256> {
-        self.book_keys
-            .at(index as usize)?
-            .ok_or_else(StablecoinDEXError::pair_does_not_exist)?
-            .read()
+        book_key_for_index_direct(index)
     }
 
     /// Persists the `book_keys` vector index for an existing orderbook.
     pub fn set_book_index(&mut self, index: u32) -> Result<()> {
-        let book_key = self.book_key_for_index(index)?;
-        if let Some(current_index) = self.book_key_index(book_key)? {
+        let book_key = book_key_for_index_direct(index)?;
+        let book_slot = BookSlot::for_key(book_key);
+        let book = book_slot.read_data()?;
+        if !book.is_initialized() {
+            return Err(StablecoinDEXError::pair_does_not_exist().into());
+        }
+        if let Some(current_index) = book.id().index() {
             if index == current_index {
                 return Ok(());
             }
             return Err(StablecoinDEXError::index_already_set().into());
         }
 
-        self.books[book_key]
-            .book_id
-            .write(*BookId::from_index(index))
+        book_slot.write_book_id(*BookId::from_index(index))
     }
 
     /// Converts a relative tick to a scaled price. On T2+ validates [`TICK_SPACING`] alignment.
@@ -578,7 +1813,12 @@ impl StablecoinDEX {
     /// # Errors
     /// - `InvalidTick` — tick is not aligned to [`TICK_SPACING`] (T2+ only)
     pub fn tick_to_price(&self, tick: i16) -> Result<u32> {
-        if self.storage.spec().is_t2() {
+        self.tick_to_price_with_spec(tick, self.storage.spec())
+    }
+
+    #[inline]
+    pub(crate) fn tick_to_price_with_spec(&self, tick: i16, spec: TempoHardfork) -> Result<u32> {
+        if spec.is_t2() {
             orderbook::validate_tick_spacing(tick)?;
         }
 
@@ -591,9 +1831,14 @@ impl StablecoinDEX {
     /// - `TickOutOfBounds` — price is outside the `[MIN_PRICE, MAX_PRICE]` range
     /// - `InvalidTick` — resulting tick is not aligned to [`TICK_SPACING`] (T2+ only)
     pub fn price_to_tick(&self, price: u32) -> Result<i16> {
+        self.price_to_tick_with_spec(price, self.storage.spec())
+    }
+
+    #[inline]
+    pub(crate) fn price_to_tick_with_spec(&self, price: u32, spec: TempoHardfork) -> Result<i16> {
         let tick = orderbook::price_to_tick(price)?;
 
-        if self.storage.spec().is_t2() {
+        if spec.is_t2() {
             orderbook::validate_tick_spacing(tick)?;
         }
 
@@ -614,13 +1859,13 @@ impl StablecoinDEX {
             return Err(StablecoinDEXError::invalid_base_token().into());
         }
 
-        let quote = TIP20Token::from_address(base)?.quote_token()?;
+        let quote = tip20_quote_token(base)?;
         validate_usd_currency(base)?;
         validate_usd_currency(quote)?;
 
         let book_key = compute_book_key(base, quote);
 
-        if self.books[book_key].read()?.is_initialized() {
+        if BookSlot::for_key(book_key).read_data()?.is_initialized() {
             return Err(StablecoinDEXError::pair_already_exists().into());
         }
 
@@ -633,7 +1878,7 @@ impl StablecoinDEX {
         self.book_keys.push(book_key)?;
 
         // Emit PairCreated event
-        self.emit_event(StablecoinDEXEvents::pair_created(book_key, base, quote))?;
+        self.emit_pair_created(book_key, base, quote)?;
 
         Ok(book_key)
     }
@@ -660,15 +1905,29 @@ impl StablecoinDEX {
         is_bid: bool,
         tick: i16,
     ) -> Result<u128> {
-        let quote_token = TIP20Token::from_address(token)?.quote_token()?;
+        self.place_with_spec(sender, token, amount, is_bid, tick, self.storage.spec())
+    }
+
+    #[inline]
+    pub(crate) fn place_with_spec(
+        &mut self,
+        sender: Address,
+        token: Address,
+        amount: u128,
+        is_bid: bool,
+        tick: i16,
+        spec: TempoHardfork,
+    ) -> Result<u128> {
+        let quote_token = tip20_quote_token(token)?;
 
         // Compute book_key from token pair
         let book_key = compute_book_key(token, quote_token);
+        let book_slot = BookSlot::for_key(book_key);
 
-        let book = self.books[book_key].read()?;
-        self.validate_or_create_pair(&book, token)?;
+        let book = book_slot.read_data()?;
+        self.validate_or_create_pair(book, token)?;
 
-        validate_order_terms(amount, tick, None, is_bid, self.storage.spec())?;
+        validate_order_terms(amount, tick, None, is_bid, spec)?;
 
         // Calculate escrow amount and token based on order side
         let (escrow_token, escrow_amount, non_escrow_token) = if is_bid {
@@ -683,18 +1942,17 @@ impl StablecoinDEX {
 
         // Check policy on non-escrow token (escrow token is checked in decrement_balance_or_transfer_from)
         // Direction: DEX → sender (order placer receives non-escrow token when filled)
-        let non_escrow_tip20 = TIP20Token::from_address(non_escrow_token)?;
-        non_escrow_tip20.ensure_transfer_authorized(self.address, sender)?;
+        tip20_ensure_transfer_authorized(non_escrow_token, self.address, sender, spec)?;
 
         // On T4+, reject if the non-escrow token is paused. When this order fills, the
         // non-escrow token may be moved via internal-balance updates that bypass TIP-20's
         // pause check, so we enforce it at placement.
-        if self.storage.spec().is_t4() {
-            non_escrow_tip20.check_not_paused()?;
+        if spec.is_t4() {
+            tip20_check_not_paused_unchecked(non_escrow_token)?;
         }
 
         // Debit from user's balance or transfer from wallet
-        self.decrement_balance_or_transfer_from(sender, escrow_token, escrow_amount, true)?;
+        self.decrement_balance_or_transfer_from(sender, escrow_token, escrow_amount, true, spec)?;
 
         // Create the order
         let order_id = self.next_order_id()?;
@@ -704,12 +1962,10 @@ impl StablecoinDEX {
         } else {
             Order::new_ask(order_id, sender, book_key, amount, tick)
         };
-        self.commit_order_to_book(order, true)?;
+        self.commit_order_to_book(order, book_slot, None, true, spec)?;
 
         // Emit OrderPlaced event
-        self.emit_event(StablecoinDEXEvents::order_placed(
-            order_id, sender, token, amount, is_bid, tick, false, 0,
-        ))?;
+        self.emit_order_placed(order_id, sender, token, amount, is_bid, tick, false, 0)?;
 
         Ok(order_id)
     }
@@ -718,39 +1974,42 @@ impl StablecoinDEX {
     ///
     /// On T7+, `charge_credits` spends maker credits. Keep it `false` for taker-triggered flips
     /// so takers cannot consume the maker's credit balance.
-    fn commit_order_to_book(&mut self, mut order: Order, charge_credits: bool) -> Result<()> {
-        let orderbook = self.books[order.book_key()].read()?;
+    fn commit_order_to_book(
+        &mut self,
+        mut order: Order,
+        book_slot: BookSlot,
+        order_slot: Option<OrderSlot>,
+        charge_credits: bool,
+        spec: TempoHardfork,
+    ) -> Result<()> {
+        let orderbook = book_slot.read_data()?;
         let book_id = orderbook.id();
-        let mut level = self.books[order.book_key()]
-            .tick_level_handler(order.tick(), order.is_bid())
-            .read()?;
+        let level_slot = book_slot.tick_level_slot(order.tick(), order.is_bid());
+        let mut level = BookSlot::read_tick_level(level_slot, spec)?;
 
         let prev_tail = level.links.tail;
         if prev_tail == 0 {
             level.links.head = order.order_id();
             level.links.tail = order.order_id();
 
-            self.books[order.book_key()].set_tick_bit(order.tick(), order.is_bid())?;
+            book_slot.set_tick_bit(order.tick(), order.is_bid())?;
 
             if order.is_bid() {
                 if order.tick() > orderbook.best_bid_tick {
-                    self.books[order.book_key()]
-                        .best_bid_tick
-                        .write(order.tick())?;
+                    book_slot.write_best_bid_tick(order.tick())?;
                 }
             } else if order.tick() < orderbook.best_ask_tick {
-                self.books[order.book_key()]
-                    .best_ask_tick
-                    .write(order.tick())?;
+                book_slot.write_best_ask_tick(order.tick())?;
             }
         } else {
             // Update previous tail's next pointer.
-            if self.storage.spec().is_t8() {
-                self.orders[prev_tail].next()?.write(order.order_id())?;
+            let prev_slot = OrderSlot::for_id(prev_tail);
+            if spec.is_t8() {
+                prev_slot.write_next(order.order_id(), spec)?;
             } else {
-                let mut prev_order = self.orders[prev_tail].read_in_book(order.book_key())?;
+                let mut prev_order = prev_slot.read_in_book(order.book_key(), spec)?;
                 prev_order.next = order.order_id();
-                self.orders[prev_tail].write_in_book(prev_order, book_id)?;
+                prev_slot.write_in_book(prev_order, book_id, spec)?;
             }
 
             // Set current order's prev pointer
@@ -758,29 +2017,29 @@ impl StablecoinDEX {
             level.links.tail = order.order_id();
         }
 
-        if !self.storage.spec().is_t12() {
+        if !spec.is_t12() {
             level.total_liquidity = level
                 .total_liquidity
                 .checked_add(order.remaining())
                 .ok_or(TempoPrecompileError::under_overflow())?;
         }
 
-        self.books[order.book_key()]
-            .tick_level_handler_mut(order.tick(), order.is_bid())
-            .write(level)?;
+        BookSlot::write_tick_level(level_slot, level, spec)?;
 
-        match (charge_credits, self.storage.spec()) {
+        let order_slot = order_slot.unwrap_or_else(|| OrderSlot::for_id(order.order_id()));
+        match (charge_credits, spec) {
             // User placements: T7+ can spend maker credits for new reusable order storage.
             (true, spec) if spec.is_t7() => {
-                self.write_order_spending_dex_storage_credits(order, book_id)
+                self.write_order_spending_dex_storage_credits(order, order_slot, book_id, spec)
             }
             // T8+ flip rewrites credit deleted order slots without spending maker credits.
             (false, spec) if spec.is_t8() => {
-                let (maker, credits) = (order.maker(), self.rewrite_order(order, book_id)?);
-                self.credit_dex_storage_slots(maker, credits)
+                let maker = order.maker();
+                let credits = self.rewrite_order(order, order_slot, book_id, spec)?;
+                self.credit_dex_storage_slots(maker, credits, spec)
             }
             // Pre-T7 has no DEX credits; T7 non-charged writes never change credits behavior.
-            _ => self.orders[order.order_id()].write_in_book(order, book_id),
+            _ => order_slot.write_in_book(order, book_id, spec),
         }
     }
 
@@ -809,23 +2068,49 @@ impl StablecoinDEX {
         flip_tick: i16,
         internal_balance_only: bool,
     ) -> Result<u128> {
-        let quote_token = TIP20Token::from_address(token)?.quote_token()?;
+        self.place_flip_with_spec(
+            sender,
+            token,
+            amount,
+            is_bid,
+            tick,
+            flip_tick,
+            internal_balance_only,
+            self.storage.spec(),
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn place_flip_with_spec(
+        &mut self,
+        sender: Address,
+        token: Address,
+        amount: u128,
+        is_bid: bool,
+        tick: i16,
+        flip_tick: i16,
+        internal_balance_only: bool,
+        spec: TempoHardfork,
+    ) -> Result<u128> {
+        let quote_token = tip20_quote_token(token)?;
 
         // Compute book_key from token pair
         let book_key = compute_book_key(token, quote_token);
+        let book_slot = BookSlot::for_key(book_key);
 
         // CHECKPOINT START: `place_flip` performs multiple state mutations that
         // must succeed or fail as a unit. The guard auto-reverts on drop.
         let batch = self.storage.checkpoint();
 
         // Check book existence
-        let book = self.books[book_key].read()?;
-        self.validate_or_create_pair(&book, token)?;
+        let book = book_slot.read_data()?;
+        self.validate_or_create_pair(book, token)?;
 
         // NOTE: `Order::new_flip` performs the same check defensively below; the early
         // check here is preserved to keep error semantics backwards-compatible
         // (invalid flip_tick fails with `invalid_flip_tick` before any escrow logic).
-        validate_order_terms(amount, tick, Some(flip_tick), is_bid, self.storage.spec())?;
+        validate_order_terms(amount, tick, Some(flip_tick), is_bid, spec)?;
 
         // Calculate escrow amount and token based on order side
         let (escrow_token, escrow_amount, non_escrow_token) = if is_bid {
@@ -840,62 +2125,60 @@ impl StablecoinDEX {
 
         // Check policy on non-escrow token (escrow token is checked in decrement_balance_or_transfer_from or below)
         // Direction: DEX → sender (order placer receives non-escrow token when filled)
-        let non_escrow_tip20 = TIP20Token::from_address(non_escrow_token)?;
-        non_escrow_tip20.ensure_transfer_authorized(self.address, sender)?;
+        tip20_ensure_transfer_authorized(non_escrow_token, self.address, sender, spec)?;
 
         // On T4+, reject if the non-escrow token is paused. When this order fills, the
         // non-escrow token may be moved via internal-balance updates that bypass TIP-20's
         // pause check, so we enforce it at placement.
-        if self.storage.spec().is_t4() {
-            non_escrow_tip20.check_not_paused()?;
+        if spec.is_t4() {
+            tip20_check_not_paused_unchecked(non_escrow_token)?;
         }
 
         // Debit from user's balance only. This is set to true after a flip order is filled and the
         // subsequent flip order is being placed.
         if internal_balance_only {
-            let tip20 = TIP20Token::from_address(escrow_token)?;
-            tip20.ensure_transfer_authorized(sender, self.address)?;
+            tip20_ensure_transfer_authorized(escrow_token, sender, self.address, spec)?;
             // Internal-balance-only path bypasses TIP-20 transferFrom,
             // so we must check the pause state ourselves (spec: T4+).
-            if self.storage.spec().is_t4() {
-                tip20.check_not_paused()?;
+            if spec.is_t4() {
+                tip20_check_not_paused_unchecked(escrow_token)?;
             }
-            let user_balance = self.balance_of(sender, escrow_token)?;
+            let bal_slot = balance_slot(sender, escrow_token);
+            let user_balance = self.read_balance_at(bal_slot)?;
             if user_balance < escrow_amount {
                 return Err(StablecoinDEXError::insufficient_balance().into());
             }
-            self.sub_balance(sender, escrow_token, escrow_amount)?;
+            self.sub_balance_at(bal_slot, escrow_amount)?;
         } else {
-            self.decrement_balance_or_transfer_from(sender, escrow_token, escrow_amount, true)?;
+            self.decrement_balance_or_transfer_from(
+                sender,
+                escrow_token,
+                escrow_amount,
+                true,
+                spec,
+            )?;
         }
 
         // Create the flip order
         let order_id = self.next_order_id()?;
         let order = Order::new_flip(
-            order_id,
-            sender,
-            book_key,
-            amount,
-            tick,
-            is_bid,
-            flip_tick,
-            self.storage.spec(),
+            order_id, sender, book_key, amount, tick, is_bid, flip_tick, spec,
         )
         .map_err(|_| StablecoinDEXError::invalid_flip_tick())?;
 
         // Commit the flip order
-        if self.storage.spec().is_t1c() {
+        if spec.is_t1c() {
             // PERF: skip 1 redundant SLOAD
-            self.next_order_id.write(order_id + 1)?;
+            self.write_next_order_id(order_id + 1)?;
         } else {
             self.increment_next_order_id()?;
         }
-        self.commit_order_to_book(order, true)?;
+        self.commit_order_to_book(order, book_slot, None, true, spec)?;
 
         // Emit OrderPlaced event for flip order
-        self.emit_event(StablecoinDEXEvents::order_placed(
+        self.emit_order_placed(
             order_id, sender, token, amount, is_bid, tick, true, flip_tick,
-        ))?;
+        )?;
 
         // CHECKPOINT END: commit the state-changing batch
         batch.commit();
@@ -903,11 +2186,17 @@ impl StablecoinDEX {
         Ok(order_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn flip_in_place(
         &mut self,
         order: &Order,
+        order_slot: OrderSlot,
+        book_slot: BookSlot,
         base_token: Address,
         quote_token: Address,
+        bal_slot: U256,
+        book_policy_slots: &mut Option<(U256, U256)>,
+        spec: TempoHardfork,
     ) -> Result<()> {
         // CHECKPOINT START: `flip_in_place` performs multiple state mutations that
         // must succeed or fail as a unit. The guard auto-reverts on drop.
@@ -927,42 +2216,72 @@ impl StablecoinDEX {
             (base_token, flipped.amount, quote_token)
         };
 
-        let user_balance = self.balance_of(flipped.maker, escrow_token)?;
+        let user_balance = self.read_balance_at(bal_slot)?;
         if user_balance < escrow_amount {
             return Err(StablecoinDEXError::insufficient_balance().into());
         }
 
+        let (base_policy_slot, quote_policy_slot) = if spec.is_t9() {
+            *book_policy_slots.get_or_insert_with(|| {
+                (
+                    token_policy_slot(base_token),
+                    token_policy_slot(quote_token),
+                )
+            })
+        } else {
+            (U256::ZERO, U256::ZERO)
+        };
+        let (escrow_policy_slot, non_escrow_policy_slot) = if flipped.is_bid {
+            (quote_policy_slot, base_policy_slot)
+        } else {
+            (base_policy_slot, quote_policy_slot)
+        };
+
         // Check policy and pause state on escrow token
         // Direction: maker → DEX
-        let escrow_tip20 = TIP20Token::from_address(escrow_token)?;
-        escrow_tip20.check_not_paused()?;
-        escrow_tip20.ensure_transfer_authorized(flipped.maker, self.address)?;
+        if !escrow_token.is_tip20() {
+            return Err(TIP20Error::invalid_token().into());
+        }
+        tip20_check_not_paused_unchecked(escrow_token)?;
+        tip20_ensure_transfer_authorized_with_slot(
+            escrow_token,
+            escrow_policy_slot,
+            flipped.maker,
+            self.address,
+            spec,
+        )?;
 
         // Check policy and pause state on non-escrow token
         // Direction: DEX → maker (order placer receives non-escrow token when filled)
-        let non_escrow_tip20 = TIP20Token::from_address(non_escrow_token)?;
-        non_escrow_tip20.check_not_paused()?;
-        non_escrow_tip20.ensure_transfer_authorized(self.address, flipped.maker)?;
+        if !non_escrow_token.is_tip20() {
+            return Err(TIP20Error::invalid_token().into());
+        }
+        tip20_check_not_paused_unchecked(non_escrow_token)?;
+        tip20_ensure_transfer_authorized_with_slot(
+            non_escrow_token,
+            non_escrow_policy_slot,
+            self.address,
+            flipped.maker,
+            spec,
+        )?;
 
-        self.sub_balance(flipped.maker, escrow_token, escrow_amount)?;
+        self.sub_balance_at(bal_slot, escrow_amount)?;
 
         debug_assert_eq!(order.order_id(), flipped.order_id());
         debug_assert_eq!(order.book_key(), flipped.book_key());
         // In-place flips are taker-triggered, so don't spend maker credits.
-        self.commit_order_to_book(flipped, false)?;
+        self.commit_order_to_book(flipped, book_slot, Some(order_slot), false, spec)?;
 
         // Emit OrderFlipped event for flip order
-        self.emit_event(StablecoinDEXEvents::OrderFlipped(
-            IStablecoinDEX::OrderFlipped {
-                orderId: flipped.order_id,
-                maker: flipped.maker,
-                token: base_token,
-                amount: flipped.amount,
-                isBid: flipped.is_bid,
-                tick: flipped.tick,
-                flipTick: flipped.flip_tick,
-            },
-        ))?;
+        self.emit_order_flipped(
+            flipped.order_id,
+            flipped.maker,
+            base_token,
+            flipped.amount,
+            flipped.is_bid,
+            flipped.tick,
+            flipped.flip_tick,
+        )?;
 
         // CHECKPOINT END: commit the state-changing batch
         batch.commit();
@@ -971,20 +2290,23 @@ impl StablecoinDEX {
     }
 
     /// Partially fill an order with the specified amount. Fill amount is denominated in base token.
+    #[allow(clippy::too_many_arguments)]
     fn partial_fill_order(
         &mut self,
+        book_slot: BookSlot,
+        order_slot: OrderSlot,
         order: &mut Order,
         level: &mut TickLevel,
+        level_slot: U256,
         fill_amount: u128,
         taker: Address,
+        spec: TempoHardfork,
     ) -> Result<()> {
-        let orderbook = self.books[order.book_key()].read()?;
+        let orderbook = book_slot.read_data()?;
 
         // Update order remaining amount
         let new_remaining = order.remaining() - fill_amount;
-        self.orders[order.order_id()]
-            .remaining()?
-            .write(new_remaining)?;
+        order_slot.write_remaining(new_remaining, spec)?;
         order.remaining = new_remaining;
 
         if order.is_bid() {
@@ -998,15 +2320,13 @@ impl StablecoinDEX {
         }
 
         // Update price level total liquidity
-        if !self.storage.spec().is_t12() {
+        if !spec.is_t12() {
             level.total_liquidity = level
                 .total_liquidity
                 .checked_sub(fill_amount)
                 .ok_or(TempoPrecompileError::under_overflow())?;
 
-            self.books[order.book_key()]
-                .tick_level_handler_mut(order.tick(), order.is_bid())
-                .write(*level)?;
+            BookSlot::write_tick_level(level_slot, *level, spec)?;
         }
 
         // Emit OrderFilled event for partial fill
@@ -1020,28 +2340,35 @@ impl StablecoinDEX {
     /// NOTE: Maker transfer policy is not enforced here to not block swaps on the pair.
     /// Note that TIP403 checks on order placement and withdraws are enforced.
     /// [`cancel_stale_order`](Self::cancel_stale_order) can be used to remove orders.
+    #[allow(clippy::too_many_arguments)]
     fn fill_order(
         &mut self,
-        storage_credits: &mut StorageCreditDeltas,
+        storage_credits: &mut SmallCreditDeltas,
         book_key: B256,
+        book_slot: BookSlot,
+        order_slot: OrderSlot,
         order: &mut Order,
         mut level: TickLevel,
+        level_slot: U256,
+        cached_bitmap_word: &mut Option<(i16, bool, U256)>,
+        book_policy_slots: &mut Option<(U256, U256)>,
         taker: Address,
-    ) -> Result<Option<(TickLevel, Order)>> {
+        spec: TempoHardfork,
+    ) -> Result<Option<(TickLevel, U256, Order, OrderSlot)>> {
         debug_assert_eq!(order.book_key(), book_key);
 
-        let orderbook = self.books[book_key].read()?;
+        let orderbook = book_slot.read_data()?;
         let fill_amount = order.remaining();
 
         // Maker settlement: bid maker receives base (exact), ask maker receives quote
-        // rounded UP to favor the maker.
-        if order.is_bid() {
-            self.increment_balance(order.maker(), orderbook.base, fill_amount)?;
+        // rounded UP to favor the maker. The credited slot is reused as the escrow slot if flipped.
+        let maker_bal_slot = if order.is_bid() {
+            self.increment_balance_returning_slot(order.maker(), orderbook.base, fill_amount)?
         } else {
             let quote_amount = base_to_quote(fill_amount, order.tick(), RoundingDirection::Up)
                 .ok_or(TempoPrecompileError::under_overflow())?;
-            self.increment_balance(order.maker(), orderbook.quote, quote_amount)?;
-        }
+            self.increment_balance_returning_slot(order.maker(), orderbook.quote, quote_amount)?
+        };
 
         // Emit OrderFilled event for complete fill
         self.emit_order_filled(order.order_id(), order.maker(), taker, fill_amount, false)?;
@@ -1051,11 +2378,20 @@ impl StablecoinDEX {
             // Bid becomes Ask, Ask becomes Bid.
             // The current tick becomes the new flip_tick, and flip_tick becomes the new tick.
             // Uses internal balance only, does not transfer from wallet.
-            let res = if self.storage.spec().is_t5() {
+            let res = if spec.is_t5() {
                 // Post T5: flip the order in place, without creating a new one.
-                self.flip_in_place(order, orderbook.base, orderbook.quote)
+                self.flip_in_place(
+                    order,
+                    order_slot,
+                    book_slot,
+                    orderbook.base,
+                    orderbook.quote,
+                    maker_bal_slot,
+                    book_policy_slots,
+                    spec,
+                )
             } else {
-                self.place_flip(
+                self.place_flip_with_spec(
                     order.maker(),
                     orderbook.base,
                     order.amount(),
@@ -1063,6 +2399,7 @@ impl StablecoinDEX {
                     order.flip_tick(),
                     order.tick(),
                     true,
+                    spec,
                 )
                 .map(|_| ())
             };
@@ -1070,16 +2407,12 @@ impl StablecoinDEX {
             // Business logic errors are ignored so that flip failure does not block the swap.
             // System errors (OOG, DB errors, panics) propagate because state may be inconsistent.
             if let Err(err) = &res {
-                if err.is_system_error() && self.storage.spec().is_t1a() {
+                if err.is_system_error() && spec.is_t1a() {
                     return Err(res.unwrap_err());
                 }
 
-                if self.storage.spec().is_t5() {
-                    self.emit_event(StablecoinDEXEvents::flip_failed(
-                        order.order_id(),
-                        order.maker(),
-                        err.selector(),
-                    ))?;
+                if spec.is_t5() {
+                    self.emit_flip_failed(order.order_id(), order.maker(), *err.selector())?;
                 }
             }
 
@@ -1087,42 +2420,43 @@ impl StablecoinDEX {
             // record under the same `orderId` (TIP-1056). In every other case
             // (pre-T5, or T5 with a swallowed flip failure) the filled order
             // record must be deleted to avoid leaving an orphan in storage.
-            let keep_record = self.storage.spec().is_t5() && res.is_ok();
+            let keep_record = spec.is_t5() && res.is_ok();
             if !keep_record {
-                self.delete_order_and_track_deltas(storage_credits, order)?;
+                self.delete_order_and_track_deltas(storage_credits, order, order_slot, spec)?;
             }
         } else {
             // Non-flip filled order: always delete.
-            self.delete_order_and_track_deltas(storage_credits, order)?;
+            self.delete_order_and_track_deltas(storage_credits, order, order_slot, spec)?;
         }
 
         // Advance tick if liquidity is exhausted
         let next_tick_info = if order.next() == 0 {
-            self.books[book_key]
-                .tick_level_handler_mut(order.tick(), order.is_bid())
-                .delete()?;
-            self.books[book_key].delete_tick_bit(order.tick(), order.is_bid())?;
+            BookSlot::delete_tick_level(level_slot, spec)?;
+            book_slot.delete_tick_bit_cached(order.tick(), order.is_bid(), cached_bitmap_word)?;
 
-            let (tick, has_liquidity) =
-                self.books[book_key].next_initialized_tick(order.tick(), order.is_bid())?;
+            let (tick, has_liquidity) = book_slot.next_initialized_tick_cached(
+                order.tick(),
+                order.is_bid(),
+                cached_bitmap_word,
+            )?;
 
             // Update best_tick when tick is exhausted
             if order.is_bid() {
                 let new_best = if has_liquidity { tick } else { i16::MIN };
-                self.books[book_key].best_bid_tick.write(new_best)?;
+                book_slot.write_best_bid_tick(new_best)?;
             } else {
                 let new_best = if has_liquidity { tick } else { i16::MAX };
-                self.books[book_key].best_ask_tick.write(new_best)?;
+                book_slot.write_best_ask_tick(new_best)?;
             }
 
             if !has_liquidity {
                 // No more liquidity at better prices - return None to signal completion
                 None
             } else {
-                let new_level = self.books[book_key]
-                    .tick_level_handler(tick, order.is_bid())
-                    .read()?;
-                let new_order = self.orders[new_level.links.head].read_in_book(book_key)?;
+                let new_level_slot = book_slot.tick_level_slot(tick, order.is_bid());
+                let new_level = BookSlot::read_tick_level(new_level_slot, spec)?;
+                let new_order_slot = OrderSlot::for_id(new_level.links.head);
+                let new_order = new_order_slot.read_in_book(book_key, spec)?;
                 #[cfg(feature = "fuzz")]
                 antithesis_sdk::assert_always_or_unreachable!(
                     new_order.tick() == tick
@@ -1143,27 +2477,26 @@ impl StablecoinDEX {
                     })
                 );
 
-                Some((new_level, new_order))
+                Some((new_level, new_level_slot, new_order, new_order_slot))
             }
         } else {
             // If there are subsequent orders at tick, advance to next order
-            level.links.head = order.next();
-            let (_, credits) = StorageCredits::new().track_minted_credits(self.address, || {
-                self.orders[order.next()].prev()?.delete()
-            })?;
+            let next_id = order.next();
+            level.links.head = next_id;
+            let next_order_slot = OrderSlot::for_id(next_id);
+            let (_, credits) =
+                self.track_minted_credits(spec, |_| next_order_slot.delete_prev(spec))?;
 
-            if !self.storage.spec().is_t12() {
+            if !spec.is_t12() {
                 level.total_liquidity = level
                     .total_liquidity
                     .checked_sub(fill_amount)
                     .ok_or(TempoPrecompileError::under_overflow())?;
             }
 
-            self.books[book_key]
-                .tick_level_handler_mut(order.tick(), order.is_bid())
-                .write(level)?;
+            BookSlot::write_tick_level(level_slot, level, spec)?;
 
-            let new_order = self.orders[order.next()].read_in_book(book_key)?;
+            let new_order = next_order_slot.read_in_book(book_key, spec)?;
             #[cfg(feature = "fuzz")]
             antithesis_sdk::assert_always_or_unreachable!(
                 new_order.tick() == order.tick()
@@ -1182,71 +2515,152 @@ impl StablecoinDEX {
             );
             storage_credits.credit_slots(new_order.maker(), credits);
 
-            Some((level, new_order))
+            Some((level, level_slot, new_order, next_order_slot))
         };
 
         Ok(next_tick_info)
     }
 
     /// Fill orders for exact output amount
+    #[allow(clippy::too_many_arguments)]
     fn fill_orders_exact_out(
         &mut self,
-        storage_credits: &mut StorageCreditDeltas,
+        storage_credits: &mut SmallCreditDeltas,
         book_key: B256,
+        book_slot: BookSlot,
         is_bid: bool,
         amount_out: u128,
         taker: Address,
+        spec: TempoHardfork,
     ) -> Result<u128> {
-        let mut level = self.get_best_price_level(book_key, is_bid)?;
-        let order = self.orders[level.links.head].read_in_book(book_key)?;
+        let (mut level, mut level_slot) = self.get_best_price_level(book_slot, is_bid, spec)?;
+        let order_slot = OrderSlot::for_id(level.links.head);
+        let order = order_slot.read_in_book(book_key, spec)?;
+        let mut cached_bitmap_word = None;
+        let mut book_policy_slots = None;
 
         // Returns the total input spent to receive `amount_out`.
-        walk_resting_orders(order, amount_out, is_bid, step_exact_out, |order, fill| {
-            self.settle_fill(storage_credits, book_key, taker, &mut level, order, fill)
-        })
+        walk_resting_orders_with(
+            order_slot,
+            order,
+            amount_out,
+            is_bid,
+            step_exact_out,
+            |order_slot, order, fill| {
+                self.settle_fill(
+                    storage_credits,
+                    book_key,
+                    book_slot,
+                    taker,
+                    &mut level,
+                    &mut level_slot,
+                    &mut cached_bitmap_word,
+                    &mut book_policy_slots,
+                    order_slot,
+                    order,
+                    fill,
+                    spec,
+                )
+            },
+        )
     }
 
     /// Fill orders with exact amount in
+    #[allow(clippy::too_many_arguments)]
     fn fill_orders_exact_in(
         &mut self,
-        storage_credits: &mut StorageCreditDeltas,
+        storage_credits: &mut SmallCreditDeltas,
         book_key: B256,
+        book_slot: BookSlot,
         is_bid: bool,
         amount_in: u128,
         taker: Address,
+        spec: TempoHardfork,
     ) -> Result<u128> {
-        let mut level = self.get_best_price_level(book_key, is_bid)?;
-        let order = self.orders[level.links.head].read_in_book(book_key)?;
+        let (mut level, mut level_slot) = self.get_best_price_level(book_slot, is_bid, spec)?;
+        let order_slot = OrderSlot::for_id(level.links.head);
+        let order = order_slot.read_in_book(book_key, spec)?;
+        let mut cached_bitmap_word = None;
+        let mut book_policy_slots = None;
 
         // Returns the total output received for spending `amount_in`.
-        walk_resting_orders(order, amount_in, is_bid, step_exact_in, |order, fill| {
-            self.settle_fill(storage_credits, book_key, taker, &mut level, order, fill)
-        })
+        walk_resting_orders_with(
+            order_slot,
+            order,
+            amount_in,
+            is_bid,
+            step_exact_in,
+            |order_slot, order, fill| {
+                self.settle_fill(
+                    storage_credits,
+                    book_key,
+                    book_slot,
+                    taker,
+                    &mut level,
+                    &mut level_slot,
+                    &mut cached_bitmap_word,
+                    &mut book_policy_slots,
+                    order_slot,
+                    order,
+                    fill,
+                    spec,
+                )
+            },
+        )
     }
 
     /// Applies one order fill during swap execution and returns the next order to
     /// fill, or `None` when this order terminates the trade. Shared by the
     /// exact-in and exact-out swap walks so their settlement cannot diverge.
+    #[allow(clippy::too_many_arguments)]
     fn settle_fill(
         &mut self,
-        storage_credits: &mut StorageCreditDeltas,
+        storage_credits: &mut SmallCreditDeltas,
         book_key: B256,
+        book_slot: BookSlot,
         taker: Address,
         level: &mut TickLevel,
+        level_slot: &mut U256,
+        cached_bitmap_word: &mut Option<(i16, bool, U256)>,
+        book_policy_slots: &mut Option<(U256, U256)>,
+        order_slot: OrderSlot,
         mut order: Order,
         fill: Fill,
-    ) -> Result<Option<Order>> {
+        spec: TempoHardfork,
+    ) -> Result<Option<(OrderSlot, Order)>> {
         match fill {
             Fill::Partial(fill_amount) => {
-                self.partial_fill_order(&mut order, level, fill_amount, taker)?;
+                self.partial_fill_order(
+                    book_slot,
+                    order_slot,
+                    &mut order,
+                    level,
+                    *level_slot,
+                    fill_amount,
+                    taker,
+                    spec,
+                )?;
                 Ok(None)
             }
             Fill::Full => {
-                let next = self.fill_order(storage_credits, book_key, &mut order, *level, taker)?;
+                let next = self.fill_order(
+                    storage_credits,
+                    book_key,
+                    book_slot,
+                    order_slot,
+                    &mut order,
+                    *level,
+                    *level_slot,
+                    cached_bitmap_word,
+                    book_policy_slots,
+                    taker,
+                    spec,
+                )?;
                 match next {
-                    Some((new_level, new_order)) => {
+                    Some((new_level, new_level_slot, new_order, new_order_slot)) => {
                         *level = new_level;
-                        Ok(Some(new_order))
+                        *level_slot = new_level_slot;
+                        Ok(Some((new_order_slot, new_order)))
                     }
                     None => Ok(None),
                 }
@@ -1255,8 +2669,14 @@ impl StablecoinDEX {
     }
 
     /// Helper function to get best tick from orderbook
-    fn get_best_price_level(&self, book_key: B256, is_bid: bool) -> Result<TickLevel> {
-        let orderbook = self.books[book_key].read()?;
+    #[inline]
+    fn get_best_price_level(
+        &self,
+        book_slot: BookSlot,
+        is_bid: bool,
+        spec: TempoHardfork,
+    ) -> Result<(TickLevel, U256)> {
+        let orderbook = book_slot.read_data()?;
 
         let current_tick = if is_bid {
             if orderbook.best_bid_tick == i16::MIN {
@@ -1270,9 +2690,9 @@ impl StablecoinDEX {
             orderbook.best_ask_tick
         };
 
-        self.books[book_key]
-            .tick_level_handler(current_tick, is_bid)
-            .read()
+        let level_slot = book_slot.tick_level_slot(current_tick, is_bid);
+        let level = BookSlot::read_tick_level(level_slot, spec)?;
+        Ok((level, level_slot))
     }
 
     /// Read-only traversal to the order that execution would fill after fully
@@ -1285,24 +2705,28 @@ impl StablecoinDEX {
     fn next_order_after(
         &self,
         book_key: B256,
+        book_slot: BookSlot,
         order: &Order,
         is_bid: bool,
+        cached_bitmap_word: &mut Option<(i16, bool, U256)>,
+        spec: TempoHardfork,
     ) -> Result<Option<Order>> {
         if order.next() != 0 {
-            return Ok(Some(self.orders[order.next()].read_in_book(book_key)?));
+            return Ok(Some(
+                OrderSlot::for_id(order.next()).read_in_book(book_key, spec)?,
+            ));
         }
 
         let (next_tick, has_liquidity) =
-            self.books[book_key].next_initialized_tick(order.tick(), is_bid)?;
+            book_slot.next_initialized_tick_cached(order.tick(), is_bid, cached_bitmap_word)?;
         if !has_liquidity {
             return Ok(None);
         }
 
-        let next_level = self.books[book_key]
-            .tick_level_handler(next_tick, is_bid)
-            .read()?;
-        self.orders[next_level.links.head]
-            .read_in_book(book_key)
+        let next_level_slot = book_slot.tick_level_slot(next_tick, is_bid);
+        let next_level = BookSlot::read_tick_level(next_level_slot, spec)?;
+        OrderSlot::for_id(next_level.links.head)
+            .read_in_book(book_key, spec)
             .map(Some)
     }
 
@@ -1313,7 +2737,18 @@ impl StablecoinDEX {
     /// - `OrderDoesNotExist` — order ID not found or already fully filled
     /// - `Unauthorized` — only the order maker can cancel their order
     pub fn cancel(&mut self, sender: Address, order_id: u128) -> Result<()> {
-        let order = self.orders[order_id].read()?;
+        self.cancel_with_spec(sender, order_id, self.storage.spec())
+    }
+
+    #[inline]
+    pub(crate) fn cancel_with_spec(
+        &mut self,
+        sender: Address,
+        order_id: u128,
+        spec: TempoHardfork,
+    ) -> Result<()> {
+        let order_slot = OrderSlot::for_id(order_id);
+        let order = order_slot.read(spec)?;
 
         if order.maker().is_zero() {
             return Err(StablecoinDEXError::order_does_not_exist().into());
@@ -1327,33 +2762,40 @@ impl StablecoinDEX {
             return Err(StablecoinDEXError::order_does_not_exist().into());
         }
 
-        self.cancel_active_order(order)
+        self.cancel_active_order(order, order_slot, spec)
     }
 
     /// Cancel an active order (already in the orderbook)
-    fn cancel_active_order(&mut self, order: Order) -> Result<()> {
-        let mut level = self.books[order.book_key()]
-            .tick_level_handler(order.tick(), order.is_bid())
-            .read()?;
+    fn cancel_active_order(
+        &mut self,
+        order: Order,
+        order_slot: OrderSlot,
+        spec: TempoHardfork,
+    ) -> Result<()> {
+        let book_slot = BookSlot::for_key(order.book_key());
+        let level_slot = book_slot.tick_level_slot(order.tick(), order.is_bid());
+        let mut level = BookSlot::read_tick_level(level_slot, spec)?;
 
         // Update linked list
         if order.prev() != 0 {
-            self.unlink_neighbor_and_credit_maker(order.prev(), |s| {
-                s.orders[order.prev()].next()?.write(order.next())
+            let prev_slot = OrderSlot::for_id(order.prev());
+            self.unlink_neighbor_and_credit_maker(prev_slot, spec, |_| {
+                prev_slot.write_next(order.next(), spec)
             })?;
         } else {
             level.links.head = order.next();
         }
 
         if order.next() != 0 {
-            self.unlink_neighbor_and_credit_maker(order.next(), |s| {
-                s.orders[order.next()].prev()?.write(order.prev())
+            let next_slot = OrderSlot::for_id(order.next());
+            self.unlink_neighbor_and_credit_maker(next_slot, spec, |_| {
+                next_slot.write_prev(order.prev(), spec)
             })?;
         } else {
             level.links.tail = order.prev();
         }
 
-        let has_level_changed = if self.storage.spec().is_t12() {
+        let has_level_changed = if spec.is_t12() {
             // +T12: Only cancelling the head or tail changes tick-level storage.
             order.prev() == 0 || order.next() == 0
         } else {
@@ -1367,10 +2809,10 @@ impl StablecoinDEX {
 
         // If this was the last order at this tick, clear the bitmap bit
         if level.links.head == 0 {
-            self.books[order.book_key()].delete_tick_bit(order.tick(), order.is_bid())?;
+            let cached_word = book_slot.delete_tick_bit(order.tick(), order.is_bid())?;
 
             // If this was the best tick, update it
-            let orderbook = self.books[order.book_key()].read()?;
+            let orderbook = book_slot.read_data()?;
             let best_tick = if order.is_bid() {
                 orderbook.best_bid_tick
             } else {
@@ -1378,27 +2820,28 @@ impl StablecoinDEX {
             };
 
             if best_tick == order.tick() {
-                let (next_tick, has_liquidity) = self.books[order.book_key()]
-                    .next_initialized_tick(order.tick(), order.is_bid())?;
+                let (next_tick, has_liquidity) = book_slot.next_initialized_tick(
+                    order.tick(),
+                    order.is_bid(),
+                    Some(cached_word),
+                )?;
 
                 if order.is_bid() {
                     let new_best = if has_liquidity { next_tick } else { i16::MIN };
-                    self.books[order.book_key()].best_bid_tick.write(new_best)?;
+                    book_slot.write_best_bid_tick(new_best)?;
                 } else {
                     let new_best = if has_liquidity { next_tick } else { i16::MAX };
-                    self.books[order.book_key()].best_ask_tick.write(new_best)?;
+                    book_slot.write_best_ask_tick(new_best)?;
                 }
             }
         }
 
         if has_level_changed {
-            self.books[order.book_key()]
-                .tick_level_handler_mut(order.tick(), order.is_bid())
-                .write(level)?;
+            BookSlot::write_tick_level(level_slot, level, spec)?;
         }
 
         // Refund tokens to maker - must match the escrow amount
-        let orderbook = self.books[order.book_key()].read()?;
+        let orderbook = book_slot.read_data()?;
         if order.is_bid() {
             // Bid orders escrowed quote tokens using RoundingDirection::Up,
             // so refund must also use Up to return the exact escrowed amount
@@ -1413,11 +2856,11 @@ impl StablecoinDEX {
         }
 
         // Clear the order from storage
-        let credits = self.delete_order(&order)?;
-        self.credit_dex_storage_slots(order.maker(), credits)?;
+        let credits = self.delete_order(order_slot, spec)?;
+        self.credit_dex_storage_slots(order.maker(), credits, spec)?;
 
         // Emit OrderCancelled event
-        self.emit_event(StablecoinDEXEvents::order_cancelled(order.order_id()))
+        self.emit_order_cancelled(order.order_id())
     }
 
     /// Cancels an order whose maker is blocked by [`TIP403Registry`] policy, allowing anyone to
@@ -1432,16 +2875,26 @@ impl StablecoinDEX {
     /// - `OrderDoesNotExist` — order ID not found or already fully filled
     /// - `OrderNotStale` — order maker is still authorized by TIP-403 policy
     pub fn cancel_stale_order(&mut self, order_id: u128) -> Result<()> {
-        let order = self.orders[order_id].read()?;
+        self.cancel_stale_order_with_spec(order_id, self.storage.spec())
+    }
+
+    #[inline]
+    pub(crate) fn cancel_stale_order_with_spec(
+        &mut self,
+        order_id: u128,
+        spec: TempoHardfork,
+    ) -> Result<()> {
+        let order_slot = OrderSlot::for_id(order_id);
+        let order = order_slot.read(spec)?;
 
         if order.maker().is_zero() {
             return Err(StablecoinDEXError::order_does_not_exist().into());
         }
 
-        if self.is_maker_authorized(&order)? {
+        if self.is_maker_authorized(&order, spec)? {
             Err(StablecoinDEXError::order_not_stale().into())
         } else {
-            self.cancel_active_order(order)
+            self.cancel_active_order(order, order_slot, spec)
         }
     }
 
@@ -1449,8 +2902,8 @@ impl StablecoinDEX {
     ///
     /// Checks sender authorization on the escrow token (bid=quote, ask=base).
     /// T4+: also checks recipient authorization on the payout token (bid=base, ask=quote).
-    fn is_maker_authorized(&self, order: &Order) -> Result<bool> {
-        let book = self.books[order.book_key()].read()?;
+    fn is_maker_authorized(&self, order: &Order, spec: TempoHardfork) -> Result<bool> {
+        let book = BookSlot::for_key(order.book_key()).read_data()?;
 
         let (token_in, token_out) = if order.is_bid() {
             (book.quote, book.base)
@@ -1458,12 +2911,17 @@ impl StablecoinDEX {
             (book.base, book.quote)
         };
 
-        if !is_authorized_for_token(token_in, order.maker(), AuthRole::sender())? {
+        let sender_role = if spec.is_t2() {
+            AuthRole::Sender
+        } else {
+            AuthRole::Transfer
+        };
+        if !is_authorized_for_token(token_in, order.maker(), sender_role, spec)? {
             return Ok(false);
         }
 
-        if self.storage.spec().is_t4() {
-            is_authorized_for_token(token_out, order.maker(), AuthRole::recipient())
+        if spec.is_t4() {
+            is_authorized_for_token(token_out, order.maker(), AuthRole::Recipient, spec)
         } else {
             Ok(true)
         }
@@ -1475,12 +2933,24 @@ impl StablecoinDEX {
     /// # Errors
     /// - `InsufficientBalance` — DEX balance lower than withdrawal amount
     pub fn withdraw(&mut self, user: Address, token: Address, amount: u128) -> Result<()> {
-        let current_balance = self.balance_of(user, token)?;
+        self.withdraw_with_spec(user, token, amount, self.storage.spec())
+    }
+
+    #[inline]
+    pub(crate) fn withdraw_with_spec(
+        &mut self,
+        user: Address,
+        token: Address,
+        amount: u128,
+        spec: TempoHardfork,
+    ) -> Result<()> {
+        let bal_slot = balance_slot(user, token);
+        let current_balance = self.read_balance_at(bal_slot)?;
         if current_balance < amount {
             return Err(StablecoinDEXError::insufficient_balance().into());
         }
-        self.sub_balance(user, token, amount)?;
-        self.transfer(token, user, amount)?;
+        self.sub_balance_at(bal_slot, amount)?;
+        self.transfer_with_spec(token, user, amount, spec)?;
 
         Ok(())
     }
@@ -1492,11 +2962,25 @@ impl StablecoinDEX {
     /// actually charge. The legacy per-tick quote rounds once per tick and can
     /// under-estimate the input across fragmented levels; it is kept for pre-T12
     /// historical determinism.
-    fn quote_exact_out(&self, book_key: B256, amount_out: u128, is_bid: bool) -> Result<u128> {
-        if self.storage.spec().is_t12() {
-            self.quote_per_order(book_key, amount_out, is_bid, step_exact_out)
+    fn quote_exact_out(
+        &self,
+        book_key: B256,
+        book_slot: BookSlot,
+        amount_out: u128,
+        is_bid: bool,
+        spec: TempoHardfork,
+    ) -> Result<u128> {
+        if spec.is_t12() {
+            self.quote_per_order(
+                book_key,
+                book_slot,
+                amount_out,
+                is_bid,
+                spec,
+                step_exact_out,
+            )
         } else {
-            self.quote_exact_out_per_tick(book_key, amount_out, is_bid)
+            self.quote_exact_out_per_tick(book_slot, amount_out, is_bid, spec)
         }
     }
 
@@ -1506,19 +2990,38 @@ impl StablecoinDEX {
     fn quote_per_order(
         &self,
         book_key: B256,
+        book_slot: BookSlot,
         amount: u128,
         is_bid: bool,
+        spec: TempoHardfork,
         step: impl Fn(u128, &Order, bool) -> Option<OrderStep>,
     ) -> Result<u128> {
-        let level = self.get_best_price_level(book_key, is_bid)?;
-        let order = self.orders[level.links.head].read_in_book(book_key)?;
+        let (level, _) = self.get_best_price_level(book_slot, is_bid, spec)?;
+        let order = OrderSlot::for_id(level.links.head).read_in_book(book_key, spec)?;
+        let mut cached_bitmap_word = None;
 
         // Read-only walk: advance the cursor without settling, so the quote uses
         // the same per-order arithmetic and traversal as execution.
-        walk_resting_orders(order, amount, is_bid, step, |order, fill| match fill {
-            Fill::Partial(_) => Ok(None),
-            Fill::Full => self.next_order_after(book_key, &order, is_bid),
-        })
+        walk_resting_orders_with(
+            (),
+            order,
+            amount,
+            is_bid,
+            step,
+            |(), order, fill| match fill {
+                Fill::Partial(_) => Ok(None),
+                Fill::Full => self
+                    .next_order_after(
+                        book_key,
+                        book_slot,
+                        &order,
+                        is_bid,
+                        &mut cached_bitmap_word,
+                        spec,
+                    )
+                    .map(|opt| opt.map(|o| ((), o))),
+            },
+        )
     }
 
     /// Legacy pre-T12 exact-output quote. It walks by tick-level aggregate
@@ -1526,13 +3029,14 @@ impl StablecoinDEX {
     /// where quotes must match order-by-order execution.
     fn quote_exact_out_per_tick(
         &self,
-        book_key: B256,
+        book_slot: BookSlot,
         amount_out: u128,
         is_bid: bool,
+        spec: TempoHardfork,
     ) -> Result<u128> {
         let mut remaining_out = amount_out;
         let mut amount_in = 0u128;
-        let orderbook = self.books[book_key].read()?;
+        let orderbook = book_slot.read_data()?;
 
         let mut current_tick = if is_bid {
             orderbook.best_bid_tick
@@ -1545,14 +3049,13 @@ impl StablecoinDEX {
         }
 
         while remaining_out > 0 {
-            let level = self.books[book_key]
-                .tick_level_handler(current_tick, is_bid)
-                .read()?;
+            let level_slot = book_slot.tick_level_slot(current_tick, is_bid);
+            let level = BookSlot::read_tick_level(level_slot, spec)?;
 
             // If no liquidity at this level, move to next tick
             if level.total_liquidity == 0 {
                 let (next_tick, initialized) =
-                    self.books[book_key].next_initialized_tick(current_tick, is_bid)?;
+                    book_slot.next_initialized_tick(current_tick, is_bid, None)?;
 
                 if !initialized {
                     return Err(StablecoinDEXError::insufficient_liquidity().into());
@@ -1607,7 +3110,7 @@ impl StablecoinDEX {
             // If we exhausted this level or filled our requirement, move to next tick
             if fill_amount == level.total_liquidity {
                 let (next_tick, initialized) =
-                    self.books[book_key].next_initialized_tick(current_tick, is_bid)?;
+                    book_slot.next_initialized_tick(current_tick, is_bid, None)?;
 
                 if !initialized && remaining_out > 0 {
                     return Err(StablecoinDEXError::insufficient_liquidity().into());
@@ -1621,10 +3124,15 @@ impl StablecoinDEX {
         Ok(amount_in)
     }
 
-    /// Find the trade path between two tokens
-    /// Returns a vector of (book_key, base_for_quote) tuples for each hop
-    /// Also validates that all pairs exist
-    fn find_trade_path(&self, token_in: Address, token_out: Address) -> Result<Vec<(B256, bool)>> {
+    /// Find the trade path between two tokens without heap allocations for typical paths.
+    /// Returns book keys, precomputed book slots, and direction info for each hop.
+    /// Also validates that all pairs exist and tokens are not paused.
+    fn find_trade_path_fast(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        spec: TempoHardfork,
+    ) -> Result<TradeRoute> {
         // Cannot trade same token
         if token_in == token_out {
             return Err(StablecoinDEXError::identical_tokens().into());
@@ -1636,52 +3144,101 @@ impl StablecoinDEX {
         }
 
         // Check if direct or reverse pair exists
-        let in_quote = TIP20Token::from_address(token_in)?.quote_token()?;
-        let out_quote = TIP20Token::from_address(token_out)?.quote_token()?;
+        let in_quote = tip20_quote_token_unchecked(token_in)?;
+        let out_quote = tip20_quote_token_unchecked(token_out)?;
 
         if in_quote == token_out || out_quote == token_in {
-            return self.validate_and_build_route(&[token_in, token_out]);
+            let hop = self.validate_hop(token_in, token_out, spec)?;
+            return Ok(TradeRoute::single(hop));
         }
 
-        // Multi-hop: Find LCA and build path
-        let path_in = self.find_path_to_root(token_in)?;
-        let path_out = self.find_path_to_root(token_out)?;
+        // Multi-hop: Find LCA and build path without heap allocation
+        let path_in = self.find_path_to_root_fast(token_in)?;
+        let path_out = self.find_path_to_root_fast(token_out)?;
 
-        // Find the lowest common ancestor (LCA) using O(n+m) algorithm:
-        // Build a HashSet from path_out for O(1) lookups, then iterate path_in
-        let path_out_set: AddressSet = path_out.iter().copied().collect();
-        let mut lca = None;
-        for token_a in &path_in {
-            if path_out_set.contains(token_a) {
-                lca = Some(*token_a);
-                break;
+        let in_slice = path_in.as_slice();
+        let out_slice = path_out.as_slice();
+
+        // Find the lowest common ancestor (LCA): scan path_out directly for short paths,
+        // otherwise build a HashSet from path_out for O(1) lookups, then iterate path_in
+        let (lca_in_idx, lca_out_idx) = if out_slice.len() <= 16 {
+            let mut found = None;
+            for (i, &token_a) in in_slice.iter().enumerate() {
+                if let Some(j) = out_slice.iter().position(|&t| t == token_a) {
+                    found = Some((i, j));
+                    break;
+                }
             }
-        }
-
-        let lca = lca.ok_or_else(StablecoinDEXError::pair_does_not_exist)?;
+            found.ok_or_else(StablecoinDEXError::pair_does_not_exist)?
+        } else {
+            let path_out_set: AddressSet = out_slice.iter().copied().collect();
+            let mut found = None;
+            for (i, token_a) in in_slice.iter().enumerate() {
+                if path_out_set.contains(token_a) {
+                    let j = out_slice
+                        .iter()
+                        .position(|t| t == token_a)
+                        .expect("lca present in path_out");
+                    found = Some((i, j));
+                    break;
+                }
+            }
+            found.ok_or_else(StablecoinDEXError::pair_does_not_exist)?
+        };
 
         // Build the trade path: token_in -> ... -> LCA -> ... -> token_out
-        let mut trade_path = Vec::new();
-
+        let mut trade_path = SmallAddrBuf::new();
         // Add path from token_in up to and including LCA
-        for token in &path_in {
-            trade_path.push(*token);
-            if *token == lca {
-                break;
-            }
+        for &token in &in_slice[..=lca_in_idx] {
+            trade_path.push(token);
+        }
+        // Add path from LCA down to token_out (excluding LCA itself), reversed to get path from
+        // LCA to token_out
+        for &token in out_slice[..lca_out_idx].iter().rev() {
+            trade_path.push(token);
         }
 
-        // Add path from LCA down to token_out (excluding LCA itself)
-        let lca_to_out: Vec<Address> = path_out
-            .iter()
-            .take_while(|&&t| t != lca)
-            .copied()
-            .collect();
+        self.validate_and_build_route(trade_path.as_slice(), spec)
+    }
 
-        // Reverse to get path from LCA to token_out
-        trade_path.extend(lca_to_out.iter().rev());
+    #[inline]
+    fn validate_hop(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        spec: TempoHardfork,
+    ) -> Result<RouteHop> {
+        if !token_in.is_tip20() {
+            return Err(TIP20Error::invalid_token().into());
+        }
 
-        self.validate_and_build_route(&trade_path)
+        // Ensure that the token is not paused (spec: T3+)
+        // Necessary because TIP20 transfer checks don't cover internal DEX balance updates
+        if spec.is_t3() {
+            tip20_check_not_paused_unchecked(token_in)?;
+        }
+
+        let (base, quote) = if tip20_quote_token_unchecked(token_in)? == token_out {
+            (token_in, token_out)
+        } else if tip20_quote_token(token_out)? == token_in {
+            (token_out, token_in)
+        } else {
+            return Err(StablecoinDEXError::pair_does_not_exist().into());
+        };
+
+        let book_key = compute_book_key(base, quote);
+        let book_slot = BookSlot::for_key(book_key);
+        let orderbook = book_slot.read_data()?;
+
+        if orderbook.base.is_zero() {
+            return Err(StablecoinDEXError::pair_does_not_exist().into());
+        }
+
+        Ok(RouteHop {
+            book_key,
+            book_slot,
+            is_base_for_quote: token_in == base,
+        })
     }
 
     /// Validates that all pairs in the path exist and returns book keys with direction info.
@@ -1694,52 +3251,27 @@ impl StablecoinDEX {
     /// - `InvalidToken` — a token address does not have a valid TIP-20 prefix
     /// - `PairDoesNotExist` — no orderbook exists for a hop in the route
     /// - `Paused` — a token in the route is paused (T3+)
-    fn validate_and_build_route(&self, path: &[Address]) -> Result<Vec<(B256, bool)>> {
-        let mut route = Vec::new();
+    fn validate_and_build_route(
+        &self,
+        path: &[Address],
+        spec: TempoHardfork,
+    ) -> Result<TradeRoute> {
+        let mut route = TradeRoute::new();
 
         for [token_in, token_out] in path.array_windows::<2>().copied() {
-            let (base, quote) = {
-                let token_in_tip20 = TIP20Token::from_address(token_in)?;
-
-                // Ensure that the token is not paused (spec: T3+)
-                // Necessary because TIP20 transfer checks don't cover internal DEX balance updates
-                if self.storage.spec().is_t3() {
-                    token_in_tip20.check_not_paused()?;
-                }
-
-                if token_in_tip20.quote_token()? == token_out {
-                    (token_in, token_out)
-                } else {
-                    let token_out_tip20 = TIP20Token::from_address(token_out)?;
-                    if token_out_tip20.quote_token()? == token_in {
-                        (token_out, token_in)
-                    } else {
-                        return Err(StablecoinDEXError::pair_does_not_exist().into());
-                    }
-                }
-            };
-
-            let book_key = compute_book_key(base, quote);
-            let orderbook = self.books[book_key].read()?;
-
-            if orderbook.base.is_zero() {
-                return Err(StablecoinDEXError::pair_does_not_exist().into());
-            }
-
-            let is_base_for_quote = token_in == base;
-            route.push((book_key, is_base_for_quote));
+            route.push(self.validate_hop(token_in, token_out, spec)?);
         }
 
         Ok(route)
     }
 
     /// Find the path from a token to the root (pathUSD)
-    /// Returns a vector of addresses starting with the token and ending with pathUSD
-    fn find_path_to_root(&self, mut token: Address) -> Result<Vec<Address>> {
-        let mut path = vec![token];
+    /// Returns the addresses starting with the token and ending with pathUSD
+    fn find_path_to_root_fast(&self, mut token: Address) -> Result<SmallAddrBuf> {
+        let mut path = SmallAddrBuf::with_first(token);
 
         while token != PATH_USD_ADDRESS {
-            token = TIP20Token::from_address(token)?.quote_token()?;
+            token = tip20_quote_token(token)?;
             path.push(token);
         }
 
@@ -1754,11 +3286,18 @@ impl StablecoinDEX {
     /// rounds once per tick, which over-estimates the output because summing
     /// per-order floors is `<=` the floor of the sum; it is kept for pre-T12
     /// historical determinism.
-    fn quote_exact_in(&self, book_key: B256, amount_in: u128, is_bid: bool) -> Result<u128> {
-        if self.storage.spec().is_t12() {
-            self.quote_per_order(book_key, amount_in, is_bid, step_exact_in)
+    fn quote_exact_in_fast(
+        &self,
+        book_key: B256,
+        book_slot: BookSlot,
+        amount_in: u128,
+        is_bid: bool,
+        spec: TempoHardfork,
+    ) -> Result<u128> {
+        if spec.is_t12() {
+            self.quote_per_order(book_key, book_slot, amount_in, is_bid, spec, step_exact_in)
         } else {
-            self.quote_exact_in_per_tick(book_key, amount_in, is_bid)
+            self.quote_exact_in_per_tick(book_slot, amount_in, is_bid, spec)
         }
     }
 
@@ -1767,13 +3306,14 @@ impl StablecoinDEX {
     /// where quotes must match order-by-order execution.
     fn quote_exact_in_per_tick(
         &self,
-        book_key: B256,
+        book_slot: BookSlot,
         amount_in: u128,
         is_bid: bool,
+        spec: TempoHardfork,
     ) -> Result<u128> {
         let mut remaining_in = amount_in;
         let mut amount_out = 0u128;
-        let orderbook = self.books[book_key].read()?;
+        let orderbook = book_slot.read_data()?;
 
         let mut current_tick = if is_bid {
             orderbook.best_bid_tick
@@ -1787,14 +3327,13 @@ impl StablecoinDEX {
         }
 
         while remaining_in > 0 {
-            let level = self.books[book_key]
-                .tick_level_handler(current_tick, is_bid)
-                .read()?;
+            let level_slot = book_slot.tick_level_slot(current_tick, is_bid);
+            let level = BookSlot::read_tick_level(level_slot, spec)?;
 
             // If no liquidity at this level, move to next tick
             if level.total_liquidity == 0 {
                 let (next_tick, initialized) =
-                    self.books[book_key].next_initialized_tick(current_tick, is_bid)?;
+                    book_slot.next_initialized_tick(current_tick, is_bid, None)?;
 
                 if !initialized {
                     return Err(StablecoinDEXError::insufficient_liquidity().into());
@@ -1803,7 +3342,7 @@ impl StablecoinDEX {
                 continue;
             }
 
-            // Compute (fill_amount, amount_out_tick, amount_consumed) based on hardfork
+            // Compute (fill_amount, amount_out_tick, amount_consumed) for this tick
             let (fill_amount, amount_out_tick, amount_consumed) = if is_bid {
                 // For bids: remaining_in is base, amount_out is quote
                 let fill = remaining_in.min(level.total_liquidity);
@@ -1833,7 +3372,7 @@ impl StablecoinDEX {
             // If we exhausted this level, move to next tick
             if fill_amount == level.total_liquidity {
                 let (next_tick, initialized) =
-                    self.books[book_key].next_initialized_tick(current_tick, is_bid)?;
+                    book_slot.next_initialized_tick(current_tick, is_bid, None)?;
 
                 if !initialized && remaining_in > 0 {
                     return Err(StablecoinDEXError::insufficient_liquidity().into());
@@ -1850,13 +3389,65 @@ impl StablecoinDEX {
 
 /// Checks whether `address` is authorized under the transfer policy of `token` for the given
 /// `role`. Returns `false` instead of erroring when the policy lookup fails.
-fn is_authorized_for_token(token: Address, address: Address, role: AuthRole) -> Result<bool> {
-    let policy_id = TIP20Token::from_address(token)?.transfer_policy_id()?;
-    let registry = TIP403Registry::new();
-    match registry.is_authorized_as(policy_id, address, role) {
-        Ok(authorized) => Ok(authorized),
-        Err(e) if is_policy_lookup_error(&e) => Ok(false),
-        Err(e) => Err(e),
+fn is_authorized_for_token(
+    token: Address,
+    address: Address,
+    role: AuthRole,
+    spec: TempoHardfork,
+) -> Result<bool> {
+    if !token.is_tip20() {
+        return Err(TIP20Error::invalid_token().into());
+    }
+    let policy_id = tip20_transfer_policy_id_unchecked(token, spec)?;
+    if is_always_authorized(address, spec) {
+        return Ok(true);
+    }
+    match policy_id {
+        ALLOW_ALL_POLICY_ID => Ok(true),
+        REJECT_ALL_POLICY_ID => Ok(false),
+        _ => {
+            let registry = TIP403Registry::new();
+            match registry.is_authorized_as(policy_id, address, role) {
+                Ok(authorized) => Ok(authorized),
+                Err(e) if is_policy_lookup_error(&e) => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl StablecoinDEX {
+    /// Subtract from user's balance.
+    fn sub_balance(&mut self, user: Address, token: Address, amount: u128) -> Result<()> {
+        self.sub_balance_at(balance_slot(user, token), amount)
+    }
+
+    /// Find the path from a token to the root (pathUSD)
+    /// Returns a vector of addresses starting with the token and ending with pathUSD
+    fn find_path_to_root(&self, token: Address) -> Result<Vec<Address>> {
+        Ok(self.find_path_to_root_fast(token)?.as_slice().to_vec())
+    }
+
+    /// Find the trade path between two tokens
+    /// Returns a vector of (book_key, base_for_quote) tuples for each hop
+    fn find_trade_path(&self, token_in: Address, token_out: Address) -> Result<Vec<(B256, bool)>> {
+        Ok(self
+            .find_trade_path_fast(token_in, token_out, self.storage.spec())?
+            .as_slice()
+            .iter()
+            .map(|h| (h.book_key, h.is_base_for_quote))
+            .collect())
+    }
+
+    fn quote_exact_in(&self, book_key: B256, amount_in: u128, is_bid: bool) -> Result<u128> {
+        self.quote_exact_in_fast(
+            book_key,
+            BookSlot::for_key(book_key),
+            amount_in,
+            is_bid,
+            self.storage.spec(),
+        )
     }
 }
 
@@ -5505,5 +7096,268 @@ mod tests {
         )?;
 
         Ok(())
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Hand-encoded events vs the sol!-generated encoding they replaced.
+    // ---------------------------------------------------------------------------------------
+
+    /// Runs one hand-written emit_* function and returns the single log it emitted.
+    fn emitted_log(emit: impl FnOnce(&mut StablecoinDEX) -> Result<()>) -> LogData {
+        with_storage(TempoHardfork::latest(), || {
+            let mut dex = StablecoinDEX::new();
+            emit(&mut dex).expect("emit succeeds");
+            let events = dex.emitted_events();
+            assert_eq!(events.len(), 1, "exactly one log emitted");
+            events[0].clone()
+        })
+    }
+
+    const EDGE_TICKS: [i16; 9] = [
+        i16::MIN,
+        MIN_TICK,
+        -TICK_SPACING,
+        -1,
+        0,
+        1,
+        TICK_SPACING,
+        MAX_TICK,
+        i16::MAX,
+    ];
+    const EDGE_U128: [u128; 5] = [0, 1, MIN_ORDER_AMOUNT, 1u128 << 127, u128::MAX];
+
+    fn arb_edge_u128() -> impl Strategy<Value = u128> {
+        prop_oneof![prop::sample::select(EDGE_U128.to_vec()), any::<u128>()]
+    }
+
+    fn arb_edge_i16() -> impl Strategy<Value = i16> {
+        prop_oneof![prop::sample::select(EDGE_TICKS.to_vec()), any::<i16>()]
+    }
+
+    fn arb_edge_address() -> impl Strategy<Value = Address> {
+        prop_oneof![
+            Just(Address::ZERO),
+            Just(Address::repeat_byte(0xff)),
+            any::<[u8; 20]>().prop_map(Address::from),
+        ]
+    }
+
+    #[test]
+    fn test_hand_encoded_order_events_match_generated_edge_table() {
+        let maker = Address::repeat_byte(0xff);
+        let token = Address::ZERO;
+        for &order_id in &EDGE_U128 {
+            for &amount in &EDGE_U128 {
+                for is_bid in [false, true] {
+                    for &tick in &EDGE_TICKS {
+                        for &flip_tick in &EDGE_TICKS {
+                            for is_flip in [false, true] {
+                                let hand = emitted_log(|dex| {
+                                    dex.emit_order_placed(
+                                        order_id, maker, token, amount, is_bid, tick, is_flip,
+                                        flip_tick,
+                                    )
+                                });
+                                let generated =
+                                    StablecoinDEXEvents::OrderPlaced(IStablecoinDEX::OrderPlaced {
+                                        orderId: order_id,
+                                        maker,
+                                        token,
+                                        amount,
+                                        isBid: is_bid,
+                                        tick,
+                                        isFlipOrder: is_flip,
+                                        flipTick: flip_tick,
+                                    })
+                                    .into_log_data();
+                                assert_eq!(hand, generated, "OrderPlaced");
+                            }
+
+                            let hand = emitted_log(|dex| {
+                                dex.emit_order_flipped(
+                                    order_id, maker, token, amount, is_bid, tick, flip_tick,
+                                )
+                            });
+                            let generated =
+                                StablecoinDEXEvents::OrderFlipped(IStablecoinDEX::OrderFlipped {
+                                    orderId: order_id,
+                                    maker,
+                                    token,
+                                    amount,
+                                    isBid: is_bid,
+                                    tick,
+                                    flipTick: flip_tick,
+                                })
+                                .into_log_data();
+                            assert_eq!(hand, generated, "OrderFlipped");
+                        }
+                    }
+
+                    let hand = emitted_log(|dex| {
+                        dex.emit_order_filled(order_id, maker, token, amount, is_bid)
+                    });
+                    let generated =
+                        StablecoinDEXEvents::order_filled(order_id, maker, token, amount, is_bid)
+                            .into_log_data();
+                    assert_eq!(hand, generated, "OrderFilled");
+                }
+            }
+
+            let hand = emitted_log(|dex| dex.emit_order_cancelled(order_id));
+            let generated = StablecoinDEXEvents::OrderCancelled(IStablecoinDEX::OrderCancelled {
+                orderId: order_id,
+            })
+            .into_log_data();
+            assert_eq!(hand, generated, "OrderCancelled");
+
+            for reason in [[0u8; 4], [0xff; 4], [0xde, 0xad, 0xbe, 0xef]] {
+                let hand = emitted_log(|dex| dex.emit_flip_failed(order_id, maker, reason));
+                let generated = StablecoinDEXEvents::FlipFailed(IStablecoinDEX::FlipFailed {
+                    orderId: order_id,
+                    maker,
+                    reason: FixedBytes::from(reason),
+                })
+                .into_log_data();
+                assert_eq!(hand, generated, "FlipFailed");
+            }
+        }
+
+        for (key, base, quote) in [
+            (B256::ZERO, Address::ZERO, Address::ZERO),
+            (
+                B256::repeat_byte(0xff),
+                Address::repeat_byte(0xff),
+                Address::repeat_byte(0x01),
+            ),
+        ] {
+            let hand = emitted_log(|dex| dex.emit_pair_created(key, base, quote));
+            let generated =
+                StablecoinDEXEvents::PairCreated(IStablecoinDEX::PairCreated { key, base, quote })
+                    .into_log_data();
+            assert_eq!(hand, generated, "PairCreated");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn proptest_hand_encoded_order_placed_matches_generated(
+            order_id in arb_edge_u128(),
+            maker in arb_edge_address(),
+            token in arb_edge_address(),
+            amount in arb_edge_u128(),
+            is_bid in any::<bool>(),
+            tick in arb_edge_i16(),
+            is_flip in any::<bool>(),
+            flip_tick in arb_edge_i16(),
+        ) {
+            let hand = emitted_log(|dex| {
+                dex.emit_order_placed(order_id, maker, token, amount, is_bid, tick, is_flip, flip_tick)
+            });
+            let generated = StablecoinDEXEvents::OrderPlaced(IStablecoinDEX::OrderPlaced {
+                orderId: order_id,
+                maker,
+                token,
+                amount,
+                isBid: is_bid,
+                tick,
+                isFlipOrder: is_flip,
+                flipTick: flip_tick,
+            })
+            .into_log_data();
+            prop_assert_eq!(hand, generated);
+        }
+
+        #[test]
+        fn proptest_hand_encoded_order_flipped_matches_generated(
+            order_id in arb_edge_u128(),
+            maker in arb_edge_address(),
+            token in arb_edge_address(),
+            amount in arb_edge_u128(),
+            is_bid in any::<bool>(),
+            tick in arb_edge_i16(),
+            flip_tick in arb_edge_i16(),
+        ) {
+            let hand = emitted_log(|dex| {
+                dex.emit_order_flipped(order_id, maker, token, amount, is_bid, tick, flip_tick)
+            });
+            let generated = StablecoinDEXEvents::OrderFlipped(IStablecoinDEX::OrderFlipped {
+                orderId: order_id,
+                maker,
+                token,
+                amount,
+                isBid: is_bid,
+                tick,
+                flipTick: flip_tick,
+            })
+            .into_log_data();
+            prop_assert_eq!(hand, generated);
+        }
+
+        #[test]
+        fn proptest_hand_encoded_order_filled_matches_generated(
+            order_id in arb_edge_u128(),
+            maker in arb_edge_address(),
+            taker in arb_edge_address(),
+            amount_filled in arb_edge_u128(),
+            partial_fill in any::<bool>(),
+        ) {
+            let hand = emitted_log(|dex| {
+                dex.emit_order_filled(order_id, maker, taker, amount_filled, partial_fill)
+            });
+            let generated = StablecoinDEXEvents::OrderFilled(IStablecoinDEX::OrderFilled {
+                orderId: order_id,
+                maker,
+                taker,
+                amountFilled: amount_filled,
+                partialFill: partial_fill,
+            })
+            .into_log_data();
+            prop_assert_eq!(hand, generated);
+        }
+
+        #[test]
+        fn proptest_hand_encoded_order_cancelled_matches_generated(order_id in arb_edge_u128()) {
+            let hand = emitted_log(|dex| dex.emit_order_cancelled(order_id));
+            let generated = StablecoinDEXEvents::OrderCancelled(IStablecoinDEX::OrderCancelled {
+                orderId: order_id,
+            })
+            .into_log_data();
+            prop_assert_eq!(hand, generated);
+        }
+
+        #[test]
+        fn proptest_hand_encoded_pair_created_matches_generated(
+            key in any::<[u8; 32]>(),
+            base in arb_edge_address(),
+            quote in arb_edge_address(),
+        ) {
+            let key = B256::from(key);
+            let hand = emitted_log(|dex| dex.emit_pair_created(key, base, quote));
+            let generated = StablecoinDEXEvents::PairCreated(IStablecoinDEX::PairCreated {
+                key,
+                base,
+                quote,
+            })
+            .into_log_data();
+            prop_assert_eq!(hand, generated);
+        }
+
+        #[test]
+        fn proptest_hand_encoded_flip_failed_matches_generated(
+            order_id in arb_edge_u128(),
+            maker in arb_edge_address(),
+            reason in any::<[u8; 4]>(),
+        ) {
+            let hand = emitted_log(|dex| dex.emit_flip_failed(order_id, maker, reason));
+            let generated = StablecoinDEXEvents::FlipFailed(IStablecoinDEX::FlipFailed {
+                orderId: order_id,
+                maker,
+                reason: FixedBytes::from(reason),
+            })
+            .into_log_data();
+            prop_assert_eq!(hand, generated);
+        }
     }
 }

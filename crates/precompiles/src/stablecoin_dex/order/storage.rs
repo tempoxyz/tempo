@@ -17,7 +17,7 @@ use super::{__packing_legacy_order, LegacyOrder, ORDER_VERSION_V1, ORDER_VERSION
 use crate::{
     STABLECOIN_DEX_ADDRESS,
     error::{Result as StorageResult, TempoPrecompileError},
-    stablecoin_dex::{self, StablecoinDEX, orderbook::BookId},
+    stablecoin_dex::{self, book_key_for_index_direct, book_key_index_direct, orderbook::BookId},
     storage::{
         Handler, HandlerCache, Layout, LayoutCtx, Slot, Storable, StorableType, StorageCtx,
         StorageKey, StorageOps, packing,
@@ -25,6 +25,7 @@ use crate::{
 };
 use alloy::primitives::{Address, B256, FixedBytes, U256};
 use std::ops::{Index, IndexMut};
+use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_precompiles_macros::Storable;
 
 /// Physical storage layout version for an order record.
@@ -43,13 +44,9 @@ impl TryFrom<U256> for OrderVersion {
     type Error = TempoPrecompileError;
 
     /// Decodes the packed version byte from order slot 0.
+    #[inline]
     fn try_from(slot0: U256) -> Result<Self, Self::Error> {
-        let version = <u8 as Storable>::load(
-            &packing::PackedSlot(slot0),
-            U256::ZERO,
-            LayoutCtx::packed(__packing_v1_order::VERSION_LOC.offset_bytes),
-        )?;
-
+        let version = (slot0.as_limbs()[3] >> 56) as u8;
         match version {
             0 => Ok(Self::Legacy),
             ORDER_VERSION_V1 => Ok(Self::V1),
@@ -115,6 +112,7 @@ struct V1Order {
     book_key: B256,
 }
 
+#[allow(dead_code)]
 impl V1Order {
     /// Converts the logical order into the compact V1 physical layout.
     fn new(order: Order) -> Self {
@@ -180,6 +178,7 @@ struct V2Order {
     next: u128,
 }
 
+#[allow(dead_code)]
 impl V2Order {
     /// Converts the logical order into the compact V2 physical layout.
     fn new(order: Order, book_index: u32) -> Self {
@@ -216,6 +215,541 @@ impl V2Order {
     }
 }
 
+const _: () = {
+    assert!(__packing_v1_order::MAKER_LOC.offset_slots == 0);
+    assert!(__packing_v1_order::MAKER_LOC.offset_bytes == 0);
+    assert!(__packing_v1_order::METADATA_LOC.offset_slots == 0);
+    assert!(__packing_v1_order::METADATA_LOC.offset_bytes == 20);
+    assert!(__packing_v1_order::TICK_LOC.offset_slots == 0);
+    assert!(__packing_v1_order::TICK_LOC.offset_bytes == 21);
+    assert!(__packing_v1_order::FLIP_TICK_LOC.offset_slots == 0);
+    assert!(__packing_v1_order::FLIP_TICK_LOC.offset_bytes == 23);
+    assert!(__packing_v1_order::VERSION_LOC.offset_slots == 0);
+    assert!(__packing_v1_order::VERSION_LOC.offset_bytes == 31);
+    assert!(__packing_v1_order::AMOUNT_LOC.offset_slots == 1);
+    assert!(__packing_v1_order::AMOUNT_LOC.offset_bytes == 0);
+    assert!(__packing_v1_order::REMAINING_LOC.offset_slots == 1);
+    assert!(__packing_v1_order::REMAINING_LOC.offset_bytes == 16);
+    assert!(__packing_v1_order::PREV_LOC.offset_slots == 2);
+    assert!(__packing_v1_order::PREV_LOC.offset_bytes == 0);
+    assert!(__packing_v1_order::NEXT_LOC.offset_slots == 2);
+    assert!(__packing_v1_order::NEXT_LOC.offset_bytes == 16);
+    assert!(__packing_v1_order::BOOK_KEY_LOC.offset_slots == 3);
+    assert!(V1Order::SLOTS == 4);
+
+    assert!(__packing_v2_order::MAKER_LOC.offset_slots == 0);
+    assert!(__packing_v2_order::MAKER_LOC.offset_bytes == 0);
+    assert!(__packing_v2_order::METADATA_LOC.offset_slots == 0);
+    assert!(__packing_v2_order::METADATA_LOC.offset_bytes == 20);
+    assert!(__packing_v2_order::TICK_LOC.offset_slots == 0);
+    assert!(__packing_v2_order::TICK_LOC.offset_bytes == 21);
+    assert!(__packing_v2_order::FLIP_TICK_LOC.offset_slots == 0);
+    assert!(__packing_v2_order::FLIP_TICK_LOC.offset_bytes == 23);
+    assert!(__packing_v2_order::BOOK_INDEX_LOC.offset_slots == 0);
+    assert!(__packing_v2_order::BOOK_INDEX_LOC.offset_bytes == 25);
+    assert!(__packing_v2_order::VERSION_LOC.offset_slots == 0);
+    assert!(__packing_v2_order::VERSION_LOC.offset_bytes == 31);
+    assert!(__packing_v2_order::AMOUNT_LOC.offset_slots == 1);
+    assert!(__packing_v2_order::AMOUNT_LOC.offset_bytes == 0);
+    assert!(__packing_v2_order::REMAINING_LOC.offset_slots == 1);
+    assert!(__packing_v2_order::REMAINING_LOC.offset_bytes == 16);
+    assert!(__packing_v2_order::PREV_LOC.offset_slots == 2);
+    assert!(__packing_v2_order::PREV_LOC.offset_bytes == 0);
+    assert!(__packing_v2_order::NEXT_LOC.offset_slots == 2);
+    assert!(__packing_v2_order::NEXT_LOC.offset_bytes == 16);
+    assert!(V2Order::SLOTS == 3);
+};
+
+#[inline]
+fn slot_add(base: U256, offset: u64) -> U256 {
+    base.wrapping_add(U256::from_limbs([offset, 0, 0, 0]))
+}
+
+#[inline]
+fn unpack_pair_u128(word: U256) -> (u128, u128) {
+    let limbs = word.as_limbs();
+    (
+        (u128::from(limbs[1]) << 64) | u128::from(limbs[0]),
+        (u128::from(limbs[3]) << 64) | u128::from(limbs[2]),
+    )
+}
+
+#[inline]
+fn pack_pair_u128(lo: u128, hi: u128) -> U256 {
+    U256::from_limbs([lo as u64, (lo >> 64) as u64, hi as u64, (hi >> 64) as u64])
+}
+
+#[inline]
+fn pack_v2_slot0(order: &Order, book_index: u32) -> U256 {
+    let m = order.maker.as_slice();
+    let l0 = u64::from_be_bytes([m[12], m[13], m[14], m[15], m[16], m[17], m[18], m[19]]);
+    let l1 = u64::from_be_bytes([m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]]);
+    let m_hi = u64::from(u32::from_be_bytes([m[0], m[1], m[2], m[3]]));
+    let meta = u64::from(OrderFlags::pack(order.is_bid, order.is_flip));
+    let tick = u64::from(order.tick as u16);
+    let flip_tick = u64::from(order.flip_tick as u16);
+    let l2 = m_hi | (meta << 32) | (tick << 40) | (flip_tick << 56);
+    let l3 = (flip_tick >> 8) | (u64::from(book_index) << 8) | (u64::from(ORDER_VERSION_V2) << 56);
+    U256::from_limbs([l0, l1, l2, l3])
+}
+
+#[inline]
+fn unpack_maker_from_limbs(limbs: &[u64; 4]) -> Address {
+    let mut bytes = [0u8; 20];
+    bytes[0..4].copy_from_slice(&(limbs[2] as u32).to_be_bytes());
+    bytes[4..12].copy_from_slice(&limbs[1].to_be_bytes());
+    bytes[12..20].copy_from_slice(&limbs[0].to_be_bytes());
+    Address::from(bytes)
+}
+
+#[inline]
+fn pack_v1_slot0(order: &Order) -> U256 {
+    let mut be = [0u8; 32];
+    be[0] = ORDER_VERSION_V1;
+    be[7..9].copy_from_slice(&order.flip_tick.to_be_bytes());
+    be[9..11].copy_from_slice(&order.tick.to_be_bytes());
+    be[11] = OrderFlags::pack(order.is_bid, order.is_flip);
+    be[12..32].copy_from_slice(order.maker.as_slice());
+    U256::from_be_bytes(be)
+}
+
+/// Zero-allocation stack handle to a single DEX order's base storage slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OrderSlot {
+    pub(crate) base_slot: U256,
+    pub(crate) order_id: u128,
+}
+
+impl OrderSlot {
+    #[inline]
+    pub(crate) fn for_id(order_id: u128) -> Self {
+        Self {
+            base_slot: order_id.mapping_slot(stablecoin_dex::slots::ORDERS),
+            order_id,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn version_and_slot(
+        self,
+        spec: TempoHardfork,
+    ) -> StorageResult<(OrderVersion, Option<U256>)> {
+        if !spec.is_t8() {
+            return Ok((OrderVersion::Legacy, None));
+        }
+
+        let slot0 = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, self.base_slot)?;
+        Ok((OrderVersion::try_from(slot0)?, Some(slot0)))
+    }
+
+    #[inline]
+    pub(crate) fn version(self, spec: TempoHardfork) -> StorageResult<OrderVersion> {
+        self.version_and_slot(spec).map(|(v, _)| v)
+    }
+
+    #[inline]
+    pub(crate) fn read_in_book(self, book_key: B256, spec: TempoHardfork) -> StorageResult<Order> {
+        self.read_with_book_key(Some(book_key), spec)
+    }
+
+    #[inline]
+    pub(crate) fn read(self, spec: TempoHardfork) -> StorageResult<Order> {
+        self.read_with_book_key(None, spec)
+    }
+
+    /// Reads `(remaining, next)` for an order in a known book with the exact same SLOADs
+    /// as [`Self::read_in_book`], skipping unpacking of unused slot-0 fields on V2.
+    #[inline]
+    pub(crate) fn read_remaining_and_next_in_book(
+        self,
+        book_key: B256,
+        spec: TempoHardfork,
+    ) -> StorageResult<(u128, u128)> {
+        match self.version(spec)? {
+            OrderVersion::V2 => {
+                // Preserve consensus warm SLOAD on slot 0 that `V2Order::load` performs.
+                let _ = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, self.base_slot)?;
+                let slot1 =
+                    StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slot_add(self.base_slot, 1))?;
+                let slot2 =
+                    StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slot_add(self.base_slot, 2))?;
+                let l1 = slot1.as_limbs();
+                let l2 = slot2.as_limbs();
+                let remaining = (u128::from(l1[3]) << 64) | u128::from(l1[2]);
+                let next = (u128::from(l2[3]) << 64) | u128::from(l2[2]);
+                Ok((remaining, next))
+            }
+            version => self.read_remaining_and_next_cold(version, book_key),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_remaining_and_next_cold(
+        self,
+        version: OrderVersion,
+        _book_key: B256,
+    ) -> StorageResult<(u128, u128)> {
+        let order = match version {
+            OrderVersion::V1 => self.read_v1_body()?,
+            OrderVersion::Legacy => self.read_legacy_body()?,
+            OrderVersion::V2 => unreachable!(),
+        };
+        Ok((order.remaining, order.next))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_v1_body(self) -> StorageResult<Order> {
+        let slot0 = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, self.base_slot)?;
+        let slot1 = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slot_add(self.base_slot, 1))?;
+        let slot2 = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slot_add(self.base_slot, 2))?;
+        let slot3 = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slot_add(self.base_slot, 3))?;
+        let l0 = slot0.as_limbs();
+        let metadata = (l0[2] >> 32) as u8;
+        let (amount, remaining) = unpack_pair_u128(slot1);
+        let (prev, next) = unpack_pair_u128(slot2);
+        Ok(Order {
+            order_id: self.order_id,
+            maker: unpack_maker_from_limbs(l0),
+            book_key: B256::from(slot3),
+            is_bid: OrderFlags::is_bid(metadata),
+            tick: (l0[2] >> 40) as i16,
+            amount,
+            remaining,
+            prev,
+            next,
+            is_flip: OrderFlags::is_flip(metadata),
+            flip_tick: ((l0[2] >> 56) | (l0[3] << 8)) as i16,
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_legacy_body(self) -> StorageResult<Order> {
+        let handler = OrderHandler::new(self.base_slot, self.order_id, STABLECOIN_DEX_ADDRESS);
+        LegacyOrder::load(&handler, self.base_slot, LayoutCtx::FULL)
+    }
+
+    #[inline]
+    fn read_v2_body(self, known_book: Option<B256>) -> StorageResult<Order> {
+        // Preserve consensus warm SLOAD on slot 0 that `V2Order::load` performs.
+        let slot0 = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, self.base_slot)?;
+        let slot1 = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slot_add(self.base_slot, 1))?;
+        let slot2 = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slot_add(self.base_slot, 2))?;
+        let l0 = slot0.as_limbs();
+        let metadata = (l0[2] >> 32) as u8;
+        let book_key = match known_book {
+            Some(book_key) => book_key,
+            None => {
+                let book_index = (l0[3] >> 8) as u32;
+                book_key_for_index_direct(book_index)?
+            }
+        };
+        let (amount, remaining) = unpack_pair_u128(slot1);
+        let (prev, next) = unpack_pair_u128(slot2);
+        Ok(Order {
+            order_id: self.order_id,
+            maker: unpack_maker_from_limbs(l0),
+            book_key,
+            is_bid: OrderFlags::is_bid(metadata),
+            tick: (l0[2] >> 40) as i16,
+            amount,
+            remaining,
+            prev,
+            next,
+            is_flip: OrderFlags::is_flip(metadata),
+            flip_tick: ((l0[2] >> 56) | (l0[3] << 8)) as i16,
+        })
+    }
+
+    /// Reads this order, skipping V2 index resolution when a book key is provided.
+    pub(crate) fn read_with_book_key(
+        self,
+        known_book: Option<B256>,
+        spec: TempoHardfork,
+    ) -> StorageResult<Order> {
+        match self.version(spec)? {
+            OrderVersion::V2 => self.read_v2_body(known_book),
+            OrderVersion::V1 => self.read_v1_body(),
+            OrderVersion::Legacy => self.read_legacy_body(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_in_book(
+        self,
+        value: Order,
+        book_id: BookId,
+        spec: TempoHardfork,
+    ) -> StorageResult<()> {
+        self.write_with_book_id(value, Some(book_id), spec)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_legacy(self, value: Order) -> StorageResult<()> {
+        let mut handler = OrderHandler::new(self.base_slot, self.order_id, STABLECOIN_DEX_ADDRESS);
+        value.store(&mut handler, self.base_slot, LayoutCtx::FULL)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_v1(self, value: Order) -> StorageResult<usize> {
+        StorageCtx.sstore(
+            STABLECOIN_DEX_ADDRESS,
+            self.base_slot,
+            pack_v1_slot0(&value),
+        )?;
+        StorageCtx.sstore(
+            STABLECOIN_DEX_ADDRESS,
+            slot_add(self.base_slot, 1),
+            pack_pair_u128(value.amount, value.remaining),
+        )?;
+        StorageCtx.sstore(
+            STABLECOIN_DEX_ADDRESS,
+            slot_add(self.base_slot, 2),
+            pack_pair_u128(value.prev, value.next),
+        )?;
+        StorageCtx.sstore(
+            STABLECOIN_DEX_ADDRESS,
+            slot_add(self.base_slot, 3),
+            value.book_key.into(),
+        )?;
+        Ok(V1Order::SLOTS)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn zero_trailing_slots(self, new_slots: usize, old_slots: usize) -> StorageResult<()> {
+        for offset in new_slots..old_slots {
+            StorageCtx.sstore(
+                STABLECOIN_DEX_ADDRESS,
+                slot_add(self.base_slot, offset as u64),
+                U256::ZERO,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Writes this order, skipping V2 index resolution when a book ID is provided.
+    pub(crate) fn write_with_book_id(
+        self,
+        value: Order,
+        known_id: Option<BookId>,
+        spec: TempoHardfork,
+    ) -> StorageResult<()> {
+        debug_assert_eq!(value.order_id, self.order_id);
+
+        if !spec.is_t8() {
+            return self.write_legacy(value);
+        }
+
+        let (old_version, slot0) = self.version_and_slot(spec)?;
+        let old_slots = match old_version {
+            OrderVersion::Legacy => LegacyOrder::SLOTS,
+            OrderVersion::V1 => V1Order::SLOTS,
+            OrderVersion::V2 => V2Order::SLOTS,
+        };
+
+        // If known, use the book ID. Otherwise resolve it from storage.
+        let book_index = match known_id {
+            Some(id) => id.index(),
+            None => book_key_index_direct(value.book_key)?,
+        };
+
+        let new_slots = if let Some(book_index) = book_index {
+            StorageCtx.sstore(
+                STABLECOIN_DEX_ADDRESS,
+                self.base_slot,
+                pack_v2_slot0(&value, book_index),
+            )?;
+            StorageCtx.sstore(
+                STABLECOIN_DEX_ADDRESS,
+                slot_add(self.base_slot, 1),
+                pack_pair_u128(value.amount, value.remaining),
+            )?;
+            StorageCtx.sstore(
+                STABLECOIN_DEX_ADDRESS,
+                slot_add(self.base_slot, 2),
+                pack_pair_u128(value.prev, value.next),
+            )?;
+            V2Order::SLOTS
+        } else {
+            self.write_v1(value)?
+        };
+
+        if new_slots < old_slots && slot0.is_none_or(|val| !val.is_zero()) {
+            self.zero_trailing_slots(new_slots, old_slots)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn delete(self, spec: TempoHardfork) -> StorageResult<()> {
+        match self.version(spec)? {
+            OrderVersion::V2 => {
+                StorageCtx.sstore(STABLECOIN_DEX_ADDRESS, self.base_slot, U256::ZERO)?;
+                StorageCtx.sstore(
+                    STABLECOIN_DEX_ADDRESS,
+                    slot_add(self.base_slot, 1),
+                    U256::ZERO,
+                )?;
+                StorageCtx.sstore(
+                    STABLECOIN_DEX_ADDRESS,
+                    slot_add(self.base_slot, 2),
+                    U256::ZERO,
+                )
+            }
+            version => self.delete_cold(version),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn delete_cold(self, version: OrderVersion) -> StorageResult<()> {
+        let slot_count = match version {
+            OrderVersion::V1 => V1Order::SLOTS,
+            OrderVersion::Legacy => LegacyOrder::SLOTS,
+            OrderVersion::V2 => V2Order::SLOTS,
+        };
+        for offset in 0..slot_count {
+            StorageCtx.sstore(
+                STABLECOIN_DEX_ADDRESS,
+                slot_add(self.base_slot, offset as u64),
+                U256::ZERO,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn maker(self, spec: TempoHardfork) -> StorageResult<Address> {
+        let (version, slot0) = self.version_and_slot(spec)?;
+        // T8+ version detection loads slot 0. We reuse it when the maker is stored there.
+        match (version, slot0) {
+            (OrderVersion::V1 | OrderVersion::V2, Some(slot0)) => {
+                Ok(unpack_maker_from_limbs(slot0.as_limbs()))
+            }
+            _ => self.maker_cold(version),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn maker_cold(self, version: OrderVersion) -> StorageResult<Address> {
+        let loc = match version {
+            OrderVersion::Legacy => __packing_legacy_order::MAKER_LOC,
+            OrderVersion::V1 | OrderVersion::V2 => __packing_v1_order::MAKER_LOC,
+        };
+        Slot::new_at_loc(self.base_slot, loc, STABLECOIN_DEX_ADDRESS).read()
+    }
+
+    #[inline]
+    pub(crate) fn write_remaining(self, value: u128, spec: TempoHardfork) -> StorageResult<()> {
+        match self.version(spec)? {
+            OrderVersion::V1 | OrderVersion::V2 => {
+                let slot = slot_add(self.base_slot, 1);
+                let cur = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slot)?;
+                let mut limbs = *cur.as_limbs();
+                limbs[2] = value as u64;
+                limbs[3] = (value >> 64) as u64;
+                StorageCtx.sstore(STABLECOIN_DEX_ADDRESS, slot, U256::from_limbs(limbs))
+            }
+            OrderVersion::Legacy => self.write_remaining_legacy(value),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_remaining_legacy(self, value: u128) -> StorageResult<()> {
+        Slot::new_at_loc(
+            self.base_slot,
+            __packing_legacy_order::REMAINING_LOC,
+            STABLECOIN_DEX_ADDRESS,
+        )
+        .write(value)
+    }
+
+    #[inline]
+    pub(crate) fn write_prev(self, value: u128, spec: TempoHardfork) -> StorageResult<()> {
+        match self.version(spec)? {
+            OrderVersion::V1 | OrderVersion::V2 => {
+                let slot = slot_add(self.base_slot, 2);
+                let cur = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slot)?;
+                let mut limbs = *cur.as_limbs();
+                limbs[0] = value as u64;
+                limbs[1] = (value >> 64) as u64;
+                StorageCtx.sstore(STABLECOIN_DEX_ADDRESS, slot, U256::from_limbs(limbs))
+            }
+            OrderVersion::Legacy => self.write_prev_legacy(value),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_prev_legacy(self, value: u128) -> StorageResult<()> {
+        Slot::new_at_loc(
+            self.base_slot,
+            __packing_legacy_order::PREV_LOC,
+            STABLECOIN_DEX_ADDRESS,
+        )
+        .write(value)
+    }
+
+    #[inline]
+    pub(crate) fn delete_prev(self, spec: TempoHardfork) -> StorageResult<()> {
+        match self.version(spec)? {
+            OrderVersion::V1 | OrderVersion::V2 => {
+                let slot = slot_add(self.base_slot, 2);
+                let cur = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slot)?;
+                let mut limbs = *cur.as_limbs();
+                limbs[0] = 0;
+                limbs[1] = 0;
+                StorageCtx.sstore(STABLECOIN_DEX_ADDRESS, slot, U256::from_limbs(limbs))
+            }
+            OrderVersion::Legacy => self.delete_prev_legacy(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn delete_prev_legacy(self) -> StorageResult<()> {
+        Slot::<u128>::new_at_loc(
+            self.base_slot,
+            __packing_legacy_order::PREV_LOC,
+            STABLECOIN_DEX_ADDRESS,
+        )
+        .delete()
+    }
+
+    #[inline]
+    pub(crate) fn write_next(self, value: u128, spec: TempoHardfork) -> StorageResult<()> {
+        match self.version(spec)? {
+            OrderVersion::V1 | OrderVersion::V2 => {
+                let slot = slot_add(self.base_slot, 2);
+                let cur = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slot)?;
+                let mut limbs = *cur.as_limbs();
+                limbs[2] = value as u64;
+                limbs[3] = (value >> 64) as u64;
+                StorageCtx.sstore(STABLECOIN_DEX_ADDRESS, slot, U256::from_limbs(limbs))
+            }
+            OrderVersion::Legacy => self.write_next_legacy(value),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_next_legacy(self, value: u128) -> StorageResult<()> {
+        Slot::new_at_loc(
+            self.base_slot,
+            __packing_legacy_order::NEXT_LOC,
+            STABLECOIN_DEX_ADDRESS,
+        )
+        .write(value)
+    }
+}
+
 /// Version-aware storage handler for a single DEX order.
 #[derive(Debug, Clone)]
 pub(crate) struct OrderHandler {
@@ -227,6 +761,7 @@ pub(crate) struct OrderHandler {
     address: Address,
 }
 
+#[allow(dead_code)]
 impl OrderHandler {
     #[inline]
     fn new(base_slot: U256, order_id: u128, address: Address) -> Self {
@@ -237,26 +772,17 @@ impl OrderHandler {
         }
     }
 
+    #[inline]
+    fn as_slot(&self) -> OrderSlot {
+        OrderSlot {
+            base_slot: self.base_slot,
+            order_id: self.order_id,
+        }
+    }
+
     /// Returns the order's maker address.
     pub(crate) fn maker(&self) -> StorageResult<Address> {
-        let (version, slot0) = self.version_and_slot()?;
-        let loc = match version {
-            OrderVersion::Legacy => __packing_legacy_order::MAKER_LOC,
-            OrderVersion::V1 | OrderVersion::V2 => __packing_v1_order::MAKER_LOC,
-        };
-
-        // T8+ version detection loads slot 0. We reuse it when the maker is stored there.
-        if let Some(slot0) = slot0
-            && loc.offset_slots == 0
-        {
-            Address::load(
-                &packing::PackedSlot(slot0),
-                U256::ZERO,
-                LayoutCtx::packed(loc.offset_bytes),
-            )
-        } else {
-            Slot::new_at_loc(self.base_slot, loc, self.address).read()
-        }
+        self.as_slot().maker(StorageCtx.spec())
     }
 
     /// Returns a storage handler for the order's remaining amount.
@@ -299,12 +825,7 @@ impl OrderHandler {
 
     /// Returns the physical storage version and the loaded base slot, when read.
     pub(crate) fn version_and_slot(&self) -> StorageResult<(OrderVersion, Option<U256>)> {
-        if !StorageCtx.spec().is_t8() {
-            return Ok((OrderVersion::Legacy, None));
-        }
-
-        let slot0 = self.load(self.base_slot)?;
-        Ok((OrderVersion::try_from(slot0)?, Some(slot0)))
+        self.as_slot().version_and_slot(StorageCtx.spec())
     }
 
     /// Returns the physical storage version.
@@ -314,66 +835,13 @@ impl OrderHandler {
 
     /// Reads this order using a known owning book key, skipping V2 index resolution.
     pub(crate) fn read_in_book(&self, book_key: B256) -> StorageResult<Order> {
-        self.read_with_book_key(Some(book_key))
-    }
-
-    /// Reads this order, skipping V2 index resolution when a book key is provided.
-    fn read_with_book_key(&self, known_book: Option<B256>) -> StorageResult<Order> {
-        match self.version()? {
-            OrderVersion::Legacy => LegacyOrder::load(self, self.base_slot, LayoutCtx::FULL),
-            OrderVersion::V1 => V1Order::load(self, self.base_slot, LayoutCtx::FULL)
-                .map(|res| res.into_order(self.order_id)),
-            OrderVersion::V2 => {
-                let order = V2Order::load(self, self.base_slot, LayoutCtx::FULL)?;
-                let book_key = match known_book {
-                    None => StablecoinDEX::new().book_key_for_index(order.book_index)?,
-                    Some(book_key) => book_key,
-                };
-                Ok(order.into_order(self.order_id, book_key))
-            }
-        }
+        self.as_slot().read_in_book(book_key, StorageCtx.spec())
     }
 
     /// Writes this order using a known owning book ID, skipping index resolution.
     pub(crate) fn write_in_book(&mut self, value: Order, book_id: BookId) -> StorageResult<()> {
-        self.write_with_book_id(value, Some(book_id))
-    }
-
-    /// Writes this order, skipping V2 index resolution when a book ID is provided.
-    fn write_with_book_id(&mut self, value: Order, known_id: Option<BookId>) -> StorageResult<()> {
-        debug_assert_eq!(value.order_id, self.order_id);
-
-        if !StorageCtx.spec().is_t8() {
-            return value.store(self, self.base_slot, LayoutCtx::FULL);
-        }
-
-        let (old_version, slot0) = self.version_and_slot()?;
-        let old_slots = match old_version {
-            OrderVersion::Legacy => LegacyOrder::SLOTS,
-            OrderVersion::V1 => V1Order::SLOTS,
-            OrderVersion::V2 => V2Order::SLOTS,
-        };
-
-        // If known, use the book ID. Otherwise resolve it from storage.
-        let book_index = match known_id {
-            None => StablecoinDEX::new().book_key_index(value.book_key)?,
-            Some(id) => id.index(),
-        };
-
-        let new_slots = if let Some(book_index) = book_index {
-            V2Order::new(value, book_index).store(self, self.base_slot, LayoutCtx::FULL)?;
-            V2Order::SLOTS
-        } else {
-            V1Order::new(value).store(self, self.base_slot, LayoutCtx::FULL)?;
-            V1Order::SLOTS
-        };
-
-        if slot0.is_none_or(|val| !val.is_zero()) {
-            for offset in new_slots..old_slots {
-                self.store(self.base_slot.wrapping_add(U256::from(offset)), U256::ZERO)?;
-            }
-        }
-        Ok(())
+        self.as_slot()
+            .write_in_book(value, book_id, StorageCtx.spec())
     }
 }
 
@@ -390,27 +858,18 @@ impl StorageOps for OrderHandler {
 impl Handler<Order> for OrderHandler {
     /// Reads the order using the cached or detected physical layout version.
     fn read(&self) -> StorageResult<Order> {
-        self.read_with_book_key(None)
+        self.as_slot().read(StorageCtx.spec())
     }
 
     /// Writes the order, migrating T8 records to V1/V2.
     fn write(&mut self, value: Order) -> StorageResult<()> {
-        self.write_with_book_id(value, None)
+        self.as_slot()
+            .write_with_book_id(value, None, StorageCtx.spec())
     }
 
     /// Deletes the physical slots for the cached or detected order layout.
     fn delete(&mut self) -> StorageResult<()> {
-        let slot_count = match self.version()? {
-            OrderVersion::Legacy => LegacyOrder::SLOTS,
-            OrderVersion::V1 => V1Order::SLOTS,
-            OrderVersion::V2 => V2Order::SLOTS,
-        };
-
-        for offset in 0..slot_count {
-            self.store(self.base_slot.wrapping_add(U256::from(offset)), U256::ZERO)?;
-        }
-
-        Ok(())
+        self.as_slot().delete(StorageCtx.spec())
     }
 
     fn t_read(&self) -> StorageResult<Order> {
@@ -443,6 +902,7 @@ pub(crate) struct OrderMapping {
     cache: HandlerCache<u128, OrderHandler>,
 }
 
+#[allow(dead_code)]
 impl OrderMapping {
     #[inline]
     fn new() -> Self {

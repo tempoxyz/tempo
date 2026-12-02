@@ -1,9 +1,10 @@
 //! Orderbook and tick level management for the stablecoin DEX.
 
 use crate::{
+    STABLECOIN_DEX_ADDRESS,
     error::{Result, TempoPrecompileError},
-    stablecoin_dex::{IStablecoinDEX, MIN_ORDER_AMOUNT, Order, TICK_SPACING},
-    storage::{Handler, Mapping, StorageCtx},
+    stablecoin_dex::{IStablecoinDEX, MIN_ORDER_AMOUNT, Order, TICK_SPACING, slots},
+    storage::{Handler, Mapping, StorageCtx, StorageKey},
 };
 use alloy::primitives::{Address, B256, U256, keccak256};
 use std::ops::Deref;
@@ -17,6 +18,13 @@ pub const MIN_TICK: i16 = -2000;
 pub const MAX_TICK: i16 = 2000;
 /// Scaling factor for tick-to-price conversion. A tick of 0 maps to `PRICE_SCALE` (peg).
 pub const PRICE_SCALE: u32 = 100_000;
+
+/// Maximum possible `tick_to_price(tick)` for any `i16`.
+const MAX_ANY_TICK_PRICE: u64 = (PRICE_SCALE as i32 + i16::MAX as i32) as u64;
+/// Largest `base_amount` where `base_amount * tick_to_price(tick)` fits in `u64` for any `i16`.
+const BASE_TO_QUOTE_U64_MAX: u128 = (u64::MAX / MAX_ANY_TICK_PRICE) as u128;
+/// Largest `quote_amount` where `quote_amount * PRICE_SCALE` fits in `u64`.
+const QUOTE_TO_BASE_U64_MAX: u128 = (u64::MAX / PRICE_SCALE as u64) as u128;
 
 /// Rounding direction for price conversions.
 ///
@@ -53,7 +61,7 @@ pub(crate) enum Fill {
     Full,
 }
 
-/// Walks resting orders starting at `order`, applying the pure per-order
+/// Walks resting orders starting at `(cursor, order)`, applying the pure per-order
 /// arithmetic `step` and delegating settlement and advancement to `settle`,
 /// until `amount` (input for exact-in, output for exact-out) is exhausted.
 /// Returns the running total (output for exact-in, input for exact-out).
@@ -62,12 +70,14 @@ pub(crate) enum Fill {
 /// passes a mutating `settle` that fills orders and returns the next one, while
 /// the quote passes a read-only `settle` that only advances the cursor, so both
 /// price a trade identically.
-pub(crate) fn walk_resting_orders(
+#[inline]
+pub(crate) fn walk_resting_orders_with<C>(
+    mut cursor: C,
     mut order: Order,
     mut amount: u128,
     is_bid: bool,
     step: impl Fn(u128, &Order, bool) -> Option<OrderStep>,
-    mut settle: impl FnMut(Order, Fill) -> Result<Option<Order>>,
+    mut settle: impl FnMut(C, Order, Fill) -> Result<Option<(C, Order)>>,
 ) -> Result<u128> {
     let mut total: u128 = 0;
 
@@ -77,19 +87,22 @@ pub(crate) fn walk_resting_orders(
         // Preserve historical settlement-before-overflow ordering for replay gas.
         if s.fill_amount < remaining {
             // Partial fill terminates the trade.
-            settle(order, Fill::Partial(s.fill_amount))?;
+            settle(cursor, order, Fill::Partial(s.fill_amount))?;
             total = total
                 .checked_add(s.accumulate)
                 .ok_or(TempoPrecompileError::under_overflow())?;
             break;
         }
 
-        let next = settle(order, Fill::Full)?;
+        let next = settle(cursor, order, Fill::Full)?;
         total = total
             .checked_add(s.accumulate)
             .ok_or(TempoPrecompileError::under_overflow())?;
         match next {
-            Some(next) => order = next,
+            Some((next_cursor, next_order)) => {
+                cursor = next_cursor;
+                order = next_order;
+            }
             None => {
                 if s.next_amount > 0 {
                     return Err(StablecoinDEXError::insufficient_liquidity().into());
@@ -103,11 +116,29 @@ pub(crate) fn walk_resting_orders(
     Ok(total)
 }
 
+/// Walks resting orders starting at `order`, applying the pure per-order
+/// arithmetic `step` and delegating settlement and advancement to `settle`,
+/// until `amount` (input for exact-in, output for exact-out) is exhausted.
+/// Returns the running total (output for exact-in, input for exact-out).
+#[allow(dead_code)]
+pub(crate) fn walk_resting_orders(
+    order: Order,
+    amount: u128,
+    is_bid: bool,
+    step: impl Fn(u128, &Order, bool) -> Option<OrderStep>,
+    mut settle: impl FnMut(Order, Fill) -> Result<Option<Order>>,
+) -> Result<u128> {
+    walk_resting_orders_with((), order, amount, is_bid, step, |(), order, fill| {
+        settle(order, fill).map(|opt| opt.map(|o| ((), o)))
+    })
+}
+
 /// Convert base token amount to quote token amount at a given tick.
 ///
 /// Formula: quote_amount = (base_amount * price) / PRICE_SCALE
 ///
-/// Uses U256 for intermediate multiplication to prevent overflow.
+/// Uses u64/u128 fast paths when intermediate products cannot overflow,
+/// falling back to U256 for full-range exactness.
 ///
 /// # Arguments
 /// * `base_amount` - Amount of base tokens
@@ -116,18 +147,42 @@ pub(crate) fn walk_resting_orders(
 ///
 /// # Returns
 /// Quote token amount, or None if result exceeds u128
+#[inline]
 pub fn base_to_quote(base_amount: u128, tick: i16, rounding: RoundingDirection) -> Option<u128> {
-    let price = U256::from(tick_to_price(tick));
-    let base = U256::from(base_amount);
+    if tick == 0 {
+        return Some(base_amount);
+    }
+
+    let price = tick_to_price(tick);
+    if base_amount <= BASE_TO_QUOTE_U64_MAX {
+        let numerator = (base_amount as u64) * u64::from(price);
+        let result = match rounding {
+            RoundingDirection::Down => numerator / u64::from(PRICE_SCALE),
+            RoundingDirection::Up => numerator.div_ceil(u64::from(PRICE_SCALE)),
+        };
+        return Some(u128::from(result));
+    }
+
+    if let Some(numerator) = base_amount.checked_mul(u128::from(price)) {
+        let result = match rounding {
+            RoundingDirection::Down => numerator / u128::from(PRICE_SCALE),
+            RoundingDirection::Up => numerator.div_ceil(u128::from(PRICE_SCALE)),
+        };
+        return Some(result);
+    }
+
+    base_to_quote_u256(base_amount, price, rounding)
+}
+
+#[cold]
+#[inline(never)]
+fn base_to_quote_u256(base_amount: u128, price: u32, rounding: RoundingDirection) -> Option<u128> {
+    let numerator = U256::from(base_amount) * U256::from(price);
     let scale = U256::from(PRICE_SCALE);
-
-    let numerator = base * price;
-
     let result = match rounding {
         RoundingDirection::Down => numerator / scale,
         RoundingDirection::Up => numerator.div_ceil(scale),
     };
-
     result.try_into().ok()
 }
 
@@ -135,7 +190,8 @@ pub fn base_to_quote(base_amount: u128, tick: i16, rounding: RoundingDirection) 
 ///
 /// Formula: base_amount = (quote_amount * PRICE_SCALE) / price
 ///
-/// Uses U256 for intermediate multiplication to prevent overflow.
+/// Uses u64/u128 fast paths when intermediate products cannot overflow,
+/// falling back to U256 for full-range exactness.
 ///
 /// # Arguments
 /// * `quote_amount` - Amount of quote tokens
@@ -144,18 +200,42 @@ pub fn base_to_quote(base_amount: u128, tick: i16, rounding: RoundingDirection) 
 ///
 /// # Returns
 /// Base token amount, or None if result exceeds u128
+#[inline]
 pub fn quote_to_base(quote_amount: u128, tick: i16, rounding: RoundingDirection) -> Option<u128> {
-    let price = U256::from(tick_to_price(tick));
-    let quote = U256::from(quote_amount);
-    let scale = U256::from(PRICE_SCALE);
+    if tick == 0 {
+        return Some(quote_amount);
+    }
 
-    let numerator = quote * scale;
+    let price = tick_to_price(tick);
+    if quote_amount <= QUOTE_TO_BASE_U64_MAX {
+        let numerator = (quote_amount as u64) * u64::from(PRICE_SCALE);
+        let result = match rounding {
+            RoundingDirection::Down => numerator / u64::from(price),
+            RoundingDirection::Up => numerator.div_ceil(u64::from(price)),
+        };
+        return Some(u128::from(result));
+    }
 
+    if let Some(numerator) = quote_amount.checked_mul(u128::from(PRICE_SCALE)) {
+        let result = match rounding {
+            RoundingDirection::Down => numerator / u128::from(price),
+            RoundingDirection::Up => numerator.div_ceil(u128::from(price)),
+        };
+        return Some(result);
+    }
+
+    quote_to_base_u256(quote_amount, price, rounding)
+}
+
+#[cold]
+#[inline(never)]
+fn quote_to_base_u256(quote_amount: u128, price: u32, rounding: RoundingDirection) -> Option<u128> {
+    let numerator = U256::from(quote_amount) * U256::from(PRICE_SCALE);
+    let price = U256::from(price);
     let result = match rounding {
         RoundingDirection::Down => numerator / price,
         RoundingDirection::Up => numerator.div_ceil(price),
     };
-
     result.try_into().ok()
 }
 
@@ -165,6 +245,7 @@ pub fn quote_to_base(quote_amount: u128, tick: i16, rounding: RoundingDirection)
 ///
 /// Used by the shared per-order step arithmetic so quote and swap compute the
 /// taker output identically.
+#[inline]
 pub fn taker_output(fill_amount: u128, tick: i16, is_bid: bool) -> Option<u128> {
     if is_bid {
         base_to_quote(fill_amount, tick, RoundingDirection::Down)
@@ -180,8 +261,14 @@ pub fn taker_output(fill_amount: u128, tick: i16, is_bid: bool) -> Option<u128> 
 /// NOTE: Fill arithmetic uses the route's `is_bid`, while taker payout uses `order.is_bid()`.
 /// They are equal for valid books, but can differ in some Moderato testnet DEX books whose
 /// corrupted linked lists contain dangling pointers to missing order state ("ghost orders").
-pub fn step_exact_in(amount_in: u128, order: &Order, is_bid: bool) -> Option<OrderStep> {
-    let (remaining, tick) = (order.remaining(), order.tick());
+#[inline]
+pub(crate) fn step_exact_in_parts(
+    amount_in: u128,
+    remaining: u128,
+    tick: i16,
+    order_is_bid: bool,
+    is_bid: bool,
+) -> Option<OrderStep> {
     let (fill_amount, next_amount) = if is_bid {
         // Selling base: input is base, fill in base.
         (
@@ -203,18 +290,30 @@ pub fn step_exact_in(amount_in: u128, order: &Order, is_bid: bool) -> Option<Ord
 
     Some(OrderStep {
         fill_amount,
-        accumulate: taker_output(fill_amount, tick, order.is_bid())?,
+        accumulate: taker_output(fill_amount, tick, order_is_bid)?,
         next_amount,
     })
 }
 
-/// Per-order arithmetic for an exact-output trade. Pure: depends only on the
-/// order's `remaining`, `tick`, and side.
-///
-/// NOTE: Output carried after a full fill uses `order.is_bid()` for the same
-/// Moderato compatibility reasons described in [`step_exact_in`].
-pub fn step_exact_out(amount_out: u128, order: &Order, is_bid: bool) -> Option<OrderStep> {
-    let (remaining, tick) = (order.remaining(), order.tick());
+#[inline]
+pub fn step_exact_in(amount_in: u128, order: &Order, is_bid: bool) -> Option<OrderStep> {
+    step_exact_in_parts(
+        amount_in,
+        order.remaining(),
+        order.tick(),
+        order.is_bid(),
+        is_bid,
+    )
+}
+
+#[inline]
+pub(crate) fn step_exact_out_parts(
+    amount_out: u128,
+    remaining: u128,
+    tick: i16,
+    order_is_bid: bool,
+    is_bid: bool,
+) -> Option<OrderStep> {
     let (fill_amount, accumulate, demand) = if is_bid {
         // Receiving quote: round up the base needed to cover the exact output.
         let base_needed = quote_to_base(amount_out, tick, RoundingDirection::Up)?;
@@ -231,7 +330,7 @@ pub fn step_exact_out(amount_out: u128, order: &Order, is_bid: bool) -> Option<O
     // bid that is the base needed to cover the output, for an ask the output
     // itself. The carried amount is the output still owed after this full fill.
     let next_amount = if demand > remaining {
-        let amount_out_received = taker_output(remaining, tick, order.is_bid())?;
+        let amount_out_received = taker_output(remaining, tick, order_is_bid)?;
         amount_out.checked_sub(amount_out_received)?
     } else {
         0
@@ -242,6 +341,22 @@ pub fn step_exact_out(amount_out: u128, order: &Order, is_bid: bool) -> Option<O
         accumulate,
         next_amount,
     })
+}
+
+/// Per-order arithmetic for an exact-output trade. Pure: depends only on the
+/// order's `remaining`, `tick`, and side.
+///
+/// NOTE: Output carried after a full fill uses `order.is_bid()` for the same
+/// Moderato compatibility reasons described in [`step_exact_in`].
+#[inline]
+pub fn step_exact_out(amount_out: u128, order: &Order, is_bid: bool) -> Option<OrderStep> {
+    step_exact_out_parts(
+        amount_out,
+        order.remaining(),
+        order.tick(),
+        order.is_bid(),
+        is_bid,
+    )
 }
 
 /// Lowest representable scaled price (`PRICE_SCALE + MIN_TICK`).
@@ -275,17 +390,20 @@ pub(crate) struct BookId(u32);
 impl BookId {
     pub(crate) const UNSET: Self = Self(0);
 
+    #[inline]
     pub(crate) fn from_index(index: u32) -> Self {
         Self(index + 1)
     }
 
     /// Returns the zero-based `book_keys` vector index, if this ID is set.
+    #[inline]
     pub(crate) fn index(self) -> Option<u32> {
         self.0.checked_sub(1)
     }
 }
 
 impl From<u32> for BookId {
+    #[inline]
     fn from(id: u32) -> Self {
         Self(id)
     }
@@ -294,6 +412,7 @@ impl From<u32> for BookId {
 impl Deref for BookId {
     type Target = u32;
 
+    #[inline]
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -330,6 +449,9 @@ impl TickLevel {
 // `Storable` also generates `Handler<TickLevel>` for raw two-slot access. These
 // inherent methods intentionally take precedence at call sites so normal T12 access
 // uses only `links`; tests use UFCS when they need to inspect the stale aggregate.
+// Library code reads and writes levels through `BookSlot`; these stay so a `.read()` on a
+// handler can never fall back to the trait's two-slot layout at T12.
+#[allow(dead_code, reason = "kept to shadow the trait methods; used by tests")]
 impl TickLevelHandler {
     /// Reads only the live linked-list slot at T12 while preserving the legacy layout below T12.
     #[inline]
@@ -429,11 +551,13 @@ impl Orderbook {
     }
 
     /// Returns this orderbook's 1-based book ID.
+    #[cfg(test)]
     pub(crate) fn id(&self) -> BookId {
         BookId::from(self.book_id)
     }
 
     /// Returns true if this orderbook is initialized
+    #[inline]
     pub fn is_initialized(&self) -> bool {
         !self.base.is_zero()
     }
@@ -462,6 +586,418 @@ impl Orderbook {
     }
 }
 
+/// Lightweight `Copy` projection of [`Orderbook`] without the 4 dummy `Mapping` handler caches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OrderbookData {
+    pub(crate) base: Address,
+    pub(crate) quote: Address,
+    pub(crate) best_bid_tick: i16,
+    pub(crate) best_ask_tick: i16,
+    pub(crate) book_id: u32,
+}
+
+impl OrderbookData {
+    #[inline]
+    pub(crate) fn id(self) -> BookId {
+        BookId::from(self.book_id)
+    }
+
+    #[inline]
+    pub(crate) fn is_initialized(self) -> bool {
+        !self.base.is_zero()
+    }
+
+    #[inline]
+    pub(crate) fn into_orderbook(self) -> Orderbook {
+        Orderbook {
+            base: self.base,
+            quote: self.quote,
+            best_bid_tick: self.best_bid_tick,
+            best_ask_tick: self.best_ask_tick,
+            book_id: self.book_id,
+            bids: Mapping::default(),
+            asks: Mapping::default(),
+            bid_bitmap: Mapping::default(),
+            ask_bitmap: Mapping::default(),
+        }
+    }
+}
+
+const _: () = {
+    assert!(__packing_orderbook::BASE_LOC.offset_slots == 0);
+    assert!(__packing_orderbook::BASE_LOC.offset_bytes == 0);
+    assert!(__packing_orderbook::QUOTE_LOC.offset_slots == 1);
+    assert!(__packing_orderbook::QUOTE_LOC.offset_bytes == 0);
+    assert!(__packing_orderbook::BIDS_LOC.offset_slots == 2);
+    assert!(__packing_orderbook::ASKS_LOC.offset_slots == 3);
+    assert!(__packing_orderbook::BEST_BID_TICK_LOC.offset_slots == 4);
+    assert!(__packing_orderbook::BEST_BID_TICK_LOC.offset_bytes == 0);
+    assert!(__packing_orderbook::BEST_ASK_TICK_LOC.offset_slots == 4);
+    assert!(__packing_orderbook::BEST_ASK_TICK_LOC.offset_bytes == 2);
+    assert!(__packing_orderbook::BOOK_ID_LOC.offset_slots == 4);
+    assert!(__packing_orderbook::BOOK_ID_LOC.offset_bytes == 4);
+    assert!(__packing_orderbook::BID_BITMAP_LOC.offset_slots == 5);
+    assert!(__packing_orderbook::ASK_BITMAP_LOC.offset_slots == 6);
+    assert!(__packing_tick_level::LINKS_LOC.offset_slots == 0);
+    assert!(__packing_tick_level::TOTAL_LIQUIDITY_LOC.offset_slots == 1);
+    assert!(__packing_tick_level::TOTAL_LIQUIDITY_LOC.offset_bytes == 0);
+    assert!(__packing_tick_level_links::HEAD_LOC.offset_slots == 0);
+    assert!(__packing_tick_level_links::HEAD_LOC.offset_bytes == 0);
+    assert!(__packing_tick_level_links::TAIL_LOC.offset_slots == 0);
+    assert!(__packing_tick_level_links::TAIL_LOC.offset_bytes == 16);
+};
+
+#[inline]
+fn slot_add(base: U256, offset: u64) -> U256 {
+    base.wrapping_add(U256::from_limbs([offset, 0, 0, 0]))
+}
+
+#[inline]
+fn unpack_links(word: U256) -> TickLevelLinks {
+    let limbs = word.as_limbs();
+    TickLevelLinks {
+        head: (u128::from(limbs[1]) << 64) | u128::from(limbs[0]),
+        tail: (u128::from(limbs[3]) << 64) | u128::from(limbs[2]),
+    }
+}
+
+#[inline]
+fn pack_links(links: TickLevelLinks) -> U256 {
+    U256::from_limbs([
+        links.head as u64,
+        (links.head >> 64) as u64,
+        links.tail as u64,
+        (links.tail >> 64) as u64,
+    ])
+}
+
+/// Zero-allocation stack handle to an orderbook's base storage slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BookSlot(pub(crate) U256);
+
+impl BookSlot {
+    #[inline]
+    pub(crate) fn for_key(book_key: B256) -> Self {
+        Self(book_key.mapping_slot(slots::BOOKS))
+    }
+
+    #[inline]
+    pub(crate) fn read_data(self) -> Result<OrderbookData> {
+        let w0 = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, self.0)?;
+        let w1 = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slot_add(self.0, 1))?;
+        let w4 = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slot_add(self.0, 4))?;
+        let limbs0 = w4.as_limbs()[0];
+        Ok(OrderbookData {
+            base: Address::from_word(w0.into()),
+            quote: Address::from_word(w1.into()),
+            best_bid_tick: limbs0 as i16,
+            best_ask_tick: (limbs0 >> 16) as i16,
+            book_id: (limbs0 >> 32) as u32,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn write_best_bid_tick(self, tick: i16) -> Result<()> {
+        let slot = slot_add(self.0, 4);
+        let cur = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slot)?;
+        let mut limbs = *cur.as_limbs();
+        limbs[0] = (limbs[0] & !0xFFFF) | u64::from(tick as u16);
+        StorageCtx.sstore(STABLECOIN_DEX_ADDRESS, slot, U256::from_limbs(limbs))
+    }
+
+    #[inline]
+    pub(crate) fn write_best_ask_tick(self, tick: i16) -> Result<()> {
+        let slot = slot_add(self.0, 4);
+        let cur = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slot)?;
+        let mut limbs = *cur.as_limbs();
+        limbs[0] = (limbs[0] & !(0xFFFF << 16)) | (u64::from(tick as u16) << 16);
+        StorageCtx.sstore(STABLECOIN_DEX_ADDRESS, slot, U256::from_limbs(limbs))
+    }
+
+    #[inline]
+    pub(crate) fn write_book_id(self, book_id: u32) -> Result<()> {
+        let slot = slot_add(self.0, 4);
+        let cur = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slot)?;
+        let mut limbs = *cur.as_limbs();
+        limbs[0] = (limbs[0] & !(0xFFFF_FFFF << 32)) | (u64::from(book_id) << 32);
+        StorageCtx.sstore(STABLECOIN_DEX_ADDRESS, slot, U256::from_limbs(limbs))
+    }
+
+    #[inline]
+    pub(crate) fn tick_level_slot(self, tick: i16, is_bid: bool) -> U256 {
+        let map_slot = slot_add(self.0, if is_bid { 2 } else { 3 });
+        tick.mapping_slot(map_slot)
+    }
+
+    #[inline]
+    pub(crate) fn read_tick_level(level_slot: U256, spec: TempoHardfork) -> Result<TickLevel> {
+        let w0 = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, level_slot)?;
+        let links = unpack_links(w0);
+        if spec.is_t12() {
+            Ok(TickLevel {
+                links,
+                total_liquidity: 0,
+            })
+        } else {
+            let w1 = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, slot_add(level_slot, 1))?;
+            let total_liquidity: u128 = w1
+                .try_into()
+                .map_err(|_| TempoPrecompileError::under_overflow())?;
+            Ok(TickLevel {
+                links,
+                total_liquidity,
+            })
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_tick_level(
+        level_slot: U256,
+        level: TickLevel,
+        spec: TempoHardfork,
+    ) -> Result<()> {
+        if spec.is_t12() {
+            StorageCtx.sstore(STABLECOIN_DEX_ADDRESS, level_slot, pack_links(level.links))
+        } else if spec.is_t4() {
+            StorageCtx.sstore(STABLECOIN_DEX_ADDRESS, level_slot, pack_links(level.links))?;
+            StorageCtx.sstore(
+                STABLECOIN_DEX_ADDRESS,
+                slot_add(level_slot, 1),
+                U256::from(level.total_liquidity),
+            )
+        } else {
+            <TickLevelHandler as Handler<TickLevel>>::write(
+                &mut TickLevelHandler::new(level_slot, STABLECOIN_DEX_ADDRESS),
+                level,
+            )
+        }
+    }
+
+    #[inline]
+    pub(crate) fn delete_tick_level(level_slot: U256, spec: TempoHardfork) -> Result<()> {
+        StorageCtx.sstore(STABLECOIN_DEX_ADDRESS, level_slot, U256::ZERO)?;
+        if !spec.is_t12() {
+            StorageCtx.sstore(STABLECOIN_DEX_ADDRESS, slot_add(level_slot, 1), U256::ZERO)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn calc_tick_word_idx(tick: i16) -> Result<i16> {
+        if !(MIN_TICK..=MAX_TICK).contains(&tick) {
+            return Err(StablecoinDEXError::invalid_tick().into());
+        }
+        Ok(tick >> 8)
+    }
+
+    #[inline]
+    pub(crate) fn bitmap_word_slot(self, word_index: i16, is_bid: bool) -> U256 {
+        let map_slot = slot_add(self.0, if is_bid { 5 } else { 6 });
+        word_index.mapping_slot(map_slot)
+    }
+
+    #[inline]
+    pub(crate) fn set_tick_bit(self, tick: i16, is_bid: bool) -> Result<()> {
+        let word_index = Self::calc_tick_word_idx(tick)?;
+        let word_slot = self.bitmap_word_slot(word_index, is_bid);
+        // Read current bitmap word
+        let current_word = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, word_slot)?;
+        // Use bitwise AND to get lower 8 bits correctly for both positive and negative ticks
+        let bit_index = (tick & 0xFF) as usize;
+        let mut limbs = *current_word.as_limbs();
+        // Set the bit
+        limbs[bit_index >> 6] |= 1u64 << (bit_index & 63);
+        StorageCtx.sstore(STABLECOIN_DEX_ADDRESS, word_slot, U256::from_limbs(limbs))
+    }
+
+    #[inline]
+    pub(crate) fn delete_tick_bit(self, tick: i16, is_bid: bool) -> Result<(i16, bool, U256)> {
+        let mut cache = None;
+        self.delete_tick_bit_cached(tick, is_bid, &mut cache)?;
+        Ok(cache.expect("delete_tick_bit_cached always populates cache"))
+    }
+
+    #[inline]
+    pub(crate) fn delete_tick_bit_cached(
+        self,
+        tick: i16,
+        is_bid: bool,
+        cached_word: &mut Option<(i16, bool, U256)>,
+    ) -> Result<()> {
+        let word_index = Self::calc_tick_word_idx(tick)?;
+        // The cache is keyed on side as well as word index: one walk can meet orders of both
+        // sides when a book's linked list is inconsistent.
+        let word_slot = match *cached_word {
+            Some((idx, side, slot)) if idx == word_index && side == is_bid => slot,
+            _ => {
+                let slot = self.bitmap_word_slot(word_index, is_bid);
+                *cached_word = Some((word_index, is_bid, slot));
+                slot
+            }
+        };
+        // Read current bitmap word
+        let current_word = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, word_slot)?;
+        // Use bitwise AND to get lower 8 bits correctly for both positive and negative ticks
+        let bit_index = (tick & 0xFF) as usize;
+        let mut limbs = *current_word.as_limbs();
+        // Clear the bit
+        limbs[bit_index >> 6] &= !(1u64 << (bit_index & 63));
+        StorageCtx.sstore(STABLECOIN_DEX_ADDRESS, word_slot, U256::from_limbs(limbs))
+    }
+
+    #[inline]
+    pub(crate) fn next_initialized_tick(
+        self,
+        tick: i16,
+        is_bid: bool,
+        mut cached_word: Option<(i16, bool, U256)>,
+    ) -> Result<(i16, bool)> {
+        self.next_initialized_tick_cached(tick, is_bid, &mut cached_word)
+    }
+
+    #[inline]
+    pub(crate) fn next_initialized_tick_cached(
+        self,
+        tick: i16,
+        is_bid: bool,
+        cached_word: &mut Option<(i16, bool, U256)>,
+    ) -> Result<(i16, bool)> {
+        if is_bid {
+            self.next_initialized_bid_tick(tick, cached_word)
+        } else {
+            self.next_initialized_ask_tick(tick, cached_word)
+        }
+    }
+
+    /// Find next initialized ask tick higher than current tick.
+    ///
+    /// Uses efficient bitmap word traversal: reads entire 256-bit words and uses
+    /// bit manipulation to find set bits, minimizing storage reads.
+    fn next_initialized_ask_tick(
+        self,
+        tick: i16,
+        cached_word: &mut Option<(i16, bool, U256)>,
+    ) -> Result<(i16, bool)> {
+        // Guard against overflow when tick is at or above MAX_TICK
+        if tick >= MAX_TICK {
+            return Ok((MAX_TICK, false));
+        }
+
+        let mut next_tick = tick + 1;
+        let max_word_index = MAX_TICK >> 8;
+        let map_slot = slot_add(self.0, 6);
+
+        loop {
+            let word_index = next_tick >> 8;
+            if word_index > max_word_index {
+                return Ok((next_tick, false));
+            }
+
+            let bit_index = (next_tick & 0xFF) as usize;
+            let word_slot = match *cached_word {
+                Some((idx, false, slot)) if idx == word_index => slot,
+                _ => {
+                    let slot = word_index.mapping_slot(map_slot);
+                    *cached_word = Some((word_index, false, slot));
+                    slot
+                }
+            };
+            let word = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, word_slot)?;
+            let limbs = word.as_limbs();
+
+            // Mask off bits below bit_index to only consider ticks >= next_tick
+            let start_limb = bit_index >> 6;
+            let start_bit = bit_index & 63;
+            for (limb_idx, &raw) in limbs.iter().enumerate().skip(start_limb) {
+                let masked = if limb_idx == start_limb {
+                    raw & (u64::MAX << start_bit)
+                } else {
+                    raw
+                };
+                if masked != 0 {
+                    // Find the lowest set bit position using trailing_zeros
+                    let lowest_bit = (limb_idx << 6) + (masked.trailing_zeros() as usize);
+                    let found_tick = (word_index << 8) | (lowest_bit as i16);
+                    return Ok((found_tick, found_tick <= MAX_TICK));
+                }
+            }
+
+            // No set bits in this word, move to next word
+            let next_word_index = word_index + 1;
+            if next_word_index > max_word_index {
+                return Ok((next_word_index << 8, false));
+            }
+            // First tick of next word
+            next_tick = next_word_index << 8;
+        }
+    }
+
+    /// Find next initialized bid tick lower than current tick.
+    ///
+    /// Uses efficient bitmap word traversal: reads entire 256-bit words and uses
+    /// bit manipulation to find set bits, minimizing storage reads.
+    fn next_initialized_bid_tick(
+        self,
+        tick: i16,
+        cached_word: &mut Option<(i16, bool, U256)>,
+    ) -> Result<(i16, bool)> {
+        // Guard against underflow when tick is at or below MIN_TICK
+        if tick <= MIN_TICK {
+            return Ok((MIN_TICK, false));
+        }
+
+        let mut next_tick = tick - 1;
+        let min_word_index = MIN_TICK >> 8;
+        let map_slot = slot_add(self.0, 5);
+
+        loop {
+            let word_index = next_tick >> 8;
+            if word_index < min_word_index {
+                return Ok((next_tick, false));
+            }
+
+            let bit_index = (next_tick & 0xFF) as usize;
+            let word_slot = match *cached_word {
+                Some((idx, true, slot)) if idx == word_index => slot,
+                _ => {
+                    let slot = word_index.mapping_slot(map_slot);
+                    *cached_word = Some((word_index, true, slot));
+                    slot
+                }
+            };
+            let word = StorageCtx.sload(STABLECOIN_DEX_ADDRESS, word_slot)?;
+            let limbs = word.as_limbs();
+
+            // Mask off bits above bit_index to only consider ticks <= next_tick
+            let start_limb = bit_index >> 6;
+            let start_bit = bit_index & 63;
+            for limb_idx in (0..=start_limb).rev() {
+                let raw = limbs[limb_idx];
+                let masked = if limb_idx == start_limb {
+                    raw & (u64::MAX >> (63 - start_bit))
+                } else {
+                    raw
+                };
+                if masked != 0 {
+                    // Find the highest set bit position using leading_zeros
+                    // Each limb is 64 bits, so highest bit index in the limb = 63 - leading_zeros
+                    let highest_bit = (limb_idx << 6) + (63 - masked.leading_zeros() as usize);
+                    let found_tick = (word_index << 8) | (highest_bit as i16);
+                    return Ok((found_tick, found_tick >= MIN_TICK));
+                }
+            }
+
+            // No set bits in this word, move to previous word
+            let prev_word_index = word_index - 1;
+            if prev_word_index < min_word_index {
+                return Ok(((prev_word_index << 8) | 0xFF, false));
+            }
+            // Last tick of previous word
+            next_tick = (prev_word_index << 8) | 0xFF;
+        }
+    }
+}
+
 impl OrderbookHandler {
     /// Returns a reference to the tick level handler for the given tick and side.
     pub fn tick_level_handler(&self, tick: i16, is_bid: bool) -> &TickLevelHandler {
@@ -482,11 +1018,7 @@ impl OrderbookHandler {
     }
 
     fn calc_tick_word_idx(&self, tick: i16) -> Result<i16> {
-        if !(MIN_TICK..=MAX_TICK).contains(&tick) {
-            return Err(StablecoinDEXError::invalid_tick().into());
-        }
-
-        Ok(tick >> 8)
+        BookSlot::calc_tick_word_idx(tick)
     }
 
     /// Sets the bitmap bit for `tick` to mark it as active on the given side.
@@ -503,13 +1035,12 @@ impl OrderbookHandler {
 
         // Read current bitmap word
         let current_word = bitmap.read()?;
-
         // Use bitwise AND to get lower 8 bits correctly for both positive and negative ticks
         let bit_index = (tick & 0xFF) as usize;
-        let mask = U256::ONE << bit_index;
-
+        let mut limbs = *current_word.as_limbs();
         // Set the bit
-        bitmap.write(current_word | mask)
+        limbs[bit_index >> 6] |= 1u64 << (bit_index & 63);
+        bitmap.write(U256::from_limbs(limbs))
     }
 
     /// Clears the bitmap bit for `tick` to mark it as inactive on the given side.
@@ -526,13 +1057,12 @@ impl OrderbookHandler {
 
         // Read current bitmap word
         let current_word = bitmap.read()?;
-
         // Use bitwise AND to get lower 8 bits correctly for both positive and negative ticks
         let bit_index = (tick & 0xFF) as usize;
-        let mask = !(U256::ONE << bit_index);
-
-        // Set the bit
-        bitmap.write(current_word & mask)
+        let mut limbs = *current_word.as_limbs();
+        // Clear the bit
+        limbs[bit_index >> 6] &= !(1u64 << (bit_index & 63));
+        bitmap.write(U256::from_limbs(limbs))
     }
 
     /// Returns `true` if the given `tick` has active orders on the specified side.
@@ -549,123 +1079,14 @@ impl OrderbookHandler {
 
         // Read current bitmap word
         let word = bitmap.read()?;
-
         // Use bitwise AND to get lower 8 bits correctly for both positive and negative ticks
         let bit_index = (tick & 0xFF) as usize;
-        let mask = U256::ONE << bit_index;
-
-        Ok(!(word & mask).is_zero())
+        Ok((word.as_limbs()[bit_index >> 6] & (1u64 << (bit_index & 63))) != 0)
     }
 
     /// Finds the next initialized tick with liquidity. Searches downward for bids, upward for asks.
     pub fn next_initialized_tick(&self, tick: i16, is_bid: bool) -> Result<(i16, bool)> {
-        if is_bid {
-            self.next_initialized_bid_tick(tick)
-        } else {
-            self.next_initialized_ask_tick(tick)
-        }
-    }
-
-    /// Find next initialized ask tick higher than current tick.
-    ///
-    /// Uses efficient bitmap word traversal: reads entire 256-bit words and uses
-    /// bit manipulation to find set bits, minimizing storage reads.
-    fn next_initialized_ask_tick(&self, tick: i16) -> Result<(i16, bool)> {
-        // Guard against overflow when tick is at or above MAX_TICK
-        if tick >= MAX_TICK {
-            return Ok((MAX_TICK, false));
-        }
-
-        let mut next_tick = tick + 1;
-        let max_word_index = MAX_TICK >> 8;
-
-        loop {
-            let word_index = next_tick >> 8;
-            if word_index > max_word_index {
-                return Ok((next_tick, false));
-            }
-
-            let bit_index = (next_tick & 0xFF) as usize;
-
-            let word = self.ask_bitmap[word_index].read()?;
-
-            // Mask off bits below bit_index to only consider ticks >= next_tick
-            let mask = if bit_index == 0 {
-                U256::MAX
-            } else {
-                U256::MAX << bit_index
-            };
-            let masked_word = word & mask;
-
-            if !masked_word.is_zero() {
-                // Find the lowest set bit position using trailing_zeros
-                let lowest_bit = masked_word.trailing_zeros();
-                let found_tick = (word_index << 8) | (lowest_bit as i16);
-                if found_tick <= MAX_TICK {
-                    return Ok((found_tick, true));
-                }
-                return Ok((found_tick, false));
-            }
-
-            // No set bits in this word, move to next word
-            let next_word_index = word_index + 1;
-            if next_word_index > max_word_index {
-                return Ok((next_word_index << 8, false));
-            }
-            next_tick = next_word_index << 8; // First tick of next word
-        }
-    }
-
-    /// Find next initialized bid tick lower than current tick.
-    ///
-    /// Uses efficient bitmap word traversal: reads entire 256-bit words and uses
-    /// bit manipulation to find set bits, minimizing storage reads.
-    fn next_initialized_bid_tick(&self, tick: i16) -> Result<(i16, bool)> {
-        // Guard against underflow when tick is at or below MIN_TICK
-        if tick <= MIN_TICK {
-            return Ok((MIN_TICK, false));
-        }
-
-        let mut next_tick = tick - 1;
-        let min_word_index = MIN_TICK >> 8;
-
-        loop {
-            let word_index = next_tick >> 8;
-            if word_index < min_word_index {
-                return Ok((next_tick, false));
-            }
-
-            let bit_index = (next_tick & 0xFF) as usize;
-
-            let word = self.bid_bitmap[word_index].read()?;
-
-            // Mask off bits above bit_index to only consider ticks <= next_tick
-            let mask = if bit_index == 255 {
-                U256::MAX
-            } else {
-                U256::MAX >> (255 - bit_index)
-            };
-            let masked_word = word & mask;
-
-            if !masked_word.is_zero() {
-                // Find the highest set bit position using leading_zeros
-                // U256 is 256 bits, so highest bit index = 255 - leading_zeros
-                let leading = masked_word.leading_zeros();
-                let highest_bit = 255 - leading;
-                let found_tick = (word_index << 8) | (highest_bit as i16);
-                if found_tick >= MIN_TICK {
-                    return Ok((found_tick, true));
-                }
-                return Ok((found_tick, false));
-            }
-
-            // No set bits in this word, move to previous word
-            let prev_word_index = word_index - 1;
-            if prev_word_index < min_word_index {
-                return Ok(((prev_word_index << 8) | 0xFF, false));
-            }
-            next_tick = (prev_word_index << 8) | 0xFF; // Last tick of previous word
-        }
+        BookSlot(self.base.slot()).next_initialized_tick(tick, is_bid, None)
     }
 }
 
@@ -681,6 +1102,7 @@ impl From<Orderbook> for IStablecoinDEX::Orderbook {
 }
 
 /// Compute deterministic book key from ordered (base, quote) token pair
+#[inline]
 pub fn compute_book_key(base: Address, quote: Address) -> B256 {
     // Compute keccak256(abi.encodePacked(base, quote))
     let mut buf = [0u8; 40];
@@ -690,6 +1112,7 @@ pub fn compute_book_key(base: Address, quote: Address) -> B256 {
 }
 
 /// Convert relative tick to scaled price
+#[inline]
 pub fn tick_to_price(tick: i16) -> u32 {
     (PRICE_SCALE as i32 + i32::from(tick)) as u32
 }
@@ -698,6 +1121,7 @@ pub fn tick_to_price(tick: i16) -> u32 {
 ///
 /// # Errors
 /// - `TickOutOfBounds` — price is outside `[MIN_PRICE, MAX_PRICE]`
+#[inline]
 pub fn price_to_tick(price: u32) -> Result<i16> {
     if !(MIN_PRICE..=MAX_PRICE).contains(&price) {
         let invalid_tick = (price as i32 - PRICE_SCALE as i32) as i16;
@@ -710,6 +1134,7 @@ pub fn price_to_tick(price: u32) -> Result<i16> {
 ///
 /// # Errors
 /// - `InvalidTick` — tick is not a multiple of [`TICK_SPACING`]
+#[inline]
 pub fn validate_tick_spacing(tick: i16) -> Result<()> {
     if tick % TICK_SPACING != 0 {
         return Err(StablecoinDEXError::invalid_tick().into());
@@ -724,6 +1149,7 @@ pub fn validate_tick_spacing(tick: i16) -> Result<()> {
 /// - `InvalidTick` — tick is not aligned to [`TICK_SPACING`]
 /// - `InvalidFlipTick` — flip_tick is not aligned to [`TICK_SPACING`] or on the wrong side of tick
 /// - `BelowMinimumOrderSize` — amount is below [`MIN_ORDER_AMOUNT`]
+#[inline]
 pub fn validate_order_terms(
     amount: u128,
     tick: i16,
