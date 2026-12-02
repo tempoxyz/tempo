@@ -59,6 +59,11 @@ impl<'a, E: Engine> EvmViews<'a, E> {
         }
     }
 
+    /// Whether the chain runs `address` as a precompile.
+    pub(super) fn is_precompile(&self, address: &Address) -> bool {
+        self.evm.precompiles().contains(address)
+    }
+
     /// How `call` ended. `Ok(None)` when nothing answers: its target has no code, or the call read
     /// a key the pre-state lacks. `Err` when the EVM could not run it.
     fn call_one(&mut self, call: &Call) -> Output {

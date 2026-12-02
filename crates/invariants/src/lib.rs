@@ -1,20 +1,25 @@
 //! Tempo protocol invariants as predicates over state read through view
-//! calls.
+//! calls, and over the storage writes a step made.
 //!
-//! Each module observes one contract's state through [`Views`] and checks
-//! it, alone or against the events that changed it. Nothing here decodes
-//! calldata or predicts a transaction's outcome, so a check runs unchanged
-//! wherever view calls can be answered and logs read: an in-process EVM, or a
-//! node at a block hash. Invariant IDs follow the Tempo fuzz harness's
+//! Each model module observes one contract's state through [`Views`] and
+//! checks it, alone or against the events that changed it, wherever view calls
+//! can be answered and logs read: an in-process EVM, or a node at a block hash.
+//! [`storage`] checks a step's writes traced to the fields of the contracts'
+//! storage layouts, which takes the slot derivations recorded while the step
+//! executed. Invariant IDs follow the Tempo fuzz harness's
 //! `TEMPO-<AREA>-<NAME>` scheme, though not every ID exists in the harness.
 
-use alloy_primitives::{Address, U256};
+use std::fmt;
+
+use alloy_primitives::{Address, TxHash, U256};
 pub use invariants_core::{
     AnyCheck, Checked, Observe, ObserveError, Replay, Report, Step, StepChecked, Verdict, Views,
     Violation, view,
 };
 use invariants_core::{Batch, optional, view_many};
 pub use tempo_hardfork::TempoHardfork;
+
+use crate::storage::Diff;
 
 pub mod block;
 pub mod configurable_account;
@@ -23,7 +28,9 @@ pub mod fee_amm;
 pub mod keychain;
 pub mod model;
 pub mod receive_policy;
+pub mod storage;
 pub mod tip20;
+pub mod tx;
 
 /// A Tempo check, applying from and until the hardforks its metadata names.
 pub type Check<C> = invariants_core::Check<C, TempoHardfork>;
@@ -31,11 +38,24 @@ pub type Check<C> = invariants_core::Check<C, TempoHardfork>;
 /// The transaction a step ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tx {
+    /// Its hash.
+    pub hash: TxHash,
+    /// The most gas it may spend.
+    pub gas_limit: u64,
+    /// Who sent it.
     pub sender: Address,
     /// Whether execution succeeded (not reverted or halted).
     pub success: bool,
+    /// The gas it spent before the refund, execution and state gas together.
+    pub gas_spent: u64,
     /// Who its signatures authorize it for.
     pub authority: configurable_account::Authority,
+}
+
+impl fmt::Display for Tx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "tx {}", self.hash)
+    }
 }
 
 /// What a step ran.
@@ -56,39 +76,136 @@ impl Ran {
     }
 }
 
-/// The ID and doc of each model's counter of reads that failed.
-pub const VIEWS: [(&str, &str); 4] = [
-    (tip20::VIEW, "A TIP-20's views answer."),
-    (fee_amm::VIEW, "The fee manager's views answer."),
-    (dex::VIEW, "The stablecoin DEX's views answer."),
-    (
-        configurable_account::VIEW,
-        "The configurable account precompile's views answer.",
-    ),
-];
+/// Declares [`Area`]: each area's checks by what they judge (a step's storage diff, its transaction,
+/// a block's receipts, or the models its model function reads, or `unrun` while no function reads
+/// them) and, for an area read through views, the ID and doc of its counter of reads that failed.
+macro_rules! areas {
+    (@view) => { None };
+    (@view $view:expr, $doc:literal) => { Some(($view, $doc)) };
+    ($($area:ident {
+        $(diff: [$($diff:expr),+ $(,)?],)?
+        $(tx: [$($tx:expr),+ $(,)?],)?
+        $(block: [$($block:expr),+ $(,)?],)?
+        $(model: $model:path => [$($models:expr),+ $(,)?],)?
+        $(unrun: [$($unrun:expr),+ $(,)?],)?
+        $(view: $view:expr => $view_doc:literal,)?
+    })+) => {
+        /// A protocol area whose checks run together, such as one precompile's.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Area {
+            $($area,)+
+        }
+
+        impl Area {
+            /// Every area, in catalog order.
+            pub const ALL: &[Self] = &[$(Self::$area),+];
+
+            /// Every check the area declares, `unrun` ones included.
+            pub fn checks(self) -> Vec<&'static dyn AnyCheck<TempoHardfork>> {
+                fn erased<C>(
+                    checks: &'static [Check<C>],
+                ) -> impl Iterator<Item = &'static dyn AnyCheck<TempoHardfork>> {
+                    checks.iter().map(|check| check as &dyn AnyCheck<TempoHardfork>)
+                }
+                let mut checks = Vec::new();
+                match self {
+                    $(Self::$area => {
+                        $($(checks.extend(erased($diff));)+)?
+                        $($(checks.extend(erased($tx));)+)?
+                        $($(checks.extend(erased($block));)+)?
+                        $($(checks.extend(erased($models));)+)?
+                        $($(checks.extend(erased($unrun));)+)?
+                    })+
+                }
+                checks
+            }
+
+            /// Whether runners run the area's checks: not while they are `unrun`.
+            pub const fn is_run(self) -> bool {
+                match self {
+                    $(Self::$area => true $(&& [$(stringify!($unrun)),+].is_empty())?,)+
+                }
+            }
+
+            /// The checks of a step's storage diff.
+            pub const fn diff_checks(self) -> &'static [&'static [Check<Diff>]] {
+                match self {
+                    $(Self::$area => &[$($($diff),+)?],)+
+                }
+            }
+
+            /// The checks of a transaction once it has run.
+            pub const fn tx_checks(self) -> &'static [&'static [Check<Tx>]] {
+                match self {
+                    $(Self::$area => &[$($($tx),+)?],)+
+                }
+            }
+
+            /// The checks of a block's receipts.
+            pub const fn block_checks(self) -> &'static [&'static [Check<block::Receipts>]] {
+                match self {
+                    $(Self::$area => &[$($($block),+)?],)+
+                }
+            }
+
+            /// Reads and checks the area's models that `scope`'s step could have changed.
+            pub fn check<R: model::Reader>(self, reader: &mut R, scope: &model::Scope<'_>) {
+                match self {
+                    $(Self::$area => { $($model(reader, scope);)? })+
+                }
+            }
+
+            /// The ID and doc of the area's counter of reads that failed, `None` for an area that
+            /// reads no views.
+            pub const fn view(self) -> Option<(&'static str, &'static str)> {
+                match self {
+                    $(Self::$area => areas!(@view $($view, $view_doc)?),)+
+                }
+            }
+        }
+    };
+}
+
+areas! {
+    Tip20 {
+        diff: [tip20::DIFF_CHECKS],
+        model: tip20::check => [tip20::CHECKS, tip20::roles::CHECKS],
+    }
+    FeeAmm {
+        model: fee_amm::check => [fee_amm::CHECKS, fee_amm::FLOW_CHECKS, fee_amm::exit::CHECKS],
+        view: fee_amm::VIEW => "The fee manager's views answer.",
+    }
+    Dex {
+        model: dex::check => [dex::CHECKS, dex::STEP_CHECKS],
+        view: dex::VIEW => "The stablecoin DEX's views answer.",
+    }
+    ConfigurableAccount {
+        model: configurable_account::check => [
+            configurable_account::STEP_CHECKS,
+            configurable_account::LEAF_CHECKS,
+        ],
+        view: configurable_account::VIEW => "The configurable account precompile's views answer.",
+    }
+    Keychain {
+        unrun: [keychain::CHECKS],
+    }
+    ReceivePolicy {
+        unrun: [receive_policy::CHECKS],
+    }
+    Tx {
+        tx: [tx::CHECKS],
+    }
+    Block {
+        block: [block::CHECKS],
+    }
+    Storage {
+        diff: [storage::CHECKS],
+    }
+}
 
 /// Every Tempo check, whatever its context.
 pub fn all() -> impl Iterator<Item = &'static dyn AnyCheck<TempoHardfork>> {
-    fn erased<C>(
-        checks: &'static [Check<C>],
-    ) -> impl Iterator<Item = &'static dyn AnyCheck<TempoHardfork>> {
-        checks
-            .iter()
-            .map(|check| check as &dyn AnyCheck<TempoHardfork>)
-    }
-    erased(tip20::CHECKS)
-        .chain(erased(tip20::STEP_CHECKS))
-        .chain(erased(tip20::roles::STEP_CHECKS))
-        .chain(erased(fee_amm::CHECKS))
-        .chain(erased(fee_amm::STEP_CHECKS))
-        .chain(erased(fee_amm::exit::CHECKS))
-        .chain(erased(dex::CHECKS))
-        .chain(erased(dex::STEP_CHECKS))
-        .chain(erased(configurable_account::STEP_CHECKS))
-        .chain(erased(configurable_account::LEAF_CHECKS))
-        .chain(erased(keychain::CHECKS))
-        .chain(erased(receive_policy::CHECKS))
-        .chain(erased(block::CHECKS))
+    Area::ALL.iter().flat_map(|area| area.checks())
 }
 
 /// `value` as text, `missing` when there is none.

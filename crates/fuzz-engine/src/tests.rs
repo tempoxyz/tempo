@@ -12,8 +12,9 @@ use alloy_sol_types::SolCall;
 use bincode::Options as _;
 use commonware_codec::Encode as _;
 use evm2::evm::{AccountInfo, Cache, Database as _};
+use invariants_core::Report;
 use reth_consensus::HeaderValidator as _;
-use reth_evm::BlockExecutionError;
+use reth_evm::{BlockExecutionError, ConfigureEvm as _};
 use reth_execution_types::{AccountUpdate, StateUpdate};
 use reth_trie_common::{
     TrieAccount,
@@ -24,7 +25,8 @@ use tempo_chainspec::{
     hardfork::{TempoHardfork, TempoHardforks},
 };
 use tempo_contracts::precompiles::{
-    CURRENT_COMMITTEE_ADDRESS, ITIP20, ITIPFeeAMM, PATH_USD_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+    CURRENT_COMMITTEE_ADDRESS, IRolesAuth, IStablecoinDEX, ITIP20, ITIPFeeAMM, PATH_USD_ADDRESS,
+    STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS, ZONE_VERIFIER_ADDRESS,
 };
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_evm::{TempoEvm, TempoEvmConfig, consensus::TempoConsensus};
@@ -34,9 +36,12 @@ use tempo_fuzz_types::{
     StorageChangeOutput, TempoBlock, TempoBlockchainInput, TempoExecutionOutcome,
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TxIndex, TxOutcome,
 };
+use tempo_invariants::{dex, fee_amm, storage, tip20, tx};
 use tempo_precompiles::{
     storage::StorageKey as _,
+    storage_layout,
     tip20::{
+        PAUSE_ROLE,
         slots::{SUPPLY_CAP, TOTAL_SUPPLY},
         tip20_slots,
     },
@@ -324,7 +329,7 @@ fn a_transfer_reports_its_receipt_changes_and_state_root() {
         outcome.invariant_failures
     );
     // Only invariants that judged something are counted: the keychain's never apply here.
-    assert!(outcome.invariant_counts["TEMPO-TIP20-BALANCE-SUM"].evaluated > 0);
+    assert!(outcome.invariant_counts["TEMPO-TIP20-SUPPLY-BALANCES"].evaluated > 0);
     assert!(
         !outcome
             .invariant_counts
@@ -343,22 +348,15 @@ fn a_transfer_reports_its_receipt_changes_and_state_root() {
             .invariant_counts
             .contains_key("TEMPO-ACCOUNT-ACCESS-KEY-TYPE")
     );
-    // The block's first step checks every token's state, the transfer and the post-block step only
-    // what they changed: pathUSD, and nothing. Only the transfer changed a token, so only it ran a
-    // step check.
-    let tokens = genesis_state()
-        .accounts
-        .keys()
-        .filter(|address| is_tip20_prefix(**address))
-        .count() as u64;
     assert_eq!(
-        outcome.invariant_counts["TEMPO-TIP20-BALANCE-SUM"].evaluated,
-        tokens + 1
+        outcome.invariant_counts["TEMPO-TIP20-SUPPLY-CAP"].evaluated,
+        1
     );
     assert_eq!(
         outcome.invariant_counts["TEMPO-TIP20-TRANSFER-EVENTS"].evaluated,
         1
     );
+    assert_eq!(counts(&outcome, tx::GAS_LIMIT), (1, 1, 0));
 
     // The transfer moves two pathUSD balances and creates the sender, which
     // the dev genesis funds only with pathUSD; the block's total includes it all.
@@ -378,6 +376,62 @@ fn a_transfer_reports_its_receipt_changes_and_state_root() {
 
     assert_eq!(outcome.state_root, Some(trie_root(&outcome.final_state)));
     assert_ne!(outcome.final_state, genesis_state());
+}
+
+#[test]
+fn the_dev_genesis_holds_every_invariant_at_every_hardfork() {
+    // Unlisted hardforks activate one second apart, so each resolves to its own rules.
+    let schedule = ChainSpecInput {
+        hardforks: BTreeMap::new(),
+        ..Default::default()
+    };
+    let Chain {
+        spec, evm_config, ..
+    } = Tempo.chain(&schedule).unwrap();
+    let db = state::seed(&genesis(), Tempo.genesis()).unwrap();
+    let tokens = genesis_state()
+        .accounts
+        .keys()
+        .filter(|address| is_tip20_prefix(**address))
+        .count() as u64;
+    for &hardfork in Tempo::HARDFORKS {
+        let context = BlockHeaderInput::Context(context(hardfork, 0));
+        let env = evm_config
+            .evm_env(&chain::header(spec.as_ref(), &context).unwrap())
+            .unwrap();
+        assert_eq!(env.spec, hardfork);
+        let (mut failures, mut report) = (Vec::new(), Report::default());
+        invariants::check(
+            &Tempo,
+            &db,
+            &evm_config,
+            env,
+            &InvariantScope::Execution,
+            |_| true,
+            &[],
+            None,
+            &invariants::ViewCache::default(),
+            &mut failures,
+            &mut report,
+        );
+        assert_eq!(failures, [], "{hardfork:?}");
+        assert_eq!(
+            report.counts["TEMPO-TIP20-SUPPLY-CAP"].armed, tokens,
+            "{hardfork:?}"
+        );
+    }
+}
+
+#[test]
+fn a_contract_whose_token_balance_a_step_moved_is_checked_though_unchanged() {
+    let dex_custody = |to| {
+        let block = t4_block(vec![tip20_transfer(0, to, U256::from(7), 1_000_000)]);
+        let outcome = run(genesis(), vec![block]);
+        assert_eq!(outcome.invariant_failures, []);
+        outcome.invariant_counts.get(dex::DEX_CUSTODY).copied()
+    };
+    assert!(dex_custody(STABLECOIN_DEX_ADDRESS).is_some_and(|counts| counts.armed > 0));
+    assert_eq!(dex_custody(RECIPIENT), None);
 }
 
 #[test]
@@ -614,9 +668,8 @@ fn an_epoch_boundary_block_updates_the_committee_after_its_transactions() {
 
 #[test]
 fn a_pre_state_that_breaks_an_invariant_is_invalid() {
-    // pathUSD's supply is below its holders' balances and above its cap. The second token's supply
-    // is missing from the pre-state and the third's cap is broken, but the block touches neither,
-    // so neither is checked.
+    // pathUSD's supply is above its cap. The second token's supply is missing from the pre-state
+    // and the third's cap is broken, but the block touches neither, so neither is checked.
     fn token(index: u8) -> Address {
         Address::with_last_byte(index) | PATH_USD_ADDRESS
     }
@@ -647,7 +700,7 @@ fn a_pre_state_that_breaks_an_invariant_is_invalid() {
         })
         .collect();
     let start = InvariantScope::Execution;
-    let expected = [("SUPPLY-CAP", &start, 0), ("BALANCE-SUM", &start, 0)];
+    let expected = [("SUPPLY-CAP", &start, 0)];
     assert_eq!(
         failures,
         expected
@@ -704,7 +757,7 @@ fn a_system_step_runs_state_checks_but_no_step_checks() {
         "{:?}",
         outcome.invariant_failures
     );
-    assert!(outcome.invariant_counts["TEMPO-TIP20-BALANCE-SUM"].evaluated > 0);
+    assert!(outcome.invariant_counts["TEMPO-TIP20-SUPPLY-CAP"].evaluated > 0);
     assert!(
         !outcome
             .invariant_counts
@@ -938,8 +991,6 @@ impl Engine for Opening {
     const IMPLEMENTATION: &'static str = "opening";
     const HARDFORKS: &'static [TempoHardfork] = Tempo::HARDFORKS;
     const INPUTS: &'static [HarnessInputKind] = Tempo::INPUTS;
-    const FEE_AMM: Option<Address> = Tempo::FEE_AMM;
-    const DEX: Option<Address> = Tempo::DEX;
 
     fn chain(&self, input: &ChainSpecInput) -> Result<Chain<Self>, Rejection> {
         let Chain {
@@ -1122,7 +1173,7 @@ fn mock_signatures_verify_end_to_end() {
         ITIP20::mintCall { to: RECIPIENT, amount: U256::from(5) }.abi_encode().into(),
         1_000_000,
     ),
-    &["TEMPO-TIP20-ROLE-AUTHZ"];
+    &["TEMPO-TIP20-ROLE-AUTHZ", tip20::SUPPLY_BALANCES];
     "a role-gated call"
 )]
 // A call that leaves the token as it was is judged too.
@@ -1137,7 +1188,17 @@ fn mock_signatures_verify_end_to_end() {
     "a role-gated call with no effect"
 )]
 // Minting LP names its pool, whose holders then each burn it all on a throwaway state.
-#[test_case(mint_lp(0), &["TEMPO-AMM5", "TEMPO-AMM-EXIT"]; "an LP mint")]
+#[test_case(
+    mint_lp(0),
+    &[
+        "TEMPO-AMM-BURN-PRO-RATA",
+        "TEMPO-AMM-EXIT",
+        fee_amm::MINT_SUPPLY,
+        fee_amm::MINT_BALANCE,
+        fee_amm::MINT_RESERVE,
+    ];
+    "an LP mint"
+)]
 fn a_call_is_judged_by_the_checks_it_arms_and_holds(tx: Bytes, ids: &[&str]) {
     let outcome = run(genesis(), vec![t4_block(vec![tx])]);
     assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
@@ -1148,16 +1209,53 @@ fn a_call_is_judged_by_the_checks_it_arms_and_holds(tx: Bytes, ids: &[&str]) {
 }
 
 #[test]
-fn every_pool_is_exited_at_a_block_start_and_the_pools_lp_events_name_after_each_step() {
+fn every_slot_an_approval_a_dex_order_and_an_lp_mint_change_belongs_to_a_field() {
+    let base = Address::with_last_byte(1) | PATH_USD_ADDRESS;
+    let dex = |nonce, input: Vec<u8>| call(nonce, STABLECOIN_DEX_ADDRESS, input.into(), 5_000_000);
+    let approve = ITIP20::approveCall {
+        spender: STABLECOIN_DEX_ADDRESS,
+        amount: U256::MAX,
+    };
+    let place = IStablecoinDEX::placeCall {
+        token: base,
+        amount: 100_000_000,
+        isBid: false,
+        tick: 10,
+    };
+    let txs = vec![
+        call(0, base, approve.abi_encode().into(), 1_000_000),
+        dex(1, IStablecoinDEX::createPairCall { base }.abi_encode()),
+        dex(2, place.abi_encode()),
+        dex(3, IStablecoinDEX::cancelCall { orderId: 1 }.abi_encode()),
+        mint_lp(4),
+    ];
+    let outcome = run(genesis(), vec![t4_block(txs)]);
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success)
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    let block = &outcome.state_diff.blocks[0];
+    let changed = [&block.pre_block, &block.post_block]
+        .into_iter()
+        .chain(&block.txs)
+        .flat_map(|changes| &changes.storage)
+        .filter(|change| storage_layout(change.address).is_some())
+        .count() as u64;
+    assert_eq!(counts(&outcome, storage::LAYOUT), (changed, changed, 0));
+}
+
+#[test]
+fn only_the_pools_a_step_changed_or_named_are_exited_after_it() {
     // The exits judged over a block minting LP and then one holding `txs`.
     let exits = |txs: Vec<Bytes>| {
         let outcome = run(genesis(), vec![t4_block(vec![mint_lp(0)]), t4_block(txs)]);
         assert_eq!(outcome.invariant_failures, []);
         counts(&outcome, "TEMPO-AMM-EXIT").0
     };
-    // The mint alone is judged once, so the second block's start exits pools no event named.
-    let at_start = exits(Vec::new());
-    assert!(at_start > 1, "{at_start}");
+    assert_eq!(exits(Vec::new()), 1);
     let burn_lp = ITIPFeeAMM::burnCall {
         userToken: Address::with_last_byte(1) | PATH_USD_ADDRESS,
         validatorToken: PATH_USD_ADDRESS,
@@ -1170,12 +1268,44 @@ fn every_pool_is_exited_at_a_block_start_and_the_pools_lp_events_name_after_each
         burn_lp.abi_encode().into(),
         2_000_000,
     );
-    assert_eq!(exits(vec![burn]), at_start + 1, "a burn names its pool");
-    assert_eq!(
-        exits(vec![transfer(1, 7)]),
-        at_start,
-        "a transfer names none"
+    assert_eq!(exits(vec![burn]), 2, "a burn changes its pool");
+    assert_eq!(exits(vec![transfer(1, 7)]), 1, "a transfer changes none");
+    let path_usd = |nonce, input: Vec<u8>| call(nonce, PATH_USD_ADDRESS, input.into(), 1_000_000);
+    let grant = IRolesAuth::grantRoleCall {
+        role: PAUSE_ROLE,
+        account: SENDER,
+    };
+    let pause = vec![
+        path_usd(1, grant.abi_encode()),
+        path_usd(2, ITIP20::pauseCall {}.abi_encode()),
+    ];
+    assert_eq!(exits(pause), 3, "a pause changes its pools' exits");
+}
+
+#[test]
+fn writes_at_a_protocol_address_the_chain_does_not_run_are_not_judged() {
+    // SSTORE(0x1234, 1) at the zone verifier, which T4 runs as code.
+    let code = Bytes::from_static(&[0x60, 0x01, 0x61, 0x12, 0x34, 0x55, 0x00]);
+    let verifier = AccountInput {
+        code,
+        ..Default::default()
+    };
+    let block = t4_block(vec![call(
+        0,
+        ZONE_VERIFIER_ADDRESS,
+        Bytes::new(),
+        1_000_000,
+    )]);
+    let state = exact_genesis(
+        one_account(ZONE_VERIFIER_ADDRESS, verifier),
+        std::slice::from_ref(&block),
     );
+    let outcome = run(exact(state), vec![block]);
+    assert_eq!(
+        storage_at(&outcome.state_diff.total, ZONE_VERIFIER_ADDRESS).count(),
+        1
+    );
+    assert_eq!(outcome.invariant_failures, []);
 }
 
 #[test]
@@ -1185,7 +1315,7 @@ fn an_exit_that_reads_outside_an_exact_pre_state_is_not_answered() {
     let state = exact_genesis(StateInput::default(), std::slice::from_ref(&block));
     let outcome = run(exact(state), vec![block]);
     assert_eq!(outcome.error, ErrorClass::None);
-    for id in ["TEMPO-AMM5", "TEMPO-AMM-EXIT"] {
+    for id in ["TEMPO-AMM-BURN-PRO-RATA", "TEMPO-AMM-EXIT"] {
         assert_eq!(counts(&outcome, id), (1, 0, 0), "{id}");
     }
     assert_eq!(outcome.invariant_failures, []);

@@ -10,7 +10,7 @@ use tempo_contracts::{
     precompiles::{ITIP20, PATH_USD_ADDRESS},
     zones::{IZoneOutbox, ZONE_OUTBOX_ADDRESS},
 };
-use tempo_fuzz_engine::{Engine, ffi::bincode_options};
+use tempo_fuzz_engine::{Area, Engine, ffi::bincode_options};
 use tempo_fuzz_types::{
     AccountInput, BlockContextInput, BlockHeaderInput, ChainSpecInput, ErrorClass, FUZZ_ACCEPT,
     PreState, StateInput, TYPED_HARNESS_SCHEMA_VERSION, TempoBlock, TempoBlockchainInput,
@@ -76,7 +76,7 @@ fn pre_state() -> StateInput {
     path_usd
         .storage
         .insert(SENDER.mapping_slot(BALANCES), U256::from(FUNDS));
-    // Mint, rather than conjure, the sender's funds: TEMPO-TIP20-BALANCE-SUM holds of the pre-state.
+    // Mint, rather than conjure, the sender's funds, so the chain can reach the pre-state.
     *path_usd.storage.entry(TOTAL_SUPPLY).or_default() += U256::from(FUNDS);
     StateInput {
         accounts: BTreeMap::from([(PATH_USD_ADDRESS, path_usd)]),
@@ -209,16 +209,19 @@ fn t15_transfers_follow_the_portal_opt_in() {
         [ADVANCED, (TxIndex::Input(0), TxOutcome::Success)]
     );
     // The Tempo protocol invariants judge zone steps, not only Tempo L1's.
-    for id in ["TEMPO-TIP20-TRANSFER-EVENTS", "TEMPO-TIP20-BALANCE-SUM"] {
+    for id in ["TEMPO-TIP20-TRANSFER-EVENTS", "TEMPO-TIP20-SUPPLY-BALANCES"] {
         let counts = &outcome.invariant_counts[id];
         assert!(counts.armed > 0, "{id} never armed: {counts:?}");
     }
     // Zones run no fee AMM or DEX, so their invariants judge nothing.
     let counts = &outcome.invariant_counts;
-    let mut judged = counts.iter().filter(|(id, counts)| {
-        (id.contains("FEE-AMM") || id.contains("DEX")) && counts.evaluated > 0
-    });
-    assert!(judged.next().is_none(), "{counts:?}");
+    for area in [Area::FeeAmm, Area::Dex] {
+        let mut ids = area.checks().into_iter().map(|check| check.id());
+        assert!(
+            ids.all(|id| counts.get(id).is_none_or(|counts| counts.evaluated == 0)),
+            "{area:?}: {counts:?}"
+        );
+    }
 
     for (fork, enabled) in [(TempoHardfork::T14, true), (TempoHardfork::T15, false)] {
         let outcome = execute(fork, l1(enabled), vec![vec![transfer(0, RECIPIENT, 100)]]);
@@ -339,6 +342,15 @@ fn the_c_abi_takes_a_zone_input_and_reports_zone_capabilities() {
     assert_eq!(capabilities.schema_version, TYPED_HARNESS_SCHEMA_VERSION);
     assert_eq!(capabilities.implementation, "tempo-zone");
     assert_eq!(capabilities.supported_hardforks.as_slice(), Zone::HARDFORKS);
+    let listed = |id: &str| capabilities.invariants.iter().any(|info| info.id == id);
+    assert!(Area::Tip20.checks().iter().all(|check| listed(check.id())));
+    for area in [Area::FeeAmm, Area::Dex] {
+        let ids = area.checks().into_iter().map(|check| check.id());
+        assert!(
+            !ids.chain(area.view().map(|(id, _)| id)).any(listed),
+            "{area:?}"
+        );
+    }
     assert_eq!(
         Zone::HARDFORKS.first(),
         Some(&TempoHardfork::T13),

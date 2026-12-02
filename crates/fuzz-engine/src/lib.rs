@@ -24,6 +24,7 @@ pub use engine::{BlockConsensus, Chain, Engine, EvmConfig, Tempo};
 pub use execute::run;
 pub use rejection::Rejection;
 pub use state::genesis_cache;
+pub use tempo_invariants::Area;
 
 #[cfg(test)]
 mod tests;

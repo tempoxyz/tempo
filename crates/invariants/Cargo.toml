@@ -1,6 +1,6 @@
 [package]
 name = "tempo-invariants"
-description = "Tempo protocol invariants over state read through view calls"
+description = "Tempo protocol invariants over state read through view calls and storage writes"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,7 +16,10 @@ alloy-sol-types = { workspace = true, features = ["std"] }
 invariants-core.workspace = true
 tempo-contracts.workspace = true
 tempo-hardfork.workspace = true
+tempo-precompiles.workspace = true
 tempo-primitives.workspace = true
 
 [dev-dependencies]
+tempo-precompiles = { workspace = true, features = ["slot-keys"] }
+tempo-primitives = { workspace = true, features = ["test-utils"] }
 test-case.workspace = true
