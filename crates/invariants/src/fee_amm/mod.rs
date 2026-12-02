@@ -16,7 +16,7 @@ use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::SolEventInterface;
 
 use tempo_precompiles::{
-    tip_fee_manager::{DEFAULT_FEE_TOKEN, TipFeeManager},
+    tip_fee_manager::{DEFAULT_FEE_TOKEN, TipFeeManager, amm::compute_amount_out},
     tip20::TIP20Token,
 };
 use tempo_primitives::is_tip20_prefix;
@@ -39,7 +39,7 @@ pub mod exit;
 
 pub use checks::{
     CHECKS, DISTRIBUTE, FEE_CUSTODY, LP_BALANCE, LP_SUPPLY, POOL_FLOW, POOL_PAIR, POOL_SHAPE,
-    TOKEN_SET, TRANSIENT, VIEW,
+    SETTLE, TOKEN_SET, TRANSIENT, VIEW,
 };
 pub use exit::Exit;
 
@@ -121,6 +121,8 @@ pub struct Flows {
     pub beneficiary: Address,
     /// The token the fee swap credits the beneficiary in, `None` when the state lacks it.
     pub validator_token: Option<Address>,
+    /// The fee the step's transaction settled after it ran, `None` when it cannot tell.
+    pub settled: Option<Settled>,
     /// Whether the step ran a transaction: a system step's logs are dropped, so events are judged
     /// only on a transaction's.
     pub logged: bool,
@@ -325,6 +327,10 @@ impl Flows {
                     .any(|p| manager.pool_id(p.user_token, p.validator_token) == **id)
             })
             .count();
+        let logged = diff.ran.tx().is_some();
+        let settled = validator_token
+            .filter(|_| logged)
+            .and_then(|validator_token| Settled::read(diff, &pools, validator_token));
         let transient = manager.pending_fee_swap_reservation.changed(diff).len()
             + usize::from(manager.two_hop_intermediate.changed(diff).is_some());
         Self {
@@ -336,7 +342,8 @@ impl Flows {
             transient,
             beneficiary,
             validator_token,
-            logged: diff.ran.tx().is_some(),
+            settled,
+            logged,
         }
     }
 
@@ -411,6 +418,84 @@ pub struct PoolFlow {
 impl fmt::Display for PoolFlow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "pool ({}, {})", self.user_token, self.validator_token)
+    }
+}
+
+/// The fee a transaction settled after it ran: what it paid, the fee swaps that turned it into the
+/// validator's token and what they credit the beneficiary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settled {
+    /// The token the fee was paid in and how much, `None` when the transaction paid none.
+    pub paid: Option<(Address, U256)>,
+    /// The pools whose fee swaps took a fee in, with how much.
+    pub swapped: Vec<((Address, Address), U256)>,
+    /// The pools its fee swaps ran through, in order, `None` when no route through `swapped`
+    /// settles `paid`.
+    pub route: Option<Vec<(Address, Address)>>,
+    /// What the route credits the beneficiary's collected fees in its validator token.
+    pub credit: U256,
+}
+
+impl Settled {
+    /// The fee `diff`'s transaction settled into `validator_token` through `pools`. `None` when
+    /// calls were not traced or a pool's fee swap cannot be told.
+    fn read(diff: &Diff, pools: &[PoolFlow], validator_token: Address) -> Option<Self> {
+        let frames = diff.calls.as_ref()?;
+        // Settlement's `Transfer` of what the transaction spent follows every call's logs.
+        let paid = diff
+            .logs
+            .iter()
+            .enumerate()
+            .filter(|(i, log)| {
+                is_tip20_prefix(log.address) && !frames.iter().any(|frame| frame.logs.contains(i))
+            })
+            .filter_map(|(_, log)| Some((log.address, tip20::transfer(&log.data)?)))
+            .filter(|(_, t)| t.to == TIP_FEE_MANAGER_ADDRESS)
+            .last()
+            .map(|(token, t)| (token, t.amount));
+        let swapped = pools
+            .iter()
+            .map(|p| Some(((p.user_token, p.validator_token), checks::fee_in(p)?)))
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .filter(|(_, fee)| !fee.is_zero())
+            .collect::<Vec<_>>();
+        let swap = |pair: (Address, Address)| {
+            swapped
+                .iter()
+                .find(|(p, _)| *p == pair)
+                .map(|&(_, fee)| fee)
+        };
+        let (route, credit) = match paid {
+            None => (Some(vec![]), U256::ZERO),
+            Some((_, spent)) if spent.is_zero() => (Some(vec![]), U256::ZERO),
+            Some((token, spent)) if token == validator_token => (Some(vec![]), spent),
+            Some((token, spent)) => {
+                let out = compute_amount_out(spent).ok()?;
+                if swap((token, validator_token)) == Some(spent) {
+                    (Some(vec![(token, validator_token)]), out)
+                } else {
+                    // Two hops through an intermediate the step keeps only transiently.
+                    let hop = swapped.iter().find_map(|&((user, hop), fee)| {
+                        (user == token && fee == spent && swap((hop, validator_token)) == Some(out))
+                            .then_some(hop)
+                    });
+                    match hop {
+                        Some(hop) => (
+                            Some(vec![(token, hop), (hop, validator_token)]),
+                            compute_amount_out(out).ok()?,
+                        ),
+                        None => (None, U256::ZERO),
+                    }
+                }
+            }
+        };
+        Some(Self {
+            paid,
+            swapped,
+            route,
+            credit,
+        })
     }
 }
 

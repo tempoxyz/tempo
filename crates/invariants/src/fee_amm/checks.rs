@@ -20,6 +20,7 @@ pub const LP_BALANCE: &str = "TEMPO-AMM-LP-BALANCE";
 pub const DISTRIBUTE: &str = "TEMPO-FEE-DISTRIBUTE";
 pub const TOKEN_SET: &str = "TEMPO-FEE-TOKEN-SET";
 pub const TRANSIENT: &str = "TEMPO-FEE-TRANSIENT";
+pub const SETTLE: &str = "TEMPO-FEE-SETTLE";
 
 pub const CHECKS: &[Check<Flows>] = &[
     // A token that leaves it must leave a pool reserve or a validator's collected fees. More can
@@ -145,7 +146,7 @@ pub const CHECKS: &[Check<Flows>] = &[
     check! {
         id: DISTRIBUTE,
         doc: "Distributing a validator's collected fees in a token pays them in full and zeroes them, and nothing else lowers them.",
-        covers: ["TEMPO-FEE3", "TEMPO-AMM31"],
+        covers: ["TEMPO-FEE3"],
         over: |flows: &Flows| flows.fees.iter().filter(|_| flows.logged),
         judge: |f, fee| {
             // The transaction's fee swap credits the beneficiary after any distribution.
@@ -175,6 +176,50 @@ pub const CHECKS: &[Check<Flows>] = &[
         },
     },
     check! {
+        id: SETTLE,
+        doc: "A transaction's fee swaps run only through its route, direct or through one intermediate, and add exactly what they pay out (or the fee itself in the validator's token) to the beneficiary's collected fees, which nothing else raises.",
+        covers: ["TEMPO-AMM31"],
+        judge: |f: &Flows| {
+            let s = f.settled.as_ref()?;
+            let Some(route) = &s.route else {
+                return Some(Verdict::Broken(format!(
+                    "no route of fee swaps {:?} settles {:?}",
+                    s.swapped, s.paid
+                )));
+            };
+            let stray: Vec<_> = s.swapped.iter().filter(|(pair, _)| !route.contains(pair)).collect();
+            if !stray.is_empty() {
+                return Some(Verdict::Broken(format!("fee swaps {stray:?} off the route {route:?}")));
+            }
+            let validator_token = f.validator_token?;
+            let credited = |validator: Address, token: Address| {
+                (validator, token) == (f.beneficiary, validator_token)
+            };
+            let mut wrong = Vec::new();
+            for fee in &f.fees {
+                let expected = if credited(fee.validator, fee.token) { s.credit } else { U256::ZERO };
+                // A distribution zeroes them before the transaction settles.
+                let raised = match (fee.distributed, fee.change) {
+                    (Some(_), Some(c)) => c.after,
+                    (Some((amount, _)), None) => amount,
+                    // Lowered without a distribution, which DISTRIBUTE fails.
+                    (None, Some(c)) => match c.after.checked_sub(c.before) {
+                        Some(raised) => raised,
+                        None => continue,
+                    },
+                    (None, None) => U256::ZERO,
+                };
+                if raised != expected {
+                    wrong.push(format!("{fee} raised by {raised}, expected {expected}"));
+                }
+            }
+            if !s.credit.is_zero() && !f.fees.iter().any(|fee| credited(fee.validator, fee.token)) {
+                wrong.push(format!("fees of {} not credited {}", f.beneficiary, s.credit));
+            }
+            ensure!(wrong.is_empty(), "settling {:?}: {}", s.paid, wrong.join("; "))
+        },
+    },
+    check! {
         id: TOKEN_SET,
         doc: "A user's or validator's fee token changes only through its `UserTokenSet` or `ValidatorTokenSet` event, to the token that event names.",
         covers: ["TEMPO-FEE1", "TEMPO-FEE2"],
@@ -197,11 +242,50 @@ pub const CHECKS: &[Check<Flows>] = &[
 /// up the rest of the user reserve's change, against its state after it. `None` when the state
 /// lacks a value the replay needs or an amount overflows, which no event that ran can.
 fn replay(pool: &PoolFlow) -> Option<Verdict> {
+    let (u, v, s) = match events(pool)? {
+        Ok(left) => left,
+        Err(broken) => return Some(broken),
+    };
+    let (user, validator) = (pool.reserve_user?, pool.reserve_validator?);
+    // A fee swap runs after the transaction, so it settles whatever its events left of the user
+    // reserve's change.
+    let Some(fee_in) = U256::from(user.after).checked_sub(u) else {
+        return Some(Verdict::Broken(format!(
+            "user reserve {} below the {u} its events left",
+            user.after
+        )));
+    };
+    let fee_out = compute_amount_out(fee_in).ok()?;
+    let expected = (v.checked_sub(fee_out), s);
+    ensure_eq!(
+        (
+            Some(U256::from(validator.after)),
+            pool.total_supply.map(|c| c.after)
+        ),
+        expected,
+        "after its events and a fee swap of {fee_in}"
+    )
+}
+
+/// A pool's user and validator reserves and LP supply after its events.
+type Left = (U256, U256, Option<U256>);
+
+/// What `pool`'s fee swap took in: the rest of the user reserve's change after its events. `None`
+/// when the state lacks a value, an amount overflows or its events do not replay.
+pub(super) fn fee_in(pool: &PoolFlow) -> Option<U256> {
+    let (u, ..) = events(pool)?.ok()?;
+    U256::from(pool.reserve_user?.after).checked_sub(u)
+}
+
+/// `pool`'s reserves and LP supply after replaying its events in order from its state before the
+/// step, or the first event that breaks the AMM's rules. `None` when the state lacks a value the
+/// replay needs or an amount overflows.
+fn events(pool: &PoolFlow) -> Option<Result<Left, Verdict>> {
     let (user, validator) = (pool.reserve_user?, pool.reserve_validator?);
     let (mut u, mut v) = (U256::from(user.before), U256::from(validator.before));
     let mut s = pool.total_supply.map(|c| c.before);
     for (i, event) in pool.events.iter().enumerate() {
-        let broken = |what: String| Some(Verdict::Broken(format!("event {i}: {what}")));
+        let broken = |what: String| Some(Err(Verdict::Broken(format!("event {i}: {what}"))));
         match event {
             ITIPFeeAMMEvents::Mint(m) => {
                 let supply = s?;
@@ -270,22 +354,5 @@ fn replay(pool: &PoolFlow) -> Option<Verdict> {
             }
         }
     }
-    // A fee swap runs after the transaction, so it settles whatever its events left of the user
-    // reserve's change.
-    let Some(fee_in) = U256::from(user.after).checked_sub(u) else {
-        return Some(Verdict::Broken(format!(
-            "user reserve {} below the {u} its events left",
-            user.after
-        )));
-    };
-    let fee_out = compute_amount_out(fee_in).ok()?;
-    let expected = (v.checked_sub(fee_out), s);
-    ensure_eq!(
-        (
-            Some(U256::from(validator.after)),
-            pool.total_supply.map(|c| c.after)
-        ),
-        expected,
-        "after its events and a fee swap of {fee_in}"
-    )
+    Some(Ok((u, v, s)))
 }

@@ -1197,6 +1197,7 @@ fn mock_signatures_verify_end_to_end() {
         fee_amm::LP_SUPPLY,
         fee_amm::POOL_FLOW,
         fee_amm::LP_BALANCE,
+        fee_amm::SETTLE,
     ];
     "an LP mint"
 )]
