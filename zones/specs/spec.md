@@ -139,9 +139,9 @@ On Tempo, each zone has a **portal** that locks deposited tokens. All user depos
 
 [TIP-1096: Multi-block Tempo Imports for Zones](https://github.com/tempoxyz/tempo/blob/main/tips/tip-1096.md) allows a zone to catch up after downtime without generating historical state proofs for every missed Tempo block. See [Multi-block Tempo Imports](#multi-block-tempo-imports).
 
-Users transact on the zone privately. Balances, transfers, and transaction history are only visible to the account holder and the sequencer nodes. The zone does not post transaction data, and data availability is entrusted to the sequencer fleet. Sequencers have full visibility into zone activity. Privacy protects against public observers on Tempo, not against sequencers.
+Users transact on the zone privately. Balances, transfers, and transaction history are only visible to the account holder and the sequencer nodes. From T15, an account's balance, account-scoped state, transactions and logs are also visible to the admin of its `ZoneIdentity` org and the org's readers (see [Method Access Control](#method-access-control)). The zone does not post transaction data, and data availability is entrusted to the sequencer fleet. Sequencers have full visibility into zone activity. Privacy protects against public observers on Tempo, not against sequencers.
 
-Zones rely on the following trust assumptions: the verifier must be sound for state transition integrity, the sequencers are trusted for liveness and data availability, and there is no forced inclusion or permissionless exit mechanism.
+Zones rely on the following trust assumptions: the verifier must be sound for state transition integrity, the sequencers are trusted for liveness and data availability, and there is no forced inclusion or permissionless exit mechanism. The verifier does not authenticate a zone's genesis, so the sequencer quorum that settles the first batch is also trusted for fund safety: a quorum that started from a different genesis could credit itself balances and withdraw funds held by the portal (see [Proof Requirements](#proof-requirements)).
 
 When a user wants to exit, they request a withdrawal on the zone. Their tokens are burned on the zone side, and the withdrawal is added to a pending list. At the end of a batch, the sequencer finalizes all pending withdrawals into a hash chain and generates a proof covering the full batch of zone blocks. The sequencer submits this batch and proof to the portal on Tempo, which verifies the proof and queues the withdrawals. The sequencer then processes each withdrawal, releasing tokens from the portal to the recipient.
 
@@ -734,6 +734,8 @@ flowchart LR
 
 A user withdraws by calling `requestWithdrawal(token, to, amount, memo, gasLimit, zoneFallbackRecipient, data, revealTo)` on the `ZoneOutbox`. The user must first approve the outbox to spend `amount + fee` of the token, and `amount` must be non-zero. The token must be enabled, and the `zoneFallbackRecipient` must be non-zero but need not be a Tempo allowed account. For a plain withdrawal (`gasLimit == 0`), closed access mode requires `to` to have the `Account` role; open access mode does not. Enforced gateway mode prevents accounts with the `CallbackGateway` role from receiving plain withdrawals and requires callback targets (`gasLimit > 0`) to have that role. Open gateway mode skips both role checks.
 
+From T15, a sender may call the `requestWithdrawal(..., revealTo, revealOrg)` overload with `revealOrg` set to reveal its `ZoneIdentity` org to the callback receiver. Revealing requires a callback (`gasLimit > 0`) or the request reverts with `OrgRevealRequiresCallback`. While ZoneIdentity is enforced, the outbox records the sender's org as `senderOrg`, emits `WithdrawalSenderOrg` and commits it to the withdrawal queue hash, so it is public on Tempo; the receiver reads it from `ZonePortal.callbackSenderOrg()` during the callback. Every other withdrawal carries `senderOrg = 0`, so a receiver reads 0 for a sender in org 0 and for one that did not reveal its org.
+
 Withdrawal requests are bounded before they enter the pending queue. `gasLimit` must be less than or equal to `MAX_WITHDRAWAL_GAS_LIMIT` or the request reverts with `GasLimitTooHigh`; `data.length` must be less than or equal to `MAX_CALLBACK_DATA_SIZE` (1,024 bytes) or the request reverts with `CallbackDataTooLarge`; and `revealTo`, when non-empty, must be a valid 33-byte compressed secp256k1 public key or the request reverts with `InvalidRevealTo`. The Zone EVM supplies the current transaction hash directly to the native outbox; if it is zero, the request reverts with `InvalidCurrentTxHash`, because the transaction hash is part of the authenticated-withdrawal sender tag.
 
 The sequencer can additionally configure `maxWithdrawalsPerBlock` on the outbox. A value of `0` means unlimited. When nonzero, only that many `requestWithdrawal` calls can be accepted in a single zone block; further requests in the same block revert with `TooManyWithdrawalsThisBlock` before any token transfer or burn. The outbox tracks the last block number counted and resets the per-block counter when `block.number` changes.
@@ -924,7 +926,7 @@ be recreated.
 
 Zone execution differs from standard Tempo execution in three areas. These changes are enforced at the EVM level, not just at the RPC layer, so they apply to all code paths including user transactions, `eth_call` simulations, and prover re-execution.
 
-- **Account-indexed state access control.** Every getter on a zone system contract or precompile that selects privacy-bearing state by account must authorize that account against `msg.sender`. Unless a getter explicitly defines additional legitimate readers, it reverts unless `msg.sender` is the selected account. This includes AccountKeychain key configuration and limits, TIP-20 permit nonces, Nonce Manager lanes, FeeManager preferences and collected fees, FeeAMM liquidity balances, and ZoneInbox refund balances. The `ZoneInbox.refunds` mapping is not publicly readable; its explicit `refunds(token, owner)` getter authorizes only `owner` or the sequencer. `balanceOf(account)` authorizes only the account owner; `allowance(owner, spender)` authorizes the owner or spender. Enforcement applies to nested calls as well as direct calls.
+- **Account-indexed state access control.** Every getter on a zone system contract or precompile that selects privacy-bearing state by account must authorize that account against `msg.sender`. Unless a getter explicitly defines additional legitimate readers, it reverts unless `msg.sender` is the selected account. This includes AccountKeychain key configuration and limits, TIP-20 permit nonces, Nonce Manager lanes, FeeManager preferences and collected fees, FeeAMM liquidity balances, and ZoneInbox refund balances. The `ZoneInbox.refunds` mapping is not publicly readable; its explicit `refunds(token, owner)` getter authorizes only `owner` or the sequencer. `balanceOf(account)` authorizes only the account owner; `allowance(owner, spender)` authorizes the owner or spender. From T15, TIP-20 `balanceOf`, `allowance` and permit nonces, Nonce Manager lanes, AccountKeychain getters and SignatureVerifier keychain views, storage-credit getters, `refunds` and `ReceivePolicyGuard.balanceOf` also authorize a caller that `ZoneIdentity.canRead` allows for the account, or for any party of `allowance` or of the receipt, in the state the call executes against (in the latest state for redacted RPC simulations at an earlier block): the admin of the account's org and the org's readers. An account in no org is readable only by itself. Enforcement applies to nested calls as well as direct calls.
 - **Fixed gas for transfers.** All TIP-20 transfer and approve operations charge a fixed 100,000 gas regardless of storage layout. This eliminates a side channel where variable gas costs reveal whether a recipient has previously received tokens.
 - **Contract creation disabled.** `CREATE` and `CREATE2` revert. The zone runs only predeploys and TIP-20 token precompiles. Arbitrary contract deployment would allow users to circumvent the execution-level privacy controls.
 - **No Permit2 or Multicall3.** Zone genesis omits both. Before executing each T15 block, the zone clears any code still at either address, keeping its balance, nonce, and storage, so zones created before T15 lose them at activation. Permit2's public `allowance` and `nonceBitmap` getters would expose approvals, and Multicall3 lets anyone call a TIP-20 token as Multicall3. Funds held at either address stay there.
@@ -1048,15 +1050,17 @@ The RPC uses a default-deny model. Any method not explicitly listed returns `-32
 
 Fee quotes are caller-independent: `eth_gasPrice` returns the fixed T1 gas price and `eth_maxPriorityFeePerGas` returns `0`.
 
-**Scoped.** Available to any authenticated caller but filtered to the caller's account:
+**Readable accounts.** A caller may read an account's balance, nonce, the transactions it sent and its logs, at any block or `pending`, when it is the account or, from T15, when `ZoneIdentity.canRead` allows it at the latest block. Removing a reader or replacing an org admin therefore also revokes their reads of earlier blocks. Replacing an org admin keeps the org's readers. Data the caller may not read gets the same response as missing data.
 
-- `eth_getBalance`, `eth_getTransactionCount`: return `0x0` for non-self queries (no error, to avoid leaking account existence).
-- `eth_getTransactionByHash`, `eth_getTransactionReceipt`: return `null` if the caller is not the sender.
+**Scoped.** Available to any authenticated caller but filtered to the accounts it may read:
+
+- `eth_getBalance`, `eth_getTransactionCount`: return `0x0` for accounts the caller may not read (no error, to avoid leaking account existence).
+- `eth_getTransactionByHash`, `eth_getTransactionReceipt`: return `null` if the caller may not read the sender. A receipt's logs are filtered as for the sender.
 - `eth_sendRawTransaction`, `eth_sendRawTransactionSync`: reject if the transaction sender does not match the authenticated account.
 - `eth_fillTransaction`: fills but does not sign an unsigned transaction, with the same authenticated `from` enforcement as simulation methods.
-- `eth_call`, `eth_estimateGas`: `from` must equal the authenticated account. Account-indexed reads are then protected by the execution-level access controls described in [Privacy Modifications](#privacy-modifications), including for nested calls. State override sets and block override objects are rejected.
-- `eth_getLogs`, `eth_getFilterLogs`, `eth_getFilterChanges`: filtered to TIP-20 events where the caller is a relevant party (see [Event Filtering](#event-filtering)).
-- `eth_newFilter`, `eth_newBlockFilter`, `eth_uninstallFilter`: allowed, filters are scoped to the authenticated account.
+- `eth_call`, `eth_estimateGas`: `from` must equal the authenticated account. Account-indexed reads are then protected by the execution-level access controls described in [Privacy Modifications](#privacy-modifications), including for nested calls. At a block other than `latest` or `pending`, the call fails with `Unauthorized()` if it makes a read through `ZoneIdentity.canRead` that the latest block denies, like the methods above, even a read that would not revert, such as `canRead` itself. State override sets and block override objects are rejected.
+- `eth_getLogs`, `eth_getFilterLogs`, `eth_getFilterChanges`: filtered to TIP-20 and withdrawal request events where one account the caller may read is a relevant party, or to the `ZoneIdentity` events of one org the caller may read (see [Event Filtering](#event-filtering)).
+- `eth_newFilter`, `eth_newBlockFilter`, `eth_uninstallFilter`: allowed. Only the account that created a filter can poll or uninstall it. A log filter is scoped to one account or org like `eth_getLogs`, and read access is rechecked on every poll.
 
 Methods outside this allowlist are not classified separately as restricted or disabled. Raw state and full block endpoints, mining and mempool methods, and all `debug_*`, `admin_*`, and `txpool_*` methods return `-32601`. Sequencers and operators use the unrestricted RPC on port 8545 instead of receiving elevated access through an authorization token. Requests for full transactions through the otherwise-allowed `eth_getBlockByNumber` and `eth_getBlockByHash` methods return `-32005` and must likewise use the unrestricted endpoint.
 
@@ -1082,19 +1086,22 @@ Sequencers and operators retrieve full block data from the unrestricted RPC on p
 
 ### Event Filtering
 
-All log queries are restricted to TIP-20 events where the authenticated account is a relevant party:
+Every log query names one account in its indexed address topics: the authenticated caller when it names the caller, and otherwise the only address its first, or else its second, indexed topic names. Queries naming no account this way are rejected. Results are restricted to TIP-20 events where that account is a relevant party:
 
 | Event | Relevant if |
 |-------|-------------|
-| `Transfer(from, to, amount)` | `from == caller` OR `to == caller` |
-| `Approval(owner, spender, amount)` | `owner == caller` OR `spender == caller` |
-| `TransferWithMemo(from, to, amount, memo)` | `from == caller` OR `to == caller` |
-| `Mint(to, amount)` | `to == caller` |
-| `Burn(from, amount)` | `from == caller` |
-| `VirtualDepositProcessed(to, originator, depositHash, ...)` (zone inbox) | `to == caller` |
-| `VirtualDepositFailed(to, originator, depositHash, ...)` (zone inbox) | `to == caller` |
+| `Transfer(from, to, amount)` | `from == account` OR `to == account` |
+| `Approval(owner, spender, amount)` | `owner == account` OR `spender == account` |
+| `TransferWithMemo(from, to, amount, memo)` | `from == account` OR `to == account` |
+| `Mint(to, amount)` | `to == account` |
+| `Burn(from, amount)` | `from == account` |
+| `VirtualDepositProcessed(to, originator, depositHash, ...)` (zone inbox) | `to == account` |
+| `VirtualDepositFailed(to, originator, depositHash, ...)` (zone inbox) | `to == account` |
+| `WithdrawalRequested(withdrawalIndex, sender, ...)` (zone outbox) | `sender == account` |
 
-All other events (system events, configuration events) are filtered out. The two TIP-1094 virtual deposit result events count only when the zone inbox emitted them. The `address` filter parameter must be a zone token address, the receive-policy guard, the zone inbox, or omitted. The RPC server injects topic filters to restrict indexed address parameters to the caller, then post-filters results as a final pass.
+All other events (system events, configuration events) are filtered out, except `ZoneIdentity` events in org queries. The two TIP-1094 virtual deposit result events count only when the zone inbox emitted them, and `WithdrawalRequested` only when the zone outbox emitted it. The `address` filter parameter must be a zone token address, the receive-policy guard, the zone inbox, the zone outbox, the address registry, or omitted, or be only `ZoneIdentity` for an org query. The RPC server injects topic filters to restrict indexed address parameters to the account, then post-filters results as a final pass. When the account is not the caller, a caller that may not read it gets no logs, without the logs being queried (see [Method Access Control](#method-access-control)).
+
+From T15, an org query has `ZoneIdentity` as its only address and names one org ID in its first, or else its second, indexed topic. It returns that org's `ZoneIdentity` events: `OrgCreated`, `OrgAdminUpdated`, `L1TargetUpdated`, `L1PolicyUpdated` and `ReaderUpdated` naming the org first, `MemberAdded` and `MemberRemoved` naming it second, and `EdgeUpdated` naming it either way. `MemberRemoved` names the org the account left. Only the org's admin and its readers at the latest block may read them, and others get no logs, without the logs being queried. They then read all of the org's history.
 
 To avoid leaking how much activity occurred in a block, some fields of returned logs are redacted:
 
@@ -1107,7 +1114,7 @@ To avoid leaking how much activity occurred in a block, some fields of returned 
 WebSocket connections follow the same authorization model. The authorization token is provided during the handshake and scopes all subscriptions for that connection.
 
 - `eth_subscribe("newHeads")`: allowed, pushes block headers with the same header redaction as HTTP block responses.
-- `eth_subscribe("logs")`: scoped to the authenticated account using the same event filtering rules.
+- `eth_subscribe("logs")`: scoped to one account or org using the same event filtering rules, with read access rechecked for every new block.
 - `eth_subscribe("newPendingTransactions")`: disabled.
 
 The connection is terminated when the authorization token expires. For keychain-authenticated connections, the server must also terminate the connection within 1 second of importing a block that revokes the keychain key. Likewise, it rechecks the session's signer every second and terminates the connection once the zone's anchor has retired its signing key, or changed the configuration commitment its configurable-account signer signed with.
@@ -1617,6 +1624,8 @@ The proof must validate:
 
 For the first proof, `prevBlockHash == 0`, but the witness begins with zone block 1 on top of the canonical genesis header. Genesis is not included as a batch member.
 
+The proof does not check that this parent header is the zone's canonical genesis. Zone genesis is generated off-chain after the portal is created, anchored to the Tempo block before creation, and the portal records no genesis commitment. The sequencer quorum that signs the first batch is trusted to start it from the published genesis. A quorum that started from another self-consistent genesis could credit itself balances and later withdraw them from funds held by the portal. Only parties holding the zone chain, such as sequencers and RPC followers, can detect this by comparing the genesis hash in the settled block's ancestry with the published genesis; depositors cannot. Such a batch is within the quorum's trust, not a verifier failure.
+
 The block beneficiary is committed by the canonical block header. Leader scheduling is validated by node and follower import rules rather than a prover public input, and the threshold certificate separately authorizes the complete settlement statement.
 
 ## Zone Precompiles
@@ -1627,7 +1636,7 @@ Every enabled TIP-20 token is exposed as a precompile. Encrypted-deposit verific
 
 Each enabled TIP-20 token is deployed as a precompile at the same address as on Tempo. The precompile implements the standard TIP-20 interface with privacy modifications:
 
-- `balanceOf` is restricted to the account owner; `allowance` is restricted to its owner or spender.
+- `balanceOf` is restricted to the account owner; `allowance` is restricted to its owner or spender. From T15, both also admit a caller that `ZoneIdentity.canRead` allows for the account, or for either account of `allowance`.
 - Transfer-family operations (`transfer`, `transferFrom`, `approve`) charge a fixed 100,000 gas.
 - `transfer`, `transferFrom`, `transferWithMemo`, and `transferFromWithMemo` revert with `Unauthorized` unless T15 is active and the zone's `ZonePortal.transfersEnabled` flag, read from finalized Tempo state at the transaction's anchor, is true. The flag defaults to false and is set by the portal admin with `setTransfersEnabled`, which `Capability.AccessPolicy` abdication freezes. Admitted transfers follow the standard TIP-20 rules, including TIP-403 policy checks, with one zone difference:
   - A transfer that the recipient's TIP-1028 receive policy blocks reverts with `PolicyForbids` instead of diverting funds to `ReceivePolicyGuard`, matching deposits. The policy's recovery authority may be an address that cannot act on the zone, such as an L1 contract, and could never claim the receipt. The zone registers no virtual masters, so transfers to TIP-1022 virtual addresses revert with `VirtualAddressUnregistered`.
@@ -2024,7 +2033,8 @@ interface IZonePortal {
         address token, uint128 amount, uint256 keyIndex,
         DepositPayload calldata encrypted, address tempoRefundRecipient, uint128 maxFee
     ) external returns (bytes32 newCurrentDepositQueueHash);
-    /// @dev From T15, includes the congestion premium for the next block.
+    /// @dev From T15, includes the congestion premium for the next block, except inside a
+    ///      withdrawal callback whose premium-exempt deposit is still unused.
     function calculateDepositFee() external view returns (uint128 fee);
     function calculateBouncebackFee() external view returns (uint128 fee);
     function bouncebackGas() external view returns (uint64);

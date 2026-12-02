@@ -37,7 +37,7 @@ jobs:
       feature: ${{ steps.refs.outputs.feature }}
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Resolve refs
         id: refs
@@ -50,7 +50,7 @@ jobs:
   cold:
     needs: refs
     name: state-read-cold
-    uses: ./.github/workflows/bench-e2e-multi-region.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    uses: $/.github/workflows/bench-e2e-multi-region.yml
     permissions:
       actions: read
       contents: read
@@ -85,7 +85,7 @@ jobs:
     needs: [refs, cold]
     if: always() && needs.refs.result == 'success'
     name: state-read-dependent
-    uses: ./.github/workflows/bench-e2e-multi-region.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    uses: $/.github/workflows/bench-e2e-multi-region.yml
     permissions:
       actions: read
       contents: read
@@ -124,7 +124,7 @@ jobs:
       contents: read
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0

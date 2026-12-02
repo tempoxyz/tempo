@@ -1,10 +1,12 @@
 //! Tempo Zone CLI.
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{net::SocketAddr, num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
 
 use alloy_primitives::Address;
 use alloy_provider::{Provider, ProviderBuilder};
+use alloy_rpc_client::RpcClient;
 use alloy_signer_local::PrivateKeySigner;
+use alloy_transport::layers::RetryBackoffLayer;
 use clap::{Arg, ArgAction, Args, CommandFactory, FromArgMatches};
 use eyre::OptionExt as _;
 use reth_chainspec::EthChainSpec as _;
@@ -78,12 +80,23 @@ pub type ZoneNodeCli =
 pub enum ZoneSubcommand {
     /// Initialize a fresh database with TIP20 bloat committed in Zone genesis.
     InitFromBinaryDump(Box<InitZoneFromBinaryDump>),
+    /// Historical execution corpus: capture an archive range once, replay it without a database
+    /// or L1 access.
+    #[cfg(feature = "corpus")]
+    #[command(subcommand)]
+    Corpus(crate::corpus::CorpusCommand),
 }
 
 impl ExtendedCommand for ZoneSubcommand {
     fn execute(self, runner: CliRunner) -> eyre::Result<()> {
         match self {
             Self::InitFromBinaryDump(command) => {
+                let runtime = runner.runtime();
+                runner.run_blocking_until_ctrl_c(command.execute(runtime))?;
+                Ok(())
+            }
+            #[cfg(feature = "corpus")]
+            Self::Corpus(command) => {
                 let runtime = runner.runtime();
                 runner.run_blocking_until_ctrl_c(command.execute(runtime))?;
                 Ok(())
@@ -297,17 +310,49 @@ fn cli_evm_config(chain_spec: Arc<ZoneChainSpec>, l1_rpc_url: Option<url::Url>) 
     };
 
     let portal_address = portal_address(chain_spec.zone_id());
+    let l1_provider = cli_l1_provider(portal_address, l1_rpc_url, None, CLI_L1_REQUEST_TIMEOUT);
+    ZoneEvmConfig::new(chain_spec, l1_provider, portal_address)
+}
+
+/// How long one L1 RPC request of a CLI subcommand may take, response included, before it counts
+/// as a failed attempt.
+pub(crate) const CLI_L1_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Reads the L1 state of the zone behind `portal_address` over `l1_rpc_url`, for CLI
+/// subcommands that execute zone blocks. A read that misses the cache fails after
+/// `max_sync_attempts` RPC attempts, or retries indefinitely with `None`. Each request fails once it
+/// takes longer than `request_timeout`, so an RPC that never answers uses up attempts too.
+pub(crate) fn cli_l1_provider(
+    portal_address: Address,
+    l1_rpc_url: url::Url,
+    max_sync_attempts: Option<NonZeroU32>,
+    request_timeout: Duration,
+) -> L1StateProvider {
     let cache = L1StateCache::default();
-    let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
-        .connect_http(l1_rpc_url)
-        .erased();
-    let runtime_handle = tokio::runtime::Handle::current();
     let config = L1StateProviderConfig {
         portal_address,
+        max_sync_attempts,
         ..Default::default()
     };
-    let l1_provider = L1StateProvider::new_raw(config, cache, provider, runtime_handle);
-    ZoneEvmConfig::new(chain_spec, l1_provider, portal_address)
+    // Backs off between transport retries, as the node's provider does, so each sync attempt
+    // outlasts a brief outage or rate limit.
+    // Fails only where reqwest::Client::new, which alloy's plain http transport calls, panics.
+    let http = reqwest::Client::builder()
+        .timeout(request_timeout)
+        .build()
+        .expect("an HTTP client with a timeout builds");
+    let client = RpcClient::builder()
+        .layer(RetryBackoffLayer::new(
+            config.max_retries,
+            config.initial_backoff_ms,
+            u64::MAX,
+        ))
+        .http_with_client(http, l1_rpc_url);
+    let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
+        .connect_client(client)
+        .erased();
+    let runtime_handle = tokio::runtime::Handle::current();
+    L1StateProvider::new_raw(config, cache, provider, runtime_handle)
 }
 
 /// Load and attach all sequencer resources to the node.
