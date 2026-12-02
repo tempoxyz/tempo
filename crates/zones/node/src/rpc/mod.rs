@@ -76,7 +76,8 @@ use tempo_contracts::precompiles::{
     account_keychain::IAccountKeychain::{self, KeyInfo, getKeyCall},
 };
 use tempo_node::rpc::{
-    TempoForkScheduleApiServer as _, TempoForkScheduleRpc, strip_fee_payer_marker,
+    TempoForkScheduleApiServer as _, TempoForkScheduleRpc, error::TempoEthApiError,
+    strip_fee_payer_marker,
 };
 use tempo_primitives::{
     TempoHeader, TempoPrimitives, TempoTxEnvelope,
@@ -494,7 +495,7 @@ impl<E> NodeZoneDebugApi<E> {
 
 impl<E> ZoneDebugApi for NodeZoneDebugApi<E>
 where
-    E: FullEthApi<Evm = ZoneEvmConfig, Primitives = TempoPrimitives>,
+    E: FullEthApi<Evm = ZoneEvmConfig, Primitives = TempoPrimitives, Error = TempoEthApiError>,
 {
     fn zone_execution_witness(
         &self,
@@ -521,11 +522,7 @@ where
             };
             let block = match pending {
                 Some(block) => Some(block),
-                None => self
-                    .eth_api
-                    .recovered_block(block_id)
-                    .await
-                    .map_err(Into::into)?,
+                None => self.eth_api.recovered_block(block_id).await?,
             }
             .ok_or(EthApiError::HeaderNotFound(block_id))?;
             let block_number = block.header().number();
@@ -565,8 +562,7 @@ where
                         .map_err(EthApiError::from)?;
                     Ok((witness, recorder.take_reads(), initial_tempo))
                 })
-                .await
-                .map_err(Into::into)?;
+                .await?;
 
             let (initial_tempo_header, tempo_state) = collect_tempo_witness(
                 &self.l1_provider,
