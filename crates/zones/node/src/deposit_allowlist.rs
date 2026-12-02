@@ -487,7 +487,7 @@ impl DepositAllowlist {
                 len: next.addresses.len(),
             });
         }
-        persist(&self.inner.path, &next)
+        persist_json(&self.inner.path, &next)
             .map_err(|err| DepositAllowlistError::Persist(format!("{err:#}")))?;
         log_status(status_of(Some(&next)), "Updated deposit allowlist");
         *self.inner.state.write() = Some(next);
@@ -719,20 +719,20 @@ fn read_state(path: &Path) -> eyre::Result<State> {
     Ok(state)
 }
 
-/// Atomically replace `path` with `state`: write a sibling temp file, fsync it, rename it over
-/// `path`, then fsync the directory so the rename survives a crash.
-fn persist(path: &Path, state: &State) -> eyre::Result<()> {
+/// Atomically replace `path` with `value` as JSON: write a sibling temp file, fsync it, rename it
+/// over `path`, then fsync the directory so the rename survives a crash.
+pub(crate) fn persist_json<T: Serialize>(path: &Path, value: &T) -> eyre::Result<()> {
     let dir = path
         .parent()
-        .ok_or_else(|| eyre::eyre!("deposit allowlist {} has no parent", path.display()))?;
+        .ok_or_else(|| eyre::eyre!("{} has no parent", path.display()))?;
     std::fs::create_dir_all(dir).wrap_err_with(|| format!("failed to create {}", dir.display()))?;
     let mut file = tempfile::NamedTempFile::new_in(dir)
         .wrap_err_with(|| format!("failed to create temp file in {}", dir.display()))?;
-    serde_json::to_writer_pretty(&mut file, state)
-        .wrap_err("failed to serialize deposit allowlist")?;
+    serde_json::to_writer_pretty(&mut file, value)
+        .wrap_err_with(|| format!("failed to serialize {}", path.display()))?;
     file.write_all(b"\n")
         .and_then(|()| file.as_file().sync_all())
-        .wrap_err("failed to write deposit allowlist")?;
+        .wrap_err_with(|| format!("failed to write {}", path.display()))?;
     file.persist(path)
         .wrap_err_with(|| format!("failed to replace {}", path.display()))?;
     File::open(dir)
