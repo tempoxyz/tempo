@@ -10,7 +10,7 @@ Before writing, changing, or reviewing Rust, load the `tempo-rust-style` skill (
 - Write `.changelog/` entries only for crates published on crates.io (`publish = true`). Skip test-only, docs-only and internal changes.
 - New crates are unpublished by default (`publish.workspace = true`). Add each new crate to `ignore` in `.changelog/config.toml`.
 - Title: Conventional Commits, `<type>(<scope>): <short description>`. Types: `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `chore`. Scope is optional: a crate or area such as `evm`, `rpc` or `tip-1017`.
-- Description: `Closes #<issue>` if there is one, then 1–3 sentences on what changed and why the diff doesn't show. Link related issues or TIPs, and include benchmark numbers for perf changes. No file lists, "Summary", "Changes" or "Files changed" sections, no restated title, and no filler such as "This PR introduces", "comprehensive", "robust", "enhance" or "leverage".
+- Description: `Closes #<issue>` if there is one, then 1–3 sentences on what changed, and why if the diff doesn't show it. Link related issues or TIPs, and include benchmark numbers for perf changes. No file lists, "Summary", "Changes" or "Files changed" sections, no restated title, and no filler such as "This PR introduces", "comprehensive", "robust", "enhance" or "leverage".
 
 ## TIPs
 
