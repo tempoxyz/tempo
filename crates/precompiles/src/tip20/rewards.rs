@@ -87,7 +87,8 @@ impl TIP20Token {
             return Ok(Address::ZERO);
         }
 
-        let mut info = self.user_reward_info[holder].read()?;
+        let mut info_slot = self.user_reward_info.entry(&holder);
+        let mut info = info_slot.read()?;
 
         let cached_delegate = info.reward_recipient;
 
@@ -111,16 +112,17 @@ impl TIP20Token {
                         .checked_add(reward)
                         .ok_or(TempoPrecompileError::under_overflow())?;
                 } else {
-                    let mut delegate_info = self.user_reward_info[cached_delegate].read()?;
+                    let mut delegate_slot = self.user_reward_info.entry(&cached_delegate);
+                    let mut delegate_info = delegate_slot.read()?;
                     delegate_info.reward_balance = delegate_info
                         .reward_balance
                         .checked_add(reward)
                         .ok_or(TempoPrecompileError::under_overflow())?;
-                    self.user_reward_info[cached_delegate].write(delegate_info)?;
+                    delegate_slot.write(delegate_info)?;
                 }
             }
             info.reward_per_token = global_reward_per_token;
-            self.user_reward_info[holder].write(info)?;
+            info_slot.write(info)?;
         }
 
         Ok(cached_delegate)
@@ -181,9 +183,10 @@ impl TIP20Token {
             )?;
         }
 
-        let mut info = self.user_reward_info[msg_sender].read()?;
+        let mut info_slot = self.user_reward_info.entry(&msg_sender);
+        let mut info = info_slot.read()?;
         info.reward_recipient = call.recipient;
-        self.user_reward_info[msg_sender].write(info)?;
+        info_slot.write(info)?;
 
         // Emit reward recipient set event
         self.emit_event(TIP20Event::reward_recipient_set(msg_sender, call.recipient))?;
@@ -206,7 +209,8 @@ impl TIP20Token {
         // T8+: pay only settled rewards; pending lazy accruals are forfeited.
         let reward_recipient = self.update_rewards(msg_sender)?;
 
-        let mut info = self.user_reward_info[msg_sender].read()?;
+        let mut info_slot = self.user_reward_info.entry(&msg_sender);
+        let mut info = info_slot.read()?;
         let amount = info.reward_balance;
         let contract_address = self.address;
         let contract_balance = self.get_balance(contract_address)?;
@@ -215,7 +219,7 @@ impl TIP20Token {
         info.reward_balance = amount
             .checked_sub(max_amount)
             .ok_or(TempoPrecompileError::under_overflow())?;
-        self.user_reward_info[msg_sender].write(info)?;
+        info_slot.write(info)?;
 
         if max_amount > U256::ZERO {
             let new_contract_balance = contract_balance
@@ -277,6 +281,10 @@ impl TIP20Token {
         to: Address,
         amount: U256,
     ) -> Result<()> {
+        // T8+: rewards are disabled and `update_rewards` is a no-op.
+        if self.storage.spec().is_t8() {
+            return Ok(());
+        }
         let from_delegate = self.update_rewards(from)?;
         let to_delegate = self.update_rewards(to)?;
 
@@ -307,6 +315,10 @@ impl TIP20Token {
 
     /// Handles reward accounting when tokens are minted to an address.
     pub fn handle_rewards_on_mint(&mut self, to: Address, amount: U256) -> Result<()> {
+        // T8+: rewards are disabled and `update_rewards` is a no-op.
+        if self.storage.spec().is_t8() {
+            return Ok(());
+        }
         let to_delegate = self.update_rewards(to)?;
 
         if !to_delegate.is_zero() {
@@ -325,7 +337,7 @@ impl TIP20Token {
 
     /// Retrieves user reward information for a given account.
     pub fn get_user_reward_info(&self, account: Address) -> Result<UserRewardInfo> {
-        self.user_reward_info[account].read()
+        self.user_reward_info.entry(&account).read()
     }
 
     /// Calculates the pending claimable rewards for an account without modifying state.
@@ -337,7 +349,7 @@ impl TIP20Token {
     /// For accounts that have delegated their rewards to another recipient, only the stored
     /// reward balance is returned (new accrual is skipped since it goes to the delegate).
     pub fn get_pending_rewards(&self, account: Address) -> Result<u128> {
-        let info = self.user_reward_info[account].read()?;
+        let info = self.user_reward_info.entry(&account).read()?;
 
         // Start with the stored reward balance
         let mut pending = info.reward_balance;

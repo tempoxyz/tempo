@@ -315,7 +315,7 @@ where
     fn with_loaded_account<R>(
         &mut self,
         address: Address,
-        f: impl FnOnce(&AccountInfo, Bytecode) -> R,
+        f: impl FnOnce(&AccountInfo) -> R,
     ) -> Result<R, TempoPrecompileError> {
         let additional_cost = self.version.gas_params.cold_account_additional_cost();
 
@@ -342,10 +342,8 @@ where
             self.gas_tracker.deduct_gas(additional_cost)?;
         }
 
-        let code = account.load_code()?;
-
         let default = AccountInfo::default();
-        Ok(f(account.get().unwrap_or(&default), code))
+        Ok(f(account.get().unwrap_or(&default)))
     }
 }
 
@@ -478,7 +476,12 @@ where
         address: Address,
         f: &mut dyn FnMut(&AccountInfo),
     ) -> Result<(), TempoPrecompileError> {
-        self.with_loaded_account(address, |info, _| f(info))
+        self.with_loaded_account(address, f)
+    }
+
+    #[inline]
+    fn has_code(&mut self, address: Address) -> Result<bool, TempoPrecompileError> {
+        self.with_loaded_account(address, |info| !info.is_empty_code_hash())
     }
 
     fn with_warm_caller_info(
@@ -788,7 +791,7 @@ where
     #[inline]
     fn config_commitment(&mut self, address: Address) -> Result<B256, TempoPrecompileError> {
         let spec = self.spec;
-        self.with_loaded_account(address, |info, _| account_config_commitment(info, spec))?
+        self.with_loaded_account(address, |info| account_config_commitment(info, spec))?
     }
 
     fn set_config_commitment(
@@ -977,22 +980,14 @@ enum GasTrackerStorage<'a> {
 impl GasTrackerStorage<'_> {
     #[inline]
     fn deduct_gas(&mut self, gas: u64) -> Result<(), TempoPrecompileError> {
-        if self.remaining() < gas {
-            Err(TempoPrecompileError::OutOfGas)
-        } else {
-            self.spend(gas).map_err(|_| TempoPrecompileError::OutOfGas)
-        }
+        self.try_spend(gas)
+            .map_err(|_| TempoPrecompileError::OutOfGas)
     }
 
     #[inline]
     fn deduct_state_gas(&mut self, gas: u64) -> Result<(), TempoPrecompileError> {
-        let spill = gas.saturating_sub(self.reservoir());
-        if self.remaining() < spill {
-            Err(TempoPrecompileError::OutOfGas)
-        } else {
-            self.spend_state(gas)
-                .map_err(|_| TempoPrecompileError::OutOfGas)
-        }
+        self.try_spend_state(gas)
+            .map_err(|_| TempoPrecompileError::OutOfGas)
     }
 }
 

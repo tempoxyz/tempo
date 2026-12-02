@@ -121,6 +121,7 @@ fn derive_struct_impl(input: &DeriveInput, data_struct: &DataStruct) -> syn::Res
 
         // `Storable` implementation: storage I/O with full logic
         impl #impl_generics crate::storage::Storable for #strukt #ty_generics #where_clause {
+            #[inline]
             fn load<S: crate::storage::StorageOps>(
                 storage: &S,
                 base_slot: ::alloy::primitives::U256,
@@ -137,6 +138,7 @@ fn derive_struct_impl(input: &DeriveInput, data_struct: &DataStruct) -> syn::Res
                 })
             }
 
+            #[inline]
             fn store<S: crate::storage::StorageOps>(
                 &self,
                 storage: &mut S,

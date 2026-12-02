@@ -138,6 +138,7 @@ impl StorageActions {
     }
 
     /// Returns true if actions recording is enabled.
+    #[inline]
     pub fn is_enabled(&self) -> bool {
         matches!(self, Self::Enabled(_))
     }
@@ -226,6 +227,7 @@ impl StorageActions {
     }
 
     /// Records an action if recording is enabled and the current scope is recorded.
+    #[inline]
     pub fn record(&self, action: StorageAction) {
         if let Self::Enabled(state) = self {
             let mut state = state.borrow_mut();
@@ -236,6 +238,7 @@ impl StorageActions {
     }
 
     /// Records an action if recording is enabled, even inside an unrecorded scope.
+    #[inline]
     pub fn record_always(&self, action: StorageAction) {
         if let Self::Enabled(state) = self {
             state.borrow_mut().actions.push(action);

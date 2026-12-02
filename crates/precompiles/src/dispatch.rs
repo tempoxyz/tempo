@@ -7,7 +7,7 @@ use crate::{
 use alloy::{
     primitives::{Address, Bytes},
     sol,
-    sol_types::{SolCall, SolError},
+    sol_types::{SolCall, SolError, SolInterface},
 };
 use evm2::precompiles::{PrecompileError, PrecompileHalt, PrecompileResult};
 use tempo_chainspec::hardfork::TempoHardfork;
@@ -153,6 +153,25 @@ pub fn dispatch_call<T>(
     f(call)
 }
 
+/// Decodes calldata as call `C` of interface `I` with the hardfork's decoder configuration.
+///
+/// Like `I::abi_decode_with_config`, rejects calldata shorter than the shortest call of `I`,
+/// which lenient pre-T11 decoding of `C` alone could accept.
+#[doc(hidden)]
+#[inline]
+pub fn decode_interface_call<I: SolInterface, C: SolCall>(
+    calldata: &[u8],
+) -> core::result::Result<C, alloy::sol_types::Error> {
+    if calldata.len() < I::MIN_DATA_LENGTH.saturating_add(4) {
+        return Err(alloy::sol_types::Error::type_check_fail(calldata, I::NAME));
+    }
+    // The `dispatch!` arm already matched the selector, so decode only the arguments.
+    C::abi_decode_raw_with_config(
+        &calldata[4..],
+        abi_decoder_config_for_spec(StorageCtx.spec()),
+    )
+}
+
 #[macro_export]
 macro_rules! dispatch {
     ($calldata:expr, |$call:ident| match $match_call:ident {
@@ -174,36 +193,40 @@ macro_rules! dispatch {
                 );)*
             }
 
+            // Every call of each interface must have an arm, as the enum match used to enforce.
+            $(const _: () = assert!(
+                <$iface::$calls as alloy::sol_types::SolInterface>::COUNT
+                    == [$(stringify!($variant)),*].len(),
+                "dispatch! macro must handle every call of the interface",
+            );)+
+
             if let Some(selector) = $crate::dispatch::selector_from_calldata($calldata) {
-                $($($($(
-                    if selector == <$iface::[<$variant Call>] as alloy::sol_types::SolCall>::SELECTOR
-                        && !$crate::dispatch::$gate(tempo_chainspec::hardfork::TempoHardfork::$hf)
-                    {
-                        return $crate::dispatch::unknown_selector_result($calldata);
-                    }
-                )+)*)*)+
-                $(
-                    if <$iface::$calls as alloy::sol_types::SolInterface>::valid_selector(selector) {
-                        type Calls = $iface::$calls;
-                        return $crate::dispatch::dispatch_call(
-                            $calldata,
-                            |data| {
-                                <Calls as alloy::sol_types::SolInterface>::abi_decode_with_config(
-                                    data,
-                                    $crate::dispatch::abi_decoder_config_for_spec(
-                                        $crate::storage::StorageCtx.spec(),
-                                    ),
-                                )
-                            },
-                            |$call| match $match_call {
-                                $(Calls::$variant($binding) => $body,)*
-                            },
-                        );
-                    }
-                )*
-                return $crate::dispatch::unknown_selector_result($calldata);
+                $($(
+                    const [<$iface:upper _ $variant:upper>]: u32 = u32::from_be_bytes(
+                        <$iface::[<$variant Call>] as alloy::sol_types::SolCall>::SELECTOR,
+                    );
+                )*)+
+                // Decode only the matched call instead of the whole interface enum.
+                match u32::from_be_bytes(selector) {
+                    $($(
+                        [<$iface:upper _ $variant:upper>] => {
+                            $($(
+                                if !$crate::dispatch::$gate(tempo_chainspec::hardfork::TempoHardfork::$hf) {
+                                    return $crate::dispatch::unknown_selector_result($calldata);
+                                }
+                            )+)*
+                            $crate::dispatch::dispatch_call(
+                                $calldata,
+                                $crate::dispatch::decode_interface_call::<$iface::$calls, $iface::[<$variant Call>]>,
+                                |$binding| $body,
+                            )
+                        }
+                    )*)+
+                    _ => $crate::dispatch::unknown_selector_result($calldata),
+                }
+            } else {
+                $crate::dispatch::missing_selector_result()
             }
-            $crate::dispatch::missing_selector_result()
         }}
     };
 }
@@ -432,6 +455,34 @@ mod tests {
         calldata.extend(U256::from(ABI_DECODER_MEMORY_LIMIT as u64).to_be_bytes::<32>());
 
         let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T1);
+        let output = StorageCtx::enter(&mut storage, || {
+            dispatch!(
+                &calldata,
+                |call| match call {
+                    ITestMemoryDispatch::ITestMemoryDispatchCalls {
+                        setValues(_) => Ok(evm2::precompile::PrecompileOutput::new(Bytes::new())),
+                    }
+                }
+            )
+        });
+
+        assert!(crate::test_util::revert_bytes(&output).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_rejects_calldata_shorter_than_interface() -> eyre::Result<()> {
+        // The offset points back at itself, so lenient decoding reads an empty array.
+        let mut calldata = ITestMemoryDispatch::setValuesCall::SELECTOR.to_vec();
+        calldata.extend([0u8; 32]);
+        let config = abi_decoder_config_for_spec(TempoHardfork::T10);
+        assert!(
+            ITestMemoryDispatch::setValuesCall::abi_decode_with_config(&calldata, config)?
+                .values
+                .is_empty()
+        );
+
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T10);
         let output = StorageCtx::enter(&mut storage, || {
             dispatch!(
                 &calldata,

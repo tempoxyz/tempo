@@ -276,16 +276,18 @@ impl TIP403Registry {
         &self,
         token: Address,
     ) -> Result<Option<u64>> {
-        let binding = self.token_transfer_policies[token].read()?;
+        let binding = self.token_transfer_policies.entry(&token).read()?;
         Ok(binding.is_set.then_some(binding.policy_id))
     }
 
     /// Writes the active registry binding for a TIP-20 token, without checking the token or policy.
     pub fn set_token_transfer_policy(&mut self, token: Address, policy_id: u64) -> Result<()> {
-        self.token_transfer_policies[token].write(TokenTransferPolicy {
-            policy_id,
-            is_set: true,
-        })
+        self.token_transfer_policies
+            .entry(&token)
+            .write(TokenTransferPolicy {
+                policy_id,
+                is_set: true,
+            })
     }
 
     /// Migrates valid, unregistered TIP-20 tokens to registry-owned transfer policy bindings.
@@ -365,7 +367,8 @@ impl TIP403Registry {
         &self,
         call: ITIP403Registry::compoundPolicyDataCall,
     ) -> Result<ITIP403Registry::compoundPolicyDataReturn> {
-        let data = self.get_policy_data(call.policyId)?;
+        let record = self.policy_records.entry(&call.policyId);
+        let data = self.get_policy_data_from(&record, call.policyId)?;
 
         // Only compound policies have compound data
         if !data.is_compound() {
@@ -380,7 +383,7 @@ impl TIP403Registry {
             return Err(err.into());
         }
 
-        let compound = self.policy_records[call.policyId].compound.read()?;
+        let compound = record.compound.read()?;
         Ok(ITIP403Registry::compoundPolicyDataReturn {
             senderPolicyId: compound.sender_policy_id,
             recipientPolicyId: compound.recipient_policy_id,
@@ -390,14 +393,15 @@ impl TIP403Registry {
 
     /// Returns `account`'s receive-policy configuration.
     pub fn receive_policy(&self, account: Address) -> Result<ITIP403Registry::receivePolicyReturn> {
-        let config = self.receive_policies[account].config.read()?;
+        let rp = self.receive_policies.entry(&account);
+        let config = rp.config.read()?;
         Ok(ITIP403Registry::receivePolicyReturn {
             hasReceivePolicy: config.has_receive_policy,
             senderPolicyId: config.sender_policy_id,
             senderPolicyType: config.sender_policy_type()?,
             tokenFilterId: config.token_filter_id,
             tokenFilterType: config.token_filter_type()?,
-            recoveryAuthority: self.receive_policy_recovery(account, config.recovery_mode)?,
+            recoveryAuthority: self.receive_policy_recovery(&rp, account, config.recovery_mode)?,
         })
     }
 
@@ -422,14 +426,16 @@ impl TIP403Registry {
         sender: Address,
         receiver: Address,
     ) -> Result<Option<(ITIP403Registry::BlockedReason, Address)>> {
-        let config = self.receive_policies[receiver].config.read()?;
+        let rp = self.receive_policies.entry(&receiver);
+        let config = rp.config.read()?;
         if !config.has_receive_policy {
             return Ok(None);
         }
 
         let token_filter_data = config.token_filter_data();
         if !self.is_authorized_simple(config.token_filter_id, token, Some(token_filter_data))? {
-            let recovery_address = self.receive_policy_recovery(receiver, config.recovery_mode)?;
+            let recovery_address =
+                self.receive_policy_recovery(&rp, receiver, config.recovery_mode)?;
             return Ok(Some((
                 ITIP403Registry::BlockedReason::TOKEN_FILTER,
                 recovery_address,
@@ -438,7 +444,8 @@ impl TIP403Registry {
 
         let sender_policy_data = config.sender_policy_data();
         if !self.is_authorized_simple(config.sender_policy_id, sender, Some(sender_policy_data))? {
-            let recovery_address = self.receive_policy_recovery(receiver, config.recovery_mode)?;
+            let recovery_address =
+                self.receive_policy_recovery(&rp, receiver, config.recovery_mode)?;
             return Ok(Some((
                 ITIP403Registry::BlockedReason::RECEIVE_POLICY,
                 recovery_address,
@@ -450,11 +457,16 @@ impl TIP403Registry {
 
     /// Returns the recovery authority encoded by `mode` for `account`.
     /// Originator and receiver modes return sentinel addresses; third-party mode reads storage.
-    fn receive_policy_recovery(&self, account: Address, mode: RecoveryMode) -> Result<Address> {
+    fn receive_policy_recovery(
+        &self,
+        rp: &ReceivePolicyHandler,
+        account: Address,
+        mode: RecoveryMode,
+    ) -> Result<Address> {
         match mode {
             RecoveryMode::Originator => Ok(RECOVERY_ORIGINATOR),
             RecoveryMode::Receiver => Ok(account),
-            RecoveryMode::ThirdParty => self.receive_policies[account].recovery_address.read(),
+            RecoveryMode::ThirdParty => rp.recovery_address.read(),
         }
     }
 
@@ -480,10 +492,13 @@ impl TIP403Registry {
         )?;
 
         // Store policy data
-        self.policy_records[new_policy_id].base.write(PolicyData {
-            policy_type,
-            admin: call.admin,
-        })?;
+        self.policy_records
+            .entry(&new_policy_id)
+            .base
+            .write(PolicyData {
+                policy_type,
+                admin: call.admin,
+            })?;
 
         self.emit_event(TIP403RegistryEvent::policy_created(
             new_policy_id,
@@ -528,10 +543,9 @@ impl TIP403Registry {
             token_filter_type,
             recovery_mode,
         };
-        self.receive_policies[msg_sender].config.write(config)?;
-        self.receive_policies[msg_sender]
-            .recovery_address
-            .write(recovery_write)?;
+        let mut rp = self.receive_policies.entry(&msg_sender);
+        rp.config.write(config)?;
+        rp.recovery_address.write(recovery_write)?;
 
         self.emit_event(TIP403RegistryEvent::ReceivePolicyUpdated(
             ITIP403Registry::ReceivePolicyUpdated {
@@ -763,17 +777,19 @@ impl TIP403Registry {
         )?;
 
         // Store policy record with COMPOUND type and compound data
-        self.policy_records[new_policy_id].write(PolicyRecord {
-            base: PolicyData {
-                policy_type: PolicyType::COMPOUND as u8,
-                admin: Address::ZERO,
-            },
-            compound: CompoundPolicyData {
-                sender_policy_id: call.senderPolicyId,
-                recipient_policy_id: call.recipientPolicyId,
-                mint_recipient_policy_id: call.mintRecipientPolicyId,
-            },
-        })?;
+        self.policy_records
+            .entry(&new_policy_id)
+            .write(PolicyRecord {
+                base: PolicyData {
+                    policy_type: PolicyType::COMPOUND as u8,
+                    admin: Address::ZERO,
+                },
+                compound: CompoundPolicyData {
+                    sender_policy_id: call.senderPolicyId,
+                    recipient_policy_id: call.recipientPolicyId,
+                    mint_recipient_policy_id: call.mintRecipientPolicyId,
+                },
+            })?;
 
         // Emit event
         self.emit_event(TIP403RegistryEvent::compound_policy_created(
@@ -799,6 +815,39 @@ impl TIP403Registry {
     /// - `InvalidPolicyType` — stored type cannot be decoded
     /// - `IncompatiblePolicyType` — a compound policy was passed where a simple one is required
     pub fn is_authorized_as(&self, policy_id: u64, user: Address, role: AuthRole) -> Result<bool> {
+        self.is_authorized_with(&mut PolicyHandlers::default(), policy_id, user, role)
+    }
+
+    /// Checks `from` as the sender and `to` as the recipient of a transfer under `policy_id`,
+    /// deriving the policy's storage handlers once for both checks.
+    pub(crate) fn is_transfer_authorized(
+        &self,
+        policy_id: u64,
+        from: Address,
+        to: Address,
+    ) -> Result<bool> {
+        let mut handlers = PolicyHandlers::default();
+
+        // (spec: +T2) short-circuit and skip recipient check if sender fails
+        let sender_auth =
+            self.is_authorized_with(&mut handlers, policy_id, from, AuthRole::sender())?;
+        if self.storage.spec().is_t2() && !sender_auth {
+            return Ok(false);
+        }
+        let recipient_auth =
+            self.is_authorized_with(&mut handlers, policy_id, to, AuthRole::recipient())?;
+        Ok(sender_auth && recipient_auth)
+    }
+
+    /// [`Self::is_authorized_as`], deriving `policy_id`'s storage handlers into `handlers` on
+    /// first use.
+    fn is_authorized_with(
+        &self,
+        handlers: &mut PolicyHandlers,
+        policy_id: u64,
+        user: Address,
+        role: AuthRole,
+    ) -> Result<bool> {
         let hardfork = self.storage.spec();
 
         // (spec: +T6) some protocol addresses can't be policed and are always authorized.
@@ -813,10 +862,13 @@ impl TIP403Registry {
             return Ok(auth);
         }
 
-        let data = self.get_policy_data(policy_id)?;
+        let record = handlers
+            .record
+            .get_or_insert_with(|| self.policy_records.entry(&policy_id));
+        let data = self.get_policy_data_from(record, policy_id)?;
 
         if data.is_compound() {
-            let compound = self.policy_records[policy_id].compound.read()?;
+            let compound = record.compound.read()?;
             return match role {
                 AuthRole::Sender => {
                     self.is_authorized_simple(compound.sender_policy_id, user, None)
@@ -841,7 +893,10 @@ impl TIP403Registry {
             };
         }
 
-        self.is_authorized_simple_inner(policy_id, user, &data)
+        let set = handlers
+            .set
+            .get_or_insert_with(|| self.policy_set.entry(&policy_id));
+        self.is_authorized_simple_with_set(set, user, &data)
     }
 
     /// Returns authorization result for built-in policies ([`REJECT_ALL_POLICY_ID`] / [`ALLOW_ALL_POLICY_ID`]).
@@ -881,10 +936,21 @@ impl TIP403Registry {
         user: Address,
         data: &PolicyData,
     ) -> Result<bool> {
+        let set = self.policy_set.entry(&policy_id);
+        self.is_authorized_simple_with_set(&set, user, data)
+    }
+
+    /// [`Self::is_authorized_simple_inner`] with `policy_id`'s member set already derived.
+    fn is_authorized_simple_with_set(
+        &self,
+        set: &Mapping<Address, bool>,
+        user: Address,
+        data: &PolicyData,
+    ) -> Result<bool> {
         // NOTE: read `policy_set` BEFORE checking policy type to match original gas consumption.
         // Pre-T1: the old code read policy_set first, then failed on invalid policy types.
         // This order must be preserved for block re-execution compatibility.
-        let is_in_set = self.policy_set[policy_id][user].read()?;
+        let is_in_set = set.entry(&user).read()?;
 
         match data.policy_type()? {
             PolicyType::WHITELIST => Ok(is_in_set),
@@ -936,7 +1002,17 @@ impl TIP403Registry {
     /// Returns policy data for the given policy ID.
     /// Errors with `PolicyNotFound` for invalid policy ids.
     fn get_policy_data(&self, policy_id: u64) -> Result<PolicyData> {
-        let data = self.policy_records[policy_id].base.read()?;
+        let record = self.policy_records.entry(&policy_id);
+        self.get_policy_data_from(&record, policy_id)
+    }
+
+    /// [`Self::get_policy_data`] with `policy_id`'s record handler already derived.
+    fn get_policy_data_from(
+        &self,
+        record: &PolicyRecordHandler,
+        policy_id: u64,
+    ) -> Result<PolicyData> {
+        let data = record.base.read()?;
 
         // Verify that the policy id exists (spec: +T2).
         // Skip the counter read (extra SLOAD) when policy data is non-default.
@@ -955,12 +1031,23 @@ impl TIP403Registry {
     /// IMPORTANT: callers must not change `policy_type` for an existing policy. TIP-1028 receive
     /// policies cache `policy_type` and rely on it being immutable after creation.
     fn set_policy_data(&mut self, policy_id: u64, data: PolicyData) -> Result<()> {
-        self.policy_records[policy_id].base.write(data)
+        self.policy_records.entry(&policy_id).base.write(data)
     }
 
     fn set_policy_set(&mut self, policy_id: u64, account: Address, value: bool) -> Result<()> {
-        self.policy_set[policy_id][account].write(value)
+        self.policy_set
+            .entry(&policy_id)
+            .entry(&account)
+            .write(value)
     }
+}
+
+/// A policy's storage handlers, derived on first use so a transfer's sender and recipient checks
+/// hash the policy's mapping slots once.
+#[derive(Default)]
+struct PolicyHandlers {
+    record: Option<PolicyRecordHandler>,
+    set: Option<Mapping<Address, bool>>,
 }
 
 impl AuthRole {

@@ -105,6 +105,22 @@ impl<K, V: StorableType> Mapping<K, V> {
             V::handle(key.mapping_slot(base_slot), LayoutCtx::FULL, address)
         })
     }
+
+    /// Returns an owned `Handler` for the given key without inserting into the cache.
+    ///
+    /// Prefer this over indexing (`mapping[key]`) when a key is accessed once or the returned
+    /// handler can be kept in a local variable, avoiding heap allocations in `HandlerCache`.
+    #[inline]
+    pub fn entry(&self, key: &K) -> V::Handler
+    where
+        K: StorageKey,
+    {
+        V::handle(
+            key.mapping_slot(self.base_slot),
+            LayoutCtx::FULL,
+            self.address,
+        )
+    }
 }
 
 impl<K, V: StorableType> Default for Mapping<K, V> {

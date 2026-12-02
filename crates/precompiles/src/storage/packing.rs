@@ -29,10 +29,12 @@ use crate::{
 pub struct PackedSlot(pub U256);
 
 impl StorageOps for PackedSlot {
+    #[inline]
     fn load(&self, _slot: U256) -> Result<U256> {
         Ok(self.0)
     }
 
+    #[inline]
     fn store(&mut self, _slot: U256, value: U256) -> Result<()> {
         self.0 = value;
         Ok(())
@@ -95,20 +97,14 @@ pub fn extract_from_word<T: FromWord + StorableType>(
 
     // Validate that the value doesn't span slot boundaries
     if offset + bytes > 32 {
-        return Err(crate::error::TempoPrecompileError::Fatal(format!(
-            "Value of {} bytes at offset {} would span slot boundary (max offset: {})",
-            bytes,
-            offset,
-            32 - bytes
-        )));
+        return Err(slot_boundary_error(bytes, offset));
     }
 
-    // Calculate how many bits to shift right to align the value
-    let shift_bits = offset * 8;
-    let mask = create_element_mask(bytes);
-
-    // Extract and right-align the value
-    T::from_word((slot_value >> shift_bits) & mask)
+    // Copy the value's little-endian bytes to the bottom of a zeroed word, which right-aligns and
+    // masks it without wide shifts.
+    let mut word = [0u8; 32];
+    word[..bytes].copy_from_slice(&slot_value.to_le_bytes::<32>()[offset..offset + bytes]);
+    T::from_word(U256::from_le_bytes(word))
 }
 
 /// Insert a packed value into a storage slot at a given byte offset.
@@ -126,12 +122,7 @@ pub fn insert_into_word<T: FromWord + StorableType>(
 
     // Validate that the value doesn't span slot boundaries
     if offset + bytes > 32 {
-        return Err(crate::error::TempoPrecompileError::Fatal(format!(
-            "Value of {} bytes at offset {} would span slot boundary (max offset: {})",
-            bytes,
-            offset,
-            32 - bytes
-        )));
+        return Err(slot_boundary_error(bytes, offset));
     }
 
     // Encode field to its canonical right-aligned U256 representation
@@ -158,12 +149,7 @@ pub fn insert_into_word<T: FromWord + StorableType>(
 pub fn delete_from_word(current: U256, offset: usize, bytes: usize) -> Result<U256> {
     // Validate that the value doesn't span slot boundaries
     if offset + bytes > 32 {
-        return Err(crate::error::TempoPrecompileError::Fatal(format!(
-            "Value of {} bytes at offset {} would span slot boundary (max offset: {})",
-            bytes,
-            offset,
-            32 - bytes
-        )));
+        return Err(slot_boundary_error(bytes, offset));
     }
 
     Ok(current & !create_packed_element_mask(offset, bytes))
@@ -255,6 +241,19 @@ pub fn gen_word_from(values: &[&str]) -> U256 {
     slot_bytes[start_idx..].copy_from_slice(&bytes);
 
     U256::from_be_bytes(slot_bytes)
+}
+
+/// Builds the error for a packed value that would cross a slot boundary, kept out of line so the
+/// hot packing paths stay small.
+#[cold]
+#[inline(never)]
+fn slot_boundary_error(bytes: usize, offset: usize) -> crate::error::TempoPrecompileError {
+    crate::error::TempoPrecompileError::Fatal(format!(
+        "Value of {} bytes at offset {} would span slot boundary (max offset: {})",
+        bytes,
+        offset,
+        32 - bytes
+    ))
 }
 
 #[cfg(test)]
