@@ -5,7 +5,7 @@ use alloy_primitives::{
     Address, U256,
     map::{AddressMap, FbBuildHasher, HashMap, U256Map},
 };
-use parking_lot::{RwLock, RwLockWriteGuard};
+use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use reth_chainspec::EthChainSpec;
 use reth_primitives_traits::SealedHeader;
 use reth_provider::{
@@ -97,6 +97,37 @@ impl AmmLiquidityCache {
             let out1 = calc_swap(fee)?;
             let out2 = hardfork.is_t5().then(|| calc_swap(out1)).transpose()?;
 
+            // Answer from the user token's route summary (one lookup) when it decides the check;
+            // otherwise fall through to the per-validator walk, which collects the missing pools.
+            let mut summaries = inner.route_summaries.lock();
+            let answer = match summaries.get(&user_token) {
+                Some(summary) => summary.answer(out1, out2),
+                None => {
+                    // A deep direct pool into the first validator token answers without
+                    // building the summary.
+                    if let Some(&validator_token) = inner.unique_tokens.first()
+                        && inner
+                            .pool_cache
+                            .get(&(user_token, validator_token))
+                            .is_some_and(|&r| r >= out1)
+                    {
+                        return Ok(true);
+                    }
+                    let summary = inner.route_summary(user_token, out2.is_some());
+                    let answer = summary.answer(out1, out2);
+                    // A summary that defers is not kept: the slow path below warms the cache,
+                    // which clears every summary.
+                    if answer.is_some() {
+                        summaries.insert(user_token, summary);
+                    }
+                    answer
+                }
+            };
+            drop(summaries);
+            if let Some(answer) = answer {
+                return Ok(answer);
+            }
+
             // The user token's quote token and the first two-hop leg `(user_token, hop)` are the
             // same for every validator token: look them up once, when first needed.
             let mut first_leg: Option<Option<(Address, Option<U256>)>> = None;
@@ -128,7 +159,13 @@ impl AmmLiquidityCache {
                                     return Ok(true);
                                 }
                                 (Some(_), Some(_)) => {} // Both cached and not enough liquidity.
-                                _ => defer = true,       // A leg's reserve is missing.
+                                // A cached leg without enough liquidity rules out the route,
+                                // whatever the other leg holds. The planner stops at a short
+                                // first leg without reading the second, so the second leg is
+                                // often never cached.
+                                (Some(r1), None) if r1 < out1 => {}
+                                (None, Some(r2)) if r2 < out2 => {}
+                                _ => defer = true, // A leg's reserve is missing.
                             }
                         }
                     } else {
@@ -172,6 +209,7 @@ impl AmmLiquidityCache {
                             // newer state was applied since the lookup started, and never
                             // overwrite cached entries, which `on_new_state` keeps current.
                             if inner.generation == generation {
+                                inner.route_summaries.get_mut().clear();
                                 for &((pair, reserve), slot) in &pools[..n_pools] {
                                     inner.pool_cache.entry(pair).or_insert(U256::from(reserve));
                                     inner.slot_to_pool.insert(slot, pair);
@@ -235,6 +273,8 @@ impl AmmLiquidityCache {
     pub fn on_new_state(&self, execution_outcome: &ExecutionOutcome<TempoReceipt>) {
         let mut inner = self.inner.write();
         inner.generation += 1;
+        // Every summary may depend on a pool or quote token written here.
+        inner.route_summaries.get_mut().clear();
 
         // Process FeeManager slot changes: update pool reserves and validator preferences.
         if let Some(storage) = execution_outcome
@@ -355,10 +395,16 @@ impl AmmLiquidityCache {
                 inner.last_seen_validators.pop_front();
             }
             dedup_into(&inner.last_seen_validators, &mut inner.unique_validators);
+
+            // Summaries depend on `unique_tokens`: drop them with every window update, so an
+            // early return below cannot leave summaries of an older token set.
+            inner.route_summaries.get_mut().clear();
         }
 
-        // Refresh the cached active hardfork from the latest seen header.
+        // Refresh the cached active hardfork from the latest seen header. Route summaries depend on
+        // the hardfork too.
         guard.hardfork = hardfork;
+        guard.route_summaries.get_mut().clear();
 
         Ok(())
     }
@@ -417,6 +463,119 @@ struct AmmLiquidityCacheInner {
     /// Bumped whenever canonical state is applied or the cache is cleared, so a slow-path lookup
     /// can tell that the state it read may be older than the cache.
     generation: u64,
+
+    /// Per user token, a [`RouteSummary`] of the cached pools over `unique_tokens`. Derived only
+    /// from the fields above: cleared whenever `pool_cache`, `quote_token_cache`,
+    /// `unique_tokens` or `hardfork` change. Filled under the read lock, hence the mutex.
+    route_summaries: Mutex<AddressMap<RouteSummary>>,
+}
+
+/// What the cached pools say about every route from one user token into the recent validator
+/// tokens, reduced so that any fee is answered with a few comparisons.
+#[derive(Debug, Clone, Copy, Default)]
+struct RouteSummary {
+    /// Largest cached direct `(user_token, validator_token)` reserve.
+    direct_max: Option<U256>,
+    /// Some validator token has no cached direct pool.
+    direct_missing: bool,
+    /// The two-hop fallback through `userToken.quoteToken()` (T5+).
+    two_hop: TwoHopSummary,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum TwoHopSummary {
+    /// Pre-T5, a zero quote token, or no validator token other than the quote token.
+    #[default]
+    None,
+    /// The quote token is not cached yet.
+    QuoteMissing,
+    /// First leg `(user_token, hop)` reserve, the largest cached second leg `(hop, validator)`
+    /// reserve, and whether some second leg is not cached.
+    Hop {
+        leg1: Option<U256>,
+        leg2_max: Option<U256>,
+        leg2_missing: bool,
+    },
+}
+
+impl RouteSummary {
+    /// The answer of the per-validator walk in [`AmmLiquidityCache::has_enough_liquidity`]
+    /// when it needs no pool outside the cache, `None` when some validator token would defer
+    /// to the slow path.
+    fn answer(&self, out1: U256, out2: Option<U256>) -> Option<bool> {
+        if self.direct_max.is_some_and(|r| r >= out1) {
+            return Some(true);
+        }
+        let mut defer = self.direct_missing;
+        if let Some(out2) = out2 {
+            match self.two_hop {
+                TwoHopSummary::None => {}
+                TwoHopSummary::QuoteMissing => defer = true,
+                TwoHopSummary::Hop {
+                    leg1: Some(r1),
+                    leg2_max,
+                    leg2_missing,
+                } => {
+                    if r1 >= out1 {
+                        if leg2_max.is_some_and(|r2| r2 >= out2) {
+                            return Some(true);
+                        }
+                        defer |= leg2_missing;
+                    }
+                }
+                TwoHopSummary::Hop {
+                    leg1: None,
+                    leg2_max,
+                    leg2_missing,
+                } => {
+                    defer |= leg2_missing || leg2_max.is_some_and(|r2| r2 >= out2);
+                }
+            }
+        }
+        (!defer).then_some(false)
+    }
+}
+
+impl AmmLiquidityCacheInner {
+    /// Summarizes the cached pools of every route from `user_token` into `unique_tokens`.
+    fn route_summary(&self, user_token: Address, two_hop: bool) -> RouteSummary {
+        let mut summary = RouteSummary::default();
+        for validator_token in &self.unique_tokens {
+            match self.pool_cache.get(&(user_token, *validator_token)) {
+                Some(&r) => summary.direct_max = summary.direct_max.max(Some(r)),
+                None => summary.direct_missing = true,
+            }
+        }
+        if !two_hop || self.unique_tokens.is_empty() {
+            return summary;
+        }
+        let Some(&hop) = self.quote_token_cache.get(&user_token) else {
+            summary.two_hop = TwoHopSummary::QuoteMissing;
+            return summary;
+        };
+        if hop.is_zero() {
+            return summary;
+        }
+        let (mut leg2_max, mut leg2_missing, mut any) = (None, false, false);
+        for validator_token in &self.unique_tokens {
+            if *validator_token == hop {
+                continue;
+            }
+            any = true;
+            match self.pool_cache.get(&(hop, *validator_token)) {
+                Some(&r) => leg2_max = leg2_max.max(Some(r)),
+                None => leg2_missing = true,
+            }
+        }
+        if any {
+            summary.two_hop = TwoHopSummary::Hop {
+                leg1: self.pool_cache.get(&(user_token, hop)).copied(),
+                leg2_max,
+                leg2_missing,
+            };
+        }
+        summary
+    }
 }
 
 impl AmmLiquidityCache {
@@ -452,6 +611,9 @@ impl AmmLiquidityCache {
                 inner.unique_tokens.push(token);
                 updated = true;
             }
+        }
+        if updated {
+            inner.route_summaries.get_mut().clear();
         }
         updated
     }
@@ -658,6 +820,117 @@ mod tests {
         assert!(
             result.unwrap(),
             "two-hop primitives cached should resolve from hot path",
+        );
+    }
+
+    #[test]
+    fn test_has_enough_liquidity_two_hop_short_first_leg_cached() {
+        let user = Address::repeat_byte(0x11);
+        let hop = Address::repeat_byte(0x22);
+        let validator = Address::repeat_byte(0x33);
+
+        // The direct pool and the first leg are cached without enough liquidity; the second leg
+        // was never read (the planner stops at a short first leg).
+        let cache = AmmLiquidityCache {
+            inner: Arc::new(RwLock::new(AmmLiquidityCacheInner {
+                hardfork: TempoHardfork::T5,
+                unique_tokens: vec![validator],
+                pool_cache: {
+                    let mut m = HashMap::default();
+                    m.insert((user, validator), U256::from(10));
+                    m.insert((user, hop), U256::from(10));
+                    m
+                },
+                quote_token_cache: {
+                    let mut m = AddressMap::default();
+                    m.insert(user, hop);
+                    m
+                },
+                ..Default::default()
+            })),
+        };
+
+        // `user` has no TIP-20 prefix, so reaching the slow path would return an error.
+        let provider = create_mock_provider();
+        let state = provider.latest().unwrap();
+
+        let result = cache.has_enough_liquidity(user, U256::from(1_000), &state);
+        assert!(
+            !result.unwrap(),
+            "a cached short first leg should rule out the two-hop route without the slow path",
+        );
+    }
+
+    #[test]
+    fn test_route_summary_cleared_on_new_state() {
+        let user_token = Address::repeat_byte(0x22);
+        let uncached_validator_token = Address::repeat_byte(0x44);
+        let validator_token = Address::repeat_byte(0x33);
+        let pool_slot = U256::from(7);
+
+        // The first validator token has no cached pool, so the first check builds and keeps a
+        // route summary from the deep pool into the second one.
+        let cache = AmmLiquidityCache {
+            inner: Arc::new(RwLock::new(AmmLiquidityCacheInner {
+                hardfork: TempoHardfork::T4,
+                unique_tokens: vec![uncached_validator_token, validator_token],
+                pool_cache: {
+                    let mut m = PairMap::default();
+                    m.insert((user_token, validator_token), U256::from(1_000_000));
+                    m
+                },
+                slot_to_pool: {
+                    let mut m = U256Map::default();
+                    m.insert(pool_slot, (user_token, validator_token));
+                    m
+                },
+                ..Default::default()
+            })),
+        };
+        let provider = create_mock_provider();
+        let state = provider.latest().unwrap();
+        assert!(
+            cache
+                .has_enough_liquidity(user_token, U256::from(1_000), &state)
+                .unwrap()
+        );
+
+        assert!(
+            cache
+                .inner
+                .read()
+                .route_summaries
+                .lock()
+                .contains_key(&user_token)
+        );
+
+        // The pool drains to 10 validator tokens: the summary built by the first check must not
+        // answer the next one (the slow path finds no pool into the first token either).
+        let drained = Pool {
+            reserve_user_token: 0,
+            reserve_validator_token: 10,
+        }
+        .encode_to_slot()
+        .unwrap();
+        let mut storage = HashMap::default();
+        storage.insert(pool_slot, StorageSlot::new_changed(U256::ZERO, drained));
+        let mut accounts = AddressMap::default();
+        accounts.insert(
+            TIP_FEE_MANAGER_ADDRESS,
+            BundleAccount::new(None, None, storage, AccountStatus::Changed),
+        );
+        cache.on_new_state(&ExecutionOutcome {
+            bundle: BundleState {
+                state: accounts,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        assert!(
+            !cache
+                .has_enough_liquidity(user_token, U256::from(1_000), &state)
+                .unwrap()
         );
     }
 
