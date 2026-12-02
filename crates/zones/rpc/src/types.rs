@@ -251,21 +251,36 @@ pub struct ZoneInfoResponse {
     pub tempo_block_number: U64,
 }
 
-/// Parameters of `zone_estimateWithdrawalFee`.
+/// Parameters of `zone_estimateWithdrawalFee`: the fields of a withdrawal its callback on Tempo
+/// depends on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EstimateWithdrawalFeeRequest {
-    /// Gas reserved for the withdrawal's callback on Tempo, or 0 for a plain withdrawal.
-    pub gas_limit: U64,
+    /// The withdrawn TIP-20 token.
+    pub token: Address,
+    /// The Tempo recipient, which receives the callback.
+    pub to: Address,
+    /// The amount the recipient receives.
+    pub amount: U128,
+    /// The callback's data, or `None` for a plain withdrawal.
+    #[serde(default)]
+    pub data: Option<Bytes>,
+    /// Whether the withdrawal reveals the caller's org to the callback.
+    #[serde(default)]
+    pub reveal_org: bool,
 }
 
-/// Response payload for `zone_estimateWithdrawalFee`, in units of the withdrawn token.
+/// Response payload for `zone_estimateWithdrawalFee`, with amounts in units of the withdrawn token.
 ///
-/// Fees are charged when the withdrawal is processed, so they can differ from the estimate.
+/// The callback is simulated and fees are read at the latest Tempo block, so both can change by
+/// the time the withdrawal is processed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EstimateWithdrawalFeeResponse {
-    /// The fee the zone charges on top of the withdrawn amount.
+    /// The callback gas limit to request: within 1.5% above the least that lets the simulated
+    /// callback succeed, or 0 for a plain withdrawal.
+    pub gas_limit: U64,
+    /// The fee the zone charges on top of the withdrawn amount for `gasLimit`.
     pub withdrawal_fee: U128,
     /// The deposit a callback makes back into the zone, or `None` for a plain withdrawal.
     pub callback_deposit: Option<CallbackDepositEstimate>,
