@@ -33,11 +33,17 @@ These rules apply to every TIP edit.
 - Don't restate behavior another spec defines; link it.
 - Don't spell out consequences that follow from the rules.
 
-A guarantee that matters is an invariant: a property that holds in every reachable state, written so a test can falsify it. A real attack path and its enforcing check go in Threat Model.
+A real attack path and its enforcing check go in Threat Model.
+
+**Structure.** Before writing, state the change in one sentence and walk one operation from inputs and state reads through checks, effects and verification. Take Mechanics headings from that flow, not from a list of subsystems: each subsection answers one question in the flow, and the headings with each subsection's first sentence should read as the progression. Keep the source's check order; don't invent a sequence the protocol doesn't have.
+
+**Style.** Use concrete subjects and verbs and one term per concept. Name what checks or changes, not "uses it for execution". Assume standard Tempo and EVM knowledge; define a proposal-specific concept where it is first needed. Don't add examples, tables or diagrams to fill the template, and don't put status notes, benchmarks, approval tasks or narration about the document in spec prose.
+
+**Invariants.** A property that holds in every reachable state, given an initial state that satisfies it. Start from states that must never be reachable, write the property so a test can falsify it, and check it against a plausible bug and a legitimate transition.
 
 **Edit by subtraction.** Keep a section, paragraph or sentence only if removing it changes what an implementer builds or leaves a design choice unexplained. Cut whole units; never trim a clause out of a passage that stays, since the rest depends on it. If a passage can't be cut whole, rewrite it whole or leave it. State each rule once, in the section that owns it. After cutting, reread from the top so every reference and term still resolves.
 
-**Rewriting an existing TIP.** Preserve every requirement: authority, check order, state reads and writes, encodings, gas, limits, activation, errors and normative strength. Raise design issues separately instead of fixing them in an editorial change.
+**Rewriting an existing TIP.** A rewrite should come out shorter; each net addition needs a specific gap it fills. Preserve every requirement: authority, check order, state reads and writes, encodings, gas, limits, activation, errors and normative strength. Compare the result with the original requirement by requirement. Flag existing contradictions and design issues separately instead of fixing them in an editorial change.
 
 ### Titles
 
