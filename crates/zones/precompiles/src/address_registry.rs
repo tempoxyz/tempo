@@ -67,7 +67,8 @@ impl ZoneAddressRegistry {
     }
 
     /// TIP-1094 `registerMaster`: idempotent per `(zone, recipient, creator, salt)`, sequential
-    /// otherwise. A zero `creator` means none.
+    /// otherwise. A zero `creator` means none, and so does a `creator` equal to `recipient`: it is
+    /// stored and emitted as zero but stays part of the request hash.
     pub fn register_master(
         &mut self,
         zone_id: u32,
@@ -92,6 +93,12 @@ impl ZoneAddressRegistry {
         }
 
         let master_id = master_id_bytes(next);
+        // A recipient naming itself gains nothing, so it binds no creator.
+        let creator = if creator == recipient {
+            Address::ZERO
+        } else {
+            creator
+        };
         self.recipients[next as u32].write(recipient)?;
         if !creator.is_zero() {
             self.creators[next as u32].write(creator)?;
@@ -286,6 +293,39 @@ pub(crate) mod tests {
             assert_eq!(registry.next_master_id.read()?, 2);
             Ok(())
         })
+    }
+
+    #[test]
+    fn self_named_creator_binds_no_creator() -> eyre::Result<()> {
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
+        let recipient = Address::repeat_byte(0xb0);
+        let salt = B256::repeat_byte(5);
+        let (plain, own, hash) = StorageCtx::enter(&mut storage, || -> eyre::Result<_> {
+            let mut registry = ZoneAddressRegistry::new();
+            let plain = registry.register_master(7, recipient, Address::ZERO, salt)?;
+            let own = registry.register_master(7, recipient, recipient, salt)?;
+            // Still a distinct request, retried idempotently, with no creator bound.
+            assert_ne!(plain, own);
+            assert_eq!(
+                registry.register_master(7, recipient, recipient, salt)?,
+                own
+            );
+            assert_eq!(registry.creator_of(own)?, Address::ZERO);
+            Ok((plain, own, request_hash(7, recipient, recipient, salt)?))
+        })?;
+        let events = storage.get_events(ZONE_ADDRESS_REGISTRY_ADDRESS);
+        assert_eq!(events.len(), 2, "{plain} and {own} each emit once");
+        assert_eq!(
+            events[1],
+            IZoneAddressRegistry::MasterRegistered {
+                recipient,
+                masterId: own,
+                creator: Address::ZERO,
+                requestHash: hash,
+            }
+            .encode_log_data()
+        );
+        Ok(())
     }
 
     #[test]

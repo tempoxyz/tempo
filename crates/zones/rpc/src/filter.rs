@@ -327,6 +327,14 @@ pub fn scope_filter(filter: &mut Filter) {
 /// Scopes a filter to one account: `caller` if topic1, topic2 or (for `MasterRegistered`) topic3
 /// names it, else their only address.
 fn scope_filter_to_account(filter: &mut Filter, caller: &Address) -> Result<Address, JsonRpcError> {
+    // The address registry emits only `MasterRegistered`, so a registry-only query without topic0
+    // asks for it, and its creator topic3 scopes like a recipient topic1.
+    if filter.topics[0].is_empty()
+        && filter.address.len() == 1
+        && filter.address.contains(&ZONE_ADDRESS_REGISTRY_ADDRESS)
+    {
+        filter.topics[0] = FilterSet::from(MASTER_REGISTERED_TOPIC);
+    }
     scope_filter(filter);
     if filter.topics[0].len() == 1 && filter.topics[0].contains(&B256::ZERO) {
         return Ok(*caller);
@@ -1184,6 +1192,22 @@ mod tests {
         );
         assert_eq!(filter.topics[0], FilterSet::from(MASTER_REGISTERED_TOPIC));
         assert_eq!(filter.topics[3], FilterSet::from(caller.into_word()));
+
+        // A registry-only query without topic0 asks for MasterRegistered.
+        let mut registry_only = Filter {
+            address: FilterSet::from(ZONE_ADDRESS_REGISTRY_ADDRESS),
+            ..Default::default()
+        };
+        registry_only.topics[3] = FilterSet::from(caller.into_word());
+        assert_eq!(
+            scope_filter_to_account(&mut registry_only, &caller).unwrap(),
+            caller
+        );
+        assert_eq!(
+            registry_only.topics[0],
+            FilterSet::from(MASTER_REGISTERED_TOPIC)
+        );
+        assert_eq!(registry_only.topics[3], FilterSet::from(caller.into_word()));
 
         // A memo in topic3 that encodes the caller doesn't narrow a delegated memo-transfer filter.
         let sender = Address::with_last_byte(2);
