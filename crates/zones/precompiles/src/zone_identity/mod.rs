@@ -417,8 +417,10 @@ impl ZoneIdentity {
         if !registrar.is_zero() && caller == registrar {
             return Ok(());
         }
-        // Both orgs are read so the cost doesn't depend on which one admits the caller.
-        let may_read = self.can_read_org(caller, orgs[0])? | self.can_read_org(caller, orgs[1])?;
+        // Both orgs are read so the cost doesn't depend on which one admits the caller; the same
+        // org is read once.
+        let may_read = self.can_read_org(caller, orgs[0])?
+            | (orgs[1] != orgs[0] && self.can_read_org(caller, orgs[1])?);
         #[cfg(feature = "std")]
         let may_read = reads::admit(
             DelegatedRead::Org {
