@@ -475,9 +475,12 @@ impl Settled {
                 if swap((token, validator_token)) == Some(spent) {
                     (Some(vec![(token, validator_token)]), out)
                 } else {
-                    // Two hops through an intermediate the step keeps only transiently.
+                    // Two hops through an intermediate the step keeps only transiently. A first
+                    // hop that rounds to nothing leaves the second hop's pool untouched.
                     let hop = swapped.iter().find_map(|&((user, hop), fee)| {
-                        (user == token && fee == spent && swap((hop, validator_token)) == Some(out))
+                        (user == token
+                            && fee == spent
+                            && swap((hop, validator_token)).unwrap_or_default() == out)
                             .then_some(hop)
                     });
                     match hop {
