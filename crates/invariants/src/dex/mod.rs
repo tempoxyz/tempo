@@ -322,14 +322,23 @@ mod tests {
         .unwrap();
     }
 
-    /// Ask order 1 alone at tick 10 of the pair of [`BASE`] and pathUSD, and the DEX holding its
-    /// escrow.
-    fn one_ask(state: &mut State) {
-        let (dex, key) = (
-            StablecoinDEX::new(),
-            compute_book_key(BASE, PATH_USD_ADDRESS),
-        );
-        let book = &dex.books[key];
+    fn key() -> B256 {
+        compute_book_key(BASE, PATH_USD_ADDRESS)
+    }
+
+    /// Ask `id` of `count` asks queued at tick 10 of the pair of [`BASE`] and pathUSD.
+    fn ask(id: u128, count: u128) -> Order {
+        let mut order = Order::new_ask(id, MAKER, key(), AMOUNT, 10);
+        order.set_prev(id - 1);
+        order.set_next(if id < count { id + 1 } else { 0 });
+        order
+    }
+
+    /// `count` asks queued at tick 10 of the pair of [`BASE`] and pathUSD, and the DEX holding
+    /// their escrow.
+    fn asks(state: &mut State, count: u128) {
+        let dex = StablecoinDEX::new();
+        let book = &dex.books[key()];
         put(state, &book.base, BASE);
         put(state, &book.quote, PATH_USD_ADDRESS);
         put(state, &book.best_bid_tick, i16::MIN);
@@ -337,38 +346,26 @@ mod tests {
         put(state, &book.ask_bitmap[0], U256::ONE << 10);
         let level = book.tick_level_handler(10, false);
         put(state, &level.links.head, 1);
-        put(state, &level.links.tail, 1);
-        put(state, &level.total_liquidity, AMOUNT);
-        put_order(state, Order::new_ask(1, MAKER, key, AMOUNT, 10));
-        put(state, &dex.next_order_id, 2);
+        put(state, &level.links.tail, count);
+        put(state, &level.total_liquidity, count * AMOUNT);
+        for id in 1..=count {
+            put_order(state, ask(id, count));
+        }
+        put(state, &dex.next_order_id, count + 1);
         let held = &TIP20Token::from_address_unchecked(BASE).balances[STABLECOIN_DEX_ADDRESS];
-        put(state, held, U256::from(AMOUNT));
+        put(state, held, U256::from(count * AMOUNT));
     }
 
-    /// Ask order 2 placed behind order 1, escrowing its base.
-    fn append_ask(state: &mut State) {
-        let (dex, key) = (
-            StablecoinDEX::new(),
-            compute_book_key(BASE, PATH_USD_ADDRESS),
+    /// Sets the first word of order 3's record to `word`.
+    fn third_order_word(state: &mut State, word: U256) {
+        state.insert(
+            (STABLECOIN_DEX_ADDRESS, 3u128.mapping_slot(slots::ORDERS)),
+            word,
         );
-        let level = dex.books[key].tick_level_handler(10, false);
-        put(state, &level.links.tail, 2);
-        put(state, &level.total_liquidity, 2 * AMOUNT);
-        let (mut first, mut second) = (
-            Order::new_ask(1, MAKER, key, AMOUNT, 10),
-            Order::new_ask(2, MAKER, key, AMOUNT, 10),
-        );
-        first.set_next(2);
-        second.set_prev(1);
-        put_order(state, first);
-        put_order(state, second);
-        put(state, &dex.next_order_id, 3);
-        let held = &TIP20Token::from_address_unchecked(BASE).balances[STABLECOIN_DEX_ADDRESS];
-        put(state, held, U256::from(2 * AMOUNT));
     }
 
     /// The state after `step` runs on the state `pre` sets, and the step's diff.
-    fn step(pre: fn(&mut State), step: impl FnOnce(&mut State)) -> (After, Diff) {
+    fn step(pre: impl FnOnce(&mut State), step: impl FnOnce(&mut State)) -> (After, Diff) {
         let keys = RefCell::default();
         let (before, after) = slot_keys::record(&keys, || {
             let mut before = State::new();
@@ -417,31 +414,23 @@ mod tests {
 
     #[test]
     fn flows_read_what_a_step_wrote_and_the_orders_it_links_to() {
-        let key = compute_book_key(BASE, PATH_USD_ADDRESS);
-        let (after, diff) = step(one_ask, append_ask);
+        let (after, diff) = step(|state| asks(state, 1), |state| asks(state, 2));
         let flows = Flows::read(&after, &diff).expect("the state holds every slot");
-        let (first, mut linked, mut second) = (
-            Order::new_ask(1, MAKER, key, AMOUNT, 10),
-            Order::new_ask(1, MAKER, key, AMOUNT, 10),
-            Order::new_ask(2, MAKER, key, AMOUNT, 10),
-        );
-        linked.set_next(2);
-        second.set_prev(1);
         assert_eq!(
             flows.orders,
             BTreeMap::from([
                 (
                     1,
                     Change {
-                        before: Some(first),
-                        after: Some(linked)
+                        before: Some(ask(1, 1)),
+                        after: Some(ask(1, 2))
                     }
                 ),
                 (
                     2,
                     Change {
                         before: None,
-                        after: Some(second)
+                        after: Some(ask(2, 2))
                     }
                 ),
             ])
@@ -464,7 +453,7 @@ mod tests {
                 }
             )])
         );
-        let book = &flows.books[&key];
+        let book = &flows.books[&key()];
         assert_eq!(
             book.levels,
             BTreeMap::from([(
@@ -481,37 +470,34 @@ mod tests {
 
         // Filling order 2 alone leaves order 1, which links to it, unwritten.
         let (after, diff) = step(
+            |state| asks(state, 2),
             |state| {
-                one_ask(state);
-                append_ask(state);
-            },
-            |state| {
-                second.fill(1).unwrap();
-                put_order(state, second);
+                let mut filled = ask(2, 2);
+                filled.fill(1).unwrap();
+                put_order(state, filled);
                 let dex = StablecoinDEX::new();
-                let level = dex.books[key].tick_level_handler(10, false);
+                let level = dex.books[key()].tick_level_handler(10, false);
                 put(state, &level.total_liquidity, 2 * AMOUNT - 1);
             },
         );
         let flows = Flows::read(&after, &diff).expect("the state holds every slot");
-        assert_eq!(flows.linked, BTreeMap::from([(1, Some(linked))]));
+        assert_eq!(flows.linked, BTreeMap::from([(1, Some(ask(1, 2)))]));
         assert_eq!(fired(&flows), [] as [&str; 0]);
     }
 
     #[test]
     fn flows_are_unread_where_the_state_lacks_a_slot_and_an_unknown_record_is_undecodable() {
-        let key = compute_book_key(BASE, PATH_USD_ADDRESS);
-        let (mut after, diff) = step(one_ask, append_ask);
-        let dex = StablecoinDEX::new();
-        let bitmap = dex.books[key].bid_bitmap[0].slot();
+        let (mut after, diff) = step(|state| asks(state, 1), |state| asks(state, 2));
+        let bitmap = StablecoinDEX::new().books[key()].bid_bitmap[0].slot();
         after.lacks = Some((STABLECOIN_DEX_ADDRESS, bitmap));
         assert_eq!(Flows::read(&after, &diff), None);
 
         // Version 3 in the byte V1 and V2 records keep their version in.
-        let (after, diff) = step(one_ask, |state| {
-            let slot = 3u128.mapping_slot(slots::ORDERS);
-            state.insert((STABLECOIN_DEX_ADDRESS, slot), U256::from(3) << 248);
-        });
+        let unknown = U256::from(3) << 248;
+        let (after, diff) = step(
+            |state| asks(state, 1),
+            |state| third_order_word(state, unknown),
+        );
         let flows = Flows::read(&after, &diff).expect("the state holds every slot");
         assert_eq!(flows.undecodable.keys().collect::<Vec<_>>(), [&3]);
         assert_eq!(fired(&flows), [ORDER_RECORD]);
@@ -519,22 +505,18 @@ mod tests {
         // Nor can a step be judged that rewrites such a record, holding no order before it.
         let (after, diff) = step(
             |state| {
-                one_ask(state);
-                let slot = 3u128.mapping_slot(slots::ORDERS);
-                state.insert((STABLECOIN_DEX_ADDRESS, slot), U256::from(3) << 248);
+                asks(state, 1);
+                third_order_word(state, unknown);
             },
-            |state| {
-                let slot = 3u128.mapping_slot(slots::ORDERS);
-                state.insert((STABLECOIN_DEX_ADDRESS, slot), U256::ZERO);
-            },
+            |state| third_order_word(state, U256::ZERO),
         );
         assert_eq!(Flows::read(&after, &diff), None);
     }
 
     #[test]
     fn each_flow_check_breaks_on_the_books_it_guards() {
-        let key = compute_book_key(BASE, PATH_USD_ADDRESS);
-        let (after, diff) = step(one_ask, append_ask);
+        let key = key();
+        let (after, diff) = step(|state| asks(state, 1), |state| asks(state, 2));
         let flows = Flows::read(&after, &diff).expect("the state holds every slot");
         let broken = |edit: &dyn Fn(&mut Flows)| {
             let mut flows = flows.clone();

@@ -914,8 +914,7 @@ mod tests {
             assert_eq!(exchange.orders[id].version()?, version);
             StorageCtx.set_spec(hardfork);
 
-            let handler = &exchange.orders[id];
-            assert_eq!(Order::load_stored(handler, id)?, Some(order));
+            assert_eq!(Order::load_stored(&exchange.orders[id], id)?, Some(order));
             exchange.orders[id].delete()?;
             assert_eq!(Order::load_stored(&exchange.orders[id], id)?, None);
             Ok(())

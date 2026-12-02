@@ -49,22 +49,15 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         doc: "The DEX's holdings of each token never fall by more than what it owes in it.",
         over: |flows: &Flows| flows.tokens(),
         judge: |f, token| {
-            // An order in a book with no pair escrows a token nobody can tell.
-            if f.unattributed() {
-                return None;
-            }
-            let (held_before, held_after) = f
-                .held
-                .get(token)
-                .map_or((U512::ZERO, U512::ZERO), |c| (U512::from(c.before), U512::from(c.after)));
-            let (mut owed_before, mut owed_after) = (U512::ZERO, U512::ZERO);
-            for owed in f.owed(*token) {
-                owed_before += U512::from(owed.before);
-                owed_after += U512::from(owed.after);
-            }
+            let owed = f.owed(*token)?;
+            let held = f.held.get(token).copied().unwrap_or_default();
             ensure!(
-                held_after + owed_before >= held_before + owed_after,
-                "token {token} held {held_before} -> {held_after}, owed {owed_before} -> {owed_after}"
+                U512::from(held.after) + owed.before >= U512::from(held.before) + owed.after,
+                "token {token} held {} -> {}, owed {} -> {}",
+                held.before,
+                held.after,
+                owed.before,
+                owed.after
             )
         },
     },
@@ -97,9 +90,8 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         id: ORDER_RECORD,
         doc: "Every order record a step writes decodes as a legacy, V1 or V2 order, or as none.",
         over: |flows: &Flows| flows.orders.keys().chain(flows.undecodable.keys()),
-        judge: |f, id| match f.undecodable.get(*id) {
-            Some(why) => Some(Verdict::Broken(why.clone())),
-            None => Some(Verdict::Holds),
+        judge: |f, id| {
+            Some(f.undecodable.get(*id).map_or(Verdict::Holds, |why| Verdict::Broken(why.clone())))
         },
     },
     check! {
@@ -108,8 +100,9 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         until: TempoHardfork::T12,
         over: |flows: &Flows| flows.levels(),
         judge: |f, level| {
-            let total = f.level(level)?;
-            let total = (total.before.total_liquidity, total.after.total_liquidity);
+            let (before, after) = f
+                .level(level)
+                .map(|l| (l.before.total_liquidity, l.after.total_liquidity))?;
             let remaining = |side: fn(&Change<Option<Order>>) -> Option<Order>| -> U512 {
                 f.orders
                     .values()
@@ -119,14 +112,12 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
                     .sum()
             };
             let (left, entered) = (remaining(|c| c.before), remaining(|c| c.after));
-            if total.0 == total.1 && left.is_zero() && entered.is_zero() {
+            if before == after && left.is_zero() && entered.is_zero() {
                 return None;
             }
             ensure!(
-                U512::from(total.1) + left == U512::from(total.0) + entered,
-                "total liquidity {} -> {}, while orders with {left} remaining left or filled and orders with {entered} remaining entered",
-                total.0,
-                total.1
+                U512::from(after) + left == U512::from(before) + entered,
+                "total liquidity {before} -> {after}, while orders with {left} remaining left or filled and orders with {entered} remaining entered"
             )
         },
     },

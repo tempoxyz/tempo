@@ -1271,47 +1271,34 @@ fn a_dex_books_changes_hold_every_check_they_arm(hardfork: TempoHardfork) {
         amountIn: amount,
         minAmountOut: 0,
     };
-    let calls: Vec<(Address, Vec<u8>)> = vec![
+    let dex_calls = [
+        IStablecoinDEX::createPairCall { base }.abi_encode(),
+        // Orders 1 and 4 share an ask level, 2 and 3 rest at bid levels of their own.
+        place(false, 10).abi_encode(),
+        place(true, -10).abi_encode(),
+        IStablecoinDEX::placeFlipCall {
+            token: base,
+            amount: 100_000_000,
+            isBid: true,
+            tick: -20,
+            flipTick: -10,
+        }
+        .abi_encode(),
+        place(false, 10).abi_encode(),
+        // Fills ask 1 and part of ask 4, then bid 2 and flip bid 3.
+        swap(PATH_USD_ADDRESS, base, 150_000_000).abi_encode(),
+        swap(base, PATH_USD_ADDRESS, 200_000_000).abi_encode(),
+        IStablecoinDEX::cancelCall { orderId: 4 }.abi_encode(),
+    ];
+    let txs = [
         (base, approve.abi_encode()),
         (PATH_USD_ADDRESS, approve.abi_encode()),
-        (
-            STABLECOIN_DEX_ADDRESS,
-            IStablecoinDEX::createPairCall { base }.abi_encode(),
-        ),
-        // Orders 1 and 4 share an ask level, 2 and 3 rest at bid levels of their own.
-        (STABLECOIN_DEX_ADDRESS, place(false, 10).abi_encode()),
-        (STABLECOIN_DEX_ADDRESS, place(true, -10).abi_encode()),
-        (
-            STABLECOIN_DEX_ADDRESS,
-            IStablecoinDEX::placeFlipCall {
-                token: base,
-                amount: 100_000_000,
-                isBid: true,
-                tick: -20,
-                flipTick: -10,
-            }
-            .abi_encode(),
-        ),
-        (STABLECOIN_DEX_ADDRESS, place(false, 10).abi_encode()),
-        // Fills ask 1 and part of ask 4, then bid 2 and flip bid 3.
-        (
-            STABLECOIN_DEX_ADDRESS,
-            swap(PATH_USD_ADDRESS, base, 150_000_000).abi_encode(),
-        ),
-        (
-            STABLECOIN_DEX_ADDRESS,
-            swap(base, PATH_USD_ADDRESS, 200_000_000).abi_encode(),
-        ),
-        (
-            STABLECOIN_DEX_ADDRESS,
-            IStablecoinDEX::cancelCall { orderId: 4 }.abi_encode(),
-        ),
-    ];
-    let txs = calls
-        .into_iter()
-        .enumerate()
-        .map(|(nonce, (to, input))| call(nonce as u64, to, input.into(), 5_000_000))
-        .collect();
+    ]
+    .into_iter()
+    .chain(dex_calls.map(|input| (STABLECOIN_DEX_ADDRESS, input)))
+    .enumerate()
+    .map(|(nonce, (to, input))| call(nonce as u64, to, input.into(), 5_000_000))
+    .collect();
     let header = BlockHeaderInput::Context(context(hardfork, 0));
     let outcome = run(genesis(), vec![block(header, txs)]);
     assert!(
@@ -1323,28 +1310,14 @@ fn a_dex_books_changes_hold_every_check_they_arm(hardfork: TempoHardfork) {
         outcome.receipts
     );
     assert_eq!(outcome.invariant_failures, []);
-    let mut armed = vec![
-        dex::CUSTODY_STEP,
-        dex::ORDER_ID,
-        dex::ORDER_RECORD,
-        dex::ORDER_LINKS,
-        dex::LEVEL_ENDS,
-        dex::BITMAP,
-        dex::BEST_TICK,
-        dex::FLIP_TICK,
-    ];
-    if hardfork < TempoHardfork::T5 {
-        armed.push(dex::FLIP_TICK_STRICT);
-    }
-    if hardfork < TempoHardfork::T12 {
-        armed.push(dex::LEVEL_LIQUIDITY);
-    }
-    for id in armed {
-        let (_, armed, fired) = counts(&outcome, id);
-        assert!(
-            armed > 0 && fired == 0,
-            "{id}: armed {armed}, fired {fired}"
-        );
+    for check in dex::FLOW_CHECKS {
+        if check.meta.applies(&hardfork) {
+            assert!(
+                counts(&outcome, check.id).1 > 0,
+                "{} is not armed",
+                check.id
+            );
+        }
     }
 }
 
