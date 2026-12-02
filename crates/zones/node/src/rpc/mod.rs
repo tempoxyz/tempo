@@ -249,9 +249,8 @@ where
         let tempo_block_number = self
             .zone_provider
             .latest()
-            .map_err(internal)
-            .and_then(|state| state.tempo_block_number().map_err(internal))
-            .map_err(operator_rpc_error)?;
+            .and_then(|state| state.tempo_block_number())
+            .map_err(EthApiError::from)?;
 
         zone_info(
             self.zone_id,
@@ -515,7 +514,7 @@ where
                 self.eth_api
                     .provider()
                     .pending_block()
-                    .map_err(|error| operator_rpc_error(internal(error)))?
+                    .map_err(EthApiError::from)?
                     .filter(|block| block.hash() == hash.block_hash)
             } else {
                 None
@@ -526,9 +525,9 @@ where
                     .eth_api
                     .recovered_block(block_id)
                     .await
-                    .map_err(|error| operator_rpc_error(internal(error)))?,
+                    .map_err(Into::into)?,
             }
-            .ok_or_else(|| operator_rpc_error(internal(format!("block {block_id} not found"))))?;
+            .ok_or(EthApiError::HeaderNotFound(block_id))?;
             let block_number = block.header().number();
             let block_hash = block.hash();
             let parent_hash = block.parent_hash();
@@ -567,7 +566,7 @@ where
                     Ok((witness, recorder.take_reads(), initial_tempo))
                 })
                 .await
-                .map_err(|error| operator_rpc_error(internal(error)))?;
+                .map_err(Into::into)?;
 
             let (initial_tempo_header, tempo_state) = collect_tempo_witness(
                 &self.l1_provider,
@@ -1331,7 +1330,7 @@ where
 
     fn block_number(&self) -> BoxFut<'_> {
         Box::pin(async move {
-            let info = EthApiSpec::chain_info(&self.eth.api).map_err(internal)?;
+            let info = EthApiSpec::chain_info(&self.eth.api).map_err(EthApiError::from)?;
             to_raw(&U256::from(info.best_number))
         })
     }
@@ -1356,7 +1355,7 @@ where
 
     fn syncing(&self) -> BoxFut<'_> {
         Box::pin(async move {
-            let status = EthApiSpec::sync_status(&self.eth.api).map_err(internal)?;
+            let status = EthApiSpec::sync_status(&self.eth.api).map_err(EthApiError::from)?;
             to_raw(&status)
         })
     }
@@ -1834,9 +1833,8 @@ where
                 .api
                 .provider()
                 .latest()
-                .map_err(internal)?
-                .tempo_block_number()
-                .map_err(internal)?;
+                .and_then(|state| state.tempo_block_number())
+                .map_err(EthApiError::from)?;
             let info = zone_info(
                 self.config.zone_id,
                 self.config.chain_id,
@@ -1988,12 +1986,13 @@ where
     P: HeaderProvider + DurableBlockReader + StateProviderFactory,
 {
     // Both come from the database, so the tip is the block this node keeps after a restart.
-    let durable = provider.last_durable_block_num_hash().map_err(internal)?;
+    let durable = provider
+        .last_durable_block_num_hash()
+        .map_err(EthApiError::from)?;
     let tempo_tip = provider
         .state_by_block_hash(durable.hash)
-        .map_err(internal)?
-        .tempo_num_hash()
-        .map_err(internal)?;
+        .and_then(|state| state.tempo_num_hash())
+        .map_err(EthApiError::from)?;
     Ok(PeerTip {
         zone_height: durable.number,
         zone_hash: durable.hash,
