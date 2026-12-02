@@ -1818,7 +1818,8 @@ where
                             ),
                         }
                     }
-                    // Rechecked per update, so a revoked reader stops receiving logs.
+                    // Rechecked per update; a revoked reader's subscription fails, which closes
+                    // the session, at the first logs it may no longer read.
                     if !all_logs.is_empty()
                         && !read_access::can_read_logs(api.provider(), caller, scope)
                             .unwrap_or_else(|error| {
@@ -1830,9 +1831,11 @@ where
                                 false
                             })
                     {
-                        all_logs.clear();
+                        return futures::stream::iter(vec![Err(JsonRpcError::internal(
+                            "log read access revoked",
+                        ))]);
                     }
-                    futures::stream::iter(all_logs)
+                    futures::stream::iter(all_logs.into_iter().map(Ok).collect::<Vec<_>>())
                 });
 
             // Renumber `log_index` per-transaction so a log seen live over the
@@ -1841,11 +1844,12 @@ where
             // Logs arrive in block order grouped by tx, which is what `LogOrderingRedactor` needs.
             let mut log_redactor = zone_rpc::filter::LogOrderingRedactor::default();
             let stream = stream.filter_map(move |log| {
-                std::future::ready(
-                    scope
+                std::future::ready(match log {
+                    Ok(log) => scope
                         .includes(&log)
                         .then(|| to_raw(&log_redactor.redact(log))),
-                )
+                    Err(error) => Some(Err(error)),
+                })
             });
             let stream: zone_rpc::WsSubscriptionStream = Box::pin(stream);
             Ok(stream)
