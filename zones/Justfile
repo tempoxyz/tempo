@@ -503,7 +503,7 @@ set-identity-config registrar enforced:
         false) ARGS=() ;;
         *) echo "Error: enforced must be 'true' or 'false'" >&2; exit 1 ;;
     esac
-    cargo zone-xtask set-identity-config "{{registrar}}" "${ARGS[@]}"
+    cargo zone-xtask set-identity-config {{quote(registrar)}} "${ARGS[@]}"
 
 [group('zone')]
 [doc('Adds or removes an account from closed-loop portal flows. Pass true to add or false to remove. Requires L1_RPC_URL, L1_PORTAL_ADDRESS, and ADMIN_KEY.')]

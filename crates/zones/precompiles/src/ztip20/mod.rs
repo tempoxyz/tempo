@@ -4,7 +4,7 @@
 //! inbounds blocked by a TIP-1028 receive policy revert on zones instead of diverting funds to
 //! `ReceivePolicyGuard`. Before forwarding a call to Tempo, `TIP20Rules` applies only
 //! zone-specific checks: privacy-gated reads, fixed gas for selected selectors, blocked
-//! system/admin entry points, and, for zone-internal transfers, the portal admin's opt-in.
+//! system/admin entry points, and, for zone-internal transfers, ZoneIdentity enforcement and org rules.
 //!
 //! Accepted calldata and callers are forwarded unchanged to Tempo. Ordinary token state remains
 //! Zone-local while the EVM context's database adapter exposes selected policy values and, from
@@ -13,12 +13,16 @@
 use alloy_primitives::{Address, U256};
 use alloy_sol_types::{SolCall, SolError, SolInterface};
 pub use tempo_contracts::zones::InsufficientBalance;
-use tempo_contracts::zones::{Unauthorized, ZoneDepositAddress, ZoneIdentityError};
+use tempo_contracts::{
+    precompiles::AddrRegistryError,
+    zones::{Unauthorized, ZoneDepositAddress, ZoneIdentityError},
+};
 use tempo_precompiles::{
     dispatch::abi_decoder_config_for_spec,
     error::Result,
     tip20::{IRolesAuth, ITIP20, TIP20Token},
 };
+use tempo_primitives::TempoAddressExt as _;
 
 use crate::{
     L1State, L1StorageReader,
@@ -57,7 +61,8 @@ impl<P: L1StorageReader> TIP20Rules<P> {
     ///
     /// Requires T15 and the portal's ZoneIdentity enforcement. A TIP-1094 zone deposit address is an invalid
     /// recipient on a zone: upstream TIP-20 routes it to a Tempo portal, which does not exist here,
-    /// and the address has no owner who could spend a literal balance. Then a ZoneIdentity edge
+    /// and the address has no owner who could spend a literal balance. The zone registers no
+    /// TIP-1022 virtual masters, so a virtual recipient is unregistered. Then a ZoneIdentity edge
     /// from `from` to `to` is required. Upstream TIP-20 then reverts, rather than diverts, a
     /// transfer the recipient's receive policy blocks on a zone.
     /// For `transferFrom` the edge is checked only when the spender's allowance covers a nonzero
@@ -76,6 +81,13 @@ impl<P: L1StorageReader> TIP20Rules<P> {
         if ZoneDepositAddress::is_reserved(&to) {
             return Ok(CallCheck::Revert(
                 ITIP20::InvalidRecipient {}.abi_encode().into(),
+            ));
+        }
+        if to.is_virtual() {
+            return Ok(CallCheck::Revert(
+                AddrRegistryError::virtual_address_unregistered()
+                    .abi_encode()
+                    .into(),
             ));
         }
         if let Some((spender, amount)) = spent {
@@ -222,7 +234,7 @@ mod tests {
     use evm2::precompiles::PrecompileError;
     use tempo_chainspec::hardfork::TempoHardfork;
     use tempo_contracts::{
-        precompiles::{ITIP403Registry, TIP20Error, UnknownFunctionSelector},
+        precompiles::{AddrRegistryError, ITIP403Registry, TIP20Error, UnknownFunctionSelector},
         zones::Unauthorized,
     };
     use tempo_precompiles::{
@@ -643,17 +655,9 @@ mod tests {
             let gas = harness.fixed_gas(&calldata)?;
             let result = harness.call(caller, calldata, gas, false)?;
             assert!(result.is_revert());
-            // A virtual address is in no org, so the org check rejects it before upstream does.
             assert_eq!(
                 result.bytes,
-                Bytes::from(
-                    ZoneIdentityError::org_policy_forbids(
-                        harness.token,
-                        harness.alice,
-                        virtual_recipient
-                    )
-                    .abi_encode()
-                )
+                Bytes::from(AddrRegistryError::virtual_address_unregistered().abi_encode())
             );
             assert_eq!(result.gas_used, gas);
         }
