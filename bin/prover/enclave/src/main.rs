@@ -126,12 +126,8 @@ impl Cli {
                 )
             })?;
             let chain_id = genesis.config.chain_id;
-            let spec = TempoChainSpec::try_from_genesis(genesis).map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid Tempo genesis {}: {error}", path.display()),
-                )
-            })?;
+            let spec = TempoChainSpec::try_from_genesis(genesis)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             specs
                 .insert(chain_id, Arc::new(spec))
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
