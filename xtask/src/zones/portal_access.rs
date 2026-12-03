@@ -69,13 +69,17 @@ pub(crate) struct SetAccessMode {
 }
 
 #[derive(Debug, clap::Parser)]
-pub(crate) struct SetTransfersEnabled {
+pub(crate) struct SetIdentityConfig {
     #[command(flatten)]
     args: PortalAccessArgs,
 
-    /// Allow zone-internal TIP-20 transfers from T15. Omit to disable them.
+    /// ZoneIdentity registrar: the Zone account that creates orgs and assigns their admins.
+    registrar: Address,
+
+    /// Enforce ZoneIdentity org rules from T15, which also admits the zone-internal TIP-20
+    /// transfers those rules allow. Omit to stop enforcing them and reject every transfer.
     #[arg(long)]
-    enabled: bool,
+    enforced: bool,
 }
 
 #[derive(Debug, clap::Parser)]
@@ -150,19 +154,18 @@ impl SetAccessMode {
     }
 }
 
-impl SetTransfersEnabled {
+impl SetIdentityConfig {
     pub(crate) async fn run(self) -> eyre::Result<()> {
-        let call = ZonePortal::setTransfersEnabledCall {
-            enabled: self.enabled,
+        // The portal keeps the identity config without getters, so the call's success is the
+        // confirmation.
+        let call = ZonePortal::setIdentityConfigCall {
+            registrar: self.registrar,
+            enforced: self.enforced,
         };
-        let Some((portal, tx_hash)) = update_portal(self.args, call).await? else {
+        let Some((_, tx_hash)) = update_portal(self.args, call).await? else {
             return Ok(());
         };
-        ensure!(
-            portal.transfersEnabled().call().await? == self.enabled,
-            "portal transfer opt-in did not update"
-        );
-        print_success("zone transfer opt-in", &tx_hash);
+        print_success("ZoneIdentity config", &tx_hash);
         Ok(())
     }
 }

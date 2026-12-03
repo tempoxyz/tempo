@@ -47,11 +47,6 @@ fn zone_portal_slot_constants_match_solidity() {
     .map(|(name, slot)| RustStorageSlot::new(name, slot));
     let packed = [
         (
-            "transfersEnabled",
-            portal::slots::TRANSFERS_ENABLED,
-            portal::slots::TRANSFERS_ENABLED_OFFSET,
-        ),
-        (
             "depositBucketBase",
             portal::slots::DEPOSIT_BUCKET_BASE,
             portal::slots::DEPOSIT_BUCKET_BASE_OFFSET,

@@ -50,6 +50,15 @@ async fn test_deposit_then_transfer() -> eyre::Result<()> {
     let transfer_amount: u128 = 400_000;
     // Seed the current anchor before estimation/pool validation. The next empty block inherits it.
     fixture.seed_transfer_recipient(bob)?;
+    fixture
+        .enable_transfers(
+            &zone,
+            &[zone.deposit_queue()],
+            l1_dev_signer(),
+            vec![dev_address, bob],
+            vec![PATH_USD_ADDRESS],
+        )
+        .await?;
     let tip20 = ITIP20::new(PATH_USD_ADDRESS, &provider);
 
     let native_balance = provider.get_balance(dev_address).await?;
@@ -205,6 +214,15 @@ async fn test_sequential_transfers() -> eyre::Result<()> {
         .wallet(alice_signer)
         .connect_http(zone.http_url().clone());
     fixture.seed_transfer_recipient(bob.address())?;
+    fixture
+        .enable_transfers(
+            &zone,
+            &[zone.deposit_queue()],
+            l1_dev_signer(),
+            vec![alice, bob.address(), charlie.address()],
+            vec![PATH_USD_ADDRESS],
+        )
+        .await?;
     let tip20_alice = ITIP20::new(PATH_USD_ADDRESS, &alice_provider);
 
     let pending = tip20_alice
@@ -312,6 +330,15 @@ async fn test_transfer_emits_events() -> eyre::Result<()> {
 
     // Transfer to Bob. Seed its receive-policy baseline before pool validation.
     fixture.seed_transfer_recipient(bob)?;
+    fixture
+        .enable_transfers(
+            &zone,
+            &[zone.deposit_queue()],
+            l1_dev_signer(),
+            vec![dev_address, bob],
+            vec![PATH_USD_ADDRESS],
+        )
+        .await?;
     let tip20 = ITIP20::new(PATH_USD_ADDRESS, &provider);
 
     let pending = tip20
@@ -373,6 +400,15 @@ async fn test_transfer_with_memo() -> eyre::Result<()> {
 
     // Transfer with memo. Seed its receive-policy baseline before pool validation.
     fixture.seed_transfer_recipient(bob)?;
+    fixture
+        .enable_transfers(
+            &zone,
+            &[zone.deposit_queue()],
+            l1_dev_signer(),
+            vec![dev_address, bob],
+            vec![PATH_USD_ADDRESS],
+        )
+        .await?;
     let tip20 = ITIP20::new(PATH_USD_ADDRESS, &provider);
 
     let pending = tip20

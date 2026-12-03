@@ -9,7 +9,7 @@ use alloy_network::ReceiptResponse;
 use zone_l1::EnabledToken;
 
 use crate::utils::{
-    DEFAULT_TIMEOUT, L1Fixture, TIP20_TX_GAS, local_dev_tempo_zone_account,
+    DEFAULT_TIMEOUT, L1Fixture, TIP20_TX_GAS, l1_dev_signer, local_dev_tempo_zone_account,
     start_local_zone_with_fixture,
 };
 
@@ -147,6 +147,15 @@ async fn test_pool_validation_uses_enabled_token_anchored_policy() -> eyre::Resu
     )
     .await?;
     fixture.seed_transfer_recipient(recipient)?;
+    fixture
+        .enable_transfers(
+            &zone,
+            &[zone.deposit_queue()],
+            l1_dev_signer(),
+            vec![sender, recipient],
+            vec![token_address],
+        )
+        .await?;
 
     let token = ITIP20::new(token_address, &provider);
     assert_eq!(

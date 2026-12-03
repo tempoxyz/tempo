@@ -30,10 +30,10 @@ use zone_primitives::constants::zone_chain_id;
 
 use crate::utils::{
     DEFAULT_POLL, DEFAULT_TIMEOUT, L1Fixture, PolicySeed, TIP20_TX_GAS, WITHDRAWAL_TX_GAS, ZoneL1,
-    ZoneLaunch, ZoneTestNode, approve_outbox, leader_p2p_config, local_dev_zone_account,
-    next_unique_chain_id, poll_until, seed_fixture_for_zone, seed_raw_tip403_policy,
-    seed_raw_tip403_token_policy, start_chain_id_rpc, start_local_p2p_cluster,
-    start_local_zone_with_fixture,
+    ZoneLaunch, ZoneTestNode, approve_outbox, l1_dev_signer, leader_p2p_config,
+    local_dev_zone_account, next_unique_chain_id, poll_until, seed_fixture_for_zone,
+    seed_raw_tip403_policy, seed_raw_tip403_token_policy, start_chain_id_rpc,
+    start_local_p2p_cluster, start_local_zone_with_fixture,
 };
 use tempo_primitives::test_utils::signers;
 
@@ -188,6 +188,21 @@ async fn test_p2p_follower_tracks_leader_balance() -> eyre::Result<()> {
             DEFAULT_TIMEOUT,
         )
         .await?;
+    let anchor = fixture
+        .enable_transfers(
+            &leader,
+            &[leader.deposit_queue(), follower.deposit_queue()],
+            l1_dev_signer(),
+            vec![sender, transfer_recipient],
+            vec![PATH_USD_ADDRESS],
+        )
+        .await?;
+    follower.l1_block_tracker().record(anchor)?;
+    // The follower fills the transfer's nonce, so it must import the setup block first.
+    let height = leader.provider().get_block_number().await?;
+    follower
+        .wait_for_block_number(height, DEFAULT_TIMEOUT)
+        .await?;
 
     let transfer_amount = 123_456_u128;
     let pending = ITIP20::new(PATH_USD_ADDRESS, follower_wallet)
@@ -272,12 +287,13 @@ async fn test_p2p_follower_tracks_leader_balance() -> eyre::Result<()> {
 ///
 /// Flow:
 /// 1. Zone block 1 (anchor L1#1, pathUSD still allow-all): a deposit funds Alice.
-/// 2. Between blocks, pathUSD's transfer policy switches to a blacklist that
-///    bans Bob as a recipient, effective at L1 block 2.
-/// 3. Zone block 2 (anchor L1#2): Alice's pathUSD transfer is included and
-///    reverts on the leader because policy now resolves at height 2.
-/// 4. The follower imports block 2 — only possible if it, too, reads policy at
-///    height 2 and reproduces the revert, matching the leader's state root.
+/// 2. Zone block 2 (anchor L1#2): Alice enables transfers between her and Bob.
+/// 3. Between blocks, pathUSD's transfer policy switches to a blacklist that
+///    bans Bob as a recipient, effective at L1 block 3.
+/// 4. Zone block 3 (anchor L1#3): Alice's pathUSD transfer is included and
+///    reverts on the leader because policy now resolves at height 3.
+/// 5. The follower imports block 3 — only possible if it, too, reads policy at
+///    height 3 and reproduces the revert, matching the leader's state root.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_p2p_follower_enforces_policy_change_at_anchor_block() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -331,13 +347,27 @@ async fn test_p2p_follower_enforces_policy_change_at_anchor_block() -> eyre::Res
         .await?;
     follower.wait_for_block_number(1, DEFAULT_TIMEOUT).await?;
 
-    // --- Policy change effective at L1 block 2: blacklist Bob on pathUSD. ---
+    // --- Block 2: Alice puts herself and Bob in an org that allows transfers between them, so
+    // only the policy below can reject Alice's transfer. ---
+    let anchor = fixture
+        .enable_transfers(
+            &leader,
+            &[leader.deposit_queue(), follower.deposit_queue()],
+            alice_signer.clone(),
+            vec![alice, bob],
+            vec![PATH_USD_ADDRESS],
+        )
+        .await?;
+    follower.l1_block_tracker().record(anchor)?;
+    follower.wait_for_block_number(2, DEFAULT_TIMEOUT).await?;
+
+    // --- Policy change effective at L1 block 3: blacklist Bob on pathUSD. ---
     // Seed identically on both nodes, mirroring each node's L1 observer having
-    // made block-2 TIP-403 and TIP-20 storage available before publishing the
+    // made block-3 TIP-403 and TIP-20 storage available before publishing the
     // anchor. The L1-backed execution database must select these values from
     // the anchor advanced by the first `advanceTempo` transaction.
     const BLACKLIST_POLICY_ID: u64 = 7;
-    const POLICY_L1_BLOCK: u64 = 2;
+    const POLICY_L1_BLOCK: u64 = 3;
     let policy_block = fixture.next_block();
     assert_eq!(policy_block.header.inner.number, POLICY_L1_BLOCK);
     fixture.seed_transfer_recipient(bob)?;
@@ -364,7 +394,7 @@ async fn test_p2p_follower_enforces_policy_change_at_anchor_block() -> eyre::Res
         )?;
     }
 
-    // --- Block 2: Alice's transfer is submitted, then the anchoring L1 block is
+    // --- Block 3: Alice's transfer is submitted, then the anchoring L1 block is
     // injected to trigger the build that includes it. ---
     let alice_provider = ProviderBuilder::new()
         .wallet(alice_signer)
@@ -381,22 +411,22 @@ async fn test_p2p_follower_enforces_policy_change_at_anchor_block() -> eyre::Res
         reth_primitives_traits::SealedHeader::seal_slow(policy_block.header.clone()).num_hash();
     fixture.enqueue(&policy_block, leader.deposit_queue(), vec![]);
     fixture.enqueue(&policy_block, follower.deposit_queue(), vec![]);
-    leader.wait_for_block_number(2, DEFAULT_TIMEOUT).await?;
+    leader.wait_for_block_number(3, DEFAULT_TIMEOUT).await?;
 
-    // The leader, resolving policy at height 2, must revert Alice's transfer
+    // The leader, resolving policy at height 3, must revert Alice's transfer
     // (proves the exact-anchor policy behavior and that the tx was included, not dropped).
     let receipt = pending.get_receipt().await?;
     assert!(
         !receipt.status(),
-        "leader should revert the blacklisted transfer in the block anchored at L1#2"
+        "leader should revert the blacklisted transfer in the block anchored at L1#3"
     );
 
-    // --- The follower must independently reproduce that revert at height 2. ---
-    // If it read policy at height 1 (allow-all) it would replay the transfer as
+    // --- The follower must independently reproduce that revert at height 3. ---
+    // If it read policy at height 2 (allow-all) it would replay the transfer as
     // a success, diverge from the leader's state root, reject the block, and
-    // never reach block 2 — so this import succeeding proves exact-anchor policy reads.
+    // never reach block 3 — so this import succeeding proves exact-anchor policy reads.
     follower.l1_block_tracker().record(anchor)?;
-    follower.wait_for_block_number(2, DEFAULT_TIMEOUT).await?;
+    follower.wait_for_block_number(3, DEFAULT_TIMEOUT).await?;
 
     // Bob received nothing on the follower: the reverted transfer moved no funds.
     assert_eq!(

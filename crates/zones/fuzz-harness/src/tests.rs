@@ -8,7 +8,7 @@ use bincode::Options as _;
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
     precompiles::{ITIP20, PATH_USD_ADDRESS},
-    zones::{IZoneOutbox, ZONE_OUTBOX_ADDRESS},
+    zones::{IZoneOutbox, ZONE_IDENTITY_ADDRESS, ZONE_OUTBOX_ADDRESS},
 };
 use tempo_fuzz_engine::{Area, Engine, ffi::bincode_options};
 use tempo_fuzz_types::{
@@ -24,7 +24,10 @@ use tempo_precompiles::{
 };
 use tempo_primitives::TempoTxEnvelope;
 use test_case::test_case;
-use zone_precompiles::tempo_state::TEMPO_BLOCK_NUMBER_SLOT;
+use zone_precompiles::{
+    tempo_state::TEMPO_BLOCK_NUMBER_SLOT,
+    zone_identity::{L1Policy, ZoneIdentity},
+};
 use zone_primitives::constants::{TEMPO_STATE_ADDRESS, zone_chain_id};
 
 use crate::{L1StateInput, Zone, ZoneHarnessInput, engine::GENESIS, run};
@@ -79,15 +82,53 @@ fn pre_state() -> StateInput {
     // Mint, rather than conjure, the sender's funds, so the chain can reach the pre-state.
     *path_usd.storage.entry(TOTAL_SUPPLY).or_default() += U256::from(FUNDS);
     StateInput {
-        accounts: BTreeMap::from([(PATH_USD_ADDRESS, path_usd)]),
+        accounts: BTreeMap::from([
+            (PATH_USD_ADDRESS, path_usd),
+            (ZONE_IDENTITY_ADDRESS, zone_identity()),
+        ]),
     }
 }
 
-fn l1(transfers_enabled: bool) -> L1StateInput {
+/// The zone's ZoneIdentity, with the sender and recipient in one org whose edge to itself is open
+/// for pathUSD and which accepts deposits from and withdrawals to any Tempo address.
+fn zone_identity() -> AccountInput {
+    let registrar = address!("00000000000000000000000000000000000000c3");
+    let tokens = [PATH_USD_ADDRESS];
+    let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
+    StorageCtx::enter(&mut storage, || {
+        let mut identity = ZoneIdentity::new();
+        let org = identity.create_org(registrar, registrar, registrar)?;
+        identity.add_members(registrar, org, &[SENDER, RECIPIENT])?;
+        identity.set_edge(registrar, org, org, &tokens, true)?;
+        identity.set_l1_policy(
+            registrar,
+            org,
+            &tokens,
+            L1Policy {
+                open_deposit: true,
+                open_withdrawal: true,
+            },
+        )
+    })
+    .unwrap();
+    let mut account = GENESIS
+        .alloc
+        .contains_key(&ZONE_IDENTITY_ADDRESS)
+        .then(|| genesis_account(ZONE_IDENTITY_ADDRESS))
+        .unwrap_or_default();
+    for (address, slot, value) in storage.into_storage() {
+        assert_eq!(address, ZONE_IDENTITY_ADDRESS);
+        account.storage.insert(slot, value);
+    }
+    account
+}
+
+/// Tempo state with the portal enforcing ZoneIdentity when `enforced`, which zone transfers need.
+fn l1(enforced: bool) -> L1StateInput {
     let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
     StorageCtx::enter(&mut storage, || {
         let mut portal = ZonePortalStorage::new(portal_address(ZONE_ID));
-        portal.transfers_enabled.write(transfers_enabled)?;
+        portal.identity_enforced.write(enforced)?;
         portal.token_configs[PATH_USD_ADDRESS].write(PortalTokenConfig {
             enabled: true,
             deposits_active: true,
@@ -198,7 +239,7 @@ fn empty_blocks_execute_on_every_zone_hardfork() {
 }
 
 #[test]
-fn t15_transfers_follow_the_portal_opt_in() {
+fn t15_transfers_follow_identity_enforcement() {
     let outcome = execute(
         TempoHardfork::T15,
         l1(true),

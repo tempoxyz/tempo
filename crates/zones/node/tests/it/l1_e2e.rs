@@ -2529,11 +2529,21 @@ async fn test_transfer_allowlist_restricts_both_parties() -> eyre::Result<()> {
     let rpc = cluster.rpc_node();
     let (l1, leader) = (&cluster.l1, &cluster.nodes[0]);
 
-    let opt_in_block = leader.enable_transfers(true).await?;
     let mut account = ZoneAccount::with_signer(alice.clone(), l1, leader, cluster.portal_address);
     // Alice is a fresh key, so fund her L1 gas too.
     l1.fund_user(alice.address(), 2 * AMOUNT).await?;
     account.deposit(AMOUNT, L1_TIMEOUT, leader).await?;
+    leader
+        .wait_for_balance(
+            ZONE_TOKEN_ADDRESS,
+            alice.address(),
+            U256::from(AMOUNT),
+            L1_TIMEOUT,
+        )
+        .await?;
+    let opt_in_block = leader
+        .enable_transfers(&alice, vec![alice.address(), bob, carol])
+        .await?;
     for node in &cluster.nodes {
         node.wait_for_l2_tempo_finalized(opt_in_block, L1_TIMEOUT)
             .await?;
@@ -2706,11 +2716,24 @@ async fn test_rpc_node_mirrors_transfer_allowlist() -> eyre::Result<()> {
     let rpc = cluster.rpc_node();
     let (l1, leader) = (&cluster.l1, &cluster.nodes[0]);
 
-    let opt_in_block = leader.enable_transfers(true).await?;
     let mut account = ZoneAccount::with_signer(alice.clone(), l1, leader, cluster.portal_address);
     // Alice is a fresh key, so fund her L1 gas too.
     l1.fund_user(alice.address(), 2 * AMOUNT).await?;
     account.deposit(AMOUNT, L1_TIMEOUT, leader).await?;
+    leader
+        .wait_for_balance(
+            ZONE_TOKEN_ADDRESS,
+            alice.address(),
+            U256::from(AMOUNT),
+            L1_TIMEOUT,
+        )
+        .await?;
+    let opt_in_block = leader
+        .enable_transfers(&alice, vec![alice.address(), bob])
+        .await?;
+    // Alice sent the org setup to the leader, so let the RPC node catch up to her nonce.
+    let height = leader.provider().get_block_number().await?;
+    rpc.wait_for_block_number(height, L1_TIMEOUT).await?;
     rpc.wait_for_l2_tempo_finalized(opt_in_block, L1_TIMEOUT)
         .await?;
     rpc.wait_for_balance(
@@ -3084,9 +3107,6 @@ async fn test_blacklisted_sender_transfer_rejected() -> eyre::Result<()> {
     let zone = ZoneTestNode::start_from_l1(&l1, portal_address).await?;
     zone.wait_for_l2_tempo_finalized(0, L1_TIMEOUT).await?;
 
-    // Opt the zone into transfers so the rejection below comes from the sender blacklist.
-    zone.enable_transfers(true).await?;
-
     // --- Step 4: Deposit to Alice via the admin account ---
     // Alice is blacklisted as a sender, so she can't transfer pathUSD on L1
     // herself. The admin, an allowed portal account, deposits on her behalf
@@ -3125,11 +3145,14 @@ async fn test_blacklisted_sender_transfer_rejected() -> eyre::Result<()> {
     )
     .await?;
 
+    // Enable transfers between Alice and Bob so the rejection below comes from the sender blacklist.
+    let bob = Address::with_last_byte(0xBB);
+    zone.enable_transfers(&alice_signer, vec![alice, bob])
+        .await?;
+
     // --- Step 5: Alice simulates a transfer → should be rejected ---
     // Use an exact stateful call instead of waiting on pool inclusion: policy-invalid
     // transactions are allowed to remain pending, so absence of a receipt is not proof.
-    let bob = Address::with_last_byte(0xBB);
-
     let alice_provider = alloy::providers::ProviderBuilder::new()
         .wallet(alice_signer)
         .connect_http(zone.http_url().clone());

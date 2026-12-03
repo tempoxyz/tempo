@@ -50,8 +50,8 @@ use tempo_contracts::{
         t15_zone_factory_state,
     },
     zones::{
-        DepositPayload, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState, ZONE_OUTBOX_ADDRESS,
-        ZONE_TOKEN_ADDRESS, ZoneFactory,
+        DepositPayload, IZoneIdentity, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState,
+        ZONE_IDENTITY_ADDRESS, ZONE_OUTBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZoneFactory,
         ZonePortal::{self, Role as PortalRole},
         submitBatchCall,
     },
@@ -855,10 +855,53 @@ impl ZoneTestNode {
             .await
     }
 
-    /// Enables or disables zone-internal TIP-20 transfers.
-    pub(crate) async fn enable_transfers(&self, enabled: bool) -> eyre::Result<u64> {
-        self.portal_admin_call(ZonePortal::setTransfersEnabledCall { enabled })
-            .await
+    /// Enables zone-internal TIP-20 transfers among `members`: turns on ZoneIdentity enforcement
+    /// on Tempo with `admin` as registrar, then, as registrar and org admin, puts `members` in one
+    /// org whose edge to itself is open for the zone token and which accepts deposits from and
+    /// withdrawals to any Tempo address. The zone admits only senders holding a zone token, so
+    /// `admin` must already hold one. Returns the Tempo block that turned enforcement on.
+    pub(crate) async fn enable_transfers(
+        &self,
+        admin: &PrivateKeySigner,
+        members: Vec<Address>,
+    ) -> eyre::Result<u64> {
+        let block = self
+            .portal_admin_call(ZonePortal::setIdentityConfigCall {
+                registrar: admin.address(),
+                enforced: true,
+            })
+            .await?;
+        let identity = IZoneIdentity::new(
+            ZONE_IDENTITY_ADDRESS,
+            ProviderBuilder::new_with_network::<TempoNetwork>()
+                .wallet(admin.clone())
+                .connect_http(self.http_url.clone()),
+        );
+        let org = identity.createOrg(admin.address()).call().await?;
+        let tokens = vec![ZONE_TOKEN_ADDRESS];
+        let policy = IZoneIdentity::L1Policy {
+            openDeposit: true,
+            openWithdrawal: true,
+        };
+        // Setup calls pay no fee, so they don't depend on the admin's token policies.
+        macro_rules! free {
+            ($call:expr) => {
+                $call
+                    .max_fee_per_gas(0)
+                    .max_priority_fee_per_gas(0)
+                    .mined()
+                    .await?
+            };
+        }
+        for receipt in [
+            free!(identity.createOrg(admin.address())),
+            free!(identity.addMembers(org, members)),
+            free!(identity.setEdge(org, org, tokens.clone(), true)),
+            free!(identity.setL1Policy(org, tokens, policy)),
+        ] {
+            eyre::ensure!(receipt.status(), "ZoneIdentity setup call reverted");
+        }
+        Ok(block)
     }
 
     /// Pauses or resumes deposits of `token`.
@@ -4538,17 +4581,6 @@ impl L1Fixture {
             .into();
         let enabled_token_config = enabled_deposits_active_token_config();
         let max_tempo_gas_rate = B256::from(U256::from(1_000_000_000_000_000_000_u128));
-        let mut portal_storage = HashMapStorageProvider::new(1);
-        StorageCtx::enter(&mut portal_storage, || {
-            ZonePortalStorage::new(portal_address)
-                .transfers_enabled
-                .write(true)
-        })
-        .expect("in-memory portal write succeeds");
-        let transfers_enabled: B256 = portal_storage
-            .sload(portal_address, portal::slots::TRANSFERS_ENABLED)
-            .expect("in-memory portal read succeeds")
-            .into();
         let encryption_key = Self::encryption_key();
         let (encryption_key_x, encryption_key_y_parity) =
             compressed_x_and_parity(encryption_key.public_key().as_affine());
@@ -4605,14 +4637,14 @@ impl L1Fixture {
                 block,
                 B256::ZERO,
             );
-            // Synthetic fixtures opt into zone transfers, as if the admin had called
-            // setTransfersEnabled(true). The other fields packed into this slot are not read on the
-            // zone.
+            // Synthetic fixtures start without a ZoneIdentity registrar or enforcement, so zone
+            // transfers are disabled until a test calls `seed_identity_config`. The other fields
+            // packed into this slot are not read on the zone.
             cache.set(
                 portal_address,
-                portal::slots::TRANSFERS_ENABLED.into(),
+                portal::slots::IDENTITY_REGISTRAR.into(),
                 block,
-                transfers_enabled,
+                B256::ZERO,
             );
             // The Portal is unpaused in synthetic fixtures. Seed the packed pause slot so
             // withdrawal validation does not fall back to an unavailable L1 RPC endpoint.
@@ -4683,21 +4715,98 @@ impl L1Fixture {
         })
     }
 
+    /// Enables zone transfers of `tokens` among `members`, as [`ZoneTestNode::enable_transfers`]
+    /// does against a real Tempo: seeds ZoneIdentity enforcement with `admin` as registrar, then
+    /// injects one L1 block into `queues` whose zone block has `admin` put `members` in one org
+    /// whose edge to itself is open for `tokens` and which accepts deposits from and withdrawals to
+    /// any Tempo address. The zone admits only senders holding a zone token, so `admin` must hold
+    /// one on `zone`. Its calls pay no fee. Returns the injected block.
+    pub(crate) async fn enable_transfers(
+        &mut self,
+        zone: &ZoneTestNode,
+        queues: &[&DepositQueue],
+        admin: PrivateKeySigner,
+        members: Vec<Address>,
+        tokens: Vec<Address>,
+    ) -> eyre::Result<NumHash> {
+        self.seed_identity_config(admin.address(), true);
+        let identity = IZoneIdentity::new(
+            ZONE_IDENTITY_ADDRESS,
+            ProviderBuilder::new()
+                .wallet(admin.clone())
+                .connect_http(zone.http_url().clone()),
+        );
+        let org = identity.createOrg(admin.address()).call().await?;
+        let nonce = zone
+            .provider()
+            .get_transaction_count(admin.address())
+            .await?;
+        let policy = IZoneIdentity::L1Policy {
+            openDeposit: true,
+            openWithdrawal: true,
+        };
+        let calls: [alloy_primitives::Bytes; 4] = [
+            IZoneIdentity::createOrgCall {
+                admin: admin.address(),
+            }
+            .abi_encode()
+            .into(),
+            IZoneIdentity::addMembersCall {
+                orgId: org,
+                accounts: members,
+            }
+            .abi_encode()
+            .into(),
+            IZoneIdentity::setEdgeCall {
+                fromOrg: org,
+                toOrg: org,
+                tokens: tokens.clone(),
+                allowed: true,
+            }
+            .abi_encode()
+            .into(),
+            IZoneIdentity::setL1PolicyCall {
+                orgId: org,
+                tokens,
+                policy,
+            }
+            .abi_encode()
+            .into(),
+        ];
+        let mut pending = Vec::with_capacity(calls.len());
+        for (call, nonce) in calls.into_iter().zip(nonce..) {
+            let request = TransactionRequest::default()
+                .to(ZONE_IDENTITY_ADDRESS)
+                .input(call.into())
+                .nonce(nonce)
+                .gas_limit(WITHDRAWAL_TX_GAS)
+                .gas_price(0);
+            pending.push(identity.provider().send_transaction(request).await?);
+        }
+        let anchor = self.inject_empty_block_into(queues);
+        for tx in pending {
+            eyre::ensure!(
+                tx.get_receipt().await?.status(),
+                "ZoneIdentity setup call reverted"
+            );
+        }
+        Ok(anchor)
+    }
+
     /// Seed the portal's ZoneIdentity config from the current anchor on, as
-    /// `ZonePortal.setIdentityConfig(registrar, enforced)` would. Zone transfers stay enabled, like
-    /// the rest of the synthetic fixture.
+    /// `ZonePortal.setIdentityConfig(registrar, enforced)` would. Zone transfers are admitted only
+    /// while `enforced` is set.
     pub(crate) fn seed_identity_config(&self, registrar: Address, enforced: bool) {
         let portal_address = Address::ZERO;
         let mut portal_storage = HashMapStorageProvider::new(1);
         StorageCtx::enter(&mut portal_storage, || -> tempo_precompiles::Result<()> {
             let mut portal = ZonePortalStorage::new(portal_address);
-            portal.transfers_enabled.write(true)?;
             portal.identity_registrar.write(registrar)?;
             portal.identity_enforced.write(enforced)
         })
         .expect("in-memory portal write succeeds");
         let word: B256 = portal_storage
-            .sload(portal_address, portal::slots::TRANSFERS_ENABLED)
+            .sload(portal_address, portal::slots::IDENTITY_REGISTRAR)
             .expect("in-memory portal read succeeds")
             .into();
         // ZoneIdentity also reads whether `AccessPolicy` is abdicated; it is not.
@@ -4714,7 +4823,7 @@ impl L1Fixture {
             for block in anchor..=anchor + 64 {
                 cache.set(
                     portal_address,
-                    portal::slots::TRANSFERS_ENABLED.into(),
+                    portal::slots::IDENTITY_REGISTRAR.into(),
                     block,
                     word,
                 );

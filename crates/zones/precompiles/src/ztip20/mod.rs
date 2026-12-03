@@ -55,7 +55,7 @@ pub(crate) struct TIP20Rules<P> {
 impl<P: L1StorageReader> TIP20Rules<P> {
     /// Admits a transfer of `from`'s funds to `to`; `spent` is `(spender, amount)` for `transferFrom`.
     ///
-    /// Requires T15 and the portal admin's opt-in. A TIP-1094 zone deposit address is an invalid
+    /// Requires T15 and the portal's ZoneIdentity enforcement. A TIP-1094 zone deposit address is an invalid
     /// recipient on a zone: upstream TIP-20 routes it to a Tempo portal, which does not exist here,
     /// and the address has no owner who could spend a literal balance. Then a ZoneIdentity edge
     /// from `from` to `to` is required. Upstream TIP-20 then reverts, rather than diverts, a
@@ -68,11 +68,9 @@ impl<P: L1StorageReader> TIP20Rules<P> {
         to: Address,
         spent: Option<(Address, U256)>,
     ) -> Result<CallCheck> {
-        // Before T15, private asset movement is limited to the protocol-managed inbox and outbox
-        // paths.
-        if !StorageCtx::default().spec().is_t15()
-            || !self.l1.read_portal(|portal| &portal.transfers_enabled)?
-        {
+        // Before T15, and on a zone that doesn't enforce ZoneIdentity, private asset movement is
+        // limited to the protocol-managed inbox and outbox paths. `enforced` is false before T15.
+        if !ZoneIdentity::enforced(&self.l1)? {
             return Ok(CallCheck::Revert(Unauthorized {}.abi_encode().into()));
         }
         if ZoneDepositAddress::is_reserved(&to) {
@@ -91,8 +89,7 @@ impl<P: L1StorageReader> TIP20Rules<P> {
                 return Ok(CallCheck::Continue);
             }
         }
-        let enforced = ZoneIdentity::enforced(&self.l1)?;
-        if ZoneIdentity::new().allows(enforced, self.token, from, to, TransferKind::InZone)? {
+        if ZoneIdentity::new().allows(true, self.token, from, to, TransferKind::InZone)? {
             return Ok(CallCheck::Continue);
         }
         Ok(CallCheck::Revert(
@@ -225,7 +222,7 @@ mod tests {
     use evm2::precompiles::PrecompileError;
     use tempo_chainspec::hardfork::TempoHardfork;
     use tempo_contracts::{
-        precompiles::{AddrRegistryError, ITIP403Registry, TIP20Error, UnknownFunctionSelector},
+        precompiles::{ITIP403Registry, TIP20Error, UnknownFunctionSelector},
         zones::Unauthorized,
     };
     use tempo_precompiles::{
@@ -457,12 +454,31 @@ mod tests {
             Ok(())
         }
 
-        fn set_transfers_enabled(&self, enabled: bool) -> eyre::Result<()> {
+        fn set_identity_enforced(&self, enforced: bool) -> eyre::Result<()> {
             Ok(self.l1_reader.with_storage(TEMPO_BLOCK_NUMBER, || {
                 ZonePortal::new(PORTAL_ADDRESS)
-                    .transfers_enabled
-                    .write(enabled)
+                    .identity_enforced
+                    .write(enforced)
             })?)
+        }
+
+        /// Turns on ZoneIdentity enforcement and puts Alice, Bob and the spender in one org whose
+        /// edge to itself is open for the token, so transfers between them are admitted.
+        fn open_transfers(&mut self) -> eyre::Result<()> {
+            use crate::zone_identity::ZoneIdentity;
+
+            self.set_identity_enforced(true)?;
+            let registrar = Address::with_last_byte(0xb0);
+            let members = [self.alice, self.bob, self.spender];
+            let token = self.token;
+            let mut storage = test_storage_provider(&mut self.ctx, u64::MAX, false);
+            StorageCtx::enter(&mut storage, || -> eyre::Result<()> {
+                let mut identity = ZoneIdentity::new();
+                let org = identity.create_org(registrar, registrar, registrar)?;
+                identity.add_members(registrar, org, &members)?;
+                identity.set_edge(registrar, org, org, &[token], true)?;
+                Ok(())
+            })
         }
 
         fn balance_of(&mut self, account: Address) -> eyre::Result<U256> {
@@ -535,13 +551,15 @@ mod tests {
     #[test_case(TempoHardfork::T14, true, false)]
     #[test_case(TempoHardfork::T15, false, false)]
     #[test_case(TempoHardfork::T15, true, true)]
-    fn transfers_require_t15_and_portal_opt_in(
+    fn transfers_require_t15_and_identity_enforcement(
         spec: TempoHardfork,
-        opted_in: bool,
+        enforced: bool,
         active: bool,
     ) -> eyre::Result<()> {
         let mut harness = PrecompileHarness::new_at(spec)?;
-        harness.set_transfers_enabled(opted_in)?;
+        if enforced {
+            harness.open_transfers()?;
+        }
 
         for (caller, calldata) in harness.transfer_calls(harness.bob) {
             let gas = harness.fixed_gas(&calldata)?;
@@ -572,7 +590,7 @@ mod tests {
     #[test]
     fn receive_policy_blocked_transfers_revert_instead_of_diverting() -> eyre::Result<()> {
         let mut harness = PrecompileHarness::new_at(TempoHardfork::T15)?;
-        harness.set_transfers_enabled(true)?;
+        harness.open_transfers()?;
         harness.reject_all_receipts(harness.bob)?;
 
         for (caller, calldata) in harness.transfer_calls(harness.bob) {
@@ -592,7 +610,7 @@ mod tests {
     #[test]
     fn paused_tokens_revert_before_the_receive_policy_check() -> eyre::Result<()> {
         let mut harness = PrecompileHarness::new_at(TempoHardfork::T15)?;
-        harness.set_transfers_enabled(true)?;
+        harness.open_transfers()?;
         harness.reject_all_receipts(harness.bob)?;
         {
             let mut storage = test_storage_provider(&mut harness.ctx, u64::MAX, false);
@@ -617,7 +635,7 @@ mod tests {
     #[test]
     fn transfers_to_virtual_addresses_revert() -> eyre::Result<()> {
         let mut harness = PrecompileHarness::new_at(TempoHardfork::T15)?;
-        harness.set_transfers_enabled(true)?;
+        harness.open_transfers()?;
         let virtual_recipient =
             Address::new_virtual(fixed_bytes!("01020304"), fixed_bytes!("010203040506"));
 
@@ -625,9 +643,17 @@ mod tests {
             let gas = harness.fixed_gas(&calldata)?;
             let result = harness.call(caller, calldata, gas, false)?;
             assert!(result.is_revert());
+            // A virtual address is in no org, so the org check rejects it before upstream does.
             assert_eq!(
                 result.bytes,
-                Bytes::from(AddrRegistryError::virtual_address_unregistered().abi_encode())
+                Bytes::from(
+                    ZoneIdentityError::org_policy_forbids(
+                        harness.token,
+                        harness.alice,
+                        virtual_recipient
+                    )
+                    .abi_encode()
+                )
             );
             assert_eq!(result.gas_used, gas);
         }
@@ -638,7 +664,7 @@ mod tests {
     #[test]
     fn transfers_to_zone_deposit_addresses_revert() -> eyre::Result<()> {
         let mut harness = PrecompileHarness::new_at(TempoHardfork::T15)?;
-        harness.set_transfers_enabled(true)?;
+        harness.open_transfers()?;
         let deposit_address = ZoneDepositAddress {
             zone_id: 1,
             version: 1,
@@ -983,12 +1009,7 @@ mod tests {
         use tempo_contracts::zones::ZoneIdentityError;
 
         let mut harness = PrecompileHarness::new_at(TempoHardfork::T15)?;
-        harness.set_transfers_enabled(true)?;
-        harness.l1_reader.with_storage(TEMPO_BLOCK_NUMBER, || {
-            ZonePortal::new(PORTAL_ADDRESS)
-                .identity_enforced
-                .write(true)
-        })?;
+        harness.set_identity_enforced(true)?;
         // Alice's org opens no edges, so nothing she owns may reach Bob, who is in no org.
         let registrar = Address::with_last_byte(0xb0);
         {
@@ -1055,7 +1076,7 @@ mod tests {
     #[test]
     fn transfer_from_insufficient_balance_does_not_reveal_the_source_balance() -> eyre::Result<()> {
         let mut harness = PrecompileHarness::new_at(TempoHardfork::T15)?;
-        harness.set_transfers_enabled(true)?;
+        harness.open_transfers()?;
         // Craft a successful allowance return whose first four bytes collide with the upstream
         // error selector, exercising the redaction filter's revert-status guard.
         let mut allowance_bytes = [0u8; 32];
