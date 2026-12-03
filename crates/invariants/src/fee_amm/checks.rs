@@ -246,7 +246,7 @@ pub const CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: CALL,
-        doc: "Each committed `mint`, `burn`, `rebalanceSwap`, `setUserToken` and `setValidatorToken` emits exactly its one event, naming its caller and arguments, with the amounts it returned, and a rebalance pays `amountOut` to `to`.",
+        doc: "Each committed `mint`, `burn`, `rebalanceSwap`, `setUserToken`, `setValidatorToken` and `distributeFees` emits exactly its one event, naming its caller and arguments, with the amounts it returned; a rebalance pays `amountOut` to `to`, and a distribution emits `FeesDistributed` for every fee collected, or nothing when none were.",
         covers: ["TEMPO-AMM5", "TEMPO-AMM7", "TEMPO-AMM10", "TEMPO-AMM11", "TEMPO-FEE1", "TEMPO-FEE2"],
         over: |flows: &Flows| flows.calls.iter().flatten().filter(|_| flows.logged),
         judge: |_, call| calls::judge(call),

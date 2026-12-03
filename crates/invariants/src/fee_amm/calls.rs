@@ -43,6 +43,9 @@ pub enum Called {
     /// With the caller's user token when it called, `None` when the state lacks it.
     UserToken(Address, Option<Address>),
     ValidatorToken(Address),
+    /// With the fees collected for the validator in the token when it called, `None` when the
+    /// state lacks them.
+    Distribute(IFeeManager::distributeFeesCall, Option<U256>),
 }
 
 impl fmt::Display for FeeCall {
@@ -53,6 +56,7 @@ impl fmt::Display for FeeCall {
             Called::Rebalance(..) => "rebalanceSwap",
             Called::UserToken(..) => "setUserToken",
             Called::ValidatorToken(_) => "setValidatorToken",
+            Called::Distribute(..) => "distributeFees",
         };
         write!(f, "{} called {function}", self.caller)
     }
@@ -120,6 +124,28 @@ fn call<R: Reader>(reader: &R, diff: &Diff, frame: &Frame) -> Option<FeeCall> {
         }
         IFeeManager::setValidatorTokenCall::SELECTOR => {
             Called::ValidatorToken(frame.decode::<IFeeManager::setValidatorTokenCall>()?.token)
+        }
+        IFeeManager::distributeFeesCall::SELECTOR => {
+            let call: IFeeManager::distributeFeesCall = frame.decode()?;
+            // Zero once distributed earlier in the step, else stored before the step.
+            let before = diff.logs.get(..frame.logs.start).unwrap_or_default();
+            let distributed = before
+                .iter()
+                .filter(|log| log.address == TIP_FEE_MANAGER_ADDRESS)
+                .filter_map(|log| {
+                    IFeeManagerEvents::decode_raw_log(log.topics(), &log.data.data).ok()
+                })
+                .any(|event| {
+                    matches!(event, IFeeManagerEvents::FeesDistributed(e)
+                        if (e.validator, e.token) == (call.validator, call.token))
+                });
+            let balance = if distributed {
+                Some(U256::ZERO)
+            } else {
+                let slot = &TipFeeManager::new().collected_fees[call.validator][call.token];
+                model::around(reader, diff, slot).map(|c| c.before)
+            };
+            Called::Distribute(call, balance)
         }
         _ => return None,
     };
@@ -192,6 +218,19 @@ pub(super) fn judge(call: &FeeCall) -> Option<Verdict> {
         (Called::ValidatorToken(token), [], [IFeeManagerEvents::ValidatorTokenSet(e)]) => {
             ensure!((e.validator, e.token) == (caller, *token), "emitted {e:?}")
         }
+        (Called::Distribute(c, balance), [], [IFeeManagerEvents::FeesDistributed(e)]) => ensure!(
+            (e.validator, e.token) == (c.validator, c.token)
+                && !e.amount.is_zero()
+                && balance.is_none_or(|b| b == e.amount),
+            "collected {balance:?}, emitted {e:?}"
+        ),
+        // A distribution with nothing collected is a no-op.
+        (Called::Distribute(c, balance), [], []) => ensure!(
+            balance.is_none_or(|b| b.is_zero()),
+            "left {balance:?} of {} collected for {} undistributed",
+            c.token,
+            c.validator
+        ),
         (_, amm, set) => Some(Verdict::Broken(format!(
             "emitted {} AMM and {} fee events: {amm:?} {set:?}",
             amm.len(),

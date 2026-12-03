@@ -82,9 +82,11 @@ pub trait Reader {
 
 /// Whether `diff` wrote `contract`'s storage, moved its balance of a TIP-20 or logged its events,
 /// the only ways a step can break the invariants of a contract's model, or, for the fee manager,
-/// paused or unpaused a token, which decides whether its pools' LP can exit.
+/// paused or unpaused a token, which decides whether its pools' LP can exit, or committed a call
+/// into it, which a call that should have changed its books but did not breaks.
 pub fn touched(diff: &Diff, contract: Address) -> bool {
     diff.logs_from(contract).next().is_some()
+        || contract == TIP_FEE_MANAGER_ADDRESS && diff.calls_to(contract).any(|f| f.committed)
         || diff.contracts().any(|written| {
             written == contract
                 || is_tip20_prefix(written) && {
