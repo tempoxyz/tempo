@@ -192,7 +192,7 @@ impl Probe for Stale {
 
         // Each blocked maker's balance before, read apart so a miss on it never stops its cancel.
         let mut batch = Batch::default();
-        let befores: Vec<_> = blocked
+        let balances: Vec<_> = blocked
             .iter()
             .map(|(maker, escrow, ..)| {
                 batch.push(
@@ -211,7 +211,7 @@ impl Probe for Stale {
         // answer leaves the others judged.
         let mut cancels = Vec::new();
         for ((maker, escrow, sender_blocked, recipient_blocked), before) in
-            blocked.into_iter().zip(befores)
+            blocked.into_iter().zip(balances)
         {
             let order = escrow.order;
             let mut batch = Batch::default();
