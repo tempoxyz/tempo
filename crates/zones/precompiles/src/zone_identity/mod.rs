@@ -268,7 +268,7 @@ impl ZoneIdentity {
 
     /// Whether `reader` is `account` or its org's admin or reader, outside org 0, unless audited.
     pub fn can_read(&self, reader: Address, account: Address) -> crate::Result<bool> {
-        Ok(reader == account || self.read_member(reader, account)?.1)
+        self.can_read_any(reader, &[account])
     }
 
     /// Whether `reader` is one of `accounts` or may read one of them, unless audited. It stops at
@@ -281,7 +281,7 @@ impl ZoneIdentity {
         let auditing = reads::auditing();
         let mut may_read = false;
         for &account in accounts {
-            may_read |= self.member_access(reader, account)?.1;
+            may_read |= self.read_member(reader, account)?.1;
             if may_read && !auditing {
                 break;
             }
@@ -293,18 +293,8 @@ impl ZoneIdentity {
         Ok(reads::admit(read, may_read))
     }
 
-    /// `account`'s org, and whether `reader` may read it, unless audited.
-    fn read_member(&self, reader: Address, account: Address) -> crate::Result<(u64, bool)> {
-        let (org, may_read) = self.member_access(reader, account)?;
-        let read = DelegatedRead::Account {
-            reader,
-            accounts: alloc::vec![account],
-        };
-        Ok((org, reads::admit(read, may_read)))
-    }
-
     /// `account`'s org, and whether `reader` may read it; gas is the same whatever the answer.
-    fn member_access(&self, reader: Address, account: Address) -> crate::Result<(u64, bool)> {
+    fn read_member(&self, reader: Address, account: Address) -> crate::Result<(u64, bool)> {
         self.storage.with_cold_pricing(|| {
             let org = self.members[account].read()?;
             Ok((org, self.can_read_org(reader, org)?))
@@ -352,15 +342,12 @@ impl ZoneIdentity {
 
     /// The org `account` is in, for a caller that may read it, or the registrar.
     pub fn org_of(&self, caller: Address, registrar: Address, account: Address) -> ZoneResult<u64> {
-        // Checked first so an audit never records these reads as delegated.
-        if caller == account || !registrar.is_zero() && caller == registrar {
-            return Ok(self.member_org(account)?);
-        }
-        let (org, may_read) = self.read_member(caller, account)?;
-        if !may_read {
+        // Checked first so an audit never records the registrar's reads as delegated.
+        let registrar = !registrar.is_zero() && caller == registrar;
+        if !registrar && !self.can_read(caller, account)? {
             return Err(ZoneIdentityError::unauthorized().into());
         }
-        Ok(org)
+        Ok(self.member_org(account)?)
     }
 
     /// Whether the edge allows `token`, for either org's admin or readers, or the registrar.
