@@ -68,7 +68,13 @@ serde = [
     "tempo-contracts/serde",
     "tempo-primitives/serde"
 ]
-evm = ["dep:evm2", "tempo-hardfork/evm", "tempo-primitives/evm"]
+evm = [
+    "dep:evm2",
+    "dep:thiserror",
+    "tempo-hardfork/evm",
+    "tempo-hardfork/serde",
+    "tempo-primitives/evm",
+]
 reth = [
     "std",
     "evm",

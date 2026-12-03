@@ -4,7 +4,7 @@
 #![cfg_attr(all(not(test), feature = "reth"), warn(unused_crate_dependencies))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-#[cfg(feature = "reth")]
+#[cfg(feature = "evm")]
 extern crate alloc;
 
 #[cfg(feature = "reth")]
@@ -15,7 +15,7 @@ pub mod cli;
 mod network_identity;
 #[cfg(feature = "reth")]
 pub mod spec;
-#[cfg(feature = "reth")]
+#[cfg(feature = "evm")]
 pub mod zone_verifier;
 #[cfg(feature = "reth")]
 pub use network_identity::NetworkIdentity;
