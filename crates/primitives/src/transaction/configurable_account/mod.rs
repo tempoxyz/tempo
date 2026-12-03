@@ -35,7 +35,7 @@ pub const MAX_CONFIGURABLE_ACCOUNT_OWNERS: usize = 48;
 pub const MAX_CONFIGURABLE_ACCOUNT_SIGNATURES: usize = 8;
 
 /// Maximum encoded byte length for one primitive owner approval other than SLH-DSA, which must be
-/// exactly [`SLH_DSA_SIGNATURE_ENCODED_LENGTH`].
+/// exactly the parameter set's encoded length.
 pub const MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES: usize = 1 + MAX_WEBAUTHN_SIGNATURE_LENGTH;
 
 /// Domain prefix for configurable account address derivation.
@@ -951,7 +951,9 @@ pub enum ConfigurableAccountSignatureError {
     /// An encoded primitive owner approval exceeds
     /// [`MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES`].
     OwnerSignatureTooLarge,
-    /// An SLH-DSA owner approval is not exactly [`SLH_DSA_SIGNATURE_ENCODED_LENGTH`] bytes.
+    /// An SLH-DSA owner approval is not exactly its parameter set's encoded length (type byte plus
+    /// [`SLH_DSA_128S_SIGNATURE_LENGTH`](crate::crypto::SLH_DSA_128S_SIGNATURE_LENGTH) or
+    /// [`SLH_DSA_256S_SIGNATURE_LENGTH`](crate::crypto::SLH_DSA_256S_SIGNATURE_LENGTH)).
     InvalidSlhDsaSignatureLength,
     /// An SLH-DSA-SHAKE-256s approval, whose owner is a 32-byte owner ID, under a `configV0`
     /// configuration with 20-byte owners.
