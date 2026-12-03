@@ -2,13 +2,17 @@
 //! wrote against the `Transfer` events it emitted, all read from its storage.
 
 use alloy_primitives::{Address, Log, LogData, U256};
-use alloy_sol_types::SolEvent;
+use alloy_sol_types::{SolEvent, SolType};
 use tempo_precompiles::tip20::TIP20Token;
 use tempo_primitives::is_tip20_prefix;
 
 use crate::model::{Reader, Scope};
 
-use tempo_contracts::precompiles::ITIP20::{Burn, BurnAt, BurnBlocked, Mint};
+use tempo_contracts::precompiles::{
+    IReceivePolicyGuard::{ClaimReceiptV1, TransferBlocked},
+    ITIP20::{Burn, BurnAt, BurnBlocked, Mint},
+    RECEIVE_POLICY_GUARD_ADDRESS,
+};
 
 pub use tempo_contracts::precompiles::ITIP20::{self, Transfer};
 
@@ -113,6 +117,29 @@ pub fn transfer(log: &LogData) -> Option<Transfer> {
     (log.data.len() == 32)
         .then(|| Transfer::decode_log_data(log).ok())
         .flatten()
+}
+
+/// Whether `logs` pay `amount` of `token` from `from` to `to`: a `Transfer` to it, or to the
+/// receive policy guard with a `TransferBlocked` whose receipt holds it for `to`, which may be
+/// virtual: the event's `receiver` is its resolved master.
+pub(crate) fn pays(logs: &[Log], from: Address, to: Address, token: Address, amount: U256) -> bool {
+    let transferred = |recipient: Address| {
+        logs.iter().any(|log| {
+            log.address == token
+                && transfer(&log.data)
+                    .is_some_and(|t| (t.from, t.to, t.amount) == (from, recipient, amount))
+        })
+    };
+    transferred(to)
+        || transferred(RECEIVE_POLICY_GUARD_ADDRESS)
+            && logs.iter().any(|log| {
+                log.address == RECEIVE_POLICY_GUARD_ADDRESS
+                    && TransferBlocked::decode_log_data(&log.data).is_ok_and(|b| {
+                        (b.token, b.amount) == (token, amount)
+                            && ClaimReceiptV1::abi_decode(&b.receipt)
+                                .is_ok_and(|r| r.recipient == to)
+                    })
+            })
 }
 
 #[cfg(test)]

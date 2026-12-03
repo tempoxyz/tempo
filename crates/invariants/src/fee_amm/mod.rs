@@ -12,8 +12,8 @@ use std::{
     fmt,
 };
 
-use alloy_primitives::{Address, B256, Log, U256};
-use alloy_sol_types::{SolEvent, SolEventInterface, SolType};
+use alloy_primitives::{Address, B256, U256};
+use alloy_sol_types::SolEventInterface;
 
 use tempo_precompiles::{
     tip_fee_manager::{DEFAULT_FEE_TOKEN, TipFeeManager},
@@ -198,7 +198,13 @@ impl Flows {
                     let (amount, paid) = fee.distributed.unwrap_or((U256::ZERO, true));
                     fee.distributed = Some((
                         amount.saturating_add(e.amount),
-                        paid && pays(window, e.validator, e.token, e.amount),
+                        paid && tip20::pays(
+                            window,
+                            TIP_FEE_MANAGER_ADDRESS,
+                            e.validator,
+                            e.token,
+                            e.amount,
+                        ),
                     ));
                     continue;
                 }
@@ -587,30 +593,6 @@ impl fmt::Display for TokenSet {
         let role = if self.validator { "validator" } else { "user" };
         write!(f, "fee token of {role} {}", self.account)
     }
-}
-
-/// Whether `logs` pay `amount` of `token` from the fee manager to `validator`: a `Transfer` to it,
-/// or to the receive policy guard with a `TransferBlocked` whose receipt holds it for `validator`,
-/// which may be virtual: the event's `receiver` is its resolved master.
-fn pays(logs: &[Log], validator: Address, token: Address, amount: U256) -> bool {
-    let transfer = |to: Address| {
-        logs.iter().any(|log| {
-            log.address == token
-                && tip20::transfer(&log.data).is_some_and(|t| {
-                    (t.from, t.to, t.amount) == (TIP_FEE_MANAGER_ADDRESS, to, amount)
-                })
-        })
-    };
-    transfer(validator)
-        || transfer(RECEIVE_POLICY_GUARD_ADDRESS)
-            && logs.iter().any(|log| {
-                log.address == RECEIVE_POLICY_GUARD_ADDRESS
-                    && TransferBlocked::decode_log_data(&log.data).is_ok_and(|b| {
-                        (b.token, b.amount) == (token, amount)
-                            && ClaimReceiptV1::abi_decode(&b.receipt)
-                                .is_ok_and(|r| r.recipient == validator)
-                    })
-            })
 }
 
 /// The `(userToken, validatorToken)` pool an AMM event names.
