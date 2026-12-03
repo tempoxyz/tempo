@@ -76,11 +76,12 @@ impl PcrPolicy {
     fn from_raw(entries: Vec<RawEntry>) -> Result<Self, PolicyError> {
         // Entries for hardforks this binary doesn't know yet must come last, and are ignored.
         let forks: Vec<_> = entries.iter().map_while(RawEntry::fork).collect();
-        if let Some(index) = entries[forks.len()..]
-            .iter()
-            .position(|entry| entry.fork().is_some())
-        {
+        let rest = &entries[forks.len()..];
+        if let Some(index) = rest.iter().position(|entry| entry.fork().is_some()) {
             return Err(PolicyError::Order(forks.len() + index));
+        }
+        if let Some(index) = rest.iter().position(|entry| !entry.is_fork_name()) {
+            return Err(PolicyError::UnknownFork(forks.len() + index));
         }
         if forks.is_empty() {
             return Err(PolicyError::Empty);
@@ -124,6 +125,8 @@ pub enum PolicyError {
     BuiltInChain(u64),
     #[error("entry {0} is not for a later hardfork than the entry before it")]
     Order(usize),
+    #[error("entry {0} is not for a hardfork name")]
+    UnknownFork(usize),
     #[error("hardfork {0} is scheduled after the first entry but has no entry")]
     MissingFork(TempoHardfork),
 }
@@ -148,6 +151,17 @@ impl RawEntry {
             self.hardfork.as_str(),
         ))
         .ok()
+    }
+
+    /// Whether `hardfork` is shaped like a fork name, such as `T15` or `T15A`.
+    fn is_fork_name(&self) -> bool {
+        let Some(rest) = self.hardfork.strip_prefix('T') else {
+            return false;
+        };
+        let digits = rest
+            .strip_suffix(|c: char| c.is_ascii_uppercase())
+            .unwrap_or(rest);
+        !digits.is_empty() && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit())
     }
 }
 
@@ -232,6 +246,7 @@ mod tests {
     #[test_case(json!([{"hardfork": "T13", "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::MissingFork(TempoHardfork::T14)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "T15", "nitroV1": [image("22")]}]), 1 => matches Ok(_))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "T99", "nitroV1": []}]), 1 => matches Ok(_))]
+    #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "t99", "nitroV1": []}]), 1 => matches Err(PolicyError::UnknownFork(1)))]
     #[test_case(json!([{"hardfork": "T99", "nitroV1": []}, {"hardfork": "T14", "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::Order(1)))]
     fn validates_chain_policy(entries: Value, chain_id: u64) -> Result<PcrPolicy, PolicyError> {
         for_chain(entries, chain_id)
