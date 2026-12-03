@@ -28,7 +28,7 @@ use evm2::{
     version::{GasId, GasParams},
 };
 use std::sync::Arc;
-use tempo_chainspec::{hardfork::TempoHardfork, zone_verifier::PcrPolicy};
+use tempo_chainspec::{hardfork::TempoHardfork, zone_verifier::{APPROVED_PCRS, PcrPolicy}};
 use tempo_primitives::{
     TempoBlockEnv, TempoEvmKind, account::decode_config_commitment, gas::keccak_gas,
 };
@@ -192,9 +192,9 @@ pub trait PrecompileStorageProvider {
         StorageActions::disabled()
     }
 
-    /// Returns the chain's zone verifier PCRs, or `None` to use the compiled-in ones.
-    fn zone_verifier_pcrs(&self) -> Option<Arc<PcrPolicy>> {
-        None
+    /// Returns the chain's zone verifier PCRs.
+    fn zone_verifier_pcrs(&self) -> Arc<PcrPolicy> {
+        APPROVED_PCRS.clone()
     }
 
     /// Mirrors `CfgEnv::enable_amsterdam_eip8037`. Used by precompiles to gate the TIP-1016

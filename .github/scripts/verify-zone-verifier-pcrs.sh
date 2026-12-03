@@ -8,7 +8,7 @@
 # PCR formats are enforced by the parser in crates/chainspec/src/zone_verifier.rs.
 set -euo pipefail
 
-pcrs=${1:-crates/precompiles/src/zone_verifier/pcrs.json}
+pcrs=${1:-crates/chainspec/src/zone_verifier/pcrs.json}
 eif_path=/opt/tempo-zone-prover/tempo-zone-prover.eif
 
 count=$(jq -er '[.[].nitroV1[]] | length' "$pcrs")

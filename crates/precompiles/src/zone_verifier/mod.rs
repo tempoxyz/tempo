@@ -7,8 +7,7 @@ use alloy::{
     primitives::{Address, B256, U256, keccak256},
     sol_types::SolStruct,
 };
-use std::sync::LazyLock;
-pub use tempo_chainspec::zone_verifier::{PcrPolicy, Pcrs};
+pub use tempo_chainspec::zone_verifier::{APPROVED_PCRS, PcrPolicy, Pcrs};
 pub use tempo_contracts::precompiles::IZoneVerifier;
 use tempo_contracts::precompiles::{
     NITRO_VERIFIER_CONFIG_V1 as MODE_NITRO_V1, NO_PROOF_FALLBACK_VERIFIER as MODE_NO_PROOF,
@@ -22,26 +21,14 @@ use crate::{error::Result, zone_factory::portal_address};
 
 const MAX_FUTURE_SKEW_MILLIS: u64 = 300_000;
 
-/// PCR0/1/2 policy of every chain whose genesis config sets none, one entry per hardfork.
-///
-/// Parsed from `pcrs.json`, where each measurement also records the `tempoxyz/tempo` commit and
-/// prover image it was measured from. CI verifies those against the image's EIF.
-pub static APPROVED_PCRS: LazyLock<PcrPolicy> = LazyLock::new(|| {
-    PcrPolicy::from_json(include_str!("pcrs.json")).expect("pcrs.json is valid, see its test")
-});
-
 #[contract(addr = ZONE_VERIFIER_ADDRESS)]
 pub struct ZoneVerifier {}
 
 impl ZoneVerifier {
-    /// Verifies against the chain's PCRs, or the compiled-in ones if it sets none.
+    /// Verifies against the chain's PCRs.
     pub fn verify(&self, portal: Address, call: IZoneVerifier::verifyCall) -> Result<bool> {
-        let chain_pcrs = self.storage.zone_verifier_pcrs();
-        let accepted = chain_pcrs
-            .as_deref()
-            .unwrap_or(&APPROVED_PCRS)
-            .at(self.storage.spec())
-            .unwrap_or_default();
+        let pcrs = self.storage.zone_verifier_pcrs();
+        let accepted = pcrs.at(self.storage.spec()).unwrap_or_default();
         self.verify_with_policy(portal, call, AWS_NITRO_ROOT_DER, accepted)
     }
 

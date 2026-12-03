@@ -1,7 +1,7 @@
 //! Zone verifier Nitro PCR policies, read from the compiled-in list and from a custom chain's
 //! genesis config.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use alloy_primitives::hex;
 use serde::{Deserialize, de::IgnoredAny};
 use tempo_hardfork::{
@@ -9,8 +9,24 @@ use tempo_hardfork::{
     constants::{mainnet::MAINNET_CHAIN_ID, moderato::MODERATO_CHAIN_ID},
 };
 
+#[cfg(not(feature = "std"))]
+use once_cell::sync::Lazy as LazyLock;
+#[cfg(feature = "std")]
+use std::sync::LazyLock;
+
 /// Genesis config key holding a custom chain's [`PcrPolicy`].
 pub const GENESIS_KEY: &str = "zoneVerifier";
+
+/// PCR0/1/2 policy of every chain whose genesis config sets none, one entry per hardfork.
+///
+/// Parsed from `pcrs.json`, where each measurement also records the `tempoxyz/tempo` commit and
+/// prover image it was measured from. CI verifies those against the image's EIF.
+pub static APPROVED_PCRS: LazyLock<Arc<PcrPolicy>> = LazyLock::new(|| {
+    Arc::new(
+        PcrPolicy::from_json(include_str!("zone_verifier/pcrs.json"))
+            .expect("pcrs.json is valid, see its test"),
+    )
+});
 
 /// PCR0, PCR1 and PCR2 of one prover image.
 pub type Pcrs = [[u8; 48]; 3];

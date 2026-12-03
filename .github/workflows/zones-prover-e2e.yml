@@ -2,7 +2,7 @@ name: Prover E2E
 
 # The publisher never checks out or executes candidate code.
 # The compat suite runs the candidate L1 and Zone nodes against the provers pinned in
-# crates/precompiles/src/zone_verifier/pcrs.json for active and scheduled forks, and reports
+# crates/chainspec/src/zone_verifier/pcrs.json for active and scheduled forks, and reports
 # "Tempo Zone Prover Compat", a non-blocking backstop behind the eth_getMultiProof snapshots. In
 # the merge queue it runs for the reth-auto-bump PR's own entry and reports success for every
 # other group. Dispatch it for a release commit.

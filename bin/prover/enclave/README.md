@@ -191,7 +191,7 @@ timestamps and fresh nonces. Clients require an accurate wall clock. The default
 age is 300 seconds, with at most 300 seconds of future clock skew.
 
 Remote node proving authenticates each endpoint with the PCR0–2 measurements compiled into the
-binary for its hardfork (`crates/precompiles/src/zone_verifier/pcrs.json`), and the node refuses to
+binary for its hardfork (`crates/chainspec/src/zone_verifier/pcrs.json`), and the node refuses to
 start with an assignment for a fork that has none. `--sequencer.prover-attestation-policy`
 overrides them with an explicit allowlist for all endpoints; pin those measurements independently
 from the trusted EIF build, never from a prover response. The prover utils require

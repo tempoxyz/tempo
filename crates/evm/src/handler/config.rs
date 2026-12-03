@@ -19,7 +19,7 @@ use evm2::{
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 use tempo_chainspec::{
-    constants::gas::STORAGE_CREDIT_VALUE, hardfork::TempoHardfork, zone_verifier::PcrPolicy,
+    constants::gas::STORAGE_CREDIT_VALUE, hardfork::TempoHardfork, zone_verifier::{APPROVED_PCRS, PcrPolicy},
 };
 use tempo_contracts::precompiles::TIPFeeAMMError;
 use tempo_precompiles::{
@@ -112,8 +112,8 @@ pub struct TempoEvmExt {
     pub resolved_fee_token: Option<ResolvedFeeToken>,
     /// Access-key expiry resolved for the most recently handled transaction.
     pub key_expiry: Option<u64>,
-    /// Zone verifier PCRs from the chainspec, or `None` to use the compiled-in ones.
-    pub zone_verifier_pcrs: Option<Arc<PcrPolicy>>,
+    /// Zone verifier PCRs from the chainspec.
+    pub zone_verifier_pcrs: Arc<PcrPolicy>,
 }
 
 impl Default for TempoEvmExt {
@@ -135,7 +135,7 @@ impl TempoEvmExt {
             skip_liquidity_check: false,
             resolved_fee_token: None,
             key_expiry: None,
-            zone_verifier_pcrs: None,
+            zone_verifier_pcrs: APPROVED_PCRS.clone(),
         }
     }
 }
@@ -153,7 +153,7 @@ impl tempo_precompiles::storage::evm::EvmStorageExt for TempoEvmExt {
         self.kind
     }
 
-    fn zone_verifier_pcrs(&self) -> Option<Arc<PcrPolicy>> {
+    fn zone_verifier_pcrs(&self) -> Arc<PcrPolicy> {
         self.zone_verifier_pcrs.clone()
     }
 }
