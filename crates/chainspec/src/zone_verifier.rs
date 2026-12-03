@@ -103,7 +103,7 @@ impl PcrPolicy {
             .into_iter()
             .enumerate()
             .map(|(index, entry)| {
-                let activation = match (entry.hardfork, entry.activation_time) {
+                let activation = match (entry.hardfork, entry.time) {
                     (Some(fork), None) => Activation::Hardfork(fork),
                     (None, Some(time)) => Activation::Timestamp(time),
                     _ => return Err(PolicyError::Activation(index)),
@@ -131,7 +131,7 @@ pub enum PolicyError {
     Json(#[from] serde_json::Error),
     #[error("the policy must have at least one entry")]
     Empty,
-    #[error("entry {0} must set exactly one of hardfork and activationTime")]
+    #[error("entry {0} must set exactly one of hardfork and time")]
     Activation(usize),
     #[error("entry {0} must accept at least one image")]
     EmptyAccept(usize),
@@ -145,7 +145,7 @@ pub enum PolicyError {
     Order(usize),
     #[error("compiled-in entry {0} must activate at a hardfork")]
     NotHardfork(usize),
-    #[error("an activationTime coincides with hardfork {0}")]
+    #[error("a time coincides with hardfork {0}")]
     AtFork(TempoHardfork),
     #[error("hardfork {0} is scheduled after the first entry but has no entry")]
     MissingFork(TempoHardfork),
@@ -167,7 +167,7 @@ enum Activation {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawEntry {
     hardfork: Option<TempoHardfork>,
-    activation_time: Option<u64>,
+    time: Option<u64>,
     nitro_v1: Vec<Image>,
 }
 
@@ -241,7 +241,7 @@ mod tests {
         let policy = for_chain(
             json!([
                 {"hardfork": "T13", "nitroV1": [image("11")]},
-                {"activationTime": 150, "nitroV1": [image("22"), image("33")]},
+                {"time": 150, "nitroV1": [image("22"), image("33")]},
                 {"hardfork": "T14", "nitroV1": [image("44")]},
             ]),
             1,
@@ -260,7 +260,7 @@ mod tests {
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}]), MAINNET_CHAIN_ID => matches Err(PolicyError::BuiltInChain(MAINNET_CHAIN_ID)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}]), MODERATO_CHAIN_ID => matches Err(PolicyError::BuiltInChain(MODERATO_CHAIN_ID)))]
     #[test_case(json!([]), 1 => matches Err(PolicyError::Empty))]
-    #[test_case(json!([{"hardfork": "T14", "activationTime": 1, "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::Activation(0)))]
+    #[test_case(json!([{"hardfork": "T14", "time": 1, "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::Activation(0)))]
     #[test_case(json!([{"nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::Activation(0)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": []}]), 1 => matches Err(PolicyError::EmptyAccept(0)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("00")]}]), 1 => matches Err(PolicyError::Pcrs(0)))]
@@ -268,15 +268,15 @@ mod tests {
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")], "extra": 1}]), 1 => matches Err(PolicyError::Json(_)))]
     #[test_case(json!([{"hardfork": "T15", "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::Unscheduled(TempoHardfork::T15)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "T13", "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::Order(1)))]
-    #[test_case(json!([{"hardfork": "T13", "nitroV1": [image("11")]}, {"activationTime": T14, "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::AtFork(TempoHardfork::T14)))]
+    #[test_case(json!([{"hardfork": "T13", "nitroV1": [image("11")]}, {"time": T14, "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::AtFork(TempoHardfork::T14)))]
     #[test_case(json!([{"hardfork": "T13", "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::MissingFork(TempoHardfork::T14)))]
-    #[test_case(json!([{"activationTime": 150, "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::MissingFork(TempoHardfork::T14)))]
+    #[test_case(json!([{"time": 150, "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::MissingFork(TempoHardfork::T14)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}]), 1 => matches Ok(_))]
     fn validates_chain_policy(entries: Value, chain_id: u64) -> Result<PcrPolicy, PolicyError> {
         for_chain(entries, chain_id)
     }
 
-    #[test_case(json!([{"activationTime": 1, "nitroV1": [image("11")]}]) => matches Err(PolicyError::NotHardfork(0)))]
+    #[test_case(json!([{"time": 1, "nitroV1": [image("11")]}]) => matches Err(PolicyError::NotHardfork(0)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "T13", "nitroV1": [image("11")]}]) => matches Err(PolicyError::Order(1)))]
     #[test_case(json!([{"hardfork": "T13", "nitroV1": [image("11")]}, {"hardfork": "T14", "nitroV1": [image("11")]}]) => matches Ok(_))]
     fn validates_compiled_policy(entries: Value) -> Result<PcrPolicy, PolicyError> {
