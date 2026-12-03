@@ -8,7 +8,7 @@ use reth_storage_api::{BlockReaderIdExt, StateProviderFactory};
 use tempo_chainspec::TempoHardforks;
 use tempo_evm::TempoStateAccess as _;
 use tempo_precompiles::storage::StorageActions;
-use zone_precompiles::zone_identity::ZoneIdentity;
+use zone_precompiles::zone_identity::{DelegatedRead, ReadScope, ZoneIdentity};
 use zone_rpc::filter::LogScope;
 
 /// How a reader may read all of an account's private data: balance, nonce, transactions, and logs.
@@ -46,7 +46,10 @@ where
     Ok(match scope {
         LogScope::Account(account) => ReadAccess::check(provider, reader, account)?.is_some(),
         LogScope::Org(org) => identity_allows(provider, |identity| {
-            identity.can_read_any_org(reader, [org, org])
+            identity.allows_read(&DelegatedRead {
+                reader,
+                scope: ReadScope::Orgs(vec![org]),
+            })
         })?
         .is_some(),
     })

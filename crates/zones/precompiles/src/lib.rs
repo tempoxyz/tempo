@@ -32,9 +32,6 @@
 #![allow(clippy::too_many_arguments)]
 
 extern crate alloc;
-// The ZoneIdentity read audit keeps its state in a thread-local.
-#[cfg(not(feature = "std"))]
-extern crate std;
 
 macro_rules! zone_precompile {
     ($evm:expr, $message:expr, $gas:expr, $env:expr, $precompile:path) => {

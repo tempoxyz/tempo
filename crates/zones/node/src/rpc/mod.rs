@@ -1042,13 +1042,7 @@ where
     }
     match read_access::identity_allows(provider, |identity| {
         for read in reads {
-            let allowed = match read {
-                DelegatedRead::Account { reader, accounts } => {
-                    identity.can_read_any(reader, &accounts)?
-                }
-                DelegatedRead::Org { reader, orgs } => identity.can_read_any_org(reader, orgs)?,
-            };
-            if !allowed {
+            if !identity.allows_read(&read)? {
                 return Ok(false);
             }
         }
