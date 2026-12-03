@@ -343,12 +343,19 @@ impl ZoneIdentity {
 
     /// The org `account` is in, for a caller that may read it, or the registrar.
     pub fn org_of(&self, caller: Address, registrar: Address, account: Address) -> ZoneResult<u64> {
-        // Checked first so an audit never records the registrar's reads as delegated.
-        let registrar = !registrar.is_zero() && caller == registrar;
-        if !registrar && !self.can_read(caller, account)? {
+        // Checked first so an audit never records these reads as delegated.
+        if caller == account || !registrar.is_zero() && caller == registrar {
+            return Ok(self.member_org(account)?);
+        }
+        let (org, may_read) = self.read_member(caller, account)?;
+        let read = DelegatedRead::Account {
+            reader: caller,
+            accounts: vec![account],
+        };
+        if !reads::admit(read, may_read) {
             return Err(ZoneIdentityError::unauthorized().into());
         }
-        Ok(self.member_org(account)?)
+        Ok(org)
     }
 
     /// Whether the edge allows `token`, for either org's admin or readers, or the registrar.
