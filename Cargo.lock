@@ -14409,6 +14409,7 @@ dependencies = [
  "tempo-hardfork",
  "tempo-primitives",
  "test-case",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
