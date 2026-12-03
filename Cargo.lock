@@ -14580,6 +14580,7 @@ dependencies = [
  "tempo-evm",
  "tempo-node",
  "tempo-payload-types",
+ "tempo-pq",
  "tempo-precompiles",
  "tempo-primitives",
  "tempo-telemetry-util",
@@ -14607,6 +14608,7 @@ dependencies = [
  "rand_core 0.10.1",
  "secrecy",
  "tempfile",
+ "tempo-pq",
  "thiserror 2.0.21",
 ]
 
@@ -14690,6 +14692,7 @@ dependencies = [
  "commonware-utils",
  "modular-bitfield",
  "rand 0.10.3",
+ "tempo-pq",
 ]
 
 [[package]]
@@ -14803,6 +14806,7 @@ dependencies = [
  "tempo-contracts",
  "tempo-dkg-onchain-artifacts",
  "tempo-payload-types",
+ "tempo-pq",
  "tempo-precompiles",
  "tempo-primitives",
  "test-case",
@@ -15133,7 +15137,6 @@ dependencies = [
  "commonware-consensus",
  "commonware-cryptography",
  "commonware-formatting",
- "commonware-macros",
  "commonware-math",
  "commonware-p2p",
  "commonware-parallel",
@@ -15147,6 +15150,7 @@ dependencies = [
  "ml-kem",
  "rand 0.10.3",
  "rand_core 0.10.1",
+ "test-case",
  "thiserror 2.0.21",
  "x25519-dalek 3.0.0",
  "zeroize",
@@ -15187,6 +15191,7 @@ dependencies = [
  "tempo-contracts",
  "tempo-evm",
  "tempo-nitro-attestation",
+ "tempo-pq",
  "tempo-precompiles-macros",
  "tempo-primitives",
  "test-case",
