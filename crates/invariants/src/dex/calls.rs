@@ -218,7 +218,7 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
                         wrong.push(format!("stored order {order_id} as {order:?}"));
                     }
                     if let Some((escrowed, owed)) = f.escrow(&order) {
-                        let sent = moved(call, call.caller, STABLECOIN_DEX_ADDRESS, escrowed);
+                        let sent = moved(call, caller, STABLECOIN_DEX_ADDRESS, escrowed);
                         let (before, after) = internal(f, caller, escrowed);
                         if sent + before != U512::from(owed) + after {
                             wrong.push(format!(

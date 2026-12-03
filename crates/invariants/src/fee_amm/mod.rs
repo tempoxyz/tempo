@@ -198,13 +198,12 @@ impl Flows {
                     let (amount, paid) = fee.distributed.unwrap_or((U256::ZERO, true));
                     fee.distributed = Some((
                         amount.saturating_add(e.amount),
-                        paid && tip20::pays(
+                        paid && tip20::received(
                             window,
                             TIP_FEE_MANAGER_ADDRESS,
                             e.validator,
                             e.token,
-                            e.amount,
-                        ),
+                        ) == e.amount,
                     ));
                     continue;
                 }

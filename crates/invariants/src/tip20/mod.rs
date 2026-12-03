@@ -119,29 +119,6 @@ pub fn transfer(log: &LogData) -> Option<Transfer> {
         .flatten()
 }
 
-/// Whether `logs` pay `amount` of `token` from `from` to `to`: a `Transfer` to it, or to the
-/// receive policy guard with a `TransferBlocked` whose receipt holds it for `to`, which may be
-/// virtual: the event's `receiver` is its resolved master.
-pub(crate) fn pays(logs: &[Log], from: Address, to: Address, token: Address, amount: U256) -> bool {
-    let transferred = |recipient: Address| {
-        logs.iter().any(|log| {
-            log.address == token
-                && transfer(&log.data)
-                    .is_some_and(|t| (t.from, t.to, t.amount) == (from, recipient, amount))
-        })
-    };
-    transferred(to)
-        || transferred(RECEIVE_POLICY_GUARD_ADDRESS)
-            && logs.iter().any(|log| {
-                log.address == RECEIVE_POLICY_GUARD_ADDRESS
-                    && TransferBlocked::decode_log_data(&log.data).is_ok_and(|b| {
-                        (b.token, b.amount) == (token, amount)
-                            && ClaimReceiptV1::abi_decode(&b.receipt)
-                                .is_ok_and(|r| r.recipient == to)
-                    })
-            })
-}
-
 /// What `from` sent `to` of `token` in `logs`: its transfers to it, plus those the receive policy
 /// guard holds for it, each receipt counted only against an earlier transfer to the guard that
 /// funds it.
