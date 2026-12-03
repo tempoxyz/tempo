@@ -20,8 +20,9 @@ use std::{
     cell::{Cell, RefCell},
     ops::{Deref, DerefMut},
     rc::Rc,
+    sync::Arc,
 };
-use tempo_chainspec::hardfork::TempoHardfork;
+use tempo_chainspec::{hardfork::TempoHardfork, zone_verifier::PcrPolicy};
 use tempo_primitives::{
     TempoBlockEnv, TempoBlockExt, TempoEvmKind, account::encode_config_commitment,
 };
@@ -780,6 +781,11 @@ where
     }
 
     #[inline]
+    fn zone_verifier_pcrs(&self) -> Option<Arc<PcrPolicy>> {
+        self.evm.ext().zone_verifier_pcrs()
+    }
+
+    #[inline]
     fn config_commitment(&mut self, address: Address) -> Result<B256, TempoPrecompileError> {
         let spec = self.spec;
         self.with_loaded_account(address, |info, _| account_config_commitment(info, spec))?
@@ -836,6 +842,11 @@ pub trait EvmStorageExt {
 
     /// Returns the kind of the EVM, whose rules every storage context over it follows.
     fn kind(&self) -> TempoEvmKind;
+
+    /// Returns the chain's zone verifier PCRs, or `None` to use the compiled-in ones.
+    fn zone_verifier_pcrs(&self) -> Option<Arc<PcrPolicy>> {
+        None
+    }
 }
 
 bitflags! {

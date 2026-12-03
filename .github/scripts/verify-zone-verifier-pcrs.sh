@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# Verify every zone verifier PCR entry against the prover image it names.
+# Verify every image a zone verifier PCR entry accepts against the image itself.
 # Usage: verify-zone-verifier-pcrs.sh [path/to/pcrs.json]
 # Requires docker, jq and GH_TOKEN with read access to tempoxyz/tempo. For each entry:
 # - the commit exists on tempoxyz/tempo main and is the image's OCI revision;
 # - the image's own nitro-cli measures its EIF with the entry's PCRs;
 # - the image's Nitro PCR labels match both the entry and the measured EIF.
-# Field formats are enforced at compile time by crates/precompiles/build.rs.
+# Field formats are enforced by APPROVED_PCRS's test in crates/precompiles.
 set -euo pipefail
 
 pcrs=${1:-crates/precompiles/src/zone_verifier/pcrs.json}
 eif_path=/opt/tempo-zone-prover/tempo-zone-prover.eif
 
-count=$(jq -er 'length' "$pcrs")
-echo "Verifying $count PCR entries from $pcrs"
+count=$(jq -er '[.nitroV1[].accept[]] | length' "$pcrs")
+echo "Verifying $count accepted images from $pcrs"
 failed=0
 
-while read -r -u 3 fork; do
-  entry=$(jq -c --arg fork "$fork" '.[$fork]' "$pcrs")
+while read -r -u 3 entry; do
   field() { jq -er --arg key "$1" '.[$key]' <<<"$entry"; }
+  fork=$(field fork)
   image=$(field image)
   sha=$(field commit)
   sha=${sha##*/}
@@ -53,6 +53,6 @@ while read -r -u 3 fork; do
   [[ "$label_pcrs" == "$measured" ]] || fail "image PCR labels $label_pcrs differ from EIF measurements $measured"
 
   echo "::endgroup::"
-done 3< <(jq -r 'keys_unsorted[]' "$pcrs")
+done 3< <(jq -c '.nitroV1[] | .hardfork as $fork | .accept[] | {fork: $fork} + .' "$pcrs")
 
 exit "$failed"

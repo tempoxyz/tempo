@@ -71,13 +71,16 @@ impl RemoteProverConfig {
     }
 
     /// Use the exact PCR0/1/2 tuple approved by the Tempo verifier.
-    pub fn from_pcrs(address: String, pcrs: [[u8; SHA384_SIZE]; 3]) -> io::Result<Self> {
+    /// Accepts each of PCR0-2 from any of the `accepted` images.
+    pub fn from_pcrs(address: String, accepted: &[[[u8; SHA384_SIZE]; 3]]) -> io::Result<Self> {
+        let mut pcrs = BTreeMap::<u8, Vec<_>>::new();
+        for image in accepted {
+            for (index, pcr) in (0..).zip(image) {
+                pcrs.entry(index).or_default().push(FixedBytes::from(*pcr));
+            }
+        }
         let policy = Policy {
-            pcrs: pcrs
-                .into_iter()
-                .enumerate()
-                .map(|(index, pcr)| (index as u8, vec![FixedBytes::from(pcr)]))
-                .collect(),
+            pcrs,
             max_age_seconds: DEFAULT_MAX_AGE_SECS,
         };
         Self::new(address, policy)

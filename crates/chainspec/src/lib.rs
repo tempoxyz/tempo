@@ -16,6 +16,8 @@ mod network_identity;
 #[cfg(feature = "reth")]
 pub mod spec;
 #[cfg(feature = "reth")]
+pub mod zone_verifier;
+#[cfg(feature = "reth")]
 pub use network_identity::NetworkIdentity;
 #[cfg(feature = "reth")]
 pub use spec::{TempoChainSpec, TempoConsensusSpec, TempoHardforks};

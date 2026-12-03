@@ -6,8 +6,8 @@ use evm2::{
     interpreter::GasTracker,
     version::GasParams,
 };
-use std::collections::HashMap;
-use tempo_chainspec::hardfork::TempoHardfork;
+use std::{collections::HashMap, sync::Arc};
+use tempo_chainspec::{hardfork::TempoHardfork, zone_verifier::PcrPolicy};
 use tempo_primitives::{TempoBlockEnv, TempoEvmKind, account::encode_config_commitment};
 
 use crate::{
@@ -41,6 +41,7 @@ pub struct HashMapStorageProvider {
     counter_sstore: u64,
     non_creditable_slots: NonCreditableSlots,
     snapshots: Vec<Snapshot>,
+    zone_verifier_pcrs: Option<Arc<PcrPolicy>>,
 
     /// Emitted events keyed by contract address.
     pub events: HashMap<Address, Vec<LogData>>,
@@ -92,6 +93,7 @@ impl HashMapStorageProvider {
             counter_sload: 0,
             counter_sstore: 0,
             non_creditable_slots: NonCreditableSlots::empty(),
+            zone_verifier_pcrs: None,
         }
     }
 
@@ -254,6 +256,10 @@ impl PrecompileStorageProvider for HashMapStorageProvider {
 
     fn spec(&self) -> TempoHardfork {
         self.spec
+    }
+
+    fn zone_verifier_pcrs(&self) -> Option<Arc<PcrPolicy>> {
+        self.zone_verifier_pcrs.clone()
     }
 
     fn amsterdam_eip8037_enabled(&self) -> bool {
@@ -430,6 +436,11 @@ impl HashMapStorageProvider {
     /// Overrides the block timestamp.
     pub fn set_timestamp(&mut self, timestamp: U256) {
         self.block_env.timestamp = timestamp;
+    }
+
+    /// Overrides the chain's zone verifier PCRs.
+    pub fn set_zone_verifier_pcrs(&mut self, pcrs: Option<Arc<PcrPolicy>>) {
+        self.zone_verifier_pcrs = pcrs;
     }
 
     /// Overrides the block beneficiary (coinbase).

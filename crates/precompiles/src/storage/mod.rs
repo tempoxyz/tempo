@@ -27,7 +27,8 @@ use evm2::{
     evm::{AccountInfo, StateCheckpoint},
     version::{GasId, GasParams},
 };
-use tempo_chainspec::hardfork::TempoHardfork;
+use std::sync::Arc;
+use tempo_chainspec::{hardfork::TempoHardfork, zone_verifier::PcrPolicy};
 use tempo_primitives::{
     TempoBlockEnv, TempoEvmKind, account::decode_config_commitment, gas::keccak_gas,
 };
@@ -189,6 +190,11 @@ pub trait PrecompileStorageProvider {
     /// Returns the shared storage-actions recorder for this provider.
     fn storage_actions(&self) -> StorageActions {
         StorageActions::disabled()
+    }
+
+    /// Returns the chain's zone verifier PCRs, or `None` to use the compiled-in ones.
+    fn zone_verifier_pcrs(&self) -> Option<Arc<PcrPolicy>> {
+        None
     }
 
     /// Mirrors `CfgEnv::enable_amsterdam_eip8037`. Used by precompiles to gate the TIP-1016

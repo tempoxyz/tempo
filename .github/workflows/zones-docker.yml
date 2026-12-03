@@ -889,6 +889,11 @@ jobs:
           done
           jq -e '.config.chainId | type == "number"' \
             .tempo-genesis/genesis.json >/dev/null
+          # The EIF's own measurements can't be listed in the genesis it embeds.
+          if jq -e '.config | has("zoneVerifier")' .tempo-genesis/genesis.json >/dev/null; then
+            jq 'del(.config.zoneVerifier)' .tempo-genesis/genesis.json >.tempo-genesis/stripped.json
+            mv .tempo-genesis/stripped.json .tempo-genesis/genesis.json
+          fi
 
           genesis_sha=$(sha256sum .tempo-genesis/genesis.json | cut -d' ' -f1)
           echo "Embedding Tempo devnet genesis sha256:${genesis_sha}"
