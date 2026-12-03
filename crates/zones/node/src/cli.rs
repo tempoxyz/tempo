@@ -15,7 +15,7 @@ use reth_ethereum::cli::{Cli, ExtendedCommand};
 use reth_rpc_server_types::DefaultRpcModuleValidator;
 use reth_tracing::tracing::{info, warn};
 use tempo_alloy::TempoNetwork;
-use tempo_precompiles::zone_factory::portal_address;
+use tempo_precompiles::{zone_factory::portal_address, zone_verifier::PcrPolicy};
 use zeroize::Zeroizing;
 use zone_chainspec::{ZoneChainSpec, ZoneChainSpecParser};
 use zone_evm::ZoneEvmConfig;
@@ -33,7 +33,8 @@ use crate::{
 use zone_checker::{CheckerConfig, CheckerExEx, CheckerMode};
 use zone_sequencer::{
     BatchAnchorConfig, DEFAULT_MAX_IN_FLIGHT_WITHDRAWAL_BATCHES, DEFAULT_MAX_WITHDRAWAL_BATCH_GAS,
-    HardforkProverAddress, MAX_WITHDRAWAL_BATCH_GAS, ProverAddresses, WithdrawalBatchLimits,
+    HardforkProverAddress, MAX_WITHDRAWAL_BATCH_GAS, ProverAddresses, ProverPcrs,
+    WithdrawalBatchLimits,
 };
 
 const MAX_LOGS_PER_RESPONSE: u64 = 1_000_000;
@@ -406,7 +407,13 @@ async fn configure_sequencing(
         .as_deref()
         .map(std::fs::read)
         .transpose()?;
-    let prover_addresses = ProverAddresses::new(args.prover_addresses.clone(), policy.as_deref())?;
+    // clap rejects --sequencer.prover-pcrs together with --sequencer.prover-attestation-policy.
+    let pcrs = match (&args.prover_pcrs, &policy) {
+        (Some(pcrs), _) => ProverPcrs::Custom(pcrs),
+        (None, Some(policy)) => ProverPcrs::AttestationPolicy(policy),
+        (None, None) => ProverPcrs::Approved,
+    };
+    let prover_addresses = ProverAddresses::new(args.prover_addresses.clone(), pcrs)?;
     let prover_addresses = if args.enable_prover {
         eyre::ensure!(
             should_sequence_blocks,
@@ -832,6 +839,19 @@ pub struct ZoneArgs {
     )]
     pub prover_attestation_policy: Option<PathBuf>,
 
+    /// Per-hardfork PCRs that authenticate remote provers in place of the compiled-in verifier
+    /// PCRs, in the format of the zone verifier's `--zone-verifier.custom-pcrs`: `;`-separated
+    /// `HARDFORK=PCR0,PCR1,PCR2` entries. Each endpoint accepts only the tuple in effect at its
+    /// hardfork.
+    #[arg(
+        long = "sequencer.prover-pcrs",
+        env = "SEQUENCER_PROVER_PCRS",
+        value_name = "PCRS",
+        requires_all = ["enable_prover", "prover_addresses"],
+        conflicts_with = "prover_attestation_policy"
+    )]
+    pub prover_pcrs: Option<PcrPolicy>,
+
     /// Bounce deposits whose L1 sender or zone recipient is not on the allowlist persisted at
     /// `<datadir>/deposit-allowlist.json`, and reject Zone TIP-20 transfers unless both parties
     /// are on it. Until the admin first writes the list, the sequencer credits every deposit and
@@ -1086,6 +1106,35 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn prover_pcrs_conflict_with_the_attestation_policy() {
+        let pcr = "11".repeat(48);
+        let pcrs = format!("T14={pcr},{pcr},{pcr}");
+        let args = [
+            "tempo-zone",
+            "--l1.rpc-url",
+            "ws://localhost:8546",
+            "--sequencer.enable-prover",
+            "--sequencer.prover-address",
+            "T14=prover:5000",
+            "--sequencer.prover-pcrs",
+            &pcrs,
+        ];
+        assert_eq!(
+            ZoneArgsParser::try_parse_from(args)
+                .unwrap()
+                .zone
+                .prover_pcrs,
+            Some(pcrs.parse().unwrap())
+        );
+        let error = ZoneArgsParser::try_parse_from(
+            args.into_iter()
+                .chain(["--sequencer.prover-attestation-policy", "policy.json"]),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[tokio::test]

@@ -14,7 +14,7 @@ use eyre::{Context as _, Result, ensure};
 use reth_metrics::metrics::Gauge;
 use tempo_alloy::TempoNetwork;
 use tempo_chainspec::{TempoHardforks, hardfork::TempoHardfork};
-use tempo_precompiles::zone_verifier::APPROVED_PCRS;
+use tempo_precompiles::zone_verifier::{APPROVED_PCRS, PcrPolicy};
 use zone_chainspec::ZoneChainSpec;
 use zone_prover::attested_transport::RemoteProverConfig;
 
@@ -51,17 +51,29 @@ impl FromStr for HardforkProverAddress {
     }
 }
 
+/// PCR0–2 measurements that authenticate remote prover endpoints.
+#[derive(Debug, Clone, Copy)]
+pub enum ProverPcrs<'a> {
+    /// The verifier's compiled-in PCRs for each endpoint's hardfork.
+    Approved,
+    /// Per-hardfork PCRs (`--sequencer.prover-pcrs`), in the zone verifier's
+    /// `HARDFORK=PCR0,PCR1,PCR2` format. Each endpoint accepts only the exact tuple in effect at
+    /// its hardfork, as the verifier does.
+    Custom(&'a PcrPolicy),
+    /// JSON allowlist (`--sequencer.prover-attestation-policy`) applied to every endpoint.
+    AttestationPolicy(&'a [u8]),
+}
+
 /// Remote prover configuration. Fork routing requires an exact assignment, with no fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProverAddresses(BTreeMap<TempoHardfork, RemoteProverConfig>);
 
 impl ProverAddresses {
-    /// Build authenticated endpoints, rejecting duplicate assignments. Without a `policy`
-    /// override, each endpoint is authenticated with the verifier's compiled-in PCRs for its
-    /// hardfork, and a hardfork without approved PCRs is rejected.
+    /// Build endpoints authenticated with `pcrs`, rejecting duplicate assignments and, unless
+    /// `pcrs` is an attestation policy, a hardfork without PCRs.
     pub fn new(
         assignments: Vec<HardforkProverAddress>,
-        policy: Option<&[u8]>,
+        pcrs: ProverPcrs<'_>,
     ) -> Result<Option<Self>> {
         if assignments.is_empty() {
             return Ok(None);
@@ -73,12 +85,22 @@ impl ProverAddresses {
                 !address.trim().is_empty(),
                 "prover address must not be empty"
             );
-            let config = match policy {
-                Some(policy) => RemoteProverConfig::from_policy_json(address, policy)?,
-                None => {
+            let config = match pcrs {
+                ProverPcrs::AttestationPolicy(policy) => {
+                    RemoteProverConfig::from_policy_json(address, policy)?
+                }
+                ProverPcrs::Approved => {
                     let pcrs = APPROVED_PCRS.at(hardfork).ok_or_else(|| {
                         eyre::eyre!(
-                            "no approved prover PCRs for L1 hardfork {hardfork}; pass --sequencer.prover-attestation-policy"
+                            "no approved prover PCRs for L1 hardfork {hardfork}; pass --sequencer.prover-pcrs"
+                        )
+                    })?;
+                    RemoteProverConfig::from_pcrs(address, pcrs)?
+                }
+                ProverPcrs::Custom(policy) => {
+                    let pcrs = policy.at(hardfork).ok_or_else(|| {
+                        eyre::eyre!(
+                            "--sequencer.prover-pcrs has no PCRs for L1 hardfork {hardfork}"
                         )
                     })?;
                     RemoteProverConfig::from_pcrs(address, pcrs)?
@@ -262,7 +284,7 @@ mod tests {
             let spec = scheduled(after, activation);
             let addresses = ProverAddresses::new(
                 vec![format!("{before}=old:5000").parse().unwrap()],
-                Some(&policy()),
+                ProverPcrs::AttestationPolicy(&policy()),
             )
             .unwrap()
             .unwrap();
@@ -320,7 +342,7 @@ mod tests {
                 format!("{before}=old:5000").parse().unwrap(),
                 format!("{after}=new:5000").parse().unwrap(),
             ],
-            Some(&policy()),
+            ProverPcrs::AttestationPolicy(&policy()),
         )
         .unwrap()
         .unwrap()
@@ -328,7 +350,11 @@ mod tests {
 
     #[test]
     fn assignments_without_a_policy_use_the_compiled_pcrs() {
-        assert!(ProverAddresses::new(Vec::new(), None).unwrap().is_none());
+        assert!(
+            ProverAddresses::new(Vec::new(), ProverPcrs::Approved)
+                .unwrap()
+                .is_none()
+        );
         assert!(APPROVED_PCRS.at(TempoHardfork::T13).is_some());
         for &hardfork in TempoHardfork::VARIANTS {
             let result = ProverAddresses::new(
@@ -336,7 +362,7 @@ mod tests {
                     hardfork,
                     address: "prover:5000".to_owned(),
                 }],
-                None,
+                ProverPcrs::Approved,
             );
             match APPROVED_PCRS.at(hardfork) {
                 Some(pcrs) => assert_eq!(
@@ -346,11 +372,51 @@ mod tests {
                 None => assert_eq!(
                     result.unwrap_err().to_string(),
                     format!(
-                        "no approved prover PCRs for L1 hardfork {hardfork}; pass --sequencer.prover-attestation-policy"
+                        "no approved prover PCRs for L1 hardfork {hardfork}; pass --sequencer.prover-pcrs"
                     )
                 ),
             }
         }
+    }
+
+    #[test]
+    fn custom_pcrs_authenticate_each_endpoint_with_its_hardfork_tuple() {
+        let t13 = "11".repeat(48);
+        let t14 = "22".repeat(48);
+        let pcrs: PcrPolicy = format!("T13={t13},{t13},{t13};T14={t14},{t14},{t14}")
+            .parse()
+            .unwrap();
+        assert_ne!(pcrs.at(TempoHardfork::T13), pcrs.at(TempoHardfork::T14));
+        let addresses = ProverAddresses::new(
+            vec![
+                "T13=old:5000".parse().unwrap(),
+                "T14=new:5000".parse().unwrap(),
+            ],
+            ProverPcrs::Custom(&pcrs),
+        )
+        .unwrap()
+        .unwrap();
+        for (hardfork, address) in [
+            (TempoHardfork::T13, "old:5000"),
+            (TempoHardfork::T14, "new:5000"),
+        ] {
+            assert_eq!(
+                addresses.config_for(hardfork).unwrap(),
+                &RemoteProverConfig::from_pcrs(address.to_owned(), pcrs.at(hardfork).unwrap())
+                    .unwrap()
+            );
+        }
+
+        let t14_only: PcrPolicy = format!("T14={t14},{t14},{t14}").parse().unwrap();
+        assert_eq!(
+            ProverAddresses::new(
+                vec!["T13=old:5000".parse().unwrap()],
+                ProverPcrs::Custom(&t14_only),
+            )
+            .unwrap_err()
+            .to_string(),
+            "--sequencer.prover-pcrs has no PCRs for L1 hardfork T13"
+        );
     }
 
     #[test]
@@ -363,7 +429,7 @@ mod tests {
             assert!(
                 ProverAddresses::new(
                     vec![format!("{before}=old:5000").parse().unwrap()],
-                    Some(b"{}"),
+                    ProverPcrs::AttestationPolicy(b"{}"),
                 )
                 .is_err()
             );
@@ -373,7 +439,7 @@ mod tests {
                         format!("{after}=a:1").parse().unwrap(),
                         format!("{after}=b:2").parse().unwrap()
                     ],
-                    Some(&policy()),
+                    ProverPcrs::AttestationPolicy(&policy()),
                 )
                 .is_err()
             );
@@ -399,7 +465,7 @@ mod tests {
                 .erased();
             let config = ProverAddresses::new(
                 vec![format!("{before}=old:5000").parse().unwrap()],
-                Some(&policy()),
+                ProverPcrs::AttestationPolicy(&policy()),
             )
             .unwrap()
             .unwrap();

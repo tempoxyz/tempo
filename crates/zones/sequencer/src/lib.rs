@@ -46,7 +46,7 @@ pub use proofs::{
 pub use prover::{
     SettlementProof, SettlementProver, SettlementProverConfig, spawn_settlement_prover,
 };
-pub use prover_config::{HardforkProverAddress, ProverAddresses};
+pub use prover_config::{HardforkProverAddress, ProverAddresses, ProverPcrs};
 pub use settlement::{
     BatchAnchor, BatchAnchorConfig, BatchData, BatchSubmitter, PortalZoneAnchor, PreparedBatch,
     SettlementAbi, resolve_portal_zone_anchor,

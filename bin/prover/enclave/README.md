@@ -192,9 +192,10 @@ age is 300 seconds, with at most 300 seconds of future clock skew.
 
 Remote node proving authenticates each endpoint with the PCR0–2 measurements compiled into the
 binary for its hardfork (`crates/precompiles/src/zone_verifier/pcrs.json`), and the node refuses to
-start with an assignment for a fork that has none. `--sequencer.prover-attestation-policy`
-overrides them with an explicit allowlist for all endpoints; pin those measurements independently
-from the trusted EIF build, never from a prover response. The prover utils require
+start with an assignment for a fork that has none. `--sequencer.prover-pcrs` overrides them with
+per-fork tuples in the zone verifier's `--zone-verifier.custom-pcrs` format, and
+`--sequencer.prover-attestation-policy` with an explicit allowlist for all endpoints; pin those
+measurements independently from the trusted EIF build, never from a prover response. The prover utils require
 `--attestation-policy`; see the [policy example](../utils/README.md).
 Debug-mode zero PCRs are rejected. Rebuild the EIF and distribute its trusted measurements when
 deploying this change; coordinate client/server upgrades because plaintext clients are no longer
