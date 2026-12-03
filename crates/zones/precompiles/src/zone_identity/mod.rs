@@ -317,6 +317,17 @@ impl ZoneIdentity {
         })
     }
 
+    /// Whether `reader` may read either of `orgs`, such as an edge's ends. Both are read so the cost
+    /// doesn't depend on which one admits `reader`; the same org is read once.
+    pub fn can_read_any_org(
+        &self,
+        reader: Address,
+        orgs: [u64; 2],
+    ) -> tempo_precompiles::Result<bool> {
+        Ok(self.can_read_org(reader, orgs[0])?
+            | (orgs[1] != orgs[0] && self.can_read_org(reader, orgs[1])?))
+    }
+
     /// Whether `reader` is `org`'s admin or reader, never for org 0, at the same cost either way.
     pub fn can_read_org(&self, reader: Address, org: u64) -> tempo_precompiles::Result<bool> {
         let config = &self.orgs[org];
@@ -450,10 +461,7 @@ impl ZoneIdentity {
         if !registrar.is_zero() && caller == registrar {
             return Ok(());
         }
-        // Both orgs are read so the cost doesn't depend on which one admits the caller; the same
-        // org is read once.
-        let may_read = self.can_read_org(caller, orgs[0])?
-            | (orgs[1] != orgs[0] && self.can_read_org(caller, orgs[1])?);
+        let may_read = self.can_read_any_org(caller, orgs)?;
         if reads::auditing() {
             reads::record(DelegatedRead::Org {
                 reader: caller,

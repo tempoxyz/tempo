@@ -1046,10 +1046,7 @@ where
                 DelegatedRead::Account { reader, accounts } => {
                     identity.can_read_any(reader, &accounts)?
                 }
-                DelegatedRead::Org {
-                    reader,
-                    orgs: [a, b],
-                } => identity.can_read_org(reader, a)? || identity.can_read_org(reader, b)?,
+                DelegatedRead::Org { reader, orgs } => identity.can_read_any_org(reader, orgs)?,
             };
             if !allowed {
                 return Ok(false);
