@@ -430,8 +430,9 @@ pub struct SequencerInfoResponse {
     /// Active finalized leader (multi-sequencer mode only, once observed).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_leader: Option<ActiveLeaderInfo>,
-    /// Highest locally persisted canonical block. It can trail the live head, so it is not a
-    /// forced-recovery point; pick that from the live heads of the surviving quorum members.
+    /// Highest locally persisted canonical block. Sequencers persist every block, so once the
+    /// leader stops the highest `local_tip` among the surviving quorum members is the
+    /// forced-recovery point.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_tip: Option<PeerTipInfo>,
     /// All configured manifest members with observed tip evidence.
