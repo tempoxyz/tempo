@@ -317,7 +317,7 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
             token_out,
         ));
         let (before, after) = internal(token_out);
-        if received + before != U512::from(amount_out) + after {
+        if received + after != U512::from(amount_out) + before {
             wrong.push(format!(
                 "paid {received} of {token_out} and moved its internal balance from {before} to {after}, not {amount_out}"
             ));
