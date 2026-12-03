@@ -10,6 +10,7 @@ use alloy_provider::{DynProvider, PendingTransactionBuilder, Provider, ProviderB
 use alloy_rpc_types_eth::{Log, TransactionRequest};
 use alloy_sol_types::{SolCall, SolEvent, SolInterface};
 use eyre::OptionExt;
+use futures::{SinkExt as _, StreamExt as _};
 use tempo_chainspec::{
     hardfork::TempoHardfork,
     spec::{TEMPO_T0_BASE_FEE, TempoHardforks},
@@ -21,12 +22,17 @@ use tempo_contracts::{
     },
 };
 use tempo_precompiles::PATH_USD_ADDRESS;
+use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
 use zone_chainspec::{ZoneChainSpec, test_utils::set_tempo_fork};
 
 use crate::utils::{
     DEFAULT_TIMEOUT, L1Fixture, WITHDRAWAL_TX_GAS, ZoneTestNode, build_auth_token, now_secs,
     signer_at, start_local_zone_with_fixture_and_withdrawal_batch_interval, start_redacted_rpc_url,
 };
+
+/// A WebSocket connection to the redacted RPC.
+type RedactedWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// pathUSD each zone account receives before T15, for fees and transfers.
 const FUNDING: u128 = 100_000_000;
@@ -683,10 +689,54 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     };
     // The first poll covers the install block.
     assert_eq!(filter_changes().await?, [pooled_tx]);
+    let ws_url = {
+        let mut url = redacted.clone();
+        url.set_scheme("ws")
+            .map_err(|_| eyre::eyre!("failed to derive websocket URL"))?;
+        url
+    };
+    let connect_ws = async || {
+        let mut request = ws_url.as_str().into_client_request()?;
+        request.headers_mut().insert(
+            "x-authorization-token",
+            build_auth_token(&signer_at(170), 0, chain_id).parse()?,
+        );
+        eyre::Ok(tokio_tungstenite::connect_async(request).await?.0)
+    };
+    let subscribe = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "eth_subscribe",
+        "params": ["logs", new_filter],
+        "id": 1
+    })
+    .to_string();
+    let next_ws_message = async |ws: &mut RedactedWs| {
+        tokio::time::timeout(DEFAULT_TIMEOUT, ws.next())
+            .await
+            .map_err(|_| eyre::eyre!("timed out waiting for websocket message"))
+    };
+    let mut reader_ws = connect_ws().await?;
+    reader_ws
+        .send(Message::Text(subscribe.clone().into()))
+        .await?;
+    let Some(Ok(Message::Text(response))) = next_ws_message(&mut reader_ws).await? else {
+        eyre::bail!("expected a subscription response");
+    };
+    let response = serde_json::from_str::<serde_json::Value>(&response)?;
+    assert!(response["result"].is_string(), "{response}");
     let to_carol = alice.transfer(carol.address, 1).await?;
     let polled_tx = *to_carol.tx_hash();
     assert_eq!(mine(&mut fixture, &zone, vec![to_carol]).await?, [true]);
     assert_eq!(filter_changes().await?, [polled_tx]);
+    let Some(Ok(Message::Text(notification))) = next_ws_message(&mut reader_ws).await? else {
+        eyre::bail!("expected a log notification");
+    };
+    let notification = serde_json::from_str::<serde_json::Value>(&notification)?;
+    assert_eq!(
+        notification["params"]["result"]["transactionHash"],
+        serde_json::json!(polled_tx),
+        "{notification}"
+    );
     let balance_of_alice = ITIP20::balanceOfCall {
         account: alice.address,
     };
@@ -746,8 +796,32 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         [auditor_updated.clone(), auditor_updated]
     );
     let to_carol = alice.transfer(carol.address, 1).await?;
+    let revoked_tx = *to_carol.tx_hash();
     assert_eq!(mine(&mut fixture, &zone, vec![to_carol]).await?, [true]);
     assert_eq!(filter_changes().await?, Vec::<B256>::new());
+    // The revoked reader's subscription closes its session at the first log it may no longer
+    // read, without delivering it; a new subscription is refused.
+    loop {
+        match next_ws_message(&mut reader_ws).await? {
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+            Some(Ok(Message::Text(text))) => {
+                let message = serde_json::from_str::<serde_json::Value>(&text)?;
+                assert_ne!(
+                    message["params"]["result"]["transactionHash"],
+                    serde_json::json!(revoked_tx),
+                    "{message}"
+                );
+            }
+            Some(Ok(_)) => {}
+        }
+    }
+    let mut reader_ws = connect_ws().await?;
+    reader_ws.send(Message::Text(subscribe.into())).await?;
+    let Some(Ok(Message::Text(response))) = next_ws_message(&mut reader_ws).await? else {
+        eyre::bail!("expected a subscription response");
+    };
+    let response = serde_json::from_str::<serde_json::Value>(&response)?;
+    assert_eq!(response["error"]["code"], -32602, "{response}");
     let before = before_reader.as_str();
     for (method, index, block, call, allowed) in [
         ("eth_call", 163, before, &balance, true),
