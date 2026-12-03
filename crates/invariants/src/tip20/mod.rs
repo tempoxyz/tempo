@@ -143,27 +143,32 @@ pub(crate) fn pays(logs: &[Log], from: Address, to: Address, token: Address, amo
 }
 
 /// What `from` sent `to` of `token` in `logs`: its transfers to it, plus those the receive policy
-/// guard holds for it.
+/// guard holds for it, each receipt counted only against an earlier transfer to the guard that
+/// funds it.
 pub(crate) fn received(logs: &[Log], from: Address, to: Address, token: Address) -> U256 {
-    let transferred = logs
-        .iter()
-        .filter(|log| log.address == token)
-        .filter_map(|log| transfer(&log.data))
-        .filter(|t| (t.from, t.to) == (from, to))
-        .map(|t| t.amount);
-    let held = logs
-        .iter()
-        .filter(|log| log.address == RECEIVE_POLICY_GUARD_ADDRESS)
-        .filter_map(|log| TransferBlocked::decode_log_data(&log.data).ok())
-        .filter(|b| {
-            b.token == token
-                && ClaimReceiptV1::abi_decode(&b.receipt)
-                    .is_ok_and(|r| (r.originator, r.recipient) == (from, to))
-        })
-        .map(|b| b.amount);
-    transferred
-        .chain(held)
-        .fold(U256::ZERO, |sum, amount| sum.saturating_add(amount))
+    let mut sum = U256::ZERO;
+    let mut funded = Vec::new();
+    for log in logs {
+        if log.address == token
+            && let Some(t) = transfer(&log.data)
+            && t.from == from
+        {
+            if t.to == to {
+                sum = sum.saturating_add(t.amount);
+            } else if t.to == RECEIVE_POLICY_GUARD_ADDRESS {
+                funded.push(t.amount);
+            }
+        } else if log.address == RECEIVE_POLICY_GUARD_ADDRESS
+            && let Ok(b) = TransferBlocked::decode_log_data(&log.data)
+            && b.token == token
+            && ClaimReceiptV1::abi_decode(&b.receipt)
+                .is_ok_and(|r| (r.originator, r.recipient) == (from, to))
+            && let Some(i) = funded.iter().position(|&amount| amount == b.amount)
+        {
+            sum = sum.saturating_add(funded.swap_remove(i));
+        }
+    }
+    sum
 }
 
 #[cfg(test)]
