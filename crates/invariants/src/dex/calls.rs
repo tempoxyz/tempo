@@ -7,7 +7,7 @@ use std::fmt;
 
 use alloy_primitives::{Address, Log, U256, U512};
 use alloy_sol_types::{SolCall, SolEventInterface};
-use invariants_core::Frame;
+use invariants_core::{CallKind, Frame};
 
 use super::{Flows, IStablecoinDEX, STABLECOIN_DEX_ADDRESS};
 use crate::{Verdict, storage::Diff, tip20};
@@ -28,8 +28,8 @@ pub struct DexCall {
     pub events: Vec<IStablecoinDEXEvents>,
     /// The logs it and the calls it made emitted, in order.
     pub logs: Vec<Log>,
-    /// Whether it is the step's only committed call into the DEX, so the orders and internal
-    /// balances the step changed are its own.
+    /// Whether it is the step's only committed call into the DEX that may write, so the orders and
+    /// internal balances the step changed are its own.
     pub alone: bool,
 }
 
@@ -77,7 +77,11 @@ pub(super) fn read(diff: &Diff) -> Option<Vec<DexCall>> {
         .calls_to(STABLECOIN_DEX_ADDRESS)
         .filter(|frame| frame.committed)
         .collect();
-    let alone = committed.len() == 1;
+    let alone = committed
+        .iter()
+        .filter(|frame| frame.kind != CallKind::StaticCall)
+        .count()
+        == 1;
     Some(
         committed
             .into_iter()
@@ -150,8 +154,8 @@ fn call(diff: &Diff, frame: &Frame, alone: bool) -> Option<DexCall> {
 
 /// Whether `call` emitted the events its arguments, caller and return value say, placed or
 /// cancelled the order it names with exactly its escrow, or swapped within its limits for exactly
-/// its amounts. The orders it wrote, its escrow and swap input taken from internal balances are
-/// judged only when the call is the step's only one into the DEX.
+/// its amounts. The orders it wrote and what it moved through internal balances are judged only
+/// when the call is the step's only one into the DEX other than a static call.
 pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
     let caller = call.caller;
     let mut wrong = Vec::new();
@@ -191,7 +195,7 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
                 placed.flipTick,
             ) != asked
                 || placed.token != token
-                || id.is_some_and(|id| id != order_id)
+                || id != Some(order_id)
             {
                 wrong.push(format!("returned {id:?}, emitted {placed:?}"));
             }
@@ -214,10 +218,11 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
                         wrong.push(format!("stored order {order_id} as {order:?}"));
                     }
                     if let Some((escrowed, owed)) = f.escrow(&order) {
-                        let paid = paid(f, call, escrowed);
-                        if paid != U512::from(owed) {
+                        let sent = sent(call, escrowed);
+                        let (before, after) = internal(f, caller, escrowed);
+                        if sent + before != U512::from(owed) + after {
                             wrong.push(format!(
-                                "escrowed {paid} of {escrowed} for order {order_id}, which escrows {owed}"
+                                "took {sent} of {escrowed} and moved its internal balance from {before} to {after} for order {order_id}, which escrows {owed}"
                             ));
                         }
                     }
@@ -257,48 +262,65 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
             }
             None
         }
-        Called::SwapIn(ref c, out) => out.map(|out| {
+        Called::SwapIn(ref c, out) => {
+            let Some(out) = out else {
+                return Some(Verdict::Broken("returned no amount out".into()));
+            };
             if out < c.minAmountOut {
                 wrong.push(format!(
                     "paid out {out} below its minimum {}",
                     c.minAmountOut
                 ));
             }
-            (c.tokenIn, c.amountIn, c.tokenOut, out)
-        }),
-        Called::SwapOut(ref c, amount_in) => amount_in.map(|amount_in| {
+            Some((c.tokenIn, c.amountIn, c.tokenOut, out))
+        }
+        Called::SwapOut(ref c, amount_in) => {
+            let Some(amount_in) = amount_in else {
+                return Some(Verdict::Broken("returned no amount in".into()));
+            };
             if amount_in > c.maxAmountIn {
                 wrong.push(format!(
                     "took {amount_in} above its maximum {}",
                     c.maxAmountIn
                 ));
             }
-            (c.tokenIn, amount_in, c.tokenOut, c.amountOut)
-        }),
+            Some((c.tokenIn, amount_in, c.tokenOut, c.amountOut))
+        }
     };
     if let Some((token_in, amount_in, token_out, amount_out)) = swap {
-        if !tip20::pays(
-            &call.logs,
-            STABLECOIN_DEX_ADDRESS,
-            caller,
-            token_out,
-            U256::from(amount_out),
-        ) {
-            wrong.push(format!("did not pay {amount_out} of {token_out}"));
-        }
-        // A fill of the caller's own order credits its internal balance, so its debit is not the
-        // swap's input.
-        if call.alone
+        // Internal balances are the swap's own only when it is alone, and a fill of the caller's
+        // own order credits them too.
+        let own = call.alone
             && !call.events.iter().any(|event| match event {
                 IStablecoinDEXEvents::OrderFilled(e) => e.maker == caller,
                 IStablecoinDEXEvents::OrderFlipped(e) => e.maker == caller,
                 _ => false,
-            })
-        {
-            let paid = paid(f, call, token_in);
-            if paid != U512::from(amount_in) {
-                wrong.push(format!("took {paid} of {token_in}, not {amount_in}"));
+            });
+        let internal = |token| {
+            if own {
+                internal(f, caller, token)
+            } else {
+                (U512::ZERO, U512::ZERO)
             }
+        };
+        let sent = sent(call, token_in);
+        let (before, after) = internal(token_in);
+        if sent > U512::from(amount_in) || own && sent + before != U512::from(amount_in) + after {
+            wrong.push(format!(
+                "took {sent} of {token_in} and moved its internal balance from {before} to {after}, not {amount_in}"
+            ));
+        }
+        let received = U512::from(tip20::received(
+            &call.logs,
+            STABLECOIN_DEX_ADDRESS,
+            caller,
+            token_out,
+        ));
+        let (before, after) = internal(token_out);
+        if received + before != U512::from(amount_out) + after {
+            wrong.push(format!(
+                "paid {received} of {token_out} and moved its internal balance from {before} to {after}, not {amount_out}"
+            ));
         }
     }
     Some(if wrong.is_empty() {
@@ -308,20 +330,23 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
     })
 }
 
-/// What `call`'s caller paid the DEX in `token`: its transfers to it plus what its internal
-/// balance fell by.
-fn paid(f: &Flows, call: &DexCall, token: Address) -> U512 {
-    let transferred: U512 = call
-        .logs
+/// What `call`'s caller transferred the DEX in `token`.
+fn sent(call: &DexCall, token: Address) -> U512 {
+    call.logs
         .iter()
         .filter(|log| log.address == token)
         .filter_map(|log| tip20::transfer(&log.data))
         .filter(|t| (t.from, t.to) == (call.caller, STABLECOIN_DEX_ADDRESS))
         .map(|t| U512::from(t.amount))
-        .sum();
-    let debited = f
-        .internal
-        .get(&(call.caller, token))
-        .map_or(0, |b| b.before.saturating_sub(b.after));
-    transferred + U512::from(debited)
+        .sum()
+}
+
+/// `holder`'s internal balance of `token` before and after the step, zero when the step did not
+/// change it.
+fn internal(f: &Flows, holder: Address, token: Address) -> (U512, U512) {
+    f.internal
+        .get(&(holder, token))
+        .map_or((U512::ZERO, U512::ZERO), |b| {
+            (U512::from(b.before), U512::from(b.after))
+        })
 }
