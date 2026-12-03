@@ -120,7 +120,7 @@ async fn authenticates_then_exchanges_prover_frames_with_a_reused_certificate() 
             connection.send("proof".to_owned()).await.unwrap();
         };
         let request = async {
-            let tls = connect_stream(client_io, &policy(), &nsm.root)
+            let tls = connect_stream(client_io, &[policy()], &nsm.root)
                 .await
                 .unwrap();
             assert_eq!(
@@ -155,12 +155,12 @@ fn verifies_signatures_root_freshness_nonce_certificate_context_and_pcrs() {
     let binding = certificate_binding(cert);
     let valid = nsm.attest(&nonce, &binding, now * 1000, 0x11);
     let verify = |doc: &[u8], cert: &[u8], nonce: &[u8]| {
-        verify_evidence(doc, cert, nonce, &policy(), &nsm.root, now)
+        verify_evidence(doc, cert, nonce, &[policy()], &nsm.root, now)
     };
     verify(&valid, cert, &nonce).unwrap();
     assert!(verify(&valid, cert, &[4; 32]).is_err());
     assert!(verify(&valid, b"substituted certificate", &nonce).is_err());
-    assert!(verify_evidence(&valid, cert, &nonce, &policy(), AWS_NITRO_ROOT_DER, now).is_err());
+    assert!(verify_evidence(&valid, cert, &nonce, &[policy()], AWS_NITRO_ROOT_DER, now).is_err());
     for (data, time, pcr, expected) in [
         (binding, (now - 300) * 1000, 0x11, true),
         (binding, (now + 300) * 1000, 0x11, true),
@@ -197,7 +197,7 @@ async fn attestation_does_not_replace_tls_key_possession() {
             &doc,
             &legitimate.certificate,
             &hello[MAGIC.len()..],
-            &policy(),
+            &[policy()],
             &nsm.root,
             UnixTime::now().as_secs(),
         )
@@ -213,7 +213,7 @@ async fn attestation_does_not_replace_tls_key_possession() {
     };
     let request = async {
         assert!(
-            connect_stream(client_io, &policy(), &nsm.root)
+            connect_stream(client_io, &[policy()], &nsm.root)
                 .await
                 .is_err()
         );
@@ -242,7 +242,11 @@ async fn rejects_invalid_evidence_before_sending_tls_or_witness_bytes() {
         assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
     };
     let request = async {
-        assert!(connect_stream(client, &policy(), &nsm.root).await.is_err());
+        assert!(
+            connect_stream(client, &[policy()], &nsm.root)
+                .await
+                .is_err()
+        );
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(serve, request);

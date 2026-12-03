@@ -3,7 +3,7 @@ pub use tempo_hardfork::constants::gas::*;
 use crate::{
     bootnodes::{moderato_nodes, presto_nodes},
     network_identity::NetworkIdentity,
-    zone_verifier::{self, PcrPolicy, PolicyError},
+    zone_verifier::{self, APPROVED_PCRS, PcrPolicy, PolicyError},
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use alloy_eips::eip7840::BlobParams;
@@ -168,8 +168,8 @@ pub struct TempoChainSpec {
     pub network_identity: Option<NetworkIdentity>,
     /// Default RPC URL for following this chain.
     pub default_follow_url: Option<&'static str>,
-    /// Zone verifier PCRs from a custom chain's genesis config, replacing the compiled-in ones.
-    pub zone_verifier_pcrs: Option<Arc<PcrPolicy>>,
+    /// Zone verifier PCRs from a custom chain's genesis config, or [`APPROVED_PCRS`] if it sets none.
+    pub zone_verifier_pcrs: Arc<PcrPolicy>,
 }
 
 impl TempoChainSpec {
@@ -218,13 +218,15 @@ impl TempoChainSpec {
             .config
             .extra_fields
             .get(zone_verifier::GENESIS_KEY)
-            .map(|value| {
-                PcrPolicy::for_chain(value, genesis.config.chain_id, |fork| {
-                    info.fork_time(fork).is_some()
-                })
-            })
-            .transpose()?
-            .map(Arc::new);
+            .map_or_else(
+                || Ok(APPROVED_PCRS.clone()),
+                |value| {
+                    PcrPolicy::for_chain(value, genesis.config.chain_id, |fork| {
+                        info.fork_time(fork).is_some()
+                    })
+                    .map(Arc::new)
+                },
+            )?;
 
         // Create base chainspec from genesis (already has ordered Ethereum hardforks)
         let mut base_spec = ChainSpec::from_genesis(genesis);
@@ -301,7 +303,7 @@ impl From<ChainSpec> for TempoChainSpec {
             info: TempoGenesisInfo::default(),
             network_identity,
             default_follow_url: None,
-            zone_verifier_pcrs: None,
+            zone_verifier_pcrs: APPROVED_PCRS.clone(),
         }
     }
 }

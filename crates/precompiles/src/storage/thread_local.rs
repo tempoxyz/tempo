@@ -267,8 +267,8 @@ impl StorageCtx {
         Self::with_storage(|s| s.storage_actions())
     }
 
-    /// Returns the chain's zone verifier PCRs, or `None` to use the compiled-in ones.
-    pub fn zone_verifier_pcrs(&self) -> Option<Arc<PcrPolicy>> {
+    /// Returns the chain's zone verifier PCRs.
+    pub fn zone_verifier_pcrs(&self) -> Arc<PcrPolicy> {
         Self::with_storage(|s| s.zone_verifier_pcrs())
     }
 

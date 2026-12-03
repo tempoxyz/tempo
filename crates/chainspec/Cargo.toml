@@ -35,7 +35,7 @@ eyre = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 paste.workspace = true
-thiserror = { workspace = true, optional = true }
+thiserror = { version = "2", default-features = false, optional = true }
 commonware-codec = { workspace = true, optional = true }
 commonware-cryptography = { workspace = true, optional = true }
 
@@ -59,6 +59,7 @@ std = [
     "serde_json/std",
     "tempo-contracts/std",
     "tempo-primitives/std",
+    "thiserror?/std",
 ]
 serde = [
     "tempo-hardfork/serde",
@@ -68,7 +69,13 @@ serde = [
     "tempo-contracts/serde",
     "tempo-primitives/serde"
 ]
-evm = ["dep:evm2", "tempo-hardfork/evm", "tempo-primitives/evm"]
+evm = [
+    "dep:evm2",
+    "dep:thiserror",
+    "tempo-hardfork/evm",
+    "tempo-hardfork/serde",
+    "tempo-primitives/evm",
+]
 reth = [
     "std",
     "evm",
