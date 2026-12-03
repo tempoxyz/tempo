@@ -192,14 +192,14 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         doc: "A level's bit in its side's bitmap is set exactly when the level has orders.",
         over: |flows: &Flows| flows.levels(),
         judge: |f, level| {
-            let (book, after) = (f.books.get(&level.book)?, f.level(level)?.after);
+            let (book, ends) = (f.books.get(&level.book)?, f.level(level)?.after);
             let marked = book.marks(level.is_bid, level.tick)?;
             ensure!(
-                marked == (after.head != 0 || after.tail != 0),
+                marked == (ends.head != 0 || ends.tail != 0),
                 "bit {} with head {} and tail {}",
                 u8::from(marked),
-                after.head,
-                after.tail
+                ends.head,
+                ends.tail
             )
         },
     },

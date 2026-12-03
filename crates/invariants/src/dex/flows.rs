@@ -181,7 +181,7 @@ impl Flows {
                         .filter_map(move |word| Some(((is_bid, word), reader.read(&bitmap[word])?)))
                 })
                 .collect();
-            let (mut links, mut totals) = (BTreeMap::new(), BTreeMap::new());
+            let (mut ends, mut totals) = (BTreeMap::new(), BTreeMap::new());
             for level in levels.iter().filter(|level| level.book == key) {
                 let handler = book.tick_level_handler(level.tick, level.is_bid);
                 let at = (level.is_bid, level.tick);
@@ -190,7 +190,7 @@ impl Flows {
                     TickLevelLinks::load(words, handler.base_slot(), LayoutCtx::FULL).ok()
                 };
                 if let (Some(before), Some(after)) = (read(&before), read(&after)) {
-                    links.insert(at, Change { before, after });
+                    ends.insert(at, Change { before, after });
                 }
                 let total = &handler.total_liquidity;
                 let read = |words: &Words<'_, R>| u128::load(words, total.slot(), total.ctx()).ok();
@@ -206,7 +206,7 @@ impl Flows {
                     best_bid_tick: reader.read(&book.best_bid_tick),
                     best_ask_tick: reader.read(&book.best_ask_tick),
                     bitmap,
-                    levels: links,
+                    levels: ends,
                     totals,
                 },
             );
@@ -218,7 +218,7 @@ impl Flows {
                 book.levels
                     .values()
                     .flat_map(|c| [c.before, c.after])
-                    .flat_map(|links| [links.head, links.tail])
+                    .flat_map(|ends| [ends.head, ends.tail])
             }))
             .collect();
         let (mut linked, mut unread) = (BTreeMap::new(), BTreeSet::new());
@@ -354,7 +354,7 @@ pub struct Book {
     /// The links of the levels the step wrote, flipped the bitmap bit of, or moved a written order
     /// into or out of, before and after it, keyed `(is_bid, tick)`, but for those the state lacks.
     pub levels: BTreeMap<(bool, i16), Change<TickLevelLinks>>,
-    /// The total liquidity of those levels, but for those the state lacks, as from T12.
+    /// The total liquidity of those levels, but for those the state lacks, as it does from T12.
     pub totals: BTreeMap<(bool, i16), Change<u128>>,
 }
 

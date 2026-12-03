@@ -431,13 +431,12 @@ impl Handler<Order> for OrderHandler {
 
 impl Order {
     /// Loads order `order_id` from the stablecoin DEX's storage as `storage` reads it, whichever
-    /// layout its record has. A V2 record's book index resolves to the book `book` names for it,
-    /// as for a caller that read the book, else through the `book_keys` it holds. `None` when the
-    /// ID holds no order, as once the order is filled or cancelled.
+    /// layout its record has. A V2 record's book index resolves through `book`, else through the
+    /// `book_keys` it holds. `None` when the ID holds no order, as once the order is filled or
+    /// cancelled, which the record's first word alone tells.
     ///
     /// The layout comes from the record's version byte, which a legacy record leaves zero, so a
-    /// record written at any hardfork decodes. A record whose first word is zero holds no order,
-    /// as the DEX's own writes assume, and loads nothing else.
+    /// record written at any hardfork decodes.
     ///
     /// # Errors
     /// - `Fatal` — the version byte names no layout
