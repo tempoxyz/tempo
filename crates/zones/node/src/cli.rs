@@ -402,12 +402,17 @@ async fn configure_sequencing(
             "this node is `rpc_only` in the manifest, so --sequencer-key-file must not be provided: the shared key is never used here and is also the zone ECIES private key for encrypted deposits"
         ));
     }
-    let policy = args
-        .prover_attestation_policy
-        .as_deref()
-        .map(std::fs::read)
-        .transpose()?;
-    // clap rejects --sequencer.prover-pcrs together with --sequencer.prover-attestation-policy.
+    let policy = match (&args.prover_pcrs, &args.prover_attestation_policy) {
+        (Some(_), Some(_)) => {
+            warn!(target: "reth::cli", "--sequencer.prover-attestation-policy is deprecated and ignored because --sequencer.prover-pcrs is set; it will be removed in a future release");
+            None
+        }
+        (None, Some(path)) => {
+            warn!(target: "reth::cli", "--sequencer.prover-attestation-policy is deprecated and will be removed in a future release; use --sequencer.prover-pcrs");
+            Some(std::fs::read(path)?)
+        }
+        (_, None) => None,
+    };
     let pcrs = match (&args.prover_pcrs, &policy) {
         (Some(pcrs), _) => ProverPcrs::Custom(pcrs),
         (None, Some(policy)) => ProverPcrs::AttestationPolicy(policy),
@@ -829,12 +834,14 @@ pub struct ZoneArgs {
     )]
     pub prover_addresses: Vec<HardforkProverAddress>,
 
-    /// JSON PCR allowlist that overrides the compiled-in verifier PCRs used to authenticate
-    /// remote provers.
+    /// Deprecated: use `--sequencer.prover-pcrs`. JSON PCR allowlist that overrides the
+    /// compiled-in verifier PCRs used to authenticate remote provers. Ignored when
+    /// `--sequencer.prover-pcrs` is set, so deployments can pass both while migrating.
     #[arg(
         long = "sequencer.prover-attestation-policy",
         env = "SEQUENCER_PROVER_ATTESTATION_POLICY",
         value_name = "PATH",
+        hide = true,
         requires_all = ["enable_prover", "prover_addresses"]
     )]
     pub prover_attestation_policy: Option<PathBuf>,
@@ -847,8 +854,7 @@ pub struct ZoneArgs {
         long = "sequencer.prover-pcrs",
         env = "SEQUENCER_PROVER_PCRS",
         value_name = "PCRS",
-        requires_all = ["enable_prover", "prover_addresses"],
-        conflicts_with = "prover_attestation_policy"
+        requires_all = ["enable_prover", "prover_addresses"]
     )]
     pub prover_pcrs: Option<PcrPolicy>,
 
@@ -1109,7 +1115,7 @@ mod tests {
     }
 
     #[test]
-    fn prover_pcrs_conflict_with_the_attestation_policy() {
+    fn prover_pcrs_take_precedence_over_the_attestation_policy() {
         let pcr = "11".repeat(48);
         let pcrs = format!("T14={pcr},{pcr},{pcr}");
         let args = [
@@ -1129,12 +1135,15 @@ mod tests {
                 .prover_pcrs,
             Some(pcrs.parse().unwrap())
         );
-        let error = ZoneArgsParser::try_parse_from(
+        // The deprecated policy may accompany --sequencer.prover-pcrs during a migration.
+        let both = ZoneArgsParser::try_parse_from(
             args.into_iter()
                 .chain(["--sequencer.prover-attestation-policy", "policy.json"]),
         )
-        .unwrap_err();
-        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        .unwrap()
+        .zone;
+        assert_eq!(both.prover_pcrs, Some(pcrs.parse().unwrap()));
+        assert!(both.prover_attestation_policy.is_some());
     }
 
     #[tokio::test]
