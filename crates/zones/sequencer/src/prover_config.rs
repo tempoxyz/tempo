@@ -13,8 +13,7 @@ use alloy_rpc_types_eth::BlockNumberOrTag;
 use eyre::{Context as _, Result, ensure};
 use reth_metrics::metrics::Gauge;
 use tempo_alloy::TempoNetwork;
-use tempo_chainspec::{TempoHardforks, hardfork::TempoHardfork};
-use tempo_precompiles::zone_verifier::APPROVED_PCRS;
+use tempo_chainspec::{TempoHardforks, hardfork::TempoHardfork, zone_verifier::PcrPolicy};
 use zone_chainspec::ZoneChainSpec;
 use zone_prover::attested_transport::RemoteProverConfig;
 
@@ -56,13 +55,10 @@ impl FromStr for HardforkProverAddress {
 pub struct ProverAddresses(BTreeMap<TempoHardfork, RemoteProverConfig>);
 
 impl ProverAddresses {
-    /// Build authenticated endpoints, rejecting duplicate assignments. Without a `policy`
-    /// override, each endpoint is authenticated with the verifier's compiled-in PCRs for its
-    /// hardfork, and a hardfork without approved PCRs is rejected.
-    pub fn new(
-        assignments: Vec<HardforkProverAddress>,
-        policy: Option<&[u8]>,
-    ) -> Result<Option<Self>> {
+    /// Build authenticated endpoints, rejecting duplicate assignments. Each endpoint is
+    /// authenticated with the chain's zone verifier PCRs for its hardfork, from the genesis
+    /// `zoneVerifier` field or the compiled-in list, and a hardfork without PCRs is rejected.
+    pub fn new(assignments: Vec<HardforkProverAddress>, pcrs: &PcrPolicy) -> Result<Option<Self>> {
         if assignments.is_empty() {
             return Ok(None);
         }
@@ -73,17 +69,10 @@ impl ProverAddresses {
                 !address.trim().is_empty(),
                 "prover address must not be empty"
             );
-            let config = match policy {
-                Some(policy) => RemoteProverConfig::from_policy_json(address, policy)?,
-                None => {
-                    let pcrs = APPROVED_PCRS.at(hardfork).ok_or_else(|| {
-                        eyre::eyre!(
-                            "no approved prover PCRs for L1 hardfork {hardfork}; pass --sequencer.prover-attestation-policy"
-                        )
-                    })?;
-                    RemoteProverConfig::from_pcrs(address, pcrs)?
-                }
-            };
+            let pcrs = pcrs
+                .at(hardfork)
+                .ok_or_else(|| eyre::eyre!("no zone verifier PCRs for L1 hardfork {hardfork}"))?;
+            let config = RemoteProverConfig::from_pcrs(address, pcrs)?;
             let prev = addresses.insert(hardfork, config);
             ensure!(prev.is_none(), "duplicate prover address for {hardfork}");
         }
@@ -182,6 +171,7 @@ mod tests {
     use alloy_rpc_types_eth::Header as RpcHeader;
     use alloy_transport::mock::Asserter;
     use tempo_alloy::rpc::TempoHeaderResponse;
+    use tempo_chainspec::zone_verifier::APPROVED_PCRS;
     use tempo_primitives::TempoHeader;
     use zone_chainspec::test_utils::set_tempo_fork;
 
@@ -190,9 +180,16 @@ mod tests {
         (TempoHardfork::T13, TempoHardfork::T14),
     ];
 
-    fn policy() -> Vec<u8> {
+    fn policy() -> PcrPolicy {
         let pcr = "11".repeat(48);
-        serde_json::to_vec(&serde_json::json!({"pcrs":{"0":[&pcr],"1":[&pcr],"2":[&pcr]}})).unwrap()
+        let entry = |fork: TempoHardfork| {
+            serde_json::json!({
+                "hardfork": fork,
+                "nitroV1": {"commit": "c", "image": "i", "pcrs": {"0": &pcr, "1": &pcr, "2": &pcr}},
+            })
+        };
+        let entries = [TempoHardfork::T12, TempoHardfork::T13, TempoHardfork::T14].map(entry);
+        PcrPolicy::from_json(&serde_json::to_string(&entries).unwrap()).unwrap()
     }
 
     fn mock_l1_header(timestamp: u64) -> serde_json::Value {
@@ -262,7 +259,7 @@ mod tests {
             let spec = scheduled(after, activation);
             let addresses = ProverAddresses::new(
                 vec![format!("{before}=old:5000").parse().unwrap()],
-                Some(&policy()),
+                &policy(),
             )
             .unwrap()
             .unwrap();
@@ -320,15 +317,19 @@ mod tests {
                 format!("{before}=old:5000").parse().unwrap(),
                 format!("{after}=new:5000").parse().unwrap(),
             ],
-            Some(&policy()),
+            &policy(),
         )
         .unwrap()
         .unwrap()
     }
 
     #[test]
-    fn assignments_without_a_policy_use_the_compiled_pcrs() {
-        assert!(ProverAddresses::new(Vec::new(), None).unwrap().is_none());
+    fn assignments_use_the_chain_pcrs() {
+        assert!(
+            ProverAddresses::new(Vec::new(), &APPROVED_PCRS)
+                .unwrap()
+                .is_none()
+        );
         assert!(APPROVED_PCRS.at(TempoHardfork::T13).is_some());
         for &hardfork in TempoHardfork::VARIANTS {
             let result = ProverAddresses::new(
@@ -336,7 +337,7 @@ mod tests {
                     hardfork,
                     address: "prover:5000".to_owned(),
                 }],
-                None,
+                &APPROVED_PCRS,
             );
             match APPROVED_PCRS.at(hardfork) {
                 Some(pcrs) => assert_eq!(
@@ -345,9 +346,7 @@ mod tests {
                 ),
                 None => assert_eq!(
                     result.unwrap_err().to_string(),
-                    format!(
-                        "no approved prover PCRs for L1 hardfork {hardfork}; pass --sequencer.prover-attestation-policy"
-                    )
+                    format!("no zone verifier PCRs for L1 hardfork {hardfork}")
                 ),
             }
         }
@@ -363,7 +362,10 @@ mod tests {
             assert!(
                 ProverAddresses::new(
                     vec![format!("{before}=old:5000").parse().unwrap()],
-                    Some(b"{}"),
+                    &PcrPolicy::from_json(&serde_json::to_string(&serde_json::json!([{
+                        "hardfork": after,
+                        "nitroV1": {"commit": "c", "image": "i", "pcrs": {"0": "11".repeat(48), "1": "11".repeat(48), "2": "11".repeat(48)}},
+                    }])).unwrap()).unwrap(),
                 )
                 .is_err()
             );
@@ -373,7 +375,7 @@ mod tests {
                         format!("{after}=a:1").parse().unwrap(),
                         format!("{after}=b:2").parse().unwrap()
                     ],
-                    Some(&policy()),
+                    &policy(),
                 )
                 .is_err()
             );
@@ -399,7 +401,7 @@ mod tests {
                 .erased();
             let config = ProverAddresses::new(
                 vec![format!("{before}=old:5000").parse().unwrap()],
-                Some(&policy()),
+                &policy(),
             )
             .unwrap()
             .unwrap();
