@@ -218,7 +218,7 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
                         wrong.push(format!("stored order {order_id} as {order:?}"));
                     }
                     if let Some((escrowed, owed)) = f.escrow(&order) {
-                        let sent = sent(call, escrowed);
+                        let sent = moved(call, call.caller, STABLECOIN_DEX_ADDRESS, escrowed);
                         let (before, after) = internal(f, caller, escrowed);
                         if sent + before != U512::from(owed) + after {
                             wrong.push(format!(
@@ -303,9 +303,12 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
                 (U512::ZERO, U512::ZERO)
             }
         };
-        let sent = sent(call, token_in);
+        // Net of anything moved back the other way.
+        let sent = moved(call, caller, STABLECOIN_DEX_ADDRESS, token_in);
+        let returned = moved(call, STABLECOIN_DEX_ADDRESS, caller, token_in);
         let (before, after) = internal(token_in);
-        if sent > U512::from(amount_in) || own && sent + before != U512::from(amount_in) + after {
+        let charged = U512::from(amount_in) + returned;
+        if sent > charged || own && sent + before != charged + after {
             wrong.push(format!(
                 "took {sent} of {token_in} and moved its internal balance from {before} to {after}, not {amount_in}"
             ));
@@ -316,8 +319,9 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
             caller,
             token_out,
         ));
+        let clawed = moved(call, caller, STABLECOIN_DEX_ADDRESS, token_out);
         let (before, after) = internal(token_out);
-        if received + after != U512::from(amount_out) + before {
+        if received + after != U512::from(amount_out) + before + clawed {
             wrong.push(format!(
                 "paid {received} of {token_out} and moved its internal balance from {before} to {after}, not {amount_out}"
             ));
@@ -330,13 +334,13 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
     })
 }
 
-/// What `call`'s caller transferred the DEX in `token`.
-fn sent(call: &DexCall, token: Address) -> U512 {
+/// What `from` transferred `to` in `token` during `call`.
+fn moved(call: &DexCall, from: Address, to: Address, token: Address) -> U512 {
     call.logs
         .iter()
         .filter(|log| log.address == token)
         .filter_map(|log| tip20::transfer(&log.data))
-        .filter(|t| (t.from, t.to) == (call.caller, STABLECOIN_DEX_ADDRESS))
+        .filter(|t| (t.from, t.to) == (from, to))
         .map(|t| U512::from(t.amount))
         .sum()
 }
