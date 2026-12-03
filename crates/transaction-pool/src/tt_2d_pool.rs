@@ -427,6 +427,16 @@ impl EvictEntry {
         }
         self.inv_sub_id < other.inv_sub_id
     }
+
+    /// Branchless [`Self::is_worse_than`], for heap sifts, whose child comparisons are
+    /// unpredictable. Top-K scans keep the branchy form: most candidates fail its first check.
+    #[inline(always)]
+    const fn is_worse_than_sift(&self, other: &Self) -> bool {
+        let a = ((self.priority as u128) << 64) | self.inv_sub_id as u128;
+        let b = ((other.priority as u128) << 64) | other.inv_sub_id as u128;
+        (!self.has_priority & other.has_priority)
+            | ((self.has_priority == other.has_priority) & (a < b))
+    }
 }
 
 /// 4-ary min-heap over [`EvictEntry`] with in-place O(N) Floyd heapify.
@@ -606,24 +616,24 @@ impl EvictMinHeap {
             }
             let mut best = first;
             if first + 3 < len {
-                if self.data[first + 1].is_worse_than(&self.data[best]) {
+                if self.data[first + 1].is_worse_than_sift(&self.data[best]) {
                     best = first + 1;
                 }
                 let mut best2 = first + 2;
-                if self.data[first + 3].is_worse_than(&self.data[best2]) {
+                if self.data[first + 3].is_worse_than_sift(&self.data[best2]) {
                     best2 = first + 3;
                 }
-                if self.data[best2].is_worse_than(&self.data[best]) {
+                if self.data[best2].is_worse_than_sift(&self.data[best]) {
                     best = best2;
                 }
             } else {
                 for c in (first + 1)..len {
-                    if self.data[c].is_worse_than(&self.data[best]) {
+                    if self.data[c].is_worse_than_sift(&self.data[best]) {
                         best = c;
                     }
                 }
             }
-            if !self.data[best].is_worse_than(&item) {
+            if !self.data[best].is_worse_than_sift(&item) {
                 break;
             }
             self.data[pos] = self.data[best];
@@ -723,10 +733,10 @@ impl BestHeapEntry {
     /// Returns true if self has strictly higher priority (or older submission on tie) than other.
     #[inline(always)]
     const fn is_better_than(&self, other: &Self) -> bool {
-        if self.priority != other.priority {
-            return self.priority > other.priority;
-        }
-        self.inv_sub_id > other.inv_sub_id
+        // Branchless lexicographic (priority, inv_sub_id) compare as one 128-bit comparison.
+        let a = ((self.priority as u128) << 64) | self.inv_sub_id as u128;
+        let b = ((other.priority as u128) << 64) | other.inv_sub_id as u128;
+        a > b
     }
 }
 
