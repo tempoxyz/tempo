@@ -6,8 +6,6 @@ use eyre::WrapErr as _;
 use reth_cli::chainspec::ChainSpecParser;
 use reth_cli_commands::common::{AccessRights, Environment, EnvironmentArgs};
 use reth_cli_util::cancellation::CancellationToken;
-#[cfg(feature = "custom-pcrs")]
-use reth_ethereum::chainspec::EthChainSpec as _;
 use reth_ethereum::tasks::Runtime;
 use reth_primitives_traits::RecoveredBlock;
 use std::sync::{
@@ -76,7 +74,10 @@ pub struct FillCommand {
 impl FillCommand {
     async fn execute(self, runtime: Runtime) -> eyre::Result<()> {
         #[cfg(feature = "custom-pcrs")]
-        self.custom_pcrs.install(self.env.chain.chain_id())?;
+        self.custom_pcrs
+            .install(reth_ethereum::chainspec::EthChainSpec::chain_id(
+                &*self.env.chain,
+            ))?;
         let store = self.options.store().await?;
         let Environment {
             provider_factory, ..
@@ -123,7 +124,10 @@ pub struct ReplayCommand {
 impl ReplayCommand {
     async fn execute(self) -> eyre::Result<()> {
         #[cfg(feature = "custom-pcrs")]
-        self.custom_pcrs.install(self.chain.chain_id())?;
+        self.custom_pcrs
+            .install(reth_ethereum::chainspec::EthChainSpec::chain_id(
+                &*self.chain,
+            ))?;
         let (store, catalog) = self.options.open().await?;
         let request = self.options.request();
         let (config, consensus) = components(self.chain);
@@ -266,12 +270,16 @@ mod tests {
         assert_eq!(
             replay
                 .custom_pcrs
-                .install(tempo_chainspec::spec::PRESTO.chain_id())
+                .install(reth_ethereum::chainspec::EthChainSpec::chain_id(
+                    &*tempo_chainspec::spec::PRESTO
+                ))
                 .unwrap_err()
                 .downcast_ref::<tempo_precompiles::zone_verifier::PolicyError>(),
             Some(
                 &tempo_precompiles::zone_verifier::PolicyError::CustomPolicyNotAllowed(
-                    tempo_chainspec::spec::PRESTO.chain_id()
+                    reth_ethereum::chainspec::EthChainSpec::chain_id(
+                        &*tempo_chainspec::spec::PRESTO
+                    )
                 )
             )
         );
