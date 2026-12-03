@@ -44,9 +44,9 @@ pub fn configure_version(
     let amsterdam_eip8037_enabled = amsterdam_eip8037_enabled || spec.is_t17();
     if amsterdam_eip8037_enabled {
         version.features.insert(EvmFeatures::EIP8037);
-        // TIP-1016 limits execution gas, not the user's execution + state budget.
+        // TIP-1016 caps execution gas separately from the total transaction budget.
         version.features.remove(EvmFeatures::BLOCK_GAS_LIMIT_CHECK);
-        version.tx_total_gas_cap = u64::MAX;
+        version.tx_total_gas_cap = u64::from(u32::MAX);
         apply_amsterdam(&mut version);
     } else {
         version.features.remove(EvmFeatures::EIP8037);
@@ -210,9 +210,9 @@ mod tests {
     }
 
     #[test]
-    fn tip1016_disables_total_gas_cap_but_keeps_execution_cap() {
+    fn tip1016_caps_total_gas_separately_from_execution_gas() {
         let mut inherited = Version::new(SpecId::OSAKA);
-        inherited.tx_total_gas_cap = 4_294_967_295;
+        inherited.tx_total_gas_cap = 123_456_789;
         let previous = configure_version(inherited, TempoHardfork::T16, false);
         assert_eq!(previous.tx_total_gas_cap, inherited.tx_total_gas_cap);
         assert_eq!(
@@ -221,12 +221,18 @@ mod tests {
         );
 
         let enabled = configure_version(inherited, TempoHardfork::T17, false);
-        assert_eq!(enabled.tx_total_gas_cap, u64::MAX);
+        assert_eq!(enabled.tx_total_gas_cap, u64::from(u32::MAX));
         assert_eq!(
             enabled.tx_gas_caps(),
-            (u64::MAX, inherited.tx_gas_limit_cap)
+            (u64::from(u32::MAX), inherited.tx_gas_limit_cap)
         );
-        assert!(evm2::ethereum::validate_tx_gas_limit_cap(&enabled, u64::MAX).is_ok());
+        let cap = u64::from(u32::MAX);
+        assert!(evm2::ethereum::validate_tx_gas_limit_cap(&enabled, cap).is_ok());
+        assert!(matches!(
+            evm2::ethereum::validate_tx_gas_limit_cap(&enabled, cap + 1),
+            Err(evm2::registry::HandlerError::TxGasLimitGreaterThanCap { gas_limit, cap: actual })
+                if gas_limit == cap + 1 && actual == cap
+        ));
     }
 
     #[test]
@@ -238,7 +244,7 @@ mod tests {
         assert!(!version.feature(EvmFeatures::EIP2780));
         assert_eq!(gas[GasId::TxEip7702AuthRefund], 0);
         assert!(!version.feature(EvmFeatures::BLOCK_GAS_LIMIT_CHECK));
-        assert_eq!(version.tx_total_gas_cap, u64::MAX);
+        assert_eq!(version.tx_total_gas_cap, u64::from(u32::MAX));
         assert_eq!(gas[GasId::SstoreSetWithoutLoadCost], 5_000);
         assert_eq!(gas[GasId::SstoreSetState], 245_000);
         assert_eq!(gas[GasId::SstoreSetRefund], 5_000);

@@ -20,7 +20,7 @@ import { LegacyTransaction, LegacyTransactionLib } from "tempo-std/tx/LegacyTran
 /// - Block gas limit: 500,000,000 (TEMPO-BLOCK1)
 /// - General lane limit: 30,000,000 (TEMPO-BLOCK2)
 /// - Before T17: total transaction gas cap of 30,000,000 (TEMPO-BLOCK3)
-/// - From T17: execution gas cap of 16,777,216, with uncapped total gas (TIP-1016)
+/// - From T17: execution gas cap of 16,777,216, with total gas capped at 4,294,967,295 (TIP-1016)
 /// - T1 base fee: 20 gwei (TEMPO-BLOCK4)
 /// - Payment lane minimum: 470,000,000 (TEMPO-BLOCK5)
 /// - Max deployment fits in tx cap (TEMPO-BLOCK6)

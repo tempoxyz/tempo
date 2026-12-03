@@ -854,6 +854,33 @@ fn authorization_list_tx(
     Recovered::new_unchecked(tx, CALLER).into()
 }
 
+#[test_matrix([false, true], [0, 1])]
+fn transaction_total_gas_cap_boundaries(aa: bool, above_cap: u64) -> eyre::Result<()> {
+    let cap = u64::from(u32::MAX);
+    let mut evm = evm(100_000);
+    let signer = PrivateKeySigner::random();
+    let auth = signed_authorization(&signer, 1, 0, CONTRACT)?;
+    install(&mut evm, CONTRACT, authorization_exit_code(InstrStop::Stop));
+    let gas_limit = cap + above_cap;
+    let result = evm.transact_commit(authorization_list_tx(aa, vec![auth], 1, gas_limit));
+    if above_cap == 0 {
+        let result = result?;
+        assert!(result.status);
+        assert_eq!(result.stop, InstrStop::Stop);
+        assert_eq!(evm.state_mut().account(&CALLER)?.nonce(), 2);
+    } else {
+        assert!(matches!(
+            result,
+            Err(evm2::registry::HandlerError::TxGasLimitGreaterThanCap {
+                gas_limit: actual_limit,
+                cap: actual_cap,
+            }) if actual_limit == gas_limit && actual_cap == cap
+        ));
+        assert_eq!(evm.state_mut().account(&CALLER)?.nonce(), 1);
+    }
+    Ok(())
+}
+
 fn assert_authorization_gas(result: &TxResult<TempoEvmTypes>, state: u64, execution: u64) {
     assert_eq!(result.state_gas_spent, state);
     assert_eq!(execution_gas_used(result), execution);
