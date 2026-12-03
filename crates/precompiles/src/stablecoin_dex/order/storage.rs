@@ -454,8 +454,7 @@ impl Order {
         if slot0.is_zero() {
             return Ok(None);
         }
-        let version = OrderVersion::try_from(slot0)?;
-        let order = load_record(storage, base_slot, order_id, version, |index| {
+        let order = load_record(storage, base_slot, order_id, slot0.try_into()?, |index| {
             if let Some(key) = book(index) {
                 return Ok(key);
             }
