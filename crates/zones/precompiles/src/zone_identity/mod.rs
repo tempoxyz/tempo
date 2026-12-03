@@ -272,16 +272,17 @@ impl ZoneIdentity {
     }
 
     /// Whether `reader` is one of `accounts` or may read one of them, unless audited. It stops at
-    /// the first it may read; audited, it records one read that any of them allows, since which
-    /// one does may differ at the latest block.
+    /// the first it may read. Audited, it reads them all, so gas doesn't show which one it may read,
+    /// and records one read that any of them allows, since which one does may differ at latest.
     pub fn can_read_any(&self, reader: Address, accounts: &[Address]) -> crate::Result<bool> {
         if accounts.contains(&reader) {
             return Ok(true);
         }
+        let auditing = reads::auditing();
         let mut may_read = false;
         for &account in accounts {
-            may_read = self.member_access(reader, account)?.1;
-            if may_read {
+            may_read |= self.member_access(reader, account)?.1;
+            if may_read && !auditing {
                 break;
             }
         }
