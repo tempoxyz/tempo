@@ -271,29 +271,29 @@ impl ZoneIdentity {
         Ok(reader == account || self.read_member(reader, account)?.1)
     }
 
-    /// Whether `reader` is one of `accounts` or may read one of them,
-    /// unless audited. It stops at the first it may read. Audited, it reads them all and records one
-    /// read that any of them allows, since which one does may differ at the latest block.
+    /// Whether `reader` is one of `accounts` or may read one of them, unless audited. It stops at
+    /// the first it may read. Audited, it reads them all and records one read that any of them
+    /// allows, since which one does may differ at the latest block.
     pub fn can_read_any(&self, reader: Address, accounts: &[Address]) -> crate::Result<bool> {
         if accounts.contains(&reader) {
             return Ok(true);
         }
-        if !accounts.is_empty() && reads::auditing() {
-            for &account in accounts {
-                self.member_access(reader, account)?;
+        let auditing = reads::auditing();
+        let mut may_read = false;
+        for &account in accounts {
+            if may_read && !auditing {
+                break;
             }
+            may_read |= self.member_access(reader, account)?.1;
+        }
+        if auditing && !accounts.is_empty() {
             reads::record(DelegatedRead::Account {
                 reader,
                 accounts: accounts.to_vec(),
             });
             return Ok(true);
         }
-        for &account in accounts {
-            if self.member_access(reader, account)?.1 {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(may_read)
     }
 
     /// `account`'s org, and whether `reader` may read it, unless audited.
