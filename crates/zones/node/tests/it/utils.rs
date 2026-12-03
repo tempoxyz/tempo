@@ -50,8 +50,8 @@ use tempo_contracts::{
         t15_zone_factory_state,
     },
     zones::{
-        DepositPayload, IZoneIdentity, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState,
-        ZONE_IDENTITY_ADDRESS, ZONE_OUTBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZoneFactory,
+        DepositPayload, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState, ZONE_OUTBOX_ADDRESS,
+        ZONE_TOKEN_ADDRESS, ZoneFactory,
         ZonePortal::{self, Role as PortalRole},
         submitBatchCall,
     },
@@ -154,11 +154,11 @@ pub(crate) fn dev_account(index: u32) -> Address {
     dev_org_accounts()[index as usize]
 }
 
-/// Installs the dev org in a local zone's genesis: every [`dev_org_accounts`] account in one org,
+/// Installs the dev org in a zone's genesis: every [`dev_org_accounts`] account in one org,
 /// administered by the dev key, whose edge to itself is open for pathUSD and the test tokens and
-/// which accepts deposits from and withdrawals to any Tempo address. With the ZoneIdentity
-/// enforcement [`L1Fixture::seed_dev_org`] seeds, tests move funds among dev accounts without
-/// further setup.
+/// which accepts deposits from and withdrawals to any Tempo address. Once ZoneIdentity is enforced,
+/// by [`L1Fixture::seed_dev_org`] or [`ZoneTestNode::enable_transfers`], dev accounts move funds
+/// among themselves without further setup.
 fn install_dev_org(genesis: &mut Genesis) -> eyre::Result<()> {
     let registrar = l1_dev_signer().address();
     let tokens: Vec<Address> = std::iter::once(PATH_USD_ADDRESS)
@@ -927,53 +927,14 @@ impl ZoneTestNode {
             .await
     }
 
-    /// Enables zone-internal TIP-20 transfers among `members`: turns on ZoneIdentity enforcement
-    /// on Tempo with `admin` as registrar, then, as registrar and org admin, puts `members` in one
-    /// org whose edge to itself is open for the zone token and which accepts deposits from and
-    /// withdrawals to any Tempo address. The zone admits only senders holding a zone token, so
-    /// `admin` must already hold one. Returns the Tempo block that turned enforcement on.
-    pub(crate) async fn enable_transfers(
-        &self,
-        admin: &PrivateKeySigner,
-        members: Vec<Address>,
-    ) -> eyre::Result<u64> {
-        let block = self
-            .portal_admin_call(ZonePortal::setIdentityConfigCall {
-                registrar: admin.address(),
-                enforced: true,
-            })
-            .await?;
-        let identity = IZoneIdentity::new(
-            ZONE_IDENTITY_ADDRESS,
-            ProviderBuilder::new_with_network::<TempoNetwork>()
-                .wallet(admin.clone())
-                .connect_http(self.http_url.clone()),
-        );
-        let org = identity.createOrg(admin.address()).call().await?;
-        let tokens = vec![ZONE_TOKEN_ADDRESS];
-        let policy = IZoneIdentity::L1Policy {
-            openDeposit: true,
-            openWithdrawal: true,
-        };
-        // Setup calls pay no fee, so they don't depend on the admin's token policies.
-        macro_rules! free {
-            ($call:expr) => {
-                $call
-                    .max_fee_per_gas(0)
-                    .max_priority_fee_per_gas(0)
-                    .mined()
-                    .await?
-            };
-        }
-        for receipt in [
-            free!(identity.createOrg(admin.address())),
-            free!(identity.addMembers(org, members)),
-            free!(identity.setEdge(org, org, tokens.clone(), true)),
-            free!(identity.setL1Policy(org, tokens, policy)),
-        ] {
-            eyre::ensure!(receipt.status(), "ZoneIdentity setup call reverted");
-        }
-        Ok(block)
+    /// Enables zone-internal TIP-20 transfers among dev accounts: turns on ZoneIdentity enforcement
+    /// on Tempo with the dev key, which administers the genesis dev org, as registrar.
+    pub(crate) async fn enable_transfers(&self) -> eyre::Result<u64> {
+        self.portal_admin_call(ZonePortal::setIdentityConfigCall {
+            registrar: l1_dev_signer().address(),
+            enforced: true,
+        })
+        .await
     }
 
     /// Pauses or resumes deposits of `token`.
@@ -1252,8 +1213,6 @@ impl ZoneTestNode {
         } = config;
         let tasks = Runtime::test();
         let is_local_dummy_l1 = matches!(l1, ZoneL1::Stub(_));
-        // Without a portal, tests drive the L1 through an [`L1Fixture`].
-        let dev_org = dev_org && !matches!(l1, ZoneL1::Portal { .. });
         // `None` for a portal, whose zone ID determines the chain ID below.
         let (l1_ws_url, portal_address, chain_id) = match l1 {
             ZoneL1::Stub(chain_id) => (
@@ -1551,8 +1510,7 @@ pub(crate) struct ZoneLaunch {
     pub(crate) deposit_allowlist_relay: Option<zone_node::DepositAllowlistAdmin>,
     /// TIP-1094 address keys in version order, which the sequencer initializes once T15 is active.
     pub(crate) virtual_address_keys: Vec<B256>,
-    /// Without a portal, installs the dev org in genesis, so seeding the zone's fixture turns
-    /// on ZoneIdentity enforcement and dev accounts can transfer among themselves.
+    /// Installs the dev org in genesis; see [`install_dev_org`].
     pub(crate) dev_org: bool,
 }
 
@@ -3803,7 +3761,7 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
                         deposit_allowlist: deposit_allowlists[index].clone(),
                         deposit_allowlist_relay: None,
                         virtual_address_keys: Vec::new(),
-                        dev_org: false,
+                        dev_org: true,
                     })
                 },
             )),
@@ -3831,7 +3789,7 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
                         .is_some_and(|setup| setup.rpc_relays_writes)
                         .then_some(allowlist_admin),
                     virtual_address_keys: Vec::new(),
-                    dev_org: false,
+                    dev_org: true,
                 })
                 .await
                 .map(Some)

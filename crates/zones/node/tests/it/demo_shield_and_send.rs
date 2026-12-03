@@ -17,7 +17,7 @@ use tempo_contracts::{precompiles::ITIP20, zones::ZONE_TOKEN_ADDRESS};
 ///  L1                         Zone L2
 ///   |--- Alice deposits 1 ------>|  ✓ Alice has 1
 ///   |                            |  ✗ Alice cannot send yet
-///   |--- setIdentityConfig ----->|  (org for Alice and Bob)
+///   |--- setIdentityConfig ----->|
 ///   |                            |-- Alice sends 0.5 to Bob
 ///   |                            |  ✓ Alice has 0.5
 ///   |                            |  ✓ Bob has 0.5
@@ -70,8 +70,7 @@ async fn test_shield_and_send() -> eyre::Result<()> {
             alloy::sol_types::SolError::abi_encode(&tempo_contracts::zones::Unauthorized {}),
             "L2 transfer must be rejected as unauthorized before the opt-in"
         );
-        zone.enable_transfers(alice, vec![alice.address(), bob.address()])
-            .await?;
+        zone.enable_transfers().await?;
 
         let receipt = zone_token
             .transfer(bob.address(), U256::from(transfer_amount))
