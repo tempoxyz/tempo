@@ -15,83 +15,44 @@ pub const GENESIS_KEY: &str = "zoneVerifier";
 /// PCR0, PCR1 and PCR2 of one prover image.
 pub type Pcrs = [[u8; 48]; 3];
 
-/// Accepted Nitro prover measurements over time, in activation order. Each entry replaces the
+/// Accepted Nitro prover measurements by hardfork, in fork order. Each entry replaces the
 /// accepted set of the one before it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PcrPolicy(Vec<Entry>);
 
 impl PcrPolicy {
-    /// Parses the compiled-in list, whose entries activate at hardforks in
-    /// increasing order.
+    /// Parses the compiled-in list.
     pub fn from_json(json: &str) -> Result<Self, PolicyError> {
-        let policy = Self::from_raw(serde_json::from_str(json)?)?;
-        let forks = policy
-            .0
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| match entry.activation {
-                Activation::Hardfork(fork) => Ok(fork),
-                Activation::Timestamp(_) => Err(PolicyError::NotHardfork(index)),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        strictly_increasing(&forks)?;
-        Ok(policy)
+        Self::from_raw(serde_json::from_str(json)?)
     }
 
-    /// Parses a custom chain's [`GENESIS_KEY`] config and checks it against the chain's fork
-    /// schedule, given as `fork_time`.
-    ///
-    /// Entries must take effect in strictly increasing order, every fork scheduled after the first
-    /// entry needs its own hardfork entry, and no timestamp entry may coincide with a fork. So at
-    /// every fork the accepted set is replaced by images built for it.
+    /// Parses a custom chain's [`GENESIS_KEY`] config. Every fork scheduled after the first entry,
+    /// per `is_scheduled`, needs its own entry, so an image never outlives the fork it was built for.
     pub fn for_chain(
         value: &serde_json::Value,
         chain_id: u64,
-        fork_time: impl Fn(TempoHardfork) -> Option<u64>,
+        is_scheduled: impl Fn(TempoHardfork) -> bool,
     ) -> Result<Self, PolicyError> {
         if matches!(chain_id, MAINNET_CHAIN_ID | MODERATO_CHAIN_ID) {
             return Err(PolicyError::BuiltInChain(chain_id));
         }
         let policy = Self::from_raw(Vec::deserialize(value)?)?;
-        let times = policy
-            .0
-            .iter()
-            .map(|entry| match entry.activation {
-                Activation::Hardfork(fork) => fork_time(fork).ok_or(PolicyError::Unscheduled(fork)),
-                Activation::Timestamp(time) => Ok(time),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        strictly_increasing(&times)?;
-        // A fork at the first entry's time but later than its fork still needs its own entry.
-        let first = match policy.0[0].activation {
-            Activation::Hardfork(fork) => (times[0], fork),
-            Activation::Timestamp(time) => (time, TempoHardfork::Genesis),
-        };
-        let has = |activation| policy.0.iter().any(|entry| entry.activation == activation);
-        for &fork in TempoHardfork::VARIANTS {
-            let Some(time) = fork_time(fork) else {
-                continue;
-            };
-            if has(Activation::Timestamp(time)) {
-                return Err(PolicyError::AtFork(fork));
-            }
-            if (time, fork) > first && !has(Activation::Hardfork(fork)) {
-                return Err(PolicyError::MissingFork(fork));
-            }
+        if let Some(&fork) = TempoHardfork::VARIANTS.iter().find(|&&fork| {
+            fork > policy.0[0].fork
+                && is_scheduled(fork)
+                && !policy.0.iter().any(|entry| entry.fork == fork)
+        }) {
+            return Err(PolicyError::MissingFork(fork));
         }
         Ok(policy)
     }
 
-    /// Returns the measurements accepted in a block at `timestamp` with `hardfork` active, or
-    /// `None` before the first entry takes effect.
-    pub fn at(&self, hardfork: TempoHardfork, timestamp: u64) -> Option<&[Pcrs]> {
+    /// Returns the measurements accepted with `hardfork` active, or `None` before the first entry.
+    pub fn at(&self, hardfork: TempoHardfork) -> Option<&[Pcrs]> {
         self.0
             .iter()
             .rev()
-            .find(|entry| match entry.activation {
-                Activation::Hardfork(fork) => hardfork >= fork,
-                Activation::Timestamp(time) => timestamp >= time,
-            })
+            .find(|entry| hardfork >= entry.fork)
             .map(|entry| entry.accept.as_slice())
     }
 
@@ -99,15 +60,16 @@ impl PcrPolicy {
         if entries.is_empty() {
             return Err(PolicyError::Empty);
         }
+        if let Some(index) = entries
+            .windows(2)
+            .position(|pair| pair[0].hardfork >= pair[1].hardfork)
+        {
+            return Err(PolicyError::Order(index + 1));
+        }
         entries
             .into_iter()
             .enumerate()
             .map(|(index, entry)| {
-                let activation = match (entry.hardfork, entry.time) {
-                    (Some(fork), None) => Activation::Hardfork(fork),
-                    (None, Some(time)) => Activation::Timestamp(time),
-                    _ => return Err(PolicyError::Activation(index)),
-                };
                 if entry.nitro_v1.is_empty() {
                     return Err(PolicyError::EmptyAccept(index));
                 }
@@ -117,7 +79,10 @@ impl PcrPolicy {
                     .map(|image| image.pcrs.parse())
                     .collect::<Option<_>>()
                     .ok_or(PolicyError::Pcrs(index))?;
-                Ok(Entry { activation, accept })
+                Ok(Entry {
+                    fork: entry.hardfork,
+                    accept,
+                })
             })
             .collect::<Result<_, _>>()
             .map(Self)
@@ -131,43 +96,28 @@ pub enum PolicyError {
     Json(#[from] serde_json::Error),
     #[error("the policy must have at least one entry")]
     Empty,
-    #[error("entry {0} must set exactly one of hardfork and time")]
-    Activation(usize),
     #[error("entry {0} must accept at least one image")]
     EmptyAccept(usize),
     #[error("entry {0} has PCRs that are not nonzero 48-byte hex")]
     Pcrs(usize),
     #[error("chain {0} uses the compiled-in zone verifier PCRs")]
     BuiltInChain(u64),
-    #[error("hardfork {0} has an entry but is not scheduled")]
-    Unscheduled(TempoHardfork),
-    #[error("entry {0} does not take effect after the entry before it")]
+    #[error("entry {0} is not for a later hardfork than the entry before it")]
     Order(usize),
-    #[error("compiled-in entry {0} must activate at a hardfork")]
-    NotHardfork(usize),
-    #[error("a time coincides with hardfork {0}")]
-    AtFork(TempoHardfork),
     #[error("hardfork {0} is scheduled after the first entry but has no entry")]
     MissingFork(TempoHardfork),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
-    activation: Activation,
+    fork: TempoHardfork,
     accept: Vec<Pcrs>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Activation {
-    Hardfork(TempoHardfork),
-    Timestamp(u64),
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawEntry {
-    hardfork: Option<TempoHardfork>,
-    time: Option<u64>,
+    hardfork: TempoHardfork,
     nitro_v1: Vec<Image>,
 }
 
@@ -206,21 +156,11 @@ impl RawPcrs {
     }
 }
 
-fn strictly_increasing<T: Ord>(keys: &[T]) -> Result<(), PolicyError> {
-    match keys.windows(2).position(|pair| pair[0] >= pair[1]) {
-        Some(index) => Err(PolicyError::Order(index + 1)),
-        None => Ok(()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
     use test_case::test_case;
-
-    const T13: u64 = 100;
-    const T14: u64 = 200;
 
     fn image(byte: &str) -> Value {
         let pcr = byte.repeat(48);
@@ -228,12 +168,7 @@ mod tests {
     }
 
     fn for_chain(entries: Value, chain_id: u64) -> Result<PcrPolicy, PolicyError> {
-        PcrPolicy::for_chain(&entries, chain_id, |fork| match fork {
-            TempoHardfork::T13 => Some(T13),
-            TempoHardfork::T14 => Some(T14),
-            fork if fork < TempoHardfork::T13 => Some(0),
-            _ => None,
-        })
+        PcrPolicy::for_chain(&entries, chain_id, |fork| fork <= TempoHardfork::T14)
     }
 
     #[test]
@@ -241,45 +176,31 @@ mod tests {
         let policy = for_chain(
             json!([
                 {"hardfork": "T13", "nitroV1": [image("11")]},
-                {"time": 150, "nitroV1": [image("22"), image("33")]},
-                {"hardfork": "T14", "nitroV1": [image("44")]},
+                {"hardfork": "T14", "nitroV1": [image("22"), image("33")]},
             ]),
             1,
         )
         .unwrap();
         let pcrs = |byte| [[byte; 48]; 3];
-        assert_eq!(policy.at(TempoHardfork::T12, 50), None);
-        assert_eq!(policy.at(TempoHardfork::T13, 149), Some(&[pcrs(0x11)][..]));
+        assert_eq!(policy.at(TempoHardfork::T12), None);
+        assert_eq!(policy.at(TempoHardfork::T13), Some(&[pcrs(0x11)][..]));
         assert_eq!(
-            policy.at(TempoHardfork::T13, 150),
+            policy.at(TempoHardfork::T14),
             Some(&[pcrs(0x22), pcrs(0x33)][..])
         );
-        assert_eq!(policy.at(TempoHardfork::T14, T14), Some(&[pcrs(0x44)][..]));
     }
 
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}]), MAINNET_CHAIN_ID => matches Err(PolicyError::BuiltInChain(MAINNET_CHAIN_ID)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}]), MODERATO_CHAIN_ID => matches Err(PolicyError::BuiltInChain(MODERATO_CHAIN_ID)))]
     #[test_case(json!([]), 1 => matches Err(PolicyError::Empty))]
-    #[test_case(json!([{"hardfork": "T14", "time": 1, "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::Activation(0)))]
-    #[test_case(json!([{"nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::Activation(0)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": []}]), 1 => matches Err(PolicyError::EmptyAccept(0)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("00")]}]), 1 => matches Err(PolicyError::Pcrs(0)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("1")]}]), 1 => matches Err(PolicyError::Pcrs(0)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")], "extra": 1}]), 1 => matches Err(PolicyError::Json(_)))]
-    #[test_case(json!([{"hardfork": "T15", "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::Unscheduled(TempoHardfork::T15)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "T13", "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::Order(1)))]
-    #[test_case(json!([{"hardfork": "T13", "nitroV1": [image("11")]}, {"time": T14, "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::AtFork(TempoHardfork::T14)))]
     #[test_case(json!([{"hardfork": "T13", "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::MissingFork(TempoHardfork::T14)))]
-    #[test_case(json!([{"time": 150, "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::MissingFork(TempoHardfork::T14)))]
-    #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}]), 1 => matches Ok(_))]
+    #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "T15", "nitroV1": [image("22")]}]), 1 => matches Ok(_))]
     fn validates_chain_policy(entries: Value, chain_id: u64) -> Result<PcrPolicy, PolicyError> {
         for_chain(entries, chain_id)
-    }
-
-    #[test_case(json!([{"time": 1, "nitroV1": [image("11")]}]) => matches Err(PolicyError::NotHardfork(0)))]
-    #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "T13", "nitroV1": [image("11")]}]) => matches Err(PolicyError::Order(1)))]
-    #[test_case(json!([{"hardfork": "T13", "nitroV1": [image("11")]}, {"hardfork": "T14", "nitroV1": [image("11")]}]) => matches Ok(_))]
-    fn validates_compiled_policy(entries: Value) -> Result<PcrPolicy, PolicyError> {
-        PcrPolicy::from_json(&entries.to_string())
     }
 }

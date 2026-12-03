@@ -40,10 +40,7 @@ impl ZoneVerifier {
         let accepted = chain_pcrs
             .as_deref()
             .unwrap_or(&APPROVED_PCRS)
-            .at(
-                self.storage.spec(),
-                self.storage.timestamp().saturating_to(),
-            )
+            .at(self.storage.spec())
             .unwrap_or_default();
         self.verify_with_policy(portal, call, AWS_NITRO_ROOT_DER, accepted)
     }
@@ -348,9 +345,7 @@ mod tests {
                         portal,
                         call.clone(),
                         &root,
-                        APPROVED_PCRS
-                            .at(TempoHardfork::T12, BLOCK_TIMESTAMP)
-                            .unwrap_or_default()
+                        APPROVED_PCRS.at(TempoHardfork::T12).unwrap_or_default()
                     )
                     .unwrap()
             );
@@ -360,6 +355,6 @@ mod tests {
 
     #[test]
     fn compiled_pcrs_cover_t13() {
-        assert!(APPROVED_PCRS.at(TempoHardfork::T13, 0).is_some());
+        assert!(APPROVED_PCRS.at(TempoHardfork::T13).is_some());
     }
 }

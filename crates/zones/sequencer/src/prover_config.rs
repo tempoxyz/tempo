@@ -76,8 +76,7 @@ impl ProverAddresses {
             let config = match policy {
                 Some(policy) => RemoteProverConfig::from_policy_json(address, policy)?,
                 None => {
-                    // Compiled-in entries activate at hardforks only, so no timestamp matters.
-                    let pcrs = APPROVED_PCRS.at(hardfork, 0).ok_or_else(|| {
+                    let pcrs = APPROVED_PCRS.at(hardfork).ok_or_else(|| {
                         eyre::eyre!(
                             "no approved prover PCRs for L1 hardfork {hardfork}; pass --sequencer.prover-attestation-policy"
                         )
@@ -330,7 +329,7 @@ mod tests {
     #[test]
     fn assignments_without_a_policy_use_the_compiled_pcrs() {
         assert!(ProverAddresses::new(Vec::new(), None).unwrap().is_none());
-        assert!(APPROVED_PCRS.at(TempoHardfork::T13, 0).is_some());
+        assert!(APPROVED_PCRS.at(TempoHardfork::T13).is_some());
         for &hardfork in TempoHardfork::VARIANTS {
             let result = ProverAddresses::new(
                 vec![HardforkProverAddress {
@@ -339,7 +338,7 @@ mod tests {
                 }],
                 None,
             );
-            match APPROVED_PCRS.at(hardfork, 0) {
+            match APPROVED_PCRS.at(hardfork) {
                 Some(pcrs) => assert_eq!(
                     result.unwrap().unwrap().config_for(hardfork).unwrap(),
                     &RemoteProverConfig::from_pcrs("prover:5000".to_owned(), pcrs).unwrap()

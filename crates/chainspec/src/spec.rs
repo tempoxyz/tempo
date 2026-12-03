@@ -220,7 +220,9 @@ impl TempoChainSpec {
             .extra_fields
             .get(zone_verifier::GENESIS_KEY)
             .map(|value| {
-                PcrPolicy::for_chain(value, genesis.config.chain_id, |fork| info.fork_time(fork))
+                PcrPolicy::for_chain(value, genesis.config.chain_id, |fork| {
+                    info.fork_time(fork).is_some()
+                })
             })
             .transpose()?
             .map(Arc::new);
