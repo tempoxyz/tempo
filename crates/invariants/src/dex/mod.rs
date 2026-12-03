@@ -29,6 +29,7 @@ pub use tempo_contracts::precompiles::{
 mod calls;
 mod checks;
 mod flows;
+pub mod stale;
 
 pub use calls::{Called, DexCall};
 pub use checks::{
@@ -36,6 +37,7 @@ pub use checks::{
     FLOW_CHECKS, LEVEL_ENDS, LEVEL_LIQUIDITY, ORDER_ID, ORDER_LINKS, ORDER_RECORD, VIEW,
 };
 pub use flows::{Book, Flows, Level};
+pub use stale::{STALE_CANCEL, STALE_CANCEL_PAYOUT, Stale};
 
 /// How many of the newest orders the books are read over.
 const MAX_ORDERS: u128 = 256;
@@ -57,6 +59,14 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         orders: &orders,
     };
     reader.check::<Books>(at, dex, VIEW);
+    reader.probe::<Stale>(
+        stale::At {
+            dex,
+            orders: &orders,
+        },
+        dex,
+        VIEW,
+    );
     if let Some(diff) = scope.diff {
         reader.run(FLOW_CHECKS, &Flows::read(reader, diff));
     }
