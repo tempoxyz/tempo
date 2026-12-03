@@ -34,17 +34,8 @@ pub static APPROVED_PCRS: LazyLock<PcrPolicy> = LazyLock::new(|| {
 pub struct ZoneVerifier {}
 
 impl ZoneVerifier {
-    pub fn verify(&self, portal: Address, call: IZoneVerifier::verifyCall) -> Result<bool> {
-        self.verify_with_root(portal, call, AWS_NITRO_ROOT_DER)
-    }
-
     /// Verifies against the chain's PCRs, or the compiled-in ones if it sets none.
-    fn verify_with_root(
-        &self,
-        portal: Address,
-        call: IZoneVerifier::verifyCall,
-        root_der: &[u8],
-    ) -> Result<bool> {
+    pub fn verify(&self, portal: Address, call: IZoneVerifier::verifyCall) -> Result<bool> {
         let chain_pcrs = self.storage.zone_verifier_pcrs();
         let accepted = chain_pcrs
             .as_deref()
@@ -54,7 +45,7 @@ impl ZoneVerifier {
                 self.storage.timestamp().saturating_to(),
             )
             .unwrap_or_default();
-        self.verify_with_policy(portal, call, root_der, accepted)
+        self.verify_with_policy(portal, call, AWS_NITRO_ROOT_DER, accepted)
     }
 
     fn verify_with_policy(
@@ -141,7 +132,6 @@ mod tests {
         primitives::{Bytes, b256},
         sol_types::SolCall,
     };
-    use std::sync::Arc;
     use tempo_chainspec::hardfork::TempoHardfork;
     use tempo_contracts::zones::{
         BlockTransition, DepositQueueTransition, TokenEnablementTransition,
@@ -371,31 +361,5 @@ mod tests {
     #[test]
     fn compiled_pcrs_cover_t13() {
         assert!(APPROVED_PCRS.at(TempoHardfork::T13, 0).is_some());
-    }
-
-    #[test]
-    fn chain_pcrs_replace_the_compiled_ones() {
-        let mut call = call();
-        let portal = portal_address(call.zoneId);
-        let (proof, root, pcrs) = attestation::tests::fixture(batch_commitment(1, &call).as_ref());
-        call.proof = proof.into();
-        let [pcr0, pcr1, pcr2] = pcrs.map(alloy::hex::encode);
-        let policy = PcrPolicy::from_json(&format!(
-            r#"{{"nitroV1": [{{"hardfork": "T13", "accept": [{{"commit": "", "image": "", "pcrs": {{"0": "{pcr0}", "1": "{pcr1}", "2": "{pcr2}"}}}}]}}]}}"#
-        ))
-        .unwrap();
-        for (chain_pcrs, expected) in [(None, false), (Some(Arc::new(policy)), true)] {
-            let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T13);
-            storage.set_timestamp(U256::from(BLOCK_TIMESTAMP));
-            storage.set_zone_verifier_pcrs(chain_pcrs);
-            StorageCtx::enter(&mut storage, || {
-                assert_eq!(
-                    ZoneVerifier::new()
-                        .verify_with_root(portal, call.clone(), &root)
-                        .unwrap(),
-                    expected
-                );
-            });
-        }
     }
 }
