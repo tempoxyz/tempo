@@ -40,6 +40,7 @@ members = [
   "crates/payload/types",
   "crates/precompiles",
   "crates/precompiles-macros",
+  "crates/pq",
   "crates/primitives",
   "crates/contracts",
   "crates/telemetry-util",
@@ -242,6 +243,7 @@ tempo-payload-builder = { path = "crates/payload/builder", default-features = fa
 tempo-payload-types = { path = "crates/payload/types", default-features = false }
 tempo-precompiles = { path = "crates/precompiles", default-features = false }
 tempo-precompiles-macros = { path = "crates/precompiles-macros" }
+tempo-pq = { path = "crates/pq" }
 tempo-primitives = { path = "crates/primitives", default-features = false }
 tempo-contracts = { path = "crates/contracts", default-features = false, features = ["serde"] }
 zone-primitives = { path = "crates/zones/primitives", default-features = false }
