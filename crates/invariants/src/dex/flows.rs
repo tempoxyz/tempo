@@ -17,7 +17,10 @@ use tempo_precompiles::{
     storage::{LayoutCtx, Mapping, Storable, StorableType, StorageKey, StorageOps},
 };
 
-use super::{Escrow, STABLECOIN_DEX_ADDRESS};
+use super::{
+    Escrow, STABLECOIN_DEX_ADDRESS,
+    calls::{self, DexCall},
+};
 use crate::{
     model::{self, Reader},
     storage::{Change, Changed, Diff},
@@ -45,6 +48,9 @@ pub struct Flows {
     pub missing: BTreeSet<u128>,
     /// The books the step wrote or its written orders lie in, after it.
     pub books: BTreeMap<B256, Book>,
+    /// The committed calls into it that place, cancel or swap, in order, `None` when calls were
+    /// not traced. A system step's logs are dropped, so only a transaction's are judged.
+    pub calls: Option<Vec<DexCall>>,
 }
 
 impl Flows {
@@ -277,6 +283,7 @@ impl Flows {
             unread,
             missing,
             books,
+            calls: diff.ran.tx().and_then(|_| calls::read(diff)),
         }
     }
 
@@ -358,7 +365,7 @@ impl Flows {
     }
 
     /// The token `order` escrows and how much of it, `None` when its book holds no pair.
-    fn escrow(&self, order: &Order) -> Option<(Address, U256)> {
+    pub(super) fn escrow(&self, order: &Order) -> Option<(Address, U256)> {
         let book = self
             .books
             .get(&order.book_key)

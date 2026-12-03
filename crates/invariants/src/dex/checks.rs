@@ -4,7 +4,7 @@ use alloy_primitives::U512;
 use invariants_core::{check, ensure};
 use tempo_precompiles::stablecoin_dex::Order;
 
-use super::{Books, Escrow, Flows, Level};
+use super::{Books, Escrow, Flows, Level, calls};
 use crate::{Check, Checked, Ran, Step, StepChecked, TempoHardfork, Verdict, storage::Change};
 
 /// The DEX's views answer. Counted by runners that read the model, not judged by a check here.
@@ -20,6 +20,7 @@ pub const BITMAP: &str = "TEMPO-DEX-BITMAP";
 pub const BEST_TICK: &str = "TEMPO-DEX-BEST-TICK";
 pub const FLIP_TICK: &str = "TEMPO-DEX-FLIP-TICK";
 pub const FLIP_TICK_STRICT: &str = "TEMPO-DEX-FLIP-TICK-STRICT";
+pub const CALL: &str = "TEMPO-DEX-CALL";
 
 pub const CHECKS: &[Check<Books>] = &[check! {
     id: DEX_CUSTODY,
@@ -259,6 +260,13 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
             let order = f.orders[*id].after.filter(|order| order.is_flip)?;
             ensure!(order.flip_tick != order.tick, "flips at its tick {}", order.tick)
         },
+    },
+    check! {
+        id: CALL,
+        doc: "Each committed `place` and `placeFlip` emits its `OrderPlaced` and stores the order it asked for, escrowing exactly its escrow; each `cancel` and `cancelStaleOrder` emits its `OrderCancelled`, deletes the order, the caller's own for `cancel`, and refunds its escrow to its maker; and each swap stays within its `minAmountOut` or `maxAmountIn`, takes exactly its amount in and pays exactly its amount out. The order a call wrote and what it moved through internal balances are judged only when it is the step's only call into the DEX other than a static call.",
+        covers: ["TEMPO-DEX2", "TEMPO-DEX3", "TEMPO-DEX4", "TEMPO-DEX5", "TEMPO-DEX6", "TEMPO-DEX19"],
+        over: |flows: &Flows| flows.calls.iter().flatten(),
+        judge: |f, call| calls::judge(f, call),
     },
 ];
 
