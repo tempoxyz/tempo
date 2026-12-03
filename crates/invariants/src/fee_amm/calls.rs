@@ -14,7 +14,6 @@ use crate::{
     Verdict,
     model::{self, Reader},
     storage::Diff,
-    tip20,
 };
 use tempo_precompiles::tip_fee_manager::TipFeeManager;
 
@@ -91,13 +90,8 @@ fn call<R: Reader>(reader: &R, diff: &Diff, frame: &Frame) -> Option<FeeCall> {
         ),
         ITIPFeeAMM::rebalanceSwapCall::SELECTOR => {
             let call: ITIPFeeAMM::rebalanceSwapCall = frame.decode()?;
-            let received = logs
-                .iter()
-                .filter(|log| log.address == call.userToken)
-                .filter_map(|log| tip20::transfer(&log.data))
-                .any(|t| {
-                    (t.from, t.to, t.amount) == (TIP_FEE_MANAGER_ADDRESS, call.to, call.amountOut)
-                });
+            // A payout the recipient's receive policy blocks goes to the guard instead.
+            let received = super::pays(logs, call.to, call.userToken, call.amountOut);
             let amount_in = frame.outcome.returns::<ITIPFeeAMM::rebalanceSwapCall>();
             Called::Rebalance(call, amount_in, received)
         }
