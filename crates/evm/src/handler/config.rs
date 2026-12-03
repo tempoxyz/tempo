@@ -237,7 +237,8 @@ impl TxHandlerHooks<TempoEvmTypes> for TempoHandlerHooks {
             new_accounts.saturating_mul(host.version().gas_params.new_account_state_gas()),
         );
         if host.feature(EvmFeatures::EIP8037) {
-            // Authorization state is prepaid even when execution later skips the tuple.
+            // Authorization state gas is prepaid for every tuple; after the list is processed,
+            // state gas for skipped tuples is returned to the reservoir before EVM execution.
             *initial_state_gas = initial_state_gas.saturating_add(
                 authorizations.saturating_mul(
                     host.version()
