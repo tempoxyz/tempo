@@ -1043,7 +1043,9 @@ where
     match read_access::identity_allows(provider, |identity| {
         for read in reads {
             let allowed = match read {
-                DelegatedRead::Account { reader, account } => identity.can_read(reader, account)?,
+                DelegatedRead::Account { reader, accounts } => {
+                    identity.can_read_any(reader, &accounts)?
+                }
                 DelegatedRead::Org {
                     reader,
                     orgs: [a, b],

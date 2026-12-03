@@ -726,7 +726,23 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         }
         eyre::Ok(())
     };
+    // An allowance names two parties; a reader of either reads it, at any block.
+    let allowance = (
+        PATH_USD_ADDRESS,
+        Bytes::from(
+            ITIP20::allowanceCall {
+                owner: dave.address,
+                spender: alice.address,
+            }
+            .abi_encode(),
+        ),
+    );
     assert_call("eth_call", 170, &before_reader, &balance, true).await?;
+    for method in ["eth_call", "eth_estimateGas"] {
+        assert_call(method, 170, &before_reader, &allowance, true).await?;
+        assert_call(method, 170, "latest", &allowance, true).await?;
+        assert_call(method, 162, &before_reader, &allowance, false).await?;
+    }
 
     // Removing the reader revokes its reads of every block.
     let remove_reader = IZoneIdentity::setReaderCall {
@@ -758,6 +774,8 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         ("eth_estimateGas", 163, before, &balance, true),
         ("eth_estimateGas", 161, before, &balance, true),
         ("eth_estimateGas", 170, before, &balance, false),
+        ("eth_call", 170, before, &allowance, false),
+        ("eth_call", 161, before, &allowance, true),
         // At an earlier block, even a denied read that does not revert at `latest` fails the call.
         ("eth_call", 170, "latest", &can_read, true),
         ("eth_call", 170, before, &can_read, false),

@@ -7,7 +7,7 @@ mod dispatch;
 #[cfg(feature = "std")]
 mod reads;
 #[cfg(feature = "std")]
-pub use reads::{DelegatedRead, audit_reads};
+pub use reads::{DelegatedRead, MAX_PARTIES, audit_reads};
 
 use alloy_primitives::Address;
 use tempo_contracts::zones::{IZoneIdentity, ZoneIdentityError};
@@ -273,14 +273,60 @@ impl ZoneIdentity {
         Ok(reader == account || self.read_member(reader, account)?.1)
     }
 
-    /// `account`'s org, and whether `reader` may read it; gas is the same whatever the answer.
+    /// Whether `reader` is one of `accounts` (at most [`MAX_PARTIES`]) or may read one of them,
+    /// unless audited. It stops at the first it may read. Audited, it reads them all and records one
+    /// read that any of them allows, since which one does may differ at the latest block.
+    pub fn can_read_any(&self, reader: Address, accounts: &[Address]) -> crate::Result<bool> {
+        if accounts.contains(&reader) {
+            return Ok(true);
+        }
+        #[cfg(feature = "std")]
+        if let Some(&first) = accounts.first()
+            && reads::auditing()
+        {
+            debug_assert!(
+                accounts.len() <= MAX_PARTIES,
+                "too many parties: {accounts:?}"
+            );
+            let mut parties = [first; MAX_PARTIES];
+            let mut may_read = false;
+            for (party, &account) in parties.iter_mut().zip(accounts) {
+                *party = account;
+                may_read |= self.member_access(reader, account)?.1;
+            }
+            let read = DelegatedRead::Account {
+                reader,
+                accounts: parties,
+            };
+            return Ok(reads::admit(read, may_read));
+        }
+        for &account in accounts {
+            if self.member_access(reader, account)?.1 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `account`'s org, and whether `reader` may read it, unless audited.
     fn read_member(&self, reader: Address, account: Address) -> crate::Result<(u64, bool)> {
+        let (org, may_read) = self.member_access(reader, account)?;
+        #[cfg(feature = "std")]
+        let may_read = reads::admit(
+            DelegatedRead::Account {
+                reader,
+                accounts: [account; MAX_PARTIES],
+            },
+            may_read,
+        );
+        Ok((org, may_read))
+    }
+
+    /// `account`'s org, and whether `reader` may read it; gas is the same whatever the answer.
+    fn member_access(&self, reader: Address, account: Address) -> crate::Result<(u64, bool)> {
         self.storage.with_cold_pricing(|| {
             let org = self.members[account].read()?;
-            let may_read = self.can_read_org(reader, org)?;
-            #[cfg(feature = "std")]
-            let may_read = reads::admit(DelegatedRead::Account { reader, account }, may_read);
-            Ok((org, may_read))
+            Ok((org, self.can_read_org(reader, org)?))
         })
     }
 
@@ -926,6 +972,54 @@ mod tests {
     }
 
     #[test]
+    fn a_reader_of_any_party_reads() {
+        with_identity(|identity, registrar| {
+            let usd = token(1);
+            let (admin, _) = org_with_members(identity, registrar, usd);
+            let outsider = Address::repeat_byte(0x55);
+            let stray = Address::repeat_byte(0x66);
+            // ALICE and BOB are in ~B~admin~B~'s org; ~B~outsider~B~ is in none.
+            for (reader, accounts, readable) in [
+                (admin, &[outsider, ALICE][..], true),
+                (admin, &[outsider, stray, BOB][..], true),
+                (admin, &[outsider, stray][..], false),
+                (outsider, &[ALICE, outsider][..], true),
+                (stray, &[ALICE, outsider][..], false),
+                (stray, &[][..], false),
+            ] {
+                assert_eq!(
+                    identity.can_read_any(reader, accounts).unwrap(),
+                    readable,
+                    "{reader} reads any of {accounts:?}"
+                );
+            }
+            // Audited, every party is read and one read records them all, whichever admits.
+            let ((), reads) = audit_reads(|| {
+                assert!(identity.can_read_any(admin, &[outsider, ALICE]).unwrap());
+                assert!(identity.can_read_any(stray, &[outsider, stray]).unwrap());
+                assert!(
+                    identity
+                        .can_read_any(stray, &[ALICE, outsider, BOB])
+                        .unwrap()
+                );
+            });
+            assert_eq!(
+                reads,
+                HashSet::from_iter([
+                    DelegatedRead::Account {
+                        reader: admin,
+                        accounts: [outsider, ALICE, outsider],
+                    },
+                    DelegatedRead::Account {
+                        reader: stray,
+                        accounts: [ALICE, outsider, BOB],
+                    },
+                ])
+            );
+        });
+    }
+
+    #[test]
     fn readers_stay_until_removed() {
         with_identity(|identity, registrar| {
             let usd = token(1);
@@ -956,7 +1050,7 @@ mod tests {
             // Audits allow and record delegated reads, even via `orgOf`, but not self or registrar.
             let read = |reader| DelegatedRead::Account {
                 reader,
-                account: ALICE,
+                accounts: [ALICE; MAX_PARTIES],
             };
             let ((), reads) = audit_reads(|| {
                 assert!(identity.can_read(ALICE, ALICE).unwrap());

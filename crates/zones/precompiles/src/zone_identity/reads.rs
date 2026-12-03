@@ -9,15 +9,19 @@ std::thread_local! {
     static AUDIT: RefCell<Option<HashSet<DelegatedRead>>> = const { RefCell::new(None) };
 }
 
+/// The most parties a getter names: a claim receipt's originator, receiver and recovery authority.
+pub const MAX_PARTIES: usize = 3;
+
 /// A read of state that `reader` may read only through `ZoneIdentity`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DelegatedRead {
-    /// `reader` reads `account`'s state; it stands if `canRead(reader, account)` holds.
+    /// `reader` reads state any of `accounts` may read; it stands if `canRead` holds for any.
     Account {
         /// The address reading.
         reader: Address,
-        /// The account read.
-        account: Address,
+        /// The parties a getter names, such as an allowance's owner and spender, padded with the
+        /// first; one account repeated for a read of a single account's state.
+        accounts: [Address; MAX_PARTIES],
     },
     /// `reader` reads an org's configuration; it stands if `reader` may read any of `orgs`.
     Org {
@@ -42,6 +46,11 @@ pub fn audit_reads<R>(f: impl FnOnce() -> R) -> (R, HashSet<DelegatedRead>) {
     debug_assert!(previous.is_none(), "`audit_reads` calls must not nest");
     let _guard = Guard;
     (f(), AUDIT.take().expect("set until the guard drops"))
+}
+
+/// Whether an [`audit_reads`] call is running on this thread.
+pub(super) fn auditing() -> bool {
+    AUDIT.with_borrow(Option::is_some)
 }
 
 /// Whether `read` proceeds: `allowed`, or true while audited, recording it.
