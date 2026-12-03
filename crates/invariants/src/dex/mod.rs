@@ -26,20 +26,24 @@ pub use tempo_contracts::precompiles::{
     PRICE_SCALE, STABLECOIN_DEX_ADDRESS,
 };
 
+mod calls;
 mod checks;
 mod flows;
+pub mod stale;
 
+pub use calls::{Called, DexCall};
 pub use checks::{
-    BEST_TICK, BITMAP, CHECKS, CUSTODY_STEP, DEX_CUSTODY, FLIP_TICK, FLIP_TICK_STRICT, FLOW_CHECKS,
-    LEVEL_ENDS, LEVEL_LIQUIDITY, ORDER_ID, ORDER_LINKS, ORDER_RECORD, VIEW,
+    BEST_TICK, BITMAP, CALL, CHECKS, CUSTODY_STEP, DEX_CUSTODY, FLIP_TICK, FLIP_TICK_STRICT,
+    FLOW_CHECKS, LEVEL_ENDS, LEVEL_LIQUIDITY, ORDER_ID, ORDER_LINKS, ORDER_RECORD, VIEW,
 };
 pub use flows::{Book, Flows, Level};
+pub use stale::{STALE_CANCEL, STALE_CANCEL_PAYOUT, Stale};
 
 /// How many of the newest orders the books are read over.
 const MAX_ORDERS: u128 = 256;
 
 /// Checks the DEX's books, over its newest orders, when the scope selects them and, after a step,
-/// what it changed of them.
+/// what it changed of them and cancelling its stale orders.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let dex = STABLECOIN_DEX_ADDRESS;
     if !(scope.selected)(&dex) {
@@ -56,6 +60,11 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     };
     reader.check::<Books>(at, dex, VIEW);
     if let Some(diff) = scope.diff {
+        // After a step only, so a broken cancel never reads as a broken pre-state, and over orders
+        // only, so an empty probe never counts as an answered view.
+        if !orders.is_empty() {
+            reader.probe::<Stale>(at, dex, VIEW);
+        }
         reader.run(FLOW_CHECKS, &Flows::read(reader, diff));
     }
 }

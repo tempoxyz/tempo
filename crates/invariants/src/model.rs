@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, Log, U256};
 use invariants_core::Probe;
+use tempo_contracts::precompiles::TIP403_REGISTRY_ADDRESS;
 use tempo_precompiles::{
     storage::{Slot, Storable},
     tip20::TIP20Token,
@@ -13,6 +14,7 @@ use tempo_primitives::is_tip20_prefix;
 use crate::{
     Check, Checked, Observe, Ran, StepChecked, TempoHardfork, Views,
     configurable_account::LeafChange,
+    dex::STABLECOIN_DEX_ADDRESS,
     fee_amm::TIP_FEE_MANAGER_ADDRESS,
     storage::{self, Change, Changed, Diff},
 };
@@ -82,13 +84,17 @@ pub trait Reader {
 
 /// Whether `diff` wrote `contract`'s storage, moved its balance of a TIP-20 or logged its events,
 /// the only ways a step can break the invariants of a contract's model, or, for the fee manager,
-/// paused or unpaused a token, which decides whether its pools' LP can exit, or committed a call
-/// into it, which a call that should have changed its books but did not breaks.
+/// paused or unpaused a token, which decides whether its pools' LP can exit, or, for the DEX,
+/// changed a transfer policy, which decides whether its orders are stale, or, for the fee manager
+/// and the DEX, committed a call into it, which a call that should have changed its books but did
+/// not breaks.
 pub fn touched(diff: &Diff, contract: Address) -> bool {
     diff.logs_from(contract).next().is_some()
-        || contract == TIP_FEE_MANAGER_ADDRESS && diff.calls_to(contract).any(|f| f.committed)
+        || [TIP_FEE_MANAGER_ADDRESS, STABLECOIN_DEX_ADDRESS].contains(&contract)
+            && diff.calls_to(contract).any(|f| f.committed)
         || diff.contracts().any(|written| {
             written == contract
+                || contract == STABLECOIN_DEX_ADDRESS && written == TIP403_REGISTRY_ADDRESS
                 || is_tip20_prefix(written) && {
                     let token = TIP20Token::from_address_unchecked(written);
                     token
@@ -98,6 +104,8 @@ pub fn touched(diff: &Diff, contract: Address) -> bool {
                         .any(|(holder, _)| *holder == contract)
                         || contract == TIP_FEE_MANAGER_ADDRESS
                             && token.paused.changed(diff).is_some()
+                        || contract == STABLECOIN_DEX_ADDRESS
+                            && token.transfer_policy_id.changed(diff).is_some()
                 }
         })
 }
