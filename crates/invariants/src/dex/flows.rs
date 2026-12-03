@@ -14,7 +14,7 @@ use tempo_precompiles::{
         orderbook::{TickLevelLinks, compute_book_key},
         slots,
     },
-    storage::{LayoutCtx, Mapping, Storable, StorageOps},
+    storage::{LayoutCtx, Mapping, Storable, StorableType, StorageKey, StorageOps},
 };
 
 use super::{Escrow, STABLECOIN_DEX_ADDRESS};
@@ -106,12 +106,41 @@ impl Flows {
         let mut orders = BTreeMap::new();
         let mut undecodable = BTreeMap::new();
         let mut missing = BTreeSet::new();
+        // Linking an order into or out of a level rewrites only its neighbours' links, without
+        // reading the rest of their records. Such a neighbour is neither created nor deleted and
+        // escrows as before, so the checks needing written orders' records hold without it.
+        let relinked = |id: u128| {
+            let base = id.mapping_slot(slots::ORDERS);
+            let slot0 = match after.load(base) {
+                Ok(slot0) if slot0.is_zero() => return false,
+                Ok(slot0) => Some(slot0),
+                Err(_) => None,
+            };
+            Order::links_words(id, slot0).is_ok_and(|links| {
+                (0..Order::SLOTS)
+                    .map(|offset| base + U256::from(offset))
+                    .all(|slot| {
+                        let Some(before) = diff.word_before(address, slot) else {
+                            return true;
+                        };
+                        let held = links
+                            .iter()
+                            .filter(|(at, _)| *at == slot)
+                            .fold(U256::ZERO, |held, (_, bits)| held | bits);
+                        reader
+                            .sload(address, slot)
+                            .is_some_and(|after| ((before ^ after) & !held).is_zero())
+                    })
+            })
+        };
         // Only the keys: an order's record has a versioned layout, which `Order::load_stored` reads.
         for (id, _) in Mapping::<u128, Order>::new(slots::ORDERS, address).changed(diff) {
             let before = match load(&before, id) {
                 Ok(before) => before,
                 Err(TempoPrecompileError::Database(_)) => {
-                    missing.insert(id);
+                    if !relinked(id) {
+                        missing.insert(id);
+                    }
                     continue;
                 }
                 Err(err) => {
@@ -121,7 +150,8 @@ impl Flows {
             };
             match load(&after, id) {
                 Ok(after) => _ = orders.insert(id, Change { before, after }),
-                Err(TempoPrecompileError::Database(_)) => _ = missing.insert(id),
+                Err(TempoPrecompileError::Database(_)) if !relinked(id) => _ = missing.insert(id),
+                Err(TempoPrecompileError::Database(_)) => {}
                 Err(err) => _ = undecodable.insert(id, err.to_string()),
             }
         }

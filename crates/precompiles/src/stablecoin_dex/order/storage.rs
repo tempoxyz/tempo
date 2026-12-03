@@ -465,6 +465,32 @@ impl Order {
         })?;
         Ok((!order.maker.is_zero()).then_some(order))
     }
+
+    /// The words of order `order_id`'s record holding its links, `prev` and `next`, each with the
+    /// bits of it they take, in the layout its first word `slot0` names, legacy when `None`, as before
+    /// T8, when the DEX writes a record's links without reading its first word.
+    ///
+    /// # Errors
+    /// - `Fatal` — the version byte names no layout
+    pub fn links_words(order_id: u128, slot0: Option<U256>) -> StorageResult<[(U256, U256); 2]> {
+        let (prev, next) = match slot0.map_or(Ok(OrderVersion::Legacy), OrderVersion::try_from)? {
+            OrderVersion::Legacy => (
+                __packing_legacy_order::PREV_LOC,
+                __packing_legacy_order::NEXT_LOC,
+            ),
+            // V2 keeps V1's links.
+            OrderVersion::V1 | OrderVersion::V2 => {
+                (__packing_v1_order::PREV_LOC, __packing_v1_order::NEXT_LOC)
+            }
+        };
+        let base_slot = order_id.mapping_slot(OrderMapping::base_slot());
+        Ok([prev, next].map(|loc| {
+            (
+                base_slot + U256::from(loc.offset_slots),
+                packing::create_packed_element_mask(loc.offset_bytes, loc.size),
+            )
+        }))
+    }
 }
 
 /// Specialized `Mapping<u128, Order>` wrapper for stablecoin DEX `orders`.
