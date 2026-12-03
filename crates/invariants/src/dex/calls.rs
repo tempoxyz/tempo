@@ -12,7 +12,10 @@ use invariants_core::Frame;
 use super::{Flows, IStablecoinDEX, STABLECOIN_DEX_ADDRESS};
 use crate::{Verdict, storage::Diff, tip20};
 
-use IStablecoinDEX::IStablecoinDEXEvents as Event;
+use IStablecoinDEX::{
+    IStablecoinDEXEvents, cancelCall, cancelStaleOrderCall, placeCall, placeFlipCall,
+    swapExactAmountInCall, swapExactAmountOutCall,
+};
 
 /// A committed call into the DEX that places, cancels or swaps, with what it emitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,11 +25,11 @@ pub struct DexCall {
     /// What it called, with what it returned.
     pub called: Called,
     /// The DEX events it emitted, in order.
-    pub events: Vec<Event>,
+    pub events: Vec<IStablecoinDEXEvents>,
     /// The logs it and the calls it made emitted, in order.
     pub logs: Vec<Log>,
-    /// Whether it is the step's only committed call into the DEX, so the internal balances the
-    /// step changed are its own.
+    /// Whether it is the step's only committed call into the DEX, so the orders and internal
+    /// balances the step changed are its own.
     pub alone: bool,
 }
 
@@ -84,7 +87,6 @@ pub(super) fn read(diff: &Diff) -> Option<Vec<DexCall>> {
 }
 
 fn call(diff: &Diff, frame: &Frame, alone: bool) -> Option<DexCall> {
-    use IStablecoinDEX::*;
     let selector: [u8; 4] = frame.input.get(..4)?.try_into().ok()?;
     let called = match selector {
         placeCall::SELECTOR => {
@@ -135,7 +137,7 @@ fn call(diff: &Diff, frame: &Frame, alone: bool) -> Option<DexCall> {
     let events = logs
         .iter()
         .filter(|log| log.address == STABLECOIN_DEX_ADDRESS)
-        .filter_map(|log| Event::decode_raw_log(log.topics(), &log.data.data).ok())
+        .filter_map(|log| IStablecoinDEXEvents::decode_raw_log(log.topics(), &log.data.data).ok())
         .collect();
     Some(DexCall {
         caller: frame.caller,
@@ -148,8 +150,8 @@ fn call(diff: &Diff, frame: &Frame, alone: bool) -> Option<DexCall> {
 
 /// Whether `call` emitted the events its arguments, caller and return value say, placed or
 /// cancelled the order it names with exactly its escrow, or swapped within its limits for exactly
-/// its amounts. Escrow and swap input taken from internal balances are judged only when the call is
-/// the step's only one into the DEX.
+/// its amounts. The orders it wrote, its escrow and swap input taken from internal balances are
+/// judged only when the call is the step's only one into the DEX.
 pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
     let caller = call.caller;
     let mut wrong = Vec::new();
@@ -164,7 +166,11 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
         } => {
             // Placing on a pair that does not exist yet creates it first.
             let placed = match call.events.as_slice() {
-                [Event::OrderPlaced(e)] | [Event::PairCreated(_), Event::OrderPlaced(e)] => e,
+                [IStablecoinDEXEvents::OrderPlaced(e)]
+                | [
+                    IStablecoinDEXEvents::PairCreated(_),
+                    IStablecoinDEXEvents::OrderPlaced(e),
+                ] => e,
                 events => return Some(Verdict::Broken(format!("emitted {events:?}"))),
             };
             let order_id = placed.orderId;
@@ -190,6 +196,7 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
                 wrong.push(format!("returned {id:?}, emitted {placed:?}"));
             }
             match f.orders.get(&order_id).map(|c| (c.before, c.after)) {
+                _ if !call.alone => {}
                 Some((None, Some(order))) => {
                     if (
                         order.maker,
@@ -222,15 +229,17 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
             None
         }
         Called::Cancel { id, stale } => {
-            if !matches!(call.events.as_slice(), [Event::OrderCancelled(e)] if e.orderId == id) {
+            if !matches!(call.events.as_slice(), [IStablecoinDEXEvents::OrderCancelled(e)] if e.orderId == id)
+            {
                 wrong.push(format!("emitted {:?}", call.events));
             }
             match f.orders.get(&id).map(|c| (c.before, c.after)) {
+                _ if !call.alone => {}
                 Some((Some(order), None)) => {
                     if !stale && order.maker != caller {
                         wrong.push(format!("cancelled order {id} of {}", order.maker));
                     }
-                    if let Some((token, owed)) = f.escrow(&order).filter(|_| call.alone) {
+                    if let Some((token, owed)) = f.escrow(&order) {
                         let refunded = f
                             .internal
                             .get(&(order.maker, token))
@@ -280,8 +289,8 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
         // A fill of the caller's own order credits its internal balance, so its debit is not the
         // swap's input.
         if !call.events.iter().any(|event| match event {
-            Event::OrderFilled(e) => e.maker == caller,
-            Event::OrderFlipped(e) => e.maker == caller,
+            IStablecoinDEXEvents::OrderFilled(e) => e.maker == caller,
+            IStablecoinDEXEvents::OrderFlipped(e) => e.maker == caller,
             _ => false,
         }) && let Some(paid) = paid(f, call, token_in)
             && paid != U512::from(amount_in)
