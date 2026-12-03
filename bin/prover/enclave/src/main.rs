@@ -11,7 +11,7 @@ use std::{
 
 use alloy_genesis::Genesis;
 use clap::{Args, Parser};
-use tempo_chainspec::{TempoChainSpec, zone_verifier};
+use tempo_chainspec::TempoChainSpec;
 use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -125,21 +125,6 @@ impl Cli {
                     format!("parse Tempo genesis {}: {error}", path.display()),
                 )
             })?;
-            // The embedded genesis counts toward the EIF's PCRs, so it must not list them too.
-            if genesis
-                .config
-                .extra_fields
-                .contains_key(zone_verifier::GENESIS_KEY)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "Tempo genesis {} sets {}, which must be stripped before embedding",
-                        path.display(),
-                        zone_verifier::GENESIS_KEY
-                    ),
-                ));
-            }
             let chain_id = genesis.config.chain_id;
             specs
                 .insert(chain_id, Arc::new(TempoChainSpec::from_genesis(genesis)))
