@@ -19,7 +19,9 @@ use evm2::{
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 use tempo_chainspec::{
-    constants::gas::STORAGE_CREDIT_VALUE, hardfork::TempoHardfork, zone_verifier::{APPROVED_PCRS, PcrPolicy},
+    constants::gas::STORAGE_CREDIT_VALUE,
+    hardfork::TempoHardfork,
+    zone_verifier::{APPROVED_PCRS, PcrPolicy},
 };
 use tempo_contracts::precompiles::TIPFeeAMMError;
 use tempo_precompiles::{

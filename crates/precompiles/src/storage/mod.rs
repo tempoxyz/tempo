@@ -28,7 +28,10 @@ use evm2::{
     version::{GasId, GasParams},
 };
 use std::sync::Arc;
-use tempo_chainspec::{hardfork::TempoHardfork, zone_verifier::{APPROVED_PCRS, PcrPolicy}};
+use tempo_chainspec::{
+    hardfork::TempoHardfork,
+    zone_verifier::{APPROVED_PCRS, PcrPolicy},
+};
 use tempo_primitives::{
     TempoBlockEnv, TempoEvmKind, account::decode_config_commitment, gas::keccak_gas,
 };
