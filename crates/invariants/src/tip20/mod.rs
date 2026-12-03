@@ -120,8 +120,8 @@ pub fn transfer(log: &LogData) -> Option<Transfer> {
 }
 
 /// What `from` sent `to` of `token` in `logs`: its transfers to it, plus those the receive policy
-/// guard holds for it, each receipt counted only against an earlier transfer to the guard that
-/// funds it.
+/// guard holds for it, each receipt of `from`'s, whoever it names, consuming an earlier transfer to
+/// the guard that funds it.
 pub(crate) fn received(logs: &[Log], from: Address, to: Address, token: Address) -> U256 {
     let mut sum = U256::ZERO;
     let mut funded = Vec::new();
@@ -138,11 +138,14 @@ pub(crate) fn received(logs: &[Log], from: Address, to: Address, token: Address)
         } else if log.address == RECEIVE_POLICY_GUARD_ADDRESS
             && let Ok(b) = TransferBlocked::decode_log_data(&log.data)
             && b.token == token
-            && ClaimReceiptV1::abi_decode(&b.receipt)
-                .is_ok_and(|r| (r.originator, r.recipient) == (from, to))
+            && let Ok(r) = ClaimReceiptV1::abi_decode(&b.receipt)
+            && r.originator == from
             && let Some(i) = funded.iter().position(|&amount| amount == b.amount)
         {
-            sum = sum.saturating_add(funded.swap_remove(i));
+            let amount = funded.swap_remove(i);
+            if r.recipient == to {
+                sum = sum.saturating_add(amount);
+            }
         }
     }
     sum

@@ -305,7 +305,12 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
         };
         // Net of anything moved back the other way.
         let sent = moved(call, caller, STABLECOIN_DEX_ADDRESS, token_in);
-        let returned = moved(call, STABLECOIN_DEX_ADDRESS, caller, token_in);
+        let returned = U512::from(tip20::received(
+            &call.logs,
+            STABLECOIN_DEX_ADDRESS,
+            caller,
+            token_in,
+        ));
         let (before, after) = internal(token_in);
         let charged = U512::from(amount_in) + returned;
         if sent > charged || own && sent + before != charged + after {
