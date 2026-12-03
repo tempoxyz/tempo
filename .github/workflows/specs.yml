@@ -36,8 +36,8 @@ env:
   CARGO_HTTP_TIMEOUT: "180"
   CARGO_TERM_COLOR: always
   RUSTC_WRAPPER: "sccache"
-  # Foundry master at the evm2 35aa328 bump (foundry-rs/foundry#18673).
-  FOUNDRY_REF: 84bb00c3e2bb8bc13372d3faf9ef777b4e1120db
+  # Foundry at the evm2 1.0.0 bump (foundry-rs/foundry#18991).
+  FOUNDRY_REF: 1c63a22c67c2d9e68e9b80879d0496bd9c6f8172
 
 jobs:
   check-specs-changes:
