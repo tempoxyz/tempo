@@ -6,7 +6,7 @@ use alloy_primitives::{Address, U256, U512};
 use invariants_core::{check, ensure, ensure_eq};
 use tempo_precompiles::tip_fee_manager::amm::{M, N, SCALE};
 
-use super::{Flows, ITIPFeeAMMEvents, MIN_LIQUIDITY, PoolFlow};
+use super::{Called, Flows, ITIPFeeAMMEvents, MIN_LIQUIDITY, PoolFlow, calls};
 use crate::{Check, Verdict};
 
 /// The fee manager's views answer. Counted by runners that probe exits, not judged by a check here.
@@ -21,6 +21,7 @@ pub const DISTRIBUTE: &str = "TEMPO-FEE-DISTRIBUTE";
 pub const TOKEN_SET: &str = "TEMPO-FEE-TOKEN-SET";
 pub const TRANSIENT: &str = "TEMPO-FEE-TRANSIENT";
 pub const SETTLE: &str = "TEMPO-FEE-SETTLE";
+pub const CALL: &str = "TEMPO-FEE-CALL";
 
 pub const CHECKS: &[Check<Flows>] = &[
     // A token that leaves it must leave a pool reserve or a validator's collected fees. More can
@@ -221,11 +222,34 @@ pub const CHECKS: &[Check<Flows>] = &[
         doc: "A user's or validator's fee token changes only through its `UserTokenSet` or `ValidatorTokenSet` event, to the token that event names.",
         covers: ["TEMPO-FEE1", "TEMPO-FEE2"],
         over: |flows: &Flows| flows.tokens_set.iter().filter(|_| flows.logged),
-        judge: |_, t| match (t.set, t.stored) {
-            (None, stored) => ensure!(!t.written, "set to {stored:?} without an event"),
-            (Some(set), Some(stored)) => ensure_eq!(stored, set),
-            (Some(_), None) => None,
+        judge: |f, t| {
+            // Only the account's own setter call writes its fee token.
+            let called = |calls: &Vec<_>| {
+                calls.iter().any(|c: &super::FeeCall| {
+                    c.caller == t.account
+                        && match c.called {
+                            Called::ValidatorToken(_) => t.validator,
+                            Called::UserToken(..) => !t.validator,
+                            _ => false,
+                        }
+                })
+            };
+            if t.written && f.calls.as_ref().is_some_and(|calls| !called(calls)) {
+                return Some(Verdict::Broken(format!("set to {:?} without its own call", t.stored)));
+            }
+            match (t.set, t.stored) {
+                (None, stored) => ensure!(!t.written, "set to {stored:?} without an event"),
+                (Some(set), Some(stored)) => ensure_eq!(stored, set),
+                (Some(_), None) => None,
+            }
         },
+    },
+    check! {
+        id: CALL,
+        doc: "Each committed `mint`, `burn`, `rebalanceSwap`, `setUserToken`, `setValidatorToken` and `distributeFees` emits exactly its one event, naming its caller and arguments, with the amounts it returned; a rebalance pays `amountOut` to `to`, and a distribution emits `FeesDistributed` for every fee collected, or nothing when none were.",
+        covers: ["TEMPO-AMM5", "TEMPO-AMM7", "TEMPO-AMM10", "TEMPO-AMM11", "TEMPO-FEE1", "TEMPO-FEE2"],
+        over: |flows: &Flows| flows.calls.iter().flatten().filter(|_| flows.logged),
+        judge: |_, call| calls::judge(call),
     },
     check! {
         id: TRANSIENT,

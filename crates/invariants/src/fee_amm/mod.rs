@@ -35,11 +35,13 @@ pub use tempo_contracts::precompiles::{
 };
 pub use tempo_precompiles::tip_fee_manager::amm::MIN_LIQUIDITY;
 
+mod calls;
 mod checks;
 pub mod exit;
 
+pub use calls::{Called, FeeCall};
 pub use checks::{
-    CHECKS, DISTRIBUTE, FEE_CUSTODY, LP_BALANCE, LP_SUPPLY, POOL_FLOW, POOL_PAIR, POOL_SHAPE,
+    CALL, CHECKS, DISTRIBUTE, FEE_CUSTODY, LP_BALANCE, LP_SUPPLY, POOL_FLOW, POOL_PAIR, POOL_SHAPE,
     SETTLE, TOKEN_SET, TRANSIENT, VIEW,
 };
 pub use exit::Exit;
@@ -116,6 +118,9 @@ pub struct Flows {
     pub fees: Vec<FeeFlow>,
     /// The fee tokens the step wrote or set.
     pub tokens_set: Vec<TokenSet>,
+    /// The committed calls into it that change its books, in order, `None` when calls were not
+    /// traced.
+    pub calls: Option<Vec<FeeCall>>,
     /// How many of the fee manager's transient slots the step wrote to persistent storage.
     pub transient: usize,
     /// The block's fee recipient, whose collected fees a transaction's fee swap credits.
@@ -357,6 +362,7 @@ impl Flows {
             unknown_pools,
             fees: fees.into_values().collect(),
             tokens_set: tokens_set.into_values().collect(),
+            calls: calls::read(reader, diff),
             transient,
             beneficiary,
             validator_token,
