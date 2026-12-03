@@ -308,10 +308,19 @@ impl Flows {
             .get(&(level.is_bid, level.tick))
     }
 
-    /// The levels read, in order.
+    /// The levels whose links were read, in order.
     pub(super) fn levels(&self) -> impl Iterator<Item = Level> {
         self.books.iter().flat_map(|(&book, b)| {
             b.levels
+                .keys()
+                .map(move |&(is_bid, tick)| Level { book, is_bid, tick })
+        })
+    }
+
+    /// The levels whose total liquidity was read, in order.
+    pub(super) fn totals(&self) -> impl Iterator<Item = Level> {
+        self.books.iter().flat_map(|(&book, b)| {
+            b.totals
                 .keys()
                 .map(move |&(is_bid, tick)| Level { book, is_bid, tick })
         })
