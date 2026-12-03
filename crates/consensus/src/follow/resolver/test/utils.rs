@@ -1,5 +1,6 @@
 //! Test doubles and deterministic block construction for the follower resolver.
 
+use tempo_pq::scheme::Scheme;
 use std::{
     collections::HashMap,
     future::Future,
@@ -50,7 +51,7 @@ pub(super) fn make_certified_block(height: Height) -> (CertifiedBlock, Bytes) {
     let block = make_block(height.get());
     let digest = block.digest();
     let signature_bytes = [0u8; <VrfSignature<MinSig> as FixedSize>::SIZE];
-    let finalization = Finalization::<Scheme<PublicKey, MinSig>, Digest> {
+    let finalization = Finalization::<Scheme, Digest> {
         proposal: Proposal::new(
             Round::new(Epoch::zero(), View::new(height.get())),
             View::zero(),

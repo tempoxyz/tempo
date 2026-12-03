@@ -2,6 +2,7 @@
 //!
 //! Checks the local execution provider first, then races upstream RPC and devp2p.
 
+use tempo_pq::scheme::Scheme;
 use std::{
     collections::BTreeMap,
     future::{Future, pending},
@@ -14,7 +15,7 @@ use bytes::Bytes;
 use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_consensus::{
     marshal::resolver::handler,
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Finalization},
+    simplex::types::Finalization,
     types::Height,
 };
 use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
@@ -277,7 +278,11 @@ async fn resolve_finalized<U: Upstream>(upstream: &U, height: Height) -> Option<
     let finalization = alloy_primitives::hex::decode(&certified_block.certificate)
         .map_err(Report::new)
         .and_then(|bytes| {
-            <Finalization<Scheme<PublicKey, MinSig>, Digest>>::decode(bytes).map_err(Report::new)
+            <Finalization<Scheme, Digest> as commonware_codec::Decode>::decode_cfg(
+                commonware_codec::Copying(bytes.as_slice()),
+                &<tempo_pq::scheme::Scheme as commonware_cryptography::certificate::Verifier>::certificate_codec_config_unbounded(),
+            )
+            .map_err(Report::new)
         })
         .inspect_err(|error| warn!(%error, "failed decoding certificate"))
         .ok()?;

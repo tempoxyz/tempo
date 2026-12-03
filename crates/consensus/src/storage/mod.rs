@@ -4,12 +4,13 @@
 //! archive (holding the most recently finalized blocks) with a lookup into the
 //! execution layer (used for blocks below the prunable retention window).
 
+use tempo_pq::scheme::Scheme;
 use std::time::Instant;
 
 use alloy_consensus::Sealable as _;
 use commonware_consensus::{
     Epochable as _,
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Finalization},
+    simplex::types::Finalization,
     types::{Epocher as _, FixedEpocher, Height},
 };
 use commonware_cryptography::{
@@ -60,7 +61,7 @@ pub(crate) async fn init_finalizations_archive<TContext>(
     page_cache: CacheRef,
     epoch_strategy: &FixedEpocher,
 ) -> eyre::Result<
-    immutable::Archive<TContext, Digest, Finalization<Scheme<PublicKey, MinSig>, Digest>>,
+    immutable::Archive<TContext, Digest, Finalization<Scheme, Digest>>,
 >
 where
     TContext: Clock + Metrics + Spawner + Storage + Send + 'static,
@@ -87,7 +88,7 @@ where
             freezer_value_compression: FREEZER_VALUE_COMPRESSION,
             ordinal_partition: format!("{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-ordinal"),
             items_per_section: IMMUTABLE_ITEMS_PER_SECTION,
-            codec_config: Scheme::<PublicKey, MinSig>::certificate_codec_config_unbounded(),
+            codec_config: Scheme::certificate_codec_config_unbounded(),
             replay_buffer: REPLAY_BUFFER,
             freezer_key_write_buffer: WRITE_BUFFER,
             freezer_value_write_buffer: WRITE_BUFFER,
@@ -97,7 +98,7 @@ where
     .await?;
 
     if let Some(height) = archive.last_index() {
-        let certificate: Finalization<Scheme<PublicKey, MinSig>, Digest> = archive
+        let certificate: Finalization<Scheme, Digest> = archive
             .get(Identifier::Index(height))
             .await
             .wrap_err("failed reading finalized tip certificate")?
@@ -228,7 +229,7 @@ pub async fn find_last_finalized_marker<TContext, P>(
     execution_provider: &P,
     max_depth: u64,
     epoch_strategy: &FixedEpocher,
-) -> eyre::Result<Option<(u64, Finalization<Scheme<PublicKey, MinSig>, Digest>)>>
+) -> eyre::Result<Option<(u64, Finalization<Scheme, Digest>)>>
 where
     TContext: Clock + Metrics + Spawner + Storage + Send + 'static,
     P: BlockIdReader + BlockReader<Block = tempo_primitives::Block> + ?Sized,

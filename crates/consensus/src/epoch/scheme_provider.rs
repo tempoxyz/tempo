@@ -1,11 +1,12 @@
 //! Epoch aware schemes and peers.
 
+use tempo_pq::scheme::Scheme;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
 
-use commonware_consensus::{simplex::scheme::bls12381_threshold::vrf::Scheme, types::Epoch};
+use commonware_consensus::types::Epoch;
 use commonware_cryptography::{
     bls12381::primitives::variant::MinSig,
     certificate::{Provider, Scoped},
@@ -14,7 +15,7 @@ use commonware_cryptography::{
 #[derive(Clone)]
 #[expect(clippy::type_complexity)]
 pub(crate) struct SchemeProvider {
-    inner: Arc<Mutex<HashMap<Epoch, Arc<Scheme<PublicKey, MinSig>>>>>,
+    inner: Arc<Mutex<HashMap<Epoch, Arc<Scheme>>>>,
 }
 
 impl SchemeProvider {
@@ -27,7 +28,7 @@ impl SchemeProvider {
     /// Replace an epoch's scheme only if its network identity is unchanged.
     ///
     /// Panics if the epoch already has a scheme with a different network identity.
-    pub(crate) fn register(&self, epoch: Epoch, scheme: Scheme<PublicKey, MinSig>) -> bool {
+    pub(crate) fn register(&self, epoch: Epoch, scheme: Scheme) -> bool {
         let mut schemes = self.inner.lock().unwrap();
         if let Some(existing) = schemes.get(&epoch) {
             assert_eq!(
@@ -49,7 +50,7 @@ impl SchemeProvider {
 
 impl Provider for SchemeProvider {
     type Scope = Epoch;
-    type Scheme = Scheme<PublicKey, MinSig>;
+    type Scheme = Scheme;
 
     fn scoped(&self, scope: Self::Scope) -> Option<Scoped<Self::Scheme>> {
         self.inner

@@ -93,6 +93,20 @@ pub async fn run_consensus_stack(
         .await?
         .ok_or_eyre("required option `consensus.signing-key` not set")?;
 
+    let pq_signing_key = config
+        .pq_signing_key
+        .as_ref()
+        .ok_or_eyre("required option `consensus.pq-signing-key` not set")
+        .and_then(|path| {
+            tempo_consensus_config::PqSigningKey::read_from_file(path).wrap_err_with(|| {
+                format!(
+                    "failed reading falcon-512 signing key from file `{}`",
+                    path.display()
+                )
+            })
+        })?
+        .into_inner();
+
     if let Some(ignored) = config.max_message_size_bytes {
         warn!(
             ignored,
@@ -133,6 +147,7 @@ pub async fn run_consensus_stack(
         // TODO: Set this through config?
         partition_prefix: PARTITION_PREFIX.into(),
         signer: signing_key.into_inner(),
+        pq_signer: pq_signing_key,
         share,
 
         mailbox_size: config.mailbox_size,

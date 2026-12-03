@@ -1,5 +1,6 @@
 //! Test doubles and deterministic block construction for the follower driver.
 
+use tempo_pq::scheme::Scheme;
 use commonware_cryptography::Digested;
 use std::{
     collections::HashMap,
@@ -16,7 +17,6 @@ use alloy_primitives::Bytes;
 use commonware_codec::Encode as _;
 use commonware_consensus::{
     simplex::{
-        scheme::bls12381_threshold::vrf::Scheme,
         types::{Activity, Finalization},
     },
     types::{Epoch, Height, Round},
@@ -36,7 +36,7 @@ use crate::{
 
 pub(crate) use crate::test_utils::{DkgFixture, dkg_fixture};
 
-type ConsensusActivity = Activity<Scheme<PublicKey, MinSig>, Digest>;
+type ConsensusActivity = Activity<Scheme, Digest>;
 
 pub(crate) const EPOCH_LENGTH: NonZeroU64 = NonZeroU64::new(10).expect("epoch length is nonzero");
 
@@ -78,14 +78,14 @@ fn make_block_with_parent(
 pub(crate) fn make_finalization(
     block: &Block,
     epoch: Epoch,
-    schemes: &[Scheme<PublicKey, MinSig>],
-) -> Finalization<Scheme<PublicKey, MinSig>, Digest> {
+    schemes: &[Scheme],
+) -> Finalization<Scheme, Digest> {
     make_certificate(block.digest(), epoch, block.number(), schemes)
 }
 
 pub(crate) fn make_certified_block(
     block: Block,
-    finalization: &Finalization<Scheme<PublicKey, MinSig>, Digest>,
+    finalization: &Finalization<Scheme, Digest>,
 ) -> CertifiedBlock {
     CertifiedBlock {
         epoch: finalization.proposal.round.epoch().get(),

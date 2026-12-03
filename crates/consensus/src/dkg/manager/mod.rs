@@ -139,6 +139,7 @@ pub(crate) trait EpochManager: Send + Sync + 'static {
         public: Sharing<MinSig>,
         share: Option<Share>,
         participants: ordered::Set<PublicKey>,
+        pq_keys: tempo_pq::scheme::FalconKeys,
     ) -> eyre::Result<()>;
 
     /// Stops the consensus engine for `epoch`.
@@ -197,8 +198,9 @@ impl EpochManager for crate::epoch::manager::Mailbox {
         public: Sharing<MinSig>,
         share: Option<Share>,
         participants: ordered::Set<PublicKey>,
+        pq_keys: tempo_pq::scheme::FalconKeys,
     ) -> eyre::Result<()> {
-        Self::enter(self, epoch, public, share, participants)
+        Self::enter(self, epoch, public, share, participants, pq_keys)
     }
 
     fn exit(&mut self, epoch: Epoch) -> eyre::Result<()> {

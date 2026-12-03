@@ -935,6 +935,7 @@ where
             share,
             players: onchain_outcome.next_players,
             is_full_dkg: onchain_outcome.is_next_full_dkg,
+            pq_keys: onchain_outcome.pq_keys,
         }))
     }
 
@@ -1416,6 +1417,7 @@ where
                 state.output.public().clone(),
                 state.share.clone().into_inner(),
                 state.dealers().clone(),
+                state.pq_keys.clone(),
             )
             .wrap_err("could not instruct epoch manager to enter epoch")
     }
@@ -1508,6 +1510,7 @@ where
             share: state::ShareState::Plaintext(share),
             players: onchain_outcome.next_players,
             is_full_dkg: onchain_outcome.is_next_full_dkg,
+            pq_keys: onchain_outcome.pq_keys,
         };
 
         if let state::ShareState::Plaintext(None) = &state.share
@@ -1566,6 +1569,7 @@ where
             share: state::ShareState::Plaintext(None),
             players: ceremony_outcome.next_players,
             is_full_dkg: ceremony_outcome.is_next_full_dkg,
+            pq_keys: ceremony_outcome.pq_keys,
         };
 
         let round = Round::from_state(

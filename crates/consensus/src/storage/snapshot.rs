@@ -1,6 +1,7 @@
+use tempo_pq::scheme::Scheme;
 use commonware_consensus::{
     Heightable as _,
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Finalization},
+    simplex::types::Finalization,
     types::FixedEpocher,
 };
 use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
@@ -18,7 +19,7 @@ use crate::{
 };
 
 type FinalizationsArchive<TContext> =
-    immutable::Archive<TContext, Digest, Finalization<Scheme<PublicKey, MinSig>, Digest>>;
+    immutable::Archive<TContext, Digest, Finalization<Scheme, Digest>>;
 
 /// Consensus state prepared for inclusion in an execution snapshot.
 pub struct State {
@@ -43,7 +44,7 @@ pub struct ArchiveEntry(ArchiveEntryKind);
 
 struct Certificate {
     height: u64,
-    finalization: Finalization<Scheme<PublicKey, MinSig>, Digest>,
+    finalization: Finalization<Scheme, Digest>,
 }
 enum ArchiveEntryKind {
     Certificate(Box<Certificate>),
@@ -483,7 +484,7 @@ mod tests {
     fn make_finalization(
         height: u64,
         digest: Digest,
-    ) -> Finalization<Scheme<PublicKey, MinSig>, Digest> {
+    ) -> Finalization<Scheme, Digest> {
         let signature_bytes = [0u8; <VrfSignature<MinSig> as FixedSize>::SIZE];
         Finalization {
             proposal: Proposal::new(

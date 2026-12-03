@@ -3,7 +3,7 @@
 //! The protocol has one message, `NewFinalization`.
 
 use alloy_primitives::bytes::{BufMut as _, BytesMut};
-use commonware_codec::{DecodeExt as _, Encode as _, Read};
+use commonware_codec::{Decode as _, Encode as _, Read};
 use commonware_consensus::simplex::types::Finalization;
 use commonware_cryptography::{Digest, certificate::Scheme};
 use reth_ethereum::network::eth_wire::{Capability, protocol::Protocol};
@@ -15,7 +15,7 @@ const NAME: &str = "tempo";
 ///
 /// Peers negotiate only the name and version. Change the version if the frame
 /// layout or certificate encoding changes.
-const VERSION: usize = 1;
+const VERSION: usize = 2;
 
 /// Number of message IDs reserved by the protocol.
 ///
@@ -27,9 +27,10 @@ const NEW_FINALIZATION: u8 = 0x00;
 
 /// Largest frame accepted from a peer.
 ///
-/// Certificates are much smaller. This limit reduces the work an
+/// A finalization carries one Falcon-512 signature (666 bytes) per signer, so this admits
+/// certificates of committees of up to about 390 validators. This limit reduces the work an
 /// unauthenticated peer can request before signature verification.
-pub const MAX_FRAME_BYTES: usize = 1024;
+pub const MAX_FRAME_BYTES: usize = 256 * 1024;
 
 /// Returns the capability announced during the handshake.
 pub const fn capability() -> Capability {
@@ -71,11 +72,13 @@ pub fn encode<S: Scheme, D: Digest>(finalization: &Finalization<S, D>) -> BytesM
 }
 
 /// Decodes a `NewFinalization` frame.
-pub fn decode<S, D>(frame: &[u8]) -> Result<Finalization<S, D>, FrameError>
+pub fn decode<S, D>(
+    frame: &[u8],
+    certificate_cfg: &<S::Certificate as Read>::Cfg,
+) -> Result<Finalization<S, D>, FrameError>
 where
     S: Scheme,
     D: Digest,
-    S::Certificate: Read<Cfg = ()>,
 {
     if frame.len() > MAX_FRAME_BYTES {
         return Err(FrameError::Oversized { size: frame.len() });
@@ -86,27 +89,27 @@ where
         return Err(FrameError::UnknownMessage(id));
     }
 
-    Finalization::decode(commonware_codec::Copying(payload))
+    Finalization::decode_cfg(commonware_codec::Copying(payload), certificate_cfg)
         .map_err(FrameError::InvalidFinalization)
 }
 
 #[cfg(test)]
 mod tests {
-    use commonware_consensus::simplex::scheme::bls12381_threshold::vrf::Scheme;
+    use commonware_consensus::simplex::scheme::bls12381_threshold::vrf;
     use commonware_cryptography::{
         bls12381::primitives::variant::MinSig, ed25519::PublicKey, sha256::Digest,
     };
 
     use super::*;
 
-    type TestFinalization = Finalization<Scheme<PublicKey, MinSig>, Digest>;
+    type TestFinalization = Finalization<vrf::Scheme<PublicKey, MinSig>, Digest>;
 
     const GOLDEN_FRAME: &[u8] = &alloy_primitives::hex!(
         "000001000000000000000000000000000000000000000000000000000000000000000001893a6fba4f0630edd4f1f610258f9b3a1e1fbf9c1abefaea77a62bfd27b0dea1d448c4b4b992fa094bf96c8789b49cfa8565f0bc98152e274fd6d0e3b85955736432cdca1a52201ff244bf69a65b566ffbcf642a53a23e66b4d9bd6819dd95cc"
     );
 
     fn decode_frame(frame: &[u8]) -> Result<TestFinalization, FrameError> {
-        decode(frame)
+        decode(frame, &())
     }
 
     // Peers use the version to identify the frame layout. An incompatible

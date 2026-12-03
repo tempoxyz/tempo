@@ -24,6 +24,7 @@ const-hex.workspace = true
 rand_core.workspace = true
 secrecy.workspace = true
 thiserror.workspace = true
+tempo-pq.workspace = true
 
 [dev-dependencies]
 commonware-cryptography = { workspace = true, features = ["std"] }

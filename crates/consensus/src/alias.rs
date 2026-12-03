@@ -9,7 +9,6 @@ pub(crate) mod marshal {
     use commonware_consensus::{
         Epochable as _,
         marshal::{self, core, standard::Standard},
-        simplex::scheme::bls12381_threshold::vrf::Scheme,
         types::{Epoch, Epocher as _, FixedEpocher, Height, Round, ViewDelta},
     };
     use commonware_cryptography::{
@@ -25,6 +24,7 @@ pub(crate) mod marshal {
     use reth_node_builder::NodeTypesWithDBAdapter;
     use reth_provider::{BlockReader as _, providers::BlockchainProvider};
     use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
+    use tempo_pq::scheme::Scheme;
     use tempo_node::{TempoFullNode, node::TempoNode};
     use tempo_primitives::TempoHeader;
     use tracing::{info, instrument};
@@ -47,7 +47,7 @@ pub(crate) mod marshal {
         Exact,
     >;
 
-    pub(crate) type Mailbox = core::Mailbox<Scheme<PublicKey, MinSig>, Standard<Block>>;
+    pub(crate) type Mailbox = core::Mailbox<Scheme, Standard<Block>>;
 
     /// Settings shared by both engines when initializing the marshal actor
     /// and its backing finalized-blocks store.
@@ -368,7 +368,7 @@ pub(crate) mod marshal {
         archive: &immutable::Archive<TContext, Digest, Certificate>,
         execution_node: &TempoFullNode,
         finalized_floor: (Height, Digest),
-    ) -> eyre::Result<marshal::Start<Scheme<PublicKey, MinSig>, Digest, Digested<Block>>>
+    ) -> eyre::Result<marshal::Start<Scheme, Digest, Digested<Block>>>
     where
         TContext: Clock + Metrics + Spawner + Storage + Send + 'static,
     {
@@ -432,11 +432,7 @@ pub(crate) mod marshal {
             onchain_outcome.epoch,
         );
 
-        let scheme = Scheme::verifier(
-            crate::config::NAMESPACE,
-            onchain_outcome.players().clone(),
-            onchain_outcome.sharing().clone(),
-        );
+        let scheme = crate::epoch::verifier_for_outcome(&onchain_outcome);
 
         ensure!(
             finalization.verify(context, &scheme, &Sequential),

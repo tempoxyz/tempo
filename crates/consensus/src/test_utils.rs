@@ -4,11 +4,11 @@
 //! reproduce and easy to get subtly wrong. Both the follower driver and the
 //! `tempo/1` actor need one, so it lives here rather than in either.
 
+use tempo_pq::scheme::Scheme;
 use std::iter::repeat_with;
 
 use commonware_consensus::{
     simplex::{
-        scheme::bls12381_threshold::vrf::Scheme,
         types::{Finalization, Finalize, Proposal},
     },
     types::{Epoch, Round, View},
@@ -32,7 +32,7 @@ use crate::consensus::Digest;
 /// A dealt DKG output together with signers able to form a quorum over it.
 pub(crate) struct DkgFixture {
     pub(crate) outcome: OnchainDkgOutcome,
-    pub(crate) schemes: Vec<Scheme<PublicKey, MinSig>>,
+    pub(crate) schemes: Vec<Scheme>,
 }
 
 pub(crate) fn dkg_fixture(rng: &mut impl CryptoRng, epoch: Epoch) -> DkgFixture {
@@ -77,8 +77,8 @@ pub(crate) fn make_certificate(
     payload: Digest,
     epoch: Epoch,
     view: u64,
-    schemes: &[Scheme<PublicKey, MinSig>],
-) -> Finalization<Scheme<PublicKey, MinSig>, Digest> {
+    schemes: &[Scheme],
+) -> Finalization<Scheme, Digest> {
     let proposal = Proposal::new(Round::new(epoch, View::new(view)), View::zero(), payload);
     let votes = schemes
         .iter()

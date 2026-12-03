@@ -4,6 +4,7 @@ use commonware_cryptography::{
     ed25519::PublicKey,
 };
 use commonware_utils::ordered;
+use tempo_pq::scheme::FalconKeys;
 use eyre::WrapErr as _;
 use futures::channel::mpsc;
 use tracing::Span;
@@ -24,6 +25,7 @@ impl Mailbox {
         public: Sharing<MinSig>,
         share: Option<Share>,
         participants: ordered::Set<PublicKey>,
+        pq_keys: FalconKeys,
     ) -> eyre::Result<()> {
         self.inner
             .unbounded_send(Message::in_current_span(EpochTransition {
@@ -31,6 +33,7 @@ impl Mailbox {
                 public,
                 share,
                 participants,
+                pq_keys,
             }))
             .wrap_err("epoch manager no longer running")
     }
@@ -81,6 +84,8 @@ pub(super) struct EpochTransition {
     pub(super) public: Sharing<MinSig>,
     pub(super) share: Option<Share>,
     pub(super) participants: ordered::Set<PublicKey>,
+    /// The Falcon-512 keys of the participants that registered one.
+    pub(super) pq_keys: FalconKeys,
 }
 
 #[derive(Debug)]

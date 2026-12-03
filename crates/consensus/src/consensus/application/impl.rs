@@ -1,5 +1,6 @@
 //! Tempo's block building and verification.
 
+use tempo_pq::scheme::Scheme;
 use std::{
     sync::atomic::AtomicU64,
     time::{Duration, Instant},
@@ -12,7 +13,7 @@ use commonware_codec::{DecodeExt as _, Encode as _, ReadExt as _};
 use commonware_consensus::{
     Heightable as _, Reporter,
     marshal::{Update, ancestry::Ancestry},
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Context},
+    simplex::types::Context,
     types::{Epocher as _, FixedEpocher, Height},
 };
 use commonware_cryptography::{
@@ -485,7 +486,7 @@ impl<TContext> commonware_consensus::Application<TContext> for Inner
 where
     TContext: Rng + Spawner + commonware_runtime::Metrics + Clock,
 {
-    type SigningScheme = Scheme<PublicKey, MinSig>;
+    type SigningScheme = Scheme;
     type Context = Context<Digest, PublicKey>;
     type Block = Block;
     type Input = ();

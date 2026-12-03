@@ -1,9 +1,10 @@
 //! The consensus p2p network and the size limit of its messages.
+use tempo_pq::scheme::Scheme;
 use std::num::NonZeroU32;
 
 use commonware_consensus::{
     marshal::{self, standard::Standard},
-    simplex::{self, scheme::bls12381_threshold::vrf::Scheme},
+    simplex,
 };
 use commonware_cryptography::{
     ChaCha20Poly1305,
@@ -39,9 +40,9 @@ use crate::{
 pub(crate) fn max_message_size(max_participants: NonZeroU32) -> u32 {
     commonware_p2p::max_message_size([
         mux::prefixed(
-            simplex::max_payload_size::<Scheme<PublicKey, MinSig>, Digest>(max_participants.get()),
+            simplex::max_payload_size::<Scheme, Digest>(max_participants.get()),
         ),
-        marshal::max_payload_size::<Standard<Block>, Scheme<PublicKey, MinSig>>(
+        marshal::max_payload_size::<Standard<Block>, Scheme>(
             max_participants.get(),
             &(),
         ),

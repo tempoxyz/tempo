@@ -663,6 +663,10 @@ pub(super) struct State {
     pub(super) share: ShareState,
     pub(super) players: ordered::Set<PublicKey>,
     pub(super) is_full_dkg: bool,
+    /// The Falcon-512 keys of the dealers (this epoch's signers), from the boundary outcome.
+    /// Persisted after the other fields and only when not empty, so states written before
+    /// keys existed still decode.
+    pub(super) pq_keys: tempo_pq::scheme::FalconKeys,
 }
 
 impl State {
@@ -693,6 +697,11 @@ impl EncodeSize for State {
             // still be written to remain backwards compatible.
             + self.legacy_syncers().encode_size()
             + self.is_full_dkg.encode_size()
+            + if self.pq_keys.is_empty() {
+                0
+            } else {
+                self.pq_keys.encode_size()
+            }
     }
 }
 
@@ -707,6 +716,9 @@ impl Write for State {
         // still be written to remain backwards compatible.
         self.legacy_syncers().write(buf);
         self.is_full_dkg.write(buf);
+        if !self.pq_keys.is_empty() {
+            self.pq_keys.write(buf);
+        }
     }
 }
 
@@ -727,6 +739,14 @@ impl Read for State {
         ordered::Set::<PublicKey>::read_cfg(buf, &(RangeCfg::from(0..=(u16::MAX as usize)), ()))?;
 
         let is_full_dkg = ReadExt::read(buf)?;
+        let pq_keys = if buf.has_remaining() {
+            Read::read_cfg(
+                buf,
+                &(RangeCfg::from(1..=(u16::MAX as usize)), (), ()),
+            )?
+        } else {
+            tempo_pq::scheme::FalconKeys::default()
+        };
 
         Ok(Self {
             epoch,
@@ -735,6 +755,7 @@ impl Read for State {
             share,
             players,
             is_full_dkg,
+            pq_keys,
         })
     }
 }
