@@ -56,8 +56,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     };
     reader.check::<Books>(at, dex, VIEW);
     if let Some(diff) = scope.diff {
-        let flows = Flows::read(reader, diff);
-        reader.run(FLOW_CHECKS, &flows);
+        reader.run(FLOW_CHECKS, &Flows::read(reader, diff));
     }
 }
 
@@ -551,10 +550,6 @@ mod tests {
             let book = f.books.values_mut().next().unwrap();
             &mut book.levels.get_mut(&(false, 10)).unwrap().after
         }
-        fn total(f: &mut Flows) -> &mut u128 {
-            let book = f.books.values_mut().next().unwrap();
-            &mut book.totals.get_mut(&(false, 10)).unwrap().after
-        }
 
         assert_eq!(broken(&|f| f.held.clear()), [CUSTODY_STEP]);
         // An order in a book with no pair leaves the token it escrows unknown.
@@ -578,7 +573,13 @@ mod tests {
         ] {
             assert_eq!(broken(&|f| f.next_order_id = Some(next)), [ORDER_ID]);
         }
-        assert_eq!(broken(&|f| *total(f) = AMOUNT), [LEVEL_LIQUIDITY]);
+        assert_eq!(
+            broken(&|f| {
+                let book = f.books.get_mut(&key).unwrap();
+                book.totals.get_mut(&(false, 10)).unwrap().after = AMOUNT;
+            }),
+            [LEVEL_LIQUIDITY]
+        );
         // Order 1 links to an order not linking back, and order 2 has no previous order without
         // heading its level.
         assert_eq!(broken(&|f| second(f).prev = 0), [ORDER_LINKS, ORDER_LINKS]);

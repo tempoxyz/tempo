@@ -271,15 +271,6 @@ impl Flows {
             .get(&(level.is_bid, level.tick))
     }
 
-    /// The total liquidity of the level `level` names before and after the step, `None` if not
-    /// read.
-    pub(super) fn total(&self, level: &Level) -> Option<&Change<u128>> {
-        self.books
-            .get(&level.book)?
-            .totals
-            .get(&(level.is_bid, level.tick))
-    }
-
     /// The levels read, in order.
     pub(super) fn levels(&self) -> impl Iterator<Item = Level> {
         self.books.iter().flat_map(|(&book, b)| {
@@ -378,14 +369,7 @@ impl Book {
     /// The best tick the bitmap marks on the side `is_bid` names, the highest bid or the lowest
     /// ask, `Some(None)` if it marks none and `None` if a word of it was not read.
     pub(super) fn marked_best(&self, is_bid: bool) -> Option<Option<i16>> {
-        let words = (MIN_TICK >> 8..=MAX_TICK >> 8).len();
-        if self
-            .bitmap
-            .keys()
-            .filter(|(side, _)| *side == is_bid)
-            .count()
-            < words
-        {
+        if !(MIN_TICK >> 8..=MAX_TICK >> 8).all(|word| self.bitmap.contains_key(&(is_bid, word))) {
             return None;
         }
         let marked = self

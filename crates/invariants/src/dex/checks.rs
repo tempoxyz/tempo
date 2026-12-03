@@ -106,7 +106,8 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
             if !f.missing.is_empty() {
                 return None;
             }
-            let (before, after) = f.total(level).map(|t| (t.before, t.after))?;
+            let book = f.books.get(&level.book)?;
+            let Change { before, after } = *book.totals.get(&(level.is_bid, level.tick))?;
             let remaining = |side: fn(&Change<Option<Order>>) -> Option<Order>| -> U512 {
                 f.orders
                     .values()
