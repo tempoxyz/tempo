@@ -217,7 +217,10 @@ impl Context {
         let zone = self.random_zone();
         let mut pending = Vec::with_capacity(SEED_ACCOUNTS);
         for _ in 0..SEED_ACCOUNTS {
-            let account = self.ledger.new_account()?;
+            let account = self
+                .ledger
+                .new_account()?
+                .ok_or_eyre("workload accounts exhausted while seeding")?;
             let from_block = zone.get_block_number().await?;
             let deposit = self
                 .send_deposit(&funder, account.address(), SEED_AMOUNT)
@@ -318,7 +321,9 @@ impl Context {
             let Some((funder, _funder_lease)) = self.lease_funder()? else {
                 return Ok(());
             };
-            let depositor = self.ledger.new_account()?;
+            let Some(depositor) = self.ledger.new_account()? else {
+                return Ok(());
+            };
             let lease = self
                 .ledger
                 .try_lease(&depositor)?
@@ -451,12 +456,17 @@ impl Context {
             return Ok(());
         };
         // Half of withdrawals pay a new L1 address, growing the L1 trie.
-        let new_recipient = random_below(2) == 0;
-        let to = if new_recipient {
-            self.ledger.new_account()?.address()
+        let new_account = if random_below(2) == 0 {
+            self.ledger.new_account()?
         } else {
-            self.random_existing_account(None)?
-                .map_or(sender.address(), |account| account.address())
+            None
+        };
+        let new_recipient = new_account.is_some();
+        let to = match new_account {
+            Some(account) => account.address(),
+            None => self
+                .random_existing_account(None)?
+                .map_or(sender.address(), |account| account.address()),
         };
         let url = &self.zone_urls[node];
         let zone = self.wallet(&sender, url);
@@ -560,7 +570,10 @@ impl Context {
         let token = ITIP20::new(PATH_USD_ADDRESS, &zone);
         let mut pending: Vec<(Address, PendingTransactionBuilder<_>)> = Vec::new();
         for _ in 0..count {
-            let to = self.ledger.new_account()?.address();
+            let Some(to) = self.ledger.new_account()? else {
+                break;
+            };
+            let to = to.address();
             let tx = token
                 .transfer(to, U256::from(amount))
                 .gas(TIP20_TX_GAS)
@@ -986,12 +999,20 @@ impl Context {
     /// Picks a recipient other than `sender`: a new account half of the time, otherwise an
     /// existing one. Returns the address and whether it is new.
     fn pick_recipient(&self, sender: Address) -> eyre::Result<(Address, bool)> {
-        if random_below(2) == 0 {
-            return Ok((self.ledger.new_account()?.address(), true));
+        if random_below(2) == 0
+            && let Some(account) = self.ledger.new_account()?
+        {
+            return Ok((account.address(), true));
         }
         match self.random_existing_account(Some(sender))? {
             Some(account) => Ok((account.address(), false)),
-            None => Ok((self.ledger.new_account()?.address(), true)),
+            None => Ok((
+                self.ledger
+                    .new_account()?
+                    .ok_or_eyre("no recipient account")?
+                    .address(),
+                true,
+            )),
         }
     }
 

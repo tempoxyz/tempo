@@ -100,24 +100,24 @@ impl Ledger {
             .wrap_err("failed appending ledger record")
     }
 
-    /// Derives a fresh workload account and records it before returning it.
-    pub(super) fn new_account(&self) -> eyre::Result<Account> {
+    /// Derives a fresh workload account and records it before returning it. Returns `None` once
+    /// all [`WORKLOAD_ACCOUNTS`] org members are in use, so callers fall back to existing accounts.
+    pub(super) fn new_account(&self) -> eyre::Result<Option<Account>> {
         let mut file = self.locked_file()?;
         let count = read_records(&file)?
             .iter()
             .filter(|record| matches!(record, Record::Account { .. }))
             .count();
         let count = u32::try_from(count)?;
-        eyre::ensure!(
-            count < WORKLOAD_ACCOUNTS,
-            "all {WORKLOAD_ACCOUNTS} workload accounts are in use"
-        );
+        if count >= WORKLOAD_ACCOUNTS {
+            return Ok(None);
+        }
         let index = FIRST_WORKLOAD_INDEX + count;
         let mut line = serde_json::to_vec(&Record::Account { index })?;
         line.push(b'\n');
         file.write_all(&line)
             .wrap_err("failed appending account record")?;
-        Account::workload(index)
+        Account::workload(index).map(Some)
     }
 
     /// Every workload account recorded so far.
@@ -239,7 +239,10 @@ mod tests {
     fn accounts_get_consecutive_indices_and_torn_lines_are_skipped() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Ledger::open(dir.path()).unwrap();
-        assert_eq!(ledger.new_account().unwrap().index, FIRST_WORKLOAD_INDEX);
+        assert_eq!(
+            ledger.new_account().unwrap().unwrap().index,
+            FIRST_WORKLOAD_INDEX
+        );
         std::fs::OpenOptions::new()
             .append(true)
             .open(dir.path().join("ledger.jsonl"))
@@ -247,7 +250,7 @@ mod tests {
             .write_all(b"{\"accou")
             .unwrap();
         assert_eq!(
-            ledger.new_account().unwrap().index,
+            ledger.new_account().unwrap().unwrap().index,
             FIRST_WORKLOAD_INDEX + 1
         );
         assert_eq!(ledger.accounts().unwrap().len(), 2);
