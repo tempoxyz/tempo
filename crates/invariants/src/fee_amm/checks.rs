@@ -246,23 +246,20 @@ fn replay(pool: &PoolFlow) -> Option<Verdict> {
         Ok(left) => left,
         Err(broken) => return Some(broken),
     };
-    let (user, validator) = (pool.reserve_user?, pool.reserve_validator?);
     // A fee swap runs after the transaction, so it settles whatever its events left of the user
     // reserve's change.
-    let Some(fee_in) = U256::from(user.after).checked_sub(u) else {
+    let user = pool.reserve_user?.after;
+    let Some(fee_in) = U256::from(user).checked_sub(u) else {
         return Some(Verdict::Broken(format!(
-            "user reserve {} below the {u} its events left",
-            user.after
+            "user reserve {user} below the {u} its events left"
         )));
     };
-    let fee_out = compute_amount_out(fee_in).ok()?;
-    let expected = (v.checked_sub(fee_out), s);
     ensure_eq!(
         (
-            Some(U256::from(validator.after)),
+            Some(U256::from(pool.reserve_validator?.after)),
             pool.total_supply.map(|c| c.after)
         ),
-        expected,
+        (v.checked_sub(compute_amount_out(fee_in).ok()?), s),
         "after its events and a fee swap of {fee_in}"
     )
 }
@@ -290,18 +287,15 @@ fn events(pool: &PoolFlow) -> Option<Result<Left, Verdict>> {
             ITIPFeeAMMEvents::Mint(m) => {
                 let supply = s?;
                 let (liquidity, locked) = if u.is_zero() && v.is_zero() {
-                    (
-                        match (m.amountValidatorToken / U256::from(2)).checked_sub(MIN_LIQUIDITY) {
-                            Some(liquidity) => liquidity,
-                            None => {
-                                return broken(format!(
-                                    "first mint of {} is below the locked minimum",
-                                    m.amountValidatorToken
-                                ));
-                            }
-                        },
-                        MIN_LIQUIDITY,
-                    )
+                    let Some(liquidity) =
+                        (m.amountValidatorToken / U256::from(2)).checked_sub(MIN_LIQUIDITY)
+                    else {
+                        return broken(format!(
+                            "first mint of {} is below the locked minimum",
+                            m.amountValidatorToken
+                        ));
+                    };
+                    (liquidity, MIN_LIQUIDITY)
                 } else {
                     let denom = v.checked_add(N.checked_mul(u)? / SCALE)?;
                     (

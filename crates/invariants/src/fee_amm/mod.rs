@@ -141,16 +141,13 @@ impl Flows {
         let manager = TipFeeManager::new();
         let fee_manager = TIP_FEE_MANAGER_ADDRESS;
         let held = model::held(diff, fee_manager);
-        let (mut amm, mut events) = (Vec::new(), Vec::new());
-        for log in diff.logs_from(fee_manager) {
-            let (topics, data) = (log.topics(), &log.data.data);
-            if let Ok(event) = ITIPFeeAMMEvents::decode_raw_log(topics, data) {
-                amm.push(event);
-            } else if let Ok(event) = IFeeManagerEvents::decode_raw_log(topics, data) {
-                events.push(event);
+        let preferences = |validator: bool| {
+            if validator {
+                &manager.validator_tokens
+            } else {
+                &manager.user_tokens
             }
-        }
-
+        };
         let mut fees: BTreeMap<(Address, Address), FeeFlow> = BTreeMap::new();
         for (validator, tokens) in manager.collected_fees.changed(diff) {
             for (token, fee) in tokens.changed(diff) {
@@ -160,11 +157,8 @@ impl Flows {
             }
         }
         let mut tokens_set: BTreeMap<(bool, Address), TokenSet> = BTreeMap::new();
-        for (validator, preferences) in [
-            (true, &manager.validator_tokens),
-            (false, &manager.user_tokens),
-        ] {
-            for (account, slot) in preferences.changed(diff) {
+        for validator in [true, false] {
+            for (account, slot) in preferences(validator).changed(diff) {
                 if let Some(change) = slot.changed(diff) {
                     let set = tokens_set
                         .entry((validator, account))
@@ -173,35 +167,34 @@ impl Flows {
                 }
             }
         }
-        for event in &events {
-            match event {
+        let mut amm: BTreeMap<(Address, Address), Vec<ITIPFeeAMMEvents>> = BTreeMap::new();
+        for log in diff.logs_from(fee_manager) {
+            let (topics, data) = (log.topics(), &log.data.data);
+            if let Ok(event) = ITIPFeeAMMEvents::decode_raw_log(topics, data) {
+                amm.entry(pair(&event)).or_default().push(event);
+                continue;
+            }
+            let Ok(event) = IFeeManagerEvents::decode_raw_log(topics, data) else {
+                continue;
+            };
+            let (validator, account, token) = match event {
                 IFeeManagerEvents::FeesDistributed(e) => {
                     fees.entry((e.validator, e.token))
                         .or_insert_with(|| FeeFlow::new(e.validator, e.token))
                         .distributed = Some((e.amount, paid(diff, e.validator, e.token, e.amount)));
+                    continue;
                 }
-                IFeeManagerEvents::UserTokenSet(e) => {
-                    let set = tokens_set
-                        .entry((false, e.user))
-                        .or_insert_with(|| TokenSet::new(false, e.user));
-                    set.set = Some(e.token);
-                }
-                IFeeManagerEvents::ValidatorTokenSet(e) => {
-                    let set = tokens_set
-                        .entry((true, e.validator))
-                        .or_insert_with(|| TokenSet::new(true, e.validator));
-                    set.set = Some(e.token);
-                }
-            }
+                IFeeManagerEvents::UserTokenSet(e) => (false, e.user, e.token),
+                IFeeManagerEvents::ValidatorTokenSet(e) => (true, e.validator, e.token),
+            };
+            tokens_set
+                .entry((validator, account))
+                .or_insert_with(|| TokenSet::new(validator, account))
+                .set = Some(token);
         }
         // A token set to what it held is not written.
         for set in tokens_set.values_mut().filter(|set| !set.written) {
-            let preferences = if set.validator {
-                &manager.validator_tokens
-            } else {
-                &manager.user_tokens
-            };
-            set.stored = reader.read(&preferences[set.account]);
+            set.stored = reader.read(&preferences(set.validator)[set.account]);
         }
 
         let written: BTreeSet<B256> = manager
@@ -235,20 +228,17 @@ impl Flows {
                     token
                 }
             });
+        // A fee swap's route runs through the fee token's quote token, which the step may rotate.
+        // The fee manager's balance of the fee token can net to zero, but the fee payer's moves,
+        // so the route is found through every token the step wrote or named, and their quote tokens.
         let mut tokens: BTreeSet<Address> = held
             .keys()
             .copied()
             .chain(fees.keys().map(|&(_, token)| token))
-            .chain(
-                amm.iter()
-                    .flat_map(|event| <[Address; 2]>::from(pair(event))),
-            )
+            .chain(amm.keys().flat_map(|&(user, validator)| [user, validator]))
             .chain(validator_token)
+            .chain(diff.contracts().filter(|&t| is_tip20_prefix(t)))
             .collect();
-        // A fee swap's route runs through the fee token's quote token, which the step may rotate.
-        // The fee manager's balance of the fee token can net to zero, but the fee payer's moves,
-        // so the route is found through every token the step wrote or named, and their quote tokens.
-        tokens.extend(diff.contracts().filter(|&t| is_tip20_prefix(t)));
         let quotes: Vec<Address> = tokens
             .iter()
             .filter(|&&token| is_tip20_prefix(token))
@@ -270,26 +260,32 @@ impl Flows {
                 .map(|(user, validator)| (manager.pool_id(user, validator), (user, validator)))
                 .collect()
         };
-        let mut found = pairs(&tokens);
-        // Only a pool none of the step's tokens names pays for pairing the chain's.
+        // Pairing tokens only pays for a written pool, and pairing the chain's only for one none of
+        // the step's tokens names.
+        let mut found = if written.is_empty() {
+            BTreeMap::new()
+        } else {
+            pairs(&tokens)
+        };
         if written.iter().any(|id| !found.contains_key(id)) {
             found = pairs(&tokens.iter().chain(known).copied().collect());
         }
-        let named: BTreeSet<(Address, Address)> = written
-            .iter()
-            .filter_map(|id| found.get(id).copied())
-            .chain(amm.iter().map(pair))
-            .collect();
+        let named: BTreeMap<B256, (Address, Address)> =
+            written
+                .iter()
+                .filter_map(|id| Some((*id, *found.get(id)?)))
+                .chain(amm.keys().map(|&(user, validator)| {
+                    (manager.pool_id(user, validator), (user, validator))
+                }))
+                .collect();
+        let unknown_pools = written.iter().filter(|id| !named.contains_key(*id)).count();
         let pools: Vec<PoolFlow> = named
             .into_iter()
-            .map(|(user_token, validator_token)| {
-                let id = manager.pool_id(user_token, validator_token);
+            .map(|(id, (user_token, validator_token))| {
                 let pool = &manager.pools[id];
-                let events: Vec<ITIPFeeAMMEvents> = amm
-                    .iter()
-                    .filter(|event| pair(event) == (user_token, validator_token))
-                    .cloned()
-                    .collect();
+                let events = amm
+                    .remove(&(user_token, validator_token))
+                    .unwrap_or_default();
                 PoolFlow {
                     user_token,
                     validator_token,
@@ -319,14 +315,6 @@ impl Flows {
                 }
             })
             .collect();
-        let known = written
-            .iter()
-            .filter(|id| {
-                pools
-                    .iter()
-                    .any(|p| manager.pool_id(p.user_token, p.validator_token) == **id)
-            })
-            .count();
         let logged = diff.ran.tx().is_some();
         let settled = validator_token
             .filter(|_| logged)
@@ -336,7 +324,7 @@ impl Flows {
         Self {
             held,
             pools,
-            unknown_pools: written.len() - known,
+            unknown_pools,
             fees: fees.into_values().collect(),
             tokens_set: tokens_set.into_values().collect(),
             transient,
@@ -364,10 +352,6 @@ impl Flows {
     /// What the fee manager owed in `token` before and after the step, over the pool reserves and
     /// collected fees the step changed.
     fn owed(&self, token: Address) -> impl Iterator<Item = Change<U256>> + '_ {
-        let widen = |c: &Change<u128>| Change {
-            before: U256::from(c.before),
-            after: U256::from(c.after),
-        };
         self.pools
             .iter()
             .flat_map(move |p| {
@@ -379,7 +363,10 @@ impl Flows {
                 ]
             })
             .flatten()
-            .map(widen)
+            .map(|c| Change {
+                before: U256::from(c.before),
+                after: U256::from(c.after),
+            })
             .chain(
                 self.fees
                     .iter()
@@ -456,40 +443,35 @@ impl Settled {
         let swapped = pools
             .iter()
             .map(|p| Some(((p.user_token, p.validator_token), checks::fee_in(p)?)))
-            .collect::<Option<Vec<_>>>()?
-            .into_iter()
-            .filter(|(_, fee)| !fee.is_zero())
-            .collect::<Vec<_>>();
+            .filter(|swap| swap.is_none_or(|(_, fee)| !fee.is_zero()))
+            .collect::<Option<Vec<_>>>()?;
         let swap = |pair: (Address, Address)| {
             swapped
                 .iter()
                 .find(|(p, _)| *p == pair)
                 .map(|&(_, fee)| fee)
         };
-        let (route, credit) = match paid {
+        let (route, credit) = match paid.filter(|(_, spent)| !spent.is_zero()) {
             None => (Some(vec![]), U256::ZERO),
-            Some((_, spent)) if spent.is_zero() => (Some(vec![]), U256::ZERO),
             Some((token, spent)) if token == validator_token => (Some(vec![]), spent),
             Some((token, spent)) => {
                 let out = compute_amount_out(spent).ok()?;
+                // Two hops run through an intermediate the step keeps only transiently, and a first
+                // hop that rounds to nothing leaves the second hop's pool untouched.
                 if swap((token, validator_token)) == Some(spent) {
                     (Some(vec![(token, validator_token)]), out)
+                } else if let Some(hop) = swapped.iter().find_map(|&((user, hop), fee)| {
+                    (user == token
+                        && fee == spent
+                        && swap((hop, validator_token)).unwrap_or_default() == out)
+                        .then_some(hop)
+                }) {
+                    (
+                        Some(vec![(token, hop), (hop, validator_token)]),
+                        compute_amount_out(out).ok()?,
+                    )
                 } else {
-                    // Two hops through an intermediate the step keeps only transiently. A first
-                    // hop that rounds to nothing leaves the second hop's pool untouched.
-                    let hop = swapped.iter().find_map(|&((user, hop), fee)| {
-                        (user == token
-                            && fee == spent
-                            && swap((hop, validator_token)).unwrap_or_default() == out)
-                            .then_some(hop)
-                    });
-                    match hop {
-                        Some(hop) => (
-                            Some(vec![(token, hop), (hop, validator_token)]),
-                            compute_amount_out(out).ok()?,
-                        ),
-                        None => (None, U256::ZERO),
-                    }
+                    (None, U256::ZERO)
                 }
             }
         };

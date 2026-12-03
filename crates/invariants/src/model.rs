@@ -132,8 +132,7 @@ pub(crate) fn around<R: Reader, T: Storable + Copy>(
     slot: &Slot<T>,
 ) -> Option<Change<T>> {
     slot.changed(diff).or_else(|| {
-        let value = reader.read(slot)?;
-        Some(Change {
+        reader.read(slot).map(|value| Change {
             before: value,
             after: value,
         })
