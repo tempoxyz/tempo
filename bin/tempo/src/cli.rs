@@ -140,20 +140,9 @@ pub struct TempoArgs {
     #[cfg(feature = "pyroscope")]
     pub(crate) pyroscope_args: PyroscopeArgs,
 
-    /// Replace the compiled-in zone verifier PCR policy. DEVNET ONLY.
-    ///
-    /// Parses the measurements from:
-    /// - `PCR0,PCR1,PCR2` (effective from genesis)
-    /// - `;`-separated `HARDFORK=PCR0,PCR1,PCR2` entries
-    ///
-    /// Rejected on mainnet and Moderato.
     #[cfg(feature = "custom-pcrs")]
-    #[arg(
-        long = "zone-verifier.custom-pcrs",
-        value_name = "PCRS",
-        env = "TEMPO_ZONE_VERIFIER_CUSTOM_PCRS"
-    )]
-    pub(crate) custom_pcrs: Option<tempo_precompiles::zone_verifier::PcrPolicy>,
+    #[command(flatten)]
+    pub(crate) custom_pcrs: CustomPcrsArgs,
 }
 
 impl TempoArgs {
@@ -171,6 +160,45 @@ impl TempoArgs {
     /// Whether the node should register the `tempo/1` subprotocol.
     pub fn has_gossip(&self, dev: bool) -> bool {
         self.consensus.gossip_enabled && self.has_consensus_engine(dev)
+    }
+}
+
+/// Devnet-only override of the zone verifier PCR policy, shared by the node and the commands
+/// that execute blocks (`tempo corpus fill` and `tempo corpus replay`).
+#[cfg(feature = "custom-pcrs")]
+#[derive(Debug, Clone, Default, clap::Args)]
+pub(crate) struct CustomPcrsArgs {
+    /// Replace the compiled-in zone verifier PCR policy. DEVNET ONLY.
+    ///
+    /// Parses the measurements from:
+    /// - `PCR0,PCR1,PCR2` (effective from genesis)
+    /// - `;`-separated `HARDFORK=PCR0,PCR1,PCR2` entries
+    ///
+    /// Rejected on mainnet and Moderato.
+    #[arg(
+        long = "zone-verifier.custom-pcrs",
+        value_name = "PCRS",
+        env = "TEMPO_ZONE_VERIFIER_CUSTOM_PCRS"
+    )]
+    pub(crate) custom_pcrs: Option<tempo_precompiles::zone_verifier::PcrPolicy>,
+}
+
+#[cfg(feature = "custom-pcrs")]
+impl CustomPcrsArgs {
+    /// Installs the custom policy, if one was given, for every zone verifier call this process
+    /// executes. Fails on mainnet and Moderato, or when a policy was already installed.
+    pub(crate) fn install(&self, chain_id: u64) -> eyre::Result<()> {
+        let Some(policy) = self.custom_pcrs.clone() else {
+            return Ok(());
+        };
+        policy.validate(chain_id)?;
+        tracing::warn!(
+            ?policy,
+            "replacing compiled-in zone verifier PCRs with a custom policy"
+        );
+        tempo_precompiles::zone_verifier::CUSTOM_PCRS
+            .set(policy)
+            .map_err(|_| eyre::eyre!("zone verifier PCRs were already set"))
     }
 }
 

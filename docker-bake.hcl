@@ -69,13 +69,13 @@ target "tempo-xtask" {
   target = "tempo-xtask"
 }
 
-# tempo with the corpus and fuzz features, for corpus replay and fuzzing jobs. Built only
+# tempo with the corpus, fuzz and custom-pcrs features, for corpus replay and fuzzing jobs. Built only
 # with the nightly (pushed as tempo:fuzz) and for pre-release/* candidates (pushed as
 # sha-<short>-fuzz only), so production images keep their features.
 target "tempo-fuzz" {
   inherits = ["_common", "docker-metadata"]
   target = "tempo"
   args = {
-    RUST_FEATURES = "asm-keccak,jemalloc,otlp,corpus,fuzz"
+    RUST_FEATURES = "asm-keccak,jemalloc,otlp,corpus,fuzz,custom-pcrs"
   }
 }
