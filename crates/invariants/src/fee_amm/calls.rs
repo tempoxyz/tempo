@@ -92,13 +92,8 @@ fn call<R: Reader>(reader: &R, diff: &Diff, frame: &Frame) -> Option<FeeCall> {
         ITIPFeeAMM::rebalanceSwapCall::SELECTOR => {
             let call: ITIPFeeAMM::rebalanceSwapCall = frame.decode()?;
             // A payout the recipient's receive policy blocks goes to the guard instead.
-            let received = tip20::pays(
-                logs,
-                TIP_FEE_MANAGER_ADDRESS,
-                call.to,
-                call.userToken,
-                call.amountOut,
-            );
+            let received = tip20::received(logs, TIP_FEE_MANAGER_ADDRESS, call.to, call.userToken)
+                == call.amountOut;
             let amount_in = frame.outcome.returns::<ITIPFeeAMM::rebalanceSwapCall>();
             Called::Rebalance(call, amount_in, received)
         }
