@@ -17,17 +17,17 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-AMM-MINT-RESERVE` |  |  |  |  | TEMPO-AMM4 | The validator reserve grows by exactly the validator tokens deposited. |
 | `TEMPO-AMM-BURN-PRO-RATA` |  |  |  |  |  | A burn pays `liquidity * reserve / totalSupply` of each token, rounded down. |
 | `TEMPO-AMM-EXIT` |  |  |  |  |  | An LP holder burning its whole position never halts or panics. |
-| `TEMPO-DEX-CUSTODY` |  |  |  |  |  | The DEX holds, of each token, at least its users' internal balances of it plus its live orders' escrow in it. |
+| `TEMPO-DEX-CUSTODY` |  |  |  |  | TEMPO-DEX10 | The DEX holds, of each token, at least its users' internal balances of it plus its live orders' escrow in it. |
 | `TEMPO-DEX-CUSTODY-STEP` |  |  |  |  |  | The DEX's holdings of each token never fall by more than what it owes in it. |
-| `TEMPO-DEX-ORDER-ID` |  |  |  |  |  | The next order ID only grows, and each order a step creates takes an ID the step moved it past. |
+| `TEMPO-DEX-ORDER-ID` |  |  |  |  | TEMPO-DEX1 | The next order ID only grows, and each order a step creates takes an ID the step moved it past. |
 | `TEMPO-DEX-ORDER-RECORD` |  |  |  |  |  | Every order record a step writes or links to decodes as a legacy, V1 or V2 order, or as none. |
-| `TEMPO-DEX-LEVEL-LIQUIDITY` |  |  | T12 |  |  | Before T12, a level's total liquidity moves by exactly the remaining amounts of the orders entering, leaving or filling at it. |
-| `TEMPO-DEX-ORDER-LINKS` |  |  |  |  |  | A live order rests at a level with orders, links to live orders of its level that link back to it, and has no previous order exactly when it heads its level and no next one exactly when it ends it. |
-| `TEMPO-DEX-LEVEL-ENDS` |  |  |  |  |  | A level has a head exactly when it has a tail, and they are live orders of the level with no previous and no next order. |
-| `TEMPO-DEX-BITMAP` |  |  |  |  |  | A level's bit in its side's bitmap is set exactly when the level has orders. |
-| `TEMPO-DEX-BEST-TICK` |  |  |  |  |  | A pair's best bid is the highest tick its bid bitmap marks, `i16::MIN` if none, and its best ask the lowest its ask bitmap marks, `i16::MAX` if none. |
-| `TEMPO-DEX-FLIP-TICK` |  |  |  |  |  | A flip order flips at or beyond its tick: a bid at or above it, an ask at or below it. |
-| `TEMPO-DEX-FLIP-TICK-STRICT` |  |  | T5 |  |  | Before T5, a flip order never flips at its own tick. |
+| `TEMPO-DEX-LEVEL-LIQUIDITY` |  |  | T12 |  | TEMPO-DEX11 | Before T12, a level's total liquidity moves by exactly the remaining amounts of the orders entering, leaving or filling at it. |
+| `TEMPO-DEX-ORDER-LINKS` |  |  |  |  | TEMPO-DEX14 | A live order rests at a level with orders, links to live orders of its level that link back to it, and has no previous order exactly when it heads its level and no next one exactly when it ends it. |
+| `TEMPO-DEX-LEVEL-ENDS` |  |  |  |  | TEMPO-DEX11, TEMPO-DEX14, TEMPO-DEX16 | A level has a head exactly when it has a tail, and they are live orders of the level with no previous and no next order. |
+| `TEMPO-DEX-BITMAP` |  |  |  |  | TEMPO-DEX15 | A level's bit in its side's bitmap is set exactly when the level has orders. |
+| `TEMPO-DEX-BEST-TICK` |  |  |  |  | TEMPO-DEX12, TEMPO-DEX13 | A pair's best bid is the highest tick its bid bitmap marks, `i16::MIN` if none, and its best ask the lowest its ask bitmap marks, `i16::MAX` if none. |
+| `TEMPO-DEX-FLIP-TICK` |  |  |  |  | TEMPO-DEX17 | A flip order flips at or beyond its tick: a bid at or above it, an ask at or below it. |
+| `TEMPO-DEX-FLIP-TICK-STRICT` |  |  | T5 |  | TEMPO-DEX17 | Before T5, a flip order never flips at its own tick. |
 | `TEMPO-ACCOUNT-COMMITMENT-KEPT` |  |  |  | TIP-1107 |  | A commitment is never cleared. |
 | `TEMPO-ACCOUNT-COMMITMENT-BY-SELF` |  |  |  | TIP-1107 |  | Only registration, the account's own owner update or its migration changes its commitment. |
 | `TEMPO-ACCOUNT-COMMITMENT-EVENT` |  |  |  | TIP-1107 |  | A changed commitment is announced, registration included. |
