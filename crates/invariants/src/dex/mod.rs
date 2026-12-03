@@ -60,8 +60,11 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     };
     reader.check::<Books>(at, dex, VIEW);
     if let Some(diff) = scope.diff {
-        // After a step only, so a broken cancel never reads as a broken pre-state.
-        reader.probe::<Stale>(at, dex, VIEW);
+        // After a step only, so a broken cancel never reads as a broken pre-state, and over orders
+        // only, so an empty probe never counts as an answered view.
+        if !orders.is_empty() {
+            reader.probe::<Stale>(at, dex, VIEW);
+        }
         reader.run(FLOW_CHECKS, &Flows::read(reader, diff));
     }
 }
