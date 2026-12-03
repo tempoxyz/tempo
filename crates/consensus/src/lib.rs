@@ -118,10 +118,14 @@ pub async fn run_consensus_stack(
     let backfill_quota = commonware_runtime::Quota::per_second(config.backfill_frequency);
     let max_message_size = network::max_message_size(config.max_peers_per_set);
 
+    // Filled by the peer manager with the Falcon-512 key each peer registered on chain.
+    let pq_directory = tempo_pq::handshake::Directory::default();
     let (mut network, oracle) = network::instantiate(
         &context,
         &config,
         signing_key.clone().into_inner(),
+        pq_signing_key.clone(),
+        pq_directory.clone(),
         max_message_size,
     )
     .await
@@ -148,6 +152,7 @@ pub async fn run_consensus_stack(
         partition_prefix: PARTITION_PREFIX.into(),
         signer: signing_key.into_inner(),
         pq_signer: pq_signing_key,
+        pq_directory,
         share,
 
         mailbox_size: config.mailbox_size,

@@ -50,6 +50,7 @@ where
     /// The latest finalized block reported by the executor.
     latest_finalized: Option<executor::Finalized>,
     max_peers: NonZeroU32,
+    pq_directory: tempo_pq::handshake::Directory,
     mailbox: mpsc::UnboundedReceiver<MessageWithCause>,
 
     peers: Gauge,
@@ -72,6 +73,7 @@ where
             execution_node,
             epoch_strategy,
             max_peers,
+            pq_directory,
         }: super::Config<TPeerManager, TExecutionNode>,
         mailbox: mpsc::UnboundedReceiver<MessageWithCause>,
     ) -> Self {
@@ -88,6 +90,7 @@ where
             epoch_strategy,
             latest_finalized: None,
             max_peers,
+            pq_directory,
             mailbox,
             peers,
             last_tracked_peers: None,
@@ -204,6 +207,9 @@ where
             config contract"
         );
 
+        // The handshake directory is replaced before the peers are tracked, so the network
+        // authenticates every newly tracked peer against its registered key.
+        self.pq_directory.replace(peers.pq_keys.clone());
         self.track_or_overwrite(highest_finalized, peers);
 
         Ok(())
@@ -255,6 +261,8 @@ enum WhatHasChanged {
 struct Peers {
     primary: ordered::Map<PublicKey, Address>,
     secondary: ordered::Map<PublicKey, Address>,
+    /// The Falcon-512 key registered for each peer that has one.
+    pq_keys: Vec<(PublicKey, tempo_pq::scheme::FalconPublicKey)>,
 }
 
 impl Peers {
@@ -320,7 +328,7 @@ impl PeersBuilder {
     #[instrument(skip_all, fields(%hash))]
     fn resolve_at_hash(self, node: impl ExecutionNode, hash: B256) -> eyre::Result<Peers> {
         let Self { primary, secondary } = self;
-        let (_, _, (primary, secondary)) = read_validator_config_at_block_hash(
+        let (_, _, (primary, secondary, pq_keys)) = read_validator_config_at_block_hash(
             node,
             hash,
             |config: &ValidatorConfigV2| {
@@ -395,10 +403,21 @@ impl PeersBuilder {
 
                 let secondary = ordered::Map::from_iter_dedup(active_validators.into_iter());
 
-                Ok((primary, secondary))
+                let everyone = ordered::Set::from_iter_dedup(
+                    primary.keys().iter().chain(secondary.keys().iter()).cloned(),
+                );
+                let pq_keys = crate::validators::read_pq_keys(config, &everyone)?
+                    .into_iter()
+                    .collect();
+
+                Ok((primary, secondary, pq_keys))
             },
         )?;
-        Ok(Peers { primary, secondary })
+        Ok(Peers {
+            primary,
+            secondary,
+            pq_keys,
+        })
     }
 }
 

@@ -70,6 +70,9 @@ pub struct Builder<TBlocker, TPeerManager> {
     /// authenticates its p2p handshakes. Its public key must be registered with
     /// ValidatorConfigV2 under [`Self::signer`]'s public key.
     pub pq_signer: tempo_pq::scheme::FalconPrivateKey,
+    /// The Falcon-512 keys the p2p handshake authenticates peers with, kept up to date with
+    /// the keys peers registered in ValidatorConfigV2.
+    pub pq_directory: tempo_pq::handshake::Directory,
     pub share: Option<Share>,
 
     pub mailbox_size: NonZeroUsize,
@@ -200,6 +203,7 @@ where
                 oracle: self.peer_manager.clone(),
                 epoch_strategy: epoch_strategy.clone(),
                 max_peers: self.max_peers,
+                pq_directory: self.pq_directory.clone(),
             },
         );
 
