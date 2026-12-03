@@ -7,6 +7,7 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, U256};
+use alloy_sol_types::SolCall;
 use invariants_core::{Outcome, Probe, Simulate, check};
 use tempo_contracts::precompiles::{ITIP20, ITIP403Registry, TIP403_REGISTRY_ADDRESS};
 
@@ -60,8 +61,7 @@ impl Probe for Stale {
     type At<'a> = At<'a>;
 
     /// Reads the live orders among `orders`, their books and the policies of their tokens, then
-    /// cancels each order whose maker a policy blocks. An order whose policy nothing answers is
-    /// not cancelled.
+    /// cancels each order whose maker a policy blocks. A policy nothing answers blocks no one.
     fn probe<V: Simulate>(views: &mut V, at: At<'_>) -> Result<Self, ObserveError<V::Error>> {
         let At { dex, orders, .. } = at;
         let mut batch = Batch::default();
@@ -77,7 +77,8 @@ impl Probe for Stale {
                     .outcome(read)?
                     .returns::<IStablecoinDEX::getOrderCall>()
             })
-            .filter(|order| !order.maker.is_zero())
+            // The canceller's own orders would be cancelled by their maker.
+            .filter(|order| !order.maker.is_zero() && order.maker != CANCELLER)
             .collect();
         if live.is_empty() {
             return Ok(Self::default());
@@ -162,78 +163,74 @@ impl Probe for Stale {
         }
         let answers = batch.run(views)?;
 
-        // Each blocked order's maker balance around cancelling it and reading it back.
-        let mut batch = Batch::default();
-        let runs: Vec<_> = asks
-            .into_iter()
-            .filter_map(|(maker, escrow, sender, recipient)| {
-                let sender_blocked = !answers
-                    .outcome(&sender)?
-                    .returns::<ITIP403Registry::isAuthorizedSenderCall>()?;
-                let recipient_blocked = !answers
-                    .outcome(&recipient)?
-                    .returns::<ITIP403Registry::isAuthorizedRecipientCall>()?;
-                if !sender_blocked && !recipient_blocked {
-                    return None;
-                }
-                let balance = IStablecoinDEX::balanceOfCall {
-                    user: maker,
-                    token: escrow.token,
-                };
-                let order = escrow.order;
-                let handles = (
-                    batch.push(None, dex, &balance),
-                    batch.push(
-                        Some(CANCELLER),
-                        dex,
-                        &IStablecoinDEX::cancelStaleOrderCall { orderId: order },
-                    ),
-                    batch.push(None, dex, &IStablecoinDEX::getOrderCall { orderId: order }),
-                    batch.push(None, dex, &balance),
-                );
-                Some((maker, escrow, sender_blocked, recipient_blocked, handles))
-            })
-            .collect();
-        if runs.is_empty() {
-            return Ok(Self::default());
+        // Each blocked order cancelled on its own copy of the state, so one an exact pre-state cannot
+        // answer leaves the others judged.
+        let mut cancels = Vec::new();
+        for (maker, escrow, sender, recipient) in asks {
+            let sender_blocked =
+                denied::<ITIP403Registry::isAuthorizedSenderCall>(answers.outcome(&sender));
+            let recipient_blocked =
+                denied::<ITIP403Registry::isAuthorizedRecipientCall>(answers.outcome(&recipient));
+            if !sender_blocked && !recipient_blocked {
+                continue;
+            }
+            let balance = IStablecoinDEX::balanceOfCall {
+                user: maker,
+                token: escrow.token,
+            };
+            let order = escrow.order;
+            let mut batch = Batch::default();
+            let before = batch.push(None, dex, &balance);
+            let cancel = batch.push(
+                Some(CANCELLER),
+                dex,
+                &IStablecoinDEX::cancelStaleOrderCall { orderId: order },
+            );
+            let read = batch.push(None, dex, &IStablecoinDEX::getOrderCall { orderId: order });
+            let after = batch.push(None, dex, &balance);
+            let ran = batch.simulate(views)?;
+            cancels.push(StaleCancel {
+                maker,
+                escrow,
+                sender_blocked,
+                recipient_blocked,
+                before: ran.outcome(&before).cloned(),
+                outcome: ran.outcome(&cancel).cloned(),
+                read: ran.outcome(&read).cloned(),
+                after: ran.outcome(&after).cloned(),
+            });
         }
-        let answers = batch.simulate(views)?;
-        let cancels = runs
-            .into_iter()
-            .map(
-                |(
-                    maker,
-                    escrow,
-                    sender_blocked,
-                    recipient_blocked,
-                    (before, cancel, read, after),
-                )| {
-                    StaleCancel {
-                        maker,
-                        escrow,
-                        sender_blocked,
-                        recipient_blocked,
-                        before: answers.outcome(&before).cloned(),
-                        outcome: answers.outcome(&cancel).cloned(),
-                        read: answers.outcome(&read).cloned(),
-                        after: answers.outcome(&after).cloned(),
-                    }
-                },
-            )
-            .collect();
         Ok(Self { cancels })
     }
 }
 
+/// Whether a policy lookup denies the user: it returned false, or failed as the DEX takes for a
+/// denial. Nothing answering it is no denial.
+fn denied<C: SolCall<Return = bool>>(outcome: Option<&Outcome>) -> bool {
+    use ITIP403Registry::ITIP403RegistryErrors::{InvalidPolicyType, PolicyNotFound};
+    outcome.is_some_and(|o| {
+        o.returns::<C>() == Some(false)
+            || matches!(
+                o.revert::<ITIP403Registry::ITIP403RegistryErrors>(),
+                Some(PolicyNotFound(_) | InvalidPolicyType(_))
+            )
+    })
+}
+
 /// Whether cancelling `c` as stale returned, deleted it and refunded its escrow to its maker's
-/// internal balance, `None` when nothing answered the cancel or a balance read.
+/// internal balance, `None` when nothing answered the cancel, the read back or a balance read.
 fn cancelled(c: &StaleCancel) -> Option<Verdict> {
     let balance =
         |outcome: &Option<Outcome>| outcome.as_ref()?.returns::<IStablecoinDEX::balanceOfCall>();
     let (before, after) = (balance(&c.before)?, balance(&c.after)?);
+    let read = c.read.as_ref()?;
+    let deleted = matches!(
+        read.revert::<IStablecoinDEX::IStablecoinDEXErrors>(),
+        Some(IStablecoinDEX::IStablecoinDEXErrors::OrderDoesNotExist(_))
+    );
     Some(match c.outcome.as_ref()? {
-        Outcome::Return(_) if c.read.as_ref().is_some_and(Outcome::succeeded) => {
-            Verdict::Broken("cancelled but the order still reads".into())
+        Outcome::Return(_) if !deleted => {
+            Verdict::Broken(format!("cancelled but reading the order back {read}"))
         }
         Outcome::Return(_)
             if after.checked_sub(before).map(U256::from) != Some(c.escrow.amount) =>
@@ -253,6 +250,8 @@ pub const CHECKS: &[Check<Stale>] = &[
         id: STALE_CANCEL,
         doc: "Anyone can cancel a live order whose maker its escrow token's transfer policy blocks from sending, deleting it and refunding its escrow to the maker's internal balance.",
         covers: ["TEMPO-DEX18"],
+        // The registry answers by role only from T2.
+        since: TempoHardfork::T2,
         over: |s: &Stale| s.cancels.iter().filter(|c| c.sender_blocked),
         judge: |_, c| cancelled(c),
     },

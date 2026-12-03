@@ -43,7 +43,7 @@ pub use stale::{STALE_CANCEL, STALE_CANCEL_PAYOUT, Stale};
 const MAX_ORDERS: u128 = 256;
 
 /// Checks the DEX's books, over its newest orders, when the scope selects them and, after a step,
-/// what it changed of them.
+/// what it changed of them and cancelling its stale orders.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let dex = STABLECOIN_DEX_ADDRESS;
     if !(scope.selected)(&dex) {
@@ -59,8 +59,9 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         orders: &orders,
     };
     reader.check::<Books>(at, dex, VIEW);
-    reader.probe::<Stale>(at, dex, VIEW);
     if let Some(diff) = scope.diff {
+        // After a step only, so a broken cancel never reads as a broken pre-state.
+        reader.probe::<Stale>(at, dex, VIEW);
         reader.run(FLOW_CHECKS, &Flows::read(reader, diff));
     }
 }
