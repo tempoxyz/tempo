@@ -9,7 +9,7 @@
 //! We must inject an L1 block *after* submitting a pool tx so the zone produces
 //! a block that includes it.
 
-use alloy::primitives::{B256, U256, address};
+use alloy::primitives::{B256, U256};
 use alloy_provider::{Provider, ProviderBuilder};
 use tempo_chainspec::spec::TEMPO_T0_BASE_FEE;
 use tempo_contracts::{
@@ -20,10 +20,9 @@ use tempo_node::rpc::NATIVE_BALANCE_PLACEHOLDER;
 use tempo_precompiles::PATH_USD_ADDRESS;
 
 use crate::utils::{
-    DEFAULT_TIMEOUT, TIP20_TX_GAS, WITHDRAWAL_TX_GAS, approve_outbox, l1_dev_signer,
-    local_dev_zone_account, start_local_zone_with_fixture,
+    DEFAULT_TIMEOUT, TIP20_TX_GAS, WITHDRAWAL_TX_GAS, approve_outbox, dev_account, l1_dev_signer,
+    local_dev_zone_account, signer_at, start_local_zone_with_fixture,
 };
-use tempo_primitives::test_utils::signers;
 
 /// Deposit pathUSD to the dev account, then transfer a portion to Bob.
 ///
@@ -37,7 +36,7 @@ async fn test_deposit_then_transfer() -> eyre::Result<()> {
 
     let (provider, dev_address) = local_dev_zone_account(&zone)?;
 
-    let bob = address!("0x0000000000000000000000000000000000000B0B");
+    let bob = dev_account(203);
     let deposit_amount: u128 = 1_000_000;
 
     // Deposit pathUSD to the dev account
@@ -50,15 +49,6 @@ async fn test_deposit_then_transfer() -> eyre::Result<()> {
     let transfer_amount: u128 = 400_000;
     // Seed the current anchor before estimation/pool validation. The next empty block inherits it.
     fixture.seed_transfer_recipient(bob)?;
-    fixture
-        .enable_transfers(
-            &zone,
-            &[zone.deposit_queue()],
-            l1_dev_signer(),
-            vec![dev_address, bob],
-            vec![PATH_USD_ADDRESS],
-        )
-        .await?;
     let tip20 = ITIP20::new(PATH_USD_ADDRESS, &provider);
 
     let native_balance = provider.get_balance(dev_address).await?;
@@ -201,7 +191,7 @@ async fn test_sequential_transfers() -> eyre::Result<()> {
     let alice_signer = l1_dev_signer();
     let alice = alice_signer.address();
 
-    let [bob, charlie] = signers();
+    let (bob, charlie) = (signer_at(210), signer_at(211));
 
     let deposit_amount: u128 = 2_000_000;
 
@@ -214,15 +204,6 @@ async fn test_sequential_transfers() -> eyre::Result<()> {
         .wallet(alice_signer)
         .connect_http(zone.http_url().clone());
     fixture.seed_transfer_recipient(bob.address())?;
-    fixture
-        .enable_transfers(
-            &zone,
-            &[zone.deposit_queue()],
-            l1_dev_signer(),
-            vec![alice, bob.address(), charlie.address()],
-            vec![PATH_USD_ADDRESS],
-        )
-        .await?;
     let tip20_alice = ITIP20::new(PATH_USD_ADDRESS, &alice_provider);
 
     let pending = tip20_alice
@@ -319,7 +300,7 @@ async fn test_transfer_emits_events() -> eyre::Result<()> {
 
     let (provider, dev_address) = local_dev_zone_account(&zone)?;
 
-    let bob = address!("0x0000000000000000000000000000000000000B0B");
+    let bob = dev_account(203);
     let deposit_amount: u128 = 1_000_000;
     let transfer_amount: u128 = 250_000;
 
@@ -330,15 +311,6 @@ async fn test_transfer_emits_events() -> eyre::Result<()> {
 
     // Transfer to Bob. Seed its receive-policy baseline before pool validation.
     fixture.seed_transfer_recipient(bob)?;
-    fixture
-        .enable_transfers(
-            &zone,
-            &[zone.deposit_queue()],
-            l1_dev_signer(),
-            vec![dev_address, bob],
-            vec![PATH_USD_ADDRESS],
-        )
-        .await?;
     let tip20 = ITIP20::new(PATH_USD_ADDRESS, &provider);
 
     let pending = tip20
@@ -388,7 +360,7 @@ async fn test_transfer_with_memo() -> eyre::Result<()> {
 
     let (provider, dev_address) = local_dev_zone_account(&zone)?;
 
-    let bob = address!("0x0000000000000000000000000000000000000B0B");
+    let bob = dev_account(203);
     let deposit_amount: u128 = 1_000_000;
     let transfer_amount: u128 = 300_000;
     let memo = B256::with_last_byte(0x42);
@@ -400,15 +372,6 @@ async fn test_transfer_with_memo() -> eyre::Result<()> {
 
     // Transfer with memo. Seed its receive-policy baseline before pool validation.
     fixture.seed_transfer_recipient(bob)?;
-    fixture
-        .enable_transfers(
-            &zone,
-            &[zone.deposit_queue()],
-            l1_dev_signer(),
-            vec![dev_address, bob],
-            vec![PATH_USD_ADDRESS],
-        )
-        .await?;
     let tip20 = ITIP20::new(PATH_USD_ADDRESS, &provider);
 
     let pending = tip20

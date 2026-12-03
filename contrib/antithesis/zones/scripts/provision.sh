@@ -1,8 +1,8 @@
 #!/bin/sh
 # Creates the zone on L1 the operator way, with three sequencers and a 2-of-3 settlement
-# threshold (the first is the initial leader), registers the deposit encryption key, enables
-# zone-internal transfers, and writes everything the zone nodes need to /shared. Does nothing
-# once /shared/provisioned exists.
+# threshold (the first is the initial leader), registers the deposit encryption key, makes the
+# portal admin the ZoneIdentity registrar, and writes everything the zone nodes need to /shared.
+# Does nothing once /shared/provisioned exists.
 #
 # Keys are fixed and public, never real funds. The sequencers are dev accounts 5, 6 and 7
 # of the "test ... junk" mnemonic, funded in the L1 genesis so they pay their own settlement
@@ -41,8 +41,10 @@ PRIVATE_KEY=$(nth 0 "$SEQ_KEYS") tempo-zone-xtask set-encryption-key \
     --l1-rpc-url "$L1_HTTP" --portal "$portal"
 
 # Zone-internal TIP-20 transfers need ZoneIdentity enforcement and orgs whose edges allow them
-# (TIP-1180). This zone enforces nothing, so deposits and withdrawals work and every zone transfer
-# reverts with Unauthorized.
+# (TIP-1180). Make the admin the registrar without enforcing yet: the workload's seed puts every
+# workload account in one org on the zone, then turns enforcement on.
+ADMIN_KEY=$DEV0 tempo-zone-xtask set-identity-config \
+    --l1-rpc-url "$L1_HTTP" --portal "$portal" "$ADMIN"
 
 cp "$S/xtask/genesis.json" "$S/genesis.json"
 cp "$S/xtask/zone.json" "$S/zone.json"

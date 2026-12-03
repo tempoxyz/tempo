@@ -22,6 +22,17 @@ const TEST_MNEMONIC: &str = "test test test test test test test test test test t
 /// First index of workload-created accounts, above every funder index.
 const FIRST_WORKLOAD_INDEX: u32 = 1_000;
 
+/// How many workload accounts a run may create. `seed` puts all of them in the zone's one org, so
+/// the zone admits deposits to and transfers between them.
+pub(super) const WORKLOAD_ACCOUNTS: u32 = 10_000;
+
+/// The address of every workload account a run may create.
+pub(super) fn workload_addresses() -> eyre::Result<Vec<Address>> {
+    (FIRST_WORKLOAD_INDEX..FIRST_WORKLOAD_INDEX + WORKLOAD_ACCOUNTS)
+        .map(|index| Ok(Account::workload(index)?.address()))
+        .collect()
+}
+
 /// One confirmed workload fact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 // Externally tagged: serde buffers an internally tagged enum before picking the variant, and
@@ -96,9 +107,12 @@ impl Ledger {
             .iter()
             .filter(|record| matches!(record, Record::Account { .. }))
             .count();
-        let index = FIRST_WORKLOAD_INDEX
-            .checked_add(u32::try_from(count)?)
-            .ok_or_else(|| eyre::eyre!("workload account index overflow"))?;
+        let count = u32::try_from(count)?;
+        eyre::ensure!(
+            count < WORKLOAD_ACCOUNTS,
+            "all {WORKLOAD_ACCOUNTS} workload accounts are in use"
+        );
+        let index = FIRST_WORKLOAD_INDEX + count;
         let mut line = serde_json::to_vec(&Record::Account { index })?;
         line.push(b'\n');
         file.write_all(&line)

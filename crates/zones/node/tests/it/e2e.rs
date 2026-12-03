@@ -7,7 +7,7 @@
 
 use std::{net::TcpListener, time::Duration};
 
-use alloy::primitives::{Address, B256, Bytes, U256, address};
+use alloy::primitives::{Address, B256, Bytes, U256};
 use alloy_consensus::{BlockHeader, Transaction};
 use alloy_eips::NumHash;
 use alloy_network::{ReceiptResponse, TransactionBuilder as _};
@@ -30,12 +30,11 @@ use zone_primitives::constants::zone_chain_id;
 
 use crate::utils::{
     DEFAULT_POLL, DEFAULT_TIMEOUT, L1Fixture, PolicySeed, TIP20_TX_GAS, WITHDRAWAL_TX_GAS, ZoneL1,
-    ZoneLaunch, ZoneTestNode, approve_outbox, l1_dev_signer, leader_p2p_config,
+    ZoneLaunch, ZoneTestNode, approve_outbox, dev_account, leader_p2p_config,
     local_dev_zone_account, next_unique_chain_id, poll_until, seed_fixture_for_zone,
-    seed_raw_tip403_policy, seed_raw_tip403_token_policy, start_chain_id_rpc,
+    seed_raw_tip403_policy, seed_raw_tip403_token_policy, signer_at, start_chain_id_rpc,
     start_local_p2p_cluster, start_local_zone_with_fixture,
 };
-use tempo_primitives::test_utils::signers;
 
 const CONTRACT_CREATION_TX_GAS: u64 = 1_000_000;
 const LEADER_INCLUSION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -126,8 +125,8 @@ async fn test_p2p_follower_tracks_leader_balance() -> eyre::Result<()> {
     follower.l1_block_tracker().record(anchor)?;
     follower.wait_for_block_number(1, DEFAULT_TIMEOUT).await?;
 
-    let depositor = address!("0x0000000000000000000000000000000000001234");
-    let recipient = address!("0x0000000000000000000000000000000000005678");
+    let depositor = dev_account(200);
+    let recipient = dev_account(201);
     let amount = 1_000_000_u128;
     let deposit = fixture.make_deposit(PATH_USD_ADDRESS, depositor, recipient, amount);
     let observed = fixture.portal_events_from_deposits(std::slice::from_ref(&deposit));
@@ -161,7 +160,7 @@ async fn test_p2p_follower_tracks_leader_balance() -> eyre::Result<()> {
     // Submit only to the follower. Its local pool admission is forwarded as canonical EIP-2718
     // bytes, then independently validated by the leader pool for the next L1-derived build.
     let (follower_wallet, sender) = local_dev_zone_account(&follower)?;
-    let transfer_recipient = address!("0x0000000000000000000000000000000000009abc");
+    let transfer_recipient = dev_account(202);
     fixture.seed_transfer_recipient(transfer_recipient)?;
     let sender_deposit = fixture.make_deposit(PATH_USD_ADDRESS, sender, sender, amount);
     let observed = fixture.portal_events_from_deposits(std::slice::from_ref(&sender_deposit));
@@ -187,21 +186,6 @@ async fn test_p2p_follower_tracks_leader_balance() -> eyre::Result<()> {
             U256::from(amount),
             DEFAULT_TIMEOUT,
         )
-        .await?;
-    let anchor = fixture
-        .enable_transfers(
-            &leader,
-            &[leader.deposit_queue(), follower.deposit_queue()],
-            l1_dev_signer(),
-            vec![sender, transfer_recipient],
-            vec![PATH_USD_ADDRESS],
-        )
-        .await?;
-    follower.l1_block_tracker().record(anchor)?;
-    // The follower fills the transfer's nonce, so it must import the setup block first.
-    let height = leader.provider().get_block_number().await?;
-    follower
-        .wait_for_block_number(height, DEFAULT_TIMEOUT)
         .await?;
 
     let transfer_amount = 123_456_u128;
@@ -287,13 +271,12 @@ async fn test_p2p_follower_tracks_leader_balance() -> eyre::Result<()> {
 ///
 /// Flow:
 /// 1. Zone block 1 (anchor L1#1, pathUSD still allow-all): a deposit funds Alice.
-/// 2. Zone block 2 (anchor L1#2): Alice enables transfers between her and Bob.
-/// 3. Between blocks, pathUSD's transfer policy switches to a blacklist that
-///    bans Bob as a recipient, effective at L1 block 3.
-/// 4. Zone block 3 (anchor L1#3): Alice's pathUSD transfer is included and
-///    reverts on the leader because policy now resolves at height 3.
-/// 5. The follower imports block 3 — only possible if it, too, reads policy at
-///    height 3 and reproduces the revert, matching the leader's state root.
+/// 2. Between blocks, pathUSD's transfer policy switches to a blacklist that
+///    bans Bob as a recipient, effective at L1 block 2.
+/// 3. Zone block 2 (anchor L1#2): Alice's pathUSD transfer is included and
+///    reverts on the leader because policy now resolves at height 2.
+/// 4. The follower imports block 2 — only possible if it, too, reads policy at
+///    height 2 and reproduces the revert, matching the leader's state root.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_p2p_follower_enforces_policy_change_at_anchor_block() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -313,9 +296,9 @@ async fn test_p2p_follower_enforces_policy_change_at_anchor_block() -> eyre::Res
         .map_err(|_| eyre::eyre!("cluster must have three nodes"))?;
 
     // Alice funds the transfer; Bob becomes blacklisted at the next L1 anchor.
-    let [alice_signer] = signers();
+    let alice_signer = signer_at(209);
     let alice = alice_signer.address();
-    let bob = address!("0x0000000000000000000000000000000000000B0B");
+    let bob = dev_account(203);
 
     // --- Block 1: fund Alice while pathUSD is still allow-all (anchor L1#1). ---
     let deposit_amount: u128 = 1_000_000;
@@ -347,27 +330,13 @@ async fn test_p2p_follower_enforces_policy_change_at_anchor_block() -> eyre::Res
         .await?;
     follower.wait_for_block_number(1, DEFAULT_TIMEOUT).await?;
 
-    // --- Block 2: Alice puts herself and Bob in an org that allows transfers between them, so
-    // only the policy below can reject Alice's transfer. ---
-    let anchor = fixture
-        .enable_transfers(
-            &leader,
-            &[leader.deposit_queue(), follower.deposit_queue()],
-            alice_signer.clone(),
-            vec![alice, bob],
-            vec![PATH_USD_ADDRESS],
-        )
-        .await?;
-    follower.l1_block_tracker().record(anchor)?;
-    follower.wait_for_block_number(2, DEFAULT_TIMEOUT).await?;
-
-    // --- Policy change effective at L1 block 3: blacklist Bob on pathUSD. ---
+    // --- Policy change effective at L1 block 2: blacklist Bob on pathUSD. ---
     // Seed identically on both nodes, mirroring each node's L1 observer having
-    // made block-3 TIP-403 and TIP-20 storage available before publishing the
+    // made block-2 TIP-403 and TIP-20 storage available before publishing the
     // anchor. The L1-backed execution database must select these values from
     // the anchor advanced by the first `advanceTempo` transaction.
     const BLACKLIST_POLICY_ID: u64 = 7;
-    const POLICY_L1_BLOCK: u64 = 3;
+    const POLICY_L1_BLOCK: u64 = 2;
     let policy_block = fixture.next_block();
     assert_eq!(policy_block.header.inner.number, POLICY_L1_BLOCK);
     fixture.seed_transfer_recipient(bob)?;
@@ -394,7 +363,7 @@ async fn test_p2p_follower_enforces_policy_change_at_anchor_block() -> eyre::Res
         )?;
     }
 
-    // --- Block 3: Alice's transfer is submitted, then the anchoring L1 block is
+    // --- Block 2: Alice's transfer is submitted, then the anchoring L1 block is
     // injected to trigger the build that includes it. ---
     let alice_provider = ProviderBuilder::new()
         .wallet(alice_signer)
@@ -411,22 +380,22 @@ async fn test_p2p_follower_enforces_policy_change_at_anchor_block() -> eyre::Res
         reth_primitives_traits::SealedHeader::seal_slow(policy_block.header.clone()).num_hash();
     fixture.enqueue(&policy_block, leader.deposit_queue(), vec![]);
     fixture.enqueue(&policy_block, follower.deposit_queue(), vec![]);
-    leader.wait_for_block_number(3, DEFAULT_TIMEOUT).await?;
+    leader.wait_for_block_number(2, DEFAULT_TIMEOUT).await?;
 
-    // The leader, resolving policy at height 3, must revert Alice's transfer
+    // The leader, resolving policy at height 2, must revert Alice's transfer
     // (proves the exact-anchor policy behavior and that the tx was included, not dropped).
     let receipt = pending.get_receipt().await?;
     assert!(
         !receipt.status(),
-        "leader should revert the blacklisted transfer in the block anchored at L1#3"
+        "leader should revert the blacklisted transfer in the block anchored at L1#2"
     );
 
-    // --- The follower must independently reproduce that revert at height 3. ---
-    // If it read policy at height 2 (allow-all) it would replay the transfer as
+    // --- The follower must independently reproduce that revert at height 2. ---
+    // If it read policy at height 1 (allow-all) it would replay the transfer as
     // a success, diverge from the leader's state root, reject the block, and
-    // never reach block 3 — so this import succeeding proves exact-anchor policy reads.
+    // never reach block 2 — so this import succeeding proves exact-anchor policy reads.
     follower.l1_block_tracker().record(anchor)?;
-    follower.wait_for_block_number(3, DEFAULT_TIMEOUT).await?;
+    follower.wait_for_block_number(2, DEFAULT_TIMEOUT).await?;
 
     // Bob received nothing on the follower: the reverted transfer moved no funds.
     assert_eq!(
@@ -484,8 +453,8 @@ async fn test_deposit_via_queue_injection() -> eyre::Result<()> {
 
     let (zone, mut fixture) = start_local_zone_with_fixture(10).await?;
 
-    let depositor = address!("0x0000000000000000000000000000000000001234");
-    let recipient = address!("0x0000000000000000000000000000000000005678");
+    let depositor = dev_account(200);
+    let recipient = dev_account(201);
     let deposit_amount: u128 = 1_000_000; // 1 pathUSD (6 decimals)
 
     let balance = fixture
@@ -540,9 +509,9 @@ async fn test_multiple_deposits_across_blocks() -> eyre::Result<()> {
 
     let (zone, mut fixture) = start_local_zone_with_fixture(10).await?;
 
-    let alice = address!("0x000000000000000000000000000000000000A11C");
-    let bob = address!("0x0000000000000000000000000000000000000B0B");
-    let sender = address!("0x0000000000000000000000000000000000001111");
+    let alice = dev_account(204);
+    let bob = dev_account(203);
+    let sender = dev_account(205);
 
     // Block 1: deposit to Alice
     let d1 = fixture.make_deposit(PATH_USD_ADDRESS, sender, alice, 500_000);
@@ -605,8 +574,8 @@ async fn test_zone_rejects_fork_of_consumed_l1_history() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
     let (zone, mut fixture) = start_local_zone_with_fixture(10).await?;
-    let alice = address!("0x000000000000000000000000000000000000A11C");
-    let bob = address!("0x0000000000000000000000000000000000000B0B");
+    let alice = dev_account(204);
+    let bob = dev_account(203);
     let amount = 1_000_000u128;
 
     let parent = fixture.next_block();
@@ -745,9 +714,9 @@ async fn test_two_zones_independent_deposits() -> eyre::Result<()> {
     seed_fixture_for_zone(&fixture, &zone1, 20);
     seed_fixture_for_zone(&fixture, &zone2, 20);
 
-    let sender = address!("0x0000000000000000000000000000000000001111");
-    let alice = address!("0x000000000000000000000000000000000000A11C");
-    let bob = address!("0x0000000000000000000000000000000000000B0B");
+    let sender = dev_account(205);
+    let alice = dev_account(204);
+    let bob = dev_account(203);
 
     // L1 block 1: deposit to Alice on zone1, empty on zone2
     let b1 = fixture.next_block();
@@ -858,8 +827,8 @@ async fn test_zone_inbox_events_on_deposit() -> eyre::Result<()> {
 
     let (zone, mut fixture) = start_local_zone_with_fixture(10).await?;
 
-    let sender = address!("0x0000000000000000000000000000000000001111");
-    let recipient = address!("0x0000000000000000000000000000000000002222");
+    let sender = dev_account(205);
+    let recipient = dev_account(206);
     let deposit_amount: u128 = 5_000_000;
 
     fixture
@@ -929,13 +898,13 @@ async fn test_large_deposit_batch() -> eyre::Result<()> {
 
     let (zone, mut fixture) = start_local_zone_with_fixture(10).await?;
 
-    let sender = address!("0x0000000000000000000000000000000000001111");
+    let sender = dev_account(205);
     let num_deposits = 10u128;
     let amount_each: u128 = 100_000;
 
     // Build 10 deposits to different recipients in one L1 block
     let recipients: Vec<Address> = (0..num_deposits)
-        .map(|i| Address::with_last_byte((i + 1) as u8))
+        .map(|i| dev_account(300 + i as u32))
         .collect();
     let deposits: Vec<_> = recipients
         .iter()
