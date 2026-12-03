@@ -13,7 +13,7 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, Log, U256};
-use alloy_sol_types::{SolEvent, SolEventInterface};
+use alloy_sol_types::{SolEvent, SolEventInterface, SolType};
 
 use tempo_precompiles::{
     tip_fee_manager::{DEFAULT_FEE_TOKEN, TipFeeManager},
@@ -29,7 +29,7 @@ use crate::{
 
 pub use tempo_contracts::precompiles::{
     IFeeManager::{self, IFeeManagerEvents},
-    IReceivePolicyGuard::TransferBlocked,
+    IReceivePolicyGuard::{ClaimReceiptV1, TransferBlocked},
     ITIPFeeAMM::{self, ITIPFeeAMMEvents},
     RECEIVE_POLICY_GUARD_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
 };
@@ -584,7 +584,8 @@ impl fmt::Display for TokenSet {
 }
 
 /// Whether `logs` pay `amount` of `token` from the fee manager to `validator`: a `Transfer` to it,
-/// or to the receive policy guard with a `TransferBlocked` holding it for `validator`.
+/// or to the receive policy guard with a `TransferBlocked` whose receipt holds it for `validator`,
+/// which may be virtual: the event's `receiver` is its resolved master.
 fn pays(logs: &[Log], validator: Address, token: Address, amount: U256) -> bool {
     let transfer = |to: Address| {
         logs.iter().any(|log| {
@@ -599,7 +600,9 @@ fn pays(logs: &[Log], validator: Address, token: Address, amount: U256) -> bool 
             && logs.iter().any(|log| {
                 log.address == RECEIVE_POLICY_GUARD_ADDRESS
                     && TransferBlocked::decode_log_data(&log.data).is_ok_and(|b| {
-                        (b.token, b.receiver, b.amount) == (token, validator, amount)
+                        (b.token, b.amount) == (token, amount)
+                            && ClaimReceiptV1::abi_decode(&b.receipt)
+                                .is_ok_and(|r| r.recipient == validator)
                     })
             })
 }
