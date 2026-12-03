@@ -184,11 +184,14 @@ impl ConsensusConfig {
             )
             .unwrap(),
             is_next_full_dkg: false,
-            pq_keys: tempo_pq::scheme::FalconKeys::try_from_iter(
-                self.validators
-                    .iter()
-                    .map(|validator| (validator.public_key(), validator.pq_signing_key.public_key())),
-            )
+            pq_keys: tempo_pq::scheme::FalconKeys::try_from_iter(self.validators.iter().map(
+                |validator| {
+                    (
+                        validator.public_key(),
+                        validator.pq_signing_key.public_key(),
+                    )
+                },
+            ))
             .unwrap(),
         }
     }

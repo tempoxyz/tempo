@@ -1211,7 +1211,12 @@ async fn register_pq_public_key<P: alloy::providers::Provider>(
     chain_id: u64,
     private_key: &PrivateKey,
 ) {
-    let public_key: B256 = private_key.public_key().encode().as_ref().try_into().unwrap();
+    let public_key: B256 = private_key
+        .public_key()
+        .encode()
+        .as_ref()
+        .try_into()
+        .unwrap();
     let index = validator_config
         .validatorByPublicKey(public_key)
         .call()

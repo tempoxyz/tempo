@@ -116,7 +116,11 @@ fn generate_consensus_node_config(
 pub fn pq_signing_key(private_key: &PrivateKey) -> tempo_pq::scheme::FalconPrivateKey {
     use commonware_codec::DecodeExt as _;
     let seed = alloy_primitives::keccak256(
-        [&b"TEMPO_E2E_PQ_SIGNING_KEY"[..], private_key.encode().as_ref()].concat(),
+        [
+            &b"TEMPO_E2E_PQ_SIGNING_KEY"[..],
+            private_key.encode().as_ref(),
+        ]
+        .concat(),
     );
     tempo_pq::scheme::FalconPrivateKey::decode(commonware_codec::Copying(seed.as_slice()))
         .expect("32 bytes are a falcon seed")

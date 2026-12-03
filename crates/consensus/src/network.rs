@@ -1,22 +1,20 @@
 //! The consensus p2p network and the size limit of its messages.
-use tempo_pq::scheme::Scheme;
 use std::num::NonZeroU32;
+use tempo_pq::scheme::Scheme;
 
 use commonware_consensus::{
     marshal::{self, standard::Standard},
     simplex,
 };
-use commonware_cryptography::{
-    ed25519::{PrivateKey, PublicKey},
-};
+use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_p2p::{authenticated::lookup, utils::mux};
 use commonware_runtime::Supervisor as _;
 use commonware_stream::cups::{self, Cups};
+use eyre::OptionExt as _;
 use tempo_pq::{
     handshake::{Directory, HybridSake, HybridSakeCups},
     scheme::FalconPrivateKey,
 };
-use eyre::OptionExt as _;
 
 use crate::{
     Args,
@@ -37,13 +35,10 @@ use crate::{
 /// starting the p2p network panic instead.
 pub(crate) fn max_message_size(max_participants: NonZeroU32) -> u32 {
     commonware_p2p::max_message_size([
-        mux::prefixed(
-            simplex::max_payload_size::<Scheme, Digest>(max_participants.get()),
-        ),
-        marshal::max_payload_size::<Standard<Block>, Scheme>(
+        mux::prefixed(simplex::max_payload_size::<Scheme, Digest>(
             max_participants.get(),
-            &(),
-        ),
+        )),
+        marshal::max_payload_size::<Standard<Block>, Scheme>(max_participants.get(), &()),
         mux::prefixed(dkg::max_message_size(max_participants)),
     ])
 }

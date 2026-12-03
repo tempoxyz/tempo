@@ -1,7 +1,7 @@
 //! Verification of Tempo consensus finalization certificates.
 
-use tempo_pq::scheme::Scheme;
 use std::sync::Arc;
+use tempo_pq::scheme::Scheme;
 
 use alloy_consensus::BlockHeader as _;
 use commonware_codec::ReadExt as _;
@@ -96,8 +96,10 @@ impl FinalizationVerifier {
         extra_data: &[u8],
     ) -> Result<OnchainDkgOutcome, commonware_codec::Error> {
         let outcome = OnchainDkgOutcome::read(&mut commonware_codec::Copying(extra_data))?;
-        self.scheme_provider
-            .register(outcome.epoch(), crate::epoch::verifier_for_outcome(&outcome));
+        self.scheme_provider.register(
+            outcome.epoch(),
+            crate::epoch::verifier_for_outcome(&outcome),
+        );
         Ok(outcome)
     }
 

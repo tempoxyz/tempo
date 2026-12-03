@@ -1,10 +1,10 @@
 //! Epoch aware schemes and peers.
 
-use tempo_pq::scheme::Scheme;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
+use tempo_pq::scheme::Scheme;
 
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::certificate::{Provider, Scoped};

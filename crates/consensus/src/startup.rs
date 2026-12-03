@@ -1,13 +1,11 @@
 //! Authenticate the startup tip and register its trusted identity before actors start.
 
-use tempo_pq::scheme::Scheme;
-use commonware_consensus::{
-    types::{Epoch, Height},
-};
+use commonware_consensus::types::{Epoch, Height};
 use commonware_parallel::Sequential;
 use eyre::ensure;
 use rand_core::CryptoRng;
 use tempo_chainspec::NetworkIdentity;
+use tempo_pq::scheme::Scheme;
 use tracing::{info, instrument, warn};
 
 use crate::{config::NAMESPACE, epoch::SchemeProvider, gossip::Certificate};

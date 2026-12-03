@@ -1,10 +1,10 @@
 //! Tempo's block building and verification.
 
-use tempo_pq::scheme::Scheme;
 use std::{
     sync::atomic::AtomicU64,
     time::{Duration, Instant},
 };
+use tempo_pq::scheme::Scheme;
 
 use alloy_consensus::BlockHeader;
 use alloy_primitives::Bytes;

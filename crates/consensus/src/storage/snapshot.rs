@@ -1,13 +1,9 @@
-use tempo_pq::scheme::Scheme;
-use commonware_consensus::{
-    Heightable as _,
-    simplex::types::Finalization,
-    types::FixedEpocher,
-};
+use commonware_consensus::{Heightable as _, simplex::types::Finalization, types::FixedEpocher};
 use commonware_runtime::{Clock, Metrics, Spawner, Storage, buffer::paged::CacheRef};
 use commonware_storage::archive::{Archive as _, Identifier, immutable};
 use eyre::{OptionExt as _, WrapErr as _, eyre};
 use reth_provider::{BlockIdReader, BlockReader};
+use tempo_pq::scheme::Scheme;
 
 use crate::{
     consensus::{Digest, block::Block},

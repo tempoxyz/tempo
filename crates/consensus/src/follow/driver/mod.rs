@@ -7,8 +7,8 @@
 //! addresses the executor itself, so no forkchoice can name a block that has
 //! not been persisted alongside its certificate.
 
-use tempo_pq::scheme::Scheme;
 use std::{future::Future, sync::LazyLock};
+use tempo_pq::scheme::Scheme;
 
 use commonware_consensus::{
     simplex::types::Activity,

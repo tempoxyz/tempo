@@ -743,10 +743,7 @@ impl Read for State {
 
         let (is_full_dkg, has_pq_keys) = full_dkg_and_pq_keys_flags::decode(ReadExt::read(buf)?)?;
         let pq_keys = if has_pq_keys {
-            Read::read_cfg(
-                buf,
-                &(RangeCfg::from(1..=(u16::MAX as usize)), (), ()),
-            )?
+            Read::read_cfg(buf, &(RangeCfg::from(1..=(u16::MAX as usize)), (), ()))?
         } else {
             tempo_pq::scheme::FalconKeys::default()
         };

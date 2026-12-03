@@ -4,9 +4,9 @@ use commonware_cryptography::{
     ed25519::PublicKey,
 };
 use commonware_utils::ordered;
-use tempo_pq::scheme::FalconKeys;
 use eyre::WrapErr as _;
 use futures::channel::mpsc;
+use tempo_pq::scheme::FalconKeys;
 use tracing::Span;
 
 #[derive(Clone, Debug)]

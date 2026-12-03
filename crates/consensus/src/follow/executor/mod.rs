@@ -5,14 +5,12 @@
 //! finalized blocks once the execution layer durably persisted them, and
 //! advances marshal's floor after execution-layer progress is durable.
 
-use tempo_pq::scheme::Scheme;
 use std::future::Future;
+use tempo_pq::scheme::Scheme;
 
 use alloy_rpc_types_engine::{ForkchoiceState, ForkchoiceUpdated, PayloadStatus};
 use commonware_consensus::{
-    simplex::{
-        types::Finalization as SimplexFinalization,
-    },
+    simplex::types::Finalization as SimplexFinalization,
     types::{FixedEpocher, Height},
 };
 use commonware_runtime::{Clock, Pacer, Spawner};

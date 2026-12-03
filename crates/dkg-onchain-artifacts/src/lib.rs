@@ -131,7 +131,10 @@ impl Read for OnchainDkgOutcome {
                 buf,
                 &(RangeCfg::from(1..=(MAX_VALIDATORS.get() as usize)), (), ()),
             )?;
-            if pq_keys.iter().any(|key| output.players().position(key).is_none()) {
+            if pq_keys
+                .iter()
+                .any(|key| output.players().position(key).is_none())
+            {
                 return Err(commonware_codec::Error::Invalid(
                     "OnchainDkgOutcome",
                     "post-quantum key of an identity that is not a signer",
@@ -233,14 +236,10 @@ mod tests {
         let without_keys = outcome.encode();
 
         let mut rng = rand::rngs::StdRng::seed_from_u64(0);
-        let keys = outcome
-            .players()
-            .iter()
-            .take(3)
-            .map(|player| {
-                let key = tempo_pq::scheme::FalconPrivateKey::random(&mut rng).public_key();
-                (player.clone(), key)
-            });
+        let keys = outcome.players().iter().take(3).map(|player| {
+            let key = tempo_pq::scheme::FalconPrivateKey::random(&mut rng).public_key();
+            (player.clone(), key)
+        });
         outcome.pq_keys = tempo_pq::scheme::FalconKeys::try_from_iter(keys).unwrap();
         let with_keys = outcome.encode();
         assert_eq!(with_keys.len(), outcome.encode_size());

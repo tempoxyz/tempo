@@ -404,7 +404,11 @@ impl PeersBuilder {
                 let secondary = ordered::Map::from_iter_dedup(active_validators.into_iter());
 
                 let everyone = ordered::Set::from_iter_dedup(
-                    primary.keys().iter().chain(secondary.keys().iter()).cloned(),
+                    primary
+                        .keys()
+                        .iter()
+                        .chain(secondary.keys().iter())
+                        .cloned(),
                 );
                 let pq_keys = crate::validators::read_pq_keys(config, &everyone)?
                     .into_iter()

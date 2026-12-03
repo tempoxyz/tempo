@@ -18,8 +18,8 @@ pub(super) use r#impl::Config;
 pub(crate) use r#impl::Inner;
 pub(super) use parent_state::TempoParentState;
 
-use tempo_pq::scheme::Scheme;
 use std::sync::Arc;
+use tempo_pq::scheme::Scheme;
 
 use commonware_actor::Feedback;
 use commonware_codec::Codec;
@@ -44,8 +44,7 @@ use tempo_chainspec::TempoChainSpec;
 
 use crate::{VerificationMode, consensus::block::Block};
 
-pub(crate) type TempoFactory<TContext> =
-    Factory<TContext, Scheme, Inner, Block, FixedEpocher>;
+pub(crate) type TempoFactory<TContext> = Factory<TContext, Scheme, Inner, Block, FixedEpocher>;
 
 /// The application as marshal and every epoch's simplex engine see it.
 ///

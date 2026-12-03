@@ -2,7 +2,6 @@
 //!
 //! Checks the local execution provider first, then races upstream RPC and devp2p.
 
-use tempo_pq::scheme::Scheme;
 use std::{
     collections::BTreeMap,
     future::{Future, pending},
@@ -10,13 +9,12 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
+use tempo_pq::scheme::Scheme;
 
 use bytes::Bytes;
 use commonware_codec::Encode as _;
 use commonware_consensus::{
-    marshal::resolver::handler,
-    simplex::types::Finalization,
-    types::Height,
+    marshal::resolver::handler, simplex::types::Finalization, types::Height,
 };
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_resolver::opaque;

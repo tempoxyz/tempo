@@ -72,9 +72,9 @@ impl DkgCeremonyConfig {
                 .filter_map(|(public_key, pq_key)| {
                     let public_key =
                         PublicKey::decode(commonware_codec::Copying(public_key.as_slice())).ok()?;
-                    let pq_key = tempo_pq::scheme::FalconPublicKey::decode(commonware_codec::Copying(
-                        pq_key.as_ref(),
-                    ))
+                    let pq_key = tempo_pq::scheme::FalconPublicKey::decode(
+                        commonware_codec::Copying(pq_key.as_ref()),
+                    )
                     .ok()?;
                     Some((public_key, pq_key))
                 })

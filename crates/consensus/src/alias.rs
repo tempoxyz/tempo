@@ -22,8 +22,8 @@ pub(crate) mod marshal {
     use reth_node_builder::NodeTypesWithDBAdapter;
     use reth_provider::{BlockReader as _, providers::BlockchainProvider};
     use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
-    use tempo_pq::scheme::Scheme;
     use tempo_node::{TempoFullNode, node::TempoNode};
+    use tempo_pq::scheme::Scheme;
     use tempo_primitives::TempoHeader;
     use tracing::{info, instrument};
 

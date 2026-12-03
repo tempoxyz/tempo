@@ -36,8 +36,8 @@
 //! persists the next epoch's state and instructs this actor to enter it.
 //! Only that instruction installs the next epoch's scheme and allows hints
 //! for its boundary. This repeats until the node catches up to the network.
-use tempo_pq::scheme::Scheme;
 use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
+use tempo_pq::scheme::Scheme;
 
 use alloy_consensus::BlockHeader as _;
 use commonware_consensus::{
@@ -326,7 +326,10 @@ where
                 self.config.pq_signer.clone(),
             ) {
                 Ok(scheme) => {
-                    info!(pq_signers, "we have a share for this epoch, participating as a signer");
+                    info!(
+                        pq_signers,
+                        "we have a share for this epoch, participating as a signer"
+                    );
                     scheme
                 }
                 Err(tempo_pq::scheme::Error::FalconKeyNotRegistered(index)) => {
@@ -346,7 +349,10 @@ where
                 }
             }
         } else {
-            info!(pq_signers, "we don't have a share for this epoch, participating as a verifier");
+            info!(
+                pq_signers,
+                "we don't have a share for this epoch, participating as a verifier"
+            );
             Scheme::verifier(crate::config::NAMESPACE, participants, public, pq_keys)
                 .expect("outcomes only carry keys of signers")
         };
@@ -426,9 +432,9 @@ where
                 epoch,
                 floor,
                 scheme,
-                elector: tempo_pq::scheme::Elector(
-                    elector::Random::<commonware_cryptography::Sha256>::new(elector),
-                ),
+                elector: tempo_pq::scheme::Elector(elector::Random::<
+                    commonware_cryptography::Sha256,
+                >::new(elector)),
                 strategy: Sequential,
 
                 reporter: application.clone(),

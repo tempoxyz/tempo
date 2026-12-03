@@ -10,8 +10,8 @@
 //! The archive format is shared with the consensus engine running in validator mode
 //! so nodes can switch between validator and follower modes without data migration.
 
-use tempo_pq::scheme::Scheme;
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use tempo_pq::scheme::Scheme;
 
 use commonware_broadcast::buffered;
 use commonware_consensus::{

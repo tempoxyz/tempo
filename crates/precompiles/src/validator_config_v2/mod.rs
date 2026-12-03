@@ -1676,7 +1676,9 @@ mod tests {
     fn make_pq_key_and_proof(seed: u8, ed25519_key: B256) -> (Bytes, Bytes) {
         use commonware_codec::Encode as _;
         use commonware_cryptography::Signer as _;
-        let private = tempo_pq::scheme::FalconPrivateKey::decode(commonware_codec::Copying(&[seed; 32][..])).unwrap();
+        let private =
+            tempo_pq::scheme::FalconPrivateKey::decode(commonware_codec::Copying(&[seed; 32][..]))
+                .unwrap();
         let mut hasher = Keccak256::new();
         hasher.update(1u64.to_be_bytes());
         hasher.update(VALIDATOR_CONFIG_V2_ADDRESS.as_slice());
@@ -1747,7 +1749,10 @@ mod tests {
                     signature: proof_for_key,
                 },
             );
-            assert_eq!(result, Err(ValidatorConfigV2Error::invalid_signature().into()));
+            assert_eq!(
+                result,
+                Err(ValidatorConfigV2Error::invalid_signature().into())
+            );
 
             // The owner rotates the first validator's key; the old key is freed.
             let (pq_key_2, proof_2) = make_pq_key_and_proof(2, key);

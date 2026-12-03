@@ -4,8 +4,8 @@
 //! archive (holding the most recently finalized blocks) with a lookup into the
 //! execution layer (used for blocks below the prunable retention window).
 
-use tempo_pq::scheme::Scheme;
 use std::time::Instant;
+use tempo_pq::scheme::Scheme;
 
 use alloy_consensus::Sealable as _;
 use commonware_consensus::{
@@ -58,9 +58,7 @@ pub(crate) async fn init_finalizations_archive<TContext>(
     partition_prefix: &str,
     page_cache: CacheRef,
     epoch_strategy: &FixedEpocher,
-) -> eyre::Result<
-    immutable::Archive<TContext, Digest, Finalization<Scheme, Digest>>,
->
+) -> eyre::Result<immutable::Archive<TContext, Digest, Finalization<Scheme, Digest>>>
 where
     TContext: Clock + Metrics + Spawner + Storage + Send + 'static,
 {

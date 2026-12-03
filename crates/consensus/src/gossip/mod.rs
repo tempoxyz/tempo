@@ -6,8 +6,8 @@
 //! In follow mode, the actor delegates inbound certificate verification to the
 //! driver. Validator instances are publish-only.
 
-use tempo_pq::scheme::Scheme;
 use std::{future::Future, num::NonZeroU32};
+use tempo_pq::scheme::Scheme;
 
 pub(crate) mod actor;
 mod ingress;
