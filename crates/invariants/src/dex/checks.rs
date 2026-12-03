@@ -65,6 +65,9 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         id: ORDER_ID,
         doc: "The next order ID only grows, and each order a step creates takes an ID the step moved it past.",
         judge: |f: &Flows| {
+            if !f.missing.is_empty() {
+                return None;
+            }
             let created: Vec<u128> = f
                 .orders
                 .iter()
@@ -100,9 +103,10 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         until: TempoHardfork::T12,
         over: |flows: &Flows| flows.levels(),
         judge: |f, level| {
-            let (before, after) = f
-                .level(level)
-                .map(|l| (l.before.total_liquidity, l.after.total_liquidity))?;
+            if !f.missing.is_empty() {
+                return None;
+            }
+            let (before, after) = f.total(level).map(|t| (t.before, t.after))?;
             let remaining = |side: fn(&Change<Option<Order>>) -> Option<Order>| -> U512 {
                 f.orders
                     .values()
@@ -132,7 +136,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
             let mut wrong = Vec::new();
             // A link between two orders the step left as they were keeps holding.
             let mut link = |name: &str, linked: u128, back: fn(&Order) -> u128| {
-                if linked == 0 || f.unread.contains(&linked) || !(written(id) || written(linked)) {
+                if linked == 0 || f.unread(linked) || !(written(id) || written(linked)) {
                     return;
                 }
                 match f.after(linked) {
@@ -148,7 +152,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
             link("previous", order.prev, |o| o.next);
             link("next", order.next, |o| o.prev);
             if let Some(level) = f.level(&at) {
-                let ends = level.after.links;
+                let ends = level.after;
                 if ends.head == 0 {
                     wrong.push(format!("it rests at {at}, which has no orders"));
                 } else if (order.prev == 0) != (ends.head == id) {
@@ -166,8 +170,8 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         doc: "A level has a head exactly when it has a tail, and they are live orders of the level with no previous and no next order.",
         over: |flows: &Flows| flows.levels(),
         judge: |f, level| {
-            let ends = f.level(level)?.after.links;
-            if f.unread.contains(&ends.head) || f.unread.contains(&ends.tail) {
+            let ends = f.level(level)?.after;
+            if f.unread(ends.head) || f.unread(ends.tail) {
                 return None;
             }
             let end = |id: u128, link: fn(&Order) -> u128| {
@@ -190,11 +194,11 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
             let (book, after) = (f.books.get(&level.book)?, f.level(level)?.after);
             let marked = book.marks(level.is_bid, level.tick)?;
             ensure!(
-                marked == after.has_liquidity(),
+                marked == (after.head != 0 || after.tail != 0),
                 "bit {} with head {} and tail {}",
                 u8::from(marked),
-                after.links.head,
-                after.links.tail
+                after.head,
+                after.tail
             )
         },
     },

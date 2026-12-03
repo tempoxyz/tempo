@@ -431,20 +431,34 @@ impl Handler<Order> for OrderHandler {
 
 impl Order {
     /// Loads order `order_id` from the stablecoin DEX's storage as `storage` reads it, whichever
-    /// layout its record has, resolving a V2 record's book through the `book_keys` it holds.
-    /// `None` when the ID holds no order, as once the order is filled or cancelled.
+    /// layout its record has. A V2 record's book index resolves to the book `book` names for it,
+    /// as for a caller that read the book, else through the `book_keys` it holds. `None` when the
+    /// ID holds no order, as once the order is filled or cancelled.
     ///
     /// The layout comes from the record's version byte, which a legacy record leaves zero, so a
-    /// record written at any hardfork decodes.
+    /// record written at any hardfork decodes. A record whose first word is zero holds no order,
+    /// as the DEX's own writes assume, and loads nothing else.
     ///
     /// # Errors
     /// - `Fatal` — the version byte names no layout
     /// - `PairDoesNotExist` — a V2 record's book index lies past the end of `book_keys`
     /// - whatever `storage` fails to load a slot with
-    pub fn load_stored(storage: &impl StorageOps, order_id: u128) -> StorageResult<Option<Self>> {
+    pub fn load_stored(
+        storage: &impl StorageOps,
+        order_id: u128,
+        book: impl FnOnce(u32) -> Option<B256>,
+    ) -> StorageResult<Option<Self>> {
         let base_slot = order_id.mapping_slot(OrderMapping::base_slot());
-        let version = OrderVersion::try_from(storage.load(base_slot)?)?;
+        // A live legacy record keeps its nonzero ID there, a V1 or V2 one its maker and version.
+        let slot0 = storage.load(base_slot)?;
+        if slot0.is_zero() {
+            return Ok(None);
+        }
+        let version = OrderVersion::try_from(slot0)?;
         let order = load_record(storage, base_slot, order_id, version, |index| {
+            if let Some(key) = book(index) {
+                return Ok(key);
+            }
             let book_keys = &StablecoinDEX::new().book_keys;
             if U256::from(index) >= storage.load(book_keys.len_slot())? {
                 return Err(stablecoin_dex::StablecoinDEXError::pair_does_not_exist().into());
@@ -914,9 +928,15 @@ mod tests {
             assert_eq!(exchange.orders[id].version()?, version);
             StorageCtx.set_spec(hardfork);
 
-            assert_eq!(Order::load_stored(&exchange.orders[id], id)?, Some(order));
+            assert_eq!(
+                Order::load_stored(&exchange.orders[id], id, |_| None)?,
+                Some(order)
+            );
             exchange.orders[id].delete()?;
-            assert_eq!(Order::load_stored(&exchange.orders[id], id)?, None);
+            assert_eq!(
+                Order::load_stored(&exchange.orders[id], id, |_| None)?,
+                None
+            );
             Ok(())
         })
     }
@@ -936,7 +956,7 @@ mod tests {
             let base_slot = exchange.orders[unknown].base_slot;
             StorageCtx.sstore(exchange.address(), base_slot, slot0.0)?;
             assert!(matches!(
-                Order::load_stored(&exchange.orders[unknown], unknown),
+                Order::load_stored(&exchange.orders[unknown], unknown, |_| None),
                 Err(TempoPrecompileError::Fatal(_))
             ));
 
@@ -949,12 +969,18 @@ mod tests {
                 LayoutCtx::FULL,
             )?;
             assert_eq!(
-                Order::load_stored(&exchange.orders[unbooked], unbooked),
+                Order::load_stored(&exchange.orders[unbooked], unbooked, |_| None),
                 Err(StablecoinDEXError::pair_does_not_exist().into())
+            );
+            assert_eq!(
+                Order::load_stored(&exchange.orders[unbooked], unbooked, |_| Some(
+                    TEST_BOOK_KEY
+                ))?,
+                Some(order)
             );
             exchange.book_keys.push(TEST_BOOK_KEY)?;
             assert_eq!(
-                Order::load_stored(&exchange.orders[unbooked], unbooked)?,
+                Order::load_stored(&exchange.orders[unbooked], unbooked, |_| None)?,
                 Some(order)
             );
             Ok(())

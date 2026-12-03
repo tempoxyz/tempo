@@ -9,7 +9,11 @@ use alloy_primitives::{Address, B256, U256, U512};
 use evm2::DatabaseError;
 use tempo_precompiles::{
     error::{Result as StorageResult, TempoPrecompileError},
-    stablecoin_dex::{MAX_TICK, MIN_TICK, Order, StablecoinDEX, TickLevel, slots},
+    stablecoin_dex::{
+        MAX_TICK, MIN_TICK, Order, StablecoinDEX,
+        orderbook::{TickLevelLinks, compute_book_key},
+        slots,
+    },
     storage::{LayoutCtx, Mapping, Storable, StorageOps},
 };
 
@@ -37,18 +41,21 @@ pub struct Flows {
     pub linked: BTreeMap<u128, Option<Order>>,
     /// The other orders they link to whose record the state lacks.
     pub unread: BTreeSet<u128>,
+    /// The orders the step wrote whose record, or V2 book, the state lacks.
+    pub missing: BTreeSet<u128>,
     /// The books the step wrote or its written orders lie in, after it.
     pub books: BTreeMap<B256, Book>,
 }
 
 impl Flows {
     /// What `diff` changed of the DEX's books, reading the storage around the changes through
-    /// `reader`. `None` when the state lacks a slot of an order the step wrote; the parts of the
-    /// books around them the state lacks are left unread.
-    pub fn read<R: Reader>(reader: &R, diff: &Diff) -> Option<Self> {
+    /// `reader`. Execution reads only part of the books, which is all an exact pre-state holds,
+    /// so what the state lacks is left unread and the checks needing it unarmed.
+    pub fn read<R: Reader>(reader: &R, diff: &Diff) -> Self {
         let dex = StablecoinDEX::new();
         let address = STABLECOIN_DEX_ADDRESS;
-        let internal = dex
+        let held = model::held(diff, address);
+        let internal: BTreeMap<_, _> = dex
             .balances
             .changed(diff)
             .into_iter()
@@ -62,6 +69,35 @@ impl Flows {
             })
             .collect();
 
+        // The book of each `book_keys` index, over the books the step wrote and the pairs of the
+        // tokens it moved. A V2 order resolves its book from these as execution does, from the
+        // book it read, since a swap never reads `book_keys`.
+        let tokens: BTreeSet<Address> = held
+            .keys()
+            .chain(internal.keys().map(|(_, token)| token))
+            .copied()
+            .collect();
+        let pairs = tokens.iter().flat_map(|&base| {
+            tokens
+                .iter()
+                .filter(move |&&quote| quote != base)
+                .map(move |&quote| compute_book_key(base, quote))
+        });
+        let indexes: BTreeMap<u32, B256> = dex
+            .books
+            .changed(diff)
+            .into_iter()
+            .map(|(key, _)| key)
+            .chain(pairs)
+            .filter_map(|key| {
+                let id = reader.read(&dex.books[key].book_id)?;
+                Some((id.checked_sub(1)?, key))
+            })
+            .collect();
+        let load = |words: &Words<'_, R>, id| {
+            Order::load_stored(words, id, |index| indexes.get(&index).copied())
+        };
+
         let before = Words {
             reader,
             undo: Some(diff),
@@ -69,19 +105,23 @@ impl Flows {
         let after = Words { reader, undo: None };
         let mut orders = BTreeMap::new();
         let mut undecodable = BTreeMap::new();
+        let mut missing = BTreeSet::new();
         // Only the keys: an order's record has a versioned layout, which `Order::load_stored` reads.
         for (id, _) in Mapping::<u128, Order>::new(slots::ORDERS, address).changed(diff) {
-            let before = match Order::load_stored(&before, id) {
+            let before = match load(&before, id) {
                 Ok(before) => before,
-                Err(TempoPrecompileError::Database(_)) => return None,
+                Err(TempoPrecompileError::Database(_)) => {
+                    missing.insert(id);
+                    continue;
+                }
                 Err(err) => {
                     undecodable.insert(id, format!("before the step: {err}"));
                     continue;
                 }
             };
-            match Order::load_stored(&after, id) {
+            match load(&after, id) {
                 Ok(after) => _ = orders.insert(id, Change { before, after }),
-                Err(TempoPrecompileError::Database(_)) => return None,
+                Err(TempoPrecompileError::Database(_)) => _ = missing.insert(id),
                 Err(err) => _ = undecodable.insert(id, err.to_string()),
             }
         }
@@ -138,25 +178,26 @@ impl Flows {
                         &book.ask_bitmap
                     };
                     (MIN_TICK >> 8..=MAX_TICK >> 8)
-                        .map(move |word| Some(((is_bid, word), reader.read(&bitmap[word])?)))
+                        .filter_map(move |word| Some(((is_bid, word), reader.read(&bitmap[word])?)))
                 })
                 .collect();
-            let levels = levels
-                .iter()
-                .filter(|level| level.book == key)
-                .filter_map(|level| {
-                    let slot = book
-                        .tick_level_handler(level.tick, level.is_bid)
-                        .base_slot();
-                    // A level's layout is fixed, so only a slot the state lacks fails its load.
-                    let load = |words| TickLevel::load(words, slot, LayoutCtx::FULL).ok();
-                    let change = Change {
-                        before: load(&before)?,
-                        after: load(&after)?,
-                    };
-                    Some(((level.is_bid, level.tick), change))
-                })
-                .collect();
+            let (mut links, mut totals) = (BTreeMap::new(), BTreeMap::new());
+            for level in levels.iter().filter(|level| level.book == key) {
+                let handler = book.tick_level_handler(level.tick, level.is_bid);
+                let at = (level.is_bid, level.tick);
+                // From T12 the DEX reads and writes only a level's links, leaving its total stale.
+                let read = |words: &Words<'_, R>| {
+                    TickLevelLinks::load(words, handler.base_slot(), LayoutCtx::FULL).ok()
+                };
+                if let (Some(before), Some(after)) = (read(&before), read(&after)) {
+                    links.insert(at, Change { before, after });
+                }
+                let total = &handler.total_liquidity;
+                let read = |words: &Words<'_, R>| u128::load(words, total.slot(), total.ctx()).ok();
+                if let (Some(before), Some(after)) = (read(&before), read(&after)) {
+                    totals.insert(at, Change { before, after });
+                }
+            }
             books.insert(
                 key,
                 Book {
@@ -165,7 +206,8 @@ impl Flows {
                     best_bid_tick: reader.read(&book.best_bid_tick),
                     best_ask_tick: reader.read(&book.best_ask_tick),
                     bitmap,
-                    levels,
+                    levels: links,
+                    totals,
                 },
             );
         }
@@ -176,31 +218,41 @@ impl Flows {
                 book.levels
                     .values()
                     .flat_map(|c| [c.before, c.after])
-                    .flat_map(|level| [level.links.head, level.links.tail])
+                    .flat_map(|links| [links.head, links.tail])
             }))
             .collect();
         let (mut linked, mut unread) = (BTreeMap::new(), BTreeSet::new());
         for id in links {
-            if id == 0 || orders.contains_key(&id) || undecodable.contains_key(&id) {
+            if id == 0
+                || orders.contains_key(&id)
+                || undecodable.contains_key(&id)
+                || missing.contains(&id)
+            {
                 continue;
             }
-            match Order::load_stored(&after, id) {
+            match load(&after, id) {
                 Ok(order) => _ = linked.insert(id, order),
                 Err(TempoPrecompileError::Database(_)) => _ = unread.insert(id),
                 Err(err) => _ = undecodable.insert(id, err.to_string()),
             }
         }
 
-        Some(Self {
-            held: model::held(diff, address),
+        Self {
+            held,
             internal,
             next_order_id: dex.next_order_id.changed(diff),
             orders,
             undecodable,
             linked,
             unread,
+            missing,
             books,
-        })
+        }
+    }
+
+    /// Whether the record of order `id`, which a written order or level links to, was not read.
+    pub(super) fn unread(&self, id: u128) -> bool {
+        self.unread.contains(&id) || self.missing.contains(&id)
     }
 
     /// The order stored under `id` after the step, `None` if none is or it was not read.
@@ -211,11 +263,20 @@ impl Flows {
         }
     }
 
-    /// The level `level` names before and after the step, `None` if it was not read.
-    pub(super) fn level(&self, level: &Level) -> Option<&Change<TickLevel>> {
+    /// The links of the level `level` names before and after the step, `None` if not read.
+    pub(super) fn level(&self, level: &Level) -> Option<&Change<TickLevelLinks>> {
         self.books
             .get(&level.book)?
             .levels
+            .get(&(level.is_bid, level.tick))
+    }
+
+    /// The total liquidity of the level `level` names before and after the step, `None` if not
+    /// read.
+    pub(super) fn total(&self, level: &Level) -> Option<&Change<u128>> {
+        self.books
+            .get(&level.book)?
+            .totals
             .get(&(level.is_bid, level.tick))
     }
 
@@ -239,9 +300,12 @@ impl Flows {
     }
 
     /// What the DEX owes in `token` before and after the step, over the internal balances and the
-    /// escrow of the orders it wrote. `None` when a written order lies in a book with no pair, so
-    /// nobody can tell the token it escrows.
+    /// escrow of the orders it wrote. `None` when a written order was not read or lies in a book
+    /// with no pair, so nobody can tell the token it escrows.
     pub(super) fn owed(&self, token: Address) -> Option<Change<U512>> {
+        if !self.missing.is_empty() {
+            return None;
+        }
         let mut owed = Change::<U512>::default();
         for (_, balance) in self.internal.iter().filter(|((_, t), _)| *t == token) {
             owed.before += U512::from(balance.before);
@@ -294,28 +358,38 @@ pub struct Book {
     pub best_bid_tick: Option<i16>,
     /// The tick of the best ask, `i16::MAX` without asks, `None` if the state lacks it.
     pub best_ask_tick: Option<i16>,
-    /// Every word of its bid and ask bitmaps, keyed `(is_bid, word index)`, `None` if the state
-    /// lacks one.
-    pub bitmap: Option<BTreeMap<(bool, i16), U256>>,
-    /// The levels the step wrote, flipped the bitmap bit of, or moved a written order into or
-    /// out of, before and after it, keyed `(is_bid, tick)`, but for those the state lacks.
-    pub levels: BTreeMap<(bool, i16), Change<TickLevel>>,
+    /// The words of its bid and ask bitmaps the state holds, keyed `(is_bid, word index)`.
+    pub bitmap: BTreeMap<(bool, i16), U256>,
+    /// The links of the levels the step wrote, flipped the bitmap bit of, or moved a written order
+    /// into or out of, before and after it, keyed `(is_bid, tick)`, but for those the state lacks.
+    pub levels: BTreeMap<(bool, i16), Change<TickLevelLinks>>,
+    /// The total liquidity of those levels, but for those the state lacks, as from T12.
+    pub totals: BTreeMap<(bool, i16), Change<u128>>,
 }
 
 impl Book {
     /// Whether the bitmap marks the level at `tick` on the side `is_bid` names as having orders,
     /// `None` if it was not read.
     pub(super) fn marks(&self, is_bid: bool, tick: i16) -> Option<bool> {
-        let word = self.bitmap.as_ref()?.get(&(is_bid, tick >> 8));
-        Some(word.is_some_and(|word| word.bit((tick & 0xFF) as usize)))
+        let word = self.bitmap.get(&(is_bid, tick >> 8))?;
+        Some(word.bit((tick & 0xFF) as usize))
     }
 
     /// The best tick the bitmap marks on the side `is_bid` names, the highest bid or the lowest
-    /// ask, `Some(None)` if it marks none and `None` if it was not read.
+    /// ask, `Some(None)` if it marks none and `None` if a word of it was not read.
     pub(super) fn marked_best(&self, is_bid: bool) -> Option<Option<i16>> {
+        let words = (MIN_TICK >> 8..=MAX_TICK >> 8).len();
+        if self
+            .bitmap
+            .keys()
+            .filter(|(side, _)| *side == is_bid)
+            .count()
+            < words
+        {
+            return None;
+        }
         let marked = self
             .bitmap
-            .as_ref()?
             .iter()
             .filter(|((side, _), _)| *side == is_bid)
             .flat_map(|(&(_, word), &bits)| ticks(word, bits));
