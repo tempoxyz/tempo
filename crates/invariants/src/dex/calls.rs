@@ -48,9 +48,9 @@ pub enum Called {
     /// A `cancel`, or a `cancelStaleOrder` when `stale`.
     Cancel { id: u128, stale: bool },
     /// With the amount out it returned.
-    SwapIn(IStablecoinDEX::swapExactAmountInCall, Option<u128>),
+    SwapIn(swapExactAmountInCall, Option<u128>),
     /// With the amount in it returned.
-    SwapOut(IStablecoinDEX::swapExactAmountOutCall, Option<u128>),
+    SwapOut(swapExactAmountOutCall, Option<u128>),
 }
 
 impl fmt::Display for DexCall {
