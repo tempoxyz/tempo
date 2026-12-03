@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Verify every image a zone verifier PCR entry accepts against the image itself.
 # Usage: verify-zone-verifier-pcrs.sh [path/to/pcrs.json]
-# Requires docker, jq and GH_TOKEN with read access to tempoxyz/tempo. For each entry:
+# Requires docker, jq and GH_TOKEN with read access to tempoxyz/tempo. For each accepted image:
 # - the commit exists on tempoxyz/tempo main and is the image's OCI revision;
-# - the image's own nitro-cli measures its EIF with the entry's PCRs;
-# - the image's Nitro PCR labels match both the entry and the measured EIF.
+# - the image's own nitro-cli measures its EIF with its listed PCRs;
+# - the image's Nitro PCR labels match both its listed PCRs and the measured EIF.
 # Field formats are enforced by APPROVED_PCRS's test in crates/precompiles.
 set -euo pipefail
 

@@ -20,19 +20,6 @@ pub type Pcrs = [[u8; 48]; 3];
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PcrPolicy(Vec<Entry>);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Entry {
-    activation: Activation,
-    accept: Vec<Pcrs>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Activation {
-    Hardfork(TempoHardfork),
-    /// Block timestamp in seconds.
-    Timestamp(u64),
-}
-
 impl PcrPolicy {
     /// Parses the compiled-in `{"nitroV1": [...]}` list, whose entries activate at hardforks in
     /// increasing order.
@@ -138,13 +125,6 @@ impl PcrPolicy {
     }
 }
 
-fn strictly_increasing<T: Ord>(keys: &[T]) -> Result<(), PolicyError> {
-    match keys.windows(2).position(|pair| pair[0] >= pair[1]) {
-        Some(index) => Err(PolicyError::Order(index + 1)),
-        None => Ok(()),
-    }
-}
-
 /// Error returned when parsing a [`PcrPolicy`].
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
@@ -170,6 +150,18 @@ pub enum PolicyError {
     AtFork(TempoHardfork),
     #[error("hardfork {0} is scheduled after the first entry but has no entry")]
     MissingFork(TempoHardfork),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Entry {
+    activation: Activation,
+    accept: Vec<Pcrs>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Activation {
+    Hardfork(TempoHardfork),
+    Timestamp(u64),
 }
 
 #[derive(Deserialize)]
@@ -218,6 +210,13 @@ impl RawPcrs {
                 .filter(|pcr| *pcr != [0; 48])?;
         }
         Some(pcrs)
+    }
+}
+
+fn strictly_increasing<T: Ord>(keys: &[T]) -> Result<(), PolicyError> {
+    match keys.windows(2).position(|pair| pair[0] >= pair[1]) {
+        Some(index) => Err(PolicyError::Order(index + 1)),
+        None => Ok(()),
     }
 }
 
