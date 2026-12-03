@@ -33,8 +33,8 @@ pub const MAX_BLOCK_TRANSACTIONS: usize = 65_536;
 
 /// Maximum extra data size for Tempo blocks.
 ///
-/// A boundary block's DKG outcome carries the Falcon-512 key (897 bytes) of every signer of
-/// the next epoch. 256 KiB holds the outcome of a committee of about 250 validators.
+/// A boundary block's DKG outcome carries the SQIsign-I key (83 bytes) of every signer of
+/// the next epoch. 256 KiB holds the outcome of a committee of well over a thousand validators.
 pub const TEMPO_MAXIMUM_EXTRA_DATA_SIZE: usize = 256 * 1_024; // 256KiB
 
 /// Validates that an execution block body matches the commitments in its header.

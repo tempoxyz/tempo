@@ -294,7 +294,7 @@ pub(super) fn listen_end(state: ListenState, msg: Ack) -> Result<Transcript, Err
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::falcon;
+    use crate::sqisign;
     use commonware_codec::{DecodeExt, Encode};
     use commonware_cryptography::Verifier as _;
     use commonware_formatting::hex;
@@ -407,7 +407,7 @@ mod tests {
         let (_, transcript) = dial_end(d_state, syn_ack).unwrap();
         assert_eq!(
             hex(&transcript.summarize()),
-            "4274cce3087a171f4c1a6212af9957a5e91dc99d66e02613dcc71c7952f1eabc"
+            "ec011b954dbc58939c53a26408a30c42da565358e067ac40a849d9ce898be80d"
         );
     }
 
@@ -417,8 +417,8 @@ mod tests {
     /// `Ack`), and the dialer first sends its 32-byte Ed25519 identity in a 33-byte frame.
     #[test]
     fn wire_sizes() {
-        assert_eq!(Syn::SIZE, 1_954);
-        assert_eq!(SynAck::SIZE, 1_890);
+        assert_eq!(Syn::SIZE, 1_488);
+        assert_eq!(SynAck::SIZE, 1_424);
         assert_eq!(Ack::SIZE, 32);
 
         let peers = Peers::new();
@@ -515,7 +515,7 @@ mod tests {
         let (_, syn) = dial_start(&mut rng, peers.dialer_context());
         let wrong = hybrid::PublicKey::from_parts(
             peers.dialer.public_key().ed25519().clone(),
-            falcon::PrivateKey::random(&mut rng).public_key(),
+            sqisign::PrivateKey::random(&mut rng).public_key(),
         );
         let ctx = Context::new(NAMESPACE, 0, 0..1, peers.listener, wrong);
         assert!(matches!(

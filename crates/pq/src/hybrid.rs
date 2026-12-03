@@ -6,8 +6,8 @@
 //!
 //! ```text
 //! private    | Ed25519 seed (32) | Falcon-512 seed (32)  |   64 B
-//! public     | Ed25519 key (32)  | Falcon-512 key (897)  |  929 B
-//! signature  | Ed25519 sig (64)  | Falcon-512 sig (666)  |  730 B
+//! public     | Ed25519 key (32)  | SQIsign-I key (83)    |  115 B
+//! signature  | Ed25519 sig (64)  | SQIsign-I sig (200)   |  264 B
 //! ```
 //!
 //! # Rules
@@ -33,7 +33,7 @@
 //! [Signer]: commonware_cryptography::Signer
 //! [Verifier]: commonware_cryptography::Verifier
 
-use crate::falcon::{self, FnDsa512};
+use crate::sqisign::{self, SqiSign1};
 use bytes::{BufMut, Bytes, BytesMut};
 use commonware_codec::{Buf, Error as CodecError, FixedSize, Read, ReadExt as _, Write};
 use commonware_cryptography::{BatchEntry, BatchVerifier, Signer as _, Verifier as _, ed25519};
@@ -55,9 +55,9 @@ use zeroize::Zeroizing;
 /// Prefixed to the namespace before either half signs or verifies.
 pub(crate) const LABEL: &[u8] = b"TEMPO_HYBRID_ED25519_FALCON512_V1";
 
-const PRIVATE_KEY_LENGTH: usize = ed25519::PrivateKey::SIZE + falcon::PrivateKey::<FnDsa512>::SIZE;
-const PUBLIC_KEY_LENGTH: usize = ed25519::PublicKey::SIZE + falcon::PublicKey::<FnDsa512>::SIZE;
-const SIGNATURE_LENGTH: usize = ed25519::Signature::SIZE + falcon::Signature::<FnDsa512>::SIZE;
+const PRIVATE_KEY_LENGTH: usize = ed25519::PrivateKey::SIZE + sqisign::PrivateKey::<SqiSign1>::SIZE;
+const PUBLIC_KEY_LENGTH: usize = ed25519::PublicKey::SIZE + sqisign::PublicKey::<SqiSign1>::SIZE;
+const SIGNATURE_LENGTH: usize = ed25519::Signature::SIZE + sqisign::Signature::<SqiSign1>::SIZE;
 
 /// Hybrid private key: an Ed25519 private key and a Falcon-512 private key.
 ///
@@ -66,13 +66,13 @@ const SIGNATURE_LENGTH: usize = ed25519::Signature::SIZE + falcon::Signature::<F
 #[derive(Clone)]
 pub struct PrivateKey {
     ed25519: ed25519::PrivateKey,
-    falcon: falcon::PrivateKey<FnDsa512>,
+    falcon: sqisign::PrivateKey<SqiSign1>,
     public_key: PublicKey,
 }
 
 impl PrivateKey {
     /// Combines an Ed25519 private key and a Falcon-512 private key into a hybrid key.
-    pub fn from_parts(ed25519: ed25519::PrivateKey, falcon: falcon::PrivateKey<FnDsa512>) -> Self {
+    pub fn from_parts(ed25519: ed25519::PrivateKey, falcon: sqisign::PrivateKey<SqiSign1>) -> Self {
         let public_key = PublicKey::from_parts(ed25519.public_key(), falcon.public_key());
         Self {
             ed25519,
@@ -87,7 +87,7 @@ impl PrivateKey {
     }
 
     /// Returns the Falcon-512 half.
-    pub const fn falcon(&self) -> &falcon::PrivateKey<FnDsa512> {
+    pub const fn falcon(&self) -> &sqisign::PrivateKey<SqiSign1> {
         &self.falcon
     }
 
@@ -122,7 +122,7 @@ impl Random for PrivateKey {
     /// Draws the Ed25519 half first, then the Falcon-512 half.
     fn random(mut rng: impl CryptoRng) -> Self {
         let ed25519 = ed25519::PrivateKey::random(&mut rng);
-        let falcon = falcon::PrivateKey::random(&mut rng);
+        let falcon = sqisign::PrivateKey::random(&mut rng);
         Self::from_parts(ed25519, falcon)
     }
 }
@@ -139,7 +139,7 @@ impl Read for PrivateKey {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let ed25519 = ed25519::PrivateKey::read(buf)?;
-        let falcon = falcon::PrivateKey::read(buf)?;
+        let falcon = sqisign::PrivateKey::read(buf)?;
         Ok(Self::from_parts(ed25519, falcon))
     }
 }
@@ -188,12 +188,12 @@ struct PublicKeyInner {
     /// The Ed25519 encoding followed by the Falcon-512 encoding of the two halves below.
     raw: [u8; PUBLIC_KEY_LENGTH],
     ed25519: ed25519::PublicKey,
-    falcon: falcon::PublicKey<FnDsa512>,
+    falcon: sqisign::PublicKey<SqiSign1>,
 }
 
 impl PublicKey {
     /// Combines an Ed25519 public key and a Falcon-512 public key into a hybrid key.
-    pub fn from_parts(ed25519: ed25519::PublicKey, falcon: falcon::PublicKey<FnDsa512>) -> Self {
+    pub fn from_parts(ed25519: ed25519::PublicKey, falcon: sqisign::PublicKey<SqiSign1>) -> Self {
         let mut raw = [0u8; PUBLIC_KEY_LENGTH];
         let (ed25519_raw, falcon_raw) = raw.split_at_mut(ed25519::PublicKey::SIZE);
         ed25519_raw.copy_from_slice(&ed25519);
@@ -213,7 +213,7 @@ impl PublicKey {
     }
 
     /// Returns the Falcon-512 half.
-    pub fn falcon(&self) -> &falcon::PublicKey<FnDsa512> {
+    pub fn falcon(&self) -> &sqisign::PublicKey<SqiSign1> {
         &self.inner.falcon
     }
 }
@@ -308,7 +308,7 @@ impl Read for PublicKey {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let ed25519 = ed25519::PublicKey::read(buf)?;
-        let falcon = falcon::PublicKey::read(buf)?;
+        let falcon = sqisign::PublicKey::read(buf)?;
         Ok(Self::from_parts(ed25519, falcon))
     }
 }
@@ -381,7 +381,7 @@ pub struct Signature {
     /// The Ed25519 encoding followed by the Falcon-512 encoding of the two halves below.
     raw: Bytes,
     ed25519: ed25519::Signature,
-    falcon: falcon::Signature<FnDsa512>,
+    falcon: sqisign::Signature<SqiSign1>,
 }
 
 impl Signature {
@@ -389,7 +389,7 @@ impl Signature {
     ///
     /// The result verifies only if each half signed under the hybrid label, as [PrivateKey]
     /// does.
-    pub fn from_parts(ed25519: ed25519::Signature, falcon: falcon::Signature<FnDsa512>) -> Self {
+    pub fn from_parts(ed25519: ed25519::Signature, falcon: sqisign::Signature<SqiSign1>) -> Self {
         let mut raw = BytesMut::with_capacity(SIGNATURE_LENGTH);
         raw.put_slice(&ed25519);
         raw.put_slice(&falcon);
@@ -406,7 +406,7 @@ impl Signature {
     }
 
     /// Returns the Falcon-512 half.
-    pub const fn falcon(&self) -> &falcon::Signature<FnDsa512> {
+    pub const fn falcon(&self) -> &sqisign::Signature<SqiSign1> {
         &self.falcon
     }
 }
@@ -424,7 +424,7 @@ impl Read for Signature {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let ed25519 = ed25519::Signature::read(buf)?;
-        let falcon = falcon::Signature::read(buf)?;
+        let falcon = sqisign::Signature::read(buf)?;
         Ok(Self::from_parts(ed25519, falcon))
     }
 }
@@ -526,12 +526,12 @@ mod tests {
     #[test]
     fn sizes() {
         assert_eq!(PrivateKey::SIZE, 64);
-        assert_eq!(PublicKey::SIZE, 929);
-        assert_eq!(Signature::SIZE, 730);
+        assert_eq!(PublicKey::SIZE, 115);
+        assert_eq!(Signature::SIZE, 264);
         let key = private_key(1);
         assert_eq!(key.encode().len(), 64);
-        assert_eq!(key.public_key().encode().len(), 929);
-        assert_eq!(key.sign(NAMESPACE, MESSAGE).encode().len(), 730);
+        assert_eq!(key.public_key().encode().len(), 115);
+        assert_eq!(key.sign(NAMESPACE, MESSAGE).encode().len(), 264);
     }
 
     #[test]
@@ -623,23 +623,23 @@ mod tests {
 
     #[test]
     fn decode_public_key_rejects_invalid_falcon_half() {
-        // The header byte of a Falcon-512 signing key.
+        // A curve coefficient that is not reduced modulo p.
         let mut raw = private_key(1).public_key().to_vec();
-        raw[32] = 0x59;
+        raw[32..].fill(0xff);
         assert!(matches!(
             PublicKey::decode(raw.to_vec()),
-            Err(CodecError::Invalid("fn_dsa", "Invalid PublicKey"))
+            Err(CodecError::Invalid("sqisign", "Invalid PublicKey"))
         ));
     }
 
     #[test]
     fn decode_signature_rejects_invalid_falcon_half() {
-        // The Falcon-512 header byte without the signature tag.
+        // An auxiliary curve coefficient that is not reduced modulo p.
         let mut raw = private_key(1).sign(NAMESPACE, MESSAGE).to_vec();
-        raw[64] = 0x09;
+        raw[64..64 + 82].fill(0xff);
         assert!(matches!(
             Signature::decode(raw.to_vec()),
-            Err(CodecError::Invalid("fn_dsa", "Invalid Signature"))
+            Err(CodecError::Invalid("sqisign", "Invalid Signature"))
         ));
     }
 
@@ -743,11 +743,11 @@ mod tests {
         let digest = |bytes: &[u8]| hex(&Sha256::hash(&[bytes]));
         assert_eq!(
             digest(&key.public_key()),
-            "4061210fc3e7d7ad26705c76526d184f4ab76c5e475b22bfac9a99b74890ccbe"
+            "c360a42538ab67cb1235cc8b1f4425d9ec76e71cbfeb948f42c0187851b31ebc"
         );
         assert_eq!(
             digest(&sig),
-            "ffa1e5ac01eea7b3d2f01b2e3ee0810eaedfe4be8c51b4ac7914405c71ec62c0"
+            "4a40add28dbd4064de4de84458cd8b212b8d1c9a2579f7bd26ffd53c4e2a580c"
         );
     }
 

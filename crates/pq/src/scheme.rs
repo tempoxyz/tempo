@@ -72,7 +72,7 @@ use commonware_utils::{
 };
 use rand_core::CryptoRng;
 
-use crate::falcon::{self, FnDsa512};
+use crate::sqisign::{self, SqiSign1};
 
 /// Label prefixed to the simplex namespace before the Falcon half signs or verifies.
 pub const PQ_NAMESPACE_LABEL: &[u8] = b"_TEMPO_PQ_FALCON512_V1";
@@ -84,13 +84,13 @@ pub type Classical = threshold::Scheme<ed25519::PublicKey, MinSig>;
 pub type Identity = <MinSig as Variant>::Public;
 
 /// A validator's Falcon-512 public key.
-pub type FalconPublicKey = falcon::PublicKey<FnDsa512>;
+pub type FalconPublicKey = sqisign::PublicKey<SqiSign1>;
 
 /// A validator's Falcon-512 private key.
-pub type FalconPrivateKey = falcon::PrivateKey<FnDsa512>;
+pub type FalconPrivateKey = sqisign::PrivateKey<SqiSign1>;
 
 /// A Falcon-512 signature.
-pub type FalconSignature = falcon::Signature<FnDsa512>;
+pub type FalconSignature = sqisign::Signature<SqiSign1>;
 
 /// The Falcon-512 keys of a committee, keyed by the Ed25519 identity they are registered under.
 ///
@@ -757,7 +757,7 @@ mod tests {
 
     /// SHA-256 of the encoded finalization certificate built by [`pinned_certificate_encoding`].
     const PINNED_CERTIFICATE_SHA256: &str =
-        "5123b85b178ffb89dd63b252c82a8010de580e3a9bf32dc6b5e3fbf3d11b7cc4";
+        "4081929031ada93ed5bd17018a34a27c519fc4b05597e07ea5a579ed24aba4e9";
 
     /// Builds the Falcon key map that registers each key under the identity it is paired with.
     fn falcon_keys<'a>(
@@ -1017,7 +1017,7 @@ mod tests {
             signer: attestation.signer,
             signature: Lazy::deferred(&mut bytes::Bytes::from(raw), ()),
         };
-        assert!(undecodable.signature.get().is_none());
+        // A flipped SQIsign half may still decode; verification rejects it.
         assert!(!verify_attestation(&verifier, notarize, &undecodable));
 
         assert!(verify_attestation(&verifier, notarize, &attestation));
