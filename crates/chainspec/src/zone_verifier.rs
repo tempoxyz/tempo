@@ -31,8 +31,8 @@ pub static APPROVED_PCRS: LazyLock<Arc<PcrPolicy>> = LazyLock::new(|| {
 /// PCR0, PCR1 and PCR2 of one prover image.
 pub type Pcrs = [[u8; 48]; 3];
 
-/// Accepted Nitro prover measurements by hardfork, in fork order. Each entry replaces the
-/// accepted set of the one before it.
+/// Accepted Nitro prover measurements by hardfork, in fork order. Each entry replaces the image of
+/// the one before it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PcrPolicy(Vec<Entry>);
 
@@ -64,12 +64,12 @@ impl PcrPolicy {
     }
 
     /// Returns the measurements accepted with `hardfork` active, or `None` before the first entry.
-    pub fn at(&self, hardfork: TempoHardfork) -> Option<&[Pcrs]> {
+    pub fn at(&self, hardfork: TempoHardfork) -> Option<Pcrs> {
         self.0
             .iter()
             .rev()
             .find(|entry| hardfork >= entry.fork)
-            .map(|entry| entry.accept.as_slice())
+            .map(|entry| entry.pcrs)
     }
 
     fn from_raw(entries: Vec<RawEntry>) -> Result<Self, PolicyError> {
@@ -86,18 +86,14 @@ impl PcrPolicy {
             .into_iter()
             .enumerate()
             .map(|(index, entry)| {
-                if entry.nitro_v1.is_empty() {
-                    return Err(PolicyError::EmptyAccept(index));
-                }
-                let accept = entry
+                let pcrs = entry
                     .nitro_v1
-                    .iter()
-                    .map(|image| image.pcrs.parse())
-                    .collect::<Option<_>>()
+                    .pcrs
+                    .parse()
                     .ok_or(PolicyError::Pcrs(index))?;
                 Ok(Entry {
                     fork: entry.hardfork,
-                    accept,
+                    pcrs,
                 })
             })
             .collect::<Result<_, _>>()
@@ -112,8 +108,6 @@ pub enum PolicyError {
     Json(#[from] serde_json::Error),
     #[error("the policy must have at least one entry")]
     Empty,
-    #[error("entry {0} must accept at least one image")]
-    EmptyAccept(usize),
     #[error("entry {0} has PCRs that are not nonzero 48-byte hex")]
     Pcrs(usize),
     #[error("chain {0} uses the compiled-in zone verifier PCRs")]
@@ -127,14 +121,14 @@ pub enum PolicyError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     fork: TempoHardfork,
-    accept: Vec<Pcrs>,
+    pcrs: Pcrs,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawEntry {
     hardfork: TempoHardfork,
-    nitro_v1: Vec<Image>,
+    nitro_v1: Image,
 }
 
 /// A prover image. `commit` and `image` record its provenance for review and CI.
@@ -191,32 +185,28 @@ mod tests {
     fn entries_take_effect_in_order() {
         let policy = for_chain(
             json!([
-                {"hardfork": "T13", "nitroV1": [image("11")]},
-                {"hardfork": "T14", "nitroV1": [image("22"), image("33")]},
+                {"hardfork": "T13", "nitroV1": image("11")},
+                {"hardfork": "T14", "nitroV1": image("22")},
             ]),
             1,
         )
         .unwrap();
         let pcrs = |byte| [[byte; 48]; 3];
         assert_eq!(policy.at(TempoHardfork::T12), None);
-        assert_eq!(policy.at(TempoHardfork::T13), Some(&[pcrs(0x11)][..]));
-        assert_eq!(
-            policy.at(TempoHardfork::T14),
-            Some(&[pcrs(0x22), pcrs(0x33)][..])
-        );
+        assert_eq!(policy.at(TempoHardfork::T13), Some(pcrs(0x11)));
+        assert_eq!(policy.at(TempoHardfork::T14), Some(pcrs(0x22)));
     }
 
-    #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}]), MAINNET_CHAIN_ID => matches Err(PolicyError::BuiltInChain(MAINNET_CHAIN_ID)))]
-    #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}]), MODERATO_CHAIN_ID => matches Err(PolicyError::BuiltInChain(MODERATO_CHAIN_ID)))]
+    #[test_case(json!([{"hardfork": "T14", "nitroV1": image("11")}]), MAINNET_CHAIN_ID => matches Err(PolicyError::BuiltInChain(MAINNET_CHAIN_ID)))]
+    #[test_case(json!([{"hardfork": "T14", "nitroV1": image("11")}]), MODERATO_CHAIN_ID => matches Err(PolicyError::BuiltInChain(MODERATO_CHAIN_ID)))]
     #[test_case(json!([]), 1 => matches Err(PolicyError::Empty))]
-    #[test_case(json!([{"hardfork": "T14", "nitroV1": []}]), 1 => matches Err(PolicyError::EmptyAccept(0)))]
-    #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("00")]}]), 1 => matches Err(PolicyError::Pcrs(0)))]
-    #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("1")]}]), 1 => matches Err(PolicyError::Pcrs(0)))]
-    #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")], "extra": 1}]), 1 => matches Err(PolicyError::Json(_)))]
-    #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "T13", "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::Order(1)))]
-    #[test_case(json!([{"hardfork": "T13", "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::MissingFork(TempoHardfork::T14)))]
-    #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "T15", "nitroV1": [image("22")]}]), 1 => matches Ok(_))]
-    #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "T99", "nitroV1": [image("22")]}]), 1 => matches Err(PolicyError::Json(_)))]
+    #[test_case(json!([{"hardfork": "T14", "nitroV1": image("00")}]), 1 => matches Err(PolicyError::Pcrs(0)))]
+    #[test_case(json!([{"hardfork": "T14", "nitroV1": image("1")}]), 1 => matches Err(PolicyError::Pcrs(0)))]
+    #[test_case(json!([{"hardfork": "T14", "nitroV1": image("11"), "extra": 1}]), 1 => matches Err(PolicyError::Json(_)))]
+    #[test_case(json!([{"hardfork": "T14", "nitroV1": image("11")}, {"hardfork": "T13", "nitroV1": image("11")}]), 1 => matches Err(PolicyError::Order(1)))]
+    #[test_case(json!([{"hardfork": "T13", "nitroV1": image("11")}]), 1 => matches Err(PolicyError::MissingFork(TempoHardfork::T14)))]
+    #[test_case(json!([{"hardfork": "T14", "nitroV1": image("11")}, {"hardfork": "T15", "nitroV1": image("22")}]), 1 => matches Ok(_))]
+    #[test_case(json!([{"hardfork": "T14", "nitroV1": image("11")}, {"hardfork": "T99", "nitroV1": image("22")}]), 1 => matches Err(PolicyError::Json(_)))]
     fn validates_chain_policy(entries: Value, chain_id: u64) -> Result<PcrPolicy, PolicyError> {
         for_chain(entries, chain_id)
     }

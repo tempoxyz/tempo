@@ -27,9 +27,8 @@ pub struct ZoneVerifier {}
 impl ZoneVerifier {
     /// Verifies against the chain's PCRs.
     pub fn verify(&self, portal: Address, call: IZoneVerifier::verifyCall) -> Result<bool> {
-        let policy = self.storage.zone_verifier_pcrs();
-        let accepted = policy.at(self.storage.spec()).unwrap_or_default();
-        self.verify_with_policy(portal, call, AWS_NITRO_ROOT_DER, accepted)
+        let pcrs = self.storage.zone_verifier_pcrs().at(self.storage.spec());
+        self.verify_with_policy(portal, call, AWS_NITRO_ROOT_DER, pcrs)
     }
 
     fn verify_with_policy(
@@ -37,7 +36,7 @@ impl ZoneVerifier {
         portal: Address,
         call: IZoneVerifier::verifyCall,
         root_der: &[u8],
-        accepted: &[Pcrs],
+        approved_pcrs: Option<Pcrs>,
     ) -> Result<bool> {
         // The zone ID binds the portal domain only when the caller is its canonical portal.
         if portal != portal_address(call.zoneId) {
@@ -57,14 +56,15 @@ impl ZoneVerifier {
             return Ok(false);
         };
 
-        if !accepted.iter().any(|pcrs| {
-            pcrs.iter().enumerate().all(|(index, expected)| {
-                attestation
-                    .pcrs
-                    .iter()
-                    .find(|pcr| usize::from(pcr.index) == index)
-                    .is_some_and(|pcr| pcr.value.as_slice() == expected)
-            })
+        let Some(approved_pcrs) = approved_pcrs else {
+            return Ok(false);
+        };
+        if !approved_pcrs.iter().enumerate().all(|(index, expected)| {
+            attestation
+                .pcrs
+                .iter()
+                .find(|pcr| usize::from(pcr.index) == index)
+                .is_some_and(|pcr| pcr.value.as_slice() == expected)
         }) {
             return Ok(false);
         }
@@ -217,14 +217,14 @@ mod tests {
             let verifier = ZoneVerifier::new();
             assert!(
                 verifier
-                    .verify_with_policy(portal, call.clone(), &root, &[pcrs])
+                    .verify_with_policy(portal, call.clone(), &root, Some(pcrs))
                     .unwrap()
             );
 
             for caller in [Address::repeat_byte(0x77), portal_address(call.zoneId + 1)] {
                 assert!(
                     !verifier
-                        .verify_with_policy(caller, call.clone(), &root, &[pcrs])
+                        .verify_with_policy(caller, call.clone(), &root, Some(pcrs))
                         .unwrap()
                 );
             }
@@ -237,7 +237,7 @@ mod tests {
                         portal_address(other_zone.zoneId),
                         other_zone,
                         &root,
-                        &[pcrs],
+                        Some(pcrs),
                     )
                     .unwrap()
             );
@@ -246,7 +246,7 @@ mod tests {
             altered.anchorBlockNumber += 1;
             assert!(
                 !verifier
-                    .verify_with_policy(portal, altered, &root, &[pcrs])
+                    .verify_with_policy(portal, altered, &root, Some(pcrs))
                     .unwrap()
             );
             // Reusing the same proof must not let a quorum store a height different
@@ -260,14 +260,14 @@ mod tests {
                 altered.nextZoneHeight = height;
                 assert!(
                     !verifier
-                        .verify_with_policy(portal, altered, &root, &[pcrs])
+                        .verify_with_policy(portal, altered, &root, Some(pcrs))
                         .unwrap(),
                     "accepted a proof for a different Zone height: {height}"
                 );
             }
             assert!(
                 !verifier
-                    .verify_with_policy(portal, call, &root, &[])
+                    .verify_with_policy(portal, call, &root, None)
                     .unwrap()
             );
         });
@@ -306,7 +306,7 @@ mod tests {
             let mut candidate = call.clone();
             candidate.proof = proof.into();
             ZoneVerifier::new()
-                .verify_with_policy(portal, candidate, &root, &[pcrs])
+                .verify_with_policy(portal, candidate, &root, Some(pcrs))
                 .unwrap()
         })
     }
@@ -323,7 +323,7 @@ mod tests {
             let verifier = ZoneVerifier::new();
             assert!(
                 verifier
-                    .verify_with_policy(portal, call.clone(), &root, &[pcrs])
+                    .verify_with_policy(portal, call.clone(), &root, Some(pcrs))
                     .unwrap()
             );
             assert!(
@@ -332,7 +332,7 @@ mod tests {
                         portal,
                         call.clone(),
                         &root,
-                        APPROVED_PCRS.at(TempoHardfork::T12).unwrap_or_default()
+                        APPROVED_PCRS.at(TempoHardfork::T12)
                     )
                     .unwrap()
             );

@@ -55,7 +55,7 @@ fn default_max_age_seconds() -> u64 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteProverConfig {
     address: String,
-    policies: Vec<Policy>,
+    policy: Policy,
 }
 
 impl RemoteProverConfig {
@@ -67,41 +67,36 @@ impl RemoteProverConfig {
     pub fn from_policy_json(address: String, bytes: &[u8]) -> io::Result<Self> {
         require(bytes.len() <= MAX_POLICY_BYTES, "invalid policy size")?;
         let policy = serde_json::from_slice(bytes).map_err(io::Error::other)?;
-        Self::new(address, vec![policy])
+        Self::new(address, policy)
     }
 
-    /// Accepts any one of the `accepted` images, matching its PCR0-2 together.
-    pub fn from_pcrs(address: String, accepted: &[[[u8; SHA384_SIZE]; 3]]) -> io::Result<Self> {
-        let policies = accepted
-            .iter()
-            .map(|image| Policy {
-                pcrs: (0..)
-                    .zip(image)
-                    .map(|(index, pcr)| (index, vec![FixedBytes::from(*pcr)]))
-                    .collect(),
-                max_age_seconds: DEFAULT_MAX_AGE_SECS,
-            })
-            .collect();
-        Self::new(address, policies)
+    /// Use the exact PCR0/1/2 tuple approved by the Tempo verifier.
+    pub fn from_pcrs(address: String, pcrs: [[u8; SHA384_SIZE]; 3]) -> io::Result<Self> {
+        let policy = Policy {
+            pcrs: pcrs
+                .into_iter()
+                .enumerate()
+                .map(|(index, pcr)| (index as u8, vec![FixedBytes::from(pcr)]))
+                .collect(),
+            max_age_seconds: DEFAULT_MAX_AGE_SECS,
+        };
+        Self::new(address, policy)
     }
 
-    fn new(address: String, policies: Vec<Policy>) -> io::Result<Self> {
+    fn new(address: String, policy: Policy) -> io::Result<Self> {
         require(!address.trim().is_empty(), "invalid prover address")?;
-        require(!policies.is_empty(), "no accepted prover images")?;
-        for policy in &policies {
+        require(
+            policy.max_age_seconds > 0 && (0..=2).all(|i| policy.pcrs.contains_key(&i)),
+            "policy must include PCR0-2 and positive freshness",
+        )?;
+        for (index, values) in &policy.pcrs {
+            require(*index < 32 && !values.is_empty(), "invalid PCR allowlist")?;
             require(
-                policy.max_age_seconds > 0 && (0..=2).all(|i| policy.pcrs.contains_key(&i)),
-                "policy must include PCR0-2 and positive freshness",
+                values.iter().all(|value| !value.is_zero()),
+                "PCR must be a nonzero SHA-384 measurement",
             )?;
-            for (index, values) in &policy.pcrs {
-                require(*index < 32 && !values.is_empty(), "invalid PCR allowlist")?;
-                require(
-                    values.iter().all(|value| !value.is_zero()),
-                    "PCR must be a nonzero SHA-384 measurement",
-                )?;
-            }
         }
-        Ok(Self { address, policies })
+        Ok(Self { address, policy })
     }
 
     pub fn address(&self) -> &str {
@@ -112,7 +107,7 @@ impl RemoteProverConfig {
     pub async fn connect(&self) -> io::Result<ClientTlsStream<TcpStream>> {
         timeout(HANDSHAKE_TIMEOUT, async {
             let stream = TcpStream::connect(&self.address).await?;
-            connect_stream(stream, &self.policies, AWS_NITRO_ROOT_DER).await
+            connect_stream(stream, &self.policy, AWS_NITRO_ROOT_DER).await
         })
         .await?
     }
@@ -191,7 +186,7 @@ impl AttestedServer {
 
 async fn connect_stream<T: AsyncRead + AsyncWrite + Unpin>(
     mut stream: T,
-    policies: &[Policy],
+    policy: &Policy,
     root: &[u8],
 ) -> io::Result<ClientTlsStream<T>> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -209,7 +204,7 @@ async fn connect_stream<T: AsyncRead + AsyncWrite + Unpin>(
         &evidence,
         &cert,
         &nonce,
-        policies,
+        policy,
         root,
         UnixTime::now().as_secs(),
     )?;
@@ -244,7 +239,7 @@ fn verify_evidence(
     evidence: &[u8],
     certificate: &[u8],
     nonce: &[u8],
-    policies: &[Policy],
+    policy: &Policy,
     root: &[u8],
     now: u64,
 ) -> io::Result<()> {
@@ -257,20 +252,19 @@ fn verify_evidence(
     )?;
     let now_ms = now.saturating_mul(1000);
     require(
-        doc.timestamp <= now_ms.saturating_add(MAX_FUTURE_SKEW_SECS * 1000),
-        "attestation is in the future",
+        doc.timestamp <= now_ms.saturating_add(MAX_FUTURE_SKEW_SECS * 1000)
+            && now_ms.saturating_sub(doc.timestamp) <= policy.max_age_seconds.saturating_mul(1000),
+        "attestation is stale or in the future",
     )?;
-    require(
-        policies.iter().any(|policy| {
-            now_ms.saturating_sub(doc.timestamp) <= policy.max_age_seconds.saturating_mul(1000)
-                && policy.pcrs.iter().all(|(index, allowed)| {
-                    doc.pcrs.iter().any(|pcr| {
-                        pcr.index == *index && allowed.iter().any(|a| a.as_slice() == pcr.value)
-                    })
-                })
-        }),
-        "attestation is stale or matches no accepted PCRs",
-    )
+    for (index, allowed) in &policy.pcrs {
+        require(
+            doc.pcrs.iter().any(|pcr| {
+                pcr.index == *index && allowed.iter().any(|a| a.as_slice() == pcr.value)
+            }),
+            "attestation PCR mismatch",
+        )?;
+    }
+    Ok(())
 }
 
 fn require(condition: bool, message: &'static str) -> io::Result<()> {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Verify every image a zone verifier PCR entry accepts against the image itself.
+# Verify each zone verifier PCR entry against its prover image.
 # Usage: verify-zone-verifier-pcrs.sh [path/to/pcrs.json]
-# Requires docker, jq and GH_TOKEN with read access to tempoxyz/tempo. For each accepted image:
+# Requires docker, jq and GH_TOKEN with read access to tempoxyz/tempo. For each entry:
 # - the image is a pinned prover digest and the commit a full tempoxyz/tempo commit URL;
 # - the commit exists on tempoxyz/tempo main and is the image's OCI revision;
 # - the image's own nitro-cli measures its EIF with its listed PCRs;
@@ -12,8 +12,8 @@ set -euo pipefail
 pcrs=${1:-crates/chainspec/src/zone_verifier/pcrs.json}
 eif_path=/opt/tempo-zone-prover/tempo-zone-prover.eif
 
-count=$(jq -er '[.[].nitroV1[]] | length' "$pcrs")
-echo "Verifying $count accepted images from $pcrs"
+count=$(jq -er 'length' "$pcrs")
+echo "Verifying $count entries from $pcrs"
 failed=0
 
 while read -r -u 3 entry; do
@@ -59,6 +59,6 @@ while read -r -u 3 entry; do
   [[ "$label_pcrs" == "$measured" ]] || fail "image PCR labels $label_pcrs differ from EIF measurements $measured"
 
   echo "::endgroup::"
-done 3< <(jq -c '.[] | .hardfork as $fork | .nitroV1[] | {fork: $fork} + .' "$pcrs")
+done 3< <(jq -c '.[] | {fork: .hardfork} + .nitroV1' "$pcrs")
 
 exit "$failed"
