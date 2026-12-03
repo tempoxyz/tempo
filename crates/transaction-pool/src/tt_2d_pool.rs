@@ -199,6 +199,8 @@ struct LaneMeta {
     is_2d: bool,
     /// Whether this lane ID is currently allocated.
     alive: bool,
+    /// Whether this 2D lane's NonceManager storage slot is currently in `slot_to_nonce_entry`.
+    slot_indexed: bool,
 }
 
 impl LaneMeta {
@@ -209,6 +211,7 @@ impl LaneMeta {
             pending_end: 0,
             is_2d: false,
             alive: false,
+            slot_indexed: false,
         }
     }
 
@@ -263,6 +266,8 @@ impl RegularMeta {
 struct ExpiringMeta {
     fee: TxFeeInfo,
     submission_id: u64,
+    /// Whether this expiring transaction's storage slot is currently in `slot_to_nonce_entry`.
+    slot_indexed: bool,
 }
 
 impl ExpiringMeta {
@@ -273,6 +278,7 @@ impl ExpiringMeta {
                 max_priority_fee: 0,
             },
             submission_id: DEAD_SUBMISSION_ID,
+            slot_indexed: false,
         }
     }
 
@@ -432,9 +438,19 @@ impl EvictEntry {
 /// demote-then-promote cycle is harmless. A heap whose length exceeds twice its live count plus
 /// 256 is cleared and marked dirty, which bounds it; a dirty heap takes no pushes and is rebuilt
 /// from its slab when eviction next needs it.
+/// Minimum live entries before a rebuild uses a bounded Top-K eviction buffer instead of a full
+/// heap. Keeps base-fee changes followed by small eviction batches O(N) scan with L1-resident heap.
+const EVICT_TOPK_MIN_LIVE: usize = 512;
+/// Buffer size for Top-K eviction selection (127 entries in the min-heap + 1 cutoff threshold).
+const EVICT_TOPK_SIZE: usize = 128;
+
 #[derive(Debug, Default)]
 struct EvictMinHeap {
     data: Vec<EvictEntry>,
+    /// When `Some(c)`, `data` holds all live entries strictly worse than `c` (while every
+    /// excluded live entry is `>= c`). Once `data` drains empty, the caller upgrades to a full
+    /// rebuild.
+    cutoff: Option<EvictEntry>,
 }
 
 impl EvictMinHeap {
@@ -451,6 +467,7 @@ impl EvictMinHeap {
     #[inline]
     fn clear(&mut self) {
         self.data.clear();
+        self.cutoff = None;
     }
 
     #[inline]
@@ -465,9 +482,76 @@ impl EvictMinHeap {
 
     #[inline]
     fn push(&mut self, entry: EvictEntry) {
+        if let Some(cutoff) = self.cutoff
+            && !entry.is_worse_than(&cutoff)
+        {
+            return;
+        }
         let pos = self.data.len();
         self.data.push(entry);
         self.sift_up(pos);
+    }
+
+    /// Sifts down in a binary max-heap (ordered by `!is_worse_than`, so index 0 holds the least-bad
+    /// entry in the buffer). Used during O(N) Top-K selection.
+    #[inline]
+    fn sift_down_max(buf: &mut [EvictEntry], mut pos: usize) {
+        let len = buf.len();
+        let item = buf[pos];
+        loop {
+            let left = (pos << 1) + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            // Pick the child that is LESS bad (i.e. NOT worse than the other).
+            let best = if right < len && buf[left].is_worse_than(&buf[right]) {
+                right
+            } else {
+                left
+            };
+            // If item is already >= best (i.e. !item.is_worse_than(&best)), done.
+            if !item.is_worse_than(&buf[best]) {
+                break;
+            }
+            buf[pos] = buf[best];
+            pos = best;
+        }
+        buf[pos] = item;
+    }
+
+    /// Feeds one candidate into a Top-K selection buffer of target size `EVICT_TOPK_SIZE`.
+    #[inline]
+    fn topk_feed(buf: &mut Vec<EvictEntry>, entry: EvictEntry) {
+        if buf.len() < EVICT_TOPK_SIZE {
+            buf.push(entry);
+            if buf.len() == EVICT_TOPK_SIZE {
+                let mut i = (EVICT_TOPK_SIZE >> 1) - 1;
+                loop {
+                    Self::sift_down_max(buf, i);
+                    if i == 0 {
+                        break;
+                    }
+                    i -= 1;
+                }
+            }
+        } else if entry.is_worse_than(&buf[0]) {
+            buf[0] = entry;
+            Self::sift_down_max(buf, 0);
+        }
+    }
+
+    /// Finalizes a Top-K selection buffer into a min-heap with its exact cutoff.
+    fn finish_topk(&mut self) {
+        if self.data.len() == EVICT_TOPK_SIZE {
+            // `data[0]` is the least-bad of the K worst entries. Removing it leaves K-1 entries
+            // strictly worse than `cutoff`, while every excluded entry is >= `cutoff`.
+            let cutoff = self.data.swap_remove(0);
+            self.cutoff = Some(cutoff);
+        } else {
+            self.cutoff = None;
+        }
+        self.heapify();
     }
 
     #[inline]
@@ -909,6 +993,9 @@ pub struct AA2dPool {
     free_lane_ids: Vec<u32>,
     /// Number of currently allocated lanes.
     active_lane_count: usize,
+    /// Monotonically incremented whenever a lane id is freed; lets live best iterators prove an
+    /// active lane id still maps to the same `AASequenceId` without scanning all lanes.
+    freed_lane_epoch: u64,
     /// Lane id of each 2D lane (`nonce_key != 0`) by `(sender, nonce_key)`. Protocol lanes are
     /// found through `lanes_by_sender`.
     lane_by_seq: HashMap<AASequenceId, u32>,
@@ -971,6 +1058,14 @@ pub struct AA2dPool {
     /// so every path that frees a lane or an expiring slot removes its entry first. A stale entry
     /// would apply a later nonce change to whichever lane reuses the id.
     slot_to_nonce_entry: U256Map<NonceSlotEntry>,
+    /// 2D lane ids allocated since the last `on_state_updates` sync that may not yet be in
+    /// `slot_to_nonce_entry`.
+    unindexed_lanes: Vec<u32>,
+    /// Expiring slot ids allocated since the last `on_state_updates` sync that may not yet be in
+    /// `slot_to_nonce_entry`.
+    unindexed_expiring: Vec<u32>,
+    /// Set when an unindexed queue exceeded its compaction bound; cleared after a slab scan.
+    slots_need_full_scan: bool,
     /// Settings for this sub-pool.
     config: AA2dPoolConfig,
     /// Metrics for tracking pool statistics.
@@ -1008,6 +1103,7 @@ impl AA2dPool {
             lane_meta: Vec::new(),
             free_lane_ids: Vec::new(),
             active_lane_count: 0,
+            freed_lane_epoch: 0,
             lane_by_seq: HashMap::default(),
             lanes_by_sender: AddressMap::default(),
             indep_heads: Vec::new(),
@@ -1028,6 +1124,9 @@ impl AA2dPool {
             state_update_lane_changes: Vec::new(),
             state_update_included_expiring_slots: Vec::new(),
             slot_to_nonce_entry: U256Map::default(),
+            unindexed_lanes: Vec::new(),
+            unindexed_expiring: Vec::new(),
+            slots_need_full_scan: false,
             config,
             metrics: AA2dPoolMetrics::default(),
             base_fee: 0,
@@ -1052,6 +1151,7 @@ impl AA2dPool {
     fn notify_new_pending_parts(
         &self,
         submission_id: u64,
+        hint_lane_id: u32,
         transaction: &Arc<ValidPoolTransaction<TempoPooledTransaction>>,
     ) {
         if let Some(notifier) = self.notifier.get()
@@ -1059,6 +1159,8 @@ impl AA2dPool {
         {
             notifier.send(AA2dStoredTransaction {
                 submission_id,
+                hint_lane_id,
+                freed_lane_epoch: self.freed_lane_epoch,
                 transaction: Arc::clone(transaction),
             });
         }
@@ -1166,6 +1268,7 @@ impl AA2dPool {
                 pending_end: 0,
                 is_2d,
                 alive: true,
+                slot_indexed: false,
             };
             id
         } else {
@@ -1179,6 +1282,7 @@ impl AA2dPool {
                 pending_end: 0,
                 is_2d,
                 alive: true,
+                slot_indexed: false,
             });
             id
         };
@@ -1220,6 +1324,7 @@ impl AA2dPool {
         self.lane_meta[lane_id as usize] = LaneMeta::dead();
         self.free_lane_ids.push(lane_id);
         self.active_lane_count -= 1;
+        self.freed_lane_epoch = self.freed_lane_epoch.wrapping_add(1);
 
         let idx = lane_id as usize;
         if let Some(pages_arc) = self.lane_pages.as_mut() {
@@ -1370,17 +1475,24 @@ impl AA2dPool {
             .push(EvictEntry::new(prio, submission_id, exp_slot));
     }
 
-    /// Rebuilds the pending heap from `regular_meta` at the current base fee in O(slab length),
-    /// shrinking its allocation if it far exceeds the pending count.
-    fn rebuild_pending_heap(&mut self) {
+    /// Rebuilds the pending heap from `regular_meta` at the current base fee in O(slab length).
+    /// When `allow_topk` is true and the subpool is large, builds a bounded Top-K heap instead of
+    /// heapifying the entire slab.
+    fn rebuild_pending_heap(&mut self, allow_topk: bool) {
         let base_fee = self.base_fee;
         let reg_pending = self.pending_count - self.expiring_by_hash.len();
         self.pending_heap.clear();
+        let use_topk = allow_topk && reg_pending > EVICT_TOPK_MIN_LIVE;
+        let target_cap = if use_topk {
+            EVICT_TOPK_SIZE
+        } else {
+            reg_pending
+        };
         if self.pending_heap.capacity() > reg_pending.saturating_mul(4).saturating_add(4096) {
             self.pending_heap
                 .shrink_to(reg_pending.saturating_mul(2).saturating_add(256));
         }
-        self.pending_heap.data.reserve(reg_pending);
+        self.pending_heap.data.reserve(target_cap);
         for (slot_idx, meta) in self.regular_meta.iter().enumerate() {
             if !meta.alive || !meta.is_pending {
                 continue;
@@ -1396,24 +1508,37 @@ impl AA2dPool {
                     .map(|p| &lane.txs[p].transaction.transaction);
                 tx.and_then(|t| meta.fee.priority_u64_exact(t, base_fee))
             };
-            self.pending_heap
-                .data
-                .push(EvictEntry::new(prio, meta.submission_id, slot_idx as u32));
+            let entry = EvictEntry::new(prio, meta.submission_id, slot_idx as u32);
+            if use_topk {
+                EvictMinHeap::topk_feed(&mut self.pending_heap.data, entry);
+            } else {
+                self.pending_heap.data.push(entry);
+            }
         }
-        self.pending_heap.heapify();
+        if use_topk {
+            self.pending_heap.finish_topk();
+        } else {
+            self.pending_heap.heapify();
+        }
         self.pending_heap_dirty = false;
     }
 
     /// Rebuilds the queued heap; see [`Self::rebuild_pending_heap`].
-    fn rebuild_queued_heap(&mut self) {
+    fn rebuild_queued_heap(&mut self, allow_topk: bool) {
         let base_fee = self.base_fee;
         let queued_live = self.queued_count;
         self.queued_heap.clear();
+        let use_topk = allow_topk && queued_live > EVICT_TOPK_MIN_LIVE;
+        let target_cap = if use_topk {
+            EVICT_TOPK_SIZE
+        } else {
+            queued_live
+        };
         if self.queued_heap.capacity() > queued_live.saturating_mul(4).saturating_add(4096) {
             self.queued_heap
                 .shrink_to(queued_live.saturating_mul(2).saturating_add(256));
         }
-        self.queued_heap.data.reserve(queued_live);
+        self.queued_heap.data.reserve(target_cap);
         for (slot_idx, meta) in self.regular_meta.iter().enumerate() {
             if !meta.alive || meta.is_pending {
                 continue;
@@ -1429,24 +1554,33 @@ impl AA2dPool {
                     .map(|p| &lane.txs[p].transaction.transaction);
                 tx.and_then(|t| meta.fee.priority_u64_exact(t, base_fee))
             };
-            self.queued_heap
-                .data
-                .push(EvictEntry::new(prio, meta.submission_id, slot_idx as u32));
+            let entry = EvictEntry::new(prio, meta.submission_id, slot_idx as u32);
+            if use_topk {
+                EvictMinHeap::topk_feed(&mut self.queued_heap.data, entry);
+            } else {
+                self.queued_heap.data.push(entry);
+            }
         }
-        self.queued_heap.heapify();
+        if use_topk {
+            self.queued_heap.finish_topk();
+        } else {
+            self.queued_heap.heapify();
+        }
         self.queued_heap_dirty = false;
     }
 
     /// Rebuilds the expiring heap from `expiring_meta`; see [`Self::rebuild_pending_heap`].
-    fn rebuild_expiring_heap(&mut self) {
+    fn rebuild_expiring_heap(&mut self, allow_topk: bool) {
         let base_fee = self.base_fee;
         let exp_live = self.expiring_by_hash.len();
         self.expiring_heap.clear();
+        let use_topk = allow_topk && exp_live > EVICT_TOPK_MIN_LIVE;
+        let target_cap = if use_topk { EVICT_TOPK_SIZE } else { exp_live };
         if self.expiring_heap.capacity() > exp_live.saturating_mul(4).saturating_add(4096) {
             self.expiring_heap
                 .shrink_to(exp_live.saturating_mul(2).saturating_add(256));
         }
-        self.expiring_heap.data.reserve(exp_live);
+        self.expiring_heap.data.reserve(target_cap);
         for (exp_slot, meta) in self.expiring_meta.iter().enumerate() {
             if !meta.is_alive() {
                 continue;
@@ -1457,13 +1591,18 @@ impl AA2dPool {
                 let tx = self.expiring_tx_ref(exp_slot as u32);
                 meta.fee.priority_u64_exact(&tx.transaction, base_fee)
             };
-            self.expiring_heap.data.push(EvictEntry::new(
-                prio,
-                meta.submission_id,
-                exp_slot as u32,
-            ));
+            let entry = EvictEntry::new(prio, meta.submission_id, exp_slot as u32);
+            if use_topk {
+                EvictMinHeap::topk_feed(&mut self.expiring_heap.data, entry);
+            } else {
+                self.expiring_heap.data.push(entry);
+            }
         }
-        self.expiring_heap.heapify();
+        if use_topk {
+            self.expiring_heap.finish_topk();
+        } else {
+            self.expiring_heap.heapify();
+        }
         self.expiring_heap_dirty = false;
     }
 
@@ -1882,6 +2021,8 @@ impl AA2dPool {
                     if has_receivers {
                         promoted_notifications.push(AA2dStoredTransaction {
                             submission_id: entry.submission_id,
+                            hint_lane_id: lane_id,
+                            freed_lane_epoch: 0,
                             transaction: Arc::clone(&entry.transaction),
                         });
                     }
@@ -1929,9 +2070,11 @@ impl AA2dPool {
 
             // Notify active BestAA2dTransactions iterators about new pending transactions.
             if has_receivers {
-                self.notify_new_pending_parts(submission_id, &transaction);
-                for notif in promoted_notifications {
-                    if let Some(notifier) = self.notifier.get() {
+                self.notify_new_pending_parts(submission_id, lane_id, &transaction);
+                if let Some(notifier) = self.notifier.get() {
+                    let epoch = self.freed_lane_epoch;
+                    for mut notif in promoted_notifications {
+                        notif.freed_lane_epoch = epoch;
                         notifier.send(notif);
                     }
                 }
@@ -2034,14 +2177,22 @@ impl AA2dPool {
         let tx_size = transaction.transaction.size();
 
         let exp_slot = if let Some(slot) = self.free_expiring_slots.pop() {
-            self.expiring_meta[slot as usize] = ExpiringMeta { fee, submission_id };
+            self.expiring_meta[slot as usize] = ExpiringMeta {
+                fee,
+                submission_id,
+                slot_indexed: false,
+            };
             slot
         } else {
             let slot = u32::try_from(self.expiring_meta.len())
                 .ok()
                 .filter(|&slot| slot & EXPIRING_SLOT_TAG == 0)
                 .expect("expiring slot id stays below EXPIRING_SLOT_TAG");
-            self.expiring_meta.push(ExpiringMeta { fee, submission_id });
+            self.expiring_meta.push(ExpiringMeta {
+                fee,
+                submission_id,
+                slot_indexed: false,
+            });
             slot
         };
 
@@ -2062,16 +2213,7 @@ impl AA2dPool {
             .entry(transaction.sender())
             .or_default()
             .push(exp_slot);
-        if let Some(slot) = transaction.transaction.expiring_nonce_slot() {
-            let previous = self
-                .slot_to_nonce_entry
-                .insert(slot, NonceSlotEntry::ExpiringNonce(exp_slot));
-            debug_assert!(
-                previous
-                    .is_none_or(|previous| matches!(previous, NonceSlotEntry::ExpiringNonce(_))),
-                "expiring nonce slot is also tracked as a 2D nonce lane slot"
-            );
-        }
+        self.queue_unindexed_expiring(exp_slot);
         self.by_hash.insert(
             tx_hash,
             HashEntry {
@@ -2089,7 +2231,7 @@ impl AA2dPool {
         self.update_metrics();
 
         // Notify active BestAA2dTransactions iterators about the new pending transaction
-        self.notify_new_pending_parts(submission_id, &transaction);
+        self.notify_new_pending_parts(submission_id, NONE_U32, &transaction);
 
         // Expiring nonce transactions are always immediately pending
         Ok(AddedTransaction::Pending(AddedPendingTransaction {
@@ -2427,11 +2569,13 @@ impl AA2dPool {
             unpayable_lanes,
             unpayable_expiring_count,
             invalid_lanes: Vec::new(),
+            live_touched_lanes: Vec::new(),
             invalid_seqs: HashSet::default(),
             last_yielded_regular: None,
             popped_log: Vec::new(),
             live_overrides: None,
             live_receiver,
+            snap_freed_lane_epoch: self.freed_lane_epoch,
             last_priority: None,
             remaining_hint: self.by_hash.len(),
             base_fee,
@@ -2543,7 +2687,9 @@ impl AA2dPool {
             .remove(&removed.transaction.transaction);
 
         if lane_now_empty {
-            if let Some(slot) = removed.transaction.transaction.nonce_key_slot() {
+            if self.lane_meta[lane_id as usize].slot_indexed
+                && let Some(slot) = removed.transaction.transaction.nonce_key_slot()
+            {
                 self.remove_nonce_slot_entry(slot, NonceSlotEntry::Lane(lane_id));
             }
             self.free_empty_lane(lane_id, seq_id);
@@ -2762,10 +2908,11 @@ impl AA2dPool {
                 (drained, lane.seq_id, lane.txs.is_empty())
             };
 
+            let remove_slot = lane_now_empty && self.lane_meta[lane_id as usize].slot_indexed;
             let mut last_nonce_slot = None;
             for tx in drained {
                 self.by_hash.remove(tx.transaction.hash());
-                if lane_now_empty && last_nonce_slot.is_none() {
+                if remove_slot && last_nonce_slot.is_none() {
                     last_nonce_slot = tx.transaction.transaction.nonce_key_slot();
                 }
                 self.free_regular_slot(tx.slot_idx);
@@ -2827,16 +2974,19 @@ impl AA2dPool {
                     }
                 };
                 self.remove_indep_head(lane_id);
-                let is_2d = self.lane_meta[lane_id as usize].is_2d;
+                let lm = self.lane_meta[lane_id as usize];
+                let is_2d = lm.is_2d;
+                let slot_indexed = lm.slot_indexed;
                 self.lane_meta[lane_id as usize] = LaneMeta::dead();
                 self.free_lane_ids.push(lane_id);
                 self.active_lane_count -= 1;
+                self.freed_lane_epoch = self.freed_lane_epoch.wrapping_add(1);
                 if is_2d {
                     self.lane_by_seq.remove(&seq_id);
                 }
                 let mut nonce_slot = None;
                 for tx in txs {
-                    if is_2d && nonce_slot.is_none() {
+                    if slot_indexed && nonce_slot.is_none() {
                         nonce_slot = tx.transaction.transaction.nonce_key_slot();
                     }
                     self.free_regular_slot(tx.slot_idx);
@@ -2919,10 +3069,13 @@ impl AA2dPool {
                     }
                 };
                 self.remove_indep_head(lane_id);
-                let is_2d = self.lane_meta[lane_id as usize].is_2d;
+                let lm = self.lane_meta[lane_id as usize];
+                let is_2d = lm.is_2d;
+                let slot_indexed = lm.slot_indexed;
                 self.lane_meta[lane_id as usize] = LaneMeta::dead();
                 self.free_lane_ids.push(lane_id);
                 self.active_lane_count -= 1;
+                self.freed_lane_epoch = self.freed_lane_epoch.wrapping_add(1);
                 if is_2d {
                     self.lane_by_seq.remove(&seq_id);
                 }
@@ -2940,7 +3093,7 @@ impl AA2dPool {
                 }
                 let mut nonce_slot = None;
                 for tx in txs {
-                    if is_2d && nonce_slot.is_none() {
+                    if slot_indexed && nonce_slot.is_none() {
                         nonce_slot = tx.transaction.transaction.nonce_key_slot();
                     }
                     self.free_regular_slot(tx.slot_idx);
@@ -3132,12 +3285,17 @@ impl AA2dPool {
     #[inline]
     fn peek_valid_pending(&mut self) -> Option<EvictEntry> {
         loop {
-            let top = self.pending_heap.peek()?;
-            let meta = self.regular_meta[top.slot_idx as usize];
-            if meta.alive && meta.is_pending && meta.submission_id == !top.inv_sub_id {
-                return Some(top);
+            if let Some(top) = self.pending_heap.peek() {
+                let meta = self.regular_meta[top.slot_idx as usize];
+                if meta.alive && meta.is_pending && meta.submission_id == !top.inv_sub_id {
+                    return Some(top);
+                }
+                self.pending_heap.pop();
+            } else if self.pending_heap.cutoff.is_some() {
+                self.rebuild_pending_heap(false);
+            } else {
+                return None;
             }
-            self.pending_heap.pop();
         }
     }
 
@@ -3145,12 +3303,17 @@ impl AA2dPool {
     #[inline]
     fn peek_valid_expiring(&mut self) -> Option<EvictEntry> {
         loop {
-            let top = self.expiring_heap.peek()?;
-            let meta = self.expiring_meta[top.slot_idx as usize];
-            if meta.is_alive() && meta.submission_id == !top.inv_sub_id {
-                return Some(top);
+            if let Some(top) = self.expiring_heap.peek() {
+                let meta = self.expiring_meta[top.slot_idx as usize];
+                if meta.is_alive() && meta.submission_id == !top.inv_sub_id {
+                    return Some(top);
+                }
+                self.expiring_heap.pop();
+            } else if self.expiring_heap.cutoff.is_some() {
+                self.rebuild_expiring_heap(false);
+            } else {
+                return None;
             }
-            self.expiring_heap.pop();
         }
     }
 
@@ -3158,10 +3321,15 @@ impl AA2dPool {
     #[inline]
     fn pop_valid_queued(&mut self) -> Option<EvictEntry> {
         loop {
-            let top = self.queued_heap.pop()?;
-            let meta = self.regular_meta[top.slot_idx as usize];
-            if meta.alive && !meta.is_pending && meta.submission_id == !top.inv_sub_id {
-                return Some(top);
+            if let Some(top) = self.queued_heap.pop() {
+                let meta = self.regular_meta[top.slot_idx as usize];
+                if meta.alive && !meta.is_pending && meta.submission_id == !top.inv_sub_id {
+                    return Some(top);
+                }
+            } else if self.queued_heap.cutoff.is_some() {
+                self.rebuild_queued_heap(false);
+            } else {
+                return None;
             }
         }
     }
@@ -3177,10 +3345,10 @@ impl AA2dPool {
     ) {
         if evict_pending {
             if self.pending_heap_dirty && self.pending_count > self.expiring_by_hash.len() {
-                self.rebuild_pending_heap();
+                self.rebuild_pending_heap(true);
             }
             if self.expiring_heap_dirty && !self.expiring_by_hash.is_empty() {
-                self.rebuild_expiring_heap();
+                self.rebuild_expiring_heap(true);
             }
 
             // For pending eviction, consider both regular 2D txs and expiring nonce txs
@@ -3228,7 +3396,7 @@ impl AA2dPool {
             }
         } else {
             if self.queued_heap_dirty {
-                self.rebuild_queued_heap();
+                self.rebuild_queued_heap(true);
             }
 
             while self
@@ -3349,6 +3517,7 @@ impl AA2dPool {
             return None;
         }
         let idx = exp_slot as usize;
+        let was_slot_indexed = self.expiring_meta[idx].slot_indexed;
         let pages = Arc::make_mut(self.expiring_pages.as_mut()?);
         let page = Arc::make_mut(&mut pages[idx >> EXPIRING_PAGE_SHIFT]);
         let tx = page.txs[idx & EXPIRING_PAGE_MASK].take()?;
@@ -3357,7 +3526,7 @@ impl AA2dPool {
 
         let expiring_hash = tx.transaction.precomputed_expiring_nonce_hash();
         self.expiring_by_hash.remove(&expiring_hash);
-        if let Some(slot) = tx.transaction.expiring_nonce_slot() {
+        if was_slot_indexed && let Some(slot) = tx.transaction.expiring_nonce_slot() {
             self.remove_nonce_slot_entry(slot, NonceSlotEntry::ExpiringNonce(exp_slot));
         }
         self.txs_by_authority.remove(&tx.transaction);
@@ -3406,28 +3575,139 @@ impl AA2dPool {
             .map(|e| Arc::clone(&e.transaction))
     }
 
-    /// Caches the 2D nonce key slot of `transaction`'s sender and nonce key for lane `lane_id`.
-    fn record_2d_slot(&mut self, lane_id: u32, transaction: &TempoPooledTransaction) {
-        let Some(slot) = transaction.nonce_key_slot() else {
+    /// Queues a new 2D lane for lazy insertion into `slot_to_nonce_entry` on the next state update.
+    #[inline]
+    fn record_2d_slot(&mut self, lane_id: u32, _transaction: &TempoPooledTransaction) {
+        self.metrics.inc_nonce_key_count(1);
+        if self.slots_need_full_scan {
             return;
-        };
-
-        trace!(
-            target: "txpool::2d",
-            address = ?transaction.sender(),
-            nonce_key = ?transaction.nonce_key().unwrap_or_default(),
-            "recording 2d nonce slot"
-        );
-
-        match self
-            .slot_to_nonce_entry
-            .insert(slot, NonceSlotEntry::Lane(lane_id))
+        }
+        if self.unindexed_lanes.len() > self.active_lane_count.saturating_mul(2).saturating_add(256)
         {
-            Some(previous) => debug_assert!(
-                matches!(previous, NonceSlotEntry::Lane(_)),
-                "2D nonce lane slot is also tracked as an expiring nonce slot"
-            ),
-            None => self.metrics.inc_nonce_key_count(1),
+            self.unindexed_lanes.clear();
+            self.unindexed_lanes.shrink_to(256);
+            self.slots_need_full_scan = true;
+            return;
+        }
+        self.unindexed_lanes.push(lane_id);
+    }
+
+    /// Queues a new expiring slot for lazy insertion into `slot_to_nonce_entry` on the next state
+    /// update.
+    #[inline]
+    fn queue_unindexed_expiring(&mut self, exp_slot: u32) {
+        if self.slots_need_full_scan {
+            return;
+        }
+        let exp_live = self.expiring_by_hash.len();
+        if self.unindexed_expiring.len() > exp_live.saturating_mul(2).saturating_add(256) {
+            self.unindexed_expiring.clear();
+            self.unindexed_expiring.shrink_to(256);
+            self.slots_need_full_scan = true;
+            return;
+        }
+        self.unindexed_expiring.push(exp_slot);
+    }
+
+    /// Flushes all live unindexed 2D lanes and expiring slots into `slot_to_nonce_entry`.
+    fn sync_nonce_slot_index(&mut self) {
+        if self.slots_need_full_scan {
+            self.unindexed_lanes.clear();
+            self.unindexed_expiring.clear();
+            for lane_id in 0..self.lane_meta.len() {
+                let lm = self.lane_meta[lane_id];
+                if !lm.alive || !lm.is_2d || lm.slot_indexed {
+                    continue;
+                }
+                let lid = lane_id as u32;
+                if let Some(slot) = self.lane_ref(lid).txs[0]
+                    .transaction
+                    .transaction
+                    .nonce_key_slot()
+                {
+                    let previous = self
+                        .slot_to_nonce_entry
+                        .insert(slot, NonceSlotEntry::Lane(lid));
+                    debug_assert!(
+                        previous.is_none_or(|p| matches!(p, NonceSlotEntry::Lane(_))),
+                        "2D nonce lane slot is also tracked as an expiring nonce slot"
+                    );
+                    self.lane_meta[lane_id].slot_indexed = true;
+                }
+            }
+            for exp_slot in 0..self.expiring_meta.len() {
+                let meta = self.expiring_meta[exp_slot];
+                if !meta.is_alive() || meta.slot_indexed {
+                    continue;
+                }
+                let slot_u32 = exp_slot as u32;
+                if let Some(slot) = self
+                    .expiring_tx_ref(slot_u32)
+                    .transaction
+                    .expiring_nonce_slot()
+                {
+                    let previous = self
+                        .slot_to_nonce_entry
+                        .insert(slot, NonceSlotEntry::ExpiringNonce(slot_u32));
+                    debug_assert!(
+                        previous.is_none_or(|p| matches!(p, NonceSlotEntry::ExpiringNonce(_))),
+                        "expiring nonce slot is also tracked as a 2D nonce lane slot"
+                    );
+                    self.expiring_meta[exp_slot].slot_indexed = true;
+                }
+            }
+            self.slots_need_full_scan = false;
+            return;
+        }
+
+        if !self.unindexed_lanes.is_empty() {
+            let mut lanes = std::mem::take(&mut self.unindexed_lanes);
+            for lid in lanes.drain(..) {
+                let lm = self.lane_meta[lid as usize];
+                if !lm.alive || !lm.is_2d || lm.slot_indexed {
+                    continue;
+                }
+                if let Some(slot) = self.lane_ref(lid).txs[0]
+                    .transaction
+                    .transaction
+                    .nonce_key_slot()
+                {
+                    let previous = self
+                        .slot_to_nonce_entry
+                        .insert(slot, NonceSlotEntry::Lane(lid));
+                    debug_assert!(
+                        previous.is_none_or(|p| matches!(p, NonceSlotEntry::Lane(_))),
+                        "2D nonce lane slot is also tracked as an expiring nonce slot"
+                    );
+                    self.lane_meta[lid as usize].slot_indexed = true;
+                }
+            }
+            self.unindexed_lanes = lanes;
+        }
+
+        if !self.unindexed_expiring.is_empty() {
+            let mut exps = std::mem::take(&mut self.unindexed_expiring);
+            for exp_slot in exps.drain(..) {
+                let meta = self.expiring_meta[exp_slot as usize];
+                if !meta.is_alive() || meta.slot_indexed {
+                    continue;
+                }
+                if let Some(slot) = self
+                    .expiring_tx_ref(exp_slot)
+                    .transaction
+                    .expiring_nonce_slot()
+                {
+                    let previous = self
+                        .slot_to_nonce_entry
+                        .insert(slot, NonceSlotEntry::ExpiringNonce(exp_slot));
+                    debug_assert!(
+                        previous.is_none_or(|p| matches!(p, NonceSlotEntry::ExpiringNonce(_))),
+                        "expiring nonce slot is also tracked as a 2D nonce lane slot"
+                    );
+                    self.expiring_meta[exp_slot as usize].slot_indexed = true;
+                }
+            }
+            self.unindexed_expiring = exps;
         }
     }
 
@@ -3476,22 +3756,25 @@ impl AA2dPool {
 
         // Process known nonce slot changes. A slot tracks either a 2D nonce lane or an expiring
         // nonce transaction, so one lookup per changed slot is enough.
-        if !self.slot_to_nonce_entry.is_empty()
-            && let Some(nonce_state) = state.get(&NONCE_PRECOMPILE_ADDRESS)
+        if let Some(nonce_state) = state.get(&NONCE_PRECOMPILE_ADDRESS)
+            && !nonce_state.storage.is_empty()
         {
-            for (slot, value) in &nonce_state.storage {
-                match self.slot_to_nonce_entry.get(slot) {
-                    Some(&NonceSlotEntry::Lane(lane_id)) => {
-                        lane_changes.push((lane_id, value.present_value.saturating_to()));
+            self.sync_nonce_slot_index();
+            if !self.slot_to_nonce_entry.is_empty() {
+                for (slot, value) in &nonce_state.storage {
+                    match self.slot_to_nonce_entry.get(slot) {
+                        Some(&NonceSlotEntry::Lane(lane_id)) => {
+                            lane_changes.push((lane_id, value.present_value.saturating_to()));
+                        }
+                        // Detect included expiring nonce transactions via their
+                        // `expiring_nonce_seen` slot being set to a non-zero value.
+                        Some(&NonceSlotEntry::ExpiringNonce(exp_slot))
+                            if !value.present_value.is_zero() =>
+                        {
+                            included_expiring_slots.push(exp_slot);
+                        }
+                        _ => {}
                     }
-                    // Detect included expiring nonce transactions via their
-                    // `expiring_nonce_seen` slot being set to a non-zero value.
-                    Some(&NonceSlotEntry::ExpiringNonce(exp_slot))
-                        if !value.present_value.is_zero() =>
-                    {
-                        included_expiring_slots.push(exp_slot);
-                    }
-                    _ => {}
                 }
             }
         }
@@ -3605,8 +3888,8 @@ impl AA2dPool {
     /// building the heap first if it is dirty.
     #[cfg(test)]
     fn test_expiring_eviction_hashes(&mut self) -> Vec<alloy_primitives::B256> {
-        if self.expiring_heap_dirty {
-            self.rebuild_expiring_heap();
+        if self.expiring_heap_dirty || self.expiring_heap.cutoff.is_some() {
+            self.rebuild_expiring_heap(false);
         }
         let mut seen: HashSet<u32> = HashSet::default();
         self.expiring_heap
@@ -3628,11 +3911,11 @@ impl AA2dPool {
     /// for, building each heap first if it is dirty.
     #[cfg(test)]
     fn test_regular_eviction_lens(&mut self) -> (usize, usize) {
-        if self.pending_heap_dirty {
-            self.rebuild_pending_heap();
+        if self.pending_heap_dirty || self.pending_heap.cutoff.is_some() {
+            self.rebuild_pending_heap(false);
         }
-        if self.queued_heap_dirty {
-            self.rebuild_queued_heap();
+        if self.queued_heap_dirty || self.queued_heap.cutoff.is_some() {
+            self.rebuild_queued_heap(false);
         }
         let valid = |heap: &EvictMinHeap, pending: bool| {
             heap.data
@@ -3684,6 +3967,7 @@ impl AA2dPool {
             assert_eq!(self.find_lane_id(&lane.seq_id), Some(lid));
             assert_eq!(lm.is_2d, !lane.seq_id.nonce_key.is_zero());
             if lm.is_2d
+                && lm.slot_indexed
                 && let Some(slot) = lane.txs[0].transaction.transaction.nonce_key_slot()
             {
                 assert_eq!(
@@ -3795,7 +4079,9 @@ impl AA2dPool {
                 .get(tx.hash())
                 .expect("expiring tx missing from by_hash");
             assert_eq!(hash_entry.tagged_slot, slot | EXPIRING_SLOT_TAG);
-            if let Some(nonce_slot) = tx.transaction.expiring_nonce_slot() {
+            if meta.slot_indexed
+                && let Some(nonce_slot) = tx.transaction.expiring_nonce_slot()
+            {
                 assert_eq!(
                     self.slot_to_nonce_entry.get(&nonce_slot),
                     Some(&NonceSlotEntry::ExpiringNonce(slot)),
@@ -3862,6 +4148,9 @@ impl AA2dPool {
                 if !(m.alive && m.is_pending == pending && m.submission_id == !e.inv_sub_id) {
                     continue;
                 }
+                if let Some(cutoff) = heap.cutoff {
+                    assert!(e.is_worse_than(&cutoff), "{name} holds entry >= cutoff");
+                }
                 let lane = self.lane_ref(m.lane_id);
                 let pos = lane
                     .txs
@@ -3870,7 +4159,39 @@ impl AA2dPool {
                 assert_current_priority(name, e, &lane.txs[pos].transaction.transaction);
                 valid.insert(e.slot_idx);
             }
-            assert_eq!(valid.len(), live, "{name} misses live transactions");
+            let expected_live = if let Some(cutoff) = heap.cutoff {
+                self.regular_meta
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, m)| {
+                        if !(m.alive && m.is_pending == pending) {
+                            return false;
+                        }
+                        let prio = if !m.fee.is_wide() {
+                            m.fee.priority_u64_fast(self.base_fee)
+                        } else {
+                            let lane = self.lane_ref(m.lane_id);
+                            lane.txs
+                                .binary_search_by_key(&m.nonce, |t| t.nonce)
+                                .ok()
+                                .and_then(|p| {
+                                    m.fee.priority_u64_exact(
+                                        &lane.txs[p].transaction.transaction,
+                                        self.base_fee,
+                                    )
+                                })
+                        };
+                        EvictEntry::new(prio, m.submission_id, *idx as u32).is_worse_than(&cutoff)
+                    })
+                    .count()
+            } else {
+                live
+            };
+            assert_eq!(
+                valid.len(),
+                expected_live,
+                "{name} misses live transactions"
+            );
         }
         if !self.expiring_heap_dirty {
             assert_heap_order("expiring_heap", &self.expiring_heap);
@@ -3880,6 +4201,12 @@ impl AA2dPool {
                 if !(m.is_alive() && m.submission_id == !e.inv_sub_id) {
                     continue;
                 }
+                if let Some(cutoff) = self.expiring_heap.cutoff {
+                    assert!(
+                        e.is_worse_than(&cutoff),
+                        "expiring_heap holds entry >= cutoff"
+                    );
+                }
                 assert_current_priority(
                     "expiring_heap",
                     e,
@@ -3887,9 +4214,31 @@ impl AA2dPool {
                 );
                 valid.insert(e.slot_idx);
             }
+            let expected_live = if let Some(cutoff) = self.expiring_heap.cutoff {
+                self.expiring_meta
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, m)| {
+                        if !m.is_alive() {
+                            return false;
+                        }
+                        let prio = if !m.fee.is_wide() {
+                            m.fee.priority_u64_fast(self.base_fee)
+                        } else {
+                            m.fee.priority_u64_exact(
+                                &self.expiring_tx_ref(*idx as u32).transaction,
+                                self.base_fee,
+                            )
+                        };
+                        EvictEntry::new(prio, m.submission_id, *idx as u32).is_worse_than(&cutoff)
+                    })
+                    .count()
+            } else {
+                self.expiring_by_hash.len()
+            };
             assert_eq!(
                 valid.len(),
-                self.expiring_by_hash.len(),
+                expected_live,
                 "expiring_heap misses live transactions"
             );
         }
@@ -3903,8 +4252,8 @@ impl AA2dPool {
                     assert!(
                         self.lane_meta
                             .get(lane_id as usize)
-                            .is_some_and(|lm| lm.alive && lm.is_2d),
-                        "nonce slot {slot} tracks lane {lane_id}, which is not a live 2D lane"
+                            .is_some_and(|lm| lm.alive && lm.is_2d && lm.slot_indexed),
+                        "nonce slot {slot} tracks lane {lane_id}, which is not a live indexed 2D lane"
                     );
                     assert_eq!(
                         self.lane_ref(lane_id).txs[0]
@@ -3919,8 +4268,8 @@ impl AA2dPool {
                     assert!(
                         self.expiring_meta
                             .get(exp_slot as usize)
-                            .is_some_and(|m| m.is_alive()),
-                        "nonce slot {slot} tracks dead expiring slot {exp_slot}"
+                            .is_some_and(|m| m.is_alive() && m.slot_indexed),
+                        "nonce slot {slot} tracks dead or unindexed expiring slot {exp_slot}"
                     );
                     assert_eq!(
                         self.expiring_tx_ref(exp_slot)
@@ -4020,6 +4369,8 @@ impl Default for AA2dPoolConfig {
 #[derive(Debug, Clone)]
 struct AA2dStoredTransaction {
     submission_id: u64,
+    hint_lane_id: u32,
+    freed_lane_epoch: u64,
     transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
 }
 
@@ -4040,15 +4391,16 @@ struct LiveRegularTx {
 /// bounded by the snapshot size plus the live transactions received.
 #[derive(Debug)]
 struct LiveOverrides {
-    /// Lane id of each snapshot lane by sequence id, built once from the snapshot's lane pages.
-    seq_to_lane: HashMap<AASequenceId, u32>,
+    /// Lane id of each snapshot lane by sequence id, built lazily only if a lane was freed since
+    /// the snapshot and a live transaction's `hint_lane_id` missed.
+    seq_to_lane: Option<HashMap<AASequenceId, u32>>,
     /// Snapshot `(lane_id, tx_pos)` entries already popped or superseded by a live transaction.
     popped_snapshot: HashSet<(u32, u32)>,
     /// Live regular transactions, superseding snapshot entries with the same id.
     by_id: HashMap<AA2dTransactionId, LiveRegularTx>,
-    /// Heap payload table for `BEST_TAG_LIVE_REGULAR`: the id and submission id an entry was
-    /// pushed for. An entry whose submission id no longer matches `by_id` is stale.
-    live_regular_entries: Vec<(AA2dTransactionId, u64)>,
+    /// Heap payload table for `BEST_TAG_LIVE_REGULAR`: `(id, submission_id, snap_lane_id)`
+    /// where `snap_lane_id` is `NONE_U32` if the sequence wasn't in the snapshot.
+    live_regular_entries: Vec<(AA2dTransactionId, u64, u32)>,
     /// Heap payload table for `BEST_TAG_LIVE_EXPIRING`; `None` once yielded.
     live_expiring_txs: Vec<Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>>>,
     /// Live regular txs that could not pay `base_fee`, invalidated once the heap runs empty.
@@ -4079,20 +4431,25 @@ pub(crate) struct BestAA2dTransactions {
     unpayable_expiring_count: usize,
     /// Bitset of invalidated snapshot lane ids, allocated by the first invalidation.
     invalid_lanes: Vec<u64>,
+    /// Bitset of snapshot lane ids that have been touched by a live update; untouched lanes stay
+    /// on the fast `replace_top` path without touching `popped_snapshot` or `live.by_id`.
+    live_touched_lanes: Vec<u64>,
     /// Sequences of yielded transactions marked invalid whose snapshot lane id wasn't at hand,
     /// such as live-only ones.
     invalid_seqs: HashSet<AASequenceId>,
-    /// `(hash, lane_id)` of the regular transaction yielded last, so `mark_invalid` on it finds
-    /// its lane in O(1).
-    last_yielded_regular: Option<(TxHash, u32)>,
-    /// Snapshot `(lane_id, tx_pos)` popped on the fast path while the live feed is open, moved
-    /// into `LiveOverrides::popped_snapshot` when the overlay is created.
+    /// `(Arc::as_ptr(&tx) as usize, lane_id)` of the regular transaction yielded last, so
+    /// `mark_invalid` finds its lane in O(1) without dereferencing `tx.hash()` on every `next()`.
+    last_yielded_regular: Option<(usize, u32)>,
+    /// Snapshot `(lane_id, tx_pos)` popped on the fast path while the live feed is open, drained
+    /// into `LiveOverrides::popped_snapshot` when a live regular transaction arrives.
     popped_log: Vec<(u32, u32)>,
     /// Overlay for live transactions, created by the first one.
     live_overrides: Option<Box<LiveOverrides>>,
     /// Live feed of new pending transactions arriving after this iterator was created; `None`
     /// after [`BestTransactions::no_updates`].
     live_receiver: Option<LiveReceiver>,
+    /// `AA2dPool::freed_lane_epoch` when this snapshot was created.
+    snap_freed_lane_epoch: u64,
     /// Priority of the most recently yielded transaction, used to maintain ordering invariant.
     last_priority: Option<Priority<u64>>,
     /// Upper bound for `size_hint()`.
@@ -4140,25 +4497,31 @@ impl BestAA2dTransactions {
         self.invalid_lanes[word] |= 1u64 << (lane_id & 63);
     }
 
-    /// Returns the live overlay, creating it first: indexes the snapshot's lanes by sequence id
-    /// and takes over `popped_log`.
+    #[inline(always)]
+    fn is_lane_live_touched(&self, lane_id: u32) -> bool {
+        if self.live_touched_lanes.is_empty() {
+            return false;
+        }
+        let word = (lane_id as usize) >> 6;
+        word < self.live_touched_lanes.len()
+            && ((self.live_touched_lanes[word] >> (lane_id & 63)) & 1) != 0
+    }
+
+    #[inline]
+    fn set_lane_live_touched(&mut self, lane_id: u32) {
+        let word = (lane_id as usize) >> 6;
+        if word >= self.live_touched_lanes.len() {
+            self.live_touched_lanes.resize(word + 1, 0);
+        }
+        self.live_touched_lanes[word] |= 1u64 << (lane_id & 63);
+    }
+
+    /// Returns the live overlay, allocating it without scanning snapshot lanes.
     fn ensure_live_overrides(&mut self) -> &mut LiveOverrides {
         if self.live_overrides.is_none() {
-            let mut seq_to_lane = HashMap::default();
-            if let Some(pages) = &self.lane_pages {
-                for (p_idx, page) in pages.iter().enumerate() {
-                    let base = p_idx << LANE_PAGE_SHIFT;
-                    for (slot, lane_opt) in page.lanes.iter().enumerate() {
-                        if let Some(lane) = lane_opt {
-                            seq_to_lane.insert(lane.seq_id, (base + slot) as u32);
-                        }
-                    }
-                }
-            }
-            let popped_snapshot: HashSet<(u32, u32)> = self.popped_log.drain(..).collect();
             self.live_overrides = Some(Box::new(LiveOverrides {
-                seq_to_lane,
-                popped_snapshot,
+                seq_to_lane: None,
+                popped_snapshot: HashSet::default(),
                 by_id: HashMap::default(),
                 live_regular_entries: Vec::new(),
                 live_expiring_txs: Vec::new(),
@@ -4169,16 +4532,57 @@ impl BestAA2dTransactions {
         self.live_overrides.as_deref_mut().unwrap()
     }
 
-    /// Returns the snapshot `(lane_id, tx_pos)` of `id`, if the snapshot holds it.
-    fn find_snapshot_pos(
-        &self,
-        seq_to_lane: &HashMap<AASequenceId, u32>,
-        id: &AA2dTransactionId,
-    ) -> Option<(u32, u32)> {
-        let &lane_id = seq_to_lane.get(&id.seq_id)?;
-        let lane = self.get_lane(lane_id);
-        let pos = lane.txs.binary_search_by_key(&id.nonce, |t| t.nonce).ok()?;
-        Some((lane_id, pos as u32))
+    /// Flushes any fast-path popped snapshot entries into `LiveOverrides::popped_snapshot`.
+    #[inline]
+    fn flush_popped_log(&mut self) {
+        if !self.popped_log.is_empty()
+            && let Some(live) = self.live_overrides.as_deref_mut()
+        {
+            live.popped_snapshot.extend(self.popped_log.drain(..));
+        }
+    }
+
+    /// Resolves `seq_id` to its snapshot lane id in O(1) using `hint_lane_id` and
+    /// `freed_lane_epoch`, falling back to a lazy full `seq_to_lane` scan only if a lane was
+    /// freed since snapshot creation and the hint missed.
+    fn resolve_snapshot_lane(
+        &mut self,
+        seq_id: &AASequenceId,
+        hint_lane_id: u32,
+        tx_epoch: u64,
+    ) -> Option<u32> {
+        let Some(pages) = &self.lane_pages else {
+            return None;
+        };
+        if hint_lane_id != NONE_U32 {
+            let idx = hint_lane_id as usize;
+            let page_idx = idx >> LANE_PAGE_SHIFT;
+            if let Some(page) = pages.get(page_idx)
+                && let Some(lane) = &page.lanes[idx & LANE_PAGE_MASK]
+                && &lane.seq_id == seq_id
+            {
+                return Some(hint_lane_id);
+            }
+        }
+        // If no lane was freed between snapshot creation and this broadcast, any sequence present
+        // in the snapshot still owns its original lane id, so a hint miss proves absence.
+        if tx_epoch == self.snap_freed_lane_epoch {
+            return None;
+        }
+        let live = self.live_overrides.as_deref_mut().unwrap();
+        let map = live.seq_to_lane.get_or_insert_with(|| {
+            let mut m = HashMap::default();
+            for (p_idx, page) in pages.iter().enumerate() {
+                let base = p_idx << LANE_PAGE_SHIFT;
+                for (slot, lane_opt) in page.lanes.iter().enumerate() {
+                    if let Some(lane) = lane_opt {
+                        m.insert(lane.seq_id, (base + slot) as u32);
+                    }
+                }
+            }
+            m
+        });
+        map.get(seq_id).copied()
     }
 
     /// Drains up to `MAX_NEW_TRANSACTIONS_PER_BATCH` new pending transactions from the live feed
@@ -4204,6 +4608,7 @@ impl BestAA2dTransactions {
             .unwrap()
             .drain_batch(&mut batch, MAX_NEW_TRANSACTIONS_PER_BATCH);
 
+        let mut flushed_log = false;
         for stored in batch.drain(..) {
             let fee = TxFeeInfo::from_tx(&stored.transaction.transaction);
             let priority = fee.priority_exact(&stored.transaction.transaction, self.base_fee);
@@ -4222,14 +4627,28 @@ impl BestAA2dTransactions {
                 continue;
             }
 
+            if !flushed_log {
+                self.flush_popped_log();
+                flushed_log = true;
+            }
+
             // A live update may replace a transaction that was already in the snapshot. Marking
             // the snapshot entry popped and overwriting `by_id` means the same id can never be
             // yielded twice.
             let id = stored.transaction.transaction.lane_transaction_id();
+            let snap_lane_id = self.resolve_snapshot_lane(
+                &id.seq_id,
+                stored.hint_lane_id,
+                stored.freed_lane_epoch,
+            );
+            if let Some(lid) = snap_lane_id {
+                self.set_lane_live_touched(lid);
+            }
+
             let (was_present_unpopped, has_ancestor) = {
                 let live = self.live_overrides.as_deref_mut().unwrap();
                 let in_live = live.by_id.contains_key(&id);
-                let snap_pos = if let Some(&lane_id) = live.seq_to_lane.get(&id.seq_id) {
+                let snap_pos = snap_lane_id.and_then(|lane_id| {
                     let idx = lane_id as usize;
                     let lane = self.lane_pages.as_ref().unwrap()[idx >> LANE_PAGE_SHIFT].lanes
                         [idx & LANE_PAGE_MASK]
@@ -4239,9 +4658,7 @@ impl BestAA2dTransactions {
                         .binary_search_by_key(&id.nonce, |t| t.nonce)
                         .ok()
                         .map(|p| (lane_id, p as u32))
-                } else {
-                    None
-                };
+                });
                 let in_snap_unpopped = if let Some(sp) = snap_pos {
                     live.popped_snapshot.insert(sp)
                 } else {
@@ -4261,7 +4678,7 @@ impl BestAA2dTransactions {
                     let prev_id = AA2dTransactionId::new(id.seq_id, id.nonce - 1);
                     if live.by_id.contains_key(&prev_id) {
                         true
-                    } else if let Some(&lane_id) = live.seq_to_lane.get(&prev_id.seq_id) {
+                    } else if let Some(lane_id) = snap_lane_id {
                         let idx = lane_id as usize;
                         let lane = self.lane_pages.as_ref().unwrap()[idx >> LANE_PAGE_SHIFT].lanes
                             [idx & LANE_PAGE_MASK]
@@ -4288,7 +4705,11 @@ impl BestAA2dTransactions {
                 match priority {
                     Priority::Value(p) => {
                         let idx = live.live_regular_entries.len() as u32;
-                        live.live_regular_entries.push((id, stored.submission_id));
+                        live.live_regular_entries.push((
+                            id,
+                            stored.submission_id,
+                            snap_lane_id.unwrap_or(NONE_U32),
+                        ));
                         self.heap
                             .push(BestHeapEntry::live_regular(p, stored.submission_id, idx));
                     }
@@ -4307,6 +4728,7 @@ impl BestAA2dTransactions {
     /// Called when the heap runs empty: drops the candidates that couldn't pay `base_fee` and
     /// invalidates their lanes, so nothing after them is yielded.
     fn drain_unpayable_on_empty(&mut self) {
+        self.flush_popped_log();
         if self.unpayable_expiring_count > 0 {
             self.remaining_hint = self
                 .remaining_hint
@@ -4343,153 +4765,13 @@ impl BestAA2dTransactions {
         }
     }
 
-    /// `next` once the live overlay exists.
-    fn next_with_live(&mut self) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        if let Some(rx) = &self.live_receiver
-            && rx.has_pending()
-        {
-            self.add_new_transactions();
-        }
-        self.next_with_live_after_drain()
-    }
-
-    /// Pops the best valid candidate through the live overlay, skipping popped, superseded and
-    /// invalidated entries and draining the live feed between skips.
-    fn next_with_live_after_drain(
-        &mut self,
-    ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let mut first_iter = true;
-        loop {
-            if !first_iter
-                && let Some(rx) = &self.live_receiver
-                && rx.has_pending()
-            {
-                self.add_new_transactions();
-            }
-            first_iter = false;
-            let Some(entry) = self.heap.pop() else {
-                self.drain_unpayable_on_empty();
-                return None;
-            };
-
-            match entry.tag() {
-                BEST_TAG_SNAPSHOT_EXPIRING => {
-                    let tx = Arc::clone(self.get_expiring_tx(entry.slot_idx()));
-                    self.remaining_hint = self.remaining_hint.saturating_sub(1);
-                    if self.live_receiver.is_some() {
-                        self.last_priority = Some(Priority::Value(entry.priority));
-                    }
-                    self.last_yielded_regular = None;
-                    return Some(tx);
-                }
-                BEST_TAG_LIVE_EXPIRING => {
-                    let Some(tx) = self
-                        .live_overrides
-                        .as_deref_mut()
-                        .unwrap()
-                        .live_expiring_txs[entry.slot_idx() as usize]
-                        .take()
-                    else {
-                        continue;
-                    };
-                    self.remaining_hint = self.remaining_hint.saturating_sub(1);
-                    if self.live_receiver.is_some() {
-                        self.last_priority = Some(Priority::Value(entry.priority));
-                    }
-                    self.last_yielded_regular = None;
-                    return Some(tx);
-                }
-                BEST_TAG_SNAPSHOT_REGULAR => {
-                    let lane_id = entry.lane_id();
-                    let tx_pos = entry.tx_pos();
-                    let newly_popped = self
-                        .live_overrides
-                        .as_deref_mut()
-                        .unwrap()
-                        .popped_snapshot
-                        .insert((lane_id, tx_pos));
-                    if !newly_popped {
-                        continue;
-                    }
-                    self.remaining_hint = self.remaining_hint.saturating_sub(1);
-                    let seq_id = self.get_lane(lane_id).seq_id;
-                    if self.is_lane_invalid_fast(lane_id)
-                        || (!self.invalid_seqs.is_empty() && self.invalid_seqs.contains(&seq_id))
-                    {
-                        continue;
-                    }
-                    let (tx_arc, cur_nonce) = {
-                        let cur = &self.get_lane(lane_id).txs[tx_pos as usize];
-                        (Arc::clone(&cur.transaction), cur.nonce)
-                    };
-                    if let Some(next_nonce) = cur_nonce.checked_add(1) {
-                        self.unlock_next_with_live(
-                            AA2dTransactionId::new(seq_id, next_nonce),
-                            Some((lane_id, tx_pos + 1)),
-                        );
-                    }
-                    if self.live_receiver.is_some() {
-                        self.last_priority = Some(Priority::Value(entry.priority));
-                    }
-                    self.last_yielded_regular = Some((*tx_arc.hash(), lane_id));
-                    return Some(tx_arc);
-                }
-                BEST_TAG_LIVE_REGULAR => {
-                    let live_idx = entry.slot_idx() as usize;
-                    let (id, entry_sub_id) =
-                        self.live_overrides.as_deref().unwrap().live_regular_entries[live_idx];
-                    let Some(live_tx) = ({
-                        let live = self.live_overrides.as_deref_mut().unwrap();
-                        if live
-                            .by_id
-                            .get(&id)
-                            .is_some_and(|t| t.submission_id == entry_sub_id)
-                        {
-                            live.by_id.remove(&id)
-                        } else {
-                            None
-                        }
-                    }) else {
-                        continue;
-                    };
-                    self.remaining_hint = self.remaining_hint.saturating_sub(1);
-                    let snap_lane_id = self
-                        .live_overrides
-                        .as_deref()
-                        .unwrap()
-                        .seq_to_lane
-                        .get(&id.seq_id)
-                        .copied();
-                    let is_invalid = self.invalid_seqs.contains(&id.seq_id)
-                        || snap_lane_id.is_some_and(|lid| self.is_lane_invalid_fast(lid));
-                    if is_invalid {
-                        continue;
-                    }
-                    if let Some(next_nonce) = id.nonce.checked_add(1) {
-                        self.unlock_next_with_live(
-                            AA2dTransactionId::new(id.seq_id, next_nonce),
-                            None,
-                        );
-                    }
-                    if self.live_receiver.is_some() {
-                        self.last_priority = Some(Priority::Value(entry.priority));
-                    }
-                    self.last_yielded_regular =
-                        snap_lane_id.map(|lid| (*live_tx.transaction.hash(), lid));
-                    return Some(live_tx.transaction);
-                }
-                _ => unreachable!(),
-            }
-        }
-    }
-
     /// Advance transaction that just got unlocked, if any: pushes `next_id`, preferring a live
-    /// transaction over the snapshot one. `snapshot_hint` is its expected snapshot position, when
-    /// the caller knows it.
+    /// transaction over the snapshot one.
     fn unlock_next_with_live(
         &mut self,
         next_id: AA2dTransactionId,
-        snapshot_hint: Option<(u32, u32)>,
+        snap_lane_id: Option<u32>,
+        next_pos_hint: Option<u32>,
     ) {
         if let Some((fee, sub_id, tx_arc)) = self
             .live_overrides
@@ -4504,7 +4786,11 @@ impl BestAA2dTransactions {
             match prio {
                 Some(p) => {
                     let idx = live.live_regular_entries.len() as u32;
-                    live.live_regular_entries.push((next_id, sub_id));
+                    live.live_regular_entries.push((
+                        next_id,
+                        sub_id,
+                        snap_lane_id.unwrap_or(NONE_U32),
+                    ));
                     self.heap.push(BestHeapEntry::live_regular(p, sub_id, idx));
                 }
                 None => {
@@ -4514,16 +4800,20 @@ impl BestAA2dTransactions {
             return;
         }
 
-        let snap = if let Some((lane_id, next_pos)) = snapshot_hint {
+        let snap = snap_lane_id.and_then(|lane_id| {
             let lane = self.get_lane(lane_id);
-            lane.txs
-                .get(next_pos as usize)
-                .filter(|t| t.nonce == next_id.nonce)
-                .map(|_| (lane_id, next_pos))
-        } else {
-            let seq_to_lane = &self.live_overrides.as_deref().unwrap().seq_to_lane;
-            self.find_snapshot_pos(seq_to_lane, &next_id)
-        };
+            if let Some(next_pos) = next_pos_hint {
+                lane.txs
+                    .get(next_pos as usize)
+                    .filter(|t| t.nonce == next_id.nonce)
+                    .map(|_| (lane_id, next_pos))
+            } else {
+                lane.txs
+                    .binary_search_by_key(&next_id.nonce, |t| t.nonce)
+                    .ok()
+                    .map(|p| (lane_id, p as u32))
+            }
+        });
 
         if let Some((lane_id, next_pos)) = snap {
             if self
@@ -4579,7 +4869,7 @@ impl BestAA2dTransactions {
                 }
                 BEST_TAG_LIVE_REGULAR => {
                     let live = self.live_overrides.as_deref().unwrap();
-                    let (id, sub_id) = live.live_regular_entries[e.slot_idx() as usize];
+                    let (id, sub_id, _) = live.live_regular_entries[e.slot_idx() as usize];
                     if live
                         .by_id
                         .get(&id)
@@ -4599,19 +4889,11 @@ impl Iterator for BestAA2dTransactions {
     type Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.live_overrides.is_some() {
-            return self.next_with_live();
-        }
-        // Fast path: only the snapshot. The first live transaction creates the overlay and hands
-        // over to `next_with_live_after_drain`.
         loop {
             if let Some(rx) = &self.live_receiver
                 && rx.has_pending()
             {
                 self.add_new_transactions();
-                if self.live_overrides.is_some() {
-                    return self.next_with_live_after_drain();
-                }
             }
 
             let Some(top) = self.heap.peek() else {
@@ -4619,82 +4901,189 @@ impl Iterator for BestAA2dTransactions {
                 return None;
             };
 
-            if top.tag() == BEST_TAG_SNAPSHOT_EXPIRING {
-                self.heap.pop();
-                let tx_arc = Arc::clone(self.get_expiring_tx(top.slot_idx()));
-                self.remaining_hint = self.remaining_hint.saturating_sub(1);
-                if self.live_receiver.is_some() {
-                    self.last_priority = Some(Priority::Value(top.priority));
-                }
-                self.last_yielded_regular = None;
-                return Some(tx_arc);
-            }
+            match top.tag() {
+                BEST_TAG_SNAPSHOT_REGULAR => {
+                    let lane_id = top.lane_id();
+                    let tx_pos = top.tx_pos();
 
-            let lane_id = top.lane_id();
-            let tx_pos = top.tx_pos();
+                    // Untouched snapshot lanes stay on the fast replace_top path even after live
+                    // updates have arrived for other lanes.
+                    if !self.is_lane_live_touched(lane_id) {
+                        if self.is_lane_invalid_fast(lane_id) {
+                            self.heap.pop();
+                            self.remaining_hint = self.remaining_hint.saturating_sub(1);
+                            if self.live_receiver.is_some() {
+                                self.popped_log.push((lane_id, tx_pos));
+                            }
+                            continue;
+                        }
 
-            if self.is_lane_invalid_fast(lane_id) {
-                self.heap.pop();
-                self.remaining_hint = self.remaining_hint.saturating_sub(1);
-                if self.live_receiver.is_some() {
-                    self.popped_log.push((lane_id, tx_pos));
-                }
-                continue;
-            }
+                        let lane = self.get_lane(lane_id);
+                        if !self.invalid_seqs.is_empty() && self.invalid_seqs.contains(&lane.seq_id)
+                        {
+                            self.set_invalid_lane(lane_id);
+                            self.heap.pop();
+                            self.remaining_hint = self.remaining_hint.saturating_sub(1);
+                            if self.live_receiver.is_some() {
+                                self.popped_log.push((lane_id, tx_pos));
+                            }
+                            continue;
+                        }
 
-            let lane = self.get_lane(lane_id);
-            if !self.invalid_seqs.is_empty() && self.invalid_seqs.contains(&lane.seq_id) {
-                self.set_invalid_lane(lane_id);
-                self.heap.pop();
-                self.remaining_hint = self.remaining_hint.saturating_sub(1);
-                continue;
-            }
+                        let cur_tx = &lane.txs[tx_pos as usize];
+                        let tx_arc = Arc::clone(&cur_tx.transaction);
+                        let cur_nonce = cur_tx.nonce;
 
-            let cur_tx = &lane.txs[tx_pos as usize];
-            let tx_arc = Arc::clone(&cur_tx.transaction);
-            let cur_nonce = cur_tx.nonce;
+                        let next_pos = tx_pos + 1;
+                        let unlock = cur_nonce.checked_add(1).and_then(|next_nonce| {
+                            let next_tx = lane.txs.get(next_pos as usize)?;
+                            if next_tx.nonce != next_nonce {
+                                return None;
+                            }
+                            let prio = if !next_tx.fee.is_wide() {
+                                next_tx.fee.priority_u64_fast(self.base_fee)
+                            } else {
+                                next_tx.fee.priority_u64_exact(
+                                    &next_tx.transaction.transaction,
+                                    self.base_fee,
+                                )
+                            };
+                            Some((prio, next_tx.submission_id))
+                        });
 
-            let next_pos = tx_pos + 1;
-            let unlock = cur_nonce.checked_add(1).and_then(|next_nonce| {
-                let next_tx = lane.txs.get(next_pos as usize)?;
-                if next_tx.nonce != next_nonce {
-                    return None;
-                }
-                let prio = if !next_tx.fee.is_wide() {
-                    next_tx.fee.priority_u64_fast(self.base_fee)
-                } else {
-                    next_tx
-                        .fee
-                        .priority_u64_exact(&next_tx.transaction.transaction, self.base_fee)
-                };
-                Some((prio, next_tx.submission_id))
-            });
+                        match unlock {
+                            Some((Some(prio), next_sub_id)) => {
+                                self.heap.replace_top(BestHeapEntry::snapshot_regular(
+                                    prio,
+                                    next_sub_id,
+                                    lane_id,
+                                    next_pos,
+                                ));
+                            }
+                            Some((None, next_sub_id)) => {
+                                self.heap.pop();
+                                self.unpayable_lanes.push((lane_id, next_pos, next_sub_id));
+                            }
+                            None => {
+                                self.heap.pop();
+                            }
+                        }
 
-            match unlock {
-                Some((Some(prio), next_sub_id)) => {
-                    self.heap.replace_top(BestHeapEntry::snapshot_regular(
-                        prio,
-                        next_sub_id,
-                        lane_id,
-                        next_pos,
-                    ));
-                }
-                Some((None, next_sub_id)) => {
+                        self.remaining_hint = self.remaining_hint.saturating_sub(1);
+                        if self.live_receiver.is_some() {
+                            self.popped_log.push((lane_id, tx_pos));
+                            self.last_priority = Some(Priority::Value(top.priority));
+                        }
+                        self.last_yielded_regular = Some((Arc::as_ptr(&tx_arc) as usize, lane_id));
+                        return Some(tx_arc);
+                    }
+
+                    // Live-touched snapshot lane: coordinate with popped_snapshot and live.by_id.
                     self.heap.pop();
-                    self.unpayable_lanes.push((lane_id, next_pos, next_sub_id));
+                    let newly_popped = self
+                        .live_overrides
+                        .as_deref_mut()
+                        .unwrap()
+                        .popped_snapshot
+                        .insert((lane_id, tx_pos));
+                    if !newly_popped {
+                        continue;
+                    }
+                    self.remaining_hint = self.remaining_hint.saturating_sub(1);
+                    let seq_id = self.get_lane(lane_id).seq_id;
+                    if self.is_lane_invalid_fast(lane_id)
+                        || (!self.invalid_seqs.is_empty() && self.invalid_seqs.contains(&seq_id))
+                    {
+                        continue;
+                    }
+                    let (tx_arc, cur_nonce) = {
+                        let cur = &self.get_lane(lane_id).txs[tx_pos as usize];
+                        (Arc::clone(&cur.transaction), cur.nonce)
+                    };
+                    if let Some(next_nonce) = cur_nonce.checked_add(1) {
+                        self.unlock_next_with_live(
+                            AA2dTransactionId::new(seq_id, next_nonce),
+                            Some(lane_id),
+                            Some(tx_pos + 1),
+                        );
+                    }
+                    if self.live_receiver.is_some() {
+                        self.last_priority = Some(Priority::Value(top.priority));
+                    }
+                    self.last_yielded_regular = Some((Arc::as_ptr(&tx_arc) as usize, lane_id));
+                    return Some(tx_arc);
                 }
-                None => {
+                BEST_TAG_SNAPSHOT_EXPIRING => {
                     self.heap.pop();
+                    let tx_arc = Arc::clone(self.get_expiring_tx(top.slot_idx()));
+                    self.remaining_hint = self.remaining_hint.saturating_sub(1);
+                    if self.live_receiver.is_some() {
+                        self.last_priority = Some(Priority::Value(top.priority));
+                    }
+                    self.last_yielded_regular = None;
+                    return Some(tx_arc);
                 }
+                BEST_TAG_LIVE_EXPIRING => {
+                    self.heap.pop();
+                    let Some(tx) = self
+                        .live_overrides
+                        .as_deref_mut()
+                        .unwrap()
+                        .live_expiring_txs[top.slot_idx() as usize]
+                        .take()
+                    else {
+                        continue;
+                    };
+                    self.remaining_hint = self.remaining_hint.saturating_sub(1);
+                    if self.live_receiver.is_some() {
+                        self.last_priority = Some(Priority::Value(top.priority));
+                    }
+                    self.last_yielded_regular = None;
+                    return Some(tx);
+                }
+                BEST_TAG_LIVE_REGULAR => {
+                    self.heap.pop();
+                    let live_idx = top.slot_idx() as usize;
+                    let (id, entry_sub_id, snap_lid_raw) =
+                        self.live_overrides.as_deref().unwrap().live_regular_entries[live_idx];
+                    let Some(live_tx) = ({
+                        let live = self.live_overrides.as_deref_mut().unwrap();
+                        if live
+                            .by_id
+                            .get(&id)
+                            .is_some_and(|t| t.submission_id == entry_sub_id)
+                        {
+                            live.by_id.remove(&id)
+                        } else {
+                            None
+                        }
+                    }) else {
+                        continue;
+                    };
+                    self.remaining_hint = self.remaining_hint.saturating_sub(1);
+                    let snap_lane_id = (snap_lid_raw != NONE_U32).then_some(snap_lid_raw);
+                    let is_invalid = (!self.invalid_seqs.is_empty()
+                        && self.invalid_seqs.contains(&id.seq_id))
+                        || snap_lane_id.is_some_and(|lid| self.is_lane_invalid_fast(lid));
+                    if is_invalid {
+                        continue;
+                    }
+                    if let Some(next_nonce) = id.nonce.checked_add(1) {
+                        self.unlock_next_with_live(
+                            AA2dTransactionId::new(id.seq_id, next_nonce),
+                            snap_lane_id,
+                            None,
+                        );
+                    }
+                    if self.live_receiver.is_some() {
+                        self.last_priority = Some(Priority::Value(top.priority));
+                    }
+                    self.last_yielded_regular =
+                        snap_lane_id.map(|lid| (Arc::as_ptr(&live_tx.transaction) as usize, lid));
+                    return Some(live_tx.transaction);
+                }
+                _ => unreachable!(),
             }
-
-            self.remaining_hint = self.remaining_hint.saturating_sub(1);
-            if self.live_receiver.is_some() {
-                self.popped_log.push((lane_id, tx_pos));
-                self.last_priority = Some(Priority::Value(top.priority));
-            }
-            self.last_yielded_regular = Some((*tx_arc.hash(), lane_id));
-            return Some(tx_arc);
         }
     }
 
@@ -4711,8 +5100,8 @@ impl BestTransactions for BestAA2dTransactions {
         if transaction.transaction.is_expiring_nonce() {
             return;
         }
-        if let Some((last_hash, lane_id)) = self.last_yielded_regular
-            && last_hash == *transaction.hash()
+        if let Some((last_ptr, lane_id)) = self.last_yielded_regular
+            && last_ptr == Arc::as_ptr(transaction) as usize
         {
             self.set_invalid_lane(lane_id);
             if self.live_overrides.is_some() {
@@ -4724,7 +5113,8 @@ impl BestTransactions for BestAA2dTransactions {
         let seq_id = transaction.transaction.lane_transaction_id().seq_id;
         self.invalid_seqs.insert(seq_id);
         if let Some(live) = self.live_overrides.as_deref()
-            && let Some(&lid) = live.seq_to_lane.get(&seq_id)
+            && let Some(map) = &live.seq_to_lane
+            && let Some(&lid) = map.get(&seq_id)
         {
             self.set_invalid_lane(lid);
         }
@@ -10528,6 +10918,7 @@ mod tests {
         )
         .unwrap();
 
+        pool.sync_nonce_slot_index();
         assert_eq!(pool.slot_to_nonce_entry.len(), 1);
 
         for i in 2..12u64 {
@@ -10546,6 +10937,7 @@ mod tests {
             );
         }
 
+        pool.sync_nonce_slot_index();
         assert_eq!(
             pool.slot_to_nonce_entry.len(),
             1,
