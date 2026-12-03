@@ -15,27 +15,21 @@ pub const GENESIS_KEY: &str = "zoneVerifier";
 /// PCR0, PCR1 and PCR2 of one prover image.
 pub type Pcrs = [[u8; 48]; 3];
 
-/// Accepted Nitro prover measurements over time.
-///
-/// Entries are in activation order, and each replaces the accepted set of the one before it.
+/// Accepted Nitro prover measurements over time, in activation order. Each entry replaces the
+/// accepted set of the one before it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PcrPolicy(Vec<Entry>);
 
-/// One [`PcrPolicy`] entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Entry {
-    /// When the entry takes effect.
-    pub activation: Activation,
-    /// Measurements of the prover images accepted while the entry is in effect.
-    pub accept: Vec<Pcrs>,
+struct Entry {
+    activation: Activation,
+    accept: Vec<Pcrs>,
 }
 
-/// When a [`PcrPolicy`] entry takes effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Activation {
-    /// When the hardfork activates.
+enum Activation {
     Hardfork(TempoHardfork),
-    /// At the first block whose timestamp, in seconds, is at least this value.
+    /// Block timestamp in seconds.
     Timestamp(u64),
 }
 
@@ -53,9 +47,7 @@ impl PcrPolicy {
                 Activation::Timestamp(_) => Err(PolicyError::NotHardfork(index)),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if let Some(index) = forks.windows(2).position(|pair| pair[0] >= pair[1]) {
-            return Err(PolicyError::Order(index + 1));
-        }
+        strictly_increasing(&forks)?;
         Ok(policy)
     }
 
@@ -82,19 +74,17 @@ impl PcrPolicy {
                 Activation::Timestamp(time) => Ok(time),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if let Some(index) = times.windows(2).position(|pair| pair[0] >= pair[1]) {
-            return Err(PolicyError::Order(index + 1));
-        }
+        strictly_increasing(&times)?;
         // A fork at the first entry's time but later than its fork still needs its own entry.
         let first = match policy.0[0].activation {
             Activation::Hardfork(fork) => (times[0], fork),
             Activation::Timestamp(time) => (time, TempoHardfork::Genesis),
         };
+        let has = |activation| policy.0.iter().any(|entry| entry.activation == activation);
         for &fork in TempoHardfork::VARIANTS {
             let Some(time) = fork_time(fork) else {
                 continue;
             };
-            let has = |activation| policy.0.iter().any(|entry| entry.activation == activation);
             if has(Activation::Timestamp(time)) {
                 return Err(PolicyError::AtFork(fork));
             }
@@ -145,6 +135,13 @@ impl PcrPolicy {
             })
             .collect::<Result<_, _>>()
             .map(Self)
+    }
+}
+
+fn strictly_increasing<T: Ord>(keys: &[T]) -> Result<(), PolicyError> {
+    match keys.windows(2).position(|pair| pair[0] >= pair[1]) {
+        Some(index) => Err(PolicyError::Order(index + 1)),
+        None => Ok(()),
     }
 }
 

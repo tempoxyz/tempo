@@ -70,7 +70,6 @@ impl RemoteProverConfig {
         Self::new(address, policy)
     }
 
-    /// Use the exact PCR0/1/2 tuple approved by the Tempo verifier.
     /// Accepts each of PCR0-2 from any of the `accepted` images.
     pub fn from_pcrs(address: String, accepted: &[[[u8; SHA384_SIZE]; 3]]) -> io::Result<Self> {
         let mut pcrs = BTreeMap::<u8, Vec<_>>::new();

@@ -45,11 +45,14 @@ impl ZoneVerifier {
         call: IZoneVerifier::verifyCall,
         root_der: &[u8],
     ) -> Result<bool> {
-        let timestamp = self.storage.timestamp().saturating_to::<u64>();
         let chain_pcrs = self.storage.zone_verifier_pcrs();
-        let policy = chain_pcrs.as_deref().unwrap_or(&APPROVED_PCRS);
-        let accepted = policy
-            .at(self.storage.spec(), timestamp)
+        let accepted = chain_pcrs
+            .as_deref()
+            .unwrap_or(&APPROVED_PCRS)
+            .at(
+                self.storage.spec(),
+                self.storage.timestamp().saturating_to(),
+            )
             .unwrap_or_default();
         self.verify_with_policy(portal, call, root_der, accepted)
     }
@@ -90,6 +93,7 @@ impl ZoneVerifier {
         }) {
             return Ok(false);
         }
+
         let max_timestamp = block_timestamp
             .saturating_mul(1_000)
             .saturating_add(MAX_FUTURE_SKEW_MILLIS);
