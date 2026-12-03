@@ -1,13 +1,13 @@
 /// Pool for all transactions: user nonces (nonce_key > 0) and the protocol nonce, both tracked on
 /// chain.
 use crate::{
-    authority_counts::AuthorityCounts, metrics::AA2dPoolMetrics,
+    authority_counts::is_simple_single_authority, metrics::AA2dPoolMetrics,
     transaction::TempoPooledTransaction,
 };
-use alloy_consensus::Transaction;
+use alloy_consensus::{Transaction, Typed2718};
 use alloy_primitives::{
-    Address, TxHash, U256,
-    map::{AddressMap, B256Map, HashMap, HashSet, U256Map, hash_map},
+    Address, B256, TxHash, U256,
+    map::{AddressMap, HashMap, HashSet, hash_map},
 };
 use parking_lot::Mutex;
 use reth_primitives_traits::{InMemorySize, transaction::error::InvalidTransactionError};
@@ -19,9 +19,12 @@ use reth_transaction_pool::{
     pool::{AddedPendingTransaction, AddedTransaction, QueuedReason, size::SizeTracker},
 };
 use reth_trie_common::bundle_state::BundleAccount;
-use std::sync::{
-    Arc, OnceLock,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+use std::{
+    hash::{BuildHasher, Hasher},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
 };
 use tempo_precompiles::NONCE_PRECOMPILE_ADDRESS;
 
@@ -35,19 +38,28 @@ type StateUpdateResult = (
     Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
 );
 
-/// Sentinel max_fee value indicating tx.max_fee_per_gas() >= u64::MAX as u128,
-/// which falls back to reading u128 directly from the transaction.
+/// Sentinel max_fee value indicating tx.max_fee_per_gas() >= u64::MAX as u128
+/// (or priority fee >= u64::MAX as u128), which falls back to reading u128 directly.
 const WIDE_MAX_FEE: u64 = u64::MAX;
 
-/// Sentinel submission id marking a free slot in `RegularMeta` and `ExpiringMeta`; never assigned
-/// to a transaction.
+/// High bit of `RegularEvictInfo::state_and_sub_id` marking a pending regular transaction,
+/// and of `ExpiringMeta::state_and_sub_id` marking an expiring transaction with extra authorities.
+const PENDING_BIT: u64 = 1u64 << 63;
+const EXP_EXTRA_AUTH_BIT: u64 = 1u64 << 63;
+/// Bit 62 of `ExpiringMeta::state_and_sub_id` marking that its NonceManager slot is indexed.
+const EXP_SLOT_INDEXED_BIT: u64 = 1u64 << 62;
+/// Mask for the 62-bit submission id stored in `RegularEvictInfo` and `ExpiringMeta`.
+const SUB_ID_MASK: u64 = (1u64 << 62) - 1;
+/// Highest valid submission id (stays below `SUB_ID_MASK` so `DEAD_SUBMISSION_ID` is never hit).
+const MAX_SUBMISSION_ID: u64 = SUB_ID_MASK - 1;
+/// Sentinel value marking a free slot in `RegularEvictInfo` and `ExpiringMeta`.
 const DEAD_SUBMISSION_ID: u64 = u64::MAX;
 
 /// Sentinel u32 marking an absent index (indep_pos, protocol_lane, etc.).
 const NONE_U32: u32 = u32::MAX;
 
-/// High bit in `HashEntry::tagged_slot` distinguishing expiring slots from regular slots, so both
-/// slot ids must stay below it; slot allocation checks this.
+/// High bit in `by_hash` value distinguishing expiring slots from regular slots, so both slot ids
+/// must stay below it; slot allocation checks this.
 const EXPIRING_SLOT_TAG: u32 = 1 << 31;
 const SLOT_INDEX_MASK: u32 = !EXPIRING_SLOT_TAG;
 
@@ -61,17 +73,177 @@ const EXPIRING_PAGE_SHIFT: usize = 6;
 const EXPIRING_PAGE_SIZE: usize = 1 << EXPIRING_PAGE_SHIFT;
 const EXPIRING_PAGE_MASK: usize = EXPIRING_PAGE_SIZE - 1;
 
+/// Maximum 2D lanes stored inline per sender before spilling into `overflow_lane_by_seq`.
+const INLINE_2D_LANE_LIMIT: usize = 16;
+
 /// Capacity of the live-update ring buffer: the capacity a `tokio::sync::broadcast` channel of 200
 /// rounds up to, so an iterator lags behind the feed exactly when it would with that channel.
 const LIVE_RING_CAPACITY: usize = 256;
 
+/// Maximum freed-lane records kept in `LiveBroadcast` before active iterators fall back to
+/// indexing the snapshot's lane pages.
+const LIVE_FREED_LANES_CAP: usize = 4096;
+
 /// Maximum number of new transactions to drain from the live feed per `next()` call.
 const MAX_NEW_TRANSACTIONS_PER_BATCH: usize = 16;
+
+/// EIP-4844 blob transaction type byte (used for fast-path replacement bump checks).
+const EIP4844_TX_TYPE_ID: u8 = 0x03;
+
+/// Process-wide random seed for fast inline pool hashers (O(1) per pool construction).
+#[inline]
+fn fast_hash_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| {
+        std::collections::hash_map::RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15u64)
+    })
+}
+
+#[inline(always)]
+const fn folded_mul(x: u64, y: u64) -> u64 {
+    let r = (x as u128).wrapping_mul(y as u128);
+    (r as u64) ^ ((r >> 64) as u64)
+}
+
+/// Fast, fully-inlined hasher optimized for fixed-width Ethereum keys (Address, B256, U256,
+/// u64, AASequenceId, AA2dTransactionId) with a process-wide random seed.
+#[derive(Clone, Copy, Debug)]
+struct FastBuildHasher(u64);
+
+impl Default for FastBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        Self(fast_hash_seed())
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(self.0)
+    }
+}
+
+struct FastHasher(u64);
+
+const FH_K1: u64 = 0x9e37_79b9_7f4a_7c15;
+const FH_K2: u64 = 0xbf58_476d_1ce4_e5b9;
+const FH_K3: u64 = 0x94d0_49bb_1331_11eb;
+
+impl Hasher for FastHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        if len == 32 {
+            let w0 = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+            let w1 = u64::from_ne_bytes(bytes[8..16].try_into().unwrap());
+            let w2 = u64::from_ne_bytes(bytes[16..24].try_into().unwrap());
+            let w3 = u64::from_ne_bytes(bytes[24..32].try_into().unwrap());
+            let a = folded_mul(w0 ^ self.0, w1 ^ FH_K1);
+            let b = folded_mul(w2 ^ FH_K2, w3 ^ FH_K3);
+            self.0 = a ^ b;
+            return;
+        }
+        if len == 20 {
+            let w0 = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+            let w1 = u64::from_ne_bytes(bytes[8..16].try_into().unwrap());
+            let w2 = u64::from(u32::from_ne_bytes(bytes[16..20].try_into().unwrap()));
+            let a = folded_mul(w0 ^ self.0, w1 ^ FH_K1);
+            self.0 = folded_mul(a ^ w2, FH_K2);
+            return;
+        }
+        let mut h = self.0;
+        let mut i = 0;
+        while i + 8 <= len {
+            let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            h = folded_mul(h ^ w, FH_K1);
+            i += 8;
+        }
+        if i < len {
+            let mut tail = 0u64;
+            let mut shift = 0u32;
+            while i < len {
+                tail |= u64::from(bytes[i]) << shift;
+                shift += 8;
+                i += 1;
+            }
+            h = folded_mul(h ^ tail, FH_K2);
+        }
+        self.0 = h;
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = folded_mul(self.0 ^ i, FH_K1);
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = folded_mul(self.0 ^ u64::from(i), FH_K1);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = folded_mul(self.0 ^ (i as u64), FH_K1);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+type FastSet<K> = HashSet<K, FastBuildHasher>;
+
+/// Inline fast path for `Arc::make_mut` whose clone fallback is outlined as cold so unique-owner
+/// writes execute only a refcount check.
+#[inline(always)]
+fn make_mut_fast<T: Clone>(arc: &mut Arc<T>) -> &mut T {
+    #[cold]
+    #[inline(never)]
+    fn clone_slow<T: Clone>(arc: &mut Arc<T>) {
+        *arc = Arc::new((**arc).clone());
+    }
+    if Arc::strong_count(arc) != 1 || Arc::weak_count(arc) != 0 {
+        clone_slow(arc);
+    }
+    Arc::get_mut(arc).expect("unique Arc after make_mut_fast")
+}
+
+/// Returns `true` if `tx` may name authorities beyond its sender (key auth, fee payer, keychain).
+#[inline(always)]
+fn has_extra_authorities(tx: &TempoPooledTransaction) -> bool {
+    !is_simple_single_authority(tx)
+}
+
+/// Collects each distinct authority of `tx` into a stack buffer with its length.
+#[inline]
+fn collect_distinct_authorities(tx: &TempoPooledTransaction) -> ([Address; 4], usize) {
+    let authorities = tx.authorities();
+    let mut out = [Address::ZERO; 4];
+    let mut len = 0usize;
+    for auth in authorities.into_iter().flatten() {
+        if !out[..len].contains(&auth) {
+            out[len] = auth;
+            len += 1;
+        }
+    }
+    (out, len)
+}
+
+/// Packs `(lane_id, tx_pos)` into a `u64` key for `LiveOverrides::popped_snapshot`.
+#[inline(always)]
+const fn pack_snap_pos(lane_id: u32, tx_pos: u32) -> u64 {
+    ((lane_id as u64) << 32) | (tx_pos as u64)
+}
 
 /// Cached fee parameters for branchless 64-bit priority computation without dereferencing Arc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TxFeeInfo {
-    /// max_fee_per_gas if < u64::MAX, else WIDE_MAX_FEE sentinel.
+    /// max_fee_per_gas if < u64::MAX (and priority fee < u64::MAX), else WIDE_MAX_FEE sentinel.
     max_fee: u64,
     /// max_priority_fee_per_gas().unwrap_or(max_fee).min(u64::MAX as u128) as u64.
     max_priority_fee: u64,
@@ -82,11 +254,12 @@ impl TxFeeInfo {
     fn from_tx(tx: &TempoPooledTransaction) -> Self {
         let raw_max_fee = tx.max_fee_per_gas();
         let raw_prio = tx.max_priority_fee_per_gas().unwrap_or(raw_max_fee);
+        let wide = raw_max_fee >= u128::from(WIDE_MAX_FEE) || raw_prio >= u128::from(WIDE_MAX_FEE);
         Self {
-            max_fee: if raw_max_fee < u128::from(WIDE_MAX_FEE) {
-                raw_max_fee as u64
-            } else {
+            max_fee: if wide {
                 WIDE_MAX_FEE
+            } else {
+                raw_max_fee as u64
             },
             max_priority_fee: raw_prio.min(u128::from(u64::MAX)) as u64,
         }
@@ -124,8 +297,8 @@ impl TxFeeInfo {
 
 /// Entry stored inside a lane's sorted transaction vector.
 ///
-/// Caches what eviction and iteration read on every step (nonce, submission id, fees, size,
-/// status) next to the transaction so they don't dereference it.
+/// Caches what eviction, replacement and iteration read on every step (nonce, submission id, fees,
+/// size, status, authority/blob flags) next to the transaction so they don't dereference it.
 #[derive(Debug, Clone)]
 struct LaneTx {
     nonce: u64,
@@ -134,6 +307,8 @@ struct LaneTx {
     size: usize,
     slot_idx: u32,
     is_pending: bool,
+    has_extra_auth: bool,
+    is_blob: bool,
     transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
 }
 
@@ -184,14 +359,6 @@ struct LaneMeta {
     indep_pos: u32,
     /// Position range `[pending_start, pending_end)` of the lane's pending transactions in
     /// `LaneTxs::txs`, or `0..0` when none is pending.
-    ///
-    /// A lane's pending transactions come before its queued ones, so every transaction in the
-    /// range is pending and eviction finds the end of a lane's pending run without walking it.
-    /// The exceptions are transient and follow an add whose `on_chain_nonce` disagrees with the
-    /// pool's last state update, as when validation races a block: a pending transaction added
-    /// ahead of it, or a pending transaction replaced by a parked one. Either can leave a queued
-    /// transaction inside the range until the lane's next nonce change recomputes it; see
-    /// `AA2dPool::pending_run_end_pos` and `AA2dPool::recompute_lane_pending_range`.
     pending_start: u32,
     /// End of the pending range; see `pending_start`.
     pending_end: u32,
@@ -199,6 +366,10 @@ struct LaneMeta {
     is_2d: bool,
     /// Whether this lane ID is currently allocated.
     alive: bool,
+    /// Set if a queued transaction may sit inside `[pending_start, pending_end)` (from an
+    /// out-of-order `on_chain_nonce` add/replace). When false, eviction finds the pending run end
+    /// in O(1) at `pending_end - 1`.
+    pending_range_dirty: bool,
     /// Whether this 2D lane's NonceManager storage slot is currently in `slot_to_nonce_entry`.
     slot_indexed: bool,
 }
@@ -211,6 +382,7 @@ impl LaneMeta {
             pending_end: 0,
             is_2d: false,
             alive: false,
+            pending_range_dirty: false,
             slot_indexed: false,
         }
     }
@@ -231,43 +403,103 @@ struct IndepHead {
     tx_pos: u32,
 }
 
-/// Flat metadata for one regular transaction, in `AA2dPool::regular_meta` and indexed by its slot id.
+/// Compact 24-byte hot eviction metadata for one regular transaction, indexed by slot id.
 ///
-/// Eviction checks lazy heap entries against this without touching the lane.
+/// Eviction checks lazy heap entries and rebuilds heaps from this without touching `regular_loc`
+/// or the lane.
 #[derive(Debug, Clone, Copy)]
-struct RegularMeta {
+struct RegularEvictInfo {
     fee: TxFeeInfo,
-    submission_id: u64,
-    nonce: u64,
-    lane_id: u32,
-    is_pending: bool,
-    alive: bool,
+    /// `DEAD_SUBMISSION_ID` if free; else `submission_id` (queued) or `submission_id | PENDING_BIT`
+    /// (pending).
+    state_and_sub_id: u64,
 }
 
-impl RegularMeta {
+impl RegularEvictInfo {
     const fn dead() -> Self {
         Self {
             fee: TxFeeInfo {
                 max_fee: 0,
                 max_priority_fee: 0,
             },
-            submission_id: DEAD_SUBMISSION_ID,
-            nonce: 0,
-            lane_id: 0,
-            is_pending: false,
-            alive: false,
+            state_and_sub_id: DEAD_SUBMISSION_ID,
+        }
+    }
+
+    #[inline(always)]
+    const fn new(fee: TxFeeInfo, submission_id: u64, is_pending: bool) -> Self {
+        Self {
+            fee,
+            state_and_sub_id: if is_pending {
+                submission_id | PENDING_BIT
+            } else {
+                submission_id
+            },
+        }
+    }
+
+    #[inline(always)]
+    const fn is_alive(self) -> bool {
+        self.state_and_sub_id != DEAD_SUBMISSION_ID
+    }
+
+    #[cfg(test)]
+    const fn is_pending(self) -> bool {
+        debug_assert!(self.is_alive());
+        (self.state_and_sub_id & PENDING_BIT) != 0
+    }
+
+    #[inline(always)]
+    const fn is_alive_pending(self) -> bool {
+        self.state_and_sub_id >= PENDING_BIT && self.state_and_sub_id != DEAD_SUBMISSION_ID
+    }
+
+    #[inline(always)]
+    const fn is_alive_queued(self) -> bool {
+        self.state_and_sub_id < PENDING_BIT
+    }
+
+    #[inline(always)]
+    const fn submission_id(self) -> u64 {
+        self.state_and_sub_id & SUB_ID_MASK
+    }
+
+    #[inline(always)]
+    fn set_pending(&mut self, pending: bool) {
+        if pending {
+            self.state_and_sub_id |= PENDING_BIT;
+        } else {
+            self.state_and_sub_id &= SUB_ID_MASK;
         }
     }
 }
 
-/// Flat metadata for one expiring nonce transaction (24 bytes), in `AA2dPool::expiring_meta` and
-/// indexed by its expiring slot id. A free slot holds `DEAD_SUBMISSION_ID`.
+/// Cold 16-byte location metadata for one regular transaction, indexed by slot id.
+#[derive(Debug, Clone, Copy)]
+struct RegularLoc {
+    nonce: u64,
+    lane_id: u32,
+    tx_pos_hint: u32,
+}
+
+impl RegularLoc {
+    const fn zero() -> Self {
+        Self {
+            nonce: 0,
+            lane_id: 0,
+            tx_pos_hint: 0,
+        }
+    }
+}
+
+/// Compact 24-byte metadata for one expiring nonce transaction, indexed by its expiring slot id.
+/// A free slot holds `DEAD_SUBMISSION_ID`.
 #[derive(Debug, Clone, Copy)]
 struct ExpiringMeta {
     fee: TxFeeInfo,
-    submission_id: u64,
-    /// Whether this expiring transaction's storage slot is currently in `slot_to_nonce_entry`.
-    slot_indexed: bool,
+    /// `DEAD_SUBMISSION_ID` if free; else `submission_id` with bit 63 = `has_extra_auth` and
+    /// bit 62 = `slot_indexed`.
+    state_and_sub_id: u64,
 }
 
 impl ExpiringMeta {
@@ -277,14 +509,45 @@ impl ExpiringMeta {
                 max_fee: 0,
                 max_priority_fee: 0,
             },
-            submission_id: DEAD_SUBMISSION_ID,
-            slot_indexed: false,
+            state_and_sub_id: DEAD_SUBMISSION_ID,
+        }
+    }
+
+    #[inline(always)]
+    const fn new(fee: TxFeeInfo, submission_id: u64, has_extra_auth: bool) -> Self {
+        Self {
+            fee,
+            state_and_sub_id: if has_extra_auth {
+                submission_id | EXP_EXTRA_AUTH_BIT
+            } else {
+                submission_id
+            },
         }
     }
 
     #[inline(always)]
     const fn is_alive(self) -> bool {
-        self.submission_id != DEAD_SUBMISSION_ID
+        self.state_and_sub_id != DEAD_SUBMISSION_ID
+    }
+
+    #[inline(always)]
+    const fn submission_id(self) -> u64 {
+        self.state_and_sub_id & SUB_ID_MASK
+    }
+
+    #[inline(always)]
+    const fn has_extra_auth(self) -> bool {
+        (self.state_and_sub_id & EXP_EXTRA_AUTH_BIT) != 0
+    }
+
+    #[inline(always)]
+    const fn slot_indexed(self) -> bool {
+        (self.state_and_sub_id & EXP_SLOT_INDEXED_BIT) != 0
+    }
+
+    #[inline(always)]
+    fn set_slot_indexed(&mut self) {
+        self.state_and_sub_id |= EXP_SLOT_INDEXED_BIT;
     }
 }
 
@@ -347,34 +610,163 @@ impl SmallU32s {
     }
 }
 
-/// Per-sender lane index: stores the protocol lane (nonce_key == 0) directly and any
-/// 2D lanes (nonce_key != 0) inline.
-#[derive(Debug, Clone)]
-struct SenderLanes {
-    protocol_lane: u32,
-    extra_lanes: SmallU32s,
+/// Per-sender 2D lane map: inline for up to `INLINE_2D_LANE_LIMIT` lanes, spilling to
+/// `AA2dPool::overflow_lane_by_seq` for high-fanout senders.
+#[derive(Debug, Default, Clone)]
+enum Sender2dLanes {
+    #[default]
+    Empty,
+    One(U256, u32),
+    Small(Vec<(U256, u32)>),
+    Overflow(Vec<u32>),
 }
 
-impl SenderLanes {
-    const fn new() -> Self {
-        Self {
-            protocol_lane: NONE_U32,
-            extra_lanes: SmallU32s::Empty,
+impl Sender2dLanes {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(_, _) => false,
+            Self::Small(v) => v.is_empty(),
+            Self::Overflow(v) => v.is_empty(),
         }
     }
 
     #[inline]
-    fn is_empty(&self) -> bool {
-        self.protocol_lane == NONE_U32 && self.extra_lanes.is_empty()
+    fn find(&self, seq_id: &AASequenceId, overflow: &FastMap<AASequenceId, u32>) -> Option<u32> {
+        match self {
+            Self::Empty => None,
+            Self::One(k, lid) => (*k == seq_id.nonce_key).then_some(*lid),
+            Self::Small(v) => {
+                for &(k, lid) in v {
+                    if k == seq_id.nonce_key {
+                        return Some(lid);
+                    }
+                }
+                None
+            }
+            Self::Overflow(_) => overflow.get(seq_id).copied(),
+        }
+    }
+
+    #[inline]
+    fn insert(
+        &mut self,
+        seq_id: AASequenceId,
+        lane_id: u32,
+        overflow: &mut FastMap<AASequenceId, u32>,
+    ) {
+        match self {
+            Self::Empty => *self = Self::One(seq_id.nonce_key, lane_id),
+            Self::One(k0, l0) => {
+                let mut v = Vec::with_capacity(4);
+                v.push((*k0, *l0));
+                v.push((seq_id.nonce_key, lane_id));
+                *self = Self::Small(v);
+            }
+            Self::Small(v) => {
+                if v.len() < INLINE_2D_LANE_LIMIT {
+                    v.push((seq_id.nonce_key, lane_id));
+                } else {
+                    let mut ids = Vec::with_capacity(v.len() + 1);
+                    for &(k, l) in v.iter() {
+                        overflow.insert(AASequenceId::new(seq_id.address, k), l);
+                        ids.push(l);
+                    }
+                    overflow.insert(seq_id, lane_id);
+                    ids.push(lane_id);
+                    *self = Self::Overflow(ids);
+                }
+            }
+            Self::Overflow(ids) => {
+                overflow.insert(seq_id, lane_id);
+                ids.push(lane_id);
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(
+        &mut self,
+        seq_id: &AASequenceId,
+        lane_id: u32,
+        overflow: &mut FastMap<AASequenceId, u32>,
+    ) {
+        match self {
+            Self::Empty => {}
+            Self::One(_, lid) => {
+                if *lid == lane_id {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Small(v) => {
+                if let Some(pos) = v.iter().position(|&(_, l)| l == lane_id) {
+                    v.swap_remove(pos);
+                    if v.len() == 1 {
+                        let (k, l) = v[0];
+                        *self = Self::One(k, l);
+                    } else if v.is_empty() {
+                        *self = Self::Empty;
+                    }
+                }
+            }
+            Self::Overflow(ids) => {
+                overflow.remove(seq_id);
+                if let Some(pos) = ids.iter().position(|&l| l == lane_id) {
+                    ids.swap_remove(pos);
+                    if ids.is_empty() {
+                        *self = Self::Empty;
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_lane_ids(&self, out: &mut Vec<u32>) {
+        match self {
+            Self::Empty => {}
+            Self::One(_, lid) => out.push(*lid),
+            Self::Small(v) => {
+                for &(_, lid) in v {
+                    out.push(lid);
+                }
+            }
+            Self::Overflow(ids) => out.extend_from_slice(ids),
+        }
     }
 }
 
-/// Entry stored in `by_hash` so hash-based removals jump straight to the transaction's slot.
+/// Unified per-address state: authority count, protocol lane, 2D lanes, and expiring slots.
 #[derive(Debug, Clone)]
-struct HashEntry {
-    transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
-    /// High bit 0 => regular slot_idx; high bit 1 => expiring exp_slot.
-    tagged_slot: u32,
+struct SenderState {
+    authority_count: u32,
+    protocol_lane: u32,
+    extra_lanes: Sender2dLanes,
+    expiring_slots: SmallU32s,
+}
+
+impl SenderState {
+    const fn new() -> Self {
+        Self {
+            authority_count: 0,
+            protocol_lane: NONE_U32,
+            extra_lanes: Sender2dLanes::Empty,
+            expiring_slots: SmallU32s::Empty,
+        }
+    }
+
+    #[inline]
+    fn has_lanes(&self) -> bool {
+        self.protocol_lane != NONE_U32 || !self.extra_lanes.is_empty()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.authority_count == 0
+            && self.protocol_lane == NONE_U32
+            && self.extra_lanes.is_empty()
+            && self.expiring_slots.is_empty()
+    }
 }
 
 /// Compact 24-byte eviction min-heap entry.
@@ -382,13 +774,6 @@ struct HashEntry {
 /// Orders by:
 /// 1. Priority ascending (lowest priority evicted first, `Priority::None` before any value)
 /// 2. Submission ID descending (newer transactions evicted first among same priority)
-///
-/// This is the inverse of the execution order (where highest priority, oldest submission wins).
-/// Newer transactions are evicted first to preserve older transactions that have been waiting
-/// longer.
-///
-/// The priority is computed at the pool's base fee when the entry is pushed; see [`EvictMinHeap`]
-/// for when an entry is still valid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EvictEntry {
     priority: u64,
@@ -439,15 +824,6 @@ impl EvictEntry {
     }
 }
 
-/// 4-ary min-heap over [`EvictEntry`] with in-place O(N) Floyd heapify.
-///
-/// The pool's eviction heaps are lazy: removals, demotions and promotions leave old entries in
-/// place. An entry is valid only while its slot is alive, has the heap's pending status (regular
-/// heaps) and holds the entry's submission id, which changes on replacement and slot reuse.
-/// Eviction pops invalid entries as it meets them, and a valid duplicate left by a
-/// demote-then-promote cycle is harmless. A heap whose length exceeds twice its live count plus
-/// 256 is cleared and marked dirty, which bounds it; a dirty heap takes no pushes and is rebuilt
-/// from its slab when eviction next needs it.
 /// Minimum live entries before a rebuild uses a bounded Top-K eviction buffer instead of a full
 /// heap. Keeps base-fee changes followed by small eviction batches O(N) scan with L1-resident heap.
 const EVICT_TOPK_MIN_LIVE: usize = 512;
@@ -514,13 +890,11 @@ impl EvictMinHeap {
                 break;
             }
             let right = left + 1;
-            // Pick the child that is LESS bad (i.e. NOT worse than the other).
             let best = if right < len && buf[left].is_worse_than(&buf[right]) {
                 right
             } else {
                 left
             };
-            // If item is already >= best (i.e. !item.is_worse_than(&best)), done.
             if !item.is_worse_than(&buf[best]) {
                 break;
             }
@@ -554,8 +928,6 @@ impl EvictMinHeap {
     /// Finalizes a Top-K selection buffer into a min-heap with its exact cutoff.
     fn finish_topk(&mut self) {
         if self.data.len() == EVICT_TOPK_SIZE {
-            // `data[0]` is the least-bad of the K worst entries. Removing it leaves K-1 entries
-            // strictly worse than `cutoff`, while every excluded entry is >= `cutoff`.
             let cutoff = self.data.swap_remove(0);
             self.cutoff = Some(cutoff);
         } else {
@@ -652,10 +1024,6 @@ const BEST_TAG_LIVE_EXPIRING: u64 = 3;
 const BEST_LANE_MASK: u64 = (1u64 << 30) - 1;
 
 /// Compact 24-byte max-heap entry for [`BestAA2dTransactions`].
-///
-/// The payload's top two bits tag the entry's source: a snapshot lane position (lane id in bits
-/// 32..62, position in the low 32 bits), a snapshot expiring slot, or an index into the live
-/// overlay's regular or expiring tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BestHeapEntry {
     priority: u64,
@@ -664,8 +1032,6 @@ struct BestHeapEntry {
 }
 
 impl BestHeapEntry {
-    /// Entry for the snapshot transaction at `tx_pos` of lane `lane_id`. Lane ids fit in 30 bits;
-    /// lane allocation checks this.
     #[inline(always)]
     const fn snapshot_regular(
         priority: u64,
@@ -733,7 +1099,6 @@ impl BestHeapEntry {
     /// Returns true if self has strictly higher priority (or older submission on tie) than other.
     #[inline(always)]
     const fn is_better_than(&self, other: &Self) -> bool {
-        // Branchless lexicographic (priority, inv_sub_id) compare as one 128-bit comparison.
         let a = ((self.priority as u128) << 64) | self.inv_sub_id as u128;
         let b = ((other.priority as u128) << 64) | other.inv_sub_id as u128;
         a > b
@@ -847,24 +1212,30 @@ impl BestMaxHeap {
     }
 }
 
-/// Broadcast ring of new pending transactions for active [`BestAA2dTransactions`] iterators.
-///
-/// It replaces a `tokio::sync::broadcast` channel with the same lag behaviour. Iterators check
-/// `head_seq` without locking and lock the ring only to drain. The pool sends only while some
-/// receiver exists, and the last receiver to drop clears the ring.
+#[derive(Debug, Default)]
+struct LiveBroadcastInner {
+    ring: Vec<Option<AA2dStoredTransaction>>,
+    freed_lanes: Vec<(u64, AASequenceId, u32)>,
+    freed_overflow_seq: u64,
+}
+
+/// Broadcast ring of new pending transactions and freed-lane events for active
+/// [`BestAA2dTransactions`] iterators.
 #[derive(Debug)]
 struct LiveBroadcast {
     head_seq: AtomicU64,
+    free_seq: AtomicU64,
     receiver_count: AtomicUsize,
-    ring: Mutex<Vec<Option<AA2dStoredTransaction>>>,
+    inner: Mutex<LiveBroadcastInner>,
 }
 
 impl LiveBroadcast {
     fn new() -> Self {
         Self {
             head_seq: AtomicU64::new(0),
+            free_seq: AtomicU64::new(0),
             receiver_count: AtomicUsize::new(0),
-            ring: Mutex::new(Vec::new()),
+            inner: Mutex::new(LiveBroadcastInner::default()),
         }
     }
 
@@ -874,22 +1245,36 @@ impl LiveBroadcast {
     }
 
     fn subscribe(self: &Arc<Self>) -> LiveReceiver {
-        self.receiver_count.fetch_add(1, Ordering::Relaxed);
+        self.receiver_count.fetch_add(1, Ordering::AcqRel);
         let next_seq = self.head_seq.load(Ordering::Acquire);
+        let snapshot_free_seq = self.free_seq.load(Ordering::Acquire);
         LiveReceiver {
             shared: Arc::clone(self),
             next_seq,
+            snapshot_free_seq,
+            synced_free_seq: snapshot_free_seq,
         }
     }
 
     fn send(&self, tx: AA2dStoredTransaction) {
-        let mut ring = self.ring.lock();
-        if ring.is_empty() {
-            ring.resize(LIVE_RING_CAPACITY, None);
+        let mut inner = self.inner.lock();
+        if inner.ring.is_empty() {
+            inner.ring.resize(LIVE_RING_CAPACITY, None);
         }
         let seq = self.head_seq.load(Ordering::Relaxed);
-        ring[(seq as usize) % LIVE_RING_CAPACITY] = Some(tx);
+        inner.ring[(seq as usize) % LIVE_RING_CAPACITY] = Some(tx);
         self.head_seq.store(seq + 1, Ordering::Release);
+    }
+
+    fn record_freed_lane(&self, lane_id: u32, seq_id: AASequenceId) {
+        let mut inner = self.inner.lock();
+        let next = self.free_seq.load(Ordering::Relaxed) + 1;
+        if inner.freed_lanes.len() < LIVE_FREED_LANES_CAP {
+            inner.freed_lanes.push((next, seq_id, lane_id));
+        } else {
+            inner.freed_overflow_seq = next;
+        }
+        self.free_seq.store(next, Ordering::Release);
     }
 }
 
@@ -898,6 +1283,8 @@ impl LiveBroadcast {
 struct LiveReceiver {
     shared: Arc<LiveBroadcast>,
     next_seq: u64,
+    snapshot_free_seq: u64,
+    synced_free_seq: u64,
 }
 
 impl LiveReceiver {
@@ -906,15 +1293,15 @@ impl LiveReceiver {
         self.shared.head_seq.load(Ordering::Acquire) != self.next_seq
     }
 
-    /// Appends up to `max` transactions this receiver hasn't seen to `out`.
-    ///
-    /// A receiver more than `LIVE_RING_CAPACITY` behind skips to the oldest one still held. The
-    /// skipped notifications are lost to this iterator, which can then still yield a transaction
-    /// they replaced, as it would for any replacement that arrives after the iterator was created.
+    #[inline(always)]
+    fn has_unsynced_frees(&self) -> bool {
+        self.shared.free_seq.load(Ordering::Acquire) != self.synced_free_seq
+    }
+
     fn drain_batch(&mut self, out: &mut Vec<AA2dStoredTransaction>, max: usize) {
-        let ring = self.shared.ring.lock();
+        let inner = self.shared.inner.lock();
         let head = self.shared.head_seq.load(Ordering::Relaxed);
-        if self.next_seq >= head || ring.is_empty() {
+        if self.next_seq >= head || inner.ring.is_empty() {
             return;
         }
         if head - self.next_seq > LIVE_RING_CAPACITY as u64 {
@@ -922,179 +1309,88 @@ impl LiveReceiver {
         }
         let to_take = ((head - self.next_seq) as usize).min(max);
         for _ in 0..to_take {
-            if let Some(tx) = &ring[(self.next_seq as usize) % LIVE_RING_CAPACITY] {
+            if let Some(tx) = &inner.ring[(self.next_seq as usize) % LIVE_RING_CAPACITY] {
                 out.push(tx.clone());
             }
             self.next_seq += 1;
         }
+    }
+
+    fn sync_freed_lanes(&mut self, mut on_freed: impl FnMut(AASequenceId, u32)) -> bool {
+        let inner = self.shared.inner.lock();
+        let cur = self.shared.free_seq.load(Ordering::Relaxed);
+        if inner.freed_overflow_seq > self.snapshot_free_seq {
+            self.synced_free_seq = cur;
+            return true;
+        }
+        let start = inner
+            .freed_lanes
+            .partition_point(|&(seq, _, _)| seq <= self.synced_free_seq);
+        for &(_, seq_id, lane_id) in &inner.freed_lanes[start..] {
+            on_freed(seq_id, lane_id);
+        }
+        self.synced_free_seq = cur;
+        false
     }
 }
 
 impl Drop for LiveReceiver {
     fn drop(&mut self) {
         if self.shared.receiver_count.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let mut ring = self.shared.ring.lock();
+            let mut inner = self.shared.inner.lock();
             if self.shared.receiver_count.load(Ordering::Acquire) == 0 {
-                ring.clear();
+                inner.ring.clear();
+                inner.freed_lanes.clear();
             }
         }
     }
 }
 
 /// A sub-pool that keeps track of 2D nonce transactions.
-///
-/// It maintains both pending and queued transactions.
-///
-/// A 2d nonce transaction is pending if it doesn't have a nonce gap for its nonce key, and is
-/// queued if its nonce key set has nonce gaps.
-///
-/// This pool relies on state changes to track the nonces.
-///
-/// A sender's non-AA transactions and its AA transactions with nonce key 0 share one lane, whose
-/// on-chain nonce is the account's protocol nonce.
-///
-/// # Layout
-///
-/// Each `(sender, nonce_key)` lane has a `u32` lane id. Its transactions live in a `LaneTxs`
-/// sorted by nonce and its mutable bookkeeping in `LaneMeta`. Each regular transaction has a
-/// slot id into `regular_meta` and each expiring nonce transaction one into `expiring_meta`.
-/// These slabs are flat vectors indexed by id. Freed ids go on a free list and are reused before
-/// a slab grows, so slabs never shrink and are sized by the pool's peak, not its current size.
-/// Anything keyed by an id must therefore be cleared when the id is freed; see
-/// `slot_to_nonce_entry`.
-///
-/// A lane's pending transactions occupy one contiguous position range of its vector; see
-/// `LaneMeta`.
-///
-/// # Eviction heaps
-///
-/// Pending, queued and expiring eviction orders are lazy heaps over slot ids; see
-/// `EvictMinHeap` for when an entry is valid and how the heaps stay bounded. Setting a new base
-/// fee only marks them dirty, and the next eviction that needs one rebuilds it from its slab.
-///
-/// # Snapshots
-///
-/// Lanes and expiring transactions live in two-level copy-on-write page tables
-/// (`Arc<Vec<Arc<page>>>`), so `best_transactions` shares them with its iterator in O(1)
-/// instead of copying the pool. While a snapshot is alive, the first write to the page table, to a
-/// page or to a lane clones it through [`Arc::make_mut`] under the pool's write lock: the table
-/// costs one `Arc` bump per page, a page one per slot, and a lane a copy of its up to
-/// `max_txs_per_lane` entries. Later writes to the same table, page or lane are in place until
-/// the next snapshot.
-///
-/// # Limitations
-///
-/// * We assume new AA transactions either create a new nonce key (nonce 0) or use an existing
-///   nonce key. To keep track of the known keys by accounts this pool relies on state changes to
-///   promote transactions to pending.
 #[derive(Debug)]
 pub struct AA2dPool {
-    /// Keeps track of transactions inserted in the pool.
-    ///
-    /// This way we can determine when transactions were submitted to the pool. Accepted
-    /// insertions take the next id; it skips `DEAD_SUBMISSION_ID`.
     submission_id: u64,
-    /// Two-level copy-on-write table of regular lanes, indexed by lane id and shared in O(1) with
-    /// [`BestAA2dTransactions`]. `None` until the first lane is allocated.
     lane_pages: Option<Arc<Vec<Arc<LanePage>>>>,
-    /// Mutable per-lane metadata, indexed by lane id.
     lane_meta: Vec<LaneMeta>,
-    /// Freed lane ids, reused before `lane_meta` grows.
     free_lane_ids: Vec<u32>,
-    /// Number of currently allocated lanes.
     active_lane_count: usize,
-    /// Monotonically incremented whenever a lane id is freed; lets live best iterators prove an
-    /// active lane id still maps to the same `AASequenceId` without scanning all lanes.
-    freed_lane_epoch: u64,
-    /// Lane id of each 2D lane (`nonce_key != 0`) by `(sender, nonce_key)`. Protocol lanes are
-    /// found through `lanes_by_sender`.
-    lane_by_seq: HashMap<AASequenceId, u32>,
-    /// Per-sender lane index: the protocol lane and any 2D lanes.
-    lanes_by_sender: AddressMap<SenderLanes>,
-    /// Regular 2D nonce independent, pending, executable transactions, one per lane.
-    ///
-    /// Expiring nonce transactions are not included here because they are keyed by expiring
-    /// nonce hash, not lane.
+    /// Unified per-address index holding authority counts, protocol lane, 2D lanes and expiring
+    /// slots in one map.
+    senders: FastMap<Address, SenderState>,
+    /// Overflow lookup for senders with more than `INLINE_2D_LANE_LIMIT` 2D lanes.
+    overflow_lane_by_seq: FastMap<AASequenceId, u32>,
     indep_heads: Vec<IndepHead>,
-    /// Metadata of every regular transaction, indexed by slot id.
-    regular_meta: Vec<RegularMeta>,
-    /// Freed regular slot ids, reused before `regular_meta` grows.
+    /// Compact 24-byte hot eviction metadata per regular transaction, indexed by slot id.
+    regular_evict: Vec<RegularEvictInfo>,
+    /// Cold 16-byte location metadata per regular transaction, indexed by slot id.
+    regular_loc: Vec<RegularLoc>,
     free_regular_slots: Vec<u32>,
-    /// _All_ transactions by hash, regular and expiring, each with its tagged slot id.
-    by_hash: B256Map<HashEntry>,
-    /// Two-level copy-on-write table of expiring nonce transactions, indexed by expiring slot id
-    /// and shared in O(1) with snapshots. `None` until the first one is added.
-    ///
-    /// Expiring nonce transactions are always pending and independent. They use expiring nonce
-    /// replay protection instead of sequential nonces.
+    /// _All_ transactions by hash -> tagged slot (high bit 0 = regular, 1 = expiring).
+    by_hash: FastMap<TxHash, u32>,
     expiring_pages: Option<Arc<Vec<Arc<ExpiringPage>>>>,
-    /// Metadata of every expiring nonce transaction, indexed by expiring slot id.
     expiring_meta: Vec<ExpiringMeta>,
-    /// Freed expiring slot ids, reused before `expiring_meta` grows.
     free_expiring_slots: Vec<u32>,
-    /// Expiring slot id by expiring nonce hash.
-    expiring_by_hash: B256Map<u32>,
-    /// Expiring slot ids by sender.
-    expiring_by_sender: AddressMap<SmallU32s>,
-    /// Pending regular 2D transactions in eviction order; see [`EvictMinHeap`].
+    expiring_by_hash: FastMap<B256, u32>,
     pending_heap: EvictMinHeap,
-    /// Whether `pending_heap` must be rebuilt before use.
     pending_heap_dirty: bool,
-    /// Queued regular 2D transactions in eviction order; see [`EvictMinHeap`].
     queued_heap: EvictMinHeap,
-    /// Whether `queued_heap` must be rebuilt before use.
     queued_heap_dirty: bool,
-    /// Expiring nonce transactions in eviction order; see [`EvictMinHeap`].
-    ///
-    /// Regular 2D transactions use the pending and queued heaps. Expiring nonce transactions are
-    /// always pending but have no lane, so they need a separate index. Pending eviction compares
-    /// the fronts of `pending_heap` and this heap.
     expiring_heap: EvictMinHeap,
-    /// Whether `expiring_heap` must be rebuilt before use.
     expiring_heap_dirty: bool,
-    /// Scratch buffer reused while processing nonce state updates.
     state_update_lane_changes: Vec<(u32, u64)>,
-    /// Scratch buffer reused while processing included expiring nonce transactions.
     state_update_included_expiring_slots: Vec<u32>,
     /// Reverse index for the `NonceManager` storage slots this pool tracks.
-    ///
-    /// ```solidity
-    ///  mapping(address => mapping(uint256 => uint64)) public nonces
-    ///  mapping(bytes32 => bool) public expiring_nonce_seen
-    /// ```
-    ///
-    /// Both mappings share one index so the state-update scan needs a single lookup per changed
-    /// slot; see [`NonceSlotEntry`]. Entries hold lane ids and expiring slot ids, which are reused,
-    /// so every path that frees a lane or an expiring slot removes its entry first. A stale entry
-    /// would apply a later nonce change to whichever lane reuses the id.
-    slot_to_nonce_entry: U256Map<NonceSlotEntry>,
-    /// 2D lane ids allocated since the last `on_state_updates` sync that may not yet be in
-    /// `slot_to_nonce_entry`.
+    slot_to_nonce_entry: FastMap<U256, NonceSlotEntry>,
     unindexed_lanes: Vec<u32>,
-    /// Expiring slot ids allocated since the last `on_state_updates` sync that may not yet be in
-    /// `slot_to_nonce_entry`.
     unindexed_expiring: Vec<u32>,
-    /// Set when an unindexed queue exceeded its compaction bound; cleared after a slab scan.
     slots_need_full_scan: bool,
-    /// Settings for this sub-pool.
     config: AA2dPoolConfig,
-    /// Metrics for tracking pool statistics.
     metrics: AA2dPoolMetrics,
-    /// Base fee used for transaction insertion and eviction-order priorities, and by
-    /// [`Self::best_transactions`].
     base_fee: u64,
-    /// Tracks the number of transactions per authority for DoS protection.
-    txs_by_authority: AuthorityCounts,
-    /// Number of pending transactions, including expiring nonce transactions.
     pending_count: usize,
-    /// Number of queued regular 2D nonce transactions.
     queued_count: usize,
-    /// Reported size of pending transactions, including expiring nonce transactions.
     pending_size: SizeTracker,
-    /// Reported size of queued regular 2D nonce transactions.
     queued_size: SizeTracker,
-    /// Used to broadcast new pending transactions to active [`BestAA2dTransactions`] iterators.
-    /// Created by the first snapshot.
     notifier: OnceLock<Arc<LiveBroadcast>>,
 }
 
@@ -1113,18 +1409,17 @@ impl AA2dPool {
             lane_meta: Vec::new(),
             free_lane_ids: Vec::new(),
             active_lane_count: 0,
-            freed_lane_epoch: 0,
-            lane_by_seq: HashMap::default(),
-            lanes_by_sender: AddressMap::default(),
+            senders: FastMap::default(),
+            overflow_lane_by_seq: FastMap::default(),
             indep_heads: Vec::new(),
-            regular_meta: Vec::new(),
+            regular_evict: Vec::new(),
+            regular_loc: Vec::new(),
             free_regular_slots: Vec::new(),
-            by_hash: B256Map::default(),
+            by_hash: FastMap::default(),
             expiring_pages: None,
             expiring_meta: Vec::new(),
             free_expiring_slots: Vec::new(),
-            expiring_by_hash: B256Map::default(),
-            expiring_by_sender: AddressMap::default(),
+            expiring_by_hash: FastMap::default(),
             pending_heap: EvictMinHeap::default(),
             pending_heap_dirty: true,
             queued_heap: EvictMinHeap::default(),
@@ -1133,14 +1428,13 @@ impl AA2dPool {
             expiring_heap_dirty: true,
             state_update_lane_changes: Vec::new(),
             state_update_included_expiring_slots: Vec::new(),
-            slot_to_nonce_entry: U256Map::default(),
+            slot_to_nonce_entry: FastMap::default(),
             unindexed_lanes: Vec::new(),
             unindexed_expiring: Vec::new(),
             slots_need_full_scan: false,
             config,
             metrics: AA2dPoolMetrics::default(),
             base_fee: 0,
-            txs_by_authority: AuthorityCounts::default(),
             pending_count: 0,
             queued_count: 0,
             pending_size: SizeTracker::default(),
@@ -1149,34 +1443,38 @@ impl AA2dPool {
         }
     }
 
-    /// Returns whether any [`BestAA2dTransactions`] iterator is listening for new pending
-    /// transactions.
     #[inline]
     fn has_active_receivers(&self) -> bool {
         self.notifier.get().is_some_and(|n| n.has_receivers())
     }
 
-    /// Broadcasts a new pending transaction to all active [`BestAA2dTransactions`] iterators.
     #[inline]
     fn notify_new_pending_parts(
         &self,
+        lane_id: u32,
         submission_id: u64,
-        hint_lane_id: u32,
         transaction: &Arc<ValidPoolTransaction<TempoPooledTransaction>>,
     ) {
         if let Some(notifier) = self.notifier.get()
             && notifier.has_receivers()
         {
             notifier.send(AA2dStoredTransaction {
+                lane_id,
                 submission_id,
-                hint_lane_id,
-                freed_lane_epoch: self.freed_lane_epoch,
                 transaction: Arc::clone(transaction),
             });
         }
     }
 
-    /// Updates all metrics to reflect the current state of the pool.
+    #[inline]
+    fn notify_lane_freed(&self, lane_id: u32, seq_id: AASequenceId) {
+        if let Some(notifier) = self.notifier.get()
+            && notifier.has_receivers()
+        {
+            notifier.record_freed_lane(lane_id, seq_id);
+        }
+    }
+
     #[inline]
     fn update_metrics(&self) {
         let (pending, queued) = self.pending_and_queued_txn_count();
@@ -1184,16 +1482,12 @@ impl AA2dPool {
         self.metrics.set_transaction_counts(total, pending, queued);
     }
 
-    /// Returns the base fee the eviction orders are currently keyed against.
     #[cfg(test)]
     pub(crate) const fn base_fee(&self) -> u64 {
         self.base_fee
     }
 
     /// Sets the base fee used for eviction-order priorities and [`Self::best_transactions`].
-    ///
-    /// O(1) on a change: it marks the eviction heaps dirty, and the next eviction that needs one
-    /// rebuilds it from its slab.
     pub(crate) fn set_base_fee(&mut self, base_fee: u64) {
         if self.base_fee == base_fee {
             return;
@@ -1206,31 +1500,148 @@ impl AA2dPool {
     }
 
     /// Returns the next submission id. Ids increase with every accepted insertion, skip
-    /// `DEAD_SUBMISSION_ID` and wrap to 0 after it.
+    /// `DEAD_SUBMISSION_ID` and wrap to 0 after `MAX_SUBMISSION_ID`.
     #[inline]
     fn next_id(&mut self) -> u64 {
         let id = self.submission_id;
-        self.submission_id = if id == DEAD_SUBMISSION_ID - 1 {
-            0
-        } else {
-            id + 1
-        };
+        self.submission_id = if id >= MAX_SUBMISSION_ID { 0 } else { id + 1 };
         id
+    }
+
+    #[inline]
+    fn authority_count(&self, authority: &Address) -> usize {
+        self.senders
+            .get(authority)
+            .map_or(0, |s| s.authority_count as usize)
+    }
+
+    #[inline]
+    fn inc_authority_count(&mut self, authority: Address) {
+        self.senders
+            .entry(authority)
+            .or_insert_with(SenderState::new)
+            .authority_count += 1;
+    }
+
+    #[inline]
+    fn dec_authority_count(&mut self, authority: Address) {
+        if let hash_map::Entry::Occupied(mut entry) = self.senders.entry(authority) {
+            let s = entry.get_mut();
+            s.authority_count = s.authority_count.saturating_sub(1);
+            if s.is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
+    #[inline]
+    fn try_add_multi_authorities(&mut self, tx: &TempoPooledTransaction) -> Result<(), Address> {
+        let max = self.config.max_txs_per_authority;
+        let (distinct, len) = collect_distinct_authorities(tx);
+        for &auth in &distinct[..len] {
+            if self.authority_count(&auth) >= max {
+                return Err(auth);
+            }
+        }
+        for &auth in &distinct[..len] {
+            self.inc_authority_count(auth);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn try_replace_multi_authorities(
+        &mut self,
+        old_tx: &TempoPooledTransaction,
+        old_has_extra: bool,
+        new_tx: &TempoPooledTransaction,
+        new_has_extra: bool,
+    ) -> Result<(), Address> {
+        let max = self.config.max_txs_per_authority;
+        let (old_distinct, old_len) = if old_has_extra {
+            collect_distinct_authorities(old_tx)
+        } else {
+            let mut a = [Address::ZERO; 4];
+            a[0] = old_tx.sender();
+            (a, 1)
+        };
+        let (new_distinct, new_len) = if new_has_extra {
+            collect_distinct_authorities(new_tx)
+        } else {
+            let mut a = [Address::ZERO; 4];
+            a[0] = new_tx.sender();
+            (a, 1)
+        };
+        for &auth in &old_distinct[..old_len] {
+            self.dec_authority_count(auth);
+        }
+        for &auth in &new_distinct[..new_len] {
+            if self.authority_count(&auth) >= max {
+                for &a in &old_distinct[..old_len] {
+                    self.inc_authority_count(a);
+                }
+                return Err(auth);
+            }
+        }
+        for &auth in &new_distinct[..new_len] {
+            self.inc_authority_count(auth);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn remove_tx_authorities(&mut self, tx: &TempoPooledTransaction, has_extra: bool) {
+        if !has_extra {
+            self.dec_authority_count(tx.sender());
+            return;
+        }
+        let (distinct, len) = collect_distinct_authorities(tx);
+        for &auth in &distinct[..len] {
+            self.dec_authority_count(auth);
+        }
+    }
+
+    #[inline]
+    fn is_replacement_underpriced_fast(
+        &self,
+        old: &LaneTx,
+        new_fee: TxFeeInfo,
+        new_tx: &ValidPoolTransaction<TempoPooledTransaction>,
+    ) -> bool {
+        if !old.is_blob && !old.fee.is_wide() && !new_fee.is_wide() {
+            let bump = self.config.price_bump_config.default_price_bump;
+            if bump <= u128::from(u64::MAX) {
+                let mul = 100u128 + bump;
+                if u128::from(new_fee.max_fee) * 100 < u128::from(old.fee.max_fee) * mul {
+                    return true;
+                }
+                if u128::from(new_fee.max_priority_fee) * 100
+                    < u128::from(old.fee.max_priority_fee) * mul
+                {
+                    return true;
+                }
+                return false;
+            }
+        }
+        old.transaction
+            .is_replacement_underpriced(new_tx, &self.config.price_bump_config)
     }
 
     /// Returns the lane id of `seq_id`, if it has pooled transactions.
     #[inline]
     fn find_lane_id(&self, seq_id: &AASequenceId) -> Option<u32> {
+        let sender_state = self.senders.get(&seq_id.address)?;
         if seq_id.nonce_key.is_zero() {
-            let sender_lanes = self.lanes_by_sender.get(&seq_id.address)?;
-            (sender_lanes.protocol_lane != NONE_U32).then_some(sender_lanes.protocol_lane)
+            (sender_state.protocol_lane != NONE_U32).then_some(sender_state.protocol_lane)
         } else {
-            self.lane_by_seq.get(seq_id).copied()
+            sender_state
+                .extra_lanes
+                .find(seq_id, &self.overflow_lane_by_seq)
         }
     }
 
     /// Returns the live lane `lane_id`.
-    #[inline]
+    #[inline(always)]
     fn lane_ref(&self, lane_id: u32) -> &LaneTxs {
         let idx = lane_id as usize;
         self.lane_pages.as_ref().expect("lane_pages must exist")[idx >> LANE_PAGE_SHIFT].lanes
@@ -1240,15 +1651,12 @@ impl AA2dPool {
     }
 
     /// Returns the live lane `lane_id` for writing.
-    ///
-    /// Clones the page table, the lane's page and the lane itself first if a snapshot still shares
-    /// them; see [`AA2dPool`]'s Snapshots section.
-    #[inline]
+    #[inline(always)]
     fn lane_mut(&mut self, lane_id: u32) -> &mut LaneTxs {
         let idx = lane_id as usize;
-        let pages = Arc::make_mut(self.lane_pages.as_mut().expect("lane_pages must exist"));
-        let page = Arc::make_mut(&mut pages[idx >> LANE_PAGE_SHIFT]);
-        Arc::make_mut(
+        let pages = make_mut_fast(self.lane_pages.as_mut().expect("lane_pages must exist"));
+        let page = make_mut_fast(&mut pages[idx >> LANE_PAGE_SHIFT]);
+        make_mut_fast(
             page.lanes[idx & LANE_PAGE_MASK]
                 .as_mut()
                 .expect("live lane_id must exist"),
@@ -1256,7 +1664,7 @@ impl AA2dPool {
     }
 
     /// Returns the transaction in the live expiring slot `exp_slot`.
-    #[inline]
+    #[inline(always)]
     fn expiring_tx_ref(&self, exp_slot: u32) -> &Arc<ValidPoolTransaction<TempoPooledTransaction>> {
         let idx = exp_slot as usize;
         self.expiring_pages
@@ -1267,57 +1675,94 @@ impl AA2dPool {
             .expect("live exp_slot must exist")
     }
 
-    /// Allocates an empty lane for `seq_id`, reusing a freed lane id first, and indexes it by
-    /// sender and sequence id.
-    fn alloc_lane(&mut self, seq_id: AASequenceId) -> u32 {
+    #[inline]
+    fn tx_ref_by_tagged_slot(
+        &self,
+        tagged_slot: u32,
+    ) -> Option<&Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
+        if (tagged_slot & EXPIRING_SLOT_TAG) != 0 {
+            let exp_slot = tagged_slot & SLOT_INDEX_MASK;
+            if self
+                .expiring_meta
+                .get(exp_slot as usize)
+                .is_some_and(|m| m.is_alive())
+            {
+                Some(self.expiring_tx_ref(exp_slot))
+            } else {
+                None
+            }
+        } else {
+            let slot = tagged_slot as usize;
+            if !self.regular_evict.get(slot).is_some_and(|m| m.is_alive()) {
+                return None;
+            }
+            let loc = self.regular_loc[slot];
+            let slice = self.lane_ref(loc.lane_id).txs.as_slice();
+            if let Some(tx) = slice.get(loc.tx_pos_hint as usize)
+                && tx.nonce == loc.nonce
+            {
+                return Some(&tx.transaction);
+            }
+            let pos = slice.binary_search_by_key(&loc.nonce, |t| t.nonce).ok()?;
+            Some(&slice[pos].transaction)
+        }
+    }
+
+    /// Allocates a lane pre-populated with its first transaction, reusing a freed lane id first.
+    fn alloc_lane_with_tx(
+        &mut self,
+        seq_id: AASequenceId,
+        first_tx: LaneTx,
+        is_pending: bool,
+        inc_sender_auth: bool,
+    ) -> u32 {
         let is_2d = !seq_id.nonce_key.is_zero();
+        let meta = LaneMeta {
+            indep_pos: NONE_U32,
+            pending_start: 0,
+            pending_end: u32::from(is_pending),
+            is_2d,
+            alive: true,
+            pending_range_dirty: false,
+            slot_indexed: false,
+        };
         let lane_id = if let Some(id) = self.free_lane_ids.pop() {
-            self.lane_meta[id as usize] = LaneMeta {
-                indep_pos: NONE_U32,
-                pending_start: 0,
-                pending_end: 0,
-                is_2d,
-                alive: true,
-                slot_indexed: false,
-            };
+            self.lane_meta[id as usize] = meta;
             id
         } else {
             let id = u32::try_from(self.lane_meta.len())
                 .ok()
                 .filter(|&id| u64::from(id) <= BEST_LANE_MASK)
                 .expect("lane id fits in the 30 bits BestHeapEntry packs it into");
-            self.lane_meta.push(LaneMeta {
-                indep_pos: NONE_U32,
-                pending_start: 0,
-                pending_end: 0,
-                is_2d,
-                alive: true,
-                slot_indexed: false,
-            });
+            self.lane_meta.push(meta);
             id
         };
+
+        let txs = vec![first_tx];
+        let lane_arc = Arc::new(LaneTxs { seq_id, txs });
 
         let page_idx = (lane_id as usize) >> LANE_PAGE_SHIFT;
         let slot_in_page = (lane_id as usize) & LANE_PAGE_MASK;
         let pages_arc = self.lane_pages.get_or_insert_with(|| Arc::new(Vec::new()));
-        let pages = Arc::make_mut(pages_arc);
+        let pages = make_mut_fast(pages_arc);
         if page_idx >= pages.len() {
             pages.resize_with(page_idx + 1, || Arc::new(LanePage::default()));
         }
-        let page = Arc::make_mut(&mut pages[page_idx]);
-        page.lanes[slot_in_page] = Some(Arc::new(LaneTxs {
-            seq_id,
-            txs: Vec::new(),
-        }));
+        let page = make_mut_fast(&mut pages[page_idx]);
+        page.lanes[slot_in_page] = Some(lane_arc);
 
         self.active_lane_count += 1;
         let sender_entry = self
-            .lanes_by_sender
+            .senders
             .entry(seq_id.address)
-            .or_insert_with(SenderLanes::new);
+            .or_insert_with(SenderState::new);
+        if inc_sender_auth {
+            sender_entry.authority_count += 1;
+        }
         if is_2d {
-            sender_entry.extra_lanes.push(lane_id);
-            self.lane_by_seq.insert(seq_id, lane_id);
+            sender_entry
+                .extra_lanes
+                .insert(seq_id, lane_id, &mut self.overflow_lane_by_seq);
         } else {
             sender_entry.protocol_lane = lane_id;
         }
@@ -1328,48 +1773,52 @@ impl AA2dPool {
     /// Frees the emptied lane `lane_id` and drops it from the sender and sequence indexes.
     ///
     /// The caller removes the lane's `slot_to_nonce_entry` entry first, since the id is reused.
-    fn free_empty_lane(&mut self, lane_id: u32, seq_id: AASequenceId) {
+    fn free_empty_lane(&mut self, lane_id: u32, seq_id: AASequenceId, dec_sender_auth: bool) {
         self.remove_indep_head(lane_id);
         let is_2d = self.lane_meta[lane_id as usize].is_2d;
         self.lane_meta[lane_id as usize] = LaneMeta::dead();
         self.free_lane_ids.push(lane_id);
         self.active_lane_count -= 1;
-        self.freed_lane_epoch = self.freed_lane_epoch.wrapping_add(1);
+        self.notify_lane_freed(lane_id, seq_id);
 
         let idx = lane_id as usize;
         if let Some(pages_arc) = self.lane_pages.as_mut() {
-            let pages = Arc::make_mut(pages_arc);
-            let page = Arc::make_mut(&mut pages[idx >> LANE_PAGE_SHIFT]);
+            let pages = make_mut_fast(pages_arc);
+            let page = make_mut_fast(&mut pages[idx >> LANE_PAGE_SHIFT]);
             page.lanes[idx & LANE_PAGE_MASK] = None;
         }
 
-        if is_2d {
-            self.lane_by_seq.remove(&seq_id);
-        }
-        if let hash_map::Entry::Occupied(mut entry) = self.lanes_by_sender.entry(seq_id.address) {
+        if let hash_map::Entry::Occupied(mut entry) = self.senders.entry(seq_id.address) {
+            let s = entry.get_mut();
             if is_2d {
-                entry.get_mut().extra_lanes.remove(lane_id);
-            } else if entry.get().protocol_lane == lane_id {
-                entry.get_mut().protocol_lane = NONE_U32;
+                s.extra_lanes
+                    .remove(&seq_id, lane_id, &mut self.overflow_lane_by_seq);
+            } else if s.protocol_lane == lane_id {
+                s.protocol_lane = NONE_U32;
             }
-            if entry.get().is_empty() {
+            if dec_sender_auth {
+                s.authority_count = s.authority_count.saturating_sub(1);
+            }
+            if s.is_empty() {
                 entry.remove();
             }
         }
     }
 
-    /// Stores `meta` in a free regular slot, reusing a freed slot id first, and returns the id.
+    /// Stores metadata in a free regular slot, reusing a freed slot id first, and returns the id.
     #[inline]
-    fn alloc_regular_slot(&mut self, meta: RegularMeta) -> u32 {
+    fn alloc_regular_slot(&mut self, evict: RegularEvictInfo, loc: RegularLoc) -> u32 {
         if let Some(slot) = self.free_regular_slots.pop() {
-            self.regular_meta[slot as usize] = meta;
+            self.regular_evict[slot as usize] = evict;
+            self.regular_loc[slot as usize] = loc;
             slot
         } else {
-            let slot = u32::try_from(self.regular_meta.len())
+            let slot = u32::try_from(self.regular_evict.len())
                 .ok()
                 .filter(|&slot| slot & EXPIRING_SLOT_TAG == 0)
                 .expect("regular slot id stays below EXPIRING_SLOT_TAG");
-            self.regular_meta.push(meta);
+            self.regular_evict.push(evict);
+            self.regular_loc.push(loc);
             slot
         }
     }
@@ -1377,7 +1826,8 @@ impl AA2dPool {
     /// Frees a regular slot. Heap entries for it become invalid; see [`EvictMinHeap`].
     #[inline]
     fn free_regular_slot(&mut self, slot_idx: u32) {
-        self.regular_meta[slot_idx as usize] = RegularMeta::dead();
+        self.regular_evict[slot_idx as usize] = RegularEvictInfo::dead();
+        self.regular_loc[slot_idx as usize] = RegularLoc::zero();
         self.free_regular_slots.push(slot_idx);
     }
 
@@ -1416,8 +1866,7 @@ impl AA2dPool {
         }
     }
 
-    /// Pushes a pending eviction entry, unless the heap is dirty. Clears the heap and marks it dirty
-    /// instead once it exceeds twice the pending regular count plus 256.
+    /// Pushes a pending eviction entry, unless the heap is dirty.
     #[inline]
     fn push_pending_evict(
         &mut self,
@@ -1485,7 +1934,7 @@ impl AA2dPool {
             .push(EvictEntry::new(prio, submission_id, exp_slot));
     }
 
-    /// Rebuilds the pending heap from `regular_meta` at the current base fee in O(slab length).
+    /// Rebuilds the pending heap from `regular_evict` at the current base fee in O(slab length).
     /// When `allow_topk` is true and the subpool is large, builds a bounded Top-K heap instead of
     /// heapifying the entire slab.
     fn rebuild_pending_heap(&mut self, allow_topk: bool) {
@@ -1503,22 +1952,28 @@ impl AA2dPool {
                 .shrink_to(reg_pending.saturating_mul(2).saturating_add(256));
         }
         self.pending_heap.data.reserve(target_cap);
-        for (slot_idx, meta) in self.regular_meta.iter().enumerate() {
-            if !meta.alive || !meta.is_pending {
+        for (slot_idx, meta) in self.regular_evict.iter().enumerate() {
+            if !meta.is_alive_pending() {
                 continue;
             }
             let prio = if !meta.fee.is_wide() {
                 meta.fee.priority_u64_fast(base_fee)
             } else {
-                let lane = self.lane_ref(meta.lane_id);
-                let tx = lane
-                    .txs
-                    .binary_search_by_key(&meta.nonce, |t| t.nonce)
-                    .ok()
-                    .map(|p| &lane.txs[p].transaction.transaction);
+                let loc = self.regular_loc[slot_idx];
+                let slice = self.lane_ref(loc.lane_id).txs.as_slice();
+                let tx = slice
+                    .get(loc.tx_pos_hint as usize)
+                    .filter(|t| t.nonce == loc.nonce)
+                    .or_else(|| {
+                        slice
+                            .binary_search_by_key(&loc.nonce, |t| t.nonce)
+                            .ok()
+                            .map(|p| &slice[p])
+                    })
+                    .map(|t| &t.transaction.transaction);
                 tx.and_then(|t| meta.fee.priority_u64_exact(t, base_fee))
             };
-            let entry = EvictEntry::new(prio, meta.submission_id, slot_idx as u32);
+            let entry = EvictEntry::new(prio, meta.submission_id(), slot_idx as u32);
             if use_topk {
                 EvictMinHeap::topk_feed(&mut self.pending_heap.data, entry);
             } else {
@@ -1549,22 +2004,28 @@ impl AA2dPool {
                 .shrink_to(queued_live.saturating_mul(2).saturating_add(256));
         }
         self.queued_heap.data.reserve(target_cap);
-        for (slot_idx, meta) in self.regular_meta.iter().enumerate() {
-            if !meta.alive || meta.is_pending {
+        for (slot_idx, meta) in self.regular_evict.iter().enumerate() {
+            if !meta.is_alive_queued() {
                 continue;
             }
             let prio = if !meta.fee.is_wide() {
                 meta.fee.priority_u64_fast(base_fee)
             } else {
-                let lane = self.lane_ref(meta.lane_id);
-                let tx = lane
-                    .txs
-                    .binary_search_by_key(&meta.nonce, |t| t.nonce)
-                    .ok()
-                    .map(|p| &lane.txs[p].transaction.transaction);
+                let loc = self.regular_loc[slot_idx];
+                let slice = self.lane_ref(loc.lane_id).txs.as_slice();
+                let tx = slice
+                    .get(loc.tx_pos_hint as usize)
+                    .filter(|t| t.nonce == loc.nonce)
+                    .or_else(|| {
+                        slice
+                            .binary_search_by_key(&loc.nonce, |t| t.nonce)
+                            .ok()
+                            .map(|p| &slice[p])
+                    })
+                    .map(|t| &t.transaction.transaction);
                 tx.and_then(|t| meta.fee.priority_u64_exact(t, base_fee))
             };
-            let entry = EvictEntry::new(prio, meta.submission_id, slot_idx as u32);
+            let entry = EvictEntry::new(prio, meta.submission_id(), slot_idx as u32);
             if use_topk {
                 EvictMinHeap::topk_feed(&mut self.queued_heap.data, entry);
             } else {
@@ -1601,7 +2062,7 @@ impl AA2dPool {
                 let tx = self.expiring_tx_ref(exp_slot as u32);
                 meta.fee.priority_u64_exact(&tx.transaction, base_fee)
             };
-            let entry = EvictEntry::new(prio, meta.submission_id, exp_slot as u32);
+            let entry = EvictEntry::new(prio, meta.submission_id(), exp_slot as u32);
             if use_topk {
                 EvictMinHeap::topk_feed(&mut self.expiring_heap.data, entry);
             } else {
@@ -1616,8 +2077,7 @@ impl AA2dPool {
         self.expiring_heap_dirty = false;
     }
 
-    /// Clears and marks dirty each heap that a bulk removal left over its compaction bound; see
-    /// [`EvictMinHeap`].
+    /// Clears and marks dirty each heap that a bulk removal left over its compaction bound.
     #[inline]
     fn maybe_compact_heaps_after_bulk_removal(&mut self) {
         let reg_pending = self.pending_count - self.expiring_by_hash.len();
@@ -1657,28 +2117,12 @@ impl AA2dPool {
     }
 
     /// Entrypoint for adding a transaction.
-    ///
-    /// `on_chain_nonce` is expected to be the nonce of the sender at the time of validation.
-    /// If transaction is using 2D nonces, this is expected to be the nonce corresponding
-    /// to the transaction's nonce key.
-    ///
-    /// `hardfork` indicates the active Tempo hardfork. When T1 or later, expiring nonce
-    /// transactions (nonce_key == U256::MAX) are handled specially. Otherwise, they are
-    /// treated as regular 2D nonce transactions.
-    ///
-    /// Pending insertions enforce the subpool limits and return the evicted transactions in
-    /// `discarded`. Queued insertions don't; the caller enforces them with [`Self::discard`].
     pub(crate) fn add_transaction(
         &mut self,
         transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
         on_chain_nonce: u64,
         hardfork: tempo_chainspec::hardfork::TempoHardfork,
     ) -> PoolResult<AddedTransaction<TempoPooledTransaction>> {
-        // Handle expiring nonce transactions separately - they use expiring nonce hash as unique ID
-        // Only treat as expiring nonce if T1 hardfork is active.
-        //
-        // No `by_hash` duplicate check needed here: a duplicate transaction maps to the same
-        // expiring nonce hash, which `add_expiring_nonce_transaction` rejects.
         if hardfork.is_t1() && transaction.transaction.is_expiring_nonce() {
             return self.add_expiring_nonce_transaction(transaction);
         }
@@ -1691,7 +2135,6 @@ impl AA2dPool {
         let tx_id = transaction.transaction.lane_transaction_id();
 
         if tx_id.nonce < on_chain_nonce {
-            // outdated transaction
             return Err(PoolError::new(
                 tx_hash,
                 PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Consensus(
@@ -1703,21 +2146,34 @@ impl AA2dPool {
             ));
         }
 
-        let mut existing_lane_id = self.find_lane_id(&tx_id.seq_id);
-        // The current on-chain nonce is admitted even to a full lane, to allow gap filling.
+        let sender = tx_id.seq_id.address;
+        let is_2d = !tx_id.seq_id.nonce_key.is_zero();
+
+        // Single lookup in unified senders map retrieves both authority_count and existing lane_id.
+        let (mut existing_lane_id, mut sender_auth_count) = match self.senders.get(&sender) {
+            Some(s) => {
+                let lid = if is_2d {
+                    s.extra_lanes
+                        .find(&tx_id.seq_id, &self.overflow_lane_by_seq)
+                } else {
+                    (s.protocol_lane != NONE_U32).then_some(s.protocol_lane)
+                };
+                (lid, s.authority_count as usize)
+            }
+            None => (None, 0),
+        };
+
         let lane_count = existing_lane_id.map_or(0, |lid| self.lane_ref(lid).txs.len());
         if lane_count >= self.config.max_txs_per_lane && tx_id.nonce > on_chain_nonce {
             return Err(PoolError::new(
                 tx_hash,
-                PoolErrorKind::SpammerExceededCapacity(transaction.sender()),
+                PoolErrorKind::SpammerExceededCapacity(sender),
             ));
         }
 
-        // At the per-authority limit, the on-chain nonce of a lane whose transactions wait behind
-        // a gap is still added, which makes them executable, in place of the lane's highest nonce.
-        // That one must free a slot for each authority at the limit, or the transaction is
-        // rejected below. A lane with a nonce at or below the on-chain one still holds
-        // transactions the pool hasn't removed as mined, so it has no gap to fill.
+        let new_has_extra_auth = has_extra_authorities(&transaction.transaction);
+
+        // Gap-filler authority eviction when at per-authority capacity.
         let evicted = if tx_id.nonce == on_chain_nonce
             && let Some(lid) = existing_lane_id
         {
@@ -1728,19 +2184,23 @@ impl AA2dPool {
                     && !lowest.is_pending
                     && let Some(highest) = lane.txs.last()
                 {
-                    let freed = highest.transaction.transaction.authorities();
-                    let mut at_capacity = transaction
-                        .transaction
-                        .authorities()
-                        .into_iter()
-                        .flatten()
-                        .filter(|authority| {
-                            self.txs_by_authority.get(authority)
-                                >= self.config.max_txs_per_authority
-                        })
-                        .peekable();
-                    at_capacity.peek().is_some()
-                        && at_capacity.all(|authority| freed.contains(&Some(authority)))
+                    if !new_has_extra_auth {
+                        // Single-authority tx: sender is always an authority of highest (same lane).
+                        sender_auth_count >= self.config.max_txs_per_authority
+                    } else {
+                        let freed = highest.transaction.transaction.authorities();
+                        let mut at_capacity = transaction
+                            .transaction
+                            .authorities()
+                            .into_iter()
+                            .flatten()
+                            .filter(|authority| {
+                                self.authority_count(authority) >= self.config.max_txs_per_authority
+                            })
+                            .peekable();
+                        at_capacity.peek().is_some()
+                            && at_capacity.all(|authority| freed.contains(&Some(authority)))
+                    }
                 } else {
                     false
                 }
@@ -1751,6 +2211,7 @@ impl AA2dPool {
                 if !self.lane_meta[lid as usize].alive {
                     existing_lane_id = None;
                 }
+                sender_auth_count = self.authority_count(&sender);
                 ev
             } else {
                 None
@@ -1764,177 +2225,19 @@ impl AA2dPool {
 
         let fee = TxFeeInfo::from_tx(&transaction.transaction);
         let tx_size = transaction.transaction.size();
+        let is_blob = transaction.transaction.ty() == EIP4844_TX_TYPE_ID
+            || transaction.transaction.max_fee_per_blob_gas().is_some();
 
-        let (lane_id, pos, slot_idx, submission_id, replaced, was_new_lane) = if let Some(lid) =
-            existing_lane_id
-        {
-            // Appends at the lane's end, the common case, skip the binary search.
-            let search = {
-                let txs = &self.lane_ref(lid).txs;
-                if let Some(last) = txs.last() {
-                    if tx_id.nonce > last.nonce {
-                        Err(txs.len())
-                    } else if tx_id.nonce == last.nonce {
-                        Ok(txs.len() - 1)
-                    } else {
-                        txs.binary_search_by_key(&tx_id.nonce, |t| t.nonce)
-                    }
-                } else {
-                    Err(0)
-                }
-            };
-            match search {
-                Ok(pos) => {
-                    let old_tx = self.lane_ref(lid).txs[pos].transaction.clone();
-                    // Ensure the replacement transaction is not underpriced
-                    if old_tx
-                        .is_replacement_underpriced(&transaction, &self.config.price_bump_config)
-                    {
-                        return Err(PoolError::new(
-                            tx_hash,
-                            PoolErrorKind::ReplacementUnderpriced,
-                        ));
-                    }
-                    // The replacement can name a different fee payer or access key, so its
-                    // authorities are checked with the replaced transaction's slots released.
-                    if let Err(authority) = self.txs_by_authority.try_replace(
-                        self.config.max_txs_per_authority,
-                        &old_tx.transaction,
-                        &transaction.transaction,
-                    ) {
-                        return Err(PoolError::new(
-                            tx_hash,
-                            PoolErrorKind::SpammerExceededCapacity(authority),
-                        ));
-                    }
-
-                    let submission_id = self.next_id();
-                    #[cfg(feature = "fuzz")]
-                    antithesis_sdk::assert_reachable!(
-                        "AA 2D pool replaces a transaction at the same nonce"
-                    );
-
-                    // The replacement takes over the replaced transaction's lane position and
-                    // slot id. It starts queued and is promoted below if it is executable. The
-                    // new submission id invalidates the replaced one's heap entries.
-                    let (old_pending, old_size, reuse_slot) = {
-                        let entry = &mut self.lane_mut(lid).txs[pos];
-                        let old_pending = entry.is_pending;
-                        let old_size = entry.size;
-                        let reuse_slot = entry.slot_idx;
-                        entry.submission_id = submission_id;
-                        entry.fee = fee;
-                        entry.size = tx_size;
-                        entry.is_pending = false;
-                        entry.transaction = Arc::clone(&transaction);
-                        (old_pending, old_size, reuse_slot)
-                    };
-
-                    self.remove_from_subpool(old_pending, old_size);
-                    self.queued_count += 1;
-                    self.queued_size += tx_size;
-
-                    self.by_hash.remove(old_tx.hash());
-                    self.by_hash.insert(
+        // Fast path: brand-new lane (single allocation, single senders update, no 2nd lane_mut).
+        let Some(lid) = existing_lane_id else {
+            if !new_has_extra_auth {
+                if sender_auth_count >= self.config.max_txs_per_authority {
+                    return Err(PoolError::new(
                         tx_hash,
-                        HashEntry {
-                            transaction: Arc::clone(&transaction),
-                            tagged_slot: reuse_slot,
-                        },
-                    );
-
-                    self.regular_meta[reuse_slot as usize] = RegularMeta {
-                        fee,
-                        submission_id,
-                        nonce: tx_id.nonce,
-                        lane_id: lid,
-                        is_pending: false,
-                        alive: true,
-                    };
-
-                    (
-                        lid,
-                        pos,
-                        reuse_slot,
-                        submission_id,
-                        Some((old_tx, old_pending)),
-                        false,
-                    )
+                        PoolErrorKind::SpammerExceededCapacity(sender),
+                    ));
                 }
-                Err(insert_pos) => {
-                    // Check the per-authority limit for new (non-replacement) transactions
-                    if let Err(authority) = self
-                        .txs_by_authority
-                        .try_add(self.config.max_txs_per_authority, &transaction.transaction)
-                    {
-                        return Err(PoolError::new(
-                            tx_hash,
-                            PoolErrorKind::SpammerExceededCapacity(authority),
-                        ));
-                    }
-
-                    let submission_id = self.next_id();
-                    let slot_idx = self.alloc_regular_slot(RegularMeta {
-                        fee,
-                        submission_id,
-                        nonce: tx_id.nonce,
-                        lane_id: lid,
-                        is_pending: false,
-                        alive: true,
-                    });
-                    let lane_tx = LaneTx {
-                        nonce: tx_id.nonce,
-                        submission_id,
-                        fee,
-                        size: tx_size,
-                        slot_idx,
-                        is_pending: false,
-                        transaction: Arc::clone(&transaction),
-                    };
-                    {
-                        let txs = &mut self.lane_mut(lid).txs;
-                        if insert_pos == txs.len() {
-                            txs.push(lane_tx);
-                        } else {
-                            txs.insert(insert_pos, lane_tx);
-                        }
-                    }
-                    // The new transaction starts queued. Inserting before the pending range
-                    // or inside it shifts the range and the independent head's position.
-                    let lm = &mut self.lane_meta[lid as usize];
-                    let ip = insert_pos as u32;
-                    if lm.pending_start < lm.pending_end {
-                        if ip <= lm.pending_start {
-                            lm.pending_start += 1;
-                            lm.pending_end += 1;
-                        } else if ip < lm.pending_end {
-                            lm.pending_end += 1;
-                        }
-                    }
-                    if lm.indep_pos != NONE_U32 {
-                        let head = &mut self.indep_heads[lm.indep_pos as usize];
-                        if head.tx_pos >= ip {
-                            head.tx_pos += 1;
-                        }
-                    }
-
-                    self.queued_count += 1;
-                    self.queued_size += tx_size;
-                    self.by_hash.insert(
-                        tx_hash,
-                        HashEntry {
-                            transaction: Arc::clone(&transaction),
-                            tagged_slot: slot_idx,
-                        },
-                    );
-
-                    (lid, insert_pos, slot_idx, submission_id, None, false)
-                }
-            }
-        } else {
-            if let Err(authority) = self
-                .txs_by_authority
-                .try_add(self.config.max_txs_per_authority, &transaction.transaction)
+            } else if let Err(authority) = self.try_add_multi_authorities(&transaction.transaction)
             {
                 return Err(PoolError::new(
                     tx_hash,
@@ -1943,223 +2246,541 @@ impl AA2dPool {
             }
 
             let submission_id = self.next_id();
-            let lid = self.alloc_lane(tx_id.seq_id);
-            let slot_idx = self.alloc_regular_slot(RegularMeta {
-                fee,
-                submission_id,
-                nonce: tx_id.nonce,
-                lane_id: lid,
-                is_pending: false,
-                alive: true,
-            });
-            self.lane_mut(lid).txs.push(LaneTx {
+            let inserted_as_pending = tx_id.nonce == on_chain_nonce;
+            let slot_idx = self.alloc_regular_slot(
+                RegularEvictInfo::new(fee, submission_id, inserted_as_pending),
+                RegularLoc {
+                    nonce: tx_id.nonce,
+                    lane_id: 0,
+                    tx_pos_hint: 0,
+                },
+            );
+            let lane_tx = LaneTx {
                 nonce: tx_id.nonce,
                 submission_id,
                 fee,
                 size: tx_size,
                 slot_idx,
-                is_pending: false,
+                is_pending: inserted_as_pending,
+                has_extra_auth: new_has_extra_auth,
+                is_blob,
                 transaction: Arc::clone(&transaction),
-            });
-            self.queued_count += 1;
-            self.queued_size += tx_size;
-            self.by_hash.insert(
-                tx_hash,
-                HashEntry {
-                    transaction: Arc::clone(&transaction),
-                    tagged_slot: slot_idx,
-                },
-            );
-
-            (lid, 0, slot_idx, submission_id, None, true)
-        };
-
-        // Cache the nonce key slot for reverse lookup, if this transaction uses 2D nonce. This
-        // happens after every check passed, so a rejected transaction leaks no slot entry, and only
-        // for a new lane, which keeps its slot until it is freed.
-        if was_new_lane && transaction.transaction.is_aa_2d() {
-            self.record_2d_slot(lane_id, &transaction.transaction);
-        }
-
-        // The transaction is pending if the lane holds every nonce from `on_chain_nonce` up to it.
-        // Lane positions are sorted by nonce, so that holds exactly when the position distance
-        // equals the nonce distance from the transaction at `on_chain_nonce`.
-        let inserted_as_pending = {
-            let txs = &self.lane_ref(lane_id).txs;
-            let start_pos = if txs[0].nonce == on_chain_nonce {
-                Some(0)
-            } else if tx_id.nonce == on_chain_nonce {
-                Some(pos)
-            } else if txs[0].nonce > on_chain_nonce {
-                None
-            } else {
-                txs[..=pos]
-                    .binary_search_by_key(&on_chain_nonce, |t| t.nonce)
-                    .ok()
             };
-            start_pos.is_some_and(|sp| (pos - sp) as u64 == tx_id.nonce - on_chain_nonce)
-        };
+            let lid = self.alloc_lane_with_tx(
+                tx_id.seq_id,
+                lane_tx,
+                inserted_as_pending,
+                !new_has_extra_auth,
+            );
+            self.regular_loc[slot_idx as usize].lane_id = lid;
+            self.by_hash.insert(tx_hash, slot_idx);
 
-        // contains transactions directly impacted by the new transaction (filled nonce gap)
-        let mut promoted: Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> = Vec::new();
-        let has_receivers = self.has_active_receivers();
-        let mut promoted_notifications: Vec<AA2dStoredTransaction> = Vec::new();
-
-        if inserted_as_pending {
-            let mut newly_pending = 1usize;
-            let mut newly_pending_size = tx_size;
-
-            let mut promoted_slots: Vec<(u32, TxFeeInfo, u64)> = Vec::new();
-            let mut last_promoted_pos = pos;
-            {
-                let lane = self.lane_mut(lane_id);
-                lane.txs[pos].is_pending = true;
-                // Promote the queued run that directly follows. A pending transaction there means
-                // the rest of the contiguous sequence is already pending as well.
-                let mut next_nonce = tx_id.nonce.saturating_add(1);
-                let mut idx = pos + 1;
-                while idx < lane.txs.len() {
-                    let entry = &mut lane.txs[idx];
-                    if entry.nonce != next_nonce || entry.is_pending {
-                        break;
-                    }
-                    entry.is_pending = true;
-                    newly_pending += 1;
-                    newly_pending_size += entry.size;
-                    promoted_slots.push((entry.slot_idx, entry.fee, entry.submission_id));
-                    promoted.push(Arc::clone(&entry.transaction));
-                    if has_receivers {
-                        promoted_notifications.push(AA2dStoredTransaction {
-                            submission_id: entry.submission_id,
-                            hint_lane_id: lane_id,
-                            freed_lane_epoch: 0,
-                            transaction: Arc::clone(&entry.transaction),
-                        });
-                    }
-                    last_promoted_pos = idx;
-                    next_nonce = entry.nonce.saturating_add(1);
-                    idx += 1;
-                }
+            if is_2d {
+                self.record_2d_slot(lid, &transaction.transaction);
             }
-
-            self.regular_meta[slot_idx as usize].is_pending = true;
-            self.pending_count += newly_pending;
-            self.queued_count -= newly_pending;
-            self.pending_size += newly_pending_size;
-            self.queued_size -= newly_pending_size;
-
-            // Merge the new pending run into the lane's pending range. They are adjacent unless
-            // `on_chain_nonce` is ahead of the pool's last state update, which can leave a queued
-            // transaction between them; see `LaneMeta::pending_start`.
-            let lm = &mut self.lane_meta[lane_id as usize];
-            let p_start = pos as u32;
-            let p_end = (last_promoted_pos + 1) as u32;
-            if lm.pending_start == lm.pending_end {
-                lm.pending_start = p_start;
-                lm.pending_end = p_end;
-            } else {
-                lm.pending_start = lm.pending_start.min(p_start);
-                lm.pending_end = lm.pending_end.max(p_end);
-            }
-
-            for (i, (p_slot, p_fee, p_sub)) in promoted_slots.into_iter().enumerate() {
-                self.regular_meta[p_slot as usize].is_pending = true;
-                self.push_pending_evict(p_slot, p_fee, p_sub, &promoted[i].transaction);
-            }
-            self.push_pending_evict(slot_idx, fee, submission_id, &transaction.transaction);
 
             self.metrics.inc_inserted();
-            if !promoted.is_empty() {
-                self.metrics.inc_promoted(promoted.len());
+            if inserted_as_pending {
+                self.pending_count += 1;
+                self.pending_size += tx_size;
+                self.push_pending_evict(slot_idx, fee, submission_id, &transaction.transaction);
+                self.set_indep_head(lid, 0, fee, submission_id);
+                self.notify_new_pending_parts(lid, submission_id, &transaction);
+
+                let discarded = if let Some(ev) = evicted {
+                    let mut d = self.discard();
+                    d.insert(0, ev);
+                    d
+                } else {
+                    self.discard()
+                };
+
+                return Ok(AddedTransaction::Pending(AddedPendingTransaction {
+                    transaction,
+                    replaced: None,
+                    promoted: Vec::new(),
+                    discarded,
+                }));
             }
 
-            // if this is the next nonce in line we can mark it as independent
-            if tx_id.nonce == on_chain_nonce {
-                self.set_indep_head(lane_id, pos as u32, fee, submission_id);
-            }
+            self.queued_count += 1;
+            self.queued_size += tx_size;
+            self.push_queued_evict(slot_idx, fee, submission_id, &transaction.transaction);
+            return Ok(AddedTransaction::Parked {
+                transaction,
+                replaced: None,
+                subpool: SubPool::Queued,
+                queued_reason: Some(QueuedReason::NonceGap),
+                promoted: Vec::new(),
+            });
+        };
 
-            // Notify active BestAA2dTransactions iterators about new pending transactions.
-            if has_receivers {
-                self.notify_new_pending_parts(submission_id, lane_id, &transaction);
-                if let Some(notifier) = self.notifier.get() {
-                    let epoch = self.freed_lane_epoch;
-                    for mut notif in promoted_notifications {
-                        notif.freed_lane_epoch = epoch;
-                        notifier.send(notif);
+        // Existing lane path: search for nonce (append-at-end fast path skips binary search).
+        let search = {
+            let txs = &self.lane_ref(lid).txs;
+            if let Some(last) = txs.last() {
+                if tx_id.nonce > last.nonce {
+                    Err(txs.len())
+                } else if tx_id.nonce == last.nonce {
+                    Ok(txs.len() - 1)
+                } else {
+                    txs.binary_search_by_key(&tx_id.nonce, |t| t.nonce)
+                }
+            } else {
+                Err(0)
+            }
+        };
+
+        let has_receivers = self.has_active_receivers();
+        let mut promoted: Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> = Vec::new();
+        let mut promoted_notifications: Vec<AA2dStoredTransaction> = Vec::new();
+        let mut promoted_slots: Vec<(u32, TxFeeInfo, u64)> = Vec::new();
+
+        match search {
+            Ok(pos) => {
+                // Replacement at existing position: check price bump before cloning Arc or
+                // touching authority counts.
+                let old_has_extra_auth = {
+                    let old_entry = &self.lane_ref(lid).txs[pos];
+                    if self.is_replacement_underpriced_fast(old_entry, fee, &transaction) {
+                        return Err(PoolError::new(
+                            tx_hash,
+                            PoolErrorKind::ReplacementUnderpriced,
+                        ));
+                    }
+                    old_entry.has_extra_auth
+                };
+
+                if !old_has_extra_auth && !new_has_extra_auth {
+                    if sender_auth_count.saturating_sub(1) >= self.config.max_txs_per_authority {
+                        return Err(PoolError::new(
+                            tx_hash,
+                            PoolErrorKind::SpammerExceededCapacity(sender),
+                        ));
+                    }
+                } else {
+                    let old_tx_clone = Arc::clone(&self.lane_ref(lid).txs[pos].transaction);
+                    if let Err(authority) = self.try_replace_multi_authorities(
+                        &old_tx_clone.transaction,
+                        old_has_extra_auth,
+                        &transaction.transaction,
+                        new_has_extra_auth,
+                    ) {
+                        return Err(PoolError::new(
+                            tx_hash,
+                            PoolErrorKind::SpammerExceededCapacity(authority),
+                        ));
                     }
                 }
+
+                let submission_id = self.next_id();
+                #[cfg(feature = "fuzz")]
+                antithesis_sdk::assert_reachable!(
+                    "AA 2D pool replaces a transaction at the same nonce"
+                );
+
+                // Single lane_mut pass: replace entry, check pendingness, promote followers.
+                let (
+                    old_tx,
+                    old_pending,
+                    old_size,
+                    reuse_slot,
+                    inserted_as_pending,
+                    newly_pending,
+                    newly_pending_size,
+                    last_promoted_pos,
+                ) = {
+                    let lane = self.lane_mut(lid);
+                    let slice = lane.txs.as_mut_slice();
+                    let inserted_as_pending = {
+                        let start_pos = if slice[0].nonce == on_chain_nonce {
+                            Some(0)
+                        } else if tx_id.nonce == on_chain_nonce {
+                            Some(pos)
+                        } else if slice[0].nonce > on_chain_nonce {
+                            None
+                        } else {
+                            slice[..=pos]
+                                .binary_search_by_key(&on_chain_nonce, |t| t.nonce)
+                                .ok()
+                        };
+                        start_pos
+                            .is_some_and(|sp| (pos - sp) as u64 == tx_id.nonce - on_chain_nonce)
+                    };
+
+                    let entry = &mut slice[pos];
+                    let old_pending = entry.is_pending;
+                    let old_size = entry.size;
+                    let reuse_slot = entry.slot_idx;
+                    entry.submission_id = submission_id;
+                    entry.fee = fee;
+                    entry.size = tx_size;
+                    entry.is_pending = inserted_as_pending;
+                    entry.has_extra_auth = new_has_extra_auth;
+                    entry.is_blob = is_blob;
+                    let old_tx =
+                        std::mem::replace(&mut entry.transaction, Arc::clone(&transaction));
+
+                    let mut newly_pending = 0usize;
+                    let mut newly_pending_size = 0usize;
+                    let mut last_promoted_pos = pos;
+                    if inserted_as_pending {
+                        let mut next_nonce = tx_id.nonce.saturating_add(1);
+                        let mut idx = pos + 1;
+                        while idx < slice.len() {
+                            let e = &mut slice[idx];
+                            if e.nonce != next_nonce || e.is_pending {
+                                break;
+                            }
+                            e.is_pending = true;
+                            newly_pending += 1;
+                            newly_pending_size += e.size;
+                            promoted_slots.push((e.slot_idx, e.fee, e.submission_id));
+                            promoted.push(Arc::clone(&e.transaction));
+                            if has_receivers {
+                                promoted_notifications.push(AA2dStoredTransaction {
+                                    lane_id: lid,
+                                    submission_id: e.submission_id,
+                                    transaction: Arc::clone(&e.transaction),
+                                });
+                            }
+                            last_promoted_pos = idx;
+                            next_nonce = e.nonce.saturating_add(1);
+                            idx += 1;
+                        }
+                    }
+
+                    (
+                        old_tx,
+                        old_pending,
+                        old_size,
+                        reuse_slot,
+                        inserted_as_pending,
+                        newly_pending,
+                        newly_pending_size,
+                        last_promoted_pos,
+                    )
+                };
+
+                self.remove_from_subpool(old_pending, old_size);
+                self.by_hash.remove(old_tx.hash());
+                self.by_hash.insert(tx_hash, reuse_slot);
+                self.regular_evict[reuse_slot as usize] =
+                    RegularEvictInfo::new(fee, submission_id, inserted_as_pending);
+                self.regular_loc[reuse_slot as usize].tx_pos_hint = pos as u32;
+
+                if inserted_as_pending {
+                    self.pending_count += 1 + newly_pending;
+                    self.queued_count -= newly_pending;
+                    self.pending_size += tx_size + newly_pending_size;
+                    self.queued_size -= newly_pending_size;
+
+                    let lm = &mut self.lane_meta[lid as usize];
+                    let p_start = pos as u32;
+                    let p_end = (last_promoted_pos + 1) as u32;
+                    if lm.pending_start == lm.pending_end {
+                        lm.pending_start = p_start;
+                        lm.pending_end = p_end;
+                        lm.pending_range_dirty = false;
+                    } else {
+                        if p_start > lm.pending_end || p_end < lm.pending_start {
+                            lm.pending_range_dirty = true;
+                        }
+                        lm.pending_start = lm.pending_start.min(p_start);
+                        lm.pending_end = lm.pending_end.max(p_end);
+                    }
+
+                    for (i, (p_slot, p_fee, p_sub)) in promoted_slots.into_iter().enumerate() {
+                        self.regular_evict[p_slot as usize].set_pending(true);
+                        self.push_pending_evict(p_slot, p_fee, p_sub, &promoted[i].transaction);
+                    }
+                    self.push_pending_evict(
+                        reuse_slot,
+                        fee,
+                        submission_id,
+                        &transaction.transaction,
+                    );
+
+                    self.metrics.inc_inserted();
+                    if !promoted.is_empty() {
+                        self.metrics.inc_promoted(promoted.len());
+                    }
+
+                    if tx_id.nonce == on_chain_nonce {
+                        self.set_indep_head(lid, pos as u32, fee, submission_id);
+                    }
+
+                    if has_receivers {
+                        self.notify_new_pending_parts(lid, submission_id, &transaction);
+                        if let Some(notifier) = self.notifier.get() {
+                            for notif in promoted_notifications {
+                                notifier.send(notif);
+                            }
+                        }
+                    }
+
+                    let discarded = if let Some(ev) = evicted {
+                        let mut d = self.discard();
+                        d.insert(0, ev);
+                        d
+                    } else {
+                        self.discard()
+                    };
+
+                    return Ok(AddedTransaction::Pending(AddedPendingTransaction {
+                        transaction,
+                        replaced: Some(old_tx),
+                        promoted,
+                        discarded,
+                    }));
+                }
+
+                // Replaced tx is parked (queued).
+                self.queued_count += 1;
+                self.queued_size += tx_size;
+                if old_pending {
+                    self.recompute_lane_pending_range(lid);
+                }
+                self.metrics.inc_inserted();
+                self.push_queued_evict(reuse_slot, fee, submission_id, &transaction.transaction);
+
+                Ok(AddedTransaction::Parked {
+                    transaction,
+                    replaced: Some(old_tx),
+                    subpool: SubPool::Queued,
+                    queued_reason: Some(QueuedReason::NonceGap),
+                    promoted: Vec::new(),
+                })
             }
+            Err(insert_pos) => {
+                // New transaction inserted into existing lane.
+                if !new_has_extra_auth {
+                    if sender_auth_count >= self.config.max_txs_per_authority {
+                        return Err(PoolError::new(
+                            tx_hash,
+                            PoolErrorKind::SpammerExceededCapacity(sender),
+                        ));
+                    }
+                    self.senders.get_mut(&sender).unwrap().authority_count += 1;
+                } else if let Err(authority) =
+                    self.try_add_multi_authorities(&transaction.transaction)
+                {
+                    return Err(PoolError::new(
+                        tx_hash,
+                        PoolErrorKind::SpammerExceededCapacity(authority),
+                    ));
+                }
 
-            // Pending insertions enforce the subpool limits. The lane's highest nonce evicted for
-            // the gap filler comes first.
-            let discarded = if let Some(ev) = evicted {
-                let mut d = self.discard();
-                d.insert(0, ev);
-                d
-            } else {
-                self.discard()
-            };
+                let submission_id = self.next_id();
+                let slot_idx = self.alloc_regular_slot(
+                    RegularEvictInfo::new(fee, submission_id, false),
+                    RegularLoc {
+                        nonce: tx_id.nonce,
+                        lane_id: lid,
+                        tx_pos_hint: insert_pos as u32,
+                    },
+                );
 
-            return Ok(AddedTransaction::Pending(AddedPendingTransaction {
-                transaction,
-                replaced: replaced.map(|(tx, _)| tx),
-                promoted,
-                discarded,
-            }));
+                // Single lane_mut pass: insert entry, check pendingness, promote followers.
+                let (inserted_as_pending, newly_pending, newly_pending_size, last_promoted_pos) = {
+                    let lane = self.lane_mut(lid);
+                    let lane_tx = LaneTx {
+                        nonce: tx_id.nonce,
+                        submission_id,
+                        fee,
+                        size: tx_size,
+                        slot_idx,
+                        is_pending: false,
+                        has_extra_auth: new_has_extra_auth,
+                        is_blob,
+                        transaction: Arc::clone(&transaction),
+                    };
+                    if insert_pos == lane.txs.len() {
+                        lane.txs.push(lane_tx);
+                    } else {
+                        lane.txs.insert(insert_pos, lane_tx);
+                    }
+
+                    let slice = lane.txs.as_mut_slice();
+                    let inserted_as_pending = {
+                        let start_pos = if slice[0].nonce == on_chain_nonce {
+                            Some(0)
+                        } else if tx_id.nonce == on_chain_nonce {
+                            Some(insert_pos)
+                        } else if slice[0].nonce > on_chain_nonce {
+                            None
+                        } else {
+                            slice[..=insert_pos]
+                                .binary_search_by_key(&on_chain_nonce, |t| t.nonce)
+                                .ok()
+                        };
+                        start_pos.is_some_and(|sp| {
+                            (insert_pos - sp) as u64 == tx_id.nonce - on_chain_nonce
+                        })
+                    };
+
+                    let mut newly_pending = 0usize;
+                    let mut newly_pending_size = 0usize;
+                    let mut last_promoted_pos = insert_pos;
+                    if inserted_as_pending {
+                        slice[insert_pos].is_pending = true;
+                        let mut next_nonce = tx_id.nonce.saturating_add(1);
+                        let mut idx = insert_pos + 1;
+                        while idx < slice.len() {
+                            let e = &mut slice[idx];
+                            if e.nonce != next_nonce || e.is_pending {
+                                break;
+                            }
+                            e.is_pending = true;
+                            newly_pending += 1;
+                            newly_pending_size += e.size;
+                            promoted_slots.push((e.slot_idx, e.fee, e.submission_id));
+                            promoted.push(Arc::clone(&e.transaction));
+                            if has_receivers {
+                                promoted_notifications.push(AA2dStoredTransaction {
+                                    lane_id: lid,
+                                    submission_id: e.submission_id,
+                                    transaction: Arc::clone(&e.transaction),
+                                });
+                            }
+                            last_promoted_pos = idx;
+                            next_nonce = e.nonce.saturating_add(1);
+                            idx += 1;
+                        }
+                    }
+
+                    (
+                        inserted_as_pending,
+                        newly_pending,
+                        newly_pending_size,
+                        last_promoted_pos,
+                    )
+                };
+
+                self.by_hash.insert(tx_hash, slot_idx);
+
+                // Shift pending range & indep head for the inserted position.
+                let ip = insert_pos as u32;
+                let lm = &mut self.lane_meta[lid as usize];
+                if lm.pending_start < lm.pending_end {
+                    if ip <= lm.pending_start {
+                        lm.pending_start += 1;
+                        lm.pending_end += 1;
+                    } else if ip < lm.pending_end {
+                        lm.pending_end += 1;
+                        if !inserted_as_pending {
+                            lm.pending_range_dirty = true;
+                        }
+                    }
+                }
+                if lm.indep_pos != NONE_U32 {
+                    let head = &mut self.indep_heads[lm.indep_pos as usize];
+                    if head.tx_pos >= ip {
+                        head.tx_pos += 1;
+                    }
+                }
+
+                if inserted_as_pending {
+                    self.regular_evict[slot_idx as usize].set_pending(true);
+                    self.pending_count += 1 + newly_pending;
+                    self.queued_count -= newly_pending;
+                    self.pending_size += tx_size + newly_pending_size;
+                    self.queued_size -= newly_pending_size;
+
+                    let lm = &mut self.lane_meta[lid as usize];
+                    let p_start = ip;
+                    let p_end = (last_promoted_pos + 1) as u32;
+                    if lm.pending_start == lm.pending_end {
+                        lm.pending_start = p_start;
+                        lm.pending_end = p_end;
+                        lm.pending_range_dirty = false;
+                    } else {
+                        if p_start > lm.pending_end || p_end < lm.pending_start {
+                            lm.pending_range_dirty = true;
+                        }
+                        lm.pending_start = lm.pending_start.min(p_start);
+                        lm.pending_end = lm.pending_end.max(p_end);
+                    }
+
+                    for (i, (p_slot, p_fee, p_sub)) in promoted_slots.into_iter().enumerate() {
+                        self.regular_evict[p_slot as usize].set_pending(true);
+                        self.push_pending_evict(p_slot, p_fee, p_sub, &promoted[i].transaction);
+                    }
+                    self.push_pending_evict(slot_idx, fee, submission_id, &transaction.transaction);
+
+                    self.metrics.inc_inserted();
+                    if !promoted.is_empty() {
+                        self.metrics.inc_promoted(promoted.len());
+                    }
+
+                    if tx_id.nonce == on_chain_nonce {
+                        self.set_indep_head(lid, ip, fee, submission_id);
+                    }
+
+                    if has_receivers {
+                        self.notify_new_pending_parts(lid, submission_id, &transaction);
+                        if let Some(notifier) = self.notifier.get() {
+                            for notif in promoted_notifications {
+                                notifier.send(notif);
+                            }
+                        }
+                    }
+
+                    let discarded = if let Some(ev) = evicted {
+                        let mut d = self.discard();
+                        d.insert(0, ev);
+                        d
+                    } else {
+                        self.discard()
+                    };
+
+                    return Ok(AddedTransaction::Pending(AddedPendingTransaction {
+                        transaction,
+                        replaced: None,
+                        promoted,
+                        discarded,
+                    }));
+                }
+
+                self.queued_count += 1;
+                self.queued_size += tx_size;
+                self.metrics.inc_inserted();
+                self.push_queued_evict(slot_idx, fee, submission_id, &transaction.transaction);
+
+                Ok(AddedTransaction::Parked {
+                    transaction,
+                    replaced: None,
+                    subpool: SubPool::Queued,
+                    queued_reason: Some(QueuedReason::NonceGap),
+                    promoted: Vec::new(),
+                })
+            }
         }
-
-        // A pending transaction replaced by a parked one leaves the pending range stale.
-        if let Some((_, true)) = replaced {
-            self.recompute_lane_pending_range(lane_id);
-        }
-
-        // Queued insertions don't enforce the subpool limits; the caller runs `discard`.
-
-        self.metrics.inc_inserted();
-        self.push_queued_evict(slot_idx, fee, submission_id, &transaction.transaction);
-
-        Ok(AddedTransaction::Parked {
-            transaction,
-            replaced: replaced.map(|(tx, _)| tx),
-            subpool: SubPool::Queued,
-            queued_reason: Some(QueuedReason::NonceGap),
-            promoted: Vec::new(),
-        })
     }
 
     /// Resets the lane's pending range to span its first through last pending transaction.
-    ///
-    /// Used when a pending transaction was replaced by a parked one, which happens only when
-    /// `on_chain_nonce` disagrees with the pool's last state update. Pending transactions after
-    /// the replaced one stay pending, as in a pool without this index, so the range can then hold a
-    /// queued transaction until the lane's next nonce change. If the replaced transaction was the
-    /// lane's independent head, the head keeps its position with the replaced transaction's fee and
-    /// submission id until then, matching the independent set's staleness before this layout.
     fn recompute_lane_pending_range(&mut self, lane_id: u32) {
-        let range = {
+        let info = {
             let txs = &self.lane_ref(lane_id).txs;
             txs.iter().position(|t| t.is_pending).map(|start| {
-                (
-                    start as u32,
-                    (txs.iter().rposition(|t| t.is_pending).unwrap() + 1) as u32,
-                )
+                let end = txs.iter().rposition(|t| t.is_pending).unwrap() + 1;
+                let dirty = txs[start..end].iter().any(|t| !t.is_pending);
+                (start as u32, end as u32, dirty)
             })
         };
         let lm = &mut self.lane_meta[lane_id as usize];
-        if let Some((start, end)) = range {
+        if let Some((start, end, dirty)) = info {
             lm.pending_start = start;
             lm.pending_end = end;
+            lm.pending_range_dirty = dirty;
         } else {
             lm.pending_start = 0;
             lm.pending_end = 0;
+            lm.pending_range_dirty = false;
         }
     }
 
     /// Adds an expiring nonce transaction to the pool.
-    ///
-    /// Expiring nonce transactions use the expiring nonce hash as their unique identifier instead
-    /// of (sender, nonce_key, nonce). They are always immediately pending since they don't have
-    /// sequential nonce dependencies.
     fn add_expiring_nonce_transaction(
         &mut self,
         transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
@@ -2167,70 +2788,126 @@ impl AA2dPool {
         let tx_hash = *transaction.hash();
         let expiring_nonce_hash = transaction.transaction.precomputed_expiring_nonce_hash();
 
-        if self.expiring_by_hash.contains_key(&expiring_nonce_hash) {
-            return Err(PoolError::new(tx_hash, PoolErrorKind::AlreadyImported));
-        }
+        // One probe of `expiring_by_hash` for both duplicate check and insertion.
+        let hash_entry = match self.expiring_by_hash.entry(expiring_nonce_hash) {
+            hash_map::Entry::Occupied(_) => {
+                return Err(PoolError::new(tx_hash, PoolErrorKind::AlreadyImported));
+            }
+            hash_map::Entry::Vacant(entry) => entry,
+        };
 
-        // Check the per-authority limit
-        if let Err(authority) = self
-            .txs_by_authority
-            .try_add(self.config.max_txs_per_authority, &transaction.transaction)
-        {
-            return Err(PoolError::new(
-                tx_hash,
-                PoolErrorKind::SpammerExceededCapacity(authority),
-            ));
-        }
+        let sender = transaction.sender();
+        let has_extra_auth = has_extra_authorities(&transaction.transaction);
+        let max_auth = self.config.max_txs_per_authority;
+
+        // For single-authority txs (common path), one probe of `senders` checks capacity,
+        // increments authority_count, and records the expiring slot.
+        let (exp_slot, reused_slot) = if !has_extra_auth {
+            match self.senders.entry(sender) {
+                hash_map::Entry::Occupied(mut entry) => {
+                    let s = entry.get_mut();
+                    if s.authority_count as usize >= max_auth {
+                        return Err(PoolError::new(
+                            tx_hash,
+                            PoolErrorKind::SpammerExceededCapacity(sender),
+                        ));
+                    }
+                    let reused = self.free_expiring_slots.pop();
+                    let slot = reused.unwrap_or_else(|| {
+                        u32::try_from(self.expiring_meta.len())
+                            .ok()
+                            .filter(|&slot| slot & EXPIRING_SLOT_TAG == 0)
+                            .expect("expiring slot id stays below EXPIRING_SLOT_TAG")
+                    });
+                    s.authority_count += 1;
+                    s.expiring_slots.push(slot);
+                    hash_entry.insert(slot);
+                    (slot, reused.is_some())
+                }
+                hash_map::Entry::Vacant(entry) => {
+                    if max_auth == 0 {
+                        return Err(PoolError::new(
+                            tx_hash,
+                            PoolErrorKind::SpammerExceededCapacity(sender),
+                        ));
+                    }
+                    let reused = self.free_expiring_slots.pop();
+                    let slot = reused.unwrap_or_else(|| {
+                        u32::try_from(self.expiring_meta.len())
+                            .ok()
+                            .filter(|&slot| slot & EXPIRING_SLOT_TAG == 0)
+                            .expect("expiring slot id stays below EXPIRING_SLOT_TAG")
+                    });
+                    let mut s = SenderState::new();
+                    s.authority_count = 1;
+                    s.expiring_slots = SmallU32s::One(slot);
+                    entry.insert(s);
+                    hash_entry.insert(slot);
+                    (slot, reused.is_some())
+                }
+            }
+        } else {
+            // Drop `hash_entry` only on error; borrow `senders` cleanly via disjoint fields.
+            let (distinct, len) = collect_distinct_authorities(&transaction.transaction);
+            for &auth in &distinct[..len] {
+                if self
+                    .senders
+                    .get(&auth)
+                    .is_some_and(|s| s.authority_count as usize >= max_auth)
+                {
+                    return Err(PoolError::new(
+                        tx_hash,
+                        PoolErrorKind::SpammerExceededCapacity(auth),
+                    ));
+                }
+            }
+            for &auth in &distinct[..len] {
+                self.senders
+                    .entry(auth)
+                    .or_insert_with(SenderState::new)
+                    .authority_count += 1;
+            }
+            let reused = self.free_expiring_slots.pop();
+            let slot = reused.unwrap_or_else(|| {
+                u32::try_from(self.expiring_meta.len())
+                    .ok()
+                    .filter(|&slot| slot & EXPIRING_SLOT_TAG == 0)
+                    .expect("expiring slot id stays below EXPIRING_SLOT_TAG")
+            });
+            self.senders
+                .entry(sender)
+                .or_insert_with(SenderState::new)
+                .expiring_slots
+                .push(slot);
+            hash_entry.insert(slot);
+            (slot, reused.is_some())
+        };
 
         let submission_id = self.next_id();
         let fee = TxFeeInfo::from_tx(&transaction.transaction);
         let tx_size = transaction.transaction.size();
 
-        let exp_slot = if let Some(slot) = self.free_expiring_slots.pop() {
-            self.expiring_meta[slot as usize] = ExpiringMeta {
-                fee,
-                submission_id,
-                slot_indexed: false,
-            };
-            slot
+        let meta = ExpiringMeta::new(fee, submission_id, has_extra_auth);
+        if reused_slot {
+            self.expiring_meta[exp_slot as usize] = meta;
         } else {
-            let slot = u32::try_from(self.expiring_meta.len())
-                .ok()
-                .filter(|&slot| slot & EXPIRING_SLOT_TAG == 0)
-                .expect("expiring slot id stays below EXPIRING_SLOT_TAG");
-            self.expiring_meta.push(ExpiringMeta {
-                fee,
-                submission_id,
-                slot_indexed: false,
-            });
-            slot
-        };
+            self.expiring_meta.push(meta);
+        }
 
         let page_idx = (exp_slot as usize) >> EXPIRING_PAGE_SHIFT;
         let slot_in_page = (exp_slot as usize) & EXPIRING_PAGE_MASK;
         let pages_arc = self
             .expiring_pages
             .get_or_insert_with(|| Arc::new(Vec::new()));
-        let pages = Arc::make_mut(pages_arc);
+        let pages = make_mut_fast(pages_arc);
         if page_idx >= pages.len() {
             pages.resize_with(page_idx + 1, || Arc::new(ExpiringPage::default()));
         }
-        let page = Arc::make_mut(&mut pages[page_idx]);
+        let page = make_mut_fast(&mut pages[page_idx]);
         page.txs[slot_in_page] = Some(Arc::clone(&transaction));
 
-        self.expiring_by_hash.insert(expiring_nonce_hash, exp_slot);
-        self.expiring_by_sender
-            .entry(transaction.sender())
-            .or_default()
-            .push(exp_slot);
         self.queue_unindexed_expiring(exp_slot);
-        self.by_hash.insert(
-            tx_hash,
-            HashEntry {
-                transaction: Arc::clone(&transaction),
-                tagged_slot: exp_slot | EXPIRING_SLOT_TAG,
-            },
-        );
+        self.by_hash.insert(tx_hash, exp_slot | EXPIRING_SLOT_TAG);
 
         self.pending_count += 1;
         self.pending_size += tx_size;
@@ -2240,10 +2917,8 @@ impl AA2dPool {
         trace!(target: "txpool", hash = %tx_hash, "Added expiring nonce transaction");
         self.update_metrics();
 
-        // Notify active BestAA2dTransactions iterators about the new pending transaction
-        self.notify_new_pending_parts(submission_id, NONE_U32, &transaction);
+        self.notify_new_pending_parts(NONE_U32, submission_id, &transaction);
 
-        // Expiring nonce transactions are always immediately pending
         Ok(AddedTransaction::Pending(AddedPendingTransaction {
             transaction,
             replaced: None,
@@ -2252,21 +2927,16 @@ impl AA2dPool {
         }))
     }
 
-    /// Returns how many pending and queued transactions are in the pool.
     #[inline]
     pub(crate) fn pending_and_queued_txn_count(&self) -> (usize, usize) {
         (self.pending_count, self.queued_count)
     }
 
-    /// Returns the reported size of pending and queued transactions in bytes.
     #[inline]
     pub(crate) fn pending_and_queued_txn_size(&self) -> (usize, usize) {
         (self.pending_size.into(), self.queued_size.into())
     }
 
-    /// Iterates all regular transactions by lane id, each lane in nonce order.
-    ///
-    /// Lane ids are reused, so lanes come in no particular `(sender, nonce_key)` order.
     fn iter_regular_txs(&self) -> impl Iterator<Item = &LaneTx> + '_ {
         self.lane_pages
             .iter()
@@ -2276,7 +2946,6 @@ impl AA2dPool {
             .flat_map(|lane| lane.txs.iter())
     }
 
-    /// Iterates all expiring nonce transactions by expiring slot id.
     fn iter_expiring_txs(
         &self,
     ) -> impl Iterator<Item = &Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
@@ -2287,7 +2956,6 @@ impl AA2dPool {
             .flatten()
     }
 
-    /// Scans the pool to recompute counts for invariant checks.
     #[cfg(test)]
     fn scan_pending_and_queued_txn_count(&self) -> (usize, usize) {
         let (pending_2d, queued_2d) = self.iter_regular_txs().fold((0, 0), |mut acc, tx| {
@@ -2298,12 +2966,10 @@ impl AA2dPool {
             }
             acc
         });
-        // Expiring nonce txs are always pending
         let expiring_pending = self.expiring_by_hash.len();
         (pending_2d + expiring_pending, queued_2d)
     }
 
-    /// Scans the pool to recompute pending and queued transaction sizes for invariant checks.
     #[cfg(test)]
     fn scan_pending_and_queued_txn_size(&self) -> (usize, usize) {
         let (pending_2d, queued_2d) = self.iter_regular_txs().fold((0, 0), |mut acc, tx| {
@@ -2321,19 +2987,21 @@ impl AA2dPool {
         (pending_2d + expiring_pending, queued_2d)
     }
 
-    /// Returns all transactions that were submitted with the given [`TransactionOrigin`].
     pub(crate) fn get_transactions_by_origin_iter(
         &self,
         origin: TransactionOrigin,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
-        self.by_hash
-            .values()
-            .filter(move |e| e.transaction.origin == origin)
-            .map(|e| Arc::clone(&e.transaction))
+        let regular = self
+            .iter_regular_txs()
+            .filter(move |tx| tx.transaction.origin == origin)
+            .map(|tx| Arc::clone(&tx.transaction));
+        let expiring = self
+            .iter_expiring_txs()
+            .filter(move |tx| tx.origin == origin)
+            .cloned();
+        regular.chain(expiring)
     }
 
-    /// Returns all pending transactions that were submitted with the given [`TransactionOrigin`],
-    /// regular ones by lane id (see [`Self::iter_regular_txs`]) followed by expiring ones.
     pub(crate) fn get_pending_transactions_by_origin_iter(
         &self,
         origin: TransactionOrigin,
@@ -2342,7 +3010,6 @@ impl AA2dPool {
             .iter_regular_txs()
             .filter(move |tx| tx.is_pending && tx.transaction.origin == origin)
             .map(|tx| Arc::clone(&tx.transaction));
-        // Expiring nonce txs are always pending
         let expiring = self
             .iter_expiring_txs()
             .filter(move |tx| tx.origin == origin)
@@ -2350,36 +3017,29 @@ impl AA2dPool {
         regular.chain(expiring)
     }
 
-    /// Returns all transactions of the address, through the per-sender indexes: its protocol lane,
-    /// then its 2D lanes and expiring nonce transactions in index order.
     pub(crate) fn get_transactions_by_sender_iter(
         &self,
         sender: Address,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
-        let regular = self
-            .lanes_by_sender
-            .get(&sender)
+        let mut lane_ids = Vec::new();
+        let mut exp_slots = Vec::new();
+        if let Some(s) = self.senders.get(&sender) {
+            if s.protocol_lane != NONE_U32 {
+                lane_ids.push(s.protocol_lane);
+            }
+            s.extra_lanes.collect_lane_ids(&mut lane_ids);
+            exp_slots.extend_from_slice(s.expiring_slots.as_slice());
+        }
+        let regular = lane_ids
             .into_iter()
-            .flat_map(move |sl| {
-                let proto = (sl.protocol_lane != NONE_U32).then_some(sl.protocol_lane);
-                proto
-                    .into_iter()
-                    .chain(sl.extra_lanes.as_slice().iter().copied())
-            })
             .flat_map(move |lid| self.lane_ref(lid).txs.iter())
             .map(|tx| Arc::clone(&tx.transaction));
-
-        let expiring = self
-            .expiring_by_sender
-            .get(&sender)
+        let expiring = exp_slots
             .into_iter()
-            .flat_map(|slots| slots.as_slice().iter().copied())
             .map(move |slot| Arc::clone(self.expiring_tx_ref(slot)));
-
         regular.chain(expiring)
     }
 
-    /// Returns pending transactions in the address's sequential 2D nonce lane.
     pub(crate) fn get_pending_transactions_by_address_and_nonce_key(
         &self,
         address: Address,
@@ -2395,8 +3055,6 @@ impl AA2dPool {
             .map(|tx| Arc::clone(&tx.transaction))
     }
 
-    /// Returns the lane's pending and queued transactions with a nonce of at least `nonce`, in
-    /// nonce order.
     pub(crate) fn lane_transactions_from(
         &self,
         seq_id: AASequenceId,
@@ -2410,8 +3068,6 @@ impl AA2dPool {
         slice.iter().map(|tx| &tx.transaction)
     }
 
-    /// Returns the nonce of the lane's executable head: the lane's on-chain nonce as of the last
-    /// state update, while the transaction with that nonce is pooled.
     pub(crate) fn lane_head_nonce(&self, seq_id: &AASequenceId) -> Option<u64> {
         let lid = self.find_lane_id(seq_id)?;
         let indep_pos = self.lane_meta[lid as usize].indep_pos;
@@ -2422,12 +3078,10 @@ impl AA2dPool {
         Some(self.lane_ref(lid).txs[tx_pos].nonce)
     }
 
-    /// Returns an iterator over all transaction hashes in this pool.
     pub(crate) fn all_transaction_hashes_iter(&self) -> impl Iterator<Item = TxHash> {
         self.by_hash.keys().copied()
     }
 
-    /// Returns all transactions that are queued, by lane id; see [`Self::iter_regular_txs`].
     pub(crate) fn queued_transactions(
         &self,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
@@ -2436,12 +3090,9 @@ impl AA2dPool {
             .map(|tx| Arc::clone(&tx.transaction))
     }
 
-    /// Returns all transactions that are pending: regular ones by lane id (see
-    /// [`Self::iter_regular_txs`]), then expiring ones.
     pub(crate) fn pending_transactions(
         &self,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
-        // Include both regular pending 2D nonce txs and expiring nonce txs
         let regular_pending = self
             .iter_regular_txs()
             .filter(|tx| tx.is_pending)
@@ -2450,8 +3101,6 @@ impl AA2dPool {
         regular_pending.chain(expiring_pending)
     }
 
-    /// Appends all transactions to the provided collection, in the order of
-    /// [`Self::pending_transactions`] and [`Self::queued_transactions`].
     pub(crate) fn append_all_transactions(
         &self,
         transactions: &mut AllPoolTransactions<TempoPooledTransaction>,
@@ -2472,18 +3121,18 @@ impl AA2dPool {
             .extend(self.iter_expiring_txs().cloned());
     }
 
-    /// Appends all transactions from `sender` to the provided collection.
     pub(crate) fn append_all_transactions_by_sender(
         &self,
         sender: Address,
         transactions: &mut AllPoolTransactions<TempoPooledTransaction>,
     ) {
-        if let Some(sl) = self.lanes_by_sender.get(&sender) {
-            let proto = (sl.protocol_lane != NONE_U32).then_some(sl.protocol_lane);
-            for lid in proto
-                .into_iter()
-                .chain(sl.extra_lanes.as_slice().iter().copied())
-            {
+        if let Some(s) = self.senders.get(&sender) {
+            let mut lane_ids = Vec::new();
+            if s.protocol_lane != NONE_U32 {
+                lane_ids.push(s.protocol_lane);
+            }
+            s.extra_lanes.collect_lane_ids(&mut lane_ids);
+            for lid in lane_ids {
                 for tx in &self.lane_ref(lid).txs {
                     if tx.is_pending {
                         transactions.pending.push(Arc::clone(&tx.transaction));
@@ -2492,9 +3141,7 @@ impl AA2dPool {
                     }
                 }
             }
-        }
-        if let Some(slots) = self.expiring_by_sender.get(&sender) {
-            for &slot in slots.as_slice() {
+            for &slot in s.expiring_slots.as_slice() {
                 transactions
                     .pending
                     .push(Arc::clone(self.expiring_tx_ref(slot)));
@@ -2502,17 +3149,10 @@ impl AA2dPool {
         }
     }
 
-    /// Returns the best, executable transactions for this sub-pool.
     pub(crate) fn best_transactions(&self) -> BestAA2dTransactions {
         self.best_transactions_with_base_fee(self.base_fee)
     }
 
-    /// Returns the best, executable transactions for this sub-pool at `base_fee`.
-    ///
-    /// The iterator shares the lane and expiring page tables in O(1) and builds its heap from the
-    /// independent heads and the expiring slab. Writes to the pool while it is alive pay the
-    /// copy-on-write cost described on [`AA2dPool`], and it subscribes to new pending
-    /// transactions until [`BestTransactions::no_updates`].
     pub(crate) fn best_transactions_with_base_fee(&self, base_fee: u64) -> BestAA2dTransactions {
         let live_receiver = Some(
             self.notifier
@@ -2561,7 +3201,7 @@ impl AA2dPool {
                 if let Some(p) = prio {
                     heap_vec.push(BestHeapEntry::snapshot_expiring(
                         p,
-                        meta.submission_id,
+                        meta.submission_id(),
                         slot_idx as u32,
                     ));
                 } else {
@@ -2580,30 +3220,26 @@ impl AA2dPool {
             unpayable_expiring_count,
             invalid_lanes: Vec::new(),
             live_touched_lanes: Vec::new(),
-            invalid_seqs: HashSet::default(),
+            invalid_seqs: FastSet::default(),
             last_yielded_regular: None,
             popped_log: Vec::new(),
             live_overrides: None,
             live_receiver,
-            snap_freed_lane_epoch: self.freed_lane_epoch,
             last_priority: None,
             remaining_hint: self.by_hash.len(),
             base_fee,
         }
     }
 
-    /// Returns the transaction by hash.
     #[inline]
     pub(crate) fn get(
         &self,
         tx_hash: &TxHash,
     ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        self.by_hash
-            .get(tx_hash)
-            .map(|e| Arc::clone(&e.transaction))
+        let &tagged = self.by_hash.get(tx_hash)?;
+        Some(Arc::clone(self.tx_ref_by_tagged_slot(tagged)?))
     }
 
-    /// Returns the transactions for the given hashes.
     pub(crate) fn get_all<'a, I>(
         &self,
         tx_hashes: I,
@@ -2620,13 +3256,6 @@ impl AA2dPool {
         ret
     }
 
-    /// Returns pooled transaction elements for the given hashes while respecting the size limit.
-    ///
-    /// This method collects transactions from the pool, converts them to pooled format,
-    /// and tracks the accumulated size. It stops collecting when the limit is exceeded and skips
-    /// transactions that must not be propagated.
-    ///
-    /// The `accumulated_size` is updated with the total encoded size of returned transactions.
     pub(crate) fn append_pooled_transaction_elements<'a>(
         &self,
         tx_hashes: impl IntoIterator<Item = &'a TxHash>,
@@ -2635,12 +3264,10 @@ impl AA2dPool {
         out: &mut Vec<<TempoPooledTransaction as PoolTransaction>::Pooled>,
     ) {
         for tx_hash in tx_hashes {
-            let Some(tx) = self
-                .by_hash
-                .get(tx_hash)
-                .map(|e| &e.transaction)
-                .filter(|tx| tx.propagate)
-            else {
+            let Some(&tagged) = self.by_hash.get(tx_hash) else {
+                continue;
+            };
+            let Some(tx) = self.tx_ref_by_tagged_slot(tagged).filter(|tx| tx.propagate) else {
                 continue;
             };
 
@@ -2661,15 +3288,30 @@ impl AA2dPool {
     /// Returns an iterator over all senders in this pool: once per sender with lanes and once per
     /// sender with expiring nonce transactions.
     pub(crate) fn senders_iter(&self) -> impl Iterator<Item = &Address> {
-        self.lanes_by_sender
-            .keys()
-            .chain(self.expiring_by_sender.keys())
+        let lane_senders = self
+            .senders
+            .iter()
+            .filter(|(_, s)| s.has_lanes())
+            .map(|(a, _)| a);
+        let exp_senders = self
+            .senders
+            .iter()
+            .filter(|(_, s)| !s.expiring_slots.is_empty())
+            .map(|(a, _)| a);
+        lane_senders.chain(exp_senders)
     }
 
-    /// Removes the transaction at `pos` of lane `lane_id` from all internal sets, freeing the
-    /// lane and its nonce slot entry if it empties.
-    ///
-    /// This does __not__ shift the independent transaction forward or demote descendants.
+    #[inline]
+    fn find_lane_pos_with_hint(&self, lane_id: u32, nonce: u64, hint: u32) -> Option<usize> {
+        let slice = self.lane_ref(lane_id).txs.as_slice();
+        if let Some(tx) = slice.get(hint as usize)
+            && tx.nonce == nonce
+        {
+            return Some(hint as usize);
+        }
+        slice.binary_search_by_key(&nonce, |t| t.nonce).ok()
+    }
+
     fn remove_lane_tx_at(
         &mut self,
         lane_id: u32,
@@ -2693,8 +3335,6 @@ impl AA2dPool {
         self.free_regular_slot(removed.slot_idx);
         self.by_hash.remove(removed.transaction.hash());
         self.remove_from_subpool(removed.is_pending, removed.size);
-        self.txs_by_authority
-            .remove(&removed.transaction.transaction);
 
         if lane_now_empty {
             if self.lane_meta[lane_id as usize].slot_indexed
@@ -2702,8 +3342,14 @@ impl AA2dPool {
             {
                 self.remove_nonce_slot_entry(slot, NonceSlotEntry::Lane(lane_id));
             }
-            self.free_empty_lane(lane_id, seq_id);
+            if removed.has_extra_auth {
+                self.remove_tx_authorities(&removed.transaction.transaction, true);
+                self.free_empty_lane(lane_id, seq_id, false);
+            } else {
+                self.free_empty_lane(lane_id, seq_id, true);
+            }
         } else {
+            self.remove_tx_authorities(&removed.transaction.transaction, removed.has_extra_auth);
             let p = pos as u32;
             let lm = &mut self.lane_meta[lane_id as usize];
             if lm.pending_start < lm.pending_end {
@@ -2715,6 +3361,7 @@ impl AA2dPool {
                     if lm.pending_start == lm.pending_end {
                         lm.pending_start = 0;
                         lm.pending_end = 0;
+                        lm.pending_range_dirty = false;
                     }
                 }
             }
@@ -2731,24 +3378,15 @@ impl AA2dPool {
         Some(removed.transaction)
     }
 
-    /// Removes the transaction with `nonce` from lane `lane_id`; see [`Self::remove_lane_tx_at`].
-    fn remove_lane_tx_by_nonce(
+    fn remove_lane_tx_by_slot(
         &mut self,
-        lane_id: u32,
-        nonce: u64,
+        slot_idx: u32,
     ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let pos = self
-            .lane_ref(lane_id)
-            .txs
-            .binary_search_by_key(&nonce, |t| t.nonce)
-            .ok()?;
-        self.remove_lane_tx_at(lane_id, pos)
+        let loc = self.regular_loc[slot_idx as usize];
+        let pos = self.find_lane_pos_with_hint(loc.lane_id, loc.nonce, loc.tx_pos_hint)?;
+        self.remove_lane_tx_at(loc.lane_id, pos)
     }
 
-    /// Removes the transaction by its hash from all internal sets.
-    ///
-    /// This batches demotion by lane to avoid O(N*N) complexity when removing many
-    /// transactions from the same sequence.
     pub(crate) fn remove_transactions<'a, I>(
         &mut self,
         tx_hashes: I,
@@ -2757,10 +3395,10 @@ impl AA2dPool {
         I: Iterator<Item = &'a TxHash> + 'a,
     {
         let mut txs = Vec::new();
-        let mut lanes_to_demote: HashMap<u32, u64> = HashMap::default();
+        let mut lanes_to_demote: FastMap<u32, u64> = FastMap::default();
 
         for tx_hash in tx_hashes {
-            let Some(tagged_slot) = self.by_hash.get(tx_hash).map(|entry| entry.tagged_slot) else {
+            let Some(&tagged_slot) = self.by_hash.get(tx_hash) else {
                 continue;
             };
             if (tagged_slot & EXPIRING_SLOT_TAG) != 0 {
@@ -2768,13 +3406,13 @@ impl AA2dPool {
                     txs.push(tx);
                 }
             } else {
-                let meta = self.regular_meta[tagged_slot as usize];
-                if !meta.alive {
+                if !self.regular_evict[tagged_slot as usize].is_alive() {
                     continue;
                 }
-                let lane_id = meta.lane_id;
-                let nonce = meta.nonce;
-                if let Some(tx) = self.remove_lane_tx_by_nonce(lane_id, nonce) {
+                let loc = self.regular_loc[tagged_slot as usize];
+                let lane_id = loc.lane_id;
+                let nonce = loc.nonce;
+                if let Some(tx) = self.remove_lane_tx_by_slot(tagged_slot) {
                     if self.lane_meta[lane_id as usize].alive {
                         lanes_to_demote
                             .entry(lane_id)
@@ -2790,7 +3428,6 @@ impl AA2dPool {
             }
         }
 
-        // Demote once per lane, starting from the minimum removed nonce
         for (lane_id, min_nonce) in lanes_to_demote {
             if self.lane_meta[lane_id as usize].alive {
                 self.demote_lane_from_nonce(lane_id, min_nonce);
@@ -2803,10 +3440,6 @@ impl AA2dPool {
         txs
     }
 
-    /// Demotes the lane's pending transactions with nonce > `min_nonce` to queued status.
-    ///
-    /// Called after removing transactions, so descendants don't remain marked as pending when
-    /// they're no longer executable due to the nonce gap. Only the pending range is scanned.
     fn demote_lane_from_nonce(&mut self, lane_id: u32, min_nonce: u64) {
         let lm = self.lane_meta[lane_id as usize];
         if !lm.has_pending() {
@@ -2848,7 +3481,7 @@ impl AA2dPool {
             }
         }
         for slot_idx in demoted_slots {
-            self.regular_meta[slot_idx as usize].is_pending = false;
+            self.regular_evict[slot_idx as usize].set_pending(false);
         }
 
         if demoted_count > 0 {
@@ -2862,6 +3495,7 @@ impl AA2dPool {
             if lm.pending_start >= lm.pending_end {
                 lm.pending_start = 0;
                 lm.pending_end = 0;
+                lm.pending_range_dirty = false;
             }
             if !self.queued_heap_dirty {
                 if self.queued_heap.len() + heap_entries.len()
@@ -2878,8 +3512,6 @@ impl AA2dPool {
         }
     }
 
-    /// Removes and returns all matching transactions and their dependent transactions from the
-    /// pool.
     pub(crate) fn remove_transactions_and_descendants<'a, I>(
         &mut self,
         hashes: I,
@@ -2889,7 +3521,7 @@ impl AA2dPool {
     {
         let mut removed = Vec::new();
         for hash in hashes {
-            let Some(tagged_slot) = self.by_hash.get(hash).map(|entry| entry.tagged_slot) else {
+            let Some(&tagged_slot) = self.by_hash.get(hash) else {
                 continue;
             };
             if (tagged_slot & EXPIRING_SLOT_TAG) != 0 {
@@ -2898,16 +3530,12 @@ impl AA2dPool {
                 }
                 continue;
             }
-            let meta = self.regular_meta[tagged_slot as usize];
-            if !meta.alive {
+            if !self.regular_evict[tagged_slot as usize].is_alive() {
                 continue;
             }
-            let lane_id = meta.lane_id;
-            let nonce = meta.nonce;
-            let Ok(pos) = self
-                .lane_ref(lane_id)
-                .txs
-                .binary_search_by_key(&nonce, |t| t.nonce)
+            let loc = self.regular_loc[tagged_slot as usize];
+            let lane_id = loc.lane_id;
+            let Some(pos) = self.find_lane_pos_with_hint(lane_id, loc.nonce, loc.tx_pos_hint)
             else {
                 continue;
             };
@@ -2920,6 +3548,7 @@ impl AA2dPool {
 
             let remove_slot = lane_now_empty && self.lane_meta[lane_id as usize].slot_indexed;
             let mut last_nonce_slot = None;
+            let mut single_auth_decrements = 0u32;
             for tx in drained {
                 self.by_hash.remove(tx.transaction.hash());
                 if remove_slot && last_nonce_slot.is_none() {
@@ -2927,7 +3556,11 @@ impl AA2dPool {
                 }
                 self.free_regular_slot(tx.slot_idx);
                 self.remove_from_subpool(tx.is_pending, tx.size);
-                self.txs_by_authority.remove(&tx.transaction.transaction);
+                if tx.has_extra_auth {
+                    self.remove_tx_authorities(&tx.transaction.transaction, true);
+                } else {
+                    single_auth_decrements += 1;
+                }
                 removed.push(tx.transaction);
             }
 
@@ -2935,8 +3568,42 @@ impl AA2dPool {
                 if let Some(slot) = last_nonce_slot {
                     self.remove_nonce_slot_entry(slot, NonceSlotEntry::Lane(lane_id));
                 }
-                self.free_empty_lane(lane_id, seq_id);
+                // Free lane and apply batched sender authority decrement in one senders lookup.
+                self.remove_indep_head(lane_id);
+                let is_2d = self.lane_meta[lane_id as usize].is_2d;
+                self.lane_meta[lane_id as usize] = LaneMeta::dead();
+                self.free_lane_ids.push(lane_id);
+                self.active_lane_count -= 1;
+                self.notify_lane_freed(lane_id, seq_id);
+                let idx = lane_id as usize;
+                if let Some(pages_arc) = self.lane_pages.as_mut() {
+                    let pages = make_mut_fast(pages_arc);
+                    let page = make_mut_fast(&mut pages[idx >> LANE_PAGE_SHIFT]);
+                    page.lanes[idx & LANE_PAGE_MASK] = None;
+                }
+                if let hash_map::Entry::Occupied(mut entry) = self.senders.entry(seq_id.address) {
+                    let s = entry.get_mut();
+                    if is_2d {
+                        s.extra_lanes
+                            .remove(&seq_id, lane_id, &mut self.overflow_lane_by_seq);
+                    } else if s.protocol_lane == lane_id {
+                        s.protocol_lane = NONE_U32;
+                    }
+                    s.authority_count = s.authority_count.saturating_sub(single_auth_decrements);
+                    if s.is_empty() {
+                        entry.remove();
+                    }
+                }
             } else {
+                if single_auth_decrements > 0
+                    && let hash_map::Entry::Occupied(mut entry) = self.senders.entry(seq_id.address)
+                {
+                    let s = entry.get_mut();
+                    s.authority_count = s.authority_count.saturating_sub(single_auth_decrements);
+                    if s.is_empty() {
+                        entry.remove();
+                    }
+                }
                 let p = pos as u32;
                 let lm = &mut self.lane_meta[lane_id as usize];
                 if lm.pending_start < lm.pending_end && p < lm.pending_end {
@@ -2944,6 +3611,7 @@ impl AA2dPool {
                     if lm.pending_start >= lm.pending_end {
                         lm.pending_start = 0;
                         lm.pending_end = 0;
+                        lm.pending_range_dirty = false;
                     }
                 }
                 if lm.indep_pos != NONE_U32 && self.indep_heads[lm.indep_pos as usize].tx_pos >= p {
@@ -2958,64 +3626,86 @@ impl AA2dPool {
         removed
     }
 
-    /// Removes all transactions from the given sender.
-    ///
-    /// A lane a snapshot still shares is cloned to move its transactions out.
     pub(crate) fn remove_transactions_by_sender(
         &mut self,
         sender_id: Address,
     ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
         let mut removed = Vec::new();
+        let mut lane_ids = Vec::new();
+        let mut exp_slots = Vec::new();
 
-        if let Some(sl) = self.lanes_by_sender.remove(&sender_id) {
-            let proto = (sl.protocol_lane != NONE_U32).then_some(sl.protocol_lane);
-            for lane_id in proto
-                .into_iter()
-                .chain(sl.extra_lanes.as_slice().iter().copied())
-            {
-                let (seq_id, txs) = {
-                    let idx = lane_id as usize;
-                    let pages = Arc::make_mut(self.lane_pages.as_mut().unwrap());
-                    let page = Arc::make_mut(&mut pages[idx >> LANE_PAGE_SHIFT]);
-                    let lane_arc = page.lanes[idx & LANE_PAGE_MASK].take().unwrap();
-                    match Arc::try_unwrap(lane_arc) {
-                        Ok(lane) => (lane.seq_id, lane.txs),
-                        Err(shared) => (shared.seq_id, shared.txs.clone()),
-                    }
-                };
-                self.remove_indep_head(lane_id);
-                let lm = self.lane_meta[lane_id as usize];
-                let is_2d = lm.is_2d;
-                let slot_indexed = lm.slot_indexed;
-                self.lane_meta[lane_id as usize] = LaneMeta::dead();
-                self.free_lane_ids.push(lane_id);
-                self.active_lane_count -= 1;
-                self.freed_lane_epoch = self.freed_lane_epoch.wrapping_add(1);
-                if is_2d {
-                    self.lane_by_seq.remove(&seq_id);
+        if let Some(s) = self.senders.get_mut(&sender_id) {
+            if s.protocol_lane != NONE_U32 {
+                lane_ids.push(s.protocol_lane);
+                s.protocol_lane = NONE_U32;
+            }
+            let extra = std::mem::take(&mut s.extra_lanes);
+            extra.collect_lane_ids(&mut lane_ids);
+            let exp = std::mem::take(&mut s.expiring_slots);
+            exp_slots.extend_from_slice(exp.as_slice());
+        }
+
+        let mut single_auth_decrements = 0u32;
+        for lane_id in lane_ids {
+            let (seq_id, txs) = {
+                let idx = lane_id as usize;
+                let pages = make_mut_fast(self.lane_pages.as_mut().unwrap());
+                let page = make_mut_fast(&mut pages[idx >> LANE_PAGE_SHIFT]);
+                let lane_arc = page.lanes[idx & LANE_PAGE_MASK].take().unwrap();
+                match Arc::try_unwrap(lane_arc) {
+                    Ok(lane) => (lane.seq_id, lane.txs),
+                    Err(shared) => (shared.seq_id, shared.txs.clone()),
                 }
-                let mut nonce_slot = None;
-                for tx in txs {
-                    if slot_indexed && nonce_slot.is_none() {
-                        nonce_slot = tx.transaction.transaction.nonce_key_slot();
-                    }
-                    self.free_regular_slot(tx.slot_idx);
-                    self.by_hash.remove(tx.transaction.hash());
-                    self.remove_from_subpool(tx.is_pending, tx.size);
-                    self.txs_by_authority.remove(&tx.transaction.transaction);
-                    removed.push(tx.transaction);
+            };
+            self.remove_indep_head(lane_id);
+            let lm = self.lane_meta[lane_id as usize];
+            let is_2d = lm.is_2d;
+            let slot_indexed = lm.slot_indexed;
+            self.lane_meta[lane_id as usize] = LaneMeta::dead();
+            self.free_lane_ids.push(lane_id);
+            self.active_lane_count -= 1;
+            if is_2d && !self.overflow_lane_by_seq.is_empty() {
+                self.overflow_lane_by_seq.remove(&seq_id);
+            }
+            self.notify_lane_freed(lane_id, seq_id);
+
+            let mut nonce_slot = None;
+            for tx in txs {
+                if slot_indexed && nonce_slot.is_none() {
+                    nonce_slot = tx.transaction.transaction.nonce_key_slot();
                 }
-                if let Some(slot) = nonce_slot {
-                    self.remove_nonce_slot_entry(slot, NonceSlotEntry::Lane(lane_id));
+                self.free_regular_slot(tx.slot_idx);
+                self.by_hash.remove(tx.transaction.hash());
+                self.remove_from_subpool(tx.is_pending, tx.size);
+                if tx.has_extra_auth {
+                    self.remove_tx_authorities(&tx.transaction.transaction, true);
+                } else {
+                    single_auth_decrements += 1;
                 }
+                removed.push(tx.transaction);
+            }
+            if let Some(slot) = nonce_slot {
+                self.remove_nonce_slot_entry(slot, NonceSlotEntry::Lane(lane_id));
             }
         }
 
-        if let Some(slots) = self.expiring_by_sender.remove(&sender_id) {
-            for &exp_slot in slots.as_slice() {
-                if let Some(tx) = self.remove_expiring_slot_no_sender_update(exp_slot) {
-                    removed.push(tx);
+        for exp_slot in exp_slots {
+            if let Some((tx, has_extra)) = self.detach_expiring_slot_raw(exp_slot) {
+                self.by_hash.remove(tx.hash());
+                if has_extra {
+                    self.remove_tx_authorities(&tx.transaction, true);
+                } else {
+                    single_auth_decrements += 1;
                 }
+                removed.push(tx);
+            }
+        }
+
+        if let hash_map::Entry::Occupied(mut entry) = self.senders.entry(sender_id) {
+            let s = entry.get_mut();
+            s.authority_count = s.authority_count.saturating_sub(single_auth_decrements);
+            if s.is_empty() {
+                entry.remove();
             }
         }
 
@@ -3025,13 +3715,6 @@ impl AA2dPool {
         removed
     }
 
-    /// Updates the internal state based on the state changes of the `NonceManager`
-    /// [`NONCE_PRECOMPILE_ADDRESS`].
-    ///
-    /// This takes changed [`AASequenceId`]s with their current on-chain nonce.
-    ///
-    /// This will prune mined transactions and promote unblocked transactions if any, returns
-    /// `(promoted, mined)`
     #[cfg(test)]
     pub(crate) fn on_nonce_changes(
         &mut self,
@@ -3045,12 +3728,6 @@ impl AA2dPool {
         self.on_lane_nonce_changes(&lane_changes)
     }
 
-    /// Applies `(lane id, on-chain nonce)` changes: removes each lane's transactions below its
-    /// nonce as mined, then marks the gapless run from the nonce pending and everything after it
-    /// queued. Returns `(promoted, mined)`.
-    ///
-    /// The lane's pending range and independent head are recomputed from scratch, which also
-    /// repairs a range left stale by an add with a mismatched `on_chain_nonce`.
     fn on_lane_nonce_changes(&mut self, lane_changes: &[(u32, u64)]) -> PoolUpdateResult {
         let mut promoted = Vec::new();
         let mut mined = Vec::new();
@@ -3060,18 +3737,16 @@ impl AA2dPool {
                 continue;
             }
 
-            let mined_end = {
+            let (mined_end, total_len) = {
                 let txs = &self.lane_ref(lane_id).txs;
-                txs.partition_point(|t| t.nonce < on_chain_nonce)
+                (txs.partition_point(|t| t.nonce < on_chain_nonce), txs.len())
             };
 
-            // A fully mined lane is freed whole.
-            let total_len = self.lane_ref(lane_id).txs.len();
             if mined_end == total_len {
                 let (seq_id, txs) = {
                     let idx = lane_id as usize;
-                    let pages = Arc::make_mut(self.lane_pages.as_mut().unwrap());
-                    let page = Arc::make_mut(&mut pages[idx >> LANE_PAGE_SHIFT]);
+                    let pages = make_mut_fast(self.lane_pages.as_mut().unwrap());
+                    let page = make_mut_fast(&mut pages[idx >> LANE_PAGE_SHIFT]);
                     let lane_arc = page.lanes[idx & LANE_PAGE_MASK].take().unwrap();
                     match Arc::try_unwrap(lane_arc) {
                         Ok(lane) => (lane.seq_id, lane.txs),
@@ -3085,23 +3760,10 @@ impl AA2dPool {
                 self.lane_meta[lane_id as usize] = LaneMeta::dead();
                 self.free_lane_ids.push(lane_id);
                 self.active_lane_count -= 1;
-                self.freed_lane_epoch = self.freed_lane_epoch.wrapping_add(1);
-                if is_2d {
-                    self.lane_by_seq.remove(&seq_id);
-                }
-                if let hash_map::Entry::Occupied(mut entry) =
-                    self.lanes_by_sender.entry(seq_id.address)
-                {
-                    if is_2d {
-                        entry.get_mut().extra_lanes.remove(lane_id);
-                    } else if entry.get().protocol_lane == lane_id {
-                        entry.get_mut().protocol_lane = NONE_U32;
-                    }
-                    if entry.get().is_empty() {
-                        entry.remove();
-                    }
-                }
+                self.notify_lane_freed(lane_id, seq_id);
+
                 let mut nonce_slot = None;
+                let mut single_auth_decrements = 0u32;
                 for tx in txs {
                     if slot_indexed && nonce_slot.is_none() {
                         nonce_slot = tx.transaction.transaction.nonce_key_slot();
@@ -3109,23 +3771,58 @@ impl AA2dPool {
                     self.free_regular_slot(tx.slot_idx);
                     self.by_hash.remove(tx.transaction.hash());
                     self.remove_from_subpool(tx.is_pending, tx.size);
-                    self.txs_by_authority.remove(&tx.transaction.transaction);
+                    if tx.has_extra_auth {
+                        self.remove_tx_authorities(&tx.transaction.transaction, true);
+                    } else {
+                        single_auth_decrements += 1;
+                    }
                     mined.push(tx.transaction);
                 }
                 if let Some(slot) = nonce_slot {
                     self.remove_nonce_slot_entry(slot, NonceSlotEntry::Lane(lane_id));
                 }
+                if let hash_map::Entry::Occupied(mut entry) = self.senders.entry(seq_id.address) {
+                    let s = entry.get_mut();
+                    if is_2d {
+                        s.extra_lanes
+                            .remove(&seq_id, lane_id, &mut self.overflow_lane_by_seq);
+                    } else if s.protocol_lane == lane_id {
+                        s.protocol_lane = NONE_U32;
+                    }
+                    s.authority_count = s.authority_count.saturating_sub(single_auth_decrements);
+                    if s.is_empty() {
+                        entry.remove();
+                    }
+                }
                 continue;
             }
 
             if mined_end > 0 {
-                let drained: Vec<LaneTx> = self.lane_mut(lane_id).txs.drain(0..mined_end).collect();
+                let (drained, sender) = {
+                    let lane = self.lane_mut(lane_id);
+                    let drained: Vec<LaneTx> = lane.txs.drain(0..mined_end).collect();
+                    (drained, lane.seq_id.address)
+                };
+                let mut single_auth_decrements = 0u32;
                 for tx in drained {
                     self.free_regular_slot(tx.slot_idx);
                     self.by_hash.remove(tx.transaction.hash());
                     self.remove_from_subpool(tx.is_pending, tx.size);
-                    self.txs_by_authority.remove(&tx.transaction.transaction);
+                    if tx.has_extra_auth {
+                        self.remove_tx_authorities(&tx.transaction.transaction, true);
+                    } else {
+                        single_auth_decrements += 1;
+                    }
                     mined.push(tx.transaction);
+                }
+                if single_auth_decrements > 0
+                    && let hash_map::Entry::Occupied(mut entry) = self.senders.entry(sender)
+                {
+                    let s = entry.get_mut();
+                    s.authority_count = s.authority_count.saturating_sub(single_auth_decrements);
+                    if s.is_empty() {
+                        entry.remove();
+                    }
                 }
             }
 
@@ -3171,7 +3868,6 @@ impl AA2dPool {
                         contiguous_len = (i + 1) as u32;
                         next_nonce = next_nonce.saturating_add(1);
                     } else if entry.is_pending {
-                        // Gap detected - mark this and all remaining transactions as non-pending
                         #[cfg(feature = "fuzz")]
                         antithesis_sdk::assert_reachable!(
                             "AA 2D pool demotes a pending transaction when its on-chain nonce moves back"
@@ -3194,10 +3890,10 @@ impl AA2dPool {
                 }
             }
             for slot_idx in promoted_slots {
-                self.regular_meta[slot_idx as usize].is_pending = true;
+                self.regular_evict[slot_idx as usize].set_pending(true);
             }
             for slot_idx in demoted_slots {
-                self.regular_meta[slot_idx as usize].is_pending = false;
+                self.regular_evict[slot_idx as usize].set_pending(false);
             }
 
             self.pending_count = self.pending_count + newly_pending - newly_queued;
@@ -3210,9 +3906,8 @@ impl AA2dPool {
             let lm = &mut self.lane_meta[lane_id as usize];
             lm.pending_start = 0;
             lm.pending_end = contiguous_len;
+            lm.pending_range_dirty = false;
 
-            // If no transaction was found at the on-chain nonce, remove any stale independent
-            // entry. This handles reorgs where the on-chain nonce decreases.
             if let Some((fee, sub_id)) = new_head {
                 self.set_indep_head(lane_id, 0, fee, sub_id);
             } else {
@@ -3253,14 +3948,6 @@ impl AA2dPool {
         (promoted, mined)
     }
 
-    /// Removes lowest-priority transactions if the pool is above capacity.
-    ///
-    /// This evicts transactions with the lowest priority (based on
-    /// [`TempoTipOrdering`](crate::ordering::TempoTipOrdering)) to prevent DoS attacks where
-    /// adversaries use vanity addresses with many leading zeroes to avoid eviction.
-    ///
-    /// Evicts queued transactions first, then pending if either the transaction count or reported
-    /// size exceeds the configured subpool limit.
     pub(crate) fn discard(&mut self) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
         let mut removed = Vec::new();
 
@@ -3291,13 +3978,12 @@ impl AA2dPool {
         removed
     }
 
-    /// Returns the front of the pending heap after popping invalid entries; see [`EvictMinHeap`].
     #[inline]
     fn peek_valid_pending(&mut self) -> Option<EvictEntry> {
         loop {
             if let Some(top) = self.pending_heap.peek() {
-                let meta = self.regular_meta[top.slot_idx as usize];
-                if meta.alive && meta.is_pending && meta.submission_id == !top.inv_sub_id {
+                let expected = (!top.inv_sub_id) | PENDING_BIT;
+                if self.regular_evict[top.slot_idx as usize].state_and_sub_id == expected {
                     return Some(top);
                 }
                 self.pending_heap.pop();
@@ -3309,13 +3995,12 @@ impl AA2dPool {
         }
     }
 
-    /// Returns the front of the expiring heap after popping invalid entries.
     #[inline]
     fn peek_valid_expiring(&mut self) -> Option<EvictEntry> {
         loop {
             if let Some(top) = self.expiring_heap.peek() {
                 let meta = self.expiring_meta[top.slot_idx as usize];
-                if meta.is_alive() && meta.submission_id == !top.inv_sub_id {
+                if meta.is_alive() && meta.submission_id() == !top.inv_sub_id {
                     return Some(top);
                 }
                 self.expiring_heap.pop();
@@ -3327,13 +4012,12 @@ impl AA2dPool {
         }
     }
 
-    /// Pops and returns the first valid entry of the queued heap.
     #[inline]
     fn pop_valid_queued(&mut self) -> Option<EvictEntry> {
         loop {
             if let Some(top) = self.queued_heap.pop() {
-                let meta = self.regular_meta[top.slot_idx as usize];
-                if meta.alive && !meta.is_pending && meta.submission_id == !top.inv_sub_id {
+                let expected = !top.inv_sub_id;
+                if self.regular_evict[top.slot_idx as usize].state_and_sub_id == expected {
                     return Some(top);
                 }
             } else if self.queued_heap.cutoff.is_some() {
@@ -3344,10 +4028,6 @@ impl AA2dPool {
         }
     }
 
-    /// Evicts the lowest-priority transactions from the pool.
-    ///
-    /// Removes transactions from the requested subpool in eviction order, rebuilding the heaps it
-    /// needs first if they are dirty.
     fn evict_lowest_priority(
         &mut self,
         evict_pending: bool,
@@ -3361,7 +4041,6 @@ impl AA2dPool {
                 self.rebuild_expiring_heap(true);
             }
 
-            // For pending eviction, consider both regular 2D txs and expiring nonce txs
             while self
                 .config
                 .pending_limit
@@ -3372,7 +4051,6 @@ impl AA2dPool {
 
                 match (worst_2d, worst_exp) {
                     (Some(r), Some(e)) => {
-                        // Same ordering as the heaps: lower priority first, newer first.
                         if !r.is_worse_than(&e) {
                             self.expiring_heap.pop();
                             if let Some(tx) = self.remove_expiring_slot(e.slot_idx) {
@@ -3417,8 +4095,7 @@ impl AA2dPool {
                 let Some(entry) = self.pop_valid_queued() else {
                     break;
                 };
-                let meta = self.regular_meta[entry.slot_idx as usize];
-                if let Some(tx) = self.remove_lane_tx_by_nonce(meta.lane_id, meta.nonce) {
+                if let Some(tx) = self.remove_lane_tx_by_slot(entry.slot_idx) {
                     removed.push(tx);
                 } else {
                     break;
@@ -3427,19 +4104,23 @@ impl AA2dPool {
         }
     }
 
-    /// Evicts the last pending transaction of the run that starts at the pending transaction in
-    /// `slot_idx`, which the pending eviction heap selected.
-    ///
-    /// Evicting from the end of the lane's pending run keeps it contiguous, so eviction never
-    /// demotes transactions that would be promoted again once the gap is refilled. When the
-    /// selected transaction is itself the run's end, its heap entry is popped here.
     fn evict_2d_pending_slot(
         &mut self,
         slot_idx: u32,
     ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let meta = self.regular_meta[slot_idx as usize];
-        let lane_id = meta.lane_id;
-        let last_pos = self.pending_run_end_pos(lane_id, meta.nonce)?;
+        let loc = self.regular_loc[slot_idx as usize];
+        let lane_id = loc.lane_id;
+        let lm = self.lane_meta[lane_id as usize];
+        // Fast path: when pending_range_dirty is false, all pending txs form
+        // [pending_start, pending_end), so the run end is O(1) at pending_end - 1.
+        let last_pos = if !lm.pending_range_dirty {
+            if !lm.has_pending() {
+                return None;
+            }
+            (lm.pending_end - 1) as usize
+        } else {
+            self.pending_run_end_pos(lane_id, loc.nonce)?
+        };
         let evicted_slot = self.lane_ref(lane_id).txs[last_pos].slot_idx;
         if evicted_slot == slot_idx {
             self.pending_heap.pop();
@@ -3447,18 +4128,6 @@ impl AA2dPool {
         self.remove_lane_tx_at(lane_id, last_pos)
     }
 
-    /// Returns the lane position of the last pending transaction of the run that starts at the
-    /// pending transaction with `nonce`: the last one before the next queued transaction.
-    ///
-    /// Returns `None` if the lane holds no pending transaction with `nonce`.
-    ///
-    /// Positions, not nonces, are searched, so the run continues past a nonce gap, as it does for
-    /// a transaction added with an older state nonce, such as after a reorg. A lane's pending
-    /// range normally holds only pending transactions and this returns its end. A pending
-    /// transaction added with an `on_chain_nonce` ahead of the pool's last state update can leave
-    /// a queued one inside the range until the next nonce change resets it; the run then stops at
-    /// that queued transaction, so it is never evicted as pending. Both searches are `O(log n)`
-    /// in the lane's length.
     fn pending_run_end_pos(&self, lane_id: u32, nonce: u64) -> Option<usize> {
         let lm = self.lane_meta[lane_id as usize];
         if !lm.has_pending() {
@@ -3469,12 +4138,12 @@ impl AA2dPool {
         if !range[pos].is_pending {
             return None;
         }
-        // `range[pos]` is pending, so the run holds at least it.
+        if !lm.pending_range_dirty {
+            return Some((lm.pending_end - 1) as usize);
+        }
         Some(pos + range[pos..].partition_point(|t| t.is_pending).max(1) - 1)
     }
 
-    /// Returns the last pending transaction of the run that starts at the pending transaction
-    /// `id`; see [`Self::pending_run_end_pos`].
     #[cfg(test)]
     fn pending_run_end(&self, id: &AA2dTransactionId) -> Option<AA2dTransactionId> {
         let lane_id = self.find_lane_id(&id.seq_id)?;
@@ -3490,46 +4159,43 @@ impl AA2dPool {
         &mut self,
         exp_slot: u32,
     ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let tx = self.detach_expiring_slot(exp_slot)?;
+        let (tx, has_extra_auth) = self.detach_expiring_slot_raw(exp_slot)?;
         self.by_hash.remove(tx.hash());
-        if let hash_map::Entry::Occupied(mut entry) = self.expiring_by_sender.entry(tx.sender()) {
-            entry.get_mut().remove(exp_slot);
-            if entry.get().is_empty() {
+        if has_extra_auth {
+            self.remove_tx_authorities(&tx.transaction, true);
+            if let hash_map::Entry::Occupied(mut entry) = self.senders.entry(tx.sender()) {
+                let s = entry.get_mut();
+                s.expiring_slots.remove(exp_slot);
+                if s.is_empty() {
+                    entry.remove();
+                }
+            }
+        } else if let hash_map::Entry::Occupied(mut entry) = self.senders.entry(tx.sender()) {
+            let s = entry.get_mut();
+            s.expiring_slots.remove(exp_slot);
+            s.authority_count = s.authority_count.saturating_sub(1);
+            if s.is_empty() {
                 entry.remove();
             }
         }
         Some(tx)
     }
 
-    /// Removes the expiring nonce transaction in `exp_slot`, except from `expiring_by_sender`, for
-    /// a caller that already took the sender's entry.
-    fn remove_expiring_slot_no_sender_update(
+    /// Removes the expiring nonce transaction in `exp_slot` from pages, meta, expiring_by_hash,
+    /// nonce slot, and subpool counts (leaving `by_hash` and `senders`/authorities to caller).
+    fn detach_expiring_slot_raw(
         &mut self,
         exp_slot: u32,
-    ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let tx = self.detach_expiring_slot(exp_slot)?;
-        self.by_hash.remove(tx.hash());
-        Some(tx)
-    }
-
-    /// Removes the expiring nonce transaction in `exp_slot` from everything but `by_hash` and
-    /// `expiring_by_sender`, and frees the slot. Returns `None`, changing nothing, if the slot
-    /// is free.
-    fn detach_expiring_slot(
-        &mut self,
-        exp_slot: u32,
-    ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        if !self
-            .expiring_meta
-            .get(exp_slot as usize)
-            .is_some_and(|m| m.is_alive())
-        {
+    ) -> Option<(Arc<ValidPoolTransaction<TempoPooledTransaction>>, bool)> {
+        let meta = *self.expiring_meta.get(exp_slot as usize)?;
+        if !meta.is_alive() {
             return None;
         }
         let idx = exp_slot as usize;
-        let was_slot_indexed = self.expiring_meta[idx].slot_indexed;
-        let pages = Arc::make_mut(self.expiring_pages.as_mut()?);
-        let page = Arc::make_mut(&mut pages[idx >> EXPIRING_PAGE_SHIFT]);
+        let was_slot_indexed = meta.slot_indexed();
+        let has_extra_auth = meta.has_extra_auth();
+        let pages = make_mut_fast(self.expiring_pages.as_mut()?);
+        let page = make_mut_fast(&mut pages[idx >> EXPIRING_PAGE_SHIFT]);
         let tx = page.txs[idx & EXPIRING_PAGE_MASK].take()?;
         self.expiring_meta[idx] = ExpiringMeta::dead();
         self.free_expiring_slots.push(exp_slot);
@@ -3539,12 +4205,10 @@ impl AA2dPool {
         if was_slot_indexed && let Some(slot) = tx.transaction.expiring_nonce_slot() {
             self.remove_nonce_slot_entry(slot, NonceSlotEntry::ExpiringNonce(exp_slot));
         }
-        self.txs_by_authority.remove(&tx.transaction);
         self.remove_from_subpool(true, tx.transaction.size());
-        Some(tx)
+        Some((tx, has_extra_auth))
     }
 
-    /// Removes a transaction's count and reported size from its current subpool.
     #[inline]
     fn remove_from_subpool(&mut self, pending: bool, size: usize) {
         if pending {
@@ -3556,36 +4220,38 @@ impl AA2dPool {
         }
     }
 
-    /// Returns a reference to the metrics for this pool.
     pub fn metrics(&self) -> &AA2dPoolMetrics {
         &self.metrics
     }
 
-    /// Returns `true` if the transaction with the given hash is already included in this pool.
     #[inline]
     pub(crate) fn contains(&self, tx_hash: &TxHash) -> bool {
         self.by_hash.contains_key(tx_hash)
     }
 
-    /// Returns hashes of transactions in the pool that can be propagated.
-    pub(crate) fn pooled_transactions_hashes_iter(&self) -> impl Iterator<Item = TxHash> {
-        self.by_hash
-            .values()
-            .filter(|e| e.transaction.propagate)
-            .map(|e| *e.transaction.hash())
+    pub(crate) fn pooled_transactions_hashes_iter(&self) -> impl Iterator<Item = TxHash> + '_ {
+        let regular = self
+            .iter_regular_txs()
+            .filter(|tx| tx.transaction.propagate)
+            .map(|tx| *tx.transaction.hash());
+        let expiring = self
+            .iter_expiring_txs()
+            .filter(|tx| tx.propagate)
+            .map(|tx| *tx.hash());
+        regular.chain(expiring)
     }
 
-    /// Returns transactions in the pool that can be propagated.
     pub(crate) fn pooled_transactions_iter(
         &self,
-    ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        self.by_hash
-            .values()
-            .filter(|e| e.transaction.propagate)
-            .map(|e| Arc::clone(&e.transaction))
+    ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
+        let regular = self
+            .iter_regular_txs()
+            .filter(|tx| tx.transaction.propagate)
+            .map(|tx| Arc::clone(&tx.transaction));
+        let expiring = self.iter_expiring_txs().filter(|tx| tx.propagate).cloned();
+        regular.chain(expiring)
     }
 
-    /// Queues a new 2D lane for lazy insertion into `slot_to_nonce_entry` on the next state update.
     #[inline]
     fn record_2d_slot(&mut self, lane_id: u32, _transaction: &TempoPooledTransaction) {
         self.metrics.inc_nonce_key_count(1);
@@ -3602,8 +4268,6 @@ impl AA2dPool {
         self.unindexed_lanes.push(lane_id);
     }
 
-    /// Queues a new expiring slot for lazy insertion into `slot_to_nonce_entry` on the next state
-    /// update.
     #[inline]
     fn queue_unindexed_expiring(&mut self, exp_slot: u32) {
         if self.slots_need_full_scan {
@@ -3619,7 +4283,6 @@ impl AA2dPool {
         self.unindexed_expiring.push(exp_slot);
     }
 
-    /// Flushes all live unindexed 2D lanes and expiring slots into `slot_to_nonce_entry`.
     fn sync_nonce_slot_index(&mut self) {
         if self.slots_need_full_scan {
             self.unindexed_lanes.clear();
@@ -3647,7 +4310,7 @@ impl AA2dPool {
             }
             for exp_slot in 0..self.expiring_meta.len() {
                 let meta = self.expiring_meta[exp_slot];
-                if !meta.is_alive() || meta.slot_indexed {
+                if !meta.is_alive() || meta.slot_indexed() {
                     continue;
                 }
                 let slot_u32 = exp_slot as u32;
@@ -3663,7 +4326,7 @@ impl AA2dPool {
                         previous.is_none_or(|p| matches!(p, NonceSlotEntry::ExpiringNonce(_))),
                         "expiring nonce slot is also tracked as a 2D nonce lane slot"
                     );
-                    self.expiring_meta[exp_slot].slot_indexed = true;
+                    self.expiring_meta[exp_slot].set_slot_indexed();
                 }
             }
             self.slots_need_full_scan = false;
@@ -3699,7 +4362,7 @@ impl AA2dPool {
             let mut exps = std::mem::take(&mut self.unindexed_expiring);
             for exp_slot in exps.drain(..) {
                 let meta = self.expiring_meta[exp_slot as usize];
-                if !meta.is_alive() || meta.slot_indexed {
+                if !meta.is_alive() || meta.slot_indexed() {
                     continue;
                 }
                 if let Some(slot) = self
@@ -3714,14 +4377,13 @@ impl AA2dPool {
                         previous.is_none_or(|p| matches!(p, NonceSlotEntry::ExpiringNonce(_))),
                         "expiring nonce slot is also tracked as a 2D nonce lane slot"
                     );
-                    self.expiring_meta[exp_slot as usize].slot_indexed = true;
+                    self.expiring_meta[exp_slot as usize].set_slot_indexed();
                 }
             }
             self.unindexed_expiring = exps;
         }
     }
 
-    /// Removes a tracked nonce slot, keeping it if it no longer tracks `expected`.
     #[inline]
     fn remove_nonce_slot_entry(&mut self, slot: U256, expected: NonceSlotEntry) {
         let hash_map::Entry::Occupied(entry) = self.slot_to_nonce_entry.entry(slot) else {
@@ -3737,11 +4399,6 @@ impl AA2dPool {
         }
     }
 
-    /// Processes account nonce and nonce-precompile storage updates and updates internal state
-    /// accordingly.
-    ///
-    /// Returns the promoted transactions, the ones left below their lane's nonce or whose
-    /// expiring nonce was used, and the ones evicted over the subpool limits.
     pub(crate) fn on_state_updates(
         &mut self,
         state: &AddressMap<BundleAccount>,
@@ -3753,19 +4410,18 @@ impl AA2dPool {
         included_expiring_slots.clear();
 
         // Protocol nonce lanes follow the account nonce, which has no `NonceManager` slot.
-        if !self.lanes_by_sender.is_empty() {
+        if !self.senders.is_empty() {
             for (address, account) in state {
-                if let Some(sl) = self.lanes_by_sender.get(address)
-                    && sl.protocol_lane != NONE_U32
+                if let Some(s) = self.senders.get(address)
+                    && s.protocol_lane != NONE_U32
                 {
                     let nonce = account.info.as_ref().map_or(0, |info| info.nonce);
-                    lane_changes.push((sl.protocol_lane, nonce));
+                    lane_changes.push((s.protocol_lane, nonce));
                 }
             }
         }
 
-        // Process known nonce slot changes. A slot tracks either a 2D nonce lane or an expiring
-        // nonce transaction, so one lookup per changed slot is enough.
+        // Process known nonce slot changes.
         if let Some(nonce_state) = state.get(&NONCE_PRECOMPILE_ADDRESS)
             && !nonce_state.storage.is_empty()
         {
@@ -3776,8 +4432,6 @@ impl AA2dPool {
                         Some(&NonceSlotEntry::Lane(lane_id)) => {
                             lane_changes.push((lane_id, value.present_value.saturating_to()));
                         }
-                        // Detect included expiring nonce transactions via their
-                        // `expiring_nonce_seen` slot being set to a non-zero value.
                         Some(&NonceSlotEntry::ExpiringNonce(exp_slot))
                             if !value.present_value.is_zero() =>
                         {
@@ -3791,7 +4445,6 @@ impl AA2dPool {
 
         let (promoted, mut mined) = self.on_lane_nonce_changes(&lane_changes);
 
-        // Remove included expiring nonce transactions
         for exp_slot in included_expiring_slots.drain(..) {
             if let Some(tx) = self.remove_expiring_slot(exp_slot) {
                 mined.push(tx);
@@ -3803,7 +4456,6 @@ impl AA2dPool {
 
         let discarded = self.discard();
 
-        // Record metrics for all changes
         if !promoted.is_empty() {
             self.metrics.inc_promoted(promoted.len());
         }
@@ -3894,10 +4546,8 @@ impl AA2dPool {
         self.expiring_by_hash.len()
     }
 
-    /// Returns the expiring nonce hashes that the expiring eviction heap holds a valid entry for,
-    /// building the heap first if it is dirty.
     #[cfg(test)]
-    fn test_expiring_eviction_hashes(&mut self) -> Vec<alloy_primitives::B256> {
+    fn test_expiring_eviction_hashes(&mut self) -> Vec<B256> {
         if self.expiring_heap_dirty || self.expiring_heap.cutoff.is_some() {
             self.rebuild_expiring_heap(false);
         }
@@ -3907,7 +4557,7 @@ impl AA2dPool {
             .iter()
             .filter(|e| {
                 let m = self.expiring_meta[e.slot_idx as usize];
-                m.is_alive() && m.submission_id == !e.inv_sub_id && seen.insert(e.slot_idx)
+                m.is_alive() && m.submission_id() == !e.inv_sub_id && seen.insert(e.slot_idx)
             })
             .map(|e| {
                 self.expiring_tx_ref(e.slot_idx)
@@ -3917,8 +4567,6 @@ impl AA2dPool {
             .collect()
     }
 
-    /// Returns how many transactions the pending and queued eviction heaps hold a valid entry
-    /// for, building each heap first if it is dirty.
     #[cfg(test)]
     fn test_regular_eviction_lens(&mut self) -> (usize, usize) {
         if self.pending_heap_dirty || self.pending_heap.cutoff.is_some() {
@@ -3931,8 +4579,8 @@ impl AA2dPool {
             heap.data
                 .iter()
                 .filter(|e| {
-                    let m = self.regular_meta[e.slot_idx as usize];
-                    m.alive && m.is_pending == pending && m.submission_id == !e.inv_sub_id
+                    let m = self.regular_evict[e.slot_idx as usize];
+                    m.is_alive() && m.is_pending() == pending && m.submission_id() == !e.inv_sub_id
                 })
                 .map(|e| e.slot_idx)
                 .collect::<HashSet<u32>>()
@@ -3951,6 +4599,7 @@ impl AA2dPool {
         let mut regular_total = 0usize;
         let mut live_regular_slots: HashSet<u32> = HashSet::default();
         let mut expected_indep = 0usize;
+        let mut expected_auth_counts: AddressMap<usize> = AddressMap::default();
 
         for (lane_id, lm) in self.lane_meta.iter().enumerate() {
             let lid = lane_id as u32;
@@ -3987,9 +4636,6 @@ impl AA2dPool {
                 );
             }
 
-            // Eviction's pending run search stops at a queued transaction, so a queued transaction
-            // never sits between two pending ones in a lane, and the pending range spans exactly
-            // the lane's pending transactions.
             let mut seen_pending = false;
             let mut seen_queued_after_pending = false;
             let mut first_pending: Option<usize> = None;
@@ -4021,21 +4667,26 @@ impl AA2dPool {
                 assert_eq!(tx_id.seq_id, lane.seq_id);
                 assert_eq!(tx_id.nonce, tx.nonce);
 
-                let meta = self.regular_meta[tx.slot_idx as usize];
-                assert!(meta.alive, "slot {} marked dead", tx.slot_idx);
-                assert_eq!(meta.lane_id, lid);
-                assert_eq!(meta.nonce, tx.nonce);
-                assert_eq!(meta.is_pending, tx.is_pending);
-                assert_eq!(meta.submission_id, tx.submission_id);
-                assert_eq!(meta.fee, tx.fee);
+                let evict = self.regular_evict[tx.slot_idx as usize];
+                let loc = self.regular_loc[tx.slot_idx as usize];
+                assert!(evict.is_alive(), "slot {} marked dead", tx.slot_idx);
+                assert_eq!(loc.lane_id, lid);
+                assert_eq!(loc.nonce, tx.nonce);
+                assert_eq!(evict.is_pending(), tx.is_pending);
+                assert_eq!(evict.submission_id(), tx.submission_id);
+                assert_eq!(evict.fee, tx.fee);
                 assert!(live_regular_slots.insert(tx.slot_idx));
 
-                let hash_entry = self
+                let &tagged = self
                     .by_hash
                     .get(tx.transaction.hash())
                     .expect("lane tx missing from by_hash");
-                assert_eq!(hash_entry.tagged_slot, tx.slot_idx);
-                assert_eq!(hash_entry.transaction.hash(), tx.transaction.hash());
+                assert_eq!(tagged, tx.slot_idx);
+
+                let (distinct, len) = collect_distinct_authorities(&tx.transaction.transaction);
+                for &auth in &distinct[..len] {
+                    *expected_auth_counts.entry(auth).or_default() += 1;
+                }
             }
 
             match (first_pending, last_pending) {
@@ -4063,7 +4714,7 @@ impl AA2dPool {
         assert_eq!(live_lanes, self.active_lane_count);
         assert_eq!(expected_indep, self.indep_heads.len());
 
-        let alive_meta_count = self.regular_meta.iter().filter(|m| m.alive).count();
+        let alive_meta_count = self.regular_evict.iter().filter(|m| m.is_alive()).count();
         assert_eq!(alive_meta_count, live_regular_slots.len());
         assert_eq!(alive_meta_count, regular_total);
 
@@ -4084,12 +4735,12 @@ impl AA2dPool {
             assert!(tx.transaction.is_expiring_nonce());
             let exp_hash = tx.transaction.precomputed_expiring_nonce_hash();
             assert_eq!(self.expiring_by_hash.get(&exp_hash), Some(&slot));
-            let hash_entry = self
+            let &tagged = self
                 .by_hash
                 .get(tx.hash())
                 .expect("expiring tx missing from by_hash");
-            assert_eq!(hash_entry.tagged_slot, slot | EXPIRING_SLOT_TAG);
-            if meta.slot_indexed
+            assert_eq!(tagged, slot | EXPIRING_SLOT_TAG);
+            if meta.slot_indexed()
                 && let Some(nonce_slot) = tx.transaction.expiring_nonce_slot()
             {
                 assert_eq!(
@@ -4098,13 +4749,30 @@ impl AA2dPool {
                     "expiring slot {slot} does not track its nonce slot"
                 );
             }
+            let (distinct, len) = collect_distinct_authorities(&tx.transaction);
+            for &auth in &distinct[..len] {
+                *expected_auth_counts.entry(auth).or_default() += 1;
+            }
         }
         assert_eq!(alive_exp, self.expiring_by_hash.len());
         assert_eq!(regular_total + alive_exp, self.by_hash.len());
 
-        // A lazy heap keeps stale entries. An entry is valid while its slot is alive, in the heap's
-        // subpool and holds the entry's submission id. A clean heap holds a valid entry, with its
-        // priority at the current base fee, for every transaction of its subpool.
+        for (addr, s) in &self.senders {
+            assert!(!s.is_empty(), "empty SenderState retained for {addr}");
+            assert_eq!(
+                s.authority_count as usize,
+                expected_auth_counts.get(addr).copied().unwrap_or(0),
+                "authority count mismatch for {addr}"
+            );
+        }
+        for (addr, &cnt) in &expected_auth_counts {
+            assert_eq!(
+                self.authority_count(addr),
+                cnt,
+                "missing authority count for {addr}"
+            );
+        }
+
         let assert_heap_order = |name: &str, heap: &EvictMinHeap| {
             for i in 1..heap.data.len() {
                 let parent = (i - 1) >> 2;
@@ -4154,35 +4822,40 @@ impl AA2dPool {
             assert_heap_order(name, heap);
             let mut valid: HashSet<u32> = HashSet::default();
             for e in &heap.data {
-                let m = self.regular_meta[e.slot_idx as usize];
-                if !(m.alive && m.is_pending == pending && m.submission_id == !e.inv_sub_id) {
+                let m = self.regular_evict[e.slot_idx as usize];
+                if !(m.is_alive()
+                    && m.is_pending() == pending
+                    && m.submission_id() == !e.inv_sub_id)
+                {
                     continue;
                 }
                 if let Some(cutoff) = heap.cutoff {
                     assert!(e.is_worse_than(&cutoff), "{name} holds entry >= cutoff");
                 }
-                let lane = self.lane_ref(m.lane_id);
+                let loc = self.regular_loc[e.slot_idx as usize];
+                let lane = self.lane_ref(loc.lane_id);
                 let pos = lane
                     .txs
-                    .binary_search_by_key(&m.nonce, |t| t.nonce)
+                    .binary_search_by_key(&loc.nonce, |t| t.nonce)
                     .expect("valid heap entry resolves to a lane transaction");
                 assert_current_priority(name, e, &lane.txs[pos].transaction.transaction);
                 valid.insert(e.slot_idx);
             }
             let expected_live = if let Some(cutoff) = heap.cutoff {
-                self.regular_meta
+                self.regular_evict
                     .iter()
                     .enumerate()
                     .filter(|(idx, m)| {
-                        if !(m.alive && m.is_pending == pending) {
+                        if !(m.is_alive() && m.is_pending() == pending) {
                             return false;
                         }
                         let prio = if !m.fee.is_wide() {
                             m.fee.priority_u64_fast(self.base_fee)
                         } else {
-                            let lane = self.lane_ref(m.lane_id);
+                            let loc = self.regular_loc[*idx];
+                            let lane = self.lane_ref(loc.lane_id);
                             lane.txs
-                                .binary_search_by_key(&m.nonce, |t| t.nonce)
+                                .binary_search_by_key(&loc.nonce, |t| t.nonce)
                                 .ok()
                                 .and_then(|p| {
                                     m.fee.priority_u64_exact(
@@ -4191,7 +4864,7 @@ impl AA2dPool {
                                     )
                                 })
                         };
-                        EvictEntry::new(prio, m.submission_id, *idx as u32).is_worse_than(&cutoff)
+                        EvictEntry::new(prio, m.submission_id(), *idx as u32).is_worse_than(&cutoff)
                     })
                     .count()
             } else {
@@ -4208,7 +4881,7 @@ impl AA2dPool {
             let mut valid: HashSet<u32> = HashSet::default();
             for e in &self.expiring_heap.data {
                 let m = self.expiring_meta[e.slot_idx as usize];
-                if !(m.is_alive() && m.submission_id == !e.inv_sub_id) {
+                if !(m.is_alive() && m.submission_id() == !e.inv_sub_id) {
                     continue;
                 }
                 if let Some(cutoff) = self.expiring_heap.cutoff {
@@ -4240,7 +4913,7 @@ impl AA2dPool {
                                 self.base_fee,
                             )
                         };
-                        EvictEntry::new(prio, m.submission_id, *idx as u32).is_worse_than(&cutoff)
+                        EvictEntry::new(prio, m.submission_id(), *idx as u32).is_worse_than(&cutoff)
                     })
                     .count()
             } else {
@@ -4253,9 +4926,6 @@ impl AA2dPool {
             );
         }
 
-        // Every tracked nonce slot names a live lane or expiring slot of the transaction it was
-        // recorded for: entries are removed before their ids are freed and reused. The reverse
-        // direction is checked per lane and per expiring slot above.
         for (slot, entry) in &self.slot_to_nonce_entry {
             match *entry {
                 NonceSlotEntry::Lane(lane_id) => {
@@ -4278,7 +4948,7 @@ impl AA2dPool {
                     assert!(
                         self.expiring_meta
                             .get(exp_slot as usize)
-                            .is_some_and(|m| m.is_alive() && m.slot_indexed),
+                            .is_some_and(|m| m.is_alive() && m.slot_indexed()),
                         "nonce slot {slot} tracks dead or unindexed expiring slot {exp_slot}"
                     );
                     assert_eq!(
@@ -4317,24 +4987,13 @@ impl AA2dPool {
 }
 
 /// What a tracked `NonceManager` storage slot belongs to.
-///
-/// A slot is either the `nonces` entry of a regular 2D nonce lane or the `expiring_nonce_seen`
-/// entry of an expiring nonce transaction. The two mappings live at different storage roots, so a
-/// slot can never be both; insertion asserts this in debug builds.
-///
-/// Both variants hold reusable ids, so an entry is removed before its id is freed; see
-/// `AA2dPool::slot_to_nonce_entry`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NonceSlotEntry {
-    /// `nonces[account][nonce_key]`, identifying the lane id the slot tracks.
     Lane(u32),
-    /// `expiring_nonce_seen[hash]`, identifying the expiring slot id of the transaction it tracks.
     ExpiringNonce(u32),
 }
 
 /// Default maximum number of transactions per authority in the AA 2D pool.
-///
-/// This limit prevents a single account from monopolizing pool capacity.
 pub const DEFAULT_MAX_TXS_PER_AUTHORITY: usize = 64;
 
 /// Default maximum number of pending and queued transactions in one regular 2D nonce lane.
@@ -4349,17 +5008,9 @@ pub struct AA2dPoolConfig {
     pub pending_limit: SubPoolLimit,
     /// Maximum number of queued (non-executable) transactions
     pub queued_limit: SubPoolLimit,
-    /// Maximum number of transactions naming the same authority: as sender, key authorization
-    /// signer, separate fee payer or access key.
-    ///
-    /// Bounds how many pooled transactions one account can invalidate with a single state
-    /// change (DoS protection). At the limit, the on-chain nonce of a lane whose transactions
-    /// wait behind a gap is still added in place of the lane's highest nonce, if that frees a
-    /// slot for each authority at the limit, to allow gap filling.
+    /// Maximum number of transactions naming the same authority.
     pub max_txs_per_authority: usize,
     /// Admission limit for pending plus queued transactions per `(sender, nonce_key)` lane.
-    /// The current on-chain nonce is admitted even at capacity to allow gap filling.
-    /// Expiring nonce transactions are independent and do not use this limit.
     pub max_txs_per_lane: usize,
 }
 
@@ -4378,9 +5029,8 @@ impl Default for AA2dPoolConfig {
 /// A pooled transaction with its submission id, as sent to live iterators.
 #[derive(Debug, Clone)]
 struct AA2dStoredTransaction {
+    lane_id: u32,
     submission_id: u64,
-    hint_lane_id: u32,
-    freed_lane_epoch: u64,
     transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
 }
 
@@ -4393,23 +5043,16 @@ struct LiveRegularTx {
 }
 
 /// Overlay of the transactions an iterator received from the live feed, on top of its snapshot.
-///
-/// The snapshot is immutable, so a live transaction is kept here and supersedes the snapshot
-/// entry with the same id, if any, by marking it popped. The overlay is created by the first live
-/// transaction an iterator drains, which costs `O(lanes)` to build `seq_to_lane`, and from then on
-/// every pop checks `popped_snapshot`. Its tables only grow during the iterator's life and are
-/// bounded by the snapshot size plus the live transactions received.
 #[derive(Debug)]
 struct LiveOverrides {
-    /// Lane id of each snapshot lane by sequence id, built lazily only if a lane was freed since
-    /// the snapshot and a live transaction's `hint_lane_id` missed.
-    seq_to_lane: Option<HashMap<AASequenceId, u32>>,
-    /// Snapshot `(lane_id, tx_pos)` entries already popped or superseded by a live transaction.
-    popped_snapshot: HashSet<(u32, u32)>,
+    /// Snapshot lane ids learned incrementally from freed-lane records (or full scan on overflow).
+    seq_to_lane: FastMap<AASequenceId, u32>,
+    full_seq_index_built: bool,
+    /// Snapshot `pack_snap_pos(lane_id, tx_pos)` entries already popped or superseded by live txs.
+    popped_snapshot: FastSet<u64>,
     /// Live regular transactions, superseding snapshot entries with the same id.
-    by_id: HashMap<AA2dTransactionId, LiveRegularTx>,
-    /// Heap payload table for `BEST_TAG_LIVE_REGULAR`: `(id, submission_id, snap_lane_id)`
-    /// where `snap_lane_id` is `NONE_U32` if the sequence wasn't in the snapshot.
+    by_id: FastMap<AA2dTransactionId, LiveRegularTx>,
+    /// Heap payload table for `BEST_TAG_LIVE_REGULAR`: `(id, submission_id, snap_lane_id)`.
     live_regular_entries: Vec<(AA2dTransactionId, u64, u32)>,
     /// Heap payload table for `BEST_TAG_LIVE_EXPIRING`; `None` once yielded.
     live_expiring_txs: Vec<Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>>>,
@@ -4420,51 +5063,22 @@ struct LiveOverrides {
 }
 
 /// A snapshot of the sub-pool containing all executable transactions.
-///
-/// It shares the pool's lane and expiring page tables (see [`AA2dPool`]'s Snapshots section) and
-/// keeps one max-heap of candidates: each lane's next transaction and every expiring one. Popping
-/// a lane's transaction pushes, or replaces the top with, the lane's next nonce. Until a live
-/// transaction arrives, `next` reads only the heap and the snapshot. After that it switches for
-/// good to the [`LiveOverrides`] path.
 #[derive(Debug)]
 pub(crate) struct BestAA2dTransactions {
-    /// Max-heap of payable candidates: highest priority first, then oldest submission.
     heap: BestMaxHeap,
-    /// Snapshot of the regular lanes, shared copy-on-write with the pool.
     lane_pages: Option<Arc<Vec<Arc<LanePage>>>>,
-    /// Snapshot of the expiring nonce transactions, shared copy-on-write with the pool.
     expiring_pages: Option<Arc<Vec<Arc<ExpiringPage>>>>,
-    /// Snapshot regular candidates that can't pay `base_fee`, as `(lane_id, tx_pos,
-    /// submission_id)`. Their lanes are invalidated once the heap runs empty.
     unpayable_lanes: Vec<(u32, u32, u64)>,
-    /// Number of snapshot expiring transactions that can't pay `base_fee`.
     unpayable_expiring_count: usize,
-    /// Bitset of invalidated snapshot lane ids, allocated by the first invalidation.
     invalid_lanes: Vec<u64>,
-    /// Bitset of snapshot lane ids that have been touched by a live update; untouched lanes stay
-    /// on the fast `replace_top` path without touching `popped_snapshot` or `live.by_id`.
     live_touched_lanes: Vec<u64>,
-    /// Sequences of yielded transactions marked invalid whose snapshot lane id wasn't at hand,
-    /// such as live-only ones.
-    invalid_seqs: HashSet<AASequenceId>,
-    /// `(Arc::as_ptr(&tx) as usize, lane_id)` of the regular transaction yielded last, so
-    /// `mark_invalid` finds its lane in O(1) without dereferencing `tx.hash()` on every `next()`.
+    invalid_seqs: FastSet<AASequenceId>,
     last_yielded_regular: Option<(usize, u32)>,
-    /// Snapshot `(lane_id, tx_pos)` popped on the fast path while the live feed is open, drained
-    /// into `LiveOverrides::popped_snapshot` when a live regular transaction arrives.
-    popped_log: Vec<(u32, u32)>,
-    /// Overlay for live transactions, created by the first one.
+    popped_log: Vec<u64>,
     live_overrides: Option<Box<LiveOverrides>>,
-    /// Live feed of new pending transactions arriving after this iterator was created; `None`
-    /// after [`BestTransactions::no_updates`].
     live_receiver: Option<LiveReceiver>,
-    /// `AA2dPool::freed_lane_epoch` when this snapshot was created.
-    snap_freed_lane_epoch: u64,
-    /// Priority of the most recently yielded transaction, used to maintain ordering invariant.
     last_priority: Option<Priority<u64>>,
-    /// Upper bound for `size_hint()`.
     remaining_hint: usize,
-    /// Base fee used to filter and prioritize this block-building snapshot.
     base_fee: u64,
 }
 
@@ -4476,6 +5090,13 @@ impl BestAA2dTransactions {
             [idx & LANE_PAGE_MASK]
             .as_deref()
             .expect("snapshot lane_id must exist")
+    }
+
+    #[inline(always)]
+    fn get_lane_opt(&self, lane_id: u32) -> Option<&LaneTxs> {
+        let idx = lane_id as usize;
+        self.lane_pages.as_ref()?.get(idx >> LANE_PAGE_SHIFT)?.lanes[idx & LANE_PAGE_MASK]
+            .as_deref()
     }
 
     #[inline(always)]
@@ -4526,13 +5147,13 @@ impl BestAA2dTransactions {
         self.live_touched_lanes[word] |= 1u64 << (lane_id & 63);
     }
 
-    /// Returns the live overlay, allocating it without scanning snapshot lanes.
     fn ensure_live_overrides(&mut self) -> &mut LiveOverrides {
         if self.live_overrides.is_none() {
             self.live_overrides = Some(Box::new(LiveOverrides {
-                seq_to_lane: None,
-                popped_snapshot: HashSet::default(),
-                by_id: HashMap::default(),
+                seq_to_lane: FastMap::default(),
+                full_seq_index_built: false,
+                popped_snapshot: FastSet::default(),
+                by_id: FastMap::default(),
                 live_regular_entries: Vec::new(),
                 live_expiring_txs: Vec::new(),
                 unpayable_live: Vec::new(),
@@ -4542,7 +5163,6 @@ impl BestAA2dTransactions {
         self.live_overrides.as_deref_mut().unwrap()
     }
 
-    /// Flushes any fast-path popped snapshot entries into `LiveOverrides::popped_snapshot`.
     #[inline]
     fn flush_popped_log(&mut self) {
         if !self.popped_log.is_empty()
@@ -4552,55 +5172,77 @@ impl BestAA2dTransactions {
         }
     }
 
-    /// Resolves `seq_id` to its snapshot lane id in O(1) using `hint_lane_id` and
-    /// `freed_lane_epoch`, falling back to a lazy full `seq_to_lane` scan only if a lane was
-    /// freed since snapshot creation and the hint missed.
-    fn resolve_snapshot_lane(
+    fn build_full_seq_to_lane(&mut self) {
+        let Some(pages) = self.lane_pages.as_ref() else {
+            self.live_overrides
+                .as_deref_mut()
+                .unwrap()
+                .full_seq_index_built = true;
+            return;
+        };
+        let live = self.live_overrides.as_deref_mut().unwrap();
+        if live.full_seq_index_built {
+            return;
+        }
+        live.seq_to_lane.clear();
+        for (p_idx, page) in pages.iter().enumerate() {
+            let base = p_idx << LANE_PAGE_SHIFT;
+            for (slot, lane_opt) in page.lanes.iter().enumerate() {
+                if let Some(lane) = lane_opt {
+                    live.seq_to_lane.insert(lane.seq_id, (base + slot) as u32);
+                }
+            }
+        }
+        live.full_seq_index_built = true;
+    }
+
+    /// Resolves `seq_id` to its snapshot lane id in O(1) using `hint_lane_id` and incremental
+    /// freed-lane tracking from `LiveBroadcast` (avoiding full-table scans on lane frees).
+    fn resolve_snapshot_lane_id(
         &mut self,
         seq_id: &AASequenceId,
         hint_lane_id: u32,
-        tx_epoch: u64,
     ) -> Option<u32> {
-        let Some(pages) = &self.lane_pages else {
-            return None;
-        };
-        if hint_lane_id != NONE_U32 {
-            let idx = hint_lane_id as usize;
-            let page_idx = idx >> LANE_PAGE_SHIFT;
-            if let Some(page) = pages.get(page_idx)
-                && let Some(lane) = &page.lanes[idx & LANE_PAGE_MASK]
-                && &lane.seq_id == seq_id
-            {
-                return Some(hint_lane_id);
-            }
+        if hint_lane_id != NONE_U32
+            && self
+                .get_lane_opt(hint_lane_id)
+                .is_some_and(|l| l.seq_id == *seq_id)
+        {
+            return Some(hint_lane_id);
         }
-        // If no lane was freed between snapshot creation and this broadcast, any sequence present
-        // in the snapshot still owns its original lane id, so a hint miss proves absence.
-        if tx_epoch == self.snap_freed_lane_epoch {
-            return None;
-        }
-        let live = self.live_overrides.as_deref_mut().unwrap();
-        let map = live.seq_to_lane.get_or_insert_with(|| {
-            let mut m = HashMap::default();
-            for (p_idx, page) in pages.iter().enumerate() {
-                let base = p_idx << LANE_PAGE_SHIFT;
-                for (slot, lane_opt) in page.lanes.iter().enumerate() {
-                    if let Some(lane) = lane_opt {
-                        m.insert(lane.seq_id, (base + slot) as u32);
-                    }
+
+        let need_full_build = if !self.live_overrides.as_deref().unwrap().full_seq_index_built
+            && let Some(rx) = &mut self.live_receiver
+            && rx.has_unsynced_frees()
+        {
+            let pages = self.lane_pages.as_ref();
+            let live = self.live_overrides.as_deref_mut().unwrap();
+            rx.sync_freed_lanes(|freed_seq, freed_lid| {
+                let idx = freed_lid as usize;
+                let matches_snapshot = pages
+                    .and_then(|ps| ps.get(idx >> LANE_PAGE_SHIFT))
+                    .and_then(|p| p.lanes[idx & LANE_PAGE_MASK].as_deref())
+                    .is_some_and(|l| l.seq_id == freed_seq);
+                if matches_snapshot {
+                    live.seq_to_lane.entry(freed_seq).or_insert(freed_lid);
                 }
-            }
-            m
-        });
-        map.get(seq_id).copied()
+            })
+        } else {
+            false
+        };
+
+        if need_full_build {
+            self.build_full_seq_to_lane();
+        }
+
+        self.live_overrides
+            .as_deref()
+            .unwrap()
+            .seq_to_lane
+            .get(seq_id)
+            .copied()
     }
 
-    /// Drains up to `MAX_NEW_TRANSACTIONS_PER_BATCH` new pending transactions from the live feed
-    /// and inserts them, creating the live overlay if needed.
-    ///
-    /// A transaction with priority above the last yielded one is stashed: kept in `by_id` for nonce
-    /// chain lookups but not pushed, so yields never go up in priority. A live transaction whose
-    /// lane predecessor is still unpopped waits until that one unlocks it.
     fn add_new_transactions(&mut self) {
         let Some(rx) = &mut self.live_receiver else {
             return;
@@ -4624,7 +5266,6 @@ impl BestAA2dTransactions {
             let priority = fee.priority_exact(&stored.transaction.transaction, self.base_fee);
             let process = !matches!(&self.last_priority, Some(last) if &priority > last);
 
-            // Expiring nonce transactions have no lane, so a processable one is a candidate at once.
             if stored.transaction.transaction.is_expiring_nonce() {
                 if process && let Priority::Value(p) = priority {
                     let live = self.live_overrides.as_deref_mut().unwrap();
@@ -4642,15 +5283,8 @@ impl BestAA2dTransactions {
                 flushed_log = true;
             }
 
-            // A live update may replace a transaction that was already in the snapshot. Marking
-            // the snapshot entry popped and overwriting `by_id` means the same id can never be
-            // yielded twice.
             let id = stored.transaction.transaction.lane_transaction_id();
-            let snap_lane_id = self.resolve_snapshot_lane(
-                &id.seq_id,
-                stored.hint_lane_id,
-                stored.freed_lane_epoch,
-            );
+            let snap_lane_id = self.resolve_snapshot_lane_id(&id.seq_id, stored.lane_id);
             if let Some(lid) = snap_lane_id {
                 self.set_lane_live_touched(lid);
             }
@@ -4667,7 +5301,7 @@ impl BestAA2dTransactions {
                     lane.txs
                         .binary_search_by_key(&id.nonce, |t| t.nonce)
                         .ok()
-                        .map(|p| (lane_id, p as u32))
+                        .map(|p| pack_snap_pos(lane_id, p as u32))
                 });
                 let in_snap_unpopped = if let Some(sp) = snap_pos {
                     live.popped_snapshot.insert(sp)
@@ -4697,7 +5331,11 @@ impl BestAA2dTransactions {
                         lane.txs
                             .binary_search_by_key(&prev_id.nonce, |t| t.nonce)
                             .ok()
-                            .is_some_and(|p| !live.popped_snapshot.contains(&(lane_id, p as u32)))
+                            .is_some_and(|p| {
+                                !live
+                                    .popped_snapshot
+                                    .contains(&pack_snap_pos(lane_id, p as u32))
+                            })
                     } else {
                         false
                     }
@@ -4709,7 +5347,6 @@ impl BestAA2dTransactions {
                 self.remaining_hint += 1;
             }
 
-            // Only push as a candidate if no ancestor is still waiting to be yielded.
             if process && !has_ancestor {
                 let live = self.live_overrides.as_deref_mut().unwrap();
                 match priority {
@@ -4735,10 +5372,7 @@ impl BestAA2dTransactions {
         }
     }
 
-    /// Called when the heap runs empty: drops the candidates that couldn't pay `base_fee` and
-    /// invalidates their lanes, so nothing after them is yielded.
     fn drain_unpayable_on_empty(&mut self) {
-        self.flush_popped_log();
         if self.unpayable_expiring_count > 0 {
             self.remaining_hint = self
                 .remaining_hint
@@ -4750,7 +5384,7 @@ impl BestAA2dTransactions {
             let already_superseded = self
                 .live_overrides
                 .as_deref_mut()
-                .is_some_and(|live| !live.popped_snapshot.insert((lane_id, tx_pos)));
+                .is_some_and(|live| !live.popped_snapshot.insert(pack_snap_pos(lane_id, tx_pos)));
             if already_superseded {
                 continue;
             }
@@ -4775,8 +5409,6 @@ impl BestAA2dTransactions {
         }
     }
 
-    /// Advance transaction that just got unlocked, if any: pushes `next_id`, preferring a live
-    /// transaction over the snapshot one.
     fn unlock_next_with_live(
         &mut self,
         next_id: AA2dTransactionId,
@@ -4831,7 +5463,7 @@ impl BestAA2dTransactions {
                 .as_deref()
                 .unwrap()
                 .popped_snapshot
-                .contains(&(lane_id, next_pos))
+                .contains(&pack_snap_pos(lane_id, next_pos))
             {
                 return;
             }
@@ -4864,11 +5496,9 @@ impl BestAA2dTransactions {
                 BEST_TAG_SNAPSHOT_REGULAR => {
                     let lane_id = e.lane_id();
                     let tx_pos = e.tx_pos();
-                    if self
-                        .live_overrides
-                        .as_deref()
-                        .is_some_and(|l| l.popped_snapshot.contains(&(lane_id, tx_pos)))
-                    {
+                    if self.live_overrides.as_deref().is_some_and(|l| {
+                        l.popped_snapshot.contains(&pack_snap_pos(lane_id, tx_pos))
+                    }) {
                         continue;
                     }
                     let lane = self.get_lane(lane_id);
@@ -4923,7 +5553,7 @@ impl Iterator for BestAA2dTransactions {
                             self.heap.pop();
                             self.remaining_hint = self.remaining_hint.saturating_sub(1);
                             if self.live_receiver.is_some() {
-                                self.popped_log.push((lane_id, tx_pos));
+                                self.popped_log.push(pack_snap_pos(lane_id, tx_pos));
                             }
                             continue;
                         }
@@ -4935,7 +5565,7 @@ impl Iterator for BestAA2dTransactions {
                             self.heap.pop();
                             self.remaining_hint = self.remaining_hint.saturating_sub(1);
                             if self.live_receiver.is_some() {
-                                self.popped_log.push((lane_id, tx_pos));
+                                self.popped_log.push(pack_snap_pos(lane_id, tx_pos));
                             }
                             continue;
                         }
@@ -4981,7 +5611,7 @@ impl Iterator for BestAA2dTransactions {
 
                         self.remaining_hint = self.remaining_hint.saturating_sub(1);
                         if self.live_receiver.is_some() {
-                            self.popped_log.push((lane_id, tx_pos));
+                            self.popped_log.push(pack_snap_pos(lane_id, tx_pos));
                             self.last_priority = Some(Priority::Value(top.priority));
                         }
                         self.last_yielded_regular = Some((Arc::as_ptr(&tx_arc) as usize, lane_id));
@@ -4995,7 +5625,7 @@ impl Iterator for BestAA2dTransactions {
                         .as_deref_mut()
                         .unwrap()
                         .popped_snapshot
-                        .insert((lane_id, tx_pos));
+                        .insert(pack_snap_pos(lane_id, tx_pos));
                     if !newly_popped {
                         continue;
                     }
@@ -5105,8 +5735,6 @@ impl Iterator for BestAA2dTransactions {
 
 impl BestTransactions for BestAA2dTransactions {
     fn mark_invalid(&mut self, transaction: &Self::Item, _kind: InvalidPoolTransactionError) {
-        // Skip invalidation for expiring nonce transactions - they are independent
-        // and should not block other expiring nonce txs from the same sender
         if transaction.transaction.is_expiring_nonce() {
             return;
         }
@@ -5123,8 +5751,7 @@ impl BestTransactions for BestAA2dTransactions {
         let seq_id = transaction.transaction.lane_transaction_id().seq_id;
         self.invalid_seqs.insert(seq_id);
         if let Some(live) = self.live_overrides.as_deref()
-            && let Some(map) = &live.seq_to_lane
-            && let Some(&lid) = map.get(&seq_id)
+            && let Some(&lid) = live.seq_to_lane.get(&seq_id)
         {
             self.set_invalid_lane(lid);
         }
@@ -5140,8 +5767,6 @@ impl BestTransactions for BestAA2dTransactions {
 }
 
 /// Key for identifying a unique sender sequence in 2D nonce system.
-///
-/// This combines the sender address with its nonce key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub struct AASequenceId {
     /// The sender address.
@@ -5158,8 +5783,6 @@ impl AASequenceId {
 }
 
 /// Unique identifier for an AA transaction.
-///
-/// Identified by its sender, nonce key and nonce for that nonce key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub struct AA2dTransactionId {
     /// Uniquely identifies the accounts nonce key sequence
@@ -8911,7 +9534,7 @@ mod tests {
         assert_eq!(hashes_of(&added.discarded), hashes[2..]);
         assert_eq!(pool.pending_and_queued_txn_count(), (4, 0));
         for authority in [sender, access_key.address(), fee_payer.address()] {
-            assert_eq!(pool.txs_by_authority.get(&authority), 3);
+            assert_eq!(pool.authority_count(&authority), 3);
         }
 
         // Once nonce 0 is mined the lane is executable from nonce 1, so a replay of nonce 0 that
@@ -8972,7 +9595,7 @@ mod tests {
 
         assert_eq!(pool.remove_transactions([&first_hash].into_iter()).len(), 1);
         add_expiring(&mut pool, sponsored()).unwrap();
-        assert_eq!(pool.txs_by_authority.get(&fee_payer.address()), 2);
+        assert_eq!(pool.authority_count(&fee_payer.address()), 2);
         pool.assert_invariants();
     }
 
@@ -9029,11 +9652,11 @@ mod tests {
             "unexpected error: {:?}",
             err.kind
         );
-        assert_eq!(pool.txs_by_authority.get(&sender), 1);
-        assert_eq!(pool.txs_by_authority.get(&fee_payer.address()), 2);
+        assert_eq!(pool.authority_count(&sender), 1);
+        assert_eq!(pool.authority_count(&fee_payer.address()), 2);
 
         add_expiring(&mut pool, build(2_000_000_000).build()).unwrap();
-        assert_eq!(pool.txs_by_authority.get(&sender), 1);
+        assert_eq!(pool.authority_count(&sender), 1);
         pool.assert_invariants();
     }
 
