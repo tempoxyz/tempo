@@ -153,7 +153,7 @@ fn call(diff: &Diff, frame: &Frame, alone: bool) -> Option<DexCall> {
 pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
     let caller = call.caller;
     let mut wrong = Vec::new();
-    match call.called {
+    let swap = match call.called {
         Called::Place {
             token,
             amount,
@@ -165,133 +165,128 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
             // Placing on a pair that does not exist yet creates it first.
             let placed = match call.events.as_slice() {
                 [Event::OrderPlaced(e)] | [Event::PairCreated(_), Event::OrderPlaced(e)] => e,
-                events => return broken(format!("emitted {events:?}")),
+                events => return Some(Verdict::Broken(format!("emitted {events:?}"))),
             };
-            let named = (
-                placed.maker,
-                placed.token,
-                placed.amount,
-                placed.isBid,
-                placed.tick,
-                placed.isFlipOrder,
-                placed.flipTick,
-            );
+            let order_id = placed.orderId;
             let asked = (
                 caller,
-                token,
                 amount,
                 is_bid,
                 tick,
                 flip_tick.is_some(),
                 flip_tick.unwrap_or(0),
             );
-            if named != asked || id.is_some_and(|id| id != placed.orderId) {
+            if (
+                placed.maker,
+                placed.amount,
+                placed.isBid,
+                placed.tick,
+                placed.isFlipOrder,
+                placed.flipTick,
+            ) != asked
+                || placed.token != token
+                || id.is_some_and(|id| id != order_id)
+            {
                 wrong.push(format!("returned {id:?}, emitted {placed:?}"));
             }
-            let order_id = placed.orderId;
-            match f.orders.get(&order_id) {
-                Some(change) => match (change.before, change.after) {
-                    (None, Some(order)) => {
-                        let stored = (
-                            order.maker,
-                            order.amount,
-                            order.remaining,
-                            order.is_bid,
-                            order.tick,
-                            order.is_flip,
-                            order.flip_tick,
-                        );
-                        let expected = (
-                            caller,
-                            amount,
-                            amount,
-                            is_bid,
-                            tick,
-                            flip_tick.is_some(),
-                            flip_tick.unwrap_or(0),
-                        );
-                        if stored != expected
-                            || f.books
-                                .get(&order.book_key)
-                                .is_some_and(|b| b.base != token)
-                        {
-                            wrong.push(format!("stored order {order_id} as {order:?}"));
-                        }
-                        if let Some((escrowed, owed)) = f.escrow(&order) {
-                            let paid = paid(f, call, escrowed);
-                            if paid.is_some_and(|paid| paid != U512::from(owed)) {
-                                wrong.push(format!(
-                                    "escrowed {paid:?} of {escrowed} for order {order_id}, which escrows {owed}"
-                                ));
-                            }
-                        }
+            match f.orders.get(&order_id).map(|c| (c.before, c.after)) {
+                Some((None, Some(order))) => {
+                    if (
+                        order.maker,
+                        order.amount,
+                        order.is_bid,
+                        order.tick,
+                        order.is_flip,
+                        order.flip_tick,
+                    ) != asked
+                        || order.remaining != amount
+                        || f.books
+                            .get(&order.book_key)
+                            .is_some_and(|b| b.base != token)
+                    {
+                        wrong.push(format!("stored order {order_id} as {order:?}"));
                     }
-                    change => wrong.push(format!("placed order {order_id} over {change:?}")),
-                },
+                    if let Some((escrowed, owed)) = f.escrow(&order)
+                        && let Some(paid) = paid(f, call, escrowed)
+                        && paid != U512::from(owed)
+                    {
+                        wrong.push(format!(
+                            "escrowed {paid} of {escrowed} for order {order_id}, which escrows {owed}"
+                        ));
+                    }
+                }
                 None if f.missing.contains(&order_id) => {}
                 None => wrong.push(format!("placed order {order_id} without writing it")),
+                Some(change) => wrong.push(format!("placed order {order_id} over {change:?}")),
             }
+            None
         }
         Called::Cancel { id, stale } => {
             if !matches!(call.events.as_slice(), [Event::OrderCancelled(e)] if e.orderId == id) {
                 wrong.push(format!("emitted {:?}", call.events));
             }
-            match f.orders.get(&id) {
-                Some(change) => match (change.before, change.after) {
-                    (Some(order), None) => {
-                        if !stale && order.maker != caller {
-                            wrong.push(format!("cancelled order {id} of {}", order.maker));
-                        }
-                        if let Some((token, owed)) = f.escrow(&order).filter(|_| call.alone) {
-                            let refunded = f.internal.get(&(order.maker, token)).map_or(
-                                U512::ZERO,
-                                |balance| {
-                                    U512::from(balance.after)
-                                        .saturating_sub(U512::from(balance.before))
-                                },
-                            );
-                            if refunded != U512::from(owed) {
-                                wrong.push(format!(
-                                    "refunded {refunded} of {token} for order {id}, which escrowed {owed}"
-                                ));
-                            }
+            match f.orders.get(&id).map(|c| (c.before, c.after)) {
+                Some((Some(order), None)) => {
+                    if !stale && order.maker != caller {
+                        wrong.push(format!("cancelled order {id} of {}", order.maker));
+                    }
+                    if let Some((token, owed)) = f.escrow(&order).filter(|_| call.alone) {
+                        let refunded = f
+                            .internal
+                            .get(&(order.maker, token))
+                            .map_or(0, |b| b.after.saturating_sub(b.before));
+                        if U256::from(refunded) != owed {
+                            wrong.push(format!(
+                                "refunded {refunded} of {token} for order {id}, which escrowed {owed}"
+                            ));
                         }
                     }
-                    change => wrong.push(format!("cancelled order {id} as {change:?}")),
-                },
+                }
                 None if f.missing.contains(&id) => {}
                 None => wrong.push(format!("cancelled order {id} without writing it")),
+                Some(change) => wrong.push(format!("cancelled order {id} as {change:?}")),
             }
+            None
         }
-        Called::SwapIn(ref c, out) => {
-            if let Some(out) = out {
-                if out < c.minAmountOut {
-                    wrong.push(format!(
-                        "paid out {out} below its minimum {}",
-                        c.minAmountOut
-                    ));
-                }
-                swapped(f, call, c.tokenIn, c.amountIn, c.tokenOut, out, &mut wrong);
+        Called::SwapIn(ref c, out) => out.map(|out| {
+            if out < c.minAmountOut {
+                wrong.push(format!(
+                    "paid out {out} below its minimum {}",
+                    c.minAmountOut
+                ));
             }
+            (c.tokenIn, c.amountIn, c.tokenOut, out)
+        }),
+        Called::SwapOut(ref c, amount_in) => amount_in.map(|amount_in| {
+            if amount_in > c.maxAmountIn {
+                wrong.push(format!(
+                    "took {amount_in} above its maximum {}",
+                    c.maxAmountIn
+                ));
+            }
+            (c.tokenIn, amount_in, c.tokenOut, c.amountOut)
+        }),
+    };
+    if let Some((token_in, amount_in, token_out, amount_out)) = swap {
+        if !tip20::pays(
+            &call.logs,
+            STABLECOIN_DEX_ADDRESS,
+            caller,
+            token_out,
+            U256::from(amount_out),
+        ) {
+            wrong.push(format!("did not pay {amount_out} of {token_out}"));
         }
-        Called::SwapOut(ref c, amount_in) => {
-            if let Some(amount_in) = amount_in {
-                if amount_in > c.maxAmountIn {
-                    wrong.push(format!(
-                        "took {amount_in} above its maximum {}",
-                        c.maxAmountIn
-                    ));
-                }
-                swapped(
-                    f,
-                    call,
-                    c.tokenIn,
-                    amount_in,
-                    c.tokenOut,
-                    c.amountOut,
-                    &mut wrong,
-                );
-            }
+        // A fill of the caller's own order credits its internal balance, so its debit is not the
+        // swap's input.
+        if !call.events.iter().any(|event| match event {
+            Event::OrderFilled(e) => e.maker == caller,
+            Event::OrderFlipped(e) => e.maker == caller,
+            _ => false,
+        }) && let Some(paid) = paid(f, call, token_in)
+            && paid != U512::from(amount_in)
+        {
+            wrong.push(format!("took {paid} of {token_in}, not {amount_in}"));
         }
     }
     Some(if wrong.is_empty() {
@@ -299,43 +294,6 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
     } else {
         Verdict::Broken(wrong.join("; "))
     })
-}
-
-/// Judges that a swap took exactly `amount_in` of `token_in` from its caller and paid it exactly
-/// `amount_out` of `token_out`. What it took from the caller's internal balance is judged only
-/// when no order of the caller filled, which credits it.
-fn swapped(
-    f: &Flows,
-    call: &DexCall,
-    token_in: Address,
-    amount_in: u128,
-    token_out: Address,
-    amount_out: u128,
-    wrong: &mut Vec<String>,
-) {
-    let amount = U256::from(amount_out);
-    if !tip20::pays(
-        &call.logs,
-        STABLECOIN_DEX_ADDRESS,
-        call.caller,
-        token_out,
-        amount,
-    ) {
-        wrong.push(format!("did not pay {amount_out} of {token_out}"));
-    }
-    let filled = call.events.iter().any(|event| match event {
-        Event::OrderFilled(e) => e.maker == call.caller,
-        Event::OrderFlipped(e) => e.maker == call.caller,
-        _ => false,
-    });
-    if filled {
-        return;
-    }
-    if let Some(paid) = paid(f, call, token_in)
-        && paid != U512::from(amount_in)
-    {
-        wrong.push(format!("took {paid} of {token_in}, not {amount_in}"));
-    }
 }
 
 /// What `call`'s caller paid the DEX in `token`: its transfers to it plus what its internal
@@ -355,12 +313,6 @@ fn paid(f: &Flows, call: &DexCall, token: Address) -> Option<U512> {
     let debited = f
         .internal
         .get(&(call.caller, token))
-        .map_or(U512::ZERO, |balance| {
-            U512::from(balance.before).saturating_sub(U512::from(balance.after))
-        });
-    Some(transferred + debited)
-}
-
-fn broken(why: String) -> Option<Verdict> {
-    Some(Verdict::Broken(why))
+        .map_or(0, |b| b.before.saturating_sub(b.after));
+    Some(transferred + U512::from(debited))
 }

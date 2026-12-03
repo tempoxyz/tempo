@@ -283,7 +283,7 @@ impl Flows {
             unread,
             missing,
             books,
-            calls: calls::read(diff).filter(|_| diff.ran.tx().is_some()),
+            calls: diff.ran.tx().and_then(|_| calls::read(diff)),
         }
     }
 
