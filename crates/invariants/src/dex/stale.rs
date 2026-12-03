@@ -220,7 +220,8 @@ impl Probe for Stale {
                 dex,
                 &IStablecoinDEX::cancelStaleOrderCall { orderId: order },
             );
-            let read = batch.push(None, dex, &IStablecoinDEX::getOrderCall { orderId: order });
+            // The balance after, read before the read back, whose miss on slots a deleted order never wrote
+            // would leave it unanswered.
             let after = batch.push(
                 None,
                 dex,
@@ -229,6 +230,7 @@ impl Probe for Stale {
                     token: escrow.token,
                 },
             );
+            let read = batch.push(None, dex, &IStablecoinDEX::getOrderCall { orderId: order });
             let ran = batch.simulate(views)?;
             cancels.push(StaleCancel {
                 maker,
@@ -259,18 +261,19 @@ fn denied<C: SolCall<Return = bool>>(outcome: Option<&Outcome>) -> bool {
 }
 
 /// Whether cancelling `c` as stale returned, deleted it and refunded its escrow to its maker's
-/// internal balance, `None` when nothing answered the cancel or, once it returned, the read back or a
-/// balance read.
+/// internal balance, `None` when nothing answered the cancel or, once it returned, a balance read.
 fn cancelled(c: &StaleCancel) -> Option<Verdict> {
     let outcome = c.outcome.as_ref()?;
     if !outcome.succeeded() {
         return Some(Verdict::Broken(format!("cancel ended with {outcome:?}")));
     }
-    let read = c.read.as_ref()?;
-    if !matches!(
-        read.revert::<IStablecoinDEX::IStablecoinDEXErrors>(),
-        Some(IStablecoinDEX::IStablecoinDEXErrors::OrderDoesNotExist(_))
-    ) {
+    // An unanswered read back leaves only the refund to judge.
+    if let Some(read) = &c.read
+        && !matches!(
+            read.revert::<IStablecoinDEX::IStablecoinDEXErrors>(),
+            Some(IStablecoinDEX::IStablecoinDEXErrors::OrderDoesNotExist(_))
+        )
+    {
         return Some(Verdict::Broken(format!(
             "cancelled but reading the order back {read}"
         )));
