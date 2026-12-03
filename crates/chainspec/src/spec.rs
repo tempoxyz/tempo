@@ -168,7 +168,7 @@ pub struct TempoChainSpec {
     pub network_identity: Option<NetworkIdentity>,
     /// Default RPC URL for following this chain.
     pub default_follow_url: Option<&'static str>,
-    /// Zone verifier PCRs from the genesis config, replacing the compiled-in ones.
+    /// Zone verifier PCRs from a custom chain's genesis config, replacing the compiled-in ones.
     pub zone_verifier_pcrs: Option<Arc<PcrPolicy>>,
 }
 
