@@ -34,4 +34,9 @@ thiserror.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+commonware-consensus = { workspace = true, features = ["mocks"] }
+commonware-cryptography = { workspace = true, features = ["mocks", "std"] }
+commonware-macros.workspace = true
+commonware-p2p = { workspace = true, features = ["mocks"] }
+futures.workspace = true
 rand.workspace = true
