@@ -66,10 +66,18 @@ pub struct FillCommand {
     env: EnvironmentArgs<TempoChainSpecParser>,
     #[command(flatten)]
     options: FillOptions,
+    #[cfg(feature = "custom-pcrs")]
+    #[command(flatten)]
+    custom_pcrs: crate::cli::CustomPcrsArgs,
 }
 
 impl FillCommand {
     async fn execute(self, runtime: Runtime) -> eyre::Result<()> {
+        #[cfg(feature = "custom-pcrs")]
+        self.custom_pcrs
+            .install(reth_ethereum::chainspec::EthChainSpec::chain_id(
+                &*self.env.chain,
+            ))?;
         let store = self.options.store().await?;
         let Environment {
             provider_factory, ..
@@ -108,10 +116,18 @@ pub struct ReplayCommand {
     /// Exit unsuccessfully on unexplained shadow findings or inconclusive comparisons.
     #[arg(long, requires = "shadow")]
     fail_on_findings: bool,
+    #[cfg(feature = "custom-pcrs")]
+    #[command(flatten)]
+    custom_pcrs: crate::cli::CustomPcrsArgs,
 }
 
 impl ReplayCommand {
     async fn execute(self) -> eyre::Result<()> {
+        #[cfg(feature = "custom-pcrs")]
+        self.custom_pcrs
+            .install(reth_ethereum::chainspec::EthChainSpec::chain_id(
+                &*self.chain,
+            ))?;
         let (store, catalog) = self.options.open().await?;
         let request = self.options.request();
         let (config, consensus) = components(self.chain);
@@ -229,6 +245,43 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             ErrorKind::ArgumentConflict
+        );
+    }
+
+    #[cfg(feature = "custom-pcrs")]
+    #[test]
+    fn corpus_commands_accept_custom_pcrs() {
+        let pcrs = ["11".repeat(48), "22".repeat(48), "33".repeat(48)].join(",");
+        let flag = ["--zone-verifier.custom-pcrs", pcrs.as_str()];
+        let replay = ReplayCommand::try_parse_from(
+            [&["replay", "--corpus", "s3://corpus"], flag.as_slice()].concat(),
+        )
+        .unwrap();
+        let expected = Some(pcrs.parse().unwrap());
+        assert_eq!(replay.custom_pcrs.custom_pcrs, expected);
+        let fill = FillCommand::try_parse_from(
+            [&["fill", "--corpus", "s3://corpus"], flag.as_slice()].concat(),
+        )
+        .unwrap();
+        assert_eq!(fill.custom_pcrs.custom_pcrs, expected);
+
+        // Validation runs before the policy is installed, so this leaves the process-wide
+        // policy unset.
+        assert_eq!(
+            replay
+                .custom_pcrs
+                .install(reth_ethereum::chainspec::EthChainSpec::chain_id(
+                    &*tempo_chainspec::spec::PRESTO
+                ))
+                .unwrap_err()
+                .downcast_ref::<tempo_precompiles::zone_verifier::PolicyError>(),
+            Some(
+                &tempo_precompiles::zone_verifier::PolicyError::CustomPolicyNotAllowed(
+                    reth_ethereum::chainspec::EthChainSpec::chain_id(
+                        &*tempo_chainspec::spec::PRESTO
+                    )
+                )
+            )
         );
     }
 }
