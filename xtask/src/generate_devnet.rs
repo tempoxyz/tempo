@@ -117,6 +117,7 @@ impl GenerateDevnet {
 
                     consensus_on_disk_signing_key: signing_key_to_hex(&validator.signing_key),
                     consensus_on_disk_signing_share: validator.signing_share.to_string(),
+                    consensus_on_disk_pq_signing_key: validator.pq_signing_key.to_hex(),
 
                     consensus_p2p_port,
                     consensus_metrics_port,
@@ -160,6 +161,7 @@ pub(crate) struct ConfigOutput {
     devmode: bool,
     consensus_on_disk_signing_key: String,
     consensus_on_disk_signing_share: String,
+    consensus_on_disk_pq_signing_key: String,
     consensus_p2p_port: u16,
     consensus_metrics_port: u16,
     node_image_tag: String,

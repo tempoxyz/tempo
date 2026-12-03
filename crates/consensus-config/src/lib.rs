@@ -338,13 +338,14 @@ impl PqSigningKey {
         Ok(Self { inner })
     }
 
+    /// Returns the hex-encoded seed, as [`Self::write_to_file`] writes it.
+    pub fn to_hex(&self) -> String {
+        const_hex::encode_prefixed(self.inner.encode().as_ref())
+    }
+
     /// Writes the hex-encoded seed to `path`.
     pub fn write_to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), PqSigningKeyError> {
-        std::fs::write(
-            path,
-            const_hex::encode_prefixed(self.inner.encode().as_ref()),
-        )
-        .map_err(PqSigningKeyErrorKind::Write)?;
+        std::fs::write(path, self.to_hex()).map_err(PqSigningKeyErrorKind::Write)?;
         Ok(())
     }
 }
