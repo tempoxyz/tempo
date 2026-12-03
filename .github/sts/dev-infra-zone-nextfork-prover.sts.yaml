@@ -1,0 +1,8 @@
+# Allow dev-infra's zone-nextfork prover pin workflow on main to dispatch a
+# Zones Docker Build on main when tempo-devnet-nextfork's genesis changes, so
+# zone-nextfork's prover is rebuilt for it.
+subject: repo:tempoxyz@211589300/dev-infra@1101335305:ref:refs/heads/main
+claim_pattern:
+  job_workflow_ref: tempoxyz/dev-infra/\.github/workflows/zone-nextfork-prover\.yml@refs/heads/main
+permissions:
+  actions: write
