@@ -61,6 +61,7 @@ const MAX_DEGREE: usize = 1 << FN_DSA_LOGN_1024;
 
 mod sealed {
     /// Binds a [super::Variant] to the fn-dsa types that implement its degree.
+    #[allow(unnameable_types, reason = "sealed trait")]
     pub trait Sealed {
         /// Base-2 logarithm of the ring degree.
         const LOGN: u32;

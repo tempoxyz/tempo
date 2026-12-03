@@ -17,6 +17,7 @@ use commonware_cryptography::{
     ed25519::PublicKey,
 };
 use commonware_utils::{NZU32, ordered};
+use tempo_pq::scheme::FalconKeys;
 
 const MAX_VALIDATORS: NonZeroU32 = NZU32!(u16::MAX as u32);
 
@@ -45,6 +46,15 @@ pub struct OnchainDkgOutcome {
     /// Whether the next DKG ceremony should be a full ceremony (new polynomial)
     /// instead of a reshare. Set when `nextFullDkgCeremony == epoch`.
     pub is_next_full_dkg: bool,
+
+    /// The Falcon-512 keys of the epoch's signers ([`Self::players`]) that registered one, as
+    /// ValidatorConfigV2 holds them in the pre-state of the boundary block.
+    ///
+    /// Fixing the keys here, once per epoch, gives every node the same keys for the epoch from
+    /// the boundary header alone. A signer without a key cannot sign the post-quantum half of
+    /// a vote. Encoded after the other fields, and only when not empty, so outcomes without
+    /// keys keep their earlier encoding.
+    pub pq_keys: FalconKeys,
 }
 
 impl OnchainDkgOutcome {
@@ -81,6 +91,9 @@ impl Write for OnchainDkgOutcome {
         self.output.write(buf);
         self.next_players.write(buf);
         self.is_next_full_dkg.write(buf);
+        if !self.pq_keys.is_empty() {
+            self.pq_keys.write(buf);
+        }
     }
 }
 
@@ -89,17 +102,33 @@ impl Read for OnchainDkgOutcome {
 
     fn read_cfg(buf: &mut impl Buf, _cfg: &Self::Cfg) -> Result<Self, commonware_codec::Error> {
         let epoch = UInt::<u64>::read(buf)?.into();
-        let output = Read::read_cfg(buf, &(MAX_VALIDATORS, ModeVersion::v0()))?;
+        let output: CeremonyOutput = Read::read_cfg(buf, &(MAX_VALIDATORS, ModeVersion::v0()))?;
         let next_players = Read::read_cfg(
             buf,
             &(RangeCfg::from(1..=(MAX_VALIDATORS.get() as usize)), ()),
         )?;
         let is_next_full_dkg = ReadExt::read(buf)?;
+        let pq_keys = if buf.has_remaining() {
+            let pq_keys: FalconKeys = Read::read_cfg(
+                buf,
+                &(RangeCfg::from(1..=(MAX_VALIDATORS.get() as usize)), (), ()),
+            )?;
+            if pq_keys.iter().any(|key| output.players().position(key).is_none()) {
+                return Err(commonware_codec::Error::Invalid(
+                    "OnchainDkgOutcome",
+                    "post-quantum key of an identity that is not a signer",
+                ));
+            }
+            pq_keys
+        } else {
+            FalconKeys::default()
+        };
         Ok(Self {
             epoch,
             output,
             next_players,
             is_next_full_dkg,
+            pq_keys,
         })
     }
 }
@@ -110,6 +139,11 @@ impl EncodeSize for OnchainDkgOutcome {
             + self.output.encode_size()
             + self.next_players.encode_size()
             + self.is_next_full_dkg.encode_size()
+            + if self.pq_keys.is_empty() {
+                0
+            } else {
+                self.pq_keys.encode_size()
+            }
     }
 }
 
@@ -138,6 +172,7 @@ impl OnchainDkgOutcome {
             output,
             next_players: shares.keys().clone(),
             is_next_full_dkg: false,
+            pq_keys: FalconKeys::default(),
         }
     }
 }
@@ -167,5 +202,50 @@ mod tests {
                 on_chain
             );
         }
+    }
+
+    #[test]
+    fn pq_keys_roundtrip_and_keep_the_encoding_without_keys() {
+        use commonware_cryptography::Signer as _;
+        use commonware_math::algebra::Random as _;
+        use commonware_utils::TryFromIterator as _;
+        use rand::SeedableRng as _;
+
+        let mut outcome = OnchainDkgOutcome::dealt(7, 4);
+        let without_keys = outcome.encode();
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0);
+        let keys = outcome
+            .players()
+            .iter()
+            .take(3)
+            .map(|player| {
+                let key = tempo_pq::scheme::FalconPrivateKey::random(&mut rng).public_key();
+                (player.clone(), key)
+            });
+        outcome.pq_keys = tempo_pq::scheme::FalconKeys::try_from_iter(keys).unwrap();
+        let with_keys = outcome.encode();
+        assert_eq!(with_keys.len(), outcome.encode_size());
+        assert_eq!(&with_keys[..without_keys.len()], without_keys.as_ref());
+        assert_eq!(
+            OnchainDkgOutcome::read(&mut commonware_codec::Copying(with_keys.as_ref())).unwrap(),
+            outcome
+        );
+    }
+
+    #[test]
+    fn pq_keys_of_non_signers_are_rejected() {
+        use commonware_cryptography::Signer as _;
+        use commonware_math::algebra::Random as _;
+        use commonware_utils::TryFromIterator as _;
+        use rand::SeedableRng as _;
+
+        let mut outcome = OnchainDkgOutcome::dealt(7, 4);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0);
+        let stranger = commonware_cryptography::ed25519::PrivateKey::random(&mut rng).public_key();
+        let key = tempo_pq::scheme::FalconPrivateKey::random(&mut rng).public_key();
+        outcome.pq_keys = tempo_pq::scheme::FalconKeys::try_from_iter([(stranger, key)]).unwrap();
+        let bytes = outcome.encode();
+        assert!(OnchainDkgOutcome::read(&mut commonware_codec::Copying(bytes.as_ref())).is_err());
     }
 }

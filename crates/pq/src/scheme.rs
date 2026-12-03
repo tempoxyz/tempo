@@ -64,8 +64,7 @@ use commonware_cryptography::{
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{
-    N3f1, Participant, Widen, bitmap::BitMap, iter::NonEmpty, ordered,
-    ordered::Quorum as _, union_unique,
+    Faults as _, N3f1, Participant, Widen, bitmap::BitMap, iter::NonEmpty, ordered, union_unique,
 };
 use rand_core::CryptoRng;
 
@@ -91,16 +90,16 @@ pub type FalconSignature = falcon::Signature<FnDsa512>;
 
 /// The Falcon-512 keys of a committee, keyed by the Ed25519 identity they are registered under.
 ///
-/// Entries are ordered by identity, the order of the committee, so the key at index `i` belongs
-/// to participant `i`.
+/// The keys may cover only part of the committee: a participant without a key cannot sign, as if
+/// it were offline.
 pub type FalconKeys = ordered::Map<ed25519::PublicKey, FalconPublicKey>;
 
 /// Errors from constructing a [`Scheme`].
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
-    /// The Falcon keys are not registered for exactly the committee's identities.
-    #[error("falcon keys are registered for a different set of identities than the committee")]
-    KeysDoNotMatchCommittee,
+    /// A Falcon key is registered for an identity outside the committee.
+    #[error("a falcon key is registered for an identity outside the committee")]
+    KeysOutsideCommittee,
     /// The local BLS share does not match the committee's polynomial.
     #[error("the local share does not match the committee's polynomial")]
     ShareDoesNotMatchPolynomial,
@@ -112,8 +111,10 @@ pub enum Error {
 /// The post-quantum half of the scheme.
 #[derive(Clone, Debug)]
 struct PostQuantum {
-    /// Falcon keys in committee order.
+    /// Falcon keys of (part of) the committee.
     keys: Arc<FalconKeys>,
+    /// The Falcon key of each participant, by participant index.
+    by_index: Arc<[Option<FalconPublicKey>]>,
     /// The local Falcon key, present only on a signer.
     signer: Option<FalconPrivateKey>,
     /// Simplex namespaces derived from the labelled base namespace.
@@ -133,22 +134,51 @@ fn post_quantum_namespace(namespace: &[u8]) -> Namespace {
     Namespace::new(&union_unique(PQ_NAMESPACE_LABEL, namespace))
 }
 
-fn require_keys_match(
+/// Returns each participant's Falcon key by participant index.
+fn keys_by_index(
     participants: &ordered::Set<ed25519::PublicKey>,
     keys: &FalconKeys,
-) -> Result<(), Error> {
-    let registered: &ordered::Set<ed25519::PublicKey> = keys.as_ref();
-    if registered != participants {
-        return Err(Error::KeysDoNotMatchCommittee);
+) -> Result<Arc<[Option<FalconPublicKey>]>, Error> {
+    if keys.iter().any(|identity| participants.position(identity).is_none()) {
+        return Err(Error::KeysOutsideCommittee);
     }
-    Ok(())
+    Ok(participants
+        .iter()
+        .map(|identity| keys.get_value(identity).cloned())
+        .collect())
+}
+
+impl PostQuantum {
+    fn new(
+        namespace: &[u8],
+        participants: &ordered::Set<ed25519::PublicKey>,
+        keys: FalconKeys,
+        signer: Option<FalconPrivateKey>,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            by_index: keys_by_index(participants, &keys)?,
+            keys: Arc::new(keys),
+            signer,
+            namespace: post_quantum_namespace(namespace),
+        })
+    }
+
+    /// Returns the Falcon key of participant §index§, if it registered one.
+    fn key(&self, index: Participant) -> Option<&FalconPublicKey> {
+        self.by_index.get(usize::from(index))?.as_ref()
+    }
+
+    /// Returns the size of the committee.
+    fn participants(&self) -> usize {
+        self.by_index.len()
+    }
 }
 
 impl Scheme {
     /// Creates a scheme that signs and verifies both halves.
     ///
-    /// `falcon_keys` must hold a key for exactly the identities in `participants`, and
-    /// `falcon_signer` must be the key registered for the participant that holds `share`.
+    /// `falcon_keys` may only hold keys of identities in `participants`, and `falcon_signer` must
+    /// be the key registered for the participant that holds `share`.
     pub fn signer(
         namespace: &[u8],
         participants: ordered::Set<ed25519::PublicKey>,
@@ -157,23 +187,17 @@ impl Scheme {
         falcon_keys: FalconKeys,
         falcon_signer: FalconPrivateKey,
     ) -> Result<Self, Error> {
-        require_keys_match(&participants, &falcon_keys)?;
         let index = share.index;
-        let registered = falcon_keys
-            .value(index.into())
-            .ok_or(Error::FalconKeyNotRegistered(index))?;
-        if *registered != falcon_signer.public_key() {
+        let post_quantum =
+            PostQuantum::new(namespace, &participants, falcon_keys, Some(falcon_signer.clone()))?;
+        if post_quantum.key(index) != Some(&falcon_signer.public_key()) {
             return Err(Error::FalconKeyNotRegistered(index));
         }
         let classical = Classical::signer(namespace, participants, polynomial, share)
             .ok_or(Error::ShareDoesNotMatchPolynomial)?;
         Ok(Self {
             classical,
-            post_quantum: Some(PostQuantum {
-                keys: Arc::new(falcon_keys),
-                signer: Some(falcon_signer),
-                namespace: post_quantum_namespace(namespace),
-            }),
+            post_quantum: Some(post_quantum),
         })
     }
 
@@ -184,14 +208,10 @@ impl Scheme {
         polynomial: Sharing<MinSig>,
         falcon_keys: FalconKeys,
     ) -> Result<Self, Error> {
-        require_keys_match(&participants, &falcon_keys)?;
+        let post_quantum = PostQuantum::new(namespace, &participants, falcon_keys, None)?;
         Ok(Self {
             classical: Classical::verifier(namespace, participants, polynomial),
-            post_quantum: Some(PostQuantum {
-                keys: Arc::new(falcon_keys),
-                signer: None,
-                namespace: post_quantum_namespace(namespace),
-            }),
+            post_quantum: Some(post_quantum),
         })
     }
 
@@ -267,9 +287,9 @@ fn verify_falcon_certificate<D: Digest>(
     strategy: &impl Strategy,
 ) -> bool {
     let signers = &certificate.signers;
-    if signers.len() != pq.keys.len()
+    if signers.len() != pq.participants()
         || signers.count() != certificate.falcon.len()
-        || signers.count() < Widen::widen(pq.keys.quorum::<N3f1>())
+        || signers.count() < Widen::widen(N3f1::quorum(pq.participants()))
     {
         return false;
     }
@@ -278,7 +298,7 @@ fn verify_falcon_certificate<D: Digest>(
     let entries: Vec<_> = signers.iter().zip(&certificate.falcon).collect();
     strategy
         .map_collect_vec(entries, |(signer, signature)| {
-            let (Some(key), Some(signature)) = (pq.keys.value(signer.into()), signature.get())
+            let (Some(key), Some(signature)) = (pq.key(signer), signature.get())
             else {
                 return false;
             };
@@ -357,7 +377,7 @@ impl certificate::Verifier for Scheme {
     fn certificate_codec_config(&self) -> usize {
         self.post_quantum
             .as_ref()
-            .map_or_else(Self::certificate_codec_config_unbounded, |pq| pq.keys.len())
+            .map_or_else(Self::certificate_codec_config_unbounded, PostQuantum::participants)
     }
 
     fn certificate_codec_config_unbounded() -> usize {
@@ -411,7 +431,7 @@ impl certificate::Scheme for Scheme {
         };
         let (Some(signature), Some(key)) = (
             attestation.signature.get(),
-            pq.keys.value(attestation.signer.into()),
+            pq.key(attestation.signer),
         ) else {
             return false;
         };
@@ -454,7 +474,7 @@ impl certificate::Scheme for Scheme {
         let falcon_valid = strategy.map_collect_vec(&attestations, |attestation| {
             let (Some(signature), Some(key)) = (
                 attestation.signature.get(),
-                pq.keys.value(attestation.signer.into()),
+                pq.key(attestation.signer),
             ) else {
                 return false;
             };
@@ -523,9 +543,7 @@ impl certificate::Scheme for Scheme {
         let mut classical = Vec::new();
         for attestation in attestations {
             let signer = attestation.signer;
-            pq.keys
-                .value(signer.into())
-                .ok_or(AssemblyError::UnknownSigner(signer))?;
+            pq.key(signer).ok_or(AssemblyError::UnknownSigner(signer))?;
             let signature = attestation
                 .signature
                 .get()
@@ -539,9 +557,8 @@ impl certificate::Scheme for Scheme {
 
         entries.sort_by_key(|(signer, _)| *signer);
         let (signers, falcon): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
-        let committee: &ordered::Set<ed25519::PublicKey> = pq.keys.as_ref();
-        let signers = Signers::try_from((committee, signers))?;
-        let quorum = pq.keys.quorum::<N3f1>();
+        let signers = Signers::try_from((self.classical.participants(), signers))?;
+        let quorum = N3f1::quorum(pq.participants());
         let found = u32::try_from(signers.count()).expect("signer count fits in u32");
         if found < quorum {
             return Err(AssemblyError::InsufficientAttestations(quorum, found));
