@@ -125,6 +125,8 @@ pub fn transfer(log: &LogData) -> Option<Transfer> {
 pub(crate) fn received(logs: &[Log], from: Address, to: Address, token: Address) -> U256 {
     let mut sum = U256::ZERO;
     let mut funded = Vec::new();
+    // The guard numbers its receipts, so a repeated one holds nothing more.
+    let mut seen = Vec::new();
     for log in logs {
         if log.address == token
             && let Some(t) = transfer(&log.data)
@@ -140,8 +142,10 @@ pub(crate) fn received(logs: &[Log], from: Address, to: Address, token: Address)
             && b.token == token
             && let Ok(r) = ClaimReceiptV1::abi_decode(&b.receipt)
             && r.originator == from
+            && !seen.contains(&b.receipt)
             && let Some(i) = funded.iter().position(|&amount| amount == b.amount)
         {
+            seen.push(b.receipt.clone());
             let amount = funded.swap_remove(i);
             if r.recipient == to {
                 sum = sum.saturating_add(amount);
