@@ -932,10 +932,7 @@ mod tests {
                 Some(order)
             );
             exchange.orders[id].delete()?;
-            assert_eq!(
-                Order::load_stored(&exchange.orders[id], id, |_| None)?,
-                None
-            );
+            assert!(Order::load_stored(&exchange.orders[id], id, |_| None)?.is_none());
             Ok(())
         })
     }
