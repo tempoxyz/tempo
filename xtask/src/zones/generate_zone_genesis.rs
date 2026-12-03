@@ -7,10 +7,18 @@ use alloy::{
 use alloy_eips::BlockNumberOrTag;
 use alloy_rpc_types_eth::BlockId;
 use evm2::{bytecode::Bytecode, evm::AccountInfo};
-use eyre::{WrapErr as _, ensure, eyre};
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use eyre::{OptionExt as _, WrapErr as _, ensure, eyre};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tempo_alloy::TempoNetwork;
-use tempo_chainspec::{cli::TempoHardforkArgs, spec::TEMPO_T0_BASE_FEE};
+use tempo_chainspec::{
+    cli::TempoHardforkArgs,
+    spec::TEMPO_T0_BASE_FEE,
+    zone_verifier::{self, PcrPolicy},
+};
 use tempo_contracts::{
     CREATEX_ADDRESS, SAFE_DEPLOYER_ADDRESS,
     contracts::{CreateX, SafeDeployer},
@@ -104,6 +112,11 @@ pub(crate) struct GenerateZoneGenesis {
     /// Include Arachnid CREATE2 factory in genesis.
     #[arg(long)]
     pub(crate) with_create2_factory: bool,
+
+    /// Parent L1 genesis whose `zoneVerifier` PCRs the zone copies, so its sequencer authenticates
+    /// the provers the L1 accepts. Omit it when the L1 uses the compiled-in PCRs.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) l1_genesis: Option<PathBuf>,
 
     #[command(flatten)]
     pub(crate) forks: TempoHardforkArgs,
@@ -288,6 +301,14 @@ impl GenerateZoneGenesis {
 
         let mut chain_config = ethereum_chain_config(self.chain_id);
         forks.write_to(&mut chain_config);
+        if let Some(path) = &self.l1_genesis {
+            let pcrs = l1_zone_verifier(path)?;
+            PcrPolicy::for_chain(&pcrs, self.chain_id, |fork| forks.is_scheduled(fork))
+                .wrap_err("invalid L1 zoneVerifier PCRs")?;
+            chain_config
+                .extra_fields
+                .insert(zone_verifier::GENESIS_KEY.to_owned(), pcrs);
+        }
 
         let mut genesis = Genesis::default()
             .with_timestamp(timestamp)
@@ -466,6 +487,24 @@ pub(crate) async fn wait_for_finalized_pre_creation_anchor<P: Provider<TempoNetw
         "ZonePortal creation block {creation_block} was not finalized within {} seconds",
         ATTEMPTS as u128 * POLL_INTERVAL.as_millis() / 1_000
     ))
+}
+
+/// Reads the `zoneVerifier` config of the L1 genesis at `path`.
+fn l1_zone_verifier(path: &Path) -> eyre::Result<serde_json::Value> {
+    let genesis: Genesis = serde_json::from_slice(
+        &std::fs::read(path).wrap_err_with(|| format!("failed reading {}", path.display()))?,
+    )
+    .wrap_err_with(|| format!("failed parsing L1 genesis {}", path.display()))?;
+    genesis
+        .config
+        .extra_fields
+        .get(zone_verifier::GENESIS_KEY)
+        .cloned()
+        .ok_or_eyre(format!(
+            "L1 genesis {} has no {} config",
+            path.display(),
+            zone_verifier::GENESIS_KEY
+        ))
 }
 
 fn setup_zone_evm(
@@ -800,5 +839,65 @@ mod tests {
                 original = Some(json);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn genesis_copies_l1_zone_verifier() {
+        let output = tempfile::tempdir().unwrap();
+        let l1_genesis = output.path().join("l1-genesis.json");
+        let anchor_rlp = const_hex::encode(alloy_rlp::encode(TempoHeader::default()));
+        let command = |l1_genesis: &Path| {
+            GenerateZoneGenesis::try_parse_from([
+                "generate-zone-genesis",
+                "--output",
+                output.path().to_str().unwrap(),
+                "--chain-id",
+                "134509785776129",
+                "--admin",
+                "0x1000000000000000000000000000000000000001",
+                "--hardfork",
+                "T13",
+                "--tempo-genesis-header-rlp",
+                &anchor_rlp,
+                "--l1-genesis",
+                l1_genesis.to_str().unwrap(),
+            ])
+            .unwrap()
+        };
+
+        let mut genesis = Genesis::default();
+        std::fs::write(&l1_genesis, serde_json::to_vec(&genesis).unwrap()).unwrap();
+        assert!(command(&l1_genesis).run().await.is_err());
+
+        // T13 is scheduled, so a policy that starts before it must list it.
+        genesis.config.extra_fields.insert(
+            zone_verifier::GENESIS_KEY.to_owned(),
+            zone_chainspec::test_utils::zone_verifier_entries([TempoHardfork::T12], "11"),
+        );
+        std::fs::write(&l1_genesis, serde_json::to_vec(&genesis).unwrap()).unwrap();
+        assert!(command(&l1_genesis).run().await.is_err());
+
+        let entries = zone_chainspec::test_utils::zone_verifier_entries(
+            [TempoHardfork::T12, TempoHardfork::T13],
+            "22",
+        );
+        genesis
+            .config
+            .extra_fields
+            .insert(zone_verifier::GENESIS_KEY.to_owned(), entries.clone());
+        std::fs::write(&l1_genesis, serde_json::to_vec(&genesis).unwrap()).unwrap();
+        command(&l1_genesis).run().await.unwrap();
+        let zone_genesis: Genesis =
+            serde_json::from_slice(&std::fs::read(output.path().join("genesis.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            zone_genesis.config.extra_fields[zone_verifier::GENESIS_KEY],
+            entries
+        );
+        let spec = ZoneChainSpec::from_genesis(zone_genesis).unwrap();
+        assert_eq!(
+            spec.inner.zone_verifier_pcrs.at(TempoHardfork::T13),
+            Some([[0x22; 48]; 3])
+        );
     }
 }

@@ -10,7 +10,7 @@ use std::{
 use alloy_consensus::BlockHeader as _;
 use alloy_provider::{DynProvider, Provider as _};
 use alloy_rpc_types_eth::BlockNumberOrTag;
-use eyre::{Context as _, Result, ensure};
+use eyre::{Context as _, OptionExt as _, Result, ensure};
 use reth_metrics::metrics::Gauge;
 use tempo_alloy::TempoNetwork;
 use tempo_chainspec::{TempoHardforks, hardfork::TempoHardfork, zone_verifier::PcrPolicy};
@@ -71,7 +71,7 @@ impl ProverAddresses {
             );
             let pcrs = pcrs
                 .at(hardfork)
-                .ok_or_else(|| eyre::eyre!("no zone verifier PCRs for L1 hardfork {hardfork}"))?;
+                .ok_or_eyre(format!("no zone verifier PCRs for L1 hardfork {hardfork}"))?;
             let config = RemoteProverConfig::from_pcrs(address, pcrs)?;
             let prev = addresses.insert(hardfork, config);
             ensure!(prev.is_none(), "duplicate prover address for {hardfork}");
@@ -173,7 +173,7 @@ mod tests {
     use tempo_alloy::rpc::TempoHeaderResponse;
     use tempo_chainspec::zone_verifier::APPROVED_PCRS;
     use tempo_primitives::TempoHeader;
-    use zone_chainspec::test_utils::set_tempo_fork;
+    use zone_chainspec::test_utils::{pcr_policy, set_tempo_fork};
 
     const TRANSITIONS: [(TempoHardfork, TempoHardfork); 2] = [
         (TempoHardfork::T12, TempoHardfork::T13),
@@ -181,15 +181,10 @@ mod tests {
     ];
 
     fn policy() -> PcrPolicy {
-        let pcr = "11".repeat(48);
-        let entry = |fork: TempoHardfork| {
-            serde_json::json!({
-                "hardfork": fork,
-                "nitroV1": {"commit": "c", "image": "i", "pcrs": {"0": &pcr, "1": &pcr, "2": &pcr}},
-            })
-        };
-        let entries = [TempoHardfork::T12, TempoHardfork::T13, TempoHardfork::T14].map(entry);
-        PcrPolicy::from_json(&serde_json::to_string(&entries).unwrap()).unwrap()
+        pcr_policy(
+            [TempoHardfork::T12, TempoHardfork::T13, TempoHardfork::T14],
+            "11",
+        )
     }
 
     fn mock_l1_header(timestamp: u64) -> serde_json::Value {
@@ -362,10 +357,7 @@ mod tests {
             assert!(
                 ProverAddresses::new(
                     vec![format!("{before}=old:5000").parse().unwrap()],
-                    &PcrPolicy::from_json(&serde_json::to_string(&serde_json::json!([{
-                        "hardfork": after,
-                        "nitroV1": {"commit": "c", "image": "i", "pcrs": {"0": "11".repeat(48), "1": "11".repeat(48), "2": "11".repeat(48)}},
-                    }])).unwrap()).unwrap(),
+                    &pcr_policy([after], "11"),
                 )
                 .is_err()
             );

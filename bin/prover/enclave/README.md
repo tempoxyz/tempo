@@ -192,7 +192,8 @@ age is 300 seconds, with at most 300 seconds of future clock skew.
 
 Remote node proving authenticates each endpoint with the PCR0–2 measurements for its hardfork,
 and the node refuses to start with an assignment for a fork that has none. A Zone of a custom L1
-takes them from its genesis `zoneVerifier` field, which must match the L1 genesis's; otherwise
+takes them from its genesis `zoneVerifier` field, which must match the L1 genesis's
+(`generate-zone-genesis` and `create-zone` copy it with `--l1-genesis <PATH>`); otherwise
 they are the ones compiled into the binary (`crates/chainspec/src/zone_verifier/pcrs.json`). Pin
 those measurements independently from the trusted EIF build, never from a prover response. The prover utils require
 `--attestation-policy`; see the [policy example](../utils/README.md).

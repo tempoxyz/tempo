@@ -39,7 +39,6 @@ use tempo_alloy::{TempoNetwork, rpc::TempoHeaderResponse, test_utils::CallBuilde
 use tempo_chainspec::{
     hardfork::TempoHardfork,
     spec::{TEMPO_T0_BASE_FEE, TempoChainSpec},
-    zone_verifier::PcrPolicy,
 };
 use tempo_contracts::{
     precompiles::{
@@ -3396,17 +3395,8 @@ fn unreachable_settlement_prover() -> eyre::Result<zone_sequencer::ProverAddress
         .collect();
     // Use a synthetic transport policy even for forks without approved enclave measurements.
     // These endpoints never serve a proof; the tests exercise NoProof fallback.
-    let pcr = "11".repeat(48);
-    let entries = TempoHardfork::VARIANTS
-        .iter()
-        .map(|hardfork| {
-            serde_json::json!({
-                "hardfork": hardfork,
-                "nitroV1": {"commit": "c", "image": "i", "pcrs": {"0": &pcr, "1": &pcr, "2": &pcr}},
-            })
-        })
-        .collect::<Vec<_>>();
-    let policy = PcrPolicy::from_json(&serde_json::to_string(&entries)?)?;
+    let policy =
+        zone_chainspec::test_utils::pcr_policy(TempoHardfork::VARIANTS.iter().copied(), "11");
     Ok(zone_sequencer::ProverAddresses::new(unreachable, &policy)?
         .expect("hardforks are non-empty"))
 }

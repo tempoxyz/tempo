@@ -211,6 +211,9 @@ ZONE_FACTORY_OWNER_KEY="$SEQUENCER_KEY" cargo zone-xtask create-zone \
 available for admin-only portal calls such as changing either mode or account roles,
 enabling tokens, and pausing or resuming deposits.
 
+On an L1 whose genesis sets its own `zoneVerifier` PCRs, pass `--l1-genesis <PATH>` to copy them
+into the zone genesis, so the sequencer authenticates the provers the L1 accepts.
+
 #### Safe-owned ZoneFactory
 
 When the ZoneFactory owner is a Safe (as on mainnet), creation takes two runs of the same

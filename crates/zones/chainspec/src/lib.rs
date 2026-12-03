@@ -385,21 +385,10 @@ mod tests {
     }
 
     fn with_zone_verifier(mut genesis: Genesis, pcr: &str) -> Genesis {
-        let pcr = pcr.repeat(48);
-        let entries = TempoHardfork::VARIANTS
-            .iter()
-            .map(|fork| {
-                serde_json::json!({
-                    "hardfork": fork,
-                    "nitroV1": {"commit": "c", "image": "i", "pcrs": {"0": &pcr, "1": &pcr, "2": &pcr}},
-                })
-            })
-            .collect::<Vec<_>>();
-        genesis
-            .config
-            .extra_fields
-            .insert_value(zone_verifier::GENESIS_KEY.to_string(), entries)
-            .unwrap();
+        genesis.config.extra_fields.insert(
+            zone_verifier::GENESIS_KEY.to_string(),
+            test_utils::zone_verifier_entries(TempoHardfork::VARIANTS.iter().copied(), pcr),
+        );
         genesis
     }
 
