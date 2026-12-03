@@ -55,8 +55,8 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         orders: &orders,
     };
     reader.check::<Books>(at, dex, VIEW);
-    if let Some(flows) = scope.diff.and_then(|diff| Flows::read(reader, diff)) {
-        reader.run(FLOW_CHECKS, &flows);
+    if let Some(diff) = scope.diff {
+        reader.run(FLOW_CHECKS, &Flows::read(reader, diff));
     }
 }
 
@@ -228,7 +228,11 @@ mod tests {
     use tempo_contracts::precompiles::PATH_USD_ADDRESS;
     use tempo_precompiles::{
         error::Result as StorageResult,
-        stablecoin_dex::{Order, StablecoinDEX, TickLevel, orderbook::compute_book_key, slots},
+        stablecoin_dex::{
+            Order, StablecoinDEX,
+            orderbook::{TickLevelLinks, compute_book_key},
+            slots,
+        },
         storage::{
             LayoutCtx, Slot, Storable, StorageCtx, StorageKey, StorageOps,
             hashmap::HashMapStorageProvider, slot_keys,
@@ -415,7 +419,7 @@ mod tests {
     #[test]
     fn flows_read_what_a_step_wrote_and_the_orders_it_links_to() {
         let (after, diff) = step(|state| asks(state, 1), |state| asks(state, 2));
-        let flows = Flows::read(&after, &diff).expect("the state holds every slot");
+        let flows = Flows::read(&after, &diff);
         assert_eq!(
             flows.orders,
             BTreeMap::from([
@@ -459,8 +463,18 @@ mod tests {
             BTreeMap::from([(
                 (false, 10),
                 Change {
-                    before: TickLevel::with_values(1, 1, AMOUNT),
-                    after: TickLevel::with_values(1, 2, 2 * AMOUNT)
+                    before: TickLevelLinks { head: 1, tail: 1 },
+                    after: TickLevelLinks { head: 1, tail: 2 }
+                }
+            )])
+        );
+        assert_eq!(
+            book.totals,
+            BTreeMap::from([(
+                (false, 10),
+                Change {
+                    before: AMOUNT,
+                    after: 2 * AMOUNT
                 }
             )])
         );
@@ -483,7 +497,7 @@ mod tests {
                 put(state, &level.total_liquidity, 2 * AMOUNT - 1);
             },
         );
-        let flows = Flows::read(&after, &diff).expect("the state holds every slot");
+        let flows = Flows::read(&after, &diff);
         assert_eq!(flows.linked, BTreeMap::from([(1, Some(ask(1, 2)))]));
         assert_eq!(fired(&flows), [] as [&str; 0]);
     }
@@ -493,8 +507,8 @@ mod tests {
         let (mut after, diff) = step(|state| asks(state, 1), |state| asks(state, 2));
         let bitmap = StablecoinDEX::new().books[key()].bid_bitmap[0].slot();
         after.lacks = Some((STABLECOIN_DEX_ADDRESS, bitmap));
-        let flows = Flows::read(&after, &diff).expect("only the bitmap is unread");
-        assert_eq!(flows.books[&key()].bitmap, None);
+        let flows = Flows::read(&after, &diff);
+        assert_eq!(flows.books[&key()].marks(true, 0), None);
         assert_eq!(fired(&flows), [] as [&str; 0]);
 
         // Version 3 in the byte V1 and V2 records keep their version in.
@@ -503,7 +517,7 @@ mod tests {
             |state| asks(state, 1),
             |state| third_order_word(state, unknown),
         );
-        let flows = Flows::read(&after, &diff).expect("the state holds every slot");
+        let flows = Flows::read(&after, &diff);
         assert_eq!(flows.undecodable.keys().collect::<Vec<_>>(), [&3]);
         assert_eq!(fired(&flows), [ORDER_RECORD]);
 
@@ -515,7 +529,7 @@ mod tests {
             },
             |state| third_order_word(state, U256::ZERO),
         );
-        let flows = Flows::read(&after, &diff).expect("the state holds every slot");
+        let flows = Flows::read(&after, &diff);
         assert_eq!(fired(&flows), [ORDER_RECORD]);
     }
 
@@ -523,7 +537,7 @@ mod tests {
     fn each_flow_check_breaks_on_the_books_it_guards() {
         let key = key();
         let (after, diff) = step(|state| asks(state, 1), |state| asks(state, 2));
-        let flows = Flows::read(&after, &diff).expect("the state holds every slot");
+        let flows = Flows::read(&after, &diff);
         let broken = |edit: &dyn Fn(&mut Flows)| {
             let mut flows = flows.clone();
             edit(&mut flows);
@@ -532,7 +546,7 @@ mod tests {
         fn second(f: &mut Flows) -> &mut Order {
             f.orders.get_mut(&2).unwrap().after.as_mut().unwrap()
         }
-        fn level(f: &mut Flows) -> &mut TickLevel {
+        fn level(f: &mut Flows) -> &mut TickLevelLinks {
             let book = f.books.values_mut().next().unwrap();
             &mut book.levels.get_mut(&(false, 10)).unwrap().after
         }
@@ -560,7 +574,10 @@ mod tests {
             assert_eq!(broken(&|f| f.next_order_id = Some(next)), [ORDER_ID]);
         }
         assert_eq!(
-            broken(&|f| level(f).total_liquidity = AMOUNT),
+            broken(&|f| {
+                let book = f.books.get_mut(&key).unwrap();
+                book.totals.get_mut(&(false, 10)).unwrap().after = AMOUNT;
+            }),
             [LEVEL_LIQUIDITY]
         );
         // Order 1 links to an order not linking back, and order 2 has no previous order without
@@ -569,7 +586,7 @@ mod tests {
         // Order 1 links to a next order though it ends the level, and order 2 has none though it
         // doesn't.
         assert_eq!(
-            broken(&|f| level(f).links.tail = 1),
+            broken(&|f| level(f).tail = 1),
             [ORDER_LINKS, ORDER_LINKS, LEVEL_ENDS]
         );
         assert_eq!(
@@ -578,8 +595,6 @@ mod tests {
                     .get_mut(&key)
                     .unwrap()
                     .bitmap
-                    .as_mut()
-                    .unwrap()
                     .insert((false, 0), U256::ZERO);
             }),
             [BITMAP, BEST_TICK]
