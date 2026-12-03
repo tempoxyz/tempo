@@ -1,13 +1,16 @@
 //! Every live order whose maker its tokens' transfer policies now block, cancelled as stale by
 //! someone else in turn, on a throwaway copy of the state.
 
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use alloy_primitives::{Address, B256, U256};
 use invariants_core::{Outcome, Probe, Simulate, check};
 use tempo_contracts::precompiles::{ITIP20, ITIP403Registry, TIP403_REGISTRY_ADDRESS};
 
-use super::{Escrow, IStablecoinDEX};
+use super::{At, Escrow, IStablecoinDEX};
 use crate::{Batch, Check, Checked, ObserveError, TempoHardfork, Verdict};
 
 pub const STALE_CANCEL: &str = "TEMPO-DEX-STALE-CANCEL";
@@ -17,7 +20,7 @@ pub const STALE_CANCEL_PAYOUT: &str = "TEMPO-DEX-STALE-CANCEL-PAYOUT";
 const CANCELLER: Address = Address::repeat_byte(0x5a);
 
 /// The live orders whose makers a transfer policy blocks, each cancelled as stale in turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stale {
     pub cancels: Vec<StaleCancel>,
 }
@@ -60,7 +63,7 @@ impl Probe for Stale {
     /// cancels each order whose maker a policy blocks. An order whose policy nothing answers is
     /// not cancelled.
     fn probe<V: Simulate>(views: &mut V, at: At<'_>) -> Result<Self, ObserveError<V::Error>> {
-        let At { dex, orders } = at;
+        let At { dex, orders, .. } = at;
         let mut batch = Batch::default();
         let reads: Vec<_> = orders
             .iter()
@@ -77,14 +80,10 @@ impl Probe for Stale {
             .filter(|order| !order.maker.is_zero())
             .collect();
         if live.is_empty() {
-            return Ok(Self {
-                cancels: Vec::new(),
-            });
+            return Ok(Self::default());
         }
 
-        let mut keys: Vec<B256> = live.iter().map(|o| o.bookKey).collect();
-        keys.sort();
-        keys.dedup();
+        let keys: BTreeSet<B256> = live.iter().map(|o| o.bookKey).collect();
         let mut batch = Batch::default();
         let reads: Vec<_> = keys
             .iter()
@@ -98,9 +97,7 @@ impl Probe for Stale {
             books.insert(key, answers.decode(read)?);
         }
 
-        let mut tokens: Vec<Address> = books.values().flat_map(|b| [b.base, b.quote]).collect();
-        tokens.sort();
-        tokens.dedup();
+        let tokens: BTreeSet<Address> = books.values().flat_map(|b| [b.base, b.quote]).collect();
         let mut batch = Batch::default();
         let reads: Vec<_> = tokens
             .iter()
@@ -130,7 +127,7 @@ impl Probe for Stale {
             } else {
                 (b.base, b.quote)
             };
-            let (Some(escrow_policy), Some(payout_policy)) =
+            let (Some(&escrow_policy), Some(&payout_policy)) =
                 (policies.get(&escrow), policies.get(&payout))
             else {
                 continue;
@@ -139,7 +136,7 @@ impl Probe for Stale {
                 None,
                 TIP403_REGISTRY_ADDRESS,
                 &ITIP403Registry::isAuthorizedSenderCall {
-                    policyId: *escrow_policy,
+                    policyId: escrow_policy,
                     user: order.maker,
                 },
             );
@@ -147,7 +144,7 @@ impl Probe for Stale {
                 None,
                 TIP403_REGISTRY_ADDRESS,
                 &ITIP403Registry::isAuthorizedRecipientCall {
-                    policyId: *payout_policy,
+                    policyId: payout_policy,
                     user: order.maker,
                 },
             );
@@ -164,90 +161,68 @@ impl Probe for Stale {
             asks.push((order.maker, escrow, sender, recipient));
         }
         let answers = batch.run(views)?;
-        let blocked: Vec<_> = asks
+
+        // Each blocked order's maker balance around cancelling it and reading it back.
+        let mut batch = Batch::default();
+        let runs: Vec<_> = asks
             .into_iter()
             .filter_map(|(maker, escrow, sender, recipient)| {
-                let sender = answers
+                let sender_blocked = !answers
                     .outcome(&sender)?
                     .returns::<ITIP403Registry::isAuthorizedSenderCall>()?;
-                let recipient = answers
+                let recipient_blocked = !answers
                     .outcome(&recipient)?
                     .returns::<ITIP403Registry::isAuthorizedRecipientCall>()?;
-                (!sender || !recipient).then_some((maker, escrow, !sender, !recipient))
-            })
-            .collect();
-        if blocked.is_empty() {
-            return Ok(Self {
-                cancels: Vec::new(),
-            });
-        }
-
-        let mut batch = Batch::default();
-        let runs: Vec<_> = blocked
-            .into_iter()
-            .map(|(maker, escrow, sender_blocked, recipient_blocked)| {
+                if !sender_blocked && !recipient_blocked {
+                    return None;
+                }
                 let balance = IStablecoinDEX::balanceOfCall {
                     user: maker,
                     token: escrow.token,
                 };
                 let order = escrow.order;
-                let before = batch.push(None, dex, &balance);
-                let cancel = batch.push(
-                    Some(CANCELLER),
-                    dex,
-                    &IStablecoinDEX::cancelStaleOrderCall { orderId: order },
+                let handles = (
+                    batch.push(None, dex, &balance),
+                    batch.push(
+                        Some(CANCELLER),
+                        dex,
+                        &IStablecoinDEX::cancelStaleOrderCall { orderId: order },
+                    ),
+                    batch.push(None, dex, &IStablecoinDEX::getOrderCall { orderId: order }),
+                    batch.push(None, dex, &balance),
                 );
-                let read = batch.push(None, dex, &IStablecoinDEX::getOrderCall { orderId: order });
-                let after = batch.push(None, dex, &balance);
-                (
+                Some((maker, escrow, sender_blocked, recipient_blocked, handles))
+            })
+            .collect();
+        if runs.is_empty() {
+            return Ok(Self::default());
+        }
+        let answers = batch.simulate(views)?;
+        let cancels = runs
+            .into_iter()
+            .map(
+                |(
                     maker,
                     escrow,
                     sender_blocked,
                     recipient_blocked,
-                    before,
-                    cancel,
-                    read,
-                    after,
-                )
-            })
-            .collect();
-        let answers = batch.simulate(views)?;
-        Ok(Self {
-            cancels: runs
-                .into_iter()
-                .map(
-                    |(
+                    (before, cancel, read, after),
+                )| {
+                    StaleCancel {
                         maker,
                         escrow,
                         sender_blocked,
                         recipient_blocked,
-                        before,
-                        cancel,
-                        read,
-                        after,
-                    )| {
-                        StaleCancel {
-                            maker,
-                            escrow,
-                            sender_blocked,
-                            recipient_blocked,
-                            before: answers.outcome(&before).cloned(),
-                            outcome: answers.outcome(&cancel).cloned(),
-                            read: answers.outcome(&read).cloned(),
-                            after: answers.outcome(&after).cloned(),
-                        }
-                    },
-                )
-                .collect(),
-        })
+                        before: answers.outcome(&before).cloned(),
+                        outcome: answers.outcome(&cancel).cloned(),
+                        read: answers.outcome(&read).cloned(),
+                        after: answers.outcome(&after).cloned(),
+                    }
+                },
+            )
+            .collect();
+        Ok(Self { cancels })
     }
-}
-
-/// The DEX and the orders to read of it.
-#[derive(Debug, Clone, Copy)]
-pub struct At<'a> {
-    pub dex: Address,
-    pub orders: &'a [u128],
 }
 
 /// Whether cancelling `c` as stale returned, deleted it and refunded its escrow to its maker's

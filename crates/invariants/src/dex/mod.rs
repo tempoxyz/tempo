@@ -59,14 +59,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         orders: &orders,
     };
     reader.check::<Books>(at, dex, VIEW);
-    reader.probe::<Stale>(
-        stale::At {
-            dex,
-            orders: &orders,
-        },
-        dex,
-        VIEW,
-    );
+    reader.probe::<Stale>(at, dex, VIEW);
     if let Some(diff) = scope.diff {
         reader.run(FLOW_CHECKS, &Flows::read(reader, diff));
     }
