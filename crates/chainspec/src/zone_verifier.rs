@@ -21,10 +21,10 @@ pub type Pcrs = [[u8; 48]; 3];
 pub struct PcrPolicy(Vec<Entry>);
 
 impl PcrPolicy {
-    /// Parses the compiled-in `{"nitroV1": [...]}` list, whose entries activate at hardforks in
+    /// Parses the compiled-in list, whose entries activate at hardforks in
     /// increasing order.
     pub fn from_json(json: &str) -> Result<Self, PolicyError> {
-        let policy = Self::from_config(serde_json::from_str(json)?)?;
+        let policy = Self::from_raw(serde_json::from_str(json)?)?;
         let forks = policy
             .0
             .iter()
@@ -52,7 +52,7 @@ impl PcrPolicy {
         if matches!(chain_id, MAINNET_CHAIN_ID | MODERATO_CHAIN_ID) {
             return Err(PolicyError::BuiltInChain(chain_id));
         }
-        let policy = Self::from_config(Config::deserialize(value)?)?;
+        let policy = Self::from_raw(Vec::deserialize(value)?)?;
         let times = policy
             .0
             .iter()
@@ -95,12 +95,11 @@ impl PcrPolicy {
             .map(|entry| entry.accept.as_slice())
     }
 
-    fn from_config(config: Config) -> Result<Self, PolicyError> {
-        if config.nitro_v1.is_empty() {
+    fn from_raw(entries: Vec<RawEntry>) -> Result<Self, PolicyError> {
+        if entries.is_empty() {
             return Err(PolicyError::Empty);
         }
-        config
-            .nitro_v1
+        entries
             .into_iter()
             .enumerate()
             .map(|(index, entry)| {
@@ -130,7 +129,7 @@ impl PcrPolicy {
 pub enum PolicyError {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
-    #[error("nitroV1 must not be empty")]
+    #[error("the policy must have at least one entry")]
     Empty,
     #[error("entry {0} must set exactly one of hardfork and activationTime")]
     Activation(usize),
@@ -162,12 +161,6 @@ struct Entry {
 enum Activation {
     Hardfork(TempoHardfork),
     Timestamp(u64),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Config {
-    nitro_v1: Vec<RawEntry>,
 }
 
 #[derive(Deserialize)]
@@ -234,12 +227,8 @@ mod tests {
         json!({"commit": "c", "image": "i", "pcrs": {"0": pcr, "1": pcr, "2": pcr}})
     }
 
-    fn policy(entries: Value) -> Value {
-        json!({ "nitroV1": entries })
-    }
-
     fn for_chain(entries: Value, chain_id: u64) -> Result<PcrPolicy, PolicyError> {
-        PcrPolicy::for_chain(&policy(entries), chain_id, |fork| match fork {
+        PcrPolicy::for_chain(&entries, chain_id, |fork| match fork {
             TempoHardfork::T13 => Some(T13),
             TempoHardfork::T14 => Some(T14),
             fork if fork < TempoHardfork::T13 => Some(0),
@@ -291,6 +280,6 @@ mod tests {
     #[test_case(json!([{"hardfork": "T14", "accept": [image("11")]}, {"hardfork": "T13", "accept": [image("11")]}]) => matches Err(PolicyError::Order(1)))]
     #[test_case(json!([{"hardfork": "T13", "accept": [image("11")]}, {"hardfork": "T14", "accept": [image("11")]}]) => matches Ok(_))]
     fn validates_compiled_policy(entries: Value) -> Result<PcrPolicy, PolicyError> {
-        PcrPolicy::from_json(&policy(entries).to_string())
+        PcrPolicy::from_json(&entries.to_string())
     }
 }
