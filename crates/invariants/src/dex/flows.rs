@@ -31,18 +31,20 @@ pub struct Flows {
     pub next_order_id: Option<Change<u128>>,
     /// The orders the step wrote, `None` on a side where the ID holds no order.
     pub orders: BTreeMap<u128, Change<Option<Order>>>,
-    /// The orders the step wrote whose record decodes as no order after it, with why.
+    /// The orders the step wrote or links to whose record decodes as no order, with why.
     pub undecodable: BTreeMap<u128, String>,
     /// After the step, the other orders the written orders and levels link to, before or after it.
     pub linked: BTreeMap<u128, Option<Order>>,
+    /// The other orders they link to whose record the state lacks.
+    pub unread: BTreeSet<u128>,
     /// The books the step wrote or its written orders lie in, after it.
     pub books: BTreeMap<B256, Book>,
 }
 
 impl Flows {
     /// What `diff` changed of the DEX's books, reading the storage around the changes through
-    /// `reader`. `None` when the state lacks a slot they read, or a record they read decodes as no
-    /// order, but for one the step wrote, after it.
+    /// `reader`. `None` when the state lacks a slot of an order the step wrote; the parts of the
+    /// books around them the state lacks are left unread.
     pub fn read<R: Reader>(reader: &R, diff: &Diff) -> Option<Self> {
         let dex = StablecoinDEX::new();
         let address = STABLECOIN_DEX_ADDRESS;
@@ -69,7 +71,14 @@ impl Flows {
         let mut undecodable = BTreeMap::new();
         // Only the keys: an order's record has a versioned layout, which `Order::load_stored` reads.
         for (id, _) in Mapping::<u128, Order>::new(slots::ORDERS, address).changed(diff) {
-            let before = Order::load_stored(&before, id).ok()?;
+            let before = match Order::load_stored(&before, id) {
+                Ok(before) => before,
+                Err(TempoPrecompileError::Database(_)) => return None,
+                Err(err) => {
+                    undecodable.insert(id, format!("before the step: {err}"));
+                    continue;
+                }
+            };
             match Order::load_stored(&after, id) {
                 Ok(after) => _ = orders.insert(id, Change { before, after }),
                 Err(TempoPrecompileError::Database(_)) => return None,
@@ -115,6 +124,11 @@ impl Flows {
         let mut books = BTreeMap::new();
         for key in keys {
             let book = &dex.books[key];
+            // Without its pair's tokens, no check can tell what its orders escrow.
+            let (Some(base), Some(quote)) = (reader.read(&book.base), reader.read(&book.quote))
+            else {
+                continue;
+            };
             let bitmap = [true, false]
                 .into_iter()
                 .flat_map(|is_bid| {
@@ -126,14 +140,15 @@ impl Flows {
                     (MIN_TICK >> 8..=MAX_TICK >> 8)
                         .map(move |word| Some(((is_bid, word), reader.read(&bitmap[word])?)))
                 })
-                .collect::<Option<_>>()?;
+                .collect();
             let levels = levels
                 .iter()
                 .filter(|level| level.book == key)
-                .map(|level| {
+                .filter_map(|level| {
                     let slot = book
                         .tick_level_handler(level.tick, level.is_bid)
                         .base_slot();
+                    // A level's layout is fixed, so only a slot the state lacks fails its load.
                     let load = |words| TickLevel::load(words, slot, LayoutCtx::FULL).ok();
                     let change = Change {
                         before: load(&before)?,
@@ -141,14 +156,14 @@ impl Flows {
                     };
                     Some(((level.is_bid, level.tick), change))
                 })
-                .collect::<Option<_>>()?;
+                .collect();
             books.insert(
                 key,
                 Book {
-                    base: reader.read(&book.base)?,
-                    quote: reader.read(&book.quote)?,
-                    best_bid_tick: reader.read(&book.best_bid_tick)?,
-                    best_ask_tick: reader.read(&book.best_ask_tick)?,
+                    base,
+                    quote,
+                    best_bid_tick: reader.read(&book.best_bid_tick),
+                    best_ask_tick: reader.read(&book.best_ask_tick),
                     bitmap,
                     levels,
                 },
@@ -164,11 +179,17 @@ impl Flows {
                     .flat_map(|level| [level.links.head, level.links.tail])
             }))
             .collect();
-        let linked = links
-            .into_iter()
-            .filter(|id| *id != 0 && !orders.contains_key(id) && !undecodable.contains_key(id))
-            .map(|id| Some((id, Order::load_stored(&after, id).ok()?)))
-            .collect::<Option<_>>()?;
+        let (mut linked, mut unread) = (BTreeMap::new(), BTreeSet::new());
+        for id in links {
+            if id == 0 || orders.contains_key(&id) || undecodable.contains_key(&id) {
+                continue;
+            }
+            match Order::load_stored(&after, id) {
+                Ok(order) => _ = linked.insert(id, order),
+                Err(TempoPrecompileError::Database(_)) => _ = unread.insert(id),
+                Err(err) => _ = undecodable.insert(id, err.to_string()),
+            }
+        }
 
         Some(Self {
             held: model::held(diff, address),
@@ -177,6 +198,7 @@ impl Flows {
             orders,
             undecodable,
             linked,
+            unread,
             books,
         })
     }
@@ -268,34 +290,36 @@ pub struct Book {
     pub base: Address,
     /// The quote token.
     pub quote: Address,
-    /// The tick of the best bid, `i16::MIN` without bids.
-    pub best_bid_tick: i16,
-    /// The tick of the best ask, `i16::MAX` without asks.
-    pub best_ask_tick: i16,
-    /// Every word of its bid and ask bitmaps, keyed `(is_bid, word index)`.
-    pub bitmap: BTreeMap<(bool, i16), U256>,
+    /// The tick of the best bid, `i16::MIN` without bids, `None` if the state lacks it.
+    pub best_bid_tick: Option<i16>,
+    /// The tick of the best ask, `i16::MAX` without asks, `None` if the state lacks it.
+    pub best_ask_tick: Option<i16>,
+    /// Every word of its bid and ask bitmaps, keyed `(is_bid, word index)`, `None` if the state
+    /// lacks one.
+    pub bitmap: Option<BTreeMap<(bool, i16), U256>>,
     /// The levels the step wrote, flipped the bitmap bit of, or moved a written order into or
-    /// out of, before and after it, keyed `(is_bid, tick)`.
+    /// out of, before and after it, keyed `(is_bid, tick)`, but for those the state lacks.
     pub levels: BTreeMap<(bool, i16), Change<TickLevel>>,
 }
 
 impl Book {
-    /// Whether the bitmap marks the level at `tick` on the side `is_bid` names as having orders.
-    pub(super) fn marks(&self, is_bid: bool, tick: i16) -> bool {
-        self.bitmap
-            .get(&(is_bid, tick >> 8))
-            .is_some_and(|word| word.bit((tick & 0xFF) as usize))
+    /// Whether the bitmap marks the level at `tick` on the side `is_bid` names as having orders,
+    /// `None` if it was not read.
+    pub(super) fn marks(&self, is_bid: bool, tick: i16) -> Option<bool> {
+        let word = self.bitmap.as_ref()?.get(&(is_bid, tick >> 8));
+        Some(word.is_some_and(|word| word.bit((tick & 0xFF) as usize)))
     }
 
     /// The best tick the bitmap marks on the side `is_bid` names, the highest bid or the lowest
-    /// ask, `None` if it marks none.
-    pub(super) fn marked_best(&self, is_bid: bool) -> Option<i16> {
+    /// ask, `Some(None)` if it marks none and `None` if it was not read.
+    pub(super) fn marked_best(&self, is_bid: bool) -> Option<Option<i16>> {
         let marked = self
             .bitmap
+            .as_ref()?
             .iter()
             .filter(|((side, _), _)| *side == is_bid)
             .flat_map(|(&(_, word), &bits)| ticks(word, bits));
-        if is_bid { marked.max() } else { marked.min() }
+        Some(if is_bid { marked.max() } else { marked.min() })
     }
 }
 

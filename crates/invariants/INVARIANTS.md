@@ -20,9 +20,9 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-DEX-CUSTODY` |  |  |  |  |  | The DEX holds, of each token, at least its users' internal balances of it plus its live orders' escrow in it. |
 | `TEMPO-DEX-CUSTODY-STEP` |  |  |  |  |  | The DEX's holdings of each token never fall by more than what it owes in it. |
 | `TEMPO-DEX-ORDER-ID` |  |  |  |  |  | The next order ID only grows, and each order a step creates takes an ID the step moved it past. |
-| `TEMPO-DEX-ORDER-RECORD` |  |  |  |  |  | Every order record a step writes decodes as a legacy, V1 or V2 order, or as none. |
+| `TEMPO-DEX-ORDER-RECORD` |  |  |  |  |  | Every order record a step writes or links to decodes as a legacy, V1 or V2 order, or as none. |
 | `TEMPO-DEX-LEVEL-LIQUIDITY` |  |  | T12 |  |  | Before T12, a level's total liquidity moves by exactly the remaining amounts of the orders entering, leaving or filling at it. |
-| `TEMPO-DEX-ORDER-LINKS` |  |  |  |  |  | An order links to live orders of its level that link back to it, and has no previous order exactly when it heads its level and no next one exactly when it ends it. |
+| `TEMPO-DEX-ORDER-LINKS` |  |  |  |  |  | A live order rests at a level with orders, links to live orders of its level that link back to it, and has no previous order exactly when it heads its level and no next one exactly when it ends it. |
 | `TEMPO-DEX-LEVEL-ENDS` |  |  |  |  |  | A level has a head exactly when it has a tail, and they are live orders of the level with no previous and no next order. |
 | `TEMPO-DEX-BITMAP` |  |  |  |  |  | A level's bit in its side's bitmap is set exactly when the level has orders. |
 | `TEMPO-DEX-BEST-TICK` |  |  |  |  |  | A pair's best bid is the highest tick its bid bitmap marks, `i16::MIN` if none, and its best ask the lowest its ask bitmap marks, `i16::MAX` if none. |

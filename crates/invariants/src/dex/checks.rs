@@ -88,7 +88,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: ORDER_RECORD,
-        doc: "Every order record a step writes decodes as a legacy, V1 or V2 order, or as none.",
+        doc: "Every order record a step writes or links to decodes as a legacy, V1 or V2 order, or as none.",
         over: |flows: &Flows| flows.orders.keys().chain(flows.undecodable.keys()),
         judge: |f, id| {
             Some(f.undecodable.get(*id).map_or(Verdict::Holds, |why| Verdict::Broken(why.clone())))
@@ -123,7 +123,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: ORDER_LINKS,
-        doc: "An order links to live orders of its level that link back to it, and has no previous order exactly when it heads its level and no next one exactly when it ends it.",
+        doc: "A live order rests at a level with orders, links to live orders of its level that link back to it, and has no previous order exactly when it heads its level and no next one exactly when it ends it.",
         over: |flows: &Flows| flows.orders.keys().chain(flows.linked.keys()),
         judge: |f, id| {
             let (id, order) = (**id, f.after(**id)?);
@@ -132,7 +132,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
             let mut wrong = Vec::new();
             // A link between two orders the step left as they were keeps holding.
             let mut link = |name: &str, linked: u128, back: fn(&Order) -> u128| {
-                if linked == 0 || !(written(id) || written(linked)) {
+                if linked == 0 || f.unread.contains(&linked) || !(written(id) || written(linked)) {
                     return;
                 }
                 match f.after(linked) {
@@ -149,7 +149,9 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
             link("next", order.next, |o| o.prev);
             if let Some(level) = f.level(&at) {
                 let ends = level.after.links;
-                if (order.prev == 0) != (ends.head == id) {
+                if ends.head == 0 {
+                    wrong.push(format!("it rests at {at}, which has no orders"));
+                } else if (order.prev == 0) != (ends.head == id) {
                     wrong.push(format!("its previous order is {} at a level headed by {}", order.prev, ends.head));
                 }
                 if (order.next == 0) != (ends.tail == id) {
@@ -165,6 +167,9 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         over: |flows: &Flows| flows.levels(),
         judge: |f, level| {
             let ends = f.level(level)?.after.links;
+            if f.unread.contains(&ends.head) || f.unread.contains(&ends.tail) {
+                return None;
+            }
             let end = |id: u128, link: fn(&Order) -> u128| {
                 f.after(id).is_some_and(|o| Level::of(o) == *level && link(o) == 0)
             };
@@ -183,7 +188,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         over: |flows: &Flows| flows.levels(),
         judge: |f, level| {
             let (book, after) = (f.books.get(&level.book)?, f.level(level)?.after);
-            let marked = book.marks(level.is_bid, level.tick);
+            let marked = book.marks(level.is_bid, level.tick)?;
             ensure!(
                 marked == after.has_liquidity(),
                 "bit {} with head {} and tail {}",
@@ -203,14 +208,15 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
                 return None;
             }
             let best = (
-                book.marked_best(true).unwrap_or(i16::MIN),
-                book.marked_best(false).unwrap_or(i16::MAX),
+                book.marked_best(true)?.unwrap_or(i16::MIN),
+                book.marked_best(false)?.unwrap_or(i16::MAX),
             );
+            let ticks = (book.best_bid_tick?, book.best_ask_tick?);
             ensure!(
-                (book.best_bid_tick, book.best_ask_tick) == best,
+                ticks == best,
                 "best bid {} and ask {}, while the bitmaps mark {} and {}",
-                book.best_bid_tick,
-                book.best_ask_tick,
+                ticks.0,
+                ticks.1,
                 best.0,
                 best.1
             )

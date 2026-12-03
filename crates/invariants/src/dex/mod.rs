@@ -464,8 +464,11 @@ mod tests {
                 }
             )])
         );
-        assert_eq!((book.best_bid_tick, book.best_ask_tick), (i16::MIN, 10));
-        assert_eq!(book.marked_best(false), Some(10));
+        assert_eq!(
+            (book.best_bid_tick, book.best_ask_tick),
+            (Some(i16::MIN), Some(10))
+        );
+        assert_eq!(book.marked_best(false), Some(Some(10)));
         assert_eq!(fired(&flows), [] as [&str; 0]);
 
         // Filling order 2 alone leaves order 1, which links to it, unwritten.
@@ -490,7 +493,9 @@ mod tests {
         let (mut after, diff) = step(|state| asks(state, 1), |state| asks(state, 2));
         let bitmap = StablecoinDEX::new().books[key()].bid_bitmap[0].slot();
         after.lacks = Some((STABLECOIN_DEX_ADDRESS, bitmap));
-        assert_eq!(Flows::read(&after, &diff), None);
+        let flows = Flows::read(&after, &diff).expect("only the bitmap is unread");
+        assert_eq!(flows.books[&key()].bitmap, None);
+        assert_eq!(fired(&flows), [] as [&str; 0]);
 
         // Version 3 in the byte V1 and V2 records keep their version in.
         let unknown = U256::from(3) << 248;
@@ -502,7 +507,7 @@ mod tests {
         assert_eq!(flows.undecodable.keys().collect::<Vec<_>>(), [&3]);
         assert_eq!(fired(&flows), [ORDER_RECORD]);
 
-        // Nor can a step be judged that rewrites such a record, holding no order before it.
+        // Nor does one a step rewrites, holding no order before it.
         let (after, diff) = step(
             |state| {
                 asks(state, 1);
@@ -510,7 +515,8 @@ mod tests {
             },
             |state| third_order_word(state, U256::ZERO),
         );
-        assert_eq!(Flows::read(&after, &diff), None);
+        let flows = Flows::read(&after, &diff).expect("the state holds every slot");
+        assert_eq!(fired(&flows), [ORDER_RECORD]);
     }
 
     #[test]
@@ -572,12 +578,14 @@ mod tests {
                     .get_mut(&key)
                     .unwrap()
                     .bitmap
+                    .as_mut()
+                    .unwrap()
                     .insert((false, 0), U256::ZERO);
             }),
             [BITMAP, BEST_TICK]
         );
         assert_eq!(
-            broken(&|f| f.books.get_mut(&key).unwrap().best_ask_tick = 20),
+            broken(&|f| f.books.get_mut(&key).unwrap().best_ask_tick = Some(20)),
             [BEST_TICK]
         );
         assert_eq!(
