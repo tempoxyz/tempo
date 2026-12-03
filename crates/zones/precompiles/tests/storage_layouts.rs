@@ -72,6 +72,16 @@ fn zone_portal_slot_constants_match_solidity() {
             portal::slots::DEPOSIT_PRICE_BLOCK_OFFSET,
         ),
         (
+            "_identityRegistrar",
+            portal::slots::IDENTITY_REGISTRAR,
+            portal::slots::IDENTITY_REGISTRAR_OFFSET,
+        ),
+        (
+            "_identityEnforced",
+            portal::slots::IDENTITY_ENFORCED,
+            portal::slots::IDENTITY_ENFORCED_OFFSET,
+        ),
+        (
             "depositPriceTier",
             portal::slots::DEPOSIT_PRICE_TIER,
             portal::slots::DEPOSIT_PRICE_TIER_OFFSET,

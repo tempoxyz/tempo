@@ -10,6 +10,10 @@ use eyre::{WrapErr as _, ensure};
 use std::path::PathBuf;
 use tempo_alloy::{TempoNetwork, provider::ext::TempoProviderExt, rpc::TempoCallBuilderExt};
 use tempo_contracts::zones::{ZonePortal, ZonePortal::Role};
+use tempo_precompiles::{
+    storage::{StorableType as _, packing::extract_from_word},
+    zone_factory::portal::slots,
+};
 use zone_sequencer::nonce_keys::ADMIN_OPS_NONCE_KEY;
 
 use crate::{
@@ -156,15 +160,25 @@ impl SetAccessMode {
 
 impl SetIdentityConfig {
     pub(crate) async fn run(self) -> eyre::Result<()> {
-        // The portal keeps the identity config without getters, so the call's success is the
-        // confirmation.
         let call = ZonePortal::setIdentityConfigCall {
             registrar: self.registrar,
             enforced: self.enforced,
         };
-        let Some((_, tx_hash)) = update_portal(self.args, call).await? else {
+        let Some((portal, tx_hash)) = update_portal(self.args, call).await? else {
             return Ok(());
         };
+        // The portal has no getters for the identity config, so read its packed slot.
+        let word = portal
+            .provider()
+            .get_storage_at(*portal.address(), slots::IDENTITY_REGISTRAR)
+            .await?;
+        let registrar: Address =
+            extract_from_word(word, slots::IDENTITY_REGISTRAR_OFFSET, Address::BYTES)?;
+        let enforced: bool = extract_from_word(word, slots::IDENTITY_ENFORCED_OFFSET, bool::BYTES)?;
+        ensure!(
+            registrar == self.registrar && enforced == self.enforced,
+            "portal ZoneIdentity config did not update"
+        );
         print_success("ZoneIdentity config", &tx_hash);
         Ok(())
     }

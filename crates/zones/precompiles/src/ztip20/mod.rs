@@ -89,7 +89,7 @@ impl<P: L1StorageReader> TIP20Rules<P> {
                 return Ok(CallCheck::Continue);
             }
         }
-        if ZoneIdentity::new().allows(true, self.token, from, to, TransferKind::InZone)? {
+        if ZoneIdentity::new().allows(self.token, from, to, TransferKind::InZone)? {
             return Ok(CallCheck::Continue);
         }
         Ok(CallCheck::Revert(

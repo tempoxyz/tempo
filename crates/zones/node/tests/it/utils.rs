@@ -157,7 +157,7 @@ pub(crate) fn dev_account(index: u32) -> Address {
 /// Installs the dev org in a zone's genesis: every [`dev_org_accounts`] account in one org,
 /// administered by the dev key, whose edge to itself is open for pathUSD and the test tokens and
 /// which accepts deposits from and withdrawals to any Tempo address. Once ZoneIdentity is enforced,
-/// by [`L1Fixture::seed_dev_org`] or [`ZoneTestNode::enable_transfers`], dev accounts move funds
+/// by [`seed_fixture_for_zone`] or [`ZoneTestNode::enable_transfers`], dev accounts move funds
 /// among themselves without further setup.
 fn install_dev_org(genesis: &mut Genesis) -> eyre::Result<()> {
     let registrar = l1_dev_signer().address();
@@ -977,11 +977,6 @@ impl ZoneTestNode {
     /// Returns the enabled-token registry used by pool admission.
     pub(crate) fn enabled_tokens(&self) -> &EnabledTokenRegistry {
         &self.enabled_tokens
-    }
-
-    /// Whether genesis holds the dev org.
-    pub(crate) fn dev_org(&self) -> bool {
-        self.dev_org
     }
 
     /// Returns a handle to the L1 state cache for seeding precompile data.
@@ -3981,7 +3976,10 @@ pub(crate) fn seed_fixture_for_zone(fixture: &L1Fixture, zone: &ZoneTestNode, se
         Address::ZERO,
         seed_blocks,
     );
-    fixture.seed_dev_org(zone);
+    // Dev accounts transfer among themselves once the dev key enforces their org.
+    if zone.dev_org {
+        fixture.seed_identity_config(l1_dev_signer().address(), true);
+    }
 }
 
 // ============ Redacted RPC Test Utilities ============
@@ -4676,7 +4674,7 @@ impl L1Fixture {
                 B256::ZERO,
             );
             // Synthetic fixtures start without a ZoneIdentity registrar or enforcement, which
-            // `seed_dev_org` or `seed_identity_config` turn on. The other fields packed into this
+            // `seed_identity_config` turns on. The other fields packed into this
             // slot are not read on the zone.
             cache.set(
                 portal_address,
@@ -4751,14 +4749,6 @@ impl L1Fixture {
             provider: zone.provider(),
             token,
         })
-    }
-
-    /// Turns on ZoneIdentity enforcement with the dev key as registrar when `zone`'s genesis holds
-    /// the dev org, so dev accounts can transfer among themselves.
-    pub(crate) fn seed_dev_org(&self, zone: &ZoneTestNode) {
-        if zone.dev_org() {
-            self.seed_identity_config(l1_dev_signer().address(), true);
-        }
     }
 
     /// Seed the portal's ZoneIdentity config from the current anchor on, as

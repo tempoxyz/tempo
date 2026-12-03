@@ -44,18 +44,14 @@ impl ZoneIdentity {
         l1.read_portal(|portal| &portal.identity_enforced)
     }
 
-    /// Whether `token` may move from `from` to `to`.
+    /// Whether the org rules let `token` move from `from` to `to`. Callers check enforcement.
     pub fn allows(
         &self,
-        enforced: bool,
         token: Address,
         from: Address,
         to: Address,
         kind: TransferKind,
     ) -> tempo_precompiles::Result<bool> {
-        if !enforced {
-            return Ok(true);
-        }
         // TODO: Resolve virtual addresses through `AddressRegistry` precompile once it activates.
         // Same cold reads for every outcome, so gas reveals nothing.
         self.storage.with_cold_pricing(|| match kind {
@@ -87,13 +83,12 @@ impl ZoneIdentity {
     /// Reverts with `OrgPolicyForbids` unless `token` may move from `from` to `to`.
     pub fn ensure_transfer(
         &self,
-        enforced: bool,
         token: Address,
         from: Address,
         to: Address,
         kind: TransferKind,
     ) -> ZoneResult<()> {
-        if !self.allows(enforced, token, from, to, kind)? {
+        if !self.allows(token, from, to, kind)? {
             return Err(ZoneIdentityError::org_policy_forbids(token, from, to).into());
         }
         Ok(())
@@ -549,11 +544,9 @@ mod tests {
         error.into()
     }
 
-    /// Whether the move is allowed with enforcement on.
+    /// Whether the org rules allow the move.
     fn allows(token: Address, from: Address, to: Address, kind: TransferKind) -> bool {
-        ZoneIdentity::new()
-            .allows(true, token, from, to, kind)
-            .unwrap()
+        ZoneIdentity::new().allows(token, from, to, kind).unwrap()
     }
 
     /// One org administered by the returned admin, with Alice and Bob as members and `usd` allowed
@@ -1080,7 +1073,7 @@ mod tests {
                 // Each move twice: the second time every slot it reads is warm.
                 for &(from, to) in moves.iter().chain(moves.iter()) {
                     let before = identity.storage.gas_used();
-                    identity.allows(true, usd, from, to, kind).unwrap();
+                    identity.allows(usd, from, to, kind).unwrap();
                     costs.push(identity.storage.gas_used() - before);
                 }
                 costs
