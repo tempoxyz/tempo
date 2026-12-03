@@ -213,13 +213,13 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
                     {
                         wrong.push(format!("stored order {order_id} as {order:?}"));
                     }
-                    if let Some((escrowed, owed)) = f.escrow(&order)
-                        && let Some(paid) = paid(f, call, escrowed)
-                        && paid != U512::from(owed)
-                    {
-                        wrong.push(format!(
-                            "escrowed {paid} of {escrowed} for order {order_id}, which escrows {owed}"
-                        ));
+                    if let Some((escrowed, owed)) = f.escrow(&order) {
+                        let paid = paid(f, call, escrowed);
+                        if paid != U512::from(owed) {
+                            wrong.push(format!(
+                                "escrowed {paid} of {escrowed} for order {order_id}, which escrows {owed}"
+                            ));
+                        }
                     }
                 }
                 None if f.missing.contains(&order_id) => {}
@@ -288,14 +288,17 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
         }
         // A fill of the caller's own order credits its internal balance, so its debit is not the
         // swap's input.
-        if !call.events.iter().any(|event| match event {
-            IStablecoinDEXEvents::OrderFilled(e) => e.maker == caller,
-            IStablecoinDEXEvents::OrderFlipped(e) => e.maker == caller,
-            _ => false,
-        }) && let Some(paid) = paid(f, call, token_in)
-            && paid != U512::from(amount_in)
+        if call.alone
+            && !call.events.iter().any(|event| match event {
+                IStablecoinDEXEvents::OrderFilled(e) => e.maker == caller,
+                IStablecoinDEXEvents::OrderFlipped(e) => e.maker == caller,
+                _ => false,
+            })
         {
-            wrong.push(format!("took {paid} of {token_in}, not {amount_in}"));
+            let paid = paid(f, call, token_in);
+            if paid != U512::from(amount_in) {
+                wrong.push(format!("took {paid} of {token_in}, not {amount_in}"));
+            }
         }
     }
     Some(if wrong.is_empty() {
@@ -306,11 +309,8 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
 }
 
 /// What `call`'s caller paid the DEX in `token`: its transfers to it plus what its internal
-/// balance fell by, `None` unless the call is the step's only one into the DEX.
-fn paid(f: &Flows, call: &DexCall, token: Address) -> Option<U512> {
-    if !call.alone {
-        return None;
-    }
+/// balance fell by.
+fn paid(f: &Flows, call: &DexCall, token: Address) -> U512 {
     let transferred: U512 = call
         .logs
         .iter()
@@ -323,5 +323,5 @@ fn paid(f: &Flows, call: &DexCall, token: Address) -> Option<U512> {
         .internal
         .get(&(call.caller, token))
         .map_or(0, |b| b.before.saturating_sub(b.after));
-    Some(transferred + U512::from(debited))
+    transferred + U512::from(debited)
 }
