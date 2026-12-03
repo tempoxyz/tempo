@@ -111,11 +111,11 @@ fn zone_identity() -> AccountInput {
         )
     })
     .unwrap();
-    let mut account = GENESIS
-        .alloc
-        .contains_key(&ZONE_IDENTITY_ADDRESS)
-        .then(|| genesis_account(ZONE_IDENTITY_ADDRESS))
-        .unwrap_or_default();
+    let mut account = if GENESIS.alloc.contains_key(&ZONE_IDENTITY_ADDRESS) {
+        genesis_account(ZONE_IDENTITY_ADDRESS)
+    } else {
+        Default::default()
+    };
     for (address, slot, value) in storage.into_storage() {
         assert_eq!(address, ZONE_IDENTITY_ADDRESS);
         account.storage.insert(slot, value);
