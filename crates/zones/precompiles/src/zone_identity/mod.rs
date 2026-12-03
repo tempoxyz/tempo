@@ -7,7 +7,7 @@ mod dispatch;
 #[cfg(feature = "std")]
 mod reads;
 #[cfg(feature = "std")]
-pub use reads::{DelegatedRead, MAX_PARTIES, audit_reads};
+pub use reads::{DelegatedRead, audit_reads};
 
 use alloy_primitives::Address;
 use tempo_contracts::zones::{IZoneIdentity, ZoneIdentityError};
@@ -273,7 +273,7 @@ impl ZoneIdentity {
         Ok(reader == account || self.read_member(reader, account)?.1)
     }
 
-    /// Whether `reader` is one of `accounts` (at most [`MAX_PARTIES`]) or may read one of them,
+    /// Whether `reader` is one of `accounts` or may read one of them,
     /// unless audited. It stops at the first it may read. Audited, it reads them all and records one
     /// read that any of them allows, since which one does may differ at the latest block.
     pub fn can_read_any(&self, reader: Address, accounts: &[Address]) -> crate::Result<bool> {
@@ -281,22 +281,14 @@ impl ZoneIdentity {
             return Ok(true);
         }
         #[cfg(feature = "std")]
-        if let Some(&first) = accounts.first()
-            && reads::auditing()
-        {
-            debug_assert!(
-                accounts.len() <= MAX_PARTIES,
-                "too many parties: {accounts:?}"
-            );
-            let mut parties = [first; MAX_PARTIES];
+        if !accounts.is_empty() && reads::auditing() {
             let mut may_read = false;
-            for (party, &account) in parties.iter_mut().zip(accounts) {
-                *party = account;
+            for &account in accounts {
                 may_read |= self.member_access(reader, account)?.1;
             }
-            let read = DelegatedRead::Account {
+            let read = || DelegatedRead::Account {
                 reader,
-                accounts: parties,
+                accounts: accounts.to_vec(),
             };
             return Ok(reads::admit(read, may_read));
         }
@@ -313,9 +305,9 @@ impl ZoneIdentity {
         let (org, may_read) = self.member_access(reader, account)?;
         #[cfg(feature = "std")]
         let may_read = reads::admit(
-            DelegatedRead::Account {
+            || DelegatedRead::Account {
                 reader,
-                accounts: [account; MAX_PARTIES],
+                accounts: vec![account],
             },
             may_read,
         );
@@ -469,7 +461,7 @@ impl ZoneIdentity {
             | (orgs[1] != orgs[0] && self.can_read_org(caller, orgs[1])?);
         #[cfg(feature = "std")]
         let may_read = reads::admit(
-            DelegatedRead::Org {
+            || DelegatedRead::Org {
                 reader: caller,
                 orgs,
             },
@@ -1008,11 +1000,11 @@ mod tests {
                 HashSet::from_iter([
                     DelegatedRead::Account {
                         reader: admin,
-                        accounts: [outsider, ALICE, outsider],
+                        accounts: vec![outsider, ALICE],
                     },
                     DelegatedRead::Account {
                         reader: stray,
-                        accounts: [ALICE, outsider, BOB],
+                        accounts: vec![ALICE, outsider, BOB],
                     },
                 ])
             );
@@ -1050,7 +1042,7 @@ mod tests {
             // Audits allow and record delegated reads, even via `orgOf`, but not self or registrar.
             let read = |reader| DelegatedRead::Account {
                 reader,
-                accounts: [ALICE; MAX_PARTIES],
+                accounts: vec![ALICE],
             };
             let ((), reads) = audit_reads(|| {
                 assert!(identity.can_read(ALICE, ALICE).unwrap());

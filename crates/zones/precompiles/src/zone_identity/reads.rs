@@ -9,19 +9,16 @@ std::thread_local! {
     static AUDIT: RefCell<Option<HashSet<DelegatedRead>>> = const { RefCell::new(None) };
 }
 
-/// The most parties a getter names: a claim receipt's originator, receiver and recovery authority.
-pub const MAX_PARTIES: usize = 3;
-
 /// A read of state that `reader` may read only through `ZoneIdentity`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DelegatedRead {
     /// `reader` reads state any of `accounts` may read; it stands if `canRead` holds for any.
     Account {
         /// The address reading.
         reader: Address,
-        /// The parties a getter names, such as an allowance's owner and spender, padded with the
-        /// first; one account repeated for a read of a single account's state.
-        accounts: [Address; MAX_PARTIES],
+        /// The parties a getter names, such as an allowance's owner and spender, or the one account
+        /// whose state it reads.
+        accounts: Vec<Address>,
     },
     /// `reader` reads an org's configuration; it stands if `reader` may read any of `orgs`.
     Org {
@@ -53,11 +50,12 @@ pub(super) fn auditing() -> bool {
     AUDIT.with_borrow(Option::is_some)
 }
 
-/// Whether `read` proceeds: `allowed`, or true while audited, recording it.
-pub(super) fn admit(read: DelegatedRead, allowed: bool) -> bool {
+/// Whether a read proceeds: `allowed`, or true while audited, recording `read()`, which is built
+/// only then.
+pub(super) fn admit(read: impl FnOnce() -> DelegatedRead, allowed: bool) -> bool {
     AUDIT.with_borrow_mut(|audit| {
         audit.as_mut().map_or(allowed, |reads| {
-            reads.insert(read);
+            reads.insert(read());
             true
         })
     })
