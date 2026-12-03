@@ -286,11 +286,11 @@ impl ZoneIdentity {
                 break;
             }
         }
-        let read = DelegatedRead::Account {
-            reader,
-            accounts: accounts.to_vec(),
-        };
-        Ok(reads::admit(read, may_read))
+        let accounts = accounts.to_vec();
+        Ok(reads::admit(
+            DelegatedRead::Account { reader, accounts },
+            may_read,
+        ))
     }
 
     /// `account`'s org, and whether `reader` may read it; gas is the same whatever the answer.
@@ -301,15 +301,16 @@ impl ZoneIdentity {
         })
     }
 
-    /// Whether `reader` may read either of `orgs`, such as an edge's ends. Both are read so the cost
-    /// doesn't depend on which one admits `reader`; the same org is read once.
+    /// Whether `reader` may read either of `orgs`, such as an edge's ends, unless audited. Both are
+    /// read so the cost doesn't depend on which one admits `reader`; the same org is read once.
     pub fn can_read_any_org(
         &self,
         reader: Address,
         orgs: [u64; 2],
     ) -> tempo_precompiles::Result<bool> {
-        Ok(self.can_read_org(reader, orgs[0])?
-            | (orgs[1] != orgs[0] && self.can_read_org(reader, orgs[1])?))
+        let may_read = self.can_read_org(reader, orgs[0])?
+            | (orgs[1] != orgs[0] && self.can_read_org(reader, orgs[1])?);
+        Ok(reads::admit(DelegatedRead::Org { reader, orgs }, may_read))
     }
 
     /// Whether `reader` is `org`'s admin or reader, never for org 0, at the same cost either way.
@@ -442,11 +443,7 @@ impl ZoneIdentity {
         if !registrar.is_zero() && caller == registrar {
             return Ok(());
         }
-        let read = DelegatedRead::Org {
-            reader: caller,
-            orgs,
-        };
-        if !reads::admit(read, self.can_read_any_org(caller, orgs)?) {
+        if !self.can_read_any_org(caller, orgs)? {
             return Err(ZoneIdentityError::unauthorized().into());
         }
         Ok(())
