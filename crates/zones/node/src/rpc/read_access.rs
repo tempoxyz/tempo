@@ -45,9 +45,10 @@ where
 {
     Ok(match scope {
         LogScope::Account(account) => ReadAccess::check(provider, reader, account)?.is_some(),
-        LogScope::Org(org) => {
-            identity_allows(provider, |identity| identity.can_read_org(reader, org))?.is_some()
-        }
+        LogScope::Org(org) => identity_allows(provider, |identity| {
+            identity.can_read_any_org(reader, [org, org])
+        })?
+        .is_some(),
     })
 }
 

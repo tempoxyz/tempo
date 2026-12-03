@@ -314,7 +314,7 @@ impl ZoneIdentity {
     }
 
     /// Whether `reader` is `org`'s admin or reader, never for org 0, at the same cost either way.
-    pub fn can_read_org(&self, reader: Address, org: u64) -> tempo_precompiles::Result<bool> {
+    fn can_read_org(&self, reader: Address, org: u64) -> tempo_precompiles::Result<bool> {
         let config = &self.orgs[org];
         let admin = config.admin.read()?;
         let listed = config.readers[reader].read()?;
