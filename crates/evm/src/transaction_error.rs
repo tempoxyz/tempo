@@ -369,7 +369,7 @@ pub enum ConfigurableAccountError {
     #[error("{0}")]
     Quorum(ConfigurableAccountQuorumError),
     /// An SLH-DSA owner approval on a chain or block where SLH-DSA owner signatures are inactive.
-    #[error("SLH-DSA owner signatures are not active on this chain")]
+    #[error("SLH-DSA owner signatures and configV1 are not active on this chain")]
     SlhDsaInactive,
 }
 

@@ -20,12 +20,26 @@ sol! {
             ConfigurableAccountOwner[] owners;
         }
 
+        struct ConfigurableAccountOwnerV1 {
+            bytes32 ownerId;
+            uint8 weight;
+        }
+
         event ConfigurableAccountConfigUpdated(
             address indexed account,
             bytes32 salt,
             uint64 version,
             uint8 threshold,
             ConfigurableAccountOwner[] owners
+        );
+
+        event ConfigurableAccountConfigV1Updated(
+            address indexed account,
+            bytes32 indexed commitment,
+            bytes32 salt,
+            uint64 version,
+            uint8 threshold,
+            ConfigurableAccountOwnerV1[] owners
         );
 
         event AccountUpgraded(

@@ -15,12 +15,12 @@ use reth_rpc_eth_types::EthApiError;
 use tempo_evm::{RecoveredTxEnvelope, TempoEvmEnv, TempoTxEnv};
 use tempo_primitives::{
     SignatureType, TempoHeader, TempoSignature, TempoTxEnvelope, TempoTxType,
-    crypto::SLH_DSA_SIGNATURE_LENGTH,
+    crypto::SLH_DSA_128S_SIGNATURE_LENGTH,
     transaction::{
         ConfigurableAccountQuorumError, ConfigurableAccountSignature,
         ConfigurableAccountWeightAccumulator, KeychainSignature,
         MAX_CONFIGURABLE_ACCOUNT_SIGNATURES, MAX_WEBAUTHN_SIGNATURE_LENGTH, PrimitiveSignature,
-        SlhDsaSignature,
+        SlhDsa128sSignature,
         tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
     },
 };
@@ -231,7 +231,7 @@ impl ConfigurableAccountSimulationSpec {
                 .owner_weight(approval.owner)
                 .ok_or_else(|| quorum_error(ConfigurableAccountQuorumError::SignerNotOwner))?;
             weight
-                .record_owner(approval.owner, owner_weight)
+                .record_owner(approval.owner.into_word(), owner_weight)
                 .map_err(quorum_error)?;
             signatures.push(match approval.key_type {
                 None => mock_webauthn_signature(MAX_OWNER_WEBAUTHN_DATA_LEN),
@@ -260,7 +260,9 @@ fn create_mock_tempo_sig(
     is_t1c: bool,
 ) -> Option<TempoSignature> {
     let key_type = match key_type {
-        SignatureType::ConfigurableAccount | SignatureType::SlhDsa => return None,
+        SignatureType::ConfigurableAccount
+        | SignatureType::SlhDsa128s
+        | SignatureType::SlhDsa256s => return None,
         SignatureType::Secp256k1 => PrimitiveSignatureType::Secp256k1,
         SignatureType::P256 => PrimitiveSignatureType::P256,
         SignatureType::WebAuthn => PrimitiveSignatureType::WebAuthn,
@@ -312,9 +314,9 @@ fn create_mock_primitive_signature(
             };
             mock_webauthn_signature(size.min(max_webauthn_data_len))
         }
-        PrimitiveSignatureType::SlhDsa => PrimitiveSignature::SlhDsa(SlhDsaSignature {
+        PrimitiveSignatureType::SlhDsa => PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
             public_key: B256::repeat_byte(0xff),
-            signature: Bytes::from(vec![0xff; SLH_DSA_SIGNATURE_LENGTH]),
+            signature: Bytes::from(vec![0xff; SLH_DSA_128S_SIGNATURE_LENGTH]),
         }),
     }
 }

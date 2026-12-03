@@ -105,6 +105,10 @@ split-debuginfo = "unpacked"
 [profile.dev.build-override]
 debug = "line-tables-only"
 
+# SLH-DSA signing and verification in tests is far too slow unoptimized.
+[profile.dev.package.slhdsa]
+opt-level = 3
+
 # Meant for testing - all optimizations, but with debug assertions and overflow checks.
 [profile.hivetests]
 inherits = "test"
@@ -417,7 +421,7 @@ serde_json = { version = "1.0.149", features = ["alloc", "raw_value"], default-f
 schnellru = "0.2"
 sha2 = { version = "0.10", default-features = false }
 # SLH-DSA (FIPS 205); default features only, the build its Lean proofs cover.
-slhdsa = { git = "https://github.com/danrobinson/rust-pq", rev = "462724e2b5f8ffe63a2ce76c9b1ab07099c1807b" }
+slhdsa = { git = "https://github.com/danrobinson/rust-pq", rev = "ebe4aef4789e23ea22d8b6973c1e678a6778929d" }
 tar = "0.4.46"
 tempfile = "3.24.0"
 thiserror = "2.0.18"

@@ -192,7 +192,7 @@ fn grant_simulation_signs_the_grant_with_mock_owner_approvals() {
         .as_configurable_account()
         .expect("the grant carries the mock quorum");
     assert_eq!(signature.account(), admin);
-    assert_eq!(signature.config(), &config());
+    assert_eq!(signature.config().as_v0(), Some(&config()));
     assert_eq!(signature.signatures().len(), 2);
 }
 

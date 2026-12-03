@@ -519,7 +519,7 @@ impl<'a> arbitrary::Arbitrary<'a> for KeyAuthorization {
             chain_id: u.arbitrary()?,
             // SLH-DSA is not an access key type, so it does not decode.
             key_type: match u.arbitrary()? {
-                SignatureType::SlhDsa => SignatureType::Secp256k1,
+                SignatureType::SlhDsa128s | SignatureType::SlhDsa256s => SignatureType::Secp256k1,
                 key_type => key_type,
             },
             key_id: u.arbitrary()?,

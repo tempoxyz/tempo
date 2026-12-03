@@ -1156,7 +1156,8 @@ async fn configurable_account_rpc_fill_and_access_list_preserve_authority() -> e
             let (key_type, key_data) = match owner.sign(B256::ZERO)? {
                 PrimitiveSignature::Secp256k1(_) => (PrimitiveSignatureType::Secp256k1, None),
                 PrimitiveSignature::P256(_) => (PrimitiveSignatureType::P256, None),
-                PrimitiveSignature::SlhDsa(_) => (PrimitiveSignatureType::SlhDsa, None),
+                PrimitiveSignature::SlhDsa128s(_) => (PrimitiveSignatureType::SlhDsa, None),
+                PrimitiveSignature::SlhDsa256s(_) => unreachable!("fixtures use configV0"),
                 PrimitiveSignature::WebAuthn(signature) => (
                     PrimitiveSignatureType::WebAuthn,
                     Some(Bytes::from(
@@ -1241,7 +1242,7 @@ async fn configurable_account_rpc_fill_and_access_list_preserve_authority() -> e
         .as_configurable_account()
         .ok_or_eyre("the grant carries the mock quorum")?;
     assert_eq!(quorum.account(), account.address);
-    assert_eq!(quorum.config(), &account.config);
+    assert_eq!(quorum.config().as_v0(), Some(&account.config));
     assert_eq!(quorum.signatures().len(), account.owners.len());
     assert_eq!(commitment(&env, account.address).await?, B256::ZERO);
     tx.gas_limit = estimate;

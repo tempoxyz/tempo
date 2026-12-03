@@ -20,8 +20,7 @@ use tempo_primitives::transaction::{
     ConfigurableAccountWeightAccumulator, KeychainSignature, KeychainVersion,
     MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES, MAX_CONFIGURABLE_ACCOUNT_OWNERS,
     MAX_CONFIGURABLE_ACCOUNT_SIGNATURES, PrimitiveSignature, SIGNATURE_TYPE_CONFIGURABLE_ACCOUNT,
-    SLH_DSA_SIGNATURE_ENCODED_LENGTH, SignatureType, TempoSignature, configurable_account_digest,
-    derive_p256_address,
+    SignatureType, TempoSignature, configurable_account_digest, derive_p256_address,
     tt_signature::{
         P256SignatureWithPreHash, SIGNATURE_TYPE_KEYCHAIN, SIGNATURE_TYPE_KEYCHAIN_V2,
         SIGNATURE_TYPE_WEBAUTHN, WebAuthnSignature, normalize_p256_s,
@@ -292,8 +291,11 @@ fn arbitrary_bounded_approvals() {
                 ConfigurableAccountSignature::arbitrary(&mut Unstructured::new(&input)).unwrap();
             approval_counts[signature.signatures().len() - 1] = true;
             for approval in signature.signatures() {
-                if let PrimitiveSignature::SlhDsa(_) = approval {
-                    assert_eq!(approval.encoded_length(), SLH_DSA_SIGNATURE_ENCODED_LENGTH);
+                if let PrimitiveSignature::SlhDsa128s(_) = approval {
+                    assert_eq!(
+                        approval.encoded_length(),
+                        tempo_primitives::transaction::SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH
+                    );
                 } else {
                     assert!(
                         approval.encoded_length() <= MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES
@@ -307,7 +309,8 @@ fn arbitrary_bounded_approvals() {
                         saw_max_webauthn |= approval.encoded_length()
                             == MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES;
                     }
-                    PrimitiveSignature::SlhDsa(_) => primitive_types[3] = true,
+                    PrimitiveSignature::SlhDsa128s(_) => primitive_types[3] = true,
+                    PrimitiveSignature::SlhDsa256s(_) => unreachable!("configV0 rejects 0x07"),
                 }
             }
             let bytes = alloy_rlp::encode(&signature);
@@ -738,7 +741,7 @@ fn configurable_account_quorum_reports_the_first_broken_rule(
     // Records each recovered owner with its configured weight, in order.
     let mut accumulator = ConfigurableAccountWeightAccumulator::new(threshold)?;
     for &(owner, weight) in approvals {
-        accumulator.record_owner(owner, weight)?;
+        accumulator.record_owner(owner.into_word(), weight)?;
     }
     accumulator.finish()
 }
@@ -990,7 +993,7 @@ proptest! {
             Ok(signatures) => {
                 let decoded = decoded.unwrap();
                 prop_assert_eq!(decoded.account(), account);
-                prop_assert_eq!(decoded.config(), &config);
+                prop_assert_eq!(decoded.config().as_v0(), Some(&config));
                 prop_assert_eq!(decoded.signatures(), signatures.as_slice());
 
                 let reencoded = alloy_rlp::encode(&decoded);
