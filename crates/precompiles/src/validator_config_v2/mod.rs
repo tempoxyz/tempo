@@ -1719,7 +1719,7 @@ mod tests {
                 IValidatorConfigV2::setPqPublicKeyCall {
                     idx: 0,
                     pqPublicKey: pq_key.clone(),
-                    signature: proof.clone(),
+                    signature: proof,
                 },
             )?;
             assert_eq!(vc.pq_public_key(key)?, pq_key);
@@ -1730,7 +1730,7 @@ mod tests {
                 other,
                 IValidatorConfigV2::setPqPublicKeyCall {
                     idx: 1,
-                    pqPublicKey: pq_key.clone(),
+                    pqPublicKey: pq_key,
                     signature: other_proof,
                 },
             );
@@ -1745,7 +1745,7 @@ mod tests {
                 other,
                 IValidatorConfigV2::setPqPublicKeyCall {
                     idx: 1,
-                    pqPublicKey: pq_key_2.clone(),
+                    pqPublicKey: pq_key_2,
                     signature: proof_for_key,
                 },
             );
