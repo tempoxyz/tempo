@@ -30,6 +30,7 @@ fn-dsa-comm = "0.4.0"
 ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "zeroize"] }
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
 rand_core.workspace = true
+thiserror.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
