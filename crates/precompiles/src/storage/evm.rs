@@ -844,9 +844,7 @@ pub trait EvmStorageExt {
     fn kind(&self) -> TempoEvmKind;
 
     /// Returns the chain's zone verifier PCRs, or `None` to use the compiled-in ones.
-    fn zone_verifier_pcrs(&self) -> Option<Arc<PcrPolicy>> {
-        None
-    }
+    fn zone_verifier_pcrs(&self) -> Option<Arc<PcrPolicy>>;
 }
 
 bitflags! {
@@ -1048,8 +1046,9 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         rc::Rc,
+        sync::Arc,
     };
-    use tempo_chainspec::hardfork::TempoHardfork;
+    use tempo_chainspec::{hardfork::TempoHardfork, zone_verifier::PcrPolicy};
     use tempo_primitives::{TempoBlockEnv, TempoBlockExt, TempoEvmKind};
 
     /// The precompile whose call frame the nested-call tests run in.
@@ -1071,6 +1070,10 @@ mod tests {
 
         fn kind(&self) -> TempoEvmKind {
             TempoEvmKind::L1
+        }
+
+        fn zone_verifier_pcrs(&self) -> Option<Arc<PcrPolicy>> {
+            None
         }
     }
 
