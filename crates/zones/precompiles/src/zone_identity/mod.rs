@@ -4,10 +4,10 @@
 
 mod dispatch;
 
-#[cfg(feature = "std")]
 mod reads;
 #[cfg(feature = "std")]
-pub use reads::{DelegatedRead, audit_reads};
+pub use reads::audit_reads;
+pub use reads::{DelegatedRead, ReadScope};
 
 use alloy_primitives::Address;
 use tempo_contracts::zones::{IZoneIdentity, ZoneIdentityError};
@@ -270,22 +270,58 @@ impl ZoneIdentity {
 
     /// Whether `reader` is `account` or its org's admin or reader, outside org 0, unless audited.
     pub fn can_read(&self, reader: Address, account: Address) -> crate::Result<bool> {
-        Ok(reader == account || self.read_member(reader, account)?.1)
+        self.can_read_any(reader, &[account])
+    }
+
+    /// Whether `reader` is one of `accounts` or may read one of them, unless audited. It reads
+    /// them all, so gas doesn't show which one it may read, and an audit records one read that any
+    /// of them allows, since which one does may differ at latest.
+    pub fn can_read_any(&self, reader: Address, accounts: &[Address]) -> crate::Result<bool> {
+        if accounts.contains(&reader) {
+            return Ok(true);
+        }
+        let mut may_read = false;
+        for &account in accounts {
+            may_read |= self.read_member(reader, account)?.1;
+        }
+        Ok(reads::admit(may_read, || DelegatedRead {
+            reader,
+            scope: ReadScope::Accounts(accounts.to_vec()),
+        }))
+    }
+
+    /// Whether `read` is allowed, unless audited: how a read recorded at an earlier block is
+    /// rechecked at latest.
+    pub fn allows_read(&self, read: &DelegatedRead) -> crate::Result<bool> {
+        match &read.scope {
+            ReadScope::Accounts(accounts) => self.can_read_any(read.reader, accounts),
+            ReadScope::Orgs(orgs) => self.can_read_any_org(read.reader, orgs),
+        }
     }
 
     /// `account`'s org, and whether `reader` may read it; gas is the same whatever the answer.
     fn read_member(&self, reader: Address, account: Address) -> crate::Result<(u64, bool)> {
         self.storage.with_cold_pricing(|| {
             let org = self.members[account].read()?;
-            let may_read = self.can_read_org(reader, org)?;
-            #[cfg(feature = "std")]
-            let may_read = reads::admit(DelegatedRead { reader, account }, may_read);
-            Ok((org, may_read))
+            Ok((org, self.can_read_org(reader, org)?))
         })
     }
 
+    /// Whether `reader` may read any of `orgs`, such as an edge's ends, unless audited. It reads
+    /// them all, so gas doesn't show which one admits `reader`.
+    fn can_read_any_org(&self, reader: Address, orgs: &[u64]) -> tempo_precompiles::Result<bool> {
+        let mut may_read = false;
+        for &org in orgs {
+            may_read |= self.can_read_org(reader, org)?;
+        }
+        Ok(reads::admit(may_read, || DelegatedRead {
+            reader,
+            scope: ReadScope::Orgs(orgs.to_vec()),
+        }))
+    }
+
     /// Whether `reader` is `org`'s admin or reader, never for org 0, at the same cost either way.
-    pub fn can_read_org(&self, reader: Address, org: u64) -> tempo_precompiles::Result<bool> {
+    fn can_read_org(&self, reader: Address, org: u64) -> tempo_precompiles::Result<bool> {
         let config = &self.orgs[org];
         let admin = config.admin.read()?;
         let listed = config.readers[reader].read()?;
@@ -315,17 +351,21 @@ impl ZoneIdentity {
     /// The org `account` is in, for a caller that may read it, or the registrar.
     pub fn org_of(&self, caller: Address, registrar: Address, account: Address) -> ZoneResult<u64> {
         // Checked first so an audit never records these reads as delegated.
-        if caller == account || !registrar.is_zero() && caller == registrar {
+        if caller == account || ensure_caller(caller, registrar).is_ok() {
             return Ok(self.member_org(account)?);
         }
         let (org, may_read) = self.read_member(caller, account)?;
-        if !may_read {
+        let read = || DelegatedRead {
+            reader: caller,
+            scope: ReadScope::Accounts(alloc::vec![account]),
+        };
+        if !reads::admit(may_read, read) {
             return Err(ZoneIdentityError::unauthorized().into());
         }
         Ok(org)
     }
 
-    /// Whether the edge allows `token`, for either org's admin or the registrar.
+    /// Whether the edge allows `token`, for either org's admin or readers, or the registrar.
     pub fn edge(
         &self,
         caller: Address,
@@ -334,15 +374,13 @@ impl ZoneIdentity {
         to: u64,
         token: Address,
     ) -> ZoneResult<bool> {
-        if caller != self.org_admin(from)? && caller != self.org_admin(to)? {
-            ensure_caller(caller, registrar)?;
-        }
+        self.ensure_config_reader(caller, registrar, &[from, to])?;
         Ok(self.orgs[from].edges[to][token]
             .read()?
             .allows_between(from, to))
     }
 
-    /// `org`'s rule for `target` and `token`, for its admin or the registrar.
+    /// `org`'s rule for `target` and `token`, for its admin or readers, or the registrar.
     pub fn l1_target(
         &self,
         caller: Address,
@@ -351,11 +389,11 @@ impl ZoneIdentity {
         target: Address,
         token: Address,
     ) -> ZoneResult<L1Target> {
-        self.ensure_org_reader(caller, registrar, org)?;
+        self.ensure_config_reader(caller, registrar, &[org])?;
         Ok(self.orgs[org].l1[token].targets[target].read()?)
     }
 
-    /// `org`'s policy for `token`, for `org`'s admin or the registrar.
+    /// `org`'s policy for `token`, for its admin or readers, or the registrar.
     pub fn l1_policy(
         &self,
         caller: Address,
@@ -363,7 +401,7 @@ impl ZoneIdentity {
         org: u64,
         token: Address,
     ) -> ZoneResult<L1Policy> {
-        self.ensure_org_reader(caller, registrar, org)?;
+        self.ensure_config_reader(caller, registrar, &[org])?;
         Ok(self.orgs[org].l1[token].policy.read()?)
     }
 
@@ -408,10 +446,19 @@ impl ZoneIdentity {
         ensure_caller(caller, self.org_admin(org)?)
     }
 
-    /// Rejects a caller that is neither `org`'s admin nor the registrar.
-    fn ensure_org_reader(&self, caller: Address, registrar: Address, org: u64) -> ZoneResult<()> {
-        if caller != self.org_admin(org)? {
-            ensure_caller(caller, registrar)?;
+    /// Rejects a caller that is neither the registrar nor an admin or reader of any of `orgs`.
+    fn ensure_config_reader(
+        &self,
+        caller: Address,
+        registrar: Address,
+        orgs: &[u64],
+    ) -> ZoneResult<()> {
+        // Checked first so an audit never records the registrar's reads as delegated.
+        if ensure_caller(caller, registrar).is_ok() {
+            return Ok(());
+        }
+        if !self.can_read_any_org(caller, orgs)? {
+            return Err(ZoneIdentityError::unauthorized().into());
         }
         Ok(())
     }
@@ -907,6 +954,54 @@ mod tests {
     }
 
     #[test]
+    fn a_reader_of_any_party_reads() {
+        with_identity(|identity, registrar| {
+            let usd = token(1);
+            let (admin, _) = org_with_members(identity, registrar, usd);
+            let outsider = Address::repeat_byte(0x55);
+            let stray = Address::repeat_byte(0x66);
+            // ALICE and BOB are in ~B~admin~B~'s org; ~B~outsider~B~ is in none.
+            for (reader, accounts, readable) in [
+                (admin, &[outsider, ALICE][..], true),
+                (admin, &[outsider, stray, BOB][..], true),
+                (admin, &[outsider, stray][..], false),
+                (outsider, &[ALICE, outsider][..], true),
+                (stray, &[ALICE, outsider][..], false),
+                (stray, &[][..], false),
+            ] {
+                assert_eq!(
+                    identity.can_read_any(reader, accounts).unwrap(),
+                    readable,
+                    "{reader} reads any of {accounts:?}"
+                );
+            }
+            // Audited, every party is read and one read records them all, whichever admits.
+            let ((), reads) = audit_reads(|| {
+                assert!(identity.can_read_any(admin, &[outsider, ALICE]).unwrap());
+                assert!(identity.can_read_any(stray, &[outsider, stray]).unwrap());
+                assert!(
+                    identity
+                        .can_read_any(stray, &[ALICE, outsider, BOB])
+                        .unwrap()
+                );
+            });
+            assert_eq!(
+                reads,
+                HashSet::from_iter([
+                    DelegatedRead {
+                        reader: admin,
+                        scope: ReadScope::Accounts(vec![outsider, ALICE])
+                    },
+                    DelegatedRead {
+                        reader: stray,
+                        scope: ReadScope::Accounts(vec![ALICE, outsider, BOB])
+                    },
+                ])
+            );
+        });
+    }
+
+    #[test]
     fn readers_stay_until_removed() {
         with_identity(|identity, registrar| {
             let usd = token(1);
@@ -937,7 +1032,7 @@ mod tests {
             // Audits allow and record delegated reads, even via `orgOf`, but not self or registrar.
             let read = |reader| DelegatedRead {
                 reader,
-                account: ALICE,
+                scope: ReadScope::Accounts(vec![ALICE]),
             };
             let ((), reads) = audit_reads(|| {
                 assert!(identity.can_read(ALICE, ALICE).unwrap());
@@ -996,6 +1091,95 @@ mod tests {
                     Err(identity_error(error))
                 );
             }
+        });
+    }
+
+    #[test]
+    fn org_config_is_readable_by_its_readers() {
+        with_identity(|identity, registrar| {
+            let usd = token(1);
+            let (admin_a, admin_b) = (Address::repeat_byte(1), Address::repeat_byte(2));
+            let a = identity.create_org(registrar, registrar, admin_a).unwrap();
+            let b = identity.create_org(registrar, registrar, admin_b).unwrap();
+            let auditor = Address::repeat_byte(0x77);
+            let outsider = Address::repeat_byte(0x99);
+            let rules = L1Target {
+                deposit_from: true,
+                withdraw_to: false,
+            };
+            identity.set_edge(admin_a, a, b, &[usd], true).unwrap();
+            identity.set_edge(admin_b, a, b, &[usd], true).unwrap();
+            identity
+                .set_l1_target(admin_b, b, OFFRAMP, &[usd], rules)
+                .unwrap();
+            identity.set_reader(admin_b, b, auditor, true).unwrap();
+
+            // A reader of either end reads the edge, but only its own org's Tempo rules.
+            for caller in [admin_a, admin_b, auditor, registrar] {
+                assert_eq!(identity.edge(caller, registrar, a, b, usd), Ok(true));
+                assert_eq!(identity.edge(caller, registrar, b, a, usd), Ok(false));
+            }
+            for caller in [admin_b, auditor, registrar] {
+                assert_eq!(
+                    identity.l1_target(caller, registrar, b, OFFRAMP, usd),
+                    Ok(rules)
+                );
+                assert_eq!(
+                    identity.l1_policy(caller, registrar, b, usd),
+                    Ok(L1Policy::default())
+                );
+            }
+            for (caller, org) in [(auditor, a), (outsider, b), (admin_a, b)] {
+                assert_eq!(
+                    identity.l1_target(caller, registrar, org, OFFRAMP, usd),
+                    Err(identity_error(ZoneIdentityError::unauthorized()))
+                );
+                assert_eq!(
+                    identity.l1_policy(caller, registrar, org, usd),
+                    Err(identity_error(ZoneIdentityError::unauthorized()))
+                );
+            }
+            assert_eq!(
+                identity.edge(outsider, registrar, a, b, usd),
+                Err(identity_error(ZoneIdentityError::unauthorized()))
+            );
+
+            // Audits allow and record each read as one condition over its orgs, but not the
+            // registrar's.
+            let ((), reads) = audit_reads(|| {
+                assert_eq!(identity.edge(outsider, registrar, a, b, usd), Ok(true));
+                assert_eq!(
+                    identity.l1_policy(auditor, registrar, b, usd),
+                    Ok(L1Policy::default())
+                );
+                assert_eq!(
+                    identity.l1_policy(registrar, registrar, b, usd),
+                    Ok(L1Policy::default())
+                );
+            });
+            assert_eq!(
+                reads,
+                HashSet::from_iter([
+                    DelegatedRead {
+                        reader: outsider,
+                        scope: ReadScope::Orgs(vec![a, b])
+                    },
+                    DelegatedRead {
+                        reader: auditor,
+                        scope: ReadScope::Orgs(vec![b])
+                    },
+                ])
+            );
+
+            identity.set_reader(admin_b, b, auditor, false).unwrap();
+            assert_eq!(
+                identity.edge(auditor, registrar, a, b, usd),
+                Err(identity_error(ZoneIdentityError::unauthorized()))
+            );
+            assert_eq!(
+                identity.l1_policy(auditor, registrar, b, usd),
+                Err(identity_error(ZoneIdentityError::unauthorized()))
+            );
         });
     }
 
