@@ -694,8 +694,18 @@ def txgen-fund-accounts [txgen_bin: string, spec_path: string, rpc_url: string] 
         print "  Funding txgen accounts (verifying balances)..."
         let result = (^$txgen_bin fund -s $spec_path --rpc $rpc_url --drain-timeout-secs $TXGEN_HELPER_FUND_DRAIN_TIMEOUT_SECS | complete)
         if $result.stdout != "" { print $result.stdout }
+        if $result.stderr != "" { print $result.stderr }
         if $result.exit_code != 0 {
             error make { msg: $"failed to fund txgen accounts for ($spec_path): ($result.stderr | str trim)" }
+        }
+        # Experiment: also request faucet funding once for every account, including those already
+        # above fund's threshold, as the faucet-only path did. No account can reach this
+        # --min-balance, so fund ends by reporting every account short; that exit is expected.
+        print "  Topping up every txgen account once..."
+        let topup = (^$txgen_bin fund -s $spec_path --rpc $rpc_url --drain-timeout-secs $TXGEN_HELPER_FUND_DRAIN_TIMEOUT_SECS --min-balance "10000000000000000000000000000000000000000" --rounds 1 | complete)
+        if $topup.stderr != "" { print ($topup.stderr | lines | where { |line| $line | str starts-with "fund:" } | str join (char nl)) }
+        if not ($topup.stderr | str contains "fund: round 1/1: requested") {
+            error make { msg: $"top-up funding did not run for ($spec_path): ($topup.stderr | str trim)" }
         }
         return
     }
