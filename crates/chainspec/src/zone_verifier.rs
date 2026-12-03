@@ -74,9 +74,6 @@ impl PcrPolicy {
     }
 
     fn from_raw(entries: Vec<RawEntry>) -> Result<Self, PolicyError> {
-        if entries.is_empty() {
-            return Err(PolicyError::Empty);
-        }
         // Entries for hardforks this binary doesn't know yet must come last, and are ignored.
         let forks: Vec<_> = entries.iter().map_while(RawEntry::fork).collect();
         if let Some(index) = entries[forks.len()..]
@@ -84,6 +81,9 @@ impl PcrPolicy {
             .position(|entry| entry.fork().is_some())
         {
             return Err(PolicyError::Order(forks.len() + index));
+        }
+        if forks.is_empty() {
+            return Err(PolicyError::Empty);
         }
         if let Some(index) = forks.windows(2).position(|pair| pair[0] >= pair[1]) {
             return Err(PolicyError::Order(index + 1));
@@ -114,7 +114,7 @@ impl PcrPolicy {
 pub enum PolicyError {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
-    #[error("the policy must have at least one entry")]
+    #[error("the policy must have at least one entry for a known hardfork")]
     Empty,
     #[error("entry {0} must accept at least one image")]
     EmptyAccept(usize),
@@ -223,6 +223,7 @@ mod tests {
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}]), MAINNET_CHAIN_ID => matches Err(PolicyError::BuiltInChain(MAINNET_CHAIN_ID)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}]), MODERATO_CHAIN_ID => matches Err(PolicyError::BuiltInChain(MODERATO_CHAIN_ID)))]
     #[test_case(json!([]), 1 => matches Err(PolicyError::Empty))]
+    #[test_case(json!([{"hardfork": "T99", "nitroV1": []}]), 1 => matches Err(PolicyError::Empty))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": []}]), 1 => matches Err(PolicyError::EmptyAccept(0)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("00")]}]), 1 => matches Err(PolicyError::Pcrs(0)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("1")]}]), 1 => matches Err(PolicyError::Pcrs(0)))]
