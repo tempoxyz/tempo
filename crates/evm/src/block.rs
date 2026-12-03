@@ -979,12 +979,44 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         Ok(gas_output)
     }
 
+    fn execute_transaction(
+        &mut self,
+        tx: impl ExecutorTx<Self>,
+    ) -> Result<GasOutput, BlockExecutionError> {
+        #[cfg(feature = "engine")]
+        let (mut tx_env, recovered) = tx.into_parts();
+        #[cfg(not(feature = "engine"))]
+        let (tx_env, recovered) = tx.into_parts();
+        #[cfg(feature = "engine")]
+        if let Some(handle) = tx_env.inner_mut().take_parallel_replay_handle()
+            && self.evm().state().bal_builder().is_none()
+            && let Some(replay) = handle.table.try_take(handle.index)
+        {
+            match self.execute_recovered_with_actions_gas(recovered.tx(), replay) {
+                Ok(gas_output) => return Ok(gas_output),
+                Err(err)
+                    if crate::StorageActionReplayError::from_block_execution_error(&err)
+                        .is_some() =>
+                {
+                    // Conflict or replayable precondition changed: fall through to serial
+                    // execution.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.execute_transaction_with_commit_condition((tx_env, recovered), |_, _| {
+            CommitChanges::Yes
+        })
+        .map(|gas| gas.expect("commit condition always commits"))
+    }
+
     fn execute_transaction_with_commit_condition(
         &mut self,
         tx: impl ExecutorTx<Self>,
         f: impl FnOnce(&TxResult<TempoEvmTypes>, TxStateChanges<'_>) -> CommitChanges,
     ) -> Result<Option<GasOutput>, BlockExecutionError> {
         let (mut tx_env, recovered) = tx.into_parts();
+        self.invalidate_expiring_nonce_cache();
         // Remove any prewarming-specific context that was added to the tx env.
         tx_env.inner_mut().set_expiring_nonce_idx(None);
         let original = recovered.tx();

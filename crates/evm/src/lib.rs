@@ -87,6 +87,7 @@ pub struct TempoEvmConfig {
     chain_spec: Arc<TempoChainSpec>,
     evm_factory: TempoEvmFactory,
     sender_recovery_cache: Option<SenderRecoveryCache>,
+    parallel_validator: bool,
     /// Block assembler used by payload construction.
     pub block_assembler: TempoBlockAssembler,
 }
@@ -113,12 +114,20 @@ impl TempoEvmConfig {
         Self {
             evm_factory: TempoEvmFactory::default(),
             sender_recovery_cache: None,
+            parallel_validator: false,
             block_assembler: TempoBlockAssembler::new(chain_spec.clone()),
             chain_spec,
         }
     }
 
     /// Uses the provided sender recovery cache.
+    /// Enables unified single-pass parallel replay inside Reth's prewarming workers during
+    /// block validation.
+    pub const fn with_parallel_validator(mut self, enabled: bool) -> Self {
+        self.parallel_validator = enabled;
+        self
+    }
+
     pub fn with_sender_recovery_cache(mut self, cache: SenderRecoveryCache) -> Self {
         self.sender_recovery_cache = Some(cache);
         self
@@ -259,7 +268,13 @@ impl ConfigureEvm for TempoEvmConfig {
     where
         DB: Database + 'a,
     {
-        let ext = self.evm_factory.evm_ext(TempoEvmExt::default());
+        #[cfg_attr(not(feature = "engine"), allow(unused_mut))]
+        let mut ext = self.evm_factory.evm_ext(TempoEvmExt::default());
+        #[cfg(feature = "engine")]
+        if !metrics_enabled && self.parallel_validator {
+            ext.record_prewarm_replay = true;
+            ext.actions.enable();
+        }
         let precompiles =
             self.evm_factory
                 .cached_precompiles(&evm_env, &ext, cache_map, metrics_enabled);
