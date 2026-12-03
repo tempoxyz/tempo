@@ -843,7 +843,7 @@ pub trait EvmStorageExt {
     /// Returns the kind of the EVM, whose rules every storage context over it follows.
     fn kind(&self) -> TempoEvmKind;
 
-    /// Returns the chain's zone verifier PCRs, or `None` to use the compiled-in ones.
+    /// Returns the chain's zone verifier PCRs.
     fn zone_verifier_pcrs(&self) -> Arc<PcrPolicy>;
 }
 

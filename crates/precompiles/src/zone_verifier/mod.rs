@@ -27,8 +27,8 @@ pub struct ZoneVerifier {}
 impl ZoneVerifier {
     /// Verifies against the chain's PCRs.
     pub fn verify(&self, portal: Address, call: IZoneVerifier::verifyCall) -> Result<bool> {
-        let pcrs = self.storage.zone_verifier_pcrs();
-        let accepted = pcrs.at(self.storage.spec()).unwrap_or_default();
+        let policy = self.storage.zone_verifier_pcrs();
+        let accepted = policy.at(self.storage.spec()).unwrap_or_default();
         self.verify_with_policy(portal, call, AWS_NITRO_ROOT_DER, accepted)
     }
 

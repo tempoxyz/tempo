@@ -2,10 +2,10 @@
 # Verify every image a zone verifier PCR entry accepts against the image itself.
 # Usage: verify-zone-verifier-pcrs.sh [path/to/pcrs.json]
 # Requires docker, jq and GH_TOKEN with read access to tempoxyz/tempo. For each accepted image:
+# - the image is a pinned prover digest and the commit a full tempoxyz/tempo commit URL;
 # - the commit exists on tempoxyz/tempo main and is the image's OCI revision;
 # - the image's own nitro-cli measures its EIF with its listed PCRs;
 # - the image's Nitro PCR labels match both its listed PCRs and the measured EIF.
-# - the image is a pinned prover digest and the commit a full tempoxyz/tempo commit URL.
 # PCR formats are enforced by the parser in crates/chainspec/src/zone_verifier.rs.
 set -euo pipefail
 

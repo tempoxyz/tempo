@@ -55,7 +55,6 @@ fn default_max_age_seconds() -> u64 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteProverConfig {
     address: String,
-    /// Accepted if any one policy matches.
     policies: Vec<Policy>,
 }
 
