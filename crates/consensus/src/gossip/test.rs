@@ -344,7 +344,7 @@ fn start_with(context: &mut deterministic::Context, verify_rate: NonZeroU32) -> 
 /// test pins the layout, not their validity.
 #[test]
 fn full_frame_layout_is_frozen() {
-    const FALCON_SIGNATURE_SIZE: usize = 666;
+    const FALCON_SIGNATURE_SIZE: usize = 17_088;
     assert_eq!(
         <tempo_pq::scheme::FalconSignature as commonware_codec::FixedSize>::SIZE,
         FALCON_SIGNATURE_SIZE,

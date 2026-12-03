@@ -294,7 +294,7 @@ pub(super) fn listen_end(state: ListenState, msg: Ack) -> Result<Transcript, Err
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::falcon;
+    use crate::slhdsa;
     use commonware_codec::{DecodeExt, Encode};
     use commonware_cryptography::Verifier as _;
     use commonware_formatting::hex;
@@ -407,18 +407,18 @@ mod tests {
         let (_, transcript) = dial_end(d_state, syn_ack).unwrap();
         assert_eq!(
             hex(&transcript.summarize()),
-            "4274cce3087a171f4c1a6212af9957a5e91dc99d66e02613dcc71c7952f1eabc"
+            "9ccc36838f20f074057821f35f815991a2d594ddd6b9bd04646811f49134b96a"
         );
     }
 
     /// Pins the message sizes. They match the issue's figures: `Syn` is 8 (timestamp) + 1,216
-    /// (encapsulation key) + 730 (signature) and `SynAck` is 8 + 1,120 (ciphertext) + 730 + 32
+    /// (encapsulation key) + 17,152 (signature) and `SynAck` is 8 + 1,120 (ciphertext) + 17,152 + 32
     /// (confirmation). On the wire each frame also carries a 2-byte length prefix (1 byte for
     /// `Ack`), and the dialer first sends its 32-byte Ed25519 identity in a 33-byte frame.
     #[test]
     fn wire_sizes() {
-        assert_eq!(Syn::SIZE, 1_954);
-        assert_eq!(SynAck::SIZE, 1_890);
+        assert_eq!(Syn::SIZE, 18_376);
+        assert_eq!(SynAck::SIZE, 18_312);
         assert_eq!(Ack::SIZE, 32);
 
         let peers = Peers::new();
@@ -515,7 +515,7 @@ mod tests {
         let (_, syn) = dial_start(&mut rng, peers.dialer_context());
         let wrong = hybrid::PublicKey::from_parts(
             peers.dialer.public_key().ed25519().clone(),
-            falcon::PrivateKey::random(&mut rng).public_key(),
+            slhdsa::PrivateKey::random(&mut rng).public_key(),
         );
         let ctx = Context::new(NAMESPACE, 0, 0..1, peers.listener, wrong);
         assert!(matches!(

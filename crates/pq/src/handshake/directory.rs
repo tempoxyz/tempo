@@ -1,7 +1,7 @@
 //! The registry that binds each validator's Ed25519 identity to its Falcon-512 key.
 
 use crate::{
-    falcon::{self, FnDsa512},
+    slhdsa::{self, SlhDsaSha2_128f},
     hybrid,
 };
 use commonware_cryptography::ed25519;
@@ -24,7 +24,7 @@ pub struct Directory {
 
 impl Directory {
     /// Binds `ed25519` to `falcon`, replacing any key it was bound to.
-    pub fn insert(&self, ed25519: ed25519::PublicKey, falcon: falcon::PublicKey<FnDsa512>) {
+    pub fn insert(&self, ed25519: ed25519::PublicKey, falcon: slhdsa::PublicKey<SlhDsaSha2_128f>) {
         let key = hybrid::PublicKey::from_parts(ed25519.clone(), falcon);
         self.keys.write().insert(ed25519, key);
     }
@@ -33,7 +33,7 @@ impl Directory {
     /// accepted. If `keys` binds an identity twice, the last binding wins.
     pub fn replace(
         &self,
-        keys: impl IntoIterator<Item = (ed25519::PublicKey, falcon::PublicKey<FnDsa512>)>,
+        keys: impl IntoIterator<Item = (ed25519::PublicKey, slhdsa::PublicKey<SlhDsaSha2_128f>)>,
     ) {
         let keys = bindings(keys);
         *self.keys.write() = keys;
@@ -45,8 +45,8 @@ impl Directory {
     }
 }
 
-impl FromIterator<(ed25519::PublicKey, falcon::PublicKey<FnDsa512>)> for Directory {
-    fn from_iter<T: IntoIterator<Item = (ed25519::PublicKey, falcon::PublicKey<FnDsa512>)>>(
+impl FromIterator<(ed25519::PublicKey, slhdsa::PublicKey<SlhDsaSha2_128f>)> for Directory {
+    fn from_iter<T: IntoIterator<Item = (ed25519::PublicKey, slhdsa::PublicKey<SlhDsaSha2_128f>)>>(
         keys: T,
     ) -> Self {
         Self {
@@ -57,7 +57,7 @@ impl FromIterator<(ed25519::PublicKey, falcon::PublicKey<FnDsa512>)> for Directo
 
 /// Builds the map from Ed25519 identities to the hybrid keys they form with their Falcon-512 keys.
 fn bindings(
-    keys: impl IntoIterator<Item = (ed25519::PublicKey, falcon::PublicKey<FnDsa512>)>,
+    keys: impl IntoIterator<Item = (ed25519::PublicKey, slhdsa::PublicKey<SlhDsaSha2_128f>)>,
 ) -> HashMap<ed25519::PublicKey, hybrid::PublicKey> {
     keys.into_iter()
         .map(|(ed25519, falcon)| {

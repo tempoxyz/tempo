@@ -27,8 +27,8 @@ const NEW_FINALIZATION: u8 = 0x00;
 
 /// Largest frame accepted from a peer.
 ///
-/// A finalization carries one Falcon-512 signature (666 bytes) per signer, so this admits
-/// certificates of committees of up to about 390 validators. This limit reduces the work an
+/// A finalization carries one SLH-DSA-SHA2-128f signature (17,088 bytes) per signer, so this
+/// admits certificates of committees of up to about 15 validators. This limit reduces the work an
 /// unauthenticated peer can request before signature verification.
 pub const MAX_FRAME_BYTES: usize = 256 * 1024;
 

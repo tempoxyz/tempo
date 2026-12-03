@@ -279,7 +279,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::falcon;
+    use crate::slhdsa;
     use commonware_math::algebra::Random as _;
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
     use commonware_stream::{Handshake as _, Upgrader as _, cups};
@@ -382,7 +382,7 @@ mod tests {
         [
             (
                 key.ed25519().public_key(),
-                falcon::PrivateKey::random(test_rng()).public_key(),
+                slhdsa::PrivateKey::random(test_rng()).public_key(),
             ),
             (other.ed25519().clone(), other.falcon().clone()),
         ]

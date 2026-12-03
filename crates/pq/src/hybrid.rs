@@ -6,8 +6,8 @@
 //!
 //! ```text
 //! private    | Ed25519 seed (32) | Falcon-512 seed (32)  |   64 B
-//! public     | Ed25519 key (32)  | Falcon-512 key (897)  |  929 B
-//! signature  | Ed25519 sig (64)  | Falcon-512 sig (666)  |  730 B
+//! public     | Ed25519 key (32)  | SLH-DSA key (32)      |   64 B
+//! signature  | Ed25519 sig (64)  | SLH-DSA sig (17,088)  | 17,152 B
 //! ```
 //!
 //! # Rules
@@ -33,7 +33,7 @@
 //! [Signer]: commonware_cryptography::Signer
 //! [Verifier]: commonware_cryptography::Verifier
 
-use crate::falcon::{self, FnDsa512};
+use crate::slhdsa::{self, SlhDsaSha2_128f};
 use bytes::{BufMut, Bytes, BytesMut};
 use commonware_codec::{Buf, Error as CodecError, FixedSize, Read, ReadExt as _, Write};
 use commonware_cryptography::{BatchEntry, BatchVerifier, Signer as _, Verifier as _, ed25519};
@@ -55,9 +55,9 @@ use zeroize::Zeroizing;
 /// Prefixed to the namespace before either half signs or verifies.
 pub(crate) const LABEL: &[u8] = b"TEMPO_HYBRID_ED25519_FALCON512_V1";
 
-const PRIVATE_KEY_LENGTH: usize = ed25519::PrivateKey::SIZE + falcon::PrivateKey::<FnDsa512>::SIZE;
-const PUBLIC_KEY_LENGTH: usize = ed25519::PublicKey::SIZE + falcon::PublicKey::<FnDsa512>::SIZE;
-const SIGNATURE_LENGTH: usize = ed25519::Signature::SIZE + falcon::Signature::<FnDsa512>::SIZE;
+const PRIVATE_KEY_LENGTH: usize = ed25519::PrivateKey::SIZE + slhdsa::PrivateKey::<SlhDsaSha2_128f>::SIZE;
+const PUBLIC_KEY_LENGTH: usize = ed25519::PublicKey::SIZE + slhdsa::PublicKey::<SlhDsaSha2_128f>::SIZE;
+const SIGNATURE_LENGTH: usize = ed25519::Signature::SIZE + slhdsa::Signature::<SlhDsaSha2_128f>::SIZE;
 
 /// Hybrid private key: an Ed25519 private key and a Falcon-512 private key.
 ///
@@ -66,13 +66,13 @@ const SIGNATURE_LENGTH: usize = ed25519::Signature::SIZE + falcon::Signature::<F
 #[derive(Clone)]
 pub struct PrivateKey {
     ed25519: ed25519::PrivateKey,
-    falcon: falcon::PrivateKey<FnDsa512>,
+    falcon: slhdsa::PrivateKey<SlhDsaSha2_128f>,
     public_key: PublicKey,
 }
 
 impl PrivateKey {
     /// Combines an Ed25519 private key and a Falcon-512 private key into a hybrid key.
-    pub fn from_parts(ed25519: ed25519::PrivateKey, falcon: falcon::PrivateKey<FnDsa512>) -> Self {
+    pub fn from_parts(ed25519: ed25519::PrivateKey, falcon: slhdsa::PrivateKey<SlhDsaSha2_128f>) -> Self {
         let public_key = PublicKey::from_parts(ed25519.public_key(), falcon.public_key());
         Self {
             ed25519,
@@ -87,7 +87,7 @@ impl PrivateKey {
     }
 
     /// Returns the Falcon-512 half.
-    pub const fn falcon(&self) -> &falcon::PrivateKey<FnDsa512> {
+    pub const fn falcon(&self) -> &slhdsa::PrivateKey<SlhDsaSha2_128f> {
         &self.falcon
     }
 
@@ -122,7 +122,7 @@ impl Random for PrivateKey {
     /// Draws the Ed25519 half first, then the Falcon-512 half.
     fn random(mut rng: impl CryptoRng) -> Self {
         let ed25519 = ed25519::PrivateKey::random(&mut rng);
-        let falcon = falcon::PrivateKey::random(&mut rng);
+        let falcon = slhdsa::PrivateKey::random(&mut rng);
         Self::from_parts(ed25519, falcon)
     }
 }
@@ -139,7 +139,7 @@ impl Read for PrivateKey {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let ed25519 = ed25519::PrivateKey::read(buf)?;
-        let falcon = falcon::PrivateKey::read(buf)?;
+        let falcon = slhdsa::PrivateKey::read(buf)?;
         Ok(Self::from_parts(ed25519, falcon))
     }
 }
@@ -188,12 +188,12 @@ struct PublicKeyInner {
     /// The Ed25519 encoding followed by the Falcon-512 encoding of the two halves below.
     raw: [u8; PUBLIC_KEY_LENGTH],
     ed25519: ed25519::PublicKey,
-    falcon: falcon::PublicKey<FnDsa512>,
+    falcon: slhdsa::PublicKey<SlhDsaSha2_128f>,
 }
 
 impl PublicKey {
     /// Combines an Ed25519 public key and a Falcon-512 public key into a hybrid key.
-    pub fn from_parts(ed25519: ed25519::PublicKey, falcon: falcon::PublicKey<FnDsa512>) -> Self {
+    pub fn from_parts(ed25519: ed25519::PublicKey, falcon: slhdsa::PublicKey<SlhDsaSha2_128f>) -> Self {
         let mut raw = [0u8; PUBLIC_KEY_LENGTH];
         let (ed25519_raw, falcon_raw) = raw.split_at_mut(ed25519::PublicKey::SIZE);
         ed25519_raw.copy_from_slice(&ed25519);
@@ -213,7 +213,7 @@ impl PublicKey {
     }
 
     /// Returns the Falcon-512 half.
-    pub fn falcon(&self) -> &falcon::PublicKey<FnDsa512> {
+    pub fn falcon(&self) -> &slhdsa::PublicKey<SlhDsaSha2_128f> {
         &self.inner.falcon
     }
 }
@@ -308,7 +308,7 @@ impl Read for PublicKey {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let ed25519 = ed25519::PublicKey::read(buf)?;
-        let falcon = falcon::PublicKey::read(buf)?;
+        let falcon = slhdsa::PublicKey::read(buf)?;
         Ok(Self::from_parts(ed25519, falcon))
     }
 }
@@ -381,7 +381,7 @@ pub struct Signature {
     /// The Ed25519 encoding followed by the Falcon-512 encoding of the two halves below.
     raw: Bytes,
     ed25519: ed25519::Signature,
-    falcon: falcon::Signature<FnDsa512>,
+    falcon: slhdsa::Signature<SlhDsaSha2_128f>,
 }
 
 impl Signature {
@@ -389,7 +389,7 @@ impl Signature {
     ///
     /// The result verifies only if each half signed under the hybrid label, as [PrivateKey]
     /// does.
-    pub fn from_parts(ed25519: ed25519::Signature, falcon: falcon::Signature<FnDsa512>) -> Self {
+    pub fn from_parts(ed25519: ed25519::Signature, falcon: slhdsa::Signature<SlhDsaSha2_128f>) -> Self {
         let mut raw = BytesMut::with_capacity(SIGNATURE_LENGTH);
         raw.put_slice(&ed25519);
         raw.put_slice(&falcon);
@@ -406,7 +406,7 @@ impl Signature {
     }
 
     /// Returns the Falcon-512 half.
-    pub const fn falcon(&self) -> &falcon::Signature<FnDsa512> {
+    pub const fn falcon(&self) -> &slhdsa::Signature<SlhDsaSha2_128f> {
         &self.falcon
     }
 }
@@ -424,7 +424,7 @@ impl Read for Signature {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let ed25519 = ed25519::Signature::read(buf)?;
-        let falcon = falcon::Signature::read(buf)?;
+        let falcon = slhdsa::Signature::read(buf)?;
         Ok(Self::from_parts(ed25519, falcon))
     }
 }
@@ -526,12 +526,12 @@ mod tests {
     #[test]
     fn sizes() {
         assert_eq!(PrivateKey::SIZE, 64);
-        assert_eq!(PublicKey::SIZE, 929);
-        assert_eq!(Signature::SIZE, 730);
+        assert_eq!(PublicKey::SIZE, 64);
+        assert_eq!(Signature::SIZE, 17_152);
         let key = private_key(1);
         assert_eq!(key.encode().len(), 64);
-        assert_eq!(key.public_key().encode().len(), 929);
-        assert_eq!(key.sign(NAMESPACE, MESSAGE).encode().len(), 730);
+        assert_eq!(key.public_key().encode().len(), 64);
+        assert_eq!(key.sign(NAMESPACE, MESSAGE).encode().len(), 17_152);
     }
 
     #[test]
@@ -622,6 +622,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "every SLH-DSA public key encoding of the right length decodes"]
     fn decode_public_key_rejects_invalid_falcon_half() {
         // The header byte of a Falcon-512 signing key.
         let mut raw = private_key(1).public_key().to_vec();
@@ -633,6 +634,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "every SLH-DSA signature encoding of the right length decodes"]
     fn decode_signature_rejects_invalid_falcon_half() {
         // The Falcon-512 header byte without the signature tag.
         let mut raw = private_key(1).sign(NAMESPACE, MESSAGE).to_vec();
@@ -743,11 +745,11 @@ mod tests {
         let digest = |bytes: &[u8]| hex(&Sha256::hash(&[bytes]));
         assert_eq!(
             digest(&key.public_key()),
-            "4061210fc3e7d7ad26705c76526d184f4ab76c5e475b22bfac9a99b74890ccbe"
+            "3e27d7d1992fd2c75900f5cd9d9a2cb3a6a0fd442e54238e73758e3e69de3579"
         );
         assert_eq!(
             digest(&sig),
-            "ffa1e5ac01eea7b3d2f01b2e3ee0810eaedfe4be8c51b4ac7914405c71ec62c0"
+            "ff43f2d5077d40f562edbe3f877a9b2d15a2a2fcc7e38c953b298ff3cd903154"
         );
     }
 
