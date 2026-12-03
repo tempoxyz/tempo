@@ -33,11 +33,7 @@ trap cleanup EXIT
 mkdir "$scratch_dir/genesis" "$scratch_dir/binary"
 chmod 0755 "$scratch_dir/genesis" "$scratch_dir/binary"
 # The EIF's own measurements can't be listed in the genesis it embeds.
-if jq -e '.config | has("zoneVerifier")' "$BUILD_INPUT_FILE" >/dev/null; then
-  jq 'del(.config.zoneVerifier)' "$BUILD_INPUT_FILE" >"$scratch_dir/genesis/genesis.json"
-else
-  cp "$BUILD_INPUT_FILE" "$scratch_dir/genesis/genesis.json"
-fi
+jq 'del(.config.zoneVerifier)' "$BUILD_INPUT_FILE" >"$scratch_dir/genesis/genesis.json"
 cp "$PROVER_BINARY_DIR/tempo-zone-prover-enclave" "$scratch_dir/binary/tempo-zone-prover-enclave"
 chmod 0644 "$scratch_dir/genesis/genesis.json"
 chmod 0755 "$scratch_dir/binary/tempo-zone-prover-enclave"
