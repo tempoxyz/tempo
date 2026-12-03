@@ -218,7 +218,7 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
                         wrong.push(format!("stored order {order_id} as {order:?}"));
                     }
                     if let Some((escrowed, owed)) = f.escrow(&order) {
-                        let sent = moved(call, caller, STABLECOIN_DEX_ADDRESS, escrowed);
+                        let sent = spent(call, caller, escrowed);
                         let (before, after) = internal(f, caller, escrowed);
                         if sent + before != U512::from(owed) + after {
                             wrong.push(format!(
@@ -304,7 +304,7 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
             }
         };
         // Net of anything moved back the other way.
-        let sent = moved(call, caller, STABLECOIN_DEX_ADDRESS, token_in);
+        let sent = spent(call, caller, token_in);
         let returned = U512::from(tip20::received(
             &call.logs,
             STABLECOIN_DEX_ADDRESS,
@@ -341,13 +341,25 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
 
 /// What `from` transferred `to` in `token` during `call`.
 fn moved(call: &DexCall, from: Address, to: Address, token: Address) -> U512 {
-    call.logs
-        .iter()
-        .filter(|log| log.address == token)
-        .filter_map(|log| tip20::transfer(&log.data))
+    transfers(call, token)
         .filter(|t| (t.from, t.to) == (from, to))
         .map(|t| U512::from(t.amount))
         .sum()
+}
+
+/// What `from` transferred anyone in `token` during `call`.
+fn spent(call: &DexCall, from: Address, token: Address) -> U512 {
+    transfers(call, token)
+        .filter(|t| t.from == from)
+        .map(|t| U512::from(t.amount))
+        .sum()
+}
+
+fn transfers(call: &DexCall, token: Address) -> impl Iterator<Item = tip20::Transfer> + '_ {
+    call.logs
+        .iter()
+        .filter(move |log| log.address == token)
+        .filter_map(|log| tip20::transfer(&log.data))
 }
 
 /// `holder`'s internal balance of `token` before and after the step, zero when the step did not
