@@ -450,11 +450,11 @@ impl Order {
     ) -> StorageResult<Option<Self>> {
         let base_slot = order_id.mapping_slot(OrderMapping::base_slot());
         // A live legacy record keeps its nonzero ID there, a V1 or V2 one its maker and version.
-        let slot0 = storage.load(base_slot)?;
-        if slot0.is_zero() {
-            return Ok(None);
-        }
-        let order = load_record(storage, base_slot, order_id, slot0.try_into()?, |index| {
+        let version = match storage.load(base_slot)? {
+            slot0 if slot0.is_zero() => return Ok(None),
+            slot0 => OrderVersion::try_from(slot0)?,
+        };
+        let order = load_record(storage, base_slot, order_id, version, |index| {
             if let Some(key) = book(index) {
                 return Ok(key);
             }
