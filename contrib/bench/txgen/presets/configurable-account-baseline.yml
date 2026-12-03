@@ -1,0 +1,48 @@
+# Baseline for configurable-account.yml: the same transfers from plain secp256k1 accounts.
+# account owned by a secp256k1 key and a second owner, and carries both owner approvals.
+#
+#   TXGEN_CONFIGURABLE_SECOND_OWNER   secp256k1 | slh_dsa_128s | slh_dsa_256s
+#   TXGEN_CONFIGURABLE_GAS_LIMIT      gas limit of each transfer (default 2,000,000)
+#
+# The accounts are funded from the faucet (run with bloat=0), and their first transfer also
+# registers them. Protocol nonces, so a workload can be generated ahead of the measured window.
+# SLH-DSA approvals need a chain with `slhDsaTime` set.
+chain_id: 1337
+
+gas:
+  max_fee_per_gas: 100000000000
+  max_priority_fee_per_gas: 100000000000
+
+accounts:
+  users:
+    mnemonic: "test test test test test test test test test test test junk"
+    range:
+      - 0
+      - ${TXGEN_ACCOUNTS}
+
+artifacts:
+  ERC20: ../tip20.abi.json
+
+templates:
+  configurable_transfer:
+    type: tempo
+    from:
+      pool: users
+      select: random
+    gas_limit: ${TXGEN_CONFIGURABLE_GAS_LIMIT}
+    max_fee_per_gas: 100000000000
+    max_priority_fee_per_gas: 100000000000
+    fee_token: "0x20c0000000000000000000000000000000000000"
+    call:
+      to: "0x20c0000000000000000000000000000000000000"
+      abi: ERC20
+      function: transfer
+      args:
+        - pool:
+            pool: users
+            select: random
+        - 1
+
+mix:
+  - template: configurable_transfer
+    weight: 100

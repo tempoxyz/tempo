@@ -529,6 +529,15 @@ impl GenesisArgs {
                 .extra_fields
                 .insert_value("generalGasLimit".to_string(), general_gas_limit)?;
         }
+        // TIP-1190 SLH-DSA owner approvals are not a hardfork: benchmark genesis files opt in.
+        if let Some(time) = std::env::var("TEMPO_GENESIS_SLH_DSA_TIME")
+            .ok()
+            .and_then(|time| time.parse::<u64>().ok())
+        {
+            chain_config
+                .extra_fields
+                .insert_value("slhDsaTime".to_string(), time)?;
+        }
         self.hardforks.write_to(&mut chain_config);
         let mut extra_data = Bytes::from_static(b"tempo-genesis");
 

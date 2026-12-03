@@ -1836,7 +1836,16 @@ def txgen-run-preset-pipeline [
     let bench_cmd = $bench_cmd | append "--skip-setup"
     let bench_cmd = if $is_vault { $bench_cmd | append ["--drain-timeout" "300"] } else { $bench_cmd }
     let bench_cmd_str = (txgen-shell-join $bench_cmd)
-    let pipeline = $"set -euo pipefail; ($bench_env_export)ulimit -Sn unlimited && ($txgen_cmd_str) | ($bench_cmd_str)"
+    # TXGEN_PREGENERATE=1 signs the whole workload before the measured window, for signature
+    # schemes too slow to sign at the target rate on the benchmark host (SLH-DSA).
+    let pregenerate = ($env | get --optional TXGEN_PREGENERATE | default "") == "1" or ($bench_env | str contains "TXGEN_PREGENERATE=1")
+    let pipeline = if $pregenerate {
+        let workload_path = $"($report_path).workload.ndjson"
+        let txgen_full_cmd_str = (txgen-shell-join ($txgen_cmd | where { |arg| $arg != "--duration" and $arg != $txgen_duration } | append $workload_extra_args | append $gas_mix_args))
+        $"set -euo pipefail; ($bench_env_export)ulimit -Sn unlimited && start=$\(date +%s\) && ($txgen_full_cmd_str) > ($workload_path) && echo \"pregenerated ($tx_count) txs in $\(\($\(date +%s\) - start\)\)s, $\(stat -c %s ($workload_path)\) bytes\" >&2 && ($bench_cmd_str) < ($workload_path)"
+    } else {
+        $"set -euo pipefail; ($bench_env_export)ulimit -Sn unlimited && ($txgen_cmd_str) | ($bench_cmd_str)"
+    }
 
     let setup_state_args = ["--setup-state-out" $setup_state_path]
     let txgen_setup_cmd_str = (txgen-shell-join ($txgen_setup_cmd | append $workload_extra_args | append $setup_state_args))
