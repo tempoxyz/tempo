@@ -218,11 +218,11 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
                         wrong.push(format!("stored order {order_id} as {order:?}"));
                     }
                     if let Some((escrowed, owed)) = f.escrow(&order) {
-                        let sent = spent(call, caller, escrowed);
+                        let (sent, elsewhere) = paid(call, caller, escrowed);
                         let (before, after) = internal(f, caller, escrowed);
-                        if sent + before != U512::from(owed) + after {
+                        if sent + before != U512::from(owed) + after || !elsewhere.is_zero() {
                             wrong.push(format!(
-                                "took {sent} of {escrowed} and moved its internal balance from {before} to {after} for order {order_id}, which escrows {owed}"
+                                "took {sent} of {escrowed}, sent {elsewhere} elsewhere and moved its internal balance from {before} to {after} for order {order_id}, which escrows {owed}"
                             ));
                         }
                     }
@@ -304,7 +304,7 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
             }
         };
         // Net of anything moved back the other way.
-        let sent = spent(call, caller, token_in);
+        let (sent, elsewhere) = paid(call, caller, token_in);
         let returned = U512::from(tip20::received(
             &call.logs,
             STABLECOIN_DEX_ADDRESS,
@@ -313,9 +313,9 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
         ));
         let (before, after) = internal(token_in);
         let charged = U512::from(amount_in) + returned;
-        if sent > charged || own && sent + before != charged + after {
+        if sent > charged || !elsewhere.is_zero() || own && sent + before != charged + after {
             wrong.push(format!(
-                "took {sent} of {token_in} and moved its internal balance from {before} to {after}, not {amount_in}"
+                "took {sent} of {token_in}, sent {elsewhere} elsewhere and moved its internal balance from {before} to {after}, not {amount_in}"
             ));
         }
         let received = U512::from(tip20::received(
@@ -324,7 +324,8 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
             caller,
             token_out,
         ));
-        let clawed = moved(call, caller, STABLECOIN_DEX_ADDRESS, token_out);
+        // Anything the taker sent on, to the DEX or anyone else, it did not keep.
+        let clawed = spent(call, caller, token_out);
         let (before, after) = internal(token_out);
         if received + after != U512::from(amount_out) + before + clawed {
             wrong.push(format!(
@@ -345,6 +346,12 @@ fn moved(call: &DexCall, from: Address, to: Address, token: Address) -> U512 {
         .filter(|t| (t.from, t.to) == (from, to))
         .map(|t| U512::from(t.amount))
         .sum()
+}
+
+/// What `from` transferred the DEX and anyone else in `token` during `call`.
+fn paid(call: &DexCall, from: Address, token: Address) -> (U512, U512) {
+    let sent = moved(call, from, STABLECOIN_DEX_ADDRESS, token);
+    (sent, spent(call, from, token) - sent)
 }
 
 /// What `from` transferred anyone in `token` during `call`.

@@ -105,7 +105,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         doc: "Before T12, a level's total liquidity moves by exactly the remaining amounts of the orders entering, leaving or filling at it.",
         covers: ["TEMPO-DEX11"],
         until: TempoHardfork::T12,
-        over: |flows: &Flows| flows.levels(),
+        over: |flows: &Flows| flows.totals(),
         judge: |f, level| {
             if !f.missing.is_empty() {
                 return None;
