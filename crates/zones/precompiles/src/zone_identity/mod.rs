@@ -350,7 +350,7 @@ impl ZoneIdentity {
         let (org, may_read) = self.read_member(caller, account)?;
         let read = DelegatedRead::Account {
             reader: caller,
-            accounts: vec![account],
+            accounts: alloc::vec![account],
         };
         if !reads::admit(read, may_read) {
             return Err(ZoneIdentityError::unauthorized().into());
