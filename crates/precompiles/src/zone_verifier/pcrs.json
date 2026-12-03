@@ -1,7 +1,7 @@
 [
   {
     "hardfork": "T13",
-    "accept": [
+    "nitroV1": [
       {
         "commit": "https://github.com/tempoxyz/tempo/commit/c60e3faa28657ac36569b43fa6bc44a9ed6929e7",
         "image": "ghcr.io/tempoxyz/tempo-zone-prover@sha256:ecac6ddca9aadc10c70b9d7f17d683b5b1d040d26785a292d27543a41fa8747c",
@@ -15,7 +15,7 @@
   },
   {
     "hardfork": "T14",
-    "accept": [
+    "nitroV1": [
       {
         "commit": "https://github.com/tempoxyz/tempo/commit/c8b89f9b6d9f011a8a277ab431183b2b105c4af7",
         "image": "ghcr.io/tempoxyz/tempo-zone-prover@sha256:1b178741b0beda6a2acf2946332b96c8429d59fcc714af14202a8d15b104a7d9",

@@ -11,7 +11,7 @@ set -euo pipefail
 pcrs=${1:-crates/precompiles/src/zone_verifier/pcrs.json}
 eif_path=/opt/tempo-zone-prover/tempo-zone-prover.eif
 
-count=$(jq -er '[.[].accept[]] | length' "$pcrs")
+count=$(jq -er '[.[].nitroV1[]] | length' "$pcrs")
 echo "Verifying $count accepted images from $pcrs"
 failed=0
 
@@ -53,6 +53,6 @@ while read -r -u 3 entry; do
   [[ "$label_pcrs" == "$measured" ]] || fail "image PCR labels $label_pcrs differ from EIF measurements $measured"
 
   echo "::endgroup::"
-done 3< <(jq -c '.[] | .hardfork as $fork | .accept[] | {fork: $fork} + .' "$pcrs")
+done 3< <(jq -c '.[] | .hardfork as $fork | .nitroV1[] | {fork: $fork} + .' "$pcrs")
 
 exit "$failed"
