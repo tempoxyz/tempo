@@ -53,8 +53,9 @@ impl PcrPolicy {
             return Err(PolicyError::BuiltInChain(chain_id));
         }
         let policy = Self::from_raw(Vec::deserialize(value)?)?;
+        let first = policy.0.first().map(|entry| entry.fork);
         if let Some(&fork) = TempoHardfork::VARIANTS.iter().find(|&&fork| {
-            fork > policy.0[0].fork
+            first.is_some_and(|first| fork > first)
                 && is_scheduled(fork)
                 && !policy.0.iter().any(|entry| entry.fork == fork)
         }) {
@@ -76,16 +77,22 @@ impl PcrPolicy {
         if entries.is_empty() {
             return Err(PolicyError::Empty);
         }
-        if let Some(index) = entries
-            .windows(2)
-            .position(|pair| pair[0].hardfork >= pair[1].hardfork)
+        // Entries for hardforks this binary doesn't know yet must come last, and are ignored.
+        let forks: Vec<_> = entries.iter().map_while(RawEntry::fork).collect();
+        if let Some(index) = entries[forks.len()..]
+            .iter()
+            .position(|entry| entry.fork().is_some())
         {
+            return Err(PolicyError::Order(forks.len() + index));
+        }
+        if let Some(index) = forks.windows(2).position(|pair| pair[0] >= pair[1]) {
             return Err(PolicyError::Order(index + 1));
         }
         entries
             .into_iter()
+            .zip(forks)
             .enumerate()
-            .map(|(index, entry)| {
+            .map(|(index, (entry, fork))| {
                 if entry.nitro_v1.is_empty() {
                     return Err(PolicyError::EmptyAccept(index));
                 }
@@ -95,10 +102,7 @@ impl PcrPolicy {
                     .map(|image| image.pcrs.parse())
                     .collect::<Option<_>>()
                     .ok_or(PolicyError::Pcrs(index))?;
-                Ok(Entry {
-                    fork: entry.hardfork,
-                    accept,
-                })
+                Ok(Entry { fork, accept })
             })
             .collect::<Result<_, _>>()
             .map(Self)
@@ -133,8 +137,18 @@ struct Entry {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawEntry {
-    hardfork: TempoHardfork,
+    hardfork: String,
     nitro_v1: Vec<Image>,
+}
+
+impl RawEntry {
+    fn fork(&self) -> Option<TempoHardfork> {
+        use serde::de::{IntoDeserializer, value::Error};
+        TempoHardfork::deserialize(IntoDeserializer::<Error>::into_deserializer(
+            self.hardfork.as_str(),
+        ))
+        .ok()
+    }
 }
 
 /// A prover image. `commit` and `image` record its provenance for review and CI.
@@ -216,6 +230,8 @@ mod tests {
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "T13", "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::Order(1)))]
     #[test_case(json!([{"hardfork": "T13", "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::MissingFork(TempoHardfork::T14)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "T15", "nitroV1": [image("22")]}]), 1 => matches Ok(_))]
+    #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "T99", "nitroV1": []}]), 1 => matches Ok(_))]
+    #[test_case(json!([{"hardfork": "T99", "nitroV1": []}, {"hardfork": "T14", "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::Order(1)))]
     fn validates_chain_policy(entries: Value, chain_id: u64) -> Result<PcrPolicy, PolicyError> {
         for_chain(entries, chain_id)
     }

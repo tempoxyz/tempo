@@ -5,6 +5,7 @@
 # - the commit exists on tempoxyz/tempo main and is the image's OCI revision;
 # - the image's own nitro-cli measures its EIF with its listed PCRs;
 # - the image's Nitro PCR labels match both its listed PCRs and the measured EIF.
+# - the image is a pinned prover digest and the commit a full tempoxyz/tempo commit URL.
 # PCR formats are enforced by the parser in crates/chainspec/src/zone_verifier.rs.
 set -euo pipefail
 
@@ -19,12 +20,17 @@ while read -r -u 3 entry; do
   field() { jq -er --arg key "$1" '.[$key]' <<<"$entry"; }
   fork=$(field fork)
   image=$(field image)
-  sha=$(field commit)
-  sha=${sha##*/}
+  commit=$(field commit)
+  sha=${commit##*/}
   expected=$(jq -cS '.pcrs' <<<"$entry")
   indexes=$(jq -c '.pcrs | keys' <<<"$entry")
   fail() { echo "::error title=$fork PCRs::$*"; failed=1; }
   echo "::group::$fork: $image"
+
+  [[ "$image" =~ ^ghcr\.io/tempoxyz/tempo-zone-prover@sha256:[0-9a-f]{64}$ ]] ||
+    fail "image '$image' is not a ghcr.io/tempoxyz/tempo-zone-prover digest"
+  [[ "$commit" =~ ^https://github\.com/tempoxyz/tempo/commit/[0-9a-f]{40}$ ]] ||
+    fail "commit '$commit' is not a full tempoxyz/tempo commit URL"
 
   # `behind` or `identical` means the commit is an ancestor of main.
   status=$(gh api "repos/tempoxyz/tempo/compare/main...$sha" --jq .status 2>/dev/null || echo missing)
