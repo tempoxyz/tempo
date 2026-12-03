@@ -53,9 +53,8 @@ impl PcrPolicy {
             return Err(PolicyError::BuiltInChain(chain_id));
         }
         let policy = Self::from_raw(Vec::deserialize(value)?)?;
-        let first = policy.0.first().map(|entry| entry.fork);
         if let Some(&fork) = TempoHardfork::VARIANTS.iter().find(|&&fork| {
-            first.is_some_and(|first| fork > first)
+            fork > policy.0[0].fork
                 && is_scheduled(fork)
                 && !policy.0.iter().any(|entry| entry.fork == fork)
         }) {
@@ -74,26 +73,19 @@ impl PcrPolicy {
     }
 
     fn from_raw(entries: Vec<RawEntry>) -> Result<Self, PolicyError> {
-        // Entries for hardforks this binary doesn't know yet must come last, and are ignored.
-        let forks: Vec<_> = entries.iter().map_while(RawEntry::fork).collect();
-        let rest = &entries[forks.len()..];
-        if let Some(index) = rest.iter().position(|entry| entry.fork().is_some()) {
-            return Err(PolicyError::Order(forks.len() + index));
-        }
-        if let Some(index) = rest.iter().position(|entry| !entry.is_fork_name()) {
-            return Err(PolicyError::UnknownFork(forks.len() + index));
-        }
-        if forks.is_empty() {
+        if entries.is_empty() {
             return Err(PolicyError::Empty);
         }
-        if let Some(index) = forks.windows(2).position(|pair| pair[0] >= pair[1]) {
+        if let Some(index) = entries
+            .windows(2)
+            .position(|pair| pair[0].hardfork >= pair[1].hardfork)
+        {
             return Err(PolicyError::Order(index + 1));
         }
         entries
             .into_iter()
-            .zip(forks)
             .enumerate()
-            .map(|(index, (entry, fork))| {
+            .map(|(index, entry)| {
                 if entry.nitro_v1.is_empty() {
                     return Err(PolicyError::EmptyAccept(index));
                 }
@@ -103,7 +95,10 @@ impl PcrPolicy {
                     .map(|image| image.pcrs.parse())
                     .collect::<Option<_>>()
                     .ok_or(PolicyError::Pcrs(index))?;
-                Ok(Entry { fork, accept })
+                Ok(Entry {
+                    fork: entry.hardfork,
+                    accept,
+                })
             })
             .collect::<Result<_, _>>()
             .map(Self)
@@ -115,7 +110,7 @@ impl PcrPolicy {
 pub enum PolicyError {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
-    #[error("the policy must have at least one entry for a known hardfork")]
+    #[error("the policy must have at least one entry")]
     Empty,
     #[error("entry {0} must accept at least one image")]
     EmptyAccept(usize),
@@ -125,8 +120,6 @@ pub enum PolicyError {
     BuiltInChain(u64),
     #[error("entry {0} is not for a later hardfork than the entry before it")]
     Order(usize),
-    #[error("entry {0} is not for a hardfork name")]
-    UnknownFork(usize),
     #[error("hardfork {0} is scheduled after the first entry but has no entry")]
     MissingFork(TempoHardfork),
 }
@@ -140,29 +133,8 @@ struct Entry {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawEntry {
-    hardfork: String,
+    hardfork: TempoHardfork,
     nitro_v1: Vec<Image>,
-}
-
-impl RawEntry {
-    fn fork(&self) -> Option<TempoHardfork> {
-        use serde::de::{IntoDeserializer, value::Error};
-        TempoHardfork::deserialize(IntoDeserializer::<Error>::into_deserializer(
-            self.hardfork.as_str(),
-        ))
-        .ok()
-    }
-
-    /// Whether `hardfork` is shaped like a fork name, such as `T15` or `T15A`.
-    fn is_fork_name(&self) -> bool {
-        let Some(rest) = self.hardfork.strip_prefix('T') else {
-            return false;
-        };
-        let digits = rest
-            .strip_suffix(|c: char| c.is_ascii_uppercase())
-            .unwrap_or(rest);
-        !digits.is_empty() && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit())
-    }
 }
 
 /// A prover image. `commit` and `image` record its provenance for review and CI.
@@ -237,7 +209,6 @@ mod tests {
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}]), MAINNET_CHAIN_ID => matches Err(PolicyError::BuiltInChain(MAINNET_CHAIN_ID)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}]), MODERATO_CHAIN_ID => matches Err(PolicyError::BuiltInChain(MODERATO_CHAIN_ID)))]
     #[test_case(json!([]), 1 => matches Err(PolicyError::Empty))]
-    #[test_case(json!([{"hardfork": "T99", "nitroV1": []}]), 1 => matches Err(PolicyError::Empty))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": []}]), 1 => matches Err(PolicyError::EmptyAccept(0)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("00")]}]), 1 => matches Err(PolicyError::Pcrs(0)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("1")]}]), 1 => matches Err(PolicyError::Pcrs(0)))]
@@ -245,9 +216,7 @@ mod tests {
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "T13", "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::Order(1)))]
     #[test_case(json!([{"hardfork": "T13", "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::MissingFork(TempoHardfork::T14)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "T15", "nitroV1": [image("22")]}]), 1 => matches Ok(_))]
-    #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "T99", "nitroV1": []}]), 1 => matches Ok(_))]
-    #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "t99", "nitroV1": []}]), 1 => matches Err(PolicyError::UnknownFork(1)))]
-    #[test_case(json!([{"hardfork": "T99", "nitroV1": []}, {"hardfork": "T14", "nitroV1": [image("11")]}]), 1 => matches Err(PolicyError::Order(1)))]
+    #[test_case(json!([{"hardfork": "T14", "nitroV1": [image("11")]}, {"hardfork": "T99", "nitroV1": [image("22")]}]), 1 => matches Err(PolicyError::Json(_)))]
     fn validates_chain_policy(entries: Value, chain_id: u64) -> Result<PcrPolicy, PolicyError> {
         for_chain(entries, chain_id)
     }
