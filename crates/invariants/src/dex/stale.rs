@@ -93,10 +93,18 @@ impl Probe for Stale {
             })
             .collect();
         let answers = batch.run(views)?;
-        let mut books = BTreeMap::new();
-        for (&key, read) in keys.iter().zip(&reads) {
-            books.insert(key, answers.decode(read)?);
-        }
+        let books: BTreeMap<B256, _> = keys
+            .iter()
+            .zip(&reads)
+            .filter_map(|(&key, read)| {
+                Some((
+                    key,
+                    answers
+                        .outcome(read)?
+                        .returns::<IStablecoinDEX::booksCall>()?,
+                ))
+            })
+            .collect();
 
         let tokens: BTreeSet<Address> = books.values().flat_map(|b| [b.base, b.quote]).collect();
         let mut batch = Batch::default();
@@ -122,7 +130,9 @@ impl Probe for Stale {
         let mut batch = Batch::default();
         let mut asks = Vec::new();
         for order in &live {
-            let b = &books[&order.bookKey];
+            let Some(b) = books.get(&order.bookKey) else {
+                continue;
+            };
             let (escrow, payout) = if order.isBid {
                 (b.quote, b.base)
             } else {
@@ -163,38 +173,69 @@ impl Probe for Stale {
         }
         let answers = batch.run(views)?;
 
+        let blocked: Vec<_> = asks
+            .into_iter()
+            .filter_map(|(maker, escrow, sender, recipient)| {
+                let sender_blocked =
+                    denied::<ITIP403Registry::isAuthorizedSenderCall>(answers.outcome(&sender));
+                let recipient_blocked = denied::<ITIP403Registry::isAuthorizedRecipientCall>(
+                    answers.outcome(&recipient),
+                );
+                (sender_blocked || recipient_blocked).then_some((
+                    maker,
+                    escrow,
+                    sender_blocked,
+                    recipient_blocked,
+                ))
+            })
+            .collect();
+
+        // Each blocked maker's balance before, read apart so a miss on it never stops its cancel.
+        let mut batch = Batch::default();
+        let befores: Vec<_> = blocked
+            .iter()
+            .map(|(maker, escrow, ..)| {
+                batch.push(
+                    None,
+                    dex,
+                    &IStablecoinDEX::balanceOfCall {
+                        user: *maker,
+                        token: escrow.token,
+                    },
+                )
+            })
+            .collect();
+        let answers = batch.run(views)?;
+
         // Each blocked order cancelled on its own copy of the state, so one an exact pre-state cannot
         // answer leaves the others judged.
         let mut cancels = Vec::new();
-        for (maker, escrow, sender, recipient) in asks {
-            let sender_blocked =
-                denied::<ITIP403Registry::isAuthorizedSenderCall>(answers.outcome(&sender));
-            let recipient_blocked =
-                denied::<ITIP403Registry::isAuthorizedRecipientCall>(answers.outcome(&recipient));
-            if !sender_blocked && !recipient_blocked {
-                continue;
-            }
-            let balance = IStablecoinDEX::balanceOfCall {
-                user: maker,
-                token: escrow.token,
-            };
+        for ((maker, escrow, sender_blocked, recipient_blocked), before) in
+            blocked.into_iter().zip(befores)
+        {
             let order = escrow.order;
             let mut batch = Batch::default();
-            let before = batch.push(None, dex, &balance);
             let cancel = batch.push(
                 Some(CANCELLER),
                 dex,
                 &IStablecoinDEX::cancelStaleOrderCall { orderId: order },
             );
             let read = batch.push(None, dex, &IStablecoinDEX::getOrderCall { orderId: order });
-            let after = batch.push(None, dex, &balance);
+            let after = batch.push(
+                None,
+                dex,
+                &IStablecoinDEX::balanceOfCall {
+                    user: maker,
+                    token: escrow.token,
+                },
+            );
             let ran = batch.simulate(views)?;
             cancels.push(StaleCancel {
                 maker,
                 escrow,
                 sender_blocked,
                 recipient_blocked,
-                before: ran.outcome(&before).cloned(),
+                before: answers.outcome(&before).cloned(),
                 outcome: ran.outcome(&cancel).cloned(),
                 read: ran.outcome(&read).cloned(),
                 after: ran.outcome(&after).cloned(),
@@ -218,31 +259,35 @@ fn denied<C: SolCall<Return = bool>>(outcome: Option<&Outcome>) -> bool {
 }
 
 /// Whether cancelling `c` as stale returned, deleted it and refunded its escrow to its maker's
-/// internal balance, `None` when nothing answered the cancel, the read back or a balance read.
+/// internal balance, `None` when nothing answered the cancel or, once it returned, the read back or a
+/// balance read.
 fn cancelled(c: &StaleCancel) -> Option<Verdict> {
+    let outcome = c.outcome.as_ref()?;
+    if !outcome.succeeded() {
+        return Some(Verdict::Broken(format!("cancel ended with {outcome:?}")));
+    }
+    let read = c.read.as_ref()?;
+    if !matches!(
+        read.revert::<IStablecoinDEX::IStablecoinDEXErrors>(),
+        Some(IStablecoinDEX::IStablecoinDEXErrors::OrderDoesNotExist(_))
+    ) {
+        return Some(Verdict::Broken(format!(
+            "cancelled but reading the order back {read}"
+        )));
+    }
     let balance =
         |outcome: &Option<Outcome>| outcome.as_ref()?.returns::<IStablecoinDEX::balanceOfCall>();
     let (before, after) = (balance(&c.before)?, balance(&c.after)?);
-    let read = c.read.as_ref()?;
-    let deleted = matches!(
-        read.revert::<IStablecoinDEX::IStablecoinDEXErrors>(),
-        Some(IStablecoinDEX::IStablecoinDEXErrors::OrderDoesNotExist(_))
-    );
-    Some(match c.outcome.as_ref()? {
-        Outcome::Return(_) if !deleted => {
-            Verdict::Broken(format!("cancelled but reading the order back {read}"))
-        }
-        Outcome::Return(_)
-            if after.checked_sub(before).map(U256::from) != Some(c.escrow.amount) =>
-        {
+    Some(
+        if after.checked_sub(before).map(U256::from) == Some(c.escrow.amount) {
+            Verdict::Holds
+        } else {
             Verdict::Broken(format!(
                 "moved its maker's internal balance from {before} to {after} of {}, not by its escrow {}",
                 c.escrow.token, c.escrow.amount
             ))
-        }
-        Outcome::Return(_) => Verdict::Holds,
-        outcome => Verdict::Broken(format!("cancel ended with {outcome:?}")),
-    })
+        },
+    )
 }
 
 pub const CHECKS: &[Check<Stale>] = &[
