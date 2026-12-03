@@ -25,9 +25,9 @@ macro_rules! variant_tests {
 #[cfg(test)]
 use variant_tests;
 
-use commonware_cryptography::Secret;
 use bytes::{BufMut, Bytes, BytesMut};
 use commonware_codec::{Buf, Error as CodecError, FixedSize, Read, Write, util::at_least};
+use commonware_cryptography::Secret;
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_utils::{Array, Span, union_unique};
@@ -61,6 +61,7 @@ const MAX_DEGREE: usize = 1 << FN_DSA_LOGN_1024;
 
 mod sealed {
     /// Binds a [super::Variant] to the fn-dsa types that implement its degree.
+    #[expect(unnameable_types, reason = "sealed: no other crate may implement it")]
     pub trait Sealed {
         /// Base-2 logarithm of the ring degree.
         const LOGN: u32;
@@ -74,7 +75,18 @@ mod sealed {
 ///
 /// The trait is sealed: it is implemented only by [FnDsa512] and [FnDsa1024].
 pub trait Variant:
-    sealed::Sealed + Clone + Copy + Debug + PartialEq + Eq + PartialOrd + Ord + Hash + Send + Sync + 'static
+    sealed::Sealed
+    + Clone
+    + Copy
+    + Debug
+    + PartialEq
+    + Eq
+    + PartialOrd
+    + Ord
+    + Hash
+    + Send
+    + Sync
+    + 'static
 {
 }
 
@@ -200,8 +212,8 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
 
         // fn-dsa signs through a mutable scratch context derived from the signing key, so each
         // signature decodes its own context and concurrent signers share no mutable state.
-        let mut key = V::SigningKey::decode(&self.signing_key)
-            .expect("generated signing keys always decode");
+        let mut key =
+            V::SigningKey::decode(&self.signing_key).expect("generated signing keys always decode");
         let mut raw = vec![0u8; Signature::<V>::SIZE];
         key.sign(&mut ZeroRng, &DOMAIN_NONE, &HASH_ID_RAW, &payload, &mut raw)
             .expect("signing with a generated key cannot fail");
@@ -247,8 +259,11 @@ impl<V: Variant> FixedSize for PrivateKey<V> {
 
 impl<V: Variant> PartialEq for PrivateKey<V> {
     fn eq(&self, other: &Self) -> bool {
-        self.seed
-            .expose(|a| other.seed.expose(|b| a.as_slice().ct_eq(b.as_slice()).into()))
+        self.seed.expose(|a| {
+            other
+                .seed
+                .expose(|b| a.as_slice().ct_eq(b.as_slice()).into())
+        })
     }
 }
 
@@ -264,7 +279,7 @@ impl<V: Variant> Debug for PrivateKey<V> {
 
 impl<V: Variant> Display for PrivateKey<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{:?}", self)
+        write!(f, "{self:?}")
     }
 }
 
@@ -477,8 +492,8 @@ impl<V: Variant> Display for Signature<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_cryptography::{Signer as _, Verifier as _};
     use commonware_codec::{DecodeExt, Encode};
+    use commonware_cryptography::{Signer as _, Verifier as _};
     use commonware_utils::test_rng;
     use rand::RngExt as _;
 
@@ -579,7 +594,14 @@ mod tests {
             Err(CodecError::EndOfBuffer)
         ));
         assert!(matches!(
-            PublicKey::<V>::decode(original.encode().iter().copied().chain([0]).collect::<Vec<_>>()),
+            PublicKey::<V>::decode(
+                original
+                    .encode()
+                    .iter()
+                    .copied()
+                    .chain([0])
+                    .collect::<Vec<_>>()
+            ),
             Err(CodecError::ExtraData(1))
         ));
     }
@@ -706,8 +728,8 @@ mod tests {
     fn private_key_redacted<V: Variant>() {
         let private_key = PrivateKey::<V>::random(test_rng());
         let seed = commonware_formatting::hex(&private_key.encode());
-        let debug = format!("{:?}", private_key);
-        let display = format!("{}", private_key);
+        let debug = format!("{private_key:?}");
+        let display = format!("{private_key}");
         assert!(debug.contains("REDACTED"));
         assert!(display.contains("REDACTED"));
         assert!(!debug.contains(&seed));

@@ -15143,6 +15143,8 @@ dependencies = [
  "ml-kem",
  "rand 0.10.3",
  "rand_core 0.10.1",
+ "test-case",
+ "thiserror 2.0.21",
  "x25519-dalek 3.0.0",
  "zeroize",
 ]
