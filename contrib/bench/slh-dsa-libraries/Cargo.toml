@@ -1,0 +1,29 @@
+[package]
+name = "slh-dsa-libraries"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Verify and sign cost of SLH-DSA-SHA2-128s and SLH-DSA-SHAKE-256s across Rust libraries"
+
+[workspace]
+
+[features]
+platform = ["slhdsa/platform-sha2"]
+
+[dependencies]
+slhdsa = { git = "https://github.com/danrobinson/rust-pq", rev = "ebe4aef4789e23ea22d8b6973c1e678a6778929d" }
+slh-dsa = "=0.2.0-rc.5"
+fips205 = { version = "=0.5.0", default-features = false, features = ["slh-dsa-sha2-128s", "slh-dsa-shake-256s"] }
+pqcrypto-sphincsplus = "=0.7.2"
+pqcrypto-traits = "0.3"
+rand_core_06 = { package = "rand_core", version = "0.6" }
+
+[dev-dependencies]
+criterion = { package = "codspeed-criterion-compat", version = "4.6.0" }
+
+[[bench]]
+name = "libraries"
+harness = false
+
+[profile.bench]
+debug = false

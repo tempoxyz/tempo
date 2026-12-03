@@ -13863,6 +13863,10 @@ dependencies = [
 name = "slhdsa"
 version = "0.2.0"
 source = "git+https://github.com/danrobinson/rust-pq?rev=ebe4aef4789e23ea22d8b6973c1e678a6778929d#ebe4aef4789e23ea22d8b6973c1e678a6778929d"
+dependencies = [
+ "cpufeatures 0.3.1",
+ "sha2 0.11.0",
+]
 
 [[package]]
 name = "small_btree"

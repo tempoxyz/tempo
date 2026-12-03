@@ -114,6 +114,7 @@ std = [
 	"serde/std",
 	"serde_json/std",
 	"sha2/std",
+	"slhdsa/platform-sha2",
 	"alloy-sol-types/std",
 	"tempo-contracts/std",
 	"reth-codecs?/std"
