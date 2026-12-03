@@ -1,5 +1,6 @@
 //! Recording the delegated reads `ZoneIdentity` allows while simulating at an earlier block.
 
+use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use alloy_primitives::{Address, map::HashSet};
@@ -50,13 +51,11 @@ pub(super) fn auditing() -> bool {
     AUDIT.with_borrow(Option::is_some)
 }
 
-/// Whether a read proceeds: `allowed`, or true while audited, recording `read()`, which is built
-/// only then.
-pub(super) fn admit(read: impl FnOnce() -> DelegatedRead, allowed: bool) -> bool {
+/// Records `read` in the running [`audit_reads`] call, if any.
+pub(super) fn record(read: DelegatedRead) {
     AUDIT.with_borrow_mut(|audit| {
-        audit.as_mut().map_or(allowed, |reads| {
-            reads.insert(read());
-            true
-        })
-    })
+        if let Some(reads) = audit {
+            reads.insert(read);
+        }
+    });
 }

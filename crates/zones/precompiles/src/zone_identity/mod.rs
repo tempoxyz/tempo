@@ -4,9 +4,7 @@
 
 mod dispatch;
 
-#[cfg(feature = "std")]
 mod reads;
-#[cfg(feature = "std")]
 pub use reads::{DelegatedRead, audit_reads};
 
 use alloy_primitives::Address;
@@ -280,17 +278,15 @@ impl ZoneIdentity {
         if accounts.contains(&reader) {
             return Ok(true);
         }
-        #[cfg(feature = "std")]
         if !accounts.is_empty() && reads::auditing() {
-            let mut may_read = false;
             for &account in accounts {
-                may_read |= self.member_access(reader, account)?.1;
+                self.member_access(reader, account)?;
             }
-            let read = || DelegatedRead::Account {
+            reads::record(DelegatedRead::Account {
                 reader,
                 accounts: accounts.to_vec(),
-            };
-            return Ok(reads::admit(read, may_read));
+            });
+            return Ok(true);
         }
         for &account in accounts {
             if self.member_access(reader, account)?.1 {
@@ -303,14 +299,13 @@ impl ZoneIdentity {
     /// `account`'s org, and whether `reader` may read it, unless audited.
     fn read_member(&self, reader: Address, account: Address) -> crate::Result<(u64, bool)> {
         let (org, may_read) = self.member_access(reader, account)?;
-        #[cfg(feature = "std")]
-        let may_read = reads::admit(
-            || DelegatedRead::Account {
+        if reads::auditing() {
+            reads::record(DelegatedRead::Account {
                 reader,
-                accounts: vec![account],
-            },
-            may_read,
-        );
+                accounts: alloc::vec![account],
+            });
+            return Ok((org, true));
+        }
         Ok((org, may_read))
     }
 
@@ -459,14 +454,13 @@ impl ZoneIdentity {
         // org is read once.
         let may_read = self.can_read_org(caller, orgs[0])?
             | (orgs[1] != orgs[0] && self.can_read_org(caller, orgs[1])?);
-        #[cfg(feature = "std")]
-        let may_read = reads::admit(
-            || DelegatedRead::Org {
+        if reads::auditing() {
+            reads::record(DelegatedRead::Org {
                 reader: caller,
                 orgs,
-            },
-            may_read,
-        );
+            });
+            return Ok(());
+        }
         if !may_read {
             return Err(ZoneIdentityError::unauthorized().into());
         }
