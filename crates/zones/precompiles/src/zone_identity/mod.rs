@@ -268,45 +268,28 @@ impl ZoneIdentity {
 
     /// Whether `reader` is `account` or its org's admin or reader, outside org 0, unless audited.
     pub fn can_read(&self, reader: Address, account: Address) -> crate::Result<bool> {
-        Ok(reader == account || self.read_member(reader, account)?.1)
+        self.can_read_any(reader, &[account])
     }
 
     /// Whether `reader` is one of `accounts` or may read one of them, unless audited. It stops at
-    /// the first it may read. Audited, it reads them all and records one read that any of them
-    /// allows, since which one does may differ at the latest block.
+    /// the first it may read; audited, it records one read that any of them allows, since which
+    /// one does may differ at the latest block.
     pub fn can_read_any(&self, reader: Address, accounts: &[Address]) -> crate::Result<bool> {
         if accounts.contains(&reader) {
             return Ok(true);
         }
-        let auditing = reads::auditing();
         let mut may_read = false;
         for &account in accounts {
-            if may_read && !auditing {
+            may_read = self.member_access(reader, account)?.1;
+            if may_read {
                 break;
             }
-            may_read |= self.member_access(reader, account)?.1;
         }
-        if auditing && !accounts.is_empty() {
-            reads::record(DelegatedRead::Account {
-                reader,
-                accounts: accounts.to_vec(),
-            });
-            return Ok(true);
-        }
-        Ok(may_read)
-    }
-
-    /// `account`'s org, and whether `reader` may read it, unless audited.
-    fn read_member(&self, reader: Address, account: Address) -> crate::Result<(u64, bool)> {
-        let (org, may_read) = self.member_access(reader, account)?;
-        if reads::auditing() {
-            reads::record(DelegatedRead::Account {
-                reader,
-                accounts: alloc::vec![account],
-            });
-            return Ok((org, true));
-        }
-        Ok((org, may_read))
+        let read = DelegatedRead::Account {
+            reader,
+            accounts: accounts.to_vec(),
+        };
+        Ok(reads::admit(read, may_read))
     }
 
     /// `account`'s org, and whether `reader` may read it; gas is the same whatever the answer.
@@ -362,8 +345,12 @@ impl ZoneIdentity {
         if caller == account || !registrar.is_zero() && caller == registrar {
             return Ok(self.member_org(account)?);
         }
-        let (org, may_read) = self.read_member(caller, account)?;
-        if !may_read {
+        let (org, may_read) = self.member_access(caller, account)?;
+        let read = DelegatedRead::Account {
+            reader: caller,
+            accounts: alloc::vec![account],
+        };
+        if !reads::admit(read, may_read) {
             return Err(ZoneIdentityError::unauthorized().into());
         }
         Ok(org)
@@ -461,15 +448,11 @@ impl ZoneIdentity {
         if !registrar.is_zero() && caller == registrar {
             return Ok(());
         }
-        let may_read = self.can_read_any_org(caller, orgs)?;
-        if reads::auditing() {
-            reads::record(DelegatedRead::Org {
-                reader: caller,
-                orgs,
-            });
-            return Ok(());
-        }
-        if !may_read {
+        let read = DelegatedRead::Org {
+            reader: caller,
+            orgs,
+        };
+        if !reads::admit(read, self.can_read_any_org(caller, orgs)?) {
             return Err(ZoneIdentityError::unauthorized().into());
         }
         Ok(())

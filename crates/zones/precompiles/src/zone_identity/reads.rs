@@ -46,16 +46,12 @@ pub fn audit_reads<R>(f: impl FnOnce() -> R) -> (R, HashSet<DelegatedRead>) {
     (f(), AUDIT.take().expect("set until the guard drops"))
 }
 
-/// Whether an [`audit_reads`] call is running on this thread.
-pub(super) fn auditing() -> bool {
-    AUDIT.with_borrow(Option::is_some)
-}
-
-/// Records `read` in the running [`audit_reads`] call, if any.
-pub(super) fn record(read: DelegatedRead) {
+/// Whether `read` proceeds: `allowed`, or true while audited, recording it.
+pub(super) fn admit(read: DelegatedRead, allowed: bool) -> bool {
     AUDIT.with_borrow_mut(|audit| {
-        if let Some(reads) = audit {
+        audit.as_mut().map_or(allowed, |reads| {
             reads.insert(read);
-        }
-    });
+            true
+        })
+    })
 }
