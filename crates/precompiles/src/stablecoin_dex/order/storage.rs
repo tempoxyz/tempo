@@ -431,8 +431,9 @@ impl Handler<Order> for OrderHandler {
 
 impl Order {
     /// Loads order `order_id` from the stablecoin DEX's storage as `storage` reads it, whichever
-    /// layout its record has, resolving a V2 record's book through the `book_keys` it holds.
-    /// `None` when the ID holds no order, as once the order is filled or cancelled.
+    /// layout its record has. A V2 record's book index resolves through `book`, else through the
+    /// `book_keys` it holds. `None` when the ID holds no order, as once the order is filled or
+    /// cancelled, which the record's first word alone tells.
     ///
     /// The layout comes from the record's version byte, which a legacy record leaves zero, so a
     /// record written at any hardfork decodes.
@@ -441,10 +442,21 @@ impl Order {
     /// - `Fatal` — the version byte names no layout
     /// - `PairDoesNotExist` — a V2 record's book index lies past the end of `book_keys`
     /// - whatever `storage` fails to load a slot with
-    pub fn load_stored(storage: &impl StorageOps, order_id: u128) -> StorageResult<Option<Self>> {
+    pub fn load_stored(
+        storage: &impl StorageOps,
+        order_id: u128,
+        book: impl FnOnce(u32) -> Option<B256>,
+    ) -> StorageResult<Option<Self>> {
         let base_slot = order_id.mapping_slot(OrderMapping::base_slot());
-        let version = OrderVersion::try_from(storage.load(base_slot)?)?;
+        // A live legacy record keeps its nonzero ID there, a V1 or V2 one its maker and version.
+        let version = match storage.load(base_slot)? {
+            slot0 if slot0.is_zero() => return Ok(None),
+            slot0 => OrderVersion::try_from(slot0)?,
+        };
         let order = load_record(storage, base_slot, order_id, version, |index| {
+            if let Some(key) = book(index) {
+                return Ok(key);
+            }
             let book_keys = &StablecoinDEX::new().book_keys;
             if U256::from(index) >= storage.load(book_keys.len_slot())? {
                 return Err(stablecoin_dex::StablecoinDEXError::pair_does_not_exist().into());
@@ -452,6 +464,32 @@ impl Order {
             B256::load(storage, book_keys[index as usize].slot(), LayoutCtx::FULL)
         })?;
         Ok((!order.maker.is_zero()).then_some(order))
+    }
+
+    /// The words of order `order_id`'s record holding its links, `prev` and `next`, each with the
+    /// bits of it they take, in the layout its first word `slot0` names, legacy when `None`, as before
+    /// T8, when the DEX writes a record's links without reading its first word.
+    ///
+    /// # Errors
+    /// - `Fatal` — the version byte names no layout
+    pub fn links_words(order_id: u128, slot0: Option<U256>) -> StorageResult<[(U256, U256); 2]> {
+        let (prev, next) = match slot0.map_or(Ok(OrderVersion::Legacy), OrderVersion::try_from)? {
+            OrderVersion::Legacy => (
+                __packing_legacy_order::PREV_LOC,
+                __packing_legacy_order::NEXT_LOC,
+            ),
+            // V2 keeps V1's links.
+            OrderVersion::V1 | OrderVersion::V2 => {
+                (__packing_v1_order::PREV_LOC, __packing_v1_order::NEXT_LOC)
+            }
+        };
+        let base_slot = order_id.mapping_slot(OrderMapping::base_slot());
+        Ok([prev, next].map(|loc| {
+            (
+                base_slot + U256::from(loc.offset_slots),
+                packing::create_packed_element_mask(loc.offset_bytes, loc.size),
+            )
+        }))
     }
 }
 
@@ -914,9 +952,12 @@ mod tests {
             assert_eq!(exchange.orders[id].version()?, version);
             StorageCtx.set_spec(hardfork);
 
-            assert_eq!(Order::load_stored(&exchange.orders[id], id)?, Some(order));
+            assert_eq!(
+                Order::load_stored(&exchange.orders[id], id, |_| None)?,
+                Some(order)
+            );
             exchange.orders[id].delete()?;
-            assert_eq!(Order::load_stored(&exchange.orders[id], id)?, None);
+            assert!(Order::load_stored(&exchange.orders[id], id, |_| None)?.is_none());
             Ok(())
         })
     }
@@ -936,7 +977,7 @@ mod tests {
             let base_slot = exchange.orders[unknown].base_slot;
             StorageCtx.sstore(exchange.address(), base_slot, slot0.0)?;
             assert!(matches!(
-                Order::load_stored(&exchange.orders[unknown], unknown),
+                Order::load_stored(&exchange.orders[unknown], unknown, |_| None),
                 Err(TempoPrecompileError::Fatal(_))
             ));
 
@@ -949,12 +990,18 @@ mod tests {
                 LayoutCtx::FULL,
             )?;
             assert_eq!(
-                Order::load_stored(&exchange.orders[unbooked], unbooked),
+                Order::load_stored(&exchange.orders[unbooked], unbooked, |_| None),
                 Err(StablecoinDEXError::pair_does_not_exist().into())
+            );
+            assert_eq!(
+                Order::load_stored(&exchange.orders[unbooked], unbooked, |_| Some(
+                    TEST_BOOK_KEY
+                ))?,
+                Some(order)
             );
             exchange.book_keys.push(TEST_BOOK_KEY)?;
             assert_eq!(
-                Order::load_stored(&exchange.orders[unbooked], unbooked)?,
+                Order::load_stored(&exchange.orders[unbooked], unbooked, |_| None)?,
                 Some(order)
             );
             Ok(())

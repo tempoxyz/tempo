@@ -24,6 +24,7 @@ pub const FLIP_TICK_STRICT: &str = "TEMPO-DEX-FLIP-TICK-STRICT";
 pub const CHECKS: &[Check<Books>] = &[check! {
     id: DEX_CUSTODY,
     doc: "The DEX holds, of each token, at least its users' internal balances of it plus its live orders' escrow in it.",
+    covers: ["TEMPO-DEX10"],
     over: |books: &Books| books.holdings.keys(),
     judge: |b, token| {
         let token = **token;
@@ -64,7 +65,11 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: ORDER_ID,
         doc: "The next order ID only grows, and each order a step creates takes an ID the step moved it past.",
+        covers: ["TEMPO-DEX1"],
         judge: |f: &Flows| {
+            if !f.missing.is_empty() {
+                return None;
+            }
             let created: Vec<u128> = f
                 .orders
                 .iter()
@@ -88,7 +93,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: ORDER_RECORD,
-        doc: "Every order record a step writes decodes as a legacy, V1 or V2 order, or as none.",
+        doc: "Every order record a step writes or links to decodes as a legacy, V1 or V2 order, or as none.",
         over: |flows: &Flows| flows.orders.keys().chain(flows.undecodable.keys()),
         judge: |f, id| {
             Some(f.undecodable.get(*id).map_or(Verdict::Holds, |why| Verdict::Broken(why.clone())))
@@ -97,12 +102,15 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: LEVEL_LIQUIDITY,
         doc: "Before T12, a level's total liquidity moves by exactly the remaining amounts of the orders entering, leaving or filling at it.",
+        covers: ["TEMPO-DEX11"],
         until: TempoHardfork::T12,
         over: |flows: &Flows| flows.levels(),
         judge: |f, level| {
-            let (before, after) = f
-                .level(level)
-                .map(|l| (l.before.total_liquidity, l.after.total_liquidity))?;
+            if !f.missing.is_empty() {
+                return None;
+            }
+            let book = f.books.get(&level.book)?;
+            let Change { before, after } = *book.totals.get(&(level.is_bid, level.tick))?;
             let remaining = |side: fn(&Change<Option<Order>>) -> Option<Order>| -> U512 {
                 f.orders
                     .values()
@@ -123,7 +131,8 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: ORDER_LINKS,
-        doc: "An order links to live orders of its level that link back to it, and has no previous order exactly when it heads its level and no next one exactly when it ends it.",
+        doc: "A live order rests at a level with orders, links to live orders of its level that link back to it, and has no previous order exactly when it heads its level and no next one exactly when it ends it.",
+        covers: ["TEMPO-DEX14"],
         over: |flows: &Flows| flows.orders.keys().chain(flows.linked.keys()),
         judge: |f, id| {
             let (id, order) = (**id, f.after(**id)?);
@@ -132,7 +141,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
             let mut wrong = Vec::new();
             // A link between two orders the step left as they were keeps holding.
             let mut link = |name: &str, linked: u128, back: fn(&Order) -> u128| {
-                if linked == 0 || !(written(id) || written(linked)) {
+                if linked == 0 || f.unread(linked) || !(written(id) || written(linked)) {
                     return;
                 }
                 match f.after(linked) {
@@ -148,8 +157,10 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
             link("previous", order.prev, |o| o.next);
             link("next", order.next, |o| o.prev);
             if let Some(level) = f.level(&at) {
-                let ends = level.after.links;
-                if (order.prev == 0) != (ends.head == id) {
+                let ends = level.after;
+                if ends.head == 0 {
+                    wrong.push(format!("it rests at {at}, which has no orders"));
+                } else if (order.prev == 0) != (ends.head == id) {
                     wrong.push(format!("its previous order is {} at a level headed by {}", order.prev, ends.head));
                 }
                 if (order.next == 0) != (ends.tail == id) {
@@ -162,9 +173,13 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: LEVEL_ENDS,
         doc: "A level has a head exactly when it has a tail, and they are live orders of the level with no previous and no next order.",
+        covers: ["TEMPO-DEX11", "TEMPO-DEX14", "TEMPO-DEX16"],
         over: |flows: &Flows| flows.levels(),
         judge: |f, level| {
-            let ends = f.level(level)?.after.links;
+            let ends = f.level(level)?.after;
+            if f.unread(ends.head) || f.unread(ends.tail) {
+                return None;
+            }
             let end = |id: u128, link: fn(&Order) -> u128| {
                 f.after(id).is_some_and(|o| Level::of(o) == *level && link(o) == 0)
             };
@@ -180,22 +195,24 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: BITMAP,
         doc: "A level's bit in its side's bitmap is set exactly when the level has orders.",
+        covers: ["TEMPO-DEX15"],
         over: |flows: &Flows| flows.levels(),
         judge: |f, level| {
-            let (book, after) = (f.books.get(&level.book)?, f.level(level)?.after);
-            let marked = book.marks(level.is_bid, level.tick);
+            let (book, ends) = (f.books.get(&level.book)?, f.level(level)?.after);
+            let marked = book.marks(level.is_bid, level.tick)?;
             ensure!(
-                marked == after.has_liquidity(),
+                marked == (ends.head != 0 || ends.tail != 0),
                 "bit {} with head {} and tail {}",
                 u8::from(marked),
-                after.links.head,
-                after.links.tail
+                ends.head,
+                ends.tail
             )
         },
     },
     check! {
         id: BEST_TICK,
         doc: "A pair's best bid is the highest tick its bid bitmap marks, `i16::MIN` if none, and its best ask the lowest its ask bitmap marks, `i16::MAX` if none.",
+        covers: ["TEMPO-DEX12", "TEMPO-DEX13"],
         over: |flows: &Flows| flows.books.keys(),
         judge: |f, key| {
             let book = &f.books[*key];
@@ -203,14 +220,15 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
                 return None;
             }
             let best = (
-                book.marked_best(true).unwrap_or(i16::MIN),
-                book.marked_best(false).unwrap_or(i16::MAX),
+                book.marked_best(true)?.unwrap_or(i16::MIN),
+                book.marked_best(false)?.unwrap_or(i16::MAX),
             );
+            let ticks = (book.best_bid_tick?, book.best_ask_tick?);
             ensure!(
-                (book.best_bid_tick, book.best_ask_tick) == best,
+                ticks == best,
                 "best bid {} and ask {}, while the bitmaps mark {} and {}",
-                book.best_bid_tick,
-                book.best_ask_tick,
+                ticks.0,
+                ticks.1,
                 best.0,
                 best.1
             )
@@ -219,6 +237,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: FLIP_TICK,
         doc: "A flip order flips at or beyond its tick: a bid at or above it, an ask at or below it.",
+        covers: ["TEMPO-DEX17"],
         over: |flows: &Flows| flows.orders.keys(),
         judge: |f, id| {
             let order = f.orders[*id].after.filter(|order| order.is_flip)?;
@@ -233,6 +252,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: FLIP_TICK_STRICT,
         doc: "Before T5, a flip order never flips at its own tick.",
+        covers: ["TEMPO-DEX17"],
         until: TempoHardfork::T5,
         over: |flows: &Flows| flows.orders.keys(),
         judge: |f, id| {
