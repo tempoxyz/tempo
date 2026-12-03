@@ -220,7 +220,7 @@ The following table lists every privileged action and the role authorized to inv
 | `abdicate(capability)` | [`ZonePortal`](#izoneportal) | **admin** |
 | `setAccessMode(mode)` | [`ZonePortal`](#izoneportal) | **admin** |
 | `setGatewayMode(mode)` | [`ZonePortal`](#izoneportal) | **admin** |
-| `setTransfersEnabled(enabled)` | [`ZonePortal`](#izoneportal) | **admin** |
+| `setIdentityConfig(registrar, enforced)` | [`ZonePortal`](#izoneportal) | **admin** |
 | `transferAdmin(newAdmin)` | [`ZonePortal`](#izoneportal) | **admin** |
 | `acceptAdmin()` | [`ZonePortal`](#izoneportal) | **pending admin** |
 | `setSequencerSet(sequencers, threshold)` | [`ZonePortal`](#izoneportal) | **admin** |
@@ -429,7 +429,8 @@ The admin manages which TIP-20 tokens are available on the zone (see [Access Con
   `ABDICATION_DELAY` (30 days). It does not clear an active pause; any pause started before
   abdication takes effect runs to its own expiry.
 - `abdicate(Capability.AccessPolicy)`: Permanently freeze account roles, gateway roles,
-  enforcement modes, and the zone transfer opt-in (`transfersEnabled`) after the same delay.
+  enforcement modes, and the ZoneIdentity config (`setIdentityConfig`), which also decides whether
+  the zone admits transfers, after the same delay.
   Existing access roles cannot be revoked afterward.
 
 The portal maintains a `TokenConfig` per token with an `enabled` flag and a configurable `depositsActive` flag, along with an append-only `enabledTokens` list. The admin can halt deposits but cannot disable withdrawals for an enabled token. At most `MAX_UNPROCESSED_TOKEN_ENABLEMENTS` (8) entries may remain enabled on Tempo but unprocessed by an accepted zone batch. This keeps the `advanceTempo()` call within its execution and proof budget even when checkpoint-only blocks defer work across many Tempo blocks. Each metadata string copied into the zone (`name`, `symbol`, and `currency`) is bounded to 31 encoded bytes. Note that token issuers can independently restrict transfers via TIP-403 policies, which may cause withdrawals to fail and bounce back (see [Withdrawal Failures and Bounce-Back](#withdrawal-failures-and-bounce-back)).
@@ -1640,8 +1641,8 @@ Each enabled TIP-20 token is deployed as a precompile at the same address as on 
 
 - `balanceOf` is restricted to the account owner; `allowance` is restricted to its owner or spender. From T15, both also admit a caller that `ZoneIdentity.canRead` allows for the account, or for either account of `allowance`.
 - Transfer-family operations (`transfer`, `transferFrom`, `approve`) charge a fixed 100,000 gas.
-- `transfer`, `transferFrom`, `transferWithMemo`, and `transferFromWithMemo` revert with `Unauthorized` unless T15 is active and the zone's `ZonePortal.transfersEnabled` flag, read from finalized Tempo state at the transaction's anchor, is true. The flag defaults to false and is set by the portal admin with `setTransfersEnabled`, which `Capability.AccessPolicy` abdication freezes. Admitted transfers follow the standard TIP-20 rules, including TIP-403 policy checks, with one zone difference:
-  - A transfer that the recipient's TIP-1028 receive policy blocks reverts with `PolicyForbids` instead of diverting funds to `ReceivePolicyGuard`, matching deposits. The policy's recovery authority may be an address that cannot act on the zone, such as an L1 contract, and could never claim the receipt. The zone registers no virtual masters, so transfers to TIP-1022 virtual addresses revert with `VirtualAddressUnregistered`.
+- `transfer`, `transferFrom`, `transferWithMemo`, and `transferFromWithMemo` revert with `Unauthorized` unless T15 is active and the zone's portal enforces ZoneIdentity (TIP-1180), read from finalized Tempo state at the transaction's anchor. Enforcement defaults to off and is set by the portal admin with `setIdentityConfig`, which `Capability.AccessPolicy` abdication freezes. Admitted transfers must be allowed by the ZoneIdentity org rules, and follow the standard TIP-20 rules, including TIP-403 policy checks, with one zone difference:
+  - A transfer that the recipient's TIP-1028 receive policy blocks reverts with `PolicyForbids` instead of diverting funds to `ReceivePolicyGuard`, matching deposits. The policy's recovery authority may be an address that cannot act on the zone, such as an L1 contract, and could never claim the receipt. A TIP-1022 virtual address is in no org, so a transfer to one reverts with `OrgPolicyForbids`.
 - Whether `transferFrom` succeeds depends on the owner's balance, so an approved spender can learn `min(balance, allowance)` by simulating it. Approving a spender discloses that much of the owner's balance to it.
 - `mint` is restricted to `ZoneInbox`, `burn` is restricted to `ZoneOutbox`.
 - From T15, the token's pause flag is read from finalized Tempo state at the transaction's anchor, and `pause` and `unpause` are disabled on the zone. A token paused on Tempo therefore blocks exactly the calls it blocks there: transfers, `mint` and burns revert with `ContractPaused`, so deposits bounce back and withdrawal requests revert, and transactions paying fees in the token are invalid. `approve` and `permit` still succeed.
@@ -1928,7 +1929,7 @@ interface IZonePortal {
     event AbdicationScheduled(Capability indexed capability, uint64 effectiveAt);
     event RoleUpdated(address indexed account, Role prev, Role next);
     event EnforcementModesUpdated(bool accessMode, bool gatewayMode);
-    event TransfersEnabledUpdated(bool enabled);
+    event IdentityConfigUpdated(address registrar, bool enforced);
 
     error NotSequencer();
     error NotAdmin();
@@ -2001,8 +2002,7 @@ interface IZonePortal {
     function setAccessMode(bool enforced) external; // admin-only
     function isGatewayOpen() external view returns (bool);
     function setGatewayMode(bool enforced) external; // admin-only
-    function transfersEnabled() external view returns (bool);
-    function setTransfersEnabled(bool enabled) external; // admin-only, T15+
+    function setIdentityConfig(address registrar, bool enforced) external; // admin-only, T15+
     function hasRole(address account, Role role) external view returns (bool);
     function setAllowedAccount(address account, bool allowed) external; // admin-only
     function setGateway(address account, bool allowed) external; // admin-only

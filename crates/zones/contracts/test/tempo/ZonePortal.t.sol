@@ -2392,43 +2392,6 @@ contract ZonePortalTest is BaseTest {
         vm.stopPrank();
     }
 
-    function test_setTransfersEnabled_defaultsOffAndToggles() public {
-        assertFalse(portal.transfersEnabled());
-
-        vm.expectEmit(false, false, false, true);
-        emit IZonePortal.TransfersEnabledUpdated(true);
-        vm.prank(admin);
-        portal.setTransfersEnabled(true);
-        assertTrue(portal.transfersEnabled());
-
-        vm.expectEmit(false, false, false, true);
-        emit IZonePortal.TransfersEnabledUpdated(false);
-        vm.prank(admin);
-        portal.setTransfersEnabled(false);
-        assertFalse(portal.transfersEnabled());
-    }
-
-    function test_setTransfersEnabled_revertsIfNotAdmin() public {
-        vm.prank(alice);
-        vm.expectRevert(IZonePortal.NotAdmin.selector);
-        portal.setTransfersEnabled(true);
-    }
-
-    function test_setTransfersEnabled_revertsAfterAccessPolicyAbdication() public {
-        vm.prank(admin);
-        portal.abdicate(Capability.AccessPolicy);
-        vm.warp(block.timestamp + 30 days);
-
-        vm.prank(admin);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                IZonePortal.CapabilityAbdicated.selector, Capability.AccessPolicy
-            )
-        );
-        portal.setTransfersEnabled(true);
-        assertFalse(portal.transfersEnabled());
-    }
-
     function test_setIdentityConfig_revertsAfterAccessPolicyAbdication() public {
         vm.prank(admin);
         portal.abdicate(Capability.AccessPolicy);
@@ -2454,8 +2417,6 @@ contract ZonePortalTest is BaseTest {
         portal.setIdentityConfig(registrar, true);
         assertEq(address(uint160(_identityWord())), registrar);
         assertEq(_identityWord() >> 160, 1);
-        // The transfer flag sharing the slot is untouched.
-        assertFalse(portal.transfersEnabled());
 
         vm.prank(admin);
         portal.setIdentityConfig(registrar, false);
@@ -2463,9 +2424,9 @@ contract ZonePortalTest is BaseTest {
         assertEq(_identityWord() >> 160, 0);
     }
 
-    /// Registrar and enforcement flag: slot 28 from byte 10 on.
+    /// Registrar and enforcement flag: slot 28 from byte 9 on.
     function _identityWord() internal view returns (uint256) {
-        return uint256(vm.load(address(portal), bytes32(uint256(28)))) >> 80;
+        return uint256(vm.load(address(portal), bytes32(uint256(28)))) >> 72;
     }
 
     function test_setIdentityConfig_revertsIfNotAdmin() public {
