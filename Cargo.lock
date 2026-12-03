@@ -15133,6 +15133,7 @@ dependencies = [
 name = "tempo-pq"
 version = "1.19.2"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "commonware-codec",
  "commonware-consensus",
