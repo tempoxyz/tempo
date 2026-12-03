@@ -6,14 +6,6 @@
 
 #[cfg(feature = "evm")]
 extern crate alloc;
-#[cfg(feature = "evm")]
-pub use tempo_hardfork::gas_params;
-#[cfg(feature = "evm")]
-mod native_account;
-#[cfg(feature = "evm")]
-pub use native_account::is_valid_native_account;
-#[cfg(feature = "evm")]
-pub mod zone_verifier;
 
 #[cfg(feature = "reth")]
 mod bootnodes;
@@ -27,6 +19,15 @@ pub mod spec;
 pub use network_identity::NetworkIdentity;
 #[cfg(feature = "reth")]
 pub use spec::{TempoChainSpec, TempoConsensusSpec, TempoHardforks};
+
+#[cfg(feature = "evm")]
+pub use tempo_hardfork::gas_params;
+#[cfg(feature = "evm")]
+mod native_account;
+#[cfg(feature = "evm")]
+pub use native_account::is_valid_native_account;
+#[cfg(feature = "evm")]
+pub mod zone_verifier;
 
 pub use tempo_hardfork::{TempoHardfork, constants};
 
