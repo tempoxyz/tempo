@@ -21,6 +21,10 @@ use tempo_pq::scheme::FalconKeys;
 
 const MAX_VALIDATORS: NonZeroU32 = NZU32!(u16::MAX as u32);
 
+/// Set in the byte that holds [`OnchainDkgOutcome::is_next_full_dkg`] (bit 0) when
+/// [`OnchainDkgOutcome::pq_keys`] follow.
+const HAS_PQ_KEYS: u8 = 0b10;
+
 /// The output of a DKG ceremony, as [`OnchainDkgOutcome::output`] carries it.
 pub type CeremonyOutput = Output<MinSig, PublicKey>;
 
@@ -52,8 +56,9 @@ pub struct OnchainDkgOutcome {
     ///
     /// Fixing the keys here, once per epoch, gives every node the same keys for the epoch from
     /// the boundary header alone. A signer without a key cannot sign the post-quantum half of
-    /// a vote. Encoded after the other fields, and only when not empty, so outcomes without
-    /// keys keep their earlier encoding.
+    /// a vote. Encoded after the other fields only when not empty, and flagged in the byte that
+    /// holds `is_next_full_dkg` (bit 1), so outcomes without keys keep their earlier encoding
+    /// and decoding never depends on how many bytes follow.
     pub pq_keys: FalconKeys,
 }
 
@@ -90,7 +95,13 @@ impl Write for OnchainDkgOutcome {
         UInt(self.epoch).write(buf);
         self.output.write(buf);
         self.next_players.write(buf);
-        self.is_next_full_dkg.write(buf);
+        let flags = u8::from(self.is_next_full_dkg)
+            | if self.pq_keys.is_empty() {
+                0
+            } else {
+                HAS_PQ_KEYS
+            };
+        flags.write(buf);
         if !self.pq_keys.is_empty() {
             self.pq_keys.write(buf);
         }
@@ -107,8 +118,15 @@ impl Read for OnchainDkgOutcome {
             buf,
             &(RangeCfg::from(1..=(MAX_VALIDATORS.get() as usize)), ()),
         )?;
-        let is_next_full_dkg = ReadExt::read(buf)?;
-        let pq_keys = if buf.has_remaining() {
+        let flags = u8::read(buf)?;
+        if flags & !(1 | HAS_PQ_KEYS) != 0 {
+            return Err(commonware_codec::Error::Invalid(
+                "OnchainDkgOutcome",
+                "unknown flags in the full DKG byte",
+            ));
+        }
+        let is_next_full_dkg = flags & 1 != 0;
+        let pq_keys = if flags & HAS_PQ_KEYS != 0 {
             let pq_keys: FalconKeys = Read::read_cfg(
                 buf,
                 &(RangeCfg::from(1..=(MAX_VALIDATORS.get() as usize)), (), ()),
@@ -226,11 +244,23 @@ mod tests {
         outcome.pq_keys = tempo_pq::scheme::FalconKeys::try_from_iter(keys).unwrap();
         let with_keys = outcome.encode();
         assert_eq!(with_keys.len(), outcome.encode_size());
-        assert_eq!(&with_keys[..without_keys.len()], without_keys.as_ref());
+        // Only the full-DKG byte differs (its keys flag is set) before the keys are appended.
+        let flag = without_keys.len() - 1;
+        assert_eq!(&with_keys[..flag], &without_keys[..flag]);
+        assert_eq!(with_keys[flag], without_keys[flag] | super::HAS_PQ_KEYS);
         assert_eq!(
             OnchainDkgOutcome::read(&mut commonware_codec::Copying(with_keys.as_ref())).unwrap(),
             outcome
         );
+    }
+
+    #[test]
+    fn outcome_without_keys_decodes_inside_a_longer_buffer() {
+        let outcome = OnchainDkgOutcome::dealt(7, 4);
+        let mut bytes = outcome.encode().to_vec();
+        bytes.extend_from_slice(&[0, 1, 2, 3]);
+        let mut buf = commonware_codec::Copying(bytes.as_ref());
+        assert_eq!(OnchainDkgOutcome::read(&mut buf).unwrap(), outcome);
     }
 
     #[test]

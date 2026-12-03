@@ -13,9 +13,7 @@ use commonware_consensus::{
     simplex::types::Finalization,
     types::{Epocher as _, FixedEpocher, Height},
 };
-use commonware_cryptography::{
-    bls12381::primitives::variant::MinSig, certificate::Verifier as _, ed25519::PublicKey,
-};
+use commonware_cryptography::certificate::Verifier as _;
 use commonware_runtime::{Clock, Metrics, Spawner, Storage, buffer::paged::CacheRef};
 use commonware_storage::{
     archive::{Archive as _, Identifier, immutable, prunable},

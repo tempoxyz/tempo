@@ -36,10 +36,7 @@ use commonware_consensus::{
     },
     types::{Epocher, FixedEpocher, Round},
 };
-use commonware_cryptography::{
-    bls12381::primitives::variant::MinSig, certificate::Scheme as CertificateScheme,
-    ed25519::PublicKey,
-};
+use commonware_cryptography::certificate::Scheme as CertificateScheme;
 use commonware_runtime::{Clock, Spawner};
 use commonware_utils::channel::oneshot;
 use rand_core::Rng;

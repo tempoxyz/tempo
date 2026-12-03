@@ -1,6 +1,5 @@
 //! Test doubles and deterministic block construction for the follower driver.
 
-use tempo_pq::scheme::Scheme;
 use commonware_cryptography::Digested;
 use std::{
     collections::HashMap,
@@ -11,17 +10,15 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
+use tempo_pq::scheme::Scheme;
 
 use alloy_consensus::{BlockHeader as _, Header};
 use alloy_primitives::Bytes;
 use commonware_codec::Encode as _;
 use commonware_consensus::{
-    simplex::{
-        types::{Activity, Finalization},
-    },
+    simplex::types::{Activity, Finalization},
     types::{Epoch, Height, Round},
 };
-use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
 use parking_lot::Mutex;
 use reth_node_core::primitives::SealedBlock;
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;

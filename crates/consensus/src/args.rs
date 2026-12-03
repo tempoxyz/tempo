@@ -1006,6 +1006,8 @@ mod tests {
         });
 
         let cli = parse(&[
+            "--consensus.pq-signing-key",
+            "unused-pq-signing-key",
             "--consensus.signing-key",
             key_file.to_str().unwrap(),
             "--consensus.secret",
@@ -1033,6 +1035,8 @@ mod tests {
         std::fs::write(&secret_file, format!("{PASSPHRASE}\n")).unwrap();
 
         let cli = parse(&[
+            "--consensus.pq-signing-key",
+            "unused-pq-signing-key",
             "--consensus.signing-key",
             key_file.to_str().unwrap(),
             "--consensus.secret",
@@ -1070,6 +1074,8 @@ mod tests {
         });
 
         let cli = parse(&[
+            "--consensus.pq-signing-key",
+            "unused-pq-signing-key",
             "--consensus.signing-key",
             key_file.to_str().unwrap(),
             "--consensus.secret",
@@ -1117,6 +1123,8 @@ mod tests {
         });
 
         let cli = parse(&[
+            "--consensus.pq-signing-key",
+            "unused-pq-signing-key",
             "--consensus.signing-key",
             key_file.to_str().unwrap(),
             "--consensus.secret",

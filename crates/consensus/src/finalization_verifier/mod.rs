@@ -4,15 +4,13 @@ use tempo_pq::scheme::Scheme;
 use std::sync::Arc;
 
 use alloy_consensus::BlockHeader as _;
-use commonware_codec::{DecodeExt as _, ReadExt as _};
+use commonware_codec::ReadExt as _;
 use commonware_consensus::{
     Epochable as _,
     simplex::types::Finalization,
     types::{Epocher as _, FixedEpocher, Height},
 };
-use commonware_cryptography::{
-    bls12381::primitives::variant::MinSig, certificate::Provider as _, ed25519::PublicKey,
-};
+use commonware_cryptography::certificate::Provider as _;
 use commonware_parallel::Sequential;
 use rand_core::CryptoRng;
 use reth_consensus::ConsensusError;

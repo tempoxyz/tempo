@@ -4,7 +4,6 @@ use tempo_pq::scheme::Scheme;
 use commonware_consensus::{
     types::{Epoch, Height},
 };
-use commonware_cryptography::ed25519::PublicKey;
 use commonware_parallel::Sequential;
 use eyre::ensure;
 use rand_core::CryptoRng;

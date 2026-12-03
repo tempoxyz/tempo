@@ -12,13 +12,13 @@ use std::{
 };
 
 use bytes::Bytes;
-use commonware_codec::{DecodeExt as _, Encode as _};
+use commonware_codec::Encode as _;
 use commonware_consensus::{
     marshal::resolver::handler,
     simplex::types::Finalization,
     types::Height,
 };
-use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
+use commonware_cryptography::ed25519::PublicKey;
 use commonware_resolver::opaque;
 use commonware_runtime::{Clock, Metrics, Spawner, telemetry::metrics::Registered};
 use eyre::Report;

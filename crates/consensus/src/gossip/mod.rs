@@ -22,7 +22,6 @@ use commonware_consensus::{
     simplex::types::Finalization,
     types::{Epoch, Height},
 };
-use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
 use commonware_runtime::{Clock, Metrics as RuntimeMetrics, Spawner};
 use tokio::sync::oneshot;
 

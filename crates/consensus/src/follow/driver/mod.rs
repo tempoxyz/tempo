@@ -16,7 +16,6 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{
     Digested, Signer as _,
-    bls12381::primitives::variant::MinSig,
     ed25519::{PrivateKey, PublicKey},
 };
 use commonware_math::algebra::Random as _;

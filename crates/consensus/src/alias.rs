@@ -11,9 +11,7 @@ pub(crate) mod marshal {
         marshal::{self, core, standard::Standard},
         types::{Epoch, Epocher as _, FixedEpocher, Height, Round, ViewDelta},
     };
-    use commonware_cryptography::{
-        Digested, bls12381::primitives::variant::MinSig, ed25519::PublicKey,
-    };
+    use commonware_cryptography::Digested;
     use commonware_parallel::Sequential;
     use commonware_runtime::{Clock, Metrics, Spawner, Storage, buffer::paged::CacheRef};
     use commonware_storage::archive::{Archive as _, Identifier, immutable};

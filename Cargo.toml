@@ -106,6 +106,23 @@ split-debuginfo = "unpacked"
 [profile.dev.build-override]
 debug = "line-tables-only"
 
+# Falcon-512 signing and verification are on the consensus hot path and are orders of
+# magnitude slower unoptimized, which stalls multi-validator tests.
+[profile.dev.package.fn-dsa-comm]
+opt-level = 3
+
+[profile.dev.package.fn-dsa-kgen]
+opt-level = 3
+
+[profile.dev.package.fn-dsa-sign]
+opt-level = 3
+
+[profile.dev.package.fn-dsa-vrfy]
+opt-level = 3
+
+[profile.dev.package.ml-kem]
+opt-level = 3
+
 # Meant for testing - all optimizations, but with debug assertions and overflow checks.
 [profile.hivetests]
 inherits = "test"

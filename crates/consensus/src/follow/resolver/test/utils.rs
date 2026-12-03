@@ -1,6 +1,5 @@
 //! Test doubles and deterministic block construction for the follower resolver.
 
-use tempo_pq::scheme::Scheme;
 use std::{
     collections::HashMap,
     future::Future,
@@ -9,6 +8,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
+use tempo_pq::scheme::Scheme;
 
 use alloy_consensus::Header;
 use bytes::Bytes;
@@ -16,13 +16,13 @@ use commonware_codec::{Encode as _, FixedSize, types::lazy::Lazy};
 use commonware_consensus::{
     simplex::{
         scheme::bls12381_threshold::vrf::{
-            Certificate as VrfCertificate, Scheme, Signature as VrfSignature,
+            Certificate as VrfCertificate, Signature as VrfSignature,
         },
         types::{Finalization, Proposal},
     },
     types::{Epoch, Height, Round, View},
 };
-use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
+use commonware_cryptography::bls12381::primitives::variant::MinSig;
 use parking_lot::Mutex;
 use reth_node_core::primitives::SealedBlock;
 use tempo_node::rpc::consensus::CertifiedBlock;
@@ -57,8 +57,21 @@ pub(super) fn make_certified_block(height: Height) -> (CertifiedBlock, Bytes) {
             View::zero(),
             digest,
         ),
-        certificate: VrfCertificate {
-            signature: Lazy::deferred(&mut commonware_codec::Copying(&signature_bytes[..]), ()),
+        certificate: tempo_pq::scheme::Certificate {
+            classical: VrfCertificate {
+                signature: Lazy::deferred(&mut commonware_codec::Copying(&signature_bytes[..]), ()),
+            },
+            signers: commonware_cryptography::certificate::Signers::new(
+                1,
+                [commonware_utils::Participant::new(0)],
+            )
+            .expect("one signer in range"),
+            falcon: vec![Lazy::deferred(
+                &mut commonware_codec::Copying(
+                    &[0u8; <tempo_pq::scheme::FalconSignature as FixedSize>::SIZE][..],
+                ),
+                (),
+            )],
         },
     };
     let value = (finalization.clone(), block.clone()).encode();

@@ -4,7 +4,6 @@ use commonware_consensus::{
     simplex::types::Finalization,
     types::FixedEpocher,
 };
-use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
 use commonware_runtime::{Clock, Metrics, Spawner, Storage, buffer::paged::CacheRef};
 use commonware_storage::archive::{Archive as _, Identifier, immutable};
 use eyre::{OptionExt as _, WrapErr as _, eyre};
@@ -446,8 +445,11 @@ mod tests {
         },
         types::{Epoch, Round, View},
     };
+    use commonware_cryptography::{bls12381::primitives::variant::MinSig, certificate::Signers};
     use commonware_macros::test_traced;
     use commonware_runtime::{Runner as _, deterministic};
+    use commonware_utils::Participant;
+    use tempo_pq::scheme::FalconSignature;
 
     use super::*;
     use crate::storage::{
@@ -481,10 +483,7 @@ mod tests {
     ///
     /// The threshold signature is garbage bytes deferred behind [`Lazy`];
     /// anchor selection never decodes it.
-    fn make_finalization(
-        height: u64,
-        digest: Digest,
-    ) -> Finalization<Scheme, Digest> {
+    fn make_finalization(height: u64, digest: Digest) -> Finalization<Scheme, Digest> {
         let signature_bytes = [0u8; <VrfSignature<MinSig> as FixedSize>::SIZE];
         Finalization {
             proposal: Proposal::new(
@@ -492,8 +491,18 @@ mod tests {
                 View::zero(),
                 digest,
             ),
-            certificate: VrfCertificate {
-                signature: Lazy::deferred(&mut commonware_codec::Copying(&signature_bytes[..]), ()),
+            certificate: tempo_pq::scheme::Certificate {
+                classical: VrfCertificate {
+                    signature: Lazy::deferred(
+                        &mut commonware_codec::Copying(&signature_bytes[..]),
+                        (),
+                    ),
+                },
+                signers: Signers::new(1, [Participant::new(0)]).expect("one signer in range"),
+                falcon: vec![Lazy::deferred(
+                    &mut commonware_codec::Copying(&[0u8; FalconSignature::SIZE][..]),
+                    (),
+                )],
             },
         }
     }

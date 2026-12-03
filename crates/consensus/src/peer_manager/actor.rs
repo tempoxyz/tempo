@@ -551,6 +551,7 @@ mod tests {
                 Peers {
                     primary: peers.primary,
                     secondary: peers.secondary,
+                    pq_keys: Vec::new(),
                 },
             ));
             Feedback::Ok
@@ -675,6 +676,7 @@ mod tests {
             output,
             next_players: ordered::Set::try_from_iter(next_players)?,
             is_next_full_dkg: false,
+            pq_keys: Default::default(),
         })
     }
 
@@ -724,6 +726,7 @@ mod tests {
                 oracle,
                 epoch_strategy: FixedEpocher::new(commonware_utils::NZU64!(10)),
                 max_peers: commonware_utils::NZU32!(128),
+                pq_directory: Default::default(),
             },
         )
         .0

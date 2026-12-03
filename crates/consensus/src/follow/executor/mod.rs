@@ -15,7 +15,6 @@ use commonware_consensus::{
     },
     types::{FixedEpocher, Height},
 };
-use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
 use commonware_runtime::{Clock, Pacer, Spawner};
 use eyre::{OptionExt as _, WrapErr as _};
 use futures::channel::mpsc;
