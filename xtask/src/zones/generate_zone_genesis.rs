@@ -47,6 +47,7 @@ use zone_precompiles::{
     TempoState as NativeTempoState, ZoneFeeManager, ZoneInbox as NativeZoneInbox,
     ZoneOutbox as NativeZoneOutbox,
 };
+use zone_primitives::constants::decode_l1_chain_id;
 
 use crate::{
     genesis_forks::{ResolvedForks, resolve_l1_forks},
@@ -302,8 +303,9 @@ impl GenerateZoneGenesis {
         let mut chain_config = ethereum_chain_config(self.chain_id);
         forks.write_to(&mut chain_config);
         if let Some(path) = &self.l1_genesis {
-            let pcrs = l1_zone_verifier(path)?;
-            PcrPolicy::for_chain(&pcrs, self.chain_id, |fork| forks.is_scheduled(fork))
+            let parent_chain_id = decode_l1_chain_id(self.chain_id)?;
+            let pcrs = l1_zone_verifier(path, parent_chain_id)?;
+            PcrPolicy::for_chain(&pcrs, parent_chain_id, |fork| forks.is_scheduled(fork))
                 .wrap_err("invalid L1 zoneVerifier PCRs")?;
             chain_config
                 .extra_fields
@@ -490,11 +492,17 @@ pub(crate) async fn wait_for_finalized_pre_creation_anchor<P: Provider<TempoNetw
 }
 
 /// Reads the `zoneVerifier` config of the L1 genesis at `path`.
-fn l1_zone_verifier(path: &Path) -> eyre::Result<serde_json::Value> {
+fn l1_zone_verifier(path: &Path, parent_chain_id: u64) -> eyre::Result<serde_json::Value> {
     let genesis: Genesis = serde_json::from_slice(
         &std::fs::read(path).wrap_err_with(|| format!("failed reading {}", path.display()))?,
     )
     .wrap_err_with(|| format!("failed parsing L1 genesis {}", path.display()))?;
+    ensure!(
+        genesis.config.chain_id == parent_chain_id,
+        "L1 genesis {} has chain ID {}, but the zone's parent chain ID is {parent_chain_id}",
+        path.display(),
+        genesis.config.chain_id
+    );
     genesis
         .config
         .extra_fields
@@ -866,6 +874,7 @@ mod tests {
         };
 
         let mut genesis = Genesis::default();
+        genesis.config.chain_id = 31318;
         std::fs::write(&l1_genesis, serde_json::to_vec(&genesis).unwrap()).unwrap();
         assert!(command(&l1_genesis).run().await.is_err());
 
@@ -885,6 +894,14 @@ mod tests {
             .config
             .extra_fields
             .insert(zone_verifier::GENESIS_KEY.to_owned(), entries.clone());
+        std::fs::write(&l1_genesis, serde_json::to_vec(&genesis).unwrap()).unwrap();
+
+        // The L1 genesis must be the zone's parent.
+        let mut other_l1 = genesis.clone();
+        other_l1.config.chain_id = 31319;
+        std::fs::write(&l1_genesis, serde_json::to_vec(&other_l1).unwrap()).unwrap();
+        assert!(command(&l1_genesis).run().await.is_err());
+
         std::fs::write(&l1_genesis, serde_json::to_vec(&genesis).unwrap()).unwrap();
         command(&l1_genesis).run().await.unwrap();
         let zone_genesis: Genesis =
