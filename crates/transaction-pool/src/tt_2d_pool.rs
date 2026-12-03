@@ -199,7 +199,12 @@ type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
 type FastSet<K> = HashSet<K, FastBuildHasher>;
 
 /// Inline fast path for `Arc::make_mut` whose clone fallback is outlined as cold so unique-owner
-/// writes execute only a refcount check.
+/// writes execute only two plain refcount loads.
+///
+/// `Arc::get_mut` / `Arc::make_mut` lock the weak count with a `lock cmpxchg` to rule out a
+/// concurrent `Weak::upgrade`; on the lane-write paths (three nested pages per write) those locked
+/// instructions dominated the cost of the write. This pool never downgrades its page or lane
+/// `Arc`s, so the plain loads are enough; see the safety comment below.
 #[inline(always)]
 fn make_mut_fast<T: Clone>(arc: &mut Arc<T>) -> &mut T {
     #[cold]
@@ -210,7 +215,17 @@ fn make_mut_fast<T: Clone>(arc: &mut Arc<T>) -> &mut T {
     if Arc::strong_count(arc) != 1 || Arc::weak_count(arc) != 0 {
         clone_slow(arc);
     }
-    Arc::get_mut(arc).expect("unique Arc after make_mut_fast")
+    // Pairs with the `Release` decrement of any other `Arc` to this allocation that was dropped
+    // (possibly on another thread, e.g. a finished best-transactions snapshot), so its reads of
+    // `T` happen before our writes. This is the same acquire that `Arc::get_mut` performs.
+    std::sync::atomic::fence(Ordering::Acquire);
+    // SAFETY: we hold `&mut Arc<T>` and observed `strong == 1` and `weak == 0` (or just created a
+    // fresh `Arc` in `clone_slow`). With the only strong reference exclusively borrowed by us,
+    // no other thread can clone it or call `Arc::downgrade` on it, and with no `Weak` in existence
+    // no `Weak::upgrade` can raise the strong count either, so no other reference to `T` can exist
+    // or appear while the returned `&mut T` (tied to the `&mut Arc<T>` borrow) is alive. The
+    // acquire fence above orders all prior accesses through dropped references before ours.
+    unsafe { &mut *Arc::as_ptr(arc).cast_mut() }
 }
 
 /// Returns `true` if `tx` may name authorities beyond its sender (key auth, fee payer, keychain).
@@ -318,8 +333,8 @@ struct LaneTx {
 /// live snapshot still holds clones it first; see [`AA2dPool`]'s Snapshots section.
 #[derive(Debug, Clone)]
 struct LaneTxs {
-    seq_id: AASequenceId,
     txs: Vec<LaneTx>,
+    seq_id: AASequenceId,
 }
 
 /// One copy-on-write page of `LANE_PAGE_SIZE` regular lanes, indexed by the low bits of the lane id.
@@ -372,6 +387,10 @@ struct LaneMeta {
     pending_range_dirty: bool,
     /// Whether this 2D lane's NonceManager storage slot is currently in `slot_to_nonce_entry`.
     slot_indexed: bool,
+    /// Cached `LaneTxs::txs.len()`, kept in sync on every lane mutation.
+    tx_count: u32,
+    /// Cached nonce of the lane's last transaction (0 when empty).
+    last_nonce: u64,
 }
 
 impl LaneMeta {
@@ -384,6 +403,8 @@ impl LaneMeta {
             alive: false,
             pending_range_dirty: false,
             slot_indexed: false,
+            tx_count: 0,
+            last_nonce: 0,
         }
     }
 
@@ -443,7 +464,7 @@ impl RegularEvictInfo {
         self.state_and_sub_id != DEAD_SUBMISSION_ID
     }
 
-    #[cfg(test)]
+    #[inline(always)]
     const fn is_pending(self) -> bool {
         debug_assert!(self.is_alive());
         (self.state_and_sub_id & PENDING_BIT) != 0
@@ -551,23 +572,42 @@ impl ExpiringMeta {
     }
 }
 
-/// Compact inline list of u32 IDs (zero heap allocation for 0 or 1 item).
+/// Compact inline list of u32 IDs (zero heap allocation for up to 4 items; fits in 24 bytes).
 #[derive(Debug, Default, Clone)]
 enum SmallU32s {
     #[default]
     Empty,
-    One(u32),
+    Inline {
+        len: u8,
+        vals: [u32; 4],
+    },
     Many(Vec<u32>),
 }
 
 impl SmallU32s {
     #[inline]
+    const fn one(id: u32) -> Self {
+        Self::Inline {
+            len: 1,
+            vals: [id, 0, 0, 0],
+        }
+    }
+
+    #[inline]
     fn push(&mut self, id: u32) {
         match self {
-            Self::Empty => *self = Self::One(id),
-            Self::One(first) => {
-                let f = *first;
-                *self = Self::Many(vec![f, id]);
+            Self::Empty => *self = Self::one(id),
+            Self::Inline { len, vals } => {
+                let l = *len as usize;
+                if l < 4 {
+                    vals[l] = id;
+                    *len = (l + 1) as u8;
+                } else {
+                    let mut v = Vec::with_capacity(8);
+                    v.extend_from_slice(vals);
+                    v.push(id);
+                    *self = Self::Many(v);
+                }
             }
             Self::Many(v) => v.push(id),
         }
@@ -577,17 +617,24 @@ impl SmallU32s {
     fn remove(&mut self, id: u32) {
         match self {
             Self::Empty => {}
-            Self::One(first) => {
-                if *first == id {
-                    *self = Self::Empty;
+            Self::Inline { len, vals } => {
+                let l = *len as usize;
+                for i in 0..l {
+                    if vals[i] == id {
+                        vals[i] = vals[l - 1];
+                        if l == 1 {
+                            *self = Self::Empty;
+                        } else {
+                            *len = (l - 1) as u8;
+                        }
+                        return;
+                    }
                 }
             }
             Self::Many(v) => {
                 if let Some(pos) = v.iter().position(|&x| x == id) {
                     v.swap_remove(pos);
-                    if v.len() == 1 {
-                        *self = Self::One(v[0]);
-                    } else if v.is_empty() {
+                    if v.is_empty() {
                         *self = Self::Empty;
                     }
                 }
@@ -604,7 +651,7 @@ impl SmallU32s {
     fn as_slice(&self) -> &[u32] {
         match self {
             Self::Empty => &[],
-            Self::One(x) => std::slice::from_ref(x),
+            Self::Inline { len, vals } => &vals[..*len as usize],
             Self::Many(v) => v.as_slice(),
         }
     }
@@ -702,10 +749,7 @@ impl Sender2dLanes {
             Self::Small(v) => {
                 if let Some(pos) = v.iter().position(|&(_, l)| l == lane_id) {
                     v.swap_remove(pos);
-                    if v.len() == 1 {
-                        let (k, l) = v[0];
-                        *self = Self::One(k, l);
-                    } else if v.is_empty() {
+                    if v.is_empty() {
                         *self = Self::Empty;
                     }
                 }
@@ -1725,6 +1769,8 @@ impl AA2dPool {
             alive: true,
             pending_range_dirty: false,
             slot_indexed: false,
+            tx_count: 1,
+            last_nonce: first_tx.nonce,
         };
         let lane_id = if let Some(id) = self.free_lane_ids.pop() {
             self.lane_meta[id as usize] = meta;
@@ -1739,7 +1785,7 @@ impl AA2dPool {
         };
 
         let txs = vec![first_tx];
-        let lane_arc = Arc::new(LaneTxs { seq_id, txs });
+        let lane_arc = Arc::new(LaneTxs { txs, seq_id });
 
         let page_idx = (lane_id as usize) >> LANE_PAGE_SHIFT;
         let slot_in_page = (lane_id as usize) & LANE_PAGE_MASK;
@@ -1934,55 +1980,121 @@ impl AA2dPool {
             .push(EvictEntry::new(prio, submission_id, exp_slot));
     }
 
+    #[cold]
+    #[inline(never)]
+    fn regular_wide_priority(&self, slot_idx: usize, fee: TxFeeInfo, base_fee: u64) -> Option<u64> {
+        let loc = self.regular_loc[slot_idx];
+        let slice = self.lane_ref(loc.lane_id).txs.as_slice();
+        let tx = slice
+            .get(loc.tx_pos_hint as usize)
+            .filter(|t| t.nonce == loc.nonce)
+            .or_else(|| {
+                slice
+                    .binary_search_by_key(&loc.nonce, |t| t.nonce)
+                    .ok()
+                    .map(|p| &slice[p])
+            })
+            .map(|t| &t.transaction.transaction);
+        tx.and_then(|t| fee.priority_u64_exact(t, base_fee))
+    }
+
     /// Rebuilds the pending heap from `regular_evict` at the current base fee in O(slab length).
-    /// When `allow_topk` is true and the subpool is large, builds a bounded Top-K heap instead of
-    /// heapifying the entire slab.
     fn rebuild_pending_heap(&mut self, allow_topk: bool) {
         let base_fee = self.base_fee;
         let reg_pending = self.pending_count - self.expiring_by_hash.len();
         self.pending_heap.clear();
         let use_topk = allow_topk && reg_pending > EVICT_TOPK_MIN_LIVE;
-        let target_cap = if use_topk {
-            EVICT_TOPK_SIZE
-        } else {
-            reg_pending
-        };
         if self.pending_heap.capacity() > reg_pending.saturating_mul(4).saturating_add(4096) {
             self.pending_heap
                 .shrink_to(reg_pending.saturating_mul(2).saturating_add(256));
         }
-        self.pending_heap.data.reserve(target_cap);
-        for (slot_idx, meta) in self.regular_evict.iter().enumerate() {
-            if !meta.is_alive_pending() {
-                continue;
-            }
-            let prio = if !meta.fee.is_wide() {
-                meta.fee.priority_u64_fast(base_fee)
-            } else {
-                let loc = self.regular_loc[slot_idx];
-                let slice = self.lane_ref(loc.lane_id).txs.as_slice();
-                let tx = slice
-                    .get(loc.tx_pos_hint as usize)
-                    .filter(|t| t.nonce == loc.nonce)
-                    .or_else(|| {
-                        slice
-                            .binary_search_by_key(&loc.nonce, |t| t.nonce)
-                            .ok()
-                            .map(|p| &slice[p])
-                    })
-                    .map(|t| &t.transaction.transaction);
-                tx.and_then(|t| meta.fee.priority_u64_exact(t, base_fee))
-            };
-            let entry = EvictEntry::new(prio, meta.submission_id(), slot_idx as u32);
-            if use_topk {
-                EvictMinHeap::topk_feed(&mut self.pending_heap.data, entry);
-            } else {
-                self.pending_heap.data.push(entry);
-            }
-        }
         if use_topk {
+            self.pending_heap.data.reserve(EVICT_TOPK_SIZE);
+            let mut buf = std::mem::take(&mut self.pending_heap.data);
+            let mut full = false;
+            let mut cut_has_prio = false;
+            let mut cut_prio = 0u64;
+            let mut cut_inv_sub = 0u64;
+            for (slot_idx, &meta) in self.regular_evict.iter().enumerate() {
+                if !meta.is_alive_pending() {
+                    continue;
+                }
+                if full && !meta.fee.is_wide() {
+                    if cut_has_prio {
+                        if meta.fee.max_fee >= base_fee {
+                            let p = (meta.fee.max_fee - base_fee).min(meta.fee.max_priority_fee);
+                            if p > cut_prio {
+                                continue;
+                            }
+                            let inv_sub = !meta.submission_id();
+                            if p == cut_prio && inv_sub >= cut_inv_sub {
+                                continue;
+                            }
+                            buf[0] = EvictEntry {
+                                priority: p,
+                                inv_sub_id: inv_sub,
+                                slot_idx: slot_idx as u32,
+                                has_priority: true,
+                            };
+                        } else {
+                            buf[0] = EvictEntry::new(None, meta.submission_id(), slot_idx as u32);
+                        }
+                    } else {
+                        if meta.fee.max_fee >= base_fee {
+                            continue;
+                        }
+                        let inv_sub = !meta.submission_id();
+                        if inv_sub >= cut_inv_sub {
+                            continue;
+                        }
+                        buf[0] = EvictEntry {
+                            priority: 0,
+                            inv_sub_id: inv_sub,
+                            slot_idx: slot_idx as u32,
+                            has_priority: false,
+                        };
+                    }
+                    EvictMinHeap::sift_down_max(&mut buf, 0);
+                    let root = buf[0];
+                    cut_has_prio = root.has_priority;
+                    cut_prio = root.priority;
+                    cut_inv_sub = root.inv_sub_id;
+                    continue;
+                }
+                let prio = if !meta.fee.is_wide() {
+                    meta.fee.priority_u64_fast(base_fee)
+                } else {
+                    self.regular_wide_priority(slot_idx, meta.fee, base_fee)
+                };
+                EvictMinHeap::topk_feed(
+                    &mut buf,
+                    EvictEntry::new(prio, meta.submission_id(), slot_idx as u32),
+                );
+                if buf.len() == EVICT_TOPK_SIZE {
+                    full = true;
+                    let root = buf[0];
+                    cut_has_prio = root.has_priority;
+                    cut_prio = root.priority;
+                    cut_inv_sub = root.inv_sub_id;
+                }
+            }
+            self.pending_heap.data = buf;
             self.pending_heap.finish_topk();
         } else {
+            self.pending_heap.data.reserve(reg_pending);
+            let mut buf = std::mem::take(&mut self.pending_heap.data);
+            for (slot_idx, &meta) in self.regular_evict.iter().enumerate() {
+                if !meta.is_alive_pending() {
+                    continue;
+                }
+                let prio = if !meta.fee.is_wide() {
+                    meta.fee.priority_u64_fast(base_fee)
+                } else {
+                    self.regular_wide_priority(slot_idx, meta.fee, base_fee)
+                };
+                buf.push(EvictEntry::new(prio, meta.submission_id(), slot_idx as u32));
+            }
+            self.pending_heap.data = buf;
             self.pending_heap.heapify();
         }
         self.pending_heap_dirty = false;
@@ -1994,49 +2106,257 @@ impl AA2dPool {
         let queued_live = self.queued_count;
         self.queued_heap.clear();
         let use_topk = allow_topk && queued_live > EVICT_TOPK_MIN_LIVE;
-        let target_cap = if use_topk {
-            EVICT_TOPK_SIZE
-        } else {
-            queued_live
-        };
         if self.queued_heap.capacity() > queued_live.saturating_mul(4).saturating_add(4096) {
             self.queued_heap
                 .shrink_to(queued_live.saturating_mul(2).saturating_add(256));
         }
-        self.queued_heap.data.reserve(target_cap);
-        for (slot_idx, meta) in self.regular_evict.iter().enumerate() {
-            if !meta.is_alive_queued() {
-                continue;
-            }
-            let prio = if !meta.fee.is_wide() {
-                meta.fee.priority_u64_fast(base_fee)
-            } else {
-                let loc = self.regular_loc[slot_idx];
-                let slice = self.lane_ref(loc.lane_id).txs.as_slice();
-                let tx = slice
-                    .get(loc.tx_pos_hint as usize)
-                    .filter(|t| t.nonce == loc.nonce)
-                    .or_else(|| {
-                        slice
-                            .binary_search_by_key(&loc.nonce, |t| t.nonce)
-                            .ok()
-                            .map(|p| &slice[p])
-                    })
-                    .map(|t| &t.transaction.transaction);
-                tx.and_then(|t| meta.fee.priority_u64_exact(t, base_fee))
-            };
-            let entry = EvictEntry::new(prio, meta.submission_id(), slot_idx as u32);
-            if use_topk {
-                EvictMinHeap::topk_feed(&mut self.queued_heap.data, entry);
-            } else {
-                self.queued_heap.data.push(entry);
-            }
-        }
         if use_topk {
+            self.queued_heap.data.reserve(EVICT_TOPK_SIZE);
+            let mut buf = std::mem::take(&mut self.queued_heap.data);
+            let mut full = false;
+            let mut cut_has_prio = false;
+            let mut cut_prio = 0u64;
+            let mut cut_inv_sub = 0u64;
+            for (slot_idx, &meta) in self.regular_evict.iter().enumerate() {
+                if !meta.is_alive_queued() {
+                    continue;
+                }
+                if full && !meta.fee.is_wide() {
+                    if cut_has_prio {
+                        if meta.fee.max_fee >= base_fee {
+                            let p = (meta.fee.max_fee - base_fee).min(meta.fee.max_priority_fee);
+                            if p > cut_prio {
+                                continue;
+                            }
+                            let inv_sub = !meta.submission_id();
+                            if p == cut_prio && inv_sub >= cut_inv_sub {
+                                continue;
+                            }
+                            buf[0] = EvictEntry {
+                                priority: p,
+                                inv_sub_id: inv_sub,
+                                slot_idx: slot_idx as u32,
+                                has_priority: true,
+                            };
+                        } else {
+                            buf[0] = EvictEntry::new(None, meta.submission_id(), slot_idx as u32);
+                        }
+                    } else {
+                        if meta.fee.max_fee >= base_fee {
+                            continue;
+                        }
+                        let inv_sub = !meta.submission_id();
+                        if inv_sub >= cut_inv_sub {
+                            continue;
+                        }
+                        buf[0] = EvictEntry {
+                            priority: 0,
+                            inv_sub_id: inv_sub,
+                            slot_idx: slot_idx as u32,
+                            has_priority: false,
+                        };
+                    }
+                    EvictMinHeap::sift_down_max(&mut buf, 0);
+                    let root = buf[0];
+                    cut_has_prio = root.has_priority;
+                    cut_prio = root.priority;
+                    cut_inv_sub = root.inv_sub_id;
+                    continue;
+                }
+                let prio = if !meta.fee.is_wide() {
+                    meta.fee.priority_u64_fast(base_fee)
+                } else {
+                    self.regular_wide_priority(slot_idx, meta.fee, base_fee)
+                };
+                EvictMinHeap::topk_feed(
+                    &mut buf,
+                    EvictEntry::new(prio, meta.submission_id(), slot_idx as u32),
+                );
+                if buf.len() == EVICT_TOPK_SIZE {
+                    full = true;
+                    let root = buf[0];
+                    cut_has_prio = root.has_priority;
+                    cut_prio = root.priority;
+                    cut_inv_sub = root.inv_sub_id;
+                }
+            }
+            self.queued_heap.data = buf;
             self.queued_heap.finish_topk();
         } else {
+            self.queued_heap.data.reserve(queued_live);
+            let mut buf = std::mem::take(&mut self.queued_heap.data);
+            for (slot_idx, &meta) in self.regular_evict.iter().enumerate() {
+                if !meta.is_alive_queued() {
+                    continue;
+                }
+                let prio = if !meta.fee.is_wide() {
+                    meta.fee.priority_u64_fast(base_fee)
+                } else {
+                    self.regular_wide_priority(slot_idx, meta.fee, base_fee)
+                };
+                buf.push(EvictEntry::new(prio, meta.submission_id(), slot_idx as u32));
+            }
+            self.queued_heap.data = buf;
             self.queued_heap.heapify();
         }
+        self.queued_heap_dirty = false;
+    }
+
+    /// Rebuilds both pending and queued Top-K heaps in one scan over `regular_evict`.
+    fn rebuild_both_regular_heaps_topk(&mut self) {
+        let base_fee = self.base_fee;
+        let reg_pending = self.pending_count - self.expiring_by_hash.len();
+        let queued_live = self.queued_count;
+        if reg_pending <= EVICT_TOPK_MIN_LIVE || queued_live <= EVICT_TOPK_MIN_LIVE {
+            self.rebuild_queued_heap(true);
+            self.rebuild_pending_heap(true);
+            return;
+        }
+        self.pending_heap.clear();
+        self.queued_heap.clear();
+        if self.pending_heap.capacity() > reg_pending.saturating_mul(4).saturating_add(4096) {
+            self.pending_heap
+                .shrink_to(reg_pending.saturating_mul(2).saturating_add(256));
+        }
+        if self.queued_heap.capacity() > queued_live.saturating_mul(4).saturating_add(4096) {
+            self.queued_heap
+                .shrink_to(queued_live.saturating_mul(2).saturating_add(256));
+        }
+        self.pending_heap.data.reserve(EVICT_TOPK_SIZE);
+        self.queued_heap.data.reserve(EVICT_TOPK_SIZE);
+        let mut p_buf = std::mem::take(&mut self.pending_heap.data);
+        let mut q_buf = std::mem::take(&mut self.queued_heap.data);
+        let (mut p_full, mut p_has, mut p_prio, mut p_inv) = (false, false, 0u64, 0u64);
+        let (mut q_full, mut q_has, mut q_prio, mut q_inv) = (false, false, 0u64, 0u64);
+        for (slot_idx, &meta) in self.regular_evict.iter().enumerate() {
+            if !meta.is_alive() {
+                continue;
+            }
+            if meta.is_pending() {
+                if p_full && !meta.fee.is_wide() {
+                    if p_has {
+                        if meta.fee.max_fee >= base_fee {
+                            let p = (meta.fee.max_fee - base_fee).min(meta.fee.max_priority_fee);
+                            if p > p_prio {
+                                continue;
+                            }
+                            let inv_sub = !meta.submission_id();
+                            if p == p_prio && inv_sub >= p_inv {
+                                continue;
+                            }
+                            p_buf[0] = EvictEntry {
+                                priority: p,
+                                inv_sub_id: inv_sub,
+                                slot_idx: slot_idx as u32,
+                                has_priority: true,
+                            };
+                        } else {
+                            p_buf[0] = EvictEntry::new(None, meta.submission_id(), slot_idx as u32);
+                        }
+                    } else {
+                        if meta.fee.max_fee >= base_fee {
+                            continue;
+                        }
+                        let inv_sub = !meta.submission_id();
+                        if inv_sub >= p_inv {
+                            continue;
+                        }
+                        p_buf[0] = EvictEntry {
+                            priority: 0,
+                            inv_sub_id: inv_sub,
+                            slot_idx: slot_idx as u32,
+                            has_priority: false,
+                        };
+                    }
+                    EvictMinHeap::sift_down_max(&mut p_buf, 0);
+                    let root = p_buf[0];
+                    p_has = root.has_priority;
+                    p_prio = root.priority;
+                    p_inv = root.inv_sub_id;
+                    continue;
+                }
+                let prio = if !meta.fee.is_wide() {
+                    meta.fee.priority_u64_fast(base_fee)
+                } else {
+                    self.regular_wide_priority(slot_idx, meta.fee, base_fee)
+                };
+                EvictMinHeap::topk_feed(
+                    &mut p_buf,
+                    EvictEntry::new(prio, meta.submission_id(), slot_idx as u32),
+                );
+                if p_buf.len() == EVICT_TOPK_SIZE {
+                    p_full = true;
+                    let root = p_buf[0];
+                    p_has = root.has_priority;
+                    p_prio = root.priority;
+                    p_inv = root.inv_sub_id;
+                }
+            } else {
+                if q_full && !meta.fee.is_wide() {
+                    if q_has {
+                        if meta.fee.max_fee >= base_fee {
+                            let p = (meta.fee.max_fee - base_fee).min(meta.fee.max_priority_fee);
+                            if p > q_prio {
+                                continue;
+                            }
+                            let inv_sub = !meta.submission_id();
+                            if p == q_prio && inv_sub >= q_inv {
+                                continue;
+                            }
+                            q_buf[0] = EvictEntry {
+                                priority: p,
+                                inv_sub_id: inv_sub,
+                                slot_idx: slot_idx as u32,
+                                has_priority: true,
+                            };
+                        } else {
+                            q_buf[0] = EvictEntry::new(None, meta.submission_id(), slot_idx as u32);
+                        }
+                    } else {
+                        if meta.fee.max_fee >= base_fee {
+                            continue;
+                        }
+                        let inv_sub = !meta.submission_id();
+                        if inv_sub >= q_inv {
+                            continue;
+                        }
+                        q_buf[0] = EvictEntry {
+                            priority: 0,
+                            inv_sub_id: inv_sub,
+                            slot_idx: slot_idx as u32,
+                            has_priority: false,
+                        };
+                    }
+                    EvictMinHeap::sift_down_max(&mut q_buf, 0);
+                    let root = q_buf[0];
+                    q_has = root.has_priority;
+                    q_prio = root.priority;
+                    q_inv = root.inv_sub_id;
+                    continue;
+                }
+                let prio = if !meta.fee.is_wide() {
+                    meta.fee.priority_u64_fast(base_fee)
+                } else {
+                    self.regular_wide_priority(slot_idx, meta.fee, base_fee)
+                };
+                EvictMinHeap::topk_feed(
+                    &mut q_buf,
+                    EvictEntry::new(prio, meta.submission_id(), slot_idx as u32),
+                );
+                if q_buf.len() == EVICT_TOPK_SIZE {
+                    q_full = true;
+                    let root = q_buf[0];
+                    q_has = root.has_priority;
+                    q_prio = root.priority;
+                    q_inv = root.inv_sub_id;
+                }
+            }
+        }
+        self.pending_heap.data = p_buf;
+        self.pending_heap.finish_topk();
+        self.pending_heap_dirty = false;
+        self.queued_heap.data = q_buf;
+        self.queued_heap.finish_topk();
         self.queued_heap_dirty = false;
     }
 
@@ -2046,32 +2366,99 @@ impl AA2dPool {
         let exp_live = self.expiring_by_hash.len();
         self.expiring_heap.clear();
         let use_topk = allow_topk && exp_live > EVICT_TOPK_MIN_LIVE;
-        let target_cap = if use_topk { EVICT_TOPK_SIZE } else { exp_live };
         if self.expiring_heap.capacity() > exp_live.saturating_mul(4).saturating_add(4096) {
             self.expiring_heap
                 .shrink_to(exp_live.saturating_mul(2).saturating_add(256));
         }
-        self.expiring_heap.data.reserve(target_cap);
-        for (exp_slot, meta) in self.expiring_meta.iter().enumerate() {
-            if !meta.is_alive() {
-                continue;
-            }
-            let prio = if !meta.fee.is_wide() {
-                meta.fee.priority_u64_fast(base_fee)
-            } else {
-                let tx = self.expiring_tx_ref(exp_slot as u32);
-                meta.fee.priority_u64_exact(&tx.transaction, base_fee)
-            };
-            let entry = EvictEntry::new(prio, meta.submission_id(), exp_slot as u32);
-            if use_topk {
-                EvictMinHeap::topk_feed(&mut self.expiring_heap.data, entry);
-            } else {
-                self.expiring_heap.data.push(entry);
-            }
-        }
         if use_topk {
+            self.expiring_heap.data.reserve(EVICT_TOPK_SIZE);
+            let mut buf = std::mem::take(&mut self.expiring_heap.data);
+            let mut full = false;
+            let mut cut_has_prio = false;
+            let mut cut_prio = 0u64;
+            let mut cut_inv_sub = 0u64;
+            for (exp_slot, &meta) in self.expiring_meta.iter().enumerate() {
+                if !meta.is_alive() {
+                    continue;
+                }
+                if full && !meta.fee.is_wide() {
+                    if cut_has_prio {
+                        if meta.fee.max_fee >= base_fee {
+                            let p = (meta.fee.max_fee - base_fee).min(meta.fee.max_priority_fee);
+                            if p > cut_prio {
+                                continue;
+                            }
+                            let inv_sub = !meta.submission_id();
+                            if p == cut_prio && inv_sub >= cut_inv_sub {
+                                continue;
+                            }
+                            buf[0] = EvictEntry {
+                                priority: p,
+                                inv_sub_id: inv_sub,
+                                slot_idx: exp_slot as u32,
+                                has_priority: true,
+                            };
+                        } else {
+                            buf[0] = EvictEntry::new(None, meta.submission_id(), exp_slot as u32);
+                        }
+                    } else {
+                        if meta.fee.max_fee >= base_fee {
+                            continue;
+                        }
+                        let inv_sub = !meta.submission_id();
+                        if inv_sub >= cut_inv_sub {
+                            continue;
+                        }
+                        buf[0] = EvictEntry {
+                            priority: 0,
+                            inv_sub_id: inv_sub,
+                            slot_idx: exp_slot as u32,
+                            has_priority: false,
+                        };
+                    }
+                    EvictMinHeap::sift_down_max(&mut buf, 0);
+                    let root = buf[0];
+                    cut_has_prio = root.has_priority;
+                    cut_prio = root.priority;
+                    cut_inv_sub = root.inv_sub_id;
+                    continue;
+                }
+                let prio = if !meta.fee.is_wide() {
+                    meta.fee.priority_u64_fast(base_fee)
+                } else {
+                    let tx = self.expiring_tx_ref(exp_slot as u32);
+                    meta.fee.priority_u64_exact(&tx.transaction, base_fee)
+                };
+                EvictMinHeap::topk_feed(
+                    &mut buf,
+                    EvictEntry::new(prio, meta.submission_id(), exp_slot as u32),
+                );
+                if buf.len() == EVICT_TOPK_SIZE {
+                    full = true;
+                    let root = buf[0];
+                    cut_has_prio = root.has_priority;
+                    cut_prio = root.priority;
+                    cut_inv_sub = root.inv_sub_id;
+                }
+            }
+            self.expiring_heap.data = buf;
             self.expiring_heap.finish_topk();
         } else {
+            self.expiring_heap.data.reserve(exp_live);
+            let mut buf = std::mem::take(&mut self.expiring_heap.data);
+            for (exp_slot, &meta) in self.expiring_meta.iter().enumerate() {
+                if !meta.is_alive() {
+                    continue;
+                }
+                let prio = if !meta.fee.is_wide() {
+                    meta.fee.priority_u64_fast(base_fee)
+                } else {
+                    let tx = self.expiring_tx_ref(exp_slot as u32);
+                    meta.fee.priority_u64_exact(&tx.transaction, base_fee)
+                };
+                buf.push(EvictEntry::new(prio, meta.submission_id(), exp_slot as u32));
+            }
+            self.expiring_heap.data = buf;
             self.expiring_heap.heapify();
         }
         self.expiring_heap_dirty = false;
@@ -2163,7 +2550,8 @@ impl AA2dPool {
             None => (None, 0),
         };
 
-        let lane_count = existing_lane_id.map_or(0, |lid| self.lane_ref(lid).txs.len());
+        let lane_count =
+            existing_lane_id.map_or(0, |lid| self.lane_meta[lid as usize].tx_count as usize);
         if lane_count >= self.config.max_txs_per_lane && tx_id.nonce > on_chain_nonce {
             return Err(PoolError::new(
                 tx_hash,
@@ -2315,19 +2703,20 @@ impl AA2dPool {
             });
         };
 
-        // Existing lane path: search for nonce (append-at-end fast path skips binary search).
+        // Existing lane path: cached tail in lane_meta skips page/Vec chase on append & tail-replace.
         let search = {
-            let txs = &self.lane_ref(lid).txs;
-            if let Some(last) = txs.last() {
-                if tx_id.nonce > last.nonce {
-                    Err(txs.len())
-                } else if tx_id.nonce == last.nonce {
-                    Ok(txs.len() - 1)
-                } else {
-                    txs.binary_search_by_key(&tx_id.nonce, |t| t.nonce)
-                }
-            } else {
+            let lm = self.lane_meta[lid as usize];
+            let len = lm.tx_count as usize;
+            if len == 0 {
                 Err(0)
+            } else if tx_id.nonce > lm.last_nonce {
+                Err(len)
+            } else if tx_id.nonce == lm.last_nonce {
+                Ok(len - 1)
+            } else {
+                self.lane_ref(lid)
+                    .txs
+                    .binary_search_by_key(&tx_id.nonce, |t| t.nonce)
             }
         };
 
@@ -2659,9 +3048,13 @@ impl AA2dPool {
 
                 self.by_hash.insert(tx_hash, slot_idx);
 
-                // Shift pending range & indep head for the inserted position.
+                // Shift pending range, tail cache & indep head for the inserted position.
                 let ip = insert_pos as u32;
                 let lm = &mut self.lane_meta[lid as usize];
+                if insert_pos == lm.tx_count as usize {
+                    lm.last_nonce = tx_id.nonce;
+                }
+                lm.tx_count += 1;
                 if lm.pending_start < lm.pending_end {
                     if ip <= lm.pending_start {
                         lm.pending_start += 1;
@@ -2840,7 +3233,7 @@ impl AA2dPool {
                     });
                     let mut s = SenderState::new();
                     s.authority_count = 1;
-                    s.expiring_slots = SmallU32s::One(slot);
+                    s.expiring_slots = SmallU32s::one(slot);
                     entry.insert(s);
                     hash_entry.insert(slot);
                     (slot, reused.is_some())
@@ -3317,7 +3710,7 @@ impl AA2dPool {
         lane_id: u32,
         pos: usize,
     ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let (removed, seq_id, lane_now_empty) = {
+        let (removed, seq_id, new_len, new_last_nonce) = {
             let lane = self.lane_mut(lane_id);
             if pos >= lane.txs.len() {
                 return None;
@@ -3328,9 +3721,11 @@ impl AA2dPool {
                 lane.txs.remove(pos)
             };
             let seq_id = lane.seq_id;
-            let empty = lane.txs.is_empty();
-            (tx, seq_id, empty)
+            let new_len = lane.txs.len() as u32;
+            let new_last_nonce = lane.txs.last().map_or(0, |t| t.nonce);
+            (tx, seq_id, new_len, new_last_nonce)
         };
+        let lane_now_empty = new_len == 0;
 
         self.free_regular_slot(removed.slot_idx);
         self.by_hash.remove(removed.transaction.hash());
@@ -3352,6 +3747,8 @@ impl AA2dPool {
             self.remove_tx_authorities(&removed.transaction.transaction, removed.has_extra_auth);
             let p = pos as u32;
             let lm = &mut self.lane_meta[lane_id as usize];
+            lm.tx_count = new_len;
+            lm.last_nonce = new_last_nonce;
             if lm.pending_start < lm.pending_end {
                 if p < lm.pending_start {
                     lm.pending_start -= 1;
@@ -3540,11 +3937,14 @@ impl AA2dPool {
                 continue;
             };
 
-            let (drained, seq_id, lane_now_empty) = {
+            let (drained, seq_id, new_len, new_last_nonce) = {
                 let lane = self.lane_mut(lane_id);
                 let drained: Vec<LaneTx> = lane.txs.drain(pos..).collect();
-                (drained, lane.seq_id, lane.txs.is_empty())
+                let new_len = lane.txs.len() as u32;
+                let new_last_nonce = lane.txs.last().map_or(0, |t| t.nonce);
+                (drained, lane.seq_id, new_len, new_last_nonce)
             };
+            let lane_now_empty = new_len == 0;
 
             let remove_slot = lane_now_empty && self.lane_meta[lane_id as usize].slot_indexed;
             let mut last_nonce_slot = None;
@@ -3606,6 +4006,8 @@ impl AA2dPool {
                 }
                 let p = pos as u32;
                 let lm = &mut self.lane_meta[lane_id as usize];
+                lm.tx_count = new_len;
+                lm.last_nonce = new_last_nonce;
                 if lm.pending_start < lm.pending_end && p < lm.pending_end {
                     lm.pending_end = p;
                     if lm.pending_start >= lm.pending_end {
@@ -3803,6 +4205,7 @@ impl AA2dPool {
                     let drained: Vec<LaneTx> = lane.txs.drain(0..mined_end).collect();
                     (drained, lane.seq_id.address)
                 };
+                self.lane_meta[lane_id as usize].tx_count -= mined_end as u32;
                 let mut single_auth_decrements = 0u32;
                 for tx in drained {
                     self.free_regular_slot(tx.slot_idx);
@@ -3951,19 +4354,24 @@ impl AA2dPool {
     pub(crate) fn discard(&mut self) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
         let mut removed = Vec::new();
 
-        if self
+        let queued_over = self
             .config
             .queued_limit
-            .is_exceeded(self.queued_count, self.queued_size.into())
-        {
+            .is_exceeded(self.queued_count, self.queued_size.into());
+        let pending_over = self
+            .config
+            .pending_limit
+            .is_exceeded(self.pending_count, self.pending_size.into());
+
+        if queued_over && pending_over && self.queued_heap_dirty && self.pending_heap_dirty {
+            self.rebuild_both_regular_heaps_topk();
+        }
+
+        if queued_over {
             self.evict_lowest_priority(false, &mut removed);
         }
 
-        if self
-            .config
-            .pending_limit
-            .is_exceeded(self.pending_count, self.pending_size.into())
-        {
+        if pending_over {
             self.evict_lowest_priority(true, &mut removed);
         }
 
@@ -4625,6 +5033,16 @@ impl AA2dPool {
             );
             assert_eq!(self.find_lane_id(&lane.seq_id), Some(lid));
             assert_eq!(lm.is_2d, !lane.seq_id.nonce_key.is_zero());
+            assert_eq!(
+                lm.tx_count as usize,
+                lane.txs.len(),
+                "lane {lid} tx_count stale"
+            );
+            assert_eq!(
+                lm.last_nonce,
+                lane.txs.last().map_or(0, |t| t.nonce),
+                "lane {lid} last_nonce stale"
+            );
             if lm.is_2d
                 && lm.slot_indexed
                 && let Some(slot) = lane.txs[0].transaction.transaction.nonce_key_slot()
@@ -5097,6 +5515,44 @@ impl BestAA2dTransactions {
         let idx = lane_id as usize;
         self.lane_pages.as_ref()?.get(idx >> LANE_PAGE_SHIFT)?.lanes[idx & LANE_PAGE_MASK]
             .as_deref()
+    }
+
+    #[inline(always)]
+    fn prefetch_next_top(&self) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(next_top) = self.heap.peek() {
+            match next_top.tag() {
+                BEST_TAG_SNAPSHOT_REGULAR => {
+                    let idx = next_top.lane_id() as usize;
+                    if let Some(pages) = self.lane_pages.as_ref()
+                        && let Some(lane_arc) =
+                            &pages[idx >> LANE_PAGE_SHIFT].lanes[idx & LANE_PAGE_MASK]
+                    {
+                        let ptr = Arc::as_ptr(lane_arc) as *const i8;
+                        // SAFETY: `_mm_prefetch` is an architectural non-faulting cache hint on a
+                        // valid live `Arc<LaneTxs>` pointer owned by `self.lane_pages`.
+                        unsafe {
+                            std::arch::x86_64::_mm_prefetch(ptr, std::arch::x86_64::_MM_HINT_T0);
+                        }
+                    }
+                }
+                BEST_TAG_SNAPSHOT_EXPIRING => {
+                    let idx = next_top.slot_idx() as usize;
+                    if let Some(pages) = self.expiring_pages.as_ref()
+                        && let Some(tx_arc) =
+                            &pages[idx >> EXPIRING_PAGE_SHIFT].txs[idx & EXPIRING_PAGE_MASK]
+                    {
+                        let ptr = Arc::as_ptr(tx_arc) as *const i8;
+                        // SAFETY: `_mm_prefetch` is an architectural non-faulting cache hint on a
+                        // valid live `Arc` pointer owned by `self.expiring_pages`.
+                        unsafe {
+                            std::arch::x86_64::_mm_prefetch(ptr, std::arch::x86_64::_MM_HINT_T0);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     #[inline(always)]
@@ -5609,6 +6065,7 @@ impl Iterator for BestAA2dTransactions {
                             }
                         }
 
+                        self.prefetch_next_top();
                         self.remaining_hint = self.remaining_hint.saturating_sub(1);
                         if self.live_receiver.is_some() {
                             self.popped_log.push(pack_snap_pos(lane_id, tx_pos));
@@ -5656,6 +6113,7 @@ impl Iterator for BestAA2dTransactions {
                 BEST_TAG_SNAPSHOT_EXPIRING => {
                     self.heap.pop();
                     let tx_arc = Arc::clone(self.get_expiring_tx(top.slot_idx()));
+                    self.prefetch_next_top();
                     self.remaining_hint = self.remaining_hint.saturating_sub(1);
                     if self.live_receiver.is_some() {
                         self.last_priority = Some(Priority::Value(top.priority));
