@@ -5,7 +5,7 @@
 # - the commit exists on tempoxyz/tempo main and is the image's OCI revision;
 # - the image's own nitro-cli measures its EIF with its listed PCRs;
 # - the image's Nitro PCR labels match both its listed PCRs and the measured EIF.
-# Field formats are enforced by APPROVED_PCRS's test in crates/precompiles.
+# PCR formats are enforced by the parser in crates/chainspec/src/zone_verifier.rs.
 set -euo pipefail
 
 pcrs=${1:-crates/precompiles/src/zone_verifier/pcrs.json}

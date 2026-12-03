@@ -1,7 +1,7 @@
 //! Zone verifier Nitro PCR policies, read from the compiled-in list and from a custom chain's
 //! genesis config.
 
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use alloy_primitives::hex;
 use serde::{Deserialize, de::IgnoredAny};
 use tempo_hardfork::{
@@ -136,11 +136,11 @@ struct Image {
 #[serde(deny_unknown_fields)]
 struct RawPcrs {
     #[serde(rename = "0")]
-    pcr0: alloc::string::String,
+    pcr0: String,
     #[serde(rename = "1")]
-    pcr1: alloc::string::String,
+    pcr1: String,
     #[serde(rename = "2")]
-    pcr2: alloc::string::String,
+    pcr2: String,
 }
 
 impl RawPcrs {
