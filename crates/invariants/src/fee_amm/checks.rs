@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, U256, U512};
 use invariants_core::{check, ensure, ensure_eq};
-use tempo_precompiles::tip_fee_manager::amm::{N, SCALE, compute_amount_out};
+use tempo_precompiles::tip_fee_manager::amm::{M, N, SCALE};
 
 use super::{Flows, ITIPFeeAMMEvents, MIN_LIQUIDITY, PoolFlow};
 use crate::{Check, Verdict};
@@ -161,10 +161,7 @@ pub const CHECKS: &[Check<Flows>] = &[
                     c.before,
                     c.after
                 ),
-                (Some(_), None) if credited => None,
-                (Some((amount, true)), None) => Some(Verdict::Broken(format!(
-                    "distributed {amount}, collected fees unchanged"
-                ))),
+                (Some(_), None) => None,
                 (None, Some(c)) => ensure!(
                     c.after >= c.before,
                     "collected fees {} -> {} without a distribution",
@@ -201,7 +198,7 @@ pub const CHECKS: &[Check<Flows>] = &[
                 // A distribution zeroes them before the transaction settles.
                 let raised = match (fee.distributed, fee.change) {
                     (Some(_), Some(c)) => c.after,
-                    (Some((amount, _)), None) => amount,
+                    (Some(_), None) => continue,
                     // Lowered without a distribution, which DISTRIBUTE fails.
                     (None, Some(c)) => match c.after.checked_sub(c.before) {
                         Some(raised) => raised,
@@ -259,9 +256,14 @@ fn replay(pool: &PoolFlow) -> Option<Verdict> {
             Some(U256::from(pool.reserve_validator?.after)),
             pool.total_supply.map(|c| c.after)
         ),
-        (v.checked_sub(compute_amount_out(fee_in).ok()?), s),
+        (v.checked_sub(swap_out(fee_in)?), s),
         "after its events and a fee swap of {fee_in}"
     )
+}
+
+/// What a fee swap of `amount` pays out at `M`, rounded down. `None` when it overflows.
+pub(super) fn swap_out(amount: U256) -> Option<U256> {
+    Some(amount.checked_mul(M)? / SCALE)
 }
 
 /// A pool's user and validator reserves and LP supply after its events.
