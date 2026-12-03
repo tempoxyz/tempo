@@ -33,6 +33,7 @@ tempo-nitro-attestation = { workspace = true, features = ["aws-lc"] }
 
 commonware-cryptography.workspace = true
 commonware-codec.workspace = true
+tempo-pq.workspace = true
 
 tracing.workspace = true
 thiserror.workspace = true

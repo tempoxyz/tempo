@@ -15,9 +15,10 @@ use crate::{
     storage::{Handler, Mapping},
     validator_config::ValidatorConfig,
 };
-use alloy::primitives::{Address, B256, Keccak256};
+use alloy::primitives::{Address, B256, Bytes, Keccak256, keccak256};
 use commonware_codec::DecodeExt;
 use commonware_cryptography::ed25519::{PublicKey, Signature};
+use tempo_pq::scheme::{FalconPublicKey, FalconSignature};
 use tempo_primitives::crypto;
 use tracing::trace;
 
@@ -25,6 +26,8 @@ use tracing::trace;
 pub const VALIDATOR_NS_ADD: &[u8] = b"TEMPO_VALIDATOR_CONFIG_V2_ADD_VALIDATOR";
 /// Signature namespace for `rotateValidator` operations.
 pub const VALIDATOR_NS_ROTATE: &[u8] = b"TEMPO_VALIDATOR_CONFIG_V2_ROTATE_VALIDATOR";
+/// Signature namespace for the Falcon-512 proof of possession in `setPqPublicKey`.
+pub const VALIDATOR_NS_SET_PQ_KEY: &[u8] = b"TEMPO_VALIDATOR_CONFIG_V2_SET_PQ_PUBLIC_KEY";
 
 /// Distinguishes `addValidator` from `rotateValidator` signatures at the type level.
 enum SignatureKind {
@@ -170,6 +173,13 @@ pub struct ValidatorConfigV2 {
     /// Compact list of 1-indexed global positions of currently active validators.
     /// Order is NOT stable (swap-and-pop on deactivation).
     active_indices: Vec<u64>,
+    /// Ed25519 public key -> its Falcon-512 consensus key (T15+). Empty if none is registered.
+    pq_public_keys: Mapping<B256, Bytes>,
+    /// keccak256 of a Falcon-512 key -> the Ed25519 public key it is registered under (T15+).
+    ///
+    /// Keeps every Falcon key bound to one identity, so a validator cannot register another's
+    /// key and count that validator's Falcon signatures twice toward a quorum.
+    pq_public_key_owners: Mapping<B256, B256>,
 }
 
 impl ValidatorConfigV2 {
@@ -564,6 +574,74 @@ impl ValidatorConfigV2 {
         ))?;
 
         Ok(index)
+    }
+
+    /// Returns the Falcon-512 consensus key registered for an Ed25519 public key, or empty bytes.
+    pub fn pq_public_key(&self, public_key: B256) -> Result<Bytes> {
+        self.pq_public_keys[public_key].read()
+    }
+
+    /// Registers the Falcon-512 consensus key of an active validator (owner or the validator).
+    ///
+    /// Requires a Falcon-512 signature by `pqPublicKey`, using the [`VALIDATOR_NS_SET_PQ_KEY`]
+    /// namespace, over `keccak256(chainId || contractAddr || publicKey)`, where `publicKey` is
+    /// the validator's Ed25519 key. It proves that the caller controls the Falcon key and binds it
+    /// to that identity.
+    ///
+    /// # Errors
+    /// - `ValidatorNotFound` / `ValidatorAlreadyDeleted` — `idx` is invalid
+    /// - `NotInitialized` / `Unauthorized` — auth failure
+    /// - `InvalidPqPublicKey` — `pqPublicKey` is not a valid Falcon-512 key encoding
+    /// - `PqPublicKeyAlreadyExists` — the key is registered under another Ed25519 key
+    /// - `InvalidSignatureFormat` / `InvalidSignature` — the proof of possession fails
+    pub fn set_pq_public_key(
+        &mut self,
+        sender: Address,
+        call: IValidatorConfigV2::setPqPublicKeyCall,
+    ) -> Result<()> {
+        let v = self.get_active_validator(call.idx)?;
+        self.config
+            .read()?
+            .require_init()?
+            .require_owner_or_validator(sender, v.validator_address)?;
+
+        let pq_key = FalconPublicKey::decode(commonware_codec::Copying(call.pqPublicKey.as_ref()))
+            .map_err(|_| ValidatorConfigV2Error::invalid_pq_public_key())?;
+        let pq_key_hash = keccak256(&call.pqPublicKey);
+        let owner = self.pq_public_key_owners[pq_key_hash].read()?;
+        if !owner.is_zero() && owner != v.public_key {
+            Err(ValidatorConfigV2Error::pq_public_key_already_exists())?
+        }
+
+        let signature = FalconSignature::decode(commonware_codec::Copying(call.signature.as_ref()))
+            .map_err(|_| ValidatorConfigV2Error::invalid_signature_format())?;
+        let mut hasher = Keccak256::new();
+        hasher.update(self.storage.chain_id().to_be_bytes());
+        hasher.update(VALIDATOR_CONFIG_V2_ADDRESS.as_slice());
+        hasher.update(v.public_key.as_slice());
+        let message = hasher.finalize();
+        if !commonware_cryptography::Verifier::verify(
+            &pq_key,
+            VALIDATOR_NS_SET_PQ_KEY,
+            message.as_slice(),
+            &signature,
+        ) {
+            Err(ValidatorConfigV2Error::invalid_signature())?
+        }
+
+        let previous = self.pq_public_keys[v.public_key].read()?;
+        if !previous.is_empty() {
+            self.pq_public_key_owners[keccak256(&previous)].delete()?;
+        }
+        self.pq_public_keys[v.public_key].write(call.pqPublicKey.clone())?;
+        self.pq_public_key_owners[pq_key_hash].write(v.public_key)?;
+
+        self.emit_event(ValidatorConfigV2Event::pq_public_key_set(
+            call.idx,
+            v.public_key,
+            call.pqPublicKey,
+            sender,
+        ))
     }
 
     /// Deactivates a validator by setting its `deactivatedAtHeight` to the current
@@ -1590,6 +1668,165 @@ mod tests {
             let v = vc.validator_by_address(validator)?;
             assert_eq!(v.feeRecipient, fee_recipient_2);
 
+            Ok(())
+        })
+    }
+
+    /// Returns a Falcon-512 key from `seed` and its proof of possession for `ed25519_key`.
+    fn make_pq_key_and_proof(seed: u8, ed25519_key: B256) -> (Bytes, Bytes) {
+        use commonware_codec::Encode as _;
+        use commonware_cryptography::Signer as _;
+        let private = tempo_pq::scheme::FalconPrivateKey::decode(commonware_codec::Copying(&[seed; 32][..])).unwrap();
+        let mut hasher = Keccak256::new();
+        hasher.update(1u64.to_be_bytes());
+        hasher.update(VALIDATOR_CONFIG_V2_ADDRESS.as_slice());
+        hasher.update(ed25519_key.as_slice());
+        let message = hasher.finalize();
+        let signature = private.sign(VALIDATOR_NS_SET_PQ_KEY, message.as_slice());
+        (
+            Bytes::from(private.public_key().encode().to_vec()),
+            Bytes::from(signature.encode().to_vec()),
+        )
+    }
+
+    #[test]
+    fn test_set_pq_public_key() -> eyre::Result<()> {
+        let mut storage = HashMapStorageProvider::new(1);
+        let owner = Address::random();
+        let validator = Address::random();
+        let other = Address::random();
+        StorageCtx::enter(&mut storage, || {
+            let mut vc = ValidatorConfigV2::new();
+            vc.initialize(owner)?;
+            vc.add_validator(
+                owner,
+                make_valid_add_call(validator, "192.168.1.1:8000", "192.168.1.1", validator),
+            )?;
+            vc.add_validator(
+                owner,
+                make_valid_add_call(other, "192.168.1.2:8000", "192.168.1.2", other),
+            )?;
+            let key = vc.validator_by_index(0)?.publicKey;
+            let other_key = vc.validator_by_index(1)?.publicKey;
+            assert!(vc.pq_public_key(key)?.is_empty());
+
+            // The validator registers its own key.
+            let (pq_key, proof) = make_pq_key_and_proof(1, key);
+            vc.set_pq_public_key(
+                validator,
+                IValidatorConfigV2::setPqPublicKeyCall {
+                    idx: 0,
+                    pqPublicKey: pq_key.clone(),
+                    signature: proof.clone(),
+                },
+            )?;
+            assert_eq!(vc.pq_public_key(key)?, pq_key);
+
+            // Another validator cannot register the same Falcon key, even with a valid proof.
+            let (_, other_proof) = make_pq_key_and_proof(1, other_key);
+            let result = vc.set_pq_public_key(
+                other,
+                IValidatorConfigV2::setPqPublicKeyCall {
+                    idx: 1,
+                    pqPublicKey: pq_key.clone(),
+                    signature: other_proof,
+                },
+            );
+            assert_eq!(
+                result,
+                Err(ValidatorConfigV2Error::pq_public_key_already_exists().into())
+            );
+
+            // A proof for one identity does not register the key under another.
+            let (pq_key_2, proof_for_key) = make_pq_key_and_proof(2, key);
+            let result = vc.set_pq_public_key(
+                other,
+                IValidatorConfigV2::setPqPublicKeyCall {
+                    idx: 1,
+                    pqPublicKey: pq_key_2.clone(),
+                    signature: proof_for_key,
+                },
+            );
+            assert_eq!(result, Err(ValidatorConfigV2Error::invalid_signature().into()));
+
+            // The owner rotates the first validator's key; the old key is freed.
+            let (pq_key_2, proof_2) = make_pq_key_and_proof(2, key);
+            vc.set_pq_public_key(
+                owner,
+                IValidatorConfigV2::setPqPublicKeyCall {
+                    idx: 0,
+                    pqPublicKey: pq_key_2.clone(),
+                    signature: proof_2,
+                },
+            )?;
+            assert_eq!(vc.pq_public_key(key)?, pq_key_2);
+            let (pq_key_1, proof_other) = make_pq_key_and_proof(1, other_key);
+            vc.set_pq_public_key(
+                other,
+                IValidatorConfigV2::setPqPublicKeyCall {
+                    idx: 1,
+                    pqPublicKey: pq_key_1.clone(),
+                    signature: proof_other,
+                },
+            )?;
+            assert_eq!(vc.pq_public_key(other_key)?, pq_key_1);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_set_pq_public_key_rejects_bad_input() -> eyre::Result<()> {
+        let mut storage = HashMapStorageProvider::new(1);
+        let owner = Address::random();
+        let validator = Address::random();
+        StorageCtx::enter(&mut storage, || {
+            let mut vc = ValidatorConfigV2::new();
+            vc.initialize(owner)?;
+            vc.add_validator(
+                owner,
+                make_valid_add_call(validator, "192.168.1.1:8000", "192.168.1.1", validator),
+            )?;
+            let key = vc.validator_by_index(0)?.publicKey;
+            let (pq_key, proof) = make_pq_key_and_proof(1, key);
+            let call = |pq_key: &Bytes, proof: &Bytes| IValidatorConfigV2::setPqPublicKeyCall {
+                idx: 0,
+                pqPublicKey: pq_key.clone(),
+                signature: proof.clone(),
+            };
+
+            assert_eq!(
+                vc.set_pq_public_key(Address::random(), call(&pq_key, &proof)),
+                Err(ValidatorConfigV2Error::unauthorized().into())
+            );
+            assert_eq!(
+                vc.set_pq_public_key(owner, call(&Bytes::from(vec![0u8; 897]), &proof)),
+                Err(ValidatorConfigV2Error::invalid_pq_public_key().into())
+            );
+            assert_eq!(
+                vc.set_pq_public_key(owner, call(&pq_key.slice(..32), &proof)),
+                Err(ValidatorConfigV2Error::invalid_pq_public_key().into())
+            );
+            assert_eq!(
+                vc.set_pq_public_key(owner, call(&pq_key, &Bytes::from(vec![0u8; 10]))),
+                Err(ValidatorConfigV2Error::invalid_signature_format().into())
+            );
+            let mut tampered = proof.to_vec();
+            *tampered.last_mut().unwrap() ^= 1;
+            let result = vc.set_pq_public_key(owner, call(&pq_key, &Bytes::from(tampered)));
+            assert!(result.is_err());
+            assert!(vc.pq_public_key(key)?.is_empty());
+
+            assert_eq!(
+                vc.set_pq_public_key(
+                    owner,
+                    IValidatorConfigV2::setPqPublicKeyCall {
+                        idx: 7,
+                        pqPublicKey: pq_key,
+                        signature: proof,
+                    }
+                ),
+                Err(ValidatorConfigV2Error::validator_not_found().into())
+            );
             Ok(())
         })
     }

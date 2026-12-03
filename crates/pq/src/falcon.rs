@@ -264,7 +264,7 @@ impl<V: Variant> Debug for PrivateKey<V> {
 
 impl<V: Variant> Display for PrivateKey<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{:?}", self)
+        write!(f, "{self:?}")
     }
 }
 
@@ -706,8 +706,8 @@ mod tests {
     fn private_key_redacted<V: Variant>() {
         let private_key = PrivateKey::<V>::random(test_rng());
         let seed = commonware_formatting::hex(&private_key.encode());
-        let debug = format!("{:?}", private_key);
-        let display = format!("{}", private_key);
+        let debug = format!("{private_key:?}");
+        let display = format!("{private_key}");
         assert!(debug.contains("REDACTED"));
         assert!(display.contains("REDACTED"));
         assert!(!debug.contains(&seed));
