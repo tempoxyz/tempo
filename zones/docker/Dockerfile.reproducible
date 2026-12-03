@@ -46,7 +46,10 @@ ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
     RUSTFLAGS="-C symbol-mangling-version=v0 -C strip=none -C link-arg=-Wl,--build-id=none -C link-arg=-fuse-ld=mold -C metadata= --remap-path-prefix /app=. --remap-path-prefix /usr/local/cargo/registry=/registry --remap-path-prefix /usr/local/rustup=/rustup"
 
 FROM reproducible-builder-base AS builder
-RUN cargo build --locked --bin tempo-zone \
+# tempo-zone gets the same CPU flags as the tempo images (x86-64-v3). The prover
+# enclave below keeps the baseline flags, so its measurements do not change.
+RUN RUSTFLAGS="${RUSTFLAGS} -C target-cpu=x86-64-v3 -C target-feature=+pclmulqdq" \
+    cargo build --locked --bin tempo-zone \
         --features jemalloc \
         --profile zones-reproducible \
         --target x86_64-unknown-linux-gnu

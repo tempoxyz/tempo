@@ -6,7 +6,7 @@ set -e
 
 # NOTE: if you make modifications to this script, please increment the version number.
 # WARNING: the SemVer pattern: major.minor.patch must be followed as we use it to determine if the script is up to date.
-TEMPOUP_INSTALLER_VERSION="0.0.18"
+TEMPOUP_INSTALLER_VERSION="0.0.19"
 
 REPO="tempoxyz/tempo"
 # GPG key fingerprint for release signing verification
@@ -393,6 +393,21 @@ detect_arch() {
     esac
 }
 
+# The x86_64 Linux release binaries are built for x86-64-v3 with PCLMULQDQ, and crash with an
+# illegal instruction on CPUs without them (such as Intel before Haswell or Atom).
+check_x86_64_linux_cpu() {
+    local flags
+    flags="$(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null)" || return 0
+    local missing=()
+    local feature
+    for feature in avx avx2 bmi1 bmi2 fma f16c movbe abm pclmulqdq; do
+        [[ " $flags " == *" $feature "* ]] || missing+=("$feature")
+    done
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        error "This CPU lacks ${missing[*]}, which the x86_64 Linux release binaries require (x86-64-v3 with PCLMULQDQ). Build tempo from source instead: https://github.com/tempoxyz/tempo"
+    fi
+}
+
 # Detect Rust target triple for release assets
 detect_target() {
     local platform="$1"
@@ -571,6 +586,10 @@ main() {
     PLATFORM=$(detect_platform)
     ARCH=$(detect_arch)
     TARGET=$(detect_target "$PLATFORM" "$ARCH")
+    # Only the latest release is known to need x86-64-v3; an explicit -i can install an older one.
+    if [[ "$TARGET" == "x86_64-unknown-linux-gnu" && -z "$VERSION" ]]; then
+        check_x86_64_linux_cpu
+    fi
     info "Detected platform: $PLATFORM ($ARCH)"
 
     # Determine version to install

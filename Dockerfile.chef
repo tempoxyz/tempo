@@ -20,6 +20,11 @@ ARG TARGETARCH
 ARG RUST_PROFILE=profiling
 ARG RUST_FEATURES="asm-keccak,jemalloc,otlp"
 ARG EXTRA_RUSTFLAGS=""
+# Applied to linux/amd64 builds only, matching reth's release flags. x86-64-v3 (AVX2, BMI2) runs on
+# Intel Haswell, AMD Zen and newer; it lacks PCLMULQDQ, which rocksdb's crc32c needs.
+# Cargo runs with an explicit --target so these flags reach only the shipped binaries, not build
+# scripts or proc-macros, which run on the build host.
+ARG AMD64_RUSTFLAGS="-C target-cpu=x86-64-v3 -C target-feature=+pclmulqdq"
 
 RUN apt-get update \
     && apt-get install --no-install-recommends -y \
@@ -41,5 +46,10 @@ COPY --from=planner /app/recipe.json recipe.json
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked,id=cargo-registry-${TARGETARCH} \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked,id=cargo-git-${TARGETARCH} \
     --mount=type=cache,target=$SCCACHE_DIR,sharing=locked,id=sccache-${TARGETARCH} \
-    RUSTFLAGS="-C link-arg=-fuse-ld=mold ${EXTRA_RUSTFLAGS}" \
-    cargo chef cook --profile ${RUST_PROFILE} --features "${RUST_FEATURES}" --recipe-path recipe.json
+    case "${TARGETARCH}" in \
+        amd64) TARGET=x86_64-unknown-linux-gnu CPU_RUSTFLAGS="${AMD64_RUSTFLAGS}" ;; \
+        arm64) TARGET=aarch64-unknown-linux-gnu CPU_RUSTFLAGS="" ;; \
+        *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac && \
+    RUSTFLAGS="-C link-arg=-fuse-ld=mold ${CPU_RUSTFLAGS} ${EXTRA_RUSTFLAGS}" \
+    cargo chef cook --target "${TARGET}" --profile ${RUST_PROFILE} --features "${RUST_FEATURES}" --recipe-path recipe.json

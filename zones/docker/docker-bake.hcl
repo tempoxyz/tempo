@@ -50,6 +50,9 @@ target "chef" {
     RUST_FEATURES = "jemalloc"
     CACHE_FAMILY = "node${CACHE_SCOPE}"
     RUST_BINARIES = "tempo-zone tempo-zone-xtask"
+    # Must match zones/docker/Dockerfile's defaults so the cooked dependencies are reused.
+    CPU_RUSTFLAGS = "-C target-cpu=x86-64-v3 -C target-feature=+pclmulqdq"
+    CARGO_TARGET = "x86_64-unknown-linux-gnu"
   }
 }
 
