@@ -407,11 +407,15 @@ fn the_c_abi_takes_a_zone_input_and_reports_zone_capabilities() {
 fn l1_mirrored_policy_and_finite_outbox_allowance_hold_on_zones() {
     // Clear zone-local transfer_policy_id (0 = reject-all) and bind ALLOW_ALL on L1 TIP-403.
     let mut state = pre_state();
-    let path_usd = state.accounts.get_mut(&PATH_USD_ADDRESS).unwrap();
     let policy_slot = TIP20Token::from_address_unchecked(PATH_USD_ADDRESS)
         .transfer_policy_id
         .slot();
-    path_usd.storage.insert(policy_slot, U256::ZERO);
+    state
+        .accounts
+        .get_mut(&PATH_USD_ADDRESS)
+        .unwrap()
+        .storage
+        .insert(policy_slot, U256::ZERO);
 
     let mut l1_state = l1(true);
     let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
@@ -427,26 +431,34 @@ fn l1_mirrored_policy_and_finite_outbox_allowance_hold_on_zones() {
             .insert(slot, value);
     }
 
-    let approve = ITIP20::approveCall {
-        spender: ZONE_OUTBOX_ADDRESS,
-        amount: U256::from(500u64),
-    };
-    let withdraw = IZoneOutbox::requestWithdrawal_0Call {
-        token: PATH_USD_ADDRESS,
-        to: SENDER,
-        amount: 100,
-        memo: B256::ZERO,
-        gasLimit: 0,
-        zoneFallbackRecipient: SENDER,
-        data: Bytes::new(),
-        revealTo: REVEAL_TO,
-    };
     let mut input = blockchain(
         TempoHardfork::T15,
         vec![vec![
             transfer(0, RECIPIENT, 100),
-            call(1, PATH_USD_ADDRESS, approve.abi_encode()),
-            call(2, ZONE_OUTBOX_ADDRESS, withdraw.abi_encode()),
+            call(
+                1,
+                PATH_USD_ADDRESS,
+                ITIP20::approveCall {
+                    spender: ZONE_OUTBOX_ADDRESS,
+                    amount: U256::from(500u64),
+                }
+                .abi_encode(),
+            ),
+            call(
+                2,
+                ZONE_OUTBOX_ADDRESS,
+                IZoneOutbox::requestWithdrawal_0Call {
+                    token: PATH_USD_ADDRESS,
+                    to: SENDER,
+                    amount: 100,
+                    memo: B256::ZERO,
+                    gasLimit: 0,
+                    zoneFallbackRecipient: SENDER,
+                    data: Bytes::new(),
+                    revealTo: REVEAL_TO,
+                }
+                .abi_encode(),
+            ),
         ]],
     );
     input.pre_state = PreState::Genesis(state);
@@ -467,11 +479,7 @@ fn l1_mirrored_policy_and_finite_outbox_allowance_hold_on_zones() {
             (TxIndex::Synthesized(1), TxOutcome::Success),
         ]
     );
-    assert!(
-        outcome.invariant_failures.is_empty(),
-        "{:#?}",
-        outcome.invariant_failures
-    );
+    assert_eq!(outcome.invariant_failures, []);
     assert!(outcome.invariant_counts["TEMPO-TIP20-POLICY"].armed > 0);
     assert!(outcome.invariant_counts["TEMPO-TIP20-ALLOWANCE"].armed > 0);
 }

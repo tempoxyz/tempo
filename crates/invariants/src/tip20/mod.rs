@@ -1,16 +1,18 @@
 //! TIP-20, TIP-20 factory and TIP-1026 invariants over each token's storage writes, logs and
 //! committed calls.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fmt};
 
 use alloy_primitives::{Address, Log, LogData, U256, keccak256};
 use alloy_sol_types::SolEvent;
+use invariants_core::Frame;
 use tempo_contracts::precompiles::{
     ITIP20::{Burn, BurnAt, BurnBlocked, Mint},
     ITIP403Registry::PolicyType,
+    TIP403_REGISTRY_ADDRESS,
 };
 use tempo_precompiles::{
-    storage::{ContractStorage, bytes_like::BytesLikeHandler},
+    storage::{Slot, Storable, bytes_like::BytesLikeHandler},
     tip20::{PROTECTED, TIP20Token, USD_CURRENCY},
     tip403_registry::{
         ALLOW_ALL_POLICY_ID, ALWAYS_AUTHORIZED, REJECT_ALL_POLICY_ID, TIP403Registry,
@@ -19,9 +21,9 @@ use tempo_precompiles::{
 use tempo_primitives::{TempoAddressExt, is_tip20_prefix};
 
 use crate::{
-    TempoHardfork,
+    TempoHardfork, Verdict,
     model::{Reader, Scope},
-    storage::Changed,
+    storage::{Change, Changed, Diff},
 };
 
 pub use tempo_contracts::precompiles::ITIP20::{self, Transfer};
@@ -33,9 +35,8 @@ pub mod rewards;
 pub mod roles;
 
 pub use checks::{
-    CHECKS, DIFF_CHECKS, LOGO_CHECKS, LOGO_URI, LOGO_URI_PRE_T5, OPTED_IN_FROZEN, OPTED_IN_SUPPLY,
-    PERMIT_NONCE_MONOTONIC, QUOTE_CHECKS, QUOTE_GRAPH, SUPPLY_BALANCES, SUPPLY_CAP,
-    TRANSFER_EVENTS,
+    CHECKS, DIFF_CHECKS, LOGO_URI, LOGO_URI_PRE_T5, OPTED_IN_FROZEN, OPTED_IN_SUPPLY,
+    PERMIT_NONCE_MONOTONIC, QUOTE_GRAPH, SUPPLY_BALANCES, SUPPLY_CAP, TRANSFER_EVENTS,
 };
 pub use roles::{ROLE_AUTHZ, Roles};
 
@@ -58,84 +59,139 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     };
     for token in tokens {
         let handler = TIP20Token::from_address_unchecked(token);
-        if let (Some(supply), Some(supply_cap)) = (
-            reader.read(&handler.total_supply),
-            reader.read(&handler.supply_cap),
-        ) {
-            let opted_in_supply = reader.read(&handler.opted_in_supply);
-            let ledger = Ledger {
-                token,
-                supply,
-                supply_cap,
-                opted_in_supply,
-            };
-            reader.run(CHECKS, &ledger);
-        }
-        let check_quote = scope
+        let supply = reader
+            .read(&handler.total_supply)
+            .zip(reader.read(&handler.supply_cap));
+        let opted_in_supply = (!scope.spec.is_t8())
+            .then(|| reader.read(&handler.opted_in_supply))
+            .flatten();
+        let quote = scope
             .diff
-            .is_none_or(|diff| handler.quote_token.changed(diff).is_some());
-        if check_quote && let Some(chain) = read_quote_chain(reader, token) {
-            reader.run(QUOTE_CHECKS, &chain);
-        }
-        let check_logo = scope.diff.is_none_or(|diff| handler.logo_uri.changed(diff));
-        if check_logo && let Some(logo) = read_logo_uri(reader, &handler) {
-            reader.run(LOGO_CHECKS, &logo);
+            .is_none_or(|diff| handler.quote_token.changed(diff).is_some())
+            .then(|| read_quote_chain(reader, token))
+            .flatten();
+        let logo = (scope.spec.is_t5()
+            && scope.diff.is_none_or(|diff| handler.logo_uri.changed(diff)))
+        .then(|| read_logo_uri(reader, &handler))
+        .flatten();
+        if supply.is_some() || quote.is_some() || logo.is_some() {
+            reader.run(
+                CHECKS,
+                &Ledger {
+                    token,
+                    supply,
+                    opted_in_supply,
+                    quote,
+                    logo,
+                },
+            );
         }
     }
     if let Some(diff) = scope.diff {
-        let mut touched: Vec<Address> = scope
-            .tokens
-            .iter()
-            .copied()
-            .chain(diff.contracts().filter(|&c| is_tip20_prefix(c)))
-            .chain(
-                diff.logs
-                    .iter()
-                    .map(|log| log.address)
-                    .filter(|&c| is_tip20_prefix(c)),
-            )
+        let mut touched: Vec<Address> = diff
+            .contracts()
+            .chain(diff.logs.iter().map(|log| log.address))
+            .chain(diff.calls.iter().flatten().map(|frame| frame.target))
+            .filter(|&c| is_tip20_prefix(c))
             .collect();
         touched.sort_unstable();
         touched.dedup();
+        let traced = diff.calls.is_some() && diff.ran.tx().is_some();
         for token in touched {
             roles::check(reader, token, diff);
-            calls::check(reader, token, diff, scope);
-            rewards::check(reader, token, diff, scope);
+            let frames: Vec<&Frame> = if traced {
+                diff.calls_to(token)
+                    .filter(|frame| frame.committed)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if traced {
+                calls::check(reader, token, diff, scope, &frames);
+            }
+            rewards::check(reader, token, diff, scope, &frames);
         }
         factory::check(reader, diff);
     }
 }
 
-/// A token's supply, supply cap and opted-in supply, as stored.
+/// A token's supply, supply cap, opted-in supply, quote chain and logo URI, as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ledger {
     pub token: Address,
-    pub supply: U256,
-    pub supply_cap: U256,
-    /// Opted-in reward supply, `None` when the state lacks it.
+    /// `(total_supply, supply_cap)`, `None` when the state lacks either.
+    pub supply: Option<(U256, U256)>,
+    /// Opted-in reward supply, `None` from T8 or when the state lacks it.
     pub opted_in_supply: Option<u128>,
+    /// Quote-token graph walk and USD quote currency check, `Some` when checked.
+    pub quote: Option<Result<(), String>>,
+    /// Stored TIP-1026 logo URI check, `Some` when checked.
+    pub logo: Option<Result<(), String>>,
 }
 
-/// A token's quote-token graph walk and USD quote currency check.
+/// Outcome of checking one committed call frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QuoteChain {
-    /// The token whose quote chain was walked.
-    pub token: Address,
-    /// Whether walking quote tokens hit a cycle or exceeded `MAX_QUOTE_DEPTH`.
-    pub cycle: bool,
-    /// For a USD token with a nonzero quote token, its quote token's currency when readable.
-    pub usd_quote_currency: Option<String>,
+pub(crate) struct CallCheck {
+    pub(crate) caller: Address,
+    pub(crate) function: &'static str,
+    pub(crate) result: Result<(), String>,
 }
 
-/// A token's stored logo URI length and TIP-1026 validity.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LogoUri {
-    /// The token whose logo URI was read.
-    pub token: Address,
-    /// Byte length encoded in storage.
-    pub len: usize,
-    /// Whether the stored URI passes TIP-1026 length and scheme validation.
-    pub valid: bool,
+impl fmt::Display for CallCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} called {}", self.caller, self.function)
+    }
+}
+
+/// `slot`'s value before and after the step, `None` when the state lacks it.
+pub(crate) fn around<R: Reader, T: Storable + Copy>(
+    reader: &mut R,
+    diff: &Diff,
+    slot: &Slot<T>,
+) -> Option<Change<T>> {
+    slot.changed(diff).or_else(|| {
+        reader.read(slot).map(|value| Change {
+            before: value,
+            after: value,
+        })
+    })
+}
+
+/// First 4 bytes of a call frame's calldata.
+pub(crate) fn selector(frame: &Frame) -> Option<[u8; 4]> {
+    frame.input.get(..4)?.try_into().ok()
+}
+
+/// Slice of step logs emitted within `frame`.
+pub(crate) fn frame_logs<'a>(diff: &'a Diff, frame: &Frame) -> &'a [Log] {
+    diff.logs.get(frame.logs.clone()).unwrap_or_default()
+}
+
+/// Decoded events of type `E` emitted by `emitter` within `logs`.
+pub(crate) fn events<'a, E: SolEvent>(
+    logs: &'a [Log],
+    emitter: Address,
+) -> impl Iterator<Item = E> + 'a {
+    logs.iter()
+        .filter(move |log| log.address == emitter)
+        .filter_map(|log| E::decode_log_data(&log.data).ok())
+}
+
+/// Whether `logs` contains an event of type `E` from `emitter` matching `pred`.
+pub(crate) fn has_event<E: SolEvent>(
+    logs: &[Log],
+    emitter: Address,
+    pred: impl Fn(&E) -> bool,
+) -> bool {
+    events::<E>(logs, emitter).any(|e| pred(&e))
+}
+
+/// Maps a check result to a [`Verdict`].
+pub(crate) fn verdict(result: &Result<(), String>) -> Option<Verdict> {
+    Some(match result {
+        Ok(()) => Verdict::Holds,
+        Err(err) => Verdict::Broken(err.clone()),
+    })
 }
 
 /// Authorization role checked against a TIP-403 transfer policy.
@@ -200,20 +256,6 @@ pub fn transfer(log: &LogData) -> Option<Transfer> {
         .flatten()
 }
 
-/// Byte length encoded in `field`'s base slot, `None` when unreadable or malformed.
-pub(crate) fn read_bytes_len<R: Reader>(
-    reader: &mut R,
-    field: &BytesLikeHandler<String>,
-) -> Option<usize> {
-    let base = reader.sload(field.address(), field.base_slot())?;
-    if (base.byte(0) & 1) == 0 {
-        let len = usize::from(base.byte(0) >> 1);
-        (len <= 31).then_some(len)
-    } else {
-        usize::try_from((base - U256::ONE) >> 1).ok()
-    }
-}
-
 /// Result of decoding a Solidity-encoded `String` from storage.
 pub(crate) enum ReadString {
     /// A required storage slot was absent from the reader.
@@ -222,15 +264,6 @@ pub(crate) enum ReadString {
     Ok(String),
     /// Malformed Solidity length encoding, oversized length, or invalid UTF-8.
     Invalid(&'static str),
-}
-
-impl ReadString {
-    pub(crate) fn ok(self) -> Option<String> {
-        match self {
-            Self::Ok(value) => Some(value),
-            Self::Missing | Self::Invalid(_) => None,
-        }
-    }
 }
 
 /// Decodes a Solidity-encoded `String` from storage up to `max_len` bytes.
@@ -328,14 +361,15 @@ pub(crate) fn token_policy_id<R: Reader>(
     spec: TempoHardfork,
 ) -> Option<u64> {
     if spec.is_t9() {
-        let registry = TIP403Registry::new();
-        let binding = &registry.token_transfer_policies[token];
-        if reader.read(&binding.is_set) == Some(true) {
-            return reader.read(&binding.policy_id);
+        // Packed `TokenTransferPolicy { policy_id: u64 (bytes 0..8), is_set: bool (byte 8) }`.
+        let slot = TIP403Registry::new().token_transfer_policies[token].base_slot();
+        if let Some(word) = reader.sload(TIP403_REGISTRY_ADDRESS, slot)
+            && word.byte(8) != 0
+        {
+            return Some(word.as_limbs()[0]);
         }
     }
-    let handler = TIP20Token::from_address_unchecked(token);
-    reader.read(&handler.transfer_policy_id)
+    reader.read(&TIP20Token::from_address_unchecked(token).transfer_policy_id)
 }
 
 /// Evaluates whether `user` is authorized under `policy_id` for `role` at `spec`, reading
@@ -365,15 +399,19 @@ pub(crate) fn policy_authorized<R: Reader>(
             PolicyRole::Recipient => reader.read(&compound.recipient_policy_id)?,
             PolicyRole::MintRecipient => reader.read(&compound.mint_recipient_policy_id)?,
         };
-        return simple_policy_authorized(reader, sub_id, user);
+        if let Some(builtin) = builtin_policy_auth(sub_id) {
+            return Some(builtin);
+        }
+        let sub_type = reader.read(&registry.policy_records[sub_id].base.policy_type)?;
+        return simple_policy_authorized(reader, sub_id, user, sub_type);
     }
-    simple_policy_authorized_with_type(reader, policy_id, user, policy_type)
+    simple_policy_authorized(reader, policy_id, user, policy_type)
 }
 
 /// Non-builtin TIP-403 policy IDs whose whitelist/blacklist mutations can affect `policy_id`.
-pub(crate) fn watched_policy_ids<R: Reader>(reader: &mut R, policy_id: u64) -> Vec<u64> {
+pub(crate) fn watched_policy_ids<R: Reader>(reader: &mut R, policy_id: u64) -> [Option<u64>; 3] {
     if builtin_policy_auth(policy_id).is_some() {
-        return Vec::new();
+        return [None; 3];
     }
     let registry = TIP403Registry::new();
     if reader.read(&registry.policy_records[policy_id].base.policy_type)
@@ -381,16 +419,18 @@ pub(crate) fn watched_policy_ids<R: Reader>(reader: &mut R, policy_id: u64) -> V
     {
         let compound = &registry.policy_records[policy_id].compound;
         return [
-            reader.read(&compound.sender_policy_id),
-            reader.read(&compound.recipient_policy_id),
-            reader.read(&compound.mint_recipient_policy_id),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|id| builtin_policy_auth(*id).is_none())
-        .collect();
+            reader
+                .read(&compound.sender_policy_id)
+                .filter(|id| builtin_policy_auth(*id).is_none()),
+            reader
+                .read(&compound.recipient_policy_id)
+                .filter(|id| builtin_policy_auth(*id).is_none()),
+            reader
+                .read(&compound.mint_recipient_policy_id)
+                .filter(|id| builtin_policy_auth(*id).is_none()),
+        ];
     }
-    vec![policy_id]
+    [Some(policy_id), None, None]
 }
 
 fn builtin_policy_auth(policy_id: u64) -> Option<bool> {
@@ -402,19 +442,6 @@ fn builtin_policy_auth(policy_id: u64) -> Option<bool> {
 }
 
 fn simple_policy_authorized<R: Reader>(
-    reader: &mut R,
-    policy_id: u64,
-    user: Address,
-) -> Option<bool> {
-    if let Some(builtin) = builtin_policy_auth(policy_id) {
-        return Some(builtin);
-    }
-    let registry = TIP403Registry::new();
-    let policy_type = reader.read(&registry.policy_records[policy_id].base.policy_type)?;
-    simple_policy_authorized_with_type(reader, policy_id, user, policy_type)
-}
-
-fn simple_policy_authorized_with_type<R: Reader>(
     reader: &mut R,
     policy_id: u64,
     user: Address,
@@ -431,85 +458,153 @@ fn simple_policy_authorized_with_type<R: Reader>(
     }
 }
 
-fn read_quote_chain<R: Reader>(reader: &mut R, token: Address) -> Option<QuoteChain> {
+fn read_quote_chain<R: Reader>(reader: &mut R, token: Address) -> Option<Result<(), String>> {
     let handler = TIP20Token::from_address_unchecked(token);
     let first_quote = reader.read(&handler.quote_token)?;
     let mut seen = BTreeSet::from([token]);
     let mut cur = first_quote;
-    let mut cycle = false;
     for _ in 0..MAX_QUOTE_DEPTH {
         if cur.is_zero() || !is_tip20_prefix(cur) {
             break;
         }
         if !seen.insert(cur) {
-            cycle = true;
-            break;
+            return Some(Err("quote token chain cycles".to_string()));
         }
         let Some(next) = reader.read(&TIP20Token::from_address_unchecked(cur).quote_token) else {
             break;
         };
         cur = next;
     }
-    if !cycle && !cur.is_zero() && is_tip20_prefix(cur) && seen.len() > MAX_QUOTE_DEPTH {
-        cycle = true;
+    if !cur.is_zero() && is_tip20_prefix(cur) && seen.len() > MAX_QUOTE_DEPTH {
+        return Some(Err("quote token chain cycles".to_string()));
     }
-    let usd_quote_currency = if !first_quote.is_zero()
+    if !first_quote.is_zero()
         && is_tip20_prefix(first_quote)
-        && read_string(reader, &handler.currency, Some(MAX_METADATA_BYTES))
-            .ok()
-            .as_deref()
-            == Some(USD_CURRENCY)
-    {
-        read_string(
+        && matches!(
+            read_string(reader, &handler.currency, Some(MAX_METADATA_BYTES)),
+            ReadString::Ok(ref c) if c == USD_CURRENCY
+        )
+        && let ReadString::Ok(currency) = read_string(
             reader,
             &TIP20Token::from_address_unchecked(first_quote).currency,
             Some(MAX_METADATA_BYTES),
         )
-        .ok()
-    } else {
-        None
-    };
-    Some(QuoteChain {
-        token,
-        cycle,
-        usd_quote_currency,
-    })
+        && currency != USD_CURRENCY
+    {
+        return Some(Err(format!(
+            "USD token has non-USD quote currency {currency}"
+        )));
+    }
+    Some(Ok(()))
 }
 
-fn read_logo_uri<R: Reader>(reader: &mut R, handler: &TIP20Token) -> Option<LogoUri> {
-    let len = read_bytes_len(reader, &handler.logo_uri)?;
-    let valid = if len > TIP20Token::MAX_LOGO_URI_BYTES {
-        false
-    } else {
-        match read_string(
-            reader,
-            &handler.logo_uri,
-            Some(TIP20Token::MAX_LOGO_URI_BYTES),
-        ) {
-            ReadString::Missing => return None,
-            ReadString::Ok(uri) => is_valid_logo_uri(&uri),
-            ReadString::Invalid(_) => false,
-        }
-    };
-    Some(LogoUri {
-        token: handler.address(),
-        len,
-        valid,
-    })
+fn read_logo_uri<R: Reader>(reader: &mut R, handler: &TIP20Token) -> Option<Result<(), String>> {
+    match read_string(
+        reader,
+        &handler.logo_uri,
+        Some(TIP20Token::MAX_LOGO_URI_BYTES),
+    ) {
+        ReadString::Missing => None,
+        ReadString::Ok(uri) if is_valid_logo_uri(&uri) => Some(Ok(())),
+        ReadString::Ok(uri) => Some(Err(format!("invalid logoURI {uri:?}"))),
+        ReadString::Invalid(reason) => Some(Err(format!("invalid logoURI: {reason}"))),
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    use std::{cell::RefCell, iter};
+    use std::{cell::RefCell, collections::BTreeMap, iter};
 
     use alloy_primitives::address;
-    use invariants_core::{Effects, SlotChange};
+    use invariants_core::{Effects, Outcome, SlotChange};
     use tempo_precompiles::{storage::slot_keys, tip20::TIP20Token};
     use test_case::test_case;
 
-    use crate::{Ran, Report, storage::Diff, tx};
+    use crate::{
+        Check, Checked, Ran, Report, Views, configurable_account::LeafChange, storage::Diff, tx,
+    };
+
+    pub(crate) struct NoViews;
+
+    impl Views for NoViews {
+        type Error = std::convert::Infallible;
+        fn call(
+            &mut self,
+            _: &[invariants_core::Call],
+        ) -> Result<Vec<Option<Outcome>>, Self::Error> {
+            unreachable!()
+        }
+        fn partial(&self) -> bool {
+            false
+        }
+    }
+
+    pub(crate) struct MemReader {
+        pub(crate) storage: BTreeMap<(Address, U256), U256>,
+        pub(crate) report: Report,
+        pub(crate) spec: TempoHardfork,
+    }
+
+    impl Reader for MemReader {
+        type Views = NoViews;
+        fn after(&mut self) -> &mut NoViews {
+            unreachable!()
+        }
+        fn check<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
+        where
+            M: crate::Observe + Checked<TempoHardfork> + crate::StepChecked<Ran, TempoHardfork>,
+        {
+            unreachable!()
+        }
+        fn sload(&mut self, address: Address, slot: U256) -> Option<U256> {
+            Some(
+                self.storage
+                    .get(&(address, slot))
+                    .copied()
+                    .unwrap_or_default(),
+            )
+        }
+        fn leaf(&mut self, _: Address) -> Option<LeafChange> {
+            None
+        }
+        fn run<C>(&mut self, checks: &[Check<C>], ctx: &C) {
+            self.report.run(checks, ctx, Some(&self.spec));
+        }
+        fn probe<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
+        where
+            M: invariants_core::Probe + Checked<TempoHardfork>,
+        {
+            unreachable!()
+        }
+    }
+
+    pub(crate) fn insert_string(
+        storage: &mut BTreeMap<(Address, U256), U256>,
+        address: Address,
+        base_slot: U256,
+        value: &str,
+    ) {
+        let bytes = value.as_bytes();
+        if bytes.len() <= 31 {
+            let mut word = [0u8; 32];
+            word[..bytes.len()].copy_from_slice(bytes);
+            word[31] = (bytes.len() as u8) << 1;
+            storage.insert((address, base_slot), U256::from_be_bytes(word));
+        } else {
+            storage.insert((address, base_slot), U256::from(bytes.len() * 2 + 1));
+            let start: U256 = keccak256(base_slot.to_be_bytes::<32>()).into();
+            for (idx, chunk) in bytes.chunks(32).enumerate() {
+                let mut word = [0u8; 32];
+                word[..chunk.len()].copy_from_slice(chunk);
+                storage.insert(
+                    (address, start + U256::from(idx)),
+                    U256::from_be_bytes(word),
+                );
+            }
+        }
+    }
 
     const TOKEN: Address = address!("0x20C0000000000000000000000000000000000000");
     const HOLDER: Address = address!("0x0000000000000000000000000000000000001234");

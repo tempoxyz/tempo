@@ -12,7 +12,7 @@ use crate::{
     Check, Checked, Observe, Ran, StepChecked, TempoHardfork, Views,
     configurable_account::LeafChange,
     fee_amm::TIP_FEE_MANAGER_ADDRESS,
-    storage::{self, Change, Changed, Diff},
+    storage::{self, Changed, Diff},
 };
 
 /// What a runner checks: the accounts its state holds, and the step that led to it.
@@ -112,18 +112,4 @@ pub fn logged_addresses<'a>(
         .flat_map(|log| log.topics())
         .filter(|topic| topic[..12] == [0; 12])
         .map(|topic| Address::from_word(*topic))
-}
-
-/// `slot`'s value before and after the step, `None` when the state lacks it.
-pub(crate) fn around<R: Reader, T: Storable + Copy>(
-    reader: &mut R,
-    diff: &Diff,
-    slot: &Slot<T>,
-) -> Option<Change<T>> {
-    slot.changed(diff).or_else(|| {
-        reader.read(slot).map(|value| Change {
-            before: value,
-            after: value,
-        })
-    })
 }

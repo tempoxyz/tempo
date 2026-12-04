@@ -171,8 +171,6 @@ areas! {
         diff: [tip20::DIFF_CHECKS],
         model: tip20::check => [
             tip20::CHECKS,
-            tip20::QUOTE_CHECKS,
-            tip20::LOGO_CHECKS,
             tip20::roles::CHECKS,
             tip20::calls::CHECKS,
             tip20::rewards::CHECKS,

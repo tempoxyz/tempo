@@ -4,12 +4,12 @@ use std::{collections::BTreeMap, fmt};
 
 use alloy_primitives::{Address, U256, U512};
 use invariants_core::{check, ensure, ensure_eq};
-use tempo_precompiles::tip20::{TIP20Token, USD_CURRENCY};
+use tempo_precompiles::tip20::TIP20Token;
 use tempo_primitives::is_tip20_prefix;
 
-use super::{Ledger, LogoUri, QuoteChain, moves};
+use super::{Ledger, moves, verdict};
 use crate::{
-    Check, Checked, TempoHardfork, Verdict,
+    Check, Checked, TempoHardfork,
     storage::{Change, Changed, Diff},
 };
 
@@ -23,7 +23,7 @@ pub const PERMIT_NONCE_MONOTONIC: &str = "TEMPO-TIP20-PERMIT-NONCE-MONOTONIC";
 pub const TRANSFER_EVENTS: &str = "TEMPO-TIP20-TRANSFER-EVENTS";
 pub const SUPPLY_BALANCES: &str = "TEMPO-TIP20-SUPPLY-BALANCES";
 
-/// A token's supply, supply cap and opted-in supply.
+/// A token's stored supply, opted-in supply, quote chain and logo URI.
 pub const CHECKS: &[Check<Ledger>] = &[
     // A zero cap is not exempt: minting checks the cap with no exception, and `setSupplyCap`
     // rejects a cap below the supply.
@@ -32,11 +32,12 @@ pub const CHECKS: &[Check<Ledger>] = &[
         doc: "A token's total supply never exceeds its supply cap.",
         covers: ["TEMPO-TIP7", "TEMPO-TIP22"],
         judge: |l: &Ledger| {
+            let (supply, supply_cap) = l.supply?;
             ensure!(
-                l.supply <= l.supply_cap,
+                supply <= supply_cap,
                 "totalSupply {} exceeds supplyCap {}",
-                l.supply,
-                l.supply_cap
+                supply,
+                supply_cap
             )
         },
     },
@@ -46,52 +47,31 @@ pub const CHECKS: &[Check<Ledger>] = &[
         covers: ["TEMPO-TIP19"],
         until: TempoHardfork::T8,
         judge: |l: &Ledger| {
+            let (supply, _) = l.supply?;
             let opted = U256::from(l.opted_in_supply?);
             ensure!(
-                opted <= l.supply,
+                opted <= supply,
                 "optedInSupply {} exceeds totalSupply {}",
                 opted,
-                l.supply
+                supply
             )
         },
     },
+    check! {
+        id: QUOTE_GRAPH,
+        doc: "A token's quote token chain is acyclic, and a USD token's quote token is also USD.",
+        covers: ["TEMPO-FAC7", "TEMPO-FAC12"],
+        judge: |l: &Ledger| verdict(l.quote.as_ref()?),
+    },
+    check! {
+        id: LOGO_URI,
+        doc: "From T5, a token's logo URI is at most 256 bytes and either empty or uses an allowed scheme.",
+        tip: "TIP-1026",
+        covers: ["TEMPO-1026-1"],
+        since: TempoHardfork::T5,
+        judge: |l: &Ledger| verdict(l.logo.as_ref()?),
+    },
 ];
-
-/// A token's quote-token graph and currency consistency.
-pub const QUOTE_CHECKS: &[Check<QuoteChain>] = &[check! {
-    id: QUOTE_GRAPH,
-    doc: "A token's quote token chain is acyclic, and a USD token's quote token is also USD.",
-    covers: ["TEMPO-FAC7", "TEMPO-FAC12"],
-    judge: |q: &QuoteChain| {
-        if q.cycle {
-            return Some(Verdict::Broken("quote token chain cycles".to_string()));
-        }
-        if let Some(currency) = &q.usd_quote_currency {
-            return ensure_eq!(
-                currency.as_str(),
-                USD_CURRENCY,
-                "USD token has non-USD quote currency {currency}"
-            );
-        }
-        Some(Verdict::Holds)
-    },
-}];
-
-/// A token's TIP-1026 logo URI.
-pub const LOGO_CHECKS: &[Check<LogoUri>] = &[check! {
-    id: LOGO_URI,
-    doc: "From T5, a token's logo URI is at most 256 bytes and either empty or uses an allowed scheme.",
-    tip: "TIP-1026",
-    covers: ["TEMPO-1026-1"],
-    since: TempoHardfork::T5,
-    judge: |l: &LogoUri| {
-        ensure!(
-            l.len <= TIP20Token::MAX_LOGO_URI_BYTES && l.valid,
-            "invalid logoURI of {} bytes",
-            l.len
-        )
-    },
-}];
 
 /// A step's writes to each token's storage.
 pub const DIFF_CHECKS: &[Check<Diff>] = &[
@@ -234,26 +214,6 @@ impl fmt::Display for Ledger {
 
 impl Checked<TempoHardfork> for Ledger {
     const CHECKS: &'static [Check<Self>] = CHECKS;
-}
-
-impl fmt::Display for QuoteChain {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "token={}", self.token)
-    }
-}
-
-impl Checked<TempoHardfork> for QuoteChain {
-    const CHECKS: &'static [Check<Self>] = QUOTE_CHECKS;
-}
-
-impl fmt::Display for LogoUri {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "token={}", self.token)
-    }
-}
-
-impl Checked<TempoHardfork> for LogoUri {
-    const CHECKS: &'static [Check<Self>] = LOGO_CHECKS;
 }
 
 /// A balance or the supply, replayed through a token's `Transfer` events in order.
