@@ -46,8 +46,7 @@ pub use checks::{
 };
 pub use exit::Exit;
 
-/// Checks what a step wrote of the fee manager's books when the scope selects them, and probes the
-/// exits and blocked mints of the pools it wrote or named or whose tokens it paused or unpaused.
+/// Checks the fee manager's books a step wrote, and probes exits and blocked mints of its pools.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let fee_manager = TIP_FEE_MANAGER_ADDRESS;
     let Some(diff) = scope.diff.filter(|_| (scope.selected)(&fee_manager)) else {
@@ -462,8 +461,7 @@ pub struct Settled {
     pub route: Option<Vec<(Address, Address)>>,
     /// What the route credits the beneficiary's collected fees in its validator token.
     pub credit: U256,
-    /// What the fee manager read to plan a direct or two-hop route, `None` for neither or when
-    /// it cannot be told.
+    /// What the fee manager read to plan its route, `None` when unknown.
     pub planned: Option<Planned>,
 }
 
@@ -543,15 +541,12 @@ pub struct Planned {
     pub out: U256,
     /// The direct pool's validator token reserve.
     pub direct: u128,
-    /// The validator token reserves of the pools from the fee token to its quote token and from
-    /// that to the validator's token, `None` for a direct route.
+    /// The two hops' validator token reserves, `None` for a direct route.
     pub hops: Option<[u128; 2]>,
 }
 
 impl Planned {
-    /// What the fee manager read before `diff`'s transaction to plan the route of its fee in
-    /// `token` to `validator_token` that took `route`'s pools. `None` when the step changed the
-    /// beneficiary's validator token or the state lacks a reserve.
+    /// What the fee manager read to plan `route`, `None` when unknown.
     fn read<R: Reader>(
         reader: &R,
         diff: &Diff,

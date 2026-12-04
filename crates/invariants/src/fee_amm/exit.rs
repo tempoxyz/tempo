@@ -37,18 +37,14 @@ pub struct Exit {
     pub total_supply: U256,
     /// The holders' burns, in the order they ran.
     pub burns: Vec<ExitBurn>,
-    /// The mints of the accounts the validator token's policy forbids sending, each on its own
-    /// copy of the state.
+    /// The blocked accounts' mints, each on its own copy of the state.
     pub mints: Vec<BlockedMint>,
 }
 
 impl Probe for Exit {
     type At<'a> = At<'a>;
 
-    /// Reads the pool, the holders' LP balances and what the tokens' pauses and transfer policies
-    /// allow them, then burns each nonzero balance in turn. An uninitialized pool, or a holder's
-    /// balance nothing answers, is not burned. Then each actor the validator token's policy forbids
-    /// sending mints with its whole balance of it, each on its own copy of the state.
+    /// Burns each holder's whole LP in turn, then mints with each blocked account's whole balance.
     fn probe<V: Simulate>(views: &mut V, at: At<'_>) -> Result<Self, ObserveError<V::Error>> {
         let At {
             fee_manager,
@@ -273,15 +269,13 @@ pub struct ExitBurn {
 /// What the pool tokens' pauses and transfer policies allow a holder's burn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Access {
-    /// Neither token is paused, the holder can receive transfers, and both policies let the fee
-    /// manager send and the holder send and receive, so nothing stands in the burn's way.
+    /// Nothing is paused and every policy lets the burn's transfers through.
     pub free: bool,
     /// A policy forbids the fee manager sending a token or the holder receiving it.
     pub forbidden: bool,
 }
 
-/// An account the validator token's transfer policy forbids sending, minting with its whole
-/// balance of it.
+/// A mint with the whole validator token balance of an account its policy forbids sending.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockedMint {
     /// The account the policy forbids sending.
@@ -322,8 +316,7 @@ fn push_authorized<C: SolCall>(
     policy_ids.map(|id| Some(batch.push(None, TIP403_REGISTRY_ADDRESS, &call(id?))))
 }
 
-/// Whether both authorization reads said yes, `None` when a policy was not read or a read went
-/// unanswered or reverted, as they do before T2.
+/// Whether both authorization reads said yes, `None` when one is missing or reverted (pre-T2).
 fn both<C: SolCall<Return = bool>>(
     answers: &Answers,
     reads: [Option<Handle<C>>; 2],

@@ -48,8 +48,7 @@ pub struct Tx {
     pub success: bool,
     /// The gas it spent before the refund, execution and state gas together.
     pub gas_spent: u64,
-    /// The most fee it may pay in its fee token, its gas limit at its effective gas price, which
-    /// the fee manager plans its fee swap for before it runs.
+    /// The most fee it may pay, which the fee manager plans its fee swap for.
     pub fee_limit: U256,
     /// Who its signatures authorize it for.
     pub authority: configurable_account::Authority,

@@ -36,13 +36,11 @@ pub struct FeeCall {
 /// decode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Called {
-    /// With the liquidity it minted and what the caller paid the fee manager in the validator
-    /// token.
+    /// With the liquidity it minted and the validator token the caller paid.
     Mint(ITIPFeeAMM::mintCall, Option<U256>, U256),
     /// With what the fee manager paid `to` in the user and validator token.
     Burn(ITIPFeeAMM::burnCall, Option<(U256, U256)>, (U256, U256)),
-    /// With what the fee manager paid `to` in the user token and the caller paid it in the
-    /// validator token.
+    /// With its amount in, and the user token paid out and validator token paid in.
     Rebalance(ITIPFeeAMM::rebalanceSwapCall, Option<U256>, (U256, U256)),
     /// With the caller's user token when it called, `None` when the state lacks it.
     UserToken(Address, Option<Address>),

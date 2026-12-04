@@ -31,8 +31,7 @@ pub const FLIP_TICK_STRICT: &str = "TEMPO-DEX-FLIP-TICK-STRICT";
 pub const CALL: &str = "TEMPO-DEX-CALL";
 pub const SWAP_PLACES: &str = "TEMPO-DEX-SWAP-PLACES";
 
-/// The book an order rests in: its key when the step read its record, else its base token from its
-/// `OrderPlaced`.
+/// An order's book: its key from its record, else its base token from its `OrderPlaced`.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum FilledBook {
     Key(B256),
@@ -361,7 +360,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: CALL,
-        doc: "Each committed `place` and `placeFlip` emits its `OrderPlaced` and stores the order it asked for, escrowing exactly its escrow; each `cancel` and `cancelStaleOrder` emits its `OrderCancelled`, deletes the order, the caller's own for `cancel`, and refunds its escrow to its maker; and each swap stays within its `minAmountOut` or `maxAmountIn`, takes exactly its amount in and pays exactly its amount out. The order a call wrote and what it moved through internal balances are judged only when it is the step's only call into the DEX other than a static call.",
+        doc: "Each committed `place` and `placeFlip` emits its `OrderPlaced` and stores the order it asked for, escrowing exactly its escrow; each `cancel` and `cancelStaleOrder` emits its `OrderCancelled`, deletes the order, the caller's own for `cancel`, and refunds its escrow to its maker; and each swap stays within its `minAmountOut` or `maxAmountIn`, takes exactly its amount in and pays exactly its amount out; and each `withdraw` pays exactly its amount to the caller out of its internal balance. The order a call wrote and what it moved through internal balances are judged only when it is the step's only call into the DEX other than a static call.",
         covers: ["TEMPO-DEX2", "TEMPO-DEX3", "TEMPO-DEX4", "TEMPO-DEX5", "TEMPO-DEX6", "TEMPO-DEX19"],
         over: |flows: &Flows| flows.calls.iter().flatten(),
         judge: |f, call| calls::judge(f, call),
