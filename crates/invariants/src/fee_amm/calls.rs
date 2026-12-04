@@ -36,8 +36,9 @@ pub struct FeeCall {
 /// decode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Called {
-    /// With the liquidity it minted.
-    Mint(ITIPFeeAMM::mintCall, Option<U256>),
+    /// With the liquidity it minted and what the caller paid the fee manager in the validator
+    /// token.
+    Mint(ITIPFeeAMM::mintCall, Option<U256>, U256),
     /// With what the fee manager paid `to` in the user and validator token.
     Burn(ITIPFeeAMM::burnCall, Option<(U256, U256)>, (U256, U256)),
     /// With what the fee manager paid `to` in the user token and the caller paid it in the
@@ -82,10 +83,17 @@ fn call<R: Reader>(reader: &R, diff: &Diff, frame: &Frame) -> Option<FeeCall> {
     let selector: [u8; 4] = frame.input.get(..4)?.try_into().ok()?;
     let logs = diff.logs.get(frame.logs.clone()).unwrap_or_default();
     let called = match selector {
-        ITIPFeeAMM::mintCall::SELECTOR => Called::Mint(
-            frame.decode()?,
-            frame.outcome.returns::<ITIPFeeAMM::mintCall>(),
-        ),
+        ITIPFeeAMM::mintCall::SELECTOR => {
+            let call: ITIPFeeAMM::mintCall = frame.decode()?;
+            let paid = tip20::received(
+                logs,
+                frame.caller,
+                TIP_FEE_MANAGER_ADDRESS,
+                call.validatorToken,
+            );
+            let liquidity = frame.outcome.returns::<ITIPFeeAMM::mintCall>();
+            Called::Mint(call, liquidity, paid)
+        }
         ITIPFeeAMM::burnCall::SELECTOR => {
             let call: ITIPFeeAMM::burnCall = frame.decode()?;
             // A payout the recipient's receive policy blocks goes to the guard instead.
@@ -188,7 +196,7 @@ fn call<R: Reader>(reader: &R, diff: &Diff, frame: &Frame) -> Option<FeeCall> {
 pub(super) fn judge(call: &FeeCall) -> Option<Verdict> {
     let caller = call.caller;
     match (&call.called, call.amm.as_slice(), call.set.as_slice()) {
-        (Called::Mint(c, liquidity), [ITIPFeeAMMEvents::Mint(e)], []) => ensure!(
+        (Called::Mint(c, liquidity, paid), [ITIPFeeAMMEvents::Mint(e)], []) => ensure!(
             (
                 e.sender,
                 e.to,
@@ -201,8 +209,9 @@ pub(super) fn judge(call: &FeeCall) -> Option<Verdict> {
                 c.userToken,
                 c.validatorToken,
                 c.amountValidatorToken
-            ) && liquidity.is_none_or(|l| l == e.liquidity),
-            "returned {liquidity:?}, emitted {e:?}"
+            ) && liquidity.is_none_or(|l| l == e.liquidity)
+                && *paid == c.amountValidatorToken,
+            "returned {liquidity:?}, paid {paid}, emitted {e:?}"
         ),
         (Called::Burn(c, paid, received), [ITIPFeeAMMEvents::Burn(e)], []) => ensure!(
             (e.sender, e.to, e.userToken, e.validatorToken, e.liquidity)

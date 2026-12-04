@@ -70,16 +70,28 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     // through; placing, cancelling and withdrawing move exactly what they owe.
     check! {
         id: DUST,
-        doc: "A step raises what the DEX holds beyond what it owes, over all its tokens, by at most one unit per order it fills plus one per book it fills them in, plus what transfers outside its calls paid it.",
+        doc: "A step raises what the DEX holds beyond what it owes, over all its tokens, by at most one unit per order it fills plus one per book each call fills them in, plus what transfers outside its calls paid it.",
         covers: ["TEMPO-DEX8"],
         judge: |f: &Flows| {
             let direct_transfers = f.direct_transfers?;
-            let (mut fills, mut books) = (0, BTreeSet::new());
-            for event in f.calls.as_ref()?.iter().flat_map(|call| &call.events) {
-                if let IStablecoinDEXEvents::OrderFilled(e) = event {
-                    fills += 1;
-                    books.insert(f.orders.get(&e.orderId)?.before.as_ref()?.book_key);
+            // An order placed and fully filled within the step has no record, so its book is
+            // unknown and its fill counts as a book of its own.
+            let (mut fills, mut hops) = (0, 0);
+            for call in f.calls.as_ref()? {
+                let mut books = BTreeSet::new();
+                for event in &call.events {
+                    if let IStablecoinDEXEvents::OrderFilled(e) = event {
+                        fills += 1;
+                        let order = f.orders.get(&e.orderId);
+                        match order.and_then(|o| o.before.as_ref().or(o.after.as_ref())) {
+                            Some(order) => {
+                                books.insert(order.book_key);
+                            }
+                            None => hops += 1,
+                        }
+                    }
                 }
+                hops += books.len();
             }
             let (mut gained, mut kept) = (U512::ZERO, U512::ZERO);
             for token in f.tokens() {
@@ -92,10 +104,9 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
                 kept += owed.after;
             }
             ensure!(
-                gained <= kept + direct_transfers + U512::from(fills + books.len()),
-                "dust rose by {}, filling {fills} orders in {} books, {direct_transfers} transferred to it directly",
-                gained - kept,
-                books.len()
+                gained <= kept + direct_transfers + U512::from(fills + hops),
+                "dust rose by {}, filling {fills} orders over {hops} books, {direct_transfers} transferred to it directly",
+                gained - kept
             )
         },
     },

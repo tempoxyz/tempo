@@ -7,9 +7,12 @@ use std::fmt;
 use alloy_primitives::{Address, U256};
 use alloy_sol_types::{ContractError, GenericContractError, SolCall};
 use invariants_core::{Answers, Handle, Outcome, Probe, Simulate, check, ensure, ensure_eq};
-use tempo_contracts::precompiles::{ITIP20, ITIP403Registry, TIP403_REGISTRY_ADDRESS};
+use tempo_contracts::{
+    precompiles::{ITIP20, ITIP403Registry, RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS},
+    zones::ZoneDepositAddress,
+};
 use tempo_precompiles::tip403_registry::ALLOW_ALL_POLICY_ID;
-use tempo_primitives::is_tip20_prefix;
+use tempo_primitives::{TempoAddressExt, is_tip20_prefix};
 
 use super::{ITIPFeeAMM, MIN_LIQUIDITY};
 use crate::{Batch, Check, Checked, ObserveError, TempoHardfork, Verdict, optional};
@@ -167,7 +170,9 @@ impl Probe for Exit {
                         userToken: user_token,
                         validatorToken: validator_token,
                         amountValidatorToken: amount,
-                        to: minter,
+                        // Every mint pays the fee manager, so it can always receive the validator
+                        // token and only the sender check can stop the mint.
+                        to: fee_manager,
                     },
                 );
                 mints.push(BlockedMint {
@@ -191,12 +196,18 @@ impl Probe for Exit {
                     liquidity,
                     to: holder,
                 };
+                // TIP-20 resolves or reserves these recipients, so the holder's own policies do not
+                // say whether it can be paid.
+                let resolved = holder.is_virtual()
+                    || ZoneDepositAddress::is_reserved(&holder)
+                    || holder == RECEIVE_POLICY_GUARD_ADDRESS;
                 let access = match (
                     manager_sends,
                     both(&answers, sends),
                     both(&answers, receives),
                     unpaused,
                 ) {
+                    _ if resolved => None,
                     (Some(manager), Some(sends), Some(receives), Some(unpaused)) => Some(Access {
                         // The zero address and token addresses never receive a transfer.
                         free: unpaused
