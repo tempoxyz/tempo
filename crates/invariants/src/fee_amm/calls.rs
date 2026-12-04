@@ -35,12 +35,12 @@ pub struct FeeCall {
 impl fmt::Display for FeeCall {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let function = match self.called {
-            Called::Mint(..) => "mint",
-            Called::Burn(..) => "burn",
-            Called::Rebalance(..) => "rebalanceSwap",
-            Called::UserToken(..) => "setUserToken",
-            Called::ValidatorToken(_) => "setValidatorToken",
-            Called::Distribute(..) => "distributeFees",
+            Called::Mint { .. } => "mint",
+            Called::Burn { .. } => "burn",
+            Called::Rebalance { .. } => "rebalanceSwap",
+            Called::UserToken { .. } => "setUserToken",
+            Called::ValidatorToken { .. } => "setValidatorToken",
+            Called::Distribute { .. } => "distributeFees",
         };
         write!(f, "{} called {function}", self.caller)
     }
@@ -50,19 +50,41 @@ impl fmt::Display for FeeCall {
 /// decode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Called {
-    /// With the liquidity it minted and the validator token the caller paid.
-    Mint(ITIPFeeAMM::mintCall, Option<U256>, U256),
-    /// With what the fee manager paid `to` in the user and validator token.
-    Burn(ITIPFeeAMM::burnCall, Option<(U256, U256)>, (U256, U256)),
-    /// With its amount in, and the user token paid out and validator token paid in.
-    Rebalance(ITIPFeeAMM::rebalanceSwapCall, Option<U256>, (U256, U256)),
-    /// With the caller's user token when it called, `None` when the state lacks it.
-    UserToken(Address, Option<Address>),
-    /// With the token it set.
-    ValidatorToken(Address),
-    /// With the fees collected for the validator in the token when it called, `None` when the
-    /// state lacks them.
-    Distribute(IFeeManager::distributeFeesCall, Option<U256>),
+    Mint {
+        call: ITIPFeeAMM::mintCall,
+        /// The liquidity it returned.
+        liquidity: Option<U256>,
+        /// The validator token the caller paid.
+        paid: U256,
+    },
+    Burn {
+        call: ITIPFeeAMM::burnCall,
+        /// The user and validator token it returned.
+        paid: Option<(U256, U256)>,
+        /// The user and validator token `to` received.
+        received: (U256, U256),
+    },
+    Rebalance {
+        call: ITIPFeeAMM::rebalanceSwapCall,
+        /// The amount in it returned.
+        amount_in: Option<U256>,
+        /// The user token paid out and validator token paid in.
+        moved: (U256, U256),
+    },
+    UserToken {
+        token: Address,
+        /// The caller's user token when it called, `None` when the state lacks it.
+        current: Option<Address>,
+    },
+    ValidatorToken {
+        token: Address,
+    },
+    Distribute {
+        call: IFeeManager::distributeFeesCall,
+        /// The fees collected for the validator in the token when it called, `None` when the
+        /// state lacks them.
+        balance: Option<U256>,
+    },
 }
 
 /// The committed calls into the fee manager in `diff` that change its books, in order, `None`
@@ -98,7 +120,11 @@ fn fee_call<R: Reader>(reader: &R, diff: &Diff, frame: &Frame) -> Option<FeeCall
                 call.validatorToken,
             );
             let liquidity = frame.outcome.returns::<ITIPFeeAMM::mintCall>();
-            Called::Mint(call, liquidity, paid)
+            Called::Mint {
+                call,
+                liquidity,
+                paid,
+            }
         }
         ITIPFeeAMM::burnCall::SELECTOR => {
             let call: ITIPFeeAMM::burnCall = frame.decode()?;
@@ -111,7 +137,11 @@ fn fee_call<R: Reader>(reader: &R, diff: &Diff, frame: &Frame) -> Option<FeeCall
                 .outcome
                 .returns::<ITIPFeeAMM::burnCall>()
                 .map(|paid| (paid.amountUserToken, paid.amountValidatorToken));
-            Called::Burn(call, paid, received)
+            Called::Burn {
+                call,
+                paid,
+                received,
+            }
         }
         ITIPFeeAMM::rebalanceSwapCall::SELECTOR => {
             let call: ITIPFeeAMM::rebalanceSwapCall = frame.decode()?;
@@ -125,7 +155,11 @@ fn fee_call<R: Reader>(reader: &R, diff: &Diff, frame: &Frame) -> Option<FeeCall
                 ),
             );
             let amount_in = frame.outcome.returns::<ITIPFeeAMM::rebalanceSwapCall>();
-            Called::Rebalance(call, amount_in, moved)
+            Called::Rebalance {
+                call,
+                amount_in,
+                moved,
+            }
         }
         IFeeManager::setUserTokenCall::SELECTOR => {
             let token = frame.decode::<IFeeManager::setUserTokenCall>()?.token;
@@ -140,11 +174,11 @@ fn fee_call<R: Reader>(reader: &R, diff: &Diff, frame: &Frame) -> Option<FeeCall
                     let slot = &TipFeeManager::new().user_tokens[frame.caller];
                     model::around(reader, diff, slot).map(|c| c.before)
                 });
-            Called::UserToken(token, current)
+            Called::UserToken { token, current }
         }
-        IFeeManager::setValidatorTokenCall::SELECTOR => {
-            Called::ValidatorToken(frame.decode::<IFeeManager::setValidatorTokenCall>()?.token)
-        }
+        IFeeManager::setValidatorTokenCall::SELECTOR => Called::ValidatorToken {
+            token: frame.decode::<IFeeManager::setValidatorTokenCall>()?.token,
+        },
         IFeeManager::distributeFeesCall::SELECTOR => {
             let call: IFeeManager::distributeFeesCall = frame.decode()?;
             // Zero once distributed earlier in the step, else stored before the step.
@@ -158,7 +192,7 @@ fn fee_call<R: Reader>(reader: &R, diff: &Diff, frame: &Frame) -> Option<FeeCall
                 let slot = &TipFeeManager::new().collected_fees[call.validator][call.token];
                 model::around(reader, diff, slot).map(|c| c.before)
             };
-            Called::Distribute(call, balance)
+            Called::Distribute { call, balance }
         }
         _ => return None,
     };
@@ -190,7 +224,15 @@ pub(super) fn judge(call: &FeeCall) -> Option<Verdict> {
         call.amm_events.as_slice(),
         call.fee_events.as_slice(),
     ) {
-        (Called::Mint(c, liquidity, paid), [ITIPFeeAMMEvents::Mint(e)], []) => ensure!(
+        (
+            Called::Mint {
+                call: c,
+                liquidity,
+                paid,
+            },
+            [ITIPFeeAMMEvents::Mint(e)],
+            [],
+        ) => ensure!(
             (
                 e.sender,
                 e.to,
@@ -207,7 +249,15 @@ pub(super) fn judge(call: &FeeCall) -> Option<Verdict> {
                 && *paid == c.amountValidatorToken,
             "returned {liquidity:?}, paid {paid}, emitted {e:?}"
         ),
-        (Called::Burn(c, paid, received), [ITIPFeeAMMEvents::Burn(e)], []) => ensure!(
+        (
+            Called::Burn {
+                call: c,
+                paid,
+                received,
+            },
+            [ITIPFeeAMMEvents::Burn(e)],
+            [],
+        ) => ensure!(
             (e.sender, e.to, e.userToken, e.validatorToken, e.liquidity)
                 == (caller, c.to, c.userToken, c.validatorToken, c.liquidity)
                 && paid.is_none_or(|p| p == (e.amountUserToken, e.amountValidatorToken))
@@ -215,7 +265,15 @@ pub(super) fn judge(call: &FeeCall) -> Option<Verdict> {
             "returned {paid:?}, paid {} {received:?}, emitted {e:?}",
             c.to
         ),
-        (Called::Rebalance(c, amount_in, moved), [ITIPFeeAMMEvents::RebalanceSwap(e)], []) => {
+        (
+            Called::Rebalance {
+                call: c,
+                amount_in,
+                moved,
+            },
+            [ITIPFeeAMMEvents::RebalanceSwap(e)],
+            [],
+        ) => {
             ensure!(
                 (e.swapper, e.userToken, e.validatorToken, e.amountOut)
                     == (caller, c.userToken, c.validatorToken, c.amountOut)
@@ -225,27 +283,29 @@ pub(super) fn judge(call: &FeeCall) -> Option<Verdict> {
                 c.to
             )
         }
-        (Called::UserToken(token, _), [], [IFeeManagerEvents::UserTokenSet(e)]) => {
+        (Called::UserToken { token, .. }, [], [IFeeManagerEvents::UserTokenSet(e)]) => {
             ensure!((e.user, e.token) == (caller, *token), "emitted {e:?}")
         }
         // A user token already set to it is left as it was.
-        (Called::UserToken(token, current), [], []) => {
+        (Called::UserToken { token, current }, [], []) => {
             ensure!(
                 current.is_none_or(|c| c == *token),
                 "set to {token} from {current:?} without an event"
             )
         }
-        (Called::ValidatorToken(token), [], [IFeeManagerEvents::ValidatorTokenSet(e)]) => {
+        (Called::ValidatorToken { token }, [], [IFeeManagerEvents::ValidatorTokenSet(e)]) => {
             ensure!((e.validator, e.token) == (caller, *token), "emitted {e:?}")
         }
-        (Called::Distribute(c, balance), [], [IFeeManagerEvents::FeesDistributed(e)]) => ensure!(
-            (e.validator, e.token) == (c.validator, c.token)
-                && !e.amount.is_zero()
-                && balance.is_none_or(|b| b == e.amount),
-            "collected {balance:?}, emitted {e:?}"
-        ),
+        (Called::Distribute { call: c, balance }, [], [IFeeManagerEvents::FeesDistributed(e)]) => {
+            ensure!(
+                (e.validator, e.token) == (c.validator, c.token)
+                    && !e.amount.is_zero()
+                    && balance.is_none_or(|b| b == e.amount),
+                "collected {balance:?}, emitted {e:?}"
+            )
+        }
         // A distribution with nothing collected is a no-op.
-        (Called::Distribute(c, balance), [], []) => ensure!(
+        (Called::Distribute { call: c, balance }, [], []) => ensure!(
             balance.is_none_or(|b| b.is_zero()),
             "left {balance:?} of {} collected for {} undistributed",
             c.token,

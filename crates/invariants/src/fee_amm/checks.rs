@@ -252,8 +252,8 @@ pub const CHECKS: &[Check<Flows>] = &[
                 calls.iter().any(|c| {
                     c.caller == t.account
                         && match c.called {
-                            Called::ValidatorToken(_) => t.validator,
-                            Called::UserToken(..) => !t.validator,
+                            Called::ValidatorToken { .. } => t.validator,
+                            Called::UserToken { .. } => !t.validator,
                             _ => false,
                         }
                 })
