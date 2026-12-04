@@ -312,6 +312,81 @@ def _match_dot_dep(line):
 
 # ── Actions ───────────────────────────────────────────────────────────────────
 
+def _is_dependency_table(name):
+    """True for [dependencies], [dev-dependencies], [build-dependencies] and
+    their [target.<cfg>.*] forms."""
+    kinds = ('dependencies', 'dev-dependencies', 'build-dependencies')
+    name = name.strip()
+    return name in kinds or (
+        name.startswith('target.') and any(name.endswith('.' + k) for k in kinds)
+    )
+
+
+def _scan_toml_line(line, open_quote, depth):
+    """Return (open_quote, depth) after `line`: the delimiter of a multi-line
+    string still open at its end, and the bracket/brace depth of a value still
+    open. Strings and comments do not count towards the depth."""
+    i, n = 0, len(line)
+    while i < n:
+        if open_quote is not None:
+            if open_quote == '"""' and line[i] == '\\':
+                i += 2
+                continue
+            if line.startswith(open_quote, i):
+                i += 3
+                open_quote = None
+                continue
+            i += 1
+            continue
+        c = line[i]
+        if c == '#':
+            break
+        if line.startswith('"""', i) or line.startswith("'''", i):
+            open_quote = line[i:i + 3]
+            i += 3
+            continue
+        if c in '"\'':
+            # Single-line string: skip to its closing quote.
+            j = i + 1
+            while j < n and line[j] != c:
+                j += 2 if c == '"' and line[j] == '\\' else 1
+            i = j + 1
+            continue
+        if c in '[{':
+            depth += 1
+        elif c in ']}':
+            depth = max(depth - 1, 0)
+        i += 1
+    return open_quote, depth
+
+
+def link_local_deps(text, paths):
+    """Insert `path = "<dir>", ` before the version of each dependency named in
+    `paths`, only on key lines directly inside dependency tables (never inside
+    multi-line strings or values, or other tables)."""
+    names = '|'.join(re.escape(n) for n in paths)
+    dep_re = re.compile(rf'^({names})\s*=\s*\{{\s*(version\s*=)')
+    header_re = re.compile(r'^\s*\[([^\[\]]+)\]\s*(#.*)?$')
+    result = []
+    in_deps = False
+    open_quote, depth = None, 0
+    for line in text.split('\n'):
+        if open_quote is None and depth == 0:
+            if line.lstrip().startswith('['):
+                # A table header ([[array]] headers are never dependency tables).
+                m = header_re.match(line)
+                in_deps = bool(m) and _is_dependency_table(m.group(1))
+                result.append(line)
+                continue
+            if in_deps:
+                line = dep_re.sub(
+                    lambda m: f'{m.group(1)} = {{ path = "{paths[m.group(1)]}", {m.group(2)}',
+                    line,
+                )
+        open_quote, depth = _scan_toml_line(line, open_quote, depth)
+        result.append(line)
+    return '\n'.join(result)
+
 def main():
     action = sys.argv[1]
     toml_path = sys.argv[2] if len(sys.argv) > 2 else None
@@ -530,6 +605,16 @@ def main():
             i += 1
 
         text = '\n'.join(result)
+
+    elif action == "link_local":
+        # Add a local path next to the version of each listed sibling dep, so
+        # cargo (and tools that read cargo metadata) treat them as workspace
+        # crates. cargo strips the path when packaging, so the published
+        # manifest stays the same.
+        #
+        # Usage: sanitize_toml.py link_local <toml> name=path[,name=path...]
+        paths = dict(item.split('=', 1) for item in sys.argv[3].split(','))
+        text = link_local_deps(text, paths)
 
     elif action == "gen_workspace":
         # Generate a temporary workspace Cargo.toml with workspace deps,

@@ -30,9 +30,13 @@ Most important:
 
 In scope but lower priority: `crates/zones` and `bin/tempo-zone` (Tempo Zones L2).
 
+Also in scope: crates.io releases in `.github/workflows/publish.yml`. Its `verify` job builds the crates and hands
+them to its `publish` job as the `sanitized-crates` artifact; only the `cargo-publish` step of that `publish` job, in
+the `crates-io` environment, gets a crates.io token.
+
 Out of scope: `xtask`, `crates/state-bloat`, `crates/faucet` (testnets only), `contrib/`, benchmark tooling,
-development scripts in `scripts/` (but not `publish-crates.sh` and the `sanitize_*.py` it runs, which handle the
-crates.io token in release CI), and bugs in upstream Reth, Revm, Alloy or Commonware that do not depend on Tempo's code (report those
+development scripts in `scripts/` (but not `publish-crates.sh` and the `sanitize_*.py` it runs, which build the
+crates that release CI publishes), and bugs in upstream Reth, Revm, Alloy or Commonware that do not depend on Tempo's code (report those
 upstream).
 
 ## How to exercise it
