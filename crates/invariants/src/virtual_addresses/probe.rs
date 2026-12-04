@@ -702,10 +702,18 @@ pub const CHECKS: &[Check<Probes>] = &[
         since: TempoHardfork::T3,
         over: |p: &Probes| &p.virtuals,
         judge: |_, v| {
-            let gm = v
-                .get_master
-                .as_ref()
-                .and_then(Outcome::returns::<IAddressRegistry::getMasterCall>);
+            let gm = match &v.get_master {
+                Some(o) => match o.returns::<IAddressRegistry::getMasterCall>() {
+                    Some(m) => Some(m),
+                    None => {
+                        return Some(Verdict::Broken(format!(
+                            "getMaster({}) -> {o}",
+                            v.master_id
+                        )));
+                    }
+                },
+                None => None,
+            };
             let expected = match (v.stored_master, gm) {
                 (Some(stored), Some(view_master)) if view_master != stored => {
                     return Some(Verdict::Broken(format!(

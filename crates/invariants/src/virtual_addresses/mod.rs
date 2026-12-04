@@ -117,7 +117,12 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     tokens.dedup();
 
     // Policy authorization views are only exact when TIP-403 and the token's policy ID stood still.
-    let mut forward_auth: Vec<_> = if !diff.touched(TIP403_REGISTRY_ADDRESS) {
+    let tip403_quiet = !diff.touched(TIP403_REGISTRY_ADDRESS)
+        && diff
+            .logs
+            .iter()
+            .all(|l| l.address != TIP403_REGISTRY_ADDRESS);
+    let mut forward_auth: Vec<_> = if tip403_quiet {
         flows
             .forward_calls
             .iter()
