@@ -25,8 +25,11 @@ use tempo_chainspec::{
     hardfork::{TempoHardfork, TempoHardforks},
 };
 use tempo_contracts::precompiles::{
-    CURRENT_COMMITTEE_ADDRESS, IRolesAuth, IStablecoinDEX, ITIP20, ITIPFeeAMM, PATH_USD_ADDRESS,
-    STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS, ZONE_VERIFIER_ADDRESS,
+    CURRENT_COMMITTEE_ADDRESS, IRolesAuth, IStablecoinDEX, ITIP20, ITIP20Factory,
+    ITIP403Registry::{self, PolicyType},
+    ITIPFeeAMM, PATH_USD_ADDRESS, STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+    TIP20_FACTORY_ADDRESS, TIP403_REGISTRY_ADDRESS, ZONE_VERIFIER_ADDRESS, createTokenCall,
+    createTokenWithLogoCall,
 };
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_evm::{TempoEvm, TempoEvmConfig, consensus::TempoConsensus};
@@ -36,15 +39,16 @@ use tempo_fuzz_types::{
     StorageChangeOutput, TempoBlock, TempoBlockchainInput, TempoExecutionOutcome,
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TxIndex, TxOutcome,
 };
-use tempo_invariants::{dex, fee_amm, storage, tip20, tx};
+use tempo_invariants::{Area, dex, fee_amm, storage, tip20, tx};
 use tempo_precompiles::{
     storage::StorageKey as _,
     storage_layout,
     tip20::{
-        PAUSE_ROLE,
+        BURN_BLOCKED_ROLE, ISSUER_ROLE, PAUSE_ROLE, UNPAUSE_ROLE,
         slots::{SUPPLY_CAP, TOTAL_SUPPLY},
         tip20_slots,
     },
+    tip20_factory::compute_tip20_address,
 };
 use tempo_primitives::{
     TempoHeader, TempoTxEnvelope,
@@ -1245,6 +1249,276 @@ fn every_slot_an_approval_a_dex_order_and_an_lp_mint_change_belongs_to_a_field()
         .filter(|change| storage_layout(change.address).is_some())
         .count() as u64;
     assert_eq!(counts(&outcome, storage::LAYOUT), (changed, changed, 0));
+}
+
+/// Exercises TIP-20, TIP20Factory and TIP-1026 operations across hardfork boundaries (pre-T5,
+/// T5-T6 and T8+) and checks that every applicable `Area::Tip20` invariant arms and holds.
+#[test_case(TempoHardfork::T4)]
+#[test_case(TempoHardfork::T6)]
+#[test_case(TempoHardfork::T8)]
+fn a_tip20_and_factory_lifecycle_holds_every_check_it_arms(hardfork: TempoHardfork) {
+    let salt_a = B256::repeat_byte(0x11);
+    let (token_a, _) = compute_tip20_address(SENDER, salt_a);
+    let memo = B256::repeat_byte(0x22);
+    let mut txs = Vec::new();
+    let mut push = |to: Address, input: Vec<u8>, gas_price: u128| {
+        let nonce = txs.len() as u64;
+        txs.push(if gas_price == 0 {
+            call(nonce, to, input.into(), 5_000_000)
+        } else {
+            TempoTxEnvelope::Legacy(
+                TxLegacy {
+                    chain_id: Some(CHAIN_ID),
+                    nonce,
+                    gas_price,
+                    gas_limit: 5_000_000,
+                    to: TxKind::Call(to),
+                    value: U256::ZERO,
+                    input: input.into(),
+                }
+                .into_signed(Signature::test_signature()),
+            )
+            .encoded_2718()
+            .into()
+        });
+    };
+    let f = TIP20_FACTORY_ADDRESS;
+    push(
+        f,
+        createTokenCall {
+            name: "Alpha".into(),
+            symbol: "ALP".into(),
+            currency: "USD".into(),
+            quoteToken: PATH_USD_ADDRESS,
+            admin: SENDER,
+            salt: salt_a,
+        }
+        .abi_encode(),
+        0,
+    );
+    push(
+        f,
+        ITIP20Factory::getTokenAddressCall {
+            sender: SENDER,
+            salt: salt_a,
+        }
+        .abi_encode(),
+        0,
+    );
+    push(
+        f,
+        ITIP20Factory::isTIP20Call { token: token_a }.abi_encode(),
+        0,
+    );
+    if hardfork.is_t5() {
+        let salt_b = B256::repeat_byte(0x33);
+        let (token_b, _) = compute_tip20_address(SENDER, salt_b);
+        push(
+            f,
+            createTokenWithLogoCall {
+                name: "Beta".into(),
+                symbol: "BET".into(),
+                currency: "USD".into(),
+                quoteToken: PATH_USD_ADDRESS,
+                admin: SENDER,
+                salt: salt_b,
+                logoURI: "https://example.com/logo.png".into(),
+            }
+            .abi_encode(),
+            0,
+        );
+        push(
+            token_b,
+            ITIP20::setLogoURICall {
+                newLogoURI: "ipfs://QmLogoHash".into(),
+            }
+            .abi_encode(),
+            0,
+        );
+    }
+    for role in [ISSUER_ROLE, PAUSE_ROLE, UNPAUSE_ROLE, BURN_BLOCKED_ROLE] {
+        push(
+            token_a,
+            IRolesAuth::grantRoleCall {
+                role,
+                account: SENDER,
+            }
+            .abi_encode(),
+            0,
+        );
+    }
+    push(
+        token_a,
+        ITIP20::mintCall {
+            to: SENDER,
+            amount: U256::from(1_000),
+        }
+        .abi_encode(),
+        0,
+    );
+    push(
+        token_a,
+        ITIP20::transferCall {
+            to: RECIPIENT,
+            amount: U256::from(50),
+        }
+        .abi_encode(),
+        0,
+    );
+    push(
+        token_a,
+        ITIP20::approveCall {
+            spender: SENDER,
+            amount: U256::from(200),
+        }
+        .abi_encode(),
+        0,
+    );
+    push(
+        token_a,
+        ITIP20::transferFromWithMemoCall {
+            from: SENDER,
+            to: RECIPIENT,
+            amount: U256::from(25),
+            memo,
+        }
+        .abi_encode(),
+        0,
+    );
+    // Valid secp256k1 permit by SENDER for (token_a "Alpha", MODERATO_CHAIN_ID, value=77, nonce=0).
+    push(
+        token_a,
+        ITIP20::permitCall {
+            owner: SENDER,
+            spender: RECIPIENT,
+            value: U256::from(77),
+            deadline: U256::from(u64::MAX),
+            v: 28,
+            r: alloy_primitives::b256!(
+                "fd9916d2dc493b50c4e5624257e03a5460a6768645f74c097731d3cd1de3e1d4"
+            ),
+            s: alloy_primitives::b256!(
+                "3a6e3690c5890ded2c175ac86983d4ea5c3b0226ef0c5b8fc7622c80d53b16a9"
+            ),
+        }
+        .abi_encode(),
+        0,
+    );
+    push(
+        token_a,
+        ITIP20::setRewardRecipientCall { recipient: SENDER }.abi_encode(),
+        0,
+    );
+    push(
+        token_a,
+        ITIP20::distributeRewardCall {
+            amount: U256::from(100),
+        }
+        .abi_encode(),
+        0,
+    );
+    push(token_a, ITIP20::claimRewardsCall {}.abi_encode(), 0);
+    push(token_a, ITIP20::pauseCall {}.abi_encode(), 0);
+    push(token_a, ITIP20::unpauseCall {}.abi_encode(), 0);
+    push(
+        TIP403_REGISTRY_ADDRESS,
+        ITIP403Registry::createPolicyWithAccountsCall {
+            admin: SENDER,
+            policyType: PolicyType::BLACKLIST,
+            accounts: vec![RECIPIENT],
+        }
+        .abi_encode(),
+        0,
+    );
+    push(
+        token_a,
+        ITIP20::changeTransferPolicyIdCall { newPolicyId: 2 }.abi_encode(),
+        0,
+    );
+    push(
+        token_a,
+        ITIP20::burnBlockedCall {
+            from: RECIPIENT,
+            amount: U256::from(10),
+        }
+        .abi_encode(),
+        0,
+    );
+    push(
+        token_a,
+        ITIP20::setNextQuoteTokenCall {
+            newQuoteToken: PATH_USD_ADDRESS,
+        }
+        .abi_encode(),
+        0,
+    );
+    push(
+        token_a,
+        ITIP20::completeQuoteTokenUpdateCall {}.abi_encode(),
+        0,
+    );
+    if !hardfork.is_t5() {
+        // Pre-T5 DEX in-process allowance spend and priced fee-token reward distribution.
+        let base = Address::with_last_byte(1) | PATH_USD_ADDRESS;
+        push(
+            base,
+            ITIP20::approveCall {
+                spender: STABLECOIN_DEX_ADDRESS,
+                amount: U256::from(200_000_000u64),
+            }
+            .abi_encode(),
+            0,
+        );
+        push(
+            STABLECOIN_DEX_ADDRESS,
+            IStablecoinDEX::createPairCall { base }.abi_encode(),
+            0,
+        );
+        push(
+            STABLECOIN_DEX_ADDRESS,
+            IStablecoinDEX::placeCall {
+                token: base,
+                amount: 100_000_000,
+                isBid: false,
+                tick: 10,
+            }
+            .abi_encode(),
+            0,
+        );
+        push(
+            PATH_USD_ADDRESS,
+            ITIP20::setRewardRecipientCall { recipient: SENDER }.abi_encode(),
+            0,
+        );
+        push(
+            PATH_USD_ADDRESS,
+            ITIP20::distributeRewardCall {
+                amount: U256::from(10_000u64),
+            }
+            .abi_encode(),
+            10_000_000_000,
+        );
+    }
+    let header = BlockHeaderInput::Context(context(hardfork, 100));
+    let outcome = run(genesis(), vec![block(header, txs)]);
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success),
+        "{:?}",
+        outcome.receipts
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    for check in Area::Tip20.checks() {
+        if check.meta().applies(&hardfork) {
+            assert!(
+                counts(&outcome, check.id()).1 > 0,
+                "{} is not armed at {hardfork:?}",
+                check.id()
+            );
+        }
+    }
 }
 
 #[test]

@@ -5,10 +5,10 @@
 use std::sync::{Arc, LazyLock};
 
 use alloy_consensus::transaction::Recovered;
-use alloy_primitives::Address;
+use alloy_primitives::{Address, U256};
 use evm2::evm::Cache;
 use reth_consensus::{Consensus, HeaderValidator};
-use reth_evm::{BlockExecutionError, BlockExecutorFactory, ConfigureEvm};
+use reth_evm::{BlockExecutionError, BlockExecutorFactory, ConfigureEvm, Database};
 use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork, spec::TempoConsensusSpec};
 use tempo_evm::{TempoEvm, TempoEvmConfig, TempoEvmEnv, consensus::TempoConsensus};
 use tempo_fuzz_types::{ChainSpecInput, HarnessInputKind};
@@ -90,6 +90,17 @@ pub trait Engine {
     /// account-scoped view only to the account it reads, that account. `Address::ZERO` by default.
     fn view_caller(&self, _target: Address, _input: &[u8]) -> Address {
         Address::ZERO
+    }
+
+    /// Reads `address`'s `slot` from `db` at `spec`, applying any chain-specific storage overlay.
+    fn sload(
+        &self,
+        mut db: impl Database,
+        _spec: TempoHardfork,
+        address: Address,
+        slot: U256,
+    ) -> Option<U256> {
+        db.get_storage(&address, &slot).ok()
     }
 
     /// Transactions that open a block (header built by the harness) before the input's, built
