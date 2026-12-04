@@ -18,7 +18,7 @@ use commonware_cryptography::{
     bls12381::primitives::group::Share,
     ed25519::{PrivateKey, PublicKey},
 };
-use commonware_p2p::{AddressableManager, Blocker, Receiver, Sender};
+use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_parallel::Sequential;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Network, Spawner, Storage, buffer::paged::CacheRef,
@@ -27,6 +27,7 @@ use commonware_runtime::{
 use commonware_utils::NZDuration;
 use eyre::{OptionExt as _, WrapErr as _, ensure};
 use rand_core::{CryptoRng, Rng};
+use tempo_dkg_onchain_artifacts::{MlDsaKeys, OnchainDkgOutcome};
 use tempo_node::TempoFullNode;
 use tracing::info;
 
@@ -67,6 +68,8 @@ pub struct Builder<TBlocker, TPeerManager> {
     pub partition_prefix: String,
     pub signer: PrivateKey,
     pub share: Option<Share>,
+    /// Optional fallback ML-DSA-65 public keys (used when booting on a pre-PQ genesis).
+    pub fallback_ml_dsa_keys: Option<Arc<MlDsaKeys>>,
 
     pub mailbox_size: NonZeroUsize,
     pub max_peers: NonZeroU32,
@@ -100,7 +103,7 @@ pub struct Builder<TBlocker, TPeerManager> {
 impl<TBlocker, TPeerManager> Builder<TBlocker, TPeerManager>
 where
     TBlocker: Blocker<PublicKey = PublicKey> + Sync,
-    TPeerManager: AddressableManager<PublicKey = PublicKey> + Sync,
+    TPeerManager: peer_manager::PeerOracle,
 {
     pub fn with_execution_node(mut self, execution_node: Arc<TempoFullNode>) -> Self {
         self.execution_node = Some(execution_node);
@@ -152,6 +155,17 @@ where
 
         let scheme_provider = SchemeProvider::new();
 
+        // Also read genesis block 0 ML-DSA-65 keys as fallback across epoch boundaries.
+        let fallback_ml_dsa_keys = self.fallback_ml_dsa_keys.or_else(|| {
+            use commonware_codec::ReadExt as _;
+            let chain_spec = execution_node.chain_spec();
+            let genesis_extra = chain_spec.inner.genesis_header().inner.extra_data.as_ref();
+            let outcome =
+                OnchainDkgOutcome::read(&mut commonware_codec::Copying(genesis_extra)).ok()?;
+            (!outcome.ml_dsa_keys.is_empty()).then(|| Arc::new(outcome.ml_dsa_keys))
+        });
+        let ml_dsa_signer = tempo_consensus_config::derive_ml_dsa_key(&self.signer);
+
         let max_pending_acks = alias::marshal::max_pending_acks(&execution_node)?;
 
         // Boxed because marshal's init future is deeply nested: inlining it into
@@ -178,6 +192,7 @@ where
                 finalized_blocks_retention: self.finalized_blocks_retention,
                 epoch_strategy: epoch_strategy.clone(),
                 scheme_provider: scheme_provider.clone(),
+                fallback_ml_dsa_keys: fallback_ml_dsa_keys.clone(),
             },
         ))
         .await
@@ -190,6 +205,7 @@ where
                 oracle: self.peer_manager.clone(),
                 epoch_strategy: epoch_strategy.clone(),
                 max_peers: self.max_peers,
+                fallback_ml_dsa_keys: fallback_ml_dsa_keys.clone(),
             },
         );
 
@@ -279,6 +295,7 @@ where
                 me: self.signer.clone(),
                 blocker: self.blocker.clone(),
                 partition_prefix: format!("{}_dkg_manager", self.partition_prefix),
+                fallback_ml_dsa_keys,
             },
         )
         .await
@@ -316,6 +333,7 @@ where
             mailbox_size: self.mailbox_size,
             marshal: marshal_mailbox,
             scheme_provider,
+            ml_dsa_signer,
             time_to_collect_notarizations: self.time_to_collect_notarizations,
             time_to_retry_nullify_broadcast: self.time_to_retry_nullify_broadcast,
             partition_prefix: format!("{}_epoch_manager", self.partition_prefix),
@@ -355,7 +373,7 @@ where
     TContext:
         Clock + governor::clock::Clock + Rng + CryptoRng + Metrics + Network + Spawner + Storage,
     TBlocker: Blocker<PublicKey = PublicKey>,
-    TPeerManager: AddressableManager<PublicKey = PublicKey>,
+    TPeerManager: peer_manager::PeerOracle,
 {
     context: ContextCell<TContext>,
 
@@ -407,7 +425,7 @@ where
     TContext:
         Clock + governor::clock::Clock + Rng + CryptoRng + Metrics + Network + Spawner + Storage,
     TBlocker: Blocker<PublicKey = PublicKey> + Sync,
-    TPeerManager: AddressableManager<PublicKey = PublicKey> + Sync,
+    TPeerManager: peer_manager::PeerOracle,
 {
     pub fn start(
         mut self,

@@ -3,7 +3,7 @@
 //! The protocol has one message, `NewFinalization`.
 
 use alloy_primitives::bytes::{BufMut as _, BytesMut};
-use commonware_codec::{DecodeExt as _, Encode as _, Read};
+use commonware_codec::{Decode as _, Encode as _, Read};
 use commonware_consensus::simplex::types::Finalization;
 use commonware_cryptography::{Digest, certificate::Scheme};
 use reth_ethereum::network::eth_wire::{Capability, protocol::Protocol};
@@ -29,7 +29,7 @@ const NEW_FINALIZATION: u8 = 0x00;
 ///
 /// Certificates are much smaller. This limit reduces the work an
 /// unauthenticated peer can request before signature verification.
-pub const MAX_FRAME_BYTES: usize = 1024;
+pub const MAX_FRAME_BYTES: usize = 256 * 1024;
 
 /// Returns the capability announced during the handshake.
 pub const fn capability() -> Capability {
@@ -71,11 +71,13 @@ pub fn encode<S: Scheme, D: Digest>(finalization: &Finalization<S, D>) -> BytesM
 }
 
 /// Decodes a `NewFinalization` frame.
-pub fn decode<S, D>(frame: &[u8]) -> Result<Finalization<S, D>, FrameError>
+pub fn decode_cfg<S, D>(
+    frame: &[u8],
+    cfg: &<S::Certificate as Read>::Cfg,
+) -> Result<Finalization<S, D>, FrameError>
 where
     S: Scheme,
     D: Digest,
-    S::Certificate: Read<Cfg = ()>,
 {
     if frame.len() > MAX_FRAME_BYTES {
         return Err(FrameError::Oversized { size: frame.len() });
@@ -86,8 +88,18 @@ where
         return Err(FrameError::UnknownMessage(id));
     }
 
-    Finalization::decode(commonware_codec::Copying(payload))
+    Finalization::decode_cfg(commonware_codec::Copying(payload), cfg)
         .map_err(FrameError::InvalidFinalization)
+}
+
+/// Decodes a `NewFinalization` frame whose certificate takes unit codec config.
+pub fn decode<S, D>(frame: &[u8]) -> Result<Finalization<S, D>, FrameError>
+where
+    S: Scheme,
+    D: Digest,
+    S::Certificate: Read<Cfg = ()>,
+{
+    decode_cfg(frame, &())
 }
 
 #[cfg(test)]

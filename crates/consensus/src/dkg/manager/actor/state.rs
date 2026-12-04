@@ -30,6 +30,7 @@ use commonware_runtime::{Clock, Metrics, ReadOptions, buffer::paged::CacheRef};
 use commonware_storage::{journal::segmented, metadata};
 use commonware_utils::{N3f1, NZU16, NZU32, NZUsize, futures::rebind, ordered};
 use eyre::{OptionExt, WrapErr as _};
+use tempo_dkg_onchain_artifacts::MlDsaKeys;
 use tempo_primitives::TempoHeader;
 use tracing::{Level, debug, info, instrument, warn};
 
@@ -663,6 +664,7 @@ pub(super) struct State {
     pub(super) share: ShareState,
     pub(super) players: ordered::Set<PublicKey>,
     pub(super) is_full_dkg: bool,
+    pub(super) ml_dsa_keys: MlDsaKeys,
 }
 
 impl State {
@@ -682,6 +684,8 @@ impl State {
     }
 }
 
+const STATE_HAS_ML_DSA_KEYS: u8 = 0b10;
+
 impl EncodeSize for State {
     fn encode_size(&self) -> usize {
         self.epoch.encode_size()
@@ -693,6 +697,11 @@ impl EncodeSize for State {
             // still be written to remain backwards compatible.
             + self.legacy_syncers().encode_size()
             + self.is_full_dkg.encode_size()
+            + if self.ml_dsa_keys.is_empty() {
+                0
+            } else {
+                self.ml_dsa_keys.encode_size()
+            }
     }
 }
 
@@ -706,7 +715,16 @@ impl Write for State {
         // Until the next state migration, the unused syncers field must
         // still be written to remain backwards compatible.
         self.legacy_syncers().write(buf);
-        self.is_full_dkg.write(buf);
+        let flags = u8::from(self.is_full_dkg)
+            | if self.ml_dsa_keys.is_empty() {
+                0
+            } else {
+                STATE_HAS_ML_DSA_KEYS
+            };
+        flags.write(buf);
+        if !self.ml_dsa_keys.is_empty() {
+            self.ml_dsa_keys.write(buf);
+        }
     }
 }
 
@@ -726,7 +744,13 @@ impl Read for State {
         // Until the next state migration, the unused syncers field must still be read to remain backwards compatible.
         ordered::Set::<PublicKey>::read_cfg(buf, &(RangeCfg::from(0..=(u16::MAX as usize)), ()))?;
 
-        let is_full_dkg = ReadExt::read(buf)?;
+        let flags = u8::read(buf)?;
+        let is_full_dkg = flags & 1 != 0;
+        let ml_dsa_keys = if flags & STATE_HAS_ML_DSA_KEYS != 0 {
+            Read::read_cfg(buf, &(RangeCfg::from(1..=(u16::MAX as usize)), (), ()))?
+        } else {
+            MlDsaKeys::default()
+        };
 
         Ok(Self {
             epoch,
@@ -735,6 +759,7 @@ impl Read for State {
             share,
             players,
             is_full_dkg,
+            ml_dsa_keys,
         })
     }
 }

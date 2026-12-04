@@ -91,7 +91,7 @@ tracing.workspace = true
 url.workspace = true
 
 antithesis_sdk = { workspace = true, optional = true }
-serde_json = { workspace = true, default-features = true, optional = true }
+serde_json = { workspace = true, default-features = true }
 
 [dev-dependencies]
 tempo-dkg-onchain-artifacts = { workspace = true, features = ["test-utils"] }
@@ -112,4 +112,4 @@ tracing-subscriber.workspace = true
 
 [features]
 default = []
-fuzz = ["dep:antithesis_sdk", "antithesis_sdk/full", "dep:serde_json"]
+fuzz = ["dep:antithesis_sdk", "antithesis_sdk/full"]

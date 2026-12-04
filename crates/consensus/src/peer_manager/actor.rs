@@ -11,7 +11,7 @@ use alloy_primitives::B256;
 use commonware_codec::ReadExt as _;
 use commonware_consensus::types::{Epocher, FixedEpocher, Height};
 use commonware_cryptography::ed25519::PublicKey;
-use commonware_p2p::{Address, AddressableManager, AddressableTrackedPeers, Provider};
+use commonware_p2p::{Address, Provider};
 use commonware_runtime::{
     Clock, ContextCell, Metrics, Spawner, spawn_cell,
     telemetry::metrics::{Gauge, MetricsExt as _},
@@ -19,13 +19,14 @@ use commonware_runtime::{
 use commonware_utils::ordered;
 use eyre::{OptionExt as _, WrapErr as _};
 use futures::{StreamExt as _, channel::mpsc};
-use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
+use tempo_dkg_onchain_artifacts::{MlDsaKeys, OnchainDkgOutcome};
 use tempo_precompiles::validator_config_v2::ValidatorConfigV2;
 use tempo_primitives::TempoHeader;
 use tracing::{Span, debug, error, info_span, instrument, warn};
 
 use crate::{
     executor,
+    network::P2pSuite,
     utils::public_key_to_b256,
     validators::{DecodedValidatorV2, ExecutionNode, read_validator_config_at_block_hash},
 };
@@ -34,13 +35,13 @@ use crate::{
 const HEARTBEAT_UPDATE_INTERVAL: Duration = Duration::from_secs(30);
 
 use super::{
-    ExecutionLayer,
+    ExecutionLayer, PeerOracle,
     ingress::{Message, MessageWithCause},
 };
 
 pub(crate) struct Actor<TContext, TPeerManager, TExecutionNode>
 where
-    TPeerManager: AddressableManager<PublicKey = PublicKey>,
+    TPeerManager: PeerOracle,
 {
     context: ContextCell<TContext>,
 
@@ -50,6 +51,7 @@ where
     /// The latest finalized block reported by the executor.
     latest_finalized: Option<executor::Finalized>,
     max_peers: NonZeroU32,
+    fallback_ml_dsa_keys: Option<Arc<MlDsaKeys>>,
     mailbox: mpsc::UnboundedReceiver<MessageWithCause>,
 
     peers: Gauge,
@@ -62,7 +64,7 @@ where
 impl<TContext, TPeerManager, TExecutionNode> Actor<TContext, TPeerManager, TExecutionNode>
 where
     TContext: Clock + Metrics + Spawner,
-    TPeerManager: AddressableManager<PublicKey = PublicKey>,
+    TPeerManager: PeerOracle,
     TExecutionNode: ExecutionLayer,
 {
     pub(super) fn new(
@@ -72,6 +74,7 @@ where
             execution_node,
             epoch_strategy,
             max_peers,
+            fallback_ml_dsa_keys,
         }: super::Config<TPeerManager, TExecutionNode>,
         mailbox: mpsc::UnboundedReceiver<MessageWithCause>,
     ) -> Self {
@@ -88,6 +91,7 @@ where
             epoch_strategy,
             latest_finalized: None,
             max_peers,
+            fallback_ml_dsa_keys,
             mailbox,
             peers,
             last_tracked_peers: None,
@@ -189,7 +193,12 @@ where
         })?;
 
         let peers = PeersBuilder::with_dkg_outcome(&onchain_outcome)
-            .resolve_at_hash(self.execution_node.as_ref(), finalized.digest.0)
+            .resolve_at_hash(
+                self.execution_node.as_ref(),
+                finalized.digest.0,
+                onchain_outcome.ml_dsa_keys(),
+                self.fallback_ml_dsa_keys.as_deref(),
+            )
             .wrap_err("failed reading peer set from execution layer")?;
 
         debug!(
@@ -225,14 +234,16 @@ where
             match peers.what_has_changed_compared_to(tracked) {
                 WhatHasChanged::Nothing => {}
                 WhatHasChanged::Addresses => {
-                    self.oracle.overwrite(peers.to_flat_map());
+                    self.oracle.overwrite_addresses(peers.to_flat_map());
                 }
                 WhatHasChanged::Peers => {
-                    self.oracle.track(height, peers.clone());
+                    self.oracle
+                        .track_peers(height, peers.primary.clone(), peers.secondary.clone());
                 }
             }
         } else {
-            self.oracle.track(height, peers.clone());
+            self.oracle
+                .track_peers(height, peers.primary.clone(), peers.secondary.clone());
         }
 
         self.peers.metric().set(peers.len() as i64);
@@ -253,8 +264,8 @@ enum WhatHasChanged {
 
 #[derive(Clone, Debug)]
 struct Peers {
-    primary: ordered::Map<PublicKey, Address>,
-    secondary: ordered::Map<PublicKey, Address>,
+    primary: ordered::Map<PublicKey, (Address, P2pSuite)>,
+    secondary: ordered::Map<PublicKey, (Address, P2pSuite)>,
 }
 
 impl Peers {
@@ -262,7 +273,21 @@ impl Peers {
         if old.primary.keys() == self.primary.keys()
             && old.secondary.keys() == self.secondary.keys()
         {
-            if old.primary.values() == self.primary.values()
+            let suites_match = old
+                .primary
+                .values()
+                .iter()
+                .zip(self.primary.values())
+                .all(|((_, a), (_, b))| a == b)
+                && old
+                    .secondary
+                    .values()
+                    .iter()
+                    .zip(self.secondary.values())
+                    .all(|((_, a), (_, b))| a == b);
+            if !suites_match {
+                WhatHasChanged::Peers
+            } else if old.primary.values() == self.primary.values()
                 && old.secondary.values() == self.secondary.values()
             {
                 WhatHasChanged::Nothing
@@ -283,17 +308,8 @@ impl Peers {
             self.primary
                 .iter_pairs()
                 .chain(self.secondary.iter_pairs())
-                .map(|(key, val)| (key.clone(), val.clone())),
+                .map(|(key, (addr, _))| (key.clone(), addr.clone())),
         )
-    }
-}
-
-impl From<Peers> for AddressableTrackedPeers<PublicKey> {
-    fn from(value: Peers) -> Self {
-        Self {
-            primary: value.primary,
-            secondary: value.secondary,
-        }
     }
 }
 
@@ -318,8 +334,21 @@ impl PeersBuilder {
     }
 
     #[instrument(skip_all, fields(%hash))]
-    fn resolve_at_hash(self, node: impl ExecutionNode, hash: B256) -> eyre::Result<Peers> {
+    fn resolve_at_hash(
+        self,
+        node: impl ExecutionNode,
+        hash: B256,
+        outcome_ml_dsa_keys: &MlDsaKeys,
+        fallback_ml_dsa_keys: Option<&MlDsaKeys>,
+    ) -> eyre::Result<Peers> {
         let Self { primary, secondary } = self;
+        let resolve_suite = |peer: &PublicKey| -> Option<P2pSuite> {
+            outcome_ml_dsa_keys
+                .get_value(peer)
+                .or_else(|| fallback_ml_dsa_keys.and_then(|f| f.get_value(peer)))
+                .cloned()
+                .map(P2pSuite::from)
+        };
         let (_, _, (primary, secondary)) = read_validator_config_at_block_hash(
             node,
             hash,
@@ -355,8 +384,8 @@ impl PeersBuilder {
                     historic peers that are still in the peer set but no \
                     longer marked active",
                 );
-                let primary = ordered::Map::from_iter_dedup(primary.into_iter().map(|peer| {
-                    active_validators.remove_entry(&peer).unwrap_or_else(|| {
+                let primary = ordered::Map::from_iter_dedup(primary.into_iter().filter_map(|peer| {
+                    let (key, addr) = active_validators.remove_entry(&peer).unwrap_or_else(|| {
                         let decoded = config
                             .validator_by_public_key(public_key_to_b256(&peer))
                             .map_err(eyre::Report::new)
@@ -371,7 +400,12 @@ impl PeersBuilder {
                                 smart contract and be well formed",
                             );
                         (decoded.public_key().clone(), decoded.to_p2p_address())
-                    })
+                    });
+                    let suite = resolve_suite(&key).or_else(|| {
+                        warn!(%key, "missing ML-DSA-65 public key for primary peer; skipping");
+                        None
+                    })?;
+                    Some((key, (addr, suite)))
                 }));
 
                 for peer in secondary {
@@ -393,7 +427,15 @@ impl PeersBuilder {
                     }
                 }
 
-                let secondary = ordered::Map::from_iter_dedup(active_validators.into_iter());
+                let secondary = ordered::Map::from_iter_dedup(
+                    active_validators.into_iter().filter_map(|(key, addr)| {
+                        let suite = resolve_suite(&key).or_else(|| {
+                            warn!(%key, "missing ML-DSA-65 public key for secondary peer; skipping");
+                            None
+                        })?;
+                        Some((key, (addr, suite)))
+                    }),
+                );
 
                 Ok((primary, secondary))
             },

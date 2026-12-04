@@ -9,12 +9,9 @@ use std::future::Future;
 
 use alloy_rpc_types_engine::{ForkchoiceState, ForkchoiceUpdated, PayloadStatus};
 use commonware_consensus::{
-    simplex::{
-        scheme::bls12381_threshold::vrf::Scheme, types::Finalization as SimplexFinalization,
-    },
+    simplex::types::Finalization as SimplexFinalization,
     types::{FixedEpocher, Height},
 };
-use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
 use commonware_runtime::{Clock, Pacer, Spawner};
 use eyre::{OptionExt as _, WrapErr as _};
 use futures::channel::mpsc;
@@ -32,7 +29,7 @@ use tempo_payload_types::TempoPayloadAttributes;
 use tempo_primitives::TempoHeader;
 use tokio::sync::watch;
 
-use crate::consensus::Digest;
+use crate::{alias::ConsensusScheme, consensus::Digest};
 
 mod actor;
 mod ingress;
@@ -182,7 +179,7 @@ impl ExecutionEngine for ConsensusEngineHandle<TempoPayloadTypes> {
 }
 
 impl Marshal for crate::alias::marshal::Mailbox {
-    type Finalization = SimplexFinalization<Scheme<PublicKey, MinSig>, Digest>;
+    type Finalization = SimplexFinalization<ConsensusScheme, Digest>;
 
     fn get_finalization(
         &self,

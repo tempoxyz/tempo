@@ -113,6 +113,11 @@ pub struct Args {
     #[arg(long = "consensus.signing-share")]
     pub signing_share: Option<PathBuf>,
 
+    /// Optional JSON file mapping Ed25519 validator public keys (hex) to ML-DSA-65 public keys (hex),
+    /// used as fallback when booting against a pre-PQ genesis snapshot.
+    #[arg(long = "consensus.ml-dsa-keys-file", value_name = "PATH")]
+    pub ml_dsa_keys_file: Option<PathBuf>,
+
     /// Consensus network bls network identity key. Otherwise derived from genesis
     #[arg(
         long = "consensus.network-identity",
@@ -671,6 +676,39 @@ impl Args {
             from_epoch,
             identity: identity.0,
         })
+    }
+
+    /// Loads fallback ML-DSA-65 public keys from `--consensus.ml-dsa-keys-file`, if configured.
+    pub fn ml_dsa_keys(&self) -> eyre::Result<Option<tempo_dkg_onchain_artifacts::MlDsaKeys>> {
+        use commonware_codec::DecodeExt as _;
+        use commonware_cryptography::ml_dsa::{self, MlDsa65};
+        use commonware_utils::TryFromIterator as _;
+
+        let Some(path) = self.ml_dsa_keys_file.as_ref() else {
+            return Ok(None);
+        };
+        let contents = std::fs::read_to_string(path)
+            .wrap_err_with(|| format!("failed reading ML-DSA-65 keys file `{}`", path.display()))?;
+        let raw: std::collections::BTreeMap<String, String> = serde_json::from_str(&contents)
+            .wrap_err_with(|| format!("failed parsing ML-DSA-65 keys file `{}`", path.display()))?;
+        let pairs = raw
+            .into_iter()
+            .map(|(ed_hex, ml_hex)| {
+                let ed_bytes = alloy_primitives::hex::decode(ed_hex.trim())
+                    .wrap_err("invalid hex for Ed25519 public key")?;
+                let ed_pk = PublicKey::decode(commonware_runtime::IoBuf::from(ed_bytes))
+                    .wrap_err("invalid Ed25519 public key")?;
+                let ml_bytes = alloy_primitives::hex::decode(ml_hex.trim())
+                    .wrap_err("invalid hex for ML-DSA-65 public key")?;
+                let ml_pk =
+                    ml_dsa::PublicKey::<MlDsa65>::decode(commonware_runtime::IoBuf::from(ml_bytes))
+                        .wrap_err("invalid ML-DSA-65 public key")?;
+                Ok((ed_pk, ml_pk))
+            })
+            .collect::<eyre::Result<Vec<_>>>()?;
+        let map = tempo_dkg_onchain_artifacts::MlDsaKeys::try_from_iter(pairs)
+            .wrap_err("duplicate Ed25519 public key in ML-DSA keys file")?;
+        Ok(Some(map))
     }
 }
 

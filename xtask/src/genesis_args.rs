@@ -176,6 +176,12 @@ pub(crate) struct ConsensusConfig {
 }
 impl ConsensusConfig {
     pub(crate) fn to_genesis_dkg_outcome(&self) -> OnchainDkgOutcome {
+        let ml_dsa_keys = tempo_dkg_onchain_artifacts::MlDsaKeys::try_from_iter(
+            self.validators
+                .iter()
+                .map(|v| (v.public_key(), v.signing_key.ml_dsa_public_key())),
+        )
+        .unwrap();
         OnchainDkgOutcome {
             epoch: 0,
             output: self.output.clone(),
@@ -184,6 +190,7 @@ impl ConsensusConfig {
             )
             .unwrap(),
             is_next_full_dkg: false,
+            ml_dsa_keys,
         }
     }
 }

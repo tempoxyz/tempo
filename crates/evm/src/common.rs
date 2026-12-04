@@ -67,6 +67,7 @@ impl DkgCeremonyConfig {
             output,
             next_players,
             is_next_full_dkg: self.next_full_dkg_epoch == epoch,
+            ml_dsa_keys: Default::default(),
         }
     }
 }

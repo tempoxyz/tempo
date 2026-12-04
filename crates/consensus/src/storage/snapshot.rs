@@ -1,15 +1,11 @@
-use commonware_consensus::{
-    Heightable as _,
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Finalization},
-    types::FixedEpocher,
-};
-use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
+use commonware_consensus::{Heightable as _, simplex::types::Finalization, types::FixedEpocher};
 use commonware_runtime::{Clock, Metrics, Spawner, Storage, buffer::paged::CacheRef};
 use commonware_storage::archive::{Archive as _, Identifier, immutable};
 use eyre::{OptionExt as _, WrapErr as _, eyre};
 use reth_provider::{BlockIdReader, BlockReader};
 
 use crate::{
+    alias::ConsensusScheme,
     consensus::{Digest, block::Block},
     storage::{
         BUFFER_POOL_CAPACITY, BUFFER_POOL_PAGE_SIZE, init_finalizations_archive,
@@ -18,7 +14,7 @@ use crate::{
 };
 
 type FinalizationsArchive<TContext> =
-    immutable::Archive<TContext, Digest, Finalization<Scheme<PublicKey, MinSig>, Digest>>;
+    immutable::Archive<TContext, Digest, Finalization<ConsensusScheme, Digest>>;
 
 /// Consensus state prepared for inclusion in an execution snapshot.
 pub struct State {
@@ -43,7 +39,7 @@ pub struct ArchiveEntry(ArchiveEntryKind);
 
 struct Certificate {
     height: u64,
-    finalization: Finalization<Scheme<PublicKey, MinSig>, Digest>,
+    finalization: Finalization<ConsensusScheme, Digest>,
 }
 enum ArchiveEntryKind {
     Certificate(Box<Certificate>),

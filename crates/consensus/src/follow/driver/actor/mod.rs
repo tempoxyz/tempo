@@ -137,7 +137,8 @@ where
     );
 
     let verifier = FinalizationVerifier::new(network_identity, config.epoch_strategy.clone())
-        .with_scheme_provider(config.scheme_provider.clone());
+        .with_scheme_provider(config.scheme_provider.clone())
+        .with_fallback_ml_dsa_keys(config.fallback_ml_dsa_keys.clone());
     let outcome = verifier
         .decode_dkg_outcome_and_register_boundary(boundary_header.extra_data().as_ref())
         .wrap_err_with(|| {

@@ -4,7 +4,10 @@ pub(super) mod ingress;
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 pub(crate) use actor::Actor;
-use commonware_cryptography::ed25519::PublicKey;
+use commonware_cryptography::{
+    ed25519::PublicKey,
+    ml_dsa::{self, MlDsa65},
+};
 pub(crate) use ingress::Mailbox;
 
 use commonware_consensus::types::{FixedEpocher, ViewDelta};
@@ -29,6 +32,7 @@ where
     pub(crate) mailbox_size: NonZeroUsize,
     pub(crate) marshal: crate::alias::marshal::Mailbox,
     pub(crate) scheme_provider: SchemeProvider,
+    pub(crate) ml_dsa_signer: ml_dsa::PrivateKey<MlDsa65>,
     pub(crate) time_to_collect_notarizations: Duration,
     pub(crate) time_to_retry_nullify_broadcast: Duration,
     pub(crate) partition_prefix: String,

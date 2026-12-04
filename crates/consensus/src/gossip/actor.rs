@@ -648,5 +648,9 @@ where
 }
 
 fn decode(frame: &Bytes) -> Option<Certificate> {
-    wire::decode(frame).ok()
+    wire::decode_cfg(
+        frame,
+        &<crate::alias::ConsensusScheme as commonware_cryptography::certificate::Verifier>::certificate_codec_config_unbounded(),
+    )
+    .ok()
 }

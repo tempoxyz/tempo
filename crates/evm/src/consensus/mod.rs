@@ -32,7 +32,7 @@ use tempo_primitives::{
 pub const MAX_BLOCK_TRANSACTIONS: usize = 65_536;
 
 /// Maximum extra data size for Tempo blocks.
-pub const TEMPO_MAXIMUM_EXTRA_DATA_SIZE: usize = 10 * 1_024; // 10KiB
+pub const TEMPO_MAXIMUM_EXTRA_DATA_SIZE: usize = 256 * 1_024; // 256KiB
 
 /// Validates that an execution block body matches the commitments in its header.
 pub fn validate_body_against_header(

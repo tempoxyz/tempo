@@ -40,7 +40,7 @@ use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
 
 use alloy_consensus::BlockHeader as _;
 use commonware_consensus::{
-    simplex::{self, config::Floor, elector, scheme::bls12381_threshold::vrf::Scheme},
+    simplex::{self, config::Floor, elector},
     types::{Epoch, EpochDelta, Epocher as _, Height},
 };
 use commonware_cryptography::ed25519::PublicKey;
@@ -59,11 +59,11 @@ use eyre::{OptionExt as _, WrapErr as _, ensure, eyre};
 use futures::{StreamExt as _, channel::mpsc};
 use rand_core::{CryptoRng, Rng};
 use reth_ethereum::chainspec::EthChainSpec;
-use tempo_chainspec::TempoHardforks as _;
 use tempo_primitives::TempoHeader;
 use tracing::{Level, Span, debug, error, error_span, info, instrument, warn, warn_span};
 
 use crate::{
+    alias::ConsensusScheme,
     consensus::{Digest, application::Application},
     epoch::manager::ingress::{EpochTransition, Exit},
     storage::FinalizedBlocksProvider as _,
@@ -277,8 +277,7 @@ where
         skip_all,
         fields(
             %epoch,
-            network_identity = %public.public(),
-            ?participants,
+            participants = ?participants.keys(),
         ),
         err(level = Level::WARN)
     )]
@@ -287,9 +286,8 @@ where
         cause: Span,
         EpochTransition {
             epoch,
-            public,
-            share,
             participants,
+            is_signer,
         }: EpochTransition,
         vote_mux: &mut MuxHandle<impl Sender<PublicKey = PublicKey>>,
         certificates_mux: &mut MuxHandle<impl Sender<PublicKey = PublicKey>>,
@@ -312,14 +310,17 @@ where
         let n_participants = participants.len();
 
         // Register the new signing scheme with the scheme provider.
-        let is_signer = matches!(share, Some(..));
-        let scheme = if let Some(share) = share {
-            info!("we have a share for this epoch, participating as a signer",);
-            Scheme::signer(crate::config::NAMESPACE, participants, public, share)
-                .expect("our private share must match our slice of the public key")
+        let scheme = if is_signer {
+            info!("participating as an ML-DSA-65 signer for this epoch");
+            ConsensusScheme::signer(
+                crate::config::NAMESPACE,
+                participants,
+                self.config.ml_dsa_signer.clone(),
+            )
+            .expect("our ML-DSA-65 private key must match our public key in the participant set")
         } else {
-            info!("we don't have a share for this epoch, participating as a verifier",);
-            Scheme::verifier(crate::config::NAMESPACE, participants, public)
+            info!("participating as an ML-DSA-65 verifier for this epoch");
+            ConsensusScheme::verifier(crate::config::NAMESPACE, participants)
         };
 
         self.config.scheme_provider.register(epoch, scheme.clone());
@@ -357,26 +358,7 @@ where
             }
         };
 
-        // Each epoch constructs one elector. Use its preceding finalized boundary so nodes
-        // choose the same version even when entering or restarting at different times.
-        #[expect(deprecated, reason = "retain the pre-T12 leader schedule")]
-        let elector = if self
-            .config
-            .execution_node
-            .chain_spec()
-            .tempo_hardfork_at(boundary_timestamp)
-            .is_t12()
-        {
-            elector::RandomVersion::V1
-        } else {
-            elector::RandomVersion::V0
-        };
-
-        #[expect(deprecated, reason = "retain the pre-T12 leader schedule")]
-        self.metrics.elector_version.metric().set(match elector {
-            elector::RandomVersion::V0 => 0,
-            elector::RandomVersion::V1 => 1,
-        });
+        self.metrics.elector_version.metric().set(2);
 
         let engine_ctx = self.context.child("simplex").with_attribute("epoch", epoch);
         let vote = vote_mux.register(epoch.get()).await.unwrap();
@@ -397,7 +379,7 @@ where
                 epoch,
                 floor,
                 scheme,
-                elector: elector::Random::<commonware_cryptography::Sha256>::new(elector),
+                elector: elector::RoundRobin::<commonware_cryptography::Sha256>::default(),
                 strategy: Sequential,
 
                 reporter: application.clone(),

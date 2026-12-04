@@ -536,7 +536,8 @@ impl<'a> TempoBlockExecutor<'a> {
         })?;
         let current_epoch = block_number / epoch_length;
         let next_epoch = current_epoch + 1;
-        let expected = config.boundary_outcome(next_epoch, proposed.output.clone());
+        let mut expected = config.boundary_outcome(next_epoch, proposed.output.clone());
+        expected.ml_dsa_keys = proposed.ml_dsa_keys.clone();
         if proposed != expected {
             return Err(BlockValidationError::msg(format!(
                 "boundary block DKG outcome does not match the parent state:                 epoch {} (expected {}), next players {:?} (expected {:?}),                 full DKG {} (expected {})",

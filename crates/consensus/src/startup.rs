@@ -1,17 +1,14 @@
 //! Authenticate the startup tip and register its trusted identity before actors start.
 
-use commonware_consensus::{
-    simplex::scheme::bls12381_threshold::vrf::Scheme,
-    types::{Epoch, Height},
-};
-use commonware_cryptography::ed25519::PublicKey;
+use commonware_consensus::types::{Epoch, Height};
+use commonware_cryptography::certificate::Provider as _;
 use commonware_parallel::Sequential;
-use eyre::ensure;
+use eyre::{OptionExt as _, ensure};
 use rand_core::CryptoRng;
 use tempo_chainspec::NetworkIdentity;
 use tracing::{info, instrument, warn};
 
-use crate::{config::NAMESPACE, epoch::SchemeProvider, gossip::Certificate};
+use crate::{epoch::SchemeProvider, gossip::Certificate};
 
 /// Select the newest configured or persisted identity, authenticate the tip, and register its schemes.
 /// Returns the selected identity. Historical tips are accepted with the future identity pinned.
@@ -47,7 +44,6 @@ pub(crate) fn verify_finalized_tip(
         }
     }
 
-    let scheme = Scheme::<PublicKey, _>::certificate_verifier(NAMESPACE, trusted.identity);
     if let Some((height, certificate)) = tip {
         ensure!(!height.is_zero(), "genesis must not have a certificate");
         ensure!(height >= finalized_floor, "tip is below the floor");
@@ -65,23 +61,14 @@ pub(crate) fn verify_finalized_tip(
                 "finalized tip predates the trusted network identity; accepting historical bootstrap",
             );
         } else {
-            // Any available certs must match against the newest identity we
-            // have available. Otherwise we cannot trust them.
+            let scheme = scheme_provider
+                .scheme(cert_epoch)
+                .ok_or_eyre("missing registered ML-DSA-65 scheme for finalized tip epoch")?;
             ensure!(
-                certificate.verify(rng, &scheme, &Sequential),
-                "finalized tip certificate at height `{}` in epoch `{cert_epoch}` failed verification \
-                 against the trusted network identity from epoch `{}`; configure an updated network \
-                 identity if a full DKG rotation occurred while the node was offline",
+                certificate.verify(rng, scheme.as_ref(), &Sequential),
+                "finalized tip certificate at height `{}` in epoch `{cert_epoch}` failed ML-DSA-65 verification",
                 height,
-                trusted.from_epoch,
             );
-            // IMPORTANT: we register trusted identity A for the tip cert's
-            // epoch. Assume the tip is for epoch 20 but we start with a
-            // manipulated finalized block registry that contains a malicious
-            // identity B in outcome(epoch=19). Then pre-registering A prevents
-            // installation of B (since `scheme_provider.register` rejects
-            // differing identities).
-            scheme_provider.register(cert_epoch, scheme.clone());
         }
     } else {
         ensure!(
@@ -89,8 +76,6 @@ pub(crate) fn verify_finalized_tip(
             "only genesis may lack a finalized tip certificate"
         );
     }
-    // Pin the trusted identity even when the tip predates it or startup is at genesis.
-    scheme_provider.register(Epoch::new(trusted.from_epoch), scheme);
     Ok(trusted)
 }
 

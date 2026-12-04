@@ -169,6 +169,8 @@ pub enum ConsensusSubcommand {
     /// Shows the verification key for an ed25519 signing key.
     #[command(alias = "calculate-public-key")]
     ShowVerificationKey(ShowVerificationKey),
+    /// Derives a JSON map of Ed25519 to ML-DSA-65 public keys from validator signing key files.
+    DeriveMlDsaKeys(DeriveMlDsaKeys),
     /// Create an ed25519 signature for `addValidator`.
     CreateAddValidatorSignature(CreateAddValidatorSignatureArgs),
     /// Create an ed25519 signature for `rotateValidator`.
@@ -214,6 +216,7 @@ impl ConsensusSubcommand {
             Self::EncryptSigningKey(args) => args.run(),
             Self::GenerateSigningKey(args) => args.run(),
             Self::ShowVerificationKey(args) => args.run(),
+            Self::DeriveMlDsaKeys(args) => args.run(),
             Self::Validator(args) => args.run().await,
             Self::Info(args) => args.run().await,
             Self::ClaimFees(args) => args.run().await,
@@ -1214,6 +1217,69 @@ impl ShowVerificationKey {
 
         let validating_key = private_key.public_key();
         println!("public key: {validating_key}");
+        Ok(())
+    }
+}
+
+#[derive(Debug, clap::Args)]
+pub struct DeriveMlDsaKeys {
+    /// Destination JSON file path.
+    #[arg(long, short, value_name = "FILE")]
+    output: PathBuf,
+
+    /// Optional passphrase source for decrypting age-encrypted signing keys.
+    #[arg(long, value_name = "PATH")]
+    secret: Option<PathBuf>,
+
+    /// Optional inline passphrase for decrypting age-encrypted signing keys (testing/benchmarks).
+    #[arg(long, value_name = "PASSPHRASE")]
+    passphrase: Option<String>,
+
+    /// Validator signing key files to derive ML-DSA-65 public keys from.
+    #[arg(required = true, value_name = "FILE")]
+    keys: Vec<PathBuf>,
+}
+
+impl DeriveMlDsaKeys {
+    fn run(self) -> eyre::Result<()> {
+        use commonware_codec::Encode as _;
+
+        let passphrase = match (self.secret.as_deref(), self.passphrase) {
+            (Some(secret_path), _) => Some(read_secret(secret_path)?),
+            (None, Some(pass)) => Some(SigningKeyPassphrase::from(pass)),
+            (None, None) => None,
+        };
+
+        let mut map = std::collections::BTreeMap::new();
+        for key_path in &self.keys {
+            let raw = std::fs::read(key_path)
+                .wrap_err_with(|| format!("failed reading `{}`", key_path.display()))?;
+            let signing_key = if raw.starts_with(b"age-encryption.org/") {
+                let pass = passphrase.as_ref().ok_or_else(|| {
+                    eyre::eyre!(
+                        "signing key `{}` is age-encrypted; pass --secret or --passphrase",
+                        key_path.display()
+                    )
+                })?;
+                SigningKey::read_from_file_encrypted(key_path, pass.clone())?
+            } else {
+                SigningKey::read_from_file_unencrypted(key_path)?
+            };
+            let ed_hex = format!(
+                "0x{}",
+                alloy_primitives::hex::encode(signing_key.public_key().encode())
+            );
+            let ml_hex = format!(
+                "0x{}",
+                alloy_primitives::hex::encode(signing_key.ml_dsa_public_key().encode())
+            );
+            map.insert(ed_hex, ml_hex);
+        }
+
+        let json = serde_json::to_string_pretty(&map)
+            .wrap_err("failed serializing ML-DSA-65 public key map")?;
+        std::fs::write(&self.output, json)
+            .wrap_err_with(|| format!("failed writing `{}`", self.output.display()))?;
         Ok(())
     }
 }

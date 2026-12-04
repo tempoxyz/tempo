@@ -74,6 +74,15 @@ fn generate_consensus_node_config(
         output: initial_dkg_outcome,
         next_players: shares.keys().clone(),
         is_next_full_dkg: false,
+        ml_dsa_keys: tempo_dkg_onchain_artifacts::MlDsaKeys::try_from_iter(signer_keys.iter().map(
+            |sk| {
+                (
+                    sk.public_key(),
+                    tempo_consensus::derive_ml_dsa_key(sk).public_key(),
+                )
+            },
+        ))
+        .unwrap(),
     };
 
     let verifier_keys = repeat_with(|| PrivateKey::random(&mut *rng))

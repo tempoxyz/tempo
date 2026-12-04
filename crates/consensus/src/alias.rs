@@ -1,6 +1,39 @@
 //! A collection of aliases and shared initialization for frequently used
 //! (primarily commonware) types.
 
+use commonware_cryptography::{
+    ed25519::PublicKey,
+    ml_dsa::{self, MlDsa65},
+};
+use commonware_utils::{TryFromIterator as _, ordered};
+use eyre::{OptionExt as _, WrapErr as _};
+use tempo_dkg_onchain_artifacts::MlDsaKeys;
+
+/// Simplex certificate scheme backed by FIPS 204 ML-DSA-65 from Commonware stack 5916.
+pub(crate) type ConsensusScheme =
+    commonware_consensus::simplex::scheme::ml_dsa::Scheme<PublicKey, MlDsa65>;
+
+/// Resolves the ordered BiMap of Ed25519 identity to ML-DSA-65 public keys for `players`,
+/// falling back to `fallback` when booting against a pre-PQ snapshot.
+pub(crate) fn resolve_ml_dsa_participants(
+    players: &ordered::Set<PublicKey>,
+    outcome_keys: &MlDsaKeys,
+    fallback: Option<&MlDsaKeys>,
+) -> eyre::Result<ordered::BiMap<PublicKey, ml_dsa::PublicKey<MlDsa65>>> {
+    let pairs = players
+        .iter()
+        .map(|pk| {
+            let ml_pk = outcome_keys
+                .get_value(pk)
+                .or_else(|| fallback.and_then(|f| f.get_value(pk)))
+                .ok_or_eyre(format!("missing ML-DSA-65 public key for validator `{pk}`"))?;
+            Ok((pk.clone(), ml_pk.clone()))
+        })
+        .collect::<eyre::Result<Vec<_>>>()?;
+    ordered::BiMap::try_from_iter(pairs)
+        .wrap_err("duplicate Ed25519 or ML-DSA-65 validator public key")
+}
+
 pub(crate) mod marshal {
     use std::{num::NonZeroUsize, sync::Arc};
 
@@ -9,12 +42,9 @@ pub(crate) mod marshal {
     use commonware_consensus::{
         Epochable as _,
         marshal::{self, core, standard::Standard},
-        simplex::scheme::bls12381_threshold::vrf::Scheme,
         types::{Epoch, Epocher as _, FixedEpocher, Height, Round, ViewDelta},
     };
-    use commonware_cryptography::{
-        Digested, bls12381::primitives::variant::MinSig, ed25519::PublicKey,
-    };
+    use commonware_cryptography::Digested;
     use commonware_parallel::Sequential;
     use commonware_runtime::{Clock, Metrics, Spawner, Storage, buffer::paged::CacheRef};
     use commonware_storage::archive::{Archive as _, Identifier, immutable};
@@ -24,11 +54,12 @@ pub(crate) mod marshal {
     use reth_ethereum::{chainspec::EthChainSpec, provider::db::DatabaseEnv};
     use reth_node_builder::NodeTypesWithDBAdapter;
     use reth_provider::{BlockReader as _, providers::BlockchainProvider};
-    use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
+    use tempo_dkg_onchain_artifacts::{MlDsaKeys, OnchainDkgOutcome};
     use tempo_node::{TempoFullNode, node::TempoNode};
     use tempo_primitives::TempoHeader;
     use tracing::{info, instrument};
 
+    use super::{ConsensusScheme, resolve_ml_dsa_participants};
     use crate::{
         consensus::{Digest, block::Block},
         epoch::SchemeProvider,
@@ -47,7 +78,7 @@ pub(crate) mod marshal {
         Exact,
     >;
 
-    pub(crate) type Mailbox = core::Mailbox<Scheme<PublicKey, MinSig>, Standard<Block>>;
+    pub(crate) type Mailbox = core::Mailbox<ConsensusScheme, Standard<Block>>;
 
     /// Settings shared by both engines when initializing the marshal actor
     /// and its backing finalized-blocks store.
@@ -79,6 +110,9 @@ pub(crate) mod marshal {
         /// verify finalizations. The same instance is shared with the rest of
         /// the engine, so the caller passes it in.
         pub scheme_provider: SchemeProvider,
+
+        /// Fallback ML-DSA-65 public keys when booting on a pre-PQ genesis.
+        pub fallback_ml_dsa_keys: Option<Arc<MlDsaKeys>>,
     }
 
     /// Marshal actor + mailbox + the height marshal will resume from,
@@ -207,6 +241,7 @@ pub(crate) mod marshal {
                 &config.scheme_provider,
                 &finalized_blocks,
                 finalization,
+                config.fallback_ml_dsa_keys.as_deref(),
             )
             .await?;
         }
@@ -368,7 +403,7 @@ pub(crate) mod marshal {
         archive: &immutable::Archive<TContext, Digest, Certificate>,
         execution_node: &TempoFullNode,
         finalized_floor: (Height, Digest),
-    ) -> eyre::Result<marshal::Start<Scheme<PublicKey, MinSig>, Digest, Digested<Block>>>
+    ) -> eyre::Result<marshal::Start<ConsensusScheme, Digest, Digested<Block>>>
     where
         TContext: Clock + Metrics + Spawner + Storage + Send + 'static,
     {
@@ -409,6 +444,7 @@ pub(crate) mod marshal {
             BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, DatabaseEnv>>,
         >,
         finalization: &Certificate,
+        fallback_ml_dsa_keys: Option<&MlDsaKeys>,
     ) -> eyre::Result<()>
     where
         TContext: Clock + Metrics + Storage + CryptoRng + Send + Sync + 'static,
@@ -432,11 +468,12 @@ pub(crate) mod marshal {
             onchain_outcome.epoch,
         );
 
-        let scheme = Scheme::verifier(
-            crate::config::NAMESPACE,
-            onchain_outcome.players().clone(),
-            onchain_outcome.sharing().clone(),
-        );
+        let participants = resolve_ml_dsa_participants(
+            onchain_outcome.players(),
+            onchain_outcome.ml_dsa_keys(),
+            fallback_ml_dsa_keys,
+        )?;
+        let scheme = ConsensusScheme::verifier(crate::config::NAMESPACE, participants);
 
         ensure!(
             finalization.verify(context, &scheme, &Sequential),

@@ -935,6 +935,11 @@ where
             share,
             players: onchain_outcome.next_players,
             is_full_dkg: onchain_outcome.is_next_full_dkg,
+            ml_dsa_keys: if onchain_outcome.ml_dsa_keys.is_empty() {
+                state.ml_dsa_keys.clone()
+            } else {
+                onchain_outcome.ml_dsa_keys
+            },
         }))
     }
 
@@ -1410,13 +1415,17 @@ where
         epoch_manager: &mut impl EpochManager,
         state: &State,
     ) -> eyre::Result<()> {
+        let participants = crate::alias::resolve_ml_dsa_participants(
+            state.dealers(),
+            &state.ml_dsa_keys,
+            self.config.fallback_ml_dsa_keys.as_deref(),
+        )?;
+        let is_signer = participants
+            .keys()
+            .position(&self.config.me.public_key())
+            .is_some();
         epoch_manager
-            .enter(
-                state.epoch,
-                state.output.public().clone(),
-                state.share.clone().into_inner(),
-                state.dealers().clone(),
-            )
+            .enter(state.epoch, participants, is_signer)
             .wrap_err("could not instruct epoch manager to enter epoch")
     }
 
@@ -1508,6 +1517,7 @@ where
             share: state::ShareState::Plaintext(share),
             players: onchain_outcome.next_players,
             is_full_dkg: onchain_outcome.is_next_full_dkg,
+            ml_dsa_keys: onchain_outcome.ml_dsa_keys,
         };
 
         if let state::ShareState::Plaintext(None) = &state.share
@@ -1566,6 +1576,7 @@ where
             share: state::ShareState::Plaintext(None),
             players: ceremony_outcome.next_players,
             is_full_dkg: ceremony_outcome.is_next_full_dkg,
+            ml_dsa_keys: ceremony_outcome.ml_dsa_keys,
         };
 
         let round = Round::from_state(

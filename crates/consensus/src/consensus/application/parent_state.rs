@@ -138,6 +138,7 @@ fn assemble_boundary_outcome(
         output,
         next_players,
         is_next_full_dkg: next_full_dkg_epoch == next_epoch.get(),
+        ml_dsa_keys: Default::default(),
     }
 }
 

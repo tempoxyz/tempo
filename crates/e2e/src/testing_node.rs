@@ -345,6 +345,7 @@ where
             partition_prefix: self.partition_prefix.clone(),
             signer: self.private_key.clone(),
             share: self.share.clone(),
+            fallback_ml_dsa_keys: None,
             mailbox_size: commonware_utils::NZUsize!(1024),
             max_peers: commonware_utils::NZU32!(128),
             deque_size: 10,

@@ -13,11 +13,7 @@
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use commonware_broadcast::buffered;
-use commonware_consensus::{
-    Reporters,
-    simplex::scheme::bls12381_threshold::vrf::Scheme,
-    types::{Epoch, FixedEpocher},
-};
+use commonware_consensus::{Reporters, types::FixedEpocher};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Pacer, Spawner, Storage, buffer::paged::CacheRef,
@@ -96,11 +92,17 @@ impl<TUpstream> Config<TUpstream> {
         TContext: Clock + Rng + CryptoRng + Metrics + Pacer + Spawner + Storage + Send + 'static,
     {
         let scheme_provider = SchemeProvider::new();
-        // Pin the binary's identity before marshal or any actor registers an epoch scheme.
-        scheme_provider.register(
-            Epoch::new(self.network_identity.from_epoch),
-            Scheme::certificate_verifier(crate::config::NAMESPACE, self.network_identity.identity),
-        );
+        let fallback_ml_dsa_keys = {
+            use commonware_codec::ReadExt as _;
+            let chain_spec = self.execution_node.chain_spec();
+            let genesis_extra = chain_spec.inner.genesis_header().inner.extra_data.as_ref();
+            tempo_dkg_onchain_artifacts::OnchainDkgOutcome::read(&mut commonware_codec::Copying(
+                genesis_extra,
+            ))
+            .ok()
+            .filter(|outcome| !outcome.ml_dsa_keys.is_empty())
+            .map(|outcome| Arc::new(outcome.ml_dsa_keys))
+        };
 
         let page_cache_ref = CacheRef::new(
             storage::BUFFER_POOL_PAGE_SIZE,
@@ -130,6 +132,7 @@ impl<TUpstream> Config<TUpstream> {
                 finalized_blocks_retention: self.finalized_blocks_retention,
                 epoch_strategy: epoch_strategy.clone(),
                 scheme_provider: scheme_provider.clone(),
+                fallback_ml_dsa_keys: fallback_ml_dsa_keys.clone(),
             },
         )
         .await
@@ -193,6 +196,7 @@ impl<TUpstream> Config<TUpstream> {
             context.child("driver"),
             driver::Config {
                 execution_provider: self.execution_node.provider.clone(),
+                fallback_ml_dsa_keys,
                 scheme_provider: scheme_provider.clone(),
                 network_identity: self.network_identity,
                 last_finalized_height,

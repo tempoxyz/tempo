@@ -12,9 +12,10 @@ use std::{
 
 use commonware_codec::{DecodeExt as _, Encode as _, FixedSize as _, Write as CodecWrite};
 use commonware_cryptography::{
-    Signer,
+    Hasher as _, Sha256, Signer,
     bls12381::primitives::group::Share,
     ed25519::{PrivateKey, PublicKey},
+    ml_dsa::{self, MlDsa65},
 };
 use commonware_math::algebra::Random as _;
 use rand_core::CryptoRng;
@@ -77,9 +78,26 @@ pub struct SigningKey {
     inner: PrivateKey,
 }
 
+/// Derives the deterministic ML-DSA-65 private key for a validator from its Ed25519 signing key.
+pub fn derive_ml_dsa_key(signing_key: &PrivateKey) -> ml_dsa::PrivateKey<MlDsa65> {
+    let seed = Sha256::hash(&[b"TEMPO_ML_DSA_65_KEY_V1", signing_key.encode().as_ref()]);
+    ml_dsa::PrivateKey::<MlDsa65>::decode(commonware_codec::Copying(seed.as_ref()))
+        .expect("sha256 digest is 32 bytes")
+}
+
 impl SigningKey {
     pub fn into_inner(self) -> PrivateKey {
         self.inner
+    }
+
+    /// Returns the ML-DSA-65 private key derived from this validator signing key.
+    pub fn ml_dsa_private_key(&self) -> ml_dsa::PrivateKey<MlDsa65> {
+        derive_ml_dsa_key(&self.inner)
+    }
+
+    /// Returns the ML-DSA-65 public key derived from this validator signing key.
+    pub fn ml_dsa_public_key(&self) -> ml_dsa::PublicKey<MlDsa65> {
+        self.ml_dsa_private_key().public_key()
     }
 
     /// Generates a fresh, cryptographically random signing key using `rng`.

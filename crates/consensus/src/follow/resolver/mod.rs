@@ -11,13 +11,11 @@ use std::{
 };
 
 use bytes::Bytes;
-use commonware_codec::{DecodeExt as _, Encode as _};
+use commonware_codec::{Decode as _, Encode as _};
 use commonware_consensus::{
-    marshal::resolver::handler,
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Finalization},
-    types::Height,
+    marshal::resolver::handler, simplex::types::Finalization, types::Height,
 };
-use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
+use commonware_cryptography::{certificate::Verifier as _, ed25519::PublicKey};
 use commonware_resolver::opaque;
 use commonware_runtime::{Clock, Metrics, Spawner, telemetry::metrics::Registered};
 use eyre::Report;
@@ -36,7 +34,10 @@ use tempo_primitives::Block as TempoBlock;
 use tokio::select;
 use tracing::{debug, error, instrument, warn};
 
-use crate::consensus::{Block, Digest};
+use crate::{
+    alias::ConsensusScheme,
+    consensus::{Block, Digest},
+};
 
 #[cfg(test)]
 mod test;
@@ -277,7 +278,11 @@ async fn resolve_finalized<U: Upstream>(upstream: &U, height: Height) -> Option<
     let finalization = alloy_primitives::hex::decode(&certified_block.certificate)
         .map_err(Report::new)
         .and_then(|bytes| {
-            <Finalization<Scheme<PublicKey, MinSig>, Digest>>::decode(bytes).map_err(Report::new)
+            <Finalization<ConsensusScheme, Digest>>::decode_cfg(
+                bytes,
+                &ConsensusScheme::certificate_codec_config_unbounded(),
+            )
+            .map_err(Report::new)
         })
         .inspect_err(|error| warn!(%error, "failed decoding certificate"))
         .ok()?;

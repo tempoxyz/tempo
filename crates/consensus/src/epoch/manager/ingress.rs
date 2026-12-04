@@ -1,7 +1,7 @@
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::{
-    bls12381::primitives::{group::Share, sharing::Sharing, variant::MinSig},
     ed25519::PublicKey,
+    ml_dsa::{self, MlDsa65},
 };
 use commonware_utils::ordered;
 use eyre::WrapErr as _;
@@ -21,16 +21,14 @@ impl Mailbox {
     pub(crate) fn enter(
         &mut self,
         epoch: Epoch,
-        public: Sharing<MinSig>,
-        share: Option<Share>,
-        participants: ordered::Set<PublicKey>,
+        participants: ordered::BiMap<PublicKey, ml_dsa::PublicKey<MlDsa65>>,
+        is_signer: bool,
     ) -> eyre::Result<()> {
         self.inner
             .unbounded_send(Message::in_current_span(EpochTransition {
                 epoch,
-                public,
-                share,
                 participants,
+                is_signer,
             }))
             .wrap_err("epoch manager no longer running")
     }
@@ -78,9 +76,8 @@ impl From<Exit> for Content {
 #[derive(Debug)]
 pub(super) struct EpochTransition {
     pub(super) epoch: Epoch,
-    pub(super) public: Sharing<MinSig>,
-    pub(super) share: Option<Share>,
-    pub(super) participants: ordered::Set<PublicKey>,
+    pub(super) participants: ordered::BiMap<PublicKey, ml_dsa::PublicKey<MlDsa65>>,
+    pub(super) is_signer: bool,
 }
 
 #[derive(Debug)]
