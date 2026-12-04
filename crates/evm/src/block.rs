@@ -329,6 +329,8 @@ pub struct TempoBlockExecutor<'a> {
     non_shared_gas_left: u64,
     non_payment_gas_left: u64,
     block_gas_used: u64,
+    #[cfg(feature = "engine")]
+    parallel_verify_guard: Option<std::sync::Arc<crate::engine::ParallelVerifyStopGuard>>,
 }
 
 impl<'a> TempoBlockExecutor<'a> {
@@ -361,6 +363,8 @@ impl<'a> TempoBlockExecutor<'a> {
             inner,
             section: BlockSection::StartOfBlock,
             replay_state: StorageActionReplayState::default(),
+            #[cfg(feature = "engine")]
+            parallel_verify_guard: None,
         }
     }
 
@@ -979,6 +983,47 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         Ok(gas_output)
     }
 
+    fn execute_transaction(
+        &mut self,
+        tx: impl ExecutorTx<Self>,
+    ) -> Result<GasOutput, BlockExecutionError> {
+        #[cfg(feature = "engine")]
+        let (mut tx_env, recovered) = tx.into_parts();
+        #[cfg(not(feature = "engine"))]
+        let (tx_env, recovered) = tx.into_parts();
+        #[cfg(feature = "engine")]
+        if let Some(handle) = tx_env.inner_mut().take_parallel_replay_handle() {
+            if self.parallel_verify_guard.is_none() {
+                self.parallel_verify_guard = Some(handle.guard.clone());
+            }
+            handle.ctx.mark_executor_at(handle.index);
+            if self.evm().state().bal_builder().is_none()
+                && let Some(replay) = handle.ctx.try_take_replay(handle.index)
+            {
+                match self.execute_recovered_with_actions_gas(recovered.tx(), replay) {
+                    Ok(gas_output) => return Ok(gas_output),
+                    Err(err)
+                        if crate::StorageActionReplayError::from_block_execution_error(&err)
+                            .is_some() =>
+                    {
+                        self.invalidate_expiring_nonce_cache();
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                self.invalidate_expiring_nonce_cache();
+            }
+        } else {
+            self.invalidate_expiring_nonce_cache();
+        }
+        #[cfg(not(feature = "engine"))]
+        self.invalidate_expiring_nonce_cache();
+        self.execute_transaction_with_commit_condition((tx_env, recovered), |_, _| {
+            CommitChanges::Yes
+        })
+        .map(|gas| gas.expect("commit condition always commits"))
+    }
+
     fn execute_transaction_with_commit_condition(
         &mut self,
         tx: impl ExecutorTx<Self>,
@@ -1044,6 +1089,10 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         mut self,
     ) -> Result<(BlockExecutionOutput<TempoReceipt>, Option<BlockAccessList>), BlockExecutionError>
     {
+        #[cfg(feature = "engine")]
+        if let Some(guard) = self.parallel_verify_guard.take() {
+            guard.stop_now();
+        }
         self.set_post_execution_block_access_index();
         self.apply_current_committee_system_call()?;
 
