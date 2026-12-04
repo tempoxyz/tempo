@@ -110,6 +110,7 @@ ZONES_BENCH_DEPOSIT_GAS_LIMIT="${ZONES_BENCH_DEPOSIT_GAS_LIMIT:-2000000}"
 ZONES_BENCH_ACTIVITY_GAS_LIMIT="${ZONES_BENCH_ACTIVITY_GAS_LIMIT:-500000}"
 ZONES_BENCH_WITHDRAWAL_TX_GAS_LIMIT="${ZONES_BENCH_WITHDRAWAL_TX_GAS_LIMIT:-10000000}"
 ZONES_BENCH_APPROVAL_GAS_LIMIT="${ZONES_BENCH_APPROVAL_GAS_LIMIT:-2000000}"
+admission_seed_amount_override="${ZONES_BENCH_ADMISSION_SEED_AMOUNT:-}"
 ZONES_BENCH_ADMISSION_SEED_AMOUNT="${ZONES_BENCH_ADMISSION_SEED_AMOUNT:-1}"
 ZONES_BENCH_ADMISSION_SEED_TPS="${ZONES_BENCH_ADMISSION_SEED_TPS:-200}"
 # Stays below the pre-T15 ZonePortal.MAX_UNPROCESSED_DEPOSITS (230) and the T15 congestion premium's free tier.
@@ -162,6 +163,18 @@ case "$ZONES_BENCH_NEOBANK_PRESET" in
         expected_base_token="$ZONES_BENCH_DLUSD"
         leases_per_journey=1
         ;;
+    zone-transfer)
+        scenario_file=zone-transfer-scenario.yml
+        base_token_label=dlusd
+        expected_base_token="$ZONES_BENCH_DLUSD"
+        leases_per_journey=1
+        ;;
+    zone-withdrawal)
+        scenario_file=zone-withdrawal-scenario.yml
+        base_token_label=dlusd
+        expected_base_token="$ZONES_BENCH_DLUSD"
+        leases_per_journey=1
+        ;;
     swapped-redemption)
         scenario_file=swapped-redemption-scenario.yml
         base_token_label=dlusd
@@ -202,6 +215,17 @@ fi
 required_accounts=$((10#$ZONES_BENCH_MAX_CONCURRENT * leases_per_journey))
 (( required_accounts <= 10#$ZONES_BENCH_ACCOUNTS )) ||
     die "$ZONES_BENCH_NEOBANK_PRESET requires at least $required_accounts accounts for max-concurrent=$ZONES_BENCH_MAX_CONCURRENT"
+
+# The Zone-only presets spend their admission seed: transfers move the activity
+# amount, and withdrawals move the withdrawal amount and pay Zone fees from the
+# rest of the deposit amount. Unless set explicitly, seed one deposit amount for
+# every journey an account runs.
+if [[ -z "$admission_seed_amount_override" &&
+      ( "$ZONES_BENCH_NEOBANK_PRESET" == "zone-transfer" ||
+        "$ZONES_BENCH_NEOBANK_PRESET" == "zone-withdrawal" ) ]]; then
+    ZONES_BENCH_ADMISSION_SEED_AMOUNT="$(bigint_eval \
+        "(($ZONES_BENCH_COUNT + $ZONES_BENCH_ACCOUNTS - 1) / $ZONES_BENCH_ACCOUNTS) * $ZONES_BENCH_DEPOSIT_AMOUNT")"
+fi
 
 # Reward sizing uses arbitrary-precision arithmetic so configured uint128
 # amounts cannot silently wrap in the shell.
@@ -486,8 +510,10 @@ trap cleanup EXIT INT TERM
 run_setup_scenario() {
     local stage="$1" scenario="$2" count="$3" report="$4" context="${5:-}"
     local starts_per_second="${6:-0}"
-    local concurrency="${7:-$ZONES_BENCH_MAX_CONCURRENT}"
-    if (( 10#$concurrency > 10#$ZONES_BENCH_MAX_CONCURRENT )); then concurrency="$ZONES_BENCH_MAX_CONCURRENT"; fi
+    # Setup may run wider than the measured flow, such as a throughput sweep's low levels.
+    local setup_cap="${ZONES_BENCH_SETUP_MAX_CONCURRENT:-$ZONES_BENCH_MAX_CONCURRENT}"
+    local concurrency="${7:-$setup_cap}"
+    if (( 10#$concurrency > 10#$setup_cap )); then concurrency="$setup_cap"; fi
     if (( 10#$concurrency > 10#$count )); then concurrency="$count"; fi
 
     echo "neobank stage=start run_id=$ZONES_BENCH_RUN_ID preset=$ZONES_BENCH_NEOBANK_PRESET stage=$stage${context:+ $context}"
@@ -565,11 +591,72 @@ jq -e --argjson expected "$ZONES_BENCH_ACCOUNTS" '
     die "auth map did not derive the expected unique benchmark account pool"
 stage_end auth_token_map
 
+# Zone transfers run only while the portal enforces ZoneIdentity (T15), and then only
+# between orgs whose edges allow the token. For zone-transfer, make the sequencer the
+# registrar and put it and every benchmark account in one org with an open DLUSD edge
+# and open DLUSD deposits and withdrawals, so setup deposits in later runs against the
+# same topology still land. Those runs keep the existing org.
+readonly zone_identity=0x1c00000000000000000000000000000000000003
+enable_zone_transfers() {
+    local first_account second_account members org deadline
+    first_account="$(jq -er '.[0]' "$ZONES_BENCH_OUTPUT/accounts.json")"
+    second_account="$(jq -er '.[1] // .[0]' "$ZONES_BENCH_OUTPUT/accounts.json")"
+    # The sequencer joins too: it sponsors the transfers and receives the setup's fee
+    # deposit. Each new member is a new storage slot, so add them 50 per transaction
+    # to stay well inside the Zone block gas limit.
+    members="$(jq -er --arg sequencer "$ZONES_BENCH_SEQUENCER_ADDRESS" \
+        '. + [$sequencer] | [range(0; length; 50) as $i | .[$i:$i + 50] | "[" + join(",") + "]"] | .[]' \
+        "$ZONES_BENCH_OUTPUT/accounts.json")"
+    zone_identity_send() {
+        cast send "$zone_identity" "$@" --mnemonic "$ZONES_BENCH_MNEMONIC_FILE" \
+            --mnemonic-index "$ZONES_BENCH_SEQUENCER_ACCOUNT_INDEX" --rpc-url "$ZONE_RPC_URL" --json |
+            jq -e '.status == "0x1"' >/dev/null || die "ZoneIdentity $1 failed"
+    }
+
+    # The portal admin is mnemonic index 3 (provision-topology.sh).
+    cast send "$L1_PORTAL_ADDRESS" 'setIdentityConfig(address,bool)' "$ZONES_BENCH_SEQUENCER_ADDRESS" true \
+        --mnemonic "$ZONES_BENCH_MNEMONIC_FILE" --mnemonic-index 3 --rpc-url "$L1_RPC_URL" --json |
+        jq -e '.status == "0x1"' >/dev/null || die "setIdentityConfig failed"
+    # The Zone reads the registrar from finalized L1 state at each block's anchor.
+    deadline=$((SECONDS + 60))
+    until cast call "$zone_identity" 'createOrg(address)(uint64)' "$ZONES_BENCH_SEQUENCER_ADDRESS" \
+        --from "$ZONES_BENCH_SEQUENCER_ADDRESS" --rpc-url "$ZONE_RPC_URL" >/dev/null 2>&1; do
+        (( SECONDS < deadline )) || die "the Zone did not see the ZoneIdentity registrar"
+        sleep 0.2
+    done
+    org="$(cast call "$zone_identity" 'orgOf(address)(uint64)' "$first_account" \
+        --from "$ZONES_BENCH_SEQUENCER_ADDRESS" --rpc-url "$ZONE_RPC_URL")" ||
+        die "could not read the benchmark accounts' org"
+    if [[ "$org" == 0 ]]; then
+        org="$(cast call "$zone_identity" 'createOrg(address)(uint64)' "$ZONES_BENCH_SEQUENCER_ADDRESS" \
+            --from "$ZONES_BENCH_SEQUENCER_ADDRESS" --rpc-url "$ZONE_RPC_URL")"
+        zone_identity_send 'createOrg(address)' "$ZONES_BENCH_SEQUENCER_ADDRESS"
+        local chunk
+        while IFS= read -r chunk; do
+            zone_identity_send 'addMembers(uint64,address[])' "$org" "$chunk"
+        done <<<"$members"
+        zone_identity_send 'setEdge(uint64,uint64,address[],bool)' "$org" "$org" "[$ZONES_BENCH_DLUSD]" true
+        zone_identity_send 'setL1Policy(uint64,address[],(bool,bool))' "$org" "[$ZONES_BENCH_DLUSD]" '(true,true)'
+    fi
+    until [[ "$(cast call "$ZONES_BENCH_DLUSD" 'transfer(address,uint256)(bool)' "$second_account" 1 \
+        --from "$first_account" --rpc-url "$ZONE_RPC_URL" 2>/dev/null)" == true ]]; do
+        (( SECONDS < deadline )) || die "Zone transfers between benchmark accounts are still forbidden"
+        sleep 0.2
+    done
+    echo "Zone transfers enabled: org $org holds $(jq length "$ZONES_BENCH_OUTPUT/accounts.json") benchmark accounts"
+}
+if [[ "$ZONES_BENCH_NEOBANK_PRESET" == "zone-transfer" ]]; then
+    stage_start enable_zone_transfers
+    enable_zone_transfers
+    stage_end enable_zone_transfers
+fi
+
 # Approvals are untimed. Deposit-only submits no user Zone transaction, and
-# cold-accounts calls no Zone contract. The fixed scenario approves both enabled
-# assets for each leased account.
+# cold-accounts and zone-transfer never call the outbox. The fixed scenario
+# approves both enabled assets for each leased account.
 if [[ "$ZONES_BENCH_NEOBANK_PRESET" != "encrypted-deposit" &&
-      "$ZONES_BENCH_NEOBANK_PRESET" != "cold-accounts" ]]; then
+      "$ZONES_BENCH_NEOBANK_PRESET" != "cold-accounts" &&
+      "$ZONES_BENCH_NEOBANK_PRESET" != "zone-transfer" ]]; then
     run_setup_scenario \
         zone_approvals "$zone_approval_scenario" "$ZONES_BENCH_ACCOUNTS" \
         "$ZONES_BENCH_OUTPUT/zone-approvals-report.json" \
@@ -580,9 +667,12 @@ fi
 # with the full callback allowance and leave its returned EarnToken in an unrelated
 # Zone account. This keeps the EarnVault and engine nonempty, so the benchmark runs
 # steady-state deposit and redemption paths instead of empty-pool transitions.
+# The Zone-only presets make no Earn call.
 earn_warmup_amount="$ZONES_BENCH_WITHDRAWAL_AMOUNT"
 if [[ "$ZONES_BENCH_NEOBANK_PRESET" != "encrypted-deposit" &&
-      "$ZONES_BENCH_NEOBANK_PRESET" != "cold-accounts" ]]; then
+      "$ZONES_BENCH_NEOBANK_PRESET" != "cold-accounts" &&
+      "$ZONES_BENCH_NEOBANK_PRESET" != "zone-transfer" &&
+      "$ZONES_BENCH_NEOBANK_PRESET" != "zone-withdrawal" ]]; then
     readonly earn_warmup_callback_gas_limit=10000000
     earn_warmup_recipient_hash="$(cast keccak "zones-benchmark-earn-warmup:$ZONES_BENCH_SEED")"
     earn_warmup_recipient="0x${earn_warmup_recipient_hash: -40}"
