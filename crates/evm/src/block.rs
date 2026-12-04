@@ -329,9 +329,15 @@ pub struct TempoBlockExecutor<'a> {
     non_shared_gas_left: u64,
     non_payment_gas_left: u64,
     block_gas_used: u64,
+    coalesce_state_hook: bool,
 }
 
 impl<'a> TempoBlockExecutor<'a> {
+    pub(crate) const fn with_state_hook_coalescing(mut self, enabled: bool) -> Self {
+        self.coalesce_state_hook = enabled;
+        self
+    }
+
     pub(crate) fn new(
         evm: TempoEvm<'a>,
         ctx: TempoBlockExecutionCtx<'a>,
@@ -361,6 +367,7 @@ impl<'a> TempoBlockExecutor<'a> {
             inner,
             section: BlockSection::StartOfBlock,
             replay_state: StorageActionReplayState::default(),
+            coalesce_state_hook: false,
         }
     }
 
@@ -1082,7 +1089,13 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
     }
 
     fn set_state_hook(&mut self, hook: impl FnMut(StateUpdate) + Send + 'static) -> bool {
-        self.inner.set_state_hook(hook);
+        if self.coalesce_state_hook {
+            let mut coalesced = crate::CoalescingStateHook::new(hook);
+            self.inner
+                .set_state_hook(move |state| coalesced.on_state(state));
+        } else {
+            self.inner.set_state_hook(hook);
+        }
         true
     }
 
