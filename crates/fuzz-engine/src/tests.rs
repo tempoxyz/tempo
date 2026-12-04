@@ -25,8 +25,9 @@ use tempo_chainspec::{
     hardfork::{TempoHardfork, TempoHardforks},
 };
 use tempo_contracts::precompiles::{
-    CURRENT_COMMITTEE_ADDRESS, IRolesAuth, IStablecoinDEX, ITIP20, ITIPFeeAMM, PATH_USD_ADDRESS,
-    STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS, ZONE_VERIFIER_ADDRESS,
+    CURRENT_COMMITTEE_ADDRESS, IRolesAuth, IStablecoinDEX, ITIP20, ITIP403Registry, ITIPFeeAMM,
+    PATH_USD_ADDRESS, STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS, TIP403_REGISTRY_ADDRESS,
+    ZONE_VERIFIER_ADDRESS,
 };
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_evm::{TempoEvm, TempoEvmConfig, consensus::TempoConsensus};
@@ -1318,6 +1319,69 @@ fn a_dex_books_changes_hold_every_check_they_arm(hardfork: TempoHardfork) {
             );
         }
     }
+}
+
+#[test_case(TempoHardfork::T4)]
+#[test_case(TempoHardfork::T8)]
+#[test_case(TempoHardfork::T12)]
+fn dex_stale_cancel_probes_arm_for_escrow_and_payout_blocked_orders(hardfork: TempoHardfork) {
+    let base = Address::with_last_byte(1) | PATH_USD_ADDRESS;
+    let approve = ITIP20::approveCall {
+        spender: STABLECOIN_DEX_ADDRESS,
+        amount: U256::MAX,
+    };
+    let place = |is_bid, tick| IStablecoinDEX::placeCall {
+        token: base,
+        amount: 100_000_000,
+        isBid: is_bid,
+        tick,
+    };
+    let calls = [
+        (base, approve.abi_encode()),
+        (PATH_USD_ADDRESS, approve.abi_encode()),
+        (
+            STABLECOIN_DEX_ADDRESS,
+            IStablecoinDEX::createPairCall { base }.abi_encode(),
+        ),
+        // Order 1 (ask) escrows `base` and pays out pathUSD -> escrow-blocked once `base` blacklists SENDER.
+        (STABLECOIN_DEX_ADDRESS, place(false, 10).abi_encode()),
+        // Order 2 (bid) escrows pathUSD and pays out `base` -> payout-blocked once `base` blacklists SENDER.
+        (STABLECOIN_DEX_ADDRESS, place(true, -10).abi_encode()),
+        (
+            TIP403_REGISTRY_ADDRESS,
+            ITIP403Registry::createPolicyWithAccountsCall {
+                admin: SENDER,
+                policyType: ITIP403Registry::PolicyType::BLACKLIST,
+                accounts: vec![SENDER],
+            }
+            .abi_encode(),
+        ),
+        (
+            base,
+            ITIP20::changeTransferPolicyIdCall { newPolicyId: 2 }.abi_encode(),
+        ),
+    ];
+    let tx_count = calls.len();
+    let txs = calls
+        .into_iter()
+        .enumerate()
+        .map(|(nonce, (to, input))| call(nonce as u64, to, input.into(), 5_000_000))
+        .collect();
+    let header = BlockHeaderInput::Context(context(hardfork, 0));
+    let outcome = run(genesis(), vec![block(header, txs)]);
+    assert_eq!(outcome.error, ErrorClass::None);
+    assert_eq!(outcome.receipts.len(), tx_count);
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success),
+        "{:?}",
+        outcome.receipts
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    assert!(counts(&outcome, dex::STALE_CANCEL).1 > 0);
+    assert!(counts(&outcome, dex::STALE_CANCEL_PAYOUT).1 > 0);
 }
 
 #[test]
