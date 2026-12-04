@@ -483,6 +483,20 @@ impl L1BlockTracker {
 /// Poll interval for the HTTP block filter fallback (500ms, matching L1 block time).
 const HTTP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Interval between re-reads of a finalized tag that trails the notified L1 head.
+///
+/// Reth announces a new head before it applies the finalized hash of the same forkchoice update,
+/// and validators announce notarized heads before finalizing them. Without re-reading, the block
+/// finalized just after its head notification waits for the next one, about one L1 block.
+pub(crate) const FINALIZED_CATCH_UP_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(5);
+
+/// How long after a head notification the subscriber keeps re-reading a trailing finalized tag.
+///
+/// Bounds the reads per L1 block on a node whose finalized tag always trails its head.
+pub(crate) const FINALIZED_CATCH_UP_WINDOW: std::time::Duration =
+    std::time::Duration::from_millis(200);
+
 type L1ProcessedEvents = (
     L1PortalEvents,
     HashSet<Address>,
@@ -608,7 +622,16 @@ impl L1SubscriberError {
     }
 }
 
-type HeaderStream = Pin<Box<dyn Stream<Item = ()> + Send>>;
+/// Numbers of notified L1 heads.
+type HeaderStream = Pin<Box<dyn Stream<Item = Result<u64, L1SubscriberError>> + Send>>;
+
+/// A notified L1 head that the finalized tag has not reached yet.
+#[derive(Debug, Clone, Copy)]
+struct TrailingHead {
+    number: u64,
+    /// When the subscriber stops re-reading the finalized tag for this head.
+    deadline: tokio::time::Instant,
+}
 
 impl<P> L1Subscriber<P>
 where
@@ -669,9 +692,9 @@ where
     /// Subscribe to transport-appropriate L1 head notifications.
     ///
     /// WebSocket connections use `newHeads`. When pubsub is unavailable, HTTP
-    /// connections fall back to `eth_newBlockFilter` / `eth_getFilterChanges`.
-    /// Header payloads are ignored because block selection always comes from
-    /// the L1 `finalized` tag.
+    /// connections fall back to `eth_newBlockFilter` / `eth_getFilterChanges`
+    /// and read the latest block number after each change. Only the head number
+    /// is used: block selection always comes from the L1 `finalized` tag.
     pub(crate) async fn subscribe_block_headers(
         &self,
         provider: &DynProvider<TempoNetwork>,
@@ -679,7 +702,9 @@ where
         match provider.subscribe_blocks().await {
             Ok(subscription) => {
                 info!("Using WebSocket newHeads notifications");
-                Ok(Box::pin(subscription.into_stream().map(|_| ())))
+                Ok(Box::pin(
+                    subscription.into_stream().map(|header| Ok(header.number())),
+                ))
             }
             Err(err)
                 if err
@@ -689,9 +714,16 @@ where
                 info!("Pubsub unavailable, using HTTP block filter polling");
                 let mut watcher = provider.watch_blocks().await?;
                 watcher.set_poll_interval(HTTP_POLL_INTERVAL);
-                Ok(Box::pin(watcher.into_stream().filter_map(
-                    |hashes| async move { (!hashes.is_empty()).then_some(()) },
-                )))
+                let provider = provider.clone();
+                Ok(Box::pin(
+                    watcher
+                        .into_stream()
+                        .filter(|hashes| std::future::ready(!hashes.is_empty()))
+                        .then(move |_| {
+                            let provider = provider.clone();
+                            async move { Ok(provider.get_block_number().await?) }
+                        }),
+                ))
             }
             Err(err) => Err(err.into()),
         }
@@ -761,9 +793,21 @@ where
     pub(crate) async fn sync_to_finalized(
         &self,
         l1_provider: &impl Provider<TempoNetwork>,
-        mut next_block: u64,
+        next_block: u64,
     ) -> Result<u64, L1SubscriberError> {
-        let mut finalized = self.finalized_block_number(l1_provider).await?;
+        let finalized = self.finalized_block_number(l1_provider).await?;
+        self.sync_through_finalized(l1_provider, next_block, finalized)
+            .await
+    }
+
+    /// Synchronize from `next_block` through an already read `finalized` height, then extend
+    /// through any newer finalized blocks until a re-read observes no remaining delta.
+    async fn sync_through_finalized(
+        &self,
+        l1_provider: &impl Provider<TempoNetwork>,
+        mut next_block: u64,
+        mut finalized: u64,
+    ) -> Result<u64, L1SubscriberError> {
         loop {
             self.block_tracker.record_finalized_target(finalized);
             if next_block <= finalized {
@@ -806,8 +850,11 @@ where
 
     /// Follow finalized L1 using transport-specific head notifications as wakeups.
     ///
-    /// Header contents are intentionally ignored. Canonical block selection is
-    /// always based on the `finalized` tag read by [`Self::sync_to_finalized`].
+    /// Canonical block selection is always based on the `finalized` tag read by
+    /// [`Self::sync_to_finalized`]. A notified head number only tells the subscriber which
+    /// height the finalized tag is about to reach: while the tag trails it, the subscriber
+    /// re-reads the tag every [`FINALIZED_CATCH_UP_INTERVAL`] for up to
+    /// [`FINALIZED_CATCH_UP_WINDOW`] instead of waiting for the next head notification.
     pub(crate) async fn follow_finalized(
         &self,
         l1_provider: &impl Provider<TempoNetwork>,
@@ -819,11 +866,31 @@ where
         // up remains queued in the stream.
         next_block = self.sync_to_finalized(l1_provider, next_block).await?;
 
-        while stream.next().await.is_some() {
-            next_block = self.sync_to_finalized(l1_provider, next_block).await?;
+        let mut trailing: Option<TrailingHead> = None;
+        loop {
+            tokio::select! {
+                head = stream.next() => {
+                    let head = head.ok_or_eyre("L1 head notification stream ended")??;
+                    next_block = self.sync_to_finalized(l1_provider, next_block).await?;
+                    trailing = Some(TrailingHead {
+                        number: head,
+                        deadline: tokio::time::Instant::now() + FINALIZED_CATCH_UP_WINDOW,
+                    });
+                }
+                () = tokio::time::sleep(FINALIZED_CATCH_UP_INTERVAL), if trailing.is_some() => {
+                    self.subscriber_metrics.finalized_catch_up_reads.increment(1);
+                    let finalized = self.finalized_block_number(l1_provider).await?;
+                    if finalized >= next_block {
+                        next_block = self
+                            .sync_through_finalized(l1_provider, next_block, finalized)
+                            .await?;
+                    }
+                }
+            }
+            trailing = trailing.filter(|head| {
+                next_block <= head.number && tokio::time::Instant::now() < head.deadline
+            });
         }
-
-        Err(eyre::eyre!("L1 head notification stream ended").into())
     }
 
     /// Backfill L1 blocks from `from..=to` with pipelined RPC fetching.

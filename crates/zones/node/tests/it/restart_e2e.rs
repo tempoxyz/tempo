@@ -9,7 +9,7 @@
 
 use crate::utils::{
     L1_TIMEOUT, L1TestNode, Network, ZoneAccount, ZoneLaunch, ZoneTestNode, batch_count,
-    spawn_sequencer,
+    spawn_sequencer, spawn_sequencer_with_config,
 };
 use alloy::primitives::{Address, U256};
 use tempo_contracts::zones::{IZoneOutbox, ZONE_OUTBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZonePortal};
@@ -81,6 +81,15 @@ async fn abort_task(handle: tokio::task::JoinHandle<()>) -> eyre::Result<()> {
         Err(_) => Err(eyre::eyre!(
             "sequencer task did not stop within 5s of abort"
         )),
+    }
+}
+
+/// Withdrawal planner limits whose 1-gas budget keeps every slot off the atomic settlement path,
+/// so withdrawals stay queued for the standalone processor.
+fn standalone_withdrawal_limits() -> zone_sequencer::WithdrawalBatchLimits {
+    zone_sequencer::WithdrawalBatchLimits {
+        max_batch_gas: 1,
+        ..Default::default()
     }
 }
 
@@ -184,7 +193,9 @@ async fn test_sequencer_restart_with_pending_withdrawal_queue() -> eyre::Result<
     let zone_sequencer::ZoneSequencerHandle {
         withdrawal_handle,
         monitor_handle,
-    } = zone.spawn_sequencer().await;
+    } = zone
+        .spawn_sequencer_with_limits(standalone_withdrawal_limits())
+        .await;
 
     // Keep batch submission running, but stop L1 processing so the portal queue
     // is guaranteed to remain pending until after the restart.
@@ -217,7 +228,9 @@ async fn test_sequencer_restart_with_pending_withdrawal_queue() -> eyre::Result<
     abort_task(monitor_handle).await?;
 
     // --- Respawn sequencer (fetch_pending_withdrawals runs during init) ---
-    let seq_handle2 = zone.spawn_sequencer().await;
+    let seq_handle2 = zone
+        .spawn_sequencer_with_limits(standalone_withdrawal_limits())
+        .await;
 
     // The OLD withdrawal from before the restart should be processed via
     // restored data (withdrawal processor was aborted before head advanced).
@@ -288,7 +301,21 @@ async fn test_finalized_withdrawal_survives_sequencer_restart() -> eyre::Result<
     l1.fund_user(account.address(), deposit_amount).await?;
     account.deposit(deposit_amount, L1_TIMEOUT, &zone).await?;
 
-    let seq_handle = spawn_sequencer(&l1, &zone, portal_address, l1.dev_signer()).await;
+    // The first generation may enqueue the slot but must not pay it out, so only the restarted
+    // sequencer can process the withdrawal.
+    let zone_sequencer::ZoneSequencerHandle {
+        withdrawal_handle,
+        monitor_handle,
+    } = spawn_sequencer_with_config(
+        &l1,
+        &zone,
+        portal_address,
+        l1.dev_signer(),
+        zone_sequencer::BatchAnchorConfig::default(),
+        standalone_withdrawal_limits(),
+    )
+    .await;
+    abort_task(withdrawal_handle).await?;
 
     let withdrawal_amount: u128 = 500_000;
     let l1_balance_before = l1.balance_of(PATH_USD_ADDRESS, account.address()).await?;
@@ -309,8 +336,7 @@ async fn test_finalized_withdrawal_survives_sequencer_restart() -> eyre::Result<
     );
 
     // Restart the batch submitter after proving the request block finalized its withdrawal.
-    abort_task(seq_handle.monitor_handle).await?;
-    abort_task(seq_handle.withdrawal_handle).await?;
+    abort_task(monitor_handle).await?;
     let _seq_handle2 = spawn_sequencer(&l1, &zone, portal_address, l1.dev_signer()).await;
 
     l1.wait_for_withdrawal_on_l1(
