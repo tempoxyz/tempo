@@ -129,7 +129,8 @@ impl ConfigurableAccount {
     /// Installs a version-one configuration for `sender`, an EOA that signed with its root key.
     ///
     /// Checks fail in TIP-1113's order, so the first failing condition decides the error. The
-    /// root key may also be listed as an owner.
+    /// root key may also be listed as an owner. From T15, an EIP-7702 delegation indicator does
+    /// not count as code: the migration replaces it with the configurable account marker.
     fn upgrade_account(
         &mut self,
         sender: Address,
@@ -150,10 +151,12 @@ impl ConfigurableAccount {
             UpgradeEligibility::PrimitiveRoot => {}
         }
         let spec = self.storage.spec();
-        let (invalid_code, commitment) = self.storage.with_account_info(sender, |info| {
+        let (invalid_code, commitment) = self.storage.with_account_code(sender, |info, code| {
             let commitment = account_config_commitment(info, spec)?;
             Ok((
-                !info.is_empty_code_hash() && !valid_account_code(info.code_hash, commitment),
+                !info.is_empty_code_hash()
+                    && !valid_account_code(info.code_hash, commitment)
+                    && !(spec.is_t15() && commitment.is_zero() && code.is_eip7702()),
                 commitment,
             ))
         })?;
