@@ -1,7 +1,5 @@
 //! View and rejection probes against the TIP-403 registry on a throwaway copy of the state after
-//! a step: built-in policies 0 and 1, policy existence and metadata views, non-existent policy
-//! lookup semantics, directional authorization equivalence, compound policy delegation, and
-//! rejection of unauthorized or incompatible mutations.
+//! a step.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -10,17 +8,19 @@ use alloy_sol_types::{SolCall, SolError};
 use invariants_core::{Answers, Handle, Outcome, Probe, Simulate, check, ensure, ensure_eq};
 use tempo_contracts::{
     precompiles::ITIP403Registry::{
-        self,
         ITIP403RegistryErrors::{
-            IncompatiblePolicyType, PolicyNotFound, PolicyNotSimple, Unauthorized,
+            self, IncompatiblePolicyType, PolicyNotFound, PolicyNotSimple, Unauthorized,
         },
-        PolicyType,
+        PolicyType, compoundPolicyDataCall, createCompoundPolicyCall, isAuthorizedCall,
+        isAuthorizedMintRecipientCall, isAuthorizedRecipientCall, isAuthorizedSenderCall,
+        modifyPolicyBlacklistCall, modifyPolicyWhitelistCall, policyDataCall, policyExistsCall,
+        policyIdCounterCall, setPolicyAdminCall,
     },
     zones::OnlyPrecompiles,
 };
 use tempo_precompiles::tip403_registry::{ALLOW_ALL_POLICY_ID, REJECT_ALL_POLICY_ID};
 
-use super::{TIP403_REGISTRY_ADDRESS, is_simple_type};
+use super::{TIP403_REGISTRY_ADDRESS as REG, is_simple_type};
 use crate::{Batch, Check, Checked, ObserveError, TempoHardfork, Verdict};
 
 pub const BUILTINS: &str = "TEMPO-TIP403-BUILTINS";
@@ -34,65 +34,40 @@ pub const COMPOUND_DELEGATION: &str = "TEMPO-TIP403-COMPOUND-DELEGATION";
 pub const REJECT_MUTATION: &str = "TEMPO-TIP403-REJECT-MUTATION";
 pub const REJECT_COMPOUND: &str = "TEMPO-TIP403-REJECT-COMPOUND";
 
-/// Non-zero, non-virtual, non-precompile account used for built-in and negative probes.
 pub(super) const PROBE_ACCOUNT: Address = Address::repeat_byte(0x5a);
-
-/// Alternate non-admin caller when a policy's admin happens to be `PROBE_ACCOUNT`.
 const PROBE_ALT: Address = Address::repeat_byte(0x5b);
 
-/// Probe inputs: the policies to inspect along with their stored metadata and membership values.
+/// Probe inputs: sampled policies along with their stored metadata and membership values.
 #[derive(Debug, Clone)]
 pub struct At {
-    /// Effective `policy_id_counter` read from storage (`raw.max(2)`), `None` when absent.
-    pub counter: Option<u64>,
-    /// Sampled user policies (`id >= 2`).
-    pub policies: Vec<TargetPolicy>,
+    pub(super) counter: Option<u64>,
+    pub(super) policies: Vec<TargetPolicy>,
 }
 
-/// A sampled user policy and what storage holds for it.
 #[derive(Debug, Clone)]
-pub struct TargetPolicy {
-    /// The policy ID.
-    pub id: u64,
-    /// Stored policy type byte.
-    pub policy_type: Option<u8>,
-    /// Stored admin address.
-    pub admin: Option<Address>,
-    /// Stored compound sub-policy IDs `[sender, recipient, mint_recipient]`.
-    pub compound: Option<[u64; 3]>,
-    /// Non-exempt accounts to query authorization for.
-    pub accounts: Vec<Address>,
-    /// Stored `policy_set[id][account]` values for simple policies.
-    pub stored_set: BTreeMap<Address, bool>,
+pub(super) struct TargetPolicy {
+    pub(super) id: u64,
+    pub(super) policy_type: Option<u8>,
+    pub(super) admin: Option<Address>,
+    pub(super) compound: Option<[u64; 3]>,
+    pub(super) accounts: Vec<Address>,
+    pub(super) stored_set: BTreeMap<Address, bool>,
 }
 
 /// Observations from read-only views and throwaway mutation simulations against the registry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PolicyProbe {
-    /// Effective `policy_id_counter` read independently from storage (`raw.max(2)`).
-    pub stored_counter: Option<u64>,
-    /// Raw outcome of `policyIdCounter()`, `None` when unanswered or zone-blocked.
-    pub view_counter: Option<Outcome>,
-    /// Policy ID probed as non-existent (the stored counter, or `policyIdCounter()` if absent).
-    pub non_existent_id: Option<u64>,
-    /// `policyExists(0)` and `policyExists(1)`.
-    pub builtin_exists: [Option<bool>; 2],
-    /// Directional authorization of `PROBE_ACCOUNT` on built-ins 0 and 1.
-    pub builtin_auth: [AuthTuple; 2],
-    /// Raw outcome of `policyExists(non_existent_id)`, `None` when unanswered or zone-blocked.
-    pub non_existent_exists: Option<Outcome>,
-    /// Raw outcome of `isAuthorized(non_existent_id, PROBE_ACCOUNT)`.
-    pub non_existent_auth: Option<Outcome>,
-    /// View observations for each sampled user policy.
-    pub policies: Vec<ProbedPolicy>,
-    /// Authorization tuples queried across built-ins and sampled policies.
-    pub auths: Vec<AuthCheck>,
-    /// Compound delegation comparisons for sampled compound policies.
-    pub delegations: Vec<DelegationCheck>,
-    /// Throwaway mutation probes expected to revert with a specific error.
-    pub mutation_rejections: Vec<RejectionProbe>,
-    /// Throwaway `createCompoundPolicy` probes expected to revert (T2+).
-    pub compound_rejections: Vec<RejectionProbe>,
+    stored_counter: Option<u64>,
+    view_counter: Option<Outcome>,
+    non_existent_id: Option<u64>,
+    builtin_exists: [Option<bool>; 2],
+    non_existent_exists: Option<Outcome>,
+    non_existent_auth: Option<Outcome>,
+    policies: Vec<ProbedPolicy>,
+    auths: Vec<AuthCheck>,
+    delegations: Vec<DelegationCheck>,
+    mutation_rejections: Vec<RejectionProbe>,
+    compound_rejections: Vec<RejectionProbe>,
 }
 
 impl Probe for PolicyProbe {
@@ -100,47 +75,18 @@ impl Probe for PolicyProbe {
 
     fn probe<V: Simulate>(views: &mut V, at: &At) -> Result<Self, ObserveError<V::Error>> {
         let mut batch = Batch::default();
-        let h_counter = batch.push(
-            None,
-            TIP403_REGISTRY_ADDRESS,
-            &ITIP403Registry::policyIdCounterCall {},
-        );
-        let h_builtin_exists = [REJECT_ALL_POLICY_ID, ALLOW_ALL_POLICY_ID].map(|id| {
-            batch.push(
-                None,
-                TIP403_REGISTRY_ADDRESS,
-                &ITIP403Registry::policyExistsCall { policyId: id },
-            )
-        });
+        let h_counter = batch.push(None, REG, &policyIdCounterCall {});
+        let h_builtin_exists = [REJECT_ALL_POLICY_ID, ALLOW_ALL_POLICY_ID]
+            .map(|id| batch.push(None, REG, &policyExistsCall { policyId: id }));
         let h_builtin_auth = [REJECT_ALL_POLICY_ID, ALLOW_ALL_POLICY_ID]
             .map(|id| push_auth(&mut batch, id, PROBE_ACCOUNT));
-        let answers = batch.run(views)?;
-
-        let view_counter = view_outcome(&answers, &h_counter);
-        let non_existent_id = at.counter.or_else(|| {
-            view_counter
-                .as_ref()
-                .and_then(|o| o.returns::<ITIP403Registry::policyIdCounterCall>())
-        });
-        let builtin_exists = h_builtin_exists.map(|h| {
-            answers
-                .outcome(&h)
-                .and_then(|o| o.returns::<ITIP403Registry::policyExistsCall>())
-        });
-        let builtin_auth = h_builtin_auth.map(|h| read_auth(&answers, &h));
-
-        let mut batch = Batch::default();
-        let h_non_existent = non_existent_id.map(|id| {
+        let h_non_existent = at.counter.map(|id| {
             (
+                batch.push(None, REG, &policyExistsCall { policyId: id }),
                 batch.push(
                     None,
-                    TIP403_REGISTRY_ADDRESS,
-                    &ITIP403Registry::policyExistsCall { policyId: id },
-                ),
-                batch.push(
-                    None,
-                    TIP403_REGISTRY_ADDRESS,
-                    &ITIP403Registry::isAuthorizedCall {
+                    REG,
+                    &isAuthorizedCall {
                         policyId: id,
                         user: PROBE_ACCOUNT,
                     },
@@ -151,44 +97,25 @@ impl Probe for PolicyProbe {
         let mut policy_handles = Vec::with_capacity(at.policies.len());
         let mut auth_handles = Vec::new();
         let mut delegation_handles = Vec::new();
-
         for target in &at.policies {
-            let h_exists = batch.push(
-                None,
-                TIP403_REGISTRY_ADDRESS,
-                &ITIP403Registry::policyExistsCall {
-                    policyId: target.id,
-                },
-            );
-            let h_data = batch.push(
-                None,
-                TIP403_REGISTRY_ADDRESS,
-                &ITIP403Registry::policyDataCall {
-                    policyId: target.id,
-                },
-            );
-            let h_compound = (target.policy_type == Some(PolicyType::COMPOUND as u8)).then(|| {
-                batch.push(
-                    None,
-                    TIP403_REGISTRY_ADDRESS,
-                    &ITIP403Registry::compoundPolicyDataCall {
-                        policyId: target.id,
-                    },
-                )
-            });
+            let id = target.id;
+            let h_exists = batch.push(None, REG, &policyExistsCall { policyId: id });
+            let h_data = batch.push(None, REG, &policyDataCall { policyId: id });
+            let h_compound = (target.policy_type == Some(PolicyType::COMPOUND as u8))
+                .then(|| batch.push(None, REG, &compoundPolicyDataCall { policyId: id }));
             policy_handles.push((target, h_exists, h_data, h_compound));
 
-            let valid_type = target
+            if !target
                 .policy_type
-                .is_some_and(|t| is_simple_type(t) || t == PolicyType::COMPOUND as u8);
-            if !valid_type {
+                .is_some_and(|t| is_simple_type(t) || t == PolicyType::COMPOUND as u8)
+            {
                 continue;
             }
             for &account in &target.accounts {
                 let auth_idx = auth_handles.len() + 2;
-                let h = push_auth(&mut batch, target.id, account);
+                let h = push_auth(&mut batch, id, account);
                 auth_handles.push((
-                    target.id,
+                    id,
                     account,
                     target.policy_type,
                     target.stored_set.get(&account).copied(),
@@ -198,62 +125,82 @@ impl Probe for PolicyProbe {
                     let sub_h = subs.map(|sub| {
                         batch.push(
                             None,
-                            TIP403_REGISTRY_ADDRESS,
-                            &ITIP403Registry::isAuthorizedCall {
+                            REG,
+                            &isAuthorizedCall {
                                 policyId: sub,
                                 user: account,
                             },
                         )
                     });
-                    delegation_handles.push((target.id, account, subs, auth_idx, sub_h));
+                    delegation_handles.push((id, account, subs, auth_idx, sub_h));
                 }
             }
         }
 
         let answers = batch.run(views)?;
-        let non_existent_exists = h_non_existent
-            .as_ref()
-            .and_then(|(h, _)| view_outcome(&answers, h));
-        let non_existent_auth = h_non_existent
-            .as_ref()
-            .and_then(|(_, h)| view_outcome(&answers, h));
+        let view_counter = view_outcome(&answers, &h_counter);
+        let builtin_exists = h_builtin_exists.map(|h| ret(&answers, &h));
+        let (non_existent_id, non_existent_exists, non_existent_auth) =
+            if let Some((h_ex, h_au)) = h_non_existent {
+                (
+                    at.counter,
+                    view_outcome(&answers, &h_ex),
+                    view_outcome(&answers, &h_au),
+                )
+            } else if let Some(id) = view_counter
+                .as_ref()
+                .and_then(Outcome::returns::<policyIdCounterCall>)
+            {
+                let mut fb = Batch::default();
+                let h_ex = fb.push(None, REG, &policyExistsCall { policyId: id });
+                let h_au = fb.push(
+                    None,
+                    REG,
+                    &isAuthorizedCall {
+                        policyId: id,
+                        user: PROBE_ACCOUNT,
+                    },
+                );
+                let fb_ans = fb.run(views)?;
+                (
+                    Some(id),
+                    view_outcome(&fb_ans, &h_ex),
+                    view_outcome(&fb_ans, &h_au),
+                )
+            } else {
+                (None, None, None)
+            };
 
         let policies = policy_handles
             .into_iter()
-            .map(|(target, h_exists, h_data, h_compound)| {
-                let exists = view_outcome(&answers, &h_exists);
-                let view_data = view_outcome(&answers, &h_data);
-                let view_compound = h_compound.as_ref().and_then(|h| view_outcome(&answers, h));
-                ProbedPolicy {
-                    id: target.id,
-                    stored_type: target.policy_type,
-                    stored_admin: target.admin,
-                    stored_compound: target.compound,
-                    exists,
-                    view_data,
-                    view_compound,
-                }
+            .map(|(target, h_exists, h_data, h_compound)| ProbedPolicy {
+                id: target.id,
+                stored_type: target.policy_type,
+                stored_admin: target.admin,
+                stored_compound: target.compound,
+                exists: view_outcome(&answers, &h_exists),
+                view_data: view_outcome(&answers, &h_data),
+                view_compound: h_compound.as_ref().and_then(|h| view_outcome(&answers, h)),
             })
             .collect();
 
-        let mut auths = vec![
-            AuthCheck {
-                policy_id: REJECT_ALL_POLICY_ID,
+        let mut auths = Vec::with_capacity(2 + auth_handles.len());
+        for ((policy_id, ty), h) in [
+            (REJECT_ALL_POLICY_ID, PolicyType::WHITELIST as u8),
+            (ALLOW_ALL_POLICY_ID, PolicyType::BLACKLIST as u8),
+        ]
+        .into_iter()
+        .zip(h_builtin_auth)
+        {
+            auths.push(AuthCheck {
+                policy_id,
                 account: PROBE_ACCOUNT,
-                policy_type: Some(PolicyType::WHITELIST as u8),
+                policy_type: Some(ty),
                 is_simple: true,
                 stored_in_set: None,
-                auth: builtin_auth[0],
-            },
-            AuthCheck {
-                policy_id: ALLOW_ALL_POLICY_ID,
-                account: PROBE_ACCOUNT,
-                policy_type: Some(PolicyType::BLACKLIST as u8),
-                is_simple: true,
-                stored_in_set: None,
-                auth: builtin_auth[1],
-            },
-        ];
+                auth: read_auth(&answers, &h),
+            });
+        }
         for (policy_id, account, policy_type, stored_in_set, h) in auth_handles {
             auths.push(AuthCheck {
                 policy_id,
@@ -267,100 +214,32 @@ impl Probe for PolicyProbe {
 
         let delegations = delegation_handles
             .into_iter()
-            .map(|(policy_id, account, subs, auth_idx, sub_h)| {
-                let actual = auths[auth_idx].auth;
-                let expected = sub_h.map(|sh| {
-                    answers
-                        .outcome(&sh)
-                        .and_then(|o| o.returns::<ITIP403Registry::isAuthorizedCall>())
-                });
-                DelegationCheck {
+            .map(
+                |(policy_id, account, subs, auth_idx, sub_h)| DelegationCheck {
                     policy_id,
                     account,
                     subs,
-                    actual,
-                    expected,
-                }
-            })
+                    actual: auths[auth_idx].auth,
+                    expected: sub_h.map(|sh| ret(&answers, &sh)),
+                },
+            )
             .collect();
 
         let mut mutation_rejections = Vec::new();
-        for id in [REJECT_ALL_POLICY_ID, ALLOW_ALL_POLICY_ID] {
-            push_rejection(
-                views,
-                &mut mutation_rejections,
-                format!("modifyPolicyWhitelist({id})"),
-                PROBE_ACCOUNT,
-                &ITIP403Registry::modifyPolicyWhitelistCall {
-                    policyId: id,
-                    account: PROBE_ACCOUNT,
-                    allowed: true,
-                },
-                ExpectedError::Unauthorized,
-            )?;
-            push_rejection(
-                views,
-                &mut mutation_rejections,
-                format!("modifyPolicyBlacklist({id})"),
-                PROBE_ACCOUNT,
-                &ITIP403Registry::modifyPolicyBlacklistCall {
-                    policyId: id,
-                    account: PROBE_ACCOUNT,
-                    restricted: true,
-                },
-                ExpectedError::Unauthorized,
-            )?;
-            push_rejection(
-                views,
-                &mut mutation_rejections,
-                format!("setPolicyAdmin({id})"),
-                PROBE_ACCOUNT,
-                &ITIP403Registry::setPolicyAdminCall {
-                    policyId: id,
-                    admin: PROBE_ACCOUNT,
-                },
-                ExpectedError::Unauthorized,
-            )?;
-        }
-
         let mut compound_rejections = Vec::new();
-        if let Some(non_existent) = non_existent_id {
-            for (label, s, r, m) in [
-                (
-                    "sender",
-                    non_existent,
-                    ALLOW_ALL_POLICY_ID,
-                    ALLOW_ALL_POLICY_ID,
-                ),
-                (
-                    "recipient",
-                    ALLOW_ALL_POLICY_ID,
-                    non_existent,
-                    ALLOW_ALL_POLICY_ID,
-                ),
-                (
-                    "mint",
-                    ALLOW_ALL_POLICY_ID,
-                    ALLOW_ALL_POLICY_ID,
-                    non_existent,
-                ),
-            ] {
-                push_rejection(
-                    views,
-                    &mut compound_rejections,
-                    format!("createCompoundPolicy(non-existent {label} {non_existent})"),
-                    PROBE_ACCOUNT,
-                    &ITIP403Registry::createCompoundPolicyCall {
-                        senderPolicyId: s,
-                        recipientPolicyId: r,
-                        mintRecipientPolicyId: m,
-                    },
-                    ExpectedError::PolicyNotFound,
-                )?;
-            }
+        for id in [REJECT_ALL_POLICY_ID, ALLOW_ALL_POLICY_ID] {
+            reject_immutable(views, &mut mutation_rejections, id)?;
         }
-
+        if let Some(id) = non_existent_id {
+            reject_compound_sub(
+                views,
+                &mut compound_rejections,
+                id,
+                ExpectedError::PolicyNotFound,
+            )?;
+        }
         for target in &at.policies {
+            let id = target.id;
             match (target.policy_type, target.admin) {
                 (Some(ty), Some(admin)) if is_simple_type(ty) => {
                     let non_admin = if admin == PROBE_ACCOUNT {
@@ -368,109 +247,54 @@ impl Probe for PolicyProbe {
                     } else {
                         PROBE_ACCOUNT
                     };
-                    push_rejection(
+                    mutation_rejections.push(simulate_rejection(
                         views,
-                        &mut mutation_rejections,
-                        format!("non-admin setPolicyAdmin({})", target.id),
+                        RejectionKind::SetAdmin,
+                        id,
                         non_admin,
-                        &ITIP403Registry::setPolicyAdminCall {
-                            policyId: target.id,
+                        &setPolicyAdminCall {
+                            policyId: id,
                             admin: non_admin,
                         },
                         ExpectedError::Unauthorized,
-                    )?;
-                    if ty == PolicyType::WHITELIST as u8 {
-                        push_rejection(
+                    )?);
+                    let wrong_type = if ty == PolicyType::WHITELIST as u8 {
+                        simulate_rejection(
                             views,
-                            &mut mutation_rejections,
-                            format!("wrong-type modifyPolicyBlacklist({})", target.id),
+                            RejectionKind::ModifyBlacklist,
+                            id,
                             admin,
-                            &ITIP403Registry::modifyPolicyBlacklistCall {
-                                policyId: target.id,
+                            &modifyPolicyBlacklistCall {
+                                policyId: id,
                                 account: PROBE_ACCOUNT,
                                 restricted: true,
                             },
                             ExpectedError::IncompatiblePolicyType,
-                        )?;
+                        )?
                     } else {
-                        push_rejection(
+                        simulate_rejection(
                             views,
-                            &mut mutation_rejections,
-                            format!("wrong-type modifyPolicyWhitelist({})", target.id),
+                            RejectionKind::ModifyWhitelist,
+                            id,
                             admin,
-                            &ITIP403Registry::modifyPolicyWhitelistCall {
-                                policyId: target.id,
+                            &modifyPolicyWhitelistCall {
+                                policyId: id,
                                 account: PROBE_ACCOUNT,
                                 allowed: true,
                             },
                             ExpectedError::IncompatiblePolicyType,
-                        )?;
-                    }
+                        )?
+                    };
+                    mutation_rejections.push(wrong_type);
                 }
                 (Some(ty), _) if ty == PolicyType::COMPOUND as u8 => {
-                    push_rejection(
+                    reject_immutable(views, &mut mutation_rejections, id)?;
+                    reject_compound_sub(
                         views,
-                        &mut mutation_rejections,
-                        format!("compound modifyPolicyWhitelist({})", target.id),
-                        PROBE_ACCOUNT,
-                        &ITIP403Registry::modifyPolicyWhitelistCall {
-                            policyId: target.id,
-                            account: PROBE_ACCOUNT,
-                            allowed: true,
-                        },
-                        ExpectedError::Unauthorized,
+                        &mut compound_rejections,
+                        id,
+                        ExpectedError::PolicyNotSimple,
                     )?;
-                    push_rejection(
-                        views,
-                        &mut mutation_rejections,
-                        format!("compound modifyPolicyBlacklist({})", target.id),
-                        PROBE_ACCOUNT,
-                        &ITIP403Registry::modifyPolicyBlacklistCall {
-                            policyId: target.id,
-                            account: PROBE_ACCOUNT,
-                            restricted: true,
-                        },
-                        ExpectedError::Unauthorized,
-                    )?;
-                    push_rejection(
-                        views,
-                        &mut mutation_rejections,
-                        format!("compound setPolicyAdmin({})", target.id),
-                        PROBE_ACCOUNT,
-                        &ITIP403Registry::setPolicyAdminCall {
-                            policyId: target.id,
-                            admin: PROBE_ACCOUNT,
-                        },
-                        ExpectedError::Unauthorized,
-                    )?;
-                    for (label, s, r, m) in [
-                        (
-                            "sender",
-                            target.id,
-                            ALLOW_ALL_POLICY_ID,
-                            ALLOW_ALL_POLICY_ID,
-                        ),
-                        (
-                            "recipient",
-                            ALLOW_ALL_POLICY_ID,
-                            target.id,
-                            ALLOW_ALL_POLICY_ID,
-                        ),
-                        ("mint", ALLOW_ALL_POLICY_ID, ALLOW_ALL_POLICY_ID, target.id),
-                    ] {
-                        push_rejection(
-                            views,
-                            &mut compound_rejections,
-                            format!("createCompoundPolicy(compound {label} {})", target.id),
-                            PROBE_ACCOUNT,
-                            &ITIP403Registry::createCompoundPolicyCall {
-                                senderPolicyId: s,
-                                recipientPolicyId: r,
-                                mintRecipientPolicyId: m,
-                            },
-                            ExpectedError::PolicyNotSimple,
-                        )?;
-                    }
                 }
                 _ => {}
             }
@@ -481,7 +305,6 @@ impl Probe for PolicyProbe {
             view_counter,
             non_existent_id,
             builtin_exists,
-            builtin_auth,
             non_existent_exists,
             non_existent_auth,
             policies,
@@ -493,89 +316,68 @@ impl Probe for PolicyProbe {
     }
 }
 
-/// Authorization view answers for one `(policy, account)` pair.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AuthTuple {
-    /// Result of `isAuthorized`.
-    pub transfer: Option<bool>,
-    /// Result of `isAuthorizedSender` (T2+).
-    pub sender: Option<bool>,
-    /// Result of `isAuthorizedRecipient` (T2+).
-    pub recipient: Option<bool>,
-    /// Result of `isAuthorizedMintRecipient` (T2+).
-    pub mint: Option<bool>,
+struct AuthTuple {
+    transfer: Option<bool>,
+    sender: Option<bool>,
+    recipient: Option<bool>,
+    mint: Option<bool>,
 }
 
-/// View results for one sampled user policy against its stored record.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProbedPolicy {
-    /// The policy ID.
-    pub id: u64,
-    /// Stored policy type byte.
-    pub stored_type: Option<u8>,
-    /// Stored admin address.
-    pub stored_admin: Option<Address>,
-    /// Stored compound sub-policy IDs.
-    pub stored_compound: Option<[u64; 3]>,
-    /// Raw outcome of `policyExists(id)`, `None` when unanswered or zone-blocked.
-    pub exists: Option<Outcome>,
-    /// Raw outcome of `policyData(id)`, `None` when unanswered or zone-blocked.
-    pub view_data: Option<Outcome>,
-    /// Raw outcome of `compoundPolicyData(id)`, `None` when unanswered or zone-blocked.
-    pub view_compound: Option<Outcome>,
+struct ProbedPolicy {
+    id: u64,
+    stored_type: Option<u8>,
+    stored_admin: Option<Address>,
+    stored_compound: Option<[u64; 3]>,
+    exists: Option<Outcome>,
+    view_data: Option<Outcome>,
+    view_compound: Option<Outcome>,
 }
 
-/// One `(policy, account)` authorization check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AuthCheck {
-    /// The policy ID.
-    pub policy_id: u64,
-    /// The queried account.
-    pub account: Address,
-    /// Stored policy type byte.
-    pub policy_type: Option<u8>,
-    /// Whether this policy is a simple policy (or built-in 0/1).
-    pub is_simple: bool,
-    /// Stored `policy_set[policy_id][account]`, if known for a simple user policy.
-    pub stored_in_set: Option<bool>,
-    /// View answers for all four authorization functions.
-    pub auth: AuthTuple,
+struct AuthCheck {
+    policy_id: u64,
+    account: Address,
+    policy_type: Option<u8>,
+    is_simple: bool,
+    stored_in_set: Option<bool>,
+    auth: AuthTuple,
 }
 
-/// Compound policy delegation check comparing directional auth against each sub-policy's
-/// `isAuthorized`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DelegationCheck {
-    /// The compound policy ID.
-    pub policy_id: u64,
-    /// The queried account.
-    pub account: Address,
-    /// Sub-policy IDs `[sender, recipient, mint_recipient]`.
-    pub subs: [u64; 3],
-    /// Directional authorization reported for the compound policy.
-    pub actual: AuthTuple,
-    /// `isAuthorized` reported for each sub-policy `[sender, recipient, mint_recipient]`.
-    pub expected: [Option<bool>; 3],
+struct DelegationCheck {
+    policy_id: u64,
+    account: Address,
+    subs: [u64; 3],
+    actual: AuthTuple,
+    expected: [Option<bool>; 3],
 }
 
-/// Expected typed revert for a rejection probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExpectedError {
+enum ExpectedError {
     Unauthorized,
     IncompatiblePolicyType,
     PolicyNotSimple,
     PolicyNotFound,
 }
 
-/// Outcome of a single throwaway mutation simulation expected to revert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RejectionKind {
+    ModifyWhitelist,
+    ModifyBlacklist,
+    SetAdmin,
+    CompoundSender,
+    CompoundRecipient,
+    CompoundMint,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RejectionProbe {
-    /// Human-readable description of the probed call.
-    pub label: String,
-    /// The typed error the call must revert with.
-    pub expected: ExpectedError,
-    /// Simulation outcome, `None` when unanswered or rejected by a zone proxy.
-    pub outcome: Option<Outcome>,
+struct RejectionProbe {
+    kind: RejectionKind,
+    id: u64,
+    expected: ExpectedError,
+    outcome: Option<Outcome>,
 }
 
 /// Checks over TIP-403 registry view calls and throwaway mutation probes.
@@ -591,11 +393,11 @@ pub const CHECKS: &[Check<PolicyProbe>] = &[
                     "policyExists(0)={ex0}, policyExists(1)={ex1}"
                 )));
             }
-            let (a0, a1) = (p.builtin_auth[0].transfer?, p.builtin_auth[1].transfer?);
-            ensure!(
-                !a0 && a1,
-                "isAuthorized(0)={a0}, isAuthorized(1)={a1}"
-            )
+            let [b0, b1, ..] = p.auths.as_slice() else {
+                return None;
+            };
+            let (a0, a1) = (b0.auth.transfer?, b1.auth.transfer?);
+            ensure!(!a0 && a1, "isAuthorized(0)={a0}, isAuthorized(1)={a1}")
         },
     },
     check! {
@@ -612,7 +414,7 @@ pub const CHECKS: &[Check<PolicyProbe>] = &[
             let mut armed = false;
             if let (Some(stored), Some(outcome)) = (p.stored_counter, p.view_counter.as_ref()) {
                 armed = true;
-                if outcome.returns::<ITIP403Registry::policyIdCounterCall>() != Some(stored) {
+                if outcome.returns::<policyIdCounterCall>() != Some(stored) {
                     return Some(Verdict::Broken(format!(
                         "policyIdCounter() ended with {outcome:?}, stored counter is {stored}"
                     )));
@@ -620,7 +422,7 @@ pub const CHECKS: &[Check<PolicyProbe>] = &[
             }
             if let Some(outcome) = p.non_existent_exists.as_ref() {
                 armed = true;
-                if outcome.returns::<ITIP403Registry::policyExistsCall>() != Some(false) {
+                if outcome.returns::<policyExistsCall>() != Some(false) {
                     return Some(Verdict::Broken(format!(
                         "policyExists({:?}) ended with {outcome:?}, expected false",
                         p.non_existent_id
@@ -630,7 +432,7 @@ pub const CHECKS: &[Check<PolicyProbe>] = &[
             for pol in &p.policies {
                 if let Some(outcome) = pol.exists.as_ref() {
                     armed = true;
-                    if outcome.returns::<ITIP403Registry::policyExistsCall>() != Some(true) {
+                    if outcome.returns::<policyExistsCall>() != Some(true) {
                         return Some(Verdict::Broken(format!(
                             "created policy {} policyExists ended with {outcome:?}, expected true",
                             pol.id
@@ -642,24 +444,22 @@ pub const CHECKS: &[Check<PolicyProbe>] = &[
                     && (is_simple_type(stored_type) || stored_type == PolicyType::COMPOUND as u8)
                 {
                     armed = true;
-                    let Some(data) = outcome.returns::<ITIP403Registry::policyDataCall>() else {
+                    let Some(data) = outcome.returns::<policyDataCall>() else {
                         return Some(Verdict::Broken(format!(
                             "policy {} policyData failed: {outcome:?}",
                             pol.id
                         )));
                     };
-                    let view_type = data.policyType as u8;
-                    let view_admin = data.admin;
-                    if (view_type, view_admin) != (stored_type, stored_admin) {
+                    if (data.policyType as u8, data.admin) != (stored_type, stored_admin) {
                         return Some(Verdict::Broken(format!(
-                            "policy {} policyData=({view_type}, {view_admin}) != stored ({stored_type}, {stored_admin})",
-                            pol.id
+                            "policy {} policyData=({}, {}) != stored ({stored_type}, {stored_admin})",
+                            pol.id, data.policyType as u8, data.admin
                         )));
                     }
-                    if stored_type == PolicyType::COMPOUND as u8 && !view_admin.is_zero() {
+                    if stored_type == PolicyType::COMPOUND as u8 && !data.admin.is_zero() {
                         return Some(Verdict::Broken(format!(
-                            "compound policy {} has non-zero view admin {view_admin}",
-                            pol.id
+                            "compound policy {} has non-zero view admin {}",
+                            pol.id, data.admin
                         )));
                     }
                 }
@@ -667,8 +467,7 @@ pub const CHECKS: &[Check<PolicyProbe>] = &[
                     (pol.stored_compound, pol.view_compound.as_ref())
                 {
                     armed = true;
-                    let Some(data) = outcome.returns::<ITIP403Registry::compoundPolicyDataCall>()
-                    else {
+                    let Some(data) = outcome.returns::<compoundPolicyDataCall>() else {
                         return Some(Verdict::Broken(format!(
                             "compound policy {} compoundPolicyData failed: {outcome:?}",
                             pol.id
@@ -698,7 +497,7 @@ pub const CHECKS: &[Check<PolicyProbe>] = &[
         judge: |p: &PolicyProbe| {
             let outcome = p.non_existent_auth.as_ref()?;
             ensure!(
-                outcome.returns::<ITIP403Registry::isAuthorizedCall>() == Some(false),
+                outcome.returns::<isAuthorizedCall>() == Some(false),
                 "isAuthorized({:?}) ended with {outcome:?}",
                 p.non_existent_id
             )
@@ -713,10 +512,7 @@ pub const CHECKS: &[Check<PolicyProbe>] = &[
         judge: |p: &PolicyProbe| {
             let outcome = p.non_existent_auth.as_ref()?;
             ensure!(
-                matches!(
-                    outcome.revert::<ITIP403Registry::ITIP403RegistryErrors>(),
-                    Some(PolicyNotFound(_))
-                ),
+                matches!(outcome.revert::<ITIP403RegistryErrors>(), Some(PolicyNotFound(_))),
                 "isAuthorized({:?}) ended with {outcome:?}",
                 p.non_existent_id
             )
@@ -729,18 +525,12 @@ pub const CHECKS: &[Check<PolicyProbe>] = &[
         over: |p: &PolicyProbe| p.auths.iter().filter(|a| a.stored_in_set.is_some()),
         judge: |_, a| {
             let in_set = a.stored_in_set?;
-            let actual = a.auth.transfer?;
             let expected = match a.policy_type? {
                 t if t == PolicyType::WHITELIST as u8 => in_set,
                 t if t == PolicyType::BLACKLIST as u8 => !in_set,
                 _ => return None,
             };
-            ensure_eq!(
-                actual,
-                expected,
-                "in_set={in_set} for policy type {:?}",
-                a.policy_type
-            )
+            ensure_eq!(a.auth.transfer?, expected, "in_set={in_set} for policy type {:?}", a.policy_type)
         },
     },
     check! {
@@ -752,10 +542,7 @@ pub const CHECKS: &[Check<PolicyProbe>] = &[
         over: |p: &PolicyProbe| p.auths.iter().filter(|a| a.is_simple),
         judge: |_, a| {
             let (t, s, r, m) = (a.auth.transfer?, a.auth.sender?, a.auth.recipient?, a.auth.mint?);
-            ensure!(
-                t == s && s == r && r == m,
-                "transfer={t}, sender={s}, recipient={r}, mint={m}"
-            )
+            ensure!(t == s && s == r && r == m, "transfer={t}, sender={s}, recipient={r}, mint={m}")
         },
     },
     check! {
@@ -780,12 +567,7 @@ pub const CHECKS: &[Check<PolicyProbe>] = &[
         judge: |_, d| {
             let actual = [d.actual.sender?, d.actual.recipient?, d.actual.mint?];
             let expected = [d.expected[0]?, d.expected[1]?, d.expected[2]?];
-            ensure_eq!(
-                actual,
-                expected,
-                "compound subs {:?} disagreed on directional auth",
-                d.subs
-            )
+            ensure_eq!(actual, expected, "compound subs {:?} disagreed on directional auth", d.subs)
         },
     },
     check! {
@@ -832,7 +614,15 @@ impl fmt::Display for DelegationCheck {
 
 impl fmt::Display for RejectionProbe {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.label)
+        let op = match self.kind {
+            RejectionKind::ModifyWhitelist => "modifyPolicyWhitelist",
+            RejectionKind::ModifyBlacklist => "modifyPolicyBlacklist",
+            RejectionKind::SetAdmin => "setPolicyAdmin",
+            RejectionKind::CompoundSender => "createCompoundPolicy(sender)",
+            RejectionKind::CompoundRecipient => "createCompoundPolicy(recipient)",
+            RejectionKind::CompoundMint => "createCompoundPolicy(mint)",
+        };
+        write!(f, "{op}({})", self.id)
     }
 }
 
@@ -840,110 +630,155 @@ impl Checked<TempoHardfork> for PolicyProbe {
     const CHECKS: &'static [Check<Self>] = CHECKS;
 }
 
-/// Handles for the four authorization view calls on one `(policy_id, user)`.
 struct AuthHandles {
-    transfer: Handle<ITIP403Registry::isAuthorizedCall>,
-    sender: Handle<ITIP403Registry::isAuthorizedSenderCall>,
-    recipient: Handle<ITIP403Registry::isAuthorizedRecipientCall>,
-    mint: Handle<ITIP403Registry::isAuthorizedMintRecipientCall>,
+    transfer: Handle<isAuthorizedCall>,
+    sender: Handle<isAuthorizedSenderCall>,
+    recipient: Handle<isAuthorizedRecipientCall>,
+    mint: Handle<isAuthorizedMintRecipientCall>,
 }
 
-fn push_auth(batch: &mut Batch, policy_id: u64, user: Address) -> AuthHandles {
+fn push_auth(batch: &mut Batch, id: u64, user: Address) -> AuthHandles {
     AuthHandles {
-        transfer: batch.push(
-            None,
-            TIP403_REGISTRY_ADDRESS,
-            &ITIP403Registry::isAuthorizedCall {
-                policyId: policy_id,
-                user,
-            },
-        ),
-        sender: batch.push(
-            None,
-            TIP403_REGISTRY_ADDRESS,
-            &ITIP403Registry::isAuthorizedSenderCall {
-                policyId: policy_id,
-                user,
-            },
-        ),
-        recipient: batch.push(
-            None,
-            TIP403_REGISTRY_ADDRESS,
-            &ITIP403Registry::isAuthorizedRecipientCall {
-                policyId: policy_id,
-                user,
-            },
-        ),
+        transfer: batch.push(None, REG, &isAuthorizedCall { policyId: id, user }),
+        sender: batch.push(None, REG, &isAuthorizedSenderCall { policyId: id, user }),
+        recipient: batch.push(None, REG, &isAuthorizedRecipientCall { policyId: id, user }),
         mint: batch.push(
             None,
-            TIP403_REGISTRY_ADDRESS,
-            &ITIP403Registry::isAuthorizedMintRecipientCall {
-                policyId: policy_id,
-                user,
-            },
+            REG,
+            &isAuthorizedMintRecipientCall { policyId: id, user },
         ),
     }
 }
 
+fn ret<C: SolCall>(answers: &Answers, handle: &Handle<C>) -> Option<C::Return> {
+    answers.outcome(handle).and_then(Outcome::returns::<C>)
+}
+
 fn read_auth(answers: &Answers, h: &AuthHandles) -> AuthTuple {
     AuthTuple {
-        transfer: answers
-            .outcome(&h.transfer)
-            .and_then(|o| o.returns::<ITIP403Registry::isAuthorizedCall>()),
-        sender: answers
-            .outcome(&h.sender)
-            .and_then(|o| o.returns::<ITIP403Registry::isAuthorizedSenderCall>()),
-        recipient: answers
-            .outcome(&h.recipient)
-            .and_then(|o| o.returns::<ITIP403Registry::isAuthorizedRecipientCall>()),
-        mint: answers
-            .outcome(&h.mint)
-            .and_then(|o| o.returns::<ITIP403Registry::isAuthorizedMintRecipientCall>()),
+        transfer: ret(answers, &h.transfer),
+        sender: ret(answers, &h.sender),
+        recipient: ret(answers, &h.recipient),
+        mint: ret(answers, &h.mint),
     }
 }
 
 fn view_outcome<C: SolCall>(answers: &Answers, handle: &Handle<C>) -> Option<Outcome> {
     answers
         .outcome(handle)
-        .filter(|o| !is_only_precompiles(o))
+        .filter(|o| !matches!(o, Outcome::Revert(d) if d.starts_with(&OnlyPrecompiles::SELECTOR)))
         .cloned()
+}
+
+fn reject_immutable<V: Simulate>(
+    views: &mut V,
+    out: &mut Vec<RejectionProbe>,
+    id: u64,
+) -> Result<(), ObserveError<V::Error>> {
+    out.push(simulate_rejection(
+        views,
+        RejectionKind::ModifyWhitelist,
+        id,
+        PROBE_ACCOUNT,
+        &modifyPolicyWhitelistCall {
+            policyId: id,
+            account: PROBE_ACCOUNT,
+            allowed: true,
+        },
+        ExpectedError::Unauthorized,
+    )?);
+    out.push(simulate_rejection(
+        views,
+        RejectionKind::ModifyBlacklist,
+        id,
+        PROBE_ACCOUNT,
+        &modifyPolicyBlacklistCall {
+            policyId: id,
+            account: PROBE_ACCOUNT,
+            restricted: true,
+        },
+        ExpectedError::Unauthorized,
+    )?);
+    out.push(simulate_rejection(
+        views,
+        RejectionKind::SetAdmin,
+        id,
+        PROBE_ACCOUNT,
+        &setPolicyAdminCall {
+            policyId: id,
+            admin: PROBE_ACCOUNT,
+        },
+        ExpectedError::Unauthorized,
+    )?);
+    Ok(())
+}
+
+fn reject_compound_sub<V: Simulate>(
+    views: &mut V,
+    out: &mut Vec<RejectionProbe>,
+    bad_id: u64,
+    expected: ExpectedError,
+) -> Result<(), ObserveError<V::Error>> {
+    for (kind, s, r, m) in [
+        (
+            RejectionKind::CompoundSender,
+            bad_id,
+            ALLOW_ALL_POLICY_ID,
+            ALLOW_ALL_POLICY_ID,
+        ),
+        (
+            RejectionKind::CompoundRecipient,
+            ALLOW_ALL_POLICY_ID,
+            bad_id,
+            ALLOW_ALL_POLICY_ID,
+        ),
+        (
+            RejectionKind::CompoundMint,
+            ALLOW_ALL_POLICY_ID,
+            ALLOW_ALL_POLICY_ID,
+            bad_id,
+        ),
+    ] {
+        out.push(simulate_rejection(
+            views,
+            kind,
+            bad_id,
+            PROBE_ACCOUNT,
+            &createCompoundPolicyCall {
+                senderPolicyId: s,
+                recipientPolicyId: r,
+                mintRecipientPolicyId: m,
+            },
+            expected,
+        )?);
+    }
+    Ok(())
 }
 
 /// Runs one isolated mutation simulation on its own throwaway overlay, dropping zone
 /// `OnlyPrecompiles` reverts as unanswered.
-fn push_rejection<V: Simulate, C: SolCall>(
+fn simulate_rejection<V: Simulate, C: SolCall>(
     views: &mut V,
-    out: &mut Vec<RejectionProbe>,
-    label: String,
+    kind: RejectionKind,
+    id: u64,
     caller: Address,
     call: &C,
     expected: ExpectedError,
-) -> Result<(), ObserveError<V::Error>> {
+) -> Result<RejectionProbe, ObserveError<V::Error>> {
     let mut batch = Batch::default();
-    let handle = batch.push(Some(caller), TIP403_REGISTRY_ADDRESS, call);
-    let outcome = batch
-        .simulate(views)?
-        .outcome(&handle)
-        .filter(|o| !is_only_precompiles(o))
-        .cloned();
-    out.push(RejectionProbe {
-        label,
+    let handle = batch.push(Some(caller), REG, call);
+    let outcome = view_outcome(&batch.simulate(views)?, &handle);
+    Ok(RejectionProbe {
+        kind,
+        id,
         expected,
         outcome,
-    });
-    Ok(())
-}
-
-fn is_only_precompiles(outcome: &Outcome) -> bool {
-    matches!(
-        outcome,
-        Outcome::Revert(data) if data.starts_with(&OnlyPrecompiles::SELECTOR)
-    )
+    })
 }
 
 fn judge_rejection(r: &RejectionProbe) -> Option<Verdict> {
     let outcome = r.outcome.as_ref()?;
-    let err = outcome.revert::<ITIP403Registry::ITIP403RegistryErrors>();
+    let err = outcome.revert::<ITIP403RegistryErrors>();
     let matched = match r.expected {
         ExpectedError::Unauthorized => matches!(err, Some(Unauthorized(_))),
         ExpectedError::IncompatiblePolicyType => matches!(err, Some(IncompatiblePolicyType(_))),
@@ -956,26 +791,10 @@ fn judge_rejection(r: &RejectionProbe) -> Option<Verdict> {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::Bytes;
+    use tempo_contracts::precompiles::ITIP403Registry::policyDataReturn;
 
     use super::*;
     use crate::Report;
-
-    fn empty_probe() -> PolicyProbe {
-        PolicyProbe {
-            stored_counter: None,
-            view_counter: None,
-            non_existent_id: None,
-            builtin_exists: [None, None],
-            builtin_auth: [AuthTuple::default(); 2],
-            non_existent_exists: None,
-            non_existent_auth: None,
-            policies: Vec::new(),
-            auths: Vec::new(),
-            delegations: Vec::new(),
-            mutation_rejections: Vec::new(),
-            compound_rejections: Vec::new(),
-        }
-    }
 
     fn judged(id: &str, probe: &PolicyProbe) -> (u64, u64) {
         let mut report = Report::default();
@@ -985,67 +804,62 @@ mod tests {
     }
 
     #[test]
-    fn policy_views_catches_counter_mismatch_and_view_reverts() {
+    fn policy_views_and_rejections_catch_mismatches_reverts_and_void_success() {
         let counter_mismatch = PolicyProbe {
             stored_counter: Some(3),
             view_counter: Some(Outcome::Return(
-                ITIP403Registry::policyIdCounterCall::abi_encode_returns(&4).into(),
+                policyIdCounterCall::abi_encode_returns(&4).into(),
             )),
-            ..empty_probe()
+            ..Default::default()
         };
         assert_eq!(judged(POLICY_VIEWS, &counter_mismatch), (1, 1));
 
-        let reverted_policy_data = PolicyProbe {
+        let exists_true = Some(Outcome::Return(
+            policyExistsCall::abi_encode_returns(&true).into(),
+        ));
+        let reverted_data = PolicyProbe {
             policies: vec![ProbedPolicy {
                 id: 2,
                 stored_type: Some(PolicyType::WHITELIST as u8),
                 stored_admin: Some(PROBE_ACCOUNT),
                 stored_compound: None,
-                exists: Some(Outcome::Return(
-                    ITIP403Registry::policyExistsCall::abi_encode_returns(&true).into(),
-                )),
+                exists: exists_true.clone(),
                 view_data: Some(Outcome::Revert(Bytes::new())),
                 view_compound: None,
             }],
-            ..empty_probe()
+            ..Default::default()
         };
-        assert_eq!(judged(POLICY_VIEWS, &reverted_policy_data), (1, 1));
+        assert_eq!(judged(POLICY_VIEWS, &reverted_data), (1, 1));
 
-        let reverted_compound_data = PolicyProbe {
+        let reverted_compound = PolicyProbe {
             policies: vec![ProbedPolicy {
                 id: 3,
                 stored_type: Some(PolicyType::COMPOUND as u8),
                 stored_admin: Some(Address::ZERO),
                 stored_compound: Some([0, 1, 2]),
-                exists: Some(Outcome::Return(
-                    ITIP403Registry::policyExistsCall::abi_encode_returns(&true).into(),
-                )),
+                exists: exists_true,
                 view_data: Some(Outcome::Return(
-                    ITIP403Registry::policyDataCall::abi_encode_returns(
-                        &ITIP403Registry::policyDataReturn {
-                            policyType: PolicyType::COMPOUND,
-                            admin: Address::ZERO,
-                        },
-                    )
+                    policyDataCall::abi_encode_returns(&policyDataReturn {
+                        policyType: PolicyType::COMPOUND,
+                        admin: Address::ZERO,
+                    })
                     .into(),
                 )),
                 view_compound: Some(Outcome::Revert(Bytes::new())),
             }],
-            ..empty_probe()
+            ..Default::default()
         };
-        assert_eq!(judged(POLICY_VIEWS, &reverted_compound_data), (1, 1));
-    }
+        assert_eq!(judged(POLICY_VIEWS, &reverted_compound), (1, 1));
 
-    #[test]
-    fn reject_mutation_fires_on_empty_success_return() {
-        let probe = PolicyProbe {
+        let void_success = PolicyProbe {
             mutation_rejections: vec![RejectionProbe {
-                label: "non-admin setPolicyAdmin(2)".into(),
+                kind: RejectionKind::SetAdmin,
+                id: 2,
                 expected: ExpectedError::Unauthorized,
                 outcome: Some(Outcome::Return(Bytes::new())),
             }],
-            ..empty_probe()
+            ..Default::default()
         };
-        assert_eq!(judged(REJECT_MUTATION, &probe), (1, 1));
+        assert_eq!(judged(REJECT_MUTATION, &void_success), (1, 1));
     }
 }

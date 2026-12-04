@@ -6,9 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, Log};
 use alloy_sol_types::SolEventInterface;
+use invariants_core::Frame;
 use tempo_contracts::precompiles::RECEIVE_POLICY_GUARD_ADDRESS;
-use tempo_precompiles::tip403_registry::{
-    ALLOW_ALL_POLICY_ID, REJECT_ALL_POLICY_ID, TIP403Registry,
+use tempo_precompiles::{
+    storage::{Slot, Storable},
+    tip403_registry::{ALLOW_ALL_POLICY_ID, REJECT_ALL_POLICY_ID, TIP403Registry},
 };
 
 pub use tempo_contracts::precompiles::{
@@ -17,7 +19,7 @@ pub use tempo_contracts::precompiles::{
 };
 
 use crate::{
-    model::{self, Reader, Scope},
+    model::{Reader, Scope},
     storage::{Change, Changed, Diff},
 };
 
@@ -26,16 +28,12 @@ mod checks;
 pub mod probe;
 pub mod rewards;
 
-pub use calls::{Called, RegistryCall};
 pub use checks::{ADMIN_EVENTS, CALL, CHECKS, COMPOUND_REFS, COUNTER, IMMUTABLE, SET_EVENTS};
 
 /// Counter of TIP-403 registry view or probe reads that failed unexpectedly.
 pub const VIEW: &str = "TEMPO-TIP403-VIEW";
 
-/// Maximum number of policies probed per step or standalone state check.
 const MAX_PROBED_POLICIES: usize = 16;
-
-/// Maximum number of accounts checked per policy in a probe.
 const MAX_PROBED_ACCOUNTS: usize = 16;
 
 /// Checks TIP-403 registry storage diffs, events, committed calls, view/rejection probes, and
@@ -43,55 +41,68 @@ const MAX_PROBED_ACCOUNTS: usize = 16;
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     if let Some(diff) = scope.diff {
         rewards::check(reader, diff);
-        if !(scope.selected)(&TIP403_REGISTRY_ADDRESS) || !policy_touched(diff) {
-            return;
+        if let Some(flows) = Flows::read(reader, diff) {
+            let at = probe_at_step(reader, &flows, scope.holders);
+            reader.run(CHECKS, &flows);
+            reader.probe::<probe::PolicyProbe>(&at, TIP403_REGISTRY_ADDRESS, VIEW);
         }
-        let flows = Flows::read(reader, diff);
-        let at = probe_at_step(reader, &flows, scope.holders);
-        reader.run(CHECKS, &flows);
-        reader.probe::<probe::PolicyProbe>(&at, TIP403_REGISTRY_ADDRESS, VIEW);
         return;
     }
 
     if !(scope.selected)(&TIP403_REGISTRY_ADDRESS) {
         return;
     }
-    let at = probe_at_state(reader, scope.holders);
+    let counter = reader
+        .read(&TIP403Registry::new().policy_id_counter)
+        .map(|c| c.max(2));
+    let ids = counter
+        .map(|c| c.saturating_sub(8).max(2)..c)
+        .into_iter()
+        .flatten();
+    let at = build_probe_at(reader, counter, ids, &[], scope.holders);
     reader.probe::<probe::PolicyProbe>(&at, TIP403_REGISTRY_ADDRESS, VIEW);
 }
 
 /// What a step changed in the TIP-403 registry's policy state, events, and committed calls.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Flows {
-    /// Whether the step ran a transaction (system steps drop logs).
-    pub is_tx: bool,
-    /// Raw stored `policy_id_counter` before and after the step, `None` when absent from state.
-    pub counter: Option<Change<u64>>,
-    /// Policy IDs announced by `PolicyCreated` or `CompoundPolicyCreated` in log order.
-    pub created_ids: Vec<u64>,
-    /// Every policy ID whose `policy_records` or `policy_set` changed in the step.
-    pub records: Vec<RecordFlow>,
-    /// Membership set changes and `WhitelistUpdated`/`BlacklistUpdated` events per policy.
-    pub sets: Vec<SetFlow>,
-    /// Admin changes and `PolicyAdminUpdated` events per policy.
-    pub admins: Vec<AdminFlow>,
-    /// Committed policy-mutating calls into the registry, empty when calls were not traced.
-    pub calls: Vec<calls::RegistryCall>,
+    is_tx: bool,
+    counter: Option<Change<u64>>,
+    created_ids: Vec<u64>,
+    records: Vec<RecordFlow>,
+    sets: Vec<SetFlow>,
+    admins: Vec<AdminFlow>,
+    calls: Vec<calls::RegistryCall>,
 }
 
 impl Flows {
-    /// Reads the registry's policy diff, events, and committed calls for `diff`.
-    fn read<R: Reader>(reader: &mut R, diff: &Diff) -> Self {
+    /// Reads the registry's policy diff, events, and committed calls, returning `None` when the
+    /// step did not touch policy-registry state, policy events, or committed policy calls.
+    fn read<R: Reader>(reader: &mut R, diff: &Diff) -> Option<Self> {
+        let has_writes = diff.contracts().any(|c| c == TIP403_REGISTRY_ADDRESS);
+        let has_logs = diff.logs_from(TIP403_REGISTRY_ADDRESS).next().is_some();
+        let has_calls = diff
+            .calls_to(TIP403_REGISTRY_ADDRESS)
+            .any(|f| f.committed && calls::is_policy_call(f));
+        if !has_writes && !has_logs && !has_calls {
+            return None;
+        }
+
         let registry = TIP403Registry::new();
-        let counter = model::around(reader, diff, &registry.policy_id_counter);
-        let events = policy_events(diff.logs_from(TIP403_REGISTRY_ADDRESS));
+        let counter_changed = registry.policy_id_counter.changed(diff).is_some();
+        let record_ids: Vec<u64> = registry
+            .policy_records
+            .changed(diff)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let set_changes: BTreeMap<u64, _> = registry.policy_set.changed(diff).into_iter().collect();
 
         let mut created_ids = Vec::new();
         let mut set_events: BTreeMap<u64, SetEventSummary> = BTreeMap::new();
         let mut admin_events: BTreeMap<u64, Address> = BTreeMap::new();
         let mut compound_events: BTreeMap<u64, [u64; 3]> = BTreeMap::new();
-
-        for event in &events {
+        for event in policy_events(diff.logs_from(TIP403_REGISTRY_ADDRESS)) {
             match event {
                 ITIP403RegistryEvents::PolicyCreated(e) => created_ids.push(e.policyId),
                 ITIP403RegistryEvents::CompoundPolicyCreated(e) => {
@@ -122,20 +133,31 @@ impl Flows {
             }
         }
 
-        let record_changes: BTreeMap<u64, _> =
-            registry.policy_records.changed(diff).into_iter().collect();
-        let set_changes: BTreeMap<u64, _> = registry.policy_set.changed(diff).into_iter().collect();
+        let calls = if has_calls {
+            calls::read(reader, diff)
+        } else {
+            Vec::new()
+        };
+        if !counter_changed
+            && record_ids.is_empty()
+            && set_changes.is_empty()
+            && created_ids.is_empty()
+            && set_events.is_empty()
+            && admin_events.is_empty()
+            && calls.is_empty()
+        {
+            return None;
+        }
 
-        let mut written_ids: BTreeSet<u64> = record_changes.keys().copied().collect();
-        written_ids.extend(set_changes.keys().copied());
-
+        let written_ids: BTreeSet<u64> = record_ids
+            .into_iter()
+            .chain(set_changes.keys().copied())
+            .collect();
         let mut records = Vec::with_capacity(written_ids.len());
         for id in written_ids {
             let handler = &registry.policy_records[id];
-            let type_change = handler.base.policy_type.changed(diff);
-            let admin_change = handler.base.admin.changed(diff);
-            let type_around = model::around(reader, diff, &handler.base.policy_type);
-            let admin_around = model::around(reader, diff, &handler.base.admin);
+            let policy_type = around(reader, diff, &handler.base.policy_type);
+            let admin = around(reader, diff, &handler.base.admin);
             let compound_changed = handler.compound.sender_policy_id.changed(diff).is_some()
                 || handler.compound.recipient_policy_id.changed(diff).is_some()
                 || handler
@@ -144,16 +166,17 @@ impl Flows {
                     .changed(diff)
                     .is_some();
 
-            let after_type = type_around.map(|c| c.after);
-            let (compound_after, sub_types) = if after_type == Some(PolicyType::COMPOUND as u8) {
+            let (compound_after, sub_types) = if policy_type
+                .is_some_and(|c| c.after == PolicyType::COMPOUND as u8)
+            {
                 let subs = read_compound_subs(reader, diff, id);
-                let types = match subs {
-                    Some(ids) => ids.map(|sub| {
+                let types = subs.map_or([None; 3], |ids| {
+                    ids.map(|sub| {
                         (sub >= 2)
-                            .then(|| reader.read(&registry.policy_records[sub].base.policy_type))?
-                    }),
-                    None => [None; 3],
-                };
+                            .then(|| reader.read(&registry.policy_records[sub].base.policy_type))
+                            .flatten()
+                    })
+                });
                 (subs, types)
             } else {
                 (None, [None; 3])
@@ -162,11 +185,8 @@ impl Flows {
             records.push(RecordFlow {
                 id,
                 set_written: set_changes.contains_key(&id),
-                type_change,
-                admin_change,
-                before_type: type_around.map(|c| c.before),
-                after_type,
-                after_admin: admin_around.map(|c| c.after),
+                policy_type,
+                admin,
                 compound_changed,
                 compound_after,
                 compound_event: compound_events.get(&id).copied(),
@@ -174,11 +194,13 @@ impl Flows {
             });
         }
 
-        let mut set_ids: BTreeSet<u64> = set_changes.keys().copied().collect();
-        set_ids.extend(set_events.keys().copied());
+        let set_ids: BTreeSet<u64> = set_changes
+            .keys()
+            .copied()
+            .chain(set_events.keys().copied())
+            .collect();
         let mut sets = Vec::with_capacity(set_ids.len());
         for id in set_ids {
-            let policy_type = reader.read(&registry.policy_records[id].base.policy_type);
             let ev = set_events.remove(&id).unwrap_or_default();
             let mut accounts: BTreeMap<Address, AccountSetFlow> = BTreeMap::new();
             if let Some(mapping) = set_changes.get(&id) {
@@ -187,8 +209,7 @@ impl Flows {
                         accounts.insert(
                             account,
                             AccountSetFlow {
-                                change: Some(change),
-                                stored: Some(change.after),
+                                in_set: Some(change),
                                 last_event: None,
                             },
                         );
@@ -196,118 +217,84 @@ impl Flows {
                 }
             }
             for (account, value) in ev.last {
-                let entry = accounts.entry(account).or_insert_with(|| AccountSetFlow {
-                    change: None,
-                    stored: reader.read(&registry.policy_set[id][account]),
-                    last_event: None,
-                });
-                entry.last_event = Some(value);
+                accounts
+                    .entry(account)
+                    .or_insert_with(|| AccountSetFlow {
+                        in_set: around(reader, diff, &registry.policy_set[id][account]),
+                        last_event: None,
+                    })
+                    .last_event = Some(value);
             }
             sets.push(SetFlow {
                 id,
-                policy_type,
+                policy_type: reader.read(&registry.policy_records[id].base.policy_type),
                 whitelist_events: ev.whitelist,
                 blacklist_events: ev.blacklist,
                 accounts,
             });
         }
 
-        let mut admin_ids: BTreeSet<u64> = record_changes
+        let mut admins: Vec<AdminFlow> = records
             .iter()
-            .filter_map(|(&id, handler)| handler.base.admin.changed(diff).map(|_| id))
+            .filter(|r| r.admin.is_some_and(|a| a.before != a.after))
+            .map(|r| AdminFlow {
+                id: r.id,
+                admin: r.admin,
+                last_event: admin_events.remove(&r.id),
+            })
             .collect();
-        admin_ids.extend(admin_events.keys().copied());
-        let mut admins = Vec::with_capacity(admin_ids.len());
-        for id in admin_ids {
-            let slot = &registry.policy_records[id].base.admin;
-            let change = slot.changed(diff);
-            let stored = change.map(|c| c.after).or_else(|| reader.read(slot));
+        for (id, last_event) in admin_events {
             admins.push(AdminFlow {
                 id,
-                change,
-                stored,
-                last_event: admin_events.get(&id).copied(),
+                admin: around(reader, diff, &registry.policy_records[id].base.admin),
+                last_event: Some(last_event),
             });
         }
 
-        let calls = calls::read(reader, diff).unwrap_or_default();
-
-        Self {
+        Some(Self {
             is_tx: diff.ran.tx().is_some(),
-            counter,
+            counter: around(reader, diff, &registry.policy_id_counter),
             created_ids,
             records,
             sets,
             admins,
             calls,
-        }
+        })
     }
 }
 
-/// Storage writes to a single policy ID in a step.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RecordFlow {
-    /// The policy ID written.
-    pub id: u64,
-    /// Whether `policy_set[id]` was written.
-    pub set_written: bool,
-    /// Change to `base.policy_type`, if any.
-    pub type_change: Option<Change<u8>>,
-    /// Change to `base.admin`, if any.
-    pub admin_change: Option<Change<Address>>,
-    /// Policy type before the step.
-    pub before_type: Option<u8>,
-    /// Policy type after the step.
-    pub after_type: Option<u8>,
-    /// Policy admin after the step.
-    pub after_admin: Option<Address>,
-    /// Whether any field of `compound` changed.
-    pub compound_changed: bool,
-    /// Compound sub-policy IDs `[sender, recipient, mint_recipient]` after the step.
-    pub compound_after: Option<[u64; 3]>,
-    /// Compound sub-policy IDs announced by `CompoundPolicyCreated` in the step, if any.
-    pub compound_event: Option<[u64; 3]>,
-    /// Stored policy types of the three sub-policies (`None` for built-ins or absent state).
-    pub sub_types: [Option<u8>; 3],
+struct RecordFlow {
+    id: u64,
+    set_written: bool,
+    policy_type: Option<Change<u8>>,
+    admin: Option<Change<Address>>,
+    compound_changed: bool,
+    compound_after: Option<[u64; 3]>,
+    compound_event: Option<[u64; 3]>,
+    sub_types: [Option<u8>; 3],
 }
 
-/// Membership set changes and events for one policy in a step.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SetFlow {
-    /// The policy ID.
-    pub id: u64,
-    /// Stored policy type after the step.
-    pub policy_type: Option<u8>,
-    /// Number of `WhitelistUpdated` events emitted for this policy.
-    pub whitelist_events: usize,
-    /// Number of `BlacklistUpdated` events emitted for this policy.
-    pub blacklist_events: usize,
-    /// Per-account membership changes and final event values.
-    pub accounts: BTreeMap<Address, AccountSetFlow>,
+struct SetFlow {
+    id: u64,
+    policy_type: Option<u8>,
+    whitelist_events: usize,
+    blacklist_events: usize,
+    accounts: BTreeMap<Address, AccountSetFlow>,
 }
 
-/// Membership change and event outcome for one `(policy, account)` pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AccountSetFlow {
-    /// Storage change to `policy_set[id][account]`, if the bit flipped.
-    pub change: Option<Change<bool>>,
-    /// Stored membership boolean after the step.
-    pub stored: Option<bool>,
-    /// Last `allowed`/`restricted` value emitted by an event in the step.
-    pub last_event: Option<bool>,
+struct AccountSetFlow {
+    in_set: Option<Change<bool>>,
+    last_event: Option<bool>,
 }
 
-/// Admin changes and `PolicyAdminUpdated` events for one policy in a step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AdminFlow {
-    /// The policy ID.
-    pub id: u64,
-    /// Storage change to `base.admin`, if it changed.
-    pub change: Option<Change<Address>>,
-    /// Stored admin after the step.
-    pub stored: Option<Address>,
-    /// Last `admin` emitted by `PolicyAdminUpdated` in the step.
-    pub last_event: Option<Address>,
+struct AdminFlow {
+    id: u64,
+    admin: Option<Change<Address>>,
+    last_event: Option<Address>,
 }
 
 #[derive(Default)]
@@ -317,49 +304,61 @@ struct SetEventSummary {
     last: BTreeMap<Address, bool>,
 }
 
-/// Whether `ty` is a simple policy type (`WHITELIST` or `BLACKLIST`).
-pub(crate) const fn is_simple_type(ty: u8) -> bool {
+const fn is_simple_type(ty: u8) -> bool {
     ty == PolicyType::WHITELIST as u8 || ty == PolicyType::BLACKLIST as u8
 }
 
-/// Whether `id` is a built-in policy ID (0 or 1).
-pub(crate) const fn is_builtin(id: u64) -> bool {
+const fn is_builtin(id: u64) -> bool {
     id == REJECT_ALL_POLICY_ID || id == ALLOW_ALL_POLICY_ID
 }
 
-/// Decodes the TIP-403 policy events (excluding receive-policy updates) from `logs`.
-pub(crate) fn policy_events<'a>(
-    logs: impl IntoIterator<Item = &'a Log>,
-) -> Vec<ITIP403RegistryEvents> {
+/// `slot`'s value before and after the step, `None` when the state lacks it.
+fn around<R: Reader, T: Storable + Copy>(
+    reader: &mut R,
+    diff: &Diff,
+    slot: &Slot<T>,
+) -> Option<Change<T>> {
+    slot.changed(diff).or_else(|| {
+        reader.read(slot).map(|value| Change {
+            before: value,
+            after: value,
+        })
+    })
+}
+
+/// Decodes TIP-403 policy events (excluding receive-policy updates) lazily from `logs`.
+fn policy_events<'a>(
+    logs: impl IntoIterator<Item = &'a Log> + 'a,
+) -> impl Iterator<Item = ITIP403RegistryEvents> + 'a {
     logs.into_iter()
         .filter_map(|log| ITIP403RegistryEvents::decode_raw_log(log.topics(), &log.data.data).ok())
         .filter(|event| !matches!(event, ITIP403RegistryEvents::ReceivePolicyUpdated(_)))
-        .collect()
 }
 
-/// Whether `diff` touched policy-registry state, events, or committed policy-mutating calls.
-fn policy_touched(diff: &Diff) -> bool {
-    let registry = TIP403Registry::new();
-    registry.policy_id_counter.changed(diff).is_some()
-        || !registry.policy_records.changed(diff).is_empty()
-        || !registry.policy_set.changed(diff).is_empty()
-        || !policy_events(diff.logs_from(TIP403_REGISTRY_ADDRESS)).is_empty()
-        || diff
-            .calls_to(TIP403_REGISTRY_ADDRESS)
-            .any(|frame| frame.committed && calls::is_policy_call(frame))
+/// Decodes TIP-403 registry events before `frame` in reverse order, without allocating.
+fn prior_events<'a>(
+    diff: &'a Diff,
+    frame: &Frame,
+) -> impl Iterator<Item = ITIP403RegistryEvents> + 'a {
+    policy_events(
+        diff.logs
+            .get(..frame.logs.start)
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .filter(|log| log.address == TIP403_REGISTRY_ADDRESS),
+    )
 }
 
-/// Reads `compound` sub-policy IDs after the step.
 fn read_compound_subs<R: Reader>(reader: &mut R, diff: &Diff, id: u64) -> Option<[u64; 3]> {
     let compound = &TIP403Registry::new().policy_records[id].compound;
     Some([
-        model::around(reader, diff, &compound.sender_policy_id)?.after,
-        model::around(reader, diff, &compound.recipient_policy_id)?.after,
-        model::around(reader, diff, &compound.mint_recipient_policy_id)?.after,
+        around(reader, diff, &compound.sender_policy_id)?.after,
+        around(reader, diff, &compound.recipient_policy_id)?.after,
+        around(reader, diff, &compound.mint_recipient_policy_id)?.after,
     ])
 }
 
-/// Builds probe targets from a step's `flows` and `holders`.
 fn probe_at_step<R: Reader>(reader: &mut R, flows: &Flows, holders: &[Address]) -> probe::At {
     let eff_after = flows.counter.map(|c| c.after.max(2));
     let mut ids: BTreeSet<u64> = flows
@@ -373,50 +372,27 @@ fn probe_at_step<R: Reader>(reader: &mut R, flows: &Flows, holders: &[Address]) 
         .collect();
     if let Some(c) = flows.counter {
         let before = c.before.max(2);
-        let after = c.after.max(2);
-        for id in before..after.min(before.saturating_add(MAX_PROBED_POLICIES as u64)) {
-            ids.insert(id);
-        }
+        ids.extend(
+            before
+                ..c.after
+                    .max(2)
+                    .min(before.saturating_add(MAX_PROBED_POLICIES as u64)),
+        );
     }
-
-    let mut touched_accounts: BTreeMap<u64, Vec<Address>> = BTreeMap::new();
-    for set in &flows.sets {
-        let list: Vec<Address> = set
-            .accounts
-            .keys()
-            .copied()
-            .filter(|&a| a != RECEIVE_POLICY_GUARD_ADDRESS)
-            .take(MAX_PROBED_ACCOUNTS - 1)
-            .collect();
-        touched_accounts.insert(set.id, list);
-    }
-
     build_probe_at(
         reader,
         eff_after,
         ids.into_iter().take(MAX_PROBED_POLICIES),
-        &touched_accounts,
+        &flows.sets,
         holders,
     )
 }
 
-/// Builds probe targets for a standalone state check.
-fn probe_at_state<R: Reader>(reader: &mut R, holders: &[Address]) -> probe::At {
-    let registry = TIP403Registry::new();
-    let counter = reader.read(&registry.policy_id_counter).map(|c| c.max(2));
-    let ids = counter
-        .map(|c| c.saturating_sub(8).max(2)..c)
-        .into_iter()
-        .flatten();
-    build_probe_at(reader, counter, ids, &BTreeMap::new(), holders)
-}
-
-/// Populates `probe::At` with stored metadata and membership reads for each sampled policy.
 fn build_probe_at<R: Reader>(
     reader: &mut R,
     counter: Option<u64>,
     ids: impl IntoIterator<Item = u64>,
-    touched_accounts: &BTreeMap<u64, Vec<Address>>,
+    sets: &[SetFlow],
     holders: &[Address],
 ) -> probe::At {
     let registry = TIP403Registry::new();
@@ -443,18 +419,21 @@ fn build_probe_at<R: Reader>(
             None
         };
 
-        let mut accounts = Vec::new();
-        if let Some(list) = touched_accounts.get(&id) {
-            accounts.extend(list.iter().copied());
-        }
-        if !accounts.contains(&probe::PROBE_ACCOUNT) && accounts.len() < MAX_PROBED_ACCOUNTS {
-            accounts.push(probe::PROBE_ACCOUNT);
-        }
-        if let Some(holder) = extra_holder
-            && !accounts.contains(&holder)
-            && accounts.len() < MAX_PROBED_ACCOUNTS
+        let mut accounts: Vec<Address> = sets
+            .iter()
+            .find(|s| s.id == id)
+            .into_iter()
+            .flat_map(|s| s.accounts.keys().copied())
+            .filter(|&a| a != RECEIVE_POLICY_GUARD_ADDRESS)
+            .take(MAX_PROBED_ACCOUNTS - 1)
+            .collect();
+        for candidate in [Some(probe::PROBE_ACCOUNT), extra_holder]
+            .into_iter()
+            .flatten()
         {
-            accounts.push(holder);
+            if !accounts.contains(&candidate) && accounts.len() < MAX_PROBED_ACCOUNTS {
+                accounts.push(candidate);
+            }
         }
 
         let mut stored_set = BTreeMap::new();
@@ -491,21 +470,9 @@ mod tests {
     const ALICE: Address = address!("0x000000000000000000000000000000000000a11c");
     const BOB: Address = address!("0x0000000000000000000000000000000000000b0b");
 
-    fn empty_flows() -> Flows {
-        Flows {
-            is_tx: true,
-            counter: None,
-            created_ids: Vec::new(),
-            records: Vec::new(),
-            sets: Vec::new(),
-            admins: Vec::new(),
-            calls: Vec::new(),
-        }
-    }
-
-    fn judged(id: &str, flows: &Flows, spec: Option<TempoHardfork>) -> (u64, u64) {
+    fn judged(id: &str, flows: &Flows) -> (u64, u64) {
         let mut report = Report::default();
-        report.run(CHECKS, flows, spec.as_ref());
+        report.run(CHECKS, flows, Some(&TempoHardfork::T2));
         let counts = report.counts[id];
         (counts.armed, counts.fired)
     }
@@ -523,32 +490,41 @@ mod tests {
         created_ids: Vec<u64>,
     ) -> (u64, u64) {
         let flows = Flows {
+            is_tx: true,
             counter: Some(Change { before, after }),
             created_ids,
-            ..empty_flows()
+            ..Default::default()
         };
-        judged(COUNTER, &flows, Some(TempoHardfork::T2))
+        judged(COUNTER, &flows)
+    }
+
+    const fn same<T: Copy>(v: T) -> Option<Change<T>> {
+        Some(Change {
+            before: v,
+            after: v,
+        })
     }
 
     #[test_case(RecordFlow { id: 0, ..Default::default() } => (1, 1) ; "builtin 0 written")]
     #[test_case(RecordFlow { id: 1, set_written: true, ..Default::default() } => (1, 1) ; "builtin 1 set written")]
-    #[test_case(RecordFlow { id: 5, after_type: Some(0), after_admin: Some(ALICE), ..Default::default() } => (1, 1) ; "uncreated policy written")]
-    #[test_case(RecordFlow { id: 2, type_change: Some(Change { before: 0, after: 1 }), before_type: Some(0), after_type: Some(1), after_admin: Some(ALICE), ..Default::default() } => (1, 1) ; "existing policy type mutated")]
-    #[test_case(RecordFlow { id: 2, admin_change: Some(Change { before: ALICE, after: BOB }), before_type: Some(0), after_type: Some(0), after_admin: Some(BOB), ..Default::default() } => (1, 0) ; "simple policy admin transfer")]
-    #[test_case(RecordFlow { id: 2, admin_change: Some(Change { before: Address::ZERO, after: ALICE }), before_type: Some(2), after_type: Some(2), after_admin: Some(ALICE), ..Default::default() } => (1, 1) ; "compound admin mutated")]
-    #[test_case(RecordFlow { id: 2, before_type: Some(2), after_type: Some(2), after_admin: Some(Address::ZERO), compound_changed: true, ..Default::default() } => (1, 1) ; "compound sub policies mutated")]
-    #[test_case(RecordFlow { id: 2, set_written: true, before_type: Some(2), after_type: Some(2), after_admin: Some(Address::ZERO), ..Default::default() } => (1, 1) ; "compound set written")]
-    #[test_case(RecordFlow { id: 3, type_change: Some(Change { before: 0, after: 2 }), before_type: Some(0), after_type: Some(2), after_admin: Some(Address::ZERO), compound_changed: true, ..Default::default() } => (1, 0) ; "newly created compound policy")]
+    #[test_case(RecordFlow { id: 5, policy_type: same(0), admin: same(ALICE), ..Default::default() } => (1, 1) ; "uncreated policy written")]
+    #[test_case(RecordFlow { id: 2, policy_type: Some(Change { before: 0, after: 1 }), admin: same(ALICE), ..Default::default() } => (1, 1) ; "existing policy type mutated")]
+    #[test_case(RecordFlow { id: 2, policy_type: same(0), admin: Some(Change { before: ALICE, after: BOB }), ..Default::default() } => (1, 0) ; "simple policy admin transfer")]
+    #[test_case(RecordFlow { id: 2, policy_type: same(2), admin: Some(Change { before: Address::ZERO, after: ALICE }), ..Default::default() } => (1, 1) ; "compound admin mutated")]
+    #[test_case(RecordFlow { id: 2, policy_type: same(2), admin: same(Address::ZERO), compound_changed: true, ..Default::default() } => (1, 1) ; "compound sub policies mutated")]
+    #[test_case(RecordFlow { id: 2, set_written: true, policy_type: same(2), admin: same(Address::ZERO), ..Default::default() } => (1, 1) ; "compound set written")]
+    #[test_case(RecordFlow { id: 3, policy_type: Some(Change { before: 0, after: 2 }), admin: same(Address::ZERO), compound_changed: true, ..Default::default() } => (1, 0) ; "newly created compound policy")]
     fn immutable_check_guards_builtins_types_and_compounds(record: RecordFlow) -> (u64, u64) {
         let flows = Flows {
+            is_tx: true,
             counter: Some(Change {
                 before: 3,
                 after: 4,
             }),
             records: vec![record],
-            ..empty_flows()
+            ..Default::default()
         };
-        judged(IMMUTABLE, &flows, Some(TempoHardfork::T2))
+        judged(IMMUTABLE, &flows)
     }
 
     #[test_case([0, 1, 2], Some([0, 1, 2]), [None, None, Some(0)] => (1, 0) ; "builtins and simple")]
@@ -561,28 +537,26 @@ mod tests {
         sub_types: [Option<u8>; 3],
     ) -> (u64, u64) {
         let flows = Flows {
+            is_tx: true,
             counter: Some(Change {
                 before: 4,
                 after: 5,
             }),
             records: vec![RecordFlow {
                 id: 4,
-                set_written: false,
-                type_change: Some(Change {
+                policy_type: Some(Change {
                     before: 0,
                     after: PolicyType::COMPOUND as u8,
                 }),
-                admin_change: None,
-                before_type: Some(0),
-                after_type: Some(PolicyType::COMPOUND as u8),
-                after_admin: Some(Address::ZERO),
+                admin: same(Address::ZERO),
                 compound_changed: true,
                 compound_after: Some(subs),
                 compound_event,
                 sub_types,
+                ..Default::default()
             }],
-            ..empty_flows()
+            ..Default::default()
         };
-        judged(COMPOUND_REFS, &flows, Some(TempoHardfork::T2))
+        judged(COMPOUND_REFS, &flows)
     }
 }

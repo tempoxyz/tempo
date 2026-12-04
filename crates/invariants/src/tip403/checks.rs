@@ -31,8 +31,7 @@ pub const CHECKS: &[Check<Flows>] = &[
                     c.before, c.after
                 )));
             }
-            let eff_before = c.before.max(2);
-            let eff_after = c.after.max(2);
+            let (eff_before, eff_after) = (c.before.max(2), c.after.max(2));
             if c.after != c.before && c.after < eff_before {
                 return Some(Verdict::Broken(format!(
                     "policyIdCounter written below 2: {} -> {}",
@@ -66,27 +65,29 @@ pub const CHECKS: &[Check<Flows>] = &[
                 )));
             }
             let c = f.counter?;
-            let eff_before = c.before.max(2);
-            let eff_after = c.after.max(2);
+            let (eff_before, eff_after) = (c.before.max(2), c.after.max(2));
             if r.id >= eff_after {
                 return Some(Verdict::Broken(format!(
                     "uncreated policy {} written with counter {eff_after}",
                     r.id
                 )));
             }
-            let existed = r.id < eff_before;
-            if existed {
-                if let Some(change) = r.type_change {
+            if r.id < eff_before {
+                if let Some(ty) = r.policy_type
+                    && ty.before != ty.after
+                {
                     return Some(Verdict::Broken(format!(
                         "policy type changed: {} -> {}",
-                        change.before, change.after
+                        ty.before, ty.after
                     )));
                 }
-                if r.before_type == Some(PolicyType::COMPOUND as u8) {
-                    if let Some(change) = r.admin_change {
+                if r.policy_type.is_some_and(|t| t.before == PolicyType::COMPOUND as u8) {
+                    if let Some(a) = r.admin
+                        && a.before != a.after
+                    {
                         return Some(Verdict::Broken(format!(
                             "compound policy admin changed: {} -> {}",
-                            change.before, change.after
+                            a.before, a.after
                         )));
                     }
                     if r.compound_changed {
@@ -96,12 +97,13 @@ pub const CHECKS: &[Check<Flows>] = &[
                     }
                 }
             }
-            if r.after_type == Some(PolicyType::COMPOUND as u8) {
-                if let Some(admin) = r.after_admin
-                    && !admin.is_zero()
+            if r.policy_type.is_some_and(|t| t.after == PolicyType::COMPOUND as u8) {
+                if let Some(a) = r.admin
+                    && !a.after.is_zero()
                 {
                     return Some(Verdict::Broken(format!(
-                        "compound policy has non-zero admin {admin}"
+                        "compound policy has non-zero admin {}",
+                        a.after
                     )));
                 }
                 if r.set_written {
@@ -122,7 +124,7 @@ pub const CHECKS: &[Check<Flows>] = &[
         over: |f: &Flows| {
             f.records
                 .iter()
-                .filter(|r| r.after_type == Some(PolicyType::COMPOUND as u8))
+                .filter(|r| r.policy_type.is_some_and(|t| t.after == PolicyType::COMPOUND as u8))
         },
         judge: |_, r| {
             let subs = r.compound_after?;
@@ -133,8 +135,11 @@ pub const CHECKS: &[Check<Flows>] = &[
                     "stored compound sub-policies {subs:?} != CompoundPolicyCreated {ev_subs:?}"
                 )));
             }
-            let labels = ["sender", "recipient", "mintRecipient"];
-            for ((label, sub), sub_type) in labels.into_iter().zip(subs).zip(r.sub_types) {
+            for ((label, sub), sub_type) in ["sender", "recipient", "mintRecipient"]
+                .into_iter()
+                .zip(subs)
+                .zip(r.sub_types)
+            {
                 if sub >= r.id {
                     return Some(Verdict::Broken(format!(
                         "{label} sub-policy {sub} did not exist before compound policy {}",
@@ -189,25 +194,22 @@ pub const CHECKS: &[Check<Flows>] = &[
                 }
             }
             for (account, acc) in &s.accounts {
-                match (acc.change, acc.last_event, acc.stored) {
-                    (Some(change), None, _) => {
-                        return Some(Verdict::Broken(format!(
-                            "{account} changed {} -> {} without an event",
-                            change.before, change.after
-                        )));
-                    }
-                    (Some(change), Some(ev), _) if ev != change.after => {
-                        return Some(Verdict::Broken(format!(
-                            "{account} changed {} -> {}, last event said {ev}",
-                            change.before, change.after
-                        )));
-                    }
-                    (None, Some(ev), Some(stored)) if ev != stored => {
-                        return Some(Verdict::Broken(format!(
-                            "{account} stored {stored}, last event said {ev}"
-                        )));
-                    }
-                    _ => {}
+                let Some(in_set) = acc.in_set else {
+                    continue;
+                };
+                if in_set.before != in_set.after && acc.last_event.is_none() {
+                    return Some(Verdict::Broken(format!(
+                        "{account} changed {} -> {} without an event",
+                        in_set.before, in_set.after
+                    )));
+                }
+                if let Some(ev) = acc.last_event
+                    && ev != in_set.after
+                {
+                    return Some(Verdict::Broken(format!(
+                        "{account} stored {}, last event said {ev}",
+                        in_set.after
+                    )));
                 }
             }
             Some(Verdict::Holds)
@@ -219,22 +221,20 @@ pub const CHECKS: &[Check<Flows>] = &[
         covers: ["TEMPO-REG4", "TEMPO-REG6"],
         when: |f: &Flows| f.is_tx,
         over: |f: &Flows| f.admins.iter(),
-        judge: |_, a| match (a.change, a.last_event, a.stored) {
-            (Some(change), None, _) => Some(Verdict::Broken(format!(
-                "admin changed {} -> {} without PolicyAdminUpdated",
-                change.before, change.after
-            ))),
-            (Some(change), Some(ev), _) => ensure!(
-                ev == change.after,
-                "admin changed {} -> {}, last PolicyAdminUpdated said {ev}",
-                change.before,
-                change.after
-            ),
-            (None, Some(ev), Some(stored)) => ensure!(
-                ev == stored,
-                "admin stored {stored}, last PolicyAdminUpdated said {ev}"
-            ),
-            _ => None,
+        judge: |_, a| {
+            let admin = a.admin?;
+            match (admin.before != admin.after, a.last_event) {
+                (true, None) => Some(Verdict::Broken(format!(
+                    "admin changed {} -> {} without PolicyAdminUpdated",
+                    admin.before, admin.after
+                ))),
+                (_, Some(ev)) => ensure!(
+                    ev == admin.after,
+                    "admin stored {}, last PolicyAdminUpdated said {ev}",
+                    admin.after
+                ),
+                (false, None) => None,
+            }
         },
     },
     check! {

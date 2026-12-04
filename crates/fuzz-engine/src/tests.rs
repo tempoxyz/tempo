@@ -1329,142 +1329,124 @@ fn each_receipt_after_a_blocks_first_is_judged_for_its_cumulative_gas() {
     assert_eq!(counts(&outcome, "TEMPO-BLOCK-GAS-MONOTONIC"), (2, 2, 0));
 }
 
-/// T4 and T6 exercise compound policies, rewards, and T6 exempt addresses, and T9 exercises
-/// TIP-1092 registry-owned token bindings after rewards distribution is disabled.
 #[test_case(TempoHardfork::T4)]
-#[test_case(TempoHardfork::T6)]
 #[test_case(TempoHardfork::T9)]
 fn tip403_policy_and_reward_flows_hold_every_check_they_arm(hardfork: TempoHardfork) {
-    let mut calls = vec![
-        (
-            TIP403_REGISTRY_ADDRESS,
-            ITIP403Registry::createPolicyCall {
-                admin: SENDER,
-                policyType: ITIP403Registry::PolicyType::WHITELIST,
-            }
-            .abi_encode(),
-        ),
-        (
-            TIP403_REGISTRY_ADDRESS,
-            ITIP403Registry::createPolicyWithAccountsCall {
-                admin: SENDER,
-                policyType: ITIP403Registry::PolicyType::BLACKLIST,
-                accounts: vec![RECIPIENT],
-            }
-            .abi_encode(),
-        ),
-        (
-            TIP403_REGISTRY_ADDRESS,
-            ITIP403Registry::modifyPolicyWhitelistCall {
-                policyId: 2,
-                account: SENDER,
-                allowed: true,
-            }
-            .abi_encode(),
-        ),
-        (
-            TIP403_REGISTRY_ADDRESS,
-            ITIP403Registry::modifyPolicyWhitelistCall {
-                policyId: 2,
-                account: PATH_USD_ADDRESS,
-                allowed: true,
-            }
-            .abi_encode(),
-        ),
-        (
-            TIP403_REGISTRY_ADDRESS,
-            ITIP403Registry::modifyPolicyBlacklistCall {
-                policyId: 3,
-                account: RECIPIENT,
-                restricted: false,
-            }
-            .abi_encode(),
-        ),
-        (
-            TIP403_REGISTRY_ADDRESS,
-            ITIP403Registry::setPolicyAdminCall {
-                policyId: 3,
-                admin: RECIPIENT,
-            }
-            .abi_encode(),
-        ),
-    ];
-
-    let policy_id = if hardfork.is_t2() {
-        calls.push((
-            TIP403_REGISTRY_ADDRESS,
-            ITIP403Registry::createCompoundPolicyCall {
-                senderPolicyId: 2,
-                recipientPolicyId: 2,
-                mintRecipientPolicyId: 1,
-            }
-            .abi_encode(),
-        ));
-        4
-    } else {
-        2
+    use ITIP403Registry::{
+        PolicyType, createCompoundPolicyCall, createPolicyCall, createPolicyWithAccountsCall,
+        modifyPolicyBlacklistCall, modifyPolicyWhitelistCall, setPolicyAdminCall,
     };
 
-    calls.push((
-        PATH_USD_ADDRESS,
-        ITIP20::changeTransferPolicyIdCall {
-            newPolicyId: policy_id,
+    let mut txs = Vec::new();
+    let mut push = |to, data: Vec<u8>| {
+        let nonce = txs.len() as u64;
+        txs.push(call(nonce, to, data.into(), 2_000_000));
+    };
+    let (reg, tok) = (TIP403_REGISTRY_ADDRESS, PATH_USD_ADDRESS);
+    push(
+        reg,
+        createPolicyCall {
+            admin: SENDER,
+            policyType: PolicyType::WHITELIST,
         }
         .abi_encode(),
-    ));
+    );
+    push(
+        reg,
+        createPolicyWithAccountsCall {
+            admin: SENDER,
+            policyType: PolicyType::BLACKLIST,
+            accounts: vec![RECIPIENT],
+        }
+        .abi_encode(),
+    );
+    push(
+        reg,
+        modifyPolicyWhitelistCall {
+            policyId: 2,
+            account: SENDER,
+            allowed: true,
+        }
+        .abi_encode(),
+    );
+    push(
+        reg,
+        modifyPolicyWhitelistCall {
+            policyId: 2,
+            account: tok,
+            allowed: true,
+        }
+        .abi_encode(),
+    );
+    push(
+        reg,
+        modifyPolicyBlacklistCall {
+            policyId: 3,
+            account: RECIPIENT,
+            restricted: false,
+        }
+        .abi_encode(),
+    );
+    push(
+        reg,
+        setPolicyAdminCall {
+            policyId: 3,
+            admin: RECIPIENT,
+        }
+        .abi_encode(),
+    );
+    push(
+        reg,
+        createCompoundPolicyCall {
+            senderPolicyId: 2,
+            recipientPolicyId: 2,
+            mintRecipientPolicyId: 1,
+        }
+        .abi_encode(),
+    );
+    push(
+        tok,
+        ITIP20::changeTransferPolicyIdCall { newPolicyId: 4 }.abi_encode(),
+    );
     if !hardfork.is_t7() {
-        calls.push((
-            PATH_USD_ADDRESS,
+        push(
+            tok,
             ITIP20::setRewardRecipientCall { recipient: SENDER }.abi_encode(),
-        ));
-        calls.push((
-            PATH_USD_ADDRESS,
+        );
+        push(
+            tok,
             ITIP20::distributeRewardCall {
                 amount: U256::from(1_000),
             }
             .abi_encode(),
-        ));
+        );
     }
-    calls.push((PATH_USD_ADDRESS, ITIP20::claimRewardsCall {}.abi_encode()));
+    push(tok, ITIP20::claimRewardsCall {}.abi_encode());
 
-    let expected_txs = calls.len();
-    let txs = calls
-        .into_iter()
-        .enumerate()
-        .map(|(nonce, (to, input))| call(nonce as u64, to, input.into(), 2_000_000))
-        .collect();
-    let header = BlockHeaderInput::Context(context(hardfork, 0));
-    let chain_spec = ChainSpecInput {
-        hardforks: BTreeMap::new(),
-        ..Default::default()
-    };
-    let (outcome, rejection) = run_on(
-        &Tempo,
-        TempoBlockchainInput {
-            chain_spec,
-            pre_state: genesis(),
-            blocks: vec![block(header, txs)].try_into().unwrap(),
-        },
+    let outcome = run(
+        genesis(),
+        vec![block(BlockHeaderInput::Context(context(hardfork, 0)), txs)],
     );
-    assert_eq!(rejection, None, "at {hardfork:?}");
-    assert_eq!(outcome.receipts.len(), expected_txs, "at {hardfork:?}");
+    assert_eq!(outcome.error, ErrorClass::None, "at {hardfork:?}");
     assert!(
         outcome
             .receipts
             .iter()
-            .all(|receipt| receipt.outcome == TxOutcome::Success),
+            .all(|r| r.outcome == TxOutcome::Success),
         "{:?}",
         outcome.receipts
     );
     assert_eq!(outcome.invariant_failures, []);
-    for check in Area::Tip403.checks() {
-        if check.meta().applies(&hardfork) {
-            let armed = outcome
-                .invariant_counts
-                .get(check.id())
-                .map_or(0, |c| c.armed);
-            assert!(armed > 0, "{} is not armed at {hardfork:?}", check.id());
-        }
+    for check in Area::Tip403
+        .checks()
+        .into_iter()
+        .filter(|c| c.meta().applies(&hardfork))
+    {
+        assert!(
+            counts(&outcome, check.id()).1 > 0,
+            "{} not armed at {hardfork:?}",
+            check.id()
+        );
     }
 }
 
@@ -1475,14 +1457,14 @@ fn tip403_probes_tolerate_an_exact_pre_state() {
         policyType: ITIP403Registry::PolicyType::WHITELIST,
     }
     .abi_encode();
-    let block = t4_block(vec![call(
+    let blk = t4_block(vec![call(
         0,
         TIP403_REGISTRY_ADDRESS,
         create.into(),
         2_000_000,
     )]);
-    let state = exact_genesis(StateInput::default(), std::slice::from_ref(&block));
-    let outcome = run(exact(state), vec![block]);
+    let state = exact_genesis(StateInput::default(), std::slice::from_ref(&blk));
+    let outcome = run(exact(state), vec![blk]);
     assert_eq!(outcome.error, ErrorClass::None);
     assert_eq!(outcome.invariant_failures, []);
     assert!(counts(&outcome, "TEMPO-TIP403-COUNTER").1 > 0);

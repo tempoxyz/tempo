@@ -1,6 +1,5 @@
 //! Committed policy-mutating calls into the TIP-403 registry, paired with their events and
-//! pre-call policy state: caller authority, policy type, return value, and emitted events must
-//! agree.
+//! pre-call policy state.
 
 use std::fmt;
 
@@ -10,24 +9,20 @@ use invariants_core::{Frame, ensure};
 use tempo_precompiles::tip403_registry::TIP403Registry;
 
 use super::{
-    ITIP403Registry, ITIP403RegistryEvents, PolicyType, TIP403_REGISTRY_ADDRESS, is_builtin,
-    is_simple_type, policy_events,
+    ITIP403Registry::{
+        self, ITIP403RegistryEvents as Ev, PolicyType, createCompoundPolicyCall, createPolicyCall,
+        createPolicyWithAccountsCall, modifyPolicyBlacklistCall, modifyPolicyWhitelistCall,
+        setPolicyAdminCall,
+    },
+    TIP403_REGISTRY_ADDRESS, around, is_builtin, is_simple_type, policy_events, prior_events,
 };
-use crate::{
-    Verdict,
-    model::{self, Reader},
-    storage::Diff,
-};
+use crate::{Verdict, model::Reader, storage::Diff};
 
-/// A committed policy-mutating call into the TIP-403 registry, with its emitted events.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RegistryCall {
-    /// Who called.
-    pub caller: Address,
-    /// What was called, with pre-call state and return value.
-    pub called: Called,
-    /// Policy events emitted within the call frame, in order.
-    pub events: Vec<ITIP403RegistryEvents>,
+pub(super) struct RegistryCall {
+    caller: Address,
+    called: Called,
+    events: Vec<Ev>,
 }
 
 impl fmt::Display for RegistryCall {
@@ -44,93 +39,52 @@ impl fmt::Display for RegistryCall {
     }
 }
 
-/// A decoded TIP-403 policy-mutating call, with what it returned and the relevant pre-call state.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Called {
-    /// With the returned policy ID.
-    CreatePolicy(ITIP403Registry::createPolicyCall, Option<u64>),
-    /// With the returned policy ID.
-    CreatePolicyWithAccounts(ITIP403Registry::createPolicyWithAccountsCall, Option<u64>),
-    /// With the policy's admin and type as of the call.
-    SetPolicyAdmin(
-        ITIP403Registry::setPolicyAdminCall,
-        Option<Address>,
-        Option<u8>,
-    ),
-    /// With the policy's admin and type as of the call.
-    ModifyWhitelist(
-        ITIP403Registry::modifyPolicyWhitelistCall,
-        Option<Address>,
-        Option<u8>,
-    ),
-    /// With the policy's admin and type as of the call.
-    ModifyBlacklist(
-        ITIP403Registry::modifyPolicyBlacklistCall,
-        Option<Address>,
-        Option<u8>,
-    ),
-    /// With the returned policy ID, each sub-policy's type as of the call (`None` for built-ins
-    /// or absent state), and the post-step stored sub-policy IDs if readable.
+enum Called {
+    CreatePolicy(createPolicyCall, Option<u64>),
+    CreatePolicyWithAccounts(createPolicyWithAccountsCall, Option<u64>),
+    SetPolicyAdmin(setPolicyAdminCall, Option<Address>, Option<u8>),
+    ModifyWhitelist(modifyPolicyWhitelistCall, Option<Address>, Option<u8>),
+    ModifyBlacklist(modifyPolicyBlacklistCall, Option<Address>, Option<u8>),
     CreateCompoundPolicy(
-        ITIP403Registry::createCompoundPolicyCall,
+        createCompoundPolicyCall,
         Option<u64>,
         [Option<u8>; 3],
         Option<[u64; 3]>,
     ),
 }
 
-/// Whether `frame` targets one of the six TIP-403/TIP-1015 policy-mutating selectors.
 pub(super) fn is_policy_call(frame: &Frame) -> bool {
-    let Some(selector) = frame
-        .input
-        .get(..4)
-        .and_then(|s| <[u8; 4]>::try_from(s).ok())
-    else {
-        return false;
-    };
     matches!(
-        selector,
-        ITIP403Registry::createPolicyCall::SELECTOR
-            | ITIP403Registry::createPolicyWithAccountsCall::SELECTOR
-            | ITIP403Registry::setPolicyAdminCall::SELECTOR
-            | ITIP403Registry::modifyPolicyWhitelistCall::SELECTOR
-            | ITIP403Registry::modifyPolicyBlacklistCall::SELECTOR
-            | ITIP403Registry::createCompoundPolicyCall::SELECTOR
+        frame.input.first_chunk::<4>().copied(),
+        Some(
+            createPolicyCall::SELECTOR
+                | createPolicyWithAccountsCall::SELECTOR
+                | setPolicyAdminCall::SELECTOR
+                | modifyPolicyWhitelistCall::SELECTOR
+                | modifyPolicyBlacklistCall::SELECTOR
+                | createCompoundPolicyCall::SELECTOR
+        )
     )
 }
 
-/// Reads the committed policy-mutating calls into the registry in `diff`, `None` if untraced.
-pub(super) fn read<R: Reader>(reader: &mut R, diff: &Diff) -> Option<Vec<RegistryCall>> {
-    diff.calls.as_ref()?;
-    Some(
-        diff.calls_to(TIP403_REGISTRY_ADDRESS)
-            .filter(|frame| frame.committed)
-            .filter_map(|frame| registry_call(reader, diff, frame))
-            .collect(),
-    )
+pub(super) fn read<R: Reader>(reader: &mut R, diff: &Diff) -> Vec<RegistryCall> {
+    if diff.calls.is_none() {
+        return Vec::new();
+    }
+    diff.calls_to(TIP403_REGISTRY_ADDRESS)
+        .filter(|frame| frame.committed)
+        .filter_map(|frame| registry_call(reader, diff, frame))
+        .collect()
 }
 
-/// Judges whether `call` respected caller authority, policy type, return ID, and emitted events.
 pub(super) fn judge(call: &RegistryCall) -> Option<Verdict> {
     let caller = call.caller;
     match (&call.called, call.events.as_slice()) {
         (
             Called::CreatePolicy(c, ret),
-            [
-                ITIP403RegistryEvents::PolicyCreated(created),
-                ITIP403RegistryEvents::PolicyAdminUpdated(admin),
-            ],
-        ) => {
-            let expected_type = normalized_simple_type(c.policyType);
-            ensure!(
-                created.policyId >= 2
-                    && *ret == Some(created.policyId)
-                    && (created.updater, created.policyType) == (caller, expected_type)
-                    && (admin.policyId, admin.updater, admin.admin)
-                        == (created.policyId, caller, c.admin),
-                "returned {ret:?}, emitted {created:?} and {admin:?}"
-            )
-        }
+            [Ev::PolicyCreated(created), Ev::PolicyAdminUpdated(admin)],
+        ) => judge_created_pair(caller, *ret, c.policyType, c.admin, created, admin),
         (Called::CreatePolicyWithAccounts(c, ret), events) => {
             let n = c.accounts.len();
             if events.len() != n + 2 {
@@ -140,33 +94,26 @@ pub(super) fn judge(call: &RegistryCall) -> Option<Verdict> {
                     events.len()
                 )));
             }
-            let (
-                ITIP403RegistryEvents::PolicyCreated(created),
-                ITIP403RegistryEvents::PolicyAdminUpdated(admin),
-            ) = (&events[n], &events[n + 1])
+            let (Ev::PolicyCreated(created), Ev::PolicyAdminUpdated(admin)) =
+                (&events[n], &events[n + 1])
             else {
                 return Some(Verdict::Broken(format!(
                     "expected trailing PolicyCreated and PolicyAdminUpdated, emitted {:?}",
                     &events[n..]
                 )));
             };
-            let expected_type = normalized_simple_type(c.policyType);
-            let id = created.policyId;
-            if id < 2
-                || *ret != Some(id)
-                || (created.updater, created.policyType) != (caller, expected_type)
-                || (admin.policyId, admin.updater, admin.admin) != (id, caller, c.admin)
+            if let Some(Verdict::Broken(msg)) =
+                judge_created_pair(caller, *ret, c.policyType, c.admin, created, admin)
             {
-                return Some(Verdict::Broken(format!(
-                    "returned {ret:?}, emitted {created:?} and {admin:?}"
-                )));
+                return Some(Verdict::Broken(msg));
             }
+            let id = created.policyId;
             for (&account, event) in c.accounts.iter().zip(&events[..n]) {
                 let ok = match (c.policyType, event) {
-                    (PolicyType::WHITELIST, ITIP403RegistryEvents::WhitelistUpdated(e)) => {
+                    (PolicyType::WHITELIST, Ev::WhitelistUpdated(e)) => {
                         (e.policyId, e.updater, e.account, e.allowed) == (id, caller, account, true)
                     }
-                    (PolicyType::BLACKLIST, ITIP403RegistryEvents::BlacklistUpdated(e)) => {
+                    (PolicyType::BLACKLIST, Ev::BlacklistUpdated(e)) => {
                         (e.policyId, e.updater, e.account, e.restricted)
                             == (id, caller, account, true)
                     }
@@ -180,44 +127,35 @@ pub(super) fn judge(call: &RegistryCall) -> Option<Verdict> {
             }
             Some(Verdict::Holds)
         }
-        (
-            Called::SetPolicyAdmin(c, admin, policy_type),
-            [ITIP403RegistryEvents::PolicyAdminUpdated(e)],
-        ) => ensure!(
+        (Called::SetPolicyAdmin(c, admin, ty), [Ev::PolicyAdminUpdated(e)]) => ensure!(
             c.policyId >= 2
                 && admin.is_none_or(|a| a == caller)
-                && policy_type.is_none_or(|t| t != PolicyType::COMPOUND as u8)
+                && ty.is_none_or(|t| t != PolicyType::COMPOUND as u8)
                 && (e.policyId, e.updater, e.admin) == (c.policyId, caller, c.admin),
-            "policy {} (admin {admin:?}, type {policy_type:?}) emitted {e:?}",
+            "policy {} (admin {admin:?}, type {ty:?}) emitted {e:?}",
             c.policyId
         ),
-        (
-            Called::ModifyWhitelist(c, admin, policy_type),
-            [ITIP403RegistryEvents::WhitelistUpdated(e)],
-        ) => ensure!(
+        (Called::ModifyWhitelist(c, admin, ty), [Ev::WhitelistUpdated(e)]) => ensure!(
             c.policyId >= 2
                 && admin.is_none_or(|a| a == caller)
-                && policy_type.is_none_or(|t| t == PolicyType::WHITELIST as u8)
+                && ty.is_none_or(|t| t == PolicyType::WHITELIST as u8)
                 && (e.policyId, e.updater, e.account, e.allowed)
                     == (c.policyId, caller, c.account, c.allowed),
-            "policy {} (admin {admin:?}, type {policy_type:?}) emitted {e:?}",
+            "policy {} (admin {admin:?}, type {ty:?}) emitted {e:?}",
             c.policyId
         ),
-        (
-            Called::ModifyBlacklist(c, admin, policy_type),
-            [ITIP403RegistryEvents::BlacklistUpdated(e)],
-        ) => ensure!(
+        (Called::ModifyBlacklist(c, admin, ty), [Ev::BlacklistUpdated(e)]) => ensure!(
             c.policyId >= 2
                 && admin.is_none_or(|a| a == caller)
-                && policy_type.is_none_or(|t| t == PolicyType::BLACKLIST as u8)
+                && ty.is_none_or(|t| t == PolicyType::BLACKLIST as u8)
                 && (e.policyId, e.updater, e.account, e.restricted)
                     == (c.policyId, caller, c.account, c.restricted),
-            "policy {} (admin {admin:?}, type {policy_type:?}) emitted {e:?}",
+            "policy {} (admin {admin:?}, type {ty:?}) emitted {e:?}",
             c.policyId
         ),
         (
             Called::CreateCompoundPolicy(c, ret, sub_types, stored_subs),
-            [ITIP403RegistryEvents::CompoundPolicyCreated(e)],
+            [Ev::CompoundPolicyCreated(e)],
         ) => {
             let subs = [
                 c.senderPolicyId,
@@ -234,12 +172,12 @@ pub(super) fn judge(call: &RegistryCall) -> Option<Verdict> {
                         e.creator,
                         e.senderPolicyId,
                         e.recipientPolicyId,
-                        e.mintRecipientPolicyId,
+                        e.mintRecipientPolicyId
                     ) == (
                         caller,
                         c.senderPolicyId,
                         c.recipientPolicyId,
-                        c.mintRecipientPolicyId,
+                        c.mintRecipientPolicyId
                     )
                     && stored_subs.is_none_or(|stored| stored == subs)
                     && subs_ok,
@@ -252,59 +190,66 @@ pub(super) fn judge(call: &RegistryCall) -> Option<Verdict> {
     }
 }
 
+fn judge_created_pair(
+    caller: Address,
+    ret: Option<u64>,
+    requested_type: PolicyType,
+    expected_admin: Address,
+    created: &ITIP403Registry::PolicyCreated,
+    admin: &ITIP403Registry::PolicyAdminUpdated,
+) -> Option<Verdict> {
+    let expected_type = match requested_type {
+        PolicyType::WHITELIST => PolicyType::WHITELIST,
+        PolicyType::BLACKLIST => PolicyType::BLACKLIST,
+        PolicyType::COMPOUND | PolicyType::__Invalid => PolicyType::__Invalid,
+    };
+    ensure!(
+        created.policyId >= 2
+            && ret == Some(created.policyId)
+            && (created.updater, created.policyType) == (caller, expected_type)
+            && (admin.policyId, admin.updater, admin.admin)
+                == (created.policyId, caller, expected_admin),
+        "returned {ret:?}, emitted {created:?} and {admin:?}"
+    )
+}
+
 fn registry_call<R: Reader>(reader: &mut R, diff: &Diff, frame: &Frame) -> Option<RegistryCall> {
-    let selector: [u8; 4] = frame.input.get(..4)?.try_into().ok()?;
-    let prior_events = policy_events(
-        diff.logs
-            .get(..frame.logs.start)
-            .unwrap_or_default()
-            .iter()
-            .filter(|log| log.address == TIP403_REGISTRY_ADDRESS),
-    );
+    let &selector = frame.input.first_chunk::<4>()?;
     let called = match selector {
-        ITIP403Registry::createPolicyCall::SELECTOR => {
-            let call = frame.decode::<ITIP403Registry::createPolicyCall>()?;
-            let ret = frame.outcome.returns::<ITIP403Registry::createPolicyCall>();
-            Called::CreatePolicy(call, ret)
-        }
-        ITIP403Registry::createPolicyWithAccountsCall::SELECTOR => {
-            let call = frame.decode::<ITIP403Registry::createPolicyWithAccountsCall>()?;
-            let ret = frame
-                .outcome
-                .returns::<ITIP403Registry::createPolicyWithAccountsCall>();
-            Called::CreatePolicyWithAccounts(call, ret)
-        }
-        ITIP403Registry::setPolicyAdminCall::SELECTOR => {
-            let call = frame.decode::<ITIP403Registry::setPolicyAdminCall>()?;
-            let admin = admin_at(reader, diff, &prior_events, call.policyId);
-            let ty = policy_type_at(reader, diff, &prior_events, call.policyId);
+        createPolicyCall::SELECTOR => Called::CreatePolicy(
+            frame.decode::<createPolicyCall>()?,
+            frame.outcome.returns::<createPolicyCall>(),
+        ),
+        createPolicyWithAccountsCall::SELECTOR => Called::CreatePolicyWithAccounts(
+            frame.decode::<createPolicyWithAccountsCall>()?,
+            frame.outcome.returns::<createPolicyWithAccountsCall>(),
+        ),
+        setPolicyAdminCall::SELECTOR => {
+            let call = frame.decode::<setPolicyAdminCall>()?;
+            let (admin, ty) = policy_state_at(reader, diff, frame, call.policyId);
             Called::SetPolicyAdmin(call, admin, ty)
         }
-        ITIP403Registry::modifyPolicyWhitelistCall::SELECTOR => {
-            let call = frame.decode::<ITIP403Registry::modifyPolicyWhitelistCall>()?;
-            let admin = admin_at(reader, diff, &prior_events, call.policyId);
-            let ty = policy_type_at(reader, diff, &prior_events, call.policyId);
+        modifyPolicyWhitelistCall::SELECTOR => {
+            let call = frame.decode::<modifyPolicyWhitelistCall>()?;
+            let (admin, ty) = policy_state_at(reader, diff, frame, call.policyId);
             Called::ModifyWhitelist(call, admin, ty)
         }
-        ITIP403Registry::modifyPolicyBlacklistCall::SELECTOR => {
-            let call = frame.decode::<ITIP403Registry::modifyPolicyBlacklistCall>()?;
-            let admin = admin_at(reader, diff, &prior_events, call.policyId);
-            let ty = policy_type_at(reader, diff, &prior_events, call.policyId);
+        modifyPolicyBlacklistCall::SELECTOR => {
+            let call = frame.decode::<modifyPolicyBlacklistCall>()?;
+            let (admin, ty) = policy_state_at(reader, diff, frame, call.policyId);
             Called::ModifyBlacklist(call, admin, ty)
         }
-        ITIP403Registry::createCompoundPolicyCall::SELECTOR => {
-            let call = frame.decode::<ITIP403Registry::createCompoundPolicyCall>()?;
-            let ret = frame
-                .outcome
-                .returns::<ITIP403Registry::createCompoundPolicyCall>();
-            let subs = [
+        createCompoundPolicyCall::SELECTOR => {
+            let call = frame.decode::<createCompoundPolicyCall>()?;
+            let ret = frame.outcome.returns::<createCompoundPolicyCall>();
+            let sub_types = [
                 call.senderPolicyId,
                 call.recipientPolicyId,
                 call.mintRecipientPolicyId,
-            ];
-            let sub_types = subs.map(|sub| {
+            ]
+            .map(|sub| {
                 (!is_builtin(sub))
-                    .then(|| policy_type_at(reader, diff, &prior_events, sub))
+                    .then(|| policy_state_at(reader, diff, frame, sub).1)
                     .flatten()
             });
             let stored_subs = ret.and_then(|id| super::read_compound_subs(reader, diff, id));
@@ -319,7 +264,8 @@ fn registry_call<R: Reader>(reader: &mut R, diff: &Diff, frame: &Frame) -> Optio
             .unwrap_or_default()
             .iter()
             .filter(|log| log.address == TIP403_REGISTRY_ADDRESS),
-    );
+    )
+    .collect();
     Some(RegistryCall {
         caller: frame.caller,
         called,
@@ -327,66 +273,35 @@ fn registry_call<R: Reader>(reader: &mut R, diff: &Diff, frame: &Frame) -> Optio
     })
 }
 
-/// Admin of `policy_id` at the start of a call frame, replaying prior `PolicyAdminUpdated` events
-/// over the pre-step stored admin.
-fn admin_at<R: Reader>(
+/// Admin and policy type of `policy_id` at the start of `frame`, in a single reverse scan of
+/// prior registry events before falling back to pre-step storage.
+fn policy_state_at<R: Reader>(
     reader: &mut R,
     diff: &Diff,
-    prior_events: &[ITIP403RegistryEvents],
+    frame: &Frame,
     policy_id: u64,
-) -> Option<Address> {
-    prior_events
-        .iter()
-        .rev()
-        .find_map(|event| match event {
-            ITIP403RegistryEvents::PolicyAdminUpdated(e) if e.policyId == policy_id => {
-                Some(e.admin)
+) -> (Option<Address>, Option<u8>) {
+    let (mut admin, mut ty) = (None, None);
+    for event in prior_events(diff, frame) {
+        match event {
+            Ev::PolicyAdminUpdated(e) if e.policyId == policy_id && admin.is_none() => {
+                admin = Some(e.admin);
             }
-            ITIP403RegistryEvents::CompoundPolicyCreated(e) if e.policyId == policy_id => {
-                Some(Address::ZERO)
+            Ev::PolicyCreated(e) if e.policyId == policy_id && ty.is_none() => {
+                ty = Some(e.policyType as u8);
             }
-            _ => None,
-        })
-        .or_else(|| {
-            let slot = &TIP403Registry::new().policy_records[policy_id].base.admin;
-            model::around(reader, diff, slot).map(|c| c.before)
-        })
-}
-
-/// Policy type of `policy_id` at the start of a call frame, replaying prior creation events over
-/// the pre-step stored type.
-fn policy_type_at<R: Reader>(
-    reader: &mut R,
-    diff: &Diff,
-    prior_events: &[ITIP403RegistryEvents],
-    policy_id: u64,
-) -> Option<u8> {
-    prior_events
-        .iter()
-        .rev()
-        .find_map(|event| match event {
-            ITIP403RegistryEvents::PolicyCreated(e) if e.policyId == policy_id => {
-                Some(e.policyType as u8)
+            Ev::CompoundPolicyCreated(e) if e.policyId == policy_id => {
+                admin.get_or_insert(Address::ZERO);
+                ty.get_or_insert(PolicyType::COMPOUND as u8);
             }
-            ITIP403RegistryEvents::CompoundPolicyCreated(e) if e.policyId == policy_id => {
-                Some(PolicyType::COMPOUND as u8)
-            }
-            _ => None,
-        })
-        .or_else(|| {
-            let slot = &TIP403Registry::new().policy_records[policy_id]
-                .base
-                .policy_type;
-            model::around(reader, diff, slot).map(|c| c.before)
-        })
-}
-
-/// Normalizes a requested `createPolicy` type to what the precompile emits (pre-T2 converts
-/// `COMPOUND` to `__Invalid`).
-const fn normalized_simple_type(ty: PolicyType) -> PolicyType {
-    match ty {
-        PolicyType::WHITELIST => PolicyType::WHITELIST,
-        PolicyType::BLACKLIST => PolicyType::BLACKLIST,
-        PolicyType::COMPOUND | PolicyType::__Invalid => PolicyType::__Invalid,
+            _ => {}
+        }
+        if admin.is_some() && ty.is_some() {
+            break;
+        }
     }
+    let base = &TIP403Registry::new().policy_records[policy_id].base;
+    let admin = admin.or_else(|| around(reader, diff, &base.admin).map(|c| c.before));
+    let ty = ty.or_else(|| around(reader, diff, &base.policy_type).map(|c| c.before));
+    (admin, ty)
 }

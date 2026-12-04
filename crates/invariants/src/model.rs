@@ -2,7 +2,6 @@
 
 use alloy_primitives::{Address, Log, U256};
 use invariants_core::Probe;
-use tempo_contracts::precompiles::TIP403_REGISTRY_ADDRESS;
 use tempo_precompiles::{
     storage::{Slot, Storable},
     tip20::TIP20Token,
@@ -13,7 +12,7 @@ use crate::{
     Check, Checked, Observe, Ran, StepChecked, TempoHardfork, Views,
     configurable_account::LeafChange,
     fee_amm::TIP_FEE_MANAGER_ADDRESS,
-    storage::{self, Change, Changed, Diff},
+    storage::{self, Changed, Diff},
 };
 
 /// What a runner checks: the accounts its state holds, and the step that led to it.
@@ -79,25 +78,22 @@ pub trait Reader {
         M: Probe + Checked<TempoHardfork>;
 }
 
-/// Whether `diff` could break `contract`'s model: it wrote its storage, logged its events, moved
-/// its balance of a TIP-20, committed a call into the TIP-403 registry, or, for the fee manager,
-/// paused or unpaused a token, which decides whether its pools' LP can exit.
+/// Whether `diff` wrote `contract`'s storage or moved its balance of a TIP-20, the only ways a step
+/// can break the invariants of a contract's model, or, for the fee manager, paused or unpaused a
+/// token, which decides whether its pools' LP can exit.
 pub fn touched(diff: &Diff, contract: Address) -> bool {
-    diff.logs_from(contract).next().is_some()
-        || contract == TIP403_REGISTRY_ADDRESS && diff.calls_to(contract).any(|f| f.committed)
-        || diff.contracts().any(|written| {
-            written == contract
-                || is_tip20_prefix(written) && {
-                    let token = TIP20Token::from_address_unchecked(written);
-                    token
-                        .balances
-                        .changed(diff)
-                        .iter()
-                        .any(|(holder, _)| *holder == contract)
-                        || contract == TIP_FEE_MANAGER_ADDRESS
-                            && token.paused.changed(diff).is_some()
-                }
-        })
+    diff.contracts().any(|written| {
+        written == contract
+            || is_tip20_prefix(written) && {
+                let token = TIP20Token::from_address_unchecked(written);
+                token
+                    .balances
+                    .changed(diff)
+                    .iter()
+                    .any(|(holder, _)| *holder == contract)
+                    || contract == TIP_FEE_MANAGER_ADDRESS && token.paused.changed(diff).is_some()
+            }
+    })
 }
 
 /// The addresses in the topics of `logs`, such as the holders a `Transfer` names.
@@ -108,18 +104,4 @@ pub fn logged_addresses<'a>(
         .flat_map(|log| log.topics())
         .filter(|topic| topic[..12] == [0; 12])
         .map(|topic| Address::from_word(*topic))
-}
-
-/// `slot`'s value before and after the step, `None` when the state lacks it.
-pub(crate) fn around<R: Reader, T: Storable + Copy>(
-    reader: &mut R,
-    diff: &Diff,
-    slot: &Slot<T>,
-) -> Option<Change<T>> {
-    slot.changed(diff).or_else(|| {
-        reader.read(slot).map(|value| Change {
-            before: value,
-            after: value,
-        })
-    })
 }
