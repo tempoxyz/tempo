@@ -64,6 +64,19 @@ impl<'a, E: Engine> EvmViews<'a, E> {
         self.evm.precompiles().contains(address)
     }
 
+    /// Whether `address` is an active precompile or a deployed contract loaded in the overlay.
+    fn has_code(&self, address: &Address) -> bool {
+        self.is_precompile(address)
+            || self
+                .evm
+                .overlay_db()
+                .cache
+                .accounts
+                .get(address)
+                .and_then(Option::as_ref)
+                .is_some_and(|info| info.code_hash != KECCAK256_EMPTY)
+    }
+
     /// How `call` ended. `Ok(None)` when nothing answers: its target has no code, or the call read
     /// a key the pre-state lacks. `Err` when the EVM could not run it.
     fn call_one(&mut self, call: &Call) -> Output {
@@ -159,16 +172,7 @@ impl<E: Engine> Simulate for EvmViews<'_, E> {
                     Err(_) if self.pre_state.missed() => return Ok(None),
                     Err(err) => return Err(ViewFailed::new(call, err)),
                 };
-                let has_code = self.is_precompile(&call.to)
-                    || self
-                        .evm
-                        .overlay_db()
-                        .cache
-                        .accounts
-                        .get(&call.to)
-                        .and_then(Option::as_ref)
-                        .is_some_and(|info| info.code_hash != KECCAK256_EMPTY);
-                Ok(outcome(&result, has_code).filter(|_| !self.pre_state.missed()))
+                Ok(outcome(&result, self.has_code(&call.to)).filter(|_| !self.pre_state.missed()))
             })
             .collect();
         self.clear_overlay();
