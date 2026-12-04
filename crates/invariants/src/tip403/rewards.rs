@@ -183,7 +183,7 @@ fn token_policy_at<R: Reader>(
 
     // No prior policy change in this step, so read the pre-step registry binding or legacy slot.
     let binding = &TIP403Registry::new().token_transfer_policies[token];
-    if around(reader, diff, &binding.is_set).is_some_and(|c| c.before) {
+    if around(reader, diff, &binding.is_set)?.before {
         return Some(around(reader, diff, &binding.policy_id)?.before);
     }
     around(

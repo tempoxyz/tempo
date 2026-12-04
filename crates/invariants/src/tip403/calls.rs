@@ -5,7 +5,7 @@ use std::fmt;
 
 use alloy_primitives::Address;
 use alloy_sol_types::SolCall;
-use invariants_core::{Frame, ensure};
+use invariants_core::Frame;
 use tempo_precompiles::tip403_registry::TIP403Registry;
 
 use super::{
@@ -49,6 +49,7 @@ enum Called {
     CreateCompoundPolicy(
         createCompoundPolicyCall,
         Option<u64>,
+        Option<u8>,
         [Option<u8>; 3],
         Option<[u64; 3]>,
     ),
@@ -139,36 +140,51 @@ pub(super) fn judge(call: &RegistryCall) -> Option<Verdict> {
                     )));
                 }
             }
-            Some(Verdict::Holds)
+            stored_type.is_some().then_some(Verdict::Holds)
         }
-        (Called::SetPolicyAdmin(c, admin, ty), [Ev::PolicyAdminUpdated(e)]) => ensure!(
+        (Called::SetPolicyAdmin(c, admin, ty), [Ev::PolicyAdminUpdated(e)]) => verdict_if_known(
             c.policyId >= 2
                 && admin.is_none_or(|a| a == caller)
                 && ty.is_none_or(|t| t != PolicyType::COMPOUND as u8)
                 && (e.policyId, e.updater, e.admin) == (c.policyId, caller, c.admin),
-            "policy {} (admin {admin:?}, type {ty:?}) emitted {e:?}",
-            c.policyId
+            admin.is_some() && ty.is_some(),
+            || {
+                format!(
+                    "policy {} (admin {admin:?}, type {ty:?}) emitted {e:?}",
+                    c.policyId
+                )
+            },
         ),
-        (Called::ModifyWhitelist(c, admin, ty), [Ev::WhitelistUpdated(e)]) => ensure!(
+        (Called::ModifyWhitelist(c, admin, ty), [Ev::WhitelistUpdated(e)]) => verdict_if_known(
             c.policyId >= 2
                 && admin.is_none_or(|a| a == caller)
                 && ty.is_none_or(|t| t == PolicyType::WHITELIST as u8)
                 && (e.policyId, e.updater, e.account, e.allowed)
                     == (c.policyId, caller, c.account, c.allowed),
-            "policy {} (admin {admin:?}, type {ty:?}) emitted {e:?}",
-            c.policyId
+            admin.is_some() && ty.is_some(),
+            || {
+                format!(
+                    "policy {} (admin {admin:?}, type {ty:?}) emitted {e:?}",
+                    c.policyId
+                )
+            },
         ),
-        (Called::ModifyBlacklist(c, admin, ty), [Ev::BlacklistUpdated(e)]) => ensure!(
+        (Called::ModifyBlacklist(c, admin, ty), [Ev::BlacklistUpdated(e)]) => verdict_if_known(
             c.policyId >= 2
                 && admin.is_none_or(|a| a == caller)
                 && ty.is_none_or(|t| t == PolicyType::BLACKLIST as u8)
                 && (e.policyId, e.updater, e.account, e.restricted)
                     == (c.policyId, caller, c.account, c.restricted),
-            "policy {} (admin {admin:?}, type {ty:?}) emitted {e:?}",
-            c.policyId
+            admin.is_some() && ty.is_some(),
+            || {
+                format!(
+                    "policy {} (admin {admin:?}, type {ty:?}) emitted {e:?}",
+                    c.policyId
+                )
+            },
         ),
         (
-            Called::CreateCompoundPolicy(c, ret, sub_types, stored_subs),
+            Called::CreateCompoundPolicy(c, ret, stored_type, sub_types, stored_subs),
             [Ev::CompoundPolicyCreated(e)],
         ) => {
             let subs = [
@@ -179,28 +195,46 @@ pub(super) fn judge(call: &RegistryCall) -> Option<Verdict> {
             let subs_ok = subs.into_iter().zip(sub_types).all(|(sub, ty)| {
                 sub < e.policyId && (is_builtin(sub) || ty.is_none_or(is_simple_type))
             });
-            ensure!(
+            let subs_known = subs
+                .into_iter()
+                .zip(sub_types)
+                .all(|(sub, ty)| is_builtin(sub) || ty.is_some());
+            verdict_if_known(
                 e.policyId >= 2
                     && *ret == Some(e.policyId)
                     && (
                         e.creator,
                         e.senderPolicyId,
                         e.recipientPolicyId,
-                        e.mintRecipientPolicyId
+                        e.mintRecipientPolicyId,
                     ) == (
                         caller,
                         c.senderPolicyId,
                         c.recipientPolicyId,
-                        c.mintRecipientPolicyId
+                        c.mintRecipientPolicyId,
                     )
+                    && stored_type.is_none_or(|t| t == PolicyType::COMPOUND as u8)
                     && stored_subs.is_none_or(|stored| stored == subs)
                     && subs_ok,
-                "returned {ret:?}, stored subs {stored_subs:?}, sub types {sub_types:?}, emitted {e:?}"
+                stored_type.is_some() && stored_subs.is_some() && subs_known,
+                || {
+                    format!(
+                        "returned {ret:?}, stored_type {stored_type:?}, stored subs {stored_subs:?}, sub types {sub_types:?}, emitted {e:?}"
+                    )
+                },
             )
         }
         (_, events) => Some(Verdict::Broken(format!(
             "emitted unexpected events: {events:?}"
         ))),
+    }
+}
+
+fn verdict_if_known(ok: bool, known: bool, msg: impl FnOnce() -> String) -> Option<Verdict> {
+    if !ok {
+        Some(Verdict::Broken(msg()))
+    } else {
+        known.then_some(Verdict::Holds)
     }
 }
 
@@ -218,15 +252,30 @@ fn judge_created_pair(
         PolicyType::BLACKLIST => PolicyType::BLACKLIST,
         PolicyType::COMPOUND | PolicyType::__Invalid => PolicyType::__Invalid,
     };
-    ensure!(
+    verdict_if_known(
         created.policyId >= 2
             && ret == Some(created.policyId)
             && (created.updater, created.policyType) == (caller, expected_type)
             && stored_type.is_none_or(|t| t == expected_type as u8)
             && (admin.policyId, admin.updater, admin.admin)
                 == (created.policyId, caller, expected_admin),
-        "returned {ret:?}, stored_type {stored_type:?}, emitted {created:?} and {admin:?}"
+        stored_type.is_some(),
+        || {
+            format!(
+                "returned {ret:?}, stored_type {stored_type:?}, emitted {created:?} and {admin:?}"
+            )
+        },
     )
+}
+
+fn stored_policy_type<R: Reader>(reader: &mut R, diff: &Diff, ret: Option<u64>) -> Option<u8> {
+    let id = ret?;
+    around(
+        reader,
+        diff,
+        &TIP403Registry::new().policy_records[id].base.policy_type,
+    )
+    .map(|c| c.after)
 }
 
 fn registry_call<R: Reader>(reader: &mut R, diff: &Diff, frame: &Frame) -> Option<RegistryCall> {
@@ -234,26 +283,12 @@ fn registry_call<R: Reader>(reader: &mut R, diff: &Diff, frame: &Frame) -> Optio
     let called = match selector {
         createPolicyCall::SELECTOR => {
             let ret = frame.outcome.returns::<createPolicyCall>();
-            let stored_type = ret.and_then(|id| {
-                around(
-                    reader,
-                    diff,
-                    &TIP403Registry::new().policy_records[id].base.policy_type,
-                )
-                .map(|c| c.after)
-            });
+            let stored_type = stored_policy_type(reader, diff, ret);
             Called::CreatePolicy(frame.decode::<createPolicyCall>()?, ret, stored_type)
         }
         createPolicyWithAccountsCall::SELECTOR => {
             let ret = frame.outcome.returns::<createPolicyWithAccountsCall>();
-            let stored_type = ret.and_then(|id| {
-                around(
-                    reader,
-                    diff,
-                    &TIP403Registry::new().policy_records[id].base.policy_type,
-                )
-                .map(|c| c.after)
-            });
+            let stored_type = stored_policy_type(reader, diff, ret);
             Called::CreatePolicyWithAccounts(
                 frame.decode::<createPolicyWithAccountsCall>()?,
                 ret,
@@ -278,6 +313,7 @@ fn registry_call<R: Reader>(reader: &mut R, diff: &Diff, frame: &Frame) -> Optio
         createCompoundPolicyCall::SELECTOR => {
             let call = frame.decode::<createCompoundPolicyCall>()?;
             let ret = frame.outcome.returns::<createCompoundPolicyCall>();
+            let stored_type = stored_policy_type(reader, diff, ret);
             let sub_types = [
                 call.senderPolicyId,
                 call.recipientPolicyId,
@@ -289,7 +325,7 @@ fn registry_call<R: Reader>(reader: &mut R, diff: &Diff, frame: &Frame) -> Optio
                     .flatten()
             });
             let stored_subs = ret.and_then(|id| super::read_compound_subs(reader, diff, id));
-            Called::CreateCompoundPolicy(call, ret, sub_types, stored_subs)
+            Called::CreateCompoundPolicy(call, ret, stored_type, sub_types, stored_subs)
         }
         _ => return None,
     };
