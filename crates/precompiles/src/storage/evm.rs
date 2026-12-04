@@ -481,6 +481,15 @@ where
         self.with_loaded_account(address, |info, _| f(info))
     }
 
+    #[inline]
+    fn with_account_code(
+        &mut self,
+        address: Address,
+        f: &mut dyn FnMut(&AccountInfo, &Bytecode),
+    ) -> Result<(), TempoPrecompileError> {
+        self.with_loaded_account(address, |info, code| f(info, &code))
+    }
+
     fn with_warm_caller_info(
         &mut self,
         address: Address,

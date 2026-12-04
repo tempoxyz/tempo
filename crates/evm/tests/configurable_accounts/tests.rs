@@ -16,7 +16,10 @@ use evm2::{
 use p256::ecdsa::{SigningKey, signature::hazmat::PrehashSigner};
 use reth_chainspec::EthChainSpec;
 use reth_ethereum_primitives::Block as EthereumBlock;
-use reth_evm::{BlockExecutor, ConfigureEvm};
+use reth_evm::{
+    BlockExecutor, ConfigureEvm,
+    precompile_cache::{CachedPrecompileProvider, PrecompileCacheMap, PrecompileCachePolicy},
+};
 use reth_execution_types::{BundleSource, ExecutionOutcome};
 use reth_primitives_traits::{Block as _, SignedTransaction};
 use reth_provider::{
@@ -51,6 +54,7 @@ use tempo_evm::{
 use tempo_precompiles::{
     Precompile,
     configurable_account::{CONFIGURABLE_ACCOUNT_CODE, CONFIGURABLE_ACCOUNT_CODE_HASH, shim},
+    ecrecover::ECRECOVER_ADDRESS,
     error::TempoPrecompileError,
     input_cost,
     nonce::NonceManager,
@@ -5641,4 +5645,84 @@ fn granted_configurable_account_access_ignores_beneficiary_warmth() {
         result.total_gas_spent
     };
     assert_eq!(gas(delegate), gas(Address::repeat_byte(0x77)));
+}
+
+/// An `ecrecover` call recovering the fixture owner's signature over a fixed digest.
+fn ecrecover_call(f: &Fixture) -> Call {
+    let digest = B256::repeat_byte(0x42);
+    let signature = f.owner.sign_hash_sync(&digest).unwrap();
+    let mut input = [0u8; 128];
+    input[..32].copy_from_slice(digest.as_slice());
+    input[63] = signature.v_byte();
+    input[64..96].copy_from_slice(&signature.r().to_be_bytes::<32>());
+    input[96..].copy_from_slice(&signature.s().to_be_bytes::<32>());
+    Call::new(ECRECOVER_ADDRESS, input.to_vec())
+}
+
+/// Whether `ecrecover` still recovers the owner's key once its account migrates at `spec`, with
+/// the Ethereum precompiles behind the engine's input-keyed result cache when `cached`. The call
+/// before migration recovers the owner either way, so a cached result would be served after it.
+#[test_case(TempoHardfork::T14, false => true)]
+#[test_case(TempoHardfork::T14, true => true)]
+#[test_case(TempoHardfork::T15, false => false)]
+#[test_case(TempoHardfork::T15, true => false)]
+fn ecrecover_of_a_migrated_account(spec: TempoHardfork, cached: bool) -> bool {
+    let mut f = Fixture::with_spec(false, spec);
+    if cached {
+        let precompiles = TempoPrecompiles::with_base(
+            CachedPrecompileProvider::new(
+                TempoPrecompiles::<TempoEvmTypes>::base_precompiles(spec),
+                PrecompileCacheMap::default(),
+                spec,
+                PrecompileCachePolicy::All,
+                false,
+            ),
+            spec,
+            f.evm.ext().actions.clone(),
+            f.evm.ext().non_creditable_slots.clone(),
+        );
+        let version = *f.evm.version();
+        f.evm.set_execution_config(
+            ExecutionConfig::for_spec_and_version(spec, version),
+            spec,
+            tempo_tx_registry(spec.into()),
+            precompiles,
+        );
+    }
+    let call = ecrecover_call(&f);
+    let owner = f.owner.address().into_word();
+
+    let result = f.run(&f.primitive(3, vec![call.clone()]));
+    assert!(result.status, "{result:?}");
+    assert_eq!(result.output[..], owner[..]);
+
+    let new_owner = signer(2);
+    let config = migrate(&mut f, 4, new_owner.address());
+    let tx = configurable_account_signed_by(f.account, &config, &new_owner, aa_tx(5, vec![call]));
+    let result = f.run(&tx);
+    assert!(result.status, "{result:?}");
+    assert!(result.output.is_empty() || result.output[..] == owner[..]);
+    result.output[..] == owner[..]
+}
+
+/// From T15 a delegated EOA keeps recovering through `ecrecover` and can migrate in one step: the
+/// migration replaces the delegation indicator with the protocol marker.
+#[test]
+fn eoa_migration_replaces_a_delegation_from_t15() {
+    let mut f = Fixture::with_spec(false, TempoHardfork::T15);
+    set_delegation(&mut f, 3, Address::repeat_byte(0x74));
+    let call = ecrecover_call(&f);
+    let result = f.run(&f.primitive(5, vec![call.clone()]));
+    assert!(result.status, "{result:?}");
+    assert_eq!(result.output[..], f.owner.address().into_word()[..]);
+
+    let config = f.upgraded(1, owner_set(vec![signer(2).address()]));
+    let result = f.run(&f.primitive(6, vec![Fixture::upgrade(&config)]));
+    assert_upgraded(&mut f, &result, &config);
+
+    // Once migrated, the account is retired like any other.
+    let tx = configurable_account_signed_by(f.account, &config, &signer(2), aa_tx(7, vec![call]));
+    let result = f.run(&tx);
+    assert!(result.status, "{result:?}");
+    assert!(result.output.is_empty());
 }
