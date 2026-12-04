@@ -8,15 +8,16 @@
 //! - Method tier enforcement (restricted/disabled/unknown methods)
 
 use crate::utils::{
-    DEFAULT_TIMEOUT, TIP20_TX_GAS, l1_dev_signer, now_secs, start_zone_with_redacted_rpc,
-    start_zone_with_redacted_rpc_l1, start_zone_with_redacted_rpc_l1_with_encryption,
+    DEFAULT_TIMEOUT, TIP20_TX_GAS, WithdrawalArgs, l1_dev_signer, now_secs,
+    start_zone_with_redacted_rpc, start_zone_with_redacted_rpc_l1,
+    start_zone_with_redacted_rpc_l1_with_encryption,
 };
 use alloy::{
     primitives::{Address, B256, TxKind, U256, address, hex},
     signers::local::PrivateKeySigner,
 };
 use alloy_eips::eip2718::Encodable2718;
-use alloy_provider::ProviderBuilder;
+use alloy_provider::{Provider, ProviderBuilder};
 use alloy_signer::SignerSync;
 use alloy_sol_types::{SolCall, SolError};
 use futures::{SinkExt, StreamExt};
@@ -31,8 +32,8 @@ use tempo_contracts::{
         account_keychain::IAccountKeychain::SignatureType as KeyInfoSignatureType,
     },
     zones::{
-        IZoneInbox, TEMPO_STATE_ADDRESS, TempoState, Unauthorized, ZONE_INBOX_ADDRESS,
-        ZONE_TOKEN_ADDRESS,
+        IZoneInbox, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState, Unauthorized, ZONE_INBOX_ADDRESS,
+        ZONE_OUTBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZonePortal,
     },
 };
 use tempo_precompiles::{
@@ -1698,6 +1699,169 @@ async fn test_zone_get_encryption_key_reads_latest_l1_key() -> eyre::Result<()> 
             "yParity": second_prefix,
             "keyIndex": "0x1",
         })
+    );
+
+    Ok(())
+}
+
+/// `zone_estimateWithdrawalFee` prices a withdrawal from the outbox and, with a callback, the
+/// deposit the callback makes back into the zone from the portal at the Tempo head.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let ctx = start_zone_with_redacted_rpc_l1().await?;
+    let caller = ctx.l1().user_signer();
+    let admin = ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
+        .wallet(ctx.l1().admin_signer())
+        .connect_http(ctx.l1().http_url().clone());
+    let admin_portal = ZonePortal::new(ctx.portal_address(), &admin);
+    let zone_gas_rate = 7;
+    admin_portal
+        .setZoneGasRate(zone_gas_rate)
+        .send()
+        .await?
+        .get_receipt()
+        .await?;
+
+    let zone_provider = ctx.zone.provider();
+    let outbox = IZoneOutbox::new(ZONE_OUTBOX_ADDRESS, &zone_provider);
+    let amount = 1_000_000u128;
+
+    let plain = ctx
+        .call_as_user(
+            "zone_estimateWithdrawalFee",
+            json!([{ "token": PATH_USD_ADDRESS, "to": caller.address(), "amount": U256::from(amount) }]),
+            &caller,
+        )
+        .await?;
+    assert_eq!(
+        plain["result"],
+        json!({
+            "gasLimit": "0x0",
+            "withdrawalFee": U256::from(outbox.calculateWithdrawalFee(0).call().await?),
+            "callbackDeposit": null,
+        }),
+        "{plain}"
+    );
+
+    let reveal_without_callback = ctx
+        .call_as_user(
+            "zone_estimateWithdrawalFee",
+            json!([{ "token": PATH_USD_ADDRESS, "to": caller.address(), "amount": U256::from(amount), "revealOrg": true }]),
+            &caller,
+        )
+        .await?;
+    assert_eq!(
+        reveal_without_callback["error"]["code"], -32602,
+        "{reveal_without_callback}"
+    );
+
+    let router = ctx
+        .l1()
+        .deploy_router(ctx.l1().native_zone_factory().await?)
+        .await?;
+    let callback = WithdrawalArgs::cross_zone_via_router(
+        ctx.l1(),
+        amount,
+        router,
+        ctx.portal_address(),
+        PATH_USD_ADDRESS,
+        caller.address(),
+        caller.address(),
+    )
+    .await?;
+    let mut params = json!([{
+        "token": PATH_USD_ADDRESS,
+        "to": router,
+        "amount": U256::from(amount),
+        "data": callback.data,
+    }]);
+
+    // The portal rejects a callback to an unregistered gateway, and the estimate returns that
+    // revert.
+    let rejected = ctx
+        .call_as_user("zone_estimateWithdrawalFee", params.clone(), &caller)
+        .await?;
+    assert_eq!(rejected["error"]["code"], 3, "{rejected}");
+    assert_eq!(
+        rejected["error"]["data"],
+        json!(hex::encode_prefixed(
+            ZonePortal::InvalidCallbackTarget::SELECTOR
+        )),
+        "{rejected}"
+    );
+
+    ctx.zone.set_gateway(router, true).await?;
+    // The portal pays the callback out of the zone's deposits.
+    ctx.l1().fund_user(ctx.portal_address(), amount).await?;
+
+    // The caller is in no org, so revealing it gives the callback org 0.
+    params[0]["revealOrg"] = json!(true);
+    let response = ctx
+        .call_as_user("zone_estimateWithdrawalFee", params, &caller)
+        .await?;
+    let estimate: zone_rpc::types::EstimateWithdrawalFeeResponse =
+        serde_json::from_value(response["result"].clone())
+            .map_err(|err| eyre::eyre!("{err}: {response}"))?;
+    let gas_limit = estimate.gas_limit.to::<u64>();
+    assert_eq!(
+        estimate.withdrawal_fee.to::<u128>(),
+        outbox.calculateWithdrawalFee(gas_limit).call().await?
+    );
+
+    let deposit = estimate
+        .callback_deposit
+        .ok_or_else(|| eyre::eyre!("missing callback deposit: {response}"))?;
+    let l1_provider = ctx.l1().provider();
+    let portal = ZonePortal::new(ctx.portal_address(), &l1_provider);
+    let at = alloy_eips::BlockId::number(deposit.tempo_block_number.to());
+
+    // The callback succeeds with the estimated gas limit and fails with 2% less.
+    let sender_tag =
+        tempo_contracts::zones::Withdrawal::sender_tag(caller.address(), B256::ZERO, 0);
+    let deliver = |gas_limit| {
+        portal
+            .deliverWithdrawal(
+                PATH_USD_ADDRESS,
+                router,
+                amount,
+                sender_tag,
+                0,
+                gas_limit,
+                callback.data.clone(),
+            )
+            .from(ctx.portal_address())
+            .block(at)
+    };
+    deliver(gas_limit).call().await?;
+    let error = deliver(gas_limit * 98 / 100)
+        .call()
+        .await
+        .expect_err("the callback succeeded with less than the estimated gas limit");
+    assert!(
+        error
+            .as_decoded_error::<ZonePortal::CallbackRejected>()
+            .is_some(),
+        "{error}"
+    );
+
+    let fee = u128::from(portal.FIXED_DEPOSIT_GAS().block(at).call().await?) * zone_gas_rate;
+    assert_eq!(deposit.fee.to::<u128>(), fee);
+    let block = l1_provider
+        .get_block_by_number(deposit.tempo_block_number.to::<u64>().into())
+        .await?
+        .ok_or_else(|| eyre::eyre!("missing Tempo block"))?;
+    let base_fee = alloy_consensus::BlockHeader::base_fee_per_gas(&block.header)
+        .ok_or_else(|| eyre::eyre!("Tempo block has no base fee"))?;
+    // `ZonePortal.TEMPO_BASE_FEE_SCALE` is internal, so the test restates it.
+    let bounceback_fee = (u128::from(portal.bouncebackGas().block(at).call().await?)
+        * u128::from(base_fee))
+    .div_ceil(1_000_000_000_000);
+    assert_eq!(deposit.min_amount.to::<u128>(), fee + bounceback_fee);
+    assert_eq!(
+        deposit.required,
+        portal.isAccessEnforced().block(at).call().await?
     );
 
     Ok(())

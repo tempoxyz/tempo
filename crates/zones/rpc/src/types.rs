@@ -2,7 +2,7 @@
 
 use std::{future::Future, pin::Pin};
 
-use alloy_primitives::{Address, B256, Bytes, FixedBytes, U64, U256};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, U64, U128, U256};
 use alloy_rpc_types_debug::ExecutionWitness;
 use jsonrpsee::types::ErrorObjectOwned;
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -248,6 +248,56 @@ pub struct ZoneInfoResponse {
     /// The zone chain ID.
     pub chain_id: U64,
     /// The latest Tempo block imported into the zone.
+    pub tempo_block_number: U64,
+}
+
+/// Parameters of `zone_estimateWithdrawalFee`: the fields of a withdrawal its callback on Tempo
+/// depends on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EstimateWithdrawalFeeRequest {
+    /// The withdrawn TIP-20 token.
+    pub token: Address,
+    /// The Tempo recipient, which receives the callback.
+    pub to: Address,
+    /// The amount the recipient receives.
+    pub amount: U128,
+    /// The callback's data, or `None` for a plain withdrawal.
+    #[serde(default)]
+    pub data: Option<Bytes>,
+    /// Whether the withdrawal reveals the caller's org to the callback.
+    #[serde(default)]
+    pub reveal_org: bool,
+}
+
+/// Response payload for `zone_estimateWithdrawalFee`, with amounts in units of the withdrawn token.
+///
+/// The callback is simulated and fees are read at the latest Tempo block, so both can change by
+/// the time the withdrawal is processed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EstimateWithdrawalFeeResponse {
+    /// The callback gas limit to request: within 1.5% above the least that lets the simulated
+    /// callback succeed, or 0 for a plain withdrawal.
+    pub gas_limit: U64,
+    /// The fee the zone charges on top of the withdrawn amount for `gasLimit`.
+    pub withdrawal_fee: U128,
+    /// The deposit a callback makes back into the zone, or `None` for a plain withdrawal.
+    pub callback_deposit: Option<CallbackDepositEstimate>,
+}
+
+/// What a withdrawal callback's deposit back into the zone costs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallbackDepositEstimate {
+    /// Whether the callback must deposit back into the zone, as on a zone that enforces access.
+    pub required: bool,
+    /// The deposit fee, deducted from the deposited amount.
+    pub fee: U128,
+    /// The smallest deposit the portal accepts: the fee plus the bounce-back reserve at the Tempo
+    /// block's base fee.
+    pub min_amount: U128,
+    /// The Tempo block the portal's fees were read at.
     pub tempo_block_number: U64,
 }
 
@@ -544,6 +594,7 @@ define_methods! {
     ZoneGetZoneInfo => "zone_getZoneInfo",
     ZoneGetEncryptionKey => "zone_getEncryptionKey",
     ZoneDeriveDepositAddresses => "zone_deriveDepositAddresses",
+    ZoneEstimateWithdrawalFee => "zone_estimateWithdrawalFee",
     EthGetTransactionByHash => "eth_getTransactionByHash",
     EthGetTransactionReceipt => "eth_getTransactionReceipt",
     EthGetLogs => "eth_getLogs",
