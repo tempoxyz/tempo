@@ -1424,7 +1424,7 @@ contract ZonePortal is IZonePortal {
             // account or newly registered gateway bounces without blocking the FIFO.
             success = (!_isGatewayEnforced || !hasRole(withdrawal.to, Role.CallbackGateway))
                 && _isAllowed(withdrawal.to)
-                && _tryTransfer(_token, withdrawal.to, withdrawal.amount);
+                && _tryTransfer(_token, withdrawal.to, withdrawal.amount, withdrawal.memo);
         } else {
             // Isolate callback effects so failure can be caught without reverting the dequeue.
             try this.deliverWithdrawal(
@@ -1546,6 +1546,26 @@ contract ZonePortal is IZonePortal {
         internal
         returns (bool success)
     {
+        return _tryTransfer(token, to, amount, bytes32(0));
+    }
+
+    /// @notice Attempt a TIP-20 transfer carrying `memo`, without bubbling recipient/policy reverts.
+    /// @dev A nonzero `memo` pays out with `transferWithMemo`, so the recipient sees it in a
+    ///      `TransferWithMemo` event; a zero `memo` pays out with a plain `transfer`.
+    /// @param token The TIP-20 token to transfer.
+    /// @param to The recipient address.
+    /// @param amount The token amount to transfer.
+    /// @param memo The memo to attach, or zero for none.
+    /// @return success True if the transfer completed directly to `to`.
+    function _tryTransfer(
+        address token,
+        address to,
+        uint128 amount,
+        bytes32 memo
+    )
+        internal
+        returns (bool success)
+    {
         address effectiveRecipient;
         try StdPrecompiles.ADDRESS_REGISTRY.resolveRecipient(to) returns (address resolved) {
             effectiveRecipient = resolved;
@@ -1561,6 +1581,14 @@ contract ZonePortal is IZonePortal {
             if (!authorized) return false;
         } catch {
             return false;
+        }
+
+        if (memo != bytes32(0)) {
+            try ITIP20(token).transferWithMemo(to, amount, memo) {
+                return true;
+            } catch {
+                return false;
+            }
         }
 
         try ITIP20(token).transfer(to, amount) returns (bool ok) {

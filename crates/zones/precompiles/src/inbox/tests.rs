@@ -1,7 +1,7 @@
 use super::*;
 
 use alloy_primitives::{B256, Bytes, U256, address, keccak256};
-use alloy_sol_types::{SolCall, SolError, SolInterface, SolValue};
+use alloy_sol_types::{SolCall, SolError, SolEvent, SolInterface, SolValue};
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
     precompiles::UnknownFunctionSelector,
@@ -551,6 +551,35 @@ fn deposit_uses_child_anchor_key_and_mints_plaintext_recipient() -> eyre::Result
             .storage_requests()
             .contains(&(PORTAL, B256::from(slot_x), 1))
     );
+    Ok(())
+}
+
+#[test_case(TempoHardfork::T13, B256::repeat_byte(0xcc), false ; "memo before t15")]
+#[test_case(TempoHardfork::T15, B256::repeat_byte(0xcc), true ; "memo from t15")]
+#[test_case(TempoHardfork::T15, B256::ZERO, false ; "zero memo from t15")]
+fn deposit_memo_is_minted_with_memo_from_t15(
+    hardfork: TempoHardfork,
+    memo: B256,
+    minted_with_memo: bool,
+) -> eyre::Result<()> {
+    let mut env = ZoneSpec { hardfork, ..spec() }.apply()?;
+    let mut fixture = EncryptedDepositFixture::new();
+    fixture.memo = memo;
+    seed_encryption_key(&env, &fixture);
+    let (deposit, decryption) = encrypted_deposit(&fixture, fixture.to, 900);
+    let queued = env.queue_deposit(DepositType::Deposit, deposit);
+
+    let output = env.advance_tempo(vec![queued], vec![decryption], Vec::new())?;
+    assert!(output.is_success(), "{output:?}");
+    assert_eq!(env.balance(PATH_USD_ADDRESS, fixture.to), U256::from(900));
+    let memo_mints = env
+        .ctx
+        .logs()
+        .iter()
+        .filter_map(|log| ITIP20::TransferWithMemo::decode_log(log).ok())
+        .filter(|event| event.from.is_zero() && event.to == fixture.to && event.memo == memo)
+        .count();
+    assert_eq!(memo_mints, usize::from(minted_with_memo));
     Ok(())
 }
 
