@@ -16,8 +16,9 @@ pub use p384::{verify_p384_der, verify_p384_fixed};
 pub use slh_dsa::slh_dsa_test_utils;
 pub use slh_dsa::{
     SLH_DSA_128S_ADDRESS_DOMAIN, SLH_DSA_128S_PUBLIC_KEY_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH,
-    SLH_DSA_CONFIGURABLE_MESSAGE_CONTEXT, SLH_DSA_CONFIGURABLE_TX_CONTEXT, SlhDsaPayload,
-    derive_slh_dsa_128s_address, verify_slh_dsa_128s, verify_slh_dsa_128s_message,
+    SLH_DSA_CONFIGURABLE_MESSAGE_CONTEXT, SLH_DSA_CONFIGURABLE_TX_CONTEXT, SLH_DSA_MESSAGE_CONTEXT,
+    SLH_DSA_TX_CONTEXT, SlhDsaPayload, derive_slh_dsa_128s_address, verify_slh_dsa_128s,
+    verify_slh_dsa_128s_message,
 };
 pub use webauthn::verify_webauthn;
 

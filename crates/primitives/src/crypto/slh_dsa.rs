@@ -1,4 +1,4 @@
-//! HashSLH-DSA-SHA2-128s (FIPS 205 with a SHA-256 prehash) configurable account owner approvals
+//! HashSLH-DSA-SHA2-128s (FIPS 205 with a SHA-256 prehash) signatures
 //! (TIP-1190, signature type `0x06`).
 //!
 //! Verification formats the HashSLH-DSA message `M'` (FIPS 205 Algorithm 25) here and checks it
@@ -27,6 +27,13 @@ pub const SLH_DSA_CONFIGURABLE_TX_CONTEXT: &[u8] = b"tempo:configurable-account:
 /// `verifyConfigurableAccount` (TIP-1190 §3).
 pub const SLH_DSA_CONFIGURABLE_MESSAGE_CONTEXT: &[u8] = b"tempo:configurable-account:message:v1";
 
+/// FIPS 205 context of a standalone SLH-DSA account's own transaction (TIP-1190 §2).
+pub const SLH_DSA_TX_CONTEXT: &[u8] = b"tempo:tx:v1";
+
+/// FIPS 205 context of an SLH-DSA signature checked by `ISignatureVerifier.recover` and
+/// `verify` (TIP-1190 §2).
+pub const SLH_DSA_MESSAGE_CONTEXT: &[u8] = b"tempo:message:v1";
+
 /// DER-encoded OID of SHA-256 (`2.16.840.1.101.3.4.2.1`), the HashSLH-DSA prehash.
 const OID_SHA256: [u8; 11] = [
     0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
@@ -43,6 +50,23 @@ pub struct SlhDsaPayload {
 }
 
 impl SlhDsaPayload {
+    /// A standalone account's own transaction: `X = S`, the transaction's signing bytes
+    /// (`encode_for_signing`).
+    pub fn tx(signing_bytes: &[u8]) -> Self {
+        Self {
+            context: SLH_DSA_TX_CONTEXT,
+            message: signing_bytes.to_vec(),
+        }
+    }
+
+    /// `ISignatureVerifier.recover` and `verify`: `X = hash`.
+    pub fn message(hash: B256) -> Self {
+        Self {
+            context: SLH_DSA_MESSAGE_CONTEXT,
+            message: hash.to_vec(),
+        }
+    }
+
     /// The account's own transaction: `X = S || account || version`, where `S` is the
     /// transaction's signing bytes (`encode_for_signing`) and `version` is the configuration
     /// version as 8 big-endian bytes.

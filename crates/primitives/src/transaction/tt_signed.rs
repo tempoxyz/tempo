@@ -155,6 +155,10 @@ impl AASigned {
             TempoSignature::ConfigurableAccount(signature) if signature.has_slh_dsa_approval() => {
                 signature.recover_tx_account(*sig_hash, &self.signing_bytes())?
             }
+            // A standalone SLH-DSA sender signs the signing bytes under `tempo:tx:v1`.
+            TempoSignature::Primitive(signature) if signature.is_slh_dsa() => {
+                signature.recover_tx_signer(sig_hash, &self.signing_bytes())?
+            }
             signature => signature.recover_signer(sig_hash)?,
         };
         if let Some(auth) = &self.tx.key_authorization

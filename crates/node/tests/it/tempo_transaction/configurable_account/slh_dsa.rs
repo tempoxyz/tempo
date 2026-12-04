@@ -444,3 +444,174 @@ async fn ecdsa_and_slh_dsa_128s_sign_two_of_two() -> eyre::Result<()> {
     }
     Ok(())
 }
+
+/// A standalone SLH-DSA-SHA2-128s sender signs over TIP-1190 `tx`.
+fn standalone(slh: &SlhDsaOwner, tx: &TempoTransaction) -> TempoSignature {
+    let mut signing_bytes = Vec::new();
+    tx.encode_for_signing(&mut signing_bytes);
+    TempoSignature::Primitive(slh.sign(&SlhDsaPayload::tx(&signing_bytes)))
+}
+
+/// A standalone SLH-DSA EOA (`0x06`) sends from T15 for exactly its intrinsic verification gas
+/// over an ECDSA EOA, its estimate covers the send, and a signature in the message context or
+/// over other transaction bytes does not recover the sender.
+#[tokio::test(flavor = "multi_thread")]
+async fn standalone_slh_dsa_eoa_sends() -> eyre::Result<()> {
+    let mut env = t15_environment().await?;
+    let chain_id = env.chain_id();
+    let slh = SlhDsaOwner::new(0x91);
+    let ecdsa = signer(0x92);
+    env.fund_account(slh.address()).await?;
+    env.fund_account(ecdsa.address()).await?;
+
+    let estimate = tempo_provider(&env)
+        .estimate_gas(TempoTransactionRequest {
+            inner: TransactionRequest {
+                from: Some(slh.address()),
+                to: Some(noop().to),
+                ..Default::default()
+            },
+            fee_token: Some(DEFAULT_FEE_TOKEN),
+            key_type: Some(SignatureType::SlhDsa128s),
+            ..Default::default()
+        })
+        .latest()
+        .await?;
+
+    // Signed in the message context, or over other transaction bytes, the sender does not recover.
+    let tx = create_basic_aa_tx(chain_id, 0, vec![noop()], estimate);
+    for wrong in [
+        TempoSignature::Primitive(slh.sign(&SlhDsaPayload::message(tx.signature_hash()))),
+        standalone(
+            &slh,
+            &create_basic_aa_tx(chain_id, 1, vec![noop()], estimate),
+        ),
+    ] {
+        let error = rejection(&env, tx.clone(), wrong).await;
+        assert_rpc_error(&error, INVALID_PARAMS_CODE, "invalid transaction signature")?;
+    }
+
+    let signature = standalone(&slh, &tx);
+    let TempoSignature::Primitive(primitive) = &signature else {
+        unreachable!()
+    };
+    let intrinsic = primitive.intrinsic_verification_gas();
+    let slh_send = submit(&mut env, tx, signature, true).await?;
+    assert_eq!(slh_send.from(), slh.address());
+    assert!(
+        slh_send.gas_used() <= estimate,
+        "{} > {estimate}",
+        slh_send.gas_used()
+    );
+
+    let tx = create_basic_aa_tx(chain_id, 0, vec![noop()], estimate);
+    let signature = TempoSignature::Primitive(PrimitiveSignature::Secp256k1(
+        ecdsa.sign_hash_sync(&tx.signature_hash())?,
+    ));
+    let ecdsa_send = submit(&mut env, tx, signature, true).await?;
+    assert_eq!(slh_send.gas_used() - ecdsa_send.gas_used(), intrinsic);
+    Ok(())
+}
+
+/// Before T15, a standalone SLH-DSA sender and an SLH-DSA `recover` are rejected.
+#[tokio::test(flavor = "multi_thread")]
+async fn standalone_slh_dsa_rejected_when_inactive() -> eyre::Result<()> {
+    let mut env = environment().await?;
+    let slh = SlhDsaOwner::new(0x93);
+    env.fund_account(slh.address()).await?;
+    let tx = create_basic_aa_tx(env.chain_id(), 0, vec![noop()], GAS_LIMIT);
+    reject_with(
+        &env,
+        tx.clone(),
+        standalone(&slh, &tx),
+        TempoInvalidTransaction::ConfigurableAccount(ConfigurableAccountError::SlhDsaInactive),
+    )
+    .await?;
+
+    let hash = B256::repeat_byte(0x5b);
+    let error = ISignatureVerifier::new(SIGNATURE_VERIFIER_ADDRESS, env.provider())
+        .recover(hash, slh.sign(&SlhDsaPayload::message(hash)).to_bytes())
+        .call()
+        .await
+        .expect_err("an inactive SLH-DSA signature is malformed");
+    assert_eq!(
+        error.as_revert_data(),
+        Some(ISignatureVerifier::InvalidFormat {}.abi_encode().into())
+    );
+    Ok(())
+}
+
+/// From T15, `recover` and `verify` accept an SLH-DSA signature in the `tempo:message:v1`
+/// context only.
+#[tokio::test(flavor = "multi_thread")]
+async fn signature_verifier_recovers_slh_dsa() -> eyre::Result<()> {
+    let env = t15_environment().await?;
+    let slh = SlhDsaOwner::new(0x94);
+    let verifier = ISignatureVerifier::new(SIGNATURE_VERIFIER_ADDRESS, env.provider());
+    let hash = B256::repeat_byte(0x5c);
+    let signature = slh.sign(&SlhDsaPayload::message(hash)).to_bytes();
+    assert_eq!(
+        verifier.recover(hash, signature.clone()).call().await?,
+        slh.address()
+    );
+    assert!(
+        verifier
+            .verify(slh.address(), hash, signature.clone())
+            .call()
+            .await?
+    );
+    assert!(
+        !verifier
+            .verify(Address::repeat_byte(1), hash, signature)
+            .call()
+            .await?
+    );
+
+    // A transaction-context signature over the same bytes is not a message signature.
+    let error = verifier
+        .recover(
+            hash,
+            slh.sign(&SlhDsaPayload::tx(hash.as_slice())).to_bytes(),
+        )
+        .call()
+        .await
+        .expect_err("a transaction-context signature recovers no message signer");
+    assert_eq!(
+        error.as_revert_data(),
+        Some(ISignatureVerifier::InvalidSignature {}.abi_encode().into())
+    );
+    Ok(())
+}
+
+/// A standalone SLH-DSA EOA upgrades with `upgradeAccount`: afterwards its root key cannot send,
+/// and the configuration witness can (TIP-1113, TIP-1190).
+#[tokio::test(flavor = "multi_thread")]
+async fn standalone_slh_dsa_eoa_upgrades() -> eyre::Result<()> {
+    let mut env = t15_environment().await?;
+    let slh = SlhDsaOwner::new(0x95);
+    let mut account = ConfigurableAccount::migrated(slh.address(), 0x96, 2);
+    env.fund_account(account.address).await?;
+
+    let tx = account.transaction(&env, vec![account.upgrade_call()]);
+    let signature = standalone(&slh, &tx);
+    account.submit(&mut env, tx, signature, true).await?;
+    assert_eq!(
+        commitment(&env, account.address).await?,
+        account.config.commitment().unwrap()
+    );
+
+    let tx = account.transaction(&env, vec![noop()]);
+    reject_with(
+        &env,
+        tx.clone(),
+        standalone(&slh, &tx),
+        TempoInvalidTransaction::RootKeyRetired {
+            account: account.address,
+            role: RootKeyRole::Sender,
+        },
+    )
+    .await?;
+    let signature = account.sign(&tx)?;
+    account.submit(&mut env, tx, signature, true).await?;
+    Ok(())
+}

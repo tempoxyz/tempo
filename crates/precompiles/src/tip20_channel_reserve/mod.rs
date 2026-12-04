@@ -939,7 +939,7 @@ impl TIP20ChannelReserve {
         }
         let is_t15 = self.storage.spec().is_t15();
         let signer = SignatureVerifier::new()
-            .recover(digest, signature)
+            .recover_classical(digest, signature)
             .map_err(|error| {
                 // From T15, out-of-gas and other system errors propagate so that `verifyVoucher`
                 // never reports an unperformed check as an invalid signature.

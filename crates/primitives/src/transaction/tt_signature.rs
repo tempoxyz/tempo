@@ -105,9 +105,9 @@ fn split_p256_signature_fields(
 
 /// HashSLH-DSA-SHA2-128s signature (FIPS 205, SHA-256 prehash) with its public key (TIP-1190).
 ///
-/// Encoded as `0x06 || public_key || signature`. Valid only as a configurable account owner
-/// approval: it never decodes as a standalone signature and [`PrimitiveSignature::recover_signer`]
-/// rejects it.
+/// Encoded as `0x06 || public_key || signature`. Valid as a configurable account owner approval
+/// and as a standalone transaction or `ISignatureVerifier` signature, each over its own FIPS 205
+/// context; [`PrimitiveSignature::recover_signer`] rejects it because a bare digest names none.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
@@ -118,9 +118,26 @@ pub struct SlhDsa128sSignature {
     pub signature: Bytes,
 }
 
+impl SlhDsa128sSignature {
+    /// The address of the embedded public key, if the signature verifies over the already
+    /// formatted HashSLH-DSA message `hash_slh_dsa_message`.
+    fn recover(&self, hash_slh_dsa_message: &[u8]) -> Result<Address, RecoveryError> {
+        if crypto::verify_slh_dsa_128s_message(
+            &self.public_key,
+            &self.signature,
+            hash_slh_dsa_message,
+        ) {
+            Ok(derive_slh_dsa_128s_address(&self.public_key))
+        } else {
+            Err(RecoveryError::new())
+        }
+    }
+}
+
 /// Primitive signature types that can be used standalone or within a Keychain signature.
 /// This enum contains only the base signature types: Secp256k1, P256, WebAuthn, and SLH-DSA,
-/// which is valid only as a configurable account owner approval.
+/// which is valid only as a configurable account owner approval or a standalone signature (see
+/// [`Self::from_standalone_bytes`]).
 /// It does NOT support Keychain signatures to prevent recursion.
 ///
 /// Custom RLP and Compact encoding writes signature bytes directly through
@@ -143,8 +160,10 @@ pub enum PrimitiveSignature {
     WebAuthn(WebAuthnSignature),
 
     /// HashSLH-DSA-SHA2-128s signature with embedded public key (7,889 bytes). Decodes only as a
-    /// configurable account owner approval (see [`Self::from_owner_approval_bytes`]), so it is
-    /// never deserialized standalone: owner approvals deserialize through their RLP encoding.
+    /// configurable account owner approval (see [`Self::from_owner_approval_bytes`]) or a
+    /// standalone signature (see [`Self::from_standalone_bytes`]), so it deserializes only as a
+    /// transaction's own [`TempoSignature::Primitive`]: owner approvals deserialize through their
+    /// RLP encoding.
     #[cfg_attr(feature = "serde", serde(skip_deserializing))]
     SlhDsa128s(SlhDsa128sSignature),
 }
@@ -157,9 +176,16 @@ impl PrimitiveSignature {
     /// - Otherwise: first byte is the signature type identifier
     ///
     /// SLH-DSA (`0x06`) is rejected as an unknown type: it is valid only as a configurable
-    /// account owner approval, which [`Self::from_owner_approval_bytes`] decodes.
+    /// account owner approval, which [`Self::from_owner_approval_bytes`] decodes, or a standalone
+    /// signature, which [`Self::from_standalone_bytes`] decodes.
     pub fn from_bytes(data: &[u8]) -> Result<Self, &'static str> {
         Self::decode_typed(data, false)
+    }
+
+    /// Parses a transaction's own signature or an `ISignatureVerifier.recover` signature:
+    /// [`Self::from_bytes`], plus SLH-DSA.
+    pub fn from_standalone_bytes(data: &[u8]) -> Result<Self, &'static str> {
+        Self::decode_typed(data, true)
     }
 
     /// Parses a configurable account owner approval: [`Self::from_bytes`], plus SLH-DSA.
@@ -325,7 +351,8 @@ impl PrimitiveSignature {
     /// - secp256k1: Uses standard ecrecover (signature verification + address recovery)
     /// - P256: Verifies P256 signature then derives address from public key
     /// - WebAuthn: Parses WebAuthn data, verifies P256 signature, derives address
-    /// - SLH-DSA: always rejected; it authorizes only as a configurable account owner approval
+    /// - SLH-DSA: always rejected; it signs a role's FIPS 205 context, not a bare digest (see
+    ///   [`Self::recover_tx_signer`] and [`Self::recover_message_signer`])
     pub fn recover_signer(
         &self,
         sig_hash: &B256,
@@ -369,6 +396,33 @@ impl PrimitiveSignature {
                 ))
             }
             Self::SlhDsa128s(_) => Err(RecoveryError::new()),
+        }
+    }
+
+    /// Recovers the sender of a transaction signed by this standalone signature: SLH-DSA verifies
+    /// over the transaction's signing bytes under `tempo:tx:v1` (TIP-1190), every other type over
+    /// `sig_hash`.
+    pub fn recover_tx_signer(
+        &self,
+        sig_hash: &B256,
+        signing_bytes: &[u8],
+    ) -> Result<Address, RecoveryError> {
+        match self {
+            Self::SlhDsa128s(sig) => {
+                sig.recover(&crypto::SlhDsaPayload::tx(signing_bytes).hash_slh_dsa_message())
+            }
+            _ => self.recover_signer(sig_hash),
+        }
+    }
+
+    /// Recovers the signer of `hash` for `ISignatureVerifier.recover` and `verify`: SLH-DSA
+    /// verifies under `tempo:message:v1` (TIP-1190), every other type over `hash` itself.
+    pub fn recover_message_signer(&self, hash: &B256) -> Result<Address, RecoveryError> {
+        match self {
+            Self::SlhDsa128s(sig) => {
+                sig.recover(&crypto::SlhDsaPayload::message(*hash).hash_slh_dsa_message())
+            }
+            _ => self.recover_signer(hash),
         }
     }
 
@@ -730,8 +784,9 @@ pub enum AccountSignature {
 }
 
 impl AccountSignature {
-    /// Decodes a direct approval, rejecting recursive keychain envelopes.
-    fn from_bytes(data: &[u8]) -> Result<Self, AccountSignatureError> {
+    /// Decodes a direct approval, rejecting recursive keychain envelopes, and SLH-DSA unless
+    /// `allow_slh_dsa`.
+    fn from_bytes(data: &[u8], allow_slh_dsa: bool) -> Result<Self, AccountSignatureError> {
         match type_identifier(data) {
             Some(SIGNATURE_TYPE_KEYCHAIN | SIGNATURE_TYPE_KEYCHAIN_V2) => {
                 Err(AccountSignatureError::Keychain)
@@ -741,7 +796,7 @@ impl AccountSignature {
                     .map(Self::ConfigurableAccount)
                     .map_err(|_| AccountSignatureError::InvalidConfigurableAccount)
             }
-            _ => PrimitiveSignature::from_bytes(data)
+            _ => PrimitiveSignature::decode_typed(data, allow_slh_dsa)
                 .map(Self::Primitive)
                 .map_err(AccountSignatureError::Primitive),
         }
@@ -872,7 +927,7 @@ impl Encodable for AccountSignature {
 impl Decodable for AccountSignature {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let bytes = Header::decode_bytes(buf, false)?;
-        Self::from_bytes(bytes).map_err(|error| RlpError::Custom(error.as_str()))
+        Self::from_bytes(bytes, false).map_err(|error| RlpError::Custom(error.as_str()))
     }
 }
 
@@ -919,7 +974,11 @@ impl From<AccountSignatureError> for &'static str {
 #[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
 #[cfg_attr(test, reth_codecs::add_arbitrary_tests(compact, rlp))]
 pub enum TempoSignature {
-    /// Primitive signature types: Secp256k1, P256, or WebAuthn
+    /// Primitive signature types: Secp256k1, P256, WebAuthn, or SLH-DSA (TIP-1190)
+    #[cfg_attr(
+        feature = "serde",
+        serde(deserialize_with = "deserialize_standalone_primitive")
+    )]
     Primitive(PrimitiveSignature),
 
     /// Parent address plus a direct primitive or configurable account approval.
@@ -946,6 +1005,8 @@ impl TempoSignature {
     /// For backward compatibility with existing secp256k1 signatures:
     /// - If length is 65 bytes: treat as secp256k1 signature (no type identifier)
     /// - Otherwise: first byte is the signature type identifier
+    ///
+    /// A direct SLH-DSA signature decodes; one inside a keychain envelope does not.
     pub fn from_bytes(data: &[u8]) -> Result<Self, &'static str> {
         if data.is_empty() {
             return Err("Signature data is empty");
@@ -969,7 +1030,7 @@ impl TempoSignature {
             let inner_sig_bytes = &sig_data[20..];
 
             // A bounded direct approval cannot contain another keychain.
-            let inner_signature = AccountSignature::from_bytes(inner_sig_bytes)?;
+            let inner_signature = AccountSignature::from_bytes(inner_sig_bytes, false)?;
             if version == KeychainVersion::V1 && inner_signature.is_configurable_account() {
                 return Err(AccountSignatureError::ConfigurableAccountInKeychainV1.into());
             }
@@ -982,7 +1043,8 @@ impl TempoSignature {
             }));
         }
 
-        Ok(AccountSignature::from_bytes(data)?.into())
+        // A standalone SLH-DSA transaction signature (TIP-1190).
+        Ok(AccountSignature::from_bytes(data, true)?.into())
     }
 
     /// Encode signature to bytes
@@ -1095,6 +1157,11 @@ impl TempoSignature {
         }
     }
 
+    /// Whether this is a standalone SLH-DSA signature (TIP-1190).
+    pub const fn is_slh_dsa(&self) -> bool {
+        matches!(self, Self::Primitive(signature) if signature.is_slh_dsa())
+    }
+
     /// Check if this is a Keychain signature
     pub fn is_keychain(&self) -> bool {
         matches!(self, Self::Keychain(_))
@@ -1204,6 +1271,33 @@ impl From<AccountSignature> for TempoSignature {
             }
         }
     }
+}
+
+/// Deserializes a transaction's own primitive signature, which, unlike a nested
+/// [`PrimitiveSignature`], may be SLH-DSA (TIP-1190).
+#[cfg(feature = "serde")]
+fn deserialize_standalone_primitive<'de, D>(deserializer: D) -> Result<PrimitiveSignature, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    /// [`PrimitiveSignature`]'s serde format, with SLH-DSA deserializable.
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "camelCase")]
+    enum Standalone {
+        Secp256k1(Signature),
+        P256(P256SignatureWithPreHash),
+        WebAuthn(WebAuthnSignature),
+        SlhDsa128s(SlhDsa128sSignature),
+    }
+
+    Ok(
+        match <Standalone as serde::Deserialize>::deserialize(deserializer)? {
+            Standalone::Secp256k1(signature) => PrimitiveSignature::Secp256k1(signature),
+            Standalone::P256(signature) => PrimitiveSignature::P256(signature),
+            Standalone::WebAuthn(signature) => PrimitiveSignature::WebAuthn(signature),
+            Standalone::SlhDsa128s(signature) => PrimitiveSignature::SlhDsa128s(signature),
+        },
+    )
 }
 
 // ============================================================================
@@ -2289,7 +2383,7 @@ mod slh_dsa_tests {
     }
 
     #[test]
-    fn encoding_has_tip_1190_length_and_decodes_only_as_owner_approval() {
+    fn encoding_has_tip_1190_length_and_decodes_only_where_allowed() {
         let approval = sign(1, &tx_payload(Address::ZERO));
         let bytes = approval.to_bytes();
         assert_eq!(bytes.len(), 7_889);
@@ -2305,8 +2399,19 @@ mod slh_dsa_tests {
             PrimitiveSignature::from_bytes(&bytes),
             Err("Unknown signature type identifier")
         );
-        assert!(TempoSignature::from_bytes(&bytes).is_err());
+        assert_eq!(
+            PrimitiveSignature::from_standalone_bytes(&bytes).unwrap(),
+            approval
+        );
+        assert_eq!(
+            TempoSignature::from_bytes(&bytes).unwrap(),
+            TempoSignature::Primitive(approval.clone())
+        );
+        // Never inside a keychain envelope.
+        let keychain = [&[SIGNATURE_TYPE_KEYCHAIN_V2][..], &[0x11; 20], &bytes].concat();
+        assert!(TempoSignature::from_bytes(&keychain).is_err());
         assert!(PrimitiveSignature::from_owner_approval_bytes(&bytes[..7_888]).is_err());
+        assert!(PrimitiveSignature::from_standalone_bytes(&bytes[..7_888]).is_err());
         assert!(
             PrimitiveSignature::from_owner_approval_bytes(&[&bytes[..], &[0]].concat()).is_err()
         );
@@ -2319,10 +2424,26 @@ mod slh_dsa_tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn standalone_slh_dsa_does_not_deserialize() {
+    fn slh_dsa_deserializes_only_as_transaction_signature() {
         let approval = sign(1, &tx_payload(Address::ZERO));
         let json = serde_json::to_string(&approval).unwrap();
         assert!(serde_json::from_str::<PrimitiveSignature>(&json).is_err());
+        assert!(serde_json::from_str::<AccountSignature>(&json).is_err());
+        assert_eq!(
+            serde_json::from_str::<TempoSignature>(&json).unwrap(),
+            TempoSignature::Primitive(approval.clone())
+        );
+        let keychain = TempoSignature::Keychain(KeychainSignature::new(Address::ZERO, approval));
+        let json = serde_json::to_string(&keychain).unwrap();
+        assert!(serde_json::from_str::<TempoSignature>(&json).is_err());
+
+        // Classical signatures keep their format.
+        let classical = TempoSignature::from(ecdsa().sign_hash_sync(&INNER_DIGEST).unwrap());
+        let json = serde_json::to_string(&classical).unwrap();
+        assert_eq!(
+            serde_json::from_str::<TempoSignature>(&json).unwrap(),
+            classical
+        );
 
         // Owner approvals still round-trip, through their RLP encoding.
         let ecdsa = ecdsa();
@@ -2332,6 +2453,56 @@ mod slh_dsa_tests {
         assert_eq!(
             serde_json::from_str::<ConfigurableAccountSignature>(&json).unwrap(),
             signature
+        );
+    }
+
+    #[test]
+    fn standalone_signature_recovers_only_in_its_own_context() {
+        let owner = slh_owner(1);
+        let tx = sign(1, &SlhDsaPayload::tx(SIGNING_BYTES));
+        assert_eq!(
+            tx.recover_tx_signer(&INNER_DIGEST, SIGNING_BYTES).unwrap(),
+            owner
+        );
+        assert!(tx.recover_tx_signer(&INNER_DIGEST, b"other").is_err());
+        assert!(tx.recover_signer(&INNER_DIGEST).is_err());
+        assert!(
+            tx.recover_message_signer(&keccak256(SIGNING_BYTES))
+                .is_err()
+        );
+
+        let message = sign(1, &SlhDsaPayload::message(INNER_DIGEST));
+        assert_eq!(
+            message.recover_message_signer(&INNER_DIGEST).unwrap(),
+            owner
+        );
+        assert!(message.recover_message_signer(&B256::ZERO).is_err());
+        assert!(
+            message
+                .recover_tx_signer(&INNER_DIGEST, INNER_DIGEST.as_slice())
+                .is_err()
+        );
+
+        // A configurable owner approval does not recover as a standalone signature.
+        let approval = sign(1, &SlhDsaPayload::configurable_tx(SIGNING_BYTES, owner, 0));
+        assert!(
+            approval
+                .recover_tx_signer(&INNER_DIGEST, SIGNING_BYTES)
+                .is_err()
+        );
+
+        // Classical signatures recover over the digest in both contexts.
+        let ecdsa = ecdsa();
+        let classical = PrimitiveSignature::Secp256k1(ecdsa.sign_hash_sync(&INNER_DIGEST).unwrap());
+        assert_eq!(
+            classical
+                .recover_tx_signer(&INNER_DIGEST, SIGNING_BYTES)
+                .unwrap(),
+            ecdsa.address()
+        );
+        assert_eq!(
+            classical.recover_message_signer(&INNER_DIGEST).unwrap(),
+            ecdsa.address()
         );
     }
 
