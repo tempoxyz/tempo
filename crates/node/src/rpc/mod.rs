@@ -4,14 +4,15 @@ pub mod error;
 pub mod eth_ext;
 pub mod fork_schedule;
 pub mod operator;
+pub mod sender_recovery;
 pub mod simulate;
 pub mod token;
 
 pub use admin::{TempoAdminApi, TempoAdminApiServer};
-use alloy::consensus::Transaction;
+use alloy::consensus::{Transaction, transaction::TxHashRef};
 use alloy_eips::BlockId;
 use alloy_primitives::{
-    Address, B256,
+    Address, B256, Bytes,
     map::{HashMap, HashSet},
 };
 use alloy_rpc_types_eth::{Log, ReceiptWithBloom, state::EvmOverrides};
@@ -24,7 +25,9 @@ use reth_primitives_traits::{
     HeaderTy, Recovered, RecoveredBlock, SealedHeaderFor, TransactionMeta, WithEncoded,
 };
 use reth_rpc_eth_api::{FromEthApiError, IntoEthApiError, RpcBlock, RpcTxReq};
-use reth_transaction_pool::{PoolTransaction, PoolTx, TransactionOrigin};
+use reth_transaction_pool::{
+    PoolTransaction, PoolTx, TransactionOrigin, error::RawPoolTransactionError,
+};
 pub use simulate::{TempoSimulate, TempoSimulateApiServer, TempoSimulateV1Response};
 use std::{borrow::Cow, fmt::Debug, marker::PhantomData, sync::Arc};
 pub use tempo_alloy::rpc::TempoTransactionRequest;
@@ -36,7 +39,7 @@ use tempo_precompiles::{
 use tempo_primitives::transaction::{FEE_PAYER_SIGNATURE_MARKER, TEMPO_EXPIRING_NONCE_KEY};
 pub use token::{TempoToken, TempoTokenApiServer};
 
-use crate::rpc::error::TempoEthApiError;
+use crate::rpc::{error::TempoEthApiError, sender_recovery::SenderRecoveryBatcher};
 use alloy::primitives::{U256, uint};
 use reth_chainspec::{EthChainSpec, EthereumHardforks, Hardforks};
 use reth_ethereum::tasks::{
@@ -133,15 +136,24 @@ impl<N> TempoEthApiBounds for N where
 pub struct TempoEthApi<N: RpcNodeCore<Primitives = TempoPrimitives>> {
     /// Gateway to node's core components.
     inner: EthApi<N, DynRpcConverter<N::Evm, TempoNetwork>>,
+    /// Batches `eth_sendRawTransaction` sender recovery when enabled.
+    sender_recovery: Option<SenderRecoveryBatcher>,
 }
 
 impl<N> TempoEthApi<N>
 where
     N: TempoEthApiBounds,
 {
-    /// Creates a new `TempoEthApi`.
-    pub fn new(eth_api: EthApi<N, DynRpcConverter<N::Evm, TempoNetwork>>) -> Self {
-        Self { inner: eth_api }
+    /// Creates a new `TempoEthApi`; `sender_recovery` batches `eth_sendRawTransaction` sender
+    /// recovery.
+    pub fn new(
+        eth_api: EthApi<N, DynRpcConverter<N::Evm, TempoNetwork>>,
+        sender_recovery: Option<SenderRecoveryBatcher>,
+    ) -> Self {
+        Self {
+            inner: eth_api,
+            sender_recovery,
+        }
     }
 }
 
@@ -535,6 +547,37 @@ where
         self.inner.send_raw_transaction_sync_timeout()
     }
 
+    async fn send_raw_transaction(&self, tx: Bytes) -> Result<B256, Self::Error> {
+        let Some(batcher) = &self.sender_recovery else {
+            let pool_transaction = self.recover_raw_pool_transaction(&tx)?;
+            return self
+                .send_pool_transaction(
+                    TransactionOrigin::Local,
+                    WithEncoded::new(tx, pool_transaction),
+                )
+                .await;
+        };
+        // As recover_raw_pool_transaction, with the signature recovered in a batch first.
+        let pooled = <PoolTx<Self::Pool> as PoolTransaction>::decode_raw_transaction(&tx)
+            .map_err(Self::Error::from_eth_err)?;
+        let cache = self.eth_api_settings().sender_recovery_cache.as_ref();
+        let batched = match cache {
+            Some(cache) if cache.get(pooled.tx_hash()).is_some() => None,
+            _ => batcher.recover(&pooled).await,
+        };
+        let pool_transaction = sender_recovery::with_batched(batched, || {
+            <PoolTx<Self::Pool> as PoolTransaction>::try_recover_with_cache_opt(pooled, cache)
+                .map_err(|_| {
+                    Self::Error::from_eth_err(RawPoolTransactionError::InvalidTransactionSignature)
+                })
+        })?;
+        self.send_pool_transaction(
+            TransactionOrigin::Local,
+            WithEncoded::new(tx, pool_transaction),
+        )
+        .await
+    }
+
     fn send_pool_transaction(
         &self,
         origin: TransactionOrigin,
@@ -779,14 +822,25 @@ fn is_protocol_nonce(nonce_key: Option<U256>) -> bool {
 
 #[derive(Debug)]
 pub struct TempoEthApiBuilder<N = ()> {
+    /// Batch `eth_sendRawTransaction` sender recovery on a worker thread.
+    batch_sender_recovery: bool,
     _marker: PhantomData<fn() -> N>,
+}
+
+impl<N> TempoEthApiBuilder<N> {
+    /// Creates a builder; `batch_sender_recovery` batches `eth_sendRawTransaction` sender
+    /// recovery on a worker thread (see [`sender_recovery`]).
+    pub fn new(batch_sender_recovery: bool) -> Self {
+        Self {
+            batch_sender_recovery,
+            _marker: PhantomData,
+        }
+    }
 }
 
 impl<N> Default for TempoEthApiBuilder<N> {
     fn default() -> Self {
-        Self {
-            _marker: PhantomData,
-        }
+        Self::new(false)
     }
 }
 
@@ -816,7 +870,11 @@ where
             })
             .build();
 
-        Ok(TempoEthApi::new(eth_api))
+        let sender_recovery = self
+            .batch_sender_recovery
+            .then(SenderRecoveryBatcher::spawn)
+            .flatten();
+        Ok(TempoEthApi::new(eth_api, sender_recovery))
     }
 }
 

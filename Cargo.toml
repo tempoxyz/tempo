@@ -20,6 +20,7 @@ members = [
   "crates/consensus",
   "crates/corpus",
   "crates/consensus-config",
+  "crates/ecrecover-batch",
   "crates/validator-config",
   "crates/dkg-onchain-artifacts",
   "crates/eyre",
@@ -222,6 +223,7 @@ alloy-eip7928 = { version = "0.4.10", default-features = false }
 tempo-state-bloat = { path = "crates/state-bloat" }
 aws-lc-rs = { version = "1.17.0", default-features = false, features = ["alloc", "non-fips", "ring-sig-verify"] }
 tempo-alloy = { path = "crates/alloy" }
+tempo-ecrecover-batch = { path = "crates/ecrecover-batch" }
 tempo-node = { path = "crates/node" }
 tempo-node-launcher = { path = "crates/node-launcher" }
 tempo-nitro-attestation = { path = "crates/nitro-attestation", default-features = false }

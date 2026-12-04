@@ -24,6 +24,7 @@ tempo-payload-builder.workspace = true
 tempo-payload-types.workspace = true
 tempo-precompiles = { workspace = true, features = ["serde"] }
 tempo-primitives = { workspace = true, features = ["default"] }
+tempo-ecrecover-batch.workspace = true
 
 thiserror.workspace = true
 
@@ -61,6 +62,7 @@ alloy-rpc-types-admin.workspace = true
 alloy-rpc-types-eth.workspace = true
 alloy.workspace = true
 alloy-primitives.workspace = true
+alloy-consensus = { workspace = true, features = ["crypto-backend"] }
 alloy-provider = { workspace = true, features = ["pubsub"] }
 alloy-rpc-client.workspace = true
 
@@ -78,6 +80,7 @@ reqwest.workspace = true
 metrics.workspace = true
 parking_lot.workspace = true
 schnellru.workspace = true
+secp256k1 = { workspace = true, features = ["global-context", "std"] }
 sysinfo.workspace = true
 url.workspace = true
 serde.workspace = true
