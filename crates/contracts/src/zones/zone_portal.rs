@@ -246,7 +246,6 @@ crate::sol! {
 
         event RoleUpdated(address indexed account, Role prev, Role next);
         event EnforcementModesUpdated(bool accessMode, bool gatewayMode);
-        event TransfersEnabledUpdated(bool enabled);
         event IdentityConfigUpdated(address registrar, bool enforced);
         event WithdrawalLimitSet(address indexed token, uint128 maxAmount, uint64 period);
         event WithdrawalQueued(
@@ -339,8 +338,6 @@ crate::sol! {
         function setAccessMode(bool enforced) external;
         function isGatewayOpen() external view returns (bool);
         function setGatewayMode(bool enforced) external;
-        function transfersEnabled() external view returns (bool);
-        function setTransfersEnabled(bool enabled) external;
         function setIdentityConfig(address registrar, bool enforced) external;
         /// TIP-1094: called by native TIP-20 routing after crediting the portal. Active from T15.
         function depositVirtual(

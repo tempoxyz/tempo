@@ -528,6 +528,8 @@ pub(crate) fn test_sequencer_info(
             latest_observed_leadership_epoch: None,
             locally_applied_leadership_epoch: None,
             pending_transitions: U64::from(0),
+            finalized_tempo_block_number: None,
+            portal_paused: false,
         }),
         readiness: Some(zone_rpc::types::SequencerReadiness {
             ready_for_promotion,

@@ -236,7 +236,7 @@ struct Withdrawal {
     uint64 fallbackNonce; // resolves to the zone bounce-back recipient in ZoneOutbox
     bytes callbackData; // calldata for IWithdrawalReceiver (if gasLimit > 0)
     bytes encryptedSender; // optional encrypted (sender, txHash) reveal payload
-    uint64 senderOrg; // sender's ZoneIdentity org when requested (0 = org 0 or bounce-back)
+    uint64 senderOrg; // sender's ZoneIdentity org if revealed (0 = not revealed, org 0 or bounce-back)
 }
 
 /// @notice A withdrawal as hashed before T15, without `senderOrg`.
@@ -317,7 +317,7 @@ address constant ZONE_OUTBOX = 0x1c00000000000000000000000000000000000002;
 //   slot 26: tokenEnablementHash (bytes32)
 //   slot 27: abdicationEffectiveAt (mapping(Capability => uint64))
 //   slot 28: lastProcessedEnabledTokenCount (uint64) + tokenEnablementCursorInitialized (bool)
-//            + transfersEnabled (bool) [packed]
+//            + _identityRegistrar (address) + _identityEnforced (bool) [packed]
 //   slot 29: depositBuckets (DepositBucket[])
 //   slot 30: depositWeight (uint64) + settledDepositWeight (uint64) + depositPriceBlock (uint64)
 //            + depositPriceTier (uint64) [packed]
@@ -632,9 +632,6 @@ interface IZonePortal {
     /// @notice Emitted when the independently mutable enforcement flags are initialized or updated.
     event EnforcementModesUpdated(bool accessMode, bool gatewayMode);
 
-    /// @notice Emitted when zone-internal TIP-20 transfers are enabled or disabled.
-    event TransfersEnabledUpdated(bool enabled);
-
     /// @notice Emitted when the ZoneIdentity registrar or enforcement flag changes.
     event IdentityConfigUpdated(address registrar, bool enforced);
 
@@ -784,11 +781,6 @@ interface IZonePortal {
     /// @notice Change callback gateway enforcement. Only callable by the admin.
     function setGatewayMode(bool enforced) external;
 
-    /// @notice Whether zone-internal TIP-20 transfers are enabled.
-    function transfersEnabled() external view returns (bool);
-
-    /// @notice Enable or disable zone-internal TIP-20 transfers. Only callable by the admin.
-    function setTransfersEnabled(bool enabled) external;
     /// @notice TIP-1094: queue a transfer a canonical TIP-20 already credited to this portal.
     /// @dev Called only by TIP-20 transfer routing; `msg.sender` identifies the token.
     function depositVirtual(
@@ -1041,6 +1033,9 @@ interface IZonePortal {
 
     /// @notice Total deposit fee from the current state: operational fee plus congestion premium.
     /// @dev Exact for the next block, and never below a later deposit's fee in the current block.
+    ///      Inside a withdrawal callback whose deposit is still unused, returns the operational fee
+    ///      alone, which is what that premium-exempt deposit is charged.
+    ///      Re-read it after that deposit: later deposits in the same callback pay the premium.
     function calculateDepositFee() external view returns (uint128 fee);
 
     /// @notice Calculate the reserved Tempo-side fee for a failed-deposit bounce-back
@@ -1457,6 +1452,7 @@ interface IZoneOutbox {
     error InvalidCurrentTxHash();
     error ZeroAmountWithdrawal();
     error StaticCallNotAllowed();
+    error OrgRevealRequiresCallback();
 
     /// @notice Maximum callback data size (1KB)
     function MAX_CALLBACK_DATA_SIZE() external view returns (uint256);
@@ -1485,7 +1481,7 @@ interface IZoneOutbox {
         bytes revealTo
     );
 
-    /// @notice Emitted after `WithdrawalRequested` when the sender is in an org other than 0.
+    /// @notice Emitted after `WithdrawalRequested` when the withdrawal reveals an org other than 0.
     event WithdrawalSenderOrg(uint64 indexed withdrawalIndex, uint64 senderOrg);
 
     event TempoGasRateUpdated(uint128 tempoGasRate);
@@ -1554,6 +1550,24 @@ interface IZoneOutbox {
         address zoneFallbackRecipient,
         bytes calldata data,
         bytes calldata revealTo
+    )
+        external;
+
+    /// @notice `requestWithdrawal` that, with `revealOrg`, also reveals the sender's ZoneIdentity
+    ///         org to the callback receiver through `IZonePortal.callbackSenderOrg()`, from T15
+    /// @dev Reverts with `OrgRevealRequiresCallback` when `revealOrg` is set and `gasLimit` is zero.
+    ///      The org is public on Tempo once revealed. A receiver reads 0 for a sender in org 0, a
+    ///      sender that did not reveal its org, and any withdrawal while ZoneIdentity is not enforced.
+    function requestWithdrawal(
+        address token,
+        address to,
+        uint128 amount,
+        bytes32 memo,
+        uint64 gasLimit,
+        address zoneFallbackRecipient,
+        bytes calldata data,
+        bytes calldata revealTo,
+        bool revealOrg
     )
         external;
 

@@ -1,26 +1,28 @@
 //! The fee manager and fee AMM invariants.
 
-use alloy_primitives::{Address, U256};
-use invariants_core::{check, ensure};
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Books, Burn, MIN_LIQUIDITY, Mint, PoolState, RebalanceSwap, Unminted};
-use crate::{Check, Checked, Replay, Step, StepChecked, Tx, Verdict, or_text};
+use alloy_primitives::{Address, U256, U512};
+use invariants_core::{check, ensure, ensure_eq};
+
+use super::{Books, Flows, MIN_LIQUIDITY};
+use crate::{Check, Checked, Ran, Step, StepChecked, TempoHardfork, Verdict, or_text};
 
 /// The fee manager's views answer. Counted by runners that read the model, not judged by a check here.
 pub const VIEW: &str = "TEMPO-FEE-VIEW";
-pub const FEE_CUSTODY: &str = "TEMPO-FEE5";
-pub const LP_SUPPLY: &str = "TEMPO-AMM14";
-pub const POOL_SHAPE: &str = "TEMPO-AMM30";
-pub const MINT_SUPPLY: &str = "TEMPO-AMM2";
-pub const MINT_BALANCE: &str = "TEMPO-AMM3";
-pub const MINT_RESERVE: &str = "TEMPO-AMM4";
-pub const CUSTODY_STEP: &str = "TEMPO-FEE5-STEP";
+pub const FEE_CUSTODY: &str = "TEMPO-FEE-CUSTODY";
+pub const LP_SUPPLY: &str = "TEMPO-AMM-LP-SUPPLY";
+pub const POOL_SHAPE: &str = "TEMPO-AMM-POOL-SHAPE";
+pub const MINT_SUPPLY: &str = "TEMPO-AMM-MINT-SUPPLY";
+pub const MINT_BALANCE: &str = "TEMPO-AMM-MINT-BALANCE";
+pub const MINT_RESERVE: &str = "TEMPO-AMM-MINT-RESERVE";
+pub const CUSTODY_STEP: &str = "TEMPO-FEE-CUSTODY-STEP";
 
 pub const CHECKS: &[Check<Books>] = &[
-    // The fee manager holds, of each token, at least its pools' reserves of it plus the fees it
-    // collected in it.
     check! {
         id: FEE_CUSTODY,
+        doc: "The fee manager holds, of each token, at least its pools' reserves of it plus the fees it collected in it.",
+        covers: ["TEMPO-FEE5"],
         over: |books: &Books| books.holdings.keys(),
         judge: |b, token| {
             let held = b.holdings[*token];
@@ -35,10 +37,10 @@ pub const CHECKS: &[Check<Books>] = &[
             )
         },
     },
-    // A pool is uninitialized (no LP supply, reserves or LP) or has at least the locked minimum
-    // LP supply.
     check! {
         id: POOL_SHAPE,
+        doc: "A pool is uninitialized (no LP supply, reserves or LP) or has at least the locked minimum LP supply.",
+        covers: ["TEMPO-AMM30"],
         over: |books: &Books| &books.pools,
         judge: |_, p| {
             if p.total_supply.is_zero() {
@@ -58,9 +60,9 @@ pub const CHECKS: &[Check<Books>] = &[
             }
         },
     },
-    // An initialized pool's LP holders hold at most its LP supply less the locked minimum.
     check! {
         id: LP_SUPPLY,
+        doc: "An initialized pool's LP holders hold at most its LP supply less the locked minimum.",
         over: |books: &Books| &books.pools,
         judge: |_, p| {
             if p.total_supply < MIN_LIQUIDITY {
@@ -78,116 +80,95 @@ pub const CHECKS: &[Check<Books>] = &[
     },
 ];
 
-/// The step's effect on each pool the fee manager's books read before and after it.
-pub const STEP_CHECKS: &[Check<Step<Books, Option<Tx>>>] = &[
-    // The fee manager's holdings of each token never fall by more than what it owes in it: a
-    // token that leaves it must leave a pool reserve or a validator's collected fees. More can
+/// What a step wrote of the fee manager's books.
+pub const FLOW_CHECKS: &[Check<Flows>] = &[
+    // A token that leaves it must leave a pool reserve or a validator's collected fees. More can
     // come in than it comes to owe, such as a plain transfer or mint to it.
     check! {
         id: CUSTODY_STEP,
-        over: |step: &Step<Books, Option<Tx>>| step.post.holdings.keys(),
-        judge: |s, token| {
-            let token = **token;
-            let (Some(&held_before), Some(&held_after)) =
-                (s.pre.holdings.get(&token), s.post.holdings.get(&token))
-            else {
-                return None;
-            };
-            let owed = |books: &Books| {
-                let (reserves, fees) = books.owed(token)?;
-                reserves.checked_add(fees)
-            };
-            let (owed_before, owed_after) = (owed(&s.pre)?, owed(&s.post)?);
-            if held_before == held_after && owed_before == owed_after {
+        doc: "The fee manager's holdings of each token never fall by more than what it owes in it.",
+        over: |flows: &Flows| flows.tokens(),
+        judge: |f, token| {
+            // A pool no known pair names owes tokens nobody can tell.
+            if f.unknown_pools > 0 {
                 return None;
             }
-            let (kept, due) = (held_after.checked_add(owed_before)?, held_before.checked_add(owed_after)?);
-            ensure!(
-                kept >= due,
-                "token {token} held {held_before} -> {held_after}, owed {owed_before} -> {owed_after}"
-            )
+            // `held.after + Σ owed.before >= held.before + Σ owed.after`, over what changed.
+            let (mut kept, mut due) = f
+                .held
+                .get(token)
+                .map_or((U512::ZERO, U512::ZERO), |c| (U512::from(c.after), U512::from(c.before)));
+            for owed in f.owed(*token) {
+                kept += U512::from(owed.before);
+                due += U512::from(owed.after);
+            }
+            ensure!(kept >= due, "token {token} kept {kept}, owes {due} more")
         },
     },
-    // The LP supply grows by exactly the minted liquidity, plus `MIN_LIQUIDITY` on a pool's first
-    // mint.
     check! {
         id: MINT_SUPPLY,
-        over: |step: &Step<Books, Option<Tx>>| &step.post.pools,
-        judge: |s, pool| {
-            let want = match minted(s, pool)? {
-                Ok(want) => want,
-                Err(err) => return Some(Verdict::Broken(err.to_string())),
+        doc: "The LP supply grows by exactly the minted liquidity, plus `MIN_LIQUIDITY` on a pool's first mint.",
+        covers: ["TEMPO-AMM2"],
+        over: |flows: &Flows| flows.only_minted(),
+        judge: |_, pool| {
+            let minted: U512 = pool.mints.iter().map(|m| U512::from(m.liquidity)).sum();
+            let Some(supply) = &pool.total_supply else {
+                return (!minted.is_zero())
+                    .then(|| Verdict::Broken(format!("LP supply unchanged after minting {minted}")));
             };
-            ensure!(
-                want.total_supply == pool.total_supply,
-                "LP supply {} after mints, expected {}",
-                pool.total_supply,
-                want.total_supply
+            let locked = if supply.before.is_zero() { MIN_LIQUIDITY } else { U256::ZERO };
+            ensure_eq!(
+                U512::from(supply.after),
+                U512::from(supply.before) + minted + U512::from(locked)
             )
         },
     },
-    // The recipient's LP balance grows by exactly the liquidity minted to it.
     check! {
         id: MINT_BALANCE,
-        over: |step: &Step<Books, Option<Tx>>| &step.post.pools,
-        judge: |s, pool| {
-            let want = match minted(s, pool)? {
-                Ok(want) => want,
-                Err(err) => return Some(Verdict::Broken(err.to_string())),
-            };
-            ensure!(want.lp == pool.lp, "LP balances {:?} after mints, expected {:?}", pool.lp, want.lp)
+        doc: "Each LP balance of a pool grows by exactly the liquidity minted to it.",
+        covers: ["TEMPO-AMM3"],
+        over: |flows: &Flows| flows.only_minted(),
+        judge: |_, pool| {
+            let mut minted = BTreeMap::<Address, U512>::new();
+            for mint in &pool.mints {
+                *minted.entry(mint.to).or_default() += U512::from(mint.liquidity);
+            }
+            let holders: BTreeSet<&Address> = minted.keys().chain(pool.lp.keys()).collect();
+            let wrong: Vec<String> = holders
+                .into_iter()
+                .filter(|holder| {
+                    let minted = minted.get(*holder).copied().unwrap_or_default();
+                    pool.lp.get(*holder).map_or(!minted.is_zero(), |lp| {
+                        U512::from(lp.after) != U512::from(lp.before) + minted
+                    })
+                })
+                .map(ToString::to_string)
+                .collect();
+            ensure!(wrong.is_empty(), "LP balances of {} disagree with the mints", wrong.join(", "))
         },
     },
-    // The validator reserve grows by exactly the validator tokens deposited.
     check! {
         id: MINT_RESERVE,
-        over: |step: &Step<Books, Option<Tx>>| &step.post.pools,
-        judge: |s, pool| {
-            let want = match minted(s, pool)? {
-                Ok(want) => want,
-                Err(err) => return Some(Verdict::Broken(err.to_string())),
+        doc: "The validator reserve grows by exactly the validator tokens deposited.",
+        covers: ["TEMPO-AMM4"],
+        over: |flows: &Flows| flows.only_minted(),
+        judge: |_, pool| {
+            let deposited: U512 = pool.mints.iter().map(|m| U512::from(m.amountValidatorToken)).sum();
+            let Some(reserve) = &pool.reserve_validator else {
+                return (!deposited.is_zero()).then(|| {
+                    Verdict::Broken(format!("validator reserve unchanged after depositing {deposited}"))
+                });
             };
-            ensure!(
-                want.reserve_validator == pool.reserve_validator,
-                "validator reserve {} after mints, expected {}",
-                pool.reserve_validator,
-                want.reserve_validator
-            )
+            ensure_eq!(U512::from(reserve.after), U512::from(reserve.before) + deposited)
         },
     },
 ];
 
-impl Checked for Books {
+impl Checked<TempoHardfork> for Books {
     const CHECKS: &'static [Check<Self>] = CHECKS;
 }
 
-impl StepChecked<Option<Tx>> for Books {
-    const STEP_CHECKS: &'static [Check<Step<Self, Option<Tx>>>] = STEP_CHECKS;
-}
-
-/// `pool` as the step's `Mint`s into it predict it from its state before the step, or why it
-/// cannot be predicted. `None` (not armed) unless the step only minted into the pool: no burn,
-/// rebalance or fee swap (which moves the user reserve) touched it.
-fn minted(step: &Step<Books, Option<Tx>>, pool: &PoolState) -> Option<Result<PoolState, Unminted>> {
-    let pre = step
-        .pre
-        .pools
-        .iter()
-        .find(|pre| pre.is(pool.user_token, pool.validator_token))?;
-    let manager = step.post.fee_manager;
-    let mints: Vec<Mint> = step.events(manager);
-    let ours = |user: Address, validator: Address| pool.is(user, validator);
-    let burned = step
-        .events::<Burn>(manager)
-        .iter()
-        .any(|b| ours(b.userToken, b.validatorToken));
-    let swapped = step
-        .events::<RebalanceSwap>(manager)
-        .iter()
-        .any(|r| ours(r.userToken, r.validatorToken));
-    let minted_here = mints.iter().any(|m| ours(m.userToken, m.validatorToken));
-    if !minted_here || burned || swapped || pre.reserve_user != pool.reserve_user {
-        return None;
-    }
-    Some(pre.replay(&mints))
+/// [`FLOW_CHECKS`] judge what a step wrote of the books, so they have no step checks.
+impl StepChecked<Ran, TempoHardfork> for Books {
+    const STEP_CHECKS: &'static [Check<Step<Self, Ran>>] = &[];
 }
