@@ -283,7 +283,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: tempoxyz/tempo-multi-region-benchmark
-          ref: 2f9e304e21cbce241a117560b3677b7511aeb3cd # tempo-multi-region-benchmark main (#501)
+          ref: 306f4e3ca8a571ac664b98282c7b7fb6fdc87bbe # tempo-multi-region-benchmark zones-prover/chainspec-pcrs-policy
           path: benchmark
           token: ${{ steps.benchmark-token.outputs.token }}
           persist-credentials: false
@@ -357,7 +357,7 @@ jobs:
           aws-region: ${{ env.BENCH_REGION }}
           role-duration-seconds: 21600
       - name: Configure S3 transfers
-        run: bash benchmark/scripts/configure_aws_s3_transfer.sh
+        run: bash benchmark/scripts/zones_prover/configure_aws_s3_transfer.sh
       - name: Run matched benchmark phases
         id: bench
         env:
