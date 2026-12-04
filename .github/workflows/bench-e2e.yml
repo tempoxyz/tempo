@@ -654,8 +654,9 @@ jobs:
           install_args=(--git "$TXGEN_GIT_URL" --locked)
           # Pin the commit (the default branch's head without txgen-ref) so each run records it.
           lookup="${BENCH_TXGEN_REF:-HEAD}"
-          # An annotated tag's commit is listed only when its peeled ref is asked for by name.
-          TXGEN_REV="$(git ls-remote "$TXGEN_GIT_URL" "$lookup" "refs/heads/$lookup" "refs/tags/$lookup" "refs/tags/$lookup^{}" | awk 'BEGIN { rev = "" } /\^\{\}$/ { rev = $1; exit } rev == "" { rev = $1 } END { if (rev != "") print rev }')"
+          # An annotated tag's commit is listed only when its peeled ref is asked for by name. ls-remote
+          # matches patterns by their last components, so only the exact names asked for count.
+          TXGEN_REV="$(git ls-remote "$TXGEN_GIT_URL" "$lookup" "refs/heads/$lookup" "refs/tags/$lookup" "refs/tags/$lookup^{}" | awk -v ref="$lookup" 'BEGIN { rev = "" } $2 != ref && $2 != "refs/heads/" ref && $2 != "refs/tags/" ref && $2 != "refs/tags/" ref "^{}" { next } /\^\{\}$/ { rev = $1; exit } rev == "" { rev = $1 } END { if (rev != "") print rev }')"
           TXGEN_REV="${TXGEN_REV:-$BENCH_TXGEN_REF}"
           if [ -n "$TXGEN_REV" ]; then
             install_args+=(--rev "$TXGEN_REV")

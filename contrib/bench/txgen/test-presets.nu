@@ -17,6 +17,8 @@ assert equal (txgen-run-metadata-args "run_file=r1a2b3,scale=0.5" [target_tps]) 
 assert error { txgen-run-metadata-args "target_tps=1" [target_tps] }
 assert error { txgen-run-metadata-args "scale=5,scale=6" [] }
 assert error { txgen-run-metadata-args "run file=x" [] }
+assert error { txgen-run-metadata-args ("run_file=" + (1..1016 | each { "r" } | str join)) [] }
+assert equal (txgen-run-metadata-args ("run_file=" + (1..1015 | each { "r" } | str join)) []) ["-m" ("run_file=" + (1..1015 | each { "r" } | str join))]
 # Harness keys stay reserved on runs that leave them out, such as pr_number outside a PR.
 assert error { txgen-run-metadata-args "pr_number=1" $TXGEN_HELPER_HARNESS_METADATA_KEYS }
 assert equal (txgen-run-metadata-args "run_file=r1,scale=5" $TXGEN_HELPER_HARNESS_METADATA_KEYS) ["-m" "run_file=r1" "-m" "scale=5"]

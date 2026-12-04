@@ -557,8 +557,12 @@ def txgen-ci-metadata-args [] {
 }
 
 # Extra run metadata from TXGEN_RUN_METADATA in bench-env: comma-separated key=value pairs, such as
-# a caller's labels for what the run measured. A key the harness sets itself is an error.
+# a caller's labels for what the run measured. A key the harness sets itself is an error, and so is
+# a value over 1 KiB: the measured script carries it twice, within Linux's 128 KiB per argument.
 def txgen-run-metadata-args [value: string, reserved: list<string>] {
+    if ($value | str length) > 1024 {
+        error make { msg: "TXGEN_RUN_METADATA is over 1024 bytes" }
+    }
     let pairs = ($value | str trim | split row "," | where { |pair| $pair != "" })
     let entries = ($pairs | each { |pair|
         let parsed = ($pair | parse --regex '^(?<key>[a-z][a-z0-9_]*)=(?<value>[A-Za-z0-9._:/+-]+)$')
