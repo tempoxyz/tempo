@@ -22,6 +22,8 @@ use crate::{Batch, Check, Checked, ObserveError, TempoHardfork, Verdict};
 
 pub const BUILTINS: &str = "TEMPO-TIP403-BUILTINS";
 pub const POLICY_VIEWS: &str = "TEMPO-TIP403-POLICY-VIEWS";
+pub const COMPOUND_VIEWS: &str = "TEMPO-TIP403-COMPOUND-VIEWS";
+pub const NO_COMPOUND_PRE_T2: &str = "TEMPO-TIP403-NO-COMPOUND-PRE-T2";
 pub const NON_EXISTENT_AUTH: &str = "TEMPO-TIP403-NON-EXISTENT-AUTH";
 pub const NON_EXISTENT_REVERT: &str = "TEMPO-TIP403-NON-EXISTENT-REVERT";
 pub const AUTH_SET: &str = "TEMPO-TIP403-AUTH-SET";
@@ -287,7 +289,7 @@ impl Probe for PolicyProbe {
                     mutation_rejections.push(wrong_type);
                 }
                 (Some(ty), _) if ty == PolicyType::COMPOUND as u8 => {
-                    reject_immutable(views, &mut mutation_rejections, id)?;
+                    reject_immutable(views, &mut compound_rejections, id)?;
                     reject_compound_sub(
                         views,
                         &mut compound_rejections,
@@ -401,14 +403,8 @@ pub const CHECKS: &[Check<PolicyProbe>] = &[
     },
     check! {
         id: POLICY_VIEWS,
-        doc: "Every created policy exists with `policyData` (and `compoundPolicyData` for compound policies) matching storage, `policyIdCounter` agrees with storage, and policy IDs at or above the counter do not exist.",
-        covers: [
-            "TEMPO-REG3",
-            "TEMPO-REG4",
-            "TEMPO-REG14",
-            "TEMPO-1015-2",
-            "TEMPO-1015-3",
-        ],
+        doc: "Every created policy exists with simple policy metadata (`policyData`) matching storage, `policyIdCounter` agrees with storage, and policy IDs at or above the counter do not exist.",
+        covers: ["TEMPO-REG3", "TEMPO-REG4", "TEMPO-REG14"],
         judge: |p: &PolicyProbe| {
             let mut armed = false;
             if let (Some(stored), Some(outcome)) = (p.stored_counter, p.view_counter.as_ref()) {
@@ -440,7 +436,7 @@ pub const CHECKS: &[Check<PolicyProbe>] = &[
                 }
                 if let (Some(stored_type), Some(stored_admin), Some(outcome)) =
                     (pol.stored_type, pol.stored_admin, pol.view_data.as_ref())
-                    && (is_simple_type(stored_type) || stored_type == PolicyType::COMPOUND as u8)
+                    && is_simple_type(stored_type)
                 {
                     armed = true;
                     let Some(data) = outcome.returns::<policyDataCall>() else {
@@ -455,7 +451,38 @@ pub const CHECKS: &[Check<PolicyProbe>] = &[
                             pol.id, data.policyType as u8, data.admin
                         )));
                     }
-                    if stored_type == PolicyType::COMPOUND as u8 && !data.admin.is_zero() {
+                }
+            }
+            armed.then_some(Verdict::Holds)
+        },
+    },
+    check! {
+        id: COMPOUND_VIEWS,
+        doc: "From T2, every created compound policy's `policyData` (with zero admin) and `compoundPolicyData` agree with storage.",
+        tip: "TIP-1015",
+        covers: ["TEMPO-1015-2", "TEMPO-1015-3"],
+        since: TempoHardfork::T2,
+        judge: |p: &PolicyProbe| {
+            let mut armed = false;
+            for pol in &p.policies {
+                if let (Some(stored_type), Some(stored_admin), Some(outcome)) =
+                    (pol.stored_type, pol.stored_admin, pol.view_data.as_ref())
+                    && stored_type == PolicyType::COMPOUND as u8
+                {
+                    armed = true;
+                    let Some(data) = outcome.returns::<policyDataCall>() else {
+                        return Some(Verdict::Broken(format!(
+                            "compound policy {} policyData failed: {outcome:?}",
+                            pol.id
+                        )));
+                    };
+                    if (data.policyType as u8, data.admin) != (stored_type, stored_admin) {
+                        return Some(Verdict::Broken(format!(
+                            "compound policy {} policyData=({}, {}) != stored ({stored_type}, {stored_admin})",
+                            pol.id, data.policyType as u8, data.admin
+                        )));
+                    }
+                    if !data.admin.is_zero() {
                         return Some(Verdict::Broken(format!(
                             "compound policy {} has non-zero view admin {}",
                             pol.id, data.admin
@@ -483,6 +510,28 @@ pub const CHECKS: &[Check<PolicyProbe>] = &[
                             pol.id
                         )));
                     }
+                }
+            }
+            armed.then_some(Verdict::Holds)
+        },
+    },
+    check! {
+        id: NO_COMPOUND_PRE_T2,
+        doc: "Before T2, no stored policy record has `PolicyType::COMPOUND`.",
+        tip: "TIP-1015",
+        until: TempoHardfork::T2,
+        judge: |p: &PolicyProbe| {
+            let mut armed = false;
+            for pol in &p.policies {
+                let Some(stored_type) = pol.stored_type else {
+                    continue;
+                };
+                armed = true;
+                if stored_type == PolicyType::COMPOUND as u8 {
+                    return Some(Verdict::Broken(format!(
+                        "compound policy {} exists before T2",
+                        pol.id
+                    )));
                 }
             }
             armed.then_some(Verdict::Holds)
@@ -585,22 +634,16 @@ pub const CHECKS: &[Check<PolicyProbe>] = &[
     },
     check! {
         id: REJECT_MUTATION,
-        doc: "Non-admins cannot change a policy's admin, wrong-type whitelist/blacklist updates revert with `IncompatiblePolicyType`, and built-in (0 and 1) and compound policies reject admin and membership mutations.",
-        covers: [
-            "TEMPO-REG7",
-            "TEMPO-REG10",
-            "TEMPO-REG17",
-            "TEMPO-REG18",
-            "TEMPO-1015-2",
-        ],
+        doc: "Non-admins cannot change a policy's admin, wrong-type whitelist/blacklist updates revert with `IncompatiblePolicyType`, and built-in policies (0 and 1) reject admin and membership mutations.",
+        covers: ["TEMPO-REG7", "TEMPO-REG10", "TEMPO-REG17", "TEMPO-REG18"],
         over: |p: &PolicyProbe| p.mutation_rejections.iter(),
         judge: |_, r| judge_rejection(r),
     },
     check! {
         id: REJECT_COMPOUND,
-        doc: "From T2, `createCompoundPolicy` reverts with `PolicyNotSimple` when referencing a compound policy and `PolicyNotFound` when referencing a non-existent policy.",
+        doc: "From T2, compound policies reject admin and membership mutations, and `createCompoundPolicy` reverts with `PolicyNotSimple` when referencing a compound policy and `PolicyNotFound` when referencing a non-existent policy.",
         tip: "TIP-1015",
-        covers: ["TEMPO-1015-1", "TEMPO-1015-3"],
+        covers: ["TEMPO-1015-1", "TEMPO-1015-2", "TEMPO-1015-3"],
         since: TempoHardfork::T2,
         over: |p: &PolicyProbe| p.compound_rejections.iter(),
         judge: |_, r| judge_rejection(r),
@@ -801,10 +844,10 @@ mod tests {
     use super::*;
     use crate::Report;
 
-    fn judged(id: &str, probe: &PolicyProbe) -> (u64, u64) {
+    fn judged(id: &str, probe: &PolicyProbe, hardfork: TempoHardfork) -> (u64, u64) {
         let mut report = Report::default();
-        report.run(CHECKS, probe, Some(&TempoHardfork::T2));
-        let counts = report.counts[id];
+        report.run(CHECKS, probe, Some(&hardfork));
+        let counts = report.counts.get(id).copied().unwrap_or_default();
         (counts.armed, counts.fired)
     }
 
@@ -817,7 +860,10 @@ mod tests {
             )),
             ..Default::default()
         };
-        assert_eq!(judged(POLICY_VIEWS, &counter_mismatch), (1, 1));
+        assert_eq!(
+            judged(POLICY_VIEWS, &counter_mismatch, TempoHardfork::T2),
+            (1, 1)
+        );
 
         let exists_true = Some(Outcome::Return(
             policyExistsCall::abi_encode_returns(&true).into(),
@@ -834,7 +880,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(judged(POLICY_VIEWS, &reverted_data), (1, 1));
+        assert_eq!(
+            judged(POLICY_VIEWS, &reverted_data, TempoHardfork::T2),
+            (1, 1)
+        );
 
         let reverted_compound = PolicyProbe {
             policies: vec![ProbedPolicy {
@@ -842,7 +891,7 @@ mod tests {
                 stored_type: Some(PolicyType::COMPOUND as u8),
                 stored_admin: Some(Address::ZERO),
                 stored_compound: Some([0, 1, 2]),
-                exists: exists_true,
+                exists: exists_true.clone(),
                 view_data: Some(Outcome::Return(
                     policyDataCall::abi_encode_returns(&policyDataReturn {
                         policyType: PolicyType::COMPOUND,
@@ -854,7 +903,48 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(judged(POLICY_VIEWS, &reverted_compound), (1, 1));
+        assert_eq!(
+            judged(COMPOUND_VIEWS, &reverted_compound, TempoHardfork::T2),
+            (1, 1)
+        );
+        assert_eq!(
+            judged(COMPOUND_VIEWS, &reverted_compound, TempoHardfork::T1),
+            (0, 0)
+        );
+
+        // Pre-T2 `policyData` reverts for compound records; `POLICY_VIEWS` must ignore them.
+        let pre_t2_compound = PolicyProbe {
+            policies: vec![ProbedPolicy {
+                id: 3,
+                stored_type: Some(PolicyType::COMPOUND as u8),
+                stored_admin: Some(Address::ZERO),
+                stored_compound: Some([0, 1, 2]),
+                exists: exists_true,
+                view_data: Some(Outcome::Revert(Bytes::new())),
+                view_compound: Some(Outcome::Revert(Bytes::new())),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            judged(POLICY_VIEWS, &pre_t2_compound, TempoHardfork::T1),
+            (1, 0)
+        );
+        assert_eq!(
+            judged(COMPOUND_VIEWS, &pre_t2_compound, TempoHardfork::T1),
+            (0, 0)
+        );
+        assert_eq!(
+            judged(NO_COMPOUND_PRE_T2, &pre_t2_compound, TempoHardfork::T1),
+            (1, 1)
+        );
+        assert_eq!(
+            judged(NO_COMPOUND_PRE_T2, &reverted_data, TempoHardfork::T1),
+            (1, 0)
+        );
+        assert_eq!(
+            judged(NO_COMPOUND_PRE_T2, &reverted_compound, TempoHardfork::T2),
+            (0, 0)
+        );
 
         let void_success = PolicyProbe {
             mutation_rejections: vec![RejectionProbe {
@@ -865,6 +955,9 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(judged(REJECT_MUTATION, &void_success), (1, 1));
+        assert_eq!(
+            judged(REJECT_MUTATION, &void_success, TempoHardfork::T2),
+            (1, 1)
+        );
     }
 }
