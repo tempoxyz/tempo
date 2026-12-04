@@ -1,7 +1,10 @@
 use super::*;
-use crate::{abi::DepositType, subscriber::L1SubscriberError};
+use crate::{
+    abi::DepositType,
+    subscriber::{FINALIZED_CATCH_UP_INTERVAL, FINALIZED_CATCH_UP_WINDOW, L1SubscriberError},
+};
 use alloy_consensus::{Header, ReceiptWithBloom, Sealable as _, TxReceipt as _};
-use alloy_primitives::{Bloom, Bytes, address};
+use alloy_primitives::{Bloom, Bytes, U64, address};
 use alloy_rpc_types_eth::{Header as RpcHeader, TransactionReceipt};
 use alloy_sol_types::SolEvent;
 use alloy_transport::mock::Asserter;
@@ -846,7 +849,7 @@ async fn test_follow_finalized_uses_new_heads_to_sync_missing_finalized_range() 
     asserter.push_success(&Some(header_response(header_12)));
 
     let err = subscriber
-        .follow_finalized(&l1_provider, Box::pin(futures::stream::iter([()])))
+        .follow_finalized(&l1_provider, Box::pin(futures::stream::iter([Ok(12)])))
         .await
         .expect_err("finite header stream should end the subscriber");
     assert!(err.to_string().contains("head notification stream ended"));
@@ -867,6 +870,134 @@ async fn test_follow_finalized_uses_new_heads_to_sync_missing_finalized_range() 
     assert!(asserter.read_q().is_empty());
 }
 
+/// Run [`L1Subscriber::follow_finalized`] on one head notification for an idle second.
+///
+/// The stream stays open, so the subscriber only stops on an error, including a read the mock
+/// has no response for.
+async fn follow_one_head(
+    subscriber: &L1Subscriber<MockEthProvider>,
+    asserter: &Asserter,
+    head: u64,
+) {
+    let l1_provider =
+        ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter.clone());
+    let heads = futures::stream::iter([Ok(head)]).chain(futures::stream::pending());
+    let followed = tokio::time::timeout(
+        Duration::from_secs(1),
+        subscriber.follow_finalized(&l1_provider, Box::pin(heads)),
+    )
+    .await;
+    assert!(
+        followed.is_err(),
+        "the subscriber stopped early: {followed:?}"
+    );
+    assert!(asserter.read_q().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_follow_finalized_rereads_finalized_until_it_reaches_the_notified_head() {
+    let subscriber = test_subscriber(9);
+    let asserter = Asserter::new();
+
+    let header_10 = make_test_header(10);
+    let header_11 = make_chained_header(11, header_10.hash_slow());
+
+    // Initial sync through finalized block 10.
+    asserter.push_success(&Some(header_response(header_10.clone())));
+    push_header_and_empty_receipts(&asserter, header_10.clone());
+    asserter.push_success(&Some(header_response(header_10.clone())));
+
+    // Head 11 is announced before the finalized tag moves to it.
+    asserter.push_success(&Some(header_response(header_10.clone())));
+    asserter.push_success(&Some(header_response(header_10)));
+
+    // The first re-read observes block 11 finalized, without another head notification.
+    asserter.push_success(&Some(header_response(header_11.clone())));
+    push_header_and_empty_receipts(&asserter, header_11.clone());
+    asserter.push_success(&Some(header_response(header_11.clone())));
+
+    follow_one_head(&subscriber, &asserter, 11).await;
+
+    assert_eq!(
+        subscriber
+            .deposit_queue
+            .drain()
+            .iter()
+            .map(|block| block.header.number())
+            .collect::<Vec<_>>(),
+        vec![10, 11]
+    );
+    assert_eq!(
+        subscriber.block_tracker.finalized_target(),
+        Some(FinalizedTarget {
+            number: 11,
+            ready: true,
+        })
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_follow_finalized_stops_rereading_after_the_catch_up_window() {
+    let subscriber = test_subscriber(9);
+    let asserter = Asserter::new();
+    let header_10 = make_test_header(10);
+
+    // Initial sync through finalized block 10.
+    asserter.push_success(&Some(header_response(header_10.clone())));
+    push_header_and_empty_receipts(&asserter, header_10.clone());
+    asserter.push_success(&Some(header_response(header_10.clone())));
+
+    // Head 11 is announced, but the finalized tag never reaches it.
+    asserter.push_success(&Some(header_response(header_10.clone())));
+    asserter.push_success(&Some(header_response(header_10.clone())));
+    for _ in 0..FINALIZED_CATCH_UP_WINDOW.as_millis() / FINALIZED_CATCH_UP_INTERVAL.as_millis() {
+        asserter.push_success(&Some(header_response(header_10.clone())));
+    }
+
+    follow_one_head(&subscriber, &asserter, 11).await;
+
+    assert_eq!(
+        subscriber
+            .deposit_queue
+            .drain()
+            .iter()
+            .map(|block| block.header.number())
+            .collect::<Vec<_>>(),
+        vec![10]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_follow_finalized_does_not_reread_a_finalized_head() {
+    let subscriber = test_subscriber(9);
+    let asserter = Asserter::new();
+
+    let header_10 = make_test_header(10);
+    let header_11 = make_chained_header(11, header_10.hash_slow());
+
+    // Initial sync through finalized block 10.
+    asserter.push_success(&Some(header_response(header_10.clone())));
+    push_header_and_empty_receipts(&asserter, header_10);
+    asserter.push_success(&Some(header_response(make_test_header(10))));
+
+    // The head notification finds block 11 already finalized.
+    asserter.push_success(&Some(header_response(header_11.clone())));
+    push_header_and_empty_receipts(&asserter, header_11.clone());
+    asserter.push_success(&Some(header_response(header_11)));
+
+    follow_one_head(&subscriber, &asserter, 11).await;
+
+    assert_eq!(
+        subscriber
+            .deposit_queue
+            .drain()
+            .iter()
+            .map(|block| block.header.number())
+            .collect::<Vec<_>>(),
+        vec![10, 11]
+    );
+}
+
 #[tokio::test]
 async fn test_subscribe_block_headers_falls_back_to_http_block_filter() {
     let subscriber = test_subscriber(10);
@@ -877,15 +1008,19 @@ async fn test_subscribe_block_headers_falls_back_to_http_block_filter() {
 
     asserter.push_success(&U256::ONE);
     asserter.push_success(&vec![B256::with_last_byte(1)]);
+    asserter.push_success(&U64::from(7));
 
     let mut header_stream = subscriber
         .subscribe_block_headers(&l1_provider)
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), header_stream.next())
+    let head = tokio::time::timeout(Duration::from_secs(2), header_stream.next())
         .await
         .expect("HTTP block filter should emit a header notification")
-        .expect("HTTP block filter stream should remain open");
+        .expect("HTTP block filter stream should remain open")
+        .unwrap();
+
+    assert_eq!(head, 7);
 
     assert!(asserter.read_q().is_empty());
 }
