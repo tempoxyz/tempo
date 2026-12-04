@@ -69,7 +69,7 @@ impl Probe for Exit {
         );
         let answers = batch.run(views)?;
         let pool_id = answers.decode(&id)?;
-        let policy = policies.map(|read| {
+        let policy_ids = policies.map(|read| {
             answers
                 .outcome(&read)?
                 .returns::<ITIP20::transferPolicyIdCall>()
@@ -92,15 +92,15 @@ impl Probe for Exit {
             fee_manager,
             &ITIPFeeAMM::totalSupplyCall { poolId: pool_id },
         );
-        let sends = |batch: &mut Batch, user| {
-            authorized(batch, policy, |policy_id| {
+        let push_sends = |batch: &mut Batch, user| {
+            push_authorized(batch, policy_ids, |policy_id| {
                 ITIP403Registry::isAuthorizedSenderCall {
                     policyId: policy_id,
                     user,
                 }
             })
         };
-        let manager_sends = sends(&mut batch, fee_manager);
+        let manager_sends = push_sends(&mut batch, fee_manager);
         let balances: Vec<_> = holders
             .iter()
             .map(|&user| {
@@ -108,7 +108,7 @@ impl Probe for Exit {
                     poolId: pool_id,
                     user,
                 };
-                let receives = authorized(&mut batch, policy, |policy_id| {
+                let receives = push_authorized(&mut batch, policy_ids, |policy_id| {
                     ITIP403Registry::isAuthorizedRecipientCall {
                         policyId: policy_id,
                         user,
@@ -117,12 +117,13 @@ impl Probe for Exit {
                 (
                     user,
                     batch.push(None, fee_manager, &call),
-                    sends(&mut batch, user),
+                    push_sends(&mut batch, user),
                     receives,
                 )
             })
             .collect();
-        let minters: Vec<_> = match policy[1] {
+        let [_, validator_policy] = policy_ids;
+        let minters: Vec<_> = match validator_policy {
             Some(policy_id) if policy_id != ALLOW_ALL_POLICY_ID => actors
                 .iter()
                 .map(|&user| {
@@ -148,6 +149,34 @@ impl Probe for Exit {
         let pool = answers.decode(&pool)?;
         let total_supply = answers.decode(&supply)?;
         let manager_sends = both(&answers, manager_sends);
+
+        let mut mints = Vec::new();
+        for (minter, sends, balance) in minters {
+            if answers
+                .outcome(&sends)
+                .and_then(|o| o.returns::<ITIP403Registry::isAuthorizedSenderCall>())
+                == Some(false)
+                && let Some(amount) = optional(views, answers.decode(&balance))?
+                && !amount.is_zero()
+            {
+                let mut batch = Batch::default();
+                let mint = batch.push(
+                    Some(minter),
+                    fee_manager,
+                    &ITIPFeeAMM::mintCall {
+                        userToken: user_token,
+                        validatorToken: validator_token,
+                        amountValidatorToken: amount,
+                        to: minter,
+                    },
+                );
+                mints.push(BlockedMint {
+                    minter,
+                    amount,
+                    outcome: batch.simulate(views)?.outcome(&mint).cloned(),
+                });
+            }
+        }
 
         let mut batch = Batch::default();
         let mut burns = Vec::new();
@@ -188,44 +217,17 @@ impl Probe for Exit {
                 ));
             }
         }
-        let burned = batch.simulate(views)?;
+        let answers = batch.simulate(views)?;
         let burns = burns
             .into_iter()
             .map(|(holder, liquidity, access, burn)| ExitBurn {
                 holder,
                 liquidity,
                 access,
-                outcome: burned.outcome(&burn).cloned(),
+                outcome: answers.outcome(&burn).cloned(),
             })
             .collect();
 
-        let mut mints = Vec::new();
-        for (minter, sends, balance) in minters {
-            if answers
-                .outcome(&sends)
-                .and_then(|o| o.returns::<ITIP403Registry::isAuthorizedSenderCall>())
-                == Some(false)
-                && let Some(amount) = optional(views, answers.decode(&balance))?
-                && !amount.is_zero()
-            {
-                let mut batch = Batch::default();
-                let mint = batch.push(
-                    Some(minter),
-                    fee_manager,
-                    &ITIPFeeAMM::mintCall {
-                        userToken: user_token,
-                        validatorToken: validator_token,
-                        amountValidatorToken: amount,
-                        to: minter,
-                    },
-                );
-                mints.push(BlockedMint {
-                    minter,
-                    amount,
-                    outcome: batch.simulate(views)?.outcome(&mint).cloned(),
-                });
-            }
-        }
         Ok(Self {
             user_token,
             validator_token,
@@ -236,26 +238,6 @@ impl Probe for Exit {
             mints,
         })
     }
-}
-
-/// An authorization read under each pool token's policy, `None` for a policy not read.
-fn authorized<C: SolCall>(
-    batch: &mut Batch,
-    policy: [Option<u64>; 2],
-    call: impl Fn(u64) -> C,
-) -> [Option<Handle<C>>; 2] {
-    policy.map(|id| Some(batch.push(None, TIP403_REGISTRY_ADDRESS, &call(id?))))
-}
-
-/// Whether both authorization reads said yes, `None` when a policy was not read or a read went
-/// unanswered or reverted, as they do before T2.
-fn both<C: SolCall<Return = bool>>(
-    answers: &Answers,
-    reads: [Option<Handle<C>>; 2],
-) -> Option<bool> {
-    reads.iter().try_fold(true, |yes, read| {
-        Some(yes && answers.outcome(read.as_ref()?)?.returns::<C>()?)
-    })
 }
 
 impl fmt::Display for Exit {
@@ -291,7 +273,9 @@ pub struct Access {
 /// balance of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockedMint {
+    /// The account the policy forbids sending.
     pub minter: Address,
+    /// Its whole balance of the validator token, minted with.
     pub amount: U256,
     /// `None` when nothing answered it.
     pub outcome: Option<Outcome>,
@@ -303,7 +287,7 @@ impl fmt::Display for BlockedMint {
     }
 }
 
-/// The fee manager, the pool, and the accounts whose LP to burn.
+/// The fee manager, the pool, the accounts whose LP to burn and the accounts to mint with.
 #[derive(Debug, Clone, Copy)]
 pub struct At<'a> {
     /// The fee manager to read and burn at.
@@ -316,6 +300,26 @@ pub struct At<'a> {
     pub holders: &'a [Address],
     /// The accounts to mint with when the validator token's policy forbids them sending it.
     pub actors: &'a [Address],
+}
+
+/// Pushes an authorization read under each pool token's policy, `None` for a policy not read.
+fn push_authorized<C: SolCall>(
+    batch: &mut Batch,
+    policy_ids: [Option<u64>; 2],
+    call: impl Fn(u64) -> C,
+) -> [Option<Handle<C>>; 2] {
+    policy_ids.map(|id| Some(batch.push(None, TIP403_REGISTRY_ADDRESS, &call(id?))))
+}
+
+/// Whether both authorization reads said yes, `None` when a policy was not read or a read went
+/// unanswered or reverted, as they do before T2.
+fn both<C: SolCall<Return = bool>>(
+    answers: &Answers,
+    reads: [Option<Handle<C>>; 2],
+) -> Option<bool> {
+    reads.iter().try_fold(true, |yes, read| {
+        Some(yes && answers.outcome(read.as_ref()?)?.returns::<C>()?)
+    })
 }
 
 /// A burn with the pool as the burns before it left it.

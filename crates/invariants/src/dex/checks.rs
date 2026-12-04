@@ -83,7 +83,6 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
                     books.insert(f.orders.get(&e.orderId)?.before.as_ref()?.book_key);
                 }
             }
-            // Held after plus owed before, against held before plus owed after.
             let (mut gained, mut kept) = (U512::ZERO, U512::ZERO);
             for token in f.tokens() {
                 let owed = f.owed(token)?;

@@ -8,7 +8,6 @@ use std::fmt;
 use alloy_primitives::{Address, Log, U256, U512};
 use alloy_sol_types::{SolCall, SolEventInterface};
 use invariants_core::{CallKind, Frame};
-
 use tempo_primitives::is_tip20_prefix;
 
 use super::{Flows, IStablecoinDEX, STABLECOIN_DEX_ADDRESS};

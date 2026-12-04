@@ -467,53 +467,6 @@ pub struct Settled {
     pub planned: Option<Planned>,
 }
 
-/// What the fee manager read before a transaction ran to plan its fee route.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Planned {
-    /// What a fee swap of the most the transaction may pay pays out.
-    pub out: U256,
-    /// The direct pool's validator token reserve.
-    pub direct: u128,
-    /// The validator token reserves of the pools from the fee token to its quote token and from
-    /// that to the validator's token, `None` for a direct route.
-    pub hops: Option<[u128; 2]>,
-}
-
-impl Planned {
-    /// What the fee manager read before `diff`'s transaction to plan the route of its fee in
-    /// `token` to `validator_token` that took `route`'s pools. `None` when the step changed the
-    /// beneficiary's validator token or the state lacks a reserve.
-    fn read<R: Reader>(
-        reader: &R,
-        diff: &Diff,
-        beneficiary: Address,
-        token: Address,
-        validator_token: Address,
-        route: &[(Address, Address)],
-    ) -> Option<Self> {
-        let manager = TipFeeManager::new();
-        if manager.validator_tokens[beneficiary]
-            .changed(diff)
-            .is_some()
-        {
-            return None;
-        }
-        let reserve = |(user, validator): (Address, Address)| {
-            let pool = &manager.pools[manager.pool_id(user, validator)];
-            Some(model::around(reader, diff, &pool.reserve_validator_token)?.before)
-        };
-        Some(Self {
-            out: checks::swap_out(diff.ran.tx()?.fee_limit)?,
-            direct: reserve((token, validator_token))?,
-            hops: match *route {
-                [_] => None,
-                [first, second] => Some([reserve(first)?, reserve(second)?]),
-                _ => return None,
-            },
-        })
-    }
-}
-
 impl Settled {
     /// The fee `diff`'s transaction settled into `validator_token` through `pools`, two hops
     /// running through the fee token's quote token before the step. `None` when calls were not
@@ -579,6 +532,53 @@ impl Settled {
             swapped,
             route,
             credit,
+        })
+    }
+}
+
+/// What the fee manager read before a transaction ran to plan its fee route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Planned {
+    /// What a fee swap of the most the transaction may pay pays out.
+    pub out: U256,
+    /// The direct pool's validator token reserve.
+    pub direct: u128,
+    /// The validator token reserves of the pools from the fee token to its quote token and from
+    /// that to the validator's token, `None` for a direct route.
+    pub hops: Option<[u128; 2]>,
+}
+
+impl Planned {
+    /// What the fee manager read before `diff`'s transaction to plan the route of its fee in
+    /// `token` to `validator_token` that took `route`'s pools. `None` when the step changed the
+    /// beneficiary's validator token or the state lacks a reserve.
+    fn read<R: Reader>(
+        reader: &R,
+        diff: &Diff,
+        beneficiary: Address,
+        token: Address,
+        validator_token: Address,
+        route: &[(Address, Address)],
+    ) -> Option<Self> {
+        let manager = TipFeeManager::new();
+        if manager.validator_tokens[beneficiary]
+            .changed(diff)
+            .is_some()
+        {
+            return None;
+        }
+        let reserve = |(user, validator): (Address, Address)| {
+            let pool = &manager.pools[manager.pool_id(user, validator)];
+            Some(model::around(reader, diff, &pool.reserve_validator_token)?.before)
+        };
+        Some(Self {
+            out: checks::swap_out(diff.ran.tx()?.fee_limit)?,
+            direct: reserve((token, validator_token))?,
+            hops: match *route {
+                [_] => None,
+                [first, second] => Some([reserve(first)?, reserve(second)?]),
+                _ => return None,
+            },
         })
     }
 }
