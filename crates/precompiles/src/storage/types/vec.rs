@@ -36,6 +36,7 @@ where
     const IS_DYNAMIC: bool = true;
     type Handler = VecHandler<T>;
 
+    #[inline]
     fn handle(slot: U256, _ctx: LayoutCtx, address: Address) -> Self::Handler {
         VecHandler::new(slot, address)
     }

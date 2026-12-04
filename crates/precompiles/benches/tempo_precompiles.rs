@@ -13,13 +13,14 @@ use tempo_contracts::{
 };
 use tempo_nitro_attestation::parse_attestation;
 use tempo_precompiles::{
-    Precompile,
+    PATH_USD_ADDRESS, Precompile,
+    account_keychain::AccountKeychain,
     signature_verifier::SignatureVerifier,
-    storage::{ContractStorage, StorageCtx, hashmap::HashMapStorageProvider},
+    storage::{ContractStorage, Handler, StorageCtx, hashmap::HashMapStorageProvider},
     test_util::{
         TIP20Setup, set_empty_compound_transfer_policy, set_empty_receive_policies, with_storage,
     },
-    tip20::{ISSUER_ROLE, ITIP20, PAUSE_ROLE, UNPAUSE_ROLE},
+    tip20::{ISSUER_ROLE, ITIP20, PAUSE_ROLE, TIP20Token, UNPAUSE_ROLE},
     tip403_registry::{AuthRole, ITIP403Registry, TIP403Registry},
     zone_factory::portal_address,
     zone_verifier::ZoneVerifier,
@@ -823,8 +824,45 @@ fn tip403_registry_mutate(c: &mut Criterion) {
     });
 }
 
+/// Precompile structs are built on every call, so these measure building and dropping them.
+fn contract_construction(c: &mut Criterion) {
+    let mut group = c.benchmark_group("contract_construction");
+
+    group.bench_function("tip20_token", |b| {
+        b.iter(|| black_box(TIP20Token::from_address(black_box(PATH_USD_ADDRESS)).unwrap()));
+    });
+
+    group.bench_function("tip403_registry", |b| {
+        b.iter(|| black_box(TIP403Registry::new()));
+    });
+
+    group.bench_function("account_keychain", |b| {
+        b.iter(|| black_box(AccountKeychain::new()));
+    });
+
+    group.bench_function("tip20_token_balance_read", |b| {
+        let admin = Address::ZERO;
+        let user = Address::repeat_byte(1u8);
+        let mut storage = HashMapStorageProvider::new(1);
+        StorageCtx::enter(&mut storage, || {
+            let token = TIP20Setup::create("TestToken", "TEST", admin)
+                .apply()
+                .unwrap();
+            let address = token.address();
+
+            b.iter(|| {
+                let token = TIP20Token::from_address(black_box(address)).unwrap();
+                black_box(token.balances[black_box(user)].read().unwrap())
+            });
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    contract_construction,
     signature_verification,
     tip20_metadata,
     tip20_view,
