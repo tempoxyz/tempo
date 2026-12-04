@@ -31,6 +31,7 @@ pub mod receive_policy;
 pub mod storage;
 pub mod tip20;
 pub mod tx;
+pub mod validator_config;
 
 /// A Tempo check, applying from and until the hardforks its metadata names.
 pub type Check<C> = invariants_core::Check<C, TempoHardfork>;
@@ -185,6 +186,9 @@ areas! {
             configurable_account::LEAF_CHECKS,
         ],
         view: configurable_account::VIEW => "The configurable account precompile's views answer.",
+    }
+    ValidatorConfig {
+        model: validator_config::check => [validator_config::V1_CHECKS, validator_config::V2_CHECKS],
     }
     Keychain {
         unrun: [keychain::CHECKS],

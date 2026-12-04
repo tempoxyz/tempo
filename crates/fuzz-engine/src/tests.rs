@@ -7,7 +7,7 @@ use alloy_consensus::{
     SignableTransaction, TxLegacy, proofs::calculate_transaction_root, transaction::Recovered,
 };
 use alloy_eips::{Decodable2718, Encodable2718, eip2935::HISTORY_STORAGE_ADDRESS};
-use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address};
+use alloy_primitives::{Address, B256, Bytes, Keccak256, Signature, TxKind, U256, address};
 use alloy_sol_types::SolCall;
 use bincode::Options as _;
 use commonware_codec::Encode as _;
@@ -25,8 +25,9 @@ use tempo_chainspec::{
     hardfork::{TempoHardfork, TempoHardforks},
 };
 use tempo_contracts::precompiles::{
-    CURRENT_COMMITTEE_ADDRESS, IRolesAuth, IStablecoinDEX, ITIP20, ITIPFeeAMM, PATH_USD_ADDRESS,
-    STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS, ZONE_VERIFIER_ADDRESS,
+    CURRENT_COMMITTEE_ADDRESS, IRolesAuth, IStablecoinDEX, ITIP20, ITIPFeeAMM, IValidatorConfig,
+    IValidatorConfigV2, PATH_USD_ADDRESS, STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+    VALIDATOR_CONFIG_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS, ZONE_VERIFIER_ADDRESS,
 };
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_evm::{TempoEvm, TempoEvmConfig, consensus::TempoConsensus};
@@ -36,7 +37,7 @@ use tempo_fuzz_types::{
     StorageChangeOutput, TempoBlock, TempoBlockchainInput, TempoExecutionOutcome,
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TxIndex, TxOutcome,
 };
-use tempo_invariants::{dex, fee_amm, storage, tip20, tx};
+use tempo_invariants::{dex, fee_amm, storage, tip20, tx, validator_config};
 use tempo_precompiles::{
     storage::StorageKey as _,
     storage_layout,
@@ -45,10 +46,12 @@ use tempo_precompiles::{
         slots::{SUPPLY_CAP, TOTAL_SUPPLY},
         tip20_slots,
     },
+    validator_config_v2::{VALIDATOR_NS_ADD, VALIDATOR_NS_ROTATE},
 };
 use tempo_primitives::{
     TempoHeader, TempoTxEnvelope,
     crypto::mock,
+    ed25519::PublicKey as Ed25519PublicKey,
     is_tip20_prefix,
     transaction::{
         Call, TempoTransaction,
@@ -1326,4 +1329,292 @@ fn each_receipt_after_a_blocks_first_is_judged_for_its_cumulative_gas() {
     let block = t4_block(vec![transfer(0, 7), transfer(1, 7), transfer(2, 7)]);
     let outcome = run(genesis(), vec![block]);
     assert_eq!(counts(&outcome, "TEMPO-BLOCK-GAS-MONOTONIC"), (2, 2, 0));
+}
+
+#[test]
+fn validator_config_v1_and_v2_changes_hold_every_check_they_arm() {
+    let _ = crate::crypto::enable();
+    let val = |b: u8| Address::repeat_byte(b);
+    let pk = |seed: u64| B256::from(Ed25519PublicKey::from_seed(seed));
+    let sign_v2 =
+        |key: B256, ns: &[u8], addr: Address, ing: &str, egr: &str, fee: Option<Address>| {
+            let mut hasher = Keccak256::new();
+            hasher.update(CHAIN_ID.to_be_bytes());
+            hasher.update(VALIDATOR_CONFIG_V2_ADDRESS.as_slice());
+            hasher.update(addr.as_slice());
+            hasher.update([ing.len() as u8]);
+            hasher.update(ing.as_bytes());
+            hasher.update([egr.len() as u8]);
+            hasher.update(egr.as_bytes());
+            if let Some(fee) = fee {
+                hasher.update(fee.as_slice());
+            }
+            Bytes::from(mock::ed25519(
+                key.as_slice(),
+                ns,
+                hasher.finalize().as_slice(),
+            ))
+        };
+
+    let (val1, val2, val3, val4, val5, new_owner) = (
+        val(0x11),
+        val(0x22),
+        val(0x33),
+        val(0x44),
+        val(0x55),
+        val(0x66),
+    );
+    let (pk1, pk2, pk3, pk4, pk5) = (pk(1), pk(2), pk(3), pk(4), pk(5));
+    let mut nonces: BTreeMap<Address, u64> = BTreeMap::new();
+    let mut mk = |sender: Address, to: Address, input: Vec<u8>| {
+        let nonce = nonces.entry(sender).or_default();
+        let tx = call(*nonce, to, input.into(), 5_000_000);
+        *nonce += 1;
+        (sender, tx)
+    };
+
+    // Block 1 (height 10): exercise V1 add, self-update, address rotation, status toggles and DKG,
+    // then migrate V1 -> V2 (active, inactive and skipped), deactivate pre-init, and initialize V2.
+    let mut pairs = vec![
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_ADDRESS,
+            IValidatorConfig::addValidatorCall {
+                newValidatorAddress: val1,
+                publicKey: pk1,
+                active: true,
+                inboundAddress: "10.0.0.1:8000".into(),
+                outboundAddress: "10.0.0.1:9000".into(),
+            }
+            .abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_ADDRESS,
+            IValidatorConfig::addValidatorCall {
+                newValidatorAddress: val2,
+                publicKey: pk2,
+                active: false,
+                inboundAddress: "10.0.0.2:8000".into(),
+                outboundAddress: "10.0.0.2:9000".into(),
+            }
+            .abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_ADDRESS,
+            IValidatorConfig::addValidatorCall {
+                newValidatorAddress: val3,
+                publicKey: pk1,
+                active: true,
+                inboundAddress: "10.0.0.3:8000".into(),
+                outboundAddress: "10.0.0.3:9000".into(),
+            }
+            .abi_encode(),
+        ),
+        mk(
+            val1,
+            VALIDATOR_CONFIG_ADDRESS,
+            IValidatorConfig::updateValidatorCall {
+                newValidatorAddress: val4,
+                publicKey: pk1,
+                inboundAddress: "10.0.0.4:8000".into(),
+                outboundAddress: "10.0.0.4:9000".into(),
+            }
+            .abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_ADDRESS,
+            IValidatorConfig::changeValidatorStatusCall {
+                validator: val2,
+                active: true,
+            }
+            .abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_ADDRESS,
+            IValidatorConfig::changeValidatorStatusByIndexCall {
+                index: 1,
+                active: false,
+            }
+            .abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_ADDRESS,
+            IValidatorConfig::setNextFullDkgCeremonyCall { epoch: 7 }.abi_encode(),
+        ),
+        // Reverse-order V1 -> V2 migration: idx 2 (active), idx 1 (inactive), idx 0 (skipped dup pk).
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::migrateValidatorCall { idx: 2 }.abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::migrateValidatorCall { idx: 1 }.abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::migrateValidatorCall { idx: 0 }.abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::initializeIfMigratedCall {}.abi_encode(),
+        ),
+        // V2 post-init lifecycle: add, rotate, setIpAddresses, setFeeRecipient,
+        // transferValidatorOwnership, deactivate (swap-and-pop), DKG and transferOwnership.
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::addValidatorCall {
+                validatorAddress: val5,
+                publicKey: pk3,
+                ingress: "10.0.0.5:8000".into(),
+                egress: "10.0.0.5".into(),
+                feeRecipient: val5,
+                signature: sign_v2(
+                    pk3,
+                    VALIDATOR_NS_ADD,
+                    val5,
+                    "10.0.0.5:8000",
+                    "10.0.0.5",
+                    Some(val5),
+                ),
+            }
+            .abi_encode(),
+        ),
+        mk(
+            val5,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::rotateValidatorCall {
+                idx: 2,
+                publicKey: pk4,
+                ingress: "10.0.0.6:8000".into(),
+                egress: "10.0.0.6".into(),
+                signature: sign_v2(
+                    pk4,
+                    VALIDATOR_NS_ROTATE,
+                    val5,
+                    "10.0.0.6:8000",
+                    "10.0.0.6",
+                    None,
+                ),
+            }
+            .abi_encode(),
+        ),
+        mk(
+            val5,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::setIpAddressesCall {
+                idx: 2,
+                ingress: "10.0.0.7:8000".into(),
+                egress: "10.0.0.7".into(),
+            }
+            .abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::setFeeRecipientCall {
+                idx: 2,
+                feeRecipient: new_owner,
+            }
+            .abi_encode(),
+        ),
+        mk(
+            val5,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::transferValidatorOwnershipCall {
+                idx: 2,
+                newAddress: val1,
+            }
+            .abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::addValidatorCall {
+                validatorAddress: val5,
+                publicKey: pk5,
+                ingress: "10.0.0.8:8000".into(),
+                egress: "10.0.0.8".into(),
+                feeRecipient: val5,
+                signature: sign_v2(
+                    pk5,
+                    VALIDATOR_NS_ADD,
+                    val5,
+                    "10.0.0.8:8000",
+                    "10.0.0.8",
+                    Some(val5),
+                ),
+            }
+            .abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::deactivateValidatorCall { idx: 0 }.abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::setNetworkIdentityRotationEpochCall { epoch: 9 }.abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::transferOwnershipCall {
+                newOwner: new_owner,
+            }
+            .abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_ADDRESS,
+            IValidatorConfig::changeOwnerCall {
+                newOwner: new_owner,
+            }
+            .abi_encode(),
+        ),
+    ];
+    let (senders, txs): (Vec<_>, Vec<_>) = pairs.drain(..).unzip();
+    let header = BlockHeaderInput::Context(BlockContextInput {
+        block_number: 10,
+        ..context(TempoHardfork::T14, 0)
+    });
+    let blk = TempoBlock {
+        header,
+        txs,
+        senders,
+    };
+    // Start V2 uninitialized (slot 0 = 0) so the block exercises V1 -> V2 migration and init.
+    let v2_uninit = AccountInput {
+        code: Bytes::from_static(&[0xef]),
+        storage: BTreeMap::from([(U256::ZERO, U256::ZERO)]),
+        ..Default::default()
+    };
+    let pre_state = PreState::Genesis(one_account(VALIDATOR_CONFIG_V2_ADDRESS, v2_uninit));
+    let outcome = run(pre_state, vec![blk]);
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success),
+        "{:?}",
+        outcome.receipts
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    for check in validator_config::V1_CHECKS
+        .iter()
+        .map(|c| c.id)
+        .chain(validator_config::V2_CHECKS.iter().map(|c| c.id))
+    {
+        assert!(counts(&outcome, check).1 > 0, "{check} is not armed");
+    }
 }

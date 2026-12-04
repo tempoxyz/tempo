@@ -107,7 +107,7 @@ impl Config {
 /// `deactivated_at_height` to the current block height and clears `active_idx` to 0.
 /// This transition is one-way — a deactivated record never becomes active again.
 #[derive(Debug, Storable)]
-struct ValidatorRecord {
+pub struct ValidatorRecord {
     /// Ed25519 communication public key (unique across all records, reserved forever).
     public_key: B256,
     /// Ethereum-style address of the validator (unique among active validators).
@@ -337,7 +337,7 @@ impl ValidatorConfigV2 {
     /// For V4 addresses, that's `keccak256(octets(ip) || big_endian(port))`.
     ///
     /// For V6 addresses, that's `keccak256(octets(ip) || big_endian(scope_id) || big_endian(port))`.
-    fn ingress_key(ingress: &str) -> Result<B256> {
+    pub fn ingress_key(ingress: &str) -> Result<B256> {
         let ingress = ingress
             .parse::<std::net::SocketAddr>()
             .map_err(IpWithPortParseError::from)
@@ -357,6 +357,11 @@ impl ValidatorConfigV2 {
             }
         }
         Ok(hasher.finalize())
+    }
+
+    /// Returns whether `pubkey` is a non-zero valid Ed25519 public key.
+    pub fn is_valid_public_key(pubkey: B256) -> bool {
+        !pubkey.is_zero() && PublicKey::decode(commonware_codec::Copying(pubkey.as_slice())).is_ok()
     }
 
     fn require_unique_ingress(&self, ingress: &str) -> Result<B256> {

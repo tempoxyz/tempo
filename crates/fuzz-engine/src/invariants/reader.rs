@@ -132,7 +132,7 @@ impl<'a, E: Engine> model::Reader for EvmReader<'a, E> {
             .run(M::STEP_CHECKS, &effects.step(pre, post), Some(&self.spec));
     }
 
-    fn sload(&mut self, address: Address, slot: U256) -> Option<U256> {
+    fn sload(&self, address: Address, slot: U256) -> Option<U256> {
         self.db.pre.restore_missed(false);
         let word = self.db.view().get_storage(&address, &slot).ok()?;
         (!self.db.pre.missed()).then_some(word)

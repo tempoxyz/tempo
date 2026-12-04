@@ -20,7 +20,7 @@ use tracing::trace;
 
 /// On-chain record for a single consensus validator.
 #[derive(Debug, Storable)]
-struct Validator {
+pub struct Validator {
     /// Ed25519 public key (zero ⇒ validator does not exist).
     public_key: B256,
     /// Whether the validator participates in consensus.

@@ -46,6 +46,22 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-ACCOUNT-MARKER-INSTALL` |  |  |  | TIP-1107 |  | Only registration and migration install the marker. |
 | `TEMPO-ACCOUNT-GRANT-DELEGATE` |  |  |  | TIP-1111 |  | A key-type-3 grant names a delegate other than the parent, outside the reserved spaces, without other code. |
 | `TEMPO-ACCOUNT-MARKER-KEPT` |  |  |  | TIP-1107 |  | Nothing changes or clears the marker. |
+| `TEMPO-VAL-APPEND-ONLY` |  |  |  |  | TEMPO-VAL2 | The V1 validator count never decreases. |
+| `TEMPO-VAL-RECORD` |  |  |  |  | TEMPO-VAL2, TEMPO-VAL9, TEMPO-VAL10, TEMPO-VAL15, TEMPO-VAL16 | Every V1 validator in the array has a non-zero public key, matching address, sequential index and unique address in the array, and every live mapping entry sits at its index in the array. |
+| `TEMPO-VAL-AUTHZ` |  |  |  |  | TEMPO-VAL1, TEMPO-VAL4, TEMPO-VAL5, TEMPO-VAL8, TEMPO-VAL13 | Only the V1 owner adds validators, changes statuses, transfers ownership or sets the DKG epoch, and only a registered validator calls updateValidator. |
+| `TEMPO-VAL-CALL` |  |  |  |  | TEMPO-VAL2, TEMPO-VAL3, TEMPO-VAL6, TEMPO-VAL7, TEMPO-VAL9, TEMPO-VAL10, TEMPO-VAL11, TEMPO-VAL12, TEMPO-VAL14, TEMPO-VAL15, TEMPO-VAL16 | Each committed V1 call obeys its preconditions and the step's V1 storage changes match replaying its committed calls. |
+| `TEMPO-VALV2-INIT-ONE-WAY` |  | T2 |  |  | TEMPO-VALV2-22 | Once ValidatorConfigV2 is initialized, it stays initialized and its initialization height never changes. |
+| `TEMPO-VALV2-APPEND-ONLY` |  | T2 |  |  | TEMPO-VALV2-8, TEMPO-VALV2-17 | The V2 validator count never decreases. |
+| `TEMPO-VALV2-DELETE-ONCE` |  | T2 |  |  | TEMPO-VALV2-9 | A deactivated V2 validator's deactivatedAtHeight never changes, and its record stays immutable. |
+| `TEMPO-VALV2-HEIGHT` |  | T2 |  |  | TEMPO-VALV2-10 | Every V2 validator's deactivatedAtHeight is 0 or at least its addedAtHeight, and validators added at a positive block height record a positive addedAtHeight. |
+| `TEMPO-VALV2-INDEX` |  | T2 |  |  | TEMPO-VALV2-14 | Every V2 validator's stored index equals its position in the validators array. |
+| `TEMPO-VALV2-ACTIVE-SUBSET` |  | T2 |  |  | TEMPO-VALV2-15 | active_indices and each validator's active_idx backpointer form a bijection with the active validators. |
+| `TEMPO-VALV2-ADDRESS-LOOKUP` |  | T2 |  |  | TEMPO-VALV2-6, TEMPO-VALV2-11, TEMPO-VALV2-18 | Every active V2 validator has a non-zero address uniquely mapped by addressToIndex to its slot, and every non-zero addressToIndex entry points to a validator with that address. |
+| `TEMPO-VALV2-PUBKEY-LOOKUP` |  | T2 |  |  | TEMPO-VALV2-7, TEMPO-VALV2-12, TEMPO-VALV2-19, TEMPO-VALV2-24 | Every V2 validator has a non-zero valid Ed25519 public key uniquely mapped by pubkeyToIndex to its slot, and pubkeyToIndex entries are never cleared. |
+| `TEMPO-VALV2-INGRESS-UNIQUE` |  | T2 |  |  | TEMPO-VALV2-13 | Every active V2 validator has a valid unique ingress endpoint marked active in activeIngressIps. |
+| `TEMPO-VALV2-MIGRATION-BOUND` |  | T2 |  |  | TEMPO-VALV2-23 | While uninitialized, V2's validator count plus skipped migrations never exceeds the snapshotted V1 count and its validator count never exceeds V1's. |
+| `TEMPO-VALV2-AUTHZ` |  | T2 |  |  | TEMPO-VALV2-1, TEMPO-VALV2-2, TEMPO-VALV2-5 | Each committed V2 call obeys its initialization gate and caller authorization (owner-only or owner-or-validator). |
+| `TEMPO-VALV2-CALL` |  | T2 |  |  | TEMPO-VALV2-3, TEMPO-VALV2-4, TEMPO-VALV2-6, TEMPO-VALV2-7, TEMPO-VALV2-13, TEMPO-VALV2-16, TEMPO-VALV2-17, TEMPO-VALV2-20, TEMPO-VALV2-21, TEMPO-VALV2-22, TEMPO-VALV2-23, TEMPO-VALV2-24, TEMPO-VALV2-25 | Each committed V2 call obeys its preconditions, emits the matching event and matches the step's storage changes across config, counts, heights, records and lookup maps. |
 | `TEMPO-KEYCHAIN-REVOKED-KEY-SPENDS` |  |  |  |  |  | A revoked access key never spends. |
 | `TEMPO-KEYCHAIN-EXPIRED-KEY-SPENDS` |  |  |  |  |  | An access key never spends at or past its expiry. |
 | `TEMPO-KEYCHAIN-SPEND-LIMIT` |  |  |  |  |  | An access key with enforced limits never spends more than its remaining limit. |

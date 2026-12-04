@@ -536,7 +536,7 @@ mod tests {
         {
         }
 
-        fn sload(&mut self, _: Address, _: U256) -> Option<U256> {
+        fn sload(&self, _: Address, _: U256) -> Option<U256> {
             None
         }
 
@@ -611,6 +611,7 @@ mod tests {
             holders: &[],
             changed: &[],
             beneficiary: Address::ZERO,
+            block_number: 0,
             diff: diff.as_ref(),
             selected: &|_| true,
         };
