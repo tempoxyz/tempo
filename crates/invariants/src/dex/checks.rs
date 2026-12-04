@@ -73,7 +73,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         doc: "A step raises what the DEX holds beyond what it owes, over all its tokens, by at most one unit per order it fills plus one per book it fills them in, plus what transfers outside its calls paid it.",
         covers: ["TEMPO-DEX8"],
         judge: |f: &Flows| {
-            let paid_in = f.paid_in?;
+            let direct_transfers = f.direct_transfers?;
             let (mut fills, mut books) = (0, BTreeSet::new());
             for event in f.calls.as_ref()?.iter().flat_map(|call| &call.events) {
                 if let IStablecoinDEXEvents::OrderFilled(e) = event {
@@ -92,8 +92,8 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
                 kept += owed.after;
             }
             ensure!(
-                gained <= kept + paid_in + U512::from(fills + books.len()),
-                "dust rose by {}, filling {fills} orders in {} books, paid {paid_in} outside its calls",
+                gained <= kept + direct_transfers + U512::from(fills + books.len()),
+                "dust rose by {}, filling {fills} orders in {} books, {direct_transfers} transferred to it directly",
                 gained - kept,
                 books.len()
             )

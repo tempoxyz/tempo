@@ -93,7 +93,7 @@ pub(super) fn read(diff: &Diff) -> Option<Vec<DexCall>> {
 
 /// What TIP-20 transfers in `diff` outside every committed call into the DEX paid it, over all
 /// tokens, `None` when calls were not traced.
-pub(super) fn paid_in(diff: &Diff) -> Option<U512> {
+pub(super) fn direct_transfers(diff: &Diff) -> Option<U512> {
     diff.calls.as_ref()?;
     let mut paid = U512::ZERO;
     for (i, log) in diff.logs.iter().enumerate() {
