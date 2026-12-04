@@ -25,8 +25,9 @@ use tempo_chainspec::{
     hardfork::{TempoHardfork, TempoHardforks},
 };
 use tempo_contracts::precompiles::{
-    CURRENT_COMMITTEE_ADDRESS, IRolesAuth, IStablecoinDEX, ITIP20, ITIPFeeAMM, PATH_USD_ADDRESS,
-    STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS, ZONE_VERIFIER_ADDRESS,
+    CURRENT_COMMITTEE_ADDRESS, IRolesAuth, ISignatureVerifier, IStablecoinDEX, ITIP20, ITIPFeeAMM,
+    PATH_USD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS, STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+    ZONE_VERIFIER_ADDRESS,
 };
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_evm::{TempoEvm, TempoEvmConfig, consensus::TempoConsensus};
@@ -36,7 +37,7 @@ use tempo_fuzz_types::{
     StorageChangeOutput, TempoBlock, TempoBlockchainInput, TempoExecutionOutcome,
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TxIndex, TxOutcome,
 };
-use tempo_invariants::{dex, fee_amm, storage, tip20, tx};
+use tempo_invariants::{dex, fee_amm, signature_verifier, storage, tip20, tx};
 use tempo_precompiles::{
     storage::StorageKey as _,
     storage_layout,
@@ -52,7 +53,10 @@ use tempo_primitives::{
     is_tip20_prefix,
     transaction::{
         Call, TempoTransaction,
-        tt_signature::{PrimitiveSignature, TempoSignature, p256_keypair},
+        tt_signature::{
+            P256N_HALF, PrimitiveSignature, SIGNATURE_TYPE_KEYCHAIN, SIGNATURE_TYPE_P256,
+            TempoSignature, p256_keypair,
+        },
     },
 };
 use test_case::test_case;
@@ -1326,4 +1330,71 @@ fn each_receipt_after_a_blocks_first_is_judged_for_its_cumulative_gas() {
     let block = t4_block(vec![transfer(0, 7), transfer(1, 7), transfer(2, 7)]);
     let outcome = run(genesis(), vec![block]);
     assert_eq!(counts(&outcome, "TEMPO-BLOCK-GAS-MONOTONIC"), (2, 2, 0));
+}
+
+#[test]
+fn signature_verifier_checks_arm_and_hold_on_traced_calls() {
+    let hash = B256::repeat_byte(0xAB);
+    let recover_cd = |sig: Vec<u8>| {
+        Bytes::from(
+            ISignatureVerifier::recoverCall {
+                hash,
+                signature: sig.into(),
+            }
+            .abi_encode(),
+        )
+    };
+    let valid_secp = mock::secp256k1(SENDER, &hash).as_bytes().to_vec();
+    let high_s_p256 = [
+        &[SIGNATURE_TYPE_P256][..],
+        &[1; 32],
+        &(P256N_HALF + U256::ONE).to_be_bytes::<32>(),
+        &[1; 65],
+    ]
+    .concat();
+    let inputs = [
+        recover_cd(valid_secp.clone()),
+        ISignatureVerifier::verifyCall {
+            signer: SENDER,
+            hash,
+            signature: valid_secp.into(),
+        }
+        .abi_encode()
+        .into(),
+        recover_cd(high_s_p256),
+        recover_cd(Vec::new()),
+        recover_cd([vec![0x05], vec![1; 65]].concat()),
+        recover_cd([vec![SIGNATURE_TYPE_KEYCHAIN], vec![1; 85]].concat()),
+    ];
+    let txs = inputs
+        .into_iter()
+        .enumerate()
+        .map(|(nonce, input)| call(nonce as u64, SIGNATURE_VERIFIER_ADDRESS, input, 1_000_000))
+        .collect();
+    let outcome = run(genesis(), vec![t4_block(txs)]);
+    assert_eq!(outcome.invariant_failures, []);
+    for check in signature_verifier::CHECKS {
+        assert!(counts(&outcome, check.id).1 > 0, "{} never armed", check.id);
+    }
+
+    // T11/T12 strict ABI gap reverts cleanly without arming SIZE or REVERT.
+    let gapped = Bytes::from(
+        [
+            ISignatureVerifier::recoverCall::SELECTOR.as_slice(),
+            &[0xaa; 32],
+            &U256::from(0x60).to_be_bytes::<32>(),
+            &[0u8; 32],
+            &[0u8; 32],
+        ]
+        .concat(),
+    );
+    for spec in [TempoHardfork::T11, TempoHardfork::T12] {
+        let tx = call(0, SIGNATURE_VERIFIER_ADDRESS, gapped.clone(), 1_000_000);
+        let out = run(
+            genesis(),
+            vec![block(BlockHeaderInput::Context(context(spec, 0)), vec![tx])],
+        );
+        assert_eq!(out.receipts[0].outcome, TxOutcome::Revert);
+        assert_eq!(out.invariant_failures, []);
+    }
 }

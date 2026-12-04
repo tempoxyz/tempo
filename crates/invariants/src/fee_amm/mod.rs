@@ -508,6 +508,7 @@ mod tests {
     use alloy_primitives::address;
     use invariants_core::{Call, Effects, FnViews, Outcome, Probe, SlotChange};
     use tempo_precompiles::storage::{StorageKey, slot_keys};
+    use tempo_primitives::TempoAddressExt;
     use test_case::test_case;
 
     use crate::{
@@ -528,6 +529,14 @@ mod tests {
 
         fn after(&mut self) -> &mut NoViews {
             &mut self.1
+        }
+
+        fn spec(&self) -> TempoHardfork {
+            TempoHardfork::latest()
+        }
+
+        fn is_precompile(&self, address: &Address) -> bool {
+            address.is_precompile(self.spec())
         }
 
         fn check<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)

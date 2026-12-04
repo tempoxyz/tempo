@@ -7,7 +7,7 @@ use alloy_sol_types::SolCall as _;
 use bincode::Options as _;
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
-    precompiles::{ITIP20, PATH_USD_ADDRESS},
+    precompiles::{ISignatureVerifier, ITIP20, PATH_USD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS},
     zones::{IZoneOutbox, ZONE_IDENTITY_ADDRESS, ZONE_OUTBOX_ADDRESS},
 };
 use tempo_fuzz_engine::{Area, Engine, ffi::bincode_options};
@@ -397,4 +397,26 @@ fn the_c_abi_takes_a_zone_input_and_reports_zone_capabilities() {
         Some(&TempoHardfork::T13),
         "zones launched on T13"
     );
+}
+
+#[test]
+fn signature_verifier_invariants_gate_on_zone_t14() {
+    let tx = call(
+        0,
+        SIGNATURE_VERIFIER_ADDRESS,
+        ISignatureVerifier::recoverCall {
+            hash: B256::repeat_byte(0xAA),
+            signature: Bytes::new(),
+        }
+        .abi_encode(),
+    );
+    let t13 = execute(TempoHardfork::T13, l1(true), vec![vec![tx.clone()]]);
+    assert!(
+        t13.invariant_counts
+            .get("TEMPO-SV-SIZE")
+            .is_none_or(|c| c.armed == 0)
+    );
+
+    let t14 = execute(TempoHardfork::T14, l1(true), vec![vec![tx]]);
+    assert_eq!(t14.invariant_counts["TEMPO-SV-SIZE"].armed, 1);
 }

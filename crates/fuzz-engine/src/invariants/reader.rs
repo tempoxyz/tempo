@@ -88,6 +88,14 @@ impl<'a, E: Engine> model::Reader for EvmReader<'a, E> {
         &mut self.after
     }
 
+    fn spec(&self) -> TempoHardfork {
+        self.spec
+    }
+
+    fn is_precompile(&self, address: &Address) -> bool {
+        self.after.is_precompile(address)
+    }
+
     fn check<M>(&mut self, at: M::At<'_>, contract: Address, view: &'static str)
     where
         M: Observe + Checked<TempoHardfork> + StepChecked<Ran, TempoHardfork>,
