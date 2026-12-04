@@ -28,7 +28,7 @@ fn recovers_viem_signed_slh_dsa_approval() {
     let TempoSignature::ConfigurableAccount(signature) = signed.signature() else {
         panic!("expected a configurable account signature")
     };
-    assert!(signature.has_slh_dsa_approval());
+    assert!(signature.has_post_quantum_approval());
     assert_eq!(tx.recover_signer().unwrap(), account);
 }
 

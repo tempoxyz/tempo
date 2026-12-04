@@ -150,13 +150,15 @@ impl AASigned {
         sig_hash: &B256,
     ) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
         let signer = match &self.signature {
-            // SLH-DSA approvals of the account's own transaction sign its signing bytes (TIP-1190),
-            // not the signing hash.
-            TempoSignature::ConfigurableAccount(signature) if signature.has_slh_dsa_approval() => {
+            // Post-quantum approvals of the account's own transaction sign its signing bytes
+            // (TIP-1190, TIP-1193), not the signing hash.
+            TempoSignature::ConfigurableAccount(signature)
+                if signature.has_post_quantum_approval() =>
+            {
                 signature.recover_tx_account(*sig_hash, &self.signing_bytes())?
             }
-            // A standalone SLH-DSA sender signs the signing bytes under `tempo:tx:v1`.
-            TempoSignature::Primitive(signature) if signature.is_slh_dsa() => {
+            // A standalone post-quantum sender signs the signing bytes under `tempo:tx:v1`.
+            TempoSignature::Primitive(signature) if signature.is_post_quantum() => {
                 signature.recover_tx_signer(sig_hash, &self.signing_bytes())?
             }
             signature => signature.recover_signer(sig_hash)?,

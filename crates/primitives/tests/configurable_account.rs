@@ -260,6 +260,9 @@ fn owner_approval_bytes() -> impl Strategy<Value = Vec<u8>> {
         // SLH-DSA: valid and off-by-one lengths.
         prop::collection::vec(any::<u8>(), 7_887..=7_889)
             .prop_map(|fields| [vec![0x06], fields].concat()),
+        // ML-DSA-87: valid and off-by-one lengths.
+        prop::collection::vec(any::<u8>(), 7_218..=7_220)
+            .prop_map(|fields| [vec![0x0a], fields].concat()),
     ]
 }
 
@@ -276,7 +279,7 @@ fn decode_owner_approval(approval: &[u8]) -> Result<PrimitiveSignature, RlpError
 fn arbitrary_bounded_approvals() {
     use arbitrary::{Arbitrary, Unstructured};
 
-    let mut primitive_types = [false; 4];
+    let mut primitive_types = [false; 5];
     let mut approval_counts = [false; MAX_CONFIGURABLE_ACCOUNT_SIGNATURES];
     let mut saw_max_webauthn = false;
     // 0xab repeated 10,000 times previously produced an oversized WebAuthn approval.
@@ -292,6 +295,11 @@ fn arbitrary_bounded_approvals() {
                         approval.encoded_length(),
                         tempo_primitives::transaction::SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH
                     );
+                } else if approval.is_ml_dsa() {
+                    assert_eq!(
+                        approval.encoded_length(),
+                        tempo_primitives::transaction::ML_DSA_87_SIGNATURE_ENCODED_LENGTH
+                    );
                 } else {
                     assert!(
                         approval.encoded_length() <= MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES
@@ -306,6 +314,7 @@ fn arbitrary_bounded_approvals() {
                             == MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES;
                     }
                     PrimitiveSignature::SlhDsa128s(_) => primitive_types[3] = true,
+                    PrimitiveSignature::MlDsa87(_) => primitive_types[4] = true,
                 }
             }
             let bytes = alloy_rlp::encode(&signature);

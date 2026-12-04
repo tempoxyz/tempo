@@ -15,12 +15,14 @@ use reth_rpc_eth_types::EthApiError;
 use tempo_evm::{RecoveredTxEnvelope, TempoEvmEnv, TempoTxEnv};
 use tempo_primitives::{
     SignatureType, TempoHeader, TempoSignature, TempoTxEnvelope, TempoTxType,
-    crypto::SLH_DSA_128S_SIGNATURE_LENGTH,
+    crypto::{
+        ML_DSA_87_PUBLIC_KEY_LENGTH, ML_DSA_87_SIGNATURE_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH,
+    },
     transaction::{
         ConfigurableAccountQuorumError, ConfigurableAccountSignature,
         ConfigurableAccountWeightAccumulator, KeychainSignature,
-        MAX_CONFIGURABLE_ACCOUNT_SIGNATURES, MAX_WEBAUTHN_SIGNATURE_LENGTH, PrimitiveSignature,
-        SlhDsa128sSignature,
+        MAX_CONFIGURABLE_ACCOUNT_SIGNATURES, MAX_WEBAUTHN_SIGNATURE_LENGTH, MlDsa87Signature,
+        PrimitiveSignature, SlhDsa128sSignature,
         tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
     },
 };
@@ -251,7 +253,8 @@ impl ConfigurableAccountSimulationSpec {
 /// Creates a mock AA signature for gas estimation based on key type hints.
 ///
 /// Returns `None` for a configurable-account key type, whose configuration witness a primitive
-/// placeholder cannot stand in for, and for an SLH-DSA access key, which no keychain accepts.
+/// placeholder cannot stand in for, and for an SLH-DSA or ML-DSA access key, which no keychain
+/// accepts.
 fn create_mock_tempo_sig(
     key_type: &SignatureType,
     key_data: Option<&Bytes>,
@@ -261,8 +264,9 @@ fn create_mock_tempo_sig(
 ) -> Option<TempoSignature> {
     let key_type = match key_type {
         SignatureType::ConfigurableAccount => return None,
-        SignatureType::SlhDsa128s if key_id.is_some() => return None,
+        SignatureType::SlhDsa128s | SignatureType::MlDsa87 if key_id.is_some() => return None,
         SignatureType::SlhDsa128s => PrimitiveSignatureType::SlhDsa128,
+        SignatureType::MlDsa87 => PrimitiveSignatureType::MlDsa87,
         SignatureType::Secp256k1 => PrimitiveSignatureType::Secp256k1,
         SignatureType::P256 => PrimitiveSignatureType::P256,
         SignatureType::WebAuthn => PrimitiveSignatureType::WebAuthn,
@@ -317,6 +321,10 @@ fn create_mock_primitive_signature(
         PrimitiveSignatureType::SlhDsa128 => PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
             public_key: B256::repeat_byte(0xff),
             signature: Bytes::from(vec![0xff; SLH_DSA_128S_SIGNATURE_LENGTH]),
+        }),
+        PrimitiveSignatureType::MlDsa87 => PrimitiveSignature::MlDsa87(MlDsa87Signature {
+            public_key: Bytes::from(vec![0xff; ML_DSA_87_PUBLIC_KEY_LENGTH]),
+            signature: Bytes::from(vec![0xff; ML_DSA_87_SIGNATURE_LENGTH]),
         }),
     }
 }

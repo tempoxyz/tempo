@@ -302,9 +302,9 @@ pub struct Approval {
     pub owner: Option<Address>,
     /// Its encoded length in bytes.
     pub len: usize,
-    /// Whether it is an SLH-DSA approval (TIP-1190), whose owner derives from its embedded public
-    /// key and whose length is fixed.
-    pub slh_dsa: bool,
+    /// The fixed length of an SLH-DSA (TIP-1190) or ML-DSA (TIP-1193) approval, whose owner derives
+    /// from its embedded public key; `None` for a classical approval.
+    pub exact_len: Option<usize>,
 }
 
 /// An inline key authorization's grant.

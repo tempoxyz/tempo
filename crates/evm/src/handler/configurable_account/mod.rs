@@ -209,9 +209,10 @@ pub(crate) fn verify(
             for role in aa.configurable_roles().into_iter().flatten() {
                 let inner_digest = role.signed.inner_digest(aa);
                 match role.signed {
-                    // SLH-DSA approvals sign the transaction's signing bytes (TIP-1190).
+                    // Post-quantum approvals sign the transaction's signing bytes (TIP-1190,
+                    // TIP-1193).
                     ConfigurableRoleSigned::Transaction
-                        if role.signature.has_slh_dsa_approval() =>
+                        if role.signature.has_post_quantum_approval() =>
                     {
                         role.signature
                             .verify_tx_approvals(inner_digest, &aa.signing_bytes())
@@ -335,12 +336,13 @@ fn validate_configurable_roles(
     if roles.iter().any(Option::is_some) && !spec.is_t14() {
         return Err(ConfigurableAccountError::UnsupportedContext.into());
     }
-    // SLH-DSA owner approvals (TIP-1190) activate at T15 and authorize only the account's own
+    // Post-quantum owner approvals (TIP-1190, TIP-1193) activate at T15 and authorize only the
+    // account's own
     // transaction.
     for role in roles.iter().flatten() {
-        if role.signature.has_slh_dsa_approval() {
+        if role.signature.has_post_quantum_approval() {
             if !spec.is_t15() {
-                return Err(ConfigurableAccountError::SlhDsaInactive.into());
+                return Err(ConfigurableAccountError::PostQuantumInactive.into());
             }
             if !matches!(role.signed, ConfigurableRoleSigned::Transaction) {
                 return Err(ConfigurableAccountError::InvalidSignatureContext.into());

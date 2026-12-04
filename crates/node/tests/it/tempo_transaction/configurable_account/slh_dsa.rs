@@ -354,7 +354,7 @@ async fn slh_dsa_owner_rejected_when_inactive() -> eyre::Result<()> {
         signed_by(account, &initial, &tx, |target| {
             Ok(slh.sign(&target.payload))
         })?,
-        TempoInvalidTransaction::ConfigurableAccount(ConfigurableAccountError::SlhDsaInactive),
+        TempoInvalidTransaction::ConfigurableAccount(ConfigurableAccountError::PostQuantumInactive),
     )
     .await?;
     let signature = signed_by(account, &initial, &tx, |target| passkey.sign(target.digest))?;
@@ -524,7 +524,7 @@ async fn standalone_slh_dsa_rejected_when_inactive() -> eyre::Result<()> {
         &env,
         tx.clone(),
         standalone(&slh, &tx),
-        TempoInvalidTransaction::ConfigurableAccount(ConfigurableAccountError::SlhDsaInactive),
+        TempoInvalidTransaction::ConfigurableAccount(ConfigurableAccountError::PostQuantumInactive),
     )
     .await?;
 

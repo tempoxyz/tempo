@@ -1,0 +1,274 @@
+//! ML-DSA-87 (FIPS 204) signatures (TIP-1193, signature type `0x0a`).
+//!
+//! Signatures are pure-mode ML-DSA (FIPS 204 Algorithms 2 and 3, domain byte `0x00`) over the
+//! 64-byte message `M = SHA-512(X)`, where `X` is a TIP-1190 role payload, under that role's
+//! FIPS 204 context string ([`SlhDsaPayload::context`]). HashML-DSA is never accepted.
+
+use super::SlhDsaPayload;
+use alloc::vec::Vec;
+use alloy_primitives::{Address, B256, B512, Keccak256};
+use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa87, Signature, VerifyingKey};
+use sha2::{Digest, Sha512};
+use sha3::{
+    Shake256,
+    digest::{ExtendableOutput, Update},
+};
+
+/// Public key length of ML-DSA-87: `pkEncode(rho, t1)`.
+pub const ML_DSA_87_PUBLIC_KEY_LENGTH: usize = 2_592;
+
+/// Signature length of ML-DSA-87.
+pub const ML_DSA_87_SIGNATURE_LENGTH: usize = 4_627;
+
+/// Domain prefix of the ML-DSA-87 address derivation.
+pub const ML_DSA_87_ADDRESS_DOMAIN: &[u8] = b"tempo:ml-dsa-87:address:v1";
+
+/// A TIP-1190 role payload prehashed once for each post-quantum scheme among one role's approvals:
+/// every approval of a scheme verifies against the same message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedPayload {
+    /// FIPS 204/205 context of the role.
+    pub context: &'static [u8],
+    /// HashSLH-DSA message `M'` ([`SlhDsaPayload::hash_slh_dsa_message`]), if the role has an
+    /// SLH-DSA approval.
+    pub slh_dsa: Option<Vec<u8>>,
+    /// ML-DSA message `SHA-512(X)` ([`SlhDsaPayload::ml_dsa_message`]), if the role has an ML-DSA
+    /// approval.
+    pub ml_dsa: Option<B512>,
+}
+
+impl PreparedPayload {
+    /// A key binding `inner_digest` to this role and its prehashed messages, so a quorum verified
+    /// for one role never matches another role over the same digest.
+    pub fn cache_key(&self, inner_digest: B256) -> B256 {
+        let mut hasher = Keccak256::new();
+        hasher.update(inner_digest);
+        hasher.update([
+            u8::from(self.slh_dsa.is_some()),
+            u8::from(self.ml_dsa.is_some()),
+        ]);
+        hasher.update(self.context);
+        if let Some(message) = &self.slh_dsa {
+            hasher.update(message);
+        }
+        if let Some(message) = &self.ml_dsa {
+            hasher.update(message);
+        }
+        hasher.finalize()
+    }
+}
+
+impl SlhDsaPayload {
+    /// Prehashes this role payload once for SLH-DSA if `slh_dsa` and once for ML-DSA if `ml_dsa`.
+    pub fn prepare(&self, slh_dsa: bool, ml_dsa: bool) -> PreparedPayload {
+        PreparedPayload {
+            context: self.context,
+            slh_dsa: slh_dsa.then(|| self.hash_slh_dsa_message()),
+            ml_dsa: ml_dsa.then(|| self.ml_dsa_message()),
+        }
+    }
+
+    /// The ML-DSA-87 message `M = SHA-512(X)` of this role (TIP-1193), signed in pure mode under
+    /// [`Self::context`].
+    pub fn ml_dsa_message(&self) -> B512 {
+        B512::from_slice(&Sha512::digest(&self.message))
+    }
+}
+
+/// Derives the 20-byte address of an ML-DSA-87 public key:
+/// `last20(SHAKE256("tempo:ml-dsa-87:address:v1" || public_key, 256))`.
+pub fn derive_ml_dsa_87_address(public_key: &[u8]) -> Address {
+    let mut digest = B256::ZERO;
+    Shake256::default()
+        .chain(ML_DSA_87_ADDRESS_DOMAIN)
+        .chain(public_key)
+        .finalize_xof_into(digest.as_mut_slice());
+    Address::from_word(digest)
+}
+
+/// Whether `signature` is an ML-DSA-87 signature by `public_key` over the role payload `payload`
+/// (TIP-1193).
+pub fn verify_ml_dsa_87(public_key: &[u8], signature: &[u8], payload: &SlhDsaPayload) -> bool {
+    verify_ml_dsa_87_message(
+        public_key,
+        signature,
+        payload.context,
+        &payload.ml_dsa_message(),
+    )
+}
+
+/// Whether `signature` is a pure-mode ML-DSA-87 signature by `public_key` over the already
+/// prehashed role message `message` ([`SlhDsaPayload::ml_dsa_message`]) under `context`.
+///
+/// Lets one signing role prehash its payload once and verify every approval against it.
+pub fn verify_ml_dsa_87_message(
+    public_key: &[u8],
+    signature: &[u8],
+    context: &[u8],
+    message: &B512,
+) -> bool {
+    let (Ok(public_key), Ok(signature)) = (
+        EncodedVerifyingKey::<MlDsa87>::try_from(public_key),
+        EncodedSignature::<MlDsa87>::try_from(signature),
+    ) else {
+        return false;
+    };
+    let Some(signature) = Signature::<MlDsa87>::decode(&signature) else {
+        return false;
+    };
+    VerifyingKey::<MlDsa87>::decode(&public_key).verify_with_context(
+        message.as_slice(),
+        context,
+        &signature,
+    )
+}
+
+/// Deterministic ML-DSA-87 keys and signatures for tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod ml_dsa_test_utils {
+    use super::*;
+    use alloc::vec::Vec;
+    use ml_dsa::{B32, SigningKey};
+
+    /// A deterministic ML-DSA-87 signing key derived from `seed`.
+    pub fn signing_key(seed: u8) -> SigningKey<MlDsa87> {
+        SigningKey::from_seed(&B32::from([seed; 32]))
+    }
+
+    /// The 2,592-byte public key of `key`.
+    pub fn public_key(key: &SigningKey<MlDsa87>) -> Vec<u8> {
+        key.expanded_key().verifying_key().encode().to_vec()
+    }
+
+    /// The deterministic ML-DSA-87 signature of `payload` by `key`.
+    pub fn sign(key: &SigningKey<MlDsa87>, payload: &SlhDsaPayload) -> Vec<u8> {
+        key.expanded_key()
+            .sign_deterministic(payload.ml_dsa_message().as_slice(), payload.context)
+            .expect("TIP-1190 contexts are at most 255 bytes")
+            .encode()
+            .to_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ml_dsa_test_utils::*, *};
+    use crate::crypto::{
+        SLH_DSA_CONFIGURABLE_MESSAGE_CONTEXT, SLH_DSA_MESSAGE_CONTEXT, SLH_DSA_TX_CONTEXT,
+    };
+    use ml_dsa::B32;
+
+    #[test]
+    fn lengths_match_fips_204() {
+        let key = signing_key(1);
+        let payload = SlhDsaPayload::configurable_tx(&[0x76], Address::ZERO, 0);
+        assert_eq!(public_key(&key).len(), ML_DSA_87_PUBLIC_KEY_LENGTH);
+        assert_eq!(sign(&key, &payload).len(), ML_DSA_87_SIGNATURE_LENGTH);
+    }
+
+    #[test]
+    fn round_trip_binds_role_key_and_message() {
+        let account = Address::repeat_byte(0x11);
+        let payload = SlhDsaPayload::configurable_tx(&[0x76, 0x01, 0x02], account, 0);
+        let key = signing_key(7);
+        let pk = public_key(&key);
+        let sig = sign(&key, &payload);
+        assert!(verify_ml_dsa_87(&pk, &sig, &payload));
+
+        // Another role, version, key or message does not verify, nor a malformed signature.
+        let other_role = SlhDsaPayload {
+            context: SLH_DSA_CONFIGURABLE_MESSAGE_CONTEXT,
+            message: payload.message.clone(),
+        };
+        assert!(!verify_ml_dsa_87(&pk, &sig, &other_role));
+        let other_version = SlhDsaPayload::configurable_tx(&[0x76, 0x01, 0x02], account, 1);
+        assert!(!verify_ml_dsa_87(&pk, &sig, &other_version));
+        assert!(!verify_ml_dsa_87(
+            &public_key(&signing_key(8)),
+            &sig,
+            &payload
+        ));
+        let mut tampered = sig.clone();
+        tampered[100] ^= 1;
+        assert!(!verify_ml_dsa_87(&pk, &tampered, &payload));
+        assert!(!verify_ml_dsa_87(&pk, &sig[1..], &payload));
+        assert!(!verify_ml_dsa_87(&pk[1..], &sig, &payload));
+
+        // Signing `X` itself rather than `SHA-512(X)` does not verify.
+        let unhashed = key
+            .expanded_key()
+            .sign_deterministic(&payload.message, payload.context)
+            .unwrap()
+            .encode()
+            .to_vec();
+        assert!(!verify_ml_dsa_87(&pk, &unhashed, &payload));
+    }
+
+    #[test]
+    fn hedged_signature_verifies() {
+        let key = signing_key(3);
+        let payload = SlhDsaPayload::message(B256::repeat_byte(0x42));
+        // `ML-DSA.Sign` with fresh randomness: `M' = 0x00 || len(ctx) || ctx || M`.
+        let hedged = key
+            .expanded_key()
+            .sign_internal(
+                &[
+                    &[0x00, payload.context.len() as u8],
+                    payload.context,
+                    payload.ml_dsa_message().as_slice(),
+                ],
+                &B32::from([0x5a; 32]),
+            )
+            .encode()
+            .to_vec();
+        assert_ne!(hedged, sign(&key, &payload));
+        assert!(verify_ml_dsa_87(&public_key(&key), &hedged, &payload));
+    }
+
+    #[test]
+    fn hash_ml_dsa_signature_never_verifies() {
+        let key = signing_key(4);
+        let payload = SlhDsaPayload::tx(b"\x76tx");
+        // HashML-DSA framing (domain byte `0x01`) over the same message and context.
+        let prehash = key
+            .expanded_key()
+            .sign_internal(
+                &[
+                    &[0x01, payload.context.len() as u8],
+                    payload.context,
+                    payload.ml_dsa_message().as_slice(),
+                ],
+                &B32::default(),
+            )
+            .encode()
+            .to_vec();
+        assert!(!verify_ml_dsa_87(&public_key(&key), &prehash, &payload));
+    }
+
+    #[test]
+    fn role_messages_use_tip_1190_contexts() {
+        let hash = B256::repeat_byte(0xbb);
+        let message = SlhDsaPayload::message(hash);
+        assert_eq!(message.context, SLH_DSA_MESSAGE_CONTEXT);
+        assert_eq!(
+            message.ml_dsa_message().as_slice(),
+            Sha512::digest(hash).as_slice()
+        );
+        assert_eq!(SlhDsaPayload::tx(&[1]).context, SLH_DSA_TX_CONTEXT);
+    }
+
+    #[test]
+    fn address_is_last_20_bytes_of_domain_separated_shake256() {
+        let pk = public_key(&signing_key(9));
+        let mut expected = [0u8; 32];
+        Shake256::default()
+            .chain(b"tempo:ml-dsa-87:address:v1")
+            .chain(&pk)
+            .finalize_xof_into(&mut expected);
+        assert_eq!(derive_ml_dsa_87_address(&pk).as_slice(), &expected[12..]);
+        assert_ne!(
+            derive_ml_dsa_87_address(&pk),
+            derive_ml_dsa_87_address(&public_key(&signing_key(10)))
+        );
+    }
+}
