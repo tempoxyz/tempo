@@ -12,25 +12,25 @@ use tempo_primitives::{
 };
 
 /// An SLH-DSA-SHA2-128s owner key.
-struct SlhDsaOwner {
+pub(super) struct SlhDsaOwner {
     seed: u8,
     public_key: B256,
 }
 
 impl SlhDsaOwner {
-    fn new(seed: u8) -> Self {
+    pub(super) fn new(seed: u8) -> Self {
         Self {
             seed,
             public_key: slh_dsa_test_utils::public_key(&slh_dsa_test_utils::signing_key(seed)),
         }
     }
 
-    fn address(&self) -> Address {
+    pub(super) fn address(&self) -> Address {
         derive_slh_dsa_128s_address(&self.public_key)
     }
 
     /// Deterministic HashSLH-DSA signature over a TIP-1190 role `payload`.
-    fn sign(&self, payload: &SlhDsaPayload) -> PrimitiveSignature {
+    pub(super) fn sign(&self, payload: &SlhDsaPayload) -> PrimitiveSignature {
         let key = slh_dsa_test_utils::signing_key(self.seed);
         PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
             public_key: self.public_key,
@@ -40,7 +40,7 @@ impl SlhDsaOwner {
 }
 
 /// A network with T15 active from genesis.
-async fn t15_environment() -> eyre::Result<Localnet> {
+pub(super) async fn t15_environment() -> eyre::Result<Localnet> {
     environment_with_genesis(|genesis| {
         genesis["config"]["t15Time"] = json!(0);
     })
@@ -74,7 +74,7 @@ impl P256Owner {
     }
 }
 
-fn config(salt: B256, version: u64, owners: &[Address]) -> ConfigurableAccountConfig {
+pub(super) fn config(salt: B256, version: u64, owners: &[Address]) -> ConfigurableAccountConfig {
     let mut owners = owners
         .iter()
         .map(|&owner| ConfigurableAccountOwner { owner, weight: 1 })
@@ -98,9 +98,9 @@ fn two_of_two(salt: B256, owners: [Address; 2]) -> ConfigurableAccountConfig {
 
 /// What an owner approval of a configurable account's own transaction signs: classical owners
 /// sign the configurable account `digest`, SLH-DSA owners the TIP-1190 `configurableTx` payload.
-struct Target {
-    digest: B256,
-    payload: SlhDsaPayload,
+pub(super) struct Target {
+    pub(super) digest: B256,
+    pub(super) payload: SlhDsaPayload,
 }
 
 impl Target {
@@ -114,7 +114,7 @@ impl Target {
     }
 
     /// `verifyConfigurableAccount` of `hash`: the TIP-1190 `configurableMessage` payload.
-    fn message(hash: B256, account: Address, version: u64) -> Self {
+    pub(super) fn message(hash: B256, account: Address, version: u64) -> Self {
         Self {
             digest: configurable_account_digest(hash, account, version),
             payload: SlhDsaPayload::configurable_message(hash, account, version),
@@ -123,7 +123,7 @@ impl Target {
 }
 
 /// The outer signature of `tx` under `config` by the owner `approvals`, in the order given.
-fn signed_by_all(
+pub(super) fn signed_by_all(
     account: Address,
     config: ConfigurableAccountConfig,
     tx: &TempoTransaction,

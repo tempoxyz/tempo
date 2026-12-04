@@ -15,7 +15,7 @@ pub const SLH_DSA_128S_VERIFY_GAS: u64 = 200_000;
 
 /// Gas cost for ML-DSA-87 (`0x0a`) signature verification, excluding the calldata cost of its
 /// encoding (TIP-1193).
-pub const ML_DSA_87_VERIFY_GAS: u64 = 100_000;
+pub const ML_DSA_87_VERIFY_GAS: u64 = 150_000;
 
 /// Base gas of one `KECCAK256`.
 const KECCAK256_BASE_GAS: u64 = 30;

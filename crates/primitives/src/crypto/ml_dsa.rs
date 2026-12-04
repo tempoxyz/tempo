@@ -107,6 +107,11 @@ pub fn verify_ml_dsa_87_message(
     context: &[u8],
     message: &B512,
 ) -> bool {
+    verify_pure(public_key, signature, context, message.as_slice())
+}
+
+/// FIPS 204 `ML-DSA.Verify` (Algorithm 3) of an encoded ML-DSA-87 `signature` over `message`.
+fn verify_pure(public_key: &[u8], signature: &[u8], context: &[u8], message: &[u8]) -> bool {
     let (Ok(public_key), Ok(signature)) = (
         EncodedVerifyingKey::<MlDsa87>::try_from(public_key),
         EncodedSignature::<MlDsa87>::try_from(signature),
@@ -116,11 +121,7 @@ pub fn verify_ml_dsa_87_message(
     let Some(signature) = Signature::<MlDsa87>::decode(&signature) else {
         return false;
     };
-    VerifyingKey::<MlDsa87>::decode(&public_key).verify_with_context(
-        message.as_slice(),
-        context,
-        &signature,
-    )
+    VerifyingKey::<MlDsa87>::decode(&public_key).verify_with_context(message, context, &signature)
 }
 
 /// Deterministic ML-DSA-87 keys and signatures for tests.
@@ -156,7 +157,86 @@ mod tests {
     use crate::crypto::{
         SLH_DSA_CONFIGURABLE_MESSAGE_CONTEXT, SLH_DSA_MESSAGE_CONTEXT, SLH_DSA_TX_CONTEXT,
     };
-    use ml_dsa::B32;
+    use alloy_primitives::hex;
+    use ml_dsa::{B32, ExpandedSigningKey, ExpandedSigningKeyBytes, SigningKey};
+    use serde_json::Value;
+
+    /// NIST ACVP ML-DSA-87 vectors (external interface, pure mode).
+    const ACVP: &str = include_str!("../../tests/fixtures/acvp_ml_dsa_87.json");
+
+    fn acvp(set: &str) -> Vec<Value> {
+        serde_json::from_str::<Value>(ACVP).unwrap()[set]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn field(case: &Value, name: &str) -> Vec<u8> {
+        hex::decode(case[name].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn acvp_sig_ver() {
+        let cases = acvp("sigVer");
+        assert!(cases.iter().any(|case| case["testPassed"] == true));
+        assert!(cases.iter().any(|case| case["testPassed"] == false));
+        for case in cases {
+            assert_eq!(
+                verify_pure(
+                    &field(&case, "pk"),
+                    &field(&case, "signature"),
+                    &field(&case, "context"),
+                    &field(&case, "message"),
+                ),
+                case["testPassed"].as_bool().unwrap(),
+                "tcId {} ({})",
+                case["tcId"],
+                case["reason"]
+            );
+        }
+    }
+
+    #[test]
+    fn acvp_key_gen() {
+        for case in acvp("keyGen") {
+            let key = SigningKey::<MlDsa87>::from_seed(
+                &B32::try_from(&field(&case, "seed")[..]).unwrap(),
+            );
+            assert_eq!(
+                key.expanded_key().verifying_key().encode().to_vec(),
+                field(&case, "pk"),
+                "tcId {}",
+                case["tcId"]
+            );
+        }
+    }
+
+    /// Hedged `ML-DSA.Sign` framing as Tempo signers use it: `M' = 0x00 || len(ctx) || ctx || M`
+    /// with fresh `rnd`.
+    #[test]
+    #[expect(deprecated, reason = "ACVP sigGen vectors carry the expanded key, not its seed")]
+    fn acvp_hedged_sig_gen() {
+        for case in acvp("sigGenHedged") {
+            let key = ExpandedSigningKey::<MlDsa87>::from_expanded(
+                &ExpandedSigningKeyBytes::<MlDsa87>::try_from(&field(&case, "sk")[..]).unwrap(),
+            );
+            let context = field(&case, "context");
+            let signature = key.sign_internal(
+                &[
+                    &[0x00, u8::try_from(context.len()).unwrap()],
+                    &context,
+                    &field(&case, "message"),
+                ],
+                &B32::try_from(&field(&case, "rnd")[..]).unwrap(),
+            );
+            assert_eq!(
+                signature.encode().to_vec(),
+                field(&case, "signature"),
+                "tcId {}",
+                case["tcId"]
+            );
+        }
+    }
 
     #[test]
     fn lengths_match_fips_204() {

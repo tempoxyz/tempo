@@ -248,7 +248,9 @@ impl OwnerKey {
             SignatureType::WebAuthn => |digest, key, x, y| {
                 sign_webauthn_primitive(digest, key, x, y, "https://native.example")
             },
-            SignatureType::ConfigurableAccount | SignatureType::SlhDsa128s => {
+            SignatureType::ConfigurableAccount
+            | SignatureType::SlhDsa128s
+            | SignatureType::MlDsa87 => {
                 panic!("fixture owners must use secp256k1, P256 or WebAuthn signatures")
             }
         };
@@ -437,5 +439,6 @@ async fn environment_with_genesis(edit: impl FnOnce(&mut Value)) -> eyre::Result
     })
 }
 
+mod ml_dsa;
 mod slh_dsa;
 mod tests;
