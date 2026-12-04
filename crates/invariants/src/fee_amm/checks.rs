@@ -6,7 +6,7 @@ use alloy_primitives::{Address, U256, U512};
 use invariants_core::{check, ensure, ensure_eq};
 use tempo_precompiles::tip_fee_manager::amm::{M, N, SCALE};
 
-use super::{Called, Flows, ITIPFeeAMMEvents, MIN_LIQUIDITY, PoolFlow, calls};
+use super::{Called, FeeCall, Flows, ITIPFeeAMMEvents, MIN_LIQUIDITY, PoolFlow, calls};
 use crate::{Check, Verdict};
 
 /// The fee manager's views answer. Counted by runners that probe exits, not judged by a check here.
@@ -25,8 +25,7 @@ pub const ROUTE: &str = "TEMPO-FEE-ROUTE";
 pub const CALL: &str = "TEMPO-FEE-CALL";
 
 pub const CHECKS: &[Check<Flows>] = &[
-    // A token that leaves it must leave a pool reserve or a validator's collected fees. More can
-    // come in than it comes to owe, such as a plain transfer or mint to it.
+    // More can come in than it comes to owe, such as a plain transfer or mint to it.
     check! {
         id: FEE_CUSTODY,
         doc: "The fee manager's holdings of each token never fall by more than what it owes in it (its pools' reserves and the fees it collected), so they keep covering what it owes.",
@@ -49,7 +48,6 @@ pub const CHECKS: &[Check<Flows>] = &[
             ensure!(kept >= due, "token {token} kept {kept}, owes {due} more")
         },
     },
-    // Every pool the fee manager writes is created for a pair of tokens, which its writes name.
     check! {
         id: POOL_PAIR,
         doc: "Every pool a step writes is of a pair of the chain's tokens.",
@@ -250,8 +248,8 @@ pub const CHECKS: &[Check<Flows>] = &[
         over: |flows: &Flows| flows.tokens_set.iter().filter(|_| flows.logged),
         judge: |f, t| {
             // Only the account's own setter call writes its fee token.
-            let called = |calls: &Vec<_>| {
-                calls.iter().any(|c: &super::FeeCall| {
+            let called = |calls: &[FeeCall]| {
+                calls.iter().any(|c| {
                     c.caller == t.account
                         && match c.called {
                             Called::ValidatorToken(_) => t.validator,
@@ -260,7 +258,7 @@ pub const CHECKS: &[Check<Flows>] = &[
                         }
                 })
             };
-            if t.written && f.calls.as_ref().is_some_and(|calls| !called(calls)) {
+            if t.written && f.calls.as_deref().is_some_and(|calls| !called(calls)) {
                 return Some(Verdict::Broken(format!("set to {:?} without its own call", t.stored)));
             }
             match (t.set, t.stored) {
@@ -288,16 +286,17 @@ pub const CHECKS: &[Check<Flows>] = &[
     },
 ];
 
+/// A pool's user and validator reserves and LP supply after its events.
+type Left = (U256, U256, Option<U256>);
+
 /// Replays `pool`'s events in order from its state before the step, then the fee swap that makes
 /// up the rest of the user reserve's change, against its state after it. `None` when the state
 /// lacks a value the replay needs or an amount overflows, which no event that ran can.
 fn replay(pool: &PoolFlow) -> Option<Verdict> {
-    let (u, v, s) = match events(pool)? {
+    let (u, v, s) = match replay_events(pool)? {
         Ok(left) => left,
         Err(broken) => return Some(broken),
     };
-    // A fee swap runs after the transaction, so it settles whatever its events left of the user
-    // reserve's change.
     let user = pool.reserve_user?.after;
     let Some(fee_in) = U256::from(user).checked_sub(u) else {
         return Some(Verdict::Broken(format!(
@@ -319,20 +318,17 @@ pub(super) fn swap_out(amount: U256) -> Option<U256> {
     Some(amount.checked_mul(M)? / SCALE)
 }
 
-/// A pool's user and validator reserves and LP supply after its events.
-type Left = (U256, U256, Option<U256>);
-
 /// What `pool`'s fee swap took in: the rest of the user reserve's change after its events. `None`
 /// when the state lacks a value, an amount overflows or its events do not replay.
 pub(super) fn fee_in(pool: &PoolFlow) -> Option<U256> {
-    let (u, ..) = events(pool)?.ok()?;
+    let (u, ..) = replay_events(pool)?.ok()?;
     U256::from(pool.reserve_user?.after).checked_sub(u)
 }
 
 /// `pool`'s reserves and LP supply after replaying its events in order from its state before the
 /// step, or the first event that breaks the AMM's rules. `None` when the state lacks a value the
 /// replay needs or an amount overflows.
-fn events(pool: &PoolFlow) -> Option<Result<Left, Verdict>> {
+fn replay_events(pool: &PoolFlow) -> Option<Result<Left, Verdict>> {
     let (user, validator) = (pool.reserve_user?, pool.reserve_validator?);
     let (mut u, mut v) = (U256::from(user.before), U256::from(validator.before));
     let mut s = pool.total_supply.map(|c| c.before);

@@ -6,6 +6,7 @@ use std::fmt;
 use alloy_primitives::{Address, U256};
 use alloy_sol_types::{SolCall, SolEventInterface};
 use invariants_core::{Frame, ensure};
+use tempo_precompiles::tip_fee_manager::TipFeeManager;
 
 use super::{
     IFeeManager, IFeeManagerEvents, ITIPFeeAMM, ITIPFeeAMMEvents, TIP_FEE_MANAGER_ADDRESS,
@@ -16,7 +17,6 @@ use crate::{
     storage::Diff,
     tip20,
 };
-use tempo_precompiles::tip_fee_manager::TipFeeManager;
 
 /// A committed call into the fee manager that changes its books, with the fee manager events it
 /// emitted.
@@ -27,9 +27,23 @@ pub struct FeeCall {
     /// What it called, with what it returned.
     pub called: Called,
     /// The fee manager's AMM events it emitted, in order.
-    pub amm: Vec<ITIPFeeAMMEvents>,
+    pub amm_events: Vec<ITIPFeeAMMEvents>,
     /// The fee manager's fee events it emitted, in order.
-    pub set: Vec<IFeeManagerEvents>,
+    pub fee_events: Vec<IFeeManagerEvents>,
+}
+
+impl fmt::Display for FeeCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let function = match self.called {
+            Called::Mint(..) => "mint",
+            Called::Burn(..) => "burn",
+            Called::Rebalance(..) => "rebalanceSwap",
+            Called::UserToken(..) => "setUserToken",
+            Called::ValidatorToken(_) => "setValidatorToken",
+            Called::Distribute(..) => "distributeFees",
+        };
+        write!(f, "{} called {function}", self.caller)
+    }
 }
 
 /// A call that changes the fee manager's books, with what it returned, `None` when that does not
@@ -51,35 +65,29 @@ pub enum Called {
     Distribute(IFeeManager::distributeFeesCall, Option<U256>),
 }
 
-impl fmt::Display for FeeCall {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let function = match self.called {
-            Called::Mint(..) => "mint",
-            Called::Burn(..) => "burn",
-            Called::Rebalance(..) => "rebalanceSwap",
-            Called::UserToken(..) => "setUserToken",
-            Called::ValidatorToken(_) => "setValidatorToken",
-            Called::Distribute(..) => "distributeFees",
-        };
-        write!(f, "{} called {function}", self.caller)
-    }
-}
-
 /// The committed calls into the fee manager in `diff` that change its books, in order, `None`
 /// when calls were not traced.
 pub(super) fn read<R: Reader>(reader: &R, diff: &Diff) -> Option<Vec<FeeCall>> {
     diff.calls.as_ref()?;
-    let calls = diff
-        .calls_to(TIP_FEE_MANAGER_ADDRESS)
-        .filter(|frame| frame.committed)
-        .filter_map(|frame| call(reader, diff, frame))
-        .collect();
-    Some(calls)
+    Some(
+        diff.calls_to(TIP_FEE_MANAGER_ADDRESS)
+            .filter(|frame| frame.committed)
+            .filter_map(|frame| fee_call(reader, diff, frame))
+            .collect(),
+    )
 }
 
-fn call<R: Reader>(reader: &R, diff: &Diff, frame: &Frame) -> Option<FeeCall> {
+fn fee_call<R: Reader>(reader: &R, diff: &Diff, frame: &Frame) -> Option<FeeCall> {
     let selector: [u8; 4] = frame.input.get(..4)?.try_into().ok()?;
     let logs = diff.logs.get(frame.logs.clone()).unwrap_or_default();
+    let fee_events_before = || {
+        diff.logs
+            .get(..frame.logs.start)
+            .unwrap_or_default()
+            .iter()
+            .filter(|log| log.address == TIP_FEE_MANAGER_ADDRESS)
+            .filter_map(|log| IFeeManagerEvents::decode_raw_log(log.topics(), &log.data.data).ok())
+    };
     let called = match selector {
         ITIPFeeAMM::mintCall::SELECTOR => {
             let call: ITIPFeeAMM::mintCall = frame.decode()?;
@@ -99,14 +107,11 @@ fn call<R: Reader>(reader: &R, diff: &Diff, frame: &Frame) -> Option<FeeCall> {
                 tip20::received(logs, TIP_FEE_MANAGER_ADDRESS, call.to, call.userToken),
                 tip20::received(logs, TIP_FEE_MANAGER_ADDRESS, call.to, call.validatorToken),
             );
-            Called::Burn(
-                call,
-                frame
-                    .outcome
-                    .returns::<ITIPFeeAMM::burnCall>()
-                    .map(|paid| (paid.amountUserToken, paid.amountValidatorToken)),
-                received,
-            )
+            let paid = frame
+                .outcome
+                .returns::<ITIPFeeAMM::burnCall>()
+                .map(|paid| (paid.amountUserToken, paid.amountValidatorToken));
+            Called::Burn(call, paid, received)
         }
         ITIPFeeAMM::rebalanceSwapCall::SELECTOR => {
             let call: ITIPFeeAMM::rebalanceSwapCall = frame.decode()?;
@@ -125,13 +130,7 @@ fn call<R: Reader>(reader: &R, diff: &Diff, frame: &Frame) -> Option<FeeCall> {
         IFeeManager::setUserTokenCall::SELECTOR => {
             let token = frame.decode::<IFeeManager::setUserTokenCall>()?.token;
             // The token set last before the call, else stored before the step.
-            let before = diff.logs.get(..frame.logs.start).unwrap_or_default();
-            let current = before
-                .iter()
-                .filter(|log| log.address == TIP_FEE_MANAGER_ADDRESS)
-                .filter_map(|log| {
-                    IFeeManagerEvents::decode_raw_log(log.topics(), &log.data.data).ok()
-                })
+            let current = fee_events_before()
                 .filter_map(|event| match event {
                     IFeeManagerEvents::UserTokenSet(e) if e.user == frame.caller => Some(e.token),
                     _ => None,
@@ -149,17 +148,10 @@ fn call<R: Reader>(reader: &R, diff: &Diff, frame: &Frame) -> Option<FeeCall> {
         IFeeManager::distributeFeesCall::SELECTOR => {
             let call: IFeeManager::distributeFeesCall = frame.decode()?;
             // Zero once distributed earlier in the step, else stored before the step.
-            let before = diff.logs.get(..frame.logs.start).unwrap_or_default();
-            let distributed = before
-                .iter()
-                .filter(|log| log.address == TIP_FEE_MANAGER_ADDRESS)
-                .filter_map(|log| {
-                    IFeeManagerEvents::decode_raw_log(log.topics(), &log.data.data).ok()
-                })
-                .any(|event| {
-                    matches!(event, IFeeManagerEvents::FeesDistributed(e)
-                        if (e.validator, e.token) == (call.validator, call.token))
-                });
+            let distributed = fee_events_before().any(|event| {
+                matches!(event, IFeeManagerEvents::FeesDistributed(e)
+                    if (e.validator, e.token) == (call.validator, call.token))
+            });
             let balance = if distributed {
                 Some(U256::ZERO)
             } else {
@@ -170,30 +162,34 @@ fn call<R: Reader>(reader: &R, diff: &Diff, frame: &Frame) -> Option<FeeCall> {
         }
         _ => return None,
     };
-    let (mut amm, mut set) = (Vec::new(), Vec::new());
+    let (mut amm_events, mut fee_events) = (Vec::new(), Vec::new());
     for log in logs
         .iter()
         .filter(|log| log.address == TIP_FEE_MANAGER_ADDRESS)
     {
         let (topics, data) = (log.topics(), &log.data.data);
         if let Ok(event) = ITIPFeeAMMEvents::decode_raw_log(topics, data) {
-            amm.push(event);
+            amm_events.push(event);
         } else if let Ok(event) = IFeeManagerEvents::decode_raw_log(topics, data) {
-            set.push(event);
+            fee_events.push(event);
         }
     }
     Some(FeeCall {
         caller: frame.caller,
         called,
-        amm,
-        set,
+        amm_events,
+        fee_events,
     })
 }
 
 /// Whether `call` emitted exactly the one event its arguments, caller and return value say.
 pub(super) fn judge(call: &FeeCall) -> Option<Verdict> {
     let caller = call.caller;
-    match (&call.called, call.amm.as_slice(), call.set.as_slice()) {
+    match (
+        &call.called,
+        call.amm_events.as_slice(),
+        call.fee_events.as_slice(),
+    ) {
         (Called::Mint(c, liquidity, paid), [ITIPFeeAMMEvents::Mint(e)], []) => ensure!(
             (
                 e.sender,
@@ -255,10 +251,10 @@ pub(super) fn judge(call: &FeeCall) -> Option<Verdict> {
             c.token,
             c.validator
         ),
-        (_, amm, set) => Some(Verdict::Broken(format!(
-            "emitted {} AMM and {} fee events: {amm:?} {set:?}",
+        (_, amm, fee) => Some(Verdict::Broken(format!(
+            "emitted {} AMM and {} fee events: {amm:?} {fee:?}",
             amm.len(),
-            set.len()
+            fee.len()
         ))),
     }
 }

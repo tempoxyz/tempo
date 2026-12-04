@@ -1,11 +1,8 @@
-//! The fee manager's custody and fee AMM, judged on what each step wrote: the TIP-20 balances it
-//! holds against what it owes (its pools' reserves and the fees it collected for validators), its
-//! pools replayed through the step's AMM events, and the fee tokens users and validators set.
+//! The fee manager's custody, fee AMM pools and fee tokens, judged on what each step wrote.
 //!
 //! The fee manager is a protected custody address (no privileged burn can take from it), so its
-//! balance of each token covers every claim on it. Each check judges only what a step changed, so
-//! over the steps from a valid state it holds of the whole books, with no pool, LP holder or
-//! validator enumerated.
+//! balance of each token covers every claim on it. Judging each step's changes from a valid state
+//! covers the whole books without enumerating pools, LP holders or validators.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -29,9 +26,8 @@ use crate::{
 
 pub use tempo_contracts::precompiles::{
     IFeeManager::{self, IFeeManagerEvents},
-    IReceivePolicyGuard::{ClaimReceiptV1, TransferBlocked},
     ITIPFeeAMM::{self, ITIPFeeAMMEvents},
-    RECEIVE_POLICY_GUARD_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+    TIP_FEE_MANAGER_ADDRESS,
 };
 pub use tempo_precompiles::tip_fee_manager::amm::MIN_LIQUIDITY;
 
@@ -106,8 +102,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
 pub struct Flows {
     /// Its balance of each token the step moved.
     pub held: BTreeMap<Address, Change<U256>>,
-    /// The pools the step wrote or its AMM events name, of a pair it moved, collected, named or
-    /// swapped fees through.
+    /// The pools the step wrote or its AMM events name.
     pub pools: Vec<PoolFlow>,
     /// How many pools the step wrote that no pair of its tokens or the chain's names.
     pub unknown_pools: usize,
@@ -115,8 +110,7 @@ pub struct Flows {
     pub fees: Vec<FeeFlow>,
     /// The fee tokens the step wrote or set.
     pub tokens_set: Vec<TokenSet>,
-    /// The committed calls into it that change its books, in order, `None` when calls were not
-    /// traced.
+    /// The committed calls into it that change its books, in order, `None` when untraced.
     pub calls: Option<Vec<FeeCall>>,
     /// How many of the fee manager's transient slots the step wrote to persistent storage.
     pub transient: usize,
@@ -132,9 +126,8 @@ pub struct Flows {
 }
 
 impl Flows {
-    /// What `diff` wrote of the fee manager's books in a block `beneficiary` receives the fees of,
-    /// reading the storage around the writes through `reader`. A written pool no token of the step
-    /// names is looked up among `known`, the chain's tokens.
+    /// What `diff` wrote of the fee manager's books, reading the storage around it via `reader`. A
+    /// written pool no token of the step names is looked up among `known`, the chain's tokens.
     pub fn read<R: Reader>(
         reader: &R,
         diff: &Diff,
@@ -195,12 +188,8 @@ impl Flows {
                     let (amount, paid) = fee.distributed.unwrap_or((U256::ZERO, true));
                     fee.distributed = Some((
                         amount.saturating_add(e.amount),
-                        paid && tip20::received(
-                            window,
-                            TIP_FEE_MANAGER_ADDRESS,
-                            e.validator,
-                            e.token,
-                        ) == e.amount,
+                        paid && tip20::received(window, fee_manager, e.validator, e.token)
+                            == e.amount,
                     ));
                     continue;
                 }
@@ -248,8 +237,6 @@ impl Flows {
                     .map(|(pool, _)| pool),
             )
             .collect();
-        // A fee swap moves the fee manager's balance of the user token, swaps through its quote
-        // token on a two-hop route, and credits the validator's token, which may round to nothing.
         let validator_token = reader
             .read(&manager.validator_tokens[beneficiary])
             .map(|token| {
@@ -259,9 +246,10 @@ impl Flows {
                     token
                 }
             });
-        // A fee swap's route runs through the fee token's quote token, which the step may rotate.
-        // The fee manager's balance of the fee token can net to zero, but the fee payer's moves,
-        // so the route is found through every token the step wrote or named, and their quote tokens.
+        // A fee swap's route runs from the fee token, through its quote token (which the step may
+        // rotate) on two hops, to the validator's token, whose credit may round to nothing. The fee
+        // manager's balance of the fee token can net to zero, but the fee payer's moves, so the
+        // route is found through every token the step wrote or named, and their quote tokens.
         let mut tokens: BTreeSet<Address> = held
             .keys()
             .copied()
@@ -433,8 +421,7 @@ pub struct PoolFlow {
     pub reserve_user: Option<Change<u128>>,
     /// The validator token reserve, `None` when the state lacks it.
     pub reserve_validator: Option<Change<u128>>,
-    /// The LP supply, `None` when the state lacks it, which it can only for one the step left as it
-    /// was.
+    /// The LP supply, `None` when the state lacks it, which only an unwritten one can.
     pub total_supply: Option<Change<U256>>,
     /// The LP balances it changed or its events name.
     pub lp: BTreeMap<Address, Change<U256>>,
@@ -448,16 +435,14 @@ impl fmt::Display for PoolFlow {
     }
 }
 
-/// The fee a transaction settled after it ran: what it paid, the fee swaps that turned it into the
-/// validator's token and what they credit the beneficiary.
+/// The fee a transaction settled after it ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settled {
     /// The token the fee was paid in and how much, `None` when the transaction paid none.
     pub paid: Option<(Address, U256)>,
     /// The pools whose fee swaps took a fee in, with how much.
     pub swapped: Vec<((Address, Address), U256)>,
-    /// The pools its fee swaps ran through, in order, `None` when no route through `swapped`
-    /// settles `paid`.
+    /// The pools its fee swaps ran through, `None` if no route of `swapped` settles `paid`.
     pub route: Option<Vec<(Address, Address)>>,
     /// What the route credits the beneficiary's collected fees in its validator token.
     pub credit: U256,
@@ -587,8 +572,7 @@ pub struct FeeFlow {
     pub token: Address,
     /// Their change, `None` if neither changed nor distributed, or the state lacks them.
     pub change: Option<Change<U256>>,
-    /// The total its `FeesDistributed` events paid, and whether each was paid out, `None` without
-    /// one.
+    /// The total its `FeesDistributed` events paid and whether each was paid out, `None` if none.
     pub distributed: Option<(U256, bool)>,
 }
 
@@ -620,8 +604,7 @@ pub struct TokenSet {
     pub written: bool,
     /// What it holds after the step, `None` when the state lacks it.
     pub stored: Option<Address>,
-    /// The token the step's last `UserTokenSet` or `ValidatorTokenSet` for it set, `None` without
-    /// one.
+    /// The token its last `UserTokenSet` or `ValidatorTokenSet` in the step set, `None` if none.
     pub set: Option<Address>,
 }
 
