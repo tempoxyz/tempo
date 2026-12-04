@@ -342,17 +342,20 @@ impl ZoneInbox {
         };
 
         // Bounce a deposit whose recipient's org does not accept its L1 sender.
-        if !ZoneIdentity::new().allows(
-            identity_enforced,
-            deposit.token,
-            deposit.sender,
-            to,
-            TransferKind::Deposit,
-        )? {
+        if identity_enforced
+            && !ZoneIdentity::new().allows(
+                deposit.token,
+                deposit.sender,
+                to,
+                TransferKind::Deposit,
+            )?
+        {
             return self.fail_deposit(outbox, current_hash, deposit);
         }
 
-        if self.try_mint(deposit.token, to, deposit.amount)? {
+        // +T15: Credit a nonzero memo with `mintWithMemo`, as virtual deposits do.
+        let mint_memo = (self.storage.spec().is_t15() && !memo.is_zero()).then_some(memo);
+        if self.try_mint_with_memo(deposit.token, to, deposit.amount, mint_memo)? {
             self.emit_event(deposit.processed_event(current_hash, to, memo))?;
         } else {
             self.fail_deposit(outbox, current_hash, deposit)?;
@@ -398,18 +401,15 @@ impl ZoneInbox {
         // Bounce a deposit whose recipient's org does not accept its L1 originator, as for
         // encrypted deposits.
         let memo = deposit.hasMemo.then_some(deposit.memo);
-        if !ZoneIdentity::new().allows(
-            identity_enforced,
-            deposit.token,
-            deposit.originator,
-            resolved.recipient,
-            TransferKind::Deposit,
-        )? || !self.try_mint_with_memo(
-            deposit.token,
-            resolved.recipient,
-            deposit.amount,
-            memo,
-        )? {
+        if (identity_enforced
+            && !ZoneIdentity::new().allows(
+                deposit.token,
+                deposit.originator,
+                resolved.recipient,
+                TransferKind::Deposit,
+            )?)
+            || !self.try_mint_with_memo(deposit.token, resolved.recipient, deposit.amount, memo)?
+        {
             return self.fail_virtual_deposit(
                 outbox,
                 current_hash,

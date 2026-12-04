@@ -90,7 +90,7 @@ use tokio::{
     time::{MissedTickBehavior, interval},
 };
 use zone_l1::{
-    TempoStateExt as _,
+    L1BlockTracker, TempoStateExt as _,
     state::{EnabledTokenRegistry, L1StateCache, L1StateProvider, L1StateProviderConfig},
 };
 use zone_sequencer::DurableBlockReader;
@@ -169,6 +169,8 @@ pub struct SequencerRpcContext {
     pub(crate) forced_recovery: forced_recovery::Store,
     /// Publicly reportable view of locally loaded deposit-decryption keys.
     pub encryption_keys: zone_l1::EncryptionKeyRing,
+    /// Finalized L1 progress and Portal pause state, reported by `zone_getSequencerInfo`.
+    pub(crate) l1_block_tracker: L1BlockTracker,
 }
 
 impl SequencerRpcContext {
@@ -185,6 +187,7 @@ impl SequencerRpcContext {
         l1_provider: DynProvider<TempoNetwork>,
         forced_recovery: forced_recovery::Store,
         encryption_keys: zone_l1::EncryptionKeyRing,
+        l1_block_tracker: L1BlockTracker,
     ) -> Self {
         Self {
             schedule,
@@ -198,6 +201,7 @@ impl SequencerRpcContext {
             l1_provider,
             forced_recovery,
             encryption_keys,
+            l1_block_tracker,
         }
     }
 }
@@ -889,6 +893,7 @@ where
     let local_node = context
         .manifest
         .node_by_ed25519_public_key(&context.local_ed25519_public_key);
+    let portal_pause = context.l1_block_tracker.latest_portal_pause_state();
     Ok(SequencerInfoResponse {
         mode: "multi".to_owned(),
         portal: portal_address,
@@ -945,6 +950,8 @@ where
                 .locally_applied_epoch()
                 .map(U64::from),
             pending_transitions: U64::from(context.schedule.pending_transitions() as u64),
+            finalized_tempo_block_number: portal_pause.map(|(block, _)| U64::from(block.number)),
+            portal_paused: portal_pause.is_some_and(|(_, paused)| paused),
         }),
         readiness: Some(SequencerReadiness {
             ready_for_promotion: status.ready_for_promotion,
@@ -1028,7 +1035,7 @@ fn filter_earlier_block(block: Option<BlockId>) -> Option<BlockId> {
     block.filter(|block| !block.is_latest() && !block.is_pending())
 }
 
-/// Fails with `E`'s `Unauthorized()` revert unless `ZoneIdentity.canRead` allows all `reads`.
+/// Fails with `E`'s `Unauthorized()` revert unless `ZoneIdentity` allows all `reads` at the latest block.
 fn ensure_can_read<E, P>(
     provider: &P,
     reads: alloy_map::HashSet<DelegatedRead>,
@@ -1042,7 +1049,7 @@ where
     }
     match read_access::identity_allows(provider, |identity| {
         for read in reads {
-            if !identity.can_read(read.reader, read.account)? {
+            if !identity.allows_read(&read)? {
                 return Ok(false);
             }
         }
@@ -1783,6 +1790,13 @@ where
 
             let scope =
                 zone_rpc::filter::scope_log_filter(&mut filter, &caller, &self.zone_tokens())?;
+            // Checked up front, like `eth_getLogs`, so a reader without access is refused rather
+            // than subscribed to logs it can never receive.
+            if !read_access::can_read_logs(&provider, caller, scope).map_err(eyre_internal)? {
+                return Err(JsonRpcError::invalid_params(
+                    "no read access to the filtered logs",
+                ));
+            }
 
             let stream = provider
                 .canonical_state_stream()
@@ -1818,21 +1832,20 @@ where
                             ),
                         }
                     }
-                    // Rechecked per update, so a revoked reader stops receiving logs.
-                    if !all_logs.is_empty()
-                        && !read_access::can_read_logs(api.provider(), caller, scope)
-                            .unwrap_or_else(|error| {
-                                tracing::error!(
-                                    target: "rpc",
-                                    %error,
-                                    "Failed to check subscription log read access"
-                                );
-                                false
-                            })
-                    {
-                        all_logs.clear();
+                    // Rechecked per update; a revoked reader's subscription fails, which closes
+                    // the session, at the first logs it may no longer read.
+                    if !all_logs.is_empty() {
+                        let denied = match read_access::can_read_logs(api.provider(), caller, scope)
+                        {
+                            Ok(true) => None,
+                            Ok(false) => Some(JsonRpcError::internal("log read access revoked")),
+                            Err(error) => Some(eyre_internal(error)),
+                        };
+                        if let Some(error) = denied {
+                            return futures::stream::iter(vec![Err(error)]);
+                        }
                     }
-                    futures::stream::iter(all_logs)
+                    futures::stream::iter(all_logs.into_iter().map(Ok).collect::<Vec<_>>())
                 });
 
             // Renumber `log_index` per-transaction so a log seen live over the
@@ -1841,11 +1854,12 @@ where
             // Logs arrive in block order grouped by tx, which is what `LogOrderingRedactor` needs.
             let mut log_redactor = zone_rpc::filter::LogOrderingRedactor::default();
             let stream = stream.filter_map(move |log| {
-                std::future::ready(
-                    scope
+                std::future::ready(match log {
+                    Ok(log) => scope
                         .includes(&log)
                         .then(|| to_raw(&log_redactor.redact(log))),
-                )
+                    Err(error) => Some(Err(error)),
+                })
             });
             let stream: zone_rpc::WsSubscriptionStream = Box::pin(stream);
             Ok(stream)
