@@ -9,8 +9,8 @@ use tempo_precompiles::{
 use tempo_primitives::is_tip20_prefix;
 
 use crate::{
-    Check, Checked, Observe, Ran, StepChecked, TempoHardfork, Views,
-    configurable_account::LeafChange,
+    AccountState, BlockEnv, Change, Check, Checked, Observe, Ran, StepChecked, TempoHardfork,
+    Views,
     fee_amm::TIP_FEE_MANAGER_ADDRESS,
     storage::{self, Changed, Diff},
 };
@@ -21,8 +21,8 @@ pub struct Scope<'a> {
     pub tokens: &'a [Address],
     /// The accounts whose balances to read, sorted.
     pub holders: &'a [Address],
-    /// The block's fee recipient.
-    pub beneficiary: Address,
+    /// Pre-execution block context.
+    pub block: BlockEnv,
     /// The accounts the step changed, sorted.
     pub changed: &'a [Address],
     /// What the step did and wrote to the protocol contracts, `None` for a state checked on its
@@ -56,6 +56,10 @@ pub trait Reader {
     /// The word at `address`'s `slot` after the step, `None` when the state lacks it.
     fn sload(&mut self, address: Address, slot: U256) -> Option<U256>;
 
+    /// The word at `address`'s `slot` before the step, `None` when checking a state on its own
+    /// or when the state lacks it.
+    fn sload_before(&mut self, address: Address, slot: U256) -> Option<U256>;
+
     /// The value `slot` holds after the step, `None` when the state lacks it.
     fn read<T: Storable>(&mut self, slot: &Slot<T>) -> Option<T> {
         Some(storage::value(
@@ -64,9 +68,18 @@ pub trait Reader {
         ))
     }
 
-    /// An account's leaf before and after the step, `None` for a state checked on its own or one
-    /// that lacks the account.
-    fn leaf(&mut self, account: Address) -> Option<LeafChange>;
+    /// The value `slot` held before the step, `None` when checking a state on its own or when
+    /// the state lacks it.
+    fn read_before<T: Storable>(&mut self, slot: &Slot<T>) -> Option<T> {
+        Some(storage::value(
+            self.sload_before(slot.address(), slot.slot())?,
+            slot.ctx(),
+        ))
+    }
+
+    /// An account's state before and after the step, `None` for a state checked on its own or
+    /// one that lacks the account.
+    fn account(&mut self, account: Address) -> Option<Change<AccountState>>;
 
     /// Runs `checks` on `ctx`, a model the area built itself.
     fn run<C>(&mut self, checks: &[Check<C>], ctx: &C);

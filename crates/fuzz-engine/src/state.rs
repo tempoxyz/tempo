@@ -389,6 +389,11 @@ impl AccountNet {
         }
     }
 
+    /// Whether all of the account's pre-span storage was wiped during the span.
+    pub(crate) fn storage_cleared(&self) -> bool {
+        self.storage_cleared
+    }
+
     /// Whether the span changed the account other than its slots: its balance, nonce, code or
     /// extension, whether it exists, or by clearing its storage.
     pub(crate) fn changed(&self) -> bool {
