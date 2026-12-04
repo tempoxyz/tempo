@@ -310,12 +310,7 @@ fn load_record(words: &Words<'_>, addr: Address) -> Option<Record> {
     })
 }
 
-/// Returns whether `diff` holds any committed mutating (or unknown-selector) call to V1.
-pub(crate) fn has_mutating_call(diff: &Diff) -> bool {
-    committed_calls(diff, VALIDATOR_CONFIG_ADDRESS).any(|frame| decode_call(frame).is_some())
-}
-
-fn decode_call(frame: &Frame) -> Option<V1Call> {
+pub(super) fn decode_call(frame: &Frame) -> Option<V1Call> {
     let selector: [u8; 4] = frame.input.get(..4)?.try_into().ok()?;
     let called = match selector {
         ownerCall::SELECTOR

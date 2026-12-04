@@ -53,7 +53,7 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-VALV2-INIT-ONE-WAY` |  | T2 |  |  | TEMPO-VALV2-22 | Once ValidatorConfigV2 is initialized, it stays initialized and its initialization height never changes. |
 | `TEMPO-VALV2-APPEND-ONLY` |  | T2 |  |  | TEMPO-VALV2-8, TEMPO-VALV2-17 | The V2 validator count never decreases. |
 | `TEMPO-VALV2-DELETE-ONCE` |  | T2 |  |  | TEMPO-VALV2-9 | A deactivated V2 validator's deactivatedAtHeight never changes, and its record stays immutable. |
-| `TEMPO-VALV2-HEIGHT` |  | T2 |  |  | TEMPO-VALV2-10 | Every V2 validator's deactivatedAtHeight is 0 or at least its addedAtHeight, and validators added at a positive block height record a positive addedAtHeight. |
+| `TEMPO-VALV2-HEIGHT` |  | T2 |  |  | TEMPO-VALV2-10 | Every V2 validator's deactivatedAtHeight is 0 or at least its addedAtHeight, and validators added at a positive block height record a positive addedAtHeight (except the rotated-out copy of a genesis validator deactivated at the current block). |
 | `TEMPO-VALV2-INDEX` |  | T2 |  |  | TEMPO-VALV2-14 | Every V2 validator's stored index equals its position in the validators array. |
 | `TEMPO-VALV2-ACTIVE-SUBSET` |  | T2 |  |  | TEMPO-VALV2-15 | active_indices and each validator's active_idx backpointer form a bijection with the active validators. |
 | `TEMPO-VALV2-ADDRESS-LOOKUP` |  | T2 |  |  | TEMPO-VALV2-6, TEMPO-VALV2-11, TEMPO-VALV2-18 | Every active V2 validator has a non-zero address uniquely mapped by addressToIndex to its slot, and every non-zero addressToIndex entry points to a validator with that address. |

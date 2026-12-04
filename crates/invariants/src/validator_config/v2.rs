@@ -701,13 +701,7 @@ fn read_v1_for_migration(
     (owner, count, next_dkg, sources)
 }
 
-/// Returns whether `diff` holds any committed mutating (or unknown-selector) call to V2.
-pub(crate) fn has_mutating_call(diff: &Diff) -> bool {
-    committed_calls(diff, VALIDATOR_CONFIG_V2_ADDRESS)
-        .any(|frame| decode_call(diff, frame).is_some())
-}
-
-fn decode_call(diff: &Diff, frame: &Frame) -> Option<V2Call> {
+pub(super) fn decode_call(diff: &Diff, frame: &Frame) -> Option<V2Call> {
     let selector: [u8; 4] = frame.input.get(..4)?.try_into().ok()?;
     let called = match selector {
         ownerCall::SELECTOR
@@ -837,7 +831,7 @@ pub const CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: HEIGHT,
-        doc: "Every V2 validator's deactivatedAtHeight is 0 or at least its addedAtHeight, and validators added at a positive block height record a positive addedAtHeight.",
+        doc: "Every V2 validator's deactivatedAtHeight is 0 or at least its addedAtHeight, and validators added at a positive block height record a positive addedAtHeight (except the rotated-out copy of a genesis validator deactivated at the current block).",
         covers: ["TEMPO-VALV2-10"],
         since: TempoHardfork::T2,
         judge: |f: &Flows| {
@@ -851,7 +845,7 @@ pub const CHECKS: &[Check<Flows>] = &[
                 if f.has_step
                     && f.block_number > 0
                     && f.count.is_some_and(|c| idx >= c.before)
-                    && deact == 0
+                    && deact != f.block_number
                     && added == 0
                 {
                     return Some(Verdict::Broken(format!(
@@ -1827,6 +1821,9 @@ fn judge_calls(f: &Flows) -> Option<Verdict> {
                 next_dkg = Some(c.epoch);
             }
             Called::MigrateValidator(c) => {
+                // `require_migration_owner` resets storage when owner == 0, but returns the
+                // in-memory Config still carrying the pre-reset `migration_skipped_count`.
+                let skipped_in_mem = cfg.migration_skipped_count;
                 if cfg.owner.is_zero() {
                     let v1_count = f.v1_count?;
                     if v1_count == 0 {
@@ -1843,7 +1840,7 @@ fn judge_calls(f: &Flows) -> Option<Verdict> {
                     };
                 }
                 let v1_snap = u64::from(cfg.v1_validator_count);
-                let processed = count.checked_add(u64::from(cfg.migration_skipped_count))?;
+                let processed = count.checked_add(u64::from(skipped_in_mem))?;
                 if processed >= v1_snap || c.idx != v1_snap - processed - 1 {
                     return Some(Verdict::Broken(format!(
                         "migrateValidator accepted out-of-order idx {} (processed {processed}, v1_count {v1_snap})",
@@ -1866,7 +1863,7 @@ fn judge_calls(f: &Flows) -> Option<Verdict> {
                     },
                 );
                 if call.events.as_slice() == [skipped_event] {
-                    cfg.migration_skipped_count = cfg.migration_skipped_count.saturating_add(1);
+                    cfg.migration_skipped_count = skipped_in_mem.saturating_add(1);
                 } else if call.events.as_slice() == [migrated_event] {
                     if !is_valid_public_key(src.public_key) {
                         return Some(Verdict::Broken(format!(
@@ -1938,6 +1935,9 @@ fn judge_calls(f: &Flows) -> Option<Verdict> {
                 }
             }
             Called::InitializeIfMigrated => {
+                // `require_migration_owner` returns the in-memory Config with the pre-reset
+                // `migration_skipped_count`; `initialize_if_migrated` checks completeness with
+                // it and writes that Config back with `is_init = true` and `init_at_height`.
                 if cfg.owner.is_zero() {
                     let v1_count = f.v1_count?;
                     if v1_count == 0 {
@@ -1945,13 +1945,8 @@ fn judge_calls(f: &Flows) -> Option<Verdict> {
                             "initializeIfMigrated committed with empty V1 validator set".into(),
                         ));
                     }
-                    cfg = Config {
-                        owner: f.v1_owner?,
-                        is_init: false,
-                        init_at_height: 0,
-                        migration_skipped_count: 0,
-                        v1_validator_count: v1_count as u8,
-                    };
+                    cfg.owner = f.v1_owner?;
+                    cfg.v1_validator_count = v1_count as u8;
                 }
                 let processed = count.checked_add(u64::from(cfg.migration_skipped_count))?;
                 if cfg.v1_validator_count == 0 || processed < u64::from(cfg.v1_validator_count) {
@@ -2461,10 +2456,34 @@ mod tests {
     }
 
     #[test]
+    fn height_flags_appended_zero_added_with_other_nonzero_deact() {
+        let v2 = ValidatorConfigV2::new();
+        let (mut after, diff) = run_step(
+            |s| {
+                put_cfg(s, init_cfg());
+                put_len(s, super::v2_validators().len_slot(), 0);
+                put_len(s, v2.active_indices.len_slot(), 0);
+            },
+            |s| {
+                put_len(s, super::v2_validators().len_slot(), 1);
+                put_val(s, 0, VAL1, PK1, INGRESS1, EGRESS1, VAL1, 0, 0, 3);
+            },
+            Vec::new(),
+            None,
+        );
+        let ids = fired(&Flows::read(&mut after, Some(&diff), 10));
+        assert!(
+            ids.iter().any(|id| id == HEIGHT),
+            "expected {HEIGHT} for appended added=0 deact=3 at block 10, got {ids:?}"
+        );
+    }
+
+    #[test]
     fn first_migrate_validator_resets_stale_config_slot_fields() {
         let v1 = ValidatorConfig::new();
         let v2 = ValidatorConfigV2::new();
-        let call = migrateValidatorCall { idx: 0 };
+        // v1_count = 3, stale skipped = 1 -> precompile requires idx = 3 - 1 - 1 = 1.
+        let call = migrateValidatorCall { idx: 1 };
         let logs = vec![log(&IValidatorConfigV2::ValidatorMigrated {
             index: 0,
             validatorAddress: VAL1,
@@ -2476,13 +2495,13 @@ mod tests {
                 put(s, &v1.owner, OWNER);
                 s.insert(
                     (VALIDATOR_CONFIG_ADDRESS, v1.validators_array.len_slot()),
-                    U256::from(1),
+                    U256::from(3),
                 );
-                put(s, &v1.validators_array[0], VAL1);
+                put(s, &v1.validators_array[1], VAL1);
                 let h = &super::v1_validators()[VAL1];
                 put(s, &h.public_key, PK1);
                 put(s, &h.active, true);
-                put(s, &h.index, 0);
+                put(s, &h.index, 1);
                 put(s, &h.validator_address, VAL1);
                 put_string(
                     s,
@@ -2502,7 +2521,7 @@ mod tests {
                         owner: Address::ZERO,
                         is_init: false,
                         init_at_height: 99,
-                        migration_skipped_count: 5,
+                        migration_skipped_count: 1,
                         v1_validator_count: 0,
                     },
                 );
@@ -2515,7 +2534,7 @@ mod tests {
                         is_init: false,
                         init_at_height: 0,
                         migration_skipped_count: 0,
-                        v1_validator_count: 1,
+                        v1_validator_count: 3,
                     },
                 );
                 put_len(s, super::v2_validators().len_slot(), 1);
@@ -2529,6 +2548,122 @@ mod tests {
                     &v2.active_ingress_ips[ingress_key(INGRESS1).unwrap()],
                     true,
                 );
+            },
+            logs,
+            Some(vec![frame]),
+        );
+        assert_eq!(
+            fired(&Flows::read(&mut after, Some(&diff), 10)),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn first_migrate_validator_skip_writes_stale_skipped_plus_one() {
+        let v1 = ValidatorConfig::new();
+        let call = migrateValidatorCall { idx: 1 };
+        let bad_pk = B256::ZERO;
+        let logs = vec![log(&IValidatorConfigV2::SkippedValidatorMigration {
+            index: 1,
+            validatorAddress: VAL1,
+            publicKey: bad_pk,
+        })];
+        let frame = call_frame(OWNER, &call, Bytes::new(), 0..1);
+        let (mut after, diff) = run_step(
+            |s| {
+                put(s, &v1.owner, OWNER);
+                s.insert(
+                    (VALIDATOR_CONFIG_ADDRESS, v1.validators_array.len_slot()),
+                    U256::from(3),
+                );
+                put(s, &v1.validators_array[1], VAL1);
+                let h = &super::v1_validators()[VAL1];
+                put(s, &h.public_key, bad_pk);
+                put(s, &h.active, true);
+                put(s, &h.index, 1);
+                put(s, &h.validator_address, VAL1);
+                put_string(
+                    s,
+                    VALIDATOR_CONFIG_ADDRESS,
+                    h.inbound_address.base_slot(),
+                    INGRESS1,
+                );
+                put_string(
+                    s,
+                    VALIDATOR_CONFIG_ADDRESS,
+                    h.outbound_address.base_slot(),
+                    INGRESS1,
+                );
+                put_cfg(
+                    s,
+                    Config {
+                        owner: Address::ZERO,
+                        is_init: false,
+                        init_at_height: 99,
+                        migration_skipped_count: 1,
+                        v1_validator_count: 0,
+                    },
+                );
+            },
+            |s| {
+                put_cfg(
+                    s,
+                    Config {
+                        owner: OWNER,
+                        is_init: false,
+                        init_at_height: 0,
+                        migration_skipped_count: 2,
+                        v1_validator_count: 3,
+                    },
+                );
+            },
+            logs,
+            Some(vec![frame]),
+        );
+        assert_eq!(
+            fired(&Flows::read(&mut after, Some(&diff), 10)),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn first_initialize_if_migrated_uses_and_persists_stale_skipped_count() {
+        let v1 = ValidatorConfig::new();
+        let v2 = ValidatorConfigV2::new();
+        let call = initializeIfMigratedCall {};
+        let logs = vec![log(&IValidatorConfigV2::Initialized { height: 10 })];
+        let frame = call_frame(OWNER, &call, Bytes::new(), 0..1);
+        let (mut after, diff) = run_step(
+            |s| {
+                put(s, &v1.owner, OWNER);
+                put(s, &v1.next_dkg_ceremony, 42);
+                s.insert(
+                    (VALIDATOR_CONFIG_ADDRESS, v1.validators_array.len_slot()),
+                    U256::from(3),
+                );
+                put_cfg(
+                    s,
+                    Config {
+                        owner: Address::ZERO,
+                        is_init: false,
+                        init_at_height: 99,
+                        migration_skipped_count: 3,
+                        v1_validator_count: 0,
+                    },
+                );
+            },
+            |s| {
+                put_cfg(
+                    s,
+                    Config {
+                        owner: OWNER,
+                        is_init: true,
+                        init_at_height: 10,
+                        migration_skipped_count: 3,
+                        v1_validator_count: 3,
+                    },
+                );
+                put(s, &v2.next_network_identity_rotation_epoch, 42);
             },
             logs,
             Some(vec![frame]),

@@ -29,8 +29,9 @@ pub mod v2;
 pub(crate) const MAX_SCAN: usize = 256;
 
 /// Upper bound on decoded endpoint string byte length to avoid unbounded storage reads on
-/// corrupted pre-states (V2 precompile caps endpoints at 255 bytes).
-const MAX_ENDPOINT_LEN: usize = 512;
+/// corrupted pre-states. T14+ V2 caps endpoints at 255 bytes; V1 and pre-T14 V2 have no length
+/// cap, so 64 KiB exceeds what a single block can write while bounding corrupted length slots.
+const MAX_ENDPOINT_LEN: usize = 64 * 1024;
 
 /// Upper bound on dynamic array indices dereferenced from storage so slot offset math
 /// (`idx * T::SLOTS`) cannot overflow.
@@ -41,7 +42,10 @@ pub(crate) const MAX_VEC_INDEX: u64 = u32::MAX as u64;
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     if (scope.selected)(&VALIDATOR_CONFIG_ADDRESS)
         || (reader.is_precompile(&VALIDATOR_CONFIG_ADDRESS)
-            && scope.diff.is_some_and(v1::has_mutating_call))
+            && scope.diff.is_some_and(|diff| {
+                committed_calls(diff, VALIDATOR_CONFIG_ADDRESS)
+                    .any(|frame| v1::decode_call(frame).is_some())
+            }))
     {
         let flows = v1::Flows::read(reader, scope.diff);
         reader.run(v1::CHECKS, &flows);
@@ -49,7 +53,8 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     if (scope.selected)(&VALIDATOR_CONFIG_V2_ADDRESS)
         || (reader.is_precompile(&VALIDATOR_CONFIG_V2_ADDRESS)
             && scope.diff.is_some_and(|diff| {
-                v2::has_mutating_call(diff)
+                committed_calls(diff, VALIDATOR_CONFIG_V2_ADDRESS)
+                    .any(|frame| v2::decode_call(diff, frame).is_some())
                     || diff.logs_from(VALIDATOR_CONFIG_V2_ADDRESS).next().is_some()
             }))
     {
@@ -526,7 +531,7 @@ mod tests {
         assert_eq!(reads.get(), 1);
 
         let mut ok_state = State::new();
-        let long_endpoint = "a".repeat(64);
+        let long_endpoint = "a".repeat(600);
         put_string(
             &mut ok_state,
             VALIDATOR_CONFIG_V2_ADDRESS,
