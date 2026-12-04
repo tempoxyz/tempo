@@ -1743,6 +1743,14 @@ impl AA2dPool {
             self.expiring_nonce_txs.len(),
             self.expiring_nonce_eviction_order.len()
         );
+        // With the lengths equal, this means the order holds exactly the current keys.
+        for (hash, tx) in &self.expiring_nonce_txs {
+            assert!(
+                self.expiring_nonce_eviction_order
+                    .contains(&tx.eviction_key(self.base_fee)),
+                "Expiring nonce transaction {hash:?} not in its eviction order under its current key"
+            );
+        }
         assert_eq!(
             self.by_id.len(),
             self.pending_eviction_order.len() + self.queued_eviction_order.len(),
@@ -2089,18 +2097,8 @@ impl IndependentTransactions {
     }
 
     fn on_new_base_fee(&mut self, base_fee: u64) {
+        self.order = self.eviction_order_for(base_fee);
         self.base_fee = base_fee;
-        // Collecting builds the order in one pass, see `AA2dPool::rebuild_eviction_order`.
-        self.order = self
-            .transactions
-            .iter()
-            .map(|(seq_id, tx)| {
-                (
-                    tx.eviction_key(base_fee),
-                    AA2dTransactionId::new(*seq_id, tx.transaction.nonce()),
-                )
-            })
-            .collect();
     }
 
     fn eviction_order_for(&self, base_fee: u64) -> BTreeMap<EvictionOrderKey, AA2dTransactionId> {
@@ -6821,7 +6819,21 @@ mod tests {
             .build();
         let expiring_low_hash = *expiring_low.hash();
 
-        for tx in [regular_low, expiring_high, regular_mid, expiring_low] {
+        // A nonce gap keeps this one queued.
+        let regular_queued = TxBuilder::aa(Address::random())
+            .nonce_key(U256::from(3))
+            .nonce(1)
+            .max_fee(max_fee)
+            .max_priority_fee(4_000_000_000)
+            .build();
+
+        for tx in [
+            regular_low,
+            expiring_high,
+            regular_mid,
+            expiring_low,
+            regular_queued,
+        ] {
             pool.add_transaction(
                 Arc::new(wrap_valid_tx(tx, TransactionOrigin::Local)),
                 0,
@@ -6845,6 +6857,11 @@ mod tests {
                 regular_low_hash,
             ]
         );
+
+        // The fee cap now caps every tip above 2 gwei, so the pending, queued and expiring nonce
+        // orders all get new keys.
+        pool.set_base_fee(28_000_000_000);
+        pool.assert_invariants();
     }
 
     #[test]
