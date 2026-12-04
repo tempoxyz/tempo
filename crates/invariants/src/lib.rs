@@ -28,6 +28,7 @@ pub mod fee_amm;
 pub mod keychain;
 pub mod model;
 pub mod receive_policy;
+pub mod signature_verifier;
 pub mod storage;
 pub mod tip20;
 pub mod tx;
@@ -191,6 +192,9 @@ areas! {
     }
     ReceivePolicy {
         unrun: [receive_policy::CHECKS],
+    }
+    SignatureVerifier {
+        diff: [signature_verifier::CHECKS],
     }
     Tx {
         tx: [tx::CHECKS],
