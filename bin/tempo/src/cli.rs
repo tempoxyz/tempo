@@ -8,7 +8,10 @@ use tempo_chainspec::spec::TempoChainSpecParser;
 use tempo_faucet::args::FaucetArgs;
 use tempo_node::{
     TempoNodeArgs,
-    rpc::consensus::{DEFAULT_MAX_SUBSCRIPTIONS, DEFAULT_MAX_SUBSCRIPTIONS_PER_CONNECTION},
+    rpc::consensus::{
+        DEFAULT_MAX_CONCURRENT_LOOKUPS, DEFAULT_MAX_SUBSCRIPTIONS,
+        DEFAULT_MAX_SUBSCRIPTIONS_PER_CONNECTION,
+    },
 };
 
 pub type TempoCli =
@@ -112,6 +115,15 @@ pub struct TempoArgs {
     )]
     pub(crate) consensus_max_subscriptions_per_connection: NonZeroUsize,
 
+    /// Maximum concurrent `consensus_getFinalization` height lookups across all connections.
+    /// Further ones fail with the server-busy error.
+    #[arg(
+        long = "rpc.consensus-max-concurrent-lookups",
+        value_name = "COUNT",
+        default_value_t = DEFAULT_MAX_CONCURRENT_LOOKUPS
+    )]
+    pub(crate) consensus_max_concurrent_lookups: NonZeroUsize,
+
     #[command(flatten)]
     pub(crate) telemetry: defaults::TelemetryArgs,
 
@@ -127,21 +139,6 @@ pub struct TempoArgs {
     #[command(flatten)]
     #[cfg(feature = "pyroscope")]
     pub(crate) pyroscope_args: PyroscopeArgs,
-
-    /// Replace the compiled-in zone verifier PCR policy. DEVNET ONLY.
-    ///
-    /// Parses the measurements from:
-    /// - `PCR0,PCR1,PCR2` (effective from genesis)
-    /// - `;`-separated `HARDFORK=PCR0,PCR1,PCR2` entries
-    ///
-    /// Rejected on mainnet and Moderato.
-    #[cfg(feature = "custom-pcrs")]
-    #[arg(
-        long = "zone-verifier.custom-pcrs",
-        value_name = "PCRS",
-        env = "TEMPO_ZONE_VERIFIER_CUSTOM_PCRS"
-    )]
-    pub(crate) custom_pcrs: Option<tempo_precompiles::zone_verifier::PcrPolicy>,
 }
 
 impl TempoArgs {

@@ -29,13 +29,17 @@ pub use action_replay::{
     StorageActionReplayOutcome, StorageActionReplayState,
 };
 pub use assemble::TempoBlockAssembler;
-pub use block::{ExecutorState, TempoBlockExecutor, TempoReceiptBuilder, TempoTxResult};
+pub use block::{
+    ExecutorState, TempoBlockExecutor, TempoReceiptBuilder, TempoTxResult,
+    deploy_precompile_at_boundary,
+};
 pub use common::{DkgCeremonyConfig, TempoStateAccess, TempoTx};
 pub use context::{TempoBlockExecutionCtx, TempoNextBlockEnvAttributes};
 pub use error::TempoEvmError;
 pub use evm::{PrecompilesBuilder, SYSTEM_CALL_GAS_LIMIT, TempoEvm, TempoEvmFactory};
 pub use fee_manager::{
     FeeTokenResolver, ProtocolFeeContext, ProtocolFeeManager, ResolvedFeeToken, TempoFeeManager,
+    fee_token_inference_target,
 };
 pub use handler::{
     TempoBlockEnv, TempoBlockExt, TempoConfig, TempoConfigSelector, TempoEvmExt, TempoEvmTypes,
@@ -131,6 +135,19 @@ impl TempoEvmConfig {
         &self.chain_spec
     }
 
+    fn evm_ext(&self) -> TempoEvmExt {
+        let mut ext = self.evm_factory.evm_ext(TempoEvmExt::default());
+        ext.zone_verifier_pcrs = self.chain_spec.zone_verifier_pcrs.clone();
+        ext
+    }
+
+    /// Starts recording `evm`'s storage actions, including its native precompiles'.
+    pub fn record_storage_actions(&self, evm: &mut TempoEvm<'_>) {
+        evm.ext_mut().actions.enable();
+        // Enabling replaces the disabled recorder, so reconnect native precompiles to the new buffer.
+        reth_evm_ethereum::EvmFactory::configure_evm(&self.evm_factory, evm);
+    }
+
     /// Returns the moderato EVM config.
     pub fn moderato() -> Self {
         Self::new(Arc::new(TempoChainSpec::moderato()))
@@ -211,7 +228,7 @@ impl BlockExecutorFactory for TempoEvmConfig {
     where
         DB: DynDatabase + 'a,
     {
-        let ext = self.evm_factory.evm_ext(TempoEvmExt::default());
+        let ext = self.evm_ext();
         let precompiles = self.evm_factory.precompiles(&env, &ext);
         self.build_evm(db, env, ext, precompiles)
     }
@@ -248,7 +265,7 @@ impl ConfigureEvm for TempoEvmConfig {
     where
         DB: Database + 'a,
     {
-        let ext = self.evm_factory.evm_ext(TempoEvmExt::default());
+        let ext = self.evm_ext();
         let precompiles =
             self.evm_factory
                 .cached_precompiles(&evm_env, &ext, cache_map, metrics_enabled);
@@ -734,16 +751,12 @@ mod tests {
             PrecompileCacheMap::default(),
             false,
         );
-        let precompiles = evm
-            .precompiles_as::<Box<dyn PrecompileProvider<TempoEvmTypes>>>()
-            .unwrap();
         assert!(
-            precompiles
-                .downcast_ref::<TempoPrecompiles<
-                    TempoEvmTypes,
-                    CachedPrecompileProvider<TempoEvmTypes, TempoHardfork>,
-                >>()
-                .is_some()
+            evm.precompiles_as::<TempoPrecompiles<
+                TempoEvmTypes,
+                CachedPrecompileProvider<TempoEvmTypes, TempoHardfork>,
+            >>()
+            .is_some()
         );
 
         let evm_config =
@@ -756,9 +769,6 @@ mod tests {
             PrecompileCacheMap::default(),
             false,
         );
-        let precompiles = evm
-            .precompiles_as::<Box<dyn PrecompileProvider<TempoEvmTypes>>>()
-            .unwrap();
-        assert!(precompiles.downcast_ref::<NoPrecompiles>().is_some());
+        assert!(evm.precompiles_as::<NoPrecompiles>().is_some());
     }
 }

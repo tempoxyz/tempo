@@ -43,7 +43,7 @@ images it is given, so they must be in the image rather than copied in when a co
 
 | Command | What it does |
 |---|---|
-| `first_seed` | Approves the portal for the L1 funders and funds the first zone accounts |
+| `first_seed` | Approves the portal for the L1 funders, puts every workload account in one ZoneIdentity org and turns on enforcement, then funds the first zone accounts |
 | `parallel_driver_deposit` | Deposits from a funder or a new L1 account to a new or existing zone account |
 | `parallel_driver_transfer` | TIP-20 transfer inside the zone to a new or existing account |
 | `parallel_driver_withdraw` | Withdraws to a new or existing L1 address |
