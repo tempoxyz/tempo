@@ -40,6 +40,7 @@ use zone_sequencer::{
 const MAX_LOGS_PER_RESPONSE: u64 = 1_000_000;
 const MAX_BLOCKS_PER_FILTER: u64 = 1_000_000;
 const L1_OFFLINE: &str = "l1.offline";
+const REMOVED_PROVER_ATTESTATION_POLICY_ENV: &str = "SEQUENCER_PROVER_ATTESTATION_POLICY";
 /// Subcommands that build the CLI EVM config to execute zone blocks.
 const BLOCK_EXECUTION_SUBCOMMANDS: [&str; 3] = ["import", "re-execute", "stage"];
 
@@ -249,8 +250,11 @@ fn run_node(mut cli: ZoneNodeCli, l1_access: CliL1Access) -> eyre::Result<()> {
             node = node.with_deposit_decryption_keys(additional_decryption_keys);
         }
 
-        let data_dir = builder.config().datadir().data_dir().to_path_buf();
-        let zone_chain_id = builder.config().chain.chain_id();
+    let data_dir = builder.config().datadir().data_dir().to_path_buf();
+    validate_removed_prover_attestation_policy_env(
+        std::env::var_os(REMOVED_PROVER_ATTESTATION_POLICY_ENV).as_deref(),
+    )?;
+    let zone_chain_id = builder.config().chain.chain_id();
         let zone_verifier_pcrs = builder.config().chain.inner.zone_verifier_pcrs.clone();
         node = configure_sequencing(
             &args,
@@ -307,6 +311,17 @@ fn validate_l1_access(l1_access: CliL1Access, has_l1_rpc_url: bool) -> eyre::Res
         ),
         CliL1Access::Unused => {}
     }
+    Ok(())
+}
+
+/// Fails startup if the removed prover attestation policy env var is still set.
+fn validate_removed_prover_attestation_policy_env(
+    value: Option<&std::ffi::OsStr>,
+) -> eyre::Result<()> {
+    eyre::ensure!(
+        !value.is_some_and(|value| !value.is_empty()),
+        "{REMOVED_PROVER_ATTESTATION_POLICY_ENV} has been removed, configure zoneVerifier in the L1 and zone genesis instead"
+    );
     Ok(())
 }
 
@@ -1098,6 +1113,20 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "--sequencer.enable-prover requires a sequencer; it is not supported on rpc_only P2P followers"
+        );
+    }
+
+    #[test]
+    fn removed_prover_attestation_policy_env_is_rejected() {
+        validate_removed_prover_attestation_policy_env(None).unwrap();
+        validate_removed_prover_attestation_policy_env(Some(std::ffi::OsStr::new(""))).unwrap();
+        assert_eq!(
+            validate_removed_prover_attestation_policy_env(Some(std::ffi::OsStr::new(
+                "policy.json"
+            )))
+            .unwrap_err()
+            .to_string(),
+            "SEQUENCER_PROVER_ATTESTATION_POLICY has been removed, configure zoneVerifier in the L1 and zone genesis instead"
         );
     }
 

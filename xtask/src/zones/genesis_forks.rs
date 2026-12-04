@@ -2,18 +2,24 @@
 
 use alloy::{consensus::BlockHeader as _, genesis::ChainConfig, providers::Provider};
 use alloy_eips::BlockNumberOrTag;
-use eyre::{WrapErr as _, ensure, eyre};
+use eyre::{OptionExt as _, WrapErr as _, ensure, eyre};
 use serde_json::Value;
 use std::{collections::BTreeMap, time::Duration};
-use tempo_alloy::{TempoNetwork, rpc::ForkSchedule};
-use tempo_chainspec::{cli::TempoHardforkArgs, hardfork::TempoHardfork};
+use tempo_alloy::{TempoNetwork, provider::ext::TempoProviderExt as _, rpc::ForkSchedule};
+use tempo_chainspec::{
+    cli::TempoHardforkArgs,
+    hardfork::TempoHardfork,
+    zone_verifier::{self, APPROVED_PCRS, PcrPolicy},
+};
 use tokio::time::timeout;
+use zone_chainspec::tempo_chain_spec_for_l1;
 use zone_primitives::constants::decode_l1_chain_id;
 
 #[derive(Debug)]
 pub(crate) struct ResolvedForks {
     parent_chain_id: Option<u64>,
     activations: BTreeMap<TempoHardfork, u64>,
+    zone_verifier_pcrs: Option<PcrPolicy>,
 }
 
 impl ResolvedForks {
@@ -55,6 +61,7 @@ impl ResolvedForks {
         let forks = Self {
             parent_chain_id: Some(parent_chain_id),
             activations,
+            zone_verifier_pcrs: None,
         };
         ensure!(
             forks.hardfork_at(timestamp).ok() == Some(active),
@@ -77,6 +84,7 @@ impl ResolvedForks {
         let forks = Self {
             parent_chain_id: None,
             activations,
+            zone_verifier_pcrs: None,
         };
         forks
             .hardfork_at(0)
@@ -92,9 +100,21 @@ impl ResolvedForks {
             .ok_or_else(|| eyre!("no Tempo fork is active at genesis anchor timestamp {timestamp}"))
     }
 
-    /// Returns whether `fork` has an activation time.
-    pub(crate) fn is_scheduled(&self, fork: TempoHardfork) -> bool {
-        self.activations.contains_key(&fork)
+    fn set_l1_zone_verifier(&mut self, parent_chain_id: u64, pcrs: PcrPolicy) -> eyre::Result<()> {
+        if pcrs == **APPROVED_PCRS {
+            return Ok(());
+        }
+        if let Some(known) = tempo_chain_spec_for_l1(parent_chain_id) {
+            ensure!(
+                pcrs == *known.zone_verifier_pcrs,
+                "L1 chain {parent_chain_id} reported zoneVerifier PCRs that do not match its built-in policy"
+            );
+            return Ok(());
+        }
+        pcrs.validate_for_chain(parent_chain_id, |fork| self.activations.contains_key(&fork))
+            .wrap_err("invalid L1 zoneVerifier PCRs")?;
+        self.zone_verifier_pcrs = Some(pcrs);
+        Ok(())
     }
 
     pub(crate) fn validate_chain_id(&self, chain_id: u64) -> eyre::Result<()> {
@@ -118,6 +138,12 @@ impl ResolvedForks {
                 config.extra_fields.insert(key.to_owned(), value);
             }
         }
+        if let Some(pcrs) = &self.zone_verifier_pcrs {
+            config.extra_fields.insert(
+                zone_verifier::GENESIS_KEY.to_owned(),
+                serde_json::to_value(pcrs).expect("PcrPolicy serializes to JSON"),
+            );
+        }
     }
 }
 
@@ -135,15 +161,22 @@ pub(crate) async fn resolve_l1_forks(
             .await
             .wrap_err("failed reading L1 chain ID")?;
         let schedule = provider
-            .raw_request("tempo_forkSchedule".into(), ())
+            .get_fork_schedule()
             .await
             .wrap_err("failed reading tempo_forkSchedule; no implicit fork defaults are allowed")?;
         let header = provider
             .get_header_by_number(BlockNumberOrTag::Latest)
             .await
             .wrap_err("failed reading L1 head timestamp")?
-            .ok_or_else(|| eyre!("L1 head header not found"))?;
-        ResolvedForks::from_schedule(parent_chain_id, header.timestamp(), schedule)
+            .ok_or_eyre("L1 head header not found")?;
+        let pcrs = provider
+            .get_zone_verifier_pcrs()
+            .await
+            .wrap_err("failed reading tempo_zoneVerifierPcrs")?;
+        let mut forks =
+            ResolvedForks::from_schedule(parent_chain_id, header.timestamp(), schedule)?;
+        forks.set_l1_zone_verifier(parent_chain_id, pcrs)?;
+        Ok(forks)
     })
     .await
     .wrap_err("timed out resolving L1 fork schedule")?

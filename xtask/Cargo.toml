@@ -62,6 +62,7 @@ tokio.workspace = true
 
 tempo-alloy.workspace = true
 
+zone-chainspec.workspace = true
 zone-primitives.workspace = true
 zone-precompiles = { workspace = true, features = ["std"] }
 zone-p2p.workspace = true

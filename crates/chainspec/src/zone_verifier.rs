@@ -3,7 +3,7 @@
 
 use alloc::{string::String, sync::Arc, vec::Vec};
 use alloy_primitives::hex;
-use serde::{Deserialize, de::IgnoredAny};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::IgnoredAny};
 use tempo_hardfork::{
     TempoHardfork,
     constants::{mainnet::MAINNET_CHAIN_ID, moderato::MODERATO_CHAIN_ID},
@@ -53,14 +53,28 @@ impl PcrPolicy {
             return Err(PolicyError::BuiltInChain(chain_id));
         }
         let policy = Self::from_raw(Vec::deserialize(value)?)?;
+        policy.validate_for_chain(chain_id, is_scheduled)?;
+        Ok(policy)
+    }
+
+    /// Checks that the chain may set a custom policy and that every fork scheduled after the
+    /// first entry, per `is_scheduled`, has its own entry.
+    pub fn validate_for_chain(
+        &self,
+        chain_id: u64,
+        is_scheduled: impl Fn(TempoHardfork) -> bool,
+    ) -> Result<(), PolicyError> {
+        if matches!(chain_id, MAINNET_CHAIN_ID | MODERATO_CHAIN_ID) {
+            return Err(PolicyError::BuiltInChain(chain_id));
+        }
         if let Some(&fork) = TempoHardfork::VARIANTS.iter().find(|&&fork| {
-            fork > policy.0[0].fork
+            fork > self.0[0].fork
                 && is_scheduled(fork)
-                && !policy.0.iter().any(|entry| entry.fork == fork)
+                && !self.0.iter().any(|entry| entry.fork == fork)
         }) {
             return Err(PolicyError::MissingFork(fork));
         }
-        Ok(policy)
+        Ok(())
     }
 
     /// Returns the measurements accepted with `hardfork` active, or `None` before the first entry.
@@ -124,7 +138,36 @@ struct Entry {
     pcrs: Pcrs,
 }
 
-#[derive(Deserialize)]
+impl Serialize for PcrPolicy {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let entries: Vec<RawEntry> = self
+            .0
+            .iter()
+            .map(|entry| RawEntry {
+                hardfork: entry.fork,
+                nitro_v1: Image {
+                    _commit: None,
+                    _image: None,
+                    pcrs: RawPcrs {
+                        pcr0: hex::encode(entry.pcrs[0]),
+                        pcr1: hex::encode(entry.pcrs[1]),
+                        pcr2: hex::encode(entry.pcrs[2]),
+                    },
+                },
+            })
+            .collect();
+        entries.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PcrPolicy {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let entries = Vec::<RawEntry>::deserialize(deserializer)?;
+        Self::from_raw(entries).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawEntry {
     hardfork: TempoHardfork,
@@ -132,17 +175,17 @@ struct RawEntry {
 }
 
 /// A prover image. `commit` and `image` record its provenance for review and CI.
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Image {
-    #[serde(rename = "commit")]
-    _commit: IgnoredAny,
-    #[serde(rename = "image")]
-    _image: IgnoredAny,
+    #[serde(default, rename = "commit", skip_serializing)]
+    _commit: Option<IgnoredAny>,
+    #[serde(default, rename = "image", skip_serializing)]
+    _image: Option<IgnoredAny>,
     pcrs: RawPcrs,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPcrs {
     #[serde(rename = "0")]
@@ -209,5 +252,12 @@ mod tests {
     #[test_case(json!([{"hardfork": "T14", "nitroV1": image("11")}, {"hardfork": "T99", "nitroV1": image("22")}]), 1 => matches Err(PolicyError::Json(_)))]
     fn validates_chain_policy(entries: Value, chain_id: u64) -> Result<PcrPolicy, PolicyError> {
         for_chain(entries, chain_id)
+    }
+
+    #[test]
+    fn policy_json_roundtrips() {
+        let value = serde_json::to_value(APPROVED_PCRS.as_ref()).unwrap();
+        let parsed: PcrPolicy = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, **APPROVED_PCRS);
     }
 }

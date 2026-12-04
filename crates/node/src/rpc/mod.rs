@@ -6,6 +6,7 @@ pub mod fork_schedule;
 pub mod operator;
 pub mod simulate;
 pub mod token;
+pub mod zone_verifier;
 
 pub use admin::{TempoAdminApi, TempoAdminApiServer};
 use alloy::consensus::Transaction;
@@ -35,6 +36,7 @@ use tempo_precompiles::{
 };
 use tempo_primitives::transaction::{FEE_PAYER_SIGNATURE_MARKER, TEMPO_EXPIRING_NONCE_KEY};
 pub use token::{TempoToken, TempoTokenApiServer};
+pub use zone_verifier::{TempoZoneVerifierApiServer, TempoZoneVerifierRpc};
 
 use crate::rpc::error::TempoEthApiError;
 use alloy::primitives::{U256, uint};

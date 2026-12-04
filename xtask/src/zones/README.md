@@ -20,7 +20,7 @@ transactions. `generate-zone-genesis` requires either `--l1-rpc-url <url>` or an
 explicit offline `--hardfork <fork>` cap; there is no implicit all-forks-at-genesis
 default.
 
-RPC mode reads `eth_chainId`, `tempo_forkSchedule`, and the latest L1 header. The
+RPC mode reads `eth_chainId`, `tempo_forkSchedule`, `tempo_zoneVerifierPcrs`, and the latest L1 header. The
 RPC chain ID must match the parent encoded in the Zone chain ID. Genesis preserves
 activation timestamps, including scheduled future upgrades, and writes absent
 supported forks as `null` so node startup cannot inherit a different schedule.

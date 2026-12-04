@@ -11,7 +11,7 @@ use alloy_transport::{
     impl_future,
 };
 use std::str::FromStr;
-use tempo_chainspec::hardfork::TempoHardfork;
+use tempo_chainspec::{hardfork::TempoHardfork, zone_verifier::PcrPolicy};
 use tempo_contracts::precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS,
     IAccountKeychain::{IAccountKeychainInstance, KeyInfo},
@@ -195,6 +195,14 @@ pub trait TempoProviderExt: Provider<TempoNetwork> {
         Self: Sized,
     {
         async move { self.raw_request("tempo_forkSchedule".into(), ()).await }
+    }
+
+    /// Returns the node's zone verifier PCR policy from `tempo_zoneVerifierPcrs`.
+    fn get_zone_verifier_pcrs(&self) -> impl_future!(<Output = Result<PcrPolicy, TransportError>>)
+    where
+        Self: Sized,
+    {
+        async move { self.raw_request("tempo_zoneVerifierPcrs".into(), ()).await }
     }
 }
 

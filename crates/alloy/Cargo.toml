@@ -19,7 +19,7 @@ workspace = true
 [dependencies]
 tempo-contracts = { workspace = true, features = ["rpc"] }
 tempo-primitives = { workspace = true, features = ["serde"] }
-tempo-chainspec = { workspace = true, default-features = false }
+tempo-chainspec = { workspace = true, default-features = false, features = ["serde"] }
 tempo-evm = { workspace = true, optional = true }
 
 alloy-consensus.workspace = true

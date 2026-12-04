@@ -13,6 +13,10 @@ async fn test_fork_schedule() -> eyre::Result<()> {
 
     let schedule = provider.get_fork_schedule().await?;
     assert_eq!(schedule.next_activation(), None);
+    assert_eq!(
+        provider.get_zone_verifier_pcrs().await?,
+        **tempo_chainspec::zone_verifier::APPROVED_PCRS
+    );
 
     // Every TempoHardfork variant except Genesis must appear.
     let names: Vec<&str> = schedule.schedule.iter().map(|f| f.name.as_str()).collect();

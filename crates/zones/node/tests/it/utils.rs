@@ -341,6 +341,10 @@ async fn handle_test_l1_rpc_request(
         .unwrap_or_default();
     let result = match method {
         "eth_chainId" => serde_json::json!(format!("0x{chain_id:x}")),
+        "tempo_zoneVerifierPcrs" => {
+            serde_json::to_value(tempo_chainspec::zone_verifier::APPROVED_PCRS.as_ref())
+                .expect("approved PCRs serialize")
+        }
         "eth_blockNumber" => serde_json::json!("0x0"),
         "eth_getCode" => serde_json::json!("0x01"),
         // Accounts have no TIP-1108 configuration commitment on the test L1.

@@ -70,8 +70,11 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use tempo_alloy::{TempoNetwork, provider::ext::TempoProviderBuilderExt as _};
-use tempo_chainspec::spec::TempoHardforks as _;
+use tempo_alloy::{
+    TempoNetwork,
+    provider::ext::{TempoProviderBuilderExt as _, TempoProviderExt as _},
+};
+use tempo_chainspec::{spec::TempoHardforks as _, zone_verifier::PcrPolicy};
 use tempo_contracts::zones::{
     LegacyTempoAdvanced, TempoAdvanced, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS,
     ZonePortal::{self},
@@ -126,6 +129,24 @@ fn validate_zone_chain_id(parent_chain_id: u64, zone_id: u32, chain_id: u64) -> 
     eyre::ensure!(
         chain_id == expected,
         "chain ID mismatch: portal zone ID {zone_id} on parent chain {parent_chain_id} requires chain_id={expected}, but genesis has {chain_id}"
+    );
+    Ok(())
+}
+
+async fn validate_l1_zone_verifier_pcrs(
+    l1_provider: &impl alloy_provider::Provider<TempoNetwork>,
+    zone_pcrs: &PcrPolicy,
+) -> eyre::Result<()> {
+    let l1_pcrs = tokio::time::timeout(
+        Duration::from_secs(30),
+        l1_provider.get_zone_verifier_pcrs(),
+    )
+    .await
+    .wrap_err("timed out reading L1 tempo_zoneVerifierPcrs")?
+    .wrap_err("failed reading L1 tempo_zoneVerifierPcrs")?;
+    eyre::ensure!(
+        &l1_pcrs == zone_pcrs,
+        "zone genesis zoneVerifier PCRs do not match L1 tempo_zoneVerifierPcrs"
     );
     Ok(())
 }
@@ -665,6 +686,10 @@ where
                 validate_configured_zone_id("P2P configuration", config.zone_id(), portal_zone_id)?;
             }
             validate_zone_chain_id(l1_chain_id, portal_zone_id, chain_id)?;
+        }
+        if self.sequencer_config.is_some() || self.prover_addresses.is_some() {
+            validate_l1_zone_verifier_pcrs(&l1_provider, &chain_spec.inner.zone_verifier_pcrs)
+                .await?;
         }
 
         let last_operational = latest_import.l1_num_hash;
@@ -2357,5 +2382,41 @@ mod tests {
 
         assert_eq!(import.l1_num_hash, NumHash::new(9, B256::repeat_byte(1)));
         import.last_processed_deposit
+    }
+
+    #[tokio::test]
+    async fn l1_zone_verifier_pcrs_check_rejects_mismatch() {
+        let zone_pcrs = zone_chainspec::test_utils::pcr_policy(
+            [tempo_chainspec::hardfork::TempoHardfork::T13],
+            "11",
+        );
+        let other_pcrs = zone_chainspec::test_utils::pcr_policy(
+            [tempo_chainspec::hardfork::TempoHardfork::T13],
+            "22",
+        );
+        let asserter = alloy_transport::mock::Asserter::new();
+        asserter.push_success(&zone_pcrs);
+        asserter.push_success(&other_pcrs);
+        asserter.push_failure_msg("method not found");
+        let provider = alloy_provider::ProviderBuilder::new_with_network::<TempoNetwork>()
+            .connect_mocked_client(asserter);
+
+        validate_l1_zone_verifier_pcrs(&provider, &zone_pcrs)
+            .await
+            .unwrap();
+        assert_eq!(
+            validate_l1_zone_verifier_pcrs(&provider, &zone_pcrs)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "zone genesis zoneVerifier PCRs do not match L1 tempo_zoneVerifierPcrs"
+        );
+        assert_eq!(
+            validate_l1_zone_verifier_pcrs(&provider, &zone_pcrs)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "failed reading L1 tempo_zoneVerifierPcrs"
+        );
     }
 }
