@@ -9,8 +9,13 @@ use std::{
 
 use alloy_consensus::transaction::Recovered;
 use alloy_primitives::B256;
-use reth_engine_tree::tree::{CachedStateProvider, SavedCache};
-use reth_evm::{BlockExecutorFactory, EvmEnv, EvmEnvFor, database::StateProviderDatabase};
+use reth_engine_tree::tree::{
+    CachedStateProvider, SavedCache,
+    bal_prewarm_pool::{BalPrewarmPool, PrewarmBlock},
+};
+use reth_evm::{
+    BlockExecutorFactory, ConfigureEvm as _, EvmEnv, EvmEnvFor, database::StateProviderDatabase,
+};
 use reth_storage_api::{EvmStateProviderBox, StateProvider as _, StateProviderFactory};
 use reth_tasks::{TaskExecutor, WorkerStatefulPool};
 use reth_transaction_pool::{
@@ -21,6 +26,11 @@ use tempo_transaction_pool::{AASequenceId, StateAwarePoolTransaction, best::Best
 use tracing::{instrument, trace};
 
 pub(crate) type PrewarmEvmState = Option<TempoEvm<'static>>;
+
+/// Number of threads that load transaction warm targets into the execution cache.
+///
+/// Each thread opens its own read txn on its first target, so the count stays small.
+const TX_WARM_THREADS: usize = 8;
 
 /// Prewarming orchestrator that consumes source [`BestTransactions`] with bounded
 /// lookahead, prewarms buffered transactions in parallel, and produces a new
@@ -86,6 +96,11 @@ impl BestTransactionsPrewarming {
     {
         let stateful_pool = WorkerStatefulPool::new(executor.prewarming_pool().clone());
         let pool = &stateful_pool;
+        let tx_warm_pool = ctx.prewarm.tx_warm_pool.clone();
+        let tx_warm_pool = tx_warm_pool
+            .as_ref()
+            .and_then(|tx_warm_pool| ctx.prewarm.begin_tx_warm(tx_warm_pool));
+        let tx_warm_block = tx_warm_pool.as_ref().and_then(|guard| guard.block.as_ref());
 
         pool.in_place_scope(|scope| {
             if ctx.prewarm.parallel {
@@ -100,6 +115,17 @@ impl BestTransactionsPrewarming {
                     let _ = ctx.transactions_tx.send(None);
                     return;
                 };
+                // Starts loading the transaction's warm targets before its prewarm job is queued,
+                // including for transactions that are not executed by prewarming.
+                if let Some(tx_warm_block) = tx_warm_block {
+                    ctx.prewarm.evm_config.tx_warm_targets(
+                        tx.transaction.inner(),
+                        tx.transaction.sender(),
+                        &mut |address, slots| {
+                            tx_warm_block.warm_account(address, slots.iter().copied())
+                        },
+                    );
+                }
                 let expiring_nonce_offset = if tx.transaction.is_expiring_nonce() {
                     let offset = ctx.next_expiring_nonce_offset;
                     ctx.next_expiring_nonce_offset += 1;
@@ -336,6 +362,42 @@ struct BestTransactionsPrewarmingContext<Txs, Provider> {
     next_expiring_nonce_offset: usize,
 }
 
+/// Pool that loads the targets of [`reth_evm::ConfigureEvm::tx_warm_targets`] into the execution
+/// cache, shared by payload builds.
+///
+/// It serves one build at a time; builds that run while it is in use skip warming.
+#[derive(Debug, Clone)]
+pub(crate) struct TxWarmPool {
+    pool: Arc<BalPrewarmPool>,
+    /// Whether a build is using [`Self::pool`].
+    busy: Arc<AtomicBool>,
+}
+
+impl TxWarmPool {
+    pub(crate) fn new() -> Self {
+        Self {
+            pool: BalPrewarmPool::new(TX_WARM_THREADS),
+            busy: Arc::default(),
+        }
+    }
+}
+
+/// A build's use of a [`TxWarmPool`].
+///
+/// Dropping it, also while unwinding, ends the pool's block and frees the pool for the next build.
+struct TxWarmGuard<'a> {
+    /// Ends the pool's block when dropped.
+    block: Option<PrewarmBlock<'a>>,
+    busy: &'a AtomicBool,
+}
+
+impl Drop for TxWarmGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.block.take());
+        self.busy.store(false, Ordering::Release);
+    }
+}
+
 /// Prewarmed transaction returned from [`BestTransactionsPrewarming`] iterator.
 #[derive(Debug)]
 pub(crate) struct PrewarmedTransaction {
@@ -366,6 +428,8 @@ pub(crate) struct PrewarmingExecutionContext<Provider> {
     evm_config: TempoEvmConfig,
     stop: Arc<AtomicBool>,
     parallel: bool,
+    /// Pool that loads transaction warm targets into [`Self::cache`], `None` if disabled.
+    tx_warm_pool: Option<TxWarmPool>,
 }
 
 impl<Provider> PrewarmingExecutionContext<Provider>
@@ -390,7 +454,14 @@ where
             evm_config,
             stop: Arc::new(AtomicBool::new(false)),
             parallel,
+            tx_warm_pool: None,
         }
+    }
+
+    /// Sets the pool that loads transaction warm targets into the execution cache.
+    pub(crate) fn with_tx_warm_pool(mut self, tx_warm_pool: Option<TxWarmPool>) -> Self {
+        self.tx_warm_pool = tx_warm_pool;
+        self
     }
 
     pub(crate) fn evm_for_ctx(&self) -> PrewarmEvmState {
@@ -438,6 +509,38 @@ where
 
     pub(crate) fn executor(&self) -> TaskExecutor {
         self.executor.clone()
+    }
+
+    /// Starts loading transaction warm targets of this build into the execution cache.
+    ///
+    /// Returns `None` if the execution cache is disabled or another build is using the pool.
+    fn begin_tx_warm<'a>(&self, tx_warm_pool: &'a TxWarmPool) -> Option<TxWarmGuard<'a>> {
+        let cache = self.cache.as_ref()?;
+        if tx_warm_pool.busy.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        let pool = &*tx_warm_pool.pool;
+        let provider = self.provider.clone();
+        let parent_hash = self.parent_hash;
+        // Workers open their read txn on their first target and skip queued targets once the
+        // build stops.
+        let block = pool.begin_cancellable_block(
+            Arc::new(move || {
+                Ok(Box::new(
+                    provider
+                        .state_by_block_hash(parent_hash)?
+                        .into_evm_state_provider(),
+                ) as EvmStateProviderBox)
+            }),
+            cache.cache().clone(),
+            None,
+            Arc::clone(&self.stop),
+            TX_WARM_THREADS,
+        );
+        Some(TxWarmGuard {
+            block: Some(block),
+            busy: &tx_warm_pool.busy,
+        })
     }
 }
 
@@ -757,6 +860,7 @@ mod tests {
             evm_config,
             stop: Arc::default(),
             parallel,
+            tx_warm_pool: None,
         }
     }
 
