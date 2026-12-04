@@ -697,7 +697,9 @@ contract ZonePortal is IZonePortal {
         return _queuedWithdrawals[token].entries[index];
     }
 
-    /// @dev True if (maxAmount, period) removes limit, or raises both its cap and refill rate.
+    /// @dev True if (maxAmount, period) removes the limit, or raises its cap without lengthening
+    ///      its period. A longer period would raise the payment a queued record waits for faster
+    ///      than capacity refills, withholding installments the old limit would already pay.
     function _loosens(
         WithdrawalLimit storage limit,
         uint128 maxAmount,
@@ -710,7 +712,7 @@ contract ZonePortal is IZonePortal {
         if (maxAmount == 0) return true;
         uint128 oldMaxAmount = limit.maxAmount;
         if (oldMaxAmount == 0) return false;
-        return maxAmount >= oldMaxAmount && maxAmount / period >= oldMaxAmount / limit.period;
+        return maxAmount >= oldMaxAmount && period <= limit.period;
     }
 
     /// @dev Capacity of a token limited to maxAmount, refilled to block.timestamp, without
@@ -1564,7 +1566,9 @@ contract ZonePortal is IZonePortal {
             // A callback that cannot be delivered now bounces back to the zone, including one
             // larger than maxAmount.
             _bounceWithdrawal(withdrawal);
-        } else if (!_canPayOut(_token)) {
+        } else if ((isUserWithdrawal && withdrawal.to == address(0)) || !_canPayOut(_token)) {
+            // No transfer to address(0) can succeed, so such a withdrawal bounces back at once
+            // rather than holding the token queue.
             // Every transfer fails while the token is blocked, so the entry fails as it would with
             // no limit: a plain withdrawal bounces back and a deposit bounce-back is parked.
             _payWithdrawal(withdrawal);
@@ -1740,9 +1744,19 @@ contract ZonePortal is IZonePortal {
 
     /// @dev False while a transfer of token from the portal fails for every recipient: the token
     ///      is paused or its transfer policy does not authorize the portal as sender.
+    ///      A policy lookup that reverts, such as one naming a policy type the registry can no longer
+    ///      decode, counts as unauthorized, so one token's policy can never revert a whole batch.
     function _canPayOut(address token) internal view returns (bool) {
-        return !ITIP20(token).paused()
-            && TIP403_REGISTRY.isAuthorizedSender(ITIP20(token).transferPolicyId(), address(this));
+        if (ITIP20(token).paused()) return false;
+        try TIP403_REGISTRY.isAuthorizedSender(
+            ITIP20(token).transferPolicyId(), address(this)
+        ) returns (
+            bool authorized
+        ) {
+            return authorized;
+        } catch {
+            return false;
+        }
     }
 
     /// @dev Attempts to deliver a whole main-queue user withdrawal and emits WithdrawalProcessed

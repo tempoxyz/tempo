@@ -397,6 +397,8 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         vm.expectRevert(IZonePortal.WithdrawalLimitTightened.selector);
         portal.setWithdrawalLimit(address(pathUSD), MAX, 2 * PERIOD); // slower refill
         vm.expectRevert(IZonePortal.WithdrawalLimitTightened.selector);
+        portal.setWithdrawalLimit(address(pathUSD), 2 * MAX, 2 * PERIOD); // longer period
+        vm.expectRevert(IZonePortal.WithdrawalLimitTightened.selector);
         portal.setWithdrawalLimit(address(token1), MAX, PERIOD); // new limit on an unlimited token
 
         portal.setWithdrawalLimit(address(pathUSD), MAX, PERIOD); // unchanged
@@ -1656,6 +1658,62 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         vm.prank(alice);
         vm.expectRevert(IZonePortal.PortalIsPaused.selector);
         portal.claimRefund(address(pathUSD));
+    }
+
+    /// A higher cap with a longer period would raise the head's next payment above what the old
+    /// limit already pays; after abdication is scheduled that update is rejected, so the head keeps
+    /// receiving installments at the old pace.
+    function test_abdication_rejectsLongerPeriodThatWouldStallHead() public {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        _withdraw(_one(_plain(address(pathUSD), bob, 10 * MAX)));
+        vm.prank(admin);
+        portal.abdicate(Capability.PausePortal);
+        vm.prank(admin);
+        vm.expectRevert(IZonePortal.WithdrawalLimitTightened.selector);
+        portal.setWithdrawalLimit(address(pathUSD), 10 * MAX, 10 * PERIOD);
+
+        vm.warp(block.timestamp + PERIOD);
+        assertEq(_processQueued(address(pathUSD)), 0);
+        assertEq(_remaining(address(pathUSD), 0), 9 * MAX, "one installment paid");
+    }
+
+    /// A plain withdrawal to address(0) can never be paid, so it bounces back at once instead of
+    /// holding the token queue and bouncing later callbacks.
+    function test_zeroRecipient_bouncesInsteadOfQueuing() public {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        uint64 depositsBefore = portal.depositCount();
+        _withdraw(_one(_plain(address(pathUSD), address(0), MAX + 1)));
+        assertEq(portal.depositCount(), depositsBefore + 1, "bounced");
+        (, uint64 tail) = _queue(address(pathUSD));
+        assertEq(tail, 0, "nothing queued");
+        assertEq(_available(address(pathUSD)), MAX, "no capacity spent");
+    }
+
+    /// A transfer policy lookup that reverts counts as unauthorized: the batch still settles, and
+    /// the token's entries and records fail as they would while the token is blocked.
+    function test_revertingPolicyLookup_treatedAsBlocked() public {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        _withdraw(
+            _two(_plain(address(pathUSD), bob, MAX), _plain(address(pathUSD), charlie, 500e6))
+        );
+        vm.mockCallRevert(
+            StdPrecompiles.TIP403_REGISTRY_ADDRESS,
+            abi.encodeWithSelector(ITIP403Registry.isAuthorizedSender.selector),
+            "InvalidPolicyType"
+        );
+        uint64 depositsBefore = portal.depositCount();
+
+        // Behind the backlog: the batch settles and the entry is not queued. (The mocked lookup
+        // does not reach the TIP-20 precompile, so this delivery succeeds.)
+        (, uint64 tailBefore) = _queue(address(pathUSD));
+        _withdraw(_one(_plain(address(pathUSD), charlie, 200e6)));
+        (, uint64 tailAfter) = _queue(address(pathUSD));
+        assertEq(tailAfter, tailBefore, "not queued");
+
+        // The queued record is returned without capacity.
+        assertEq(_processQueued(address(pathUSD)), 1);
+        assertEq(portal.depositCount(), depositsBefore + 1, "queued record bounced");
+        assertEq(pathUSD.balanceOf(charlie), 200e6);
     }
 
 }

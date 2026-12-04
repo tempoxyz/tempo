@@ -26,7 +26,7 @@ use tempo_contracts::precompiles::{ITIP20, ITIP403Registry, TIP403_REGISTRY_ADDR
 
 use crate::{
     abi::ZonePortal, metrics::QueuedWithdrawalDrainMetrics,
-    nonce_keys::PROCESS_QUEUED_WITHDRAWALS_NONCE_KEY, prover_config::active_l1_hardfork,
+    nonce_keys::process_queued_withdrawals_nonce_key, prover_config::active_l1_hardfork,
 };
 
 /// Planner-only gas reserved per record a drain may complete, on top of
@@ -247,7 +247,14 @@ impl WithdrawalProcessor {
             senders =
                 senders.add_dynamic(registry.isAuthorizedSender(policy, *self.portal.address()));
         }
-        let authorized = senders.aggregate().await?;
+        // A lookup that reverts, such as for a policy type the registry no longer decodes, counts
+        // as unauthorized, as it does in the portal, so it never fails the whole chunk's read.
+        let authorized: Vec<bool> = senders
+            .try_aggregate(false)
+            .await?
+            .into_iter()
+            .map(|authorized| authorized.unwrap_or(false))
+            .collect();
         Ok(backlogs
             .iter()
             .zip(limits.into_iter().zip(heads))
@@ -274,16 +281,15 @@ impl WithdrawalProcessor {
     #[instrument(skip_all, fields(token = %queue.token, head = queue.head, tail = queue.tail))]
     async fn drain_token_queue(&self, queue: &TokenQueue) -> eyre::Result<bool> {
         let sequencer = self.config.sequencer_address;
-        // Each send reads the lane's committed nonce, so a send that failed or timed out never
-        // leaves later drains behind a skipped nonce.
+        // Each token drains on its own lane, and each send reads that lane's committed nonce, so a
+        // send that failed or timed out never leaves later drains behind a skipped nonce, and one
+        // still pending never blocks another token's drain.
+        let nonce_key = process_queued_withdrawals_nonce_key(queue.token);
         let nonce = self
             .provider
-            .get_transaction_count_with_nonce_key(sequencer, PROCESS_QUEUED_WITHDRAWALS_NONCE_KEY)
+            .get_transaction_count_with_nonce_key(sequencer, nonce_key)
             .await?;
-        let (max_entries, gas_limit) = plan_drain(
-            queue.tail - queue.head,
-            self.config.batch_limits.max_batch_gas,
-        );
+        let (max_entries, gas_limit) = plan_drain(queue, self.config.batch_limits.max_batch_gas);
         let fees = bound_l1_fees(self.provider.estimate_eip1559_fees().await?);
         info!(
             max_entries,
@@ -294,7 +300,7 @@ impl WithdrawalProcessor {
             .portal
             .processQueuedWithdrawals(queue.token, U256::from(max_entries))
             .from(sequencer)
-            .nonce_key(PROCESS_QUEUED_WITHDRAWALS_NONCE_KEY)
+            .nonce_key(nonce_key)
             .nonce(nonce)
             .max_fee_per_gas(fees.max_fee_per_gas)
             .max_priority_fee_per_gas(fees.max_priority_fee_per_gas)
@@ -394,9 +400,17 @@ fn should_drain(queue: &TokenQueue) -> bool {
             || queue.available >= queue.head_remaining.min(queue.max_amount))
 }
 
-/// Returns the `maxEntries` to pass for a queue of `unpaid` records, and the transaction's gas
-/// limit. At least one record is always sent, so a small `max_batch_gas` still makes progress.
-fn plan_drain(unpaid: u64, max_batch_gas: u64) -> (u64, u64) {
+/// Returns the `maxEntries` to pass for `queue`, and the transaction's gas limit. At least one
+/// record is always sent, so a small `max_batch_gas` still makes progress. A head larger than
+/// `max_amount` of a limited, unblocked token completes no record in this call: the portal pays
+/// one installment and stops, so only that one record is planned.
+fn plan_drain(queue: &TokenQueue, max_batch_gas: u64) -> (u64, u64) {
+    let unpaid =
+        if !queue.blocked && queue.max_amount != 0 && queue.head_remaining > queue.max_amount {
+            1
+        } else {
+            queue.tail - queue.head
+        };
     let fit = max_batch_gas.saturating_sub(PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS) / QUEUED_ENTRY_GAS;
     let entries = unpaid.min(fit).max(1);
     (
@@ -438,6 +452,48 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    /// An unlimited token's queue holding `unpaid` records.
+    fn backlog(unpaid: u64) -> TokenQueue {
+        TokenQueue {
+            tail: 3 + unpaid,
+            ..queue(0, 0, 1)
+        }
+    }
+
+    /// A head larger than `max_amount` completes no record, so the drain plans only that one,
+    /// whatever the backlog behind it. A blocked token's records all complete at once.
+    #[test]
+    fn oversized_head_plans_one_entry() {
+        let oversized = TokenQueue {
+            tail: 1_000,
+            ..queue(100, 100, 101)
+        };
+        assert_eq!(
+            plan_drain(&oversized, DEFAULT_MAX_WITHDRAWAL_BATCH_GAS),
+            (1, PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS + QUEUED_ENTRY_GAS)
+        );
+        let fits = TokenQueue {
+            tail: 1_000,
+            ..queue(100, 100, 100)
+        };
+        assert_eq!(plan_drain(&fits, DEFAULT_MAX_WITHDRAWAL_BATCH_GAS).0, 21);
+        let blocked = TokenQueue {
+            blocked: true,
+            ..oversized
+        };
+        assert_eq!(plan_drain(&blocked, DEFAULT_MAX_WITHDRAWAL_BATCH_GAS).0, 21);
+    }
+
+    #[test]
+    fn drain_nonce_keys_differ_per_token() {
+        use crate::nonce_keys::{
+            PROCESS_QUEUED_WITHDRAWALS_NONCE_KEY, process_queued_withdrawals_nonce_key,
+        };
+        let key = process_queued_withdrawals_nonce_key(TOKEN);
+        assert_ne!(key, process_queued_withdrawals_nonce_key(OTHER_TOKEN));
+        assert_eq!(key >> 160, PROCESS_QUEUED_WITHDRAWALS_NONCE_KEY);
     }
 
     fn queue(max_amount: u128, available: u128, head_remaining: u128) -> TokenQueue {
@@ -508,7 +564,7 @@ mod tests {
 
     #[test]
     fn plans_entries_within_the_gas_budget() {
-        let (entries, gas) = plan_drain(1_000, DEFAULT_MAX_WITHDRAWAL_BATCH_GAS);
+        let (entries, gas) = plan_drain(&backlog(1_000), DEFAULT_MAX_WITHDRAWAL_BATCH_GAS);
         assert_eq!(entries, 21);
         assert_eq!(
             gas,
@@ -516,7 +572,7 @@ mod tests {
         );
         assert!(gas <= DEFAULT_MAX_WITHDRAWAL_BATCH_GAS);
 
-        let (entries, gas) = plan_drain(1_000, MAX_WITHDRAWAL_BATCH_GAS);
+        let (entries, gas) = plan_drain(&backlog(1_000), MAX_WITHDRAWAL_BATCH_GAS);
         assert_eq!(entries, 46);
         assert!(gas <= MAX_WITHDRAWAL_BATCH_GAS);
     }
@@ -524,7 +580,7 @@ mod tests {
     #[test]
     fn plans_no_more_entries_than_are_unpaid() {
         assert_eq!(
-            plan_drain(2, DEFAULT_MAX_WITHDRAWAL_BATCH_GAS),
+            plan_drain(&backlog(2), DEFAULT_MAX_WITHDRAWAL_BATCH_GAS),
             (2, PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS + 2 * QUEUED_ENTRY_GAS)
         );
     }
@@ -532,7 +588,7 @@ mod tests {
     #[test]
     fn plans_one_entry_under_a_tiny_budget() {
         assert_eq!(
-            plan_drain(10, 1),
+            plan_drain(&backlog(10), 1),
             (1, PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS + QUEUED_ENTRY_GAS)
         );
     }
@@ -544,11 +600,12 @@ mod tests {
         const ONE_RECORD: u64 = 1_114_430;
         const TWO_RECORDS: u64 = 1_667_482;
         const NEXT_RECORD: u64 = 284_162;
-        const INTRINSIC_AND_CALLDATA: u64 = 21_000 + 400;
+        // Intrinsic gas, calldata, and the first use of the token's nonce key (cold load and set).
+        const INTRINSIC_AND_CALLDATA: u64 = 21_000 + 400 + 2_100 + 20_000 + 2 * 100;
 
         for max_batch_gas in [DEFAULT_MAX_WITHDRAWAL_BATCH_GAS, MAX_WITHDRAWAL_BATCH_GAS] {
             for unpaid in 1..=200 {
-                let (entries, gas_limit) = plan_drain(unpaid, max_batch_gas);
+                let (entries, gas_limit) = plan_drain(&backlog(unpaid), max_batch_gas);
                 let worst = INTRINSIC_AND_CALLDATA
                     + match entries {
                         1 => ONE_RECORD,

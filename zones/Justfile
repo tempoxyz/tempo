@@ -341,17 +341,51 @@ send-withdrawal amount="1000000" to="" token="0x20C00000000000000000000000000000
     HTTP_RPC=$(echo "$L1_RPC" | sed 's|^wss://|https://|' | sed 's|^ws://|http://|')
     FROM_BLOCK=$(cast block-number --rpc-url "$HTTP_RPC")
     echo "Waiting for withdrawal to be processed on L1 (from block $FROM_BLOCK)..."
+    TO_LOWER=$(echo "$TO" | tr '[:upper:]' '[:lower:]')
+    QUEUE_INDEX=""
     while true; do
-        LOGS=$(cast logs --address "$PORTAL" --from-block "$FROM_BLOCK" --rpc-url "$HTTP_RPC" \
-            "WithdrawalProcessed(address indexed to, bytes32 indexed senderTag, address token, uint128 amount, bool callbackSuccess)" \
-            "$TO" --json 2>/dev/null || echo "[]")
-        if [[ "$LOGS" != "[]" && "$LOGS" != "" && "$LOGS" != "null" ]]; then
-            L1_TX=$(echo "$LOGS" | jq -r '.[-1].transactionHash')
-            L1_BLOCK=$(echo "$LOGS" | jq -r '.[-1].blockNumber')
-            L1_BLOCK_DEC=$(printf '%d' "$L1_BLOCK")
-            echo "Withdrawal processed on L1! (block $L1_BLOCK_DEC)"
-            echo "Explorer: https://explore.moderato.tempo.xyz/tx/$L1_TX"
-            break
+        # Under a TIP-1150 limit the withdrawal may be queued and paid in installments, each with
+        # its own WithdrawalProcessed: wait for its record's last QueuedWithdrawalPaid instead.
+        if [[ -z "$QUEUE_INDEX" ]]; then
+            # Read WithdrawalProcessed before WithdrawalQueued: an installment is always emitted
+            # after its record was queued, so a queued record is never mistaken for a payout.
+            LOGS=$(cast logs --address "$PORTAL" --from-block "$FROM_BLOCK" --rpc-url "$HTTP_RPC" \
+                "WithdrawalProcessed(address indexed to, bytes32 indexed senderTag, address token, uint128 amount, bool callbackSuccess)" \
+                "$TO" --json 2>/dev/null || echo "[]")
+            QUEUED=$(cast logs --address "$PORTAL" --from-block "$FROM_BLOCK" --rpc-url "$HTTP_RPC" \
+                "WithdrawalQueued(address indexed token, uint256 indexed queueIndex, address to, uint128 amount, bytes32 senderTag, uint64 fallbackNonce)" \
+                "{{token}}" --json 2>/dev/null || echo "[]")
+            for row in $(echo "$QUEUED" | jq -r '.[]? | "\(.topics[2]),\(.data)"'); do
+                RECIPIENT=$(cast abi-decode --input "f(address,uint128,bytes32,uint64)" "${row#*,}" | head -1 | tr '[:upper:]' '[:lower:]')
+                if [[ "$RECIPIENT" == "$TO_LOWER" ]]; then
+                    QUEUE_INDEX="${row%%,*}"
+                    echo "Withdrawal queued by the token's outflow limit (queue index $(printf '%d' "$QUEUE_INDEX")); waiting for its last installment..."
+                fi
+            done
+            if [[ -z "$QUEUE_INDEX" && "$LOGS" != "[]" && "$LOGS" != "" && "$LOGS" != "null" ]]; then
+                L1_TX=$(echo "$LOGS" | jq -r '.[-1].transactionHash')
+                L1_BLOCK=$(echo "$LOGS" | jq -r '.[-1].blockNumber')
+                L1_BLOCK_DEC=$(printf '%d' "$L1_BLOCK")
+                echo "Withdrawal processed on L1! (block $L1_BLOCK_DEC)"
+                echo "Explorer: https://explore.moderato.tempo.xyz/tx/$L1_TX"
+                break
+            fi
+        fi
+        if [[ -n "$QUEUE_INDEX" ]]; then
+            LOGS=$(cast logs --address "$PORTAL" --from-block "$FROM_BLOCK" --rpc-url "$HTTP_RPC" \
+                "QueuedWithdrawalPaid(address indexed token, uint256 indexed queueIndex, uint128 paid, uint128 remaining)" \
+                "{{token}}" "$QUEUE_INDEX" --json 2>/dev/null || echo "[]")
+            LAST=$(echo "$LOGS" | jq -r '.[-1]? // empty | "\(.transactionHash),\(.blockNumber),\(.data)"')
+            if [[ -n "$LAST" ]]; then
+                REMAINING=$(cast abi-decode --input "f(uint128,uint128)" "${LAST##*,}" | tail -1 | awk '{print $1}')
+                if [[ "$REMAINING" == "0" ]]; then
+                    L1_TX="${LAST%%,*}"
+                    L1_BLOCK=$(echo "$LAST" | cut -d, -f2)
+                    echo "Withdrawal completed on L1! (block $(printf '%d' "$L1_BLOCK"))"
+                    echo "Explorer: https://explore.moderato.tempo.xyz/tx/$L1_TX"
+                    break
+                fi
+            fi
         fi
         sleep 0.25
     done

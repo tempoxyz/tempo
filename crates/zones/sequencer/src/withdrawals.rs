@@ -425,11 +425,9 @@ impl WithdrawalProcessor {
     pub async fn run(self: Arc<Self>, shutdown: &sync::CancellationToken) {
         info!("Withdrawal processor started");
 
-        let drains = tokio::spawn({
-            let processor = Arc::clone(&self);
-            let shutdown = shutdown.clone();
-            async move { processor.drain_token_queues(&shutdown).await }.in_current_span()
-        });
+        // Aborted when dropped, so aborting this task never leaves the drain loop signing on its
+        // own. Respawned if it ends before shutdown, so a panic never silently stops draining.
+        let mut drains = self.spawn_drains(shutdown, Duration::ZERO);
 
         loop {
             tokio::select! {
@@ -437,6 +435,14 @@ impl WithdrawalProcessor {
                 () = shutdown.cancelled() => {
                     debug!("Withdrawal processor observed shutdown at the poll boundary");
                     break;
+                }
+                result = &mut drains => {
+                    match result {
+                        Err(error) => error!(%error, "Token queue drain task failed; restarting it"),
+                        Ok(()) => error!("Token queue drain task stopped before shutdown; restarting it"),
+                    }
+                    drains = self.spawn_drains(shutdown, self.config.fallback_poll_interval);
+                    continue;
                 }
                 _ = self.notify.notified() => {
                     debug!("Woken by batch submission notification");
@@ -462,6 +468,27 @@ impl WithdrawalProcessor {
         if let Err(error) = drains.await {
             error!(%error, "Token queue drain task failed");
         }
+    }
+
+    /// Spawns [`Self::drain_token_queues`] after `delay`, aborted when the returned handle drops.
+    /// A restart waits one poll interval so a drain loop that keeps failing never spins.
+    fn spawn_drains(
+        self: &Arc<Self>,
+        shutdown: &sync::CancellationToken,
+        delay: Duration,
+    ) -> tokio_util::task::AbortOnDropHandle<()> {
+        let processor = Arc::clone(self);
+        let shutdown = shutdown.clone();
+        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            async move {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(delay) => {}
+                }
+                processor.drain_token_queues(&shutdown).await
+            }
+            .in_current_span(),
+        ))
     }
 
     /// Update sequencer metrics from Tempo L1 state.
