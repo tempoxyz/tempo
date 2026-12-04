@@ -103,7 +103,17 @@ impl TempoSignedAuthorization {
             },
             signature: Decodable::decode(buf)?,
         };
-        if this.signature.is_slh_dsa() {
+        // Configurable account approvals, SLH-DSA or not, are rejected at validation.
+        let signs_with_slh_dsa = match &this.signature {
+            TempoSignature::Primitive(signature) => signature.is_slh_dsa(),
+            TempoSignature::Keychain(keychain) => matches!(
+                &keychain.signature,
+                crate::transaction::tt_signature::AccountSignature::Primitive(signature)
+                    if signature.is_slh_dsa()
+            ),
+            TempoSignature::ConfigurableAccount(_) => false,
+        };
+        if signs_with_slh_dsa {
             return Err(alloy_rlp::Error::Custom(
                 "SLH-DSA cannot sign an authorization",
             ));

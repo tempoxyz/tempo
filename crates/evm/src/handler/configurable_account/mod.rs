@@ -208,15 +208,25 @@ pub(crate) fn verify(
         ExecutionContext::Transaction { .. } => {
             for role in aa.configurable_roles().into_iter().flatten() {
                 let inner_digest = role.signed.inner_digest(aa);
-                match role.signed {
-                    // SLH-DSA approvals sign the transaction's signing bytes (TIP-1190).
-                    ConfigurableRoleSigned::Transaction
-                        if role.signature.has_slh_dsa_approval() =>
-                    {
-                        role.signature
-                            .verify_tx_approvals(inner_digest, &aa.signing_bytes())
+                // SLH-DSA approvals sign each role's TIP-1190 payload rather than its digest.
+                if !role.signature.has_slh_dsa_approval() {
+                    role.signature.verify_approvals(inner_digest)
+                } else {
+                    match role.signed {
+                        ConfigurableRoleSigned::Transaction => role
+                            .signature
+                            .verify_tx_approvals(inner_digest, &aa.signing_bytes()),
+                        ConfigurableRoleSigned::Keychain(user_address) => {
+                            role.signature.verify_keychain_tx_approvals(
+                                inner_digest,
+                                &aa.signing_bytes(),
+                                user_address,
+                            )
+                        }
+                        ConfigurableRoleSigned::Grant(auth) => role
+                            .signature
+                            .verify_key_auth_approvals(inner_digest, &auth.signing_bytes()),
                     }
-                    _ => role.signature.verify_approvals(inner_digest),
                 }
                 .map_err(ConfigurableAccountError::Quorum)?;
             }
@@ -335,17 +345,14 @@ fn validate_configurable_roles(
     if roles.iter().any(Option::is_some) && !spec.is_t14() {
         return Err(ConfigurableAccountError::UnsupportedContext.into());
     }
-    // SLH-DSA owner approvals (TIP-1190) activate at T15 and authorize only the account's own
-    // transaction.
-    for role in roles.iter().flatten() {
-        if role.signature.has_slh_dsa_approval() {
-            if !spec.is_t15() {
-                return Err(ConfigurableAccountError::SlhDsaInactive.into());
-            }
-            if !matches!(role.signed, ConfigurableRoleSigned::Transaction) {
-                return Err(ConfigurableAccountError::InvalidSignatureContext.into());
-            }
-        }
+    // SLH-DSA owner approvals (TIP-1190) activate at T15.
+    if !spec.is_t15()
+        && roles
+            .iter()
+            .flatten()
+            .any(|role| role.signature.has_slh_dsa_approval())
+    {
+        return Err(ConfigurableAccountError::SlhDsaInactive.into());
     }
     if spec.is_t14() && aa.signature().is_keychain() {
         let account = load_account(host, caller, spec)?;

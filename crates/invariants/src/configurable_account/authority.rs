@@ -43,7 +43,7 @@ pub fn authority(tx: &TempoTxEnvelope, sender: Address) -> Authority {
                         .push(quorum(Role::AccessKey, signature, inner));
                 }
                 AccountSignature::Primitive(_) => {
-                    if let Ok(key_id) = keychain.key_id(&signature_hash) {
+                    if let Some(Ok(key_id)) = aa.access_key_id() {
                         authority.keys.push(key(Role::AccessKey, key_id));
                     }
                 }
