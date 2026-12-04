@@ -41,4 +41,7 @@ pub(crate) struct L1SubscriberMetrics {
 
     /// Number of reconnect attempts after the subscriber exits or errors.
     pub reconnects: Counter,
+
+    /// Number of finalized tag re-reads made while it trailed a notified L1 head.
+    pub finalized_catch_up_reads: Counter,
 }
