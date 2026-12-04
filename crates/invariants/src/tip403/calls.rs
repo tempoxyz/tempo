@@ -69,12 +69,13 @@ pub enum Called {
         Option<Address>,
         Option<u8>,
     ),
-    /// With the returned policy ID and each sub-policy's type as of the call (`None` for built-ins
-    /// or absent state).
+    /// With the returned policy ID, each sub-policy's type as of the call (`None` for built-ins
+    /// or absent state), and the post-step stored sub-policy IDs if readable.
     CreateCompoundPolicy(
         ITIP403Registry::createCompoundPolicyCall,
         Option<u64>,
         [Option<u8>; 3],
+        Option<[u64; 3]>,
     ),
 }
 
@@ -215,7 +216,7 @@ pub(super) fn judge(call: &RegistryCall) -> Option<Verdict> {
             c.policyId
         ),
         (
-            Called::CreateCompoundPolicy(c, ret, sub_types),
+            Called::CreateCompoundPolicy(c, ret, sub_types, stored_subs),
             [ITIP403RegistryEvents::CompoundPolicyCreated(e)],
         ) => {
             let subs = [
@@ -240,8 +241,9 @@ pub(super) fn judge(call: &RegistryCall) -> Option<Verdict> {
                         c.recipientPolicyId,
                         c.mintRecipientPolicyId,
                     )
+                    && stored_subs.is_none_or(|stored| stored == subs)
                     && subs_ok,
-                "returned {ret:?}, sub types {sub_types:?}, emitted {e:?}"
+                "returned {ret:?}, stored subs {stored_subs:?}, sub types {sub_types:?}, emitted {e:?}"
             )
         }
         (_, events) => Some(Verdict::Broken(format!(
@@ -305,7 +307,8 @@ fn registry_call<R: Reader>(reader: &mut R, diff: &Diff, frame: &Frame) -> Optio
                     .then(|| policy_type_at(reader, diff, &prior_events, sub))
                     .flatten()
             });
-            Called::CreateCompoundPolicy(call, ret, sub_types)
+            let stored_subs = ret.and_then(|id| super::read_compound_subs(reader, diff, id));
+            Called::CreateCompoundPolicy(call, ret, sub_types, stored_subs)
         }
         _ => return None,
     };

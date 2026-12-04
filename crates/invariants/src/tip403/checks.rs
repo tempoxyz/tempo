@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use invariants_core::{check, ensure, ensure_eq};
+use invariants_core::{check, ensure};
 
 use super::{AdminFlow, Flows, PolicyType, RecordFlow, SetFlow, calls, is_builtin, is_simple_type};
 use crate::{Check, Checked, TempoHardfork, Verdict};
@@ -42,13 +42,14 @@ pub const CHECKS: &[Check<Flows>] = &[
             if !f.is_tx {
                 return Some(Verdict::Holds);
             }
-            let expected: Vec<u64> = (eff_before..eff_after).collect();
-            ensure_eq!(
-                f.created_ids,
-                expected,
-                "policyIdCounter {} -> {} disagrees with creation events",
+            let expected_len = eff_after - eff_before;
+            ensure!(
+                f.created_ids.len() as u64 == expected_len
+                    && f.created_ids.iter().copied().eq(eff_before..eff_after),
+                "policyIdCounter {} -> {} expects {expected_len} sequential IDs from {eff_before}, creation events emitted {:?}",
                 c.before,
-                c.after
+                c.after,
+                f.created_ids
             )
         },
     },
@@ -125,6 +126,13 @@ pub const CHECKS: &[Check<Flows>] = &[
         },
         judge: |_, r| {
             let subs = r.compound_after?;
+            if let Some(ev_subs) = r.compound_event
+                && subs != ev_subs
+            {
+                return Some(Verdict::Broken(format!(
+                    "stored compound sub-policies {subs:?} != CompoundPolicyCreated {ev_subs:?}"
+                )));
+            }
             let labels = ["sender", "recipient", "mintRecipient"];
             for ((label, sub), sub_type) in labels.into_iter().zip(subs).zip(r.sub_types) {
                 if sub >= r.id {

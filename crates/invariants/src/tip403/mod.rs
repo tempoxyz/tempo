@@ -89,11 +89,22 @@ impl Flows {
         let mut created_ids = Vec::new();
         let mut set_events: BTreeMap<u64, SetEventSummary> = BTreeMap::new();
         let mut admin_events: BTreeMap<u64, Address> = BTreeMap::new();
+        let mut compound_events: BTreeMap<u64, [u64; 3]> = BTreeMap::new();
 
         for event in &events {
             match event {
                 ITIP403RegistryEvents::PolicyCreated(e) => created_ids.push(e.policyId),
-                ITIP403RegistryEvents::CompoundPolicyCreated(e) => created_ids.push(e.policyId),
+                ITIP403RegistryEvents::CompoundPolicyCreated(e) => {
+                    created_ids.push(e.policyId);
+                    compound_events.insert(
+                        e.policyId,
+                        [
+                            e.senderPolicyId,
+                            e.recipientPolicyId,
+                            e.mintRecipientPolicyId,
+                        ],
+                    );
+                }
                 ITIP403RegistryEvents::PolicyAdminUpdated(e) => {
                     admin_events.insert(e.policyId, e.admin);
                 }
@@ -158,6 +169,7 @@ impl Flows {
                 after_admin: admin_around.map(|c| c.after),
                 compound_changed,
                 compound_after,
+                compound_event: compound_events.get(&id).copied(),
                 sub_types,
             });
         }
@@ -253,6 +265,8 @@ pub struct RecordFlow {
     pub compound_changed: bool,
     /// Compound sub-policy IDs `[sender, recipient, mint_recipient]` after the step.
     pub compound_after: Option<[u64; 3]>,
+    /// Compound sub-policy IDs announced by `CompoundPolicyCreated` in the step, if any.
+    pub compound_event: Option<[u64; 3]>,
     /// Stored policy types of the three sub-policies (`None` for built-ins or absent state).
     pub sub_types: [Option<u8>; 3],
 }
@@ -379,6 +393,7 @@ fn probe_at_step<R: Reader>(reader: &mut R, flows: &Flows, holders: &[Address]) 
 
     build_probe_at(
         reader,
+        eff_after,
         ids.into_iter().take(MAX_PROBED_POLICIES),
         &touched_accounts,
         holders,
@@ -393,12 +408,13 @@ fn probe_at_state<R: Reader>(reader: &mut R, holders: &[Address]) -> probe::At {
         .map(|c| c.saturating_sub(8).max(2)..c)
         .into_iter()
         .flatten();
-    build_probe_at(reader, ids, &BTreeMap::new(), holders)
+    build_probe_at(reader, counter, ids, &BTreeMap::new(), holders)
 }
 
 /// Populates `probe::At` with stored metadata and membership reads for each sampled policy.
 fn build_probe_at<R: Reader>(
     reader: &mut R,
+    counter: Option<u64>,
     ids: impl IntoIterator<Item = u64>,
     touched_accounts: &BTreeMap<u64, Vec<Address>>,
     holders: &[Address],
@@ -460,7 +476,7 @@ fn build_probe_at<R: Reader>(
         });
     }
 
-    probe::At { policies }
+    probe::At { counter, policies }
 }
 
 #[cfg(test)]
@@ -500,6 +516,7 @@ mod tests {
     #[test_case(2, 3, vec![3] => (1, 1) ; "wrong created id")]
     #[test_case(2, 3, vec![] => (1, 1) ; "missing creation event")]
     #[test_case(2, 2, vec![2] => (1, 1) ; "event without counter increment")]
+    #[test_case(2, u64::MAX, vec![] => (1, 1) ; "huge counter jump")]
     fn counter_check_judges_monotonicity_and_created_ids(
         before: u64,
         after: u64,
@@ -534,11 +551,13 @@ mod tests {
         judged(IMMUTABLE, &flows, Some(TempoHardfork::T2))
     }
 
-    #[test_case([0, 1, 2], [None, None, Some(0)] => (1, 0) ; "builtins and simple")]
-    #[test_case([2, 1, 0], [Some(2), None, None] => (1, 1) ; "nested compound")]
-    #[test_case([4, 1, 0], [Some(0), None, None] => (1, 1) ; "future sub policy")]
+    #[test_case([0, 1, 2], Some([0, 1, 2]), [None, None, Some(0)] => (1, 0) ; "builtins and simple")]
+    #[test_case([0, 1, 2], Some([1, 0, 2]), [None, None, Some(0)] => (1, 1) ; "swapped compound sub policies")]
+    #[test_case([2, 1, 0], None, [Some(2), None, None] => (1, 1) ; "nested compound")]
+    #[test_case([4, 1, 0], None, [Some(0), None, None] => (1, 1) ; "future sub policy")]
     fn compound_refs_allows_only_prior_builtins_or_simple_policies(
         subs: [u64; 3],
+        compound_event: Option<[u64; 3]>,
         sub_types: [Option<u8>; 3],
     ) -> (u64, u64) {
         let flows = Flows {
@@ -559,6 +578,7 @@ mod tests {
                 after_admin: Some(Address::ZERO),
                 compound_changed: true,
                 compound_after: Some(subs),
+                compound_event,
                 sub_types,
             }],
             ..empty_flows()
