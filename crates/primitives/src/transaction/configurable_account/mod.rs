@@ -266,11 +266,12 @@ pub struct ConfigurableAccountSignature {
     /// Each approval is a primitive signature; recursive authorization is not supported.
     signatures: Vec<PrimitiveSignature>,
     /// Inner digest whose owner quorum last verified, hashed with the role's SLH-DSA payload when
-    /// the approvals include SLH-DSA.
+    /// the approvals include SLH-DSA, and whether it was so hashed: a digest verified untyped
+    /// never matches a role's key, nor the reverse.
     ///
     /// Excluded from encoding, equality and hashing.
     #[rlp(skip)]
-    verified_digest: OnceLock<B256>,
+    verified_digest: OnceLock<(B256, bool)>,
 }
 
 // Equality and hashing exclude the verification cache.
@@ -429,8 +430,8 @@ impl ConfigurableAccountSignature {
         // the role's context and payload hash) as well as the digest: one role verifying must not
         // verify another role over the same digest.
         let cache_key = match &slh_dsa {
-            None => inner_digest,
-            Some(message) => keccak256([inner_digest.as_slice(), message].concat()),
+            None => (inner_digest, false),
+            Some(message) => (keccak256([inner_digest.as_slice(), message].concat()), true),
         };
         if self.verified_digest.get() == Some(&cache_key) {
             return Ok(());
@@ -471,8 +472,7 @@ impl ConfigurableAccountSignature {
                 }
             }
         }
-        #[allow(clippy::useless_conversion)]
-        self.verified_digest.get_or_init(|| cache_key.into());
+        self.verified_digest.get_or_init(|| cache_key);
         Ok(())
     }
 

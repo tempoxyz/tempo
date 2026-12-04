@@ -90,8 +90,9 @@ fn quorum(role: Role, signature: &ConfigurableAccountSignature, inner_digest: B2
             .signatures()
             .iter()
             .map(|approval| Approval {
-                owner: approval.recover_signer(&digest).ok(),
+                owner: approval.approval_owner(&digest).ok(),
                 len: approval.encoded_length(),
+                slh_dsa: approval.is_slh_dsa(),
             })
             .collect(),
     }

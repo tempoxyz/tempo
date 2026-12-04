@@ -127,7 +127,7 @@ pub fn verify_slh_dsa_128s_message(
 
 /// Deterministic SLH-DSA-SHA2-128s keys and signatures for tests.
 #[cfg(any(test, feature = "test-utils"))]
-pub mod test_utils {
+pub mod slh_dsa_test_utils {
     use super::*;
     use slh_dsa::SigningKey;
 
@@ -151,7 +151,7 @@ pub mod test_utils {
 
 #[cfg(test)]
 mod tests {
-    use super::{test_utils::*, *};
+    use super::{slh_dsa_test_utils::*, *};
 
     #[test]
     fn lengths_match_fips_205() {

@@ -143,7 +143,9 @@ pub enum PrimitiveSignature {
     WebAuthn(WebAuthnSignature),
 
     /// HashSLH-DSA-SHA2-128s signature with embedded public key (7,889 bytes). Decodes only as a
-    /// configurable account owner approval (see [`Self::from_owner_approval_bytes`]).
+    /// configurable account owner approval (see [`Self::from_owner_approval_bytes`]), so it is
+    /// never deserialized standalone: owner approvals deserialize through their RLP encoding.
+    #[cfg_attr(feature = "serde", serde(skip_deserializing))]
     SlhDsa128s(SlhDsa128sSignature),
 }
 
@@ -373,7 +375,7 @@ impl PrimitiveSignature {
     /// The owner of a configurable account owner approval: the signer recovered over `digest`
     /// for a classical approval, or the address derived from an SLH-DSA approval's embedded public
     /// key, whose signature [`Self::verify_slh_dsa`] still has to check.
-    pub(crate) fn approval_owner(&self, digest: &B256) -> Result<Address, RecoveryError> {
+    pub fn approval_owner(&self, digest: &B256) -> Result<Address, RecoveryError> {
         match self {
             Self::SlhDsa128s(sig) => Ok(derive_slh_dsa_128s_address(&sig.public_key)),
             _ => self.recover_signer(digest),
@@ -2313,6 +2315,38 @@ mod slh_dsa_tests {
             approval.verification_gas(),
             SLH_DSA_128S_VERIFY_GAS + tokens_in_calldata(&bytes) * STANDARD_TOKEN_COST
         );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn standalone_slh_dsa_does_not_deserialize() {
+        let approval = sign(1, &tx_payload(Address::ZERO));
+        let json = serde_json::to_string(&approval).unwrap();
+        assert!(serde_json::from_str::<PrimitiveSignature>(&json).is_err());
+
+        // Owner approvals still round-trip, through their RLP encoding.
+        let ecdsa = ecdsa();
+        let config = config(&ecdsa, 1);
+        let signature = two_of_two(&config, &ecdsa, 1, tx_payload, false);
+        let json = serde_json::to_string(&signature).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ConfigurableAccountSignature>(&json).unwrap(),
+            signature
+        );
+    }
+
+    #[test]
+    fn verified_role_does_not_verify_untyped_digest() {
+        let ecdsa = ecdsa();
+        let config = config(&ecdsa, 1);
+        let signature = two_of_two(&config, &ecdsa, 1, tx_payload, false);
+        signature
+            .verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES)
+            .unwrap();
+        let message = tx_payload(signature.account()).hash_slh_dsa_message();
+        let role_key = keccak256([INNER_DIGEST.as_slice(), &message].concat());
+        assert!(signature.verify_approvals(role_key).is_err());
+        assert!(signature.verify_approvals(INNER_DIGEST).is_err());
     }
 
     #[test]
