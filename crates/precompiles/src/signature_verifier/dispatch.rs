@@ -11,8 +11,9 @@ use tempo_primitives::MAX_WEBAUTHN_SIGNATURE_LENGTH;
 const MAX_CALLDATA_LEN: usize =
     4 + 32 * 4 + (MAX_WEBAUTHN_SIGNATURE_LENGTH + 1).next_multiple_of(32);
 
-/// From T15, the maximum calldata size: `verify(address,bytes32,bytes)` with an SLH-DSA signature
-/// (`8,036` bytes) fits (TIP-1190).
+/// From T15, the maximum `recover` and `verify` calldata size: `verify(address,bytes32,bytes)`
+/// with an SLH-DSA signature (`8,036` bytes) fits (TIP-1190). Other selectors keep
+/// [`MAX_CALLDATA_LEN`].
 const MAX_VERIFIER_RECOVER_CALLDATA: usize = 8_192;
 
 impl Precompile for SignatureVerifier {
@@ -23,7 +24,14 @@ impl Precompile for SignatureVerifier {
 
         // `verifyConfigurableAccount` and `verifyKeychain` input, which can carry a configurable
         // account signature, is bounded by its decoder and already charged.
-        let max_calldata_len = if self.storage.spec().is_t15() {
+        let max_calldata_len = if self.storage.spec().is_t15()
+            && [
+                ISignatureVerifier::recoverCall::SELECTOR,
+                ISignatureVerifier::verifyCall::SELECTOR,
+            ]
+            .iter()
+            .any(|selector| calldata.starts_with(selector))
+        {
             MAX_VERIFIER_RECOVER_CALLDATA
         } else {
             MAX_CALLDATA_LEN
@@ -551,6 +559,33 @@ mod tests {
             // Decoding alone also rejects it before T15.
             let (_, signature) = slh_signature(7, &SlhDsaPayload::message(hash));
             assert!(SignatureVerifier::new().recover(hash, &signature).is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_padded_keychain_admin_calldata_reverts_from_t15() -> eyre::Result<()> {
+        with_storage(TempoHardfork::T15, || {
+            let root = PrivateKeySigner::random();
+            let account = root.address();
+            let hash = B256::repeat_byte(0x67);
+            let signature = keychain_signature(account, &root, hash)?;
+            assert!(call_verify_keychain_admin(
+                account,
+                hash,
+                signature.clone()
+            )?);
+
+            let mut calldata = ISignatureVerifier::verifyKeychainAdminCall {
+                account,
+                hash,
+                signature: signature.into(),
+            }
+            .abi_encode();
+            assert!(calldata.len() < MAX_CALLDATA_LEN);
+            calldata.resize(4_096, 0);
+            let result = SignatureVerifier::new().call(&calldata, Address::ZERO);
+            expect_precompile_revert(&result, SignatureVerifierError::invalid_format());
             Ok(())
         })
     }
