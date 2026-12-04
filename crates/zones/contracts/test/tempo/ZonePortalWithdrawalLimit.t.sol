@@ -1689,6 +1689,18 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         assertEq(_available(address(pathUSD)), MAX, "no capacity spent");
     }
 
+    /// TIP-20 rejects transfers to TIP-20 token addresses too, so a plain withdrawal to one bounces
+    /// back at once like one to address(0).
+    function test_tip20Recipient_bouncesInsteadOfQueuing() public {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        uint64 depositsBefore = portal.depositCount();
+        _withdraw(_one(_plain(address(pathUSD), address(pathUSD), MAX + 1)));
+        assertEq(portal.depositCount(), depositsBefore + 1, "bounced");
+        (, uint64 tail) = _queue(address(pathUSD));
+        assertEq(tail, 0, "nothing queued");
+        assertEq(_available(address(pathUSD)), MAX, "no capacity spent");
+    }
+
     /// A transfer policy lookup that reverts counts as unauthorized: the batch still settles, and
     /// the token's entries and records fail as they would while the token is blocked.
     function test_revertingPolicyLookup_treatedAsBlocked() public {

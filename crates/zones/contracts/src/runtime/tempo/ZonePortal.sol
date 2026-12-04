@@ -1566,9 +1566,11 @@ contract ZonePortal is IZonePortal {
             // A callback that cannot be delivered now bounces back to the zone, including one
             // larger than maxAmount.
             _bounceWithdrawal(withdrawal);
-        } else if ((isUserWithdrawal && withdrawal.to == address(0)) || !_canPayOut(_token)) {
-            // No transfer to address(0) can succeed, so such a withdrawal bounces back at once
-            // rather than holding the token queue.
+        } else if (
+            (isUserWithdrawal && _isUnpayableRecipient(withdrawal.to)) || !_canPayOut(_token)
+        ) {
+            // No transfer to address(0) or a TIP-20 address can succeed, so such a withdrawal
+            // bounces back at once rather than holding the token queue.
             // Every transfer fails while the token is blocked, so the entry fails as it would with
             // no limit: a plain withdrawal bounces back and a deposit bounce-back is parked.
             _payWithdrawal(withdrawal);
@@ -1740,6 +1742,11 @@ contract ZonePortal is IZonePortal {
             _bounceWithdrawal(token, to, entry.senderTag, remaining, fallbackNonce);
         }
         emit QueuedWithdrawalPaid(token, queueIndex, 0, 0);
+    }
+
+    /// @dev True if TIP-20 rejects every transfer to the address: address(0) or a TIP-20 token.
+    function _isUnpayableRecipient(address to) internal pure returns (bool) {
+        return to == address(0) || bytes12(bytes20(to)) == bytes12(0x20c000000000000000000000);
     }
 
     /// @dev False while a transfer of token from the portal fails for every recipient: the token
