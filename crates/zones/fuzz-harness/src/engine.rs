@@ -92,9 +92,9 @@ impl Engine for Zone {
         })
     }
 
-    /// A zone runs no fee AMM or stablecoin DEX.
+    /// A zone runs no fee AMM, stablecoin DEX or L1 address registry.
     fn runs(area: Area) -> bool {
-        !matches!(area, Area::FeeAmm | Area::Dex)
+        !matches!(area, Area::FeeAmm | Area::Dex | Area::VirtualAddresses)
     }
 
     fn genesis(&self) -> &Cache {

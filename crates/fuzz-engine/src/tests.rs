@@ -7,8 +7,8 @@ use alloy_consensus::{
     SignableTransaction, TxLegacy, proofs::calculate_transaction_root, transaction::Recovered,
 };
 use alloy_eips::{Decodable2718, Encodable2718, eip2935::HISTORY_STORAGE_ADDRESS};
-use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address};
-use alloy_sol_types::SolCall;
+use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address, keccak256};
+use alloy_sol_types::{SolCall, SolValue as _};
 use bincode::Options as _;
 use commonware_codec::Encode as _;
 use evm2::evm::{AccountInfo, Cache, Database as _};
@@ -25,8 +25,9 @@ use tempo_chainspec::{
     hardfork::{TempoHardfork, TempoHardforks},
 };
 use tempo_contracts::precompiles::{
-    CURRENT_COMMITTEE_ADDRESS, IRolesAuth, IStablecoinDEX, ITIP20, ITIPFeeAMM, PATH_USD_ADDRESS,
-    STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS, ZONE_VERIFIER_ADDRESS,
+    ADDRESS_REGISTRY_ADDRESS, CURRENT_COMMITTEE_ADDRESS, IAddressRegistry, IRolesAuth,
+    IStablecoinDEX, ITIP20, ITIP403Registry, ITIPFeeAMM, PATH_USD_ADDRESS, STABLECOIN_DEX_ADDRESS,
+    TIP_FEE_MANAGER_ADDRESS, TIP403_REGISTRY_ADDRESS, ZONE_VERIFIER_ADDRESS,
 };
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_evm::{TempoEvm, TempoEvmConfig, consensus::TempoConsensus};
@@ -36,18 +37,18 @@ use tempo_fuzz_types::{
     StorageChangeOutput, TempoBlock, TempoBlockchainInput, TempoExecutionOutcome,
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TxIndex, TxOutcome,
 };
-use tempo_invariants::{dex, fee_amm, storage, tip20, tx};
+use tempo_invariants::{dex, fee_amm, storage, tip20, tx, virtual_addresses};
 use tempo_precompiles::{
     storage::StorageKey as _,
     storage_layout,
     tip20::{
-        PAUSE_ROLE,
+        ISSUER_ROLE, PAUSE_ROLE,
         slots::{SUPPLY_CAP, TOTAL_SUPPLY},
         tip20_slots,
     },
 };
 use tempo_primitives::{
-    TempoHeader, TempoTxEnvelope,
+    MasterId, TempoAddressExt, TempoHeader, TempoTxEnvelope, UserTag,
     crypto::mock,
     is_tip20_prefix,
     transaction::{
@@ -1326,4 +1327,150 @@ fn each_receipt_after_a_blocks_first_is_judged_for_its_cumulative_gas() {
     let block = t4_block(vec![transfer(0, 7), transfer(1, 7), transfer(2, 7)]);
     let outcome = run(genesis(), vec![block]);
     assert_eq!(counts(&outcome, "TEMPO-BLOCK-GAS-MONOTONIC"), (2, 2, 0));
+}
+
+#[test_case(TempoHardfork::T4)]
+#[test_case(TempoHardfork::T8)]
+#[test_case(TempoHardfork::T15)]
+fn virtual_address_operations_hold_every_check_they_arm(hardfork: TempoHardfork) {
+    let base = Address::with_last_byte(1) | PATH_USD_ADDRESS;
+    let salt = B256::from(U256::from(0xabf52bafu64));
+    let hash = keccak256((SENDER, salt).abi_encode_packed());
+    let to = Address::new_virtual(MasterId::from_slice(&hash[4..8]), UserTag::repeat_byte(1));
+    let (memo, amt, from) = (B256::repeat_byte(0x11), U256::from(50), SENDER);
+
+    let mut txs = Vec::new();
+    let mut push = |target: Address, data: Vec<u8>| {
+        let nonce = txs.len() as u64;
+        txs.push(call(nonce, target, data.into(), 5_000_000));
+    };
+    push(
+        ADDRESS_REGISTRY_ADDRESS,
+        IAddressRegistry::registerVirtualMasterCall { salt }.abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::transferCall { to, amount: amt }.abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::transferWithMemoCall {
+            to,
+            amount: amt,
+            memo,
+        }
+        .abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::approveCall {
+            spender: from,
+            amount: U256::from(200),
+        }
+        .abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::transferFromCall {
+            from,
+            to,
+            amount: amt,
+        }
+        .abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::approveCall {
+            spender: from,
+            amount: U256::MAX,
+        }
+        .abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::transferFromWithMemoCall {
+            from,
+            to,
+            amount: amt,
+            memo,
+        }
+        .abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        IRolesAuth::grantRoleCall {
+            role: ISSUER_ROLE,
+            account: from,
+        }
+        .abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::mintCall { to, amount: amt }.abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::mintWithMemoCall {
+            to,
+            amount: amt,
+            memo,
+        }
+        .abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::setRewardRecipientCall {
+            recipient: RECIPIENT,
+        }
+        .abi_encode(),
+    );
+    // Blacklist SENDER on base so a subsequent virtual transfer on pathUSD probes BLOCKED_MASTER.
+    push(
+        TIP403_REGISTRY_ADDRESS,
+        ITIP403Registry::createPolicyWithAccountsCall {
+            admin: from,
+            policyType: ITIP403Registry::PolicyType::BLACKLIST,
+            accounts: vec![from],
+        }
+        .abi_encode(),
+    );
+    push(
+        base,
+        ITIP20::changeTransferPolicyIdCall { newPolicyId: 2 }.abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::transferCall { to, amount: amt }.abi_encode(),
+    );
+
+    let outcome = run(
+        genesis(),
+        vec![block(BlockHeaderInput::Context(context(hardfork, 0)), txs)],
+    );
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|r| r.outcome == TxOutcome::Success),
+        "{:?}",
+        outcome.receipts
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    for check in virtual_addresses::CHECKS
+        .iter()
+        .map(|c| (c.id, c.meta.applies(&hardfork)))
+        .chain(
+            virtual_addresses::probe::CHECKS
+                .iter()
+                .map(|c| (c.id, c.meta.applies(&hardfork))),
+        )
+    {
+        if check.1 {
+            assert!(
+                counts(&outcome, check.0).1 > 0,
+                "{} is not armed at {hardfork:?}",
+                check.0
+            );
+        }
+    }
 }
