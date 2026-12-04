@@ -19,7 +19,7 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-AMM-EXIT` |  |  |  |  |  | An LP holder burning its whole position never halts or panics. |
 | `TEMPO-DEX-CUSTODY` |  |  |  |  | TEMPO-DEX10 | The DEX holds, of each token, at least its users' internal balances of it plus its live orders' escrow in it. |
 | `TEMPO-DEX-CUSTODY-STEP` |  |  |  |  |  | The DEX's holdings of each token never fall by more than what it owes in it. |
-| `TEMPO-DEX-ORDER-ID` |  |  |  |  | TEMPO-DEX1 | The next order ID only grows, and each order a step creates takes an ID the step moved it past. |
+| `TEMPO-DEX-ORDER-ID` |  |  |  |  | TEMPO-DEX1 | The next order ID only grows, and each order a step creates or places takes a distinct ID the step moved it past. |
 | `TEMPO-DEX-ORDER-RECORD` |  |  |  |  |  | Every order record a step writes or links to decodes as a legacy, V1 or V2 order, or as none. |
 | `TEMPO-DEX-LEVEL-LIQUIDITY` |  |  | T12 |  | TEMPO-DEX11 | Before T12, a level's total liquidity moves by exactly the remaining amounts of the orders entering, leaving or filling at it. |
 | `TEMPO-DEX-ORDER-LINKS` |  |  |  |  | TEMPO-DEX14 | A live order rests at a level with orders, links to live orders of its level that link back to it, and has no previous order exactly when it heads its level and no next one exactly when it ends it. |
