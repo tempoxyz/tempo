@@ -418,24 +418,19 @@ impl ConfigurableAccountSignature {
         inner_digest: B256,
         slh_dsa: impl FnOnce() -> Option<SlhDsaPayload>,
     ) -> Result<(), ConfigurableAccountQuorumError> {
+        // The role payload is prehashed once (TIP-1190): every SLH-DSA approval verifies against
+        // the same HashSLH-DSA message `M'`.
         let slh_dsa = if self.has_slh_dsa_approval() {
-            slh_dsa()
+            slh_dsa().map(|payload| payload.hash_slh_dsa_message())
         } else {
             None
         };
-        // SLH-DSA approvals sign a role payload, so the cache keys on it as well as the digest:
-        // one role verifying must not verify another role over the same digest.
+        // SLH-DSA approvals sign a role payload, so the cache keys on it (through `M'`, which binds
+        // the role's context and payload hash) as well as the digest: one role verifying must not
+        // verify another role over the same digest.
         let cache_key = match &slh_dsa {
             None => inner_digest,
-            Some(payload) => {
-                let mut preimage =
-                    Vec::with_capacity(33 + payload.context.len() + payload.message.len());
-                preimage.extend_from_slice(inner_digest.as_slice());
-                preimage.push(payload.context.len() as u8);
-                preimage.extend_from_slice(payload.context);
-                preimage.extend_from_slice(&payload.message);
-                keccak256(preimage)
-            }
+            Some(message) => keccak256([inner_digest.as_slice(), message].concat()),
         };
         if self.verified_digest.get() == Some(&cache_key) {
             return Ok(());
@@ -465,9 +460,9 @@ impl ConfigurableAccountSignature {
         weight.finish()?;
         // SLH-DSA verification is by far the costliest check, so it runs last: membership,
         // ordering and quorum of every approval already passed.
-        if let Some(payload) = &slh_dsa {
+        if let Some(message) = &slh_dsa {
             for (approval_index, approval) in self.signatures.iter().enumerate() {
-                if !approval.verify_slh_dsa(payload) {
+                if !approval.verify_slh_dsa(message) {
                     return Err(
                         ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed {
                             approval_index,

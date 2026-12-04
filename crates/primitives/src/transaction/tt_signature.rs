@@ -380,13 +380,16 @@ impl PrimitiveSignature {
         }
     }
 
-    /// Whether an SLH-DSA approval verifies over the TIP-1190 role payload `payload`. Always
-    /// `true` for classical approvals, which [`Self::approval_owner`] already verified.
-    pub(crate) fn verify_slh_dsa(&self, payload: &crypto::SlhDsaPayload) -> bool {
+    /// Whether an SLH-DSA approval verifies over a TIP-1190 role's HashSLH-DSA message
+    /// ([`crypto::SlhDsaPayload::hash_slh_dsa_message`]). Always `true` for classical approvals,
+    /// which [`Self::approval_owner`] already verified.
+    pub(crate) fn verify_slh_dsa(&self, hash_slh_dsa_message: &[u8]) -> bool {
         match self {
-            Self::SlhDsa128s(sig) => {
-                crypto::verify_slh_dsa_128s(&sig.public_key, &sig.signature, payload)
-            }
+            Self::SlhDsa128s(sig) => crypto::verify_slh_dsa_128s_message(
+                &sig.public_key,
+                &sig.signature,
+                hash_slh_dsa_message,
+            ),
             _ => true,
         }
     }

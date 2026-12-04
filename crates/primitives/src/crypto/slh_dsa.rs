@@ -102,6 +102,18 @@ pub fn derive_slh_dsa_128s_address(public_key: &B256) -> Address {
 /// Whether `signature` is a HashSLH-DSA-SHA2-128s signature (FIPS 205 Algorithm 25, SHA-256
 /// prehash) by `public_key` over `payload`.
 pub fn verify_slh_dsa_128s(public_key: &B256, signature: &[u8], payload: &SlhDsaPayload) -> bool {
+    verify_slh_dsa_128s_message(public_key, signature, &payload.hash_slh_dsa_message())
+}
+
+/// Whether `signature` is an SLH-DSA-SHA2-128s signature by `public_key` over the already
+/// formatted HashSLH-DSA message `hash_slh_dsa_message` ([`SlhDsaPayload::hash_slh_dsa_message`]).
+///
+/// Lets one signing role prehash its payload once and verify every approval against it.
+pub fn verify_slh_dsa_128s_message(
+    public_key: &B256,
+    signature: &[u8],
+    hash_slh_dsa_message: &[u8],
+) -> bool {
     let (Ok(public_key), Ok(signature)) = (
         VerifyingKey::<Sha2_128s>::try_from(public_key.as_slice()),
         Signature::<Sha2_128s>::try_from(signature),
@@ -109,7 +121,7 @@ pub fn verify_slh_dsa_128s(public_key: &B256, signature: &[u8], payload: &SlhDsa
         return false;
     };
     public_key
-        .slh_verify_internal(&[&payload.hash_slh_dsa_message()], &signature)
+        .slh_verify_internal(&[hash_slh_dsa_message], &signature)
         .is_ok()
 }
 
