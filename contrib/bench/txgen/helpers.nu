@@ -63,6 +63,16 @@ const TXGEN_HELPER_ZONE_TO_ZONE_TRANSFER_TOPIC = "0x45310f61ef78f3fcb9ab97ea2730
 const TXGEN_HELPER_WITHDRAWAL_PROCESSED_TOPIC = "0x65042ea6dad60c26f055e80ec401b3437c854ed586a0704d305bb4e9ea4518cf"
 # Presets whose zone settlement and Earn deposits come from one sender with ordered nonces.
 const TXGEN_HELPER_SINGLE_SENDER_PRESETS = ["zone-earn-serial"]
+# Every run metadata key the harness can set, including those a run leaves out; TXGEN_RUN_METADATA
+# may set none of them.
+const TXGEN_HELPER_HARNESS_METADATA_KEYS = [
+    job chain_id target_tps run_duration_secs accounts total_connections bloat_mib tip20_token_count
+    bloat_token_count tip20_weight place_order_weight swap_weight erc20_weight node_commit_sha git-sha
+    git-ref build_profile mode workload_mix_version workload_mix_weighting workload_mix_weights
+    zone_count zone_sizing_window_ms zone_to_zone_access zone_to_zone_share zone_to_zone_callback_gas
+    zone_to_zone_gas_limit recipient_accounts benchmark_id benchmark_run run_type platform preset
+    scenario requested_preset pr_number initial_db_size_bytes txgen_commit_sha runner_name
+]
 # Card settlement: a small pool of shard senders redeem vault shares and forward proceeds.
 const TXGEN_HELPER_CARD_SETTLEMENT_PRESETS = ["card-settlement"]
 const TXGEN_HELPER_CARD_SETTLEMENT_SENDERS = 18
@@ -532,6 +542,45 @@ def txgen-scenario-metadata-args [scenario: string, spec_path: string] {
     ["-m" $"preset=($spec_path | path basename | str replace --regex '\.yml$' '')"]
         | append (if $resolved != "" { ["-m" $"scenario=($resolved)"] } else { [] })
         | append (if $resolved != $scenario { ["-m" $"requested_preset=($scenario)"] } else { [] })
+}
+
+# Run metadata from the CI environment: the txgen commit the workflow installed and the bench
+# host the run used. Both are empty outside CI and are then left out.
+def txgen-ci-metadata-args [] {
+    [
+        [txgen_commit_sha ($env.BENCH_TXGEN_SHA? | default "")]
+        [runner_name ($env.RUNNER_NAME? | default "")]
+    ]
+        | where { |pair| ($pair | last) != "" }
+        | each { |pair| ["-m" $"($pair | first)=($pair | last)"] }
+        | flatten
+}
+
+# Extra run metadata from TXGEN_RUN_METADATA in bench-env: comma-separated key=value pairs, such as
+# a caller's labels for what the run measured. A key the harness sets itself is an error, and so is
+# a value over 1 KiB: the measured script carries it twice, within Linux's 128 KiB per argument.
+def txgen-run-metadata-args [value: string, reserved: list<string>] {
+    if ($value | str length) > 1024 {
+        error make { msg: "TXGEN_RUN_METADATA is over 1024 bytes" }
+    }
+    let pairs = ($value | str trim | split row "," | where { |pair| $pair != "" })
+    let entries = ($pairs | each { |pair|
+        let parsed = ($pair | parse --regex '^(?<key>[a-z][a-z0-9_]*)=(?<value>[A-Za-z0-9._:/+-]+)$')
+        if ($parsed | is-empty) {
+            error make { msg: $"TXGEN_RUN_METADATA entries are key=value with a lowercase key and no spaces: ($pair)" }
+        }
+        $parsed | first
+    })
+    let keys = ($entries | get -o key | default [])
+    for key in $keys {
+        if $key in $reserved {
+            error make { msg: $"TXGEN_RUN_METADATA cannot set ($key), which the bench harness sets" }
+        }
+    }
+    if ($keys | uniq | length) != ($keys | length) {
+        error make { msg: "TXGEN_RUN_METADATA sets a key more than once" }
+    }
+    $entries | each { |entry| ["-m" $"($entry.key)=($entry.value)"] } | flatten
 }
 
 def txgen-account-mnemonic [] {
@@ -1665,6 +1714,8 @@ def txgen-run-preset-pipeline [
 ] {
     # Size zones and label metadata with the same TXGEN_* values the render used.
     load-env (txgen-bench-env-txgen-vars $bench_env)
+    # Check caller labels before any RPC or funding, so a malformed one fails the run at once.
+    txgen-run-metadata-args ($env.TXGEN_RUN_METADATA? | default "") $TXGEN_HELPER_HARNESS_METADATA_KEYS | ignore
     let chain_id = (txgen-fetch-chain-id $generate_rpc_url)
     $env.TXGEN_ACCOUNTS = ($accounts | into string)
     mut spec_path = ($preset_path | path expand)
@@ -1824,6 +1875,10 @@ def txgen-run-preset-pipeline [
         | append (txgen-scenario-metadata-args $scenario $spec_path)
         | append (if $pr_number != "" { ["-m" $"pr_number=($pr_number)"] } else { [] })
         | append (if $initial_db_size_bytes > 0 { ["-m" $"initial_db_size_bytes=($initial_db_size_bytes)"] } else { [] })
+        | append (txgen-ci-metadata-args)
+    let metadata_keys = ($metadata_args | where { |arg| $arg != "-m" } | each { |pair| $pair | split row "=" | first }
+        | append $TXGEN_HELPER_HARNESS_METADATA_KEYS | uniq)
+    let metadata_args = ($metadata_args | append (txgen-run-metadata-args ($env.TXGEN_RUN_METADATA? | default "") $metadata_keys))
     let bench_cmd = $bench_base_cmd | append $report_args | append $metadata_args
 
     let bench_env_export = if $bench_env != "" { $"export ($bench_env) && " } else { "" }
