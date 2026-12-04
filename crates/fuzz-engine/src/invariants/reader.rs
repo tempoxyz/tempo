@@ -129,21 +129,12 @@ impl<'a, E: Engine> model::Reader for EvmReader<'a, E> {
     }
 
     fn sload(&mut self, address: Address, slot: U256) -> Option<U256> {
-        self.db.pre.restore_missed(false);
-        let word = self.db.view().get_storage(&address, &slot).ok()?;
-        (!self.db.pre.missed()).then_some(word)
+        sload_db(self.db, address, slot)
     }
 
     fn sload_before(&mut self, address: Address, slot: U256) -> Option<U256> {
         let (effects, _) = self.before.as_ref()?;
-        if let Some(word) = effects
-            .net
-            .get(&address)
-            .and_then(|account| account.original_slot(&slot))
-        {
-            return Some(word);
-        }
-        self.sload(address, slot)
+        sload_before(self.db, effects.net, address, slot)
     }
 
     fn account(&mut self, account: Address) -> Option<Change<AccountState>> {
@@ -199,6 +190,30 @@ fn observed<T>(
     }
 }
 
+/// The word at `address`'s `slot` in `db`, or `None` when the pre-state lacks it.
+fn sload_db(db: &Db, address: Address, slot: U256) -> Option<U256> {
+    db.pre.restore_missed(false);
+    let word = db.view().get_storage(&address, &slot).ok()?;
+    (!db.pre.missed()).then_some(word)
+}
+
+/// The word at `address`'s `slot` before a step that committed `net` into `db`, or `None` when
+/// the pre-state lacks it or the step wiped the existing account's storage.
+fn sload_before(db: &Db, net: &Net, address: Address, slot: U256) -> Option<U256> {
+    if let Some(account) = net.get(&address) {
+        if account.original().is_none() {
+            return Some(U256::ZERO);
+        }
+        if account.storage_cleared() {
+            return None;
+        }
+        if let Some(word) = account.original_slot(&slot) {
+            return Some(word);
+        }
+    }
+    sload_db(db, address, slot)
+}
+
 /// The account at `address` after the step, or before it with `net`; `None` if the pre-state lacks it.
 fn account_at(db: &Db, net: Option<&Net>, address: Address) -> Option<Option<AccountInfo>> {
     if let Some(change) = net.and_then(|net| net.get(&address)) {
@@ -220,4 +235,99 @@ fn account_state(info: Option<AccountInfo>, spec: TempoHardfork) -> Option<Accou
         commitment: account_config_commitment(&info, spec).ok()?,
         code_hash: info.code_hash,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use alloy_primitives::address;
+    use evm2::evm::Cache;
+    use reth_execution_types::{AccountUpdate, StateUpdate};
+    use reth_trie_common::bundle_state::StorageSlot;
+    use tempo_fuzz_types::{AccountInput, PreState, StateInput};
+
+    use super::*;
+    use crate::state;
+
+    #[test]
+    fn sload_before_handles_modified_wiped_and_created_accounts() {
+        let existing = address!("00000000000000000000000000000000000000aa");
+        let wiped = address!("00000000000000000000000000000000000000bb");
+        let created = address!("00000000000000000000000000000000000000cc");
+        let slot_a = U256::from(1);
+        let slot_b = U256::from(2);
+
+        let pre_state = PreState::Genesis(StateInput {
+            accounts: BTreeMap::from([
+                (
+                    existing,
+                    AccountInput {
+                        storage: BTreeMap::from([
+                            (slot_a, U256::from(10)),
+                            (slot_b, U256::from(20)),
+                        ]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    wiped,
+                    AccountInput {
+                        storage: BTreeMap::from([
+                            (slot_a, U256::from(30)),
+                            (slot_b, U256::from(40)),
+                        ]),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+        });
+        let db = state::seed(&pre_state, &Cache::default()).unwrap();
+        let update = StateUpdate {
+            accounts: vec![
+                AccountUpdate {
+                    address: existing,
+                    original: Some(AccountInfo::default()),
+                    current: Some(AccountInfo::default()),
+                    created: false,
+                    wiped: false,
+                    storage: vec![(
+                        slot_a,
+                        StorageSlot::new_changed(U256::from(10), U256::from(99)),
+                    )],
+                },
+                AccountUpdate {
+                    address: wiped,
+                    original: Some(AccountInfo::default()),
+                    current: Some(AccountInfo::default()),
+                    created: true,
+                    wiped: true,
+                    storage: vec![(slot_a, StorageSlot::new_changed(U256::ZERO, U256::from(77)))],
+                },
+                AccountUpdate {
+                    address: created,
+                    original: None,
+                    current: Some(AccountInfo::default()),
+                    created: true,
+                    wiped: true,
+                    storage: vec![(slot_a, StorageSlot::new_changed(U256::ZERO, U256::from(55)))],
+                },
+            ],
+        };
+        let net = Net::of([&update]);
+        db.commit(&net, |_| None);
+
+        assert_eq!(
+            sload_before(&db, &net, existing, slot_a),
+            Some(U256::from(10))
+        );
+        assert_eq!(
+            sload_before(&db, &net, existing, slot_b),
+            Some(U256::from(20))
+        );
+        assert_eq!(sload_before(&db, &net, wiped, slot_a), None);
+        assert_eq!(sload_before(&db, &net, wiped, slot_b), None);
+        assert_eq!(sload_before(&db, &net, created, slot_a), Some(U256::ZERO));
+        assert_eq!(sload_before(&db, &net, created, slot_b), Some(U256::ZERO));
+    }
 }

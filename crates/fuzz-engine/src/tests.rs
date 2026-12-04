@@ -258,7 +258,6 @@ fn exact_genesis(edits: StateInput, blocks: &[TempoBlock]) -> StateInput {
         &TempoConsensus::new(spec),
         &db,
         &blocks,
-        ChainSpecInput::default().chain_id,
         &mut outcome,
     );
     assert_eq!((outcome.error, rejection), (ErrorClass::None, None));
@@ -399,8 +398,7 @@ fn the_dev_genesis_holds_every_invariant_at_every_hardfork() {
         let context = BlockHeaderInput::Context(context(hardfork, 0));
         let header = chain::header(spec.as_ref(), &context).unwrap();
         let env = evm_config.evm_env(&header).unwrap();
-        let block_env =
-            BlockEnv::from_header(&header, env.spec, ChainSpecInput::default().chain_id);
+        let block_env = BlockEnv::from_header(&header, env.spec, env.version.chain_id);
         assert_eq!(env.spec, hardfork);
         let (mut failures, mut report) = (Vec::new(), Report::default());
         invariants::check(

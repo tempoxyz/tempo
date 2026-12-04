@@ -161,7 +161,6 @@ fn execute<E: Engine>(
     pre_state: &PreState,
     blocks: &[TempoBlock],
 ) -> (TempoExecutionOutcome, Option<Rejection>) {
-    let chain_id = chain.chain_id;
     let (chain, blocks, db) = match prepare(engine, kind, chain, pre_state, blocks) {
         Ok(prepared) => prepared,
         Err(rejection) => return (stopped(rejection.class()), Some(rejection)),
@@ -176,7 +175,6 @@ fn execute<E: Engine>(
             &chain.consensus,
             &db,
             &blocks,
-            chain_id,
             &mut outcome,
         )
     };
@@ -192,7 +190,6 @@ fn execute<E: Engine>(
             &chain.evm_config,
             pre_state,
             &blocks[0],
-            chain_id,
             &db,
             &outcome,
             &failed_logs,
@@ -264,13 +261,11 @@ fn prepare<E: Engine>(
 /// it). A pre-state that breaks one is not a reachable state, so nothing executed on it is a
 /// finding: the outcome is `BrokenPreState`, with these failures at `Execution` scope. Only the
 /// accounts it lists can break one.
-#[expect(clippy::too_many_arguments)]
 fn broken_start<E: Engine>(
     engine: &E,
     evm_config: &E::EvmConfig,
     pre_state: &PreState,
     block: &PreparedBlock,
-    chain_id: u64,
     db: &Db,
     outcome: &TempoExecutionOutcome,
     failed_logs: &[Log],
@@ -296,7 +291,7 @@ fn broken_start<E: Engine>(
         .chain(tempo_invariants::model::logged_addresses(logged))
         .collect();
     let mut failures = Vec::new();
-    let block_env = BlockEnv::from_header(block.recovered.header(), env.spec, chain_id);
+    let block_env = BlockEnv::from_header(block.recovered.header(), env.spec, env.version.chain_id);
     invariants::check(
         engine,
         &start,
@@ -372,21 +367,12 @@ pub(crate) fn execute_blocks<E: Engine>(
     consensus: &E::Consensus,
     db: &Db,
     blocks: &[PreparedBlock],
-    chain_id: u64,
     outcome: &mut TempoExecutionOutcome,
 ) -> (Net, Vec<Log>, Option<Rejection>) {
     let mut applied = Net::default();
     let mut failed_logs = Vec::new();
     for (index, block) in blocks.iter().enumerate() {
-        let mut executed = execute_block(
-            engine,
-            evm_config,
-            consensus,
-            db,
-            block,
-            chain_id,
-            index as u64,
-        );
+        let mut executed = execute_block(engine, evm_config, consensus, db, block, index as u64);
         // A read the pre-state could not answer makes the result meaningless,
         // even when the error was swallowed on its way up.
         if db.pre.missed() {
@@ -471,7 +457,6 @@ fn execute_block<E: Engine>(
     consensus: &E::Consensus,
     db: &Db,
     block: &PreparedBlock,
-    chain_id: u64,
     block_index: u64,
 ) -> Result<(Vec<StateUpdate>, BlockOutputs), BlockFailure> {
     fn rejected(err: impl Debug + Display) -> BlockFailure {
@@ -492,7 +477,7 @@ fn execute_block<E: Engine>(
     let block_env = BlockEnv::from_header(
         block.recovered.header(),
         executor.evm().config_spec_id(),
-        chain_id,
+        executor.evm().version().chain_id,
     );
     let hooked = Updates::default();
     let installed = executor.set_state_hook({
