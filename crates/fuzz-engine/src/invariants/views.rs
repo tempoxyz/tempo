@@ -13,6 +13,7 @@ use evm2::{
 };
 use invariants_core::{Call, Outcome, Simulate, Views};
 use reth_evm::Database;
+use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_evm::{TempoEvm, TempoEvmEnv, TempoEvmTypes};
 
 use crate::{
@@ -62,6 +63,24 @@ impl<'a, E: Engine> EvmViews<'a, E> {
     /// Whether the chain runs `address` as a precompile.
     pub(super) fn is_precompile(&self, address: &Address) -> bool {
         self.evm.precompiles().contains(address)
+    }
+
+    /// The word at `address`'s `slot`, read through the EVM's database (including any L1 overlay),
+    /// or `None` when the pre-state lacks it.
+    pub(super) fn sload(
+        &mut self,
+        address: Address,
+        slot: U256,
+        spec: TempoHardfork,
+    ) -> Option<U256> {
+        self.clear_overlay();
+        self.pre_state.restore_missed(false);
+        let word = self
+            .engine
+            .sload(self.evm.overlay_db_mut(), spec, address, slot);
+        let missed = self.pre_state.missed();
+        self.reads.borrow_mut().clear();
+        word.filter(|_| !missed)
     }
 
     /// How `call` ended. `Ok(None)` when nothing answers: its target has no code, or the call read

@@ -48,6 +48,7 @@ const MAX_METADATA_BYTES: usize = 4 << 20;
 /// Checks each token's storage invariants and, when a step ran, its traced calls, roles, rewards
 /// and factory deployments.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
+    let spec = reader.spec();
     let tokens: Vec<Address> = match scope.diff {
         Some(diff) => diff.contracts().filter(|&c| is_tip20_prefix(c)).collect(),
         None => scope
@@ -62,7 +63,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         let supply = reader
             .read(&handler.total_supply)
             .zip(reader.read(&handler.supply_cap));
-        let opted_in_supply = (!scope.spec.is_t8())
+        let opted_in_supply = (!spec.is_t8())
             .then(|| reader.read(&handler.opted_in_supply))
             .flatten();
         let quote = scope
@@ -70,10 +71,9 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             .is_none_or(|diff| handler.quote_token.changed(diff).is_some())
             .then(|| read_quote_chain(reader, token))
             .flatten();
-        let logo = (scope.spec.is_t5()
-            && scope.diff.is_none_or(|diff| handler.logo_uri.changed(diff)))
-        .then(|| read_logo_uri(reader, &handler))
-        .flatten();
+        let logo = (spec.is_t5() && scope.diff.is_none_or(|diff| handler.logo_uri.changed(diff)))
+            .then(|| read_logo_uri(reader, &handler))
+            .flatten();
         if supply.is_some() || quote.is_some() || logo.is_some() {
             reader.run(
                 CHECKS,
@@ -109,7 +109,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             if traced {
                 calls::check(reader, token, diff, scope, &frames);
             }
-            rewards::check(reader, token, diff, scope, &frames);
+            rewards::check(reader, token, diff, &frames);
         }
         factory::check(reader, diff);
     }
@@ -519,6 +519,7 @@ pub(crate) mod tests {
 
     use alloy_primitives::address;
     use invariants_core::{Effects, Outcome, SlotChange};
+    use tempo_contracts::zones::ZONE_OUTBOX_ADDRESS;
     use tempo_precompiles::{storage::slot_keys, tip20::TIP20Token};
     use test_case::test_case;
 
@@ -545,12 +546,19 @@ pub(crate) mod tests {
         pub(crate) storage: BTreeMap<(Address, U256), U256>,
         pub(crate) report: Report,
         pub(crate) spec: TempoHardfork,
+        pub(crate) is_zone: bool,
     }
 
     impl Reader for MemReader {
         type Views = NoViews;
         fn after(&mut self) -> &mut NoViews {
             unreachable!()
+        }
+        fn spec(&self) -> TempoHardfork {
+            self.spec
+        }
+        fn is_precompile(&self, address: &Address) -> bool {
+            self.is_zone && *address == ZONE_OUTBOX_ADDRESS
         }
         fn check<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
         where

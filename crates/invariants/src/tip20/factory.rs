@@ -498,6 +498,7 @@ mod tests {
             storage,
             report: Report::default(),
             spec: TempoHardfork::T15,
+            is_zone: false,
         };
         check(&mut reader, &diff);
         assert_eq!(reader.report.counts[FACTORY_CREATE].armed, 1);

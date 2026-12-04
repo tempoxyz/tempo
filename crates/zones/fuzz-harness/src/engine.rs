@@ -7,8 +7,8 @@ use alloy_consensus::{Header, SignableTransaction as _, TxLegacy, transaction::R
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_sol_types::SolCall;
-use evm2::evm::{Cache, SystemTx};
-use reth_evm::{BlockExecutionError, BlockValidationError};
+use evm2::evm::{Cache, Db, DynDatabase, SystemTx};
+use reth_evm::{BlockExecutionError, BlockValidationError, Database};
 use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork};
 use tempo_contracts::{
     precompiles::{IAccountKeychain, INonce, IStorageCredits, ITIP20},
@@ -19,17 +19,17 @@ use tempo_fuzz_engine::{Area, Chain, Engine, Rejection, chain_spec_on, genesis_c
 use tempo_fuzz_types::{ChainSpecInput, ErrorClass, HarnessInputKind};
 use tempo_precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, STORAGE_CREDITS_ADDRESS,
-    TIP403_REGISTRY_ADDRESS,
-    tip20::{self, is_tip20_prefix},
+    tip20::is_tip20_prefix,
 };
 use tempo_primitives::{
-    TempoEvmKind, TempoHeader, TempoTxEnvelope,
+    TempoHeader, TempoTxEnvelope,
     transaction::envelope::{TEMPO_SYSTEM_TX_SENDER, TEMPO_SYSTEM_TX_SIGNATURE},
 };
 use zone_chainspec::ZoneChainSpec;
-use zone_evm::ZoneEvmConfig;
+use zone_evm::{L1OverlayDB, ZoneDbError, ZoneEvmConfig};
 use zone_precompiles::{
     L1StateError, L1StorageReader, ecies::AUTHENTICATED_WITHDRAWAL_ENCRYPTED_SIZE,
+    tempo_state::TEMPO_BLOCK_NUMBER_SLOT,
 };
 use zone_primitives::constants::{
     TEMPO_STATE_ADDRESS, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, decode_zone_chain_id,
@@ -76,7 +76,6 @@ impl Engine for Zone {
         .1;
     const INPUTS: &'static [HarnessInputKind] =
         &[HarnessInputKind::State, HarnessInputKind::Blockchain];
-    const KIND: TempoEvmKind = TempoEvmKind::Zone;
 
     fn chain(&self, input: &ChainSpecInput) -> Result<Chain<Self>, Rejection> {
         let (_, zone_id) = decode_zone_chain_id(input.chain_id)
@@ -138,17 +137,33 @@ impl Engine for Zone {
         }
     }
 
-    /// Mirrors L1 TIP-403 registry storage and T15+ TIP-20 pause flags, matching
-    /// `L1OverlayDB::get_storage`.
-    fn mirrored_sload(&self, address: Address, slot: U256, spec: TempoHardfork) -> Option<U256> {
-        let mirrored = address == TIP403_REGISTRY_ADDRESS
-            || (spec.is_t15() && is_tip20_prefix(address) && slot == tip20::slots::PAUSED);
-        mirrored.then(|| {
-            self.l1
-                .read_l1_storage(address, B256::from(slot), 0)
-                .unwrap_or_default()
-                .into()
-        })
+    /// Reads storage through `L1OverlayDB`, anchoring it lazily on `MissingAnchor` so L1-mirrored
+    /// slots resolve outside a zone transaction without duplicating mirroring rules.
+    fn sload(
+        &self,
+        db: impl Database,
+        spec: TempoHardfork,
+        address: Address,
+        slot: U256,
+    ) -> Option<U256> {
+        let mut overlay = L1OverlayDB::new(Db::new(db), self.l1.clone(), Address::ZERO, spec);
+        match overlay.get_storage(&address, &slot) {
+            Ok(word) => Some(word),
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<ZoneDbError>(),
+                    Some(ZoneDbError::MissingAnchor)
+                ) =>
+            {
+                let anchor = overlay
+                    .inner_mut()
+                    .get_storage(&TEMPO_STATE_ADDRESS, &TEMPO_BLOCK_NUMBER_SLOT)
+                    .ok()?;
+                overlay.l1_state().begin_transaction(anchor);
+                overlay.get_storage(&address, &slot).ok()
+            }
+            Err(_) => None,
+        }
     }
 
     /// `advanceTempo` to the direct child of the Tempo block the zone last imported, at the zone

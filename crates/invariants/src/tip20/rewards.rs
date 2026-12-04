@@ -20,7 +20,7 @@ use tempo_precompiles::{
 use super::{around, frame_logs, has_event, selector, transfer, verdict};
 use crate::{
     Check, Checked, TempoHardfork,
-    model::{Reader, Scope},
+    model::Reader,
     storage::{Change, Changed, Diff},
 };
 
@@ -31,15 +31,10 @@ pub const CLAIM_REWARDS: &str = "TEMPO-TIP20-CLAIM-REWARDS";
 
 /// Checks opted-in supply tracking, reward distribution, T7+ disablement and reward claims for
 /// `token` in `diff`.
-pub(crate) fn check<R: Reader>(
-    reader: &mut R,
-    token: Address,
-    diff: &Diff,
-    scope: &Scope<'_>,
-    frames: &[&Frame],
-) {
+pub(crate) fn check<R: Reader>(reader: &mut R, token: Address, diff: &Diff, frames: &[&Frame]) {
+    let spec = reader.spec();
     let handler = TIP20Token::from_address_unchecked(token);
-    let opted_in_step = (!scope.spec.is_t8())
+    let opted_in_step = (!spec.is_t8())
         .then(|| build_opted_in_step(reader, &handler, diff))
         .flatten();
 
@@ -62,15 +57,14 @@ pub(crate) fn check<R: Reader>(
             .changed(diff)
             .is_none();
 
-    let reward_call = (!scope.spec.is_t7())
+    let reward_call = (!spec.is_t7())
         .then(|| build_reward_call(reader, &handler, diff, frames, alone))
         .flatten();
-    let disabled = scope
-        .spec
+    let disabled = spec
         .is_t7()
         .then(|| build_reward_disabled(&handler, diff, frames))
         .flatten();
-    let claims = build_claims(reader, &handler, diff, scope.spec, frames, alone);
+    let claims = build_claims(reader, &handler, diff, spec, frames, alone);
 
     if opted_in_step.is_none() && reward_call.is_none() && disabled.is_none() && claims.is_empty() {
         return;

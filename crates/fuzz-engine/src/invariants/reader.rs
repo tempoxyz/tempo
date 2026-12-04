@@ -25,7 +25,6 @@ use crate::{
 /// Reads models from the state after a step and, with its `effects`, from the state before it, and
 /// checks them into a report at the step's hardfork. Views run as `E` calls them.
 pub(super) struct EvmReader<'a, E> {
-    engine: &'a E,
     db: &'a Db,
     /// Views of the state after the step.
     after: EvmViews<'a, E>,
@@ -48,7 +47,6 @@ impl<'a, E: Engine> EvmReader<'a, E> {
         report: &'a mut Report,
     ) -> Self {
         Self {
-            engine,
             db,
             after: EvmViews::new(
                 engine,
@@ -88,6 +86,14 @@ impl<'a, E: Engine> model::Reader for EvmReader<'a, E> {
 
     fn after(&mut self) -> &mut EvmViews<'a, E> {
         &mut self.after
+    }
+
+    fn spec(&self) -> TempoHardfork {
+        self.spec
+    }
+
+    fn is_precompile(&self, address: &Address) -> bool {
+        self.after.is_precompile(address)
     }
 
     fn check<M>(&mut self, at: M::At<'_>, contract: Address, view: &'static str)
@@ -135,12 +141,7 @@ impl<'a, E: Engine> model::Reader for EvmReader<'a, E> {
     }
 
     fn sload(&mut self, address: Address, slot: U256) -> Option<U256> {
-        if let Some(word) = self.engine.mirrored_sload(address, slot, self.spec) {
-            return Some(word);
-        }
-        self.db.pre.restore_missed(false);
-        let word = self.db.view().get_storage(&address, &slot).ok()?;
-        (!self.db.pre.missed()).then_some(word)
+        self.after.sload(address, slot, self.spec)
     }
 
     fn leaf(&mut self, account: Address) -> Option<LeafChange> {

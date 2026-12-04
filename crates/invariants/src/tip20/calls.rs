@@ -24,9 +24,7 @@ use tempo_precompiles::{
     storage::ContractStorage,
     tip20::{EIP712_DOMAIN_TYPEHASH, PERMIT_TYPEHASH, TIP20Token, U128_MAX, VERSION_HASH},
 };
-use tempo_primitives::{
-    TempoAddressExt, TempoEvmKind, is_tip20_prefix, transaction::PrimitiveSignature,
-};
+use tempo_primitives::{TempoAddressExt, is_tip20_prefix, transaction::PrimitiveSignature};
 
 use super::{
     CallCheck, MAX_METADATA_BYTES, PolicyRole, ReadString, around, frame_logs, has_event,
@@ -55,16 +53,17 @@ pub(crate) fn check<R: Reader>(
     scope: &Scope<'_>,
     frames: &[&Frame],
 ) {
+    let spec = reader.spec();
     let handler = TIP20Token::from_address_unchecked(token);
-    let allowances = build_allowances(reader, &handler, diff, scope, frames);
-    let permits = if scope.spec.is_t2() {
+    let allowances = build_allowances(reader, &handler, diff, frames);
+    let permits = if spec.is_t2() {
         build_permits(reader, &handler, diff, scope, frames)
     } else {
         Vec::new()
     };
-    let pause = build_pause(reader, &handler, diff, scope.spec, frames);
-    let policies = build_policies(reader, token, diff, scope, frames);
-    let burns = build_protected_burns(token, scope.spec, frames);
+    let pause = build_pause(reader, &handler, diff, spec, frames);
+    let policies = build_policies(reader, token, diff, frames);
+    let burns = build_protected_burns(token, spec, frames);
     let calls = build_calls(reader, token, diff, frames);
 
     if allowances.is_empty()
@@ -232,18 +231,14 @@ fn has_approval(
     })
 }
 
-fn is_in_process_spender(spender: Address, spec: TempoHardfork, kind: TempoEvmKind) -> bool {
-    (!spec.is_t5() && spender == STABLECOIN_DEX_ADDRESS)
-        || (kind == TempoEvmKind::Zone && spender == ZONE_OUTBOX_ADDRESS)
-}
-
 fn build_allowances<R: Reader>(
     reader: &mut R,
     handler: &TIP20Token,
     diff: &Diff,
-    scope: &Scope<'_>,
     frames: &[&Frame],
 ) -> Vec<AllowanceReplay> {
+    let spec = reader.spec();
+    let is_zone = reader.is_precompile(&ZONE_OUTBOX_ADDRESS);
     let token = handler.address();
     let mut ops_by_pair: BTreeMap<(Address, Address), Vec<AllowanceOp>> = BTreeMap::new();
     for (owner, spenders) in handler.allowances.changed(diff) {
@@ -321,7 +316,7 @@ fn build_allowances<R: Reader>(
         .into_iter()
         .filter_map(|((owner, spender), ops)| {
             let change = around(reader, diff, &handler.allowances[owner][spender])?;
-            let result = replay_allowance(diff, scope, spender, change, &ops);
+            let result = replay_allowance(diff, spec, is_zone, spender, change, &ops);
             Some(AllowanceReplay {
                 owner,
                 spender,
@@ -333,7 +328,8 @@ fn build_allowances<R: Reader>(
 
 fn replay_allowance(
     diff: &Diff,
-    scope: &Scope<'_>,
+    spec: TempoHardfork,
+    is_zone: bool,
     spender: Address,
     change: Change<U256>,
     ops: &[AllowanceOp],
@@ -380,7 +376,8 @@ fn replay_allowance(
     if cur != change.after {
         // Pre-T5 StablecoinDEX and zone ZoneOutbox spend allowances via direct in-process
         // TIP-20 calls with no EVM frame targeting the token.
-        let in_process = is_in_process_spender(spender, scope.spec, scope.kind)
+        let in_process = ((!spec.is_t5() && spender == STABLECOIN_DEX_ADDRESS)
+            || (is_zone && spender == ZONE_OUTBOX_ADDRESS))
             && diff.calls_to(spender).any(|frame| frame.committed);
         if !in_process || cur == U256::MAX || change.after > cur {
             return Err(format!(
@@ -665,10 +662,10 @@ fn build_policies<R: Reader>(
     reader: &mut R,
     token: Address,
     diff: &Diff,
-    scope: &Scope<'_>,
     frames: &[&Frame],
 ) -> Vec<CallCheck> {
-    let spec = scope.spec;
+    let spec = reader.spec();
+    let is_zone = reader.is_precompile(&ZONE_OUTBOX_ADDRESS);
     let mut out = Vec::new();
     let Some(policy_id) = token_policy_id(reader, token, spec) else {
         return out;
@@ -747,7 +744,7 @@ fn build_policies<R: Reader>(
                     continue;
                 };
                 // Zones credit L1-escrowed tokens under recipient authorization from T13.
-                let role = if scope.kind == TempoEvmKind::Zone && spec.is_t13() {
+                let role = if is_zone && spec.is_t13() {
                     PolicyRole::Recipient
                 } else {
                     PolicyRole::MintRecipient
@@ -878,26 +875,6 @@ fn build_protected_burns(
         .collect()
 }
 
-fn has_transfer(logs: &[Log], token: Address, from: Address, to: Address, amount: U256) -> bool {
-    logs.iter()
-        .filter(|log| log.address == token)
-        .filter_map(|log| transfer(&log.data))
-        .any(|t| t.from == from && t.to == to && t.amount == amount)
-}
-
-fn has_memo(
-    logs: &[Log],
-    token: Address,
-    from: Address,
-    to: Address,
-    amount: U256,
-    memo: B256,
-) -> bool {
-    has_event::<TransferWithMemo>(logs, token, |e| {
-        e.from == from && e.to == to && e.amount == amount && e.memo == memo
-    })
-}
-
 fn build_calls<R: Reader>(
     reader: &mut R,
     token: Address,
@@ -938,12 +915,19 @@ fn check_call<R: Reader>(
         } else {
             to
         };
-        if !has_transfer(logs, token, from, actual_to, amount) {
+        let has_xfer = logs
+            .iter()
+            .filter(|log| log.address == token)
+            .filter_map(|log| transfer(&log.data))
+            .any(|t| t.from == from && t.to == actual_to && t.amount == amount);
+        if !has_xfer {
             return Err(format!("missing Transfer({from}, {actual_to}, {amount})"));
         }
         if let Some(memo) = memo
             && !guard
-            && !has_memo(logs, token, from, to, amount, memo)
+            && !has_event::<TransferWithMemo>(logs, token, |e| {
+                e.from == from && e.to == to && e.amount == amount && e.memo == memo
+            })
         {
             return Err("missing TransferWithMemo event".to_string());
         }
@@ -1200,7 +1184,7 @@ mod tests {
 
     fn run_calls(
         spec: TempoHardfork,
-        kind: TempoEvmKind,
+        is_zone: bool,
         timestamp: u64,
         storage: BTreeMap<(Address, U256), U256>,
         effects: Effects<Ran>,
@@ -1212,6 +1196,7 @@ mod tests {
             storage,
             report: Report::default(),
             spec,
+            is_zone,
         };
         let scope = Scope {
             tokens: &[TOKEN],
@@ -1219,8 +1204,6 @@ mod tests {
             beneficiary: Address::ZERO,
             timestamp: U256::from(timestamp),
             chain_id: 42431,
-            spec,
-            kind,
             changed: &[],
             diff: Some(&diff),
             selected: &|_| true,
@@ -1229,16 +1212,16 @@ mod tests {
         reader.report
     }
 
-    #[test_case(TempoHardfork::T4, TempoEvmKind::L1, BOB, U256::from(5), U256::ZERO, true => 1 ; "overspend")]
-    #[test_case(TempoHardfork::T4, TempoEvmKind::L1, BOB, U256::MAX, U256::MAX - U256::from(10), true => 1 ; "infinite mutated on transferFrom")]
-    #[test_case(TempoHardfork::T4, TempoEvmKind::L1, STABLECOIN_DEX_ADDRESS, U256::from(100), U256::from(60), false => 0 ; "pre-T5 DEX finite spend")]
-    #[test_case(TempoHardfork::T5, TempoEvmKind::L1, STABLECOIN_DEX_ADDRESS, U256::from(100), U256::from(60), false => 1 ; "T5 DEX no longer spends allowance")]
-    #[test_case(TempoHardfork::T15, TempoEvmKind::Zone, ZONE_OUTBOX_ADDRESS, U256::from(100), U256::from(60), false => 0 ; "zone outbox finite spend")]
-    #[test_case(TempoHardfork::T4, TempoEvmKind::L1, STABLECOIN_DEX_ADDRESS, U256::MAX, U256::MAX - U256::ONE, false => 1 ; "infinite mutated in-process")]
-    #[test_case(TempoHardfork::T4, TempoEvmKind::L1, STABLECOIN_DEX_ADDRESS, U256::from(100), U256::from(120), false => 1 ; "increased without approve")]
+    #[test_case(TempoHardfork::T4, false, BOB, U256::from(5), U256::ZERO, true => 1 ; "overspend")]
+    #[test_case(TempoHardfork::T4, false, BOB, U256::MAX, U256::MAX - U256::from(10), true => 1 ; "infinite mutated on transferFrom")]
+    #[test_case(TempoHardfork::T4, false, STABLECOIN_DEX_ADDRESS, U256::from(100), U256::from(60), false => 0 ; "pre-T5 DEX finite spend")]
+    #[test_case(TempoHardfork::T5, false, STABLECOIN_DEX_ADDRESS, U256::from(100), U256::from(60), false => 1 ; "T5 DEX no longer spends allowance")]
+    #[test_case(TempoHardfork::T15, true, ZONE_OUTBOX_ADDRESS, U256::from(100), U256::from(60), false => 0 ; "zone outbox finite spend")]
+    #[test_case(TempoHardfork::T4, false, STABLECOIN_DEX_ADDRESS, U256::MAX, U256::MAX - U256::ONE, false => 1 ; "infinite mutated in-process")]
+    #[test_case(TempoHardfork::T4, false, STABLECOIN_DEX_ADDRESS, U256::from(100), U256::from(120), false => 1 ; "increased without approve")]
     fn allowance_checks(
         spec: TempoHardfork,
-        kind: TempoEvmKind,
+        is_zone: bool,
         spender: Address,
         before: U256,
         after: U256,
@@ -1269,7 +1252,15 @@ mod tests {
                 Outcome::Return(Bytes::new()),
             )
         };
-        run_calls(spec, kind, 0, BTreeMap::new(), effects, &keys.into_inner()).counts[ALLOWANCE]
+        run_calls(
+            spec,
+            is_zone,
+            0,
+            BTreeMap::new(),
+            effects,
+            &keys.into_inner(),
+        )
+        .counts[ALLOWANCE]
             .fired
     }
 
@@ -1303,7 +1294,7 @@ mod tests {
         let effects = effects.call(BOB, TOKEN, &permit, Outcome::Return(Bytes::new()));
         run_calls(
             TempoHardfork::T4,
-            TempoEvmKind::L1,
+            false,
             timestamp,
             storage,
             effects,
@@ -1338,7 +1329,7 @@ mod tests {
             );
         let report = run_calls(
             TempoHardfork::T4,
-            TempoEvmKind::L1,
+            false,
             0,
             storage,
             effects,
@@ -1349,9 +1340,9 @@ mod tests {
         assert_eq!(report.counts[CALL].fired, 2);
     }
 
-    #[test_case(TempoEvmKind::L1 => 1 ; "L1 requires MintRecipient")]
-    #[test_case(TempoEvmKind::Zone => 0 ; "Zone uses Recipient from T13")]
-    fn mint_policy_uses_exact_role_per_evm_kind(kind: TempoEvmKind) -> u64 {
+    #[test_case(false => 1 ; "L1 requires MintRecipient")]
+    #[test_case(true => 0 ; "Zone uses Recipient from T13")]
+    fn mint_policy_uses_exact_role_per_evm_kind(is_zone: bool) -> u64 {
         let mut provider = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T13);
         let policy_id = StorageCtx::enter(&mut provider, || {
             let mut registry = TIP403Registry::new();
@@ -1400,7 +1391,7 @@ mod tests {
         );
         let report = run_calls(
             TempoHardfork::T13,
-            kind,
+            is_zone,
             0,
             storage,
             effects,
@@ -1444,7 +1435,7 @@ mod tests {
         });
         let report = run_calls(
             TempoHardfork::T4,
-            TempoEvmKind::L1,
+            false,
             0,
             storage,
             effects,
@@ -1488,7 +1479,7 @@ mod tests {
         effects.calls.as_mut().unwrap()[0].logs = 0..1;
         let report = run_calls(
             TempoHardfork::T15,
-            TempoEvmKind::L1,
+            false,
             0,
             storage,
             effects,

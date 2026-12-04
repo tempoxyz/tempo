@@ -530,6 +530,14 @@ mod tests {
             &mut self.1
         }
 
+        fn spec(&self) -> TempoHardfork {
+            TempoHardfork::latest()
+        }
+
+        fn is_precompile(&self, _: &Address) -> bool {
+            false
+        }
+
         fn check<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
         where
             M: Observe + Checked<TempoHardfork> + StepChecked<Ran, TempoHardfork>,
@@ -613,8 +621,6 @@ mod tests {
             beneficiary: Address::ZERO,
             timestamp: U256::ZERO,
             chain_id: 0,
-            spec: TempoHardfork::default(),
-            kind: tempo_primitives::TempoEvmKind::L1,
             diff: diff.as_ref(),
             selected: &|_| true,
         };

@@ -253,8 +253,6 @@ pub(crate) fn check<E: Engine>(
         beneficiary: env.block.beneficiary,
         timestamp: env.block.timestamp,
         chain_id: env.version.chain_id,
-        spec: env.spec,
-        kind: E::KIND,
         diff: diff.as_ref(),
         selected: &selected,
     };
