@@ -1392,4 +1392,32 @@ fn signature_verifier_checks_arm_and_hold_on_traced_calls() {
     for check in signature_verifier::CHECKS {
         assert!(counts(&outcome, check.id).1 > 0, "{} never armed", check.id);
     }
+
+    // Strict ABI dispatch from T11 (including T12) rejects interior calldata gaps with an empty
+    // revert before signature parsing, which must not report false SIZE or REVERT failures.
+    let gapped = Bytes::from(
+        [
+            ISignatureVerifier::recoverCall::SELECTOR.as_slice(),
+            &[0xaa; 32],
+            &U256::from(0x60).to_be_bytes::<32>(),
+            &[0u8; 32],
+            &[0u8; 32],
+        ]
+        .concat(),
+    );
+    for spec in [TempoHardfork::T11, TempoHardfork::T12] {
+        let tx = call(0, SIGNATURE_VERIFIER_ADDRESS, gapped.clone(), 1_000_000);
+        let outcome = run(
+            genesis(),
+            vec![block(BlockHeaderInput::Context(context(spec, 0)), vec![tx])],
+        );
+        assert_eq!(outcome.receipts[0].outcome, TxOutcome::Revert, "{spec:?}");
+        assert_eq!(outcome.invariant_failures, [], "{spec:?}");
+        assert_eq!(counts(&outcome, signature_verifier::SIZE).1, 0, "{spec:?}");
+        assert_eq!(
+            counts(&outcome, signature_verifier::REVERT).1,
+            0,
+            "{spec:?}"
+        );
+    }
 }

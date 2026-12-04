@@ -597,6 +597,7 @@ mod tests {
                 },
                 &keys.borrow(),
                 |_| true,
+                crate::TempoHardfork::latest(),
             )
         });
         let mut reader = Probes(

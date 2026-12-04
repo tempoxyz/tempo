@@ -56,6 +56,8 @@ pub struct Diff {
     entries: BTreeSet<Entry>,
     /// Call target addresses in `effects` for which `runs` held (the precompiles this chain runs).
     precompiles: BTreeSet<Address>,
+    /// The hardfork at which the step ran.
+    spec: TempoHardfork,
     /// What the step did.
     effects: Arc<Effects<Ran>>,
 }
@@ -67,6 +69,7 @@ impl Diff {
         effects: impl Into<Arc<Effects<Ran>>>,
         keys: &SlotKeys,
         runs: impl Fn(&Address) -> bool,
+        spec: TempoHardfork,
     ) -> Self {
         let effects = effects.into();
         let mut entries = BTreeSet::new();
@@ -95,8 +98,14 @@ impl Diff {
             writes,
             entries,
             precompiles,
+            spec,
             effects,
         }
+    }
+
+    /// The hardfork at which the step ran.
+    pub const fn spec(&self) -> TempoHardfork {
+        self.spec
     }
 
     /// The contracts with a changed slot, in order.
@@ -486,6 +495,7 @@ mod tests {
             ]),
             &keys,
             |_| true,
+            TempoHardfork::latest(),
         );
         assert_eq!(
             diff.contracts().collect::<Vec<_>>(),

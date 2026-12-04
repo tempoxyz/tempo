@@ -7,7 +7,10 @@ use tempo_contracts::precompiles::{
     ISignatureVerifier::{recoverCall, verifyCall},
     SignatureVerifierError,
 };
-use tempo_precompiles::{SIGNATURE_VERIFIER_ADDRESS, signature_verifier::MAX_CALLDATA_LEN};
+use tempo_precompiles::{
+    SIGNATURE_VERIFIER_ADDRESS, dispatch::abi_decoder_config_for_spec,
+    signature_verifier::MAX_CALLDATA_LEN,
+};
 use tempo_primitives::{
     MAX_WEBAUTHN_SIGNATURE_LENGTH, P256_SIGNATURE_LENGTH, SECP256K1_SIGNATURE_LENGTH,
     transaction::tt_signature::{
@@ -38,8 +41,8 @@ pub const CHECKS: &[Check<Diff>] = &[
         covers: ["SV1"],
         since: TempoHardfork::T3,
         over: |diff: &Diff| sv_frames(diff),
-        judge: |_, frame| {
-            let Call::Decoded { signer, hash, signature } = parse_call(frame)? else {
+        judge: |diff, frame| {
+            let Call::Decoded { signer, hash, signature } = parse_call(frame, diff.spec())? else {
                 return None;
             };
             let expected = PrimitiveSignature::from_bytes(&signature)
@@ -48,14 +51,22 @@ pub const CHECKS: &[Check<Diff>] = &[
                 .ok()?;
             match signer {
                 None => ensure!(
-                    frame.outcome.returns::<recoverCall>() == Some(expected),
+                    matches!(
+                        &frame.outcome,
+                        Outcome::Return(raw)
+                            if raw.as_ref() == recoverCall::abi_encode_returns(&expected).as_slice()
+                    ),
                     "recover expected {expected}, got {}",
                     frame.outcome
                 ),
                 Some(signer) => {
                     let want = expected == signer;
                     ensure!(
-                        frame.outcome.returns::<verifyCall>() == Some(want),
+                        matches!(
+                            &frame.outcome,
+                            Outcome::Return(raw)
+                                if raw.as_ref() == verifyCall::abi_encode_returns(&want).as_slice()
+                        ),
                         "verify({signer}) expected {want} (recovered {expected}), got {}",
                         frame.outcome
                     )
@@ -70,8 +81,8 @@ pub const CHECKS: &[Check<Diff>] = &[
         covers: ["SV2"],
         since: TempoHardfork::T3,
         over: |diff: &Diff| sv_frames(diff),
-        judge: |_, frame| {
-            let Call::Decoded { signature, .. } = parse_call(frame)? else {
+        judge: |diff, frame| {
+            let Call::Decoded { signature, .. } = parse_call(frame, diff.spec())? else {
                 return None;
             };
             if !has_high_s(&signature) {
@@ -91,8 +102,8 @@ pub const CHECKS: &[Check<Diff>] = &[
         covers: ["SV3"],
         since: TempoHardfork::T3,
         over: |diff: &Diff| sv_frames(diff),
-        judge: |_, frame| {
-            let bad_size = match parse_call(frame)? {
+        judge: |diff, frame| {
+            let bad_size = match parse_call(frame, diff.spec())? {
                 Call::Oversized => true,
                 Call::Decoded { signature, .. } => has_invalid_size(&signature),
                 Call::MalformedAbi => false,
@@ -110,7 +121,7 @@ pub const CHECKS: &[Check<Diff>] = &[
         covers: ["SV4"],
         since: TempoHardfork::T3,
         over: |diff: &Diff| sv_frames(diff),
-        judge: |_, frame| match parse_call(frame)? {
+        judge: |diff, frame| match parse_call(frame, diff.spec())? {
             Call::Oversized => ensure_error(&frame.outcome, SignatureVerifierError::invalid_format()),
             Call::MalformedAbi => matches!(frame.outcome, Outcome::Return(_)).then(|| {
                 Verdict::Broken(format!("malformed ABI call returned: {}", frame.outcome))
@@ -141,8 +152,8 @@ pub const CHECKS: &[Check<Diff>] = &[
         covers: ["SV6"],
         since: TempoHardfork::T3,
         over: |diff: &Diff| sv_frames(diff),
-        judge: |_, frame| {
-            let Call::Decoded { signature, .. } = parse_call(frame)? else {
+        judge: |diff, frame| {
+            let Call::Decoded { signature, .. } = parse_call(frame, diff.spec())? else {
                 return None;
             };
             if !has_unknown_type(&signature) {
@@ -158,8 +169,8 @@ pub const CHECKS: &[Check<Diff>] = &[
         covers: ["SV7"],
         since: TempoHardfork::T3,
         over: |diff: &Diff| sv_frames(diff),
-        judge: |_, frame| {
-            let Call::Decoded { signature, .. } = parse_call(frame)? else {
+        judge: |diff, frame| {
+            let Call::Decoded { signature, .. } = parse_call(frame, diff.spec())? else {
                 return None;
             };
             if !has_keychain_prefix(&signature) {
@@ -192,40 +203,28 @@ fn sv_frames(diff: &Diff) -> impl Iterator<Item = &Frame> {
         })
 }
 
-/// Classifies `frame`'s input, skipping halted calls and expected non-canonical ABI reverts.
-fn parse_call(frame: &Frame) -> Option<Call> {
+/// Classifies `frame`'s input using the hardfork's ABI decoder configuration, skipping halted
+/// calls.
+fn parse_call(frame: &Frame, spec: TempoHardfork) -> Option<Call> {
     if matches!(frame.outcome, Outcome::Halt) {
         return None;
     }
     if frame.input.len() > MAX_CALLDATA_LEN {
         return Some(Call::Oversized);
     }
-    let selector = *frame.input.first_chunk::<4>()?;
-    let (decoded, canonical_abi) = match selector {
-        recoverCall::SELECTOR => {
-            let canonical = recoverCall::abi_decode_validate(&frame.input).ok();
-            let is_canonical = canonical.is_some();
-            let call = canonical.or_else(|| frame.decode::<recoverCall>());
-            (call.map(|c| (None, c.hash, c.signature)), is_canonical)
-        }
-        verifyCall::SELECTOR => {
-            let canonical = verifyCall::abi_decode_validate(&frame.input).ok();
-            let is_canonical = canonical.is_some();
-            let call = canonical.or_else(|| frame.decode::<verifyCall>());
-            (
-                call.map(|c| (Some(c.signer), c.hash, c.signature)),
-                is_canonical,
-            )
-        }
+    let config = abi_decoder_config_for_spec(spec);
+    let decoded = match *frame.input.first_chunk::<4>()? {
+        recoverCall::SELECTOR => recoverCall::abi_decode_with_config(&frame.input, config)
+            .ok()
+            .map(|c| (None, c.hash, c.signature)),
+        verifyCall::SELECTOR => verifyCall::abi_decode_with_config(&frame.input, config)
+            .ok()
+            .map(|c| (Some(c.signer), c.hash, c.signature)),
         _ => return None,
     };
     let Some((signer, hash, signature)) = decoded else {
         return Some(Call::MalformedAbi);
     };
-    // Strict ABI validation from T11 rejects non-canonical calldata with an empty revert.
-    if !canonical_abi && matches!(&frame.outcome, Outcome::Revert(data) if data.is_empty()) {
-        return None;
-    }
     Some(Call::Decoded {
         signer,
         hash,
@@ -320,7 +319,7 @@ mod tests {
         (sig, signer)
     }
 
-    fn diff_with_runs(input: Bytes, outcome: Outcome, active: bool) -> Diff {
+    fn diff_with_spec(input: Bytes, outcome: Outcome, active: bool, spec: TempoHardfork) -> Diff {
         let frame = Frame {
             parent: None,
             kind: CallKind::StaticCall,
@@ -341,18 +340,27 @@ mod tests {
             },
             &SlotKeys::default(),
             move |_| active,
+            spec,
         )
     }
 
     fn diff_with(input: Bytes, outcome: Outcome) -> Diff {
-        diff_with_runs(input, outcome, true)
+        diff_with_spec(input, outcome, true, TempoHardfork::T3)
+    }
+
+    fn judge_at(id: &str, input: Bytes, outcome: Outcome, spec: TempoHardfork) -> (u64, u64) {
+        let mut report = Report::default();
+        report.run(
+            CHECKS,
+            &diff_with_spec(input, outcome, true, spec),
+            Some(&spec),
+        );
+        let counts = report.counts[id];
+        (counts.armed, counts.fired)
     }
 
     fn judge(id: &str, input: Bytes, outcome: Outcome) -> (u64, u64) {
-        let mut report = Report::default();
-        report.run(CHECKS, &diff_with(input, outcome), Some(&TempoHardfork::T3));
-        let counts = report.counts[id];
-        (counts.armed, counts.fired)
+        judge_at(id, input, outcome, TempoHardfork::T3)
     }
 
     fn invalid_format() -> Outcome {
@@ -381,6 +389,16 @@ mod tests {
         .abi_encode();
         assert_eq!(judge(VERIFY, cd.clone().into(), ok_recover.clone()), (1, 0));
         assert_eq!(judge(VERIFY, cd.clone().into(), wrong_recover), (1, 1));
+        let mut dirty_recover = recoverCall::abi_encode_returns(&signer);
+        dirty_recover[0] = 1;
+        assert_eq!(
+            judge(
+                VERIFY,
+                cd.clone().into(),
+                Outcome::Return(dirty_recover.into()),
+            ),
+            (1, 1)
+        );
         assert_eq!(judge(VERIFY, cd.into(), Outcome::Halt), (0, 0));
 
         // Raw v = 0 is accepted just like v = 27.
@@ -408,7 +426,20 @@ mod tests {
         let ret_true = Outcome::Return(verifyCall::abi_encode_returns(&true).into());
         let ret_false = Outcome::Return(verifyCall::abi_encode_returns(&false).into());
         assert_eq!(judge(VERIFY, v_ok.clone().into(), ret_true.clone()), (1, 0));
-        assert_eq!(judge(VERIFY, v_ok.into(), ret_false.clone()), (1, 1));
+        assert_eq!(
+            judge(VERIFY, v_ok.clone().into(), ret_false.clone()),
+            (1, 1)
+        );
+        let mut non_canonical_bool = [0u8; 32];
+        non_canonical_bool[31] = 2;
+        assert_eq!(
+            judge(
+                VERIFY,
+                v_ok.into(),
+                Outcome::Return(non_canonical_bool.into()),
+            ),
+            (1, 1)
+        );
         assert_eq!(judge(VERIFY, v_other.clone().into(), ret_false), (1, 0));
         assert_eq!(judge(VERIFY, v_other.into(), ret_true), (1, 1));
     }
@@ -480,13 +511,67 @@ mod tests {
         let mut inactive_report = Report::default();
         inactive_report.run(
             CHECKS,
-            &diff_with_runs(oversized.into(), Outcome::Return(Bytes::new()), false),
+            &diff_with_spec(
+                oversized.into(),
+                Outcome::Return(Bytes::new()),
+                false,
+                TempoHardfork::T13,
+            ),
             Some(&TempoHardfork::T13),
         );
         assert!(inactive_report.violations.is_empty());
         for check in CHECKS {
             assert_eq!(inactive_report.counts[check.id].armed, 0, "{}", check.id);
         }
+    }
+
+    #[test]
+    fn strict_abi_gap_reverts_match_dispatch_across_hardforks() {
+        let gapped = Bytes::from(
+            [
+                recoverCall::SELECTOR.as_slice(),
+                &[0xaa; 32],
+                &U256::from(0x60).to_be_bytes::<32>(),
+                &[0u8; 32],
+                &[0u8; 32],
+            ]
+            .concat(),
+        );
+
+        // From T11 (including T12, which allows trailing bytes but still rejects interior gaps),
+        // strict ABI dispatch rejects the gap with an empty revert before signature parsing.
+        for spec in [TempoHardfork::T11, TempoHardfork::T12] {
+            assert_eq!(
+                judge_at(SIZE, gapped.clone(), Outcome::Revert(Bytes::new()), spec),
+                (0, 0),
+                "{spec:?}"
+            );
+            assert_eq!(
+                judge_at(REVERT, gapped.clone(), Outcome::Revert(Bytes::new()), spec),
+                (0, 0),
+                "{spec:?}"
+            );
+            assert_eq!(
+                judge_at(REVERT, gapped.clone(), Outcome::Return(Bytes::new()), spec),
+                (1, 1),
+                "{spec:?}"
+            );
+        }
+
+        // Before T11, lenient ABI decoding accepts the gap as an empty signature.
+        assert_eq!(
+            judge_at(SIZE, gapped.clone(), invalid_format(), TempoHardfork::T3),
+            (1, 0)
+        );
+        assert_eq!(
+            judge_at(
+                SIZE,
+                gapped,
+                Outcome::Revert(Bytes::new()),
+                TempoHardfork::T3
+            ),
+            (1, 1)
+        );
     }
 
     #[test_case(
