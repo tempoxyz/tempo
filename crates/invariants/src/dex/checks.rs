@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_primitives::{Address, B256, U512};
+use alloy_primitives::{Address, U512};
 use invariants_core::{check, ensure};
 use tempo_precompiles::stablecoin_dex::Order;
 
@@ -30,13 +30,6 @@ pub const FLIP_TICK: &str = "TEMPO-DEX-FLIP-TICK";
 pub const FLIP_TICK_STRICT: &str = "TEMPO-DEX-FLIP-TICK-STRICT";
 pub const CALL: &str = "TEMPO-DEX-CALL";
 pub const SWAP_PLACES: &str = "TEMPO-DEX-SWAP-PLACES";
-
-/// An order's book: its key from its record, else its base token from its `OrderPlaced`.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum FilledBook {
-    Key(B256),
-    Base(Address),
-}
 
 pub const CHECKS: &[Check<Books>] = &[check! {
     id: DEX_CUSTODY,
@@ -87,9 +80,8 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         covers: ["TEMPO-DEX8"],
         judge: |f: &Flows| {
             let direct_transfers = f.direct_transfers?;
-            // An order placed and fully filled within the step has no record, so its book is its
-            // base token from its `OrderPlaced`, and a fill of one with neither counts as a book of
-            // its own.
+            // A book is its base token, from the order's book or, for an order placed and fully
+            // filled within the step, its `OrderPlaced`; a fill with neither counts as its own book.
             let calls = f.calls.as_ref()?;
             let placed: BTreeMap<u128, Address> = calls
                 .iter()
@@ -105,17 +97,16 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
                 for event in &call.events {
                     if let IStablecoinDEXEvents::OrderFilled(e) = event {
                         fills += 1;
-                        let order = f.orders.get(&e.orderId);
-                        match order.and_then(|o| o.before.as_ref().or(o.after.as_ref())) {
-                            Some(order) => {
-                                books.insert(FilledBook::Key(order.book_key));
-                            }
-                            None => match placed.get(&e.orderId) {
-                                Some(&base) => {
-                                    books.insert(FilledBook::Base(base));
-                                }
-                                None => hops += 1,
-                            },
+                        let recorded = f
+                            .orders
+                            .get(&e.orderId)
+                            .and_then(|o| o.before.as_ref().or(o.after.as_ref()))
+                            .and_then(|o| f.books.get(&o.book_key))
+                            .map(|b| b.base)
+                            .filter(|base| !base.is_zero());
+                        match recorded.or_else(|| placed.get(&e.orderId).copied()) {
+                            Some(base) => _ = books.insert(base),
+                            None => hops += 1,
                         }
                     }
                 }
@@ -367,11 +358,11 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: SWAP_PLACES,
-        doc: "From T5, a swap never emits `OrderPlaced`: a flip order it fills flips in place under its ID.",
+        doc: "From T5, a swap never emits `OrderPlaced`, nor moves the next order ID when it is the step's only DEX call: a flip order it fills flips in place under its ID.",
         tip: "TIP-1056",
         since: TempoHardfork::T5,
         over: |flows: &Flows| flows.calls.iter().flatten(),
-        judge: |_, call| {
+        judge: |f, call| {
             if !matches!(call.called, Called::SwapIn(..) | Called::SwapOut(..)) {
                 return None;
             }
@@ -380,7 +371,11 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
                 .iter()
                 .filter(|event| matches!(event, IStablecoinDEXEvents::OrderPlaced(_)))
                 .count();
-            ensure!(placed == 0, "emitted {placed} `OrderPlaced`")
+            let next = f.next_order_id.as_ref().filter(|_| call.alone);
+            ensure!(
+                placed == 0 && next.is_none(),
+                "emitted {placed} `OrderPlaced`, next order ID {next:?}"
+            )
         },
     },
 ];
