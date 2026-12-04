@@ -4,12 +4,12 @@
 //! followed by pool transactions and a withdrawal batch finalization.
 
 use crate::{
-    TransferAllowlist, WithdrawalRevealEncryptor,
+    OpenBlock, TransferAllowlist, WithdrawalRevealEncryptor,
     abi::{self, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS},
     validate_transfer_calls,
 };
-use alloy_consensus::{SignableTransaction, TxLegacy};
-use alloy_eips::eip4895::Withdrawals;
+use alloy_consensus::{SignableTransaction, TxLegacy, transaction::TxHashRef as _};
+use alloy_eips::{eip2718::Encodable2718 as _, eip4895::Withdrawals};
 use alloy_primitives::{B256, Bytes, TxHash, U256};
 use alloy_sol_types::SolCall;
 use reth_basic_payload_builder::{
@@ -28,7 +28,7 @@ use reth_metrics::{Metrics, metrics::Histogram};
 use reth_node_api::{FullNodeTypes, NodeTypes};
 use reth_node_builder::{BuilderContext, components::PayloadBuilderBuilder};
 use reth_payload_builder::{EthBuiltPayload, PayloadBuilderError};
-use reth_payload_primitives::{BuiltPayloadExecutedBlock, PayloadAttributes};
+use reth_payload_primitives::{BuiltPayload as _, BuiltPayloadExecutedBlock, PayloadAttributes};
 use reth_primitives_traits::{AlloyBlockHeader as _, Recovered};
 use reth_storage_api::{StateProvider, StateProviderFactory};
 use reth_tasks::{TaskExecutor, cancel::CancelOnDrop};
@@ -36,7 +36,7 @@ use reth_transaction_pool::{
     BestTransactions, BestTransactionsAttributes, PoolTransaction as _, TransactionPool,
     ValidPoolTransaction, error::InvalidPoolTransactionError,
 };
-use std::{error::Error, sync::Arc, time::Instant};
+use std::{collections::HashSet, error::Error, sync::Arc, time::Instant};
 use tempo_evm::{TempoNextBlockEnvAttributes, TempoTxEnv};
 use tempo_payload_types::{EncodedBlock, TempoBuiltPayload};
 use tempo_primitives::{
@@ -105,6 +105,7 @@ pub struct ZonePayloadFactory {
     withdrawal_reveal_encryptor: Option<Arc<dyn WithdrawalRevealEncryptor>>,
     transfer_allowlist: Option<Arc<dyn TransferAllowlist>>,
     virtual_address_keys: Vec<(u8, VirtualAddressKey)>,
+    open_block: OpenBlock,
 }
 
 impl ZonePayloadFactory {
@@ -115,7 +116,15 @@ impl ZonePayloadFactory {
             withdrawal_reveal_encryptor: None,
             transfer_allowlist: None,
             virtual_address_keys: Vec::new(),
+            open_block: OpenBlock::default(),
         }
+    }
+
+    /// Publish every rebuild of the open Zone block to `open_block`, which RPC serves as unsealed
+    /// receipts and the engine seals.
+    pub fn with_open_block(mut self, open_block: OpenBlock) -> Self {
+        self.open_block = open_block;
+        self
     }
 
     /// TIP-1094: address keys to initialize, each with its version. From T15, each block this
@@ -184,6 +193,7 @@ where
             transfer_allowlist: self.transfer_allowlist.clone(),
             metrics: ZonePayloadBuilderMetrics::default(),
             virtual_address_keys: self.virtual_address_keys.clone(),
+            open_block: self.open_block.clone(),
         })
     }
 }
@@ -209,6 +219,8 @@ pub struct ZonePayloadBuilder<Provider> {
     metrics: ZonePayloadBuilderMetrics,
     /// TIP-1094 address key version 1, initialized once when still unset.
     virtual_address_keys: Vec<(u8, VirtualAddressKey)>,
+    /// Receives every rebuild of the open Zone block that added transactions.
+    open_block: OpenBlock,
 }
 
 impl<Provider> PayloadBuilder for ZonePayloadBuilder<Provider>
@@ -226,6 +238,7 @@ where
             mut cached_reads,
             config,
             cancel,
+            best_payload,
             ..
         } = args;
         let PayloadConfig {
@@ -389,25 +402,47 @@ where
         }
 
         if let Some(pool_txs) = pool_txs {
+            // A rebuild of the open block first re-executes the previous rebuild's pool
+            // transactions in order, so every transaction already served as an unsealed receipt
+            // keeps its position and outcome. Execution is deterministic: the parent, the
+            // attributes and the preceding transactions are unchanged.
+            let pinned = best_payload
+                .as_ref()
+                .map(pinned_pool_transactions)
+                .unwrap_or_default();
+            let mut pinned_hashes = HashSet::with_capacity(pinned.len());
+            let mut pinned_bytes = 0usize;
+            for tx in pinned {
+                pinned_bytes += tx.encode_2718_len();
+                pinned_hashes.insert(*tx.tx_hash());
+                builder
+                    .execute_transaction(tx)
+                    .map_err(PayloadBuilderError::evm)?;
+            }
+
             // Execute pool transactions until either all of them fit or their packed RLP bytes reach
             // the size budget
             // The block executor owns gas-capacity accounting.
-            let pool_tx_size_budget = MAX_RLP_BLOCK_SIZE - BLOCK_SIZE_SAFETY_MARGIN;
+            // The previous rebuild packed the pinned transactions within this budget.
+            let pool_tx_size_budget =
+                (MAX_RLP_BLOCK_SIZE - BLOCK_SIZE_SAFETY_MARGIN).saturating_sub(pinned_bytes);
             // Zones resolve fee tokens without a fallback list.
             let mut best_txs = StateAwareBestTransactions::new(pool_txs, &[]);
             let mut unlisted = Vec::new();
+            let mut added = 0usize;
             let outcome = execute_pool_transactions(
                 |tx, best_txs| {
                     builder
                         .execute_transaction_with_result_closure(tx, |result| {
                             best_txs.on_new_result(result);
                         })
-                        .map(|_| ())
+                        .map(|_| added += 1)
                 },
                 &mut best_txs,
                 &cancel,
                 pool_tx_size_budget,
                 self.transfer_allowlist.as_deref(),
+                &pinned_hashes,
                 &mut unlisted,
             );
             // Stop prewarming txs that can no longer make this block.
@@ -428,6 +463,14 @@ where
             }
             if outcome? == PoolExecutionOutcome::Cancelled {
                 return Ok(BuildOutcome::Cancelled);
+            }
+            if best_payload.is_some() && added == 0 {
+                // Nothing arrived since the previous rebuild, which stays the best payload.
+                drop(builder);
+                return Ok(BuildOutcome::Aborted {
+                    fees: U256::ZERO,
+                    cached_reads,
+                });
             }
 
             finalize_withdrawal_batch_if_needed(
@@ -506,10 +549,17 @@ where
             execution_block_encoded,
         );
 
-        // Zone payloads are deterministic (one L1 block = one zone block), so freeze
-        // the payload to prevent reth from re-triggering try_build on the rebuild interval.
-        // Without this, the next rebuild attempt would find the deposit queue empty.
-        Ok(BuildOutcome::Freeze(payload))
+        // A checkpoint-only block takes no pool transactions, so rebuilding it cannot change it.
+        if tempo_import.is_checkpoint_only() {
+            return Ok(BuildOutcome::Freeze(payload));
+        }
+        // Keep the job rebuilding on its interval: each rebuild adds the transactions that
+        // arrived since, until the engine seals the block.
+        self.open_block.publish(final_imported.number(), &payload);
+        Ok(BuildOutcome::Better {
+            payload,
+            cached_reads,
+        })
     }
 
     fn on_missing_payload(
@@ -622,13 +672,14 @@ enum PoolExecutionOutcome {
 ///
 /// Transactions that `transfer_allowlist` rejects against its current list are skipped without
 /// executing them, and their hashes are pushed to `unlisted`. This catches list changes after
-/// pool admission.
+/// pool admission. Transactions in `pinned` already executed earlier in the block and are skipped.
 fn execute_pool_transactions<T, F>(
     mut execute_tx: F,
     best_txs: &mut T,
     cancel: &CancelOnDrop,
     pool_tx_size_budget: usize,
     transfer_allowlist: Option<&dyn TransferAllowlist>,
+    pinned: &HashSet<TxHash>,
     unlisted: &mut Vec<TxHash>,
 ) -> Result<PoolExecutionOutcome, PayloadBuilderError>
 where
@@ -642,6 +693,9 @@ where
     while let Some(pool_tx) = best_txs.next() {
         if cancel.is_cancelled() {
             return Ok(PoolExecutionOutcome::Cancelled);
+        }
+        if pinned.contains(pool_tx.hash()) {
+            continue;
         }
 
         if let Some(allowlist) = transfer_allowlist
@@ -710,6 +764,21 @@ where
     }
 
     Ok(PoolExecutionOutcome::Complete)
+}
+
+/// Pool transactions of a previous rebuild of this block, in block order.
+fn pinned_pool_transactions(payload: &TempoBuiltPayload) -> Vec<Recovered<TempoTxEnvelope>> {
+    payload
+        .executed_block()
+        .map(|executed| {
+            executed
+                .recovered_block
+                .transactions_with_sender()
+                .filter(|(_, tx)| !tx.is_system_tx())
+                .map(|(sender, tx)| Recovered::new_unchecked(tx.clone(), *sender))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn is_l1_storage_unavailable(error: &(dyn Error + 'static)) -> bool {
@@ -1035,6 +1104,8 @@ pub fn build_advance_tempo_headers_tx(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use alloy_consensus::{Header, SignableTransaction, TxLegacy};
     use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address};
     use alloy_sol_types::SolCall;
@@ -1313,6 +1384,7 @@ mod tests {
             &cancel,
             budget,
             None,
+            &HashSet::new(),
             &mut unlisted,
         )
         .expect("pool execution should not error");
@@ -1333,6 +1405,40 @@ mod tests {
         fn allows_all(&self, _addresses: &[Address]) -> bool {
             false
         }
+    }
+
+    /// Transactions an earlier rebuild already executed are skipped: not executed again and not
+    /// marked invalid, so the sender's later transactions still follow.
+    #[test]
+    fn pinned_pool_transactions_are_skipped() {
+        let queue = (0..3)
+            .map(|nonce| pool_tx_with_calldata(1, nonce))
+            .collect::<VecDeque<_>>();
+        let pinned = HashSet::from([*queue[0].hash()]);
+        let mut best_txs = MockBestTransactions {
+            queue,
+            oversized_marked: 0,
+        };
+        let mut executed = 0usize;
+        let mut unlisted = Vec::new();
+
+        let outcome = super::execute_pool_transactions(
+            |_tx, _best_txs| -> Result<(), reth_evm::BlockExecutionError> {
+                executed += 1;
+                Ok(())
+            },
+            &mut best_txs,
+            &CancelOnDrop::default(),
+            usize::MAX,
+            None,
+            &pinned,
+            &mut unlisted,
+        )
+        .expect("pool execution should not error");
+
+        assert_eq!(outcome, super::PoolExecutionOutcome::Complete);
+        assert_eq!(executed, 2);
+        assert!(unlisted.is_empty());
     }
 
     /// Transactions the current allowlist rejects are skipped without executing, marked invalid,
@@ -1386,6 +1492,7 @@ mod tests {
             &CancelOnDrop::default(),
             2 * per_tx,
             Some(&EmptyAllowlist),
+            &HashSet::new(),
             &mut unlisted,
         )
         .expect("pool execution should not error");

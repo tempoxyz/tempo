@@ -55,6 +55,7 @@ evm2.workspace = true
 eyre.workspace = true
 futures.workspace = true
 metrics.workspace = true
+parking_lot.workspace = true
 serde = { workspace = true, features = ["alloc", "derive"] }
 tokio.workspace = true
 tracing.workspace = true

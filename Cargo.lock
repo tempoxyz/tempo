@@ -17797,6 +17797,7 @@ dependencies = [
  "eyre",
  "futures",
  "metrics",
+ "parking_lot 0.12.5",
  "reth-basic-payload-builder",
  "reth-chainspec",
  "reth-errors",
