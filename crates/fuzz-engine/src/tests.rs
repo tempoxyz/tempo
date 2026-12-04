@@ -1470,3 +1470,112 @@ fn tip403_probes_tolerate_an_exact_pre_state() {
     assert!(counts(&outcome, "TEMPO-TIP403-BUILTINS").1 > 0);
     assert!(counts(&outcome, "TEMPO-TIP403-REWARD-CLAIM-PRE-T9").1 > 0);
 }
+
+#[test]
+fn tip403_compound_policies_are_gated_to_t2() {
+    use tempo_contracts::precompiles::ITIP403Registry::{
+        PolicyType, createPolicyCall, setPolicyAdminCall,
+    };
+    use tempo_precompiles::tip403_registry::slots as tip403_slots;
+
+    let make_t1_block = |tx: Bytes| {
+        let header = context(TempoHardfork::T1, 0);
+        let system_input: Bytes = [
+            &[0xc0u8][..],
+            &U256::from(header.block_number).to_be_bytes::<32>(),
+        ]
+        .concat()
+        .into();
+        let system_tx: Bytes = TempoTxEnvelope::Legacy(
+            TxLegacy {
+                chain_id: Some(CHAIN_ID),
+                nonce: 0,
+                gas_price: 0,
+                gas_limit: 0,
+                to: TxKind::Call(Address::ZERO),
+                value: U256::ZERO,
+                input: system_input,
+            }
+            .into_signed(Signature::new(U256::ZERO, U256::ZERO, false)),
+        )
+        .encoded_2718()
+        .into();
+        TempoBlock {
+            header: BlockHeaderInput::Context(header),
+            txs: vec![tx, system_tx],
+            senders: vec![SENDER, Address::ZERO],
+        }
+    };
+
+    // Valid T1 state: simple policy views and pre-T2 compound absence hold; T2 compound views stay inactive.
+    let create = call(
+        0,
+        TIP403_REGISTRY_ADDRESS,
+        createPolicyCall {
+            admin: SENDER,
+            policyType: PolicyType::WHITELIST,
+        }
+        .abi_encode()
+        .into(),
+        2_000_000,
+    );
+    let (outcome, rejection) = run_on(
+        &Tempo,
+        input(
+            PreState::Genesis(genesis_state()),
+            vec![make_t1_block(create)],
+        ),
+    );
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.receipts.len(), 2);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(outcome.invariant_failures, []);
+    assert!(counts(&outcome, "TEMPO-TIP403-POLICY-VIEWS").1 > 0);
+    assert!(counts(&outcome, "TEMPO-TIP403-NO-COMPOUND-PRE-T2").1 > 0);
+    assert!(
+        !outcome
+            .invariant_counts
+            .contains_key("TEMPO-TIP403-COMPOUND-VIEWS")
+    );
+
+    // Unreachable T1 pre-state with a stored COMPOUND record is rejected as BrokenPreState
+    // rather than surfacing downstream IMMUTABLE/CALL failures.
+    let mut bad_state = genesis_state();
+    let reg = bad_state
+        .accounts
+        .entry(TIP403_REGISTRY_ADDRESS)
+        .or_default();
+    let record_slot = U256::from(2u64).mapping_slot(tip403_slots::POLICY_RECORDS);
+    let packed =
+        (U256::from_be_slice(SENDER.as_slice()) << 8) | U256::from(PolicyType::COMPOUND as u8);
+    reg.storage
+        .insert(tip403_slots::POLICY_ID_COUNTER, U256::from(3u64));
+    reg.storage.insert(record_slot, packed);
+    let mutate_compound = call(
+        0,
+        TIP403_REGISTRY_ADDRESS,
+        setPolicyAdminCall {
+            policyId: 2,
+            admin: RECIPIENT,
+        }
+        .abi_encode()
+        .into(),
+        2_000_000,
+    );
+    let (outcome, rejection) = run_on(
+        &Tempo,
+        input(
+            PreState::Genesis(bad_state),
+            vec![make_t1_block(mutate_compound)],
+        ),
+    );
+    assert_eq!(outcome.error, ErrorClass::BrokenPreState, "{rejection:?}");
+    assert!(
+        outcome
+            .invariant_failures
+            .iter()
+            .any(|f| f.violation.id == "TEMPO-TIP403-NO-COMPOUND-PRE-T2"),
+        "{:?}",
+        outcome.invariant_failures
+    );
+}
