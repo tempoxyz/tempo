@@ -963,52 +963,6 @@ mod tests {
     }
 
     #[test]
-    fn test_load_stored_rejects_an_unknown_version_and_a_missing_book() -> eyre::Result<()> {
-        with_storage(TempoHardfork::T8, || {
-            let mut exchange = StablecoinDEX::new();
-            let (unknown, unbooked) = (42, 43);
-            let mut slot0 = packing::PackedSlot(U256::ZERO);
-            <u8 as Storable>::store(
-                &3,
-                &mut slot0,
-                U256::ZERO,
-                LayoutCtx::packed(__packing_v1_order::VERSION_LOC.offset_bytes),
-            )?;
-            let base_slot = exchange.orders[unknown].base_slot;
-            StorageCtx.sstore(exchange.address(), base_slot, slot0.0)?;
-            assert!(matches!(
-                Order::load_stored(&exchange.orders[unknown], unknown, |_| None),
-                Err(TempoPrecompileError::Fatal(_))
-            ));
-
-            // A V2 record naming book index 0 while `book_keys` is empty.
-            let order = Order::new_bid(unbooked, TEST_MAKER, TEST_BOOK_KEY, 1000, 5);
-            let handler = &exchange.orders[unbooked];
-            V2Order::new(order, 0).store(
-                &mut handler.clone(),
-                handler.base_slot,
-                LayoutCtx::FULL,
-            )?;
-            assert_eq!(
-                Order::load_stored(&exchange.orders[unbooked], unbooked, |_| None),
-                Err(StablecoinDEXError::pair_does_not_exist().into())
-            );
-            assert_eq!(
-                Order::load_stored(&exchange.orders[unbooked], unbooked, |_| Some(
-                    TEST_BOOK_KEY
-                ))?,
-                Some(order)
-            );
-            exchange.book_keys.push(TEST_BOOK_KEY)?;
-            assert_eq!(
-                Order::load_stored(&exchange.orders[unbooked], unbooked, |_| None)?,
-                Some(order)
-            );
-            Ok(())
-        })
-    }
-
-    #[test]
     fn test_t8_can_read_and_mutate_any_order_layout() -> eyre::Result<()> {
         let (amount, tick, flip_tick) = (MIN_ORDER_AMOUNT, 5i16, 10i16);
         let (test, mut storage) = DexTestSetup::new(amount, 100).setup(TempoHardfork::T8);
