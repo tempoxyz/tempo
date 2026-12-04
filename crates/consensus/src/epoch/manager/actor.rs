@@ -332,12 +332,12 @@ where
                     );
                     scheme
                 }
-                Err(tempo_pq::scheme::Error::FalconKeyNotRegistered(index)) => {
+                Err(tempo_pq::scheme::Error::MlDsaKeyNotRegistered(index)) => {
                     warn!(
                         %index,
                         pq_signers,
                         "we have a share for this epoch, but the boundary outcome holds no or a \
-                        different Falcon-512 key for us than our configured one; participating \
+                        different ML-DSA-65 key for us than our configured one; participating \
                         as a verifier. Register the key with ValidatorConfigV2.setPqPublicKey",
                     );
                     Scheme::verifier(crate::config::NAMESPACE, participants, public, pq_keys)

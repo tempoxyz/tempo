@@ -776,7 +776,7 @@ impl EpochManager for StubEpochManager {
         public: Sharing<MinSig>,
         share: Option<Share>,
         participants: ordered::Set<PublicKey>,
-        _pq_keys: tempo_pq::scheme::FalconKeys,
+        _pq_keys: tempo_pq::scheme::MlDsaKeys,
     ) -> eyre::Result<()> {
         self.events.lock().unwrap().push(EpochEvent::Enter {
             epoch,

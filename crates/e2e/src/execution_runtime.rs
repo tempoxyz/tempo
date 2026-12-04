@@ -1204,7 +1204,7 @@ pub fn address(index: u32) -> Address {
     secret_key_to_address(MnemonicBuilder::from_phrase_nth(TEST_MNEMONIC, index).credential())
 }
 
-/// Registers the Falcon-512 key of the validator with `private_key`, as an operator does after
+/// Registers the ML-DSA-65 key of the validator with `private_key`, as an operator does after
 /// adding or rotating it. Before T15 the call reverts and the validator has no key.
 async fn register_pq_public_key<P: alloy::providers::Provider>(
     validator_config: &IValidatorConfigV2::IValidatorConfigV2Instance<P>,

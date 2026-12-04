@@ -1,42 +1,46 @@
-//! Hybrid Ed25519 + Falcon-512 signatures implementing commonware's [Signer], [Verifier] and
+//! Hybrid Ed25519 + ML-DSA-65 signatures implementing commonware's [Signer], [Verifier] and
 //! [BatchVerifier].
 //!
-//! A hybrid private key, public key or signature is the Ed25519 one followed by the Falcon-512
-//! one (<https://github.com/commonwarexyz/monorepo/issues/5905>):
+//! A hybrid private key, public key or signature is the Ed25519 one followed by the ML-DSA-65
+//! one. Both halves are commonware's
+//! (<https://github.com/commonwarexyz/monorepo/issues/5905>); the ML-DSA-65 half runs on aws-lc:
 //!
 //! ```text
-//! private    | Ed25519 seed (32) | Falcon-512 seed (32)  |   64 B
-//! public     | Ed25519 key (32)  | Falcon-512 key (897)  |  929 B
-//! signature  | Ed25519 sig (64)  | Falcon-512 sig (666)  |  730 B
+//! private    | Ed25519 seed (32) | ML-DSA-65 seed (32)   |   64 B
+//! public     | Ed25519 key (32)  | ML-DSA-65 key (1952)  | 1984 B
+//! signature  | Ed25519 sig (64)  | ML-DSA-65 sig (3309)  | 3373 B
 //! ```
 //!
 //! # Rules
 //!
 //! - **Both halves sign the same message under a labeled namespace.** Signing `(ns, msg)` signs
 //!   `(LABEL || ns, msg)` with each half, where `LABEL` is the fixed-length
-//!   `TEMPO_HYBRID_ED25519_FALCON512_V1`. Because the label has a fixed length, `ns -> LABEL || ns`
+//!   `TEMPO_HYBRID_ED25519_MLDSA65_V1`. Because the label has a fixed length, `ns -> LABEL || ns`
 //!   is injective, so distinct namespaces stay distinct. A half stripped from a hybrid signature
 //!   therefore verifies only under a namespace that starts with the label, never as a standalone
-//!   Ed25519 or Falcon-512 signature over `(ns, msg)`. This matters because validators reuse their
+//!   Ed25519 or ML-DSA-65 signature over `(ns, msg)`. This matters because validators reuse their
 //!   existing Ed25519 identity keys.
 //! - **Both halves must verify.** No mode accepts a single half, so a forgery needs a break of
-//!   Ed25519 and of Falcon-512.
-//! - **Decoding checks both halves.** A key or signature decodes only if each half decodes as its
-//!   own scheme's fixed-size encoding.
+//!   Ed25519 and of ML-DSA-65.
+//! - **Decoding checks the Ed25519 half.** An Ed25519 key decodes only if it is a curve point. Any
+//!   bytes of the right length decode as an ML-DSA-65 key or signature (FIPS 204 has no invalid
+//!   key encoding); verification rejects a malformed ML-DSA-65 signature.
 //! - **Keys sort by their bytes.** The Ed25519 half comes first, so keys order by their Ed25519
 //!   half first and validators keep their order in a participant set.
 //! - **Signing is deterministic** in both halves.
 //!
 //! Batch verification checks the Ed25519 halves with one randomized batch equation and each
-//! Falcon-512 half on its own, as Falcon has no batch check.
+//! ML-DSA-65 half on its own, as ML-DSA has no batch check.
 //!
 //! [Signer]: commonware_cryptography::Signer
 //! [Verifier]: commonware_cryptography::Verifier
 
-use crate::falcon::{self, FnDsa512};
 use bytes::{BufMut, Bytes, BytesMut};
 use commonware_codec::{Buf, Error as CodecError, FixedSize, Read, ReadExt as _, Write};
-use commonware_cryptography::{BatchEntry, BatchVerifier, Signer as _, Verifier as _, ed25519};
+use commonware_cryptography::{
+    BatchEntry, BatchVerifier, Signer as _, Verifier as _, ed25519,
+    ml_dsa::{self, MlDsa65},
+};
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_parallel::Strategy;
@@ -53,30 +57,30 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// Prefixed to the namespace before either half signs or verifies.
-pub(crate) const LABEL: &[u8] = b"TEMPO_HYBRID_ED25519_FALCON512_V1";
+pub(crate) const LABEL: &[u8] = b"TEMPO_HYBRID_ED25519_MLDSA65_V1";
 
-const PRIVATE_KEY_LENGTH: usize = ed25519::PrivateKey::SIZE + falcon::PrivateKey::<FnDsa512>::SIZE;
-const PUBLIC_KEY_LENGTH: usize = ed25519::PublicKey::SIZE + falcon::PublicKey::<FnDsa512>::SIZE;
-const SIGNATURE_LENGTH: usize = ed25519::Signature::SIZE + falcon::Signature::<FnDsa512>::SIZE;
+const PRIVATE_KEY_LENGTH: usize = ed25519::PrivateKey::SIZE + ml_dsa::PrivateKey::<MlDsa65>::SIZE;
+const PUBLIC_KEY_LENGTH: usize = ed25519::PublicKey::SIZE + ml_dsa::PublicKey::<MlDsa65>::SIZE;
+const SIGNATURE_LENGTH: usize = ed25519::Signature::SIZE + ml_dsa::Signature::<MlDsa65>::SIZE;
 
-/// Hybrid private key: an Ed25519 private key and a Falcon-512 private key.
+/// Hybrid private key: an Ed25519 private key and an ML-DSA-65 private key.
 ///
-/// Encoded as the Ed25519 seed followed by the Falcon-512 seed. The [PublicKey] is derived once
+/// Encoded as the Ed25519 seed followed by the ML-DSA-65 seed. The [PublicKey] is derived once
 /// when the key is created or decoded.
 #[derive(Clone)]
 pub struct PrivateKey {
     ed25519: ed25519::PrivateKey,
-    falcon: falcon::PrivateKey<FnDsa512>,
+    ml_dsa: ml_dsa::PrivateKey<MlDsa65>,
     public_key: PublicKey,
 }
 
 impl PrivateKey {
-    /// Combines an Ed25519 private key and a Falcon-512 private key into a hybrid key.
-    pub fn from_parts(ed25519: ed25519::PrivateKey, falcon: falcon::PrivateKey<FnDsa512>) -> Self {
-        let public_key = PublicKey::from_parts(ed25519.public_key(), falcon.public_key());
+    /// Combines an Ed25519 private key and an ML-DSA-65 private key into a hybrid key.
+    pub fn from_parts(ed25519: ed25519::PrivateKey, ml_dsa: ml_dsa::PrivateKey<MlDsa65>) -> Self {
+        let public_key = PublicKey::from_parts(ed25519.public_key(), ml_dsa.public_key());
         Self {
             ed25519,
-            falcon,
+            ml_dsa,
             public_key,
         }
     }
@@ -86,9 +90,9 @@ impl PrivateKey {
         &self.ed25519
     }
 
-    /// Returns the Falcon-512 half.
-    pub const fn falcon(&self) -> &falcon::PrivateKey<FnDsa512> {
-        &self.falcon
+    /// Returns the ML-DSA-65 half.
+    pub const fn ml_dsa(&self) -> &ml_dsa::PrivateKey<MlDsa65> {
+        &self.ml_dsa
     }
 
     /// Returns the encoding in a buffer that is zeroized on drop.
@@ -109,7 +113,7 @@ impl commonware_cryptography::Signer for PrivateKey {
         let namespace = labeled(namespace);
         Signature::from_parts(
             self.ed25519.sign(&namespace, msg),
-            self.falcon.sign(&namespace, msg),
+            self.ml_dsa.sign(&namespace, msg),
         )
     }
 
@@ -119,18 +123,18 @@ impl commonware_cryptography::Signer for PrivateKey {
 }
 
 impl Random for PrivateKey {
-    /// Draws the Ed25519 half first, then the Falcon-512 half.
+    /// Draws the Ed25519 half first, then the ML-DSA-65 half.
     fn random(mut rng: impl CryptoRng) -> Self {
         let ed25519 = ed25519::PrivateKey::random(&mut rng);
-        let falcon = falcon::PrivateKey::random(&mut rng);
-        Self::from_parts(ed25519, falcon)
+        let ml_dsa = ml_dsa::PrivateKey::random(&mut rng);
+        Self::from_parts(ed25519, ml_dsa)
     }
 }
 
 impl Write for PrivateKey {
     fn write(&self, buf: &mut impl BufMut) {
         self.ed25519.write(buf);
-        self.falcon.write(buf);
+        self.ml_dsa.write(buf);
     }
 }
 
@@ -139,8 +143,8 @@ impl Read for PrivateKey {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let ed25519 = ed25519::PrivateKey::read(buf)?;
-        let falcon = falcon::PrivateKey::read(buf)?;
-        Ok(Self::from_parts(ed25519, falcon))
+        let ml_dsa = ml_dsa::PrivateKey::read(buf)?;
+        Ok(Self::from_parts(ed25519, ml_dsa))
     }
 }
 
@@ -164,7 +168,7 @@ impl Debug for PrivateKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PrivateKey")
             .field("ed25519", &self.ed25519)
-            .field("falcon", &self.falcon)
+            .field("ml_dsa", &self.ml_dsa)
             .finish_non_exhaustive()
     }
 }
@@ -175,9 +179,9 @@ impl Display for PrivateKey {
     }
 }
 
-/// Hybrid public key: an Ed25519 public key followed by a Falcon-512 public key.
+/// Hybrid public key: an Ed25519 public key followed by an ML-DSA-65 public key.
 ///
-/// Equality, ordering and hashing use the 929-byte encoding, so keys order by their Ed25519 half
+/// Equality, ordering and hashing use the 1984-byte encoding, so keys order by their Ed25519 half
 /// first. Clones share the encoding and both decoded halves.
 #[derive(Clone)]
 pub struct PublicKey {
@@ -185,24 +189,24 @@ pub struct PublicKey {
 }
 
 struct PublicKeyInner {
-    /// The Ed25519 encoding followed by the Falcon-512 encoding of the two halves below.
+    /// The Ed25519 encoding followed by the ML-DSA-65 encoding of the two halves below.
     raw: [u8; PUBLIC_KEY_LENGTH],
     ed25519: ed25519::PublicKey,
-    falcon: falcon::PublicKey<FnDsa512>,
+    ml_dsa: ml_dsa::PublicKey<MlDsa65>,
 }
 
 impl PublicKey {
-    /// Combines an Ed25519 public key and a Falcon-512 public key into a hybrid key.
-    pub fn from_parts(ed25519: ed25519::PublicKey, falcon: falcon::PublicKey<FnDsa512>) -> Self {
+    /// Combines an Ed25519 public key and an ML-DSA-65 public key into a hybrid key.
+    pub fn from_parts(ed25519: ed25519::PublicKey, ml_dsa: ml_dsa::PublicKey<MlDsa65>) -> Self {
         let mut raw = [0u8; PUBLIC_KEY_LENGTH];
-        let (ed25519_raw, falcon_raw) = raw.split_at_mut(ed25519::PublicKey::SIZE);
+        let (ed25519_raw, ml_dsa_raw) = raw.split_at_mut(ed25519::PublicKey::SIZE);
         ed25519_raw.copy_from_slice(&ed25519);
-        falcon_raw.copy_from_slice(&falcon);
+        ml_dsa_raw.copy_from_slice(&ml_dsa);
         Self {
             inner: Arc::new(PublicKeyInner {
                 raw,
                 ed25519,
-                falcon,
+                ml_dsa,
             }),
         }
     }
@@ -212,9 +216,9 @@ impl PublicKey {
         &self.inner.ed25519
     }
 
-    /// Returns the Falcon-512 half.
-    pub fn falcon(&self) -> &falcon::PublicKey<FnDsa512> {
-        &self.inner.falcon
+    /// Returns the ML-DSA-65 half.
+    pub fn ml_dsa(&self) -> &ml_dsa::PublicKey<MlDsa65> {
+        &self.inner.ml_dsa
     }
 }
 
@@ -233,12 +237,12 @@ impl commonware_cryptography::Verifier for PublicKey {
     fn verify(&self, namespace: &[u8], msg: &[u8], sig: &Self::Signature) -> bool {
         let namespace = labeled(namespace);
         self.inner.ed25519.verify(&namespace, msg, &sig.ed25519)
-            && self.inner.falcon.verify(&namespace, msg, &sig.falcon)
+            && self.inner.ml_dsa.verify(&namespace, msg, &sig.ml_dsa)
     }
 }
 
 impl BatchVerifier for PublicKey {
-    /// Verifies the Ed25519 halves with one randomized batch check and each Falcon-512 half on
+    /// Verifies the Ed25519 halves with one randomized batch check and each ML-DSA-65 half on
     /// its own. Returns `false` if `items` is empty or any half of any signature fails.
     fn verify_batch<'a, R, T, F>(
         rng: &mut R,
@@ -285,10 +289,10 @@ impl BatchVerifier for PublicKey {
             |valid, (i, item)| {
                 valid && {
                     let entry = project(i, item);
-                    entry.public_key.inner.falcon.verify(
+                    entry.public_key.inner.ml_dsa.verify(
                         &namespaces[i],
                         entry.message,
-                        &entry.signature.falcon,
+                        &entry.signature.ml_dsa,
                     )
                 }
             },
@@ -308,8 +312,8 @@ impl Read for PublicKey {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let ed25519 = ed25519::PublicKey::read(buf)?;
-        let falcon = falcon::PublicKey::read(buf)?;
-        Ok(Self::from_parts(ed25519, falcon))
+        let ml_dsa = ml_dsa::PublicKey::read(buf)?;
+        Ok(Self::from_parts(ed25519, ml_dsa))
     }
 }
 
@@ -372,31 +376,31 @@ impl Display for PublicKey {
     }
 }
 
-/// Hybrid signature: an Ed25519 signature followed by a Falcon-512 signature.
+/// Hybrid signature: an Ed25519 signature followed by an ML-DSA-65 signature.
 ///
-/// Equality, ordering and hashing use the 730-byte encoding. Decoding copies the signature out of
-/// its buffer, as the Falcon-512 half does, so a retained signature does not pin a network buffer.
+/// Equality, ordering and hashing use the 3373-byte encoding. Decoding copies the signature out of
+/// its buffer, as the ML-DSA-65 half does, so a retained signature does not pin a network buffer.
 #[derive(Clone)]
 pub struct Signature {
-    /// The Ed25519 encoding followed by the Falcon-512 encoding of the two halves below.
+    /// The Ed25519 encoding followed by the ML-DSA-65 encoding of the two halves below.
     raw: Bytes,
     ed25519: ed25519::Signature,
-    falcon: falcon::Signature<FnDsa512>,
+    ml_dsa: ml_dsa::Signature<MlDsa65>,
 }
 
 impl Signature {
-    /// Combines an Ed25519 signature and a Falcon-512 signature into a hybrid signature.
+    /// Combines an Ed25519 signature and an ML-DSA-65 signature into a hybrid signature.
     ///
     /// The result verifies only if each half signed under the hybrid label, as [PrivateKey]
     /// does.
-    pub fn from_parts(ed25519: ed25519::Signature, falcon: falcon::Signature<FnDsa512>) -> Self {
+    pub fn from_parts(ed25519: ed25519::Signature, ml_dsa: ml_dsa::Signature<MlDsa65>) -> Self {
         let mut raw = BytesMut::with_capacity(SIGNATURE_LENGTH);
         raw.put_slice(&ed25519);
-        raw.put_slice(&falcon);
+        raw.put_slice(&ml_dsa);
         Self {
             raw: raw.freeze(),
             ed25519,
-            falcon,
+            ml_dsa,
         }
     }
 
@@ -405,9 +409,9 @@ impl Signature {
         &self.ed25519
     }
 
-    /// Returns the Falcon-512 half.
-    pub const fn falcon(&self) -> &falcon::Signature<FnDsa512> {
-        &self.falcon
+    /// Returns the ML-DSA-65 half.
+    pub const fn ml_dsa(&self) -> &ml_dsa::Signature<MlDsa65> {
+        &self.ml_dsa
     }
 }
 
@@ -424,8 +428,8 @@ impl Read for Signature {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let ed25519 = ed25519::Signature::read(buf)?;
-        let falcon = falcon::Signature::read(buf)?;
-        Ok(Self::from_parts(ed25519, falcon))
+        let ml_dsa = ml_dsa::Signature::read(buf)?;
+        Ok(Self::from_parts(ed25519, ml_dsa))
     }
 }
 
@@ -506,10 +510,10 @@ mod tests {
     const NAMESPACE: &[u8] = b"test-namespace";
     const MESSAGE: &[u8] = b"test message";
 
-    /// Byte 0 lies in the Ed25519 half. Byte 65 lies in the Falcon-512 nonce, where a flipped bit
-    /// keeps the encoding valid but changes the hashed target.
+    /// Byte 0 lies in the Ed25519 half. Byte 65 lies in the ML-DSA-65 commitment hash, where a
+    /// flipped bit keeps the length but fails verification.
     const ED25519_BYTE: usize = 0;
-    const FALCON_BYTE: usize = 65;
+    const MLDSA_BYTE: usize = 65;
 
     /// Returns the hybrid key whose 64-byte encoding is `seed` repeated.
     fn private_key(seed: u8) -> PrivateKey {
@@ -526,30 +530,30 @@ mod tests {
     #[test]
     fn sizes() {
         assert_eq!(PrivateKey::SIZE, 64);
-        assert_eq!(PublicKey::SIZE, 929);
-        assert_eq!(Signature::SIZE, 730);
+        assert_eq!(PublicKey::SIZE, 1984);
+        assert_eq!(Signature::SIZE, 3373);
         let key = private_key(1);
         assert_eq!(key.encode().len(), 64);
-        assert_eq!(key.public_key().encode().len(), 929);
-        assert_eq!(key.sign(NAMESPACE, MESSAGE).encode().len(), 730);
+        assert_eq!(key.public_key().encode().len(), 1984);
+        assert_eq!(key.sign(NAMESPACE, MESSAGE).encode().len(), 3373);
     }
 
     #[test]
-    fn layout_is_ed25519_then_falcon() {
+    fn layout_is_ed25519_then_ml_dsa() {
         let key = private_key(1);
         let encoded = key.encode();
         assert_eq!(encoded[..32], key.ed25519().encode()[..]);
-        assert_eq!(encoded[32..], key.falcon().encode()[..]);
+        assert_eq!(encoded[32..], key.ml_dsa().encode()[..]);
 
         let public_key = key.public_key();
         assert_eq!(public_key[..32], public_key.ed25519()[..]);
-        assert_eq!(public_key[32..], public_key.falcon()[..]);
+        assert_eq!(public_key[32..], public_key.ml_dsa()[..]);
         assert_eq!(*public_key.ed25519(), key.ed25519().public_key());
-        assert_eq!(*public_key.falcon(), key.falcon().public_key());
+        assert_eq!(*public_key.ml_dsa(), key.ml_dsa().public_key());
 
         let sig = key.sign(NAMESPACE, MESSAGE);
         assert_eq!(sig[..64], sig.ed25519()[..]);
-        assert_eq!(sig[64..], sig.falcon()[..]);
+        assert_eq!(sig[64..], sig.ml_dsa()[..]);
     }
 
     #[test]
@@ -567,7 +571,7 @@ mod tests {
         let decoded = Signature::decode(encoded.clone()).unwrap();
         assert_eq!(decoded, sig);
         assert_eq!(decoded.ed25519(), sig.ed25519());
-        assert_eq!(decoded.falcon(), sig.falcon());
+        assert_eq!(decoded.ml_dsa(), sig.ml_dsa());
         // Decoding copies out of the input allocation so the input can be released.
         assert_ne!(decoded.as_ref().as_ptr(), encoded.as_ref().as_ptr());
     }
@@ -621,26 +625,20 @@ mod tests {
         ));
     }
 
+    /// FIPS 204 has no invalid encoding of a key or signature of the right length, so the
+    /// ML-DSA-65 half decodes whatever its bytes and the hybrid rejects it at verification.
     #[test]
-    fn decode_public_key_rejects_invalid_falcon_half() {
-        // The header byte of a Falcon-512 signing key.
-        let mut raw = private_key(1).public_key().to_vec();
-        raw[32] = 0x59;
-        assert!(matches!(
-            PublicKey::decode(raw.to_vec()),
-            Err(CodecError::Invalid("fn_dsa", "Invalid PublicKey"))
-        ));
-    }
+    fn malformed_ml_dsa_half_decodes_but_does_not_verify() {
+        let key = private_key(1);
+        let mut raw = key.sign(NAMESPACE, MESSAGE).to_vec();
+        raw[64..].fill(0xFF);
+        let sig = Signature::decode(raw.to_vec()).unwrap();
+        assert!(!key.public_key().verify(NAMESPACE, MESSAGE, &sig));
 
-    #[test]
-    fn decode_signature_rejects_invalid_falcon_half() {
-        // The Falcon-512 header byte without the signature tag.
-        let mut raw = private_key(1).sign(NAMESPACE, MESSAGE).to_vec();
-        raw[64] = 0x09;
-        assert!(matches!(
-            Signature::decode(raw.to_vec()),
-            Err(CodecError::Invalid("fn_dsa", "Invalid Signature"))
-        ));
+        let mut raw = key.public_key().to_vec();
+        raw[32..].fill(0);
+        let public_key = PublicKey::decode(raw.to_vec()).unwrap();
+        assert!(!public_key.verify(NAMESPACE, MESSAGE, &key.sign(NAMESPACE, MESSAGE)));
     }
 
     #[test]
@@ -657,7 +655,7 @@ mod tests {
     }
 
     #[test_case(ED25519_BYTE ; "ed25519 half")]
-    #[test_case(FALCON_BYTE ; "falcon half")]
+    #[test_case(MLDSA_BYTE ; "ml_dsa half")]
     fn flipped_bit_fails(index: usize) {
         let key = private_key(1);
         let sig = flip(&key.sign(NAMESPACE, MESSAGE), index);
@@ -668,7 +666,7 @@ mod tests {
     fn halves_from_different_keys_fail() {
         let (a, b) = (private_key(1), private_key(2));
         let (sig_a, sig_b) = (a.sign(NAMESPACE, MESSAGE), b.sign(NAMESPACE, MESSAGE));
-        let mixed = Signature::from_parts(sig_a.ed25519().clone(), sig_b.falcon().clone());
+        let mixed = Signature::from_parts(sig_a.ed25519().clone(), sig_b.ml_dsa().clone());
         assert!(!a.public_key().verify(NAMESPACE, MESSAGE, &mixed));
         assert!(!b.public_key().verify(NAMESPACE, MESSAGE, &mixed));
     }
@@ -683,20 +681,20 @@ mod tests {
 
         // Nor does a plain Ed25519 signature under the same namespace pass as the Ed25519 half.
         let plain = key.ed25519().sign(NAMESPACE, MESSAGE);
-        let forged = Signature::from_parts(plain, sig.falcon().clone());
+        let forged = Signature::from_parts(plain, sig.ml_dsa().clone());
         assert!(!key.public_key().verify(NAMESPACE, MESSAGE, &forged));
     }
 
     #[test]
-    fn stripped_falcon_half_is_not_a_standalone_signature() {
+    fn stripped_ml_dsa_half_is_not_a_standalone_signature() {
         let key = private_key(1);
         let sig = key.sign(NAMESPACE, MESSAGE);
-        let falcon = key.public_key().falcon().clone();
-        assert!(!falcon.verify(NAMESPACE, MESSAGE, sig.falcon()));
-        assert!(falcon.verify(&labeled(NAMESPACE), MESSAGE, sig.falcon()));
+        let ml_dsa = key.public_key().ml_dsa().clone();
+        assert!(!ml_dsa.verify(NAMESPACE, MESSAGE, sig.ml_dsa()));
+        assert!(ml_dsa.verify(&labeled(NAMESPACE), MESSAGE, sig.ml_dsa()));
 
-        // Nor does a plain Falcon-512 signature under the same namespace pass as the Falcon half.
-        let plain = key.falcon().sign(NAMESPACE, MESSAGE);
+        // Nor does a plain ML-DSA-65 signature under the same namespace pass as the ML-DSA half.
+        let plain = key.ml_dsa().sign(NAMESPACE, MESSAGE);
         let forged = Signature::from_parts(sig.ed25519().clone(), plain);
         assert!(!key.public_key().verify(NAMESPACE, MESSAGE, &forged));
     }
@@ -743,11 +741,11 @@ mod tests {
         let digest = |bytes: &[u8]| hex(&Sha256::hash(&[bytes]));
         assert_eq!(
             digest(&key.public_key()),
-            "4061210fc3e7d7ad26705c76526d184f4ab76c5e475b22bfac9a99b74890ccbe"
+            "5403e367937b424aea51e0407af9c97b182c9a9fe022b0b57d664fea8617c8c1"
         );
         assert_eq!(
             digest(&sig),
-            "ffa1e5ac01eea7b3d2f01b2e3ee0810eaedfe4be8c51b4ac7914405c71ec62c0"
+            "3392c441de21868eac5d0588f00d25b10420db5bb44a4ed5c90dfda2b7d45403"
         );
     }
 
@@ -788,7 +786,7 @@ mod tests {
     }
 
     #[test_case(ED25519_BYTE ; "ed25519 half")]
-    #[test_case(FALCON_BYTE ; "falcon half")]
+    #[test_case(MLDSA_BYTE ; "ml_dsa half")]
     fn batch_with_bad_half_fails(index: usize) {
         let mut entries = batch(4);
         entries[2].2 = flip(&entries[2].2, index);
@@ -800,7 +798,7 @@ mod tests {
         // A plain Ed25519 signature that is valid under the batch's own namespace.
         let mut entries = batch(4);
         let plain = private_key(2).ed25519().sign(NAMESPACE, &entries[2].1);
-        entries[2].2 = Signature::from_parts(plain, entries[2].2.falcon().clone());
+        entries[2].2 = Signature::from_parts(plain, entries[2].2.ml_dsa().clone());
         assert!(!verify_batch(&entries));
     }
 }

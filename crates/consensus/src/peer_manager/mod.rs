@@ -73,7 +73,7 @@ pub(crate) struct Config<TOracle, TExecutionNode> {
     /// The P2P network's maximum peer set size. The network panics on larger
     /// peer sets; a warning is logged past 2/3 of it.
     pub(crate) max_peers: NonZeroU32,
-    /// The Falcon-512 keys of the peers, for the p2p handshake. Replaced on every peer read with
+    /// The ML-DSA-65 keys of the peers, for the p2p handshake. Replaced on every peer read with
     /// the keys the peers registered in the validator config contract.
     pub(crate) pq_directory: tempo_pq::handshake::Directory,
 }

@@ -18,7 +18,7 @@ use crate::{
 use alloy::primitives::{Address, B256, Bytes, Keccak256, keccak256};
 use commonware_codec::DecodeExt;
 use commonware_cryptography::ed25519::{PublicKey, Signature};
-use tempo_pq::scheme::{FalconPublicKey, FalconSignature};
+use tempo_pq::scheme::{MlDsaPublicKey, MlDsaSignature};
 use tempo_primitives::crypto;
 use tracing::trace;
 
@@ -26,7 +26,7 @@ use tracing::trace;
 pub const VALIDATOR_NS_ADD: &[u8] = b"TEMPO_VALIDATOR_CONFIG_V2_ADD_VALIDATOR";
 /// Signature namespace for `rotateValidator` operations.
 pub const VALIDATOR_NS_ROTATE: &[u8] = b"TEMPO_VALIDATOR_CONFIG_V2_ROTATE_VALIDATOR";
-/// Signature namespace for the Falcon-512 proof of possession in `setPqPublicKey`.
+/// Signature namespace for the ML-DSA-65 proof of possession in `setPqPublicKey`.
 pub const VALIDATOR_NS_SET_PQ_KEY: &[u8] = b"TEMPO_VALIDATOR_CONFIG_V2_SET_PQ_PUBLIC_KEY";
 
 /// Distinguishes `addValidator` from `rotateValidator` signatures at the type level.
@@ -173,12 +173,12 @@ pub struct ValidatorConfigV2 {
     /// Compact list of 1-indexed global positions of currently active validators.
     /// Order is NOT stable (swap-and-pop on deactivation).
     active_indices: Vec<u64>,
-    /// Ed25519 public key -> its Falcon-512 consensus key (T15+). Empty if none is registered.
+    /// Ed25519 public key -> its ML-DSA-65 consensus key (T15+). Empty if none is registered.
     pq_public_keys: Mapping<B256, Bytes>,
-    /// keccak256 of a Falcon-512 key -> the Ed25519 public key it is registered under (T15+).
+    /// keccak256 of an ML-DSA-65 key -> the Ed25519 public key it is registered under (T15+).
     ///
-    /// Keeps every Falcon key bound to one identity, so a validator cannot register another's
-    /// key and count that validator's Falcon signatures twice toward a quorum.
+    /// Keeps every ML-DSA key bound to one identity, so a validator cannot register another's
+    /// key and count that validator's ML-DSA signatures twice toward a quorum.
     pq_public_key_owners: Mapping<B256, B256>,
 }
 
@@ -576,22 +576,22 @@ impl ValidatorConfigV2 {
         Ok(index)
     }
 
-    /// Returns the Falcon-512 consensus key registered for an Ed25519 public key, or empty bytes.
+    /// Returns the ML-DSA-65 consensus key registered for an Ed25519 public key, or empty bytes.
     pub fn pq_public_key(&self, public_key: B256) -> Result<Bytes> {
         self.pq_public_keys[public_key].read()
     }
 
-    /// Registers the Falcon-512 consensus key of an active validator (owner or the validator).
+    /// Registers the ML-DSA-65 consensus key of an active validator (owner or the validator).
     ///
-    /// Requires a Falcon-512 signature by `pqPublicKey`, using the [`VALIDATOR_NS_SET_PQ_KEY`]
+    /// Requires an ML-DSA-65 signature by `pqPublicKey`, using the [`VALIDATOR_NS_SET_PQ_KEY`]
     /// namespace, over `keccak256(chainId || contractAddr || publicKey)`, where `publicKey` is
-    /// the validator's Ed25519 key. It proves that the caller controls the Falcon key and binds it
+    /// the validator's Ed25519 key. It proves that the caller controls the ML-DSA key and binds it
     /// to that identity.
     ///
     /// # Errors
     /// - `ValidatorNotFound` / `ValidatorAlreadyDeleted` — `idx` is invalid
     /// - `NotInitialized` / `Unauthorized` — auth failure
-    /// - `InvalidPqPublicKey` — `pqPublicKey` is not a valid Falcon-512 key encoding
+    /// - `InvalidPqPublicKey` — `pqPublicKey` is not a valid ML-DSA-65 key encoding
     /// - `PqPublicKeyAlreadyExists` — the key is registered under another Ed25519 key
     /// - `InvalidSignatureFormat` / `InvalidSignature` — the proof of possession fails
     pub fn set_pq_public_key(
@@ -605,7 +605,7 @@ impl ValidatorConfigV2 {
             .require_init()?
             .require_owner_or_validator(sender, v.validator_address)?;
 
-        let pq_key = FalconPublicKey::decode(commonware_codec::Copying(call.pqPublicKey.as_ref()))
+        let pq_key = MlDsaPublicKey::decode(commonware_codec::Copying(call.pqPublicKey.as_ref()))
             .map_err(|_| ValidatorConfigV2Error::invalid_pq_public_key())?;
         let pq_key_hash = keccak256(&call.pqPublicKey);
         let owner = self.pq_public_key_owners[pq_key_hash].read()?;
@@ -613,7 +613,7 @@ impl ValidatorConfigV2 {
             Err(ValidatorConfigV2Error::pq_public_key_already_exists())?
         }
 
-        let signature = FalconSignature::decode(commonware_codec::Copying(call.signature.as_ref()))
+        let signature = MlDsaSignature::decode(commonware_codec::Copying(call.signature.as_ref()))
             .map_err(|_| ValidatorConfigV2Error::invalid_signature_format())?;
         let mut hasher = Keccak256::new();
         hasher.update(self.storage.chain_id().to_be_bytes());
@@ -1672,12 +1672,12 @@ mod tests {
         })
     }
 
-    /// Returns a Falcon-512 key from `seed` and its proof of possession for `ed25519_key`.
+    /// Returns an ML-DSA-65 key from `seed` and its proof of possession for `ed25519_key`.
     fn make_pq_key_and_proof(seed: u8, ed25519_key: B256) -> (Bytes, Bytes) {
         use commonware_codec::Encode as _;
         use commonware_cryptography::Signer as _;
         let private =
-            tempo_pq::scheme::FalconPrivateKey::decode(commonware_codec::Copying(&[seed; 32][..]))
+            tempo_pq::scheme::MlDsaPrivateKey::decode(commonware_codec::Copying(&[seed; 32][..]))
                 .unwrap();
         let mut hasher = Keccak256::new();
         hasher.update(1u64.to_be_bytes());
@@ -1724,7 +1724,7 @@ mod tests {
             )?;
             assert_eq!(vc.pq_public_key(key)?, pq_key);
 
-            // Another validator cannot register the same Falcon key, even with a valid proof.
+            // Another validator cannot register the same ML-DSA key, even with a valid proof.
             let (_, other_proof) = make_pq_key_and_proof(1, other_key);
             let result = vc.set_pq_public_key(
                 other,

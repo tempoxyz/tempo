@@ -207,8 +207,8 @@ where
             config contract"
         );
 
-        // The handshake directory is replaced before the peers are tracked, so the network
-        // authenticates every newly tracked peer against its registered key.
+        // The handshake directory is replaced before the peers are tracked: tracking a peer set
+        // registers each peer with the suite the directory gives it at that moment.
         self.pq_directory.replace(peers.pq_keys.clone());
         self.track_or_overwrite(highest_finalized, peers);
 
@@ -261,14 +261,17 @@ enum WhatHasChanged {
 struct Peers {
     primary: ordered::Map<PublicKey, Address>,
     secondary: ordered::Map<PublicKey, Address>,
-    /// The Falcon-512 key registered for each peer that has one.
-    pq_keys: Vec<(PublicKey, tempo_pq::scheme::FalconPublicKey)>,
+    /// The ML-DSA-65 key registered for each peer that has one.
+    pq_keys: Vec<(PublicKey, tempo_pq::scheme::MlDsaPublicKey)>,
 }
 
 impl Peers {
+    /// A changed ML-DSA-65 key counts as a changed peer set: the network registers a peer's key
+    /// in its handshake suite only when it tracks a set, and an overwrite keeps the suites.
     fn what_has_changed_compared_to(&self, old: &Self) -> WhatHasChanged {
         if old.primary.keys() == self.primary.keys()
             && old.secondary.keys() == self.secondary.keys()
+            && old.pq_keys == self.pq_keys
         {
             if old.primary.values() == self.primary.values()
                 && old.secondary.values() == self.secondary.values()

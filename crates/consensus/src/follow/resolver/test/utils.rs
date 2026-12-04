@@ -66,9 +66,9 @@ pub(super) fn make_certified_block(height: Height) -> (CertifiedBlock, Bytes) {
                 [commonware_utils::Participant::new(0)],
             )
             .expect("one signer in range"),
-            falcon: vec![Lazy::deferred(
+            ml_dsa: vec![Lazy::deferred(
                 &mut commonware_codec::Copying(
-                    &[0u8; <tempo_pq::scheme::FalconSignature as FixedSize>::SIZE][..],
+                    &[0u8; <tempo_pq::scheme::MlDsaSignature as FixedSize>::SIZE][..],
                 ),
                 (),
             )],

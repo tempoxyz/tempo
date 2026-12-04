@@ -100,7 +100,7 @@ pub async fn run_consensus_stack(
         .and_then(|path| {
             tempo_consensus_config::PqSigningKey::read_from_file(path).wrap_err_with(|| {
                 format!(
-                    "failed reading falcon-512 signing key from file `{}`",
+                    "failed reading ML-DSA-65 signing key from file `{}`",
                     path.display()
                 )
             })
@@ -118,14 +118,13 @@ pub async fn run_consensus_stack(
     let backfill_quota = commonware_runtime::Quota::per_second(config.backfill_frequency);
     let max_message_size = network::max_message_size(config.max_peers_per_set);
 
-    // Filled by the peer manager with the Falcon-512 key each peer registered on chain.
+    // Filled by the peer manager with the ML-DSA-65 key each peer registered on chain.
     let pq_directory = tempo_pq::handshake::Directory::default();
     let (mut network, oracle) = network::instantiate(
         &context,
         &config,
         signing_key.clone().into_inner(),
         pq_signing_key.clone(),
-        pq_directory.clone(),
         max_message_size,
     )
     .await
@@ -146,7 +145,7 @@ pub async fn run_consensus_stack(
             verify_rate: config.gossip_verify_rate,
         }),
         blocker: oracle.clone(),
-        peer_manager: oracle.clone(),
+        peer_manager: network::PeerManager::new(oracle.clone(), pq_directory.clone()),
 
         // TODO: Set this through config?
         partition_prefix: PARTITION_PREFIX.into(),

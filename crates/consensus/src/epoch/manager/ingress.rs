@@ -6,7 +6,7 @@ use commonware_cryptography::{
 use commonware_utils::ordered;
 use eyre::WrapErr as _;
 use futures::channel::mpsc;
-use tempo_pq::scheme::FalconKeys;
+use tempo_pq::scheme::MlDsaKeys;
 use tracing::Span;
 
 #[derive(Clone, Debug)]
@@ -25,7 +25,7 @@ impl Mailbox {
         public: Sharing<MinSig>,
         share: Option<Share>,
         participants: ordered::Set<PublicKey>,
-        pq_keys: FalconKeys,
+        pq_keys: MlDsaKeys,
     ) -> eyre::Result<()> {
         self.inner
             .unbounded_send(Message::in_current_span(EpochTransition {
@@ -84,8 +84,8 @@ pub(super) struct EpochTransition {
     pub(super) public: Sharing<MinSig>,
     pub(super) share: Option<Share>,
     pub(super) participants: ordered::Set<PublicKey>,
-    /// The Falcon-512 keys of the participants that registered one.
-    pub(super) pq_keys: FalconKeys,
+    /// The ML-DSA-65 keys of the participants that registered one.
+    pub(super) pq_keys: MlDsaKeys,
 }
 
 #[derive(Debug)]

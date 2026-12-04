@@ -36,7 +36,7 @@ pub struct DkgCeremonyConfig {
     pub active_validators: Vec<IValidatorConfigV2::Validator>,
     /// The epoch of the next full DKG ceremony.
     pub next_full_dkg_epoch: u64,
-    /// The Falcon-512 consensus key registered for each Ed25519 public key that has one, of
+    /// The ML-DSA-65 consensus key registered for each Ed25519 public key that has one, of
     /// every validator record (active or not).
     pub pq_public_keys: Vec<(B256, Bytes)>,
 }
@@ -45,7 +45,7 @@ impl DkgCeremonyConfig {
     /// Returns the DKG outcome that the boundary block before `epoch` carries for the ceremony
     /// `output`.
     ///
-    /// The outcome carries the Falcon-512 keys of the signers of `output` that registered a key
+    /// The outcome carries the ML-DSA-65 keys of the signers of `output` that registered a key
     /// that decodes. The players of the ceremony in `epoch` are the active validators. Like consensus
     /// (`read_active_peers` in tempo-consensus), this skips validators whose public key or
     /// endpoints do not decode, and counts each public key once.
@@ -66,13 +66,13 @@ impl DkgCeremonyConfig {
                         .ok()
                 }),
         );
-        let pq_keys = tempo_pq::scheme::FalconKeys::from_iter_dedup(
+        let pq_keys = tempo_pq::scheme::MlDsaKeys::from_iter_dedup(
             self.pq_public_keys
                 .into_iter()
                 .filter_map(|(public_key, pq_key)| {
                     let public_key =
                         PublicKey::decode(commonware_codec::Copying(public_key.as_slice())).ok()?;
-                    let pq_key = tempo_pq::scheme::FalconPublicKey::decode(
+                    let pq_key = tempo_pq::scheme::MlDsaPublicKey::decode(
                         commonware_codec::Copying(pq_key.as_ref()),
                     )
                     .ok()?;

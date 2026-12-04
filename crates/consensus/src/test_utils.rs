@@ -20,7 +20,7 @@ use commonware_parallel::Sequential;
 use commonware_utils::{N3f1, TryFromIterator as _, ordered};
 use rand_core::CryptoRng;
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
-use tempo_pq::scheme::{FalconKeys, FalconPrivateKey, Scheme};
+use tempo_pq::scheme::{MlDsaKeys, MlDsaPrivateKey, Scheme};
 
 use crate::consensus::Digest;
 
@@ -44,17 +44,17 @@ pub(crate) fn dkg_fixture(rng: &mut impl CryptoRng, epoch: Epoch) -> DkgFixture 
     let (output, shares) =
         dkg::deal::<_, _, N3f1>(&mut *rng, Mode::NonZeroCounter, players).expect("test DKG");
 
-    // Every player registers a Falcon-512 key, so the fixture's signers produce
-    // hybrid (BLS threshold + Falcon) certificates.
-    let falcon_signers = ordered::Map::try_from_iter(
+    // Every player registers an ML-DSA-65 key, so the fixture's signers produce
+    // hybrid (BLS threshold + ML-DSA) certificates.
+    let ml_dsa_signers = ordered::Map::try_from_iter(
         output
             .players()
             .iter()
-            .map(|player| (player.clone(), FalconPrivateKey::random(&mut *rng))),
+            .map(|player| (player.clone(), MlDsaPrivateKey::random(&mut *rng))),
     )
     .expect("test players should be unique");
-    let pq_keys = FalconKeys::try_from_iter(
-        falcon_signers
+    let pq_keys = MlDsaKeys::try_from_iter(
+        ml_dsa_signers
             .iter_pairs()
             .map(|(player, key)| (player.clone(), key.public_key())),
     )
@@ -69,12 +69,12 @@ pub(crate) fn dkg_fixture(rng: &mut impl CryptoRng, epoch: Epoch) -> DkgFixture 
                 output.public().clone(),
                 share.clone(),
                 pq_keys.clone(),
-                falcon_signers
+                ml_dsa_signers
                     .get_value(player)
-                    .expect("every player has a falcon key")
+                    .expect("every player has a ml_dsa key")
                     .clone(),
             )
-            .expect("test share and falcon key should match the committee")
+            .expect("test share and ml_dsa key should match the committee")
         })
         .collect();
 

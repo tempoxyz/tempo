@@ -113,7 +113,7 @@ pub struct Args {
     #[arg(long = "consensus.signing-share")]
     pub signing_share: Option<PathBuf>,
 
-    /// The file containing the hex-encoded seed of the Falcon-512 key that signs the
+    /// The file containing the hex-encoded seed of the ML-DSA-65 key that signs the
     /// post-quantum half of this validator's votes and p2p handshakes.
     ///
     /// Its public key must be registered with `ValidatorConfigV2.setPqPublicKey` under the

@@ -69,7 +69,7 @@ fn generate_consensus_node_config(
     )
     .unwrap();
 
-    let pq_keys = tempo_pq::scheme::FalconKeys::try_from_iter(
+    let pq_keys = tempo_pq::scheme::MlDsaKeys::try_from_iter(
         signer_keys
             .iter()
             .map(|key| (key.public_key(), pq_signing_key(key).public_key())),
@@ -110,10 +110,10 @@ fn generate_consensus_node_config(
     (onchain_dkg_outcome, validators)
 }
 
-/// Returns the Falcon-512 key of the validator with Ed25519 key `private_key`.
+/// Returns the ML-DSA-65 key of the validator with Ed25519 key `private_key`.
 ///
 /// Derived from the Ed25519 seed, so a test only has to keep track of one key per validator.
-pub fn pq_signing_key(private_key: &PrivateKey) -> tempo_pq::scheme::FalconPrivateKey {
+pub fn pq_signing_key(private_key: &PrivateKey) -> tempo_pq::scheme::MlDsaPrivateKey {
     use commonware_codec::DecodeExt as _;
     let seed = alloy_primitives::keccak256(
         [
@@ -122,8 +122,8 @@ pub fn pq_signing_key(private_key: &PrivateKey) -> tempo_pq::scheme::FalconPriva
         ]
         .concat(),
     );
-    tempo_pq::scheme::FalconPrivateKey::decode(commonware_codec::Copying(seed.as_slice()))
-        .expect("32 bytes are a falcon seed")
+    tempo_pq::scheme::MlDsaPrivateKey::decode(commonware_codec::Copying(seed.as_slice()))
+        .expect("32 bytes are a ml_dsa seed")
 }
 
 /// Signs the proof of possession that `ValidatorConfigV2.setPqPublicKey` requires.
