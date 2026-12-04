@@ -123,7 +123,7 @@ pub(super) fn judge(call: &RegistryCall) -> Option<Verdict> {
             let expected_type = normalized_simple_type(c.policyType);
             ensure!(
                 created.policyId >= 2
-                    && ret.is_none_or(|id| id == created.policyId)
+                    && *ret == Some(created.policyId)
                     && (created.updater, created.policyType) == (caller, expected_type)
                     && (admin.policyId, admin.updater, admin.admin)
                         == (created.policyId, caller, c.admin),
@@ -152,7 +152,7 @@ pub(super) fn judge(call: &RegistryCall) -> Option<Verdict> {
             let expected_type = normalized_simple_type(c.policyType);
             let id = created.policyId;
             if id < 2
-                || ret.is_some_and(|r| r != id)
+                || *ret != Some(id)
                 || (created.updater, created.policyType) != (caller, expected_type)
                 || (admin.policyId, admin.updater, admin.admin) != (id, caller, c.admin)
             {
@@ -228,7 +228,7 @@ pub(super) fn judge(call: &RegistryCall) -> Option<Verdict> {
             });
             ensure!(
                 e.policyId >= 2
-                    && ret.is_none_or(|r| r == e.policyId)
+                    && *ret == Some(e.policyId)
                     && (
                         e.creator,
                         e.senderPolicyId,
