@@ -85,7 +85,9 @@ pub(crate) type Network = lookup::Network<commonware_runtime::tokio::Context, Up
 fn upgrader(ed25519_private_key: PrivateKey) -> Upgrader {
     Cups::new(
         Sake {
+            name: ed25519_private_key.public_key(),
             signer: ed25519_private_key,
+            kem: sake::X25519,
             synchrony_bound: Duration::from_secs(5),
             max_handshake_age: Duration::from_secs(10),
             version: sake::Version::V0,

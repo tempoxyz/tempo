@@ -7,8 +7,11 @@ use tempo_chainspec::NetworkIdentity;
 use tempo_primitives::{Block as TempoBlock, BlockBody, TempoHeader};
 
 use super::{Error, FinalizationVerifier};
-use crate::follow::test_utils::{
-    EPOCH_LENGTH, dkg_fixture, make_block, make_certified_block, make_finalization,
+use crate::{
+    follow::test_utils::{
+        EPOCH_LENGTH, dkg_fixture, make_block, make_certified_block, make_finalization,
+    },
+    validators::PqKeyProvider,
 };
 
 #[test_traced]
@@ -22,7 +25,12 @@ fn tracks_boundary_identity() {
                 identity: *current.outcome.network_identity(),
             },
             FixedEpocher::new(EPOCH_LENGTH),
-        );
+        )
+        .with_pq_key_provider(PqKeyProvider::deterministic());
+        let genesis = make_block(0, Some(&current.outcome));
+        verifier
+            .decode_dkg_outcome_and_register_boundary(genesis.header().extra_data().as_ref())
+            .expect("genesis should install epoch 0 scheme");
 
         let boundary = make_block(EPOCH_LENGTH.get() - 1, Some(&next.outcome));
         let finalization = make_finalization(&boundary, Epoch::zero(), &current.schemes);
@@ -54,7 +62,8 @@ fn rejects_epoch_mismatching_block_height() {
                 identity: *fixture.outcome.network_identity(),
             },
             FixedEpocher::new(EPOCH_LENGTH),
-        );
+        )
+        .with_pq_key_provider(PqKeyProvider::deterministic());
 
         let block = make_block(EPOCH_LENGTH.get(), None);
         let finalization = make_finalization(&block, Epoch::zero(), &fixture.schemes);
@@ -146,7 +155,8 @@ fn advanced_identity_retires_the_previous_fallback() {
                 identity: *retired.outcome.network_identity(),
             },
             FixedEpocher::new(EPOCH_LENGTH),
-        );
+        )
+        .with_pq_key_provider(PqKeyProvider::deterministic());
 
         assert!(verifier.advance_network_identity(NetworkIdentity {
             from_epoch: 1,
@@ -164,7 +174,7 @@ fn advanced_identity_retires_the_previous_fallback() {
         }));
         assert_eq!(verifier.network_identity().from_epoch, 1);
 
-        // Epoch 2 has no registered scheme, so it falls back to the advanced identity.
+        // Epoch 2 has no registered ML-DSA-65 scheme yet.
         let height = 2 * EPOCH_LENGTH.get();
         let block = make_block(height, None);
         let forged = make_finalization(&block, Epoch::new(2), &retired.schemes);
@@ -176,6 +186,12 @@ fn advanced_identity_retires_the_previous_fallback() {
             ))
         ));
 
+        let mut epoch2_outcome = rotated.outcome.clone();
+        epoch2_outcome.epoch = 2;
+        let boundary = make_block(2 * EPOCH_LENGTH.get() - 1, Some(&epoch2_outcome));
+        verifier
+            .decode_dkg_outcome_and_register_boundary(boundary.header().extra_data().as_ref())
+            .expect("epoch 2 boundary should install rotated ML-DSA-65 scheme");
         let finalization = make_finalization(&block, Epoch::new(2), &rotated.schemes);
         verifier
             .decode_and_verify(&mut context, &make_certified_block(block, &finalization))

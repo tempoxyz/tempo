@@ -961,6 +961,10 @@ def init-local-e2e-side [
     for file in ["signing.key" "signing.share" "enode.key" "enode.identity"] {
         cp $"($generated_node_dir)/($file)" $"($node_dir)/($file)"
     }
+    let ml_dsa_src = $"($generated_node_dir)/ml_dsa_signing.key"
+    if ($ml_dsa_src | path exists) {
+        cp $ml_dsa_src $"($node_dir)/ml_dsa_signing.key"
+    }
     $trusted_peers | save -f $generated_trusted_peers
 
     bench-save-e2e-meta $datadir $meta_dir ($marker | insert validator_role $role) [[$generated_genesis "genesis.json"] [$generated_trusted_peers "trusted-peers.txt"]]

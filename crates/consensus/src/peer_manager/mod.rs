@@ -44,22 +44,75 @@
 
 use std::{num::NonZeroU32, sync::Arc};
 
+use commonware_actor::Feedback;
 use commonware_consensus::types::FixedEpocher;
 use commonware_cryptography::ed25519::PublicKey;
-use commonware_p2p::AddressableManager;
+use commonware_p2p::{
+    Address, AddressableManager, AddressableTrackedPeers, Provider, authenticated::lookup,
+};
 use commonware_runtime::{Clock, Metrics, Spawner};
+use commonware_utils::ordered;
 use futures::channel::mpsc;
 use reth_provider::HeaderProvider as _;
 use tempo_node::TempoFullNode;
 use tempo_primitives::TempoHeader;
 
-use crate::validators::ExecutionNode;
+use crate::{network::P2pSuite, validators::ExecutionNode};
 
 mod actor;
 mod ingress;
 
 pub(crate) use actor::Actor;
 pub(crate) use ingress::Mailbox;
+
+/// Oracle capability used by the peer manager to register peer sets (with per-peer PQ suites
+/// on the real lookup network, or address-only on simulated test networks).
+pub trait PeerOracle: Provider<PublicKey = PublicKey> + Clone + Send + Sync + 'static {
+    fn track_peers(
+        &mut self,
+        id: u64,
+        primary: ordered::Map<PublicKey, (Address, P2pSuite)>,
+        secondary: ordered::Map<PublicKey, (Address, P2pSuite)>,
+    ) -> Feedback;
+
+    fn overwrite_addresses(&mut self, peers: ordered::Map<PublicKey, Address>) -> Feedback;
+}
+
+impl PeerOracle for lookup::Oracle<PublicKey, P2pSuite> {
+    fn track_peers(
+        &mut self,
+        id: u64,
+        primary: ordered::Map<PublicKey, (Address, P2pSuite)>,
+        secondary: ordered::Map<PublicKey, (Address, P2pSuite)>,
+    ) -> Feedback {
+        self.track_suites(id, AddressableTrackedPeers::new(primary, secondary))
+    }
+
+    fn overwrite_addresses(&mut self, peers: ordered::Map<PublicKey, Address>) -> Feedback {
+        self.overwrite(peers)
+    }
+}
+
+impl<E: Clock + Send + Sync + 'static> PeerOracle
+    for commonware_p2p::simulated::SocketManager<PublicKey, E>
+{
+    fn track_peers(
+        &mut self,
+        id: u64,
+        primary: ordered::Map<PublicKey, (Address, P2pSuite)>,
+        secondary: ordered::Map<PublicKey, (Address, P2pSuite)>,
+    ) -> Feedback {
+        let primary =
+            ordered::Map::from_iter_dedup(primary.into_iter().map(|(k, (addr, _))| (k, addr)));
+        let secondary =
+            ordered::Map::from_iter_dedup(secondary.into_iter().map(|(k, (addr, _))| (k, addr)));
+        AddressableManager::track(self, id, AddressableTrackedPeers::new(primary, secondary))
+    }
+
+    fn overwrite_addresses(&mut self, peers: ordered::Map<PublicKey, Address>) -> Feedback {
+        AddressableManager::overwrite(self, peers)
+    }
+}
 
 /// Configuration of the peer manager actor.
 pub(crate) struct Config<TOracle, TExecutionNode> {
@@ -83,7 +136,7 @@ pub(crate) fn init<TContext, TPeerManager, TExecutionNode>(
 ) -> (Actor<TContext, TPeerManager, TExecutionNode>, Mailbox)
 where
     TContext: Clock + Metrics + Spawner,
-    TPeerManager: AddressableManager<PublicKey = PublicKey>,
+    TPeerManager: PeerOracle,
     TExecutionNode: ExecutionLayer,
 {
     let (tx, rx) = mpsc::unbounded();

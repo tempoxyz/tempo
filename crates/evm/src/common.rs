@@ -25,6 +25,7 @@ use tempo_precompiles::{
     },
     tip20::{ITIP20, TIP20Token},
     validator_config_v2::{IValidatorConfigV2, ValidatorConfigV2, ValidatorConfigV2Error},
+    validator_config_v3::{ValidatorConfigV3, ValidatorConfigV3Error},
 };
 use tempo_primitives::{TempoAddressExt, TempoBlockEnv, TempoTxEnvelope};
 
@@ -294,6 +295,17 @@ pub trait TempoStateAccess<M = ()> {
 
         // Read-only access keeps the slots out of the journal so gas accounting is unaffected.
         self.with_read_only_storage_ctx(spec, StorageActions::disabled(), || {
+            let v3 = ValidatorConfigV3::default();
+            if v3.is_initialized()? && v3.get_initialized_at_height()? <= parent_number {
+                return match v3.validator_by_public_key(proposer) {
+                    Ok(v) => Ok(Some(v.feeRecipient)),
+                    Err(TempoPrecompileError::ValidatorConfigV3Error(
+                        ValidatorConfigV3Error::ValidatorNotFound(_),
+                    )) => Ok(None),
+                    Err(err) => Err(err),
+                };
+            }
+
             let config = ValidatorConfigV2::default();
             if !config.is_initialized()? || config.get_initialized_at_height()? > parent_number {
                 return Ok(None);
@@ -326,6 +338,28 @@ pub trait TempoStateAccess<M = ()> {
     {
         let parent_number = block_number.saturating_sub(1);
         self.with_read_only_storage_ctx(spec, StorageActions::disabled(), || {
+            let v3 = ValidatorConfigV3::default();
+            if v3.is_initialized()? && v3.get_initialized_at_height()? <= parent_number {
+                let active_validators = v3
+                    .get_active_validators()?
+                    .into_iter()
+                    .map(|v| IValidatorConfigV2::Validator {
+                        publicKey: v.publicKey,
+                        validatorAddress: v.validatorAddress,
+                        ingress: v.ingress,
+                        egress: v.egress,
+                        feeRecipient: v.feeRecipient,
+                        index: v.index,
+                        addedAtHeight: v.addedAtHeight,
+                        deactivatedAtHeight: v.deactivatedAtHeight,
+                    })
+                    .collect();
+                return Ok(Some(DkgCeremonyConfig {
+                    active_validators,
+                    next_full_dkg_epoch: v3.get_next_network_identity_rotation_epoch()?,
+                }));
+            }
+
             let config = ValidatorConfigV2::default();
             if !config.is_initialized()? || config.get_initialized_at_height()? > parent_number {
                 return Ok(None);

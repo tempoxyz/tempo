@@ -648,9 +648,8 @@ fn startup_discards_stale_state_on_startup() {
             harness.epoch_manager.events(),
             vec![EpochEvent::Enter {
                 epoch: current_state.epoch,
-                public: current_state.output.public().clone(),
-                share: None,
-                participants: current_state.dealers().clone(),
+                participants: crate::test_utils::pq_participants_for(current_state.dealers()),
+                is_signer: false,
             }]
         );
         assert_eq!(
@@ -738,10 +737,16 @@ fn assert_startup_recovers_revealed_share(activation: Option<u64>) {
             harness.epoch_manager.events(),
             vec![EpochEvent::Enter {
                 epoch: ceremony_epoch.next(),
-                public: fixture.expected_output.public().clone(),
-                share: Some(fixture.recovered_share),
-                participants: fixture.expected_output.players().clone(),
+                participants: crate::test_utils::pq_participants_for(
+                    fixture.expected_output.players(),
+                ),
+                is_signer: true,
             }]
+        );
+        harness.stop().await;
+        assert_eq!(
+            harness.storage().current().share.into_inner(),
+            Some(fixture.recovered_share),
         );
     });
 }
@@ -784,9 +789,8 @@ fn startup_skips_reading_previous_epoch_after_a_failed_ceremony() {
             harness.epoch_manager.events(),
             vec![EpochEvent::Enter {
                 epoch: carried_state.epoch,
-                public: carried_state.output.public().clone(),
-                share: None,
-                participants: carried_state.dealers().clone(),
+                participants: crate::test_utils::pq_participants_for(carried_state.dealers()),
+                is_signer: true,
             }]
         );
         assert_eq!(
@@ -885,23 +889,20 @@ fn failed_dkg_outcomes_carry_share_forward() {
             vec![
                 EpochEvent::Enter {
                     epoch: state.epoch,
-                    public: state.output.public().clone(),
-                    share: Some(share.clone()),
-                    participants: state.dealers().clone(),
+                    participants: crate::test_utils::pq_participants_for(state.dealers()),
+                    is_signer: true,
                 },
                 EpochEvent::Exit(state.epoch),
                 EpochEvent::Enter {
                     epoch: first_outcome.epoch(),
-                    public: state.output.public().clone(),
-                    share: Some(share.clone()),
-                    participants: state.dealers().clone(),
+                    participants: crate::test_utils::pq_participants_for(state.dealers()),
+                    is_signer: true,
                 },
                 EpochEvent::Exit(first_outcome.epoch()),
                 EpochEvent::Enter {
                     epoch: second_outcome.epoch(),
-                    public: state.output.public().clone(),
-                    share: Some(share),
-                    participants: state.dealers().clone(),
+                    participants: crate::test_utils::pq_participants_for(state.dealers()),
+                    is_signer: true,
                 },
             ]
         );
@@ -938,9 +939,8 @@ fn startup_prepopulates_to_a_non_boundary_finalized_floor() {
             harness.epoch_manager.events(),
             vec![EpochEvent::Enter {
                 epoch: current_state.epoch,
-                public: current_state.output.public().clone(),
-                share: None,
-                participants: current_state.dealers().clone(),
+                participants: crate::test_utils::pq_participants_for(current_state.dealers()),
+                is_signer: false,
             }]
         );
 
@@ -1039,9 +1039,8 @@ fn prepopulation_skips_replay_when_dkg_state_is_ahead() {
             harness.epoch_manager.events(),
             vec![EpochEvent::Enter {
                 epoch: state.epoch,
-                public: state.output.public().clone(),
-                share: None,
-                participants: state.dealers().clone(),
+                participants: crate::test_utils::pq_participants_for(state.dealers()),
+                is_signer: true,
             }]
         );
     });
@@ -1091,9 +1090,8 @@ fn epoch_shares_only_distributed_in_the_first_half() {
             harness.epoch_manager.events(),
             vec![EpochEvent::Enter {
                 epoch: state.epoch,
-                public: state.output.public().clone(),
-                share: None,
-                participants: state.dealers().clone(),
+                participants: crate::test_utils::pq_participants_for(state.dealers()),
+                is_signer: true,
             }]
         );
 
@@ -1146,16 +1144,14 @@ fn epoch_shares_only_distributed_in_the_first_half() {
             vec![
                 EpochEvent::Enter {
                     epoch: state.epoch,
-                    public: state.output.public().clone(),
-                    share: None,
-                    participants: state.dealers().clone(),
+                    participants: crate::test_utils::pq_participants_for(state.dealers()),
+                    is_signer: true,
                 },
                 EpochEvent::Exit(state.epoch),
                 EpochEvent::Enter {
                     epoch: state.epoch.next(),
-                    public: state.output.public().clone(),
-                    share: None,
-                    participants: state.dealers().clone(),
+                    participants: crate::test_utils::pq_participants_for(state.dealers()),
+                    is_signer: true,
                 },
             ]
         );
@@ -1544,24 +1540,38 @@ fn reshare_produces_new_shares() {
         assert!(!second_harness.has_dealer_log(outcome.epoch()).await);
 
         let first_events = first_harness.epoch_manager.events();
-        let EpochEvent::Enter {
-            share: Some(new_first_share),
-            ..
-        } = first_events.last().unwrap()
-        else {
-            panic!("first actor should enter with a reshared share");
-        };
+        assert!(matches!(
+            first_events.last(),
+            Some(EpochEvent::Enter {
+                is_signer: true,
+                ..
+            })
+        ));
         let second_events = second_harness.epoch_manager.events();
-        let EpochEvent::Enter {
-            share: Some(new_second_share),
-            ..
-        } = second_events.last().unwrap()
-        else {
-            panic!("second actor should enter with a reshared share");
-        };
+        assert!(matches!(
+            second_events.last(),
+            Some(EpochEvent::Enter {
+                is_signer: true,
+                ..
+            })
+        ));
+        first_harness.stop().await;
+        second_harness.stop().await;
+        let new_first_share = first_harness
+            .storage()
+            .current()
+            .share
+            .into_inner()
+            .expect("first actor should persist a reshared share");
+        let new_second_share = second_harness
+            .storage()
+            .current()
+            .share
+            .into_inner()
+            .expect("second actor should persist a reshared share");
 
-        assert_ne!(new_first_share, &first_share);
-        assert_ne!(new_second_share, &second_share);
+        assert_ne!(new_first_share, first_share);
+        assert_ne!(new_second_share, second_share);
         assert_eq!(
             new_first_share.public::<MinSig>(),
             outcome
@@ -1706,7 +1716,7 @@ fn replaying_unacknowledged_blocks_after_restart_is_idempotent() {
             .await;
         let EpochEvent::Enter {
             epoch: entered,
-            share: Some(entered_share),
+            is_signer: true,
             ..
         } = first_harness
             .epoch_manager
@@ -1715,13 +1725,19 @@ fn replaying_unacknowledged_blocks_after_restart_is_idempotent() {
             .cloned()
             .unwrap()
         else {
-            panic!("the boundary should enter the next epoch with a share");
+            panic!("the boundary should enter the next epoch as a signer");
         };
         assert_eq!(entered, outcome.epoch());
 
         // Restart again with marshal's processed height below the boundary,
         // so the dealer logs and the boundary are replayed into the new epoch.
         first_harness.stop().await;
+        let entered_share = first_harness
+            .storage()
+            .current()
+            .share
+            .into_inner()
+            .expect("the boundary should persist a share");
         drop(first_harness);
         let mut first_harness = restart("first_second_restart").await;
         first_harness.start().await;
@@ -1734,10 +1750,14 @@ fn replaying_unacknowledged_blocks_after_restart_is_idempotent() {
         assert!(
             matches!(
                 events.as_slice(),
-                [EpochEvent::Enter { epoch, share: Some(share), .. }]
-                    if *epoch == entered && *share == entered_share
+                [EpochEvent::Enter { epoch, is_signer: true, .. }] if *epoch == entered
             ),
             "replayed blocks must not exit or re-enter an epoch: {events:?}",
+        );
+        first_harness.stop().await;
+        assert_eq!(
+            first_harness.storage().current().share.into_inner(),
+            Some(entered_share),
         );
     });
 }

@@ -1,6 +1,31 @@
 //! A collection of aliases and shared initialization for frequently used
 //! (primarily commonware) types.
 
+use std::{num::NonZeroUsize, sync::LazyLock};
+
+use commonware_cryptography::{ed25519::PublicKey, ml_dsa::MlDsa65};
+use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
+
+/// Simplex certificate scheme backed by FIPS 204 ML-DSA-65 from Commonware stack 5916.
+pub(crate) type ConsensusScheme =
+    commonware_consensus::simplex::scheme::ml_dsa::Scheme<PublicKey, MlDsa65>;
+
+/// Shared parallel verification strategy for ML-DSA-65 certificate and batch verification.
+///
+/// Uses Commonware's adaptive Rayon pool (capped at 8 workers) so small committees
+/// incur minimal dispatch overhead while larger committees parallelize signature checks.
+pub(crate) fn verification_strategy() -> Rayon {
+    static STRATEGY: LazyLock<Rayon> = LazyLock::new(|| {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 8))
+            .unwrap_or(2);
+        let threads = NonZeroUsize::new(threads).expect("clamped >= 1");
+        Rayon::new(ThreadPoolBuilder::new(threads))
+            .expect("failed to initialize ML-DSA verification rayon pool")
+    });
+    STRATEGY.clone()
+}
+
 pub(crate) mod marshal {
     use std::{num::NonZeroUsize, sync::Arc};
 
@@ -9,13 +34,10 @@ pub(crate) mod marshal {
     use commonware_consensus::{
         Epochable as _,
         marshal::{self, core, standard::Standard},
-        simplex::scheme::bls12381_threshold::vrf::Scheme,
         types::{Epoch, Epocher as _, FixedEpocher, Height, Round, ViewDelta},
     };
-    use commonware_cryptography::{
-        Digested, bls12381::primitives::variant::MinSig, ed25519::PublicKey,
-    };
-    use commonware_parallel::Sequential;
+    use commonware_cryptography::{Digested, certificate::Provider as _};
+    use commonware_parallel::Rayon;
     use commonware_runtime::{Clock, Metrics, Spawner, Storage, buffer::paged::CacheRef};
     use commonware_storage::archive::{Archive as _, Identifier, immutable};
     use commonware_utils::acknowledgement::Exact;
@@ -29,11 +51,13 @@ pub(crate) mod marshal {
     use tempo_primitives::TempoHeader;
     use tracing::{info, instrument};
 
+    use super::{ConsensusScheme, verification_strategy};
     use crate::{
         consensus::{Digest, block::Block},
         epoch::SchemeProvider,
         gossip::Certificate,
         storage::{self, Hybrid, hybrid::HeaderSource},
+        validators::PqKeyProvider,
     };
 
     pub(crate) type Actor<TContext> = core::Actor<
@@ -43,11 +67,11 @@ pub(crate) mod marshal {
         immutable::Archive<TContext, Digest, Certificate>,
         Hybrid<TContext, BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, DatabaseEnv>>>,
         FixedEpocher,
-        Sequential,
+        Rayon,
         Exact,
     >;
 
-    pub(crate) type Mailbox = core::Mailbox<Scheme<PublicKey, MinSig>, Standard<Block>>;
+    pub(crate) type Mailbox = core::Mailbox<ConsensusScheme, Standard<Block>>;
 
     /// Settings shared by both engines when initializing the marshal actor
     /// and its backing finalized-blocks store.
@@ -79,6 +103,9 @@ pub(crate) mod marshal {
         /// verify finalizations. The same instance is shared with the rest of
         /// the engine, so the caller passes it in.
         pub scheme_provider: SchemeProvider,
+
+        /// Resolves validator ML-DSA-65 public keys from on-chain ValidatorConfigV3.
+        pub pq_key_provider: PqKeyProvider,
     }
 
     /// Marshal actor + mailbox + the height marshal will resume from,
@@ -207,6 +234,24 @@ pub(crate) mod marshal {
                 &config.scheme_provider,
                 &finalized_blocks,
                 finalization,
+                &config.pq_key_provider,
+            )
+            .await?;
+        }
+
+        if let Some((_, tip_finalization)) = &finalized_tip
+            && config
+                .scheme_provider
+                .scheme(tip_finalization.epoch())
+                .is_none()
+        {
+            register_scheme(
+                &mut context,
+                &config.epoch_strategy,
+                &config.scheme_provider,
+                &finalized_blocks,
+                tip_finalization,
+                &config.pq_key_provider,
             )
             .await?;
         }
@@ -230,7 +275,7 @@ pub(crate) mod marshal {
                 max_repair: storage::MAX_REPAIR,
                 max_pending_acks: config.max_pending_acks,
                 block_codec_config: (),
-                strategy: Sequential,
+                strategy: verification_strategy(),
             },
         )
         .await;
@@ -368,7 +413,7 @@ pub(crate) mod marshal {
         archive: &immutable::Archive<TContext, Digest, Certificate>,
         execution_node: &TempoFullNode,
         finalized_floor: (Height, Digest),
-    ) -> eyre::Result<marshal::Start<Scheme<PublicKey, MinSig>, Digest, Digested<Block>>>
+    ) -> eyre::Result<marshal::Start<ConsensusScheme, Digest, Digested<Block>>>
     where
         TContext: Clock + Metrics + Spawner + Storage + Send + 'static,
     {
@@ -409,6 +454,7 @@ pub(crate) mod marshal {
             BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, DatabaseEnv>>,
         >,
         finalization: &Certificate,
+        pq_key_provider: &PqKeyProvider,
     ) -> eyre::Result<()>
     where
         TContext: Clock + Metrics + Storage + CryptoRng + Send + Sync + 'static,
@@ -432,14 +478,12 @@ pub(crate) mod marshal {
             onchain_outcome.epoch,
         );
 
-        let scheme = Scheme::verifier(
-            crate::config::NAMESPACE,
-            onchain_outcome.players().clone(),
-            onchain_outcome.sharing().clone(),
-        );
+        let participants =
+            pq_key_provider.resolve_at_hash(header.hash_slow(), onchain_outcome.players())?;
+        let scheme = ConsensusScheme::verifier(crate::config::NAMESPACE, participants);
 
         ensure!(
-            finalization.verify(context, &scheme, &Sequential),
+            finalization.verify(context, &scheme, &verification_strategy()),
             "finalized floor failed verification"
         );
 

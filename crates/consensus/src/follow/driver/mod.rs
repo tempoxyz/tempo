@@ -9,13 +9,13 @@
 
 use std::{future::Future, sync::LazyLock};
 
+use crate::validators::PqKeyProvider;
 use commonware_consensus::{
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Activity},
+    simplex::types::Activity,
     types::{FixedEpocher, Height, Round},
 };
 use commonware_cryptography::{
     Digested, Signer as _,
-    bls12381::primitives::variant::MinSig,
     ed25519::{PrivateKey, PublicKey},
 };
 use commonware_math::algebra::Random as _;
@@ -31,6 +31,7 @@ use tempo_chainspec::NetworkIdentity;
 use tempo_primitives::TempoHeader;
 
 use crate::{
+    alias::ConsensusScheme,
     consensus::{Block, Digest},
     epoch::SchemeProvider,
     gossip::Certificate,
@@ -45,7 +46,7 @@ mod test;
 pub(super) use actor::Driver;
 pub(super) use ingress::Mailbox;
 
-type ConsensusActivity = Activity<Scheme<PublicKey, MinSig>, Digest>;
+type ConsensusActivity = Activity<ConsensusScheme, Digest>;
 
 // Follow mode uses an opaque resolver that ignores peer targets, but Commonware
 // requires a non-empty target list. Reusing one placeholder lets overflow
@@ -57,6 +58,7 @@ pub(super) struct Config<P, M> {
     pub(super) execution_provider: P,
     pub(super) scheme_provider: SchemeProvider,
     pub(super) network_identity: NetworkIdentity,
+    pub(super) pq_key_provider: PqKeyProvider,
 
     pub(super) last_finalized_height: Height,
     pub(super) finalized_tip: Option<(Height, Certificate)>,

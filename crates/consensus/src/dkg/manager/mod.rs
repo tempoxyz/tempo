@@ -6,8 +6,9 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{
     Digested,
-    bls12381::primitives::{group::Share, sharing::Sharing, variant::MinSig},
+    bls12381::primitives::group::Share,
     ed25519::{PrivateKey, PublicKey},
+    ml_dsa::{self, MlDsa65},
 };
 use commonware_p2p::Blocker;
 use commonware_runtime::{Clock, Metrics, Spawner, Storage};
@@ -97,6 +98,9 @@ pub(crate) struct Config<TExecutionLayer, TMarshal, TBlocker> {
 
     /// This node's initial share of the bls12381 private key.
     pub(crate) initial_share: Option<Share>,
+
+    /// Resolves validator ML-DSA-65 public keys from on-chain ValidatorConfigV3.
+    pub(crate) pq_key_provider: crate::validators::PqKeyProvider,
 }
 
 /// Execution-layer reads used by the DKG manager.
@@ -130,15 +134,11 @@ pub(crate) trait Marshal: Clone + Send + Sync + 'static {
 /// Epoch transitions emitted by the DKG manager.
 pub(crate) trait EpochManager: Send + Sync + 'static {
     /// Starts consensus for `epoch` with the DKG output and participant set.
-    ///
-    /// A present `share` makes the local validator a signer; without one, it
-    /// enters the epoch as a verifier.
     fn enter(
         &mut self,
         epoch: Epoch,
-        public: Sharing<MinSig>,
-        share: Option<Share>,
-        participants: ordered::Set<PublicKey>,
+        participants: ordered::BiMap<PublicKey, ml_dsa::PublicKey<MlDsa65>>,
+        is_signer: bool,
     ) -> eyre::Result<()>;
 
     /// Stops the consensus engine for `epoch`.
@@ -194,11 +194,10 @@ impl EpochManager for crate::epoch::manager::Mailbox {
     fn enter(
         &mut self,
         epoch: Epoch,
-        public: Sharing<MinSig>,
-        share: Option<Share>,
-        participants: ordered::Set<PublicKey>,
+        participants: ordered::BiMap<PublicKey, ml_dsa::PublicKey<MlDsa65>>,
+        is_signer: bool,
     ) -> eyre::Result<()> {
-        Self::enter(self, epoch, public, share, participants)
+        Self::enter(self, epoch, participants, is_signer)
     }
 
     fn exit(&mut self, epoch: Epoch) -> eyre::Result<()> {

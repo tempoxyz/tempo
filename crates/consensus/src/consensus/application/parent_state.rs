@@ -16,12 +16,14 @@ use eyre::{Report, WrapErr as _};
 use reth_provider::StateProvider as _;
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_node::{ExecutedState, TempoFullNode};
-use tempo_precompiles::validator_config_v2::ValidatorConfigV2;
+use tempo_precompiles::{
+    validator_config_v2::ValidatorConfigV2, validator_config_v3::ValidatorConfigV3,
+};
 use tracing::{Level, debug, info, instrument};
 
 use crate::{
     consensus::block::Block,
-    validators::{read_active_peers, read_validator_config_with_state},
+    validators::{read_active_peers, read_active_peers_v3, read_validator_config_with_state},
 };
 
 /// Reads the post-state of a boundary block's parent through
@@ -76,16 +78,21 @@ impl TempoParentState {
     )]
     fn next_players(&self, parent: &Block) -> eyre::Result<ordered::Set<PublicKey>> {
         let next_players = self
-            .read_validator_config(parent, read_active_peers)
-            .wrap_err("failed reading peers from validator config v2")?
-            .into_keys();
+            .read_validator_config::<ValidatorConfigV3, _>(parent, |v3| {
+                if v3.is_initialized().unwrap_or(false) {
+                    Ok(read_active_peers_v3(v3)?.into_keys())
+                } else {
+                    Ok(read_active_peers(&ValidatorConfigV2::new())?.into_keys())
+                }
+            })
+            .wrap_err("failed reading peers from validator config")?;
 
         debug!(?next_players, "determined next players");
         Ok(next_players)
     }
 
     /// Returns the epoch of the next full DKG ceremony, as the validator
-    /// config at `parent` schedules it. In all other epochs, the ceremony
+    /// config at parent schedules it. In all other epochs, the ceremony
     /// reshares the current polynomial.
     #[instrument(
         skip_all,
@@ -94,17 +101,22 @@ impl TempoParentState {
         ret
     )]
     fn next_full_dkg_epoch(&self, parent: &Block) -> eyre::Result<u64> {
-        self.read_validator_config(parent, |config| {
-            config
-                .get_next_network_identity_rotation_epoch()
-                .map_err(Report::new)
+        self.read_validator_config::<ValidatorConfigV3, _>(parent, |v3| {
+            if v3.is_initialized().unwrap_or(false) {
+                v3.get_next_network_identity_rotation_epoch()
+                    .map_err(Report::new)
+            } else {
+                ValidatorConfigV2::new()
+                    .get_next_network_identity_rotation_epoch()
+                    .map_err(Report::new)
+            }
         })
     }
 
-    fn read_validator_config<T>(
+    fn read_validator_config<C: Default, T>(
         &self,
         parent: &Block,
-        read_fn: impl FnOnce(&ValidatorConfigV2) -> eyre::Result<T>,
+        read_fn: impl FnOnce(&C) -> eyre::Result<T>,
     ) -> eyre::Result<T> {
         let state = self
             .executed_state

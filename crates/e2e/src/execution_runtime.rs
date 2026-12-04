@@ -18,6 +18,7 @@ use commonware_codec::Encode;
 use commonware_cryptography::{
     Signer,
     ed25519::{PrivateKey, PublicKey, Signature},
+    ml_dsa::{self, MlDsa65},
 };
 use commonware_runtime::Clock;
 use commonware_utils::ordered;
@@ -51,10 +52,11 @@ use tempo_node::{
     rpc::consensus::{TempoConsensusApiServer, TempoConsensusRpc},
 };
 use tempo_precompiles::{
-    VALIDATOR_CONFIG_V2_ADDRESS,
+    VALIDATOR_CONFIG_V2_ADDRESS, VALIDATOR_CONFIG_V3_ADDRESS,
     validator_config_v2::{
         IValidatorConfigV2, VALIDATOR_NS_ADD, VALIDATOR_NS_ROTATE, ValidatorConfigV2,
     },
+    validator_config_v3::{IValidatorConfigV3, VALIDATOR_V3_NS_ADD, ValidatorConfigV3},
 };
 use tokio::sync::oneshot;
 
@@ -191,6 +193,7 @@ impl Builder {
 
         // Just remove whatever is already written into chainspec.
         genesis.alloc.remove(&VALIDATOR_CONFIG_V2_ADDRESS);
+        genesis.alloc.remove(&VALIDATOR_CONFIG_V3_ADDRESS);
 
         let mut evm = create_genesis_evm(genesis_evm_env(genesis.config.chain_id));
         with_genesis_storage(&mut evm, || {
@@ -198,6 +201,11 @@ impl Builder {
             validator_config_v2
                 .initialize(admin())
                 .wrap_err("failed to initialize validator config v2")
+                .unwrap();
+            let mut validator_config_v3 = ValidatorConfigV3::new();
+            validator_config_v3
+                .initialize(admin())
+                .wrap_err("failed to initialize validator config v3")
                 .unwrap();
 
             for (public_key, validator) in validators {
@@ -207,17 +215,20 @@ impl Builder {
                     egress,
                     fee_recipient,
                     private_key,
+                    ml_dsa_private_key,
                     share: Some(_),
                 } = validator
                 {
+                    let ingress_str = ingress.to_string();
+                    let egress_str = egress.ip().to_string();
                     validator_config_v2
                         .add_validator(
                             admin(),
                             IValidatorConfigV2::addValidatorCall {
                                 validatorAddress: address,
                                 publicKey: public_key.encode().as_ref().try_into().unwrap(),
-                                ingress: ingress.to_string(),
-                                egress: egress.ip().to_string(),
+                                ingress: ingress_str.clone(),
+                                egress: egress_str.clone(),
                                 feeRecipient: fee_recipient,
                                 signature: sign_add_validator_args(
                                     genesis.config.chain_id,
@@ -229,6 +240,37 @@ impl Builder {
                                 )
                                 .encode()
                                 .into(),
+                            },
+                        )
+                        .unwrap();
+
+                    let ml_dsa_pk_bytes = ml_dsa_private_key.public_key().encode();
+                    let ml_dsa_pk_hash = alloy_primitives::keccak256(&ml_dsa_pk_bytes);
+                    let mut v3_hasher = Keccak256::new();
+                    v3_hasher.update(genesis.config.chain_id.to_be_bytes());
+                    v3_hasher.update(VALIDATOR_CONFIG_V3_ADDRESS.as_slice());
+                    v3_hasher.update(address.as_slice());
+                    v3_hasher.update([u8::try_from(ingress_str.len()).unwrap()]);
+                    v3_hasher.update(ingress_str.as_bytes());
+                    v3_hasher.update([u8::try_from(egress_str.len()).unwrap()]);
+                    v3_hasher.update(egress_str.as_bytes());
+                    v3_hasher.update(ml_dsa_pk_hash.as_slice());
+                    v3_hasher.update(fee_recipient.as_slice());
+                    let v3_msg = v3_hasher.finalize();
+                    let ed_sig = private_key.sign(VALIDATOR_V3_NS_ADD, v3_msg.as_slice());
+                    let pq_sig = ml_dsa_private_key.sign(VALIDATOR_V3_NS_ADD, v3_msg.as_slice());
+                    validator_config_v3
+                        .add_validator(
+                            admin(),
+                            IValidatorConfigV3::addValidatorCall {
+                                validatorAddress: address,
+                                publicKey: public_key.encode().as_ref().try_into().unwrap(),
+                                mlDsaPublicKey: ml_dsa_pk_bytes.to_vec().into(),
+                                ingress: ingress_str,
+                                egress: egress_str,
+                                feeRecipient: fee_recipient,
+                                signature: ed_sig.encode().to_vec().into(),
+                                mlDsaSignature: pq_sig.encode().to_vec().into(),
                             },
                         )
                         .unwrap();
@@ -403,6 +445,7 @@ impl ExecutionRuntime {
                             let AddValidatorV2 {
                                 http_url,
                                 private_key,
+                                ml_dsa_private_key,
                                 address,
                                 ingress,
                                 egress,
@@ -412,17 +455,20 @@ impl ExecutionRuntime {
                             let provider = ProviderBuilder::new()
                                 .wallet(wallet.clone())
                                 .connect_http(http_url);
-                            let validator_config =
-                                IValidatorConfigV2::new(VALIDATOR_CONFIG_V2_ADDRESS, provider);
-                            let receipt = validator_config
+                            let ed_pk: alloy::primitives::FixedBytes<32> = private_key
+                                .public_key()
+                                .encode()
+                                .as_ref()
+                                .try_into()
+                                .unwrap();
+                            let validator_config = IValidatorConfigV2::new(
+                                VALIDATOR_CONFIG_V2_ADDRESS,
+                                provider.clone(),
+                            );
+                            let _v2_receipt = validator_config
                                 .addValidator(
                                     address,
-                                    private_key
-                                        .public_key()
-                                        .encode()
-                                        .as_ref()
-                                        .try_into()
-                                        .unwrap(),
+                                    ed_pk,
                                     ingress.to_string(),
                                     egress.to_string(),
                                     fee_recipient,
@@ -443,6 +489,37 @@ impl ExecutionRuntime {
                                 .get_receipt()
                                 .await
                                 .unwrap();
+                            let ml_dsa_pk_bytes: alloy::primitives::Bytes =
+                                ml_dsa_private_key.public_key().encode().into();
+                            let (v3_ed_sig, v3_pq_sig) = sign_add_validator_v3_args(
+                                chain_spec.chain_id(),
+                                &private_key,
+                                &ml_dsa_private_key,
+                                &ml_dsa_pk_bytes,
+                                address,
+                                ingress,
+                                egress,
+                                fee_recipient,
+                            );
+                            let validator_config_v3 =
+                                IValidatorConfigV3::new(VALIDATOR_CONFIG_V3_ADDRESS, provider);
+                            let receipt = validator_config_v3
+                                .addValidator(
+                                    address,
+                                    ed_pk,
+                                    ml_dsa_pk_bytes,
+                                    ingress.to_string(),
+                                    egress.to_string(),
+                                    fee_recipient,
+                                    v3_ed_sig,
+                                    v3_pq_sig,
+                                )
+                                .send()
+                                .await
+                                .unwrap()
+                                .get_receipt()
+                                .await
+                                .unwrap();
                             let _ = response.send(receipt);
                         }
                         Message::DeactivateValidatorV2(deacivate_validator_v2) => {
@@ -454,16 +531,34 @@ impl ExecutionRuntime {
                             let provider = ProviderBuilder::new()
                                 .wallet(wallet.clone())
                                 .connect_http(http_url);
-                            let validator_config_v2 =
-                                IValidatorConfigV2::new(VALIDATOR_CONFIG_V2_ADDRESS, provider);
+                            let validator_config_v2 = IValidatorConfigV2::new(
+                                VALIDATOR_CONFIG_V2_ADDRESS,
+                                provider.clone(),
+                            );
                             let id = validator_config_v2
                                 .validatorByAddress(address)
                                 .call()
                                 .await
                                 .unwrap()
                                 .index;
-                            let receipt = validator_config_v2
+                            let _v2_receipt = validator_config_v2
                                 .deactivateValidator(id)
+                                .send()
+                                .await
+                                .unwrap()
+                                .get_receipt()
+                                .await
+                                .unwrap();
+                            let validator_config_v3 =
+                                IValidatorConfigV3::new(VALIDATOR_CONFIG_V3_ADDRESS, provider);
+                            let id_v3 = validator_config_v3
+                                .validatorByAddress(address)
+                                .call()
+                                .await
+                                .unwrap()
+                                .index;
+                            let receipt = validator_config_v3
+                                .deactivateValidator(id_v3)
                                 .send()
                                 .await
                                 .unwrap()
@@ -487,6 +582,7 @@ impl ExecutionRuntime {
                             let RotateValidator {
                                 http_url,
                                 private_key,
+                                ml_dsa_private_key,
                                 address,
                                 ingress,
                                 egress,
@@ -495,23 +591,26 @@ impl ExecutionRuntime {
                             let provider = ProviderBuilder::new()
                                 .wallet(wallet.clone())
                                 .connect_http(http_url);
-                            let validator_config =
-                                IValidatorConfigV2::new(VALIDATOR_CONFIG_V2_ADDRESS, provider);
+                            let ed_pk: alloy::primitives::FixedBytes<32> = private_key
+                                .public_key()
+                                .encode()
+                                .as_ref()
+                                .try_into()
+                                .unwrap();
+                            let validator_config = IValidatorConfigV2::new(
+                                VALIDATOR_CONFIG_V2_ADDRESS,
+                                provider.clone(),
+                            );
                             let id = validator_config
                                 .validatorByAddress(address)
                                 .call()
                                 .await
                                 .unwrap()
                                 .index;
-                            let receipt = validator_config
+                            let _v2_receipt = validator_config
                                 .rotateValidator(
                                     id,
-                                    private_key
-                                        .public_key()
-                                        .encode()
-                                        .as_ref()
-                                        .try_into()
-                                        .unwrap(),
+                                    ed_pk,
                                     ingress.to_string(),
                                     egress.to_string(),
                                     sign_rotate_validator_args(
@@ -523,6 +622,41 @@ impl ExecutionRuntime {
                                     )
                                     .encode()
                                     .into(),
+                                )
+                                .send()
+                                .await
+                                .unwrap()
+                                .get_receipt()
+                                .await
+                                .unwrap();
+                            let ml_dsa_pk_bytes: alloy::primitives::Bytes =
+                                ml_dsa_private_key.public_key().encode().into();
+                            let (v3_ed_sig, v3_pq_sig) = sign_rotate_validator_v3_args(
+                                chain_spec.chain_id(),
+                                &private_key,
+                                &ml_dsa_private_key,
+                                &ml_dsa_pk_bytes,
+                                address,
+                                ingress,
+                                egress,
+                            );
+                            let validator_config_v3 =
+                                IValidatorConfigV3::new(VALIDATOR_CONFIG_V3_ADDRESS, provider);
+                            let id_v3 = validator_config_v3
+                                .validatorByAddress(address)
+                                .call()
+                                .await
+                                .unwrap()
+                                .index;
+                            let receipt = validator_config_v3
+                                .rotateValidator(
+                                    id_v3,
+                                    ed_pk,
+                                    ml_dsa_pk_bytes,
+                                    ingress.to_string(),
+                                    egress.to_string(),
+                                    v3_ed_sig,
+                                    v3_pq_sig,
                                 )
                                 .send()
                                 .await
@@ -542,9 +676,21 @@ impl ExecutionRuntime {
                             let provider = ProviderBuilder::new()
                                 .wallet(wallet.clone())
                                 .connect_http(http_url);
-                            let validator_config_v2 =
-                                IValidatorConfigV2::new(VALIDATOR_CONFIG_V2_ADDRESS, provider);
-                            let receipt = validator_config_v2
+                            let validator_config_v2 = IValidatorConfigV2::new(
+                                VALIDATOR_CONFIG_V2_ADDRESS,
+                                provider.clone(),
+                            );
+                            let _v2_receipt = validator_config_v2
+                                .setFeeRecipient(index, fee_recipient)
+                                .send()
+                                .await
+                                .unwrap()
+                                .get_receipt()
+                                .await
+                                .unwrap();
+                            let validator_config_v3 =
+                                IValidatorConfigV3::new(VALIDATOR_CONFIG_V3_ADDRESS, provider);
+                            let receipt = validator_config_v3
                                 .setFeeRecipient(index, fee_recipient)
                                 .send()
                                 .await
@@ -563,9 +709,21 @@ impl ExecutionRuntime {
                             let provider = ProviderBuilder::new()
                                 .wallet(wallet.clone())
                                 .connect_http(http_url);
-                            let validator_config =
-                                IValidatorConfigV2::new(VALIDATOR_CONFIG_V2_ADDRESS, provider);
-                            let receipt = validator_config
+                            let validator_config = IValidatorConfigV2::new(
+                                VALIDATOR_CONFIG_V2_ADDRESS,
+                                provider.clone(),
+                            );
+                            let _v2_receipt = validator_config
+                                .setNetworkIdentityRotationEpoch(epoch)
+                                .send()
+                                .await
+                                .unwrap()
+                                .get_receipt()
+                                .await
+                                .unwrap();
+                            let validator_config_v3 =
+                                IValidatorConfigV3::new(VALIDATOR_CONFIG_V3_ADDRESS, provider);
+                            let receipt = validator_config_v3
                                 .setNetworkIdentityRotationEpoch(epoch)
                                 .send()
                                 .await
@@ -644,6 +802,7 @@ impl ExecutionRuntime {
                 AddValidatorV2 {
                     http_url,
                     private_key: validator.private_key().clone(),
+                    ml_dsa_private_key: validator.ml_dsa_private_key.clone(),
                     address: validator.chain_address,
                     ingress: validator.ingress(),
                     egress: validator.egress(),
@@ -728,6 +887,7 @@ impl ExecutionRuntime {
                 RotateValidator {
                     http_url,
                     private_key: validator.private_key().clone(),
+                    ml_dsa_private_key: validator.ml_dsa_private_key.clone(),
                     address: validator.chain_address,
                     ingress: validator.ingress(),
                     egress: validator.egress(),
@@ -1120,6 +1280,7 @@ struct AddValidatorV2 {
     /// URL of the node to send this to.
     http_url: Url,
     private_key: PrivateKey,
+    ml_dsa_private_key: ml_dsa::PrivateKey<MlDsa65>,
     address: Address,
     ingress: SocketAddr,
     egress: IpAddr,
@@ -1145,6 +1306,7 @@ struct RotateValidator {
     /// URL of the node to send this to.
     http_url: Url,
     private_key: PrivateKey,
+    ml_dsa_private_key: ml_dsa::PrivateKey<MlDsa65>,
     address: Address,
     ingress: SocketAddr,
     egress: IpAddr,
@@ -1218,4 +1380,85 @@ fn sign_rotate_validator_args(
     hasher.update(egress.to_string().as_bytes());
     let msg = hasher.finalize();
     key.sign(VALIDATOR_NS_ROTATE, msg.as_slice())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_add_validator_v3_args(
+    chain_id: u64,
+    key: &PrivateKey,
+    ml_dsa_key: &ml_dsa::PrivateKey<MlDsa65>,
+    ml_dsa_pk_bytes: &[u8],
+    address: Address,
+    ingress: SocketAddr,
+    egress: IpAddr,
+    fee_recipient: Address,
+) -> (alloy::primitives::Bytes, alloy::primitives::Bytes) {
+    let ml_dsa_pk_hash = alloy::primitives::keccak256(ml_dsa_pk_bytes);
+    let ingress_str = ingress.to_string();
+    let egress_str = egress.to_string();
+    let mut hasher = Keccak256::new();
+    hasher.update(chain_id.to_be_bytes());
+    hasher.update(VALIDATOR_CONFIG_V3_ADDRESS.as_slice());
+    hasher.update(address.as_slice());
+    hasher.update([ingress_str.len() as u8]);
+    hasher.update(ingress_str.as_bytes());
+    hasher.update([egress_str.len() as u8]);
+    hasher.update(egress_str.as_bytes());
+    hasher.update(ml_dsa_pk_hash.as_slice());
+    hasher.update(fee_recipient.as_slice());
+    let msg = hasher.finalize();
+    (
+        key.sign(
+            tempo_precompiles::validator_config_v3::VALIDATOR_V3_NS_ADD,
+            msg.as_slice(),
+        )
+        .encode()
+        .into(),
+        ml_dsa_key
+            .sign(
+                tempo_precompiles::validator_config_v3::VALIDATOR_V3_NS_ADD,
+                msg.as_slice(),
+            )
+            .encode()
+            .into(),
+    )
+}
+
+fn sign_rotate_validator_v3_args(
+    chain_id: u64,
+    key: &PrivateKey,
+    ml_dsa_key: &ml_dsa::PrivateKey<MlDsa65>,
+    ml_dsa_pk_bytes: &[u8],
+    address: Address,
+    ingress: SocketAddr,
+    egress: IpAddr,
+) -> (alloy::primitives::Bytes, alloy::primitives::Bytes) {
+    let ml_dsa_pk_hash = alloy::primitives::keccak256(ml_dsa_pk_bytes);
+    let ingress_str = ingress.to_string();
+    let egress_str = egress.to_string();
+    let mut hasher = Keccak256::new();
+    hasher.update(chain_id.to_be_bytes());
+    hasher.update(VALIDATOR_CONFIG_V3_ADDRESS.as_slice());
+    hasher.update(address.as_slice());
+    hasher.update([ingress_str.len() as u8]);
+    hasher.update(ingress_str.as_bytes());
+    hasher.update([egress_str.len() as u8]);
+    hasher.update(egress_str.as_bytes());
+    hasher.update(ml_dsa_pk_hash.as_slice());
+    let msg = hasher.finalize();
+    (
+        key.sign(
+            tempo_precompiles::validator_config_v3::VALIDATOR_V3_NS_ROTATE,
+            msg.as_slice(),
+        )
+        .encode()
+        .into(),
+        ml_dsa_key
+            .sign(
+                tempo_precompiles::validator_config_v3::VALIDATOR_V3_NS_ROTATE,
+                msg.as_slice(),
+            )
+            .encode()
+            .into(),
+    )
 }

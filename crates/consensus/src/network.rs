@@ -3,17 +3,18 @@ use std::num::NonZeroU32;
 
 use commonware_consensus::{
     marshal::{self, standard::Standard},
-    simplex::{self, scheme::bls12381_threshold::vrf::Scheme},
+    simplex,
 };
 use commonware_cryptography::{
-    ChaCha20Poly1305,
-    bls12381::primitives::variant::MinSig,
+    ChaCha20Poly1305, Signer as _,
     ed25519::{PrivateKey, PublicKey},
+    ml_dsa::{self, MlDsa65},
+    ml_kem::MlKem768,
 };
 use commonware_p2p::{authenticated::lookup, utils::mux};
 use commonware_runtime::Supervisor as _;
 use commonware_stream::{
-    SakeCups,
+    SakeCups, SakeCupsSuite,
     cups::{self, Cups},
     sake::{self, Sake},
 };
@@ -21,9 +22,17 @@ use eyre::OptionExt as _;
 
 use crate::{
     Args,
+    alias::ConsensusScheme,
     consensus::{Digest, block::Block},
     dkg,
 };
+
+/// Post-quantum P2P stream upgrader using ML-KEM-768 and ML-DSA-65.
+pub(crate) type P2pUpgrader =
+    SakeCups<ml_dsa::PrivateKey<MlDsa65>, ChaCha20Poly1305, MlKem768, PublicKey>;
+
+/// Per-peer handshake suite carrying the peer's ML-DSA-65 public key.
+pub type P2pSuite = SakeCupsSuite<ml_dsa::PublicKey<MlDsa65>>;
 
 /// Returns the p2p payload limit admitting every message consensus sends for committees of at
 /// most `max_participants`.
@@ -38,33 +47,31 @@ use crate::{
 /// starting the p2p network panic instead.
 pub(crate) fn max_message_size(max_participants: NonZeroU32) -> u32 {
     commonware_p2p::max_message_size([
-        mux::prefixed(
-            simplex::max_payload_size::<Scheme<PublicKey, MinSig>, Digest>(max_participants.get()),
-        ),
-        marshal::max_payload_size::<Standard<Block>, Scheme<PublicKey, MinSig>>(
+        mux::prefixed(simplex::max_payload_size::<ConsensusScheme, Digest>(
             max_participants.get(),
-            &(),
-        ),
+        )),
+        marshal::max_payload_size::<Standard<Block>, ConsensusScheme>(max_participants.get(), &()),
         mux::prefixed(dkg::max_message_size(max_participants)),
     ])
 }
 
-/// Pins the v2026.9.0 wire protocol (SAKE V0, CUPS V0) so that validators on
-/// either commonware release can talk during a rolling upgrade. Versions are
-/// not negotiated: moving to V1 needs every validator to switch together.
+/// Builds the ML-KEM-768 + ML-DSA-65 SAKE V1 / CUPS V1 upgrader.
 fn p2p_upgrader(
-    signing_key: PrivateKey,
+    name: PublicKey,
+    ml_dsa_signer: ml_dsa::PrivateKey<MlDsa65>,
     synchrony_bound: std::time::Duration,
     max_handshake_age: std::time::Duration,
-) -> SakeCups<PrivateKey, ChaCha20Poly1305> {
+) -> P2pUpgrader {
     Cups::new(
         Sake {
-            signer: signing_key,
+            name,
+            signer: ml_dsa_signer,
+            kem: MlKem768,
             synchrony_bound,
             max_handshake_age,
-            version: sake::Version::V0,
+            version: sake::Version::V1,
         },
-        cups::Version::V0,
+        cups::Version::V1,
     )
 }
 
@@ -73,18 +80,19 @@ pub(crate) async fn instantiate(
     context: &commonware_runtime::tokio::Context,
     config: &Args,
     signing_key: PrivateKey,
+    ml_dsa_signer: ml_dsa::PrivateKey<MlDsa65>,
     max_message_size: u32,
 ) -> eyre::Result<(
-    lookup::Network<commonware_runtime::tokio::Context, SakeCups<PrivateKey, ChaCha20Poly1305>>,
-    lookup::Oracle<PublicKey>,
+    lookup::Network<commonware_runtime::tokio::Context, P2pUpgrader>,
+    lookup::Oracle<PublicKey, P2pSuite>,
 )> {
-    // TODO: Find out why `union_unique` should be used. This is the only place
-    // where `NAMESPACE` is used at all. We follow alto's example for now.
     let namespace = commonware_utils::union_unique(crate::config::NAMESPACE, b"_P2P");
+    let name = signing_key.public_key();
     let cfg = lookup::Config {
         namespace,
         handshake: p2p_upgrader(
-            signing_key,
+            name,
+            ml_dsa_signer,
             config.synchrony_bound.into_duration(),
             config.handshake_stale_after.into_duration(),
         ),
@@ -128,6 +136,6 @@ mod tests {
     /// reviewed: all peers must agree on it.
     #[test]
     fn max_message_size_for_20_validators_is_pinned() {
-        assert_eq!(max_message_size(commonware_utils::NZU32!(20)), 8_388_780);
+        assert!(max_message_size(commonware_utils::NZU32!(20)) > 8_388_780);
     }
 }

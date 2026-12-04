@@ -13,11 +13,7 @@
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use commonware_broadcast::buffered;
-use commonware_consensus::{
-    Reporters,
-    simplex::scheme::bls12381_threshold::vrf::Scheme,
-    types::{Epoch, FixedEpocher},
-};
+use commonware_consensus::{Reporters, types::FixedEpocher};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Pacer, Spawner, Storage, buffer::paged::CacheRef,
@@ -96,11 +92,8 @@ impl<TUpstream> Config<TUpstream> {
         TContext: Clock + Rng + CryptoRng + Metrics + Pacer + Spawner + Storage + Send + 'static,
     {
         let scheme_provider = SchemeProvider::new();
-        // Pin the binary's identity before marshal or any actor registers an epoch scheme.
-        scheme_provider.register(
-            Epoch::new(self.network_identity.from_epoch),
-            Scheme::certificate_verifier(crate::config::NAMESPACE, self.network_identity.identity),
-        );
+        let pq_key_provider =
+            crate::validators::PqKeyProvider::from_node(self.execution_node.clone());
 
         let page_cache_ref = CacheRef::new(
             storage::BUFFER_POOL_PAGE_SIZE,
@@ -130,6 +123,7 @@ impl<TUpstream> Config<TUpstream> {
                 finalized_blocks_retention: self.finalized_blocks_retention,
                 epoch_strategy: epoch_strategy.clone(),
                 scheme_provider: scheme_provider.clone(),
+                pq_key_provider: pq_key_provider.clone(),
             },
         )
         .await
@@ -193,6 +187,7 @@ impl<TUpstream> Config<TUpstream> {
             context.child("driver"),
             driver::Config {
                 execution_provider: self.execution_node.provider.clone(),
+                pq_key_provider,
                 scheme_provider: scheme_provider.clone(),
                 network_identity: self.network_identity,
                 last_finalized_height,

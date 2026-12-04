@@ -11,7 +11,7 @@ use alloy_primitives::B256;
 use commonware_codec::ReadExt as _;
 use commonware_consensus::types::{Epocher, FixedEpocher, Height};
 use commonware_cryptography::ed25519::PublicKey;
-use commonware_p2p::{Address, AddressableManager, AddressableTrackedPeers, Provider};
+use commonware_p2p::{Address, Provider};
 use commonware_runtime::{
     Clock, ContextCell, Metrics, Spawner, spawn_cell,
     telemetry::metrics::{Gauge, MetricsExt as _},
@@ -20,27 +20,28 @@ use commonware_utils::ordered;
 use eyre::{OptionExt as _, WrapErr as _};
 use futures::{StreamExt as _, channel::mpsc};
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
-use tempo_precompiles::validator_config_v2::ValidatorConfigV2;
+use tempo_precompiles::validator_config_v3::ValidatorConfigV3;
 use tempo_primitives::TempoHeader;
 use tracing::{Span, debug, error, info_span, instrument, warn};
 
 use crate::{
     executor,
+    network::P2pSuite,
     utils::public_key_to_b256,
-    validators::{DecodedValidatorV2, ExecutionNode, read_validator_config_at_block_hash},
+    validators::{DecodedValidatorV3, ExecutionNode, read_validator_config_at_block_hash},
 };
 
 /// The interval on which peer sets are refreshed during normal operation.
 const HEARTBEAT_UPDATE_INTERVAL: Duration = Duration::from_secs(30);
 
 use super::{
-    ExecutionLayer,
+    ExecutionLayer, PeerOracle,
     ingress::{Message, MessageWithCause},
 };
 
 pub(crate) struct Actor<TContext, TPeerManager, TExecutionNode>
 where
-    TPeerManager: AddressableManager<PublicKey = PublicKey>,
+    TPeerManager: PeerOracle,
 {
     context: ContextCell<TContext>,
 
@@ -62,7 +63,7 @@ where
 impl<TContext, TPeerManager, TExecutionNode> Actor<TContext, TPeerManager, TExecutionNode>
 where
     TContext: Clock + Metrics + Spawner,
-    TPeerManager: AddressableManager<PublicKey = PublicKey>,
+    TPeerManager: PeerOracle,
     TExecutionNode: ExecutionLayer,
 {
     pub(super) fn new(
@@ -225,14 +226,16 @@ where
             match peers.what_has_changed_compared_to(tracked) {
                 WhatHasChanged::Nothing => {}
                 WhatHasChanged::Addresses => {
-                    self.oracle.overwrite(peers.to_flat_map());
+                    self.oracle.overwrite_addresses(peers.to_flat_map());
                 }
                 WhatHasChanged::Peers => {
-                    self.oracle.track(height, peers.clone());
+                    self.oracle
+                        .track_peers(height, peers.primary.clone(), peers.secondary.clone());
                 }
             }
         } else {
-            self.oracle.track(height, peers.clone());
+            self.oracle
+                .track_peers(height, peers.primary.clone(), peers.secondary.clone());
         }
 
         self.peers.metric().set(peers.len() as i64);
@@ -253,8 +256,8 @@ enum WhatHasChanged {
 
 #[derive(Clone, Debug)]
 struct Peers {
-    primary: ordered::Map<PublicKey, Address>,
-    secondary: ordered::Map<PublicKey, Address>,
+    primary: ordered::Map<PublicKey, (Address, P2pSuite)>,
+    secondary: ordered::Map<PublicKey, (Address, P2pSuite)>,
 }
 
 impl Peers {
@@ -262,7 +265,21 @@ impl Peers {
         if old.primary.keys() == self.primary.keys()
             && old.secondary.keys() == self.secondary.keys()
         {
-            if old.primary.values() == self.primary.values()
+            let suites_match = old
+                .primary
+                .values()
+                .iter()
+                .zip(self.primary.values())
+                .all(|((_, a), (_, b))| a == b)
+                && old
+                    .secondary
+                    .values()
+                    .iter()
+                    .zip(self.secondary.values())
+                    .all(|((_, a), (_, b))| a == b);
+            if !suites_match {
+                WhatHasChanged::Peers
+            } else if old.primary.values() == self.primary.values()
                 && old.secondary.values() == self.secondary.values()
             {
                 WhatHasChanged::Nothing
@@ -283,17 +300,8 @@ impl Peers {
             self.primary
                 .iter_pairs()
                 .chain(self.secondary.iter_pairs())
-                .map(|(key, val)| (key.clone(), val.clone())),
+                .map(|(key, (addr, _))| (key.clone(), addr.clone())),
         )
-    }
-}
-
-impl From<Peers> for AddressableTrackedPeers<PublicKey> {
-    fn from(value: Peers) -> Self {
-        Self {
-            primary: value.primary,
-            secondary: value.secondary,
-        }
     }
 }
 
@@ -323,54 +331,59 @@ impl PeersBuilder {
         let (_, _, (primary, secondary)) = read_validator_config_at_block_hash(
             node,
             hash,
-            |config: &ValidatorConfigV2| {
+            |config: &ValidatorConfigV3| {
                 let mut active_validators = HashMap::new();
                 for (i, raw) in config
                     .get_active_validators()
-                    .wrap_err("failed reading active validator set from contract")?
+                    .wrap_err("failed reading active validator set from ValidatorConfigV3")?
                     .into_iter()
                     .enumerate()
                 {
                     if let Ok(decoded) =
-                        DecodedValidatorV2::decode_from_contract(raw).inspect_err(|error| {
+                        DecodedValidatorV3::decode_from_contract(raw).inspect_err(|error| {
                             warn!(
-                                    %error,
-                                    position = i,
-                                    "failed decoding active validator in contract",
+                                %error,
+                                position = i,
+                                "failed decoding active validator in ValidatorConfigV3",
                             )
                         })
                         && active_validators
-                            .insert(decoded.public_key().clone(), decoded.to_p2p_address())
+                            .insert(
+                                decoded.public_key().clone(),
+                                (
+                                    decoded.to_p2p_address(),
+                                    P2pSuite::from(decoded.ml_dsa_public_key().clone()),
+                                ),
+                            )
                             .is_some()
                     {
                         warn!(
                             duplicate = %decoded.public_key(),
-                            "found duplicate public keys",
+                            "found duplicate public keys in ValidatorConfigV3",
                         );
                     }
                 }
                 debug!(
-                    ?active_validators,
-                    "read active validators from contract, now extending with \
-                    historic peers that are still in the peer set but no \
-                    longer marked active",
+                    active = active_validators.len(),
+                    "read active validators from ValidatorConfigV3, extending with historic DKG peers",
                 );
                 let primary = ordered::Map::from_iter_dedup(primary.into_iter().map(|peer| {
                     active_validators.remove_entry(&peer).unwrap_or_else(|| {
                         let decoded = config
                             .validator_by_public_key(public_key_to_b256(&peer))
                             .map_err(eyre::Report::new)
-                            .and_then(DecodedValidatorV2::decode_from_contract)
+                            .and_then(DecodedValidatorV3::decode_from_contract)
                             .wrap_err_with(|| {
-                                format!(
-                                    "failed to read DKG peer `{peer}` from validator config contract"
-                                )
+                                format!("failed to read DKG peer {peer} from ValidatorConfigV3")
                             })
-                            .expect(
-                                "invariant: DKG peers must have an entry in the \
-                                smart contract and be well formed",
-                            );
-                        (decoded.public_key().clone(), decoded.to_p2p_address())
+                            .expect("invariant: DKG peers must have an entry in ValidatorConfigV3");
+                        (
+                            decoded.public_key().clone(),
+                            (
+                                decoded.to_p2p_address(),
+                                P2pSuite::from(decoded.ml_dsa_public_key().clone()),
+                            ),
+                        )
                     })
                 }));
 
@@ -379,21 +392,23 @@ impl PeersBuilder {
                         let decoded = config
                             .validator_by_public_key(public_key_to_b256(&peer))
                             .map_err(eyre::Report::new)
-                            .and_then(DecodedValidatorV2::decode_from_contract)
+                            .and_then(DecodedValidatorV3::decode_from_contract)
                             .wrap_err_with(|| {
                                 format!(
-                                    "failed to read next DKG peer `{peer}` from validator config contract"
+                                    "failed to read next DKG peer {peer} from ValidatorConfigV3"
                                 )
                             })
                             .expect(
-                                "invariant: next DKG peers must have an entry in the \
-                                smart contract and be well formed",
+                                "invariant: next DKG peers must have an entry in ValidatorConfigV3",
                             );
-                        slot.insert_entry(decoded.to_p2p_address());
+                        slot.insert_entry((
+                            decoded.to_p2p_address(),
+                            P2pSuite::from(decoded.ml_dsa_public_key().clone()),
+                        ));
                     }
                 }
 
-                let secondary = ordered::Map::from_iter_dedup(active_validators.into_iter());
+                let secondary = ordered::Map::from_iter_dedup(active_validators);
 
                 Ok((primary, secondary))
             },
@@ -422,7 +437,7 @@ mod tests {
     };
 
     use alloy_consensus::Header;
-    use alloy_primitives::{Address as AlloyAddress, B256, Keccak256, U256};
+    use alloy_primitives::{Address as AlloyAddress, B256, Keccak256, U256, keccak256};
     use commonware_actor::Feedback;
     use commonware_codec::Encode as _;
     use commonware_cryptography::{
@@ -432,6 +447,7 @@ mod tests {
             primitives::{sharing::Mode, variant::MinSig},
         },
         ed25519::PrivateKey,
+        ml_dsa::{self, MlDsa65},
     };
     use commonware_p2p::{PeerSetSubscription, TrackedPeers};
     use commonware_runtime::{Runner as _, deterministic::Runner};
@@ -444,14 +460,12 @@ mod tests {
     };
     use tempo_node::evm::{TempoEvm, TempoEvmConfig};
     use tempo_precompiles::{
+        VALIDATOR_CONFIG_V3_ADDRESS,
         storage::{StorageCtx, hashmap::HashMapStorageProvider},
-        validator_config_v2::{IValidatorConfigV2, VALIDATOR_NS_ADD},
+        validator_config_v3::{IValidatorConfigV3, VALIDATOR_V3_NS_ADD},
     };
 
     use super::*;
-
-    const VALIDATOR_CONFIG_V2_ADDRESS: AlloyAddress =
-        alloy_primitives::address!("0xCCCCCCCC00000000000000000000000000000001");
 
     struct TestExecutionNode {
         hash: B256,
@@ -521,23 +535,21 @@ mod tests {
         }
     }
 
-    impl AddressableManager for RecordingOracle {
-        fn track<R>(&mut self, id: u64, peers: R) -> Feedback
-        where
-            R: Into<AddressableTrackedPeers<PublicKey>> + Send,
-        {
-            let peers = peers.into();
-            self.tracked.lock().unwrap().push((
-                id,
-                Peers {
-                    primary: peers.primary,
-                    secondary: peers.secondary,
-                },
-            ));
+    impl PeerOracle for RecordingOracle {
+        fn track_peers(
+            &mut self,
+            id: u64,
+            primary: ordered::Map<PublicKey, (Address, P2pSuite)>,
+            secondary: ordered::Map<PublicKey, (Address, P2pSuite)>,
+        ) -> Feedback {
+            self.tracked
+                .lock()
+                .unwrap()
+                .push((id, Peers { primary, secondary }));
             Feedback::Ok
         }
 
-        fn overwrite(&mut self, _peers: ordered::Map<PublicKey, Address>) -> Feedback {
+        fn overwrite_addresses(&mut self, _peers: ordered::Map<PublicKey, Address>) -> Feedback {
             panic!("test expects a peer membership change")
         }
     }
@@ -545,6 +557,7 @@ mod tests {
     struct ValidatorFixture {
         private_key: PrivateKey,
         public_key: PublicKey,
+        ml_dsa_private_key: ml_dsa::PrivateKey<MlDsa65>,
         validator_address: AlloyAddress,
         ingress: String,
         egress: String,
@@ -554,6 +567,7 @@ mod tests {
     fn peer(seed: u8) -> ValidatorFixture {
         let private_key = PrivateKey::from_seed(u64::from(seed));
         let public_key = private_key.public_key();
+        let ml_dsa_private_key = crate::test_utils::ml_dsa_key_for_ed25519(&public_key);
         let validator_address = AlloyAddress::repeat_byte(seed);
         let egress_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, seed));
         let ingress_socket = SocketAddr::new(egress_ip, 8000 + u16::from(seed));
@@ -565,6 +579,7 @@ mod tests {
         ValidatorFixture {
             private_key,
             public_key,
+            ml_dsa_private_key,
             validator_address,
             ingress: ingress_socket.to_string(),
             egress: egress_ip.to_string(),
@@ -573,29 +588,38 @@ mod tests {
     }
 
     impl ValidatorFixture {
-        fn add_validator_call(&self) -> IValidatorConfigV2::addValidatorCall {
+        fn add_validator_call(&self) -> IValidatorConfigV3::addValidatorCall {
+            let ml_dsa_pk_bytes = self.ml_dsa_private_key.public_key().encode();
+            let ml_dsa_pk_hash = keccak256(&ml_dsa_pk_bytes);
             let mut hasher = Keccak256::new();
             hasher.update(1u64.to_be_bytes());
-            hasher.update(VALIDATOR_CONFIG_V2_ADDRESS.as_slice());
+            hasher.update(VALIDATOR_CONFIG_V3_ADDRESS.as_slice());
             hasher.update(self.validator_address.as_slice());
             hasher.update([self.ingress.len() as u8]);
             hasher.update(self.ingress.as_bytes());
             hasher.update([self.egress.len() as u8]);
             hasher.update(self.egress.as_bytes());
+            hasher.update(ml_dsa_pk_hash.as_slice());
             hasher.update(self.validator_address.as_slice());
             let message = hasher.finalize();
             let signature = self
                 .private_key
-                .sign(VALIDATOR_NS_ADD, message.as_slice())
+                .sign(VALIDATOR_V3_NS_ADD, message.as_slice())
+                .encode();
+            let ml_dsa_signature = self
+                .ml_dsa_private_key
+                .sign(VALIDATOR_V3_NS_ADD, message.as_slice())
                 .encode();
 
-            IValidatorConfigV2::addValidatorCall {
+            IValidatorConfigV3::addValidatorCall {
                 validatorAddress: self.validator_address,
                 publicKey: public_key_to_b256(&self.public_key),
+                mlDsaPublicKey: ml_dsa_pk_bytes.into(),
                 ingress: self.ingress.clone(),
                 egress: self.egress.clone(),
                 feeRecipient: self.validator_address,
                 signature: signature.into(),
+                mlDsaSignature: ml_dsa_signature.into(),
             }
         }
     }
@@ -607,7 +631,7 @@ mod tests {
         let owner = AlloyAddress::repeat_byte(0xAA);
 
         StorageCtx::enter(&mut storage, || -> eyre::Result<()> {
-            let mut config = ValidatorConfigV2::new();
+            let mut config = ValidatorConfigV3::new();
             config.initialize(owner)?;
             for validator in validators {
                 config.add_validator(owner, validator.add_validator_call())?;
@@ -659,14 +683,20 @@ mod tests {
         })
     }
 
-    fn assert_peer(map: &ordered::Map<PublicKey, Address>, validator: &ValidatorFixture) {
+    fn assert_peer(
+        map: &ordered::Map<PublicKey, (Address, P2pSuite)>,
+        validator: &ValidatorFixture,
+    ) {
         assert_eq!(
-            map.get_value(&validator.public_key),
+            map.get_value(&validator.public_key).map(|(addr, _)| addr),
             Some(&validator.p2p_address),
         );
     }
 
-    fn assert_no_peer(map: &ordered::Map<PublicKey, Address>, validator: &ValidatorFixture) {
+    fn assert_no_peer(
+        map: &ordered::Map<PublicKey, (Address, P2pSuite)>,
+        validator: &ValidatorFixture,
+    ) {
         assert!(map.get_value(&validator.public_key).is_none());
     }
 

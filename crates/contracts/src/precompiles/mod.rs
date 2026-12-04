@@ -15,6 +15,7 @@ pub mod tip403_registry;
 pub mod tip_fee_manager;
 pub mod validator_config;
 pub mod validator_config_v2;
+pub mod validator_config_v3;
 pub mod zone_factory;
 pub mod zone_verifier;
 
@@ -35,6 +36,7 @@ pub use tip20_factory::*;
 pub use tip403_registry::*;
 pub use validator_config::*;
 pub use validator_config_v2::*;
+pub use validator_config_v3::*;
 pub use zone_factory::*;
 pub use zone_verifier::*;
 
@@ -55,6 +57,8 @@ pub const ACCOUNT_KEYCHAIN_ADDRESS: Address =
     address!("0xAAAAAAAA00000000000000000000000000000000");
 pub const VALIDATOR_CONFIG_V2_ADDRESS: Address =
     address!("0xCCCCCCCC00000000000000000000000000000001");
+pub const VALIDATOR_CONFIG_V3_ADDRESS: Address =
+    address!("0xCCCCCCCC00000000000000000000000000000002");
 pub const ADDRESS_REGISTRY_ADDRESS: Address =
     address!("0xFDC0000000000000000000000000000000000000");
 pub const SIGNATURE_VERIFIER_ADDRESS: Address =
@@ -76,6 +80,7 @@ pub const SYSTEM_PRECOMPILES: &[(Address, TempoHardfork)] = &[
     (ACCOUNT_KEYCHAIN_ADDRESS, TempoHardfork::Genesis),
     (VALIDATOR_CONFIG_ADDRESS, TempoHardfork::Genesis),
     (VALIDATOR_CONFIG_V2_ADDRESS, TempoHardfork::Genesis),
+    (VALIDATOR_CONFIG_V3_ADDRESS, TempoHardfork::Genesis),
     (TIP20_FACTORY_ADDRESS, TempoHardfork::Genesis),
     (ADDRESS_REGISTRY_ADDRESS, TempoHardfork::T3),
     (SIGNATURE_VERIFIER_ADDRESS, TempoHardfork::T3),

@@ -1,4 +1,5 @@
-//! Validators continue finalizing across the epoch that activates the V1 elector.
+//! Validators continue finalizing across the T12 activation epoch using the
+//! ML-DSA-65 RoundRobin elector.
 
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -23,8 +24,8 @@ fn validators_transition_to_v1_elector_at_t12() {
     const EPOCH_LENGTH: u64 = 20;
     const ACTIVATION: u64 = 1;
 
-    // Genesis selects V0 for epoch zero. Although its blocks have T12 active,
-    // the V1 leader schedule starts only in epoch one.
+    // ML-DSA-65 uses the RoundRobin elector (version 2) across epochs because
+    // there is no threshold BLS seed for V0/V1 random electors.
     let setup = Setup::new(crate::VERIFICATION_MODE)
         .how_many_signers(4)
         .epoch_length(EPOCH_LENGTH)
@@ -49,11 +50,11 @@ fn validators_transition_to_v1_elector_at_t12() {
             assert_eq!(metrics.latest_consensus_epoch(), Some(0));
             assert_eq!(
                 metrics.value::<u64>("epoch_manager_elector_version"),
-                Some(0)
+                Some(2)
             );
         }
 
-        // Check the version once all validators enter the first epoch using V1.
+        // Check the version once all validators enter epoch one.
         wait_for_metrics(&context, |metrics| {
             metrics.consensus_at_epoch(1) == validators.len()
         })
@@ -65,12 +66,12 @@ fn validators_transition_to_v1_elector_at_t12() {
             assert_eq!(metrics.latest_consensus_epoch(), Some(1));
             assert_eq!(
                 metrics.value::<u64>("epoch_manager_elector_version"),
-                Some(1)
+                Some(2)
             );
         }
 
-        // Reaching epoch two on every validator means all of epoch one, where the
-        // V1 elector first activates, has been observed and finalized by all nodes.
+        // Reaching epoch two on every validator means all of epoch one has been
+        // observed and finalized by all nodes.
         let epoch_strategy = FixedEpocher::new(NZU64!(EPOCH_LENGTH));
         let target = epoch_strategy.first(Epoch::new(2)).unwrap();
         wait_for_metrics(&context, |metrics| {

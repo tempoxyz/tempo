@@ -1410,13 +1410,13 @@ where
         epoch_manager: &mut impl EpochManager,
         state: &State,
     ) -> eyre::Result<()> {
+        let participants = self.config.pq_key_provider.resolve(state.dealers())?;
+        let is_signer = participants
+            .keys()
+            .position(&self.config.me.public_key())
+            .is_some();
         epoch_manager
-            .enter(
-                state.epoch,
-                state.output.public().clone(),
-                state.share.clone().into_inner(),
-                state.dealers().clone(),
-            )
+            .enter(state.epoch, participants, is_signer)
             .wrap_err("could not instruct epoch manager to enter epoch")
     }
 

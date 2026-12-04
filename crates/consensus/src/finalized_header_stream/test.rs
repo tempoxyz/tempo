@@ -10,10 +10,12 @@ use tempo_chainspec::NetworkIdentity;
 use super::{Config, Error, FinalizedHeaderStream};
 use crate::{
     consensus::Block,
+    epoch::SchemeProvider,
     follow::test_utils::{
         EPOCH_LENGTH, dkg_fixture, make_block, make_certified_block, make_child_block,
         make_finalization,
     },
+    validators::PqKeyProvider,
 };
 
 fn mock_provider(asserter: Asserter) -> impl Provider<TempoNetwork> {
@@ -64,7 +66,8 @@ async fn expands_a_sparse_tip_certificate() {
     push_reverse_chunk_headers(&asserter, &[block_1.clone(), block_2.clone()], 1);
     push_headers(&asserter, [&block_1, &block_2]);
 
-    let mut config = Config::new(genesis.digest().0, None, EPOCH_LENGTH);
+    let mut config = Config::new(genesis.digest().0, None, EPOCH_LENGTH)
+        .with_pq_key_provider(PqKeyProvider::deterministic());
     config.chunk_size = 1;
     let mut stream = FinalizedHeaderStream::init(mock_provider(asserter.clone()), config)
         .await
@@ -116,7 +119,8 @@ async fn bridges_a_full_dkg_boundary() {
     push_header(&asserter, tip);
 
     let genesis = &blocks[0];
-    let mut config = Config::new(genesis.digest().0, None, EPOCH_LENGTH);
+    let mut config = Config::new(genesis.digest().0, None, EPOCH_LENGTH)
+        .with_pq_key_provider(PqKeyProvider::deterministic());
     config.chunk_size = 3;
     let mut stream = FinalizedHeaderStream::init(mock_provider(asserter.clone()), config)
         .await
@@ -164,7 +168,14 @@ async fn uses_authoritative_identity_for_initial_backfill() {
         from_epoch: authoritative.outcome.epoch,
         identity: *authoritative.outcome.network_identity(),
     };
-    let mut config = Config::new(genesis.digest().0, Some(network_identity), EPOCH_LENGTH);
+    let schemes = SchemeProvider::new();
+    schemes.register(
+        authoritative.outcome.epoch(),
+        authoritative.schemes[0].clone(),
+    );
+    let mut config = Config::new(genesis.digest().0, Some(network_identity), EPOCH_LENGTH)
+        .with_pq_key_provider(PqKeyProvider::deterministic())
+        .with_scheme_provider(schemes);
     config.chunk_size = 4;
     let mut stream = FinalizedHeaderStream::init(mock_provider(asserter.clone()), config)
         .await
@@ -219,7 +230,8 @@ async fn falls_back_to_identity_anchored_by_start() {
     };
     let mut stream = FinalizedHeaderStream::init(
         mock_provider(asserter.clone()),
-        Config::new(start.digest().0, Some(stale_identity), EPOCH_LENGTH),
+        Config::new(start.digest().0, Some(stale_identity), EPOCH_LENGTH)
+            .with_pq_key_provider(PqKeyProvider::deterministic()),
     )
     .await
     .expect("stream should initialize");
@@ -256,7 +268,8 @@ async fn applies_transition_from_start_boundary() {
     };
     let mut stream = FinalizedHeaderStream::init(
         mock_provider(asserter.clone()),
-        Config::new(start.digest().0, Some(network_identity), EPOCH_LENGTH),
+        Config::new(start.digest().0, Some(network_identity), EPOCH_LENGTH)
+            .with_pq_key_provider(PqKeyProvider::deterministic()),
     )
     .await
     .expect("stream should initialize from the trusted boundary");
@@ -286,9 +299,13 @@ async fn does_not_resolve_start_identity_when_caught_up() {
         from_epoch: fixture.outcome.epoch,
         identity: *fixture.outcome.network_identity(),
     };
+    let schemes = SchemeProvider::new();
+    schemes.register(fixture.outcome.epoch(), fixture.schemes[0].clone());
     FinalizedHeaderStream::init(
         mock_provider(asserter.clone()),
-        Config::new(start.digest().0, Some(network_identity), EPOCH_LENGTH),
+        Config::new(start.digest().0, Some(network_identity), EPOCH_LENGTH)
+            .with_pq_key_provider(PqKeyProvider::deterministic())
+            .with_scheme_provider(schemes),
     )
     .await
     .expect("caught-up stream should initialize without fetching start ancestry");
@@ -312,7 +329,8 @@ async fn rejects_mismatched_start_header() {
     };
     let error = FinalizedHeaderStream::init(
         mock_provider(asserter.clone()),
-        Config::new(B256::ZERO, Some(network_identity), EPOCH_LENGTH),
+        Config::new(B256::ZERO, Some(network_identity), EPOCH_LENGTH)
+            .with_pq_key_provider(PqKeyProvider::deterministic()),
     )
     .await
     .err()
@@ -347,7 +365,8 @@ fn rotation_boundary_retires_the_previous_fallback() {
         verifier: crate::finalization_verifier::FinalizationVerifier::new(
             configured,
             epoch_strategy.clone(),
-        ),
+        )
+        .with_pq_key_provider(PqKeyProvider::deterministic()),
         epoch_strategy,
         cursor: alloy_rpc_types_eth::BlockNumHash::new(0, genesis.digest().0),
         chunk_size: 1,
@@ -368,20 +387,29 @@ fn rotation_boundary_retires_the_previous_fallback() {
         *rotated.outcome.network_identity()
     );
 
-    // Epoch 2 has no registered scheme, so it falls back to the rotated identity.
+    // Epoch 2 has no registered ML-DSA-65 scheme yet, so verification rejects it.
     let mut rng = StdRng::seed_from_u64(11);
     let block = make_block(2 * EPOCH_LENGTH.get(), None);
     let forged = make_finalization(&block, Epoch::new(2), &retired.schemes);
-    let forged = make_certified_block(block.clone(), &forged);
+    let forged = make_certified_block(block, &forged);
     assert!(
         state
             .verifier
             .decode_and_verify(&mut rng, &forged)
             .is_err_and(|error| error.is_signature_mismatch())
     );
-    let finalization = make_finalization(&block, Epoch::new(2), &rotated.schemes);
+    // Epoch 1 was registered by the boundary; rotated scheme verifies it, retired fails.
+    let block1 = make_block(EPOCH_LENGTH.get(), None);
+    let forged1 = make_finalization(&block1, Epoch::new(1), &retired.schemes);
+    assert!(
+        state
+            .verifier
+            .decode_and_verify(&mut rng, &make_certified_block(block1.clone(), &forged1))
+            .is_err_and(|error| error.is_signature_mismatch())
+    );
+    let finalization1 = make_finalization(&block1, Epoch::new(1), &rotated.schemes);
     state
         .verifier
-        .decode_and_verify(&mut rng, &make_certified_block(block, &finalization))
-        .expect("the rotated identity should verify a later epoch");
+        .decode_and_verify(&mut rng, &make_certified_block(block1, &finalization1))
+        .expect("the rotated ML-DSA-65 scheme should verify epoch 1");
 }

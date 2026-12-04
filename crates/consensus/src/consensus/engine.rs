@@ -18,7 +18,7 @@ use commonware_cryptography::{
     bls12381::primitives::group::Share,
     ed25519::{PrivateKey, PublicKey},
 };
-use commonware_p2p::{AddressableManager, Blocker, Receiver, Sender};
+use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_parallel::Sequential;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Network, Spawner, Storage, buffer::paged::CacheRef,
@@ -66,6 +66,8 @@ pub struct Builder<TBlocker, TPeerManager> {
 
     pub partition_prefix: String,
     pub signer: PrivateKey,
+    pub ml_dsa_signer:
+        commonware_cryptography::ml_dsa::PrivateKey<commonware_cryptography::ml_dsa::MlDsa65>,
     pub share: Option<Share>,
 
     pub mailbox_size: NonZeroUsize,
@@ -100,7 +102,7 @@ pub struct Builder<TBlocker, TPeerManager> {
 impl<TBlocker, TPeerManager> Builder<TBlocker, TPeerManager>
 where
     TBlocker: Blocker<PublicKey = PublicKey> + Sync,
-    TPeerManager: AddressableManager<PublicKey = PublicKey> + Sync,
+    TPeerManager: peer_manager::PeerOracle,
 {
     pub fn with_execution_node(mut self, execution_node: Arc<TempoFullNode>) -> Self {
         self.execution_node = Some(execution_node);
@@ -152,6 +154,9 @@ where
 
         let scheme_provider = SchemeProvider::new();
 
+        let pq_key_provider = crate::validators::PqKeyProvider::from_node(execution_node.clone());
+        let ml_dsa_signer = self.ml_dsa_signer;
+
         let max_pending_acks = alias::marshal::max_pending_acks(&execution_node)?;
 
         // Boxed because marshal's init future is deeply nested: inlining it into
@@ -178,6 +183,7 @@ where
                 finalized_blocks_retention: self.finalized_blocks_retention,
                 epoch_strategy: epoch_strategy.clone(),
                 scheme_provider: scheme_provider.clone(),
+                pq_key_provider: pq_key_provider.clone(),
             },
         ))
         .await
@@ -279,6 +285,7 @@ where
                 me: self.signer.clone(),
                 blocker: self.blocker.clone(),
                 partition_prefix: format!("{}_dkg_manager", self.partition_prefix),
+                pq_key_provider,
             },
         )
         .await
@@ -316,6 +323,7 @@ where
             mailbox_size: self.mailbox_size,
             marshal: marshal_mailbox,
             scheme_provider,
+            ml_dsa_signer,
             time_to_collect_notarizations: self.time_to_collect_notarizations,
             time_to_retry_nullify_broadcast: self.time_to_retry_nullify_broadcast,
             partition_prefix: format!("{}_epoch_manager", self.partition_prefix),
@@ -355,7 +363,7 @@ where
     TContext:
         Clock + governor::clock::Clock + Rng + CryptoRng + Metrics + Network + Spawner + Storage,
     TBlocker: Blocker<PublicKey = PublicKey>,
-    TPeerManager: AddressableManager<PublicKey = PublicKey>,
+    TPeerManager: peer_manager::PeerOracle,
 {
     context: ContextCell<TContext>,
 
@@ -407,7 +415,7 @@ where
     TContext:
         Clock + governor::clock::Clock + Rng + CryptoRng + Metrics + Network + Spawner + Storage,
     TBlocker: Blocker<PublicKey = PublicKey> + Sync,
-    TPeerManager: AddressableManager<PublicKey = PublicKey> + Sync,
+    TPeerManager: peer_manager::PeerOracle,
 {
     pub fn start(
         mut self,

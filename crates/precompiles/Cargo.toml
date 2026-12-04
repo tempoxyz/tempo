@@ -31,7 +31,7 @@ paste.workspace = true
 bitflags.workspace = true
 tempo-nitro-attestation = { workspace = true, features = ["aws-lc"] }
 
-commonware-cryptography.workspace = true
+commonware-cryptography = { workspace = true, features = ["std"] }
 commonware-codec.workspace = true
 
 tracing.workspace = true

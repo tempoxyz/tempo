@@ -42,6 +42,8 @@ pub use crate::config::{
 };
 
 pub use args::{Args, PositiveDuration, VerificationMode};
+pub use network::P2pSuite;
+pub use peer_manager::PeerOracle;
 
 // Shared by both the consensus and follow engines such that
 // snapshots for overlapping archives can be reused.
@@ -91,7 +93,10 @@ pub async fn run_consensus_stack(
     let signing_key = config
         .signing_key()
         .await?
-        .ok_or_eyre("required option `consensus.signing-key` not set")?;
+        .ok_or_eyre("required option consensus.signing-key not set")?;
+    let ml_dsa_signing_key = config.ml_dsa_signing_key().await?.ok_or_eyre(
+        "required option consensus.ml-dsa-signing-key (or sibling ml_dsa_signing.key) not set",
+    )?;
 
     if let Some(ignored) = config.max_message_size_bytes {
         warn!(
@@ -108,6 +113,7 @@ pub async fn run_consensus_stack(
         &context,
         &config,
         signing_key.clone().into_inner(),
+        ml_dsa_signing_key.clone().into_inner(),
         max_message_size,
     )
     .await
@@ -133,6 +139,7 @@ pub async fn run_consensus_stack(
         // TODO: Set this through config?
         partition_prefix: PARTITION_PREFIX.into(),
         signer: signing_key.into_inner(),
+        ml_dsa_signer: ml_dsa_signing_key.into_inner(),
         share,
 
         mailbox_size: config.mailbox_size,

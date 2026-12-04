@@ -31,24 +31,20 @@ use commonware_consensus::{
     },
     simplex::{
         Plan,
-        scheme::bls12381_threshold::vrf::Scheme,
         types::{Activity, Context},
     },
     types::{Epocher, FixedEpocher, Round},
 };
-use commonware_cryptography::{
-    bls12381::primitives::variant::MinSig, certificate::Scheme as CertificateScheme,
-    ed25519::PublicKey,
-};
+use commonware_cryptography::certificate::Scheme as CertificateScheme;
 use commonware_runtime::{Clock, Spawner};
 use commonware_utils::channel::oneshot;
 use rand_core::Rng;
 use tempo_chainspec::TempoChainSpec;
 
-use crate::{VerificationMode, consensus::block::Block};
+use crate::{VerificationMode, alias::ConsensusScheme, consensus::block::Block};
 
 pub(crate) type TempoFactory<TContext> =
-    Factory<TContext, Scheme<PublicKey, MinSig>, Inner, Block, FixedEpocher>;
+    Factory<TContext, ConsensusScheme, Inner, Block, FixedEpocher>;
 
 /// The application as marshal and every epoch's simplex engine see it.
 ///

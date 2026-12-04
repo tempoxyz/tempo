@@ -29,13 +29,10 @@ use commonware_cryptography::{
     Digested, Digestible as _, Signer as _,
     bls12381::{
         dkg::feldman_desmedt::{self as dkg, Logs, Output, SignedDealerLog},
-        primitives::{
-            group::Share,
-            sharing::{Mode, Sharing},
-            variant::MinSig,
-        },
+        primitives::{group::Share, sharing::Mode, variant::MinSig},
     },
     ed25519::{PrivateKey, PublicKey},
+    ml_dsa::{self, MlDsa65},
     transcript::Summary,
 };
 use commonware_math::algebra::Random as _;
@@ -291,6 +288,7 @@ impl Harness {
                 scheme_provider: self.scheme_provider.clone(),
                 partition_prefix: self.partition_prefix.clone(),
                 execution_node: self.execution.clone(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 initial_share: None,
             },
         )
@@ -751,9 +749,8 @@ impl Marshal for StubMarshal {
 pub(super) enum EpochEvent {
     Enter {
         epoch: Epoch,
-        public: Sharing<MinSig>,
-        share: Option<Share>,
-        participants: ordered::Set<PublicKey>,
+        participants: ordered::BiMap<PublicKey, ml_dsa::PublicKey<MlDsa65>>,
+        is_signer: bool,
     },
     Exit(Epoch),
 }
@@ -773,15 +770,13 @@ impl EpochManager for StubEpochManager {
     fn enter(
         &mut self,
         epoch: Epoch,
-        public: Sharing<MinSig>,
-        share: Option<Share>,
-        participants: ordered::Set<PublicKey>,
+        participants: ordered::BiMap<PublicKey, ml_dsa::PublicKey<MlDsa65>>,
+        is_signer: bool,
     ) -> eyre::Result<()> {
         self.events.lock().unwrap().push(EpochEvent::Enter {
             epoch,
-            public,
-            share,
             participants,
+            is_signer,
         });
         Ok(())
     }

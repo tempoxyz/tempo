@@ -5,16 +5,23 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use commonware_consensus::{simplex::scheme::bls12381_threshold::vrf::Scheme, types::Epoch};
-use commonware_cryptography::{
-    bls12381::primitives::variant::MinSig,
-    certificate::{Provider, Scoped},
-    ed25519::PublicKey,
-};
+use commonware_consensus::types::Epoch;
+use commonware_cryptography::certificate::{Provider, Scheme as _, Scoped};
+
+use crate::alias::ConsensusScheme;
+
 #[derive(Clone)]
-#[expect(clippy::type_complexity)]
 pub(crate) struct SchemeProvider {
-    inner: Arc<Mutex<HashMap<Epoch, Arc<Scheme<PublicKey, MinSig>>>>>,
+    inner: Arc<Mutex<HashMap<Epoch, Arc<ConsensusScheme>>>>,
+}
+
+impl std::fmt::Debug for SchemeProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let epochs: Vec<Epoch> = self.inner.lock().unwrap().keys().copied().collect();
+        f.debug_struct("SchemeProvider")
+            .field("epochs", &epochs)
+            .finish()
+    }
 }
 
 impl SchemeProvider {
@@ -27,16 +34,13 @@ impl SchemeProvider {
     /// Replace an epoch's scheme only if its network identity is unchanged.
     ///
     /// Panics if the epoch already has a scheme with a different network identity.
-    pub(crate) fn register(&self, epoch: Epoch, scheme: Scheme<PublicKey, MinSig>) -> bool {
+    pub(crate) fn register(&self, epoch: Epoch, scheme: ConsensusScheme) -> bool {
         let mut schemes = self.inner.lock().unwrap();
         if let Some(existing) = schemes.get(&epoch) {
             assert_eq!(
-                existing.identity(),
-                scheme.identity(),
-                "network identity mismatch in epoch `{epoch}`: registered `{}`, got `{}`; \
-                refusing to replace registered scheme",
-                existing.identity(),
-                scheme.identity(),
+                existing.participants(),
+                scheme.participants(),
+                "participant set mismatch in epoch `{epoch}`; refusing to replace registered scheme",
             );
         }
         schemes.insert(epoch, Arc::new(scheme)).is_none()
@@ -49,7 +53,7 @@ impl SchemeProvider {
 
 impl Provider for SchemeProvider {
     type Scope = Epoch;
-    type Scheme = Scheme<PublicKey, MinSig>;
+    type Scheme = ConsensusScheme;
 
     fn scoped(&self, scope: Self::Scope) -> Option<Scoped<Self::Scheme>> {
         self.inner
@@ -75,15 +79,7 @@ mod tests {
             let provider = SchemeProvider::new();
             assert!(provider.register(
                 epoch,
-                Scheme::certificate_verifier(NAMESPACE, *fixture.outcome.network_identity()),
-            ));
-            assert!(!provider.register(
-                epoch,
-                Scheme::verifier(
-                    NAMESPACE,
-                    fixture.outcome.players().clone(),
-                    fixture.outcome.sharing().clone(),
-                ),
+                ConsensusScheme::verifier(NAMESPACE, fixture.participants.clone()),
             ));
             assert_eq!(
                 provider.scheme(epoch).unwrap().participants(),
@@ -91,8 +87,8 @@ mod tests {
             );
             assert!(!provider.register(epoch, fixture.schemes[0].clone()));
             let installed = provider.scheme(epoch).unwrap();
-            assert_eq!(installed.identity(), fixture.outcome.network_identity());
-            assert!(installed.share().is_some());
+            assert_eq!(installed.participants(), fixture.outcome.players());
+            assert!(installed.me().is_some());
         });
     }
 
@@ -105,13 +101,13 @@ mod tests {
             let provider = SchemeProvider::new();
             provider.register(
                 epoch,
-                Scheme::certificate_verifier(NAMESPACE, *fixture.outcome.network_identity()),
+                ConsensusScheme::verifier(NAMESPACE, fixture.participants.clone()),
             );
             assert!(provider.register(epoch.previous().unwrap(), rotated.schemes[0].clone()));
             assert!(provider.register(epoch.next(), rotated.schemes[0].clone()));
             assert_eq!(
-                provider.scheme(epoch).unwrap().identity(),
-                fixture.outcome.network_identity()
+                provider.scheme(epoch).unwrap().participants(),
+                fixture.outcome.players()
             );
         });
     }
@@ -124,15 +120,10 @@ mod tests {
             let provider = SchemeProvider::new();
             provider.register(
                 epoch,
-                Scheme::certificate_verifier(NAMESPACE, *fixture.outcome.network_identity()),
+                ConsensusScheme::verifier(NAMESPACE, fixture.participants),
             );
             let candidate = match kind {
-                0 => Scheme::certificate_verifier(NAMESPACE, *rotated.outcome.network_identity()),
-                1 => Scheme::verifier(
-                    NAMESPACE,
-                    rotated.outcome.players().clone(),
-                    rotated.outcome.sharing().clone(),
-                ),
+                0 => ConsensusScheme::verifier(NAMESPACE, rotated.participants),
                 _ => rotated.schemes[0].clone(),
             };
             provider.register(epoch, candidate);
@@ -140,20 +131,14 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "network identity mismatch")]
-    fn conflicting_certificate_verifier_panics() {
+    #[should_panic(expected = "participant set mismatch")]
+    fn conflicting_verifier_panics() {
         register_conflicting_identity(0);
     }
 
     #[test]
-    #[should_panic(expected = "network identity mismatch")]
-    fn conflicting_verifier_panics() {
-        register_conflicting_identity(1);
-    }
-
-    #[test]
-    #[should_panic(expected = "network identity mismatch")]
+    #[should_panic(expected = "participant set mismatch")]
     fn conflicting_signer_panics() {
-        register_conflicting_identity(2);
+        register_conflicting_identity(1);
     }
 }
