@@ -586,6 +586,9 @@ if [[ "$ZONES_BENCH_NEOBANK_PRESET" != "encrypted-deposit" &&
     readonly earn_warmup_callback_gas_limit=10000000
     earn_warmup_recipient_hash="$(cast keccak "zones-benchmark-earn-warmup:$ZONES_BENCH_SEED")"
     earn_warmup_recipient="0x${earn_warmup_recipient_hash: -40}"
+    # Newer EarnVaults mint themselves a one-unit EarnShare residue at initialization, which
+    # totalEarnShares excludes, so check the token supply's change rather than its total.
+    warmup_earn_supply_before="$(read_l1_uint "$ZONES_BENCH_EARN_TOKEN" 'totalSupply()(uint256)')"
     ZONES_BENCH_CALLBACK_GAS_LIMIT="$earn_warmup_callback_gas_limit" \
     ZONES_BENCH_SWAPPED_REDEMPTION_ONRAMP_PER_ACCOUNT="$ZONES_BENCH_DEPOSIT_AMOUNT" \
     ZONES_BENCH_SWAPPED_REDEMPTION_POSITION_PER_ACCOUNT="$earn_warmup_amount" \
@@ -598,8 +601,9 @@ if [[ "$ZONES_BENCH_NEOBANK_PRESET" != "encrypted-deposit" &&
     warmup_earn_supply_after="$(read_l1_uint "$ZONES_BENCH_EARN_TOKEN" 'totalSupply()(uint256)')"
     [[ "$warmup_share_supply_after" == "$earn_warmup_amount" ]] ||
         die "Earn warmup share supply $warmup_share_supply_after does not equal $earn_warmup_amount"
-    [[ "$warmup_earn_supply_after" == "$earn_warmup_amount" ]] ||
-        die "Earn warmup token supply $warmup_earn_supply_after does not equal $earn_warmup_amount"
+    warmup_earn_minted="$(bigint_eval "$warmup_earn_supply_after - $warmup_earn_supply_before")"
+    [[ "$warmup_earn_minted" == "$earn_warmup_amount" ]] ||
+        die "Earn warmup minted $warmup_earn_minted EarnTokens (supply $warmup_earn_supply_before -> $warmup_earn_supply_after), not $earn_warmup_amount"
 fi
 
 if [[ "$ZONES_BENCH_NEOBANK_PRESET" == "rewards-redemption" ]]; then
