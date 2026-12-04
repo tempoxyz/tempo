@@ -213,6 +213,10 @@ impl AA2dPool {
                 queued.push(key);
             }
         }
+        // The keys are unique, so an unstable sort gives the same order as the stable sort in
+        // `collect`, which then only makes one pass over the sorted keys.
+        pending.sort_unstable();
+        queued.sort_unstable();
         self.pending_eviction_order = pending.into_iter().collect();
         self.queued_eviction_order = queued.into_iter().collect();
 
