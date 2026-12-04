@@ -570,6 +570,18 @@ mod tests {
             [] as [&str; 0]
         );
         assert_eq!(broken(&|f| f.next_order_id = None), [ORDER_ID]);
+        // An unread written order may be a creation, so it disarms a pass but not a rollback.
+        assert_eq!(broken(&|f| _ = f.missing.insert(1)), [] as [&str; 0]);
+        assert_eq!(
+            broken(&|f| {
+                f.missing.insert(1);
+                f.next_order_id = Some(Change {
+                    before: 3,
+                    after: 2,
+                });
+            }),
+            [ORDER_ID]
+        );
         for next in [
             Change {
                 before: 3,

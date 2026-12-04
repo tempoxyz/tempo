@@ -68,28 +68,34 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         doc: "The next order ID only grows, and each order a step creates takes an ID the step moved it past.",
         covers: ["TEMPO-DEX1"],
         judge: |f: &Flows| {
-            if !f.missing.is_empty() {
-                return None;
-            }
             let created: Vec<u128> = f
                 .orders
                 .iter()
                 .filter(|(_, c)| c.before.is_none() && c.after.is_some())
                 .map(|(&id, _)| id)
                 .collect();
-            let Some(next) = f.next_order_id else {
-                return (!created.is_empty()).then(|| {
-                    Verdict::Broken(format!("created orders {created:?} with the next order ID unchanged"))
-                });
+            let verdict = match f.next_order_id {
+                None if created.is_empty() => return None,
+                None => Verdict::Broken(format!(
+                    "created orders {created:?} with the next order ID unchanged"
+                )),
+                Some(next) => {
+                    // A next order ID of zero hands out 1.
+                    let ids = next.before.max(1)..next.after;
+                    Verdict::ensure(
+                        next.before < next.after && created.iter().all(|id| ids.contains(id)),
+                        || {
+                            format!(
+                                "next order ID {} -> {}, created orders {created:?}",
+                                next.before, next.after
+                            )
+                        },
+                    )
+                }
             };
-            // A next order ID of zero hands out 1.
-            let ids = next.before.max(1)..next.after;
-            ensure!(
-                next.before < next.after && created.iter().all(|id| ids.contains(id)),
-                "next order ID {} -> {}, created orders {created:?}",
-                next.before,
-                next.after
-            )
+            // The counter and the creations read prove a break alone, but an unread written order
+            // may be a creation, so only a pass needs every one read.
+            (f.missing.is_empty() || matches!(verdict, Verdict::Broken(_))).then_some(verdict)
         },
     },
     check! {
