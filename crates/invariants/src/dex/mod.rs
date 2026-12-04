@@ -570,6 +570,61 @@ mod tests {
             [] as [&str; 0]
         );
         assert_eq!(broken(&|f| f.next_order_id = None), [ORDER_ID]);
+        // An unread written order may be a creation, so it disarms a pass but not a rollback.
+        assert_eq!(broken(&|f| _ = f.missing.insert(1)), [] as [&str; 0]);
+        assert_eq!(
+            broken(&|f| {
+                f.missing.insert(1);
+                f.next_order_id = Some(Change {
+                    before: 3,
+                    after: 2,
+                });
+            }),
+            [ORDER_ID]
+        );
+        // An order placed and cancelled within the step leaves only its event, and must still take
+        // a fresh ID.
+        let placing = |ids: &[u128]| {
+            let events = ids
+                .iter()
+                .map(|&id| {
+                    IStablecoinDEX::IStablecoinDEXEvents::OrderPlaced(OrderPlaced {
+                        orderId: id,
+                        maker: MAKER,
+                        token: BASE,
+                        amount: AMOUNT,
+                        isBid: false,
+                        tick: 10,
+                        isFlipOrder: false,
+                        flipTick: 0,
+                    })
+                })
+                .collect();
+            Some(vec![DexCall {
+                caller: MAKER,
+                called: Called::Cancel {
+                    id: ids[0],
+                    stale: false,
+                },
+                events,
+                logs: Vec::new(),
+                alone: false,
+            }])
+        };
+        let order_id = |f: &Flows| fired(f).contains(&Cow::Borrowed(ORDER_ID));
+        let with = |edit: &dyn Fn(&mut Flows)| {
+            let mut flows = flows.clone();
+            edit(&mut flows);
+            order_id(&flows)
+        };
+        assert!(!with(&|f| f.calls = placing(&[2])));
+        assert!(with(&|f| f.calls = placing(&[2, 2])));
+        assert!(with(&|f| f.calls = placing(&[1])));
+        assert!(with(&|f| {
+            f.orders.remove(&2);
+            f.next_order_id = None;
+            f.calls = placing(&[2]);
+        }));
         for next in [
             Change {
                 before: 3,
