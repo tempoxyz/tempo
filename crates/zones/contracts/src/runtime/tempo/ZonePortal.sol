@@ -255,20 +255,15 @@ contract ZonePortal is IZonePortal {
     /// @notice Whether the T13 token cursor has been authenticated by an operational batch.
     bool public tokenEnablementCursorInitialized;
 
-    /// @notice Whether zone-internal TIP-20 transfers are enabled.
-    /// @dev Packed after the token cursor flag in slot 28. Defaults to false, so existing zones
-    ///      opt in explicitly. Read from finalized Tempo state by the zone TIP-20 precompile.
-    bool public transfersEnabled;
-
     /// @notice Key that creates orgs, assigns their admins and administers org 0 on the zone's
     ///         ZoneIdentity predeploy.
-    /// @dev Packed after the transfer flag in slot 28, so the zone reads it with the flags it
+    /// @dev Packed after the token cursor flag in slot 28, so the zone reads it with the flags it
     ///      already reads. Read from finalized Tempo state by ZoneIdentity. Internal, without a
     ///      getter, to keep the runtime under the code size limit; read it from storage.
     address internal _identityRegistrar;
 
     /// @notice Whether the zone enforces ZoneIdentity org edges on transfers, deposits and
-    ///         withdrawals.
+    ///         withdrawals. Zone-internal TIP-20 transfers are admitted only while it is set.
     /// @dev Packed after the registrar in slot 28. Defaults to false.
     bool internal _identityEnforced;
 
@@ -601,13 +596,6 @@ contract ZonePortal is IZonePortal {
         _requireCapabilityActive(Capability.AccessPolicy);
         _isGatewayEnforced = enforced;
         emit EnforcementModesUpdated(_isAccessEnforced, enforced);
-    }
-
-    /// @notice Enable or disable zone-internal TIP-20 transfers.
-    function setTransfersEnabled(bool enabled) external onlyAdmin {
-        _requireCapabilityActive(Capability.AccessPolicy);
-        transfersEnabled = enabled;
-        emit TransfersEnabledUpdated(enabled);
     }
 
     /// @inheritdoc IZonePortal
@@ -986,7 +974,11 @@ contract ZonePortal is IZonePortal {
     /// @inheritdoc IZonePortal
     /// @return fee The deposit fee in zone token units
     function calculateDepositFee() external view returns (uint128 fee) {
-        fee = _operationalDepositFee() + _congestionFee(_unsettledCongestionTier());
+        fee = _operationalDepositFee();
+        // Match _chargeDepositFee: a withdrawal callback's one deposit pays no premium.
+        if (_withdrawalReentrancyStatus != CALLBACK_DEPOSIT_AVAILABLE) {
+            fee += _congestionFee(_unsettledCongestionTier());
+        }
     }
 
     function _operationalDepositFee() internal view returns (uint128) {

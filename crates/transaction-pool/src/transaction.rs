@@ -3,7 +3,7 @@ use alloy_consensus::{
     BlobTransactionValidationError, Transaction, crypto::RecoveryError, transaction::TxHashRef,
 };
 use alloy_eips::{
-    eip2718::{Decodable2718, Encodable2718, Typed2718},
+    eip2718::{Encodable2718, Typed2718},
     eip2930::AccessList,
     eip4844::env_settings::KzgSettings,
     eip7594::BlobTransactionSidecarVariant,
@@ -14,7 +14,7 @@ use alloy_primitives::{
     map::{AddressMap, AddressSet},
 };
 use evm2::registry::HandlerError;
-use reth_evm::execute::WithTxEnv;
+use reth_evm::{SenderRecoveryCache, execute::WithTxEnv};
 use reth_primitives_traits::{InMemorySize, Recovered, SignerRecoverable};
 use reth_transaction_pool::{
     EthBlobTransactionSidecar, EthPoolTransaction, EthPooledTransaction, PoolTransaction,
@@ -85,29 +85,45 @@ pub struct TempoPooledTransaction {
 }
 
 impl TempoPooledTransaction {
-    /// Create new instance of [Self] from the given consensus transactions and the encoded size.
+    /// Creates a pooled transaction from a recovered consensus transaction.
     pub fn new(transaction: Recovered<TempoTxEnvelope>) -> Self {
-        let sender = transaction.signer();
+        let encoded_length = transaction.encode_2718_len();
+        Self::new_with_encoded_length(transaction, encoded_length)
+    }
+
+    fn from_raw_transaction(
+        data: &[u8],
+        cache: Option<&SenderRecoveryCache>,
+    ) -> Result<Self, RawPoolTransactionError> {
+        let transaction = Self::decode_raw_transaction(data)?;
+        let recover = |tx: &TempoTxEnvelope| match tx {
+            TempoTxEnvelope::AA(aa) => aa
+                .recover_signer_with_expiring_nonce_hash()
+                .map(|(signer, _)| signer),
+            _ => tx.recover_signer(),
+        };
+        let signer = match cache {
+            Some(cache) => cache.recover_with(&transaction, recover),
+            None => recover(&transaction),
+        }
+        .map_err(|_| RawPoolTransactionError::InvalidTransactionSignature)?;
+
+        Ok(Self::new_with_encoded_length(
+            Recovered::new_unchecked(transaction, signer),
+            data.len(),
+        ))
+    }
+
+    fn new_with_encoded_length(
+        transaction: Recovered<TempoTxEnvelope>,
+        encoded_length: usize,
+    ) -> Self {
+        // Combined recovery already populated this hash on a miss. A sender-cache hit still needs it.
         let expiring_nonce_hash = transaction.as_aa().and_then(|tx| {
             tx.tx()
                 .is_expiring_nonce_tx()
-                .then(|| tx.expiring_nonce_hash(sender))
+                .then(|| tx.expiring_nonce_hash(transaction.signer()))
         });
-        let encoded_length = transaction.encode_2718_len();
-        Self::new_with(transaction, expiring_nonce_hash, encoded_length)
-    }
-
-    /// Create a new pooled transaction with optional precomputed transaction metadata.
-    ///
-    /// Raw transaction recovery can compute the signer and expiring nonce hash in one pass for
-    /// expiring AA transactions, and it already knows the encoded byte length. This constructor
-    /// preserves those values while keeping [`Self::new`] as the default path for callers that
-    /// already have a recovered transaction.
-    fn new_with(
-        transaction: Recovered<TempoTxEnvelope>,
-        expiring_nonce_hash: Option<B256>,
-        encoded_length: usize,
-    ) -> Self {
         // V2 is strictly narrower than V3, so it only needs checking for V3 payments.
         let is_payment_v3 = transaction.is_payment_v3();
         let is_payment_v2 = is_payment_v3 && transaction.is_payment_v2();
@@ -122,6 +138,7 @@ impl TempoPooledTransaction {
                 transaction,
                 cost,
                 encoded_length,
+                blobless_encoded_length: None,
                 in_memory_size,
                 blob_sidecar: EthBlobTransactionSidecar::None,
                 blob_cell_availability: None,
@@ -762,6 +779,18 @@ pub enum TempoPoolTransactionError {
         max_allowed: usize,
     },
 
+    /// An AA transaction carries a WebAuthn signature longer than RLP decoding accepts.
+    ///
+    /// Thrown during AA field-limit validation. Decoded transactions never hit this; it rejects
+    /// transactions built in memory that peers could not decode.
+    #[error("WebAuthn signature size {size} exceeds maximum allowed {max_allowed} bytes")]
+    WebAuthnSignatureTooLarge {
+        /// Byte length of the signature after its type identifier.
+        size: usize,
+        /// The maximum byte length RLP decoding accepts.
+        max_allowed: usize,
+    },
+
     /// An AA transaction access list contains too many accounts.
     ///
     /// Thrown during AA field-limit validation when the number of access-list
@@ -906,6 +935,7 @@ impl PoolTransactionError for TempoPoolTransactionError {
             Self::SubblockNonceKey
             | Self::TooManyCalls { .. }
             | Self::CallInputTooLarge { .. }
+            | Self::WebAuthnSignatureTooLarge { .. }
             | Self::TooManyAccessListAccounts { .. }
             | Self::TooManyStorageKeysPerAccount { .. }
             | Self::TooManyTotalStorageKeys { .. }
@@ -966,31 +996,14 @@ impl PoolTransaction for TempoPooledTransaction {
     }
 
     fn recover_raw_transaction(data: &[u8]) -> Result<Self, RawPoolTransactionError> {
-        if data.is_empty() {
-            return Err(RawPoolTransactionError::EmptyRawTransactionData);
-        }
+        Self::from_raw_transaction(data, None)
+    }
 
-        let encoded_length = data.len();
-        let transaction = Self::Pooled::decode_2718_exact(data)
-            .map_err(|_| RawPoolTransactionError::FailedToDecodeSignedTransaction)?;
-
-        let (signer, expiring_nonce_hash) = match &transaction {
-            TempoTxEnvelope::AA(tx) => tx
-                .recover_signer_with_expiring_nonce_hash()
-                .map_err(|_| RawPoolTransactionError::InvalidTransactionSignature)?,
-            _ => (
-                transaction
-                    .recover_signer()
-                    .map_err(|_| RawPoolTransactionError::InvalidTransactionSignature)?,
-                None,
-            ),
-        };
-
-        Ok(Self::new_with(
-            Recovered::new_unchecked(transaction, signer),
-            expiring_nonce_hash,
-            encoded_length,
-        ))
+    fn recover_raw_transaction_with_cache(
+        data: &[u8],
+        cache: &SenderRecoveryCache,
+    ) -> Result<Self, RawPoolTransactionError> {
+        Self::from_raw_transaction(data, Some(cache))
     }
 
     fn hash(&self) -> &TxHash {
@@ -1682,6 +1695,7 @@ mod tests {
     #[test_case(TempoPoolTransactionError::AddressCheck { address: Address::repeat_byte(0x20) } => false)]
     #[test_case(TempoPoolTransactionError::TooManyAuthorizations { count: 17, max_allowed: 16 } => false)]
     #[test_case(TempoPoolTransactionError::TooManyCalls { count: 33, max_allowed: 32 } => true)]
+    #[test_case(TempoPoolTransactionError::WebAuthnSignatureTooLarge { size: 2049, max_allowed: 2048 } => true)]
     // Tempo intrinsic gas reads state, e.g. the caller's nonce for a 2D-nonce CREATE.
     #[test_case(TempoPoolTransactionError::Evm(HandlerError::IntrinsicGasTooLow { got: 21_000, required: 271_000 }) => false)]
     #[test_case(TempoPoolTransactionError::SubblockNonceKey => true)]
@@ -1779,6 +1793,61 @@ mod tests {
         let pooled = TempoPooledTransaction::from_pooled(recovered);
         assert_eq!(pooled.sender(), sender);
         assert_eq!(pooled.nonce(), nonce);
+    }
+
+    #[test_case(TxBuilder::aa(Address::ZERO).nonce_key(TEMPO_EXPIRING_NONCE_KEY).build())]
+    #[test_case(TxBuilder::aa(Address::ZERO).build())]
+    #[test_case(TxBuilder::eip1559(Address::ZERO).build_eip1559())]
+    fn cached_raw_transaction_matches_recovery_on_miss_and_hit(fixture: TempoPooledTransaction) {
+        let raw = fixture.encoded_2718();
+        let decoded = TempoPooledTransaction::decode_raw_transaction(&raw).unwrap();
+        let expected = TempoPooledTransaction::try_recover(decoded).unwrap();
+        let cache = SenderRecoveryCache::new(16);
+        assert_eq!(cache.get(expected.hash()), None);
+
+        for _ in 0..2 {
+            let pooled =
+                TempoPooledTransaction::recover_raw_transaction_with_cache(&raw, &cache).unwrap();
+            assert_eq!(pooled.sender(), expected.sender());
+            assert_eq!(pooled.hash(), expected.hash());
+            assert_eq!(pooled.expiring_nonce_hash, expected.expiring_nonce_hash);
+            assert_eq!(pooled.encoded_length(), expected.encoded_length());
+            assert_eq!(cache.get(pooled.hash()), Some(expected.sender()));
+        }
+    }
+
+    #[test]
+    fn cached_raw_transaction_rejects_trailing_data_on_hit() {
+        let cache = SenderRecoveryCache::new(16);
+        let mut raw = TxBuilder::aa(Address::ZERO).build().encoded_2718();
+        let pooled =
+            TempoPooledTransaction::recover_raw_transaction_with_cache(&raw, &cache).unwrap();
+        assert_eq!(cache.get(pooled.hash()), Some(pooled.sender()));
+        raw.push(0);
+        assert!(matches!(
+            TempoPooledTransaction::recover_raw_transaction_with_cache(&raw, &cache),
+            Err(RawPoolTransactionError::FailedToDecodeSignedTransaction)
+        ));
+    }
+
+    #[test]
+    fn cached_raw_transaction_rejects_invalid_signature_without_caching() {
+        let fixture = TxBuilder::aa(Address::ZERO)
+            .nonce_key(TEMPO_EXPIRING_NONCE_KEY)
+            .build();
+        let invalid = resign_aa(
+            &fixture,
+            Signature::new(U256::ZERO, U256::ZERO, false).into(),
+        );
+        let cache = SenderRecoveryCache::new(16);
+        assert!(matches!(
+            TempoPooledTransaction::recover_raw_transaction_with_cache(
+                &invalid.encoded_2718(),
+                &cache
+            ),
+            Err(RawPoolTransactionError::InvalidTransactionSignature)
+        ));
+        assert_eq!(cache.get(invalid.hash()), None);
     }
 
     proptest! {

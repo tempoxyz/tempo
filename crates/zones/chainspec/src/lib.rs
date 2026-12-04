@@ -43,7 +43,7 @@ impl ZoneChainSpec {
         if let Some(parent) = tempo_chain_spec_for_l1(parent_chain_id) {
             return Self::from_genesis_with_l1(genesis, parent.as_ref());
         }
-        Ok(Self::from_explicit_genesis(genesis))
+        Self::from_explicit_genesis(genesis)
     }
 
     /// Converts a genesis configuration using an already-resolved L1 chain specification.
@@ -55,7 +55,7 @@ impl ZoneChainSpec {
     ) -> Result<Self, ZoneChainSpecError> {
         decode_l1_chain_id(genesis.config.chain_id)?;
         inherit_parent_fork_activations(&mut genesis, l1)?;
-        Ok(Self::from_explicit_genesis(genesis))
+        Self::from_explicit_genesis(genesis)
     }
 
     /// Zone identifier encoded in the genesis chain ID.
@@ -65,11 +65,10 @@ impl ZoneChainSpec {
             .1
     }
 
-    fn from_explicit_genesis(genesis: Genesis) -> Self {
-        let zone = TempoChainSpec::from_genesis(genesis);
-        Self {
-            inner: Arc::new(zone),
-        }
+    fn from_explicit_genesis(genesis: Genesis) -> Result<Self, ZoneChainSpecError> {
+        Ok(Self {
+            inner: Arc::new(TempoChainSpec::try_from_genesis(genesis)?),
+        })
     }
 }
 
@@ -230,6 +229,9 @@ pub enum ZoneChainSpecError {
     /// The inherited parent fork activations could not be applied to the Zone genesis.
     #[error("failed to compose Zone genesis config: {0}")]
     InvalidGenesisConfig(#[from] serde_json::Error),
+    /// The genesis config has an invalid zone verifier PCR policy.
+    #[error(transparent)]
+    InvalidZoneVerifier(#[from] tempo_chainspec::zone_verifier::PolicyError),
 }
 
 /// Returns the Tempo chain specification whose hardfork schedule a parent uses.

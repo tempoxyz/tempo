@@ -110,7 +110,7 @@ export L1_RPC_URL="wss://rpc.moderato.tempo.xyz"
 
 **Devnet:**
 ```bash
-export L1_RPC_URL="wss://rpc.devnet.tempoxyz.dev"
+export L1_RPC_URL="wss://rpc.devnet.tempoxyz.net"
 ```
 
 ### 2. Generate Admin and Sequencer Keys
@@ -462,22 +462,25 @@ check status first.
 ### Enabling zone transfers
 
 Zone-internal TIP-20 transfers (`transfer`, `transferFrom`, and their memo variants) are
-off by default. From T15, the portal admin can opt a zone in:
+off by default. From T15, a zone admits them once the portal admin turns on ZoneIdentity
+enforcement (TIP-1180), and then only the transfers its org rules allow:
 
 ```bash
 export L1_RPC_URL=https://...
 export L1_PORTAL_ADDRESS=0x<portal>
 export ADMIN_KEY=0x<portal-admin-private-key>
 
-just set-transfers-enabled true
+just set-identity-config 0x<registrar> true
 ```
 
-Pass `false` to disable transfers again. A Safe admin can use
-`cargo zone-xtask set-transfers-enabled --enabled --safe-address ... --safe-output ...`;
-omit `--enabled` to create a disable proposal. Transfers require T15 on both chains: on Tempo,
-T15 adds `setTransfersEnabled` to the portal, and the zone checks T15 against its own genesis
+Set up orgs, members and edges on the zone before turning enforcement on: with enforcement on,
+deposits to accounts in no org bounce. Pass `false` to stop enforcing and disable transfers
+again. A Safe admin can use
+`cargo zone-xtask set-identity-config <registrar> --enforced --safe-address ... --safe-output ...`;
+omit `--enforced` to create a disable proposal. Transfers require T15 on both chains: on Tempo,
+T15 adds `setIdentityConfig` to the portal, and the zone checks T15 against its own genesis
 fork schedule (`t15Time`). A zone whose genesis does not schedule T15 rejects transfers even
-after the opt-in. Zone transactions see the change once the zone has
+after enforcement is on. Zone transactions see the change once the zone has
 finalized the Tempo block that recorded it. Abdicating `AccessPolicy` freezes the current
 setting once the 30-day abdication delay has passed. Sequencers running the deposit allowlist
 also admit only transfers between listed accounts; see

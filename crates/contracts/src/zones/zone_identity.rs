@@ -41,7 +41,7 @@ crate::sol! {
         function setReader(uint64 orgId, address reader, bool allowed) external;
 
         // Views. Membership is visible to whoever may read the account and to the registrar; an org's
-        // edges, targets and policy to its admin and the registrar.
+        // edges, targets and policy to its admin, its readers and the registrar.
         function orgAdmin(uint64 orgId) external view returns (address);
         function orgOf(address account) external view returns (uint64 orgId);
         function edge(uint64 fromOrg, uint64 toOrg, address token) external view returns (bool allowed);

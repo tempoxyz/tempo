@@ -2392,43 +2392,6 @@ contract ZonePortalTest is BaseTest {
         vm.stopPrank();
     }
 
-    function test_setTransfersEnabled_defaultsOffAndToggles() public {
-        assertFalse(portal.transfersEnabled());
-
-        vm.expectEmit(false, false, false, true);
-        emit IZonePortal.TransfersEnabledUpdated(true);
-        vm.prank(admin);
-        portal.setTransfersEnabled(true);
-        assertTrue(portal.transfersEnabled());
-
-        vm.expectEmit(false, false, false, true);
-        emit IZonePortal.TransfersEnabledUpdated(false);
-        vm.prank(admin);
-        portal.setTransfersEnabled(false);
-        assertFalse(portal.transfersEnabled());
-    }
-
-    function test_setTransfersEnabled_revertsIfNotAdmin() public {
-        vm.prank(alice);
-        vm.expectRevert(IZonePortal.NotAdmin.selector);
-        portal.setTransfersEnabled(true);
-    }
-
-    function test_setTransfersEnabled_revertsAfterAccessPolicyAbdication() public {
-        vm.prank(admin);
-        portal.abdicate(Capability.AccessPolicy);
-        vm.warp(block.timestamp + 30 days);
-
-        vm.prank(admin);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                IZonePortal.CapabilityAbdicated.selector, Capability.AccessPolicy
-            )
-        );
-        portal.setTransfersEnabled(true);
-        assertFalse(portal.transfersEnabled());
-    }
-
     function test_setIdentityConfig_revertsAfterAccessPolicyAbdication() public {
         vm.prank(admin);
         portal.abdicate(Capability.AccessPolicy);
@@ -2454,8 +2417,6 @@ contract ZonePortalTest is BaseTest {
         portal.setIdentityConfig(registrar, true);
         assertEq(address(uint160(_identityWord())), registrar);
         assertEq(_identityWord() >> 160, 1);
-        // The transfer flag sharing the slot is untouched.
-        assertFalse(portal.transfersEnabled());
 
         vm.prank(admin);
         portal.setIdentityConfig(registrar, false);
@@ -2463,9 +2424,9 @@ contract ZonePortalTest is BaseTest {
         assertEq(_identityWord() >> 160, 0);
     }
 
-    /// Registrar and enforcement flag: slot 28 from byte 10 on.
+    /// Registrar and enforcement flag: slot 28 from byte 9 on.
     function _identityWord() internal view returns (uint256) {
-        return uint256(vm.load(address(portal), bytes32(uint256(28)))) >> 80;
+        return uint256(vm.load(address(portal), bytes32(uint256(28)))) >> 72;
     }
 
     function test_setIdentityConfig_revertsIfNotAdmin() public {
@@ -3884,6 +3845,56 @@ contract ZonePortalTest is BaseTest {
             DepositQueueLib.enqueueDeposit(queueHashBefore, expectedDeposit)
         );
         assertEq(pathUSD.balanceOf(admin), adminBalance);
+    }
+
+    function test_callbackWithdrawal_quotesFeeItIsCharged() public {
+        uint128 amount = 500e6;
+        _fundCallbackWithdrawal(amount);
+        _setZoneGasRate(1);
+        zoneGateway.setCapAtQuotedFee(true);
+
+        bytes memory callbackData = _callbackData(GatewayFlow.Deposit);
+        Withdrawal memory withdrawal = _withdrawal(
+            address(pathUSD),
+            alice,
+            address(zoneGateway),
+            amount,
+            bytes32(0),
+            2_000_000,
+            alice,
+            callbackData
+        );
+        _enqueueWithdrawal(withdrawal);
+
+        _depositMany(portal.DEPOSITS_PER_CONGESTION_TIER(), 1e6);
+        vm.roll(block.number + 1);
+        uint128 operationalFee = uint128(portal.FIXED_DEPOSIT_GAS()) * portal.zoneGasRate();
+        assertGt(operationalFee, 0);
+        assertGt(portal.calculateDepositFee(), operationalFee);
+
+        bytes32 queueHashBefore = portal.currentDepositQueueHash();
+        GatewayCallbackData memory callback = abi.decode(callbackData, (GatewayCallbackData));
+        Deposit memory expectedDeposit = Deposit({
+            token: address(pathUSD),
+            sender: address(zoneGateway),
+            amount: amount - operationalFee,
+            tempoRefundRecipient: alice,
+            keyIndex: callback.keyIndex,
+            encrypted: callback.encrypted
+        });
+        uint256 adminBalance = pathUSD.balanceOf(admin);
+
+        portal.processWithdrawals(_singleWithdrawal(withdrawal), bytes32(0));
+
+        // The callback's quote leaves out the premium its deposit is exempt from, so capping the
+        // deposit at that quote appends it instead of reverting with FeeTooHigh and bouncing.
+        assertEq(zoneGateway.lastQuotedFee(), operationalFee);
+        assertEq(
+            portal.currentDepositQueueHash(),
+            DepositQueueLib.enqueueDeposit(queueHashBefore, expectedDeposit)
+        );
+        assertEq(pathUSD.balanceOf(admin), adminBalance + operationalFee);
+        assertGt(portal.calculateDepositFee(), operationalFee);
     }
 
     function test_callbackWithdrawal_completingBucketSpendsCredit() public {
