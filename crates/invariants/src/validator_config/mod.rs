@@ -1,13 +1,16 @@
 //! ValidatorConfig (V1) and ValidatorConfigV2 invariants, judged from each step's storage diff,
 //! logs, committed calls and the surrounding contract storage.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, Keccak256, U256};
 use invariants_core::{CallKind, Frame};
 use tempo_precompiles::{
     error::{Result as StorageResult, TempoPrecompileError},
-    storage::{LayoutCtx, Slot, Storable, StorageOps, bytes_like::BytesLikeHandler},
+    storage::{
+        Layout, LayoutCtx, Mapping, Slot, Storable, StorableType, StorageOps,
+        bytes_like::BytesLikeHandler, vec::VecHandler,
+    },
 };
 
 pub use tempo_contracts::precompiles::{
@@ -16,7 +19,7 @@ pub use tempo_contracts::precompiles::{
 
 use crate::{
     model::{Reader, Scope},
-    storage::{self, Diff},
+    storage::{self, Change, Changed, Diff},
 };
 
 pub mod v1;
@@ -40,31 +43,60 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     }
 }
 
-/// Storage view over one contract's slots through `reader`, optionally undoing `diff` to read
-/// the state before the step. Tracks whether any read missed an exact pre-state.
-pub(crate) struct Words<'a, R> {
+/// `slot`'s value before and after the step, `None` when the state lacks it.
+pub(crate) fn read_around<R: Reader, T: Storable + Copy>(
+    reader: &RefCell<&mut R>,
+    diff: &Diff,
+    slot: &Slot<T>,
+) -> Option<Change<T>> {
+    slot.changed(diff).or_else(|| {
+        reader.borrow_mut().read(slot).map(|value| Change {
+            before: value,
+            after: value,
+        })
+    })
+}
+
+/// The word `address`'s `slot` held before the step, `None` if the step left it as it was.
+fn word_before(diff: &Diff, address: Address, slot: U256) -> Option<U256> {
+    diff.changes
+        .iter()
+        .find(|c| c.address == address && c.slot == slot)
+        .map(|c| c.before)
+}
+
+/// Storage view over one contract's slots, optionally undoing `diff` to read the state before the
+/// step. The sload callback reads the post-step state through a `RefCell`-wrapped reader.
+pub(crate) struct Words<'a> {
     address: Address,
-    reader: &'a R,
+    sload: &'a dyn Fn(Address, U256) -> Option<U256>,
     undo: Option<&'a Diff>,
     missed: Cell<bool>,
 }
 
-impl<'a, R: Reader> Words<'a, R> {
+impl<'a> Words<'a> {
     /// Storage view of `address` after the step.
-    pub(crate) fn after(address: Address, reader: &'a R) -> Self {
+    pub(crate) fn after(
+        address: Address,
+        sload: &'a dyn Fn(Address, U256) -> Option<U256>,
+    ) -> Self {
         Self {
             address,
-            reader,
+            sload,
             undo: None,
             missed: Cell::new(false),
         }
     }
 
     /// Storage view of `address` before `diff`'s step.
-    pub(crate) fn before(address: Address, reader: &'a R, diff: &'a Diff) -> Self {
+    pub(crate) fn before(
+        address: Address,
+        sload: &'a dyn Fn(Address, U256) -> Option<U256>,
+        diff: &'a Diff,
+    ) -> Self {
         Self {
             address,
-            reader,
+            sload,
             undo: Some(diff),
             missed: Cell::new(false),
         }
@@ -74,8 +106,8 @@ impl<'a, R: Reader> Words<'a, R> {
     pub(crate) fn slot<T: Storable>(&self, slot: &Slot<T>) -> Option<T> {
         let word = self
             .undo
-            .and_then(|diff| diff.word_before(slot.address(), slot.slot()))
-            .or_else(|| self.reader.sload(slot.address(), slot.slot()))?;
+            .and_then(|diff| word_before(diff, slot.address(), slot.slot()))
+            .or_else(|| (self.sload)(slot.address(), slot.slot()))?;
         Some(storage::value(word, slot.ctx()))
     }
 
@@ -91,18 +123,18 @@ impl<'a, R: Reader> Words<'a, R> {
     pub(crate) fn len(&self, len_slot: U256) -> Option<u64> {
         let word = self
             .undo
-            .and_then(|diff| diff.word_before(self.address, len_slot))
-            .or_else(|| self.reader.sload(self.address, len_slot))?;
+            .and_then(|diff| word_before(diff, self.address, len_slot))
+            .or_else(|| (self.sload)(self.address, len_slot))?;
         u64::try_from(word).ok()
     }
 }
 
-impl<R: Reader> StorageOps for Words<'_, R> {
+impl StorageOps for Words<'_> {
     fn load(&self, slot: U256) -> StorageResult<U256> {
         if let Some(word) = self
             .undo
-            .and_then(|diff| diff.word_before(self.address, slot))
-            .or_else(|| self.reader.sload(self.address, slot))
+            .and_then(|diff| word_before(diff, self.address, slot))
+            .or_else(|| (self.sload)(self.address, slot))
         {
             Ok(word)
         } else {
@@ -120,6 +152,152 @@ impl<R: Reader> StorageOps for Words<'_, R> {
 pub(crate) fn committed_calls(diff: &Diff, target: Address) -> impl Iterator<Item = &Frame> {
     diff.calls_to(target)
         .filter(|frame| frame.committed && frame.kind == CallKind::Call)
+}
+
+/// Hashes an ingress `<ip>:<port>` string into the key used by `active_ingress_ips`.
+///
+/// For V4 addresses: `keccak256(octets(ip) || big_endian(port))`.
+/// For V6 addresses: `keccak256(octets(ip) || big_endian(scope_id) || big_endian(port))`.
+pub(crate) fn ingress_key(ingress: &str) -> Option<B256> {
+    let addr: std::net::SocketAddr = ingress.parse().ok()?;
+    let mut hasher = Keccak256::new();
+    match addr {
+        std::net::SocketAddr::V4(v4) => {
+            hasher.update(v4.ip().octets());
+            hasher.update(v4.port().to_be_bytes());
+        }
+        std::net::SocketAddr::V6(v6) => {
+            hasher.update(v6.ip().octets());
+            hasher.update(v6.scope_id().to_be_bytes());
+            hasher.update(v6.port().to_be_bytes());
+        }
+    }
+    Some(hasher.finalize())
+}
+
+/// Returns whether `pubkey` is a non-zero valid Ed25519 public key.
+pub(crate) fn is_valid_public_key(pubkey: B256) -> bool {
+    !pubkey.is_zero() && tempo_primitives::ed25519::PublicKey::try_from(pubkey).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Mirror types for private precompile structs
+// ---------------------------------------------------------------------------
+//
+// `Validator` (V1) and `ValidatorRecord` (V2) are private to their precompile modules.
+// These mirrors replicate their storage layout so the invariant code can construct
+// `Mapping` / `VecHandler` instances at the same slots.
+
+/// Mirror of `tempo_precompiles::validator_config::Validator` (private).
+///
+/// Storage layout (4 slots per entry):
+///   slot+0: public_key (B256, 32 bytes, full)
+///   slot+1: active (bool, 1 byte, offset 0) | index (u64, 8 bytes, offset 1)
+///           | validator_address (Address, 20 bytes, offset 9)
+///   slot+2: inbound_address (String base)
+///   slot+3: outbound_address (String base)
+pub(crate) struct V1Validator;
+
+/// Handler whose fields mirror `ValidatorHandler` at the same slot offsets.
+pub(crate) struct V1ValidatorHandler {
+    pub(crate) public_key: Slot<B256>,
+    pub(crate) active: Slot<bool>,
+    pub(crate) index: Slot<u64>,
+    pub(crate) validator_address: Slot<Address>,
+    pub(crate) inbound_address: BytesLikeHandler<String>,
+    pub(crate) outbound_address: BytesLikeHandler<String>,
+}
+
+impl StorableType for V1Validator {
+    const LAYOUT: Layout = Layout::Slots(4);
+    const IS_DYNAMIC: bool = true;
+    type Handler = V1ValidatorHandler;
+
+    fn handle(base: U256, _ctx: LayoutCtx, addr: Address) -> Self::Handler {
+        V1ValidatorHandler {
+            public_key: Slot::new(base, addr),
+            active: Slot::new_with_ctx(base + U256::from(1), LayoutCtx::packed(0), addr),
+            index: Slot::new_with_ctx(base + U256::from(1), LayoutCtx::packed(1), addr),
+            validator_address: Slot::new_with_ctx(base + U256::from(1), LayoutCtx::packed(9), addr),
+            inbound_address: BytesLikeHandler::new(base + U256::from(2), addr),
+            outbound_address: BytesLikeHandler::new(base + U256::from(3), addr),
+        }
+    }
+}
+
+/// Mirror of `tempo_precompiles::validator_config_v2::ValidatorRecord` (private).
+///
+/// Storage layout (6 slots per entry):
+///   slot+0: public_key (B256, 32 bytes, full)
+///   slot+1: validator_address (Address, 20 bytes, full — sole field)
+///   slot+2: ingress (String base)
+///   slot+3: egress (String base)
+///   slot+4: fee_recipient (Address, 20 bytes, offset 0) | index (u64, 8 bytes, offset 20)
+///   slot+5: active_idx (u64, offset 0) | added_at_height (u64, offset 8)
+///           | deactivated_at_height (u64, offset 16)
+pub(crate) struct V2Record;
+
+/// Handler whose fields mirror `ValidatorRecordHandler` at the same slot offsets.
+pub(crate) struct V2RecordHandler {
+    pub(crate) public_key: Slot<B256>,
+    pub(crate) validator_address: Slot<Address>,
+    pub(crate) ingress: BytesLikeHandler<String>,
+    pub(crate) egress: BytesLikeHandler<String>,
+    pub(crate) fee_recipient: Slot<Address>,
+    pub(crate) index: Slot<u64>,
+    pub(crate) active_idx: Slot<u64>,
+    pub(crate) added_at_height: Slot<u64>,
+    pub(crate) deactivated_at_height: Slot<u64>,
+}
+
+impl StorableType for V2Record {
+    const LAYOUT: Layout = Layout::Slots(6);
+    const IS_DYNAMIC: bool = true;
+    type Handler = V2RecordHandler;
+
+    fn handle(base: U256, _ctx: LayoutCtx, addr: Address) -> Self::Handler {
+        V2RecordHandler {
+            public_key: Slot::new(base, addr),
+            validator_address: Slot::new(base + U256::from(1), addr),
+            ingress: BytesLikeHandler::new(base + U256::from(2), addr),
+            egress: BytesLikeHandler::new(base + U256::from(3), addr),
+            fee_recipient: Slot::new_with_ctx(base + U256::from(4), LayoutCtx::packed(0), addr),
+            index: Slot::new_with_ctx(base + U256::from(4), LayoutCtx::packed(20), addr),
+            active_idx: Slot::new_with_ctx(base + U256::from(5), LayoutCtx::packed(0), addr),
+            added_at_height: Slot::new_with_ctx(base + U256::from(5), LayoutCtx::packed(8), addr),
+            deactivated_at_height: Slot::new_with_ctx(
+                base + U256::from(5),
+                LayoutCtx::packed(16),
+                addr,
+            ),
+        }
+    }
+}
+
+impl Storable for V2Record {
+    fn load<S: StorageOps>(_: &S, _: U256, _: LayoutCtx) -> StorageResult<Self> {
+        unreachable!("V2Record is a layout-only mirror, never loaded from storage")
+    }
+
+    fn store<S: StorageOps>(&self, _: &mut S, _: U256, _: LayoutCtx) -> StorageResult<()> {
+        unreachable!("V2Record is a layout-only mirror, never stored")
+    }
+}
+
+/// `ValidatorConfig` mapping field (`validators`) at its known slot, using the local mirror.
+///
+/// `ValidatorConfig` layout: owner (slot 0), validators_array (slot 1),
+/// **validators** (slot 2), next_dkg_ceremony (slot 3).
+pub(crate) fn v1_validators() -> Mapping<Address, V1Validator> {
+    Mapping::new(U256::from(2), VALIDATOR_CONFIG_ADDRESS)
+}
+
+/// `ValidatorConfigV2` vec field (`validators`) at its known slot, using the local mirror.
+///
+/// `ValidatorConfigV2` layout: config (slot 0), **validators** (slot 1),
+/// address_to_index (slot 2), ….
+pub(crate) fn v2_validators() -> VecHandler<V2Record> {
+    VecHandler::new(U256::from(1), VALIDATOR_CONFIG_V2_ADDRESS)
 }
 
 #[cfg(test)]
@@ -190,13 +368,21 @@ pub(crate) mod test_util {
             &mut self.views
         }
 
+        fn spec(&self) -> TempoHardfork {
+            TempoHardfork::latest()
+        }
+
+        fn is_precompile(&self, _: &Address) -> bool {
+            true
+        }
+
         fn check<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
         where
             M: Observe + Checked<TempoHardfork> + StepChecked<Ran, TempoHardfork>,
         {
         }
 
-        fn sload(&self, address: Address, slot: U256) -> Option<U256> {
+        fn sload(&mut self, address: Address, slot: U256) -> Option<U256> {
             (self.lacks != Some((address, slot))).then(|| {
                 self.state
                     .get(&(address, slot))

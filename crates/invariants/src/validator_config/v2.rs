@@ -5,7 +5,7 @@ use std::{
     fmt,
 };
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::{SolCall, SolEventInterface};
 use invariants_core::{CallKind, Frame, check, ensure};
 use tempo_precompiles::{
@@ -14,11 +14,11 @@ use tempo_precompiles::{
 
 use super::{
     IValidatorConfigV2, MAX_SCAN, VALIDATOR_CONFIG_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS, Words,
-    committed_calls,
+    committed_calls, ingress_key, is_valid_public_key, v1_validators, v2_validators,
 };
 use crate::{
     Check, TempoHardfork, Verdict,
-    model::{self, Reader},
+    model::Reader,
     storage::{Change, Changed, Diff},
 };
 
@@ -222,10 +222,13 @@ impl fmt::Display for Flows {
 
 impl Flows {
     /// Reads V2 storage around `diff` (or the current state when `diff` is `None`).
-    pub fn read<R: Reader>(reader: &R, diff: Option<&Diff>, block_number: u64) -> Self {
+    pub fn read<R: Reader>(reader: &mut R, diff: Option<&Diff>, block_number: u64) -> Self {
         let v2 = ValidatorConfigV2::new();
-        let after_words = Words::after(VALIDATOR_CONFIG_V2_ADDRESS, reader);
-        let before_words = diff.map(|d| Words::before(VALIDATOR_CONFIG_V2_ADDRESS, reader, d));
+        let reader = std::cell::RefCell::new(reader);
+        let sload =
+            |addr: Address, slot: U256| -> Option<U256> { reader.borrow_mut().sload(addr, slot) };
+        let after_words = Words::after(VALIDATOR_CONFIG_V2_ADDRESS, &sload);
+        let before_words = diff.map(|d| Words::before(VALIDATOR_CONFIG_V2_ADDRESS, &sload, d));
 
         let config = match (&before_words, load_config(&after_words, &v2)) {
             (Some(bw), Some(after)) => load_config(bw, &v2).map(|before| Change { before, after }),
@@ -236,15 +239,17 @@ impl Flows {
             _ => None,
         };
         let next_dkg = match diff {
-            Some(d) => model::around(reader, d, &v2.next_network_identity_rotation_epoch),
+            Some(d) => super::read_around(&reader, d, &v2.next_network_identity_rotation_epoch),
             None => reader
+                .borrow_mut()
                 .read(&v2.next_network_identity_rotation_epoch)
                 .map(|v| Change {
                     before: v,
                     after: v,
                 }),
         };
-        let count = read_len_change(&before_words, &after_words, v2.validators.len_slot());
+        let v2_vals = v2_validators();
+        let count = read_len_change(&before_words, &after_words, v2_vals.len_slot());
         let active_count =
             read_len_change(&before_words, &after_words, v2.active_indices.len_slot());
 
@@ -269,7 +274,7 @@ impl Flows {
         let mut active_ingress_written = BTreeSet::new();
 
         if let Some(d) = diff {
-            for idx in v2.validators.changed(d).1 {
+            for idx in v2_vals.changed(d).1 {
                 let idx = idx as u64;
                 validators_written.insert(idx);
                 val_indices.insert(idx);
@@ -309,7 +314,7 @@ impl Flows {
                     Called::AddValidator(c, _) => {
                         addr_keys.insert(c.validatorAddress);
                         pubkey_keys.insert(c.publicKey);
-                        if let Ok(hash) = ValidatorConfigV2::ingress_key(&c.ingress) {
+                        if let Some(hash) = ingress_key(&c.ingress) {
                             ingress_keys.insert(hash);
                         }
                     }
@@ -319,7 +324,7 @@ impl Flows {
                     Called::RotateValidator(c) => {
                         val_indices.insert(c.idx);
                         pubkey_keys.insert(c.publicKey);
-                        if let Ok(hash) = ValidatorConfigV2::ingress_key(&c.ingress) {
+                        if let Some(hash) = ingress_key(&c.ingress) {
                             ingress_keys.insert(hash);
                         }
                     }
@@ -328,7 +333,7 @@ impl Flows {
                     }
                     Called::SetIpAddresses(c) => {
                         val_indices.insert(c.idx);
-                        if let Ok(hash) = ValidatorConfigV2::ingress_key(&c.ingress) {
+                        if let Some(hash) = ingress_key(&c.ingress) {
                             ingress_keys.insert(hash);
                         }
                     }
@@ -353,14 +358,14 @@ impl Flows {
         // Read V1 source state when uninitialized or executing migration calls.
         let (v1_owner, v1_count, v1_next_dkg, v1_validators) =
             if has_migration_call || config.is_some_and(|c| !c.after.is_init) {
-                read_v1_for_migration(reader, diff, &migrate_v1_indices)
+                read_v1_for_migration(&sload, diff, &migrate_v1_indices)
             } else {
                 (None, None, None, BTreeMap::new())
             };
         for src in v1_validators.values() {
             addr_keys.insert(src.validator_address);
             pubkey_keys.insert(src.public_key);
-            if let Ok(hash) = ValidatorConfigV2::ingress_key(&src.inbound_address) {
+            if let Some(hash) = ingress_key(&src.inbound_address) {
                 ingress_keys.insert(hash);
             }
         }
@@ -422,7 +427,7 @@ impl Flows {
                 continue;
             };
             if count.is_none_or(|c| idx < c.after) {
-                let rec = load_record(&after_words, &v2, i);
+                let rec = load_record(&after_words, i);
                 if let Some(addr) = rec.validator_address
                     && !addr_to_idx.contains_key(&addr)
                 {
@@ -434,7 +439,7 @@ impl Flows {
                     extra_pubkeys.push(pk);
                 }
                 if let Some(ing) = &rec.ingress
-                    && let Ok(hash) = ValidatorConfigV2::ingress_key(ing)
+                    && let Some(hash) = ingress_key(ing)
                 {
                     extra_ingress.push(hash);
                 }
@@ -449,7 +454,7 @@ impl Flows {
             if let Some(bw) = &before_words
                 && count.is_none_or(|c| idx < c.before)
             {
-                let rec = load_record(bw, &v2, i);
+                let rec = load_record(bw, i);
                 if let Some(addr) = rec.validator_address
                     && !addr_to_idx.contains_key(&addr)
                 {
@@ -461,7 +466,7 @@ impl Flows {
                     extra_pubkeys.push(pk);
                 }
                 if let Some(ing) = &rec.ingress
-                    && let Ok(hash) = ValidatorConfigV2::ingress_key(ing)
+                    && let Some(hash) = ingress_key(ing)
                 {
                     extra_ingress.push(hash);
                 }
@@ -540,9 +545,9 @@ impl Flows {
     }
 }
 
-fn read_len_change<R: Reader>(
-    before_words: &Option<Words<'_, R>>,
-    after_words: &Words<'_, R>,
+fn read_len_change(
+    before_words: &Option<Words<'_>>,
+    after_words: &Words<'_>,
     len_slot: alloy_primitives::U256,
 ) -> Option<Change<u64>> {
     match (before_words, after_words.len(len_slot)) {
@@ -555,9 +560,9 @@ fn read_len_change<R: Reader>(
     }
 }
 
-fn read_change<R: Reader, T: tempo_precompiles::storage::Storable + Copy>(
-    before_words: &Option<Words<'_, R>>,
-    after_words: &Words<'_, R>,
+fn read_change<T: tempo_precompiles::storage::Storable + Copy>(
+    before_words: &Option<Words<'_>>,
+    after_words: &Words<'_>,
     slot: &tempo_precompiles::storage::Slot<T>,
 ) -> Option<Change<T>> {
     match (before_words, after_words.slot(slot)) {
@@ -570,7 +575,7 @@ fn read_change<R: Reader, T: tempo_precompiles::storage::Storable + Copy>(
     }
 }
 
-fn load_config<R: Reader>(words: &Words<'_, R>, v2: &ValidatorConfigV2) -> Option<Config> {
+fn load_config(words: &Words<'_>, v2: &ValidatorConfigV2) -> Option<Config> {
     Some(Config {
         owner: words.slot(&v2.config.owner)?,
         is_init: words.slot(&v2.config.is_init)?,
@@ -580,8 +585,8 @@ fn load_config<R: Reader>(words: &Words<'_, R>, v2: &ValidatorConfigV2) -> Optio
     })
 }
 
-fn load_record<R: Reader>(words: &Words<'_, R>, v2: &ValidatorConfigV2, idx: usize) -> Record {
-    let h = &v2.validators[idx];
+fn load_record(words: &Words<'_>, idx: usize) -> Record {
+    let h = &v2_validators()[idx];
     Record {
         public_key: words.slot(&h.public_key),
         validator_address: words.slot(&h.validator_address),
@@ -598,8 +603,8 @@ fn load_record<R: Reader>(words: &Words<'_, R>, v2: &ValidatorConfigV2, idx: usi
 /// Reads V1 storage as seen by V2 migration calls. When a single transaction mutates V1 both before
 /// and after V2 migration calls, returns `None` so cross-contract checks stay unarmed instead of
 /// reading an intermediate state.
-fn read_v1_for_migration<R: Reader>(
-    reader: &R,
+fn read_v1_for_migration(
+    sload: &dyn Fn(Address, U256) -> Option<U256>,
     diff: Option<&Diff>,
     indices: &BTreeSet<u64>,
 ) -> (
@@ -651,11 +656,11 @@ fn read_v1_for_migration<R: Reader>(
             }
             match (v1_before, v1_after) {
                 (true, true) => return (None, None, None, BTreeMap::new()),
-                (false, true) => Words::before(VALIDATOR_CONFIG_ADDRESS, reader, d),
-                _ => Words::after(VALIDATOR_CONFIG_ADDRESS, reader),
+                (false, true) => Words::before(VALIDATOR_CONFIG_ADDRESS, sload, d),
+                _ => Words::after(VALIDATOR_CONFIG_ADDRESS, sload),
             }
         }
-        _ => Words::after(VALIDATOR_CONFIG_ADDRESS, reader),
+        _ => Words::after(VALIDATOR_CONFIG_ADDRESS, sload),
     };
 
     let v1 = ValidatorConfig::new();
@@ -668,7 +673,7 @@ fn read_v1_for_migration<R: Reader>(
             continue;
         };
         if let Some(addr) = v1_words.slot(&v1.validators_array[i]) {
-            let h = &v1.validators[addr];
+            let h = &v1_validators()[addr];
             if let (Some(pk), Some(active), Some(vaddr), Some(inbound), Some(outbound)) = (
                 v1_words.slot(&h.public_key),
                 v1_words.slot(&h.active),
@@ -1037,7 +1042,7 @@ pub const CHECKS: &[Check<Flows>] = &[
                     continue;
                 };
                 judged = true;
-                if !ValidatorConfigV2::is_valid_public_key(pk) {
+                if !is_valid_public_key(pk) {
                     return Some(Verdict::Broken(format!(
                         "validator {idx} has invalid or zero public key {pk}"
                     )));
@@ -1118,7 +1123,7 @@ pub const CHECKS: &[Check<Flows>] = &[
                     continue;
                 }
                 judged = true;
-                let Ok(hash) = ValidatorConfigV2::ingress_key(ingress) else {
+                let Some(hash) = ingress_key(ingress) else {
                     return Some(Verdict::Broken(format!(
                         "active validator {idx} has unparsable ingress {ingress:?}"
                     )));
@@ -1422,7 +1427,7 @@ fn judge_calls(f: &Flows) -> Option<Verdict> {
     for call in calls {
         match &call.called {
             Called::AddValidator(c, ret) => {
-                if !ValidatorConfigV2::is_valid_public_key(c.publicKey) {
+                if !is_valid_public_key(c.publicKey) {
                     return Some(Verdict::Broken(format!(
                         "addValidator accepted invalid public key {}",
                         c.publicKey
@@ -1445,7 +1450,7 @@ fn judge_calls(f: &Flows) -> Option<Verdict> {
                         c.validatorAddress
                     )));
                 }
-                let Ok(ingress_hash) = ValidatorConfigV2::ingress_key(&c.ingress) else {
+                let Some(ingress_hash) = ingress_key(&c.ingress) else {
                     return Some(Verdict::Broken(format!(
                         "addValidator accepted invalid ingress {:?}",
                         c.ingress
@@ -1516,7 +1521,7 @@ fn judge_calls(f: &Flows) -> Option<Verdict> {
                     )));
                 }
                 let vaddr = rec.validator_address?;
-                let Ok(ingress_hash) = ValidatorConfigV2::ingress_key(rec.ingress.as_ref()?) else {
+                let Some(ingress_hash) = ingress_key(rec.ingress.as_ref()?) else {
                     return Some(Verdict::Broken(format!(
                         "deactivateValidator found invalid ingress on validator {}",
                         c.idx
@@ -1557,7 +1562,7 @@ fn judge_calls(f: &Flows) -> Option<Verdict> {
                         c.idx
                     )));
                 }
-                if !ValidatorConfigV2::is_valid_public_key(c.publicKey) {
+                if !is_valid_public_key(c.publicKey) {
                     return Some(Verdict::Broken(format!(
                         "rotateValidator accepted invalid public key {}",
                         c.publicKey
@@ -1571,13 +1576,13 @@ fn judge_calls(f: &Flows) -> Option<Verdict> {
                 }
                 let old_pk = old.public_key?;
                 let vaddr = old.validator_address?;
-                let Ok(old_hash) = ValidatorConfigV2::ingress_key(old.ingress.as_ref()?) else {
+                let Some(old_hash) = ingress_key(old.ingress.as_ref()?) else {
                     return Some(Verdict::Broken(format!(
                         "rotateValidator found invalid old ingress on validator {}",
                         c.idx
                     )));
                 };
-                let Ok(new_hash) = ValidatorConfigV2::ingress_key(&c.ingress) else {
+                let Some(new_hash) = ingress_key(&c.ingress) else {
                     return Some(Verdict::Broken(format!(
                         "rotateValidator accepted invalid ingress {:?}",
                         c.ingress
@@ -1678,13 +1683,13 @@ fn judge_calls(f: &Flows) -> Option<Verdict> {
                         c.idx
                     )));
                 }
-                let Ok(old_hash) = ValidatorConfigV2::ingress_key(rec.ingress.as_ref()?) else {
+                let Some(old_hash) = ingress_key(rec.ingress.as_ref()?) else {
                     return Some(Verdict::Broken(format!(
                         "setIpAddresses found invalid old ingress on validator {}",
                         c.idx
                     )));
                 };
-                let Ok(new_hash) = ValidatorConfigV2::ingress_key(&c.ingress) else {
+                let Some(new_hash) = ingress_key(&c.ingress) else {
                     return Some(Verdict::Broken(format!(
                         "setIpAddresses accepted invalid ingress {:?}",
                         c.ingress
@@ -1842,7 +1847,7 @@ fn judge_calls(f: &Flows) -> Option<Verdict> {
                 if call.events.as_slice() == [skipped_event] {
                     cfg.migration_skipped_count = cfg.migration_skipped_count.saturating_add(1);
                 } else if call.events.as_slice() == [migrated_event] {
-                    if !ValidatorConfigV2::is_valid_public_key(src.public_key) {
+                    if !is_valid_public_key(src.public_key) {
                         return Some(Verdict::Broken(format!(
                             "migrateValidator migrated invalid public key {}",
                             src.public_key
@@ -1866,8 +1871,7 @@ fn judge_calls(f: &Flows) -> Option<Verdict> {
                             src.outbound_address
                         )));
                     };
-                    let Ok(ingress_hash) = ValidatorConfigV2::ingress_key(&src.inbound_address)
-                    else {
+                    let Some(ingress_hash) = ingress_key(&src.inbound_address) else {
                         return Some(Verdict::Broken(format!(
                             "migrateValidator migrated invalid inbound {:?}",
                             src.inbound_address
@@ -2136,8 +2140,7 @@ mod tests {
         added: u64,
         deact: u64,
     ) {
-        let v2 = ValidatorConfigV2::new();
-        let h = &v2.validators[idx];
+        let h = &super::v2_validators()[idx];
         put(state, &h.public_key, pk);
         put(state, &h.validator_address, addr);
         put_string(
@@ -2199,10 +2202,10 @@ mod tests {
             feeRecipient: VAL1,
         })];
         let frame = call_frame(OWNER, &add, 0u64.abi_encode().into(), 0..1);
-        let (after, diff) = run_step(
+        let (mut after, diff) = run_step(
             |s| put_cfg(s, init_cfg()),
             |s| {
-                put_len(s, v2.validators.len_slot(), 1);
+                put_len(s, super::v2_validators().len_slot(), 1);
                 put_len(s, v2.active_indices.len_slot(), 1);
                 put(s, &v2.active_indices[0], 1);
                 put_val(s, 0, VAL1, PK1, INGRESS1, EGRESS1, VAL1, 1, 10, 0);
@@ -2210,14 +2213,14 @@ mod tests {
                 put(s, &v2.pubkey_to_index[PK1], 1);
                 put(
                     s,
-                    &v2.active_ingress_ips[ValidatorConfigV2::ingress_key(INGRESS1).unwrap()],
+                    &v2.active_ingress_ips[ingress_key(INGRESS1).unwrap()],
                     true,
                 );
             },
             logs,
             Some(vec![frame]),
         );
-        let flows = Flows::read(&after, Some(&diff), 10);
+        let flows = Flows::read(&mut after, Some(&diff), 10);
         assert_eq!(fired(&flows), Vec::<String>::new());
     }
 
@@ -2232,7 +2235,7 @@ mod tests {
             nextEpoch: 5,
         })];
         let frame = call_frame(caller, &call, Bytes::new(), 0..1);
-        let (after, diff) = run_step(
+        let (mut after, diff) = run_step(
             |s| {
                 put_cfg(
                     s,
@@ -2246,16 +2249,16 @@ mod tests {
             logs,
             Some(vec![frame]),
         );
-        fired(&Flows::read(&after, Some(&diff), 10))
+        fired(&Flows::read(&mut after, Some(&diff), 10))
     }
 
     #[test]
     fn broken_one_way_init_delete_once_and_lookups_fire() {
         let v2 = ValidatorConfigV2::new();
-        let (after, diff) = run_step(
+        let (mut after, diff) = run_step(
             |s| {
                 put_cfg(s, init_cfg());
-                put_len(s, v2.validators.len_slot(), 2);
+                put_len(s, super::v2_validators().len_slot(), 2);
                 put_len(s, v2.active_indices.len_slot(), 1);
                 put(s, &v2.active_indices[0], 1);
                 put_val(s, 0, VAL1, PK1, INGRESS1, EGRESS1, VAL1, 1, 10, 0);
@@ -2265,7 +2268,7 @@ mod tests {
                 put(s, &v2.pubkey_to_index[PK2], 2);
                 put(
                     s,
-                    &v2.active_ingress_ips[ValidatorConfigV2::ingress_key(INGRESS1).unwrap()],
+                    &v2.active_ingress_ips[ingress_key(INGRESS1).unwrap()],
                     true,
                 );
             },
@@ -2278,14 +2281,14 @@ mod tests {
                         ..init_cfg()
                     },
                 );
-                put(s, &v2.validators[1].deactivated_at_height, 0);
-                put(s, &v2.validators[0].index, 9);
+                put(s, &super::v2_validators()[1].deactivated_at_height, 0);
+                put(s, &super::v2_validators()[0].index, 9);
                 put(s, &v2.pubkey_to_index[PK2], 0);
             },
             Vec::new(),
             Some(Vec::new()),
         );
-        let ids = fired(&Flows::read(&after, Some(&diff), 15));
+        let ids = fired(&Flows::read(&mut after, Some(&diff), 15));
         for expected in [
             INIT_ONE_WAY,
             DELETE_ONCE,

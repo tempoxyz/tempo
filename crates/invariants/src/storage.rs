@@ -100,11 +100,6 @@ impl Diff {
             .map(|index| &self.writes[index])
     }
 
-    /// The word `address`'s `slot` held before the step, `None` if the step left it as it was.
-    pub(crate) fn word_before(&self, address: Address, slot: U256) -> Option<U256> {
-        self.write(address, slot).map(|write| write.change.before)
-    }
-
     /// The entries the step wrote under `address`'s mapping or data at `base_slot`, in order.
     fn entries(&self, address: Address, base_slot: U256) -> impl Iterator<Item = &Entry> {
         let bound = |key| Entry {

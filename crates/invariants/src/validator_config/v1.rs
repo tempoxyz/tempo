@@ -5,15 +5,17 @@ use std::{
     fmt,
 };
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::SolCall;
 use invariants_core::{Frame, check, ensure};
 use tempo_precompiles::validator_config::ValidatorConfig;
 
-use super::{IValidatorConfig, MAX_SCAN, VALIDATOR_CONFIG_ADDRESS, Words, committed_calls};
+use super::{
+    IValidatorConfig, MAX_SCAN, VALIDATOR_CONFIG_ADDRESS, Words, committed_calls, v1_validators,
+};
 use crate::{
     Check, Verdict,
-    model::{self, Reader},
+    model::Reader,
     storage::{Change, Changed, Diff},
 };
 
@@ -121,24 +123,30 @@ impl fmt::Display for Flows {
 
 impl Flows {
     /// Reads V1 storage around `diff` (or the current state when `diff` is `None`).
-    pub fn read<R: Reader>(reader: &R, diff: Option<&Diff>) -> Self {
+    pub fn read<R: Reader>(reader: &mut R, diff: Option<&Diff>) -> Self {
         let v1 = ValidatorConfig::new();
-        let after_words = Words::after(VALIDATOR_CONFIG_ADDRESS, reader);
-        let before_words = diff.map(|d| Words::before(VALIDATOR_CONFIG_ADDRESS, reader, d));
+        let reader = std::cell::RefCell::new(reader);
+        let sload =
+            |addr: Address, slot: U256| -> Option<U256> { reader.borrow_mut().sload(addr, slot) };
+        let after_words = Words::after(VALIDATOR_CONFIG_ADDRESS, &sload);
+        let before_words = diff.map(|d| Words::before(VALIDATOR_CONFIG_ADDRESS, &sload, d));
 
         let owner = match diff {
-            Some(d) => model::around(reader, d, &v1.owner),
-            None => reader.read(&v1.owner).map(|v| Change {
+            Some(d) => super::read_around(&reader, d, &v1.owner),
+            None => reader.borrow_mut().read(&v1.owner).map(|v| Change {
                 before: v,
                 after: v,
             }),
         };
         let next_dkg = match diff {
-            Some(d) => model::around(reader, d, &v1.next_dkg_ceremony),
-            None => reader.read(&v1.next_dkg_ceremony).map(|v| Change {
-                before: v,
-                after: v,
-            }),
+            Some(d) => super::read_around(&reader, d, &v1.next_dkg_ceremony),
+            None => reader
+                .borrow_mut()
+                .read(&v1.next_dkg_ceremony)
+                .map(|v| Change {
+                    before: v,
+                    after: v,
+                }),
         };
         let count = match (
             &before_words,
@@ -176,7 +184,7 @@ impl Flows {
                 array_written.insert(idx);
                 array_indices.insert(idx);
             }
-            for (addr, _) in v1.validators.changed(d) {
+            for (addr, _) in v1_validators().changed(d) {
                 records_written.insert(addr);
                 record_addrs.insert(addr);
             }
@@ -234,14 +242,14 @@ impl Flows {
         let mut records_after = BTreeMap::new();
         let mut extra_indices = Vec::new();
         for &addr in &record_addrs {
-            if let Some(rec) = load_record(&after_words, &v1, addr) {
+            if let Some(rec) = load_record(&after_words, addr) {
                 if rec.exists() && !array_indices.contains(&rec.index) {
                     extra_indices.push(rec.index);
                 }
                 records_after.insert(addr, rec);
             }
             if let Some(bw) = &before_words
-                && let Some(rec) = load_record(bw, &v1, addr)
+                && let Some(rec) = load_record(bw, addr)
             {
                 if rec.exists() && !array_indices.contains(&rec.index) {
                     extra_indices.push(rec.index);
@@ -285,12 +293,8 @@ impl Flows {
     }
 }
 
-fn load_record<R: Reader>(
-    words: &Words<'_, R>,
-    v1: &ValidatorConfig,
-    addr: Address,
-) -> Option<Record> {
-    let handler = &v1.validators[addr];
+fn load_record(words: &Words<'_>, addr: Address) -> Option<Record> {
+    let handler = &v1_validators()[addr];
     Some(Record {
         public_key: words.slot(&handler.public_key)?,
         active: words.slot(&handler.active)?,
@@ -737,8 +741,7 @@ mod tests {
     }
 
     fn put_val(state: &mut State, addr: Address, rec: &Record) {
-        let v1 = ValidatorConfig::new();
-        let h = &v1.validators[addr];
+        let h = &super::v1_validators()[addr];
         put(state, &h.public_key, rec.public_key);
         put(state, &h.active, rec.active);
         put(state, &h.index, rec.index);
@@ -808,7 +811,7 @@ mod tests {
             inboundAddress: "192.168.1.2:8000".into(),
             outboundAddress: "192.168.1.2:9000".into(),
         };
-        let (after, diff) = run_step(
+        let (mut after, diff) = run_step(
             |s| seed_owner(s, OWNER),
             |s| {
                 put_array(s, &[VAL2]);
@@ -828,7 +831,7 @@ mod tests {
             Vec::new(),
             Some(vec![call_frame(OWNER, &add), call_frame(VAL1, &rot)]),
         );
-        let flows = Flows::read(&after, Some(&diff));
+        let flows = Flows::read(&mut after, Some(&diff));
         assert_eq!(fired(&flows), Vec::<String>::new());
     }
 
@@ -842,7 +845,7 @@ mod tests {
             inboundAddress: "192.168.1.1:8000".into(),
             outboundAddress: "192.168.1.1:9000".into(),
         };
-        let (after, diff) = run_step(
+        let (mut after, diff) = run_step(
             |s| seed_owner(s, owner),
             |s| {
                 put_array(s, &[VAL1]);
@@ -851,12 +854,12 @@ mod tests {
             Vec::new(),
             Some(vec![call_frame(caller, &add)]),
         );
-        fired(&Flows::read(&after, Some(&diff)))
+        fired(&Flows::read(&mut after, Some(&diff)))
     }
 
     #[test]
     fn shrinking_count_and_bad_index_fire() {
-        let (after, diff) = run_step(
+        let (mut after, diff) = run_step(
             |s| {
                 seed_owner(s, OWNER);
                 put_array(s, &[VAL1, VAL2]);
@@ -870,7 +873,7 @@ mod tests {
             Vec::new(),
             Some(Vec::new()),
         );
-        let ids = fired(&Flows::read(&after, Some(&diff)));
+        let ids = fired(&Flows::read(&mut after, Some(&diff)));
         assert!(ids.iter().any(|id| id == APPEND_ONLY), "{ids:?}");
         assert!(ids.iter().any(|id| id == RECORD), "{ids:?}");
         assert!(ids.iter().any(|id| id == CALL), "{ids:?}");
