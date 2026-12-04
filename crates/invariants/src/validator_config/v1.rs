@@ -871,8 +871,8 @@ mod tests {
             Some(Vec::new()),
         );
         let ids = fired(&Flows::read(&after, Some(&diff)));
-        assert!(ids.contains(&APPEND_ONLY.to_string()), "{ids:?}");
-        assert!(ids.contains(&RECORD.to_string()), "{ids:?}");
-        assert!(ids.contains(&CALL.to_string()), "{ids:?}");
+        assert!(ids.iter().any(|id| id == APPEND_ONLY), "{ids:?}");
+        assert!(ids.iter().any(|id| id == RECORD), "{ids:?}");
+        assert!(ids.iter().any(|id| id == CALL), "{ids:?}");
     }
 }

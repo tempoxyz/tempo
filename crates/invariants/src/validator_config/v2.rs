@@ -1120,7 +1120,7 @@ pub const CHECKS: &[Check<Flows>] = &[
                 judged = true;
                 let Ok(hash) = ValidatorConfigV2::ingress_key(ingress) else {
                     return Some(Verdict::Broken(format!(
-                        "active validator {idx} has unparseable ingress {ingress:?}"
+                        "active validator {idx} has unparsable ingress {ingress:?}"
                     )));
                 };
                 if let Some(prev) = seen.insert(hash, idx) {
@@ -2295,7 +2295,7 @@ mod tests {
             CALL,
         ] {
             assert!(
-                ids.contains(&expected.to_string()),
+                ids.iter().any(|id| id == expected),
                 "missing {expected} in {ids:?}"
             );
         }
