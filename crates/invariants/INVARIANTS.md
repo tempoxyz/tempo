@@ -23,7 +23,7 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-AMM-BURN-PRO-RATA` |  |  |  |  | TEMPO-AMM17 | A burn pays `liquidity * reserve / totalSupply` of each token, rounded down. |
 | `TEMPO-AMM-EXIT` |  |  |  |  | TEMPO-AMM24 | An LP holder burning its whole position never halts or panics, and succeeds whenever neither token is paused and their transfer policies let it send and receive them and the fee manager send them. |
 | `TEMPO-AMM-BLOCKED-BURN` |  |  |  |  | TEMPO-AMM32 | A burn never succeeds while a pool token's transfer policy forbids the fee manager sending it or the holder receiving it. |
-| `TEMPO-AMM-BLOCKED-MINT` |  |  |  |  | TEMPO-AMM33 | An account the validator token's transfer policy forbids sending never mints LP with it. |
+| `TEMPO-AMM-BLOCKED-MINT` |  |  |  |  | TEMPO-AMM33 | An account the validator token's transfer policy forbids sending never mints LP with it, its mint reverting with an error rather than panicking or halting. |
 | `TEMPO-DEX-CUSTODY` |  |  |  |  | TEMPO-DEX10 | The DEX holds, of each token, at least its users' internal balances of it plus its live orders' escrow in it. |
 | `TEMPO-DEX-CUSTODY-STEP` |  |  |  |  |  | The DEX's holdings of each token never fall by more than what it owes in it. |
 | `TEMPO-DEX-DUST` |  |  |  |  | TEMPO-DEX8 | A step raises what the DEX holds beyond what it owes, over all its tokens, by at most one unit per order it fills plus one per book each call fills them in, plus what transfers outside its calls paid it. |
@@ -37,6 +37,7 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-DEX-FLIP-TICK` |  |  |  |  | TEMPO-DEX17 | A flip order flips at or beyond its tick: a bid at or above it, an ask at or below it. |
 | `TEMPO-DEX-FLIP-TICK-STRICT` |  |  | T5 |  | TEMPO-DEX17 | Before T5, a flip order never flips at its own tick. |
 | `TEMPO-DEX-CALL` |  |  |  |  | TEMPO-DEX2, TEMPO-DEX3, TEMPO-DEX4, TEMPO-DEX5, TEMPO-DEX6, TEMPO-DEX19 | Each committed `place` and `placeFlip` emits its `OrderPlaced` and stores the order it asked for, escrowing exactly its escrow; each `cancel` and `cancelStaleOrder` emits its `OrderCancelled`, deletes the order, the caller's own for `cancel`, and refunds its escrow to its maker; and each swap stays within its `minAmountOut` or `maxAmountIn`, takes exactly its amount in and pays exactly its amount out. The order a call wrote and what it moved through internal balances are judged only when it is the step's only call into the DEX other than a static call. |
+| `TEMPO-DEX-SWAP-PLACES` |  | T5 |  | TIP-1056 |  | From T5, a swap never emits `OrderPlaced`: a flip order it fills flips in place under its ID. |
 | `TEMPO-DEX-STALE-CANCEL` |  | T2 |  |  | TEMPO-DEX18 | Anyone can cancel a live order whose maker its escrow token's transfer policy blocks from sending, deleting it and refunding its escrow to the maker's internal balance. |
 | `TEMPO-DEX-STALE-CANCEL-PAYOUT` |  | T4 |  |  | TEMPO-DEX18 | Anyone can cancel a live order whose maker its payout token's transfer policy blocks from receiving, deleting it and refunding its escrow to the maker's internal balance. |
 | `TEMPO-ACCOUNT-COMMITMENT-KEPT` |  |  |  | TIP-1107 |  | A commitment is never cleared. |

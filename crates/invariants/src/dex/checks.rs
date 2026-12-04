@@ -1,12 +1,17 @@
 //! The stablecoin DEX invariants.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_primitives::U512;
+use alloy_primitives::{Address, B256, U512};
 use invariants_core::{check, ensure};
 use tempo_precompiles::stablecoin_dex::Order;
 
-use super::{Books, Escrow, Flows, IStablecoinDEX::IStablecoinDEXEvents, Level, calls};
+use super::{
+    Books, Escrow, Flows,
+    IStablecoinDEX::IStablecoinDEXEvents,
+    Level,
+    calls::{self, Called},
+};
 use crate::{Check, Checked, Ran, Step, StepChecked, TempoHardfork, Verdict, storage::Change};
 
 /// The DEX's views answer. Counted by runners that read the model, not judged by a check here.
@@ -24,6 +29,15 @@ pub const BEST_TICK: &str = "TEMPO-DEX-BEST-TICK";
 pub const FLIP_TICK: &str = "TEMPO-DEX-FLIP-TICK";
 pub const FLIP_TICK_STRICT: &str = "TEMPO-DEX-FLIP-TICK-STRICT";
 pub const CALL: &str = "TEMPO-DEX-CALL";
+pub const SWAP_PLACES: &str = "TEMPO-DEX-SWAP-PLACES";
+
+/// The book an order rests in: its key when the step read its record, else its base token from its
+/// `OrderPlaced`.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum FilledBook {
+    Key(B256),
+    Base(Address),
+}
 
 pub const CHECKS: &[Check<Books>] = &[check! {
     id: DEX_CUSTODY,
@@ -74,10 +88,20 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         covers: ["TEMPO-DEX8"],
         judge: |f: &Flows| {
             let direct_transfers = f.direct_transfers?;
-            // An order placed and fully filled within the step has no record, so its book is
-            // unknown and its fill counts as a book of its own.
+            // An order placed and fully filled within the step has no record, so its book is its
+            // base token from its `OrderPlaced`, and a fill of one with neither counts as a book of
+            // its own.
+            let calls = f.calls.as_ref()?;
+            let placed: BTreeMap<u128, Address> = calls
+                .iter()
+                .flat_map(|call| &call.events)
+                .filter_map(|event| match event {
+                    IStablecoinDEXEvents::OrderPlaced(e) => Some((e.orderId, e.token)),
+                    _ => None,
+                })
+                .collect();
             let (mut fills, mut hops) = (0, 0);
-            for call in f.calls.as_ref()? {
+            for call in calls {
                 let mut books = BTreeSet::new();
                 for event in &call.events {
                     if let IStablecoinDEXEvents::OrderFilled(e) = event {
@@ -85,9 +109,14 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
                         let order = f.orders.get(&e.orderId);
                         match order.and_then(|o| o.before.as_ref().or(o.after.as_ref())) {
                             Some(order) => {
-                                books.insert(order.book_key);
+                                books.insert(FilledBook::Key(order.book_key));
                             }
-                            None => hops += 1,
+                            None => match placed.get(&e.orderId) {
+                                Some(&base) => {
+                                    books.insert(FilledBook::Base(base));
+                                }
+                                None => hops += 1,
+                            },
                         }
                     }
                 }
@@ -336,6 +365,24 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         covers: ["TEMPO-DEX2", "TEMPO-DEX3", "TEMPO-DEX4", "TEMPO-DEX5", "TEMPO-DEX6", "TEMPO-DEX19"],
         over: |flows: &Flows| flows.calls.iter().flatten(),
         judge: |f, call| calls::judge(f, call),
+    },
+    check! {
+        id: SWAP_PLACES,
+        doc: "From T5, a swap never emits `OrderPlaced`: a flip order it fills flips in place under its ID.",
+        tip: "TIP-1056",
+        since: TempoHardfork::T5,
+        over: |flows: &Flows| flows.calls.iter().flatten(),
+        judge: |_, call| {
+            if !matches!(call.called, Called::SwapIn(..) | Called::SwapOut(..)) {
+                return None;
+            }
+            let placed = call
+                .events
+                .iter()
+                .filter(|event| matches!(event, IStablecoinDEXEvents::OrderPlaced(_)))
+                .count();
+            ensure!(placed == 0, "emitted {placed} `OrderPlaced`")
+        },
     },
 ];
 

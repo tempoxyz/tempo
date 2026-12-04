@@ -439,12 +439,24 @@ pub const CHECKS: &[Check<Exit>] = &[
     },
     check! {
         id: BLOCKED_MINT,
-        doc: "An account the validator token's transfer policy forbids sending never mints LP with it.",
+        doc: "An account the validator token's transfer policy forbids sending never mints LP with it, its mint reverting with an error rather than panicking or halting.",
         covers: ["TEMPO-AMM33"],
         over: |e: &Exit| e.mints.iter(),
         judge: |_, mint| {
             let outcome = mint.outcome.as_ref()?;
-            ensure!(!outcome.succeeded(), "minted")
+            match outcome {
+                Outcome::Halt => Some(Verdict::Broken("halted".to_string())),
+                Outcome::Return(_) => Some(Verdict::Broken("minted".to_string())),
+                Outcome::Revert(data) if data.len() < 4 => {
+                    Some(Verdict::Broken("reverted without an error".to_string()))
+                }
+                Outcome::Revert(_) => match outcome.revert::<GenericContractError>() {
+                    Some(ContractError::Panic(panic)) => {
+                        Some(Verdict::Broken(format!("panicked with code {}", panic.code)))
+                    }
+                    _ => Some(Verdict::Holds),
+                },
+            }
         },
     },
 ];

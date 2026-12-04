@@ -104,6 +104,7 @@ pub(super) fn direct_transfers(diff: &Diff) -> Option<U512> {
             continue;
         };
         if t.to == STABLECOIN_DEX_ADDRESS
+            && t.from != STABLECOIN_DEX_ADDRESS
             && !diff
                 .calls_to(STABLECOIN_DEX_ADDRESS)
                 .any(|frame| frame.committed && frame.logs.contains(&i))
