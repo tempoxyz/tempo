@@ -43,9 +43,9 @@ fn recovers_viem_signed_slh_dsa_approvals() {
 #[test]
 fn rejects_tampered_viem_slh_dsa_approvals() {
     for (_, _, mut raw) in fixtures() {
-        // The signature ends the transaction, so this corrupts the last owner approval.
-        let last = raw.len() - 1;
-        raw[last] ^= 0x01;
+        // The SLH-DSA signature makes up most of the transaction, so this corrupts it.
+        let middle = raw.len() / 2;
+        raw[middle] ^= 0x01;
         let tx = TempoTxEnvelope::decode_2718(&mut raw.as_slice()).unwrap();
         assert!(tx.recover_signer().is_err());
     }

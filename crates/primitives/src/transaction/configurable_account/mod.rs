@@ -608,7 +608,8 @@ pub struct ConfigurableAccountSignature {
     ///
     /// Each approval is a primitive signature; recursive authorization is not supported.
     signatures: Vec<PrimitiveSignature>,
-    /// Inner digest whose owner quorum last verified.
+    /// Inner digest whose owner quorum first verified, hashed with the role's SLH-DSA payload
+    /// when the approvals include SLH-DSA.
     ///
     /// Excluded from encoding, equality and hashing.
     #[rlp(skip)]
@@ -787,15 +788,29 @@ impl ConfigurableAccountSignature {
         inner_digest: B256,
         slh_dsa: impl FnOnce() -> Option<SlhDsaPayload>,
     ) -> Result<(), ConfigurableAccountQuorumError> {
-        if self.verified_digest.get() == Some(&inner_digest) {
-            return Ok(());
-        }
-        let digest = self.digest(inner_digest);
         let slh_dsa = if self.has_slh_dsa_approval() {
             slh_dsa()
         } else {
             None
         };
+        // SLH-DSA approvals sign a role payload, so the cache keys on it as well as the digest:
+        // one role verifying must not verify another role over the same digest.
+        let cache_key = match &slh_dsa {
+            None => inner_digest,
+            Some(payload) => {
+                let mut preimage =
+                    Vec::with_capacity(33 + payload.context.len() + payload.message.len());
+                preimage.extend_from_slice(inner_digest.as_slice());
+                preimage.push(payload.context.len() as u8);
+                preimage.extend_from_slice(payload.context);
+                preimage.extend_from_slice(&payload.message);
+                keccak256(preimage)
+            }
+        };
+        if self.verified_digest.get() == Some(&cache_key) {
+            return Ok(());
+        }
+        let digest = self.digest(inner_digest);
         let mut weight = ConfigurableAccountWeightAccumulator::new(self.config.threshold())?;
         for (approval_index, approval) in self.signatures.iter().enumerate() {
             let (owner, owner_weight) = approval
@@ -817,7 +832,7 @@ impl ConfigurableAccountSignature {
         }
         weight.finish()?;
         #[allow(clippy::useless_conversion)]
-        self.verified_digest.get_or_init(|| inner_digest.into());
+        self.verified_digest.get_or_init(|| cache_key.into());
         Ok(())
     }
 

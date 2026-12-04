@@ -254,7 +254,7 @@ async fn estimate(
         fee_token: Some(DEFAULT_FEE_TOKEN),
         configurable_account_simulation: Some(ConfigurableAccountSimulationSpec {
             signer: None,
-            config: config.clone(),
+            config: config.clone().into(),
             approvals: vec![ConfigurableAccountSimulationApproval {
                 owner,
                 key_type: Some(key_type),
@@ -671,7 +671,11 @@ async fn eoa_upgrades_to_slh_dsa_256s_owner_with_upgrade_account_v1() -> eyre::R
             weight: 1,
         }],
     };
-    let expected = keccak256(config.commitment_preimage()?);
+    let expected = keccak256(
+        config
+            .commitment_preimage()
+            .map_err(|e| eyre::eyre!("{e:?}"))?,
+    );
     let owners = vec![IConfigurableAccount::ConfigurableAccountOwnerV1 {
         ownerId: slh.owner_id(),
         weight: 1,

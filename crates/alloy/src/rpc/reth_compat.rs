@@ -218,7 +218,7 @@ impl ConfigurableAccountSimulationSpec {
     ) -> Result<ConfigurableAccountSignature, EthApiError> {
         let quorum_error =
             |error: ConfigurableAccountQuorumError| EthApiError::InvalidParams(error.to_string());
-        let mut weight = ConfigurableAccountWeightAccumulator::new(self.config.threshold)
+        let mut weight = ConfigurableAccountWeightAccumulator::new(self.config.threshold())
             .map_err(quorum_error)?;
         let mut signatures = Vec::with_capacity(
             self.approvals

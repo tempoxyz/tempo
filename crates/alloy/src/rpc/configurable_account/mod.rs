@@ -1,7 +1,7 @@
 use alloy_primitives::{Address, B256, Bytes};
 use alloy_rlp::decode_exact;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
-use tempo_primitives::transaction::ConfigurableAccountConfig;
+use tempo_primitives::transaction::AccountConfig;
 
 /// One independently signed configurable role in a simulation.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -13,7 +13,7 @@ pub struct ConfigurableAccountSimulationSpec {
     pub signer: Option<Address>,
     /// Full configuration at the requested state, encoded as RLP bytes.
     #[serde(with = "serde_configurable_account_config")]
-    pub config: ConfigurableAccountConfig,
+    pub config: AccountConfig,
     /// Primitive owners in signing order.
     pub approvals: Vec<ConfigurableAccountSimulationApproval>,
 }
@@ -81,14 +81,14 @@ mod serde_owner_id {
 mod serde_configurable_account_config {
     use super::*;
     pub(super) fn serialize<S: Serializer>(
-        config: &ConfigurableAccountConfig,
+        config: &AccountConfig,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         Bytes::from(alloy_rlp::encode(config)).serialize(serializer)
     }
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<ConfigurableAccountConfig, D::Error> {
+    ) -> Result<AccountConfig, D::Error> {
         decode_exact(&Bytes::deserialize(deserializer)?).map_err(D::Error::custom)
     }
 }

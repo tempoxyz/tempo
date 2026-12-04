@@ -63,7 +63,7 @@ fn spec(
 ) -> ConfigurableAccountSimulationSpec {
     ConfigurableAccountSimulationSpec {
         signer: None,
-        config: config(),
+        config: config().into(),
         approvals,
     }
 }

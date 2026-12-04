@@ -2458,10 +2458,13 @@ mod slh_dsa_tests {
             signature.verify_message_approvals(INNER_DIGEST),
             signature.verify_tx_approvals(INNER_DIGEST, b"other signing bytes"),
         ] {
-            assert!(matches!(
-                result,
-                Err(ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed { .. })
-            ));
+            assert!(
+                matches!(
+                    result,
+                    Err(ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed { .. })
+                ),
+                "{result:?}"
+            );
         }
         // The same key over another payload fails verification.
         let signature = two_of_two(signature.config().clone(), &ecdsa, |_| {

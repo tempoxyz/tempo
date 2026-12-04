@@ -128,13 +128,13 @@ impl ConfigurableAccount {
             fee_token: Some(DEFAULT_FEE_TOKEN),
             configurable_account_simulation: Some(ConfigurableAccountSimulationSpec {
                 signer: None,
-                config: self.config.clone(),
+                config: self.config.clone().into(),
                 approvals: self
                     .config
                     .owners
                     .iter()
                     .map(|owner| ConfigurableAccountSimulationApproval {
-                        owner: owner.owner,
+                        owner: owner.owner.into_word(),
                         key_type: None,
                         key_data: None,
                     })
