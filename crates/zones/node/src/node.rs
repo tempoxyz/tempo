@@ -109,8 +109,9 @@ use zone_p2p::{
     P2pCommand, P2pConfig, P2pNetworkId, P2pPeerId, ZoneManifest, spawn_p2p,
 };
 use zone_payload::{
-    DEFAULT_WITHDRAWAL_BATCH_INTERVAL_BLOCKS, TransferAllowlist, WithdrawalRevealEncryptor,
-    ZonePayloadAttributes, ZonePayloadFactory, ZonePayloadTypes, validate_transfer_calls,
+    DEFAULT_WITHDRAWAL_BATCH_INTERVAL_BLOCKS, OpenBlock, TransferAllowlist,
+    WithdrawalRevealEncryptor, ZonePayloadAttributes, ZonePayloadFactory, ZonePayloadTypes,
+    validate_transfer_calls,
 };
 use zone_primitives::constants::{decode_l1_chain_id, zone_chain_id};
 use zone_rpc::ZoneDebugApiRpcServer;
@@ -214,6 +215,9 @@ pub struct ZoneSequencerAddOnsConfig {
     /// Depositor and transfer allowlist enforced while leading. `None` credits every deposit and
     /// admits every transfer.
     pub deposit_allowlist: Option<DepositAllowlist>,
+    /// How long after its imported Tempo header's timestamp the engine seals a Zone block; see
+    /// [`crate::engine::DEFAULT_SEAL_AFTER_ANCHOR_MS`].
+    pub seal_after_anchor: Duration,
 }
 
 /// Configuration for the Zone redacted RPC server extension.
@@ -269,6 +273,8 @@ pub struct ZoneNode {
     external_deposit_consumer: bool,
     /// Whether pool admission requires the sender or fee payer to hold an enabled zone token.
     require_enabled_token_balance: bool,
+    /// Zone block the sequencer is still filling, shared by the payload builder, engine and RPC.
+    open_block: OpenBlock,
 }
 
 impl ZoneNode {
@@ -320,6 +326,7 @@ impl ZoneNode {
             allowlist_mirror: AllowlistMirror::default(),
             external_deposit_consumer: false,
             require_enabled_token_balance: false,
+            open_block: OpenBlock::default(),
         }
     }
 
@@ -454,6 +461,11 @@ impl ZoneNode {
         self.deposit_queue.clone()
     }
 
+    /// Returns the Zone block the sequencer is still filling, for an engine driven outside the node.
+    pub fn open_block(&self) -> OpenBlock {
+        self.open_block.clone()
+    }
+
     /// Returns the current l1 state cache
     pub fn l1_state_cache(&self) -> L1StateCache {
         self.l1_state_cache.clone()
@@ -524,6 +536,8 @@ where
     allowlist_mirror: AllowlistMirror,
     /// Whether a consumer outside this builder drains the deposit queue.
     external_deposit_consumer: bool,
+    /// Zone block the sequencer is still filling.
+    open_block: OpenBlock,
 }
 
 impl<N> std::fmt::Debug for ZoneAddOns<N>
@@ -556,6 +570,7 @@ where
         deposit_allowlist_admin: Option<DepositAllowlistAdmin>,
         allowlist_mirror: AllowlistMirror,
         external_deposit_consumer: bool,
+        open_block: OpenBlock,
     ) -> Self {
         Self {
             inner: RpcAddOns::new(
@@ -580,6 +595,7 @@ where
             deposit_allowlist_admin,
             allowlist_mirror,
             external_deposit_consumer,
+            open_block,
         }
     }
 }
@@ -965,6 +981,7 @@ where
             self.l1_config.portal_address,
             self.enabled_tokens.clone(),
             self.l1_state_cache.clone(),
+            self.open_block.clone(),
             chain_id,
             max_response_size,
         )
@@ -1029,6 +1046,7 @@ where
                 sequencer,
                 peer_tips,
                 status: role_status,
+                open_block: self.open_block.clone(),
             };
             task_executor
                 .spawn_critical_task("zone-role-controller", run_role_controller(context, sinks));
@@ -1066,7 +1084,8 @@ where
                 proof_collector.clone(),
             )
             .with_deposit_allowlist(config.deposit_allowlist.clone())
-            .with_zone_state(crate::engine::zone_state_reader(provider.clone()));
+            .with_zone_state(crate::engine::zone_state_reader(provider.clone()))
+            .with_open_block(self.open_block.clone(), config.seal_after_anchor);
             task_executor.spawn_critical_task("zone-engine", engine.run());
 
             Self::launch_sequencer_tasks(
@@ -1568,6 +1587,7 @@ where
         portal_address: Address,
         enabled_tokens: EnabledTokenRegistry,
         l1_state_cache: L1StateCache,
+        open_block: OpenBlock,
         chain_id: u64,
         max_response_size: usize,
     ) -> eyre::Result<()> {
@@ -1593,6 +1613,7 @@ where
             enabled_tokens,
             l1_provider,
             l1_state_cache,
+            open_block,
         ));
         let local_addr = start_redacted_rpc(redacted_rpc_config, api).await?;
         info!(target: "reth::cli", %local_addr, "Redacted zone RPC server started");
@@ -1715,7 +1736,8 @@ where
             self.l1_state_cache.clone(),
             self.enabled_tokens.clone(),
         );
-        let mut payload_factory = ZonePayloadFactory::new(self.withdrawal_batch_interval_blocks);
+        let mut payload_factory = ZonePayloadFactory::new(self.withdrawal_batch_interval_blocks)
+            .with_open_block(self.open_block.clone());
         if let Some(encryptor) = self.withdrawal_reveal_encryptor.clone() {
             payload_factory = payload_factory.with_withdrawal_reveal_encryptor(encryptor);
         }
@@ -1767,6 +1789,7 @@ where
             self.deposit_allowlist_admin,
             self.allowlist_mirror.clone(),
             self.external_deposit_consumer,
+            self.open_block.clone(),
         )
     }
 }

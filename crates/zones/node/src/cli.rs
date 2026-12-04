@@ -28,6 +28,7 @@ use crate::{
     DepositAllowlist, ZoneConsensus, ZoneNode, ZoneRedactedRpcConfig, ZoneSequencerAddOnsConfig,
     deposit_allowlist::{DEPOSIT_ALLOWLIST_FILE_NAME, DepositAllowlistAdmin},
     dev::DevCommand,
+    engine::DEFAULT_SEAL_AFTER_ANCHOR_MS,
     rpc::auth::DEFAULT_MAX_AUTH_TOKEN_VALIDITY_SECS,
     state_bloat::InitZoneFromBinaryDump,
 };
@@ -222,6 +223,9 @@ fn run_node(mut cli: ZoneNodeCli, l1_access: CliL1Access) -> eyre::Result<()> {
             // immediately so they do not wait for Reth's in-memory buffer to fill.
             builder.config_mut().engine.persistence_threshold = 0;
             builder.config_mut().engine.memory_block_buffer_target = Some(0);
+            // The payload job rebuilds the open Zone block on this interval, which bounds how long
+            // a pool transaction waits for its unsealed receipt.
+            builder.config_mut().builder.interval = crate::engine::OPEN_BLOCK_REBUILD_INTERVAL;
         }
         let additional_decryption_keys =
             load_decryption_keys(args.deposit_decryption_keys_file.as_deref()).await?;
@@ -468,6 +472,7 @@ async fn configure_sequencing(
                 max_in_flight_batches: args.withdrawal_max_in_flight_batches,
             },
             deposit_allowlist,
+            seal_after_anchor: Duration::from_millis(args.seal_after_anchor_ms),
         });
     }
     if rpc_only && let Some(address) = args.deposit_allowlist_admin {
@@ -730,6 +735,17 @@ pub struct ZoneArgs {
         default_value_t = DEFAULT_WITHDRAWAL_BATCH_INTERVAL_BLOCKS
     )]
     pub zone_batch_interval_blocks: u64,
+
+    /// How long (in milliseconds) after its imported Tempo block's timestamp the sequencer seals a
+    /// Zone block. Until then the block takes new pool transactions, served as unsealed receipts.
+    /// Set it so the block's `submitBatch` still reaches the Tempo pool before the proposer of the
+    /// next Tempo block stops taking transactions; 0 seals every block as soon as it is built.
+    #[arg(
+        long = "zone.seal-after-anchor-ms",
+        env = "ZONE_SEAL_AFTER_ANCHOR_MS",
+        default_value_t = DEFAULT_SEAL_AFTER_ANCHOR_MS
+    )]
+    pub seal_after_anchor_ms: u64,
 
     /// How often (in seconds) the withdrawal processor polls the L1 queue.
     #[arg(

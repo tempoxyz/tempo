@@ -9,6 +9,7 @@ pub mod abi {
 
 mod attrs;
 mod builder;
+mod open_block;
 mod prewarming;
 mod transfer_allowlist;
 mod withdrawal_reveal;
@@ -18,5 +19,6 @@ pub use builder::{
     DEFAULT_WITHDRAWAL_BATCH_INTERVAL_BLOCKS, VirtualAddressKey, ZonePayloadBuilder,
     ZonePayloadFactory, build_advance_tempo_headers_tx, build_advance_tempo_tx,
 };
+pub use open_block::{OpenBlock, UnsealedTransaction};
 pub use transfer_allowlist::{TransferAllowlist, validate_transfer_calls};
 pub use withdrawal_reveal::WithdrawalRevealEncryptor;

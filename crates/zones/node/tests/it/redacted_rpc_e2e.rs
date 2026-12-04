@@ -8,16 +8,17 @@
 //! - Method tier enforcement (restricted/disabled/unknown methods)
 
 use crate::utils::{
-    DEFAULT_TIMEOUT, TIP20_TX_GAS, ZoneLaunch, l1_dev_signer, now_secs,
-    start_zone_with_redacted_rpc, start_zone_with_redacted_rpc_l1,
-    start_zone_with_redacted_rpc_l1_with_encryption, start_zone_with_redacted_rpc_launch,
+    DEFAULT_TIMEOUT, RedactedRpcTestCtx, TIP20_TX_GAS, ZoneLaunch, l1_dev_signer, now_secs,
+    poll_until, start_zone_with_redacted_rpc, start_zone_with_redacted_rpc_l1,
+    start_zone_with_redacted_rpc_l1_with_encryption,
 };
 use alloy::{
+    network::ReceiptResponse as _,
     primitives::{Address, B256, TxKind, U256, address, hex},
     signers::local::PrivateKeySigner,
 };
 use alloy_eips::eip2718::Encodable2718;
-use alloy_provider::ProviderBuilder;
+use alloy_provider::{Provider as _, ProviderBuilder};
 use alloy_signer::SignerSync;
 use alloy_sol_types::{SolCall, SolError};
 use futures::{SinkExt, StreamExt};
@@ -254,7 +255,7 @@ async fn ws_collect_messages_until_quiet(
 async fn test_auth_rejection() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let ctx = start_zone_with_redacted_rpc().await?;
+    let ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
 
     // No auth header → 401
     let (status, _) = ctx
@@ -287,7 +288,7 @@ async fn test_auth_rejection() -> eyre::Result<()> {
 async fn test_simulation_omits_fee_payer_allowance() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let mut ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
     let user = PrivateKeySigner::random();
     let fee_payer = PrivateKeySigner::random();
     ctx.inject_deposit(PATH_USD_ADDRESS, user.address(), user.address(), 1_000_000)
@@ -340,7 +341,7 @@ async fn test_simulation_omits_fee_payer_allowance() -> eyre::Result<()> {
 async fn test_simulation_omits_fee_payer_allowance_from_out_of_gas() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let mut ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
     let user = PrivateKeySigner::random();
     let fee_payer = PrivateKeySigner::random();
     ctx.inject_deposit(PATH_USD_ADDRESS, user.address(), user.address(), 1_000_000)
@@ -396,7 +397,7 @@ async fn test_simulation_omits_fee_payer_allowance_from_out_of_gas() -> eyre::Re
 async fn test_send_raw_transaction_requires_enabled_token_balance() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let mut ctx = start_zone_with_redacted_rpc_launch(ZoneLaunch {
+    let mut ctx = start_zone_with_redacted_rpc(ZoneLaunch {
         require_enabled_token_balance: true,
         ..Default::default()
     })
@@ -453,7 +454,7 @@ async fn test_send_raw_transaction_requires_enabled_token_balance() -> eyre::Res
 async fn test_send_raw_transaction_redacts_fee_payer_insufficient_funds() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let mut ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
     let user_signer = PrivateKeySigner::random();
     let fee_payer = PrivateKeySigner::random();
     ctx.inject_deposit(
@@ -498,7 +499,7 @@ async fn test_send_raw_transaction_redacts_fee_payer_insufficient_funds() -> eyr
 async fn test_send_raw_transaction_accepts_unfunded_sender_by_default() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let mut ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
     let user_signer = PrivateKeySigner::random();
     let fee_payer = PrivateKeySigner::random();
     ctx.inject_deposit(
@@ -526,7 +527,7 @@ async fn test_send_raw_transaction_accepts_unfunded_sender_by_default() -> eyre:
 async fn test_non_secp_auth_tokens() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let ctx = start_zone_with_redacted_rpc().await?;
+    let ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
     let p256_signer = P256SigningKey::random(&mut OsRng);
     let webauthn_signer = P256SigningKey::random(&mut OsRng);
 
@@ -555,7 +556,7 @@ async fn test_non_secp_auth_tokens() -> eyre::Result<()> {
 async fn test_configurable_account_auth_tokens() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let ctx = start_zone_with_redacted_rpc().await?;
+    let ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
     let owner = P256SigningKey::random(&mut OsRng);
     let (token, account) = ctx.configurable_account_token(&owner);
 
@@ -577,7 +578,7 @@ async fn test_configurable_account_auth_tokens() -> eyre::Result<()> {
 async fn test_invalid_non_secp_auth_tokens_are_rejected() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let ctx = start_zone_with_redacted_rpc().await?;
+    let ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
     let p256_signer = P256SigningKey::random(&mut OsRng);
     let webauthn_signer = P256SigningKey::random(&mut OsRng);
 
@@ -605,7 +606,7 @@ async fn test_invalid_non_secp_auth_tokens_are_rejected() -> eyre::Result<()> {
 async fn test_keychain_auth_tokens_v2() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let mut ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
     let root_signer = PrivateKeySigner::random();
     let access_signer = P256SigningKey::random(&mut OsRng);
 
@@ -655,7 +656,7 @@ async fn test_keychain_auth_tokens_v2() -> eyre::Result<()> {
 async fn test_keychain_auth_rejection_cases() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let mut ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
 
     let missing_root = PrivateKeySigner::random();
     let missing_access = P256SigningKey::random(&mut OsRng);
@@ -729,7 +730,7 @@ async fn test_keychain_auth_rejection_cases() -> eyre::Result<()> {
 async fn test_public_methods() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let ctx = start_zone_with_redacted_rpc().await?;
+    let ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
     let user_signer = PrivateKeySigner::random();
 
     for method in ["eth_blockNumber", "eth_chainId"] {
@@ -768,7 +769,7 @@ async fn test_public_methods() -> eyre::Result<()> {
 async fn test_filter_ownership_and_uninstall_cleanup() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let mut ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
     let owner_signer = PrivateKeySigner::random();
     let other_signer = PrivateKeySigner::random();
 
@@ -840,7 +841,7 @@ async fn test_filter_ownership_and_uninstall_cleanup() -> eyre::Result<()> {
 async fn test_balance_privacy() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let mut ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
 
     let depositor = address!("0x0000000000000000000000000000000000001111");
     let recipient = address!("0x0000000000000000000000000000000000005678");
@@ -890,7 +891,7 @@ async fn test_balance_privacy() -> eyre::Result<()> {
 async fn test_tip403_zero_caller_is_operator_only() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let ctx = start_zone_with_redacted_rpc().await?;
+    let ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
     let user = PrivateKeySigner::random();
     let call = ITIP403Registry::isAuthorizedCall {
         policyId: ALLOW_ALL_POLICY_ID,
@@ -1006,7 +1007,7 @@ async fn test_simulation_returns_revert_data() -> eyre::Result<()> {
 async fn test_tip20_eth_call_privacy() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let mut ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
 
     let owner_signer = l1_dev_signer();
     let owner = owner_signer.address();
@@ -1314,7 +1315,7 @@ async fn test_native_account_getter_eth_call_privacy() -> eyre::Result<()> {
 async fn test_simulation_validation_rejects_create_and_overrides() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let ctx = start_zone_with_redacted_rpc().await?;
+    let ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
     let user_signer = PrivateKeySigner::random();
     let simulation_target = format!("{:#x}", Address::repeat_byte(0x11));
 
@@ -1392,7 +1393,7 @@ async fn test_simulation_validation_rejects_create_and_overrides() -> eyre::Resu
 async fn test_block_access_control() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let mut ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
     ctx.inject_empty_block().await?;
 
     let user_signer = PrivateKeySigner::random();
@@ -1441,7 +1442,7 @@ async fn test_block_access_control() -> eyre::Result<()> {
 async fn test_unexposed_methods_are_not_found() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let ctx = start_zone_with_redacted_rpc().await?;
+    let ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
     let user_signer = PrivateKeySigner::random();
 
     for method in [
@@ -1478,7 +1479,7 @@ async fn test_unexposed_methods_are_not_found() -> eyre::Result<()> {
 async fn test_ws_logs_subscription_is_sender_scoped() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let mut ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
     let owner_signer = l1_dev_signer();
     let outsider_signer = PrivateKeySigner::random();
     let spender = PrivateKeySigner::random().address();
@@ -1586,7 +1587,7 @@ async fn test_ws_logs_subscription_is_sender_scoped() -> eyre::Result<()> {
 async fn test_ws_pending_transaction_subscriptions_are_disabled() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let ctx = start_zone_with_redacted_rpc().await?;
+    let ctx = start_zone_with_redacted_rpc(ZoneLaunch::default()).await?;
     let user_signer = PrivateKeySigner::random();
     let user_token = ctx.user_token(&user_signer);
     let mut user_ws = connect_redacted_rpc_ws(&ctx.redacted_rpc_url, &user_token).await?;
@@ -1751,6 +1752,157 @@ async fn test_zone_get_encryption_key_reads_latest_l1_key() -> eyre::Result<()> 
             "yParity": second_prefix,
             "keyIndex": "0x1",
         })
+    );
+
+    Ok(())
+}
+
+/// Calls `zone_getUnsealedTransactionReceipt` for `hash` as `signer` and returns its result.
+async fn unsealed_receipt(
+    ctx: &RedactedRpcTestCtx,
+    hash: B256,
+    signer: &PrivateKeySigner,
+) -> eyre::Result<Value> {
+    let response = ctx
+        .call_as_user("zone_getUnsealedTransactionReceipt", json!([hash]), signer)
+        .await?;
+    Ok(response["result"].clone())
+}
+
+/// Sends a PathUSD approval of `spender` from `signer` through the zone's node RPC and returns
+/// its hash.
+async fn send_approval(
+    ctx: &RedactedRpcTestCtx,
+    signer: &PrivateKeySigner,
+    spender: Address,
+) -> eyre::Result<B256> {
+    let provider = ProviderBuilder::new()
+        .wallet(signer.clone())
+        .connect_http(ctx.zone.http_url().clone());
+    let pending = ContractTip20::new(PATH_USD_ADDRESS, &provider)
+        .approve(spender, U256::from(1))
+        .gas_price(u128::from(TEMPO_T0_BASE_FEE))
+        .gas(TIP20_TX_GAS)
+        .send()
+        .await?;
+    Ok(*pending.tx_hash())
+}
+
+/// While its Zone block is open, a transaction has an unsealed receipt that only its sender can
+/// read. A rebuild that adds a later transaction keeps the earlier one's outcome, and the sealed
+/// block holds both in order with the outcomes served before sealing.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_unsealed_receipts_while_zone_block_is_open() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    // Blocks importing an anchor stamped now stay open until the next anchor arrives.
+    let mut ctx = start_zone_with_redacted_rpc(ZoneLaunch {
+        seal_after_anchor: Duration::from_secs(60),
+        ..Default::default()
+    })
+    .await?;
+    let alice = PrivateKeySigner::random();
+    let bob = PrivateKeySigner::random();
+    for signer in [&alice, &bob] {
+        ctx.inject_deposit(
+            PATH_USD_ADDRESS,
+            signer.address(),
+            signer.address(),
+            1_000_000,
+        )
+        .await?;
+    }
+    let open_number = ctx.zone.provider().get_block_number().await? + 1;
+    let anchor = ctx.fixture.next_block_at(now_secs());
+    ctx.fixture
+        .enqueue(&anchor, ctx.zone.deposit_queue(), vec![]);
+
+    let alice_approval = send_approval(&ctx, &alice, bob.address()).await?;
+    let alice_unsealed = poll_until(
+        DEFAULT_TIMEOUT,
+        Duration::from_millis(10),
+        "Alice's unsealed receipt",
+        || async {
+            let receipt = unsealed_receipt(&ctx, alice_approval, &alice).await?;
+            Ok((!receipt.is_null()).then_some(receipt))
+        },
+    )
+    .await?;
+    assert_eq!(alice_unsealed["transactionHash"], json!(alice_approval));
+    assert_eq!(alice_unsealed["from"], json!(alice.address()));
+    assert_eq!(
+        alice_unsealed["blockNumber"],
+        json!(format!("{open_number:#x}"))
+    );
+    assert_eq!(alice_unsealed["success"], json!(true));
+    assert!(
+        !alice_unsealed["logs"]
+            .as_array()
+            .expect("logs array")
+            .is_empty(),
+        "the sender sees its own approval log: {alice_unsealed}"
+    );
+    assert_eq!(
+        unsealed_receipt(&ctx, alice_approval, &bob).await?,
+        Value::Null
+    );
+    assert!(
+        ctx.zone
+            .provider()
+            .get_transaction_receipt(alice_approval)
+            .await?
+            .is_none(),
+        "the open block is not sealed"
+    );
+
+    let bob_approval = send_approval(&ctx, &bob, alice.address()).await?;
+    let bob_unsealed = poll_until(
+        DEFAULT_TIMEOUT,
+        Duration::from_millis(10),
+        "Bob's unsealed receipt",
+        || async {
+            let receipt = unsealed_receipt(&ctx, bob_approval, &bob).await?;
+            Ok((!receipt.is_null()).then_some(receipt))
+        },
+    )
+    .await?;
+    assert_eq!(bob_unsealed["blockNumber"], alice_unsealed["blockNumber"]);
+    assert_eq!(
+        unsealed_receipt(&ctx, alice_approval, &alice).await?,
+        alice_unsealed
+    );
+
+    // The next anchor seals the open block.
+    ctx.fixture.inject_empty_block(ctx.zone.deposit_queue());
+    let provider = ctx.zone.provider();
+    let [alice_receipt, bob_receipt] = [alice_approval, bob_approval].map(|hash| {
+        let provider = provider.clone();
+        async move {
+            poll_until(
+                DEFAULT_TIMEOUT,
+                Duration::from_millis(10),
+                "sealed receipt",
+                || async { Ok(provider.get_transaction_receipt(hash).await?) },
+            )
+            .await
+        }
+    });
+    let (alice_receipt, bob_receipt) = (alice_receipt.await?, bob_receipt.await?);
+    for (receipt, unsealed) in [
+        (&alice_receipt, &alice_unsealed),
+        (&bob_receipt, &bob_unsealed),
+    ] {
+        assert_eq!(receipt.block_number, Some(open_number));
+        assert!(receipt.status());
+        assert_eq!(
+            json!(format!("{:#x}", receipt.gas_used)),
+            unsealed["gasUsed"]
+        );
+    }
+    assert!(alice_receipt.transaction_index < bob_receipt.transaction_index);
+    assert_eq!(
+        unsealed_receipt(&ctx, alice_approval, &alice).await?,
+        Value::Null
     );
 
     Ok(())
