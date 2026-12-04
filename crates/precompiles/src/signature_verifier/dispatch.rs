@@ -564,19 +564,4 @@ mod tests {
             Ok(())
         })
     }
-
-    #[test]
-    fn test_recover_classical_rejects_slh_dsa() -> eyre::Result<()> {
-        use tempo_primitives::crypto::SlhDsaPayload;
-        with_storage(TempoHardfork::T15, || {
-            let hash = B256::repeat_byte(0xA5);
-            let (_, signature) = slh_signature(7, &SlhDsaPayload::message(hash));
-            assert!(
-                SignatureVerifier::new()
-                    .recover_classical(hash, &signature)
-                    .is_err()
-            );
-            Ok(())
-        })
-    }
 }

@@ -42,14 +42,6 @@ impl SignatureVerifier {
             .map_err(|_| SignatureVerifierError::invalid_signature().into())
     }
 
-    /// Recovers a classical signature over `hash`, rejecting SLH-DSA, which never signs payment
-    /// channel vouchers (TIP-1190).
-    pub fn recover_classical(&self, hash: B256, signature: &[u8]) -> Result<Address> {
-        let sig = PrimitiveSignature::from_bytes(signature)
-            .map_err(|_| SignatureVerifierError::invalid_format())?;
-        self.recover_primitive(hash, &sig)
-    }
-
     fn recover_primitive(&self, hash: B256, sig: &PrimitiveSignature) -> Result<Address> {
         // Charge verification gas before performing verification.
         self.storage.deduct_gas(sig.base_verification_gas())?;
