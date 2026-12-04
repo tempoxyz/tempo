@@ -18,6 +18,7 @@ use super::{ITIP403RegistryEvents, PolicyType, around, prior_events};
 use crate::{Check, Checked, TempoHardfork, Verdict, model::Reader, storage::Diff};
 
 pub const REWARD_DISTRIBUTE: &str = "TEMPO-TIP403-REWARD-DISTRIBUTE";
+pub const REWARD_CLAIM_PRE_T9: &str = "TEMPO-TIP403-REWARD-CLAIM-PRE-T9";
 pub const REWARD_CLAIM: &str = "TEMPO-TIP403-REWARD-CLAIM";
 
 /// Checks directional TIP-403 authorization on committed `distributeReward` and `claimRewards`
@@ -44,22 +45,43 @@ pub(crate) fn check<R: Reader>(reader: &mut R, diff: &Diff) {
         if sender == RECEIVE_POLICY_GUARD_ADDRESS || recipient == RECEIVE_POLICY_GUARD_ADDRESS {
             continue;
         }
-        let policy_id = token_policy_at(reader, diff, frame.target, frame);
-        let (sender_auth, recipient_auth) = match policy_id {
-            Some(pid) => (
-                authorized_at(reader, diff, frame, pid, sender, Direction::Sender),
-                authorized_at(reader, diff, frame, pid, recipient, Direction::Recipient),
-            ),
-            None => (None, None),
+        let logged = logged_policy_at(diff, frame.target, frame);
+        let legacy_pid = logged.or_else(|| {
+            around(
+                reader,
+                diff,
+                &TIP20Token::from_address_unchecked(frame.target).transfer_policy_id,
+            )
+            .map(|c| c.before)
+        });
+        let legacy = resolve_auth(reader, diff, frame, legacy_pid, sender, recipient);
+        let t9 = match kind {
+            // Distribute only runs before T7 (pre-T9).
+            RewardKind::Distribute => legacy,
+            RewardKind::Claim if logged.is_some() => legacy,
+            RewardKind::Claim => {
+                let binding = &TIP403Registry::new().token_transfer_policies[frame.target];
+                match around(reader, diff, &binding.is_set).map(|c| c.before) {
+                    Some(false) => legacy,
+                    Some(true) => {
+                        let pid = around(reader, diff, &binding.policy_id).map(|c| c.before);
+                        if pid == legacy_pid {
+                            legacy
+                        } else {
+                            resolve_auth(reader, diff, frame, pid, sender, recipient)
+                        }
+                    }
+                    None => RewardAuth::UNKNOWN,
+                }
+            }
         };
         calls.push(RewardCall {
             token: frame.target,
             kind,
             sender,
             recipient,
-            policy_id,
-            sender_auth,
-            recipient_auth,
+            legacy,
+            t9,
         });
     }
     if !calls.is_empty() {
@@ -80,24 +102,38 @@ enum RewardKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RewardCall {
-    token: Address,
-    kind: RewardKind,
-    sender: Address,
-    recipient: Address,
+struct RewardAuth {
     policy_id: Option<u64>,
     sender_auth: Option<bool>,
     recipient_auth: Option<bool>,
 }
 
-fn judge_reward(c: &RewardCall) -> Option<Verdict> {
-    if c.sender_auth == Some(false) || c.recipient_auth == Some(false) {
+impl RewardAuth {
+    const UNKNOWN: Self = Self {
+        policy_id: None,
+        sender_auth: None,
+        recipient_auth: None,
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RewardCall {
+    token: Address,
+    kind: RewardKind,
+    sender: Address,
+    recipient: Address,
+    legacy: RewardAuth,
+    t9: RewardAuth,
+}
+
+fn judge_reward(c: &RewardCall, auth: RewardAuth) -> Option<Verdict> {
+    if auth.sender_auth == Some(false) || auth.recipient_auth == Some(false) {
         return Some(Verdict::Broken(format!(
             "policy {:?}: sender {} auth={:?}, recipient {} auth={:?}",
-            c.policy_id, c.sender, c.sender_auth, c.recipient, c.recipient_auth
+            auth.policy_id, c.sender, auth.sender_auth, c.recipient, auth.recipient_auth
         )));
     }
-    (c.sender_auth? && c.recipient_auth?).then_some(Verdict::Holds)
+    (auth.sender_auth? && auth.recipient_auth?).then_some(Verdict::Holds)
 }
 
 /// Directional TIP-403 authorization checks on TIP-20 reward calls.
@@ -109,15 +145,25 @@ pub const CHECKS: &[Check<RewardCalls>] = &[
         covers: ["TEMPO-1015-7"],
         until: TempoHardfork::T7,
         over: |r: &RewardCalls| r.calls.iter().filter(|c| c.kind == RewardKind::Distribute),
-        judge: |_, c| judge_reward(c),
+        judge: |_, c| judge_reward(c, c.legacy),
+    },
+    check! {
+        id: REWARD_CLAIM_PRE_T9,
+        doc: "Before T9, a committed `claimRewards` requires the token contract to be authorized as sender and the claimer as recipient under the token's legacy transfer policy.",
+        tip: "TIP-1015",
+        covers: ["TEMPO-1015-8"],
+        until: TempoHardfork::T9,
+        over: |r: &RewardCalls| r.calls.iter().filter(|c| c.kind == RewardKind::Claim),
+        judge: |_, c| judge_reward(c, c.legacy),
     },
     check! {
         id: REWARD_CLAIM,
-        doc: "A committed `claimRewards` requires the token contract to be authorized as sender and the claimer as recipient under the token's transfer policy.",
+        doc: "From T9, a committed `claimRewards` requires the token contract to be authorized as sender and the claimer as recipient under the token's transfer policy.",
         tip: "TIP-1015",
         covers: ["TEMPO-1015-8"],
+        since: TempoHardfork::T9,
         over: |r: &RewardCalls| r.calls.iter().filter(|c| c.kind == RewardKind::Claim),
-        judge: |_, c| judge_reward(c),
+        judge: |_, c| judge_reward(c, c.t9),
     },
 ];
 
@@ -151,14 +197,30 @@ enum Direction {
     Recipient,
 }
 
-fn token_policy_at<R: Reader>(
+fn resolve_auth<R: Reader>(
     reader: &mut R,
     diff: &Diff,
-    token: Address,
     frame: &Frame,
-) -> Option<u64> {
-    if let Some(pid) = diff
-        .logs
+    policy_id: Option<u64>,
+    sender: Address,
+    recipient: Address,
+) -> RewardAuth {
+    let (sender_auth, recipient_auth) = match policy_id {
+        Some(pid) => (
+            authorized_at(reader, diff, frame, pid, sender, Direction::Sender),
+            authorized_at(reader, diff, frame, pid, recipient, Direction::Recipient),
+        ),
+        None => (None, None),
+    };
+    RewardAuth {
+        policy_id,
+        sender_auth,
+        recipient_auth,
+    }
+}
+
+fn logged_policy_at(diff: &Diff, token: Address, frame: &Frame) -> Option<u64> {
+    diff.logs
         .get(..frame.logs.start)
         .unwrap_or_default()
         .iter()
@@ -177,21 +239,6 @@ fn token_policy_at<R: Reader>(
                 None
             }
         })
-    {
-        return Some(pid);
-    }
-
-    // No prior policy change in this step, so read the pre-step registry binding or legacy slot.
-    let binding = &TIP403Registry::new().token_transfer_policies[token];
-    if around(reader, diff, &binding.is_set)?.before {
-        return Some(around(reader, diff, &binding.policy_id)?.before);
-    }
-    around(
-        reader,
-        diff,
-        &TIP20Token::from_address_unchecked(token).transfer_policy_id,
-    )
-    .map(|c| c.before)
 }
 
 fn authorized_at<R: Reader>(

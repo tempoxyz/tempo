@@ -1457,16 +1457,16 @@ fn tip403_probes_tolerate_an_exact_pre_state() {
         policyType: ITIP403Registry::PolicyType::WHITELIST,
     }
     .abi_encode();
-    let blk = t4_block(vec![call(
-        0,
-        TIP403_REGISTRY_ADDRESS,
-        create.into(),
-        2_000_000,
-    )]);
+    let claim = ITIP20::claimRewardsCall {}.abi_encode();
+    let blk = t4_block(vec![
+        call(0, TIP403_REGISTRY_ADDRESS, create.into(), 2_000_000),
+        call(1, PATH_USD_ADDRESS, claim.into(), 2_000_000),
+    ]);
     let state = exact_genesis(StateInput::default(), std::slice::from_ref(&blk));
     let outcome = run(exact(state), vec![blk]);
     assert_eq!(outcome.error, ErrorClass::None);
     assert_eq!(outcome.invariant_failures, []);
     assert!(counts(&outcome, "TEMPO-TIP403-COUNTER").1 > 0);
     assert!(counts(&outcome, "TEMPO-TIP403-BUILTINS").1 > 0);
+    assert!(counts(&outcome, "TEMPO-TIP403-REWARD-CLAIM-PRE-T9").1 > 0);
 }
