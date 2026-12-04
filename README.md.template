@@ -110,8 +110,8 @@ docker run --rm -p 127.0.0.1:8545:8545 ghcr.io/tempoxyz/tempo-localnet:latest
 
 Devnets with their own zone prover set its measurements in the genesis config's
 `zoneVerifier` field, next to the fork times (see
-[`zone_verifier.rs`](./crates/chainspec/src/zone_verifier.rs)). Mainnet, Moderato, and local dev
-chains (`1337`, `31337`) reject the field and keep the compiled-in PCR policy.
+[`zone_verifier.rs`](./crates/chainspec/src/zone_verifier.rs)). Mainnet and Moderato reject the
+field and keep the compiled-in PCR policy.
 
 Want to contribute?
 

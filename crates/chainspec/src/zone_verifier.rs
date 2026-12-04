@@ -20,12 +20,9 @@ use std::sync::LazyLock;
 pub const GENESIS_KEY: &str = "zoneVerifier";
 
 /// Returns `true` for chains that use the compiled-in [`APPROVED_PCRS`] policy and reject
-/// custom [`GENESIS_KEY`] overrides (Mainnet, Moderato, and local dev chains 1337 and 31337).
+/// custom [`GENESIS_KEY`] overrides (Mainnet and Moderato).
 pub const fn is_built_in_chain(chain_id: u64) -> bool {
-    matches!(
-        chain_id,
-        MAINNET_CHAIN_ID | MODERATO_CHAIN_ID | 1_337 | 31_337
-    )
+    matches!(chain_id, MAINNET_CHAIN_ID | MODERATO_CHAIN_ID)
 }
 
 /// PCR0/1/2 policy of every chain whose genesis config sets none, one entry per hardfork.
@@ -273,8 +270,6 @@ mod tests {
 
     #[test_case(json!([{"hardfork": "T14", "nitroV1": image("11")}]), MAINNET_CHAIN_ID => matches Err(PolicyError::BuiltInChain(MAINNET_CHAIN_ID)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": image("11")}]), MODERATO_CHAIN_ID => matches Err(PolicyError::BuiltInChain(MODERATO_CHAIN_ID)))]
-    #[test_case(json!([{"hardfork": "T14", "nitroV1": image("11")}]), 1_337 => matches Err(PolicyError::BuiltInChain(1_337)))]
-    #[test_case(json!([{"hardfork": "T14", "nitroV1": image("11")}]), 31_337 => matches Err(PolicyError::BuiltInChain(31_337)))]
     #[test_case(json!([]), 1 => matches Err(PolicyError::Empty))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": image("00")}]), 1 => matches Err(PolicyError::Pcrs(0)))]
     #[test_case(json!([{"hardfork": "T14", "nitroV1": image("1")}]), 1 => matches Err(PolicyError::Pcrs(0)))]

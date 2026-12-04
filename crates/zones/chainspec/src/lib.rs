@@ -39,10 +39,13 @@ impl ZoneChainSpec {
     ///
     /// Known public and local development chains inherit their parent schedule. Custom chains
     /// use only the supplied genesis, so dependency updates cannot activate omitted forks.
-    pub fn from_genesis(genesis: Genesis) -> Result<Self, ZoneChainSpecError> {
+    pub fn from_genesis(mut genesis: Genesis) -> Result<Self, ZoneChainSpecError> {
         let parent_chain_id = decode_l1_chain_id(genesis.config.chain_id)?;
-        if let Some(parent) = tempo_chain_spec_for_l1(parent_chain_id) {
+        if let Some(parent) = chainspec_from_chain_id(parent_chain_id) {
             return Self::from_genesis_with_l1(genesis, parent.as_ref());
+        }
+        if let Some(parent) = tempo_chain_spec_for_l1(parent_chain_id) {
+            inherit_parent_fork_activations(&mut genesis, parent.as_ref())?;
         }
         Self::from_explicit_genesis(genesis)
     }
@@ -417,34 +420,31 @@ mod tests {
     }
 
     #[test]
-    fn custom_l1_zone_reads_zone_verifier_pcrs_from_genesis() {
-        let mut genesis = DEV.genesis().clone();
-        genesis.config.chain_id = zone_chain_id(31_318, 12).unwrap();
-        let zone = ZoneChainSpec::from_genesis(with_zone_verifier(genesis, "11")).unwrap();
+    fn custom_and_dev_l1_zones_read_zone_verifier_pcrs_from_genesis() {
+        for parent_chain_id in [31_318, DEV.chain_id(), 31_337] {
+            let mut genesis = DEV.genesis().clone();
+            genesis.config.chain_id = zone_chain_id(parent_chain_id, 12).unwrap();
+            let zone = ZoneChainSpec::from_genesis(with_zone_verifier(genesis, "11")).unwrap();
 
-        assert_eq!(
-            zone.inner.zone_verifier_pcrs.at(TempoHardfork::T13),
-            Some([[0x11; 48]; 3])
-        );
+            assert_eq!(
+                zone.inner.zone_verifier_pcrs.at(TempoHardfork::T13),
+                Some([[0x11; 48]; 3])
+            );
+        }
     }
 
     #[test]
-    fn known_l1_zone_rejects_mismatched_zone_verifier_pcrs() {
-        for (parent_chain_id, genesis) in [
-            (PRESTO.chain_id(), PRESTO.genesis()),
-            (MODERATO.chain_id(), MODERATO.genesis()),
-            (DEV.chain_id(), DEV.genesis()),
-            (31_337, DEV.genesis()),
-        ] {
-            let mut genesis = genesis.clone();
-            genesis.config.chain_id = zone_chain_id(parent_chain_id, 13).unwrap();
+    fn built_in_l1_zone_rejects_mismatched_zone_verifier_pcrs() {
+        for parent in [&*PRESTO, &*MODERATO] {
+            let mut genesis = parent.genesis().clone();
+            genesis.config.chain_id = zone_chain_id(parent.chain_id(), 13).unwrap();
             let error = ZoneChainSpec::from_genesis(with_zone_verifier(genesis, "11")).unwrap_err();
             assert!(
                 matches!(
                     error,
                     ZoneChainSpecError::ZoneVerifierMismatch {
                         parent_chain_id: id
-                    } if id == parent_chain_id
+                    } if id == parent.chain_id()
                 ),
                 "{error}"
             );
