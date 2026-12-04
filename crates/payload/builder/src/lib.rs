@@ -471,6 +471,8 @@ where
             self.evm_config.clone(),
             self.config.enable_parallel,
         );
+        let prewarm_gas_budget = prewarm_ctx.gas_budget();
+        prewarm_gas_budget.update(block_gas_limit, general_gas_limit);
         let mut best_txs = if self.config.enable_prewarming {
             if self.config.enable_parallel {
                 PayloadTransactions::Parallel(BestTransactionsPrewarming::new(
@@ -565,7 +567,7 @@ where
             pool_transactions_yielded += 1;
 
             let max_regular_gas_used =
-                core::cmp::min(tx.gas_limit(), executor.evm().version().tx_gas_limit_cap);
+                prewarming::tx_max_regular_gas(&tx, executor.evm().version().tx_gas_limit_cap);
 
             // Ensure we still have capacity for this transaction within the block gas limit.
             if cumulative_gas_used + max_regular_gas_used > block_gas_limit {
@@ -582,13 +584,7 @@ where
                 continue;
             }
 
-            let is_payment = if hardfork.is_t15() {
-                tx.transaction.is_payment_v3()
-            } else if hardfork.is_t5() {
-                tx.transaction.is_payment_v2()
-            } else {
-                tx.transaction.inner().is_payment_v1()
-            };
+            let is_payment = prewarming::tx_is_payment(&tx, hardfork);
 
             // If the tx is not a payment and will exceed the general gas limit
             // mark the tx as invalid and continue
@@ -646,7 +642,11 @@ where
                 // FeeManager precompile actually wrote during this transaction.
                 total_fees += result.validator_fee();
 
-                // Notify transactions iterator about the new state.
+                // Notify transactions iterator about the new state and remaining gas budgets.
+                prewarm_gas_budget.update(
+                    block_gas_limit.saturating_sub(cumulative_gas_used),
+                    general_gas_limit.saturating_sub(non_payment_gas_used),
+                );
                 best_txs.on_new_result(result);
             };
 

@@ -2,12 +2,12 @@ use std::{
     collections::HashSet,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
 };
 
-use alloy_consensus::transaction::Recovered;
+use alloy_consensus::{Transaction as _, transaction::Recovered};
 use alloy_primitives::B256;
 use reth_engine_tree::tree::{CachedStateProvider, SavedCache};
 use reth_evm::{BlockExecutorFactory, EvmEnv, EvmEnvFor, database::StateProviderDatabase};
@@ -175,7 +175,7 @@ impl BestTransactionsPrewarming {
     where
         Provider: StateProviderFactory + Clone + 'static,
     {
-        if prewarm.parallel && !is_parallel_candidate(&tx) {
+        if prewarm.exceeds_gas_budget(&tx) || (prewarm.parallel && !is_parallel_candidate(&tx)) {
             return PrewarmedTransaction::without_replay(tx);
         }
 
@@ -365,6 +365,10 @@ pub(crate) struct PrewarmingExecutionContext<Provider> {
     evm_env: EvmEnvFor<TempoEvmConfig>,
     evm_config: TempoEvmConfig,
     stop: Arc<AtomicBool>,
+    /// Remaining block gas budget published by the payload builder.
+    block_gas_remaining: Arc<AtomicU64>,
+    /// Remaining general (non-payment) gas budget published by the payload builder.
+    general_gas_remaining: Arc<AtomicU64>,
     parallel: bool,
 }
 
@@ -389,6 +393,8 @@ where
             evm_env,
             evm_config,
             stop: Arc::new(AtomicBool::new(false)),
+            block_gas_remaining: Arc::new(AtomicU64::new(u64::MAX)),
+            general_gas_remaining: Arc::new(AtomicU64::new(u64::MAX)),
             parallel,
         }
     }
@@ -441,7 +447,65 @@ where
     }
 }
 
+/// Returns the capped regular gas limit checked against block and general gas budgets.
+#[inline]
+pub(crate) fn tx_max_regular_gas(tx: &BestTransaction, tx_gas_limit_cap: u64) -> u64 {
+    core::cmp::min(tx.transaction.gas_limit(), tx_gas_limit_cap)
+}
+
+/// Returns whether `tx` qualifies for the payment lane under `hardfork`.
+#[inline]
+pub(crate) fn tx_is_payment(
+    tx: &BestTransaction,
+    hardfork: tempo_chainspec::hardfork::TempoHardfork,
+) -> bool {
+    if hardfork.is_t15() {
+        tx.transaction.is_payment_v3()
+    } else if hardfork.is_t5() {
+        tx.transaction.is_payment_v2()
+    } else {
+        tx.transaction.inner().is_payment_v1()
+    }
+}
+
+/// Shared atomic handle through which the payload builder publishes remaining block and general
+/// gas budgets so prewarming workers skip transactions that cannot fit.
+#[derive(Clone, Debug)]
+pub(crate) struct PrewarmGasBudget {
+    block_gas_remaining: Arc<AtomicU64>,
+    general_gas_remaining: Arc<AtomicU64>,
+}
+
+impl PrewarmGasBudget {
+    /// Publishes the latest remaining block and general gas budgets.
+    #[inline]
+    pub(crate) fn update(&self, block_gas_remaining: u64, general_gas_remaining: u64) {
+        self.block_gas_remaining
+            .store(block_gas_remaining, Ordering::Relaxed);
+        self.general_gas_remaining
+            .store(general_gas_remaining, Ordering::Relaxed);
+    }
+}
+
 impl<Provider> PrewarmingExecutionContext<Provider> {
+    /// Returns a handle to update the remaining block and general gas budgets.
+    pub(crate) fn gas_budget(&self) -> PrewarmGasBudget {
+        PrewarmGasBudget {
+            block_gas_remaining: self.block_gas_remaining.clone(),
+            general_gas_remaining: self.general_gas_remaining.clone(),
+        }
+    }
+
+    /// Returns `true` if `tx` already exceeds the remaining block or general gas budget.
+    #[inline]
+    pub(crate) fn exceeds_gas_budget(&self, tx: &BestTransaction) -> bool {
+        let max_regular_gas = tx_max_regular_gas(tx, self.evm_env.version.tx_gas_limit_cap);
+        let block_rem = self.block_gas_remaining.load(Ordering::Relaxed);
+        let general_rem = self.general_gas_remaining.load(Ordering::Relaxed);
+        max_regular_gas > block_rem
+            || (!tx_is_payment(tx, self.evm_env.spec) && max_regular_gas > general_rem)
+    }
+
     pub(crate) fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
@@ -756,6 +820,8 @@ mod tests {
             evm_env,
             evm_config,
             stop: Arc::default(),
+            block_gas_remaining: Arc::new(AtomicU64::new(u64::MAX)),
+            general_gas_remaining: Arc::new(AtomicU64::new(u64::MAX)),
             parallel,
         }
     }
@@ -1388,5 +1454,71 @@ mod tests {
         for expected in remaining {
             assert_eq!(prewarming.next().unwrap().tx.hash(), expected.hash());
         }
+    }
+
+    #[test]
+    fn skip_prewarm_when_tx_exceeds_remaining_gas_preserves_advance_for_fitting_txs() {
+        let make_legacy = |sender: Address, nonce: u64, gas_limit: u64| {
+            let tx = TxLegacy {
+                chain_id: Some(1),
+                nonce,
+                gas_price: 100,
+                gas_limit,
+                to: TxKind::Call(Address::repeat_byte(0x42)),
+                value: U256::ZERO,
+                input: Bytes::new(),
+            };
+            let signed = TempoTxEnvelope::Legacy(tx.into_signed(Signature::test_signature()));
+            let recovered = Recovered::new_unchecked(signed, sender);
+            let pooled = TempoPooledTransaction::new(recovered);
+            BestTransaction::new(ValidPoolTransaction {
+                transaction: pooled,
+                transaction_id: TransactionId::new(0.into(), nonce),
+                propagate: true,
+                timestamp: Instant::now(),
+                origin: TransactionOrigin::External,
+                authority_ids: None,
+            })
+        };
+
+        let executor = TaskExecutor::test();
+        let context = prewarming_context(executor.clone(), true);
+        let budget = context.gas_budget();
+        budget.update(200_000, 50_000);
+
+        let sender = Address::random();
+        let mut txs = Vec::new();
+        // Emit more oversized txs than 2 * num_threads to prove the advance chain never stalls.
+        for nonce in 0..40u64 {
+            txs.push(make_legacy(sender, nonce, 500_000));
+        }
+        let fitting = make_legacy(Address::random(), 0, 40_000);
+        let fitting_hash = *fitting.hash();
+        txs.push(fitting);
+
+        assert!(context.exceeds_gas_budget(&txs[0]));
+        assert!(!context.exceeds_gas_budget(&txs[40]));
+
+        let log = Arc::new(Mutex::new(TestLog::default()));
+        let mut prewarming = TestPrewarming {
+            prewarming: Some(BestTransactionsPrewarming::new(
+                context,
+                TestBestTransactions::new(txs, log),
+            )),
+            executor,
+        };
+
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while seen.len() < 41 && Instant::now() < deadline {
+            if let Some(tx) = prewarming.next() {
+                assert!(tx.replay.is_none());
+                seen.push(*tx.tx.hash());
+            } else {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(seen.len(), 41);
+        assert!(seen.contains(&fitting_hash));
     }
 }
