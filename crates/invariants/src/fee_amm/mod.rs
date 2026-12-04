@@ -42,12 +42,11 @@ pub mod exit;
 pub use calls::{Called, FeeCall};
 pub use checks::{
     CALL, CHECKS, DISTRIBUTE, FEE_CUSTODY, LP_BALANCE, LP_SUPPLY, POOL_FLOW, POOL_PAIR, POOL_SHAPE,
-    SETTLE, TOKEN_SET, TRANSIENT, VIEW,
+    ROUTE, SETTLE, TOKEN_SET, TRANSIENT, VIEW,
 };
 pub use exit::Exit;
 
-/// Checks what a step wrote of the fee manager's books when the scope selects them, and probes the
-/// exits of the pools it wrote or named or whose tokens it paused or unpaused.
+/// Checks the fee manager's books a step wrote, and probes exits and blocked mints of its pools.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let fee_manager = TIP_FEE_MANAGER_ADDRESS;
     let Some(diff) = scope.diff.filter(|_| (scope.selected)(&fee_manager)) else {
@@ -90,14 +89,12 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             .copied()
             .filter(|&holder| reader.read(&lp[holder]).is_some_and(|lp| !lp.is_zero()))
             .collect();
-        if holders.is_empty() {
-            continue;
-        }
         let at = exit::At {
             fee_manager,
             user_token,
             validator_token,
             holders: &holders,
+            actors: scope.holders,
         };
         reader.probe::<Exit>(at, fee_manager, VIEW);
     }
@@ -358,7 +355,9 @@ impl Flows {
         let logged = diff.ran.tx().is_some();
         let settled = validator_token
             .filter(|_| logged)
-            .and_then(|validator_token| Settled::read(diff, &pools, &quotes, validator_token));
+            .and_then(|validator_token| {
+                Settled::read(reader, diff, &pools, &quotes, beneficiary, validator_token)
+            });
         let transient = manager.pending_fee_swap_reservation.changed(diff).len()
             + usize::from(manager.two_hop_intermediate.changed(diff).is_some());
         Self {
@@ -462,16 +461,20 @@ pub struct Settled {
     pub route: Option<Vec<(Address, Address)>>,
     /// What the route credits the beneficiary's collected fees in its validator token.
     pub credit: U256,
+    /// What the fee manager read to plan its route, `None` when unknown.
+    pub planned: Option<Planned>,
 }
 
 impl Settled {
     /// The fee `diff`'s transaction settled into `validator_token` through `pools`, two hops
     /// running through the fee token's quote token before the step. `None` when calls were not
     /// traced or a pool's fee swap or the quote token cannot be told.
-    fn read(
+    fn read<R: Reader>(
+        reader: &R,
         diff: &Diff,
         pools: &[PoolFlow],
         quotes: &BTreeMap<Address, Change<Address>>,
+        beneficiary: Address,
         validator_token: Address,
     ) -> Option<Self> {
         let frames = diff.calls.as_ref()?;
@@ -520,10 +523,57 @@ impl Settled {
             }
         };
         Some(Self {
+            planned: paid.zip(route.as_deref()).and_then(|((token, _), route)| {
+                Planned::read(reader, diff, beneficiary, token, validator_token, route)
+            }),
             paid,
             swapped,
             route,
             credit,
+        })
+    }
+}
+
+/// What the fee manager read before a transaction ran to plan its fee route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Planned {
+    /// What a fee swap of the most the transaction may pay pays out.
+    pub out: U256,
+    /// The direct pool's validator token reserve.
+    pub direct: u128,
+    /// The two hops' validator token reserves, `None` for a direct route.
+    pub hops: Option<[u128; 2]>,
+}
+
+impl Planned {
+    /// What the fee manager read to plan `route`, `None` when unknown.
+    fn read<R: Reader>(
+        reader: &R,
+        diff: &Diff,
+        beneficiary: Address,
+        token: Address,
+        validator_token: Address,
+        route: &[(Address, Address)],
+    ) -> Option<Self> {
+        let manager = TipFeeManager::new();
+        if manager.validator_tokens[beneficiary]
+            .changed(diff)
+            .is_some()
+        {
+            return None;
+        }
+        let reserve = |(user, validator): (Address, Address)| {
+            let pool = &manager.pools[manager.pool_id(user, validator)];
+            Some(model::around(reader, diff, &pool.reserve_validator_token)?.before)
+        };
+        Some(Self {
+            out: checks::swap_out(diff.ran.tx()?.fee_limit)?,
+            direct: reserve((token, validator_token))?,
+            hops: match *route {
+                [_] => None,
+                [first, second] => Some([reserve(first)?, reserve(second)?]),
+                _ => return None,
+            },
         })
     }
 }

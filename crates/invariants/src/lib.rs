@@ -11,7 +11,7 @@
 
 use std::fmt;
 
-use alloy_primitives::{Address, TxHash};
+use alloy_primitives::{Address, TxHash, U256};
 pub use invariants_core::{
     AnyCheck, Checked, Observe, ObserveError, Replay, Report, Step, StepChecked, Verdict, Views,
     Violation, view,
@@ -48,6 +48,8 @@ pub struct Tx {
     pub success: bool,
     /// The gas it spent before the refund, execution and state gas together.
     pub gas_spent: u64,
+    /// The most fee it may pay, which the fee manager plans its fee swap for.
+    pub fee_limit: U256,
     /// Who its signatures authorize it for.
     pub authority: configurable_account::Authority,
 }

@@ -21,6 +21,7 @@ pub const DISTRIBUTE: &str = "TEMPO-FEE-DISTRIBUTE";
 pub const TOKEN_SET: &str = "TEMPO-FEE-TOKEN-SET";
 pub const TRANSIENT: &str = "TEMPO-FEE-TRANSIENT";
 pub const SETTLE: &str = "TEMPO-FEE-SETTLE";
+pub const ROUTE: &str = "TEMPO-FEE-ROUTE";
 pub const CALL: &str = "TEMPO-FEE-CALL";
 
 pub const CHECKS: &[Check<Flows>] = &[
@@ -147,7 +148,7 @@ pub const CHECKS: &[Check<Flows>] = &[
     check! {
         id: DISTRIBUTE,
         doc: "Distributing a validator's collected fees in a token pays them in full and zeroes them, and nothing else lowers them.",
-        covers: ["TEMPO-FEE3"],
+        covers: ["TEMPO-FEE3", "TEMPO-FEE4", "TEMPO-AMM29"],
         over: |flows: &Flows| flows.fees.iter().filter(|_| flows.logged),
         judge: |f, fee| {
             // The transaction's fee swap credits the beneficiary after any distribution.
@@ -176,7 +177,10 @@ pub const CHECKS: &[Check<Flows>] = &[
     check! {
         id: SETTLE,
         doc: "A transaction's fee swaps run only through its route, direct or through one intermediate, and add exactly what they pay out (or the fee itself in the validator's token) to the beneficiary's collected fees, which nothing else raises.",
-        covers: ["TEMPO-AMM31"],
+        covers: [
+            "TEMPO-AMM31", "TEMPO-AMM35", "TEMPO-AMM36", "TEMPO-AMM37", "TEMPO-FEE7", "TEMPO-FEE9",
+            "TEMPO-FEE11",
+        ],
         judge: |f: &Flows| {
             let s = f.settled.as_ref()?;
             let Some(route) = &s.route else {
@@ -218,6 +222,28 @@ pub const CHECKS: &[Check<Flows>] = &[
         },
     },
     check! {
+        id: ROUTE,
+        doc: "A fee swaps directly when the direct pool's validator reserve before the transaction covers what its most fee swaps to, and through the fee token's quote token only when it does not and both hops' reserves cover theirs.",
+        covers: ["TEMPO-FEE8"],
+        judge: |f: &Flows| {
+            let planned = f.settled.as_ref()?.planned?;
+            let covers = |reserve: u128, out: U256| reserve != 0 && U256::from(reserve) >= out;
+            let direct = covers(planned.direct, planned.out);
+            match planned.hops {
+                None => ensure!(direct, "swapped directly for {} out of {}", planned.out, planned.direct),
+                Some([first, second]) => {
+                    let second_out = swap_out(planned.out)?;
+                    ensure!(
+                        !direct && covers(first, planned.out) && covers(second, second_out),
+                        "swapped through two hops of {first} and {second} for {} and {second_out}, the direct pool holding {}",
+                        planned.out,
+                        planned.direct
+                    )
+                }
+            }
+        },
+    },
+    check! {
         id: TOKEN_SET,
         doc: "A user's or validator's fee token changes only through its `UserTokenSet` or `ValidatorTokenSet` event, to the token that event names.",
         covers: ["TEMPO-FEE1", "TEMPO-FEE2"],
@@ -246,8 +272,11 @@ pub const CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: CALL,
-        doc: "Each committed `mint`, `burn`, `rebalanceSwap`, `setUserToken`, `setValidatorToken` and `distributeFees` emits exactly its one event, naming its caller and arguments, with the amounts it returned; a rebalance pays `amountOut` to `to`, and a distribution emits `FeesDistributed` for every fee collected, or nothing when none were.",
-        covers: ["TEMPO-AMM5", "TEMPO-AMM7", "TEMPO-AMM10", "TEMPO-AMM11", "TEMPO-FEE1", "TEMPO-FEE2"],
+        doc: "Each committed `mint`, `burn`, `rebalanceSwap`, `setUserToken`, `setValidatorToken` and `distributeFees` emits exactly its one event, naming its caller and arguments, with the amounts it returned; a burn pays its amounts to `to`, a rebalance takes `amountIn` from its caller and pays `amountOut` to `to`, and a distribution emits `FeesDistributed` for every fee collected, or nothing when none were.",
+        covers: [
+            "TEMPO-AMM5", "TEMPO-AMM7", "TEMPO-AMM8", "TEMPO-AMM10", "TEMPO-AMM11", "TEMPO-AMM12",
+            "TEMPO-FEE1", "TEMPO-FEE2",
+        ],
         over: |flows: &Flows| flows.calls.iter().flatten().filter(|_| flows.logged),
         judge: |_, call| calls::judge(call),
     },
