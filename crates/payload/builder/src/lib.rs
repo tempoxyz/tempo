@@ -5,6 +5,7 @@
 
 mod encode;
 mod metrics;
+mod parent_transactions;
 mod prewarming;
 
 use crossbeam_channel::Sender;
@@ -16,11 +17,12 @@ use crate::{
         block_transaction_length,
     },
     metrics::{BlockBuildStopReason, InstrumentedFinishProvider, TempoPayloadBuilderMetrics},
+    parent_transactions::{BuiltBlockTransactions, SkipParentTransactions},
     prewarming::{BestTransactionsPrewarming, PrewarmedTransaction, PrewarmingExecutionContext},
 };
 use alloy_consensus::{BlockHeader as _, TxReceipt};
 use alloy_eips::{eip1559::calculate_block_gas_limit, eip2718::Encodable2718};
-use alloy_primitives::{Address, B256, Bloom, Bytes, U256};
+use alloy_primitives::{Address, B256, Bloom, Bytes, U256, map::B256Set};
 use alloy_rlp::Encodable;
 use reth_basic_payload_builder::{
     BuildArguments, BuildOutcome, MissingPayloadBehaviour, PayloadBuilder, PayloadConfig,
@@ -52,7 +54,7 @@ use reth_transaction_pool::{
 };
 use std::{
     num::NonZeroU64,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardforks, spec::SYSTEM_TX_COUNT};
@@ -133,6 +135,8 @@ pub struct TempoPayloadBuilder<Provider> {
     /// One [`tempo_payload_types::BuildPlan`] is taken from it per paced build,
     /// and the finished build's replayable work is reported back to it.
     estimator: Estimator,
+    /// Transactions of the last block this builder built, skipped by a build on top of it.
+    last_built_block: Arc<Mutex<Option<Arc<BuiltBlockTransactions>>>>,
 }
 
 /// Runtime settings for the Tempo payload builder.
@@ -196,6 +200,7 @@ impl<Provider> TempoPayloadBuilder<Provider> {
             metrics: TempoPayloadBuilderMetrics::default(),
             cache_metrics: CachedStateMetrics::zeroed(CachedStateMetricsSource::Builder),
             estimator,
+            last_built_block: Arc::default(),
         }
     }
 }
@@ -455,12 +460,21 @@ where
         }
 
         let pool_fetch_start = Instant::now();
-        let raw_best_txs = best_txs(
-            BestTransactionsAttributes::new(
-                executor.evm().block().basefee.to(),
-                Some(executor.evm().block().blob_basefee.to()),
+        let parent_transactions = self
+            .last_built_block
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .filter(|built| built.block_hash == parent_header.hash());
+        let raw_best_txs = SkipParentTransactions::new(
+            best_txs(
+                BestTransactionsAttributes::new(
+                    executor.evm().block().basefee.to(),
+                    Some(executor.evm().block().blob_basefee.to()),
+                ),
+                executor.evm().block().timestamp.to(),
             ),
-            executor.evm().block().timestamp.to(),
+            parent_transactions,
         );
         let prewarm_ctx = PrewarmingExecutionContext::new(
             self.provider.clone(),
@@ -877,6 +891,7 @@ where
             transactions,
             senders,
             encoded_block_transactions,
+            transaction_hashes,
         } = roots_rx
             .blocking_recv()
             .map_err(PayloadBuilderError::other)?;
@@ -1101,6 +1116,14 @@ where
             );
         }
 
+        *self
+            .last_built_block
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(BuiltBlockTransactions {
+            block_hash: block.hash(),
+            transaction_hashes,
+        }));
+
         let block = Arc::new(block);
         let execution_block_encoder = ExecutionBlockEncoder::new(
             block.clone(),
@@ -1158,10 +1181,12 @@ where
                 let mut receipts_root = OrderedTrieRootEncodedBuilder::new();
                 let mut receipts_bloom = Bloom::ZERO;
                 let mut encoded_block_transactions = EncodedBlockTransactionsBuilder::default();
+                let mut transaction_hashes = B256Set::default();
 
                 let mut buf = Vec::new();
 
                 for (tx, receipt) in transactions_rx.into_iter() {
+                    transaction_hashes.insert(*tx.hash());
                     let (tx, sender) = tx.transaction.inner().clone().into_parts();
                     buf.clear();
                     tx.encode_2718(&mut buf);
@@ -1186,6 +1211,7 @@ where
                     transactions,
                     senders,
                     encoded_block_transactions: encoded_block_transactions.finish(),
+                    transaction_hashes,
                 });
             });
 
@@ -1235,6 +1261,8 @@ pub(crate) struct RootsTaskResult {
     /// Since roots task already encodes every transaction for the transaction trie,
     /// we can reuse those bytes for the [`ExecutionBlockEncoder`].
     encoded_block_transactions: EncodedBlockTransactionList,
+    /// Hashes of the transactions included in the block.
+    transaction_hashes: B256Set,
 }
 
 #[cfg(test)]
