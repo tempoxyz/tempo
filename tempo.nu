@@ -2023,6 +2023,9 @@ def "main localnet" [
         build-tempo ["tempo"] $profile $features
     }
 
+    # Nodes built with SLH-DSA consensus take a static validator set instead of BLS key shares.
+    let pq = (has-pq-consensus $features)
+
     if $mode == "dev" {
         if $nodes != 3 {
             print "Error: --nodes is only valid with --mode consensus"
@@ -2030,7 +2033,7 @@ def "main localnet" [
         }
         run-dev-node $accounts $epoch_length $genesis $samply $samply_args_list $reset $profile $skip_build $loud $extra_args $bloat $gas_limit_args $general_gas_limit_args
     } else {
-        run-consensus-nodes $nodes $accounts $epoch_length $genesis $samply $samply_args_list $reset $profile $skip_build $loud $extra_args $bloat $gas_limit_args $general_gas_limit_args
+        run-consensus-nodes $nodes $accounts $epoch_length $genesis $samply $samply_args_list $reset $profile $skip_build $loud $extra_args $bloat $gas_limit_args $general_gas_limit_args $pq
     }
 }
 
@@ -2131,12 +2134,17 @@ def build-dev-args [] {
 # Consensus mode
 # ============================================================================
 
-def run-consensus-nodes [nodes: int, accounts: int, epoch_length: int, genesis: string, samply: bool, samply_args: list<string>, reset: bool, profile: string, skip_build: bool, loud: bool, extra_args: list<string>, bloat: int, gas_limit_args: list<string>, general_gas_limit_args: list<string>] {
+# Whether a comma-separated cargo feature list enables SLH-DSA consensus.
+def has-pq-consensus [features: string] {
+    $features | split row "," | each { |f| $f | str trim } | any { |f| $f == "pq-consensus" }
+}
+
+def run-consensus-nodes [nodes: int, accounts: int, epoch_length: int, genesis: string, samply: bool, samply_args: list<string>, reset: bool, profile: string, skip_build: bool, loud: bool, extra_args: list<string>, bloat: int, gas_limit_args: list<string>, general_gas_limit_args: list<string>, pq: bool] {
     # Check if we need to generate localnet (only if no custom genesis provided)
     if $genesis == "" {
         let needs_generation = $reset or (not ($LOCALNET_DIR | path exists)) or (
             (ls $LOCALNET_DIR | where type == "dir" | get name | where { |d| ($d | path basename) =~ '^\d+\.\d+\.\d+\.\d+:\d+$' } | length) == 0
-        )
+        ) or ($pq and not ($"($LOCALNET_DIR)/pq-validators.txt" | path exists))
 
         if $needs_generation {
             if $reset {
@@ -2211,11 +2219,11 @@ def run-consensus-nodes [nodes: int, accounts: int, epoch_length: int, genesis: 
     let background_nodes = $validator_dirs | skip 1
 
     for node in $background_nodes {
-        run-consensus-node $node $genesis_path $trusted_peers $tempo_bin $loud false [] $extra_args true
+        run-consensus-node $node $genesis_path $trusted_peers $tempo_bin $loud false [] $extra_args true $pq
     }
 
     # Run node 0 in foreground (receives Ctrl+C directly)
-    run-consensus-node $foreground_node $genesis_path $trusted_peers $tempo_bin $loud $samply $samply_args $extra_args false
+    run-consensus-node $foreground_node $genesis_path $trusted_peers $tempo_bin $loud $samply $samply_args $extra_args false $pq
 }
 
 # Run a single consensus node (foreground or background)
@@ -2229,6 +2237,7 @@ def run-consensus-node [
     samply_args: list<string>
     extra_args: list<string>
     background: bool
+    pq: bool
 ] {
     let addr = ($node_dir | path basename)
     let port = ($addr | split row ":" | get 1 | into int)
@@ -2239,7 +2248,7 @@ def run-consensus-node [
     let log_dir = $"($LOGS_DIR)/($addr)"
     mkdir $log_dir
 
-    let args = (build-consensus-node-args $node_dir $genesis_path $trusted_peers $port $log_dir $consensus_secret)
+    let args = (build-consensus-node-args $node_dir $genesis_path $trusted_peers $port $log_dir $consensus_secret $pq)
         | append (log-filter-args $loud)
         | append $extra_args
 
@@ -2258,21 +2267,27 @@ def run-consensus-node [
 }
 
 # Build full node arguments for consensus mode
-def build-consensus-node-args [node_dir: string, genesis_path: string, trusted_peers: string, port: int, log_dir: string, consensus_secret: string] {
+def build-consensus-node-args [node_dir: string, genesis_path: string, trusted_peers: string, port: int, log_dir: string, consensus_secret: string, pq: bool] {
     let node_index = (port-to-node-index $port)
     let http_port = 8545 + $node_index
     let reth_metrics_port = 9001 + $node_index
 
     (build-base-args $genesis_path $node_dir $log_dir "0.0.0.0" $http_port $reth_metrics_port)
-        | append (build-consensus-args $node_dir $trusted_peers $port $consensus_secret)
+        | append (build-consensus-args $node_dir $trusted_peers $port $consensus_secret $pq)
 }
 
-# Build consensus mode specific arguments
-def build-consensus-args [node_dir: string, trusted_peers: string, port: int, consensus_secret: string] {
+# Build consensus mode specific arguments. With `pq`, the node takes the static SLH-DSA
+# validator set that generate-localnet writes next to the validator directories instead
+# of its BLS key share.
+def build-consensus-args [node_dir: string, trusted_peers: string, port: int, consensus_secret: string, pq: bool] {
     let addr = ($node_dir | path basename)
     let ip = ($addr | split row ":" | get 0)
     let signing_key = $"($node_dir)/signing.key"
-    let signing_share = $"($node_dir)/signing.share"
+    let key_share_args = if $pq {
+        ["--consensus.pq-validators" $"($node_dir | path dirname)/pq-validators.txt"]
+    } else {
+        ["--consensus.signing-share" $"($node_dir)/signing.share"]
+    }
     let enode_key = $"($node_dir)/enode.key"
 
     let execution_p2p_port = $port + 1
@@ -2283,7 +2298,7 @@ def build-consensus-args [node_dir: string, trusted_peers: string, port: int, co
     [
         "--consensus.signing-key" $signing_key
         "--consensus.secret" $consensus_secret
-        "--consensus.signing-share" $signing_share
+        ...$key_share_args
         "--consensus.listen-address" $"($ip):($port)"
         "--consensus.metrics-address" $"0.0.0.0:($metrics_port)"
         "--trusted-peers" $trusted_peers

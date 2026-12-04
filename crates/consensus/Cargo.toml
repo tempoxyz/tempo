@@ -25,6 +25,7 @@ tempo-node.workspace = true
 tempo-primitives = { workspace = true, features = ["reth"] }
 tempo-payload-types.workspace = true
 tempo-precompiles.workspace = true
+tempo-pq-consensus = { workspace = true, optional = true }
 tempo-telemetry-util.workspace = true
 
 alloy-consensus.workspace = true
@@ -113,3 +114,6 @@ tracing-subscriber.workspace = true
 [features]
 default = []
 fuzz = ["dep:antithesis_sdk", "antithesis_sdk/full", "dep:serde_json"]
+# Prototype: certify blocks with SLH-DSA (hash-based) signatures from a static
+# validator set instead of the BLS threshold scheme and its DKG. Devnets only.
+pq-consensus = ["dep:tempo-pq-consensus"]

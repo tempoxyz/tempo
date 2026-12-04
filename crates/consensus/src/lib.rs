@@ -2,16 +2,22 @@
 
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
+// SLH-DSA consensus compiles out follow mode and the DKG, leaving helpers
+// that only they use.
+#![cfg_attr(feature = "pq-consensus", allow(dead_code))]
 
 pub(crate) mod alias;
 mod args;
 pub(crate) mod config;
 pub mod consensus;
+#[cfg(not(feature = "pq-consensus"))]
 pub(crate) mod dkg;
 pub(crate) mod epoch;
 pub(crate) mod executor;
 pub mod feed;
+#[cfg(not(feature = "pq-consensus"))]
 pub mod finalization_verifier;
+#[cfg(not(feature = "pq-consensus"))]
 pub mod finalized_header_stream;
 pub mod follow;
 pub mod gossip;
@@ -19,6 +25,9 @@ pub mod metrics;
 mod network;
 pub(crate) mod network_identity;
 pub(crate) mod peer_manager;
+#[cfg(feature = "pq-consensus")]
+pub(crate) mod pq;
+#[cfg(not(feature = "pq-consensus"))]
 pub(crate) mod startup;
 pub mod storage;
 #[cfg(test)]
@@ -28,12 +37,16 @@ pub(crate) mod validators;
 
 use std::sync::Arc;
 
+#[cfg(not(feature = "pq-consensus"))]
 use commonware_consensus::types::FixedEpocher;
 use commonware_runtime::Supervisor as _;
 use eyre::{OptionExt, WrapErr as _, eyre};
+#[cfg(not(feature = "pq-consensus"))]
 use tempo_consensus_config::SigningShare;
 use tempo_node::TempoFullNode;
-use tracing::{info, warn};
+#[cfg(not(feature = "pq-consensus"))]
+use tracing::info;
+use tracing::warn;
 
 pub use crate::config::{
     BROADCASTER_CHANNEL_IDENT, BROADCASTER_LIMIT, CERTIFICATES_CHANNEL_IDENT, CERTIFICATES_LIMIT,
@@ -69,11 +82,31 @@ pub async fn run_consensus_stack(
 ) -> eyre::Result<()> {
     config.validate_simplex_timing()?;
 
+    #[cfg(feature = "pq-consensus")]
+    let validator_set = {
+        let path = &config.pq_validators;
+        let contents = std::fs::read_to_string(path).wrap_err_with(|| {
+            format!("failed reading the PQ validator file `{}`", path.display())
+        })?;
+        tempo_pq_consensus::devnet::parse_validator_file(&contents).wrap_err_with(|| {
+            format!("failed parsing the PQ validator file `{}`", path.display())
+        })?
+    };
+    #[cfg(feature = "pq-consensus")]
+    if config.signing_share.is_some() || config.network_identity().is_some() {
+        warn!(
+            "SLH-DSA consensus has no DKG; ignoring --consensus.signing-share and \
+            --consensus.network-identity"
+        );
+    }
+
+    #[cfg(not(feature = "pq-consensus"))]
     let network_identity = config
         .network_identity()
         .or_else(|| execution_node.chain_spec().network_identity.clone())
         .ok_or_eyre("chainspec has no network identity and none was configured")?;
 
+    #[cfg(not(feature = "pq-consensus"))]
     let share = config
         .signing_share
         .as_ref()
@@ -120,7 +153,10 @@ pub async fn run_consensus_stack(
     let marshal = network.register(MARSHAL_CHANNEL_IDENT, backfill_quota);
     let dkg = network.register(DKG_CHANNEL_IDENT, DKG_LIMIT);
     let consensus_engine = crate::consensus::engine::Builder {
+        #[cfg(not(feature = "pq-consensus"))]
         network_identity,
+        #[cfg(feature = "pq-consensus")]
+        validator_set,
         execution_node: Some(execution_node),
         executed_state,
         gossip: gossip_transport.map(|transport| gossip::Config {
@@ -133,6 +169,7 @@ pub async fn run_consensus_stack(
         // TODO: Set this through config?
         partition_prefix: PARTITION_PREFIX.into(),
         signer: signing_key.into_inner(),
+        #[cfg(not(feature = "pq-consensus"))]
         share,
 
         mailbox_size: config.mailbox_size,
@@ -179,6 +216,7 @@ pub async fn run_consensus_stack(
 
 /// Run the follower stack. This uses RPC to sync consensus state and drive
 /// the execution layer from the upstream node.
+#[cfg(not(feature = "pq-consensus"))]
 pub async fn run_follow_stack(
     context: commonware_runtime::tokio::Context,
     config: Args,
@@ -240,4 +278,27 @@ pub async fn run_follow_stack(
     ret.map_err(eyre::Report::from)
         .and_then(|ret| ret.and_then(|()| Err(eyre!("exited unexpectedly"))))
         .wrap_err("follow engine task failed")
+}
+
+/// Follow mode is not available with SLH-DSA consensus: it verifies
+/// certificates against the BLS network identity, which a static SLH-DSA
+/// validator set does not have.
+#[cfg(feature = "pq-consensus")]
+#[expect(
+    clippy::unused_async,
+    reason = "keeps the signature of the BLS build for the binary"
+)]
+pub async fn run_follow_stack(
+    _context: commonware_runtime::tokio::Context,
+    _config: Args,
+    _upstream_url: follow::upstream::UpstreamUrl,
+    _upstream_request_timeout: std::time::Duration,
+    _execution_node: Arc<TempoFullNode>,
+    _feed_state: feed::FeedStateHandle,
+    _gossip_transport: Option<tempo_node::gossip::TransportHandle>,
+) -> eyre::Result<()> {
+    Err(eyre!(
+        "follow mode is not supported by nodes built with SLH-DSA consensus \
+        (feature `pq-consensus`)"
+    ))
 }

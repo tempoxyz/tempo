@@ -3,11 +3,10 @@ use std::num::NonZeroU32;
 
 use commonware_consensus::{
     marshal::{self, standard::Standard},
-    simplex::{self, scheme::bls12381_threshold::vrf::Scheme},
+    simplex,
 };
 use commonware_cryptography::{
     ChaCha20Poly1305,
-    bls12381::primitives::variant::MinSig,
     ed25519::{PrivateKey, PublicKey},
 };
 use commonware_p2p::{authenticated::lookup, utils::mux};
@@ -19,10 +18,11 @@ use commonware_stream::{
 };
 use eyre::OptionExt as _;
 
+#[cfg(not(feature = "pq-consensus"))]
+use crate::dkg;
 use crate::{
     Args,
     consensus::{Digest, block::Block},
-    dkg,
 };
 
 /// Returns the p2p payload limit admitting every message consensus sends for committees of at
@@ -38,13 +38,14 @@ use crate::{
 /// starting the p2p network panic instead.
 pub(crate) fn max_message_size(max_participants: NonZeroU32) -> u32 {
     commonware_p2p::max_message_size([
-        mux::prefixed(
-            simplex::max_payload_size::<Scheme<PublicKey, MinSig>, Digest>(max_participants.get()),
-        ),
-        marshal::max_payload_size::<Standard<Block>, Scheme<PublicKey, MinSig>>(
+        mux::prefixed(simplex::max_payload_size::<crate::alias::Scheme, Digest>(
+            max_participants.get(),
+        )),
+        marshal::max_payload_size::<Standard<Block>, crate::alias::Scheme>(
             max_participants.get(),
             &(),
         ),
+        #[cfg(not(feature = "pq-consensus"))]
         mux::prefixed(dkg::max_message_size(max_participants)),
     ])
 }

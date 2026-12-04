@@ -22,6 +22,7 @@ members = [
   "crates/consensus-config",
   "crates/validator-config",
   "crates/dkg-onchain-artifacts",
+  "crates/pq-consensus",
   "crates/eyre",
   "crates/ext",
   "crates/evm",
@@ -104,6 +105,11 @@ split-debuginfo = "unpacked"
 # the other (e.g. `glob` via bindgen) changes hash and rebuilds librocksdb-sys (~3.5 min).
 [profile.dev.build-override]
 debug = "line-tables-only"
+
+# SLH-DSA signs and verifies about ten times slower unoptimized, which makes
+# consensus tests that sign every vote with it crawl.
+[profile.dev.package.slhdsa]
+opt-level = 3
 
 # Meant for testing - all optimizations, but with debug assertions and overflow checks.
 [profile.hivetests]
@@ -228,6 +234,7 @@ tempo-nitro-attestation = { path = "crates/nitro-attestation", default-features 
 tempo-chainspec = { path = "crates/chainspec", default-features = false }
 tempo-consensus = { path = "crates/consensus", default-features = false }
 tempo-corpus = { path = "crates/corpus" }
+tempo-pq-consensus = { path = "crates/pq-consensus" }
 tempo-consensus-config = { path = "crates/consensus-config", default-features = false }
 tempo-dkg-onchain-artifacts = { path = "crates/dkg-onchain-artifacts", default-features = false }
 tempo-faucet = { path = "crates/faucet", default-features = false }
@@ -416,6 +423,8 @@ serde = { version = "1.0.228", features = ["derive"], default-features = false }
 serde_json = { version = "1.0.149", features = ["alloc", "raw_value"], default-features = false }
 schnellru = "0.2"
 sha2 = { version = "0.10", default-features = false }
+# SLH-DSA (FIPS 205); default features only, the build its Lean proofs cover.
+slhdsa = { git = "https://github.com/danrobinson/rust-pq", rev = "462724e2b5f8ffe63a2ce76c9b1ab07099c1807b" }
 tar = "0.4.46"
 tempfile = "3.24.0"
 thiserror = "2.0.18"

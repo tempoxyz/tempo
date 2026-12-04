@@ -113,6 +113,26 @@ impl GenerateLocalnet {
             ));
         }
 
+        // The static validator set of nodes built with SLH-DSA consensus
+        // (feature `pq-consensus`), which ignore the signing shares.
+        let pq_validators = consensus_config
+            .validators
+            .iter()
+            .map(|validator| {
+                tempo_pq_consensus::devnet::validator_line(
+                    &validator.signing_key.clone().into_inner(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let pq_validators_dst = output.join("pq-validators.txt");
+        std::fs::write(&pq_validators_dst, pq_validators + "\n").wrap_err_with(|| {
+            format!(
+                "failed writing PQ validator file to `{}`",
+                pq_validators_dst.display()
+            )
+        })?;
+
         let genesis_ser = serde_json::to_string_pretty(&genesis)
             .wrap_err("failed serializing genesis as json")?;
         let genesis_dst = output.join("genesis.json");
@@ -190,7 +210,12 @@ impl GenerateLocalnet {
                 execution_p2p_secret_key = enode_key_dst.display(),
                 authrpc_port = config.execution_p2p_port + 2,
             );
-            println!("{cmd}\n\n");
+            println!("{cmd}\n");
+            println!(
+                "with a node built with `--features pq-consensus`, drop --consensus.signing-share \
+                and add:\n--consensus.pq-validators {}\n\n",
+                pq_validators_dst.display()
+            );
         }
         Ok(())
     }

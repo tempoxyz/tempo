@@ -40,9 +40,11 @@ use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
 
 use alloy_consensus::BlockHeader as _;
 use commonware_consensus::{
-    simplex::{self, config::Floor, elector, scheme::bls12381_threshold::vrf::Scheme},
-    types::{Epoch, EpochDelta, Epocher as _, Height},
+    simplex::{self, config::Floor, elector},
+    types::{Epoch, Epocher as _, Height},
 };
+#[cfg(feature = "pq-consensus")]
+use commonware_cryptography::certificate::{Provider as _, Scheme as _};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_macros::select;
 use commonware_p2p::{
@@ -59,6 +61,7 @@ use eyre::{OptionExt as _, WrapErr as _, ensure, eyre};
 use futures::{StreamExt as _, channel::mpsc};
 use rand_core::{CryptoRng, Rng};
 use reth_ethereum::chainspec::EthChainSpec;
+#[cfg(not(feature = "pq-consensus"))]
 use tempo_chainspec::TempoHardforks as _;
 use tempo_primitives::TempoHeader;
 use tracing::{Level, Span, debug, error, error_span, info, instrument, warn, warn_span};
@@ -272,29 +275,37 @@ where
             .ok_or_eyre(format!("missing finalized header at height `{height}`"))
     }
 
-    #[instrument(
-        parent = &cause,
-        skip_all,
-        fields(
-            %epoch,
-            network_identity = %public.public(),
-            ?participants,
-        ),
-        err(level = Level::WARN)
+    #[cfg_attr(
+        not(feature = "pq-consensus"),
+        instrument(
+            parent = &cause,
+            skip_all,
+            fields(
+                epoch = %transition.epoch,
+                network_identity = %transition.public.public(),
+                participants = ?transition.participants,
+            ),
+            err(level = Level::WARN)
+        )
+    )]
+    #[cfg_attr(
+        feature = "pq-consensus",
+        instrument(
+            parent = &cause,
+            skip_all,
+            fields(epoch = %transition.epoch),
+            err(level = Level::WARN)
+        )
     )]
     async fn enter(
         &mut self,
         cause: Span,
-        EpochTransition {
-            epoch,
-            public,
-            share,
-            participants,
-        }: EpochTransition,
+        transition: EpochTransition,
         vote_mux: &mut MuxHandle<impl Sender<PublicKey = PublicKey>>,
         certificates_mux: &mut MuxHandle<impl Sender<PublicKey = PublicKey>>,
         resolver_mux: &mut MuxHandle<impl Sender<PublicKey = PublicKey>>,
     ) -> eyre::Result<()> {
+        let epoch = transition.epoch;
         if let Some(latest) = self.active_epochs.last_key_value().map(|(k, _)| *k) {
             #[cfg(feature = "fuzz")]
             antithesis_sdk::assert_always_greater_than!(
@@ -309,20 +320,46 @@ where
             );
         }
 
-        let n_participants = participants.len();
+        #[cfg(not(feature = "pq-consensus"))]
+        let (scheme, is_signer, n_participants) = {
+            let EpochTransition {
+                epoch,
+                public,
+                share,
+                participants,
+            } = transition;
+            let n_participants = participants.len();
 
-        // Register the new signing scheme with the scheme provider.
-        let is_signer = matches!(share, Some(..));
-        let scheme = if let Some(share) = share {
-            info!("we have a share for this epoch, participating as a signer",);
-            Scheme::signer(crate::config::NAMESPACE, participants, public, share)
-                .expect("our private share must match our slice of the public key")
-        } else {
-            info!("we don't have a share for this epoch, participating as a verifier",);
-            Scheme::verifier(crate::config::NAMESPACE, participants, public)
+            // Register the new signing scheme with the scheme provider.
+            let is_signer = matches!(share, Some(..));
+            let scheme = if let Some(share) = share {
+                info!("we have a share for this epoch, participating as a signer",);
+                crate::alias::Scheme::signer(crate::config::NAMESPACE, participants, public, share)
+                    .expect("our private share must match our slice of the public key")
+            } else {
+                info!("we don't have a share for this epoch, participating as a verifier",);
+                crate::alias::Scheme::verifier(crate::config::NAMESPACE, participants, public)
+            };
+
+            self.config.scheme_provider.register(epoch, scheme.clone());
+            (scheme, is_signer, n_participants)
         };
 
-        self.config.scheme_provider.register(epoch, scheme.clone());
+        // The static validator set's scheme is already registered for every epoch.
+        #[cfg(feature = "pq-consensus")]
+        let (scheme, is_signer, n_participants) = {
+            let scheme = crate::alias::Scheme::clone(
+                &self
+                    .config
+                    .scheme_provider
+                    .scheme(epoch)
+                    .expect("the static scheme provider covers every epoch"),
+            );
+            let is_signer = scheme.me().is_some();
+            info!(is_signer, "entering epoch with the static validator set");
+            let n_participants = scheme.participants().len();
+            (scheme, is_signer, n_participants)
+        };
 
         let (floor, boundary_timestamp) = match epoch.previous().map(|prev| {
             self.config
@@ -359,6 +396,7 @@ where
 
         // Each epoch constructs one elector. Use its preceding finalized boundary so nodes
         // choose the same version even when entering or restarting at different times.
+        #[cfg(not(feature = "pq-consensus"))]
         #[expect(deprecated, reason = "retain the pre-T12 leader schedule")]
         let elector = if self
             .config
@@ -372,11 +410,18 @@ where
             elector::RandomVersion::V0
         };
 
+        #[cfg(not(feature = "pq-consensus"))]
         #[expect(deprecated, reason = "retain the pre-T12 leader schedule")]
         self.metrics.elector_version.metric().set(match elector {
             elector::RandomVersion::V0 => 0,
             elector::RandomVersion::V1 => 1,
         });
+
+        // Without a threshold VRF there is no per-round seed to elect a random leader.
+        #[cfg(feature = "pq-consensus")]
+        let elector = elector::RoundRobin::<commonware_cryptography::Sha256>::default();
+        #[cfg(not(feature = "pq-consensus"))]
+        let elector = elector::Random::<commonware_cryptography::Sha256>::new(elector);
 
         let engine_ctx = self.context.child("simplex").with_attribute("epoch", epoch);
         let vote = vote_mux.register(epoch.get()).await.unwrap();
@@ -397,7 +442,7 @@ where
                 epoch,
                 floor,
                 scheme,
-                elector: elector::Random::<commonware_cryptography::Sha256>::new(elector),
+                elector,
                 strategy: Sequential,
 
                 reporter: application.clone(),
@@ -480,7 +525,8 @@ where
         // to verify the certificate, ii) consider their message invalid, and
         // finally iii) block them because this is treated as Byzantine
         // behavior.
-        if let Some(to_delete) = epoch.checked_sub(EpochDelta::new(2))
+        #[cfg(not(feature = "pq-consensus"))]
+        if let Some(to_delete) = epoch.checked_sub(commonware_consensus::types::EpochDelta::new(2))
             && !self.config.scheme_provider.delete(&to_delete)
         {
             debug!(
