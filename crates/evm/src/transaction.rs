@@ -289,6 +289,18 @@ impl From<Recovered<TempoTxEnvelope>> for TempoEvmTx {
 }
 
 /// Cached EVM2 transaction plus the identity of the signed transaction it came from.
+/// Shared one-shot slot carrying a speculatively computed [`crate::StorageActionReplay`].
+#[derive(Clone, Debug, Default)]
+struct ParallelReplaySlot(Arc<std::sync::Mutex<Option<crate::StorageActionReplay>>>);
+
+impl PartialEq for ParallelReplaySlot {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ParallelReplaySlot {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TempoTxEnv {
     evm_tx: TempoEvmTx,
@@ -296,6 +308,7 @@ pub struct TempoTxEnv {
     tx_hash: B256,
     unique_tx_identifier: B256,
     fee_payer_override: Option<Address>,
+    parallel_replay: Option<ParallelReplaySlot>,
 }
 
 impl TempoTxEnv {
@@ -341,6 +354,7 @@ impl TempoTxEnv {
                     tx_hash: *envelope.tx_hash(),
                     unique_tx_identifier: envelope.unique_tx_identifier(signer),
                     fee_payer_override: None,
+                    parallel_replay: None,
                 });
             }
         };
@@ -440,6 +454,20 @@ impl TempoTxEnv {
         if let TempoEvmTx::AA(transaction) = &mut self.evm_tx {
             transaction.set_expiring_nonce_idx(index);
         }
+    }
+
+    /// Attaches a speculatively executed [`crate::StorageActionReplay`] for validator commit.
+    pub fn set_parallel_replay(&mut self, replay: crate::StorageActionReplay) {
+        self.parallel_replay = Some(ParallelReplaySlot(Arc::new(std::sync::Mutex::new(Some(
+            replay,
+        )))));
+    }
+
+    /// Takes the attached speculative [`crate::StorageActionReplay`], if any.
+    pub fn take_parallel_replay(&mut self) -> Option<crate::StorageActionReplay> {
+        self.parallel_replay
+            .take()
+            .and_then(|slot| slot.0.lock().ok().and_then(|mut guard| guard.take()))
     }
 }
 
@@ -551,6 +579,7 @@ impl From<Recovered<TempoTxEnvelope>> for TempoTxEnv {
             tx_hash,
             unique_tx_identifier,
             fee_payer_override: None,
+            parallel_replay: None,
         }
     }
 }
