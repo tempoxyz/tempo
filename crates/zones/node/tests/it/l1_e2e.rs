@@ -22,7 +22,10 @@ use alloy_consensus::Transaction;
 use eyre::WrapErr as _;
 use futures::future::try_join_all;
 use k256::{AffinePoint, ProjectivePoint, Scalar};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use tempo_alloy::test_utils::CallBuilderExt;
 use tempo_contracts::{
     precompiles::{ITIP20, ITIP403Registry, ITIP403Registry::PolicyType},
@@ -692,6 +695,22 @@ async fn test_many_concurrent_withdrawals_are_batched() -> eyre::Result<()> {
         withdrawals_per_transaction.len(),
         expected_transaction_count,
         "every finalized slot should be split into gas-bounded transactions"
+    );
+    // The first slot lands on an empty portal queue, so its batch submission also processes the
+    // slot's budget-bounded prefix. Any rest of that slot spills to the standalone processor.
+    let settlement_txs = portal
+        .BatchSubmitted_1_filter()
+        .from_block(withdrawal_start_block)
+        .query()
+        .await?
+        .into_iter()
+        .filter_map(|(_, log)| log.transaction_hash)
+        .collect::<HashSet<_>>();
+    assert!(
+        withdrawals_per_transaction
+            .keys()
+            .any(|tx_hash| settlement_txs.contains(tx_hash)),
+        "a withdrawal should be processed in the transaction that settled its batch"
     );
     let head_call = portal.withdrawalQueueHead();
     let tail_call = portal.withdrawalQueueTail();
@@ -1784,13 +1803,38 @@ async fn test_multiasset_deposit_withdrawal() -> eyre::Result<()> {
 async fn test_deposit_and_withdrawal() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let (_, [zone], [depositor, recipient]) = &Network::default().fund(2_000_000).start().await?;
+    let (l1, [zone], [depositor, recipient]) = &Network::default().fund(2_000_000).start().await?;
 
     zone.deposit_to(depositor, recipient.address(), 1_000_000)
         .await?;
 
     let _sequencer = zone.spawn_sequencer().await;
-    zone.withdraw(recipient, PATH_USD_ADDRESS, 500_000).await?;
+    let withdrawal_amount: u128 = 500_000;
+    zone.withdraw(recipient, PATH_USD_ADDRESS, withdrawal_amount)
+        .await?;
+
+    // An eligible slot is processed by the same L1 transaction that submits its batch.
+    let portal = ZonePortal::new(zone.portal_address(), l1.provider());
+    let processed_tx = portal
+        .WithdrawalProcessed_filter()
+        .from_block(0)
+        .query()
+        .await?
+        .into_iter()
+        .find(|(event, _)| event.to == recipient.address() && event.amount == withdrawal_amount)
+        .and_then(|(_, log)| log.transaction_hash)
+        .ok_or_else(|| eyre::eyre!("missing WithdrawalProcessed transaction"))?;
+    let batch_in_same_transaction = portal
+        .BatchSubmitted_1_filter()
+        .from_block(0)
+        .query()
+        .await?
+        .iter()
+        .any(|(_, log)| log.transaction_hash == Some(processed_tx));
+    assert!(
+        batch_in_same_transaction,
+        "withdrawal was not processed in the transaction that submitted its batch"
+    );
 
     Ok(())
 }
