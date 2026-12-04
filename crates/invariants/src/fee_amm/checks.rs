@@ -147,7 +147,7 @@ pub const CHECKS: &[Check<Flows>] = &[
     check! {
         id: DISTRIBUTE,
         doc: "Distributing a validator's collected fees in a token pays them in full and zeroes them, and nothing else lowers them.",
-        covers: ["TEMPO-FEE3"],
+        covers: ["TEMPO-FEE3", "TEMPO-FEE4", "TEMPO-AMM29"],
         over: |flows: &Flows| flows.fees.iter().filter(|_| flows.logged),
         judge: |f, fee| {
             // The transaction's fee swap credits the beneficiary after any distribution.
@@ -176,7 +176,10 @@ pub const CHECKS: &[Check<Flows>] = &[
     check! {
         id: SETTLE,
         doc: "A transaction's fee swaps run only through its route, direct or through one intermediate, and add exactly what they pay out (or the fee itself in the validator's token) to the beneficiary's collected fees, which nothing else raises.",
-        covers: ["TEMPO-AMM31"],
+        covers: [
+            "TEMPO-AMM31", "TEMPO-AMM35", "TEMPO-AMM36", "TEMPO-AMM37", "TEMPO-FEE7", "TEMPO-FEE9",
+            "TEMPO-FEE11",
+        ],
         judge: |f: &Flows| {
             let s = f.settled.as_ref()?;
             let Some(route) = &s.route else {
@@ -246,8 +249,11 @@ pub const CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: CALL,
-        doc: "Each committed `mint`, `burn`, `rebalanceSwap`, `setUserToken`, `setValidatorToken` and `distributeFees` emits exactly its one event, naming its caller and arguments, with the amounts it returned; a rebalance pays `amountOut` to `to`, and a distribution emits `FeesDistributed` for every fee collected, or nothing when none were.",
-        covers: ["TEMPO-AMM5", "TEMPO-AMM7", "TEMPO-AMM10", "TEMPO-AMM11", "TEMPO-FEE1", "TEMPO-FEE2"],
+        doc: "Each committed `mint`, `burn`, `rebalanceSwap`, `setUserToken`, `setValidatorToken` and `distributeFees` emits exactly its one event, naming its caller and arguments, with the amounts it returned; a burn pays its amounts to `to`, a rebalance takes `amountIn` from its caller and pays `amountOut` to `to`, and a distribution emits `FeesDistributed` for every fee collected, or nothing when none were.",
+        covers: [
+            "TEMPO-AMM5", "TEMPO-AMM7", "TEMPO-AMM8", "TEMPO-AMM10", "TEMPO-AMM11", "TEMPO-AMM12",
+            "TEMPO-FEE1", "TEMPO-FEE2",
+        ],
         over: |flows: &Flows| flows.calls.iter().flatten().filter(|_| flows.logged),
         judge: |_, call| calls::judge(call),
     },

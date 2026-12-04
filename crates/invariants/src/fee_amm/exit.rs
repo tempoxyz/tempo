@@ -200,6 +200,7 @@ pub const CHECKS: &[Check<Exit>] = &[
     check! {
         id: BURN_PRO_RATA,
         doc: "A burn pays `liquidity * reserve / totalSupply` of each token, rounded down.",
+        covers: ["TEMPO-AMM17"],
         over: |e: &Exit| turns(e),
         judge: |_, turn| {
             let paid = turn.burn.outcome.as_ref()?.returns::<ITIPFeeAMM::burnCall>()?;
@@ -221,6 +222,7 @@ pub const CHECKS: &[Check<Exit>] = &[
     check! {
         id: EXIT,
         doc: "An LP holder burning its whole position never halts or panics.",
+        covers: ["TEMPO-AMM24", "TEMPO-AMM34"],
         over: |e: &Exit| turns(e),
         judge: |_, turn| match turn.burn.outcome.as_ref()? {
             Outcome::Halt => Some(Verdict::Broken("halted".to_string())),
