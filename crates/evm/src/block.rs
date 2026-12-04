@@ -563,6 +563,11 @@ impl<'a> TempoBlockExecutor<'a> {
             return Ok(());
         }
 
+        // RPC simulations and dev-mode blocks have no consensus context and carry empty extra_data.
+        if self.evm().block().ext.proposer_public_key.is_none() && self.extra_data.is_empty() {
+            return Ok(());
+        }
+
         let outcome = tempo_dkg_onchain_artifacts::OnchainDkgOutcome::read(
             &mut commonware_codec::Copying(self.extra_data.as_ref()),
         )
@@ -2645,6 +2650,28 @@ mod tests {
                 .iter()
                 .all(|change| { change.block_access_index == BlockAccessIndex::new(2) })
         );
+    }
+
+    #[test]
+    fn test_current_committee_system_call_skips_no_context_empty_extra_data() {
+        let chainspec = test_chainspec();
+        for fork in [TempoHardfork::T8, TempoHardfork::T15] {
+            let mut db = InMemoryDB::default();
+            let mut executor = TestExecutorBuilder::default()
+                .with_block_number(4)
+                .with_epoch_length(5)
+                .with_spec(fork)
+                .build(&mut db, &chainspec);
+            executor
+                .deploy_precompile_at_boundary(CURRENT_COMMITTEE_ADDRESS, &[])
+                .unwrap();
+
+            executor.apply_current_committee_system_call().unwrap();
+
+            let committee = read_current_committee(&mut executor);
+            assert_eq!(committee.epoch, 0);
+            assert!(committee.publicKeys.is_empty());
+        }
     }
 
     #[test]
