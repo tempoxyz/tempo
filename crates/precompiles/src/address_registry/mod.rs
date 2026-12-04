@@ -62,7 +62,7 @@ pub struct AddressRegistry {
 
 /// Storage record for a registered master. Packed into a single 32-byte slot.
 #[derive(Debug, Clone, Default, Storable)]
-pub struct RegistryData {
+struct RegistryData {
     /// The EOA or contract that owns this `masterId`.
     master_address: Address,
     /// Reserved bytes for future use.

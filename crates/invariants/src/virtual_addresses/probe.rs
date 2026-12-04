@@ -2,11 +2,11 @@
 //! decode round-trip, registered and unregistered resolution, non-virtual passthrough,
 //! policy-on-master transfer rejection, TIP-403 virtual rejection, and reward-recipient rejection.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use alloy_primitives::{Address, FixedBytes, U256};
 use alloy_sol_types::SolCall;
-use invariants_core::{Outcome, Probe, Simulate, check, ensure};
+use invariants_core::{Handle, Outcome, Probe, Simulate, check, ensure};
 use tempo_contracts::{
     precompiles::{
         ADDRESS_REGISTRY_ADDRESS,
@@ -22,11 +22,19 @@ use tempo_primitives::{MasterId, TempoAddressExt, UserTag};
 
 use crate::{Batch, Check, Checked, ObserveError, TempoHardfork, Verdict};
 
+/// Decode round-trip and non-virtual passthrough check ID.
 pub const DECODE: &str = "TEMPO-VA-DECODE";
+/// Registry resolution consistency check ID.
 pub const RESOLVE: &str = "TEMPO-VA-RESOLVE";
+/// Committed forward master authorization check ID.
+pub const POLICY_ON_MASTER: &str = "TEMPO-VA-POLICY-ON-MASTER";
+/// TIP-403 virtual-address rejection probe check ID.
 pub const POLICY_PROBE: &str = "TEMPO-VA-POLICY-PROBE";
+/// Policy-blocked master virtual-transfer rejection probe check ID.
 pub const BLOCKED_MASTER: &str = "TEMPO-VA-BLOCKED-MASTER";
+/// Pre-T7 virtual reward-recipient rejection probe check ID.
 pub const REWARD_REJECT_PROBE: &str = "TEMPO-VA-REWARD-REJECT-PROBE";
+/// T7+ virtual reward-recipient no-op probe check ID.
 pub const REWARD_NOOP_PROBE: &str = "TEMPO-VA-REWARD-NOOP-PROBE";
 
 /// Actor used for throwaway probes that need no pre-existing state.
@@ -39,242 +47,187 @@ const UNREGISTERED_MASTER_ID: MasterId = FixedBytes::new([0xde, 0xad, 0xbe, 0xef
 /// Results of probing TIP-1022 views and throwaway calls after a step.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Probes {
-    /// Virtual-address decode and resolution observations.
-    pub virtuals: Vec<VirtualCheck>,
-    /// Non-virtual passthrough observations.
-    pub non_virtuals: Vec<NonVirtualCheck>,
-    /// Throwaway `createPolicyWithAccounts` probes passing a virtual address.
-    pub policy_probes: Vec<PolicyRejectProbe>,
-    /// Throwaway transfers to virtual aliases of policy-blocked masters.
-    pub blocked_transfers: Vec<BlockedTransfer>,
-    /// Throwaway `setRewardRecipient(virtual)` probes on unpaused tokens.
-    pub reward_probes: Vec<RewardProbe>,
+    pub(super) virtuals: Vec<VirtualCheck>,
+    pub(super) non_virtuals: Vec<NonVirtualCheck>,
+    pub(super) forward_auth: Vec<ForwardAuthCheck>,
+    pub(super) policy_probes: Vec<PolicyRejectProbe>,
+    pub(super) blocked_transfers: Vec<BlockedTransfer>,
+    pub(super) reward_probes: Vec<RewardProbe>,
 }
 
 /// Inputs to [`Probes::probe`].
 #[derive(Debug, Clone, Copy)]
 pub struct At<'a> {
-    /// Registered `(master_id, master)` pairs seen in the step.
-    pub masters: &'a [(MasterId, Address)],
-    /// `(virtual_addr, stored_master)` pairs to verify against registry views.
-    pub virtuals: &'a [(Address, Option<Address>)],
-    /// Non-virtual addresses to check for passthrough.
-    pub non_virtuals: &'a [Address],
-    /// TIP-20 tokens relevant to the step.
-    pub tokens: &'a [Address],
-    /// Candidate accounts for finding an authorized sender in blocked-master probes.
-    pub holders: &'a [Address],
-    /// Whether to run TIP-403 virtual-member rejection probes.
-    pub probe_policy: bool,
+    pub(super) masters: &'a [(MasterId, Address)],
+    pub(super) virtuals: &'a [(Address, Option<Address>)],
+    pub(super) non_virtuals: &'a [Address],
+    pub(super) tokens: &'a [Address],
+    pub(super) holders: &'a [Address],
+    pub(super) forward_auth: &'a [ForwardAuthInput],
 }
 
-/// View observations for one virtual address.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VirtualCheck {
-    /// The virtual address probed.
-    pub addr: Address,
-    /// Expected decoded master ID.
-    pub master_id: MasterId,
-    /// Expected decoded user tag.
-    pub user_tag: UserTag,
-    /// Master stored in registry storage when known (`Address::ZERO` = unregistered).
-    pub stored_master: Option<Address>,
-    /// Result of `isVirtualAddress(addr)`.
-    pub is_virtual: Option<Outcome>,
-    /// Result of `decodeVirtualAddress(addr)`.
-    pub decoded: Option<Outcome>,
-    /// Result of `getMaster(master_id)`.
-    pub get_master: Option<Outcome>,
-    /// Result of `resolveVirtualAddress(addr)`.
-    pub resolve_virtual: Option<Outcome>,
-    /// Result of `resolveRecipient(addr)`.
-    pub resolve_recipient: Option<Outcome>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ForwardAuthInput {
+    pub(super) token: Address,
+    pub(super) master: Address,
+    pub(super) is_mint: bool,
 }
 
-/// View observations for one non-virtual address.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NonVirtualCheck {
-    /// The non-virtual address probed.
-    pub addr: Address,
-    /// Result of `isVirtualAddress(addr)`.
-    pub is_virtual: Option<Outcome>,
-    /// Result of `decodeVirtualAddress(addr)`.
-    pub decoded: Option<Outcome>,
-    /// Result of `resolveRecipient(addr)`.
-    pub resolve_recipient: Option<Outcome>,
-    /// Result of `resolveVirtualAddress(addr)`.
-    pub resolve_virtual: Option<Outcome>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ForwardAuthCheck {
+    pub(super) token: Address,
+    pub(super) master: Address,
+    pub(super) authorized: Option<bool>,
 }
 
-/// Throwaway `createPolicyWithAccounts` probe with a virtual address.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PolicyRejectProbe {
-    /// Policy type attempted.
-    pub policy_type: PolicyType,
-    /// Policy counter before the simulated call.
-    pub counter_before: Option<u64>,
-    /// Simulated call outcome.
-    pub outcome: Option<Outcome>,
-    /// Policy counter after the simulated call.
-    pub counter_after: Option<u64>,
+pub(super) struct VirtualCheck {
+    addr: Address,
+    master_id: MasterId,
+    user_tag: UserTag,
+    stored_master: Option<Address>,
+    is_virtual: Option<Outcome>,
+    decoded: Option<Outcome>,
+    get_master: Option<Outcome>,
+    resolve_virtual: Option<Outcome>,
+    resolve_recipient: Option<Outcome>,
 }
 
-/// Throwaway transfer to a virtual address whose master is forbidden as recipient.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockedTransfer {
-    /// TIP-20 token probed.
-    pub token: Address,
-    /// Resolved master forbidden by the token's policy.
-    pub master: Address,
-    /// Virtual alias targeted.
-    pub virtual_addr: Address,
-    /// Authorized sender used for the simulated transfer.
-    pub sender: Address,
-    /// Simulated `transfer` outcome.
-    pub outcome: Option<Outcome>,
+pub(super) struct NonVirtualCheck {
+    addr: Address,
+    is_virtual: Option<Outcome>,
+    decoded: Option<Outcome>,
+    resolve_recipient: Option<Outcome>,
+    resolve_virtual: Option<Outcome>,
 }
 
-/// Throwaway `setRewardRecipient(virtual)` probe on an unpaused TIP-20 token.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RewardProbe {
-    /// TIP-20 token probed.
-    pub token: Address,
-    /// Virtual alias passed to `setRewardRecipient`.
-    pub virtual_addr: Address,
-    /// Caller's reward recipient before the call.
-    pub recipient_before: Option<Address>,
-    /// Token's `optedInSupply` before the call.
-    pub opted_in_before: Option<u128>,
-    /// Simulated `setRewardRecipient` outcome.
-    pub outcome: Option<Outcome>,
-    /// Caller's reward recipient after the call.
-    pub recipient_after: Option<Address>,
-    /// Token's `optedInSupply` after the call.
-    pub opted_in_after: Option<u128>,
+pub(super) struct PolicyRejectProbe {
+    policy_type: PolicyType,
+    counter_before: Option<u64>,
+    outcome: Option<Outcome>,
+    counter_after: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BlockedTransfer {
+    token: Address,
+    master: Address,
+    virtual_addr: Address,
+    sender: Address,
+    outcome: Option<Outcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RewardProbe {
+    token: Address,
+    virtual_addr: Address,
+    recipient_before: Option<Address>,
+    opted_in_before: Option<u128>,
+    outcome: Option<Outcome>,
+    recipient_after: Option<Address>,
+    opted_in_after: Option<u128>,
+}
+
+type RegistryHandles = (
+    Handle<IAddressRegistry::isVirtualAddressCall>,
+    Handle<IAddressRegistry::decodeVirtualAddressCall>,
+    Handle<IAddressRegistry::resolveVirtualAddressCall>,
+    Handle<IAddressRegistry::resolveRecipientCall>,
+);
+
+fn push_registry_views(batch: &mut Batch, addr: Address) -> RegistryHandles {
+    (
+        batch.push(
+            None,
+            ADDRESS_REGISTRY_ADDRESS,
+            &IAddressRegistry::isVirtualAddressCall { addr },
+        ),
+        batch.push(
+            None,
+            ADDRESS_REGISTRY_ADDRESS,
+            &IAddressRegistry::decodeVirtualAddressCall { addr },
+        ),
+        batch.push(
+            None,
+            ADDRESS_REGISTRY_ADDRESS,
+            &IAddressRegistry::resolveVirtualAddressCall { virtualAddr: addr },
+        ),
+        batch.push(
+            None,
+            ADDRESS_REGISTRY_ADDRESS,
+            &IAddressRegistry::resolveRecipientCall { to: addr },
+        ),
+    )
 }
 
 impl Probe for Probes {
     type At<'a> = At<'a>;
 
     fn probe<V: Simulate>(views: &mut V, at: At<'_>) -> Result<Self, ObserveError<V::Error>> {
-        let sample_virtual = at
-            .virtuals
-            .first()
-            .map(|(v, _)| *v)
-            .unwrap_or_else(|| Address::new_virtual(UNREGISTERED_MASTER_ID, PROBE_TAG));
-
-        // Bail cleanly as NotAnswered when the address registry is inactive (pre-T3 or zones).
-        let mut guard = Batch::default();
-        let active = guard.push(
-            None,
-            ADDRESS_REGISTRY_ADDRESS,
-            &IAddressRegistry::isVirtualAddressCall {
-                addr: sample_virtual,
-            },
-        );
-        if guard.run(views)?.outcome(&active).is_none() {
-            return Err(ObserveError::NotAnswered {
-                call: IAddressRegistry::isVirtualAddressCall::SIGNATURE,
-                to: ADDRESS_REGISTRY_ADDRESS,
-            });
-        }
-
-        // Include one synthetic virtual address to exercise unregistered resolution when free.
-        let mut virtual_inputs: Vec<(Address, Option<Address>)> = at.virtuals.to_vec();
         let synthetic = Address::new_virtual(UNREGISTERED_MASTER_ID, PROBE_TAG);
-        if !virtual_inputs.iter().any(|(v, _)| *v == synthetic) {
-            virtual_inputs.push((synthetic, None));
-        }
-        let non_virtual_inputs: Vec<Address> = if at.non_virtuals.is_empty() {
-            vec![PROBE_ACTOR]
+        let add_synthetic = !at.virtuals.iter().any(|(v, _)| *v == synthetic);
+        let sample_virtual = at.virtuals.first().map_or(synthetic, |(v, _)| *v);
+        let non_virtual_inputs: &[Address] = if at.non_virtuals.is_empty() {
+            &[PROBE_ACTOR]
         } else {
-            at.non_virtuals.iter().copied().take(8).collect()
+            &at.non_virtuals[..at.non_virtuals.len().min(8)]
         };
 
+        // Batch 1: registry views for virtual/non-virtual addresses plus per-token policy and pause state.
         let mut batch = Batch::default();
-        let virtual_handles: Vec<_> = virtual_inputs
+        let virtual_handles: Vec<_> = at
+            .virtuals
             .iter()
-            .filter_map(|&(addr, stored)| {
+            .copied()
+            .chain(add_synthetic.then_some((synthetic, None)))
+            .filter_map(|(addr, stored)| {
                 let (master_id, user_tag) = addr.decode_virtual()?;
-                let is_virtual = batch.push(
-                    None,
-                    ADDRESS_REGISTRY_ADDRESS,
-                    &IAddressRegistry::isVirtualAddressCall { addr },
-                );
-                let decoded = batch.push(
-                    None,
-                    ADDRESS_REGISTRY_ADDRESS,
-                    &IAddressRegistry::decodeVirtualAddressCall { addr },
-                );
-                let get_master = batch.push(
+                let reg = push_registry_views(&mut batch, addr);
+                let gm = batch.push(
                     None,
                     ADDRESS_REGISTRY_ADDRESS,
                     &IAddressRegistry::getMasterCall {
                         masterId: master_id,
                     },
                 );
-                let resolve_virtual = batch.push(
-                    None,
-                    ADDRESS_REGISTRY_ADDRESS,
-                    &IAddressRegistry::resolveVirtualAddressCall { virtualAddr: addr },
-                );
-                let resolve_recipient = batch.push(
-                    None,
-                    ADDRESS_REGISTRY_ADDRESS,
-                    &IAddressRegistry::resolveRecipientCall { to: addr },
-                );
-                Some((
-                    addr,
-                    master_id,
-                    user_tag,
-                    stored,
-                    is_virtual,
-                    decoded,
-                    get_master,
-                    resolve_virtual,
-                    resolve_recipient,
-                ))
+                Some((addr, master_id, user_tag, stored, reg, gm))
             })
             .collect();
         let non_virtual_handles: Vec<_> = non_virtual_inputs
             .iter()
-            .filter(|addr| !addr.is_virtual())
-            .map(|&addr| {
-                let is_virtual = batch.push(
-                    None,
-                    ADDRESS_REGISTRY_ADDRESS,
-                    &IAddressRegistry::isVirtualAddressCall { addr },
-                );
-                let decoded = batch.push(
-                    None,
-                    ADDRESS_REGISTRY_ADDRESS,
-                    &IAddressRegistry::decodeVirtualAddressCall { addr },
-                );
-                let resolve_recipient = batch.push(
-                    None,
-                    ADDRESS_REGISTRY_ADDRESS,
-                    &IAddressRegistry::resolveRecipientCall { to: addr },
-                );
-                let resolve_virtual = batch.push(
-                    None,
-                    ADDRESS_REGISTRY_ADDRESS,
-                    &IAddressRegistry::resolveVirtualAddressCall { virtualAddr: addr },
-                );
+            .filter(|a| !a.is_virtual())
+            .map(|&addr| (addr, push_registry_views(&mut batch, addr)))
+            .collect();
+        let token_handles: Vec<_> = at
+            .tokens
+            .iter()
+            .map(|&token| {
                 (
-                    addr,
-                    is_virtual,
-                    decoded,
-                    resolve_recipient,
-                    resolve_virtual,
+                    token,
+                    batch.push(None, token, &ITIP20::transferPolicyIdCall {}),
+                    batch.push(None, token, &ITIP20::pausedCall {}),
                 )
             })
             .collect();
+
         let answers = batch.run(views)?;
+        // Bail cleanly as NotAnswered when the address registry is inactive (pre-T3 or zones).
+        if virtual_handles
+            .first()
+            .is_some_and(|h| answers.outcome(&h.4.0).is_none())
+        {
+            return Err(ObserveError::NotAnswered {
+                call: IAddressRegistry::isVirtualAddressCall::SIGNATURE,
+                to: ADDRESS_REGISTRY_ADDRESS,
+            });
+        }
 
         let virtuals = virtual_handles
             .into_iter()
             .map(
-                |(addr, master_id, user_tag, stored_master, iv, dec, gm, rv, rr)| VirtualCheck {
+                |(addr, master_id, user_tag, stored_master, (iv, dec, rv, rr), gm)| VirtualCheck {
                     addr,
                     master_id,
                     user_tag,
@@ -289,7 +242,7 @@ impl Probe for Probes {
             .collect();
         let non_virtuals = non_virtual_handles
             .into_iter()
-            .map(|(addr, iv, dec, rr, rv)| NonVirtualCheck {
+            .map(|(addr, (iv, dec, rv, rr))| NonVirtualCheck {
                 addr,
                 is_virtual: answers.outcome(&iv).cloned(),
                 decoded: answers.outcome(&dec).cloned(),
@@ -297,18 +250,32 @@ impl Probe for Probes {
                 resolve_virtual: answers.outcome(&rv).cloned(),
             })
             .collect();
+        let token_info: BTreeMap<Address, (u64, bool)> = token_handles
+            .into_iter()
+            .filter_map(|(token, policy, paused)| {
+                let policy_id = answers
+                    .outcome(&policy)?
+                    .returns::<ITIP20::transferPolicyIdCall>()?;
+                let is_paused = answers.outcome(&paused)?.returns::<ITIP20::pausedCall>()?;
+                Some((token, (policy_id, is_paused)))
+            })
+            .collect();
 
-        let policy_probes = if at.probe_policy {
-            probe_policy_rejection(views, sample_virtual)?
-        } else {
-            Vec::new()
+        // Batch 2: TIP-403 authorization queries for committed forwards and blocked-master candidates.
+        let (forward_auth, blocked_transfers) = probe_policy_and_blocked(views, at, &token_info)?;
+        let policy_probes = probe_policy_rejection(views, sample_virtual)?;
+        let reward_probes = match token_info
+            .iter()
+            .find_map(|(&token, &(_, paused))| (!paused).then_some(token))
+        {
+            Some(token) => vec![probe_reward_rejection(views, token, sample_virtual)?],
+            None => Vec::new(),
         };
-        let blocked_transfers = probe_blocked_masters(views, at)?;
-        let reward_probes = probe_reward_rejection(views, at.tokens, sample_virtual)?;
 
         Ok(Self {
             virtuals,
             non_virtuals,
+            forward_auth,
             policy_probes,
             blocked_transfers,
             reward_probes,
@@ -316,83 +283,25 @@ impl Probe for Probes {
     }
 }
 
-/// Simulates `createPolicyWithAccounts` with a virtual member for both whitelist and blacklist.
-fn probe_policy_rejection<V: Simulate>(
-    views: &mut V,
-    virtual_addr: Address,
-) -> Result<Vec<PolicyRejectProbe>, ObserveError<V::Error>> {
-    let mut probes = Vec::with_capacity(2);
-    for policy_type in [PolicyType::WHITELIST, PolicyType::BLACKLIST] {
-        let mut batch = Batch::default();
-        let before = batch.push(
-            None,
-            TIP403_REGISTRY_ADDRESS,
-            &ITIP403Registry::policyIdCounterCall {},
-        );
-        let create = batch.push(
-            Some(PROBE_ACTOR),
-            TIP403_REGISTRY_ADDRESS,
-            &ITIP403Registry::createPolicyWithAccountsCall {
-                admin: PROBE_ACTOR,
-                policyType: policy_type,
-                accounts: vec![PROBE_ACTOR, virtual_addr],
-            },
-        );
-        let after = batch.push(
-            None,
-            TIP403_REGISTRY_ADDRESS,
-            &ITIP403Registry::policyIdCounterCall {},
-        );
-        let ran = batch.simulate(views)?;
-        probes.push(PolicyRejectProbe {
-            policy_type,
-            counter_before: ran
-                .outcome(&before)
-                .and_then(|o| o.returns::<ITIP403Registry::policyIdCounterCall>()),
-            outcome: ran.outcome(&create).cloned(),
-            counter_after: ran
-                .outcome(&after)
-                .and_then(|o| o.returns::<ITIP403Registry::policyIdCounterCall>()),
-        });
-    }
-    Ok(probes)
-}
+type PolicyProbeResult<E> = Result<(Vec<ForwardAuthCheck>, Vec<BlockedTransfer>), ObserveError<E>>;
 
-/// Finds masters forbidden from receiving on an unpaused token and probes `transfer(virtual, 1)`.
-fn probe_blocked_masters<V: Simulate>(
+/// Checks master authorization for committed forwards and simulates transfers to policy-blocked masters.
+fn probe_policy_and_blocked<V: Simulate>(
     views: &mut V,
     at: At<'_>,
-) -> Result<Vec<BlockedTransfer>, ObserveError<V::Error>> {
-    if at.masters.is_empty() || at.tokens.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut batch = Batch::default();
-    let token_reads: Vec<_> = at
-        .tokens
-        .iter()
-        .map(|&token| {
-            (
-                token,
-                batch.push(None, token, &ITIP20::transferPolicyIdCall {}),
-                batch.push(None, token, &ITIP20::pausedCall {}),
-            )
-        })
-        .collect();
-    let answers = batch.run(views)?;
-    let restricted_tokens: Vec<(Address, u64)> = token_reads
-        .into_iter()
-        .filter_map(|(token, policy, paused)| {
-            let policy_id = answers
-                .outcome(&policy)?
-                .returns::<ITIP20::transferPolicyIdCall>()?;
-            let is_paused = answers.outcome(&paused)?.returns::<ITIP20::pausedCall>()?;
-            (!is_paused && policy_id != ALLOW_ALL_POLICY_ID).then_some((token, policy_id))
-        })
-        .collect();
-    if restricted_tokens.is_empty() {
-        return Ok(Vec::new());
+    token_info: &BTreeMap<Address, (u64, bool)>,
+) -> PolicyProbeResult<V::Error> {
+    enum AuthHandle {
+        Recipient(Handle<ITIP403Registry::isAuthorizedRecipientCall>),
+        Mint(Handle<ITIP403Registry::isAuthorizedMintRecipientCall>),
     }
 
+    let restricted: Vec<(Address, u64)> = token_info
+        .iter()
+        .filter_map(|(&token, &(policy_id, paused))| {
+            (!paused && policy_id != ALLOW_ALL_POLICY_ID).then_some((token, policy_id))
+        })
+        .collect();
     let valid_masters: Vec<(MasterId, Address)> = at
         .masters
         .iter()
@@ -401,54 +310,103 @@ fn probe_blocked_masters<V: Simulate>(
             m.is_valid_master(TempoHardfork::T3) && !ZoneDepositAddress::is_reserved(m)
         })
         .collect();
-    if valid_masters.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let senders: Vec<Address> = std::iter::once(PROBE_ACTOR)
-        .chain(
-            at.holders
-                .iter()
-                .copied()
-                .filter(|a| !a.is_zero() && !a.is_virtual()),
-        )
-        .take(16)
-        .collect();
 
     let mut batch = Batch::default();
+    let fwd_handles: Vec<_> = at
+        .forward_auth
+        .iter()
+        .filter_map(|input| {
+            let &(policy_id, _) = token_info.get(&input.token)?;
+            let handle = if input.is_mint {
+                AuthHandle::Mint(batch.push(
+                    None,
+                    TIP403_REGISTRY_ADDRESS,
+                    &ITIP403Registry::isAuthorizedMintRecipientCall {
+                        policyId: policy_id,
+                        user: input.master,
+                    },
+                ))
+            } else {
+                AuthHandle::Recipient(batch.push(
+                    None,
+                    TIP403_REGISTRY_ADDRESS,
+                    &ITIP403Registry::isAuthorizedRecipientCall {
+                        policyId: policy_id,
+                        user: input.master,
+                    },
+                ))
+            };
+            Some((*input, handle))
+        })
+        .collect();
+
     let mut recipient_checks = Vec::new();
     let mut sender_checks = Vec::new();
-    for &(token, policy_id) in &restricted_tokens {
-        for &(master_id, master) in &valid_masters {
-            let h = batch.push(
-                None,
-                TIP403_REGISTRY_ADDRESS,
-                &ITIP403Registry::isAuthorizedRecipientCall {
-                    policyId: policy_id,
-                    user: master,
-                },
-            );
-            recipient_checks.push((token, policy_id, master_id, master, h));
+    if !restricted.is_empty() && !valid_masters.is_empty() {
+        let senders: Vec<Address> = std::iter::once(PROBE_ACTOR)
+            .chain(
+                at.holders
+                    .iter()
+                    .copied()
+                    .filter(|a| !a.is_zero() && !a.is_virtual()),
+            )
+            .take(16)
+            .collect();
+        for &(token, policy_id) in &restricted {
+            for &(master_id, master) in &valid_masters {
+                let h = batch.push(
+                    None,
+                    TIP403_REGISTRY_ADDRESS,
+                    &ITIP403Registry::isAuthorizedRecipientCall {
+                        policyId: policy_id,
+                        user: master,
+                    },
+                );
+                recipient_checks.push((token, master_id, master, h));
+            }
+            for &sender in &senders {
+                let h = batch.push(
+                    None,
+                    TIP403_REGISTRY_ADDRESS,
+                    &ITIP403Registry::isAuthorizedSenderCall {
+                        policyId: policy_id,
+                        user: sender,
+                    },
+                );
+                sender_checks.push((token, sender, h));
+            }
         }
-        for &sender in &senders {
-            let h = batch.push(
-                None,
-                TIP403_REGISTRY_ADDRESS,
-                &ITIP403Registry::isAuthorizedSenderCall {
-                    policyId: policy_id,
-                    user: sender,
-                },
-            );
-            sender_checks.push((token, sender, h));
-        }
+    }
+
+    if fwd_handles.is_empty() && recipient_checks.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
     }
     let answers = batch.run(views)?;
 
-    let mut probes = Vec::new();
-    for (token, _, master_id, master, h) in recipient_checks {
+    let forward_auth = fwd_handles
+        .into_iter()
+        .map(|(input, handle)| {
+            let authorized = match handle {
+                AuthHandle::Recipient(h) => answers
+                    .outcome(&h)
+                    .and_then(Outcome::returns::<ITIP403Registry::isAuthorizedRecipientCall>),
+                AuthHandle::Mint(h) => answers
+                    .outcome(&h)
+                    .and_then(Outcome::returns::<ITIP403Registry::isAuthorizedMintRecipientCall>),
+            };
+            ForwardAuthCheck {
+                token: input.token,
+                master: input.master,
+                authorized,
+            }
+        })
+        .collect();
+
+    let mut blocked_transfers = Vec::new();
+    for (token, master_id, master, h) in recipient_checks {
         if answers
             .outcome(&h)
-            .and_then(|o| o.returns::<ITIP403Registry::isAuthorizedRecipientCall>())
+            .and_then(Outcome::returns::<ITIP403Registry::isAuthorizedRecipientCall>)
             != Some(false)
         {
             continue;
@@ -457,7 +415,7 @@ fn probe_blocked_masters<V: Simulate>(
             (*t == token
                 && answers
                     .outcome(sh)
-                    .and_then(|o| o.returns::<ITIP403Registry::isAuthorizedSenderCall>())
+                    .and_then(Outcome::returns::<ITIP403Registry::isAuthorizedSenderCall>)
                     == Some(true))
             .then_some(*s)
         }) else {
@@ -473,39 +431,65 @@ fn probe_blocked_masters<V: Simulate>(
                 amount: U256::from(1),
             },
         );
-        let ran = sim.simulate(views)?;
-        probes.push(BlockedTransfer {
+        blocked_transfers.push(BlockedTransfer {
             token,
             master,
             virtual_addr,
             sender,
-            outcome: ran.outcome(&transfer).cloned(),
+            outcome: sim.simulate(views)?.outcome(&transfer).cloned(),
+        });
+    }
+    Ok((forward_auth, blocked_transfers))
+}
+
+/// Simulates `createPolicyWithAccounts` with a virtual member for both whitelist and blacklist.
+fn probe_policy_rejection<V: Simulate>(
+    views: &mut V,
+    virtual_addr: Address,
+) -> Result<Vec<PolicyRejectProbe>, ObserveError<V::Error>> {
+    let mut probes = Vec::with_capacity(2);
+    for policy_type in [PolicyType::WHITELIST, PolicyType::BLACKLIST] {
+        let mut sim = Batch::default();
+        let before = sim.push(
+            None,
+            TIP403_REGISTRY_ADDRESS,
+            &ITIP403Registry::policyIdCounterCall {},
+        );
+        let create = sim.push(
+            Some(PROBE_ACTOR),
+            TIP403_REGISTRY_ADDRESS,
+            &ITIP403Registry::createPolicyWithAccountsCall {
+                admin: PROBE_ACTOR,
+                policyType: policy_type,
+                accounts: vec![PROBE_ACTOR, virtual_addr],
+            },
+        );
+        let after = sim.push(
+            None,
+            TIP403_REGISTRY_ADDRESS,
+            &ITIP403Registry::policyIdCounterCall {},
+        );
+        let ran = sim.simulate(views)?;
+        probes.push(PolicyRejectProbe {
+            policy_type,
+            counter_before: ran
+                .outcome(&before)
+                .and_then(Outcome::returns::<ITIP403Registry::policyIdCounterCall>),
+            outcome: ran.outcome(&create).cloned(),
+            counter_after: ran
+                .outcome(&after)
+                .and_then(Outcome::returns::<ITIP403Registry::policyIdCounterCall>),
         });
     }
     Ok(probes)
 }
 
-/// Probes `setRewardRecipient(virtual)` on the first unpaused touched token.
+/// Probes `setRewardRecipient(virtual)` on an unpaused token.
 fn probe_reward_rejection<V: Simulate>(
     views: &mut V,
-    tokens: &[Address],
+    token: Address,
     virtual_addr: Address,
-) -> Result<Vec<RewardProbe>, ObserveError<V::Error>> {
-    if tokens.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut batch = Batch::default();
-    let paused: Vec<_> = tokens
-        .iter()
-        .map(|&token| (token, batch.push(None, token, &ITIP20::pausedCall {})))
-        .collect();
-    let answers = batch.run(views)?;
-    let Some(token) = paused.into_iter().find_map(|(token, h)| {
-        (answers.outcome(&h)?.returns::<ITIP20::pausedCall>() == Some(false)).then_some(token)
-    }) else {
-        return Ok(Vec::new());
-    };
-
+) -> Result<RewardProbe, ObserveError<V::Error>> {
     let mut sim = Batch::default();
     let info_before = sim.push(
         None,
@@ -531,25 +515,25 @@ fn probe_reward_rejection<V: Simulate>(
     );
     let opted_after = sim.push(None, token, &ITIP20::optedInSupplyCall {});
     let ran = sim.simulate(views)?;
-    Ok(vec![RewardProbe {
+    Ok(RewardProbe {
         token,
         virtual_addr,
         recipient_before: ran
             .outcome(&info_before)
-            .and_then(|o| o.returns::<ITIP20::userRewardInfoCall>())
+            .and_then(Outcome::returns::<ITIP20::userRewardInfoCall>)
             .map(|r| r.rewardRecipient),
         opted_in_before: ran
             .outcome(&opted_before)
-            .and_then(|o| o.returns::<ITIP20::optedInSupplyCall>()),
+            .and_then(Outcome::returns::<ITIP20::optedInSupplyCall>),
         outcome: ran.outcome(&set).cloned(),
         recipient_after: ran
             .outcome(&info_after)
-            .and_then(|o| o.returns::<ITIP20::userRewardInfoCall>())
+            .and_then(Outcome::returns::<ITIP20::userRewardInfoCall>)
             .map(|r| r.rewardRecipient),
         opted_in_after: ran
             .outcome(&opted_after)
-            .and_then(|o| o.returns::<ITIP20::optedInSupplyCall>()),
-    }])
+            .and_then(Outcome::returns::<ITIP20::optedInSupplyCall>),
+    })
 }
 
 impl fmt::Display for Probes {
@@ -569,9 +553,9 @@ impl fmt::Display for VirtualCheck {
     }
 }
 
-impl fmt::Display for NonVirtualCheck {
+impl fmt::Display for ForwardAuthCheck {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "non-virtual {}", self.addr)
+        write!(f, "master {} on {}", self.master, self.token)
     }
 }
 
@@ -601,6 +585,105 @@ impl fmt::Display for RewardProbe {
     }
 }
 
+/// Checks that `setRewardRecipient(virtual)` left `rewardRecipient` and `optedInSupply` unchanged.
+fn reward_unchanged(probe: &RewardProbe) -> Verdict {
+    if let (Some(before), Some(after)) = (probe.recipient_before, probe.recipient_after)
+        && before != after
+    {
+        return Verdict::Broken(format!("rewardRecipient changed {before} -> {after}"));
+    }
+    if let (Some(before), Some(after)) = (probe.opted_in_before, probe.opted_in_after)
+        && before != after
+    {
+        return Verdict::Broken(format!("optedInSupply changed {before} -> {after}"));
+    }
+    Verdict::Holds
+}
+
+/// Checks `isVirtualAddress`, `decodeVirtualAddress` and non-virtual passthrough views.
+fn judge_decode(p: &Probes) -> Option<Verdict> {
+    fn expect<C: SolCall, T: Eq>(
+        armed: &mut bool,
+        addr: Address,
+        label: &str,
+        outcome: Option<&Outcome>,
+        extract: impl FnOnce(C::Return) -> T,
+        expected: T,
+    ) -> Option<Verdict> {
+        let o = outcome?;
+        *armed = true;
+        (o.returns::<C>().map(extract) != Some(expected))
+            .then(|| Verdict::Broken(format!("{addr}: {label} -> {o}")))
+    }
+
+    let mut armed = false;
+    for v in &p.virtuals {
+        if let Some(b) = expect::<IAddressRegistry::isVirtualAddressCall, _>(
+            &mut armed,
+            v.addr,
+            "isVirtualAddress",
+            v.is_virtual.as_ref(),
+            |r| r,
+            true,
+        ) {
+            return Some(b);
+        }
+        if let Some(b) = expect::<IAddressRegistry::decodeVirtualAddressCall, _>(
+            &mut armed,
+            v.addr,
+            "decodeVirtualAddress",
+            v.decoded.as_ref(),
+            |d| (d.isVirtual, d.masterId, d.userTag),
+            (true, v.master_id, v.user_tag),
+        ) {
+            return Some(b);
+        }
+    }
+    for nv in &p.non_virtuals {
+        if let Some(b) = expect::<IAddressRegistry::isVirtualAddressCall, _>(
+            &mut armed,
+            nv.addr,
+            "isVirtualAddress",
+            nv.is_virtual.as_ref(),
+            |r| r,
+            false,
+        ) {
+            return Some(b);
+        }
+        if let Some(b) = expect::<IAddressRegistry::decodeVirtualAddressCall, _>(
+            &mut armed,
+            nv.addr,
+            "decodeVirtualAddress",
+            nv.decoded.as_ref(),
+            |d| (d.isVirtual, d.masterId, d.userTag),
+            (false, MasterId::ZERO, UserTag::ZERO),
+        ) {
+            return Some(b);
+        }
+        if let Some(b) = expect::<IAddressRegistry::resolveRecipientCall, _>(
+            &mut armed,
+            nv.addr,
+            "resolveRecipient",
+            nv.resolve_recipient.as_ref(),
+            |r| r,
+            nv.addr,
+        ) {
+            return Some(b);
+        }
+        if let Some(b) = expect::<IAddressRegistry::resolveVirtualAddressCall, _>(
+            &mut armed,
+            nv.addr,
+            "resolveVirtualAddress",
+            nv.resolve_virtual.as_ref(),
+            |r| r,
+            Address::ZERO,
+        ) {
+            return Some(b);
+        }
+    }
+    armed.then_some(Verdict::Holds)
+}
+
 /// Checks of the TIP-1022 view and throwaway simulation probes.
 pub const CHECKS: &[Check<Probes>] = &[
     check! {
@@ -609,90 +692,7 @@ pub const CHECKS: &[Check<Probes>] = &[
         tip: "TIP-1022",
         covers: ["TEMPO-VA3", "TEMPO-VA5"],
         since: TempoHardfork::T3,
-        judge: |p: &Probes| {
-            let mut armed = false;
-            for v in &p.virtuals {
-                if let Some(outcome) = &v.is_virtual {
-                    armed = true;
-                    if outcome.returns::<IAddressRegistry::isVirtualAddressCall>() != Some(true) {
-                        return Some(Verdict::Broken(format!(
-                            "{}: isVirtualAddress ended with {outcome}",
-                            v.addr
-                        )));
-                    }
-                }
-                if let Some(outcome) = &v.decoded {
-                    armed = true;
-                    let Some(dec) =
-                        outcome.returns::<IAddressRegistry::decodeVirtualAddressCall>()
-                    else {
-                        return Some(Verdict::Broken(format!(
-                            "{}: decodeVirtualAddress ended with {outcome}",
-                            v.addr
-                        )));
-                    };
-                    if (dec.isVirtual, dec.masterId, dec.userTag) != (true, v.master_id, v.user_tag)
-                    {
-                        return Some(Verdict::Broken(format!(
-                            "{}: decodeVirtualAddress returned ({}, {}, {})",
-                            v.addr, dec.isVirtual, dec.masterId, dec.userTag
-                        )));
-                    }
-                }
-            }
-            for nv in &p.non_virtuals {
-                if let Some(outcome) = &nv.is_virtual {
-                    armed = true;
-                    if outcome.returns::<IAddressRegistry::isVirtualAddressCall>() != Some(false) {
-                        return Some(Verdict::Broken(format!(
-                            "{}: isVirtualAddress ended with {outcome}",
-                            nv.addr
-                        )));
-                    }
-                }
-                if let Some(outcome) = &nv.decoded {
-                    armed = true;
-                    let Some(dec) =
-                        outcome.returns::<IAddressRegistry::decodeVirtualAddressCall>()
-                    else {
-                        return Some(Verdict::Broken(format!(
-                            "{}: decodeVirtualAddress ended with {outcome}",
-                            nv.addr
-                        )));
-                    };
-                    if (dec.isVirtual, dec.masterId, dec.userTag)
-                        != (false, MasterId::ZERO, UserTag::ZERO)
-                    {
-                        return Some(Verdict::Broken(format!(
-                            "{}: decodeVirtualAddress returned ({}, {}, {})",
-                            nv.addr, dec.isVirtual, dec.masterId, dec.userTag
-                        )));
-                    }
-                }
-                if let Some(outcome) = &nv.resolve_recipient {
-                    armed = true;
-                    if outcome.returns::<IAddressRegistry::resolveRecipientCall>() != Some(nv.addr)
-                    {
-                        return Some(Verdict::Broken(format!(
-                            "{}: resolveRecipient ended with {outcome}",
-                            nv.addr
-                        )));
-                    }
-                }
-                if let Some(outcome) = &nv.resolve_virtual {
-                    armed = true;
-                    if outcome.returns::<IAddressRegistry::resolveVirtualAddressCall>()
-                        != Some(Address::ZERO)
-                    {
-                        return Some(Verdict::Broken(format!(
-                            "{}: resolveVirtualAddress ended with {outcome}",
-                            nv.addr
-                        )));
-                    }
-                }
-            }
-            armed.then_some(Verdict::Holds)
-        },
+        judge: |p: &Probes| judge_decode(p),
     },
     check! {
         id: RESOLVE,
@@ -707,50 +707,58 @@ pub const CHECKS: &[Check<Probes>] = &[
                 .as_ref()
                 .and_then(Outcome::returns::<IAddressRegistry::getMasterCall>);
             let expected = match (v.stored_master, gm) {
-                (Some(stored), Some(view_master)) => {
-                    if view_master != stored {
-                        return Some(Verdict::Broken(format!(
-                            "getMaster({}) returned {view_master}, storage has {stored}",
-                            v.master_id
-                        )));
-                    }
-                    stored
+                (Some(stored), Some(view_master)) if view_master != stored => {
+                    return Some(Verdict::Broken(format!(
+                        "getMaster({}) returned {view_master}, storage has {stored}",
+                        v.master_id
+                    )));
                 }
-                (Some(stored), None) => stored,
+                (Some(stored), _) => stored,
                 (None, Some(view_master)) => view_master,
                 (None, None) => return None,
             };
-            if let Some(outcome) = &v.resolve_virtual
-                && outcome.returns::<IAddressRegistry::resolveVirtualAddressCall>()
-                    != Some(expected)
+            if let Some(o) = &v.resolve_virtual
+                && o.returns::<IAddressRegistry::resolveVirtualAddressCall>() != Some(expected)
             {
                 return Some(Verdict::Broken(format!(
-                    "resolveVirtualAddress({}) ended with {outcome}, expected {expected}",
+                    "resolveVirtualAddress({}) -> {o}, expected {expected}",
                     v.addr
                 )));
             }
-            if let Some(outcome) = &v.resolve_recipient {
+            if let Some(o) = &v.resolve_recipient {
                 if expected.is_zero() {
                     if !matches!(
-                        outcome.revert::<IAddressRegistryErrors>(),
+                        o.revert::<IAddressRegistryErrors>(),
                         Some(IAddressRegistryErrors::VirtualAddressUnregistered(_))
                     ) {
                         return Some(Verdict::Broken(format!(
-                            "resolveRecipient({}) on unregistered alias ended with {outcome}",
+                            "resolveRecipient({}) on unregistered alias -> {o}",
                             v.addr
                         )));
                     }
-                } else if outcome.returns::<IAddressRegistry::resolveRecipientCall>()
-                    != Some(expected)
-                {
+                } else if o.returns::<IAddressRegistry::resolveRecipientCall>() != Some(expected) {
                     return Some(Verdict::Broken(format!(
-                        "resolveRecipient({}) ended with {outcome}, expected {expected}",
+                        "resolveRecipient({}) -> {o}, expected {expected}",
                         v.addr
                     )));
                 }
             }
             Some(Verdict::Holds)
         },
+    },
+    check! {
+        id: POLICY_ON_MASTER,
+        doc: "A committed TIP-20 transfer or mint to a virtual address is authorized under the token's transfer policy for the resolved master.",
+        tip: "TIP-1022",
+        covers: ["TEMPO-VA14"],
+        since: TempoHardfork::T3,
+        over: |p: &Probes| &p.forward_auth,
+        judge: |_, auth| ensure!(
+            auth.authorized?,
+            "resolved master {} forbidden by policy on {}",
+            auth.master,
+            auth.token
+        ),
     },
     check! {
         id: POLICY_PROBE,
@@ -815,21 +823,7 @@ pub const CHECKS: &[Check<Probes>] = &[
                     "expected InvalidRecipient, got {outcome}"
                 )));
             }
-            if let (Some(before), Some(after)) = (probe.recipient_before, probe.recipient_after)
-                && before != after
-            {
-                return Some(Verdict::Broken(format!(
-                    "rewardRecipient changed {before} -> {after}"
-                )));
-            }
-            if let (Some(before), Some(after)) = (probe.opted_in_before, probe.opted_in_after)
-                && before != after
-            {
-                return Some(Verdict::Broken(format!(
-                    "optedInSupply changed {before} -> {after}"
-                )));
-            }
-            Some(Verdict::Holds)
+            Some(reward_unchanged(probe))
         },
     },
     check! {
@@ -846,21 +840,7 @@ pub const CHECKS: &[Check<Probes>] = &[
                     "expected T7 no-op return, got {outcome}"
                 )));
             }
-            if let (Some(before), Some(after)) = (probe.recipient_before, probe.recipient_after)
-                && before != after
-            {
-                return Some(Verdict::Broken(format!(
-                    "rewardRecipient changed {before} -> {after}"
-                )));
-            }
-            if let (Some(before), Some(after)) = (probe.opted_in_before, probe.opted_in_after)
-                && before != after
-            {
-                return Some(Verdict::Broken(format!(
-                    "optedInSupply changed {before} -> {after}"
-                )));
-            }
-            Some(Verdict::Holds)
+            Some(reward_unchanged(probe))
         },
     },
 ];
