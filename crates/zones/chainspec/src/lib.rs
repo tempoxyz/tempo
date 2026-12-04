@@ -56,24 +56,25 @@ impl ZoneChainSpec {
         l1: &TempoChainSpec,
     ) -> Result<Self, ZoneChainSpecError> {
         let parent_chain_id = decode_l1_chain_id(genesis.config.chain_id)?;
-        let expected_l1_chain_id = tempo_chain_spec_for_l1(parent_chain_id)
-            .map_or(parent_chain_id, |spec| spec.chain_id());
-        if l1.chain_id() != expected_l1_chain_id {
+        if l1.chain_id() != parent_chain_id
+            && !tempo_chain_spec_for_l1(parent_chain_id)
+                .is_some_and(|spec| spec.chain_id() == l1.chain_id())
+        {
             return Err(ZoneChainSpecError::ParentChainMismatch {
                 expected: parent_chain_id,
                 actual: l1.chain_id(),
             });
         }
         inherit_parent_fork_activations(&mut genesis, l1)?;
-        if !genesis
+        if let Some(value) = l1
+            .genesis()
             .config
             .extra_fields
-            .contains_key(zone_verifier::GENESIS_KEY)
-            && let Some(value) = l1
-                .genesis()
+            .get(zone_verifier::GENESIS_KEY)
+            && !genesis
                 .config
                 .extra_fields
-                .get(zone_verifier::GENESIS_KEY)
+                .contains_key(zone_verifier::GENESIS_KEY)
         {
             genesis
                 .config
@@ -432,7 +433,7 @@ mod tests {
         for (parent_chain_id, genesis) in [
             (PRESTO.chain_id(), PRESTO.genesis()),
             (MODERATO.chain_id(), MODERATO.genesis()),
-            (1_337, DEV.genesis()),
+            (DEV.chain_id(), DEV.genesis()),
             (31_337, DEV.genesis()),
         ] {
             let mut genesis = genesis.clone();
@@ -489,6 +490,18 @@ mod tests {
                 } if expected == PRESTO.chain_id()
             ),
             "{wrong_parent}"
+        );
+
+        let mut local_l1_genesis = DEV.genesis().clone();
+        local_l1_genesis.config.chain_id = 31_337;
+        let local_l1 = TempoChainSpec::from_genesis(with_zone_verifier(local_l1_genesis, "22"));
+        let mut local_zone_genesis = DEV.genesis().clone();
+        local_zone_genesis.config.chain_id = zone_chain_id(31_337, 16).unwrap();
+        let local_zone =
+            ZoneChainSpec::from_genesis_with_l1(local_zone_genesis, &local_l1).unwrap();
+        assert_eq!(
+            local_zone.inner.zone_verifier_pcrs,
+            local_l1.zone_verifier_pcrs
         );
     }
 

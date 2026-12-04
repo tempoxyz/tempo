@@ -74,7 +74,10 @@ use tempo_alloy::{
     TempoNetwork,
     provider::ext::{TempoProviderBuilderExt as _, TempoProviderExt as _},
 };
-use tempo_chainspec::{spec::TempoHardforks as _, zone_verifier::PcrPolicy};
+use tempo_chainspec::{
+    spec::{TempoHardforks as _, chainspec_from_chain_id},
+    zone_verifier::PcrPolicy,
+};
 use tempo_contracts::zones::{
     LegacyTempoAdvanced, TempoAdvanced, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS,
     ZonePortal::{self},
@@ -115,7 +118,7 @@ use zone_payload::{
     DEFAULT_WITHDRAWAL_BATCH_INTERVAL_BLOCKS, TransferAllowlist, WithdrawalRevealEncryptor,
     ZonePayloadAttributes, ZonePayloadFactory, ZonePayloadTypes, validate_transfer_calls,
 };
-use zone_primitives::constants::{decode_l1_chain_id, zone_chain_id};
+use zone_primitives::constants::{decode_l1_chain_id, decode_zone_chain_id, zone_chain_id};
 use zone_rpc::ZoneDebugApiRpcServer;
 use zone_sequencer::{
     BatchAnchorConfig, ProofCollectorConfig, ProofCollectorHandle, ProverAddresses,
@@ -123,6 +126,8 @@ use zone_sequencer::{
     ZoneSequencerConfig, attestation::AttestationDomain, create_proof_collector,
     spawn_settlement_prover, spawn_zone_sequencer,
 };
+
+const L1_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn validate_zone_chain_id(parent_chain_id: u64, zone_id: u32, chain_id: u64) -> eyre::Result<()> {
     let expected = zone_chain_id(parent_chain_id, zone_id)?;
@@ -137,13 +142,10 @@ async fn validate_l1_zone_verifier_pcrs(
     l1_provider: &impl alloy_provider::Provider<TempoNetwork>,
     zone_pcrs: &PcrPolicy,
 ) -> eyre::Result<()> {
-    let l1_pcrs = tokio::time::timeout(
-        Duration::from_secs(30),
-        l1_provider.get_zone_verifier_pcrs(),
-    )
-    .await
-    .wrap_err("timed out reading L1 tempo_zoneVerifierPcrs")?
-    .wrap_err("failed reading L1 tempo_zoneVerifierPcrs")?;
+    let l1_pcrs = tokio::time::timeout(L1_RPC_TIMEOUT, l1_provider.get_zone_verifier_pcrs())
+        .await
+        .wrap_err("timed out reading L1 tempo_zoneVerifierPcrs")?
+        .wrap_err("failed reading L1 tempo_zoneVerifierPcrs")?;
     eyre::ensure!(
         &l1_pcrs == zone_pcrs,
         "zone genesis zoneVerifier PCRs do not match L1 tempo_zoneVerifierPcrs"
@@ -646,29 +648,45 @@ where
             )
             .await?
             .erased();
-        let l1_chain_id = l1_provider.get_chain_id().await?;
         let chain_spec = ctx.node.provider().chain_spec();
         let chain_id = chain_spec.genesis().config.chain_id;
-        let genesis_zone_id = chain_spec.zone_id();
+        let (parent_chain_id, genesis_zone_id) = decode_zone_chain_id(chain_id)?;
+        let check_l1_pcrs = (self.sequencer_config.is_some() || self.prover_addresses.is_some())
+            && chainspec_from_chain_id(parent_chain_id).is_none();
+        let (l1_chain_id, portal_zone_id, ()) = tokio::try_join!(
+            async { l1_provider.get_chain_id().await.map_err(eyre::Report::from) },
+            async {
+                if self.portal_address.is_zero() {
+                    Ok(None)
+                } else {
+                    ZonePortal::new(self.portal_address, &l1_provider)
+                        .zoneId()
+                        .call()
+                        .await
+                        .map(Some)
+                        .map_err(|err| {
+                            eyre::eyre!(
+                                "failed to read zone ID from portal {}: {err}",
+                                self.portal_address
+                            )
+                        })
+                }
+            },
+            async {
+                if check_l1_pcrs {
+                    validate_l1_zone_verifier_pcrs(
+                        &l1_provider,
+                        &chain_spec.inner.zone_verifier_pcrs,
+                    )
+                    .await
+                } else {
+                    Ok(())
+                }
+            }
+        )?;
         // The CLI rejects a zero portal address. Programmatic test/dev nodes use it as an
         // explicit sentinel because they have no on-chain portal to bind against.
-        if self.portal_address.is_zero() {
-            warn!(
-                target: "reth::cli",
-                "Skipping portal-bound zone identity validation for a zero-address test/dev portal"
-            );
-        } else {
-            let portal_zone_id = ZonePortal::new(self.portal_address, &l1_provider)
-                .zoneId()
-                .call()
-                .await
-                .map_err(|err| {
-                    eyre::eyre!(
-                        "failed to read zone ID from portal {}: {err}",
-                        self.portal_address
-                    )
-                })?;
-
+        if let Some(portal_zone_id) = portal_zone_id {
             validate_configured_zone_id("genesis", genesis_zone_id, portal_zone_id)?;
             validate_configured_zone_id(
                 "redacted RPC configuration",
@@ -686,10 +704,11 @@ where
                 validate_configured_zone_id("P2P configuration", config.zone_id(), portal_zone_id)?;
             }
             validate_zone_chain_id(l1_chain_id, portal_zone_id, chain_id)?;
-        }
-        if self.sequencer_config.is_some() || self.prover_addresses.is_some() {
-            validate_l1_zone_verifier_pcrs(&l1_provider, &chain_spec.inner.zone_verifier_pcrs)
-                .await?;
+        } else {
+            warn!(
+                target: "reth::cli",
+                "Skipping portal-bound zone identity validation for a zero-address test/dev portal"
+            );
         }
 
         let last_operational = latest_import.l1_num_hash;

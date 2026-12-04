@@ -3,7 +3,9 @@
 
 use alloc::{string::String, sync::Arc, vec::Vec};
 use alloy_primitives::hex;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::IgnoredAny};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer, de::IgnoredAny, ser::SerializeStruct,
+};
 use tempo_hardfork::{
     TempoHardfork,
     constants::{mainnet::MAINNET_CHAIN_ID, moderato::MODERATO_CHAIN_ID},
@@ -49,9 +51,6 @@ impl PcrPolicy {
         chain_id: u64,
         is_scheduled: impl Fn(TempoHardfork) -> bool,
     ) -> Result<Self, PolicyError> {
-        if matches!(chain_id, MAINNET_CHAIN_ID | MODERATO_CHAIN_ID) {
-            return Err(PolicyError::BuiltInChain(chain_id));
-        }
         let policy = Self::from_raw(Vec::deserialize(value)?)?;
         policy.validate_for_chain(chain_id, is_scheduled)?;
         Ok(policy)
@@ -115,6 +114,19 @@ impl PcrPolicy {
     }
 }
 
+impl Serialize for PcrPolicy {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for PcrPolicy {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let entries = Vec::<RawEntry>::deserialize(deserializer)?;
+        Self::from_raw(entries).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Error returned when parsing a [`PcrPolicy`].
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
@@ -138,36 +150,46 @@ struct Entry {
     pcrs: Pcrs,
 }
 
-impl Serialize for PcrPolicy {
+impl Serialize for Entry {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let entries: Vec<RawEntry> = self
-            .0
-            .iter()
-            .map(|entry| RawEntry {
-                hardfork: entry.fork,
-                nitro_v1: Image {
-                    _commit: None,
-                    _image: None,
-                    pcrs: RawPcrs {
-                        pcr0: hex::encode(entry.pcrs[0]),
-                        pcr1: hex::encode(entry.pcrs[1]),
-                        pcr2: hex::encode(entry.pcrs[2]),
-                    },
-                },
-            })
-            .collect();
-        entries.serialize(serializer)
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct EntryRef<'a> {
+            hardfork: TempoHardfork,
+            nitro_v1: ImageRef<'a>,
+        }
+
+        #[derive(Serialize)]
+        struct ImageRef<'a> {
+            pcrs: PcrsRef<'a>,
+        }
+
+        struct PcrsRef<'a>(&'a Pcrs);
+
+        impl Serialize for PcrsRef<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_struct("Pcrs", 3)?;
+                let mut buf = [0u8; 96];
+                for (key, pcr) in ["0", "1", "2"].into_iter().zip(self.0) {
+                    hex::encode_to_slice(pcr, &mut buf).expect("96 bytes hold 48 hex bytes");
+                    let value = core::str::from_utf8(&buf).expect("hex is valid UTF-8");
+                    map.serialize_field(key, value)?;
+                }
+                map.end()
+            }
+        }
+
+        EntryRef {
+            hardfork: self.fork,
+            nitro_v1: ImageRef {
+                pcrs: PcrsRef(&self.pcrs),
+            },
+        }
+        .serialize(serializer)
     }
 }
 
-impl<'de> Deserialize<'de> for PcrPolicy {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let entries = Vec::<RawEntry>::deserialize(deserializer)?;
-        Self::from_raw(entries).map_err(serde::de::Error::custom)
-    }
-}
-
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawEntry {
     hardfork: TempoHardfork,
@@ -175,17 +197,17 @@ struct RawEntry {
 }
 
 /// A prover image. `commit` and `image` record its provenance for review and CI.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Image {
-    #[serde(default, rename = "commit", skip_serializing)]
-    _commit: Option<IgnoredAny>,
-    #[serde(default, rename = "image", skip_serializing)]
-    _image: Option<IgnoredAny>,
+    #[serde(default, rename = "commit")]
+    _commit: IgnoredAny,
+    #[serde(default, rename = "image")]
+    _image: IgnoredAny,
     pcrs: RawPcrs,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPcrs {
     #[serde(rename = "0")]

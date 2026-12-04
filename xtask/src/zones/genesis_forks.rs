@@ -9,11 +9,14 @@ use tempo_alloy::{TempoNetwork, provider::ext::TempoProviderExt as _, rpc::ForkS
 use tempo_chainspec::{
     cli::TempoHardforkArgs,
     hardfork::TempoHardfork,
+    spec::chainspec_from_chain_id,
     zone_verifier::{self, APPROVED_PCRS, PcrPolicy},
 };
 use tokio::time::timeout;
 use zone_chainspec::tempo_chain_spec_for_l1;
 use zone_primitives::constants::decode_l1_chain_id;
+
+const L1_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub(crate) struct ResolvedForks {
@@ -100,23 +103,6 @@ impl ResolvedForks {
             .ok_or_else(|| eyre!("no Tempo fork is active at genesis anchor timestamp {timestamp}"))
     }
 
-    fn set_l1_zone_verifier(&mut self, parent_chain_id: u64, pcrs: PcrPolicy) -> eyre::Result<()> {
-        if pcrs == **APPROVED_PCRS {
-            return Ok(());
-        }
-        if let Some(known) = tempo_chain_spec_for_l1(parent_chain_id) {
-            ensure!(
-                pcrs == *known.zone_verifier_pcrs,
-                "L1 chain {parent_chain_id} reported zoneVerifier PCRs that do not match its built-in policy"
-            );
-            return Ok(());
-        }
-        pcrs.validate_for_chain(parent_chain_id, |fork| self.activations.contains_key(&fork))
-            .wrap_err("invalid L1 zoneVerifier PCRs")?;
-        self.zone_verifier_pcrs = Some(pcrs);
-        Ok(())
-    }
-
     pub(crate) fn validate_chain_id(&self, chain_id: u64) -> eyre::Result<()> {
         if let Some(parent_chain_id) = self.parent_chain_id {
             let expected = decode_l1_chain_id(chain_id)?;
@@ -155,28 +141,51 @@ pub(crate) async fn resolve_l1_forks(
         *args == TempoHardforkArgs::default(),
         "RPC-derived fork schedules cannot be combined with --hardfork or --t*-time overrides; use explicit offline generation instead"
     );
-    timeout(Duration::from_secs(30), async {
-        let parent_chain_id = provider
-            .get_chain_id()
-            .await
-            .wrap_err("failed reading L1 chain ID")?;
-        let schedule = provider
-            .get_fork_schedule()
-            .await
-            .wrap_err("failed reading tempo_forkSchedule; no implicit fork defaults are allowed")?;
-        let header = provider
-            .get_header_by_number(BlockNumberOrTag::Latest)
-            .await
-            .wrap_err("failed reading L1 head timestamp")?
-            .ok_or_eyre("L1 head header not found")?;
-        let pcrs = provider
-            .get_zone_verifier_pcrs()
-            .await
-            .wrap_err("failed reading tempo_zoneVerifierPcrs")?;
-        let mut forks =
+    timeout(L1_RPC_TIMEOUT, async {
+        let (parent_chain_id, schedule, header, pcrs_res) = tokio::try_join!(
+            async {
+                provider
+                    .get_chain_id()
+                    .await
+                    .wrap_err("failed reading L1 chain ID")
+            },
+            async {
+                provider
+                    .get_fork_schedule()
+                    .await
+                    .wrap_err(
+                        "failed reading tempo_forkSchedule; no implicit fork defaults are allowed",
+                    )
+            },
+            async {
+                provider
+                    .get_header_by_number(BlockNumberOrTag::Latest)
+                    .await
+                    .wrap_err("failed reading L1 head timestamp")?
+                    .ok_or_eyre("L1 head header not found")
+            },
+            async { Ok::<_, eyre::Report>(provider.get_zone_verifier_pcrs().await) },
+        )?;
+        let mut resolved =
             ResolvedForks::from_schedule(parent_chain_id, header.timestamp(), schedule)?;
-        forks.set_l1_zone_verifier(parent_chain_id, pcrs)?;
-        Ok(forks)
+        if chainspec_from_chain_id(parent_chain_id).is_none() {
+            let pcrs = pcrs_res.wrap_err("failed reading tempo_zoneVerifierPcrs")?;
+            if pcrs != **APPROVED_PCRS {
+                if let Some(known) = tempo_chain_spec_for_l1(parent_chain_id) {
+                    ensure!(
+                        pcrs == *known.zone_verifier_pcrs,
+                        "L1 chain {parent_chain_id} reported zoneVerifier PCRs that do not match its built-in policy"
+                    );
+                } else {
+                    pcrs.validate_for_chain(parent_chain_id, |fork| {
+                        resolved.activations.contains_key(&fork)
+                    })
+                    .wrap_err("invalid L1 zoneVerifier PCRs")?;
+                    resolved.zone_verifier_pcrs = Some(pcrs);
+                }
+            }
+        }
+        Ok(resolved)
     })
     .await
     .wrap_err("timed out resolving L1 fork schedule")?

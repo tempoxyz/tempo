@@ -11,7 +11,12 @@ use alloy_network::{EthereumWallet, ReceiptResponse as _};
 use alloy_primitives::{Address, B256};
 use alloy_provider::{PendingTransactionBuilder, Provider, ProviderBuilder};
 use alloy_signer_local::PrivateKeySigner;
-use tempo_alloy::TempoNetwork;
+use eyre::WrapErr as _;
+use tempo_alloy::{TempoNetwork, provider::ext::TempoProviderExt as _};
+use tempo_chainspec::{
+    spec::chainspec_from_chain_id,
+    zone_verifier::{self, APPROVED_PCRS},
+};
 use tempo_contracts::{
     precompiles::{ITIP20, PATH_USD_ADDRESS},
     zones::{ZONE_FACTORY_ADDRESS, ZoneFactory},
@@ -138,7 +143,10 @@ pub async fn provision_zone(config: ProvisionConfig) -> eyre::Result<Provisioned
         .ok_or_else(|| eyre::eyre!("ZoneCreated event not found"))?;
     let zone_id = zone_created.zoneId;
     let portal = zone_created.portal;
-    let parent_chain_id = provider.get_chain_id().await?;
+    let (parent_chain_id, pcrs_res) = tokio::try_join!(
+        async { provider.get_chain_id().await.map_err(eyre::Report::from) },
+        async { Ok::<_, eyre::Report>(provider.get_zone_verifier_pcrs().await) },
+    )?;
     let chain_id = zone_chain_id(parent_chain_id, zone_id)?;
 
     register_encryption_key(&provider, portal, &dev_key).await?;
@@ -146,6 +154,15 @@ pub async fn provision_zone(config: ProvisionConfig) -> eyre::Result<Provisioned
     let (mut genesis, anchor_block_number) =
         crate::genesis::l1_anchored_genesis(&anchor_header, initial_token)?;
     genesis.config.chain_id = chain_id;
+    if chainspec_from_chain_id(parent_chain_id).is_none() {
+        let pcrs = pcrs_res.wrap_err("failed reading L1 tempo_zoneVerifierPcrs")?;
+        if pcrs != **APPROVED_PCRS {
+            genesis.config.extra_fields.insert(
+                zone_verifier::GENESIS_KEY.to_owned(),
+                serde_json::to_value(&pcrs).expect("PcrPolicy serializes to JSON"),
+            );
+        }
+    }
 
     Ok(ProvisionedZone {
         zone_id,

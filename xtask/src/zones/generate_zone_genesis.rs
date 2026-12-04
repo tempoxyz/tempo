@@ -829,7 +829,6 @@ mod tests {
             asserter.push_success(pcrs);
         };
 
-        // T13 is scheduled, so a policy that starts before it must list it.
         let asserter = Asserter::new();
         push_l1(
             &asserter,
@@ -846,12 +845,11 @@ mod tests {
             "invalid L1 zoneVerifier PCRs"
         );
 
-        // Built-in L1s cannot advertise custom PCRs.
         let custom =
             zone_chainspec::test_utils::pcr_policy([TempoHardfork::T12, TempoHardfork::T13], "22");
         let custom_json = serde_json::to_value(&custom).unwrap();
         let asserter = Asserter::new();
-        push_l1(&asserter, 4217, &custom_json);
+        push_l1(&asserter, 1_337, &custom_json);
         let provider =
             ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter);
         assert_eq!(
@@ -859,10 +857,24 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string(),
-            "L1 chain 4217 reported zoneVerifier PCRs that do not match its built-in policy"
+            "L1 chain 1337 reported zoneVerifier PCRs that do not match its built-in policy"
         );
 
-        // Custom L1 PCRs are copied into the zone genesis.
+        let asserter = Asserter::new();
+        push_l1(&asserter, 4217, &custom_json);
+        let provider =
+            ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter);
+        let mainnet_forks = resolve_l1_forks(&provider, &TempoHardforkArgs::default())
+            .await
+            .unwrap();
+        let mut mainnet_config = alloy::genesis::ChainConfig::default();
+        mainnet_forks.write_to(&mut mainnet_config);
+        assert!(
+            !mainnet_config
+                .extra_fields
+                .contains_key(tempo_chainspec::zone_verifier::GENESIS_KEY)
+        );
+
         let asserter = Asserter::new();
         push_l1(&asserter, 31_318, &custom_json);
         let provider =

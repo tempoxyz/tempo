@@ -250,11 +250,11 @@ fn run_node(mut cli: ZoneNodeCli, l1_access: CliL1Access) -> eyre::Result<()> {
             node = node.with_deposit_decryption_keys(additional_decryption_keys);
         }
 
-    let data_dir = builder.config().datadir().data_dir().to_path_buf();
-    validate_removed_prover_attestation_policy_env(
-        std::env::var_os(REMOVED_PROVER_ATTESTATION_POLICY_ENV).as_deref(),
-    )?;
-    let zone_chain_id = builder.config().chain.chain_id();
+        let data_dir = builder.config().datadir().data_dir().to_path_buf();
+        validate_removed_prover_attestation_policy_env(
+            std::env::var_os(REMOVED_PROVER_ATTESTATION_POLICY_ENV).as_deref(),
+        )?;
+        let zone_chain_id = builder.config().chain.chain_id();
         let zone_verifier_pcrs = builder.config().chain.inner.zone_verifier_pcrs.clone();
         node = configure_sequencing(
             &args,
@@ -319,7 +319,7 @@ fn validate_removed_prover_attestation_policy_env(
     value: Option<&std::ffi::OsStr>,
 ) -> eyre::Result<()> {
     eyre::ensure!(
-        !value.is_some_and(|value| !value.is_empty()),
+        value.is_none_or(std::ffi::OsStr::is_empty),
         "{REMOVED_PROVER_ATTESTATION_POLICY_ENV} has been removed, configure zoneVerifier in the L1 and zone genesis instead"
     );
     Ok(())

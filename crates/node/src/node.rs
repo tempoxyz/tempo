@@ -470,8 +470,14 @@ where
                 let operator = TempoOperatorRpc::new(registry.admin_api());
                 let fork_schedule =
                     TempoForkScheduleRpc::new(registry.eth_api().provider().clone());
-                let zone_verifier =
-                    TempoZoneVerifierRpc::new(registry.eth_api().provider().clone());
+                let zone_verifier = TempoZoneVerifierRpc::new(
+                    registry
+                        .eth_api()
+                        .provider()
+                        .chain_spec()
+                        .zone_verifier_pcrs
+                        .clone(),
+                );
 
                 modules.merge_configured(token.into_rpc())?;
                 modules.merge_configured(eth_ext.into_rpc())?;
