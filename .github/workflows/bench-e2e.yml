@@ -652,11 +652,12 @@ jobs:
 
           TXGEN_GIT_URL="https://github.com/tempoxyz/txgen"
           install_args=(--git "$TXGEN_GIT_URL" --locked)
-          # Pin the commit (the default branch's head without txgen-ref) so each run records it.
-          lookup="$BENCH_TXGEN_REF"
-          if [ -z "$lookup" ]; then
+          # Pin the commit (the default branch's head without txgen-ref) so each run records it. A refs/... name
+          # goes to cargo as given.
+          lookup="${BENCH_TXGEN_REF:-HEAD}"
+          if [ "$lookup" = HEAD ]; then
             TXGEN_REV="$(git ls-remote "$TXGEN_GIT_URL" HEAD | awk '$2 == "HEAD" { print $1; exit }')"
-          else
+          elif [[ "$lookup" != refs/* ]]; then
             # The branch wins, then the tag's commit (listed for an annotated tag only when its peeled ref is
             # asked for by name), then the tag. ls-remote matches patterns by their last components, so only
             # these exact names count.
