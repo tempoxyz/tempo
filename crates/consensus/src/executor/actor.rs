@@ -2797,7 +2797,7 @@ async fn run_payload_job(
             // the body to the actor loop for a later build on this proposal.
             let (execution_block, execution_block_encoded) =
                 retained.into_consensus_execution_payload();
-            Block::try_from_execution_block_with_encoded_cache(
+            Block::try_from_execution_block_with_checked_body(
                 execution_block,
                 execution_block_encoded,
             )
