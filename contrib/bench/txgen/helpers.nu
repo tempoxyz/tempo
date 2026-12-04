@@ -534,6 +534,18 @@ def txgen-scenario-metadata-args [scenario: string, spec_path: string] {
         | append (if $resolved != $scenario { ["-m" $"requested_preset=($scenario)"] } else { [] })
 }
 
+# Run metadata from the CI environment: the txgen commit the workflow installed and the bench
+# host the run used. Both are empty outside CI and are then left out.
+def txgen-ci-metadata-args [] {
+    [
+        [txgen_commit_sha ($env.BENCH_TXGEN_SHA? | default "")]
+        [runner_name ($env.RUNNER_NAME? | default "")]
+    ]
+        | where { |pair| ($pair | last) != "" }
+        | each { |pair| ["-m" $"($pair | first)=($pair | last)"] }
+        | flatten
+}
+
 # Extra run metadata from TXGEN_RUN_METADATA in bench-env: comma-separated key=value pairs, such as
 # a caller's labels for what the run measured. A key the harness sets itself is an error.
 def txgen-run-metadata-args [value: string, reserved: list<string>] {
@@ -1847,7 +1859,7 @@ def txgen-run-preset-pipeline [
         | append (txgen-scenario-metadata-args $scenario $spec_path)
         | append (if $pr_number != "" { ["-m" $"pr_number=($pr_number)"] } else { [] })
         | append (if $initial_db_size_bytes > 0 { ["-m" $"initial_db_size_bytes=($initial_db_size_bytes)"] } else { [] })
-        | append (if ($env.BENCH_TXGEN_SHA? | default "") != "" { ["-m" $"txgen_commit_sha=($env.BENCH_TXGEN_SHA)"] } else { [] })
+        | append (txgen-ci-metadata-args)
     let metadata_keys = ($metadata_args | where { |arg| $arg != "-m" } | each { |pair| $pair | split row "=" | first })
     let metadata_args = ($metadata_args | append (txgen-run-metadata-args ($env.TXGEN_RUN_METADATA? | default "") $metadata_keys))
     let bench_cmd = $bench_base_cmd | append $report_args | append $metadata_args

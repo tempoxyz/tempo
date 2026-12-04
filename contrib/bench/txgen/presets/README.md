@@ -38,11 +38,11 @@ also keeps the transfer-only series under its existing state key.
 Reports resolve aliases to the concrete scenario and record the selected preset.
 The original alias is retained separately as `requested_preset`; workload category
 metadata describes the mix without changing historical transfer-only labels.
-CI runs also record the txgen commit they ran as `txgen_commit_sha`, next to the node's
-`node_commit_sha`. A caller adds its own labels with comma-separated `key=value` pairs in
-bench-env's `TXGEN_RUN_METADATA`, for example `bench-env="TXGEN_RUN_METADATA=run_file=r1,scale=5"`;
-keys the harness sets itself are refused. Bench-env is printed in public CI logs, so labels must
-not name customers.
+CI runs also record the txgen commit they ran as `txgen_commit_sha` and the bench host as
+`runner_name`, next to the node's `node_commit_sha`. A caller adds its own labels with
+comma-separated `key=value` pairs in bench-env's `TXGEN_RUN_METADATA`, for example
+`bench-env="TXGEN_RUN_METADATA=run_file=r1,scale=5"`; keys the harness sets itself are refused.
+Bench-env is printed in public CI logs, so labels must not name customers.
 
 `public-mix` weights come from mainnet's transaction mix blended with a projection of
 mid-2027 traffic as transaction shares; `public-mix-gas` carries the same blend as gas

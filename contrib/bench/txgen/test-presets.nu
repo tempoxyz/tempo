@@ -17,6 +17,9 @@ assert equal (txgen-run-metadata-args "run_file=r1a2b3,scale=0.5" [target_tps]) 
 assert error { txgen-run-metadata-args "target_tps=1" [target_tps] }
 assert error { txgen-run-metadata-args "scale=5,scale=6" [] }
 assert error { txgen-run-metadata-args "run file=x" [] }
+# CI runs record the txgen commit and the bench host; outside CI neither is set.
+assert equal (with-env { BENCH_TXGEN_SHA: "abc123", RUNNER_NAME: "bench-host-1" } { txgen-ci-metadata-args }) ["-m" "txgen_commit_sha=abc123" "-m" "runner_name=bench-host-1"]
+assert equal (with-env { BENCH_TXGEN_SHA: "", RUNNER_NAME: "" } { txgen-ci-metadata-args }) []
 
 # Keep the old workload available only through an explicit name/scenario.
 let existing = (txgen-parse-tip20-scenario tip20_existing_recipients)
