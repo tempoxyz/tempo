@@ -495,8 +495,7 @@ mod tests {
             let hash = B256::repeat_byte(0x22);
 
             let (sig, _) = key.sign_prehash_recoverable(hash.as_slice())?;
-            let mut p256_sig = Vec::with_capacity(130);
-            p256_sig.push(SIGNATURE_TYPE_P256);
+            let mut p256_sig = vec![SIGNATURE_TYPE_P256];
             p256_sig.extend_from_slice(&sig.r().to_bytes());
             p256_sig.extend_from_slice(normalize_p256_s(&sig.s().to_bytes()).unwrap().as_slice());
             p256_sig.extend_from_slice(x.as_slice());
@@ -509,8 +508,7 @@ mod tests {
             msg.extend_from_slice(&Sha256::digest(&data[37..]));
             let digest = Sha256::digest(&msg);
             let (wsig, _) = key.sign_prehash_recoverable(&digest)?;
-            let mut webauthn_sig = Vec::with_capacity(1 + data.len() + 128);
-            webauthn_sig.push(SIGNATURE_TYPE_WEBAUTHN);
+            let mut webauthn_sig = vec![SIGNATURE_TYPE_WEBAUTHN];
             webauthn_sig.extend_from_slice(&data);
             webauthn_sig.extend_from_slice(&wsig.r().to_bytes());
             webauthn_sig
