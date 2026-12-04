@@ -63,7 +63,16 @@ impl FeedStateHandle {
 
     /// Update the latest finalized block and broadcast it to RPC subscribers.
     pub(crate) fn publish_certified(&self, block: CertifiedBlock, seen: u64) -> usize {
-        self.state.write().latest_finalized = Some(block.clone());
+        {
+            let mut state = self.state.write();
+            let incoming_height = block.block.block_with_parent().block.number;
+            let should_update = state.latest_finalized.as_ref().is_none_or(|current| {
+                incoming_height > current.block.block_with_parent().block.number
+            });
+            if should_update {
+                state.latest_finalized = Some(block.clone());
+            }
+        }
         let subscribers = self.events_tx.receiver_count();
         let _ = self
             .events_tx
@@ -141,5 +150,71 @@ impl ConsensusFeed for FeedStateHandle {
 
     async fn subscribe(&self) -> Option<broadcast::Receiver<Arc<SharedEvent>>> {
         Some(self.events_tx.subscribe())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reth_primitives_traits::SealedBlock;
+    use tempo_primitives::{Block, TempoHeader};
+
+    fn certified_block(number: u64) -> CertifiedBlock {
+        let mut header = TempoHeader::default();
+        header.inner.number = number;
+        let sealed = SealedBlock::seal_slow(Block {
+            header,
+            body: Default::default(),
+        });
+        CertifiedBlock {
+            epoch: 1,
+            view: number,
+            digest: sealed.hash(),
+            certificate: String::new(),
+            block: sealed.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_certified_keeps_latest_finalized_monotonic() {
+        let handle = FeedStateHandle::new();
+        let mut rx = handle.subscribe().await.unwrap();
+
+        let block_10 = certified_block(10);
+        let block_8 = certified_block(8);
+        let block_10_dup = certified_block(10);
+        let block_11 = certified_block(11);
+
+        assert_eq!(handle.publish_certified(block_10.clone(), 100), 1);
+        assert_eq!(handle.publish_certified(block_8.clone(), 101), 1);
+        assert_eq!(handle.publish_certified(block_10_dup.clone(), 102), 1);
+
+        assert_eq!(
+            handle.get_latest().await.finalized.as_ref(),
+            Some(&block_10)
+        );
+        assert_eq!(
+            handle.get_finalization(Query::Latest).await.unwrap(),
+            block_10
+        );
+
+        assert_eq!(handle.publish_certified(block_11.clone(), 103), 1);
+        assert_eq!(
+            handle.get_latest().await.finalized.as_ref(),
+            Some(&block_11)
+        );
+        assert_eq!(
+            handle.get_finalization(Query::Latest).await.unwrap(),
+            block_11
+        );
+
+        // Subscribers still receive every published event in arrival order.
+        for expected in [&block_10, &block_8, &block_10_dup, &block_11] {
+            let shared = rx.recv().await.unwrap();
+            assert!(matches!(
+                shared.event(),
+                Event::Finalized { block, .. } if block == expected
+            ));
+        }
     }
 }
