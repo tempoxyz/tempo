@@ -4,6 +4,7 @@ use crate::{
 };
 use alloy_consensus::{Transaction, transaction::TxHashRef};
 use alloy_eip7928::{BlockAccessIndex, BlockAccessList};
+use alloy_eips::eip2935::HISTORY_STORAGE_ADDRESS;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_rlp::Decodable;
 use alloy_sol_types::SolCall;
@@ -665,6 +666,19 @@ impl<'a> TempoBlockExecutor<'a> {
     ///
     /// Reject reserved subblock nonces and restrict system transactions to explicitly
     /// allowed actions, since they bypass regular block gas limit checks.
+    /// Returns storage slots populated during [`BlockExecutor::apply_pre_execution_changes`]
+    /// so parallel prewarm workers observe the same pre-execution storage state (such as
+    /// the EIP-2935 block-hash ring buffer slot) without mutating shared parent caches.
+    pub fn pre_execution_storage_overrides(&self) -> Arc<[(Address, U256, U256)]> {
+        let mut overrides = Vec::new();
+        for (&address, storage) in &self.inner.evm().overlay_db().cache.storage {
+            for (&slot, &value) in &storage.slots {
+                overrides.push((address, slot, value));
+            }
+        }
+        overrides.into()
+    }
+
     pub(crate) fn validate_tx_pre_execution(
         &self,
         tx: &TempoTxEnvelope,
@@ -860,10 +874,7 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
                 let parent_hash = self.inner.context().parent_hash;
                 let result = self
                     .evm_mut()
-                    .system_call(SystemTx::new(
-                        alloy_eips::eip2935::HISTORY_STORAGE_ADDRESS,
-                        parent_hash.0.into(),
-                    ))
+                    .system_call(SystemTx::new(HISTORY_STORAGE_ADDRESS, parent_hash.0.into()))
                     .map_err(map_handler_error)?
                     .detach();
                 self.inner.commit_pending_state(&result.pending_state);
@@ -3635,5 +3646,30 @@ mod tests {
         let (output, _bal) = sealed.into_output();
         assert!(output.state.state().contains_key(&addr));
         assert_eq!(updates.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pre_execution_storage_overrides_captures_eip2935_slot() {
+        let parent_hash = B256::repeat_byte(0x42);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &HISTORY_STORAGE_ADDRESS,
+            AccountInfo::default().with_code(Bytecode::new_raw(HISTORY_STORAGE_CODE.clone())),
+        );
+        let mut builder = TestExecutorBuilder::default()
+            .with_spec(TempoHardfork::T15)
+            .with_block_number(13);
+        builder.parent_hash = parent_hash;
+        let chainspec = test_chainspec();
+        let mut executor = builder.build(&mut db, &chainspec);
+        executor.apply_pre_execution_changes().unwrap();
+
+        let expected = (
+            HISTORY_STORAGE_ADDRESS,
+            U256::from(12 % (alloy_eips::eip2935::HISTORY_SERVE_WINDOW as u64)),
+            U256::from_be_bytes(parent_hash.0),
+        );
+        let overrides = executor.pre_execution_storage_overrides();
+        assert!(overrides.contains(&expected));
     }
 }

@@ -8,9 +8,13 @@ use std::{
 };
 
 use alloy_consensus::transaction::Recovered;
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256, U256};
 use reth_engine_tree::tree::{CachedStateProvider, SavedCache};
-use reth_evm::{BlockExecutorFactory, EvmEnv, EvmEnvFor, database::StateProviderDatabase};
+use reth_evm::{
+    BlockExecutorFactory, Database, EvmEnv, EvmEnvFor,
+    cached::{AccountInfo, Bytecode},
+    database::StateProviderDatabase,
+};
 use reth_storage_api::{EvmStateProviderBox, StateProvider as _, StateProviderFactory};
 use reth_tasks::{TaskExecutor, WorkerStatefulPool};
 use reth_transaction_pool::{
@@ -364,6 +368,7 @@ pub(crate) struct PrewarmingExecutionContext<Provider> {
     cache: Option<SavedCache>,
     evm_env: EvmEnvFor<TempoEvmConfig>,
     evm_config: TempoEvmConfig,
+    pre_execution_storage: Arc<[(Address, U256, U256)]>,
     stop: Arc<AtomicBool>,
     parallel: bool,
 }
@@ -388,6 +393,7 @@ where
             cache,
             evm_env,
             evm_config,
+            pre_execution_storage: Arc::from([]),
             stop: Arc::new(AtomicBool::new(false)),
             parallel,
         }
@@ -416,7 +422,10 @@ where
             ));
         }
 
-        let state_provider = StateProviderDatabase::new(state_provider);
+        let state_provider = PreExecutionStorageDb {
+            inner: StateProviderDatabase::new(state_provider),
+            overrides: self.pre_execution_storage.clone(),
+        };
 
         let mut evm_env = self.evm_env.clone();
 
@@ -442,6 +451,14 @@ where
 }
 
 impl<Provider> PrewarmingExecutionContext<Provider> {
+    pub(crate) fn with_pre_execution_storage(
+        mut self,
+        pre_execution_storage: Arc<[(Address, U256, U256)]>,
+    ) -> Self {
+        self.pre_execution_storage = pre_execution_storage;
+        self
+    }
+
     pub(crate) fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
@@ -504,10 +521,46 @@ fn is_parallel_candidate(tx: &BestTransaction) -> bool {
             .is_some_and(|nonce_key| !nonce_key.is_zero())
 }
 
+/// Read-only database wrapper that overlays block pre-execution storage writes (such as the
+/// EIP-2935 block-hash ring buffer slot) on top of the parent state provider without
+/// mutating any shared parent execution cache.
+struct PreExecutionStorageDb<TDatabase> {
+    inner: TDatabase,
+    overrides: Arc<[(Address, U256, U256)]>,
+}
+
+impl<TDatabase: Database> Database for PreExecutionStorageDb<TDatabase> {
+    type Error = TDatabase::Error;
+
+    fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
+        self.inner.get_account(address)
+    }
+
+    fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, Self::Error> {
+        self.inner.get_code_by_hash(code_hash)
+    }
+
+    fn get_storage(&mut self, address: &Address, index: &U256) -> Result<U256, Self::Error> {
+        if let Some((_, _, value)) = self
+            .overrides
+            .iter()
+            .find(|(addr, slot, _)| addr == address && slot == index)
+        {
+            return Ok(*value);
+        }
+        self.inner.get_storage(address, index)
+    }
+
+    fn get_block_hash(&mut self, number: &U256) -> Result<B256, Self::Error> {
+        self.inner.get_block_hash(number)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloy_consensus::{BlockHeader, Header, SignableTransaction, TxLegacy};
+    use alloy_eips::eip2935::HISTORY_STORAGE_ADDRESS;
     use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
     use reth_evm::{ConfigureEvm, NextBlockEnvAttributes};
     use reth_primitives_traits::{
@@ -755,6 +808,7 @@ mod tests {
             cache: None,
             evm_env,
             evm_config,
+            pre_execution_storage: Arc::from([]),
             stop: Arc::default(),
             parallel,
         }
@@ -1388,5 +1442,63 @@ mod tests {
         for expected in remaining {
             assert_eq!(prewarming.next().unwrap().tx.hash(), expected.hash());
         }
+    }
+
+    #[test]
+    fn pre_execution_storage_db_serves_overrides_and_falls_through() {
+        #[derive(Default)]
+        struct MapDb(std::collections::HashMap<(Address, U256), U256>);
+
+        impl Database for MapDb {
+            type Error = core::convert::Infallible;
+
+            fn get_account(&mut self, _: &Address) -> Result<Option<AccountInfo>, Self::Error> {
+                Ok(None)
+            }
+
+            fn get_code_by_hash(&mut self, _: &B256) -> Result<Bytecode, Self::Error> {
+                Ok(Default::default())
+            }
+
+            fn get_storage(
+                &mut self,
+                address: &Address,
+                index: &U256,
+            ) -> Result<U256, Self::Error> {
+                Ok(self.0.get(&(*address, *index)).copied().unwrap_or_default())
+            }
+
+            fn get_block_hash(&mut self, _: &U256) -> Result<B256, Self::Error> {
+                Ok(B256::ZERO)
+            }
+        }
+
+        let history = HISTORY_STORAGE_ADDRESS;
+        let slot = U256::from(12);
+        let parent_hash_val = U256::from(0xdead_beefu64);
+        let untouched_slot = U256::from(99);
+        let existing_val = U256::from(77);
+
+        let mut inner = MapDb::default();
+        inner.0.insert((history, slot), U256::from(1));
+        inner.0.insert((history, untouched_slot), existing_val);
+
+        let mut wrapped = PreExecutionStorageDb {
+            inner,
+            overrides: Arc::from([(history, slot, parent_hash_val)]),
+        };
+        assert_eq!(
+            wrapped.get_storage(&history, &slot).unwrap(),
+            parent_hash_val
+        );
+        assert_eq!(
+            wrapped.get_storage(&history, &untouched_slot).unwrap(),
+            existing_val
+        );
+        // Underlying DB was not mutated.
+        assert_eq!(
+            wrapped.inner.get_storage(&history, &slot).unwrap(),
+            U256::from(1)
+        );
     }
 }
