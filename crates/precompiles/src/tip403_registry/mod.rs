@@ -72,9 +72,9 @@ pub struct TIP403Registry {
 #[derive(Debug, Clone, Default, Storable)]
 pub struct TokenTransferPolicy {
     /// Active transfer policy ID.
-    policy_id: u64,
+    pub policy_id: u64,
     /// Distinguishes an unset binding from the valid reject-all policy ID `0`.
-    is_set: bool,
+    pub is_set: bool,
 }
 
 /// Per-account TIP-1028 receive policy configuration.
