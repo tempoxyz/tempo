@@ -106,21 +106,9 @@ split-debuginfo = "unpacked"
 [profile.dev.build-override]
 debug = "line-tables-only"
 
-# Falcon-512 signing and verification are on the consensus hot path and are orders of
-# magnitude slower unoptimized, which stalls multi-validator tests.
-[profile.dev.package.fn-dsa-comm]
-opt-level = 3
-
-[profile.dev.package.fn-dsa-kgen]
-opt-level = 3
-
-[profile.dev.package.fn-dsa-sign]
-opt-level = 3
-
-[profile.dev.package.fn-dsa-vrfy]
-opt-level = 3
-
-[profile.dev.package.ml-kem]
+# ML-DSA-65 signing and verification and ML-KEM-768 run in aws-lc on the consensus hot path.
+# Its C build follows the package's opt-level, and unoptimized it stalls multi-validator tests.
+[profile.dev.package.aws-lc-sys]
 opt-level = 3
 
 # Meant for testing - all optimizations, but with debug assertions and overflow checks.
@@ -465,6 +453,29 @@ bitflags = "2.11.1"
 smolgen = { version = "0.1.2", features = ["build", "cargo", "emit_and_set", "gitcl"] }
 
 [patch.crates-io]
+# Commonware stack commonwarexyz/monorepo stack 5916 (#5914..#5956): ML-KEM, ML-DSA, SAKE over any KEM.
+commonware-actor = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-broadcast = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-codec = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-codec-macros = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-coding = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-conformance = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-conformance-macros = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-consensus = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-cryptography = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-formatting = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-invariants = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-macros = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-macros-impl = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-math = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-p2p = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-parallel = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-resolver = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-runtime = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-runtime-macros = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-storage = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-stream = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
+commonware-utils = { git = "https://github.com/commonwarexyz/monorepo", rev = "ef850000a4954d22dcadbd1d6cb9d74bcc8a2911" }
 # LLVM 23 support is not released yet.
 inkwell = { git = "https://github.com/TheDan64/inkwell", rev = "c9d9734ae17dbaf1d9902dab3b8ee9d2041781ff" }
 
