@@ -374,7 +374,7 @@ impl PrimitiveSignature {
 
     /// The owner of a configurable account owner approval: the signer recovered over `digest`
     /// for a classical approval, or the address derived from an SLH-DSA approval's embedded public
-    /// key, whose signature [`Self::verify_slh_dsa`] still has to check.
+    /// key, whose signature `verify_slh_dsa` still has to check.
     pub fn approval_owner(&self, digest: &B256) -> Result<Address, RecoveryError> {
         match self {
             Self::SlhDsa128s(sig) => Ok(derive_slh_dsa_128s_address(&sig.public_key)),
@@ -2347,6 +2347,23 @@ mod slh_dsa_tests {
         let role_key = keccak256([INNER_DIGEST.as_slice(), &message].concat());
         assert!(signature.verify_approvals(role_key).is_err());
         assert!(signature.verify_approvals(INNER_DIGEST).is_err());
+    }
+
+    #[test]
+    fn precompile_gas_excludes_slh_dsa_calldata() {
+        let ecdsa = ecdsa();
+        let config = config(&ecdsa, 1);
+        let signature = two_of_two(&config, &ecdsa, 1, tx_payload, false);
+        let slh = signature
+            .signatures()
+            .iter()
+            .find(|approval| approval.is_slh_dsa())
+            .unwrap();
+        assert_eq!(
+            signature.verification_gas().unwrap()
+                - signature.precompile_verification_gas().unwrap(),
+            slh.verification_gas() - SLH_DSA_128S_VERIFY_GAS
+        );
     }
 
     #[test]

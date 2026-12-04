@@ -472,7 +472,8 @@ impl ConfigurableAccountSignature {
                 }
             }
         }
-        self.verified_digest.get_or_init(|| cache_key);
+        #[allow(clippy::useless_conversion)]
+        self.verified_digest.get_or_init(|| cache_key.into());
         Ok(())
     }
 
@@ -551,6 +552,19 @@ impl ConfigurableAccountSignature {
                 keccak_gas(CONFIGURABLE_ACCOUNT_SIGNATURE_PREIMAGE_LEN)?,
             ])
             .try_fold(0u64, u64::checked_add)
+    }
+
+    /// [`Self::verification_gas`] as charged by precompile helpers, whose input cost already
+    /// covers the approval bytes: each SLH-DSA approval costs only its base verification gas
+    /// (TIP-1190). Returns `None` if the cost overflows `u64`.
+    pub fn precompile_verification_gas(&self) -> Option<u64> {
+        let slh_dsa_calldata_gas = self
+            .signatures
+            .iter()
+            .filter(|signature| signature.is_slh_dsa())
+            .map(|signature| signature.verification_gas() - signature.base_verification_gas())
+            .try_fold(0u64, u64::checked_add)?;
+        self.verification_gas()?.checked_sub(slh_dsa_calldata_gas)
     }
 
     /// Verification gas this signature adds on top of the base 21k, which already covers one

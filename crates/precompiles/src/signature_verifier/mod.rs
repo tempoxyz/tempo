@@ -230,7 +230,7 @@ impl SignatureVerifier {
             0
         };
         let verification_gas = signature
-            .verification_gas()
+            .precompile_verification_gas()
             .and_then(|gas| gas.checked_add(initial_proof_gas))
             .ok_or(TempoPrecompileError::OutOfGas)?;
         self.storage.deduct_gas(verification_gas)?;
