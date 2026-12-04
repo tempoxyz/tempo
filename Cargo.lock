@@ -3650,8 +3650,6 @@ dependencies = [
 [[package]]
 name = "commonware-stream"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64f4298f014691edfee87a44649da6411ef3a1e6bc1c21afc8ca72291b54a5d9"
 dependencies = [
  "commonware-codec",
  "commonware-cryptography",
@@ -3660,8 +3658,12 @@ dependencies = [
  "commonware-runtime",
  "commonware-utils",
  "futures",
+ "hqc-kem",
  "rand_core 0.10.1",
+ "slhdsa",
  "thiserror 2.0.21",
+ "x25519-dalek 3.0.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -6050,6 +6052,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
  "digest 0.11.3",
+]
+
+[[package]]
+name = "hqc-kem"
+version = "0.1.0-rc.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a17f8c7ca9e20957a346a39a110c8f05a4c9fdb9ce2bb15d08a1a72ecec44710"
+dependencies = [
+ "ctutils",
+ "pkcs8 0.11.0",
+ "rand 0.10.3",
+ "sha3 0.12.0",
+ "shake",
+ "subtle",
+ "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
@@ -13549,6 +13567,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "shake"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a"
+dependencies = [
+ "digest 0.11.3",
+ "keccak",
+ "sponge-cursor",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13858,6 +13887,11 @@ dependencies = [
  "slatedb-common",
  "thiserror 1.0.69",
 ]
+
+[[package]]
+name = "slhdsa"
+version = "0.2.0"
+source = "git+https://github.com/danrobinson/rust-pq?rev=462724e2b5f8ffe63a2ce76c9b1ab07099c1807b#462724e2b5f8ffe63a2ce76c9b1ab07099c1807b"
 
 [[package]]
 name = "small_btree"

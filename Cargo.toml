@@ -11,6 +11,8 @@ keywords = ["blockchain", "ethereum", "evm", "payments", "tempo"]
 publish = false
 
 [workspace]
+# Patched crates under vendor/ build as their own packages.
+exclude = ["vendor"]
 members = [
   "contrib/antithesis/reth-state-root",
   "contrib/antithesis/trie-shapes",
@@ -104,6 +106,13 @@ split-debuginfo = "unpacked"
 # the other (e.g. `glob` via bindgen) changes hash and rebuilds librocksdb-sys (~3.5 min).
 [profile.dev.build-override]
 debug = "line-tables-only"
+
+# The post-quantum p2p handshake prototype is too slow to use unoptimized.
+[profile.dev.package.hqc-kem]
+opt-level = 3
+
+[profile.dev.package.slhdsa]
+opt-level = 3
 
 # Meant for testing - all optimizations, but with debug assertions and overflow checks.
 [profile.hivetests]
@@ -446,6 +455,9 @@ bitflags = "2.11.1"
 smolgen = { version = "0.1.2", features = ["build", "cargo", "emit_and_set", "gitcl"] }
 
 [patch.crates-io]
+# Post-quantum hybrid p2p handshake prototype (PQ-SAKE), vendored from commonware-stream 2026.11.0.
+commonware-stream = { path = "vendor/commonware-stream-pq" }
+
 # LLVM 23 support is not released yet.
 inkwell = { git = "https://github.com/TheDan64/inkwell", rev = "c9d9734ae17dbaf1d9902dab3b8ee9d2041781ff" }
 
