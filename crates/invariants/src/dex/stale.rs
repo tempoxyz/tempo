@@ -138,9 +138,7 @@ impl Probe for Stale {
             } else {
                 (b.base, b.quote)
             };
-            let (Some(&escrow_policy), Some(&payout_policy)) =
-                (policies.get(&escrow), policies.get(&payout))
-            else {
+            let Some(&escrow_policy) = policies.get(&escrow) else {
                 continue;
             };
             let sender = batch.push(
@@ -151,14 +149,18 @@ impl Probe for Stale {
                     user: order.maker,
                 },
             );
-            let recipient = batch.push(
-                None,
-                TIP403_REGISTRY_ADDRESS,
-                &ITIP403Registry::isAuthorizedRecipientCall {
-                    policyId: payout_policy,
-                    user: order.maker,
-                },
-            );
+            // The DEX asks the payout token only once the sender passes, so an unread payout
+            // policy leaves only the payout half unprobed.
+            let recipient = policies.get(&payout).map(|&payout_policy| {
+                batch.push(
+                    None,
+                    TIP403_REGISTRY_ADDRESS,
+                    &ITIP403Registry::isAuthorizedRecipientCall {
+                        policyId: payout_policy,
+                        user: order.maker,
+                    },
+                )
+            });
             let amount = if order.isBid {
                 Escrow::bid(order.remaining, order.tick)
             } else {
@@ -179,7 +181,7 @@ impl Probe for Stale {
                 let sender_blocked =
                     denied::<ITIP403Registry::isAuthorizedSenderCall>(answers.outcome(&sender));
                 let recipient_blocked = denied::<ITIP403Registry::isAuthorizedRecipientCall>(
-                    answers.outcome(&recipient),
+                    recipient.as_ref().and_then(|r| answers.outcome(r)),
                 );
                 (sender_blocked || recipient_blocked).then_some((
                     maker,
