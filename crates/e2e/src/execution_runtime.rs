@@ -185,6 +185,16 @@ impl Builder {
                 .extra_fields
                 .insert_value("t15Time".to_string(), t15_time)
                 .unwrap();
+
+            // Later forks would bypass the T15 transition being tested.
+            for &fork in TempoHardfork::VARIANTS {
+                if fork > TempoHardfork::T15 {
+                    genesis.config.extra_fields.remove(
+                        fork.genesis_key()
+                            .expect("post-genesis fork has an activation key"),
+                    );
+                }
+            }
         }
 
         genesis.extra_data = initial_dkg_outcome.encode().into();

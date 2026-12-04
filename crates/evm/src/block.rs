@@ -585,6 +585,7 @@ impl<'a> TempoBlockExecutor<'a> {
         .abi_encode()
         .into();
 
+        crate::handler::configure_tx_gas_params(self.evm_mut(), false);
         let result = self
             .evm_mut()
             .system_call(
@@ -858,6 +859,7 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         if self.evm().config_spec_id().is_t13() {
             if self.prague_active && !self.evm().block().number.is_zero() {
                 let parent_hash = self.inner.context().parent_hash;
+                crate::handler::configure_tx_gas_params(self.evm_mut(), false);
                 let result = self
                     .evm_mut()
                     .system_call(SystemTx::new(
@@ -2561,8 +2563,10 @@ mod tests {
         assert!(executor.receipts().is_empty());
     }
 
-    #[test]
-    fn test_current_committee_system_call_writes_boundary_outcome() {
+    #[test_case(TempoHardfork::T8)]
+    #[test_case(TempoHardfork::T16)]
+    #[test_case(TempoHardfork::T17)]
+    fn test_current_committee_system_call_writes_boundary_outcome(spec: TempoHardfork) {
         let chainspec = test_chainspec();
         let mut db = InMemoryDB::default();
         let outcome = OnchainDkgOutcome::dealt(42, 3);
@@ -2576,13 +2580,17 @@ mod tests {
             .with_block_number(4)
             .with_epoch_length(5)
             .with_extra_data(outcome.encode().into())
-            .with_spec(TempoHardfork::T8)
+            .with_spec(spec)
             .build(&mut db, &chainspec);
         executor
             .deploy_precompile_at_boundary(CURRENT_COMMITTEE_ADDRESS, &[])
             .unwrap();
 
+        crate::handler::configure_tx_gas_params(executor.evm_mut(), false);
+        let general = executor.evm().version().gas_params;
+        crate::handler::configure_tx_gas_params(executor.evm_mut(), true);
         executor.apply_current_committee_system_call().unwrap();
+        assert_eq!(executor.evm().version().gas_params, general);
 
         let committee = read_current_committee(&mut executor);
         assert_eq!(committee.epoch, outcome.epoch);
@@ -3156,7 +3164,7 @@ mod tests {
                 .extra_fields
                 .insert_value("t13Time".into(), activation)
                 .unwrap();
-            for fork in ["t14Time", "t15Time"] {
+            for fork in ["t14Time", "t15Time", "t16Time", "t17Time"] {
                 genesis
                     .config
                     .extra_fields
@@ -3233,10 +3241,12 @@ mod tests {
         expected_runtimes: [Bytes; 3],
     ) {
         let mut genesis = DEV.genesis().clone();
-        genesis
-            .config
-            .extra_fields
-            .insert("t15Time".into(), serde_json::Value::Null);
+        for fork in ["t15Time", "t16Time", "t17Time"] {
+            genesis
+                .config
+                .extra_fields
+                .insert(fork.into(), serde_json::Value::Null);
+        }
         for (key, activation) in [("t13Time", t13_activation), ("t14Time", t14_activation)] {
             genesis
                 .config
@@ -3291,6 +3301,12 @@ mod tests {
         expected_runtimes: [Bytes; 3],
     ) {
         let mut genesis = DEV.genesis().clone();
+        for fork in ["t16Time", "t17Time"] {
+            genesis
+                .config
+                .extra_fields
+                .insert(fork.into(), serde_json::Value::Null);
+        }
         for (fork, activation) in ["t13Time", "t14Time", "t15Time"].into_iter().zip(schedule) {
             genesis
                 .config
