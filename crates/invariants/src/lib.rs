@@ -30,6 +30,7 @@ pub mod model;
 pub mod receive_policy;
 pub mod storage;
 pub mod tip20;
+pub mod tip403;
 pub mod tx;
 
 /// A Tempo check, applying from and until the hardforks its metadata names.
@@ -170,6 +171,10 @@ areas! {
     Tip20 {
         diff: [tip20::DIFF_CHECKS],
         model: tip20::check => [tip20::CHECKS, tip20::roles::CHECKS],
+    }
+    Tip403 {
+        model: tip403::check => [tip403::CHECKS, tip403::probe::CHECKS, tip403::rewards::CHECKS],
+        view: tip403::VIEW => "The TIP-403 registry's views answer.",
     }
     FeeAmm {
         model: fee_amm::check => [fee_amm::CHECKS, fee_amm::FLOW_CHECKS, fee_amm::exit::CHECKS],

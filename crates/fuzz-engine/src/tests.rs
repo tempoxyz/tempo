@@ -25,8 +25,9 @@ use tempo_chainspec::{
     hardfork::{TempoHardfork, TempoHardforks},
 };
 use tempo_contracts::precompiles::{
-    CURRENT_COMMITTEE_ADDRESS, IRolesAuth, IStablecoinDEX, ITIP20, ITIPFeeAMM, PATH_USD_ADDRESS,
-    STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS, ZONE_VERIFIER_ADDRESS,
+    CURRENT_COMMITTEE_ADDRESS, IRolesAuth, IStablecoinDEX, ITIP20, ITIP403Registry, ITIPFeeAMM,
+    PATH_USD_ADDRESS, STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS, TIP403_REGISTRY_ADDRESS,
+    ZONE_VERIFIER_ADDRESS,
 };
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_evm::{TempoEvm, TempoEvmConfig, consensus::TempoConsensus};
@@ -36,7 +37,7 @@ use tempo_fuzz_types::{
     StorageChangeOutput, TempoBlock, TempoBlockchainInput, TempoExecutionOutcome,
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TxIndex, TxOutcome,
 };
-use tempo_invariants::{dex, fee_amm, storage, tip20, tx};
+use tempo_invariants::{Area, dex, fee_amm, storage, tip20, tx};
 use tempo_precompiles::{
     storage::StorageKey as _,
     storage_layout,
@@ -1326,4 +1327,255 @@ fn each_receipt_after_a_blocks_first_is_judged_for_its_cumulative_gas() {
     let block = t4_block(vec![transfer(0, 7), transfer(1, 7), transfer(2, 7)]);
     let outcome = run(genesis(), vec![block]);
     assert_eq!(counts(&outcome, "TEMPO-BLOCK-GAS-MONOTONIC"), (2, 2, 0));
+}
+
+#[test_case(TempoHardfork::T4)]
+#[test_case(TempoHardfork::T9)]
+fn tip403_policy_and_reward_flows_hold_every_check_they_arm(hardfork: TempoHardfork) {
+    use ITIP403Registry::{
+        PolicyType, createCompoundPolicyCall, createPolicyCall, createPolicyWithAccountsCall,
+        modifyPolicyBlacklistCall, modifyPolicyWhitelistCall, setPolicyAdminCall,
+    };
+
+    let mut txs = Vec::new();
+    let mut push = |to, data: Vec<u8>| {
+        let nonce = txs.len() as u64;
+        txs.push(call(nonce, to, data.into(), 2_000_000));
+    };
+    let (reg, tok) = (TIP403_REGISTRY_ADDRESS, PATH_USD_ADDRESS);
+    push(
+        reg,
+        createPolicyCall {
+            admin: SENDER,
+            policyType: PolicyType::WHITELIST,
+        }
+        .abi_encode(),
+    );
+    push(
+        reg,
+        createPolicyWithAccountsCall {
+            admin: SENDER,
+            policyType: PolicyType::BLACKLIST,
+            accounts: vec![RECIPIENT],
+        }
+        .abi_encode(),
+    );
+    push(
+        reg,
+        modifyPolicyWhitelistCall {
+            policyId: 2,
+            account: SENDER,
+            allowed: true,
+        }
+        .abi_encode(),
+    );
+    push(
+        reg,
+        modifyPolicyWhitelistCall {
+            policyId: 2,
+            account: tok,
+            allowed: true,
+        }
+        .abi_encode(),
+    );
+    push(
+        reg,
+        modifyPolicyBlacklistCall {
+            policyId: 3,
+            account: RECIPIENT,
+            restricted: false,
+        }
+        .abi_encode(),
+    );
+    push(
+        reg,
+        setPolicyAdminCall {
+            policyId: 3,
+            admin: RECIPIENT,
+        }
+        .abi_encode(),
+    );
+    push(
+        reg,
+        createCompoundPolicyCall {
+            senderPolicyId: 2,
+            recipientPolicyId: 2,
+            mintRecipientPolicyId: 1,
+        }
+        .abi_encode(),
+    );
+    push(
+        tok,
+        ITIP20::changeTransferPolicyIdCall { newPolicyId: 4 }.abi_encode(),
+    );
+    if !hardfork.is_t7() {
+        push(
+            tok,
+            ITIP20::setRewardRecipientCall { recipient: SENDER }.abi_encode(),
+        );
+        push(
+            tok,
+            ITIP20::distributeRewardCall {
+                amount: U256::from(1_000),
+            }
+            .abi_encode(),
+        );
+    }
+    push(tok, ITIP20::claimRewardsCall {}.abi_encode());
+
+    let outcome = run(
+        genesis(),
+        vec![block(BlockHeaderInput::Context(context(hardfork, 0)), txs)],
+    );
+    assert_eq!(outcome.error, ErrorClass::None, "at {hardfork:?}");
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|r| r.outcome == TxOutcome::Success),
+        "{:?}",
+        outcome.receipts
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    for check in Area::Tip403
+        .checks()
+        .into_iter()
+        .filter(|c| c.meta().applies(&hardfork))
+    {
+        assert!(
+            counts(&outcome, check.id()).1 > 0,
+            "{} not armed at {hardfork:?}",
+            check.id()
+        );
+    }
+}
+
+#[test]
+fn tip403_probes_tolerate_an_exact_pre_state() {
+    let create = ITIP403Registry::createPolicyCall {
+        admin: SENDER,
+        policyType: ITIP403Registry::PolicyType::WHITELIST,
+    }
+    .abi_encode();
+    let claim = ITIP20::claimRewardsCall {}.abi_encode();
+    let blk = t4_block(vec![
+        call(0, TIP403_REGISTRY_ADDRESS, create.into(), 2_000_000),
+        call(1, PATH_USD_ADDRESS, claim.into(), 2_000_000),
+    ]);
+    let state = exact_genesis(StateInput::default(), std::slice::from_ref(&blk));
+    let outcome = run(exact(state), vec![blk]);
+    assert_eq!(outcome.error, ErrorClass::None);
+    assert_eq!(outcome.invariant_failures, []);
+    assert!(counts(&outcome, "TEMPO-TIP403-COUNTER").1 > 0);
+    assert!(counts(&outcome, "TEMPO-TIP403-BUILTINS").1 > 0);
+    assert!(counts(&outcome, "TEMPO-TIP403-REWARD-CLAIM-PRE-T9").1 > 0);
+}
+
+#[test]
+fn tip403_compound_policies_are_gated_to_t2() {
+    use tempo_contracts::precompiles::ITIP403Registry::{
+        PolicyType, createPolicyCall, setPolicyAdminCall,
+    };
+    use tempo_precompiles::tip403_registry::slots as tip403_slots;
+
+    let make_t1_block = |tx: Bytes| {
+        let header = context(TempoHardfork::T1, 0);
+        let system_input: Bytes = [
+            &[0xc0u8][..],
+            &U256::from(header.block_number).to_be_bytes::<32>(),
+        ]
+        .concat()
+        .into();
+        let system_tx: Bytes = TempoTxEnvelope::Legacy(
+            TxLegacy {
+                chain_id: Some(CHAIN_ID),
+                nonce: 0,
+                gas_price: 0,
+                gas_limit: 0,
+                to: TxKind::Call(Address::ZERO),
+                value: U256::ZERO,
+                input: system_input,
+            }
+            .into_signed(Signature::new(U256::ZERO, U256::ZERO, false)),
+        )
+        .encoded_2718()
+        .into();
+        TempoBlock {
+            header: BlockHeaderInput::Context(header),
+            txs: vec![tx, system_tx],
+            senders: vec![SENDER, Address::ZERO],
+        }
+    };
+
+    // Valid T1 state: simple policy views and pre-T2 compound absence hold; T2 compound views stay inactive.
+    let create = call(
+        0,
+        TIP403_REGISTRY_ADDRESS,
+        createPolicyCall {
+            admin: SENDER,
+            policyType: PolicyType::WHITELIST,
+        }
+        .abi_encode()
+        .into(),
+        2_000_000,
+    );
+    let (outcome, rejection) = run_on(
+        &Tempo,
+        input(
+            PreState::Genesis(genesis_state()),
+            vec![make_t1_block(create)],
+        ),
+    );
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.receipts.len(), 2);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(outcome.invariant_failures, []);
+    assert!(counts(&outcome, "TEMPO-TIP403-POLICY-VIEWS").1 > 0);
+    assert!(counts(&outcome, "TEMPO-TIP403-NO-COMPOUND-PRE-T2").1 > 0);
+    assert!(
+        !outcome
+            .invariant_counts
+            .contains_key("TEMPO-TIP403-COMPOUND-VIEWS")
+    );
+
+    // Unreachable T1 pre-state with a stored COMPOUND record is rejected as BrokenPreState
+    // rather than surfacing downstream IMMUTABLE/CALL failures.
+    let mut bad_state = genesis_state();
+    let reg = bad_state
+        .accounts
+        .entry(TIP403_REGISTRY_ADDRESS)
+        .or_default();
+    let record_slot = U256::from(2u64).mapping_slot(tip403_slots::POLICY_RECORDS);
+    let packed =
+        (U256::from_be_slice(SENDER.as_slice()) << 8) | U256::from(PolicyType::COMPOUND as u8);
+    reg.storage
+        .insert(tip403_slots::POLICY_ID_COUNTER, U256::from(3u64));
+    reg.storage.insert(record_slot, packed);
+    let mutate_compound = call(
+        0,
+        TIP403_REGISTRY_ADDRESS,
+        setPolicyAdminCall {
+            policyId: 2,
+            admin: RECIPIENT,
+        }
+        .abi_encode()
+        .into(),
+        2_000_000,
+    );
+    let (outcome, rejection) = run_on(
+        &Tempo,
+        input(
+            PreState::Genesis(bad_state),
+            vec![make_t1_block(mutate_compound)],
+        ),
+    );
+    assert_eq!(outcome.error, ErrorClass::BrokenPreState, "{rejection:?}");
+    assert!(
+        outcome
+            .invariant_failures
+            .iter()
+            .any(|f| f.violation.id == "TEMPO-TIP403-NO-COMPOUND-PRE-T2"),
+        "{:?}",
+        outcome.invariant_failures
+    );
 }

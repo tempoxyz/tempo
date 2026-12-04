@@ -92,9 +92,10 @@ impl Engine for Zone {
         })
     }
 
-    /// A zone runs no fee AMM or stablecoin DEX.
+    /// A zone runs no fee AMM, stablecoin DEX, or local TIP-403 registry (its TIP-403 storage is
+    /// mirrored read-only from Tempo L1).
     fn runs(area: Area) -> bool {
-        !matches!(area, Area::FeeAmm | Area::Dex)
+        !matches!(area, Area::FeeAmm | Area::Dex | Area::Tip403)
     }
 
     fn genesis(&self) -> &Cache {
