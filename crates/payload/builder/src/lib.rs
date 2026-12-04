@@ -471,6 +471,7 @@ where
             self.evm_config.clone(),
             self.config.enable_parallel,
         );
+        let contended_targets = prewarm_ctx.contended_targets();
         let mut best_txs = if self.config.enable_prewarming {
             if self.config.enable_parallel {
                 PayloadTransactions::Parallel(BestTransactionsPrewarming::new(
@@ -652,11 +653,19 @@ where
 
             let execution_result = if let Some(replay) = pool_tx.replay.take() {
                 parallel_transactions_executed += 1;
-                executor.execute_transaction_with_actions(
-                    tx.transaction.executable(),
-                    *replay,
-                    result_closure,
-                )
+                executor
+                    .execute_transaction_with_actions(
+                        tx.transaction.executable(),
+                        *replay,
+                        result_closure,
+                    )
+                    .inspect(|()| {
+                        if let Some(target) =
+                            tempo_evm::primary_replay_target(tx.transaction.inner(), hardfork)
+                        {
+                            contended_targets.record_success(target);
+                        }
+                    })
             } else {
                 executor.invalidate_expiring_nonce_cache();
                 executor
@@ -715,6 +724,14 @@ where
                         if let Some(err) =
                             StorageActionReplayError::from_internal_block_execution_error(&err)
                         {
+                            if matches!(err, StorageActionReplayError::ActionConflict)
+                                && let Some(target) = tempo_evm::primary_replay_target(
+                                    tx.transaction.inner(),
+                                    hardfork,
+                                )
+                            {
+                                contended_targets.record_conflict(target);
+                            }
                             invalid_pool_transaction_execution_attempts += 1;
                             best_txs.mark_invalid(
                                 &pool_tx,

@@ -16,7 +16,10 @@ use reth_tasks::{TaskExecutor, WorkerStatefulPool};
 use reth_transaction_pool::{
     BestTransactions, PoolTransaction, error::InvalidPoolTransactionError,
 };
-use tempo_evm::{ExpiringNonceReplay, StorageActionReplay, TempoEvmConfig, evm::TempoEvm};
+use tempo_evm::{
+    ContendedTargetTracker, ExpiringNonceReplay, StorageActionReplay, TempoEvmConfig,
+    evm::TempoEvm, primary_replay_target,
+};
 use tempo_transaction_pool::{AASequenceId, StateAwarePoolTransaction, best::BestTransaction};
 use tracing::{instrument, trace};
 
@@ -109,13 +112,16 @@ impl BestTransactionsPrewarming {
                 };
 
                 let parallel = ctx.prewarm.parallel;
+                let contended = parallel
+                    && primary_replay_target(tx.transaction.inner(), ctx.prewarm.evm_env.spec)
+                        .is_some_and(|target| ctx.prewarm.contended_targets.is_contended(target));
                 let prewarm = ctx.prewarm.clone();
                 let commands_tx = ctx.commands_tx.clone();
-                // Only parallel jobs send their result; in sequential mode the transaction is
-                // forwarded below before its prewarm job runs.
-                let transactions_tx = parallel.then(|| ctx.transactions_tx.clone());
+                // Only non-contended parallel jobs wait to send a replay; sequential and
+                // contended-target transactions forward immediately while workers warm reads.
+                let transactions_tx = (parallel && !contended).then(|| ctx.transactions_tx.clone());
 
-                if !parallel {
+                if !parallel || contended {
                     let _ = ctx
                         .transactions_tx
                         .send(Some(PrewarmedTransaction::without_replay(tx.clone())));
@@ -209,7 +215,11 @@ impl BestTransactionsPrewarming {
 
                 trace!(target: "payload_builder", "Prewarmed transaction");
 
-                if !prewarm.parallel {
+                if !prewarm.parallel
+                    || primary_replay_target(tx.transaction.inner(), prewarm.evm_env.spec)
+                        .is_some_and(|target| prewarm.contended_targets.is_contended(target))
+                {
+                    evm.ext().actions.clear();
                     return None;
                 }
 
@@ -365,6 +375,7 @@ pub(crate) struct PrewarmingExecutionContext<Provider> {
     evm_env: EvmEnvFor<TempoEvmConfig>,
     evm_config: TempoEvmConfig,
     stop: Arc<AtomicBool>,
+    contended_targets: Arc<ContendedTargetTracker>,
     parallel: bool,
 }
 
@@ -389,6 +400,7 @@ where
             evm_env,
             evm_config,
             stop: Arc::new(AtomicBool::new(false)),
+            contended_targets: Arc::new(ContendedTargetTracker::new()),
             parallel,
         }
     }
@@ -434,6 +446,10 @@ where
         }
 
         Some(evm)
+    }
+
+    pub(crate) fn contended_targets(&self) -> Arc<ContendedTargetTracker> {
+        self.contended_targets.clone()
     }
 
     pub(crate) fn executor(&self) -> TaskExecutor {
@@ -756,6 +772,7 @@ mod tests {
             evm_env,
             evm_config,
             stop: Arc::default(),
+            contended_targets: Arc::new(ContendedTargetTracker::new()),
             parallel,
         }
     }
