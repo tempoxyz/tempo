@@ -126,6 +126,7 @@ unknown-git = "deny"
 allow-git = [
   "https://github.com/alloy-rs/evm2",
   "https://github.com/awslabs/shuttle",
+  "https://github.com/danrobinson/rust-pq",
   "https://github.com/DaniPopes/evm2",
   "https://github.com/paradigmxyz/reth",
   "https://github.com/paradigmxyz/reth-core",

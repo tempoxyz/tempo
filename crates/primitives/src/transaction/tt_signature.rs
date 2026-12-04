@@ -6,20 +6,29 @@ use super::{
     },
 };
 use crate::{
-    crypto,
-    gas::{P256_VERIFY_GAS, SECP256K1_VERIFY_GAS, WEBAUTHN_VERIFY_GAS},
+    crypto::{
+        self, SLH_DSA_128S_PUBLIC_KEY_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH,
+        SLH_DSA_256S_PUBLIC_KEY_LENGTH, SLH_DSA_256S_SIGNATURE_LENGTH,
+    },
+    gas::{
+        P256_VERIFY_GAS, SECP256K1_VERIFY_GAS, SLH_DSA_128S_VERIFY_GAS, SLH_DSA_256S_VERIFY_GAS,
+        WEBAUTHN_VERIFY_GAS,
+    },
 };
 use alloc::vec::Vec;
 use alloy_consensus::crypto::RecoveryError;
 use alloy_eips::eip7623::{STANDARD_TOKEN_COST, tokens_in_calldata};
-use alloy_primitives::{Address, B256, Bytes, Signature, keccak256};
+use alloy_primitives::{Address, B256, B512, Bytes, Signature, keccak256};
 use alloy_rlp::{BufMut, Decodable, Encodable, Error as RlpError, Header, decode_exact};
 use sha2::{Digest, Sha256};
 
 // Always mark `p256` as used to avoid `unused_crate_dependencies` warnings in `std` builds.
 use p256 as _;
 
-pub use crate::crypto::{P256_ORDER, P256N_HALF, derive_p256_address, normalize_p256_s};
+pub use crate::crypto::{
+    P256_ORDER, P256N_HALF, derive_p256_address, derive_slh_dsa_128s_address,
+    derive_slh_dsa_256s_owner_id, normalize_p256_s,
+};
 
 #[cfg(not(feature = "std"))]
 use once_cell::race::OnceBox as OnceLock;
@@ -32,6 +41,22 @@ pub const SIGNATURE_TYPE_P256: u8 = 0x01;
 pub const SIGNATURE_TYPE_WEBAUTHN: u8 = 0x02;
 pub const SIGNATURE_TYPE_KEYCHAIN: u8 = 0x03;
 pub const SIGNATURE_TYPE_KEYCHAIN_V2: u8 = 0x04;
+/// SLH-DSA-SHA2-128s signature type identifier. Decodes only as a configurable account owner
+/// approval.
+pub const SIGNATURE_TYPE_SLH_DSA_128S: u8 = 0x06;
+/// SLH-DSA-SHAKE-256s signature type identifier. Decodes only as an owner approval of a
+/// configurable account with 32-byte owner IDs (`configV1`).
+pub const SIGNATURE_TYPE_SLH_DSA_256S: u8 = 0x07;
+
+/// Encoded length of an SLH-DSA-SHA2-128s signature: `0x06 || public_key (32) || signature
+/// (7,856)`.
+pub const SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH: usize =
+    1 + SLH_DSA_128S_PUBLIC_KEY_LENGTH + SLH_DSA_128S_SIGNATURE_LENGTH;
+
+/// Encoded length of an SLH-DSA-SHAKE-256s signature: `0x07 || public_key (64) || signature
+/// (29,792)`.
+pub const SLH_DSA_256S_SIGNATURE_ENCODED_LENGTH: usize =
+    1 + SLH_DSA_256S_PUBLIC_KEY_LENGTH + SLH_DSA_256S_SIGNATURE_LENGTH;
 
 /// P256 signature with pre-hash flag
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -75,6 +100,44 @@ pub struct WebAuthnSignature {
     pub webauthn_data: Bytes,
 }
 
+/// HashSLH-DSA-SHA2-128s signature (FIPS 205, SHA-256 prehash) with its public key.
+///
+/// Encoded as `0x06 || public_key || signature`. Valid only as a configurable account owner
+/// approval: it never decodes as a standalone signature and [`PrimitiveSignature::recover_signer`]
+/// rejects it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+pub struct SlhDsa128sSignature {
+    /// `PK.seed || PK.root`.
+    pub public_key: B256,
+    /// The 7,856-byte signature; decoding rejects any other length.
+    pub signature: Bytes,
+}
+
+/// HashSLH-DSA-SHAKE-256s signature (FIPS 205, 512-bit SHAKE256 prehash) with its public key.
+///
+/// Encoded as `0x07 || public_key || signature`. Valid only as an owner approval of a
+/// `configV1` configurable account, whose owner is the key's 32-byte owner ID.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+pub struct SlhDsa256sSignature {
+    /// `PK.seed || PK.root`.
+    pub public_key: B512,
+    /// The 29,792-byte signature; decoding rejects any other length.
+    pub signature: Bytes,
+}
+
+/// Why an owner approval did not yield a configured owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnerRecoveryError {
+    /// The approval does not verify, or an SLH-DSA-SHAKE-256s key derives a forbidden owner ID.
+    InvalidSignature,
+    /// The approval's owner is not configured.
+    NotOwner,
+}
+
 fn split_p256_signature_fields(
     sig_data: &[u8; P256_SIGNATURE_LENGTH],
 ) -> (&[u8; 32], &[u8; 32], &[u8; 32], &[u8; 32], bool) {
@@ -94,7 +157,8 @@ fn split_p256_signature_fields(
 }
 
 /// Primitive signature types that can be used standalone or within a Keychain signature.
-/// This enum contains only the base signature types: Secp256k1, P256, and WebAuthn.
+/// This enum contains only the base signature types: Secp256k1, P256, WebAuthn, and SLH-DSA,
+/// which is valid only as a configurable account owner approval.
 /// It does NOT support Keychain signatures to prevent recursion.
 ///
 /// Custom RLP and Compact encoding writes signature bytes directly through
@@ -106,7 +170,6 @@ fn split_p256_signature_fields(
     all(test, feature = "reth-codec"),
     reth_codecs::add_arbitrary_tests(compact, rlp)
 )]
-#[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
 pub enum PrimitiveSignature {
     /// Standard secp256k1 ECDSA signature (65 bytes: r, s, v)
     Secp256k1(Signature),
@@ -116,6 +179,14 @@ pub enum PrimitiveSignature {
 
     /// WebAuthn signature with variable-length authenticator data
     WebAuthn(WebAuthnSignature),
+
+    /// HashSLH-DSA-SHA2-128s signature with embedded public key (7,889 bytes). Decodes only as a
+    /// configurable account owner approval (see [`Self::from_owner_approval_bytes`]).
+    SlhDsa128s(SlhDsa128sSignature),
+
+    /// HashSLH-DSA-SHAKE-256s signature with embedded public key (29,857 bytes). Decodes only as a
+    /// configurable account owner approval (see [`Self::from_owner_approval_bytes`]).
+    SlhDsa256s(SlhDsa256sSignature),
 }
 
 impl PrimitiveSignature {
@@ -124,7 +195,19 @@ impl PrimitiveSignature {
     /// For backward compatibility with existing secp256k1 signatures:
     /// - If length is 65 bytes: treat as secp256k1 signature (no type identifier)
     /// - Otherwise: first byte is the signature type identifier
+    ///
+    /// SLH-DSA (`0x06`, `0x07`) is rejected as an unknown type: it is valid only as a configurable account
+    /// owner approval, which [`Self::from_owner_approval_bytes`] decodes.
     pub fn from_bytes(data: &[u8]) -> Result<Self, &'static str> {
+        Self::decode_typed(data, false)
+    }
+
+    /// Parses a configurable account owner approval: [`Self::from_bytes`], plus SLH-DSA.
+    pub fn from_owner_approval_bytes(data: &[u8]) -> Result<Self, &'static str> {
+        Self::decode_typed(data, true)
+    }
+
+    fn decode_typed(data: &[u8], allow_slh_dsa: bool) -> Result<Self, &'static str> {
         if data.is_empty() {
             return Err("Signature data is empty");
         }
@@ -180,6 +263,28 @@ impl PrimitiveSignature {
                     webauthn_data: Bytes::copy_from_slice(webauthn_data),
                 }))
             }
+            SIGNATURE_TYPE_SLH_DSA_128S if allow_slh_dsa => {
+                if sig_data.len() != SLH_DSA_128S_PUBLIC_KEY_LENGTH + SLH_DSA_128S_SIGNATURE_LENGTH
+                {
+                    return Err("Invalid SLH-DSA-SHA2-128s signature length");
+                }
+                let (public_key, signature) = sig_data.split_at(SLH_DSA_128S_PUBLIC_KEY_LENGTH);
+                Ok(Self::SlhDsa128s(SlhDsa128sSignature {
+                    public_key: B256::from_slice(public_key),
+                    signature: Bytes::copy_from_slice(signature),
+                }))
+            }
+            SIGNATURE_TYPE_SLH_DSA_256S if allow_slh_dsa => {
+                if sig_data.len() != SLH_DSA_256S_PUBLIC_KEY_LENGTH + SLH_DSA_256S_SIGNATURE_LENGTH
+                {
+                    return Err("Invalid SLH-DSA-SHAKE-256s signature length");
+                }
+                let (public_key, signature) = sig_data.split_at(SLH_DSA_256S_PUBLIC_KEY_LENGTH);
+                Ok(Self::SlhDsa256s(SlhDsa256sSignature {
+                    public_key: B512::from_slice(public_key),
+                    signature: Bytes::copy_from_slice(signature),
+                }))
+            }
 
             _ => Err("Unknown signature type identifier"),
         }
@@ -221,6 +326,16 @@ impl PrimitiveSignature {
                 out.put_slice(webauthn_sig.pub_key_x.as_slice());
                 out.put_slice(webauthn_sig.pub_key_y.as_slice());
             }
+            Self::SlhDsa128s(slh_dsa_sig) => {
+                out.put_u8(SIGNATURE_TYPE_SLH_DSA_128S);
+                out.put_slice(slh_dsa_sig.public_key.as_slice());
+                out.put_slice(&slh_dsa_sig.signature);
+            }
+            Self::SlhDsa256s(slh_dsa_sig) => {
+                out.put_u8(SIGNATURE_TYPE_SLH_DSA_256S);
+                out.put_slice(slh_dsa_sig.public_key.as_slice());
+                out.put_slice(&slh_dsa_sig.signature);
+            }
         }
     }
 
@@ -234,6 +349,12 @@ impl PrimitiveSignature {
             Self::Secp256k1(_) => SECP256K1_SIGNATURE_LENGTH,
             Self::P256(_) => 1 + P256_SIGNATURE_LENGTH,
             Self::WebAuthn(webauthn_sig) => 1 + webauthn_sig.webauthn_data.len() + 128,
+            Self::SlhDsa128s(slh_dsa_sig) => {
+                1 + SLH_DSA_128S_PUBLIC_KEY_LENGTH + slh_dsa_sig.signature.len()
+            }
+            Self::SlhDsa256s(slh_dsa_sig) => {
+                1 + SLH_DSA_256S_PUBLIC_KEY_LENGTH + slh_dsa_sig.signature.len()
+            }
         }
     }
 
@@ -243,6 +364,8 @@ impl PrimitiveSignature {
             Self::Secp256k1(_) => SignatureType::Secp256k1,
             Self::P256(_) => SignatureType::P256,
             Self::WebAuthn(_) => SignatureType::WebAuthn,
+            Self::SlhDsa128s(_) => SignatureType::SlhDsa128s,
+            Self::SlhDsa256s(_) => SignatureType::SlhDsa256s,
         }
     }
 
@@ -252,6 +375,8 @@ impl PrimitiveSignature {
             + match self {
                 Self::Secp256k1(_) | Self::P256(_) => 0,
                 Self::WebAuthn(webauthn_sig) => webauthn_sig.webauthn_data.len(),
+                Self::SlhDsa128s(slh_dsa_sig) => slh_dsa_sig.signature.len(),
+                Self::SlhDsa256s(slh_dsa_sig) => slh_dsa_sig.signature.len(),
             }
     }
 
@@ -261,6 +386,7 @@ impl PrimitiveSignature {
     /// - secp256k1: Uses standard ecrecover (signature verification + address recovery)
     /// - P256: Verifies P256 signature then derives address from public key
     /// - WebAuthn: Parses WebAuthn data, verifies P256 signature, derives address
+    /// - SLH-DSA: always rejected; it authorizes only as a configurable account owner approval
     pub fn recover_signer(
         &self,
         sig_hash: &B256,
@@ -303,7 +429,53 @@ impl PrimitiveSignature {
                     &webauthn_sig.pub_key_y,
                 ))
             }
+            Self::SlhDsa128s(_) | Self::SlhDsa256s(_) => Err(RecoveryError::new()),
         }
+    }
+
+    /// Recovers the 32-byte owner ID of a configurable account owner approval over `digest`
+    /// and its configured weight from `owner_weight`.
+    ///
+    /// Classical approvals recover a 20-byte address, embedded as `0x00 * 12 || address`. SLH-DSA
+    /// approvals derive the owner ID from their embedded public key and verify only once
+    /// `owner_weight` knows it, so a non-owner key costs no SLH-DSA verification.
+    pub(crate) fn recover_owner(
+        &self,
+        digest: &B256,
+        owner_weight: impl Fn(B256) -> Option<u8>,
+    ) -> Result<(B256, u8), OwnerRecoveryError> {
+        let (owner_id, verified) = match self {
+            Self::SlhDsa128s(sig) => {
+                let owner_id = derive_slh_dsa_128s_address(&sig.public_key).into_word();
+                let weight = owner_weight(owner_id).ok_or(OwnerRecoveryError::NotOwner)?;
+                let verified = crypto::verify_slh_dsa_128s(&sig.public_key, &sig.signature, digest);
+                ((owner_id, weight), verified)
+            }
+            Self::SlhDsa256s(sig) => {
+                let owner_id = derive_slh_dsa_256s_owner_id(&sig.public_key)
+                    .ok_or(OwnerRecoveryError::InvalidSignature)?;
+                let weight = owner_weight(owner_id).ok_or(OwnerRecoveryError::NotOwner)?;
+                let verified = crypto::verify_slh_dsa_256s(&sig.public_key, &sig.signature, digest);
+                ((owner_id, weight), verified)
+            }
+            _ => {
+                let owner_id = self
+                    .recover_signer(digest)
+                    .map_err(|_| OwnerRecoveryError::InvalidSignature)?
+                    .into_word();
+                let weight = owner_weight(owner_id).ok_or(OwnerRecoveryError::NotOwner)?;
+                ((owner_id, weight), true)
+            }
+        };
+        if !verified {
+            return Err(OwnerRecoveryError::InvalidSignature);
+        }
+        Ok(owner_id)
+    }
+
+    /// Whether this is an SLH-DSA signature (`0x06` or `0x07`).
+    pub const fn is_slh_dsa(&self) -> bool {
+        matches!(self, Self::SlhDsa128s(_) | Self::SlhDsa256s(_))
     }
 
     /// Gas to verify the signature itself, excluding any calldata cost.
@@ -312,11 +484,14 @@ impl PrimitiveSignature {
             Self::Secp256k1(_) => SECP256K1_VERIFY_GAS,
             Self::P256(_) => P256_VERIFY_GAS,
             Self::WebAuthn(_) => WEBAUTHN_VERIFY_GAS,
+            Self::SlhDsa128s(_) => SLH_DSA_128S_VERIFY_GAS,
+            Self::SlhDsa256s(_) => SLH_DSA_256S_VERIFY_GAS,
         }
     }
 
     /// Full gas to verify the signature: [`Self::base_verification_gas`] plus, for `WebAuthn`,
-    /// the calldata cost of `webauthn_data`.
+    /// the calldata cost of `webauthn_data` and, for SLH-DSA, of the whole encoding
+    /// `type || public_key || signature` (TIP-1190).
     ///
     /// This does not subtract the ecrecover baseline already covered by ordinary intrinsic gas.
     pub fn verification_gas(&self) -> u64 {
@@ -326,6 +501,10 @@ impl PrimitiveSignature {
                 self.base_verification_gas()
                     + tokens_in_calldata(&sig.webauthn_data) * STANDARD_TOKEN_COST
             }
+            Self::SlhDsa128s(_) | Self::SlhDsa256s(_) => {
+                self.base_verification_gas()
+                    + tokens_in_calldata(&self.to_bytes()) * STANDARD_TOKEN_COST
+            }
         }
     }
 
@@ -334,6 +513,7 @@ impl PrimitiveSignature {
     /// - Secp256k1: 0
     /// - P256: 5000
     /// - WebAuthn: 5000 + calldata cost of `webauthn_data`
+    /// - SLH-DSA: its verification gas - 3000 + calldata cost of its whole encoding
     pub fn intrinsic_verification_gas(&self) -> u64 {
         // Every signature type costs at least a secp256k1 verification, so this cannot underflow.
         self.verification_gas() - SECP256K1_VERIFY_GAS
@@ -501,6 +681,14 @@ impl KeychainSignature {
         if self.is_legacy() && self.signature.is_configurable_account() {
             return Err(RecoveryError::new());
         }
+        // SLH-DSA approvals authorize only an account's own transactions, not an access key.
+        if self
+            .signature
+            .as_configurable_account()
+            .is_some_and(ConfigurableAccountSignature::has_slh_dsa_approval)
+        {
+            return Err(RecoveryError::new());
+        }
         // Check if already cached
         if let Some(cached) = self.cached_key_id.get() {
             return Ok(*cached);
@@ -568,6 +756,44 @@ impl<'a> arbitrary::Arbitrary<'a> for KeychainSignature {
             },
             version,
             cached_key_id: OnceLock::new(), // Always start with empty cache
+        })
+    }
+}
+
+// Standalone signatures never decode as SLH-DSA, so generation leaves it to owner approvals.
+#[cfg(any(test, feature = "arbitrary"))]
+impl<'a> arbitrary::Arbitrary<'a> for PrimitiveSignature {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        Ok(match u.int_in_range(0..=2u8)? {
+            0 => Self::Secp256k1(u.arbitrary()?),
+            1 => Self::P256(u.arbitrary()?),
+            _ => Self::WebAuthn(u.arbitrary()?),
+        })
+    }
+}
+
+#[cfg(any(test, feature = "arbitrary"))]
+impl<'a> arbitrary::Arbitrary<'a> for SlhDsa128sSignature {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let public_key = u.arbitrary()?;
+        let mut signature = alloc::vec![0u8; SLH_DSA_128S_SIGNATURE_LENGTH];
+        u.fill_buffer(&mut signature)?;
+        Ok(Self {
+            public_key,
+            signature: signature.into(),
+        })
+    }
+}
+
+#[cfg(any(test, feature = "arbitrary"))]
+impl<'a> arbitrary::Arbitrary<'a> for SlhDsa256sSignature {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let public_key = u.arbitrary()?;
+        let mut signature = alloc::vec![0u8; SLH_DSA_256S_SIGNATURE_LENGTH];
+        u.fill_buffer(&mut signature)?;
+        Ok(Self {
+            public_key,
+            signature: signature.into(),
         })
     }
 }
@@ -2056,5 +2282,258 @@ mod compact_tests {
 
         let (decoded, _) = WebAuthnSignature::from_compact(&expected, expected.len());
         assert_eq!(decoded, sig);
+    }
+}
+
+#[cfg(test)]
+mod slh_dsa_tests {
+    use super::*;
+    use crate::{
+        crypto::{slh_dsa_128s_message, slh_dsa_256s_message},
+        transaction::{
+            AccountConfig, ConfigurableAccountConfig, ConfigurableAccountConfigV1,
+            ConfigurableAccountOwner, ConfigurableAccountOwnerV1, ConfigurableAccountQuorumError,
+            ConfigurableAccountSignatureError, MAX_CONFIGURABLE_ACCOUNT_CONFIG_V1_BYTES,
+            configurable_account_digest,
+        },
+    };
+    use alloy_signer::SignerSync;
+    use alloy_signer_local::PrivateKeySigner;
+
+    const INNER_DIGEST: B256 = B256::repeat_byte(0x11);
+
+    fn sign_128s(seed: u8, digest: B256) -> PrimitiveSignature {
+        let (mut sk, mut pk) = ([0u8; 64], [0u8; 32]);
+        slhdsa::sha2_128s::keygen(&[seed; 48], &mut sk, &mut pk);
+        let signature = slhdsa::sha2_128s::slh_sign_internal(
+            &slh_dsa_128s_message(digest.as_slice()),
+            &sk,
+            &[0; 16],
+        );
+        PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+            public_key: pk.into(),
+            signature: signature.into(),
+        })
+    }
+
+    fn sign_256s(seed: u8, digest: B256) -> PrimitiveSignature {
+        let (mut sk, mut pk) = ([0u8; 128], [0u8; 64]);
+        slhdsa::shake_256s::keygen(&[seed; 96], &mut sk, &mut pk);
+        let signature = slhdsa::shake_256s::slh_sign_internal(
+            &slh_dsa_256s_message(digest.as_slice()),
+            &sk,
+            &[0; 32],
+        );
+        PrimitiveSignature::SlhDsa256s(SlhDsa256sSignature {
+            public_key: pk.into(),
+            signature: signature.into(),
+        })
+    }
+
+    fn owner_id(approval: &PrimitiveSignature) -> B256 {
+        match approval {
+            PrimitiveSignature::SlhDsa128s(sig) => {
+                derive_slh_dsa_128s_address(&sig.public_key).into_word()
+            }
+            PrimitiveSignature::SlhDsa256s(sig) => {
+                derive_slh_dsa_256s_owner_id(&sig.public_key).unwrap()
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn config_v1(owner_ids: &[B256]) -> ConfigurableAccountConfigV1 {
+        let mut owners = owner_ids
+            .iter()
+            .map(|&owner_id| ConfigurableAccountOwnerV1 {
+                owner_id,
+                weight: 1,
+            })
+            .collect::<Vec<_>>();
+        owners.sort_by_key(|owner| owner.owner_id);
+        ConfigurableAccountConfigV1 {
+            salt: B256::repeat_byte(0x22),
+            version: 0,
+            threshold: u8::try_from(owners.len()).unwrap(),
+            owners,
+        }
+    }
+
+    /// Signs a 2-of-2 of one secp256k1 key and `slh`'s key under `config`, approvals in
+    /// ascending owner order.
+    fn two_of_two(
+        config: AccountConfig,
+        ecdsa: &PrivateKeySigner,
+        slh: impl Fn(B256) -> PrimitiveSignature,
+    ) -> Result<ConfigurableAccountSignature, ConfigurableAccountSignatureError> {
+        let account = config.derive_account().unwrap();
+        let digest = configurable_account_digest(INNER_DIGEST, account, 0);
+        let ecdsa_approval = PrimitiveSignature::Secp256k1(ecdsa.sign_hash_sync(&digest).unwrap());
+        let slh_approval = slh(digest);
+        let mut approvals = vec![
+            (ecdsa.address().into_word(), ecdsa_approval),
+            (owner_id(&slh_approval), slh_approval),
+        ];
+        approvals.sort_by_key(|(owner, _)| *owner);
+        ConfigurableAccountSignature::try_new(
+            account,
+            config,
+            approvals
+                .into_iter()
+                .map(|(_, approval)| approval)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn encodings_have_tip_1190_lengths_and_decode_only_as_owner_approvals() {
+        for (approval, length) in [
+            (sign_128s(1, INNER_DIGEST), 7_889),
+            (sign_256s(1, INNER_DIGEST), 29_857),
+        ] {
+            let bytes = approval.to_bytes();
+            assert_eq!(bytes.len(), length);
+            assert_eq!(approval.encoded_length(), length);
+            assert_eq!(
+                PrimitiveSignature::from_owner_approval_bytes(&bytes).unwrap(),
+                approval
+            );
+            assert_eq!(
+                PrimitiveSignature::from_bytes(&bytes),
+                Err("Unknown signature type identifier")
+            );
+            assert!(PrimitiveSignature::from_owner_approval_bytes(&bytes[..length - 1]).is_err());
+            assert!(approval.recover_signer(&INNER_DIGEST).is_err());
+            assert_eq!(
+                approval.verification_gas(),
+                approval.base_verification_gas() + tokens_in_calldata(&bytes) * STANDARD_TOKEN_COST
+            );
+        }
+    }
+
+    #[test]
+    fn ecdsa_and_slh_dsa_128s_two_of_two_config_v0() {
+        let ecdsa = PrivateKeySigner::from_bytes(&B256::repeat_byte(3)).unwrap();
+        let slh_owner = owner_id(&sign_128s(4, B256::ZERO));
+        let mut owners = vec![
+            ConfigurableAccountOwner {
+                owner: ecdsa.address(),
+                weight: 1,
+            },
+            ConfigurableAccountOwner {
+                owner: Address::from_word(slh_owner),
+                weight: 1,
+            },
+        ];
+        owners.sort_by_key(|owner| owner.owner);
+        let config = ConfigurableAccountConfig {
+            salt: B256::repeat_byte(0x33),
+            version: 0,
+            threshold: 2,
+            owners,
+        };
+        let signature = two_of_two(config.into(), &ecdsa, |digest| sign_128s(4, digest)).unwrap();
+        assert_eq!(signature.verify_approvals(INNER_DIGEST), Ok(()));
+        // The same key over another digest fails verification.
+        let signature = two_of_two(signature.config().clone(), &ecdsa, |_| {
+            sign_128s(4, B256::repeat_byte(0x99))
+        })
+        .unwrap();
+        assert!(matches!(
+            signature.verify_approvals(INNER_DIGEST),
+            Err(ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn ecdsa_and_slh_dsa_256s_two_of_two_config_v1() {
+        let ecdsa = PrivateKeySigner::from_bytes(&B256::repeat_byte(5)).unwrap();
+        let slh_owner = owner_id(&sign_256s(6, B256::ZERO));
+        let config = config_v1(&[ecdsa.address().into_word(), slh_owner]);
+        let signature =
+            two_of_two(config.clone().into(), &ecdsa, |digest| sign_256s(6, digest)).unwrap();
+        assert_eq!(signature.verify_approvals(INNER_DIGEST), Ok(()));
+        assert_ne!(signature.config_commitment(), B256::ZERO,);
+        // A key outside the configuration is rejected before any SLH-DSA verification.
+        let signature = two_of_two(config.into(), &ecdsa, |digest| sign_256s(7, digest)).unwrap();
+        assert_eq!(
+            signature.verify_approvals(INNER_DIGEST),
+            Err(ConfigurableAccountQuorumError::SignerNotOwner)
+        );
+    }
+
+    #[test]
+    fn slh_dsa_256s_requires_config_v1() {
+        let approval = sign_256s(8, INNER_DIGEST);
+        let config = ConfigurableAccountConfig {
+            salt: B256::repeat_byte(0x44),
+            version: 0,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner {
+                owner: Address::repeat_byte(1),
+                weight: 1,
+            }],
+        };
+        let account = config.derive_account().unwrap();
+        assert_eq!(
+            ConfigurableAccountSignature::try_new(account, config, vec![approval]).unwrap_err(),
+            ConfigurableAccountSignatureError::OwnerIdRequiresConfigV1
+        );
+    }
+
+    #[test]
+    fn config_v1_rlp_round_trips_and_rejects_other_formats() {
+        let config = AccountConfig::V1(config_v1(&[B256::repeat_byte(1), B256::repeat_byte(2)]));
+        let encoded = alloy_rlp::encode(&config);
+        assert_eq!(decode_exact::<AccountConfig>(&encoded).unwrap(), config);
+        let AccountConfig::V1(v1) = &config else {
+            unreachable!()
+        };
+
+        // The domain-separated commitment and address differ from a configV0 of the same owners.
+        let v0 = ConfigurableAccountConfig {
+            salt: v1.salt,
+            version: 0,
+            threshold: v1.threshold,
+            owners: vec![
+                ConfigurableAccountOwner {
+                    owner: Address::from_word(B256::repeat_byte(1)),
+                    weight: 1,
+                },
+                ConfigurableAccountOwner {
+                    owner: Address::from_word(B256::repeat_byte(2)),
+                    weight: 1,
+                },
+            ],
+        };
+        assert_ne!(v0.derive_account().unwrap(), v1.derive_account().unwrap());
+
+        // A format tag other than 1, or a sixth field, is rejected.
+        let mut fields = Vec::new();
+        v1.salt.encode(&mut fields);
+        v1.version.encode(&mut fields);
+        v1.threshold.encode(&mut fields);
+        v1.owners.encode(&mut fields);
+        for tail in [&[2u8][..], &[1, 1]] {
+            let mut payload = fields.clone();
+            for byte in tail {
+                byte.encode(&mut payload);
+            }
+            let mut encoded = Vec::new();
+            Header {
+                list: true,
+                payload_length: payload.len(),
+            }
+            .encode(&mut encoded);
+            encoded.extend_from_slice(&payload);
+            assert!(decode_exact::<AccountConfig>(&encoded).is_err());
+        }
+
+        // 48 owners encode within the 4,096-byte cap.
+        let ids = (1..=48u8).map(B256::repeat_byte).collect::<Vec<_>>();
+        let mut max = config_v1(&ids);
+        max.threshold = 8;
+        assert!(max.length() <= MAX_CONFIGURABLE_ACCOUNT_CONFIG_V1_BYTES);
+        assert!(max.validate().is_ok());
     }
 }
