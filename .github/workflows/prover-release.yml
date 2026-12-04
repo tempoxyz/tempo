@@ -286,7 +286,7 @@ jobs:
             prerelease="--prerelease"
           fi
 
-          # The entry has the shape of crates/precompiles/src/zone_verifier/pcrs.json.
+          # The entry has the shape of a `nitroV1` value in crates/chainspec/src/zone_verifier/pcrs.json.
           entry="$(jq -n \
             --arg commit "https://github.com/$GITHUB_REPOSITORY/commit/$COMMIT_SHA" \
             --arg image "$IMAGE" \

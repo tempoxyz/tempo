@@ -203,21 +203,16 @@ impl ZoneOutbox {
         // recipient must follow an org edge.
         let identity = ZoneIdentity::new();
         let enforced = ZoneIdentity::enforced(l1)?;
-        identity.ensure_transfer(
-            enforced,
-            call.token,
-            caller,
-            call.to,
-            TransferKind::Withdrawal,
-        )?;
-        if call.zoneFallbackRecipient != caller {
-            identity.ensure_transfer(
-                enforced,
-                call.token,
-                caller,
-                call.zoneFallbackRecipient,
-                TransferKind::InZone,
-            )?;
+        if enforced {
+            identity.ensure_transfer(call.token, caller, call.to, TransferKind::Withdrawal)?;
+            if call.zoneFallbackRecipient != caller {
+                identity.ensure_transfer(
+                    call.token,
+                    caller,
+                    call.zoneFallbackRecipient,
+                    TransferKind::InZone,
+                )?;
+            }
         }
         // The sender's org is public on Tempo, where the callback receiver reads it. It is recorded
         // only when the sender reveals it while ZoneIdentity is enforced; otherwise it is 0.
