@@ -1057,6 +1057,7 @@ Fee quotes are caller-independent: `eth_gasPrice` returns the fixed T1 gas price
 
 - `eth_getBalance`, `eth_getTransactionCount`: return `0x0` for accounts the caller may not read (no error, to avoid leaking account existence).
 - `eth_getTransactionByHash`, `eth_getTransactionReceipt`: return `null` if the caller may not read the sender. A receipt's logs are filtered as for the sender.
+- `zone_getUnsealedTransactionReceipt`: returns `null` if the caller may not read the sender. Logs are filtered as for `eth_getTransactionReceipt`.
 - `eth_sendRawTransaction`, `eth_sendRawTransactionSync`: reject if the transaction sender does not match the authenticated account.
 - `eth_fillTransaction`: fills but does not sign an unsigned transaction, with the same authenticated `from` enforcement as simulation methods.
 - `eth_call`, `eth_estimateGas`: `from` must equal the authenticated account. Account-indexed reads are then protected by the execution-level access controls described in [Privacy Modifications](#privacy-modifications), including for nested calls. At a block other than `latest` or `pending`, the call fails with `Unauthorized()` if it makes a read through `ZoneIdentity.canRead` that the latest block denies, like the methods above, even a read that would not revert, such as `canRead` itself. State override sets and block override objects are rejected.
@@ -1132,6 +1133,7 @@ operator RPC transports and the authenticated redacted RPC.
 | `zone_getZoneInfo` | Operator RPC and authenticated redacted RPC | Returns `zoneId`, `isAccessEnforced`, `isGatewayOpen`, `zoneTokens`, `sequencers`, `chainId`, and `tempoBlockNumber` |
 | `zone_getEncryptionKey` | Operator RPC and authenticated redacted RPC | Returns the active sequencer encryption key at the current Tempo L1 head |
 | `zone_deriveDepositAddresses` | Authenticated redacted RPC only | Returns TIP-1094 deposit addresses, with the master ID's recipient and creator, for a master ID whose recipient or creator is the caller and up to 1024 user tags, using the registry and key versions at the zone block the portal last settled |
+| `zone_getUnsealedTransactionReceipt` | Authenticated redacted RPC only | Returns the outcome of a transaction the sequencer executed in the Zone block it is still filling: `transactionHash`, `from`, `blockNumber`, `tempoBlockNumber`, `success`, `gasUsed` and `logs`. `null` once the block is sealed, while the transaction is pending, or when it is unknown |
 
 `zone_getEncryptionKey` reads the active key directly from the portal at the current Tempo L1 head.
 Its response is:
