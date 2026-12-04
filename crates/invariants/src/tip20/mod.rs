@@ -179,12 +179,7 @@ mod tests {
             calls: None,
             ran,
         };
-        Diff::new(
-            effects,
-            &keys.into_inner(),
-            |_| true,
-            crate::TempoHardfork::latest(),
-        )
+        Diff::new(effects, &keys.into_inner(), |_| true)
     }
 
     /// (armed, fired) of the diff check `id` on `diff`.

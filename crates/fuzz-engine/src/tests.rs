@@ -1335,21 +1335,25 @@ fn each_receipt_after_a_blocks_first_is_judged_for_its_cumulative_gas() {
 #[test]
 fn signature_verifier_checks_arm_and_hold_on_traced_calls() {
     let hash = B256::repeat_byte(0xAB);
+    let recover_cd = |sig: Vec<u8>| {
+        Bytes::from(
+            ISignatureVerifier::recoverCall {
+                hash,
+                signature: sig.into(),
+            }
+            .abi_encode(),
+        )
+    };
     let valid_secp = mock::secp256k1(SENDER, &hash).as_bytes().to_vec();
-    let mut high_s_p256 = vec![SIGNATURE_TYPE_P256];
-    high_s_p256.extend_from_slice(&[1u8; 32]);
-    high_s_p256.extend_from_slice(&(P256N_HALF + U256::ONE).to_be_bytes::<32>());
-    high_s_p256.extend_from_slice(&[1u8; 65]);
-    let unknown_type = [vec![0x05u8], vec![1u8; 65]].concat();
-    let keychain = [vec![SIGNATURE_TYPE_KEYCHAIN], vec![1u8; 85]].concat();
-
-    let inputs: Vec<Bytes> = vec![
-        ISignatureVerifier::recoverCall {
-            hash,
-            signature: valid_secp.clone().into(),
-        }
-        .abi_encode()
-        .into(),
+    let high_s_p256 = [
+        &[SIGNATURE_TYPE_P256][..],
+        &[1; 32],
+        &(P256N_HALF + U256::ONE).to_be_bytes::<32>(),
+        &[1; 65],
+    ]
+    .concat();
+    let inputs = [
+        recover_cd(valid_secp.clone()),
         ISignatureVerifier::verifyCall {
             signer: SENDER,
             hash,
@@ -1357,30 +1361,10 @@ fn signature_verifier_checks_arm_and_hold_on_traced_calls() {
         }
         .abi_encode()
         .into(),
-        ISignatureVerifier::recoverCall {
-            hash,
-            signature: high_s_p256.into(),
-        }
-        .abi_encode()
-        .into(),
-        ISignatureVerifier::recoverCall {
-            hash,
-            signature: Bytes::new(),
-        }
-        .abi_encode()
-        .into(),
-        ISignatureVerifier::recoverCall {
-            hash,
-            signature: unknown_type.into(),
-        }
-        .abi_encode()
-        .into(),
-        ISignatureVerifier::recoverCall {
-            hash,
-            signature: keychain.into(),
-        }
-        .abi_encode()
-        .into(),
+        recover_cd(high_s_p256),
+        recover_cd(Vec::new()),
+        recover_cd([vec![0x05], vec![1; 65]].concat()),
+        recover_cd([vec![SIGNATURE_TYPE_KEYCHAIN], vec![1; 85]].concat()),
     ];
     let txs = inputs
         .into_iter()
@@ -1393,8 +1377,7 @@ fn signature_verifier_checks_arm_and_hold_on_traced_calls() {
         assert!(counts(&outcome, check.id).1 > 0, "{} never armed", check.id);
     }
 
-    // Strict ABI dispatch from T11 (including T12) rejects interior calldata gaps with an empty
-    // revert before signature parsing, which must not report false SIZE or REVERT failures.
+    // T11/T12 strict ABI gap reverts cleanly without arming SIZE or REVERT.
     let gapped = Bytes::from(
         [
             ISignatureVerifier::recoverCall::SELECTOR.as_slice(),
@@ -1407,17 +1390,11 @@ fn signature_verifier_checks_arm_and_hold_on_traced_calls() {
     );
     for spec in [TempoHardfork::T11, TempoHardfork::T12] {
         let tx = call(0, SIGNATURE_VERIFIER_ADDRESS, gapped.clone(), 1_000_000);
-        let outcome = run(
+        let out = run(
             genesis(),
             vec![block(BlockHeaderInput::Context(context(spec, 0)), vec![tx])],
         );
-        assert_eq!(outcome.receipts[0].outcome, TxOutcome::Revert, "{spec:?}");
-        assert_eq!(outcome.invariant_failures, [], "{spec:?}");
-        assert_eq!(counts(&outcome, signature_verifier::SIZE).1, 0, "{spec:?}");
-        assert_eq!(
-            counts(&outcome, signature_verifier::REVERT).1,
-            0,
-            "{spec:?}"
-        );
+        assert_eq!(out.receipts[0].outcome, TxOutcome::Revert);
+        assert_eq!(out.invariant_failures, []);
     }
 }

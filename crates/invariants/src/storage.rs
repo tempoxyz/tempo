@@ -8,7 +8,7 @@
 use std::{collections::BTreeSet, fmt, ops::Deref, sync::Arc};
 
 use alloy_primitives::{Address, U256};
-use invariants_core::{Effects, Frame, SlotChange, check, ensure};
+use invariants_core::{Effects, SlotChange, check, ensure};
 use tempo_precompiles::storage::{
     FieldLayout, FromWord, Layout, LayoutCtx, Mapping, Slot, Storable, StorableType, StorageKey,
     bytes_like::BytesLikeHandler,
@@ -54,10 +54,6 @@ pub struct Diff {
     writes: Vec<Write>,
     /// The mapping entries and dynamic data words the writes lie under, at any depth.
     entries: BTreeSet<Entry>,
-    /// Call target addresses in `effects` for which `runs` held (the precompiles this chain runs).
-    precompiles: BTreeSet<Address>,
-    /// The hardfork at which the step ran.
-    spec: TempoHardfork,
     /// What the step did.
     effects: Arc<Effects<Ran>>,
 }
@@ -69,7 +65,6 @@ impl Diff {
         effects: impl Into<Arc<Effects<Ran>>>,
         keys: &SlotKeys,
         runs: impl Fn(&Address) -> bool,
-        spec: TempoHardfork,
     ) -> Self {
         let effects = effects.into();
         let mut entries = BTreeSet::new();
@@ -83,29 +78,11 @@ impl Diff {
             })
             .collect();
         writes.sort_unstable_by_key(Write::key);
-        let mut precompiles = BTreeSet::new();
-        let mut skipped = BTreeSet::new();
-        for frame in effects.calls.iter().flatten() {
-            if !precompiles.contains(&frame.target) && !skipped.contains(&frame.target) {
-                if runs(&frame.target) {
-                    precompiles.insert(frame.target);
-                } else {
-                    skipped.insert(frame.target);
-                }
-            }
-        }
         Self {
             writes,
             entries,
-            precompiles,
-            spec,
             effects,
         }
-    }
-
-    /// The hardfork at which the step ran.
-    pub const fn spec(&self) -> TempoHardfork {
-        self.spec
     }
 
     /// The contracts with a changed slot, in order.
@@ -113,13 +90,6 @@ impl Diff {
         self.writes
             .chunk_by(|a, b| a.change.address == b.change.address)
             .map(|writes| writes[0].change.address)
-    }
-
-    /// The step's traced calls to `address` when `runs` held for it (the chain runs `address` as a
-    /// precompile).
-    pub fn precompile_calls(&self, address: Address) -> impl Iterator<Item = &Frame> {
-        let active = self.precompiles.contains(&address);
-        self.effects.calls_to(address).filter(move |_| active)
     }
 
     /// The write to `address`'s `slot`, `None` if the step left it as it was.
@@ -495,7 +465,6 @@ mod tests {
             ]),
             &keys,
             |_| true,
-            TempoHardfork::latest(),
         );
         assert_eq!(
             diff.contracts().collect::<Vec<_>>(),

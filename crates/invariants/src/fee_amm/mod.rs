@@ -530,6 +530,14 @@ mod tests {
             &mut self.1
         }
 
+        fn spec(&self) -> TempoHardfork {
+            TempoHardfork::latest()
+        }
+
+        fn is_precompile(&self, _: &Address) -> bool {
+            false
+        }
+
         fn check<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
         where
             M: Observe + Checked<TempoHardfork> + StepChecked<Ran, TempoHardfork>,
@@ -597,7 +605,6 @@ mod tests {
                 },
                 &keys.borrow(),
                 |_| true,
-                crate::TempoHardfork::latest(),
             )
         });
         let mut reader = Probes(

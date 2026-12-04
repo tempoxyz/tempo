@@ -47,6 +47,12 @@ pub trait Reader {
     /// Views of the state after the step, for reads that choose which models to check.
     fn after(&mut self) -> &mut Self::Views;
 
+    /// The hardfork at which the step ran.
+    fn spec(&self) -> TempoHardfork;
+
+    /// Whether the chain runs `address` as a precompile.
+    fn is_precompile(&self, address: &Address) -> bool;
+
     /// Reads the model `at` names at `contract` after the step and, with a step, before it, and
     /// runs its checks and step checks. A read that fails breaks `view`.
     fn check<M>(&mut self, at: M::At<'_>, contract: Address, view: &'static str)

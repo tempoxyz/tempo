@@ -194,7 +194,7 @@ areas! {
         unrun: [receive_policy::CHECKS],
     }
     SignatureVerifier {
-        diff: [signature_verifier::CHECKS],
+        model: signature_verifier::check => [signature_verifier::CHECKS],
     }
     Tx {
         tx: [tx::CHECKS],

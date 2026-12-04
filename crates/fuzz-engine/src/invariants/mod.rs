@@ -208,7 +208,6 @@ pub(crate) fn check<E: Engine>(
             Arc::clone(&effects.shared),
             &db.slot_keys.borrow(),
             |address| views.is_precompile(address),
-            env.spec,
         )
     });
     let selected = |contract: &Address| {
