@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 """Diff-scoped executable Rust style checker.
 
-Enforces mechanically checkable conventions from Tempo's Rust style guide on
-added lines in a git diff (or across explicit files) without requiring bulk
-rewrites of untouched legacy code:
+Enforces mechanically checkable conventions from Tempo's Rust style guide and
+recurring failure modes found in blinded ablation testing on added lines in a
+git diff (or across explicit files) without bulk rewrites of legacy code:
 
 - no-allow-attr: use #[expect(lint, reason = "...")] instead of #[allow(...)]
 - no-ok-or-else-eyre: use .ok_or_eyre(...) instead of .ok_or_else(|| eyre!(...))
-- no-result-string: use typed thiserror errors instead of Result<_, String>
+- no-result-string: use typed errors instead of Result<_, String>
 - no-fn-local-use: place use imports at module scope, never inside functions
 - no-cfg-feature-use: do not gate use items with #[cfg(feature = ...)]
 - no-use-as-alias: do not alias imports with use X as Y (except as _ and crate versions like rand_08)
 - no-unwrap-in-prod: no .unwrap() outside tests/benches/examples/fuzz
 - no-raw-request-json-value: prefer typed alloy Provider methods over raw_request with serde_json::Value
 - test-mod-uses-super: #[cfg(test)] mod tests { blocks should start with use super::*;
+- prefer-rlp-decode-exact: use alloy_rlp::decode_exact instead of manual ::decode(&mut ...) + remainder check
+- no-bare-is-err-assert: assert the exact error variant in tests instead of assert!(...is_err())
+- use-core-error: implement core::error::Error unconditionally instead of #[cfg(feature = "std")] impl std::error::Error
+- pub-item-doc-comment: every new pub fn/struct/enum/const outside tests needs a /// doc comment
 """
 
 from __future__ import annotations
@@ -38,6 +42,10 @@ CFG_FEATURE_RE = re.compile(r"^\s*#\[cfg\([^\]]*feature\s*=")
 USE_STMT_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+")
 MOD_TESTS_RE = re.compile(r"^\s*mod\s+tests\s*\{")
 CFG_TEST_RE = re.compile(r"^\s*#\[cfg\([^\]]*\btest\b")
+BARE_IS_ERR_ASSERT_RE = re.compile(r"\bassert!\s*\([^;]*\.is_err\s*\(\s*\)\s*(?:,|\))")
+STD_ERROR_IMPL_RE = re.compile(r"^\s*impl\b[^\{]*\bstd::error::Error\b")
+MANUAL_RLP_DECODE_RE = re.compile(r"::decode\s*\(\s*&mut\s+[A-Za-z_][A-Za-z0-9_]*\s*\)")
+PUB_ITEM_RE = re.compile(r"^\s*pub\s+(?:const\s+fn|async\s+fn|unsafe\s+fn|fn|struct|enum|const)\s+[A-Za-z_]")
 
 
 @dataclass(frozen=True)
@@ -135,6 +143,22 @@ def compute_line_scopes(lines: list[str]) -> tuple[set[int], set[int]]:
     return test_lines, fn_body_lines
 
 
+def has_preceding_doc_comment(lines: list[str], idx: int) -> bool:
+    """Walk upward past attributes and blank lines to check for a /// or #[doc = ...] comment."""
+    j = idx - 1
+    while j >= 0:
+        s = lines[j].strip()
+        if not s:
+            return False
+        if s.startswith("///") or s.startswith("#[doc"):
+            return True
+        if s.startswith("#["):
+            j -= 1
+            continue
+        return False
+    return False
+
+
 def check_file(rel_path: str, text: str, target_lines: set[int] | None = None) -> list[Violation]:
     lines = text.splitlines()
     test_file = is_test_path(rel_path)
@@ -183,7 +207,7 @@ def check_file(rel_path: str, text: str, target_lines: set[int] | None = None) -
                     file=rel_path,
                     line=lineno,
                     rule="no-result-string",
-                    message="Use a typed thiserror error instead of Result<_, String>.",
+                    message="Use a typed error instead of Result<_, String>.",
                     snippet=raw.strip(),
                 )
             )
@@ -254,14 +278,71 @@ def check_file(rel_path: str, text: str, target_lines: set[int] | None = None) -
             )
 
         if MOD_TESTS_RE.match(code):
+            parent_code = "\n".join(lines[:idx])
+            has_parent_items = bool(re.search(r"(?m)^(?:pub(?:\([^)]*\))?\s+)?(?:const\s+|async\s+)?(?:fn|struct|enum|const|static|type)\s+", parent_code))
             window = "\n".join(lines[idx + 1 : min(len(lines), idx + 8)])
-            if "use super::*;" not in window:
+            if has_parent_items and "use super::*;" not in window:
                 violations.append(
                     Violation(
                         file=rel_path,
                         line=lineno,
                         rule="test-mod-uses-super",
                         message="mod tests should start with use super::*;",
+                        snippet=raw.strip(),
+                    )
+                )
+
+        # Eval failure mode 1: manual RLP decode + trailing-byte check instead of alloy_rlp::decode_exact
+        if not in_test and MANUAL_RLP_DECODE_RE.search(code):
+            lookahead = "\n".join(lines[idx + 1 : min(len(lines), idx + 6)])
+            if ".is_empty()" in lookahead:
+                violations.append(
+                    Violation(
+                        file=rel_path,
+                        line=lineno,
+                        rule="prefer-rlp-decode-exact",
+                        message="Use alloy_rlp::decode_exact(...) instead of manual ::decode(&mut slice) + !slice.is_empty().",
+                        snippet=raw.strip(),
+                    )
+                )
+
+        # Eval failure mode 2: bare assert!(...is_err()) in tests
+        if in_test and BARE_IS_ERR_ASSERT_RE.search(code):
+            violations.append(
+                Violation(
+                    file=rel_path,
+                    line=lineno,
+                    rule="no-bare-is-err-assert",
+                    message="Assert the exact error variant (assert_eq! or matches!) instead of bare assert!(...is_err()).",
+                    snippet=raw.strip(),
+                )
+            )
+
+        # Eval failure mode 3: std-gated impl std::error::Error instead of unconditional core::error::Error
+        if STD_ERROR_IMPL_RE.match(code) and idx > 0:
+            prev_block = "\n".join(lines[max(0, idx - 2) : idx])
+            if 'feature = "std"' in prev_block:
+                violations.append(
+                    Violation(
+                        file=rel_path,
+                        line=lineno,
+                        rule="use-core-error",
+                        message="Implement core::error::Error unconditionally (stable since Rust 1.81) instead of gating std::error::Error behind cfg(feature = \"std\").",
+                        snippet=raw.strip(),
+                    )
+                )
+
+        # Eval failure mode 4: missing /// doc comment on newly added pub items outside tests
+        if not in_test and PUB_ITEM_RE.match(code):
+            # Ignore inside trait impl blocks (impl Trait for Type { pub fn ... } is invalid anyway,
+            # and inherent pub fn inside impl blocks SHOULD have doc comments).
+            if not has_preceding_doc_comment(lines, idx):
+                violations.append(
+                    Violation(
+                        file=rel_path,
+                        line=lineno,
+                        rule="pub-item-doc-comment",
+                        message="New public items require a /// doc comment.",
                         snippet=raw.strip(),
                     )
                 )
