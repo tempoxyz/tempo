@@ -1,43 +1,33 @@
 /// Pool for all transactions: user nonces (nonce_key > 0) and the protocol nonce, both tracked on
 /// chain.
 use crate::{
-    authority_counts::AuthorityCounts, metrics::AA2dPoolMetrics, ordering::TempoTipOrdering,
+    authority_counts::is_simple_single_authority, metrics::AA2dPoolMetrics,
     transaction::TempoPooledTransaction,
 };
-use alloy_consensus::Transaction;
+use alloy_consensus::{Transaction, Typed2718};
 use alloy_primitives::{
     Address, B256, TxHash, U256,
-    map::{AddressMap, B256Map, HashMap, HashSet, U256Map, hash_map},
+    map::{AddressMap, HashMap, HashSet, hash_map},
 };
+use parking_lot::Mutex;
 use reth_primitives_traits::{InMemorySize, transaction::error::InvalidTransactionError};
 use reth_tracing::tracing::trace;
 use reth_transaction_pool::{
     AllPoolTransactions, BestTransactions, GetPooledTransactionLimit, PoolResult, PoolTransaction,
-    PriceBumpConfig, Priority, SubPool, SubPoolLimit, TransactionOrdering, TransactionOrigin,
-    ValidPoolTransaction,
+    PriceBumpConfig, Priority, SubPool, SubPoolLimit, TransactionOrigin, ValidPoolTransaction,
     error::{InvalidPoolTransactionError, PoolError, PoolErrorKind},
-    pool::{
-        AddedPendingTransaction, AddedTransaction, QueuedReason, pending::PendingTransaction,
-        size::SizeTracker,
-    },
+    pool::{AddedPendingTransaction, AddedTransaction, QueuedReason, size::SizeTracker},
 };
 use reth_trie_common::bundle_state::BundleAccount;
 use std::{
-    borrow::Borrow,
-    collections::{
-        BTreeMap, BTreeSet,
-        Bound::{Excluded, Unbounded},
-        btree_map::Entry,
-    },
+    hash::{BuildHasher, Hasher},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 use tempo_precompiles::NONCE_PRECOMPILE_ADDRESS;
-use tokio::sync::broadcast;
 
-type TxOrdering = TempoTipOrdering<TempoPooledTransaction>;
 type PoolUpdateResult = (
     Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
     Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
@@ -47,90 +37,1382 @@ type StateUpdateResult = (
     Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
     Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
 );
+
+/// Sentinel max_fee value indicating tx.max_fee_per_gas() >= u64::MAX as u128
+/// (or priority fee >= u64::MAX as u128), which falls back to reading u128 directly.
+const WIDE_MAX_FEE: u64 = u64::MAX;
+
+/// High bit of `RegularEvictInfo::state_and_sub_id` marking a pending regular transaction,
+/// and of `ExpiringMeta::state_and_sub_id` marking an expiring transaction with extra authorities.
+const PENDING_BIT: u64 = 1u64 << 63;
+const EXP_EXTRA_AUTH_BIT: u64 = 1u64 << 63;
+/// Bit 62 of `ExpiringMeta::state_and_sub_id` marking that its NonceManager slot is indexed.
+const EXP_SLOT_INDEXED_BIT: u64 = 1u64 << 62;
+/// Mask for the 62-bit submission id stored in `RegularEvictInfo` and `ExpiringMeta`.
+const SUB_ID_MASK: u64 = (1u64 << 62) - 1;
+/// Highest valid submission id (stays below `SUB_ID_MASK` so `DEAD_SUBMISSION_ID` is never hit).
+const MAX_SUBMISSION_ID: u64 = SUB_ID_MASK - 1;
+/// Sentinel value marking a free slot in `RegularEvictInfo` and `ExpiringMeta`.
+const DEAD_SUBMISSION_ID: u64 = u64::MAX;
+
+/// Sentinel u32 marking an absent index (indep_pos, protocol_lane, etc.).
+const NONE_U32: u32 = u32::MAX;
+
+/// High bit in `by_hash` value distinguishing expiring slots from regular slots, so both slot ids
+/// must stay below it; slot allocation checks this.
+const EXPIRING_SLOT_TAG: u32 = 1 << 31;
+const SLOT_INDEX_MASK: u32 = !EXPIRING_SLOT_TAG;
+
+/// Number of lanes per CoW page (power of two).
+const LANE_PAGE_SHIFT: usize = 5;
+const LANE_PAGE_SIZE: usize = 1 << LANE_PAGE_SHIFT;
+const LANE_PAGE_MASK: usize = LANE_PAGE_SIZE - 1;
+
+/// Number of expiring transactions per CoW page (power of two).
+const EXPIRING_PAGE_SHIFT: usize = 6;
+const EXPIRING_PAGE_SIZE: usize = 1 << EXPIRING_PAGE_SHIFT;
+const EXPIRING_PAGE_MASK: usize = EXPIRING_PAGE_SIZE - 1;
+
+/// Maximum 2D lanes stored inline per sender before spilling into `overflow_lane_by_seq`.
+const INLINE_2D_LANE_LIMIT: usize = 16;
+
+/// Capacity of the live-update ring buffer: the capacity a `tokio::sync::broadcast` channel of 200
+/// rounds up to, so an iterator lags behind the feed exactly when it would with that channel.
+const LIVE_RING_CAPACITY: usize = 256;
+
+/// Maximum freed-lane records kept in `LiveBroadcast` before active iterators fall back to
+/// indexing the snapshot's lane pages.
+const LIVE_FREED_LANES_CAP: usize = 4096;
+
+/// Maximum number of new transactions to drain from the live feed per `next()` call.
+const MAX_NEW_TRANSACTIONS_PER_BATCH: usize = 16;
+
+/// EIP-4844 blob transaction type byte (used for fast-path replacement bump checks).
+const EIP4844_TX_TYPE_ID: u8 = 0x03;
+
+/// Process-wide random seed for fast inline pool hashers (O(1) per pool construction).
+#[inline]
+fn fast_hash_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| {
+        std::collections::hash_map::RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15u64)
+    })
+}
+
+#[inline(always)]
+const fn folded_mul(x: u64, y: u64) -> u64 {
+    let r = (x as u128).wrapping_mul(y as u128);
+    (r as u64) ^ ((r >> 64) as u64)
+}
+
+/// Fast, fully-inlined hasher optimized for fixed-width Ethereum keys (Address, B256, U256,
+/// u64, AASequenceId, AA2dTransactionId) with a process-wide random seed.
+#[derive(Clone, Copy, Debug)]
+struct FastBuildHasher(u64);
+
+impl Default for FastBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        Self(fast_hash_seed())
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(self.0)
+    }
+}
+
+struct FastHasher(u64);
+
+const FH_K1: u64 = 0x9e37_79b9_7f4a_7c15;
+const FH_K2: u64 = 0xbf58_476d_1ce4_e5b9;
+const FH_K3: u64 = 0x94d0_49bb_1331_11eb;
+
+impl Hasher for FastHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        if len == 32 {
+            let w0 = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+            let w1 = u64::from_ne_bytes(bytes[8..16].try_into().unwrap());
+            let w2 = u64::from_ne_bytes(bytes[16..24].try_into().unwrap());
+            let w3 = u64::from_ne_bytes(bytes[24..32].try_into().unwrap());
+            let a = folded_mul(w0 ^ self.0, w1 ^ FH_K1);
+            let b = folded_mul(w2 ^ FH_K2, w3 ^ FH_K3);
+            self.0 = a ^ b;
+            return;
+        }
+        if len == 20 {
+            let w0 = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+            let w1 = u64::from_ne_bytes(bytes[8..16].try_into().unwrap());
+            let w2 = u64::from(u32::from_ne_bytes(bytes[16..20].try_into().unwrap()));
+            let a = folded_mul(w0 ^ self.0, w1 ^ FH_K1);
+            self.0 = folded_mul(a ^ w2, FH_K2);
+            return;
+        }
+        let mut h = self.0;
+        let mut i = 0;
+        while i + 8 <= len {
+            let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            h = folded_mul(h ^ w, FH_K1);
+            i += 8;
+        }
+        if i < len {
+            let mut tail = 0u64;
+            let mut shift = 0u32;
+            while i < len {
+                tail |= u64::from(bytes[i]) << shift;
+                shift += 8;
+                i += 1;
+            }
+            h = folded_mul(h ^ tail, FH_K2);
+        }
+        self.0 = h;
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = folded_mul(self.0 ^ i, FH_K1);
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = folded_mul(self.0 ^ u64::from(i), FH_K1);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = folded_mul(self.0 ^ (i as u64), FH_K1);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+type FastSet<K> = HashSet<K, FastBuildHasher>;
+
+/// Returns a mutable reference to the pool's copy-on-write data, cloning it first if a snapshot
+/// still shares it.
+#[inline(always)]
+fn make_mut_fast<T: Clone>(arc: &mut Arc<T>) -> &mut T {
+    Arc::make_mut(arc)
+}
+
+/// Returns `true` if `tx` may name authorities beyond its sender (key auth, fee payer, keychain).
+#[inline(always)]
+fn has_extra_authorities(tx: &TempoPooledTransaction) -> bool {
+    !is_simple_single_authority(tx)
+}
+
+/// Collects each distinct authority of `tx` into a stack buffer with its length.
+#[inline]
+fn collect_distinct_authorities(tx: &TempoPooledTransaction) -> ([Address; 4], usize) {
+    let authorities = tx.authorities();
+    let mut out = [Address::ZERO; 4];
+    let mut len = 0usize;
+    for auth in authorities.into_iter().flatten() {
+        if !out[..len].contains(&auth) {
+            out[len] = auth;
+            len += 1;
+        }
+    }
+    (out, len)
+}
+
+/// Packs `(lane_id, tx_pos)` into a `u64` key for `LiveOverrides::popped_snapshot`.
+#[inline(always)]
+const fn pack_snap_pos(lane_id: u32, tx_pos: u32) -> u64 {
+    ((lane_id as u64) << 32) | (tx_pos as u64)
+}
+
+/// Cached fee parameters for branchless 64-bit priority computation without dereferencing Arc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TxFeeInfo {
+    /// max_fee_per_gas if < u64::MAX (and priority fee < u64::MAX), else WIDE_MAX_FEE sentinel.
+    max_fee: u64,
+    /// max_priority_fee_per_gas().unwrap_or(max_fee).min(u64::MAX as u128) as u64.
+    max_priority_fee: u64,
+}
+
+impl TxFeeInfo {
+    #[inline]
+    fn from_tx(tx: &TempoPooledTransaction) -> Self {
+        let raw_max_fee = tx.max_fee_per_gas();
+        let raw_prio = tx.max_priority_fee_per_gas().unwrap_or(raw_max_fee);
+        let wide = raw_max_fee >= u128::from(WIDE_MAX_FEE) || raw_prio >= u128::from(WIDE_MAX_FEE);
+        Self {
+            max_fee: if wide {
+                WIDE_MAX_FEE
+            } else {
+                raw_max_fee as u64
+            },
+            max_priority_fee: raw_prio.min(u128::from(u64::MAX)) as u64,
+        }
+    }
+
+    #[inline(always)]
+    const fn is_wide(self) -> bool {
+        self.max_fee == WIDE_MAX_FEE
+    }
+
+    #[inline(always)]
+    fn priority_u64_fast(self, base_fee: u64) -> Option<u64> {
+        debug_assert!(!self.is_wide());
+        let fee = self.max_fee.checked_sub(base_fee)?;
+        Some(fee.min(self.max_priority_fee))
+    }
+
+    #[inline]
+    fn priority_u64_exact(self, tx: &TempoPooledTransaction, base_fee: u64) -> Option<u64> {
+        if !self.is_wide() {
+            return self.priority_u64_fast(base_fee);
+        }
+        tx.effective_tip_per_gas(base_fee)
+            .map(|p| p.min(u128::from(u64::MAX)) as u64)
+    }
+
+    #[inline]
+    fn priority_exact(self, tx: &TempoPooledTransaction, base_fee: u64) -> Priority<u64> {
+        match self.priority_u64_exact(tx, base_fee) {
+            Some(v) => Priority::Value(v),
+            None => Priority::None,
+        }
+    }
+}
+
+/// Entry stored inside a lane's sorted transaction vector.
+///
+/// Caches what eviction, replacement and iteration read on every step (nonce, submission id, fees,
+/// size, status, authority/blob flags) next to the transaction so they don't dereference it.
+#[derive(Debug, Clone)]
+struct LaneTx {
+    nonce: u64,
+    submission_id: u64,
+    fee: TxFeeInfo,
+    size: usize,
+    slot_idx: u32,
+    is_pending: bool,
+    has_extra_auth: bool,
+    is_blob: bool,
+    transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
+}
+
+/// All transactions for a single `(sender, nonce_key)` lane, sorted ascending by nonce.
+///
+/// Shared with [`BestAA2dTransactions`] snapshots through its page, so a write to a lane that a
+/// live snapshot still holds clones it first; see [`AA2dPool`]'s Snapshots section.
+#[derive(Debug, Clone)]
+struct LaneTxs {
+    txs: Vec<LaneTx>,
+    seq_id: AASequenceId,
+}
+
+/// One copy-on-write page of `LANE_PAGE_SIZE` regular lanes, indexed by the low bits of the lane id.
+#[derive(Debug, Clone)]
+struct LanePage {
+    lanes: [Option<Arc<LaneTxs>>; LANE_PAGE_SIZE],
+}
+
+impl Default for LanePage {
+    fn default() -> Self {
+        Self {
+            lanes: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+/// One copy-on-write page of `EXPIRING_PAGE_SIZE` expiring nonce transactions, indexed by the low
+/// bits of the expiring slot id.
+#[derive(Debug, Clone)]
+struct ExpiringPage {
+    txs: [Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>>; EXPIRING_PAGE_SIZE],
+}
+
+impl Default for ExpiringPage {
+    fn default() -> Self {
+        Self {
+            txs: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+/// Mutable per-lane metadata, kept flat in `AA2dPool::lane_meta` and indexed by lane id. Not shared
+/// with snapshots, so updating it never clones a page.
+#[derive(Debug, Clone, Copy)]
+struct LaneMeta {
+    /// Index in AA2dPool::indep_heads, or NONE_U32 if this lane has no independent head.
+    indep_pos: u32,
+    /// Position range `[pending_start, pending_end)` of the lane's pending transactions in
+    /// `LaneTxs::txs`, or `0..0` when none is pending.
+    pending_start: u32,
+    /// End of the pending range; see `pending_start`.
+    pending_end: u32,
+    /// Whether this lane is a 2D lane with nonce_key != 0.
+    is_2d: bool,
+    /// Whether this lane ID is currently allocated.
+    alive: bool,
+    /// Set if a queued transaction may sit inside `[pending_start, pending_end)` (from an
+    /// out-of-order `on_chain_nonce` add/replace). When false, eviction finds the pending run end
+    /// in O(1) at `pending_end - 1`.
+    pending_range_dirty: bool,
+    /// Whether this 2D lane's NonceManager storage slot is currently in `slot_to_nonce_entry`.
+    slot_indexed: bool,
+    /// Cached `LaneTxs::txs.len()`, kept in sync on every lane mutation.
+    tx_count: u32,
+    /// Cached nonce of the lane's last transaction (0 when empty).
+    last_nonce: u64,
+}
+
+impl LaneMeta {
+    const fn dead() -> Self {
+        Self {
+            indep_pos: NONE_U32,
+            pending_start: 0,
+            pending_end: 0,
+            is_2d: false,
+            alive: false,
+            pending_range_dirty: false,
+            slot_indexed: false,
+            tx_count: 0,
+            last_nonce: 0,
+        }
+    }
+
+    #[inline(always)]
+    const fn has_pending(self) -> bool {
+        self.pending_start < self.pending_end
+    }
+}
+
+/// Dense, 32-byte (half cache-line) metadata for one independent lane head: the lane's pending,
+/// executable transaction at its on-chain nonce. Snapshots seed their heap from these.
+#[derive(Debug, Clone, Copy)]
+struct IndepHead {
+    fee: TxFeeInfo,
+    submission_id: u64,
+    lane_id: u32,
+    tx_pos: u32,
+}
+
+/// Compact 24-byte hot eviction metadata for one regular transaction, indexed by slot id.
+///
+/// Eviction checks lazy heap entries and rebuilds heaps from this without touching `regular_loc`
+/// or the lane.
+#[derive(Debug, Clone, Copy)]
+struct RegularEvictInfo {
+    fee: TxFeeInfo,
+    /// `DEAD_SUBMISSION_ID` if free; else `submission_id` (queued) or `submission_id | PENDING_BIT`
+    /// (pending).
+    state_and_sub_id: u64,
+}
+
+impl RegularEvictInfo {
+    const fn dead() -> Self {
+        Self {
+            fee: TxFeeInfo {
+                max_fee: 0,
+                max_priority_fee: 0,
+            },
+            state_and_sub_id: DEAD_SUBMISSION_ID,
+        }
+    }
+
+    #[inline(always)]
+    const fn new(fee: TxFeeInfo, submission_id: u64, is_pending: bool) -> Self {
+        Self {
+            fee,
+            state_and_sub_id: if is_pending {
+                submission_id | PENDING_BIT
+            } else {
+                submission_id
+            },
+        }
+    }
+
+    #[inline(always)]
+    const fn is_alive(self) -> bool {
+        self.state_and_sub_id != DEAD_SUBMISSION_ID
+    }
+
+    #[inline(always)]
+    const fn is_pending(self) -> bool {
+        debug_assert!(self.is_alive());
+        (self.state_and_sub_id & PENDING_BIT) != 0
+    }
+
+    #[inline(always)]
+    const fn is_alive_pending(self) -> bool {
+        self.state_and_sub_id >= PENDING_BIT && self.state_and_sub_id != DEAD_SUBMISSION_ID
+    }
+
+    #[inline(always)]
+    const fn is_alive_queued(self) -> bool {
+        self.state_and_sub_id < PENDING_BIT
+    }
+
+    #[inline(always)]
+    const fn submission_id(self) -> u64 {
+        self.state_and_sub_id & SUB_ID_MASK
+    }
+
+    #[inline(always)]
+    fn set_pending(&mut self, pending: bool) {
+        if pending {
+            self.state_and_sub_id |= PENDING_BIT;
+        } else {
+            self.state_and_sub_id &= SUB_ID_MASK;
+        }
+    }
+}
+
+/// Cold 16-byte location metadata for one regular transaction, indexed by slot id.
+#[derive(Debug, Clone, Copy)]
+struct RegularLoc {
+    nonce: u64,
+    lane_id: u32,
+    tx_pos_hint: u32,
+}
+
+impl RegularLoc {
+    const fn zero() -> Self {
+        Self {
+            nonce: 0,
+            lane_id: 0,
+            tx_pos_hint: 0,
+        }
+    }
+}
+
+/// Compact 24-byte metadata for one expiring nonce transaction, indexed by its expiring slot id.
+/// A free slot holds `DEAD_SUBMISSION_ID`.
+#[derive(Debug, Clone, Copy)]
+struct ExpiringMeta {
+    fee: TxFeeInfo,
+    /// `DEAD_SUBMISSION_ID` if free; else `submission_id` with bit 63 = `has_extra_auth` and
+    /// bit 62 = `slot_indexed`.
+    state_and_sub_id: u64,
+}
+
+impl ExpiringMeta {
+    const fn dead() -> Self {
+        Self {
+            fee: TxFeeInfo {
+                max_fee: 0,
+                max_priority_fee: 0,
+            },
+            state_and_sub_id: DEAD_SUBMISSION_ID,
+        }
+    }
+
+    #[inline(always)]
+    const fn new(fee: TxFeeInfo, submission_id: u64, has_extra_auth: bool) -> Self {
+        Self {
+            fee,
+            state_and_sub_id: if has_extra_auth {
+                submission_id | EXP_EXTRA_AUTH_BIT
+            } else {
+                submission_id
+            },
+        }
+    }
+
+    #[inline(always)]
+    const fn is_alive(self) -> bool {
+        self.state_and_sub_id != DEAD_SUBMISSION_ID
+    }
+
+    #[inline(always)]
+    const fn submission_id(self) -> u64 {
+        self.state_and_sub_id & SUB_ID_MASK
+    }
+
+    #[inline(always)]
+    const fn has_extra_auth(self) -> bool {
+        (self.state_and_sub_id & EXP_EXTRA_AUTH_BIT) != 0
+    }
+
+    #[inline(always)]
+    const fn slot_indexed(self) -> bool {
+        (self.state_and_sub_id & EXP_SLOT_INDEXED_BIT) != 0
+    }
+
+    #[inline(always)]
+    fn set_slot_indexed(&mut self) {
+        self.state_and_sub_id |= EXP_SLOT_INDEXED_BIT;
+    }
+}
+
+/// Compact inline list of u32 IDs (zero heap allocation for up to 4 items; fits in 24 bytes).
+#[derive(Debug, Default, Clone)]
+enum SmallU32s {
+    #[default]
+    Empty,
+    Inline {
+        len: u8,
+        vals: [u32; 4],
+    },
+    Many(Vec<u32>),
+}
+
+impl SmallU32s {
+    #[inline]
+    const fn one(id: u32) -> Self {
+        Self::Inline {
+            len: 1,
+            vals: [id, 0, 0, 0],
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, id: u32) {
+        match self {
+            Self::Empty => *self = Self::one(id),
+            Self::Inline { len, vals } => {
+                let l = *len as usize;
+                if l < 4 {
+                    vals[l] = id;
+                    *len = (l + 1) as u8;
+                } else {
+                    let mut v = Vec::with_capacity(8);
+                    v.extend_from_slice(vals);
+                    v.push(id);
+                    *self = Self::Many(v);
+                }
+            }
+            Self::Many(v) => v.push(id),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, id: u32) {
+        match self {
+            Self::Empty => {}
+            Self::Inline { len, vals } => {
+                let l = *len as usize;
+                for i in 0..l {
+                    if vals[i] == id {
+                        vals[i] = vals[l - 1];
+                        if l == 1 {
+                            *self = Self::Empty;
+                        } else {
+                            *len = (l - 1) as u8;
+                        }
+                        return;
+                    }
+                }
+            }
+            Self::Many(v) => {
+                if let Some(pos) = v.iter().position(|&x| x == id) {
+                    v.swap_remove(pos);
+                    if v.is_empty() {
+                        *self = Self::Empty;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline { len, vals } => &vals[..*len as usize],
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Per-sender 2D lane map: inline for up to `INLINE_2D_LANE_LIMIT` lanes, spilling to
+/// `AA2dPool::overflow_lane_by_seq` for high-fanout senders.
+#[derive(Debug, Default, Clone)]
+enum Sender2dLanes {
+    #[default]
+    Empty,
+    One(U256, u32),
+    Small(Vec<(U256, u32)>),
+    Overflow(Vec<u32>),
+}
+
+impl Sender2dLanes {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(_, _) => false,
+            Self::Small(v) => v.is_empty(),
+            Self::Overflow(v) => v.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn find(&self, seq_id: &AASequenceId, overflow: &FastMap<AASequenceId, u32>) -> Option<u32> {
+        match self {
+            Self::Empty => None,
+            Self::One(k, lid) => (*k == seq_id.nonce_key).then_some(*lid),
+            Self::Small(v) => {
+                for &(k, lid) in v {
+                    if k == seq_id.nonce_key {
+                        return Some(lid);
+                    }
+                }
+                None
+            }
+            Self::Overflow(_) => overflow.get(seq_id).copied(),
+        }
+    }
+
+    #[inline]
+    fn insert(
+        &mut self,
+        seq_id: AASequenceId,
+        lane_id: u32,
+        overflow: &mut FastMap<AASequenceId, u32>,
+    ) {
+        match self {
+            Self::Empty => *self = Self::One(seq_id.nonce_key, lane_id),
+            Self::One(k0, l0) => {
+                let mut v = Vec::with_capacity(4);
+                v.push((*k0, *l0));
+                v.push((seq_id.nonce_key, lane_id));
+                *self = Self::Small(v);
+            }
+            Self::Small(v) => {
+                if v.len() < INLINE_2D_LANE_LIMIT {
+                    v.push((seq_id.nonce_key, lane_id));
+                } else {
+                    let mut ids = Vec::with_capacity(v.len() + 1);
+                    for &(k, l) in v.iter() {
+                        overflow.insert(AASequenceId::new(seq_id.address, k), l);
+                        ids.push(l);
+                    }
+                    overflow.insert(seq_id, lane_id);
+                    ids.push(lane_id);
+                    *self = Self::Overflow(ids);
+                }
+            }
+            Self::Overflow(ids) => {
+                overflow.insert(seq_id, lane_id);
+                ids.push(lane_id);
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(
+        &mut self,
+        seq_id: &AASequenceId,
+        lane_id: u32,
+        overflow: &mut FastMap<AASequenceId, u32>,
+    ) {
+        match self {
+            Self::Empty => {}
+            Self::One(_, lid) => {
+                if *lid == lane_id {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Small(v) => {
+                if let Some(pos) = v.iter().position(|&(_, l)| l == lane_id) {
+                    v.swap_remove(pos);
+                    if v.is_empty() {
+                        *self = Self::Empty;
+                    }
+                }
+            }
+            Self::Overflow(ids) => {
+                overflow.remove(seq_id);
+                if let Some(pos) = ids.iter().position(|&l| l == lane_id) {
+                    ids.swap_remove(pos);
+                    if ids.is_empty() {
+                        *self = Self::Empty;
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_lane_ids(&self, out: &mut Vec<u32>) {
+        match self {
+            Self::Empty => {}
+            Self::One(_, lid) => out.push(*lid),
+            Self::Small(v) => {
+                for &(_, lid) in v {
+                    out.push(lid);
+                }
+            }
+            Self::Overflow(ids) => out.extend_from_slice(ids),
+        }
+    }
+}
+
+/// Unified per-address state: authority count, protocol lane, 2D lanes, and expiring slots.
+#[derive(Debug, Clone)]
+struct SenderState {
+    authority_count: u32,
+    protocol_lane: u32,
+    extra_lanes: Sender2dLanes,
+    expiring_slots: SmallU32s,
+}
+
+impl SenderState {
+    const fn new() -> Self {
+        Self {
+            authority_count: 0,
+            protocol_lane: NONE_U32,
+            extra_lanes: Sender2dLanes::Empty,
+            expiring_slots: SmallU32s::Empty,
+        }
+    }
+
+    #[inline]
+    fn has_lanes(&self) -> bool {
+        self.protocol_lane != NONE_U32 || !self.extra_lanes.is_empty()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.authority_count == 0
+            && self.protocol_lane == NONE_U32
+            && self.extra_lanes.is_empty()
+            && self.expiring_slots.is_empty()
+    }
+}
+
+/// Compact 24-byte eviction min-heap entry.
+///
+/// Orders by:
+/// 1. Priority ascending (lowest priority evicted first, `Priority::None` before any value)
+/// 2. Submission ID descending (newer transactions evicted first among same priority)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EvictEntry {
+    priority: u64,
+    inv_sub_id: u64,
+    slot_idx: u32,
+    has_priority: bool,
+}
+
+impl EvictEntry {
+    #[inline(always)]
+    const fn new(prio: Option<u64>, submission_id: u64, slot_idx: u32) -> Self {
+        match prio {
+            Some(p) => Self {
+                priority: p,
+                inv_sub_id: !submission_id,
+                slot_idx,
+                has_priority: true,
+            },
+            None => Self {
+                priority: 0,
+                inv_sub_id: !submission_id,
+                slot_idx,
+                has_priority: false,
+            },
+        }
+    }
+
+    /// Returns true if self should be evicted strictly before other.
+    #[inline(always)]
+    const fn is_worse_than(&self, other: &Self) -> bool {
+        if self.has_priority != other.has_priority {
+            return !self.has_priority;
+        }
+        if self.priority != other.priority {
+            return self.priority < other.priority;
+        }
+        self.inv_sub_id < other.inv_sub_id
+    }
+
+    /// Branchless [`Self::is_worse_than`], for heap sifts, whose child comparisons are
+    /// unpredictable. Top-K scans keep the branchy form: most candidates fail its first check.
+    #[inline(always)]
+    const fn is_worse_than_sift(&self, other: &Self) -> bool {
+        let a = ((self.priority as u128) << 64) | self.inv_sub_id as u128;
+        let b = ((other.priority as u128) << 64) | other.inv_sub_id as u128;
+        (!self.has_priority & other.has_priority)
+            | ((self.has_priority == other.has_priority) & (a < b))
+    }
+}
+
+/// Minimum live entries before a rebuild uses a bounded Top-K eviction buffer instead of a full
+/// heap. Keeps base-fee changes followed by small eviction batches O(N) scan with L1-resident heap.
+const EVICT_TOPK_MIN_LIVE: usize = 512;
+/// Buffer size for Top-K eviction selection (127 entries in the min-heap + 1 cutoff threshold).
+const EVICT_TOPK_SIZE: usize = 128;
+
+#[derive(Debug, Default)]
+struct EvictMinHeap {
+    data: Vec<EvictEntry>,
+    /// When `Some(c)`, `data` holds all live entries strictly worse than `c` (while every
+    /// excluded live entry is `>= c`). Once `data` drains empty, the caller upgrades to a full
+    /// rebuild.
+    cutoff: Option<EvictEntry>,
+}
+
+impl EvictMinHeap {
+    #[inline]
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.data.clear();
+        self.cutoff = None;
+    }
+
+    #[inline]
+    fn shrink_to(&mut self, min_capacity: usize) {
+        self.data.shrink_to(min_capacity);
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<EvictEntry> {
+        self.data.first().copied()
+    }
+
+    #[inline]
+    fn push(&mut self, entry: EvictEntry) {
+        if let Some(cutoff) = self.cutoff
+            && !entry.is_worse_than(&cutoff)
+        {
+            return;
+        }
+        let pos = self.data.len();
+        self.data.push(entry);
+        self.sift_up(pos);
+    }
+
+    /// Sifts down in a binary max-heap (ordered by `!is_worse_than`, so index 0 holds the least-bad
+    /// entry in the buffer). Used during O(N) Top-K selection.
+    #[inline]
+    fn sift_down_max(buf: &mut [EvictEntry], mut pos: usize) {
+        let len = buf.len();
+        let item = buf[pos];
+        loop {
+            let left = (pos << 1) + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let best = if right < len && buf[left].is_worse_than(&buf[right]) {
+                right
+            } else {
+                left
+            };
+            if !item.is_worse_than(&buf[best]) {
+                break;
+            }
+            buf[pos] = buf[best];
+            pos = best;
+        }
+        buf[pos] = item;
+    }
+
+    /// Feeds one candidate into a Top-K selection buffer of target size `EVICT_TOPK_SIZE`.
+    #[inline]
+    fn topk_feed(buf: &mut Vec<EvictEntry>, entry: EvictEntry) {
+        if buf.len() < EVICT_TOPK_SIZE {
+            buf.push(entry);
+            if buf.len() == EVICT_TOPK_SIZE {
+                let mut i = (EVICT_TOPK_SIZE >> 1) - 1;
+                loop {
+                    Self::sift_down_max(buf, i);
+                    if i == 0 {
+                        break;
+                    }
+                    i -= 1;
+                }
+            }
+        } else if entry.is_worse_than(&buf[0]) {
+            buf[0] = entry;
+            Self::sift_down_max(buf, 0);
+        }
+    }
+
+    /// Finalizes a Top-K selection buffer into a min-heap with its exact cutoff.
+    fn finish_topk(&mut self) {
+        if self.data.len() == EVICT_TOPK_SIZE {
+            let cutoff = self.data.swap_remove(0);
+            self.cutoff = Some(cutoff);
+        } else {
+            self.cutoff = None;
+        }
+        self.heapify();
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<EvictEntry> {
+        let last = self.data.pop()?;
+        if self.data.is_empty() {
+            return Some(last);
+        }
+        let top = self.data[0];
+        self.data[0] = last;
+        self.sift_down(0);
+        Some(top)
+    }
+
+    /// Re-establishes the 4-ary min-heap invariant in O(N) time in place.
+    fn heapify(&mut self) {
+        let len = self.data.len();
+        if len >= 2 {
+            let mut i = (len - 2) >> 2;
+            loop {
+                self.sift_down(i);
+                if i == 0 {
+                    break;
+                }
+                i -= 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn sift_up(&mut self, mut pos: usize) {
+        let item = self.data[pos];
+        while pos > 0 {
+            let parent = (pos - 1) >> 2;
+            if !item.is_worse_than(&self.data[parent]) {
+                break;
+            }
+            self.data[pos] = self.data[parent];
+            pos = parent;
+        }
+        self.data[pos] = item;
+    }
+
+    #[inline]
+    fn sift_down(&mut self, mut pos: usize) {
+        let len = self.data.len();
+        let item = self.data[pos];
+        loop {
+            let first = (pos << 2) + 1;
+            if first >= len {
+                break;
+            }
+            let mut best = first;
+            if first + 3 < len {
+                if self.data[first + 1].is_worse_than_sift(&self.data[best]) {
+                    best = first + 1;
+                }
+                let mut best2 = first + 2;
+                if self.data[first + 3].is_worse_than_sift(&self.data[best2]) {
+                    best2 = first + 3;
+                }
+                if self.data[best2].is_worse_than_sift(&self.data[best]) {
+                    best = best2;
+                }
+            } else {
+                for c in (first + 1)..len {
+                    if self.data[c].is_worse_than_sift(&self.data[best]) {
+                        best = c;
+                    }
+                }
+            }
+            if !self.data[best].is_worse_than_sift(&item) {
+                break;
+            }
+            self.data[pos] = self.data[best];
+            pos = best;
+        }
+        self.data[pos] = item;
+    }
+}
+
+/// Tag bits in BestHeapEntry::payload (bits 62..64).
+const BEST_TAG_SHIFT: u32 = 62;
+const BEST_TAG_SNAPSHOT_REGULAR: u64 = 0;
+const BEST_TAG_SNAPSHOT_EXPIRING: u64 = 1;
+const BEST_TAG_LIVE_REGULAR: u64 = 2;
+const BEST_TAG_LIVE_EXPIRING: u64 = 3;
+const BEST_LANE_MASK: u64 = (1u64 << 30) - 1;
+
+/// Compact 24-byte max-heap entry for [`BestAA2dTransactions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BestHeapEntry {
+    priority: u64,
+    inv_sub_id: u64,
+    payload: u64,
+}
+
+impl BestHeapEntry {
+    #[inline(always)]
+    const fn snapshot_regular(
+        priority: u64,
+        submission_id: u64,
+        lane_id: u32,
+        tx_pos: u32,
+    ) -> Self {
+        debug_assert!((lane_id as u64) <= BEST_LANE_MASK);
+        Self {
+            priority,
+            inv_sub_id: !submission_id,
+            payload: (BEST_TAG_SNAPSHOT_REGULAR << BEST_TAG_SHIFT)
+                | ((lane_id as u64) << 32)
+                | (tx_pos as u64),
+        }
+    }
+
+    #[inline(always)]
+    const fn snapshot_expiring(priority: u64, submission_id: u64, exp_slot: u32) -> Self {
+        Self {
+            priority,
+            inv_sub_id: !submission_id,
+            payload: (BEST_TAG_SNAPSHOT_EXPIRING << BEST_TAG_SHIFT) | (exp_slot as u64),
+        }
+    }
+
+    #[inline(always)]
+    const fn live_regular(priority: u64, submission_id: u64, live_idx: u32) -> Self {
+        Self {
+            priority,
+            inv_sub_id: !submission_id,
+            payload: (BEST_TAG_LIVE_REGULAR << BEST_TAG_SHIFT) | (live_idx as u64),
+        }
+    }
+
+    #[inline(always)]
+    const fn live_expiring(priority: u64, submission_id: u64, live_idx: u32) -> Self {
+        Self {
+            priority,
+            inv_sub_id: !submission_id,
+            payload: (BEST_TAG_LIVE_EXPIRING << BEST_TAG_SHIFT) | (live_idx as u64),
+        }
+    }
+
+    #[inline(always)]
+    const fn tag(self) -> u64 {
+        self.payload >> BEST_TAG_SHIFT
+    }
+
+    #[inline(always)]
+    const fn lane_id(self) -> u32 {
+        ((self.payload >> 32) & BEST_LANE_MASK) as u32
+    }
+
+    #[inline(always)]
+    const fn tx_pos(self) -> u32 {
+        self.payload as u32
+    }
+
+    #[inline(always)]
+    const fn slot_idx(self) -> u32 {
+        self.payload as u32
+    }
+
+    /// Returns true if self has strictly higher priority (or older submission on tie) than other.
+    #[inline(always)]
+    const fn is_better_than(&self, other: &Self) -> bool {
+        let a = ((self.priority as u128) << 64) | self.inv_sub_id as u128;
+        let b = ((other.priority as u128) << 64) | other.inv_sub_id as u128;
+        a > b
+    }
+}
+
+/// 4-ary max-heap over [`BestHeapEntry`] supporting O(N) Floyd heapify and fused `replace_top`.
+#[derive(Debug, Default)]
+struct BestMaxHeap {
+    data: Vec<BestHeapEntry>,
+}
+
+impl BestMaxHeap {
+    fn from_vec(data: Vec<BestHeapEntry>) -> Self {
+        let len = data.len();
+        let mut heap = Self { data };
+        if len >= 2 {
+            let mut i = (len - 2) >> 2;
+            loop {
+                heap.sift_down(i);
+                if i == 0 {
+                    break;
+                }
+                i -= 1;
+            }
+        }
+        heap
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<BestHeapEntry> {
+        self.data.first().copied()
+    }
+
+    #[inline]
+    fn push(&mut self, entry: BestHeapEntry) {
+        let pos = self.data.len();
+        self.data.push(entry);
+        self.sift_up(pos);
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<BestHeapEntry> {
+        let last = self.data.pop()?;
+        if self.data.is_empty() {
+            return Some(last);
+        }
+        let top = self.data[0];
+        self.data[0] = last;
+        self.sift_down(0);
+        Some(top)
+    }
+
+    /// Replaces the root entry in place and sifts down once (avoids pop + push on lane unlock).
+    #[inline]
+    fn replace_top(&mut self, entry: BestHeapEntry) {
+        debug_assert!(!self.data.is_empty());
+        self.data[0] = entry;
+        self.sift_down(0);
+    }
+
+    #[inline]
+    fn sift_up(&mut self, mut pos: usize) {
+        let item = self.data[pos];
+        while pos > 0 {
+            let parent = (pos - 1) >> 2;
+            if !item.is_better_than(&self.data[parent]) {
+                break;
+            }
+            self.data[pos] = self.data[parent];
+            pos = parent;
+        }
+        self.data[pos] = item;
+    }
+
+    #[inline]
+    fn sift_down(&mut self, mut pos: usize) {
+        let len = self.data.len();
+        let item = self.data[pos];
+        loop {
+            let first = (pos << 2) + 1;
+            if first >= len {
+                break;
+            }
+            let mut best = first;
+            if first + 3 < len {
+                if self.data[first + 1].is_better_than(&self.data[best]) {
+                    best = first + 1;
+                }
+                let mut best2 = first + 2;
+                if self.data[first + 3].is_better_than(&self.data[best2]) {
+                    best2 = first + 3;
+                }
+                if self.data[best2].is_better_than(&self.data[best]) {
+                    best = best2;
+                }
+            } else {
+                for c in (first + 1)..len {
+                    if self.data[c].is_better_than(&self.data[best]) {
+                        best = c;
+                    }
+                }
+            }
+            if !self.data[best].is_better_than(&item) {
+                break;
+            }
+            self.data[pos] = self.data[best];
+            pos = best;
+        }
+        self.data[pos] = item;
+    }
+}
+
+#[derive(Debug, Default)]
+struct LiveBroadcastInner {
+    ring: Vec<Option<AA2dStoredTransaction>>,
+    freed_lanes: Vec<(u64, AASequenceId, u32)>,
+    freed_overflow_seq: u64,
+}
+
+/// Broadcast ring of new pending transactions and freed-lane events for active
+/// [`BestAA2dTransactions`] iterators.
+#[derive(Debug)]
+struct LiveBroadcast {
+    head_seq: AtomicU64,
+    free_seq: AtomicU64,
+    receiver_count: AtomicUsize,
+    inner: Mutex<LiveBroadcastInner>,
+}
+
+impl LiveBroadcast {
+    fn new() -> Self {
+        Self {
+            head_seq: AtomicU64::new(0),
+            free_seq: AtomicU64::new(0),
+            receiver_count: AtomicUsize::new(0),
+            inner: Mutex::new(LiveBroadcastInner::default()),
+        }
+    }
+
+    #[inline]
+    fn has_receivers(&self) -> bool {
+        self.receiver_count.load(Ordering::Relaxed) > 0
+    }
+
+    fn subscribe(self: &Arc<Self>) -> LiveReceiver {
+        self.receiver_count.fetch_add(1, Ordering::AcqRel);
+        let next_seq = self.head_seq.load(Ordering::Acquire);
+        let snapshot_free_seq = self.free_seq.load(Ordering::Acquire);
+        LiveReceiver {
+            shared: Arc::clone(self),
+            next_seq,
+            snapshot_free_seq,
+            synced_free_seq: snapshot_free_seq,
+        }
+    }
+
+    fn send(&self, tx: AA2dStoredTransaction) {
+        let mut inner = self.inner.lock();
+        if inner.ring.is_empty() {
+            inner.ring.resize(LIVE_RING_CAPACITY, None);
+        }
+        let seq = self.head_seq.load(Ordering::Relaxed);
+        inner.ring[(seq as usize) % LIVE_RING_CAPACITY] = Some(tx);
+        self.head_seq.store(seq + 1, Ordering::Release);
+    }
+
+    fn record_freed_lane(&self, lane_id: u32, seq_id: AASequenceId) {
+        let mut inner = self.inner.lock();
+        let next = self.free_seq.load(Ordering::Relaxed) + 1;
+        if inner.freed_lanes.len() < LIVE_FREED_LANES_CAP {
+            inner.freed_lanes.push((next, seq_id, lane_id));
+        } else {
+            inner.freed_overflow_seq = next;
+        }
+        self.free_seq.store(next, Ordering::Release);
+    }
+}
+
+/// One iterator's cursor into [`LiveBroadcast`].
+#[derive(Debug)]
+struct LiveReceiver {
+    shared: Arc<LiveBroadcast>,
+    next_seq: u64,
+    snapshot_free_seq: u64,
+    synced_free_seq: u64,
+}
+
+impl LiveReceiver {
+    #[inline(always)]
+    fn has_pending(&self) -> bool {
+        self.shared.head_seq.load(Ordering::Acquire) != self.next_seq
+    }
+
+    #[inline(always)]
+    fn has_unsynced_frees(&self) -> bool {
+        self.shared.free_seq.load(Ordering::Acquire) != self.synced_free_seq
+    }
+
+    fn drain_batch(&mut self, out: &mut Vec<AA2dStoredTransaction>, max: usize) {
+        let inner = self.shared.inner.lock();
+        let head = self.shared.head_seq.load(Ordering::Relaxed);
+        if self.next_seq >= head || inner.ring.is_empty() {
+            return;
+        }
+        if head - self.next_seq > LIVE_RING_CAPACITY as u64 {
+            self.next_seq = head - LIVE_RING_CAPACITY as u64;
+        }
+        let to_take = ((head - self.next_seq) as usize).min(max);
+        for _ in 0..to_take {
+            if let Some(tx) = &inner.ring[(self.next_seq as usize) % LIVE_RING_CAPACITY] {
+                out.push(tx.clone());
+            }
+            self.next_seq += 1;
+        }
+    }
+
+    fn sync_freed_lanes(&mut self, mut on_freed: impl FnMut(AASequenceId, u32)) -> bool {
+        let inner = self.shared.inner.lock();
+        let cur = self.shared.free_seq.load(Ordering::Relaxed);
+        if inner.freed_overflow_seq > self.snapshot_free_seq {
+            self.synced_free_seq = cur;
+            return true;
+        }
+        let start = inner
+            .freed_lanes
+            .partition_point(|&(seq, _, _)| seq <= self.synced_free_seq);
+        for &(_, seq_id, lane_id) in &inner.freed_lanes[start..] {
+            on_freed(seq_id, lane_id);
+        }
+        self.synced_free_seq = cur;
+        false
+    }
+}
+
+impl Drop for LiveReceiver {
+    fn drop(&mut self) {
+        if self.shared.receiver_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let mut inner = self.shared.inner.lock();
+            if self.shared.receiver_count.load(Ordering::Acquire) == 0 {
+                inner.ring.clear();
+                inner.freed_lanes.clear();
+            }
+        }
+    }
+}
+
 /// A sub-pool that keeps track of 2D nonce transactions.
-///
-/// It maintains both pending and queued transactions.
-///
-/// A 2d nonce transaction is pending if it dosn't have a nonce gap for its nonce key, and is queued if its nonce key set has nonce gaps.
-///
-/// This pool relies on state changes to track the nonces.
-///
-/// A sender's non-AA transactions and its AA transactions with nonce key 0 share one lane, whose
-/// on-chain nonce is the account's protocol nonce.
-///
-/// # Limitations
-///
-/// * We assume new AA transactions either create a new nonce key (nonce 0) or use an existing nonce key. To keep track of the known keys by accounts this pool relies on state changes to promote transactions to pending.
 #[derive(Debug)]
 pub struct AA2dPool {
-    /// Keeps track of transactions inserted in the pool.
-    ///
-    /// This way we can determine when transactions were submitted to the pool.
     submission_id: u64,
-    /// Regular 2D nonce independent, pending, executable transactions, one per
-    /// sequence id.
-    ///
-    /// Expiring nonce transactions are not included here because they are keyed
-    /// by expiring nonce hash, not `AASequenceId`.
-    independent_transactions: IndependentTransactions,
-    /// _All_ regular 2D nonce transactions that are currently inside the pool,
-    /// grouped by their unique identifier.
-    ///
-    /// Expiring nonce transactions are not stored in `by_id`; they are tracked
-    /// separately by `expiring_nonce_txs`.
-    by_id: BTreeMap<AA2dTransactionId, Arc<AA2dInternalTransaction>>,
-    /// _All_ transactions by hash.
-    by_hash: B256Map<Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
-    /// Expiring nonce transactions, keyed by expiring nonce hash (always pending/independent).
-    /// These use expiring nonce replay protection instead of sequential nonces.
-    expiring_nonce_txs: B256Map<AA2dStoredTransaction>,
-    /// Expiring nonce transactions in eviction order.
-    ///
-    /// Regular 2D transactions use the pending and queued eviction maps.
-    /// Expiring nonce transactions are always pending but
-    /// are not stored in `by_id`, so they need a separate ordered index. Each
-    /// key carries the transaction and a priority snapshot. The first entry is
-    /// the expiring nonce transaction that should be evicted next:
-    /// lowest priority first, then newest submission first when priorities tie.
-    expiring_nonce_eviction_order: BTreeSet<ExpiringNonceEvictionKey>,
-    /// Scratch buffer reused while processing nonce state updates.
-    state_update_nonce_changes: HashMap<AASequenceId, u64>,
-    /// Scratch buffer reused while processing included expiring nonce transactions.
-    state_update_included_expiring_nonce_hashes: Vec<B256>,
+    lane_pages: Option<Arc<Vec<Arc<LanePage>>>>,
+    lane_meta: Vec<LaneMeta>,
+    free_lane_ids: Vec<u32>,
+    active_lane_count: usize,
+    /// Unified per-address index holding authority counts, protocol lane, 2D lanes and expiring
+    /// slots in one map.
+    senders: FastMap<Address, SenderState>,
+    /// Overflow lookup for senders with more than `INLINE_2D_LANE_LIMIT` 2D lanes.
+    overflow_lane_by_seq: FastMap<AASequenceId, u32>,
+    indep_heads: Vec<IndepHead>,
+    /// Compact 24-byte hot eviction metadata per regular transaction, indexed by slot id.
+    regular_evict: Vec<RegularEvictInfo>,
+    /// Cold 16-byte location metadata per regular transaction, indexed by slot id.
+    regular_loc: Vec<RegularLoc>,
+    free_regular_slots: Vec<u32>,
+    /// _All_ transactions by hash -> tagged slot (high bit 0 = regular, 1 = expiring).
+    by_hash: FastMap<TxHash, u32>,
+    expiring_pages: Option<Arc<Vec<Arc<ExpiringPage>>>>,
+    expiring_meta: Vec<ExpiringMeta>,
+    free_expiring_slots: Vec<u32>,
+    expiring_by_hash: FastMap<B256, u32>,
+    pending_heap: EvictMinHeap,
+    pending_heap_dirty: bool,
+    queued_heap: EvictMinHeap,
+    queued_heap_dirty: bool,
+    expiring_heap: EvictMinHeap,
+    expiring_heap_dirty: bool,
+    state_update_lane_changes: Vec<(u32, u64)>,
+    state_update_included_expiring_slots: Vec<u32>,
     /// Reverse index for the `NonceManager` storage slots this pool tracks.
-    ///
-    /// ```solidity
-    ///  mapping(address => mapping(uint256 => uint64)) public nonces
-    ///  mapping(bytes32 => bool) public expiring_nonce_seen
-    /// ```
-    ///
-    /// Both mappings share one index so the state-update scan needs a single lookup per changed
-    /// slot; see [`NonceSlotEntry`].
-    slot_to_nonce_entry: U256Map<NonceSlotEntry>,
-    /// Settings for this sub-pool.
+    slot_to_nonce_entry: FastMap<U256, NonceSlotEntry>,
+    unindexed_lanes: Vec<u32>,
+    unindexed_expiring: Vec<u32>,
+    slots_need_full_scan: bool,
     config: AA2dPoolConfig,
-    /// Metrics for tracking pool statistics
     metrics: AA2dPoolMetrics,
-    /// Pending regular 2D transactions ordered by eviction priority.
-    pending_eviction_order: BTreeSet<EvictionKey>,
-    /// Queued regular 2D transactions ordered by eviction priority.
-    queued_eviction_order: BTreeSet<EvictionKey>,
-    /// Base fee used for transaction insertion and eviction-order priorities.
     base_fee: u64,
-    /// Tracks the number of transactions per authority for DoS protection.
-    txs_by_authority: AuthorityCounts,
-    /// Pending and queued regular transactions per `(sender, nonce_key)` lane.
-    txs_by_lane: HashMap<AASequenceId, usize>,
-    /// Number of pending transactions, including expiring nonce transactions.
     pending_count: usize,
-    /// Number of queued regular 2D nonce transactions.
     queued_count: usize,
-    /// Reported size of pending transactions, including expiring nonce transactions.
     pending_size: SizeTracker,
-    /// Reported size of queued regular 2D nonce transactions.
     queued_size: SizeTracker,
-    /// Used to broadcast new pending transactions to active [`BestAA2dTransactions`] iterators.
-    new_transaction_notifier: broadcast::Sender<AA2dStoredTransaction>,
+    notifier: OnceLock<Arc<LiveBroadcast>>,
 }
 
 impl Default for AA2dPool {
@@ -140,181 +1422,1165 @@ impl Default for AA2dPool {
 }
 
 impl AA2dPool {
-    /// Creates a new instance with the givenconfig and nonce keys
+    /// Creates a new instance with the given config. Allocates nothing until the first insertion.
     pub fn new(config: AA2dPoolConfig) -> Self {
-        let (new_transaction_notifier, _) = broadcast::channel(200);
         Self {
             submission_id: 0,
-            independent_transactions: Default::default(),
-            by_id: Default::default(),
-            by_hash: Default::default(),
-            expiring_nonce_txs: Default::default(),
-            expiring_nonce_eviction_order: Default::default(),
-            state_update_nonce_changes: Default::default(),
-            state_update_included_expiring_nonce_hashes: Default::default(),
-            slot_to_nonce_entry: Default::default(),
+            lane_pages: None,
+            lane_meta: Vec::new(),
+            free_lane_ids: Vec::new(),
+            active_lane_count: 0,
+            senders: FastMap::default(),
+            overflow_lane_by_seq: FastMap::default(),
+            indep_heads: Vec::new(),
+            regular_evict: Vec::new(),
+            regular_loc: Vec::new(),
+            free_regular_slots: Vec::new(),
+            by_hash: FastMap::default(),
+            expiring_pages: None,
+            expiring_meta: Vec::new(),
+            free_expiring_slots: Vec::new(),
+            expiring_by_hash: FastMap::default(),
+            pending_heap: EvictMinHeap::default(),
+            pending_heap_dirty: true,
+            queued_heap: EvictMinHeap::default(),
+            queued_heap_dirty: true,
+            expiring_heap: EvictMinHeap::default(),
+            expiring_heap_dirty: true,
+            state_update_lane_changes: Vec::new(),
+            state_update_included_expiring_slots: Vec::new(),
+            slot_to_nonce_entry: FastMap::default(),
+            unindexed_lanes: Vec::new(),
+            unindexed_expiring: Vec::new(),
+            slots_need_full_scan: false,
             config,
             metrics: AA2dPoolMetrics::default(),
-            pending_eviction_order: Default::default(),
-            queued_eviction_order: Default::default(),
             base_fee: 0,
-            txs_by_authority: Default::default(),
-            txs_by_lane: Default::default(),
             pending_count: 0,
             queued_count: 0,
-            pending_size: Default::default(),
-            queued_size: Default::default(),
-            new_transaction_notifier,
+            pending_size: SizeTracker::default(),
+            queued_size: SizeTracker::default(),
+            notifier: OnceLock::new(),
         }
     }
 
-    /// Broadcasts a new pending transaction to all active [`BestAA2dTransactions`] iterators.
-    fn notify_new_pending(&self, tx: &AA2dStoredTransaction) {
-        if self.new_transaction_notifier.receiver_count() > 0 {
-            let _ = self.new_transaction_notifier.send(tx.clone());
+    #[inline]
+    fn has_active_receivers(&self) -> bool {
+        self.notifier.get().is_some_and(|n| n.has_receivers())
+    }
+
+    #[inline]
+    fn notify_new_pending_parts(
+        &self,
+        lane_id: u32,
+        submission_id: u64,
+        transaction: &Arc<ValidPoolTransaction<TempoPooledTransaction>>,
+    ) {
+        if let Some(notifier) = self.notifier.get()
+            && notifier.has_receivers()
+        {
+            notifier.send(AA2dStoredTransaction {
+                lane_id,
+                submission_id,
+                transaction: Arc::clone(transaction),
+            });
         }
     }
 
-    /// Updates all metrics to reflect the current state of the pool
+    #[inline]
+    fn notify_lane_freed(&self, lane_id: u32, seq_id: AASequenceId) {
+        if let Some(notifier) = self.notifier.get()
+            && notifier.has_receivers()
+        {
+            notifier.record_freed_lane(lane_id, seq_id);
+        }
+    }
+
+    #[inline]
     fn update_metrics(&self) {
         let (pending, queued) = self.pending_and_queued_txn_count();
-        let total = self.by_id.len() + self.expiring_nonce_txs.len();
+        let total = self.by_hash.len();
         self.metrics.set_transaction_counts(total, pending, queued);
     }
 
-    /// Returns the base fee the eviction orders are currently keyed against.
     #[cfg(test)]
     pub(crate) const fn base_fee(&self) -> u64 {
         self.base_fee
     }
 
+    /// Sets the base fee used for eviction-order priorities and [`Self::best_transactions`].
     pub(crate) fn set_base_fee(&mut self, base_fee: u64) {
         if self.base_fee == base_fee {
             return;
         }
 
         self.base_fee = base_fee;
-        self.rebuild_eviction_order();
-        self.independent_transactions.on_new_base_fee(base_fee);
+        self.pending_heap_dirty = true;
+        self.queued_heap_dirty = true;
+        self.expiring_heap_dirty = true;
     }
 
-    /// Rebuilds the eviction orders for the current base fee.
-    ///
-    /// Collecting sorts the keys and builds each set in one pass, which is cheaper than inserting
-    /// them one by one in `by_id` order.
-    fn rebuild_eviction_order(&mut self) {
-        let mut pending = Vec::with_capacity(self.pending_eviction_order.len());
-        let mut queued = Vec::with_capacity(self.queued_eviction_order.len());
-        for (id, tx) in &self.by_id {
-            let key = EvictionKey::with_base_fee(&tx.inner, *id, self.base_fee);
-            if tx.is_pending() {
-                pending.push(key);
-            } else {
-                queued.push(key);
+    /// Returns the next submission id. Ids increase with every accepted insertion, skip
+    /// `DEAD_SUBMISSION_ID` and wrap to 0 after `MAX_SUBMISSION_ID`.
+    #[inline]
+    fn next_id(&mut self) -> u64 {
+        let id = self.submission_id;
+        self.submission_id = if id >= MAX_SUBMISSION_ID { 0 } else { id + 1 };
+        id
+    }
+
+    #[inline]
+    fn authority_count(&self, authority: &Address) -> usize {
+        self.senders
+            .get(authority)
+            .map_or(0, |s| s.authority_count as usize)
+    }
+
+    #[inline]
+    fn inc_authority_count(&mut self, authority: Address) {
+        self.senders
+            .entry(authority)
+            .or_insert_with(SenderState::new)
+            .authority_count += 1;
+    }
+
+    #[inline]
+    fn dec_authority_count(&mut self, authority: Address) {
+        if let hash_map::Entry::Occupied(mut entry) = self.senders.entry(authority) {
+            let s = entry.get_mut();
+            s.authority_count = s.authority_count.saturating_sub(1);
+            if s.is_empty() {
+                entry.remove();
             }
         }
-        // The keys are unique, so an unstable sort gives the same order as the stable sort in
-        // `collect`, which then only makes one pass over the sorted keys.
-        pending.sort_unstable();
-        queued.sort_unstable();
-        self.pending_eviction_order = pending.into_iter().collect();
-        self.queued_eviction_order = queued.into_iter().collect();
+    }
 
-        self.expiring_nonce_eviction_order = self
-            .expiring_nonce_txs
-            .values()
-            .map(|tx| ExpiringNonceEvictionKey::from_pending_with_base_fee(tx, self.base_fee))
-            .collect();
+    #[inline]
+    fn try_add_multi_authorities(&mut self, tx: &TempoPooledTransaction) -> Result<(), Address> {
+        let max = self.config.max_txs_per_authority;
+        let (distinct, len) = collect_distinct_authorities(tx);
+        for &auth in &distinct[..len] {
+            if self.authority_count(&auth) >= max {
+                return Err(auth);
+            }
+        }
+        for &auth in &distinct[..len] {
+            self.inc_authority_count(auth);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn try_replace_multi_authorities(
+        &mut self,
+        old_tx: &TempoPooledTransaction,
+        old_has_extra: bool,
+        new_tx: &TempoPooledTransaction,
+        new_has_extra: bool,
+    ) -> Result<(), Address> {
+        let max = self.config.max_txs_per_authority;
+        let (old_distinct, old_len) = if old_has_extra {
+            collect_distinct_authorities(old_tx)
+        } else {
+            let mut a = [Address::ZERO; 4];
+            a[0] = old_tx.sender();
+            (a, 1)
+        };
+        let (new_distinct, new_len) = if new_has_extra {
+            collect_distinct_authorities(new_tx)
+        } else {
+            let mut a = [Address::ZERO; 4];
+            a[0] = new_tx.sender();
+            (a, 1)
+        };
+        for &auth in &old_distinct[..old_len] {
+            self.dec_authority_count(auth);
+        }
+        for &auth in &new_distinct[..new_len] {
+            if self.authority_count(&auth) >= max {
+                for &a in &old_distinct[..old_len] {
+                    self.inc_authority_count(a);
+                }
+                return Err(auth);
+            }
+        }
+        for &auth in &new_distinct[..new_len] {
+            self.inc_authority_count(auth);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn remove_tx_authorities(&mut self, tx: &TempoPooledTransaction, has_extra: bool) {
+        if !has_extra {
+            self.dec_authority_count(tx.sender());
+            return;
+        }
+        let (distinct, len) = collect_distinct_authorities(tx);
+        for &auth in &distinct[..len] {
+            self.dec_authority_count(auth);
+        }
+    }
+
+    #[inline]
+    fn is_replacement_underpriced_fast(
+        &self,
+        old: &LaneTx,
+        new_fee: TxFeeInfo,
+        new_tx: &ValidPoolTransaction<TempoPooledTransaction>,
+    ) -> bool {
+        if !old.is_blob && !old.fee.is_wide() && !new_fee.is_wide() {
+            let bump = self.config.price_bump_config.default_price_bump;
+            if bump <= u128::from(u64::MAX) {
+                let mul = 100u128 + bump;
+                if u128::from(new_fee.max_fee) * 100 < u128::from(old.fee.max_fee) * mul {
+                    return true;
+                }
+                if u128::from(new_fee.max_priority_fee) * 100
+                    < u128::from(old.fee.max_priority_fee) * mul
+                {
+                    return true;
+                }
+                return false;
+            }
+        }
+        old.transaction
+            .is_replacement_underpriced(new_tx, &self.config.price_bump_config)
+    }
+
+    /// Returns the lane id of `seq_id`, if it has pooled transactions.
+    #[inline]
+    fn find_lane_id(&self, seq_id: &AASequenceId) -> Option<u32> {
+        let sender_state = self.senders.get(&seq_id.address)?;
+        if seq_id.nonce_key.is_zero() {
+            (sender_state.protocol_lane != NONE_U32).then_some(sender_state.protocol_lane)
+        } else {
+            sender_state
+                .extra_lanes
+                .find(seq_id, &self.overflow_lane_by_seq)
+        }
+    }
+
+    /// Returns the live lane `lane_id`.
+    #[inline(always)]
+    fn lane_ref(&self, lane_id: u32) -> &LaneTxs {
+        let idx = lane_id as usize;
+        self.lane_pages.as_ref().expect("lane_pages must exist")[idx >> LANE_PAGE_SHIFT].lanes
+            [idx & LANE_PAGE_MASK]
+            .as_deref()
+            .expect("live lane_id must exist")
+    }
+
+    /// Returns the live lane `lane_id` for writing.
+    #[inline(always)]
+    fn lane_mut(&mut self, lane_id: u32) -> &mut LaneTxs {
+        let idx = lane_id as usize;
+        let pages = make_mut_fast(self.lane_pages.as_mut().expect("lane_pages must exist"));
+        let page = make_mut_fast(&mut pages[idx >> LANE_PAGE_SHIFT]);
+        make_mut_fast(
+            page.lanes[idx & LANE_PAGE_MASK]
+                .as_mut()
+                .expect("live lane_id must exist"),
+        )
+    }
+
+    /// Returns the transaction in the live expiring slot `exp_slot`.
+    #[inline(always)]
+    fn expiring_tx_ref(&self, exp_slot: u32) -> &Arc<ValidPoolTransaction<TempoPooledTransaction>> {
+        let idx = exp_slot as usize;
+        self.expiring_pages
+            .as_ref()
+            .expect("expiring_pages must exist")[idx >> EXPIRING_PAGE_SHIFT]
+            .txs[idx & EXPIRING_PAGE_MASK]
+            .as_ref()
+            .expect("live exp_slot must exist")
+    }
+
+    #[inline]
+    fn tx_ref_by_tagged_slot(
+        &self,
+        tagged_slot: u32,
+    ) -> Option<&Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
+        if (tagged_slot & EXPIRING_SLOT_TAG) != 0 {
+            let exp_slot = tagged_slot & SLOT_INDEX_MASK;
+            if self
+                .expiring_meta
+                .get(exp_slot as usize)
+                .is_some_and(|m| m.is_alive())
+            {
+                Some(self.expiring_tx_ref(exp_slot))
+            } else {
+                None
+            }
+        } else {
+            let slot = tagged_slot as usize;
+            if !self.regular_evict.get(slot).is_some_and(|m| m.is_alive()) {
+                return None;
+            }
+            let loc = self.regular_loc[slot];
+            let slice = self.lane_ref(loc.lane_id).txs.as_slice();
+            if let Some(tx) = slice.get(loc.tx_pos_hint as usize)
+                && tx.nonce == loc.nonce
+            {
+                return Some(&tx.transaction);
+            }
+            let pos = slice.binary_search_by_key(&loc.nonce, |t| t.nonce).ok()?;
+            Some(&slice[pos].transaction)
+        }
+    }
+
+    /// Allocates a lane pre-populated with its first transaction, reusing a freed lane id first.
+    fn alloc_lane_with_tx(
+        &mut self,
+        seq_id: AASequenceId,
+        first_tx: LaneTx,
+        is_pending: bool,
+        inc_sender_auth: bool,
+    ) -> u32 {
+        let is_2d = !seq_id.nonce_key.is_zero();
+        let meta = LaneMeta {
+            indep_pos: NONE_U32,
+            pending_start: 0,
+            pending_end: u32::from(is_pending),
+            is_2d,
+            alive: true,
+            pending_range_dirty: false,
+            slot_indexed: false,
+            tx_count: 1,
+            last_nonce: first_tx.nonce,
+        };
+        let lane_id = if let Some(id) = self.free_lane_ids.pop() {
+            self.lane_meta[id as usize] = meta;
+            id
+        } else {
+            let id = u32::try_from(self.lane_meta.len())
+                .ok()
+                .filter(|&id| u64::from(id) <= BEST_LANE_MASK)
+                .expect("lane id fits in the 30 bits BestHeapEntry packs it into");
+            self.lane_meta.push(meta);
+            id
+        };
+
+        let txs = vec![first_tx];
+        let lane_arc = Arc::new(LaneTxs { txs, seq_id });
+
+        let page_idx = (lane_id as usize) >> LANE_PAGE_SHIFT;
+        let slot_in_page = (lane_id as usize) & LANE_PAGE_MASK;
+        let pages_arc = self.lane_pages.get_or_insert_with(|| Arc::new(Vec::new()));
+        let pages = make_mut_fast(pages_arc);
+        if page_idx >= pages.len() {
+            pages.resize_with(page_idx + 1, || Arc::new(LanePage::default()));
+        }
+        let page = make_mut_fast(&mut pages[page_idx]);
+        page.lanes[slot_in_page] = Some(lane_arc);
+
+        self.active_lane_count += 1;
+        let sender_entry = self
+            .senders
+            .entry(seq_id.address)
+            .or_insert_with(SenderState::new);
+        if inc_sender_auth {
+            sender_entry.authority_count += 1;
+        }
+        if is_2d {
+            sender_entry
+                .extra_lanes
+                .insert(seq_id, lane_id, &mut self.overflow_lane_by_seq);
+        } else {
+            sender_entry.protocol_lane = lane_id;
+        }
+
+        lane_id
+    }
+
+    /// Frees the emptied lane `lane_id` and drops it from the sender and sequence indexes.
+    ///
+    /// The caller removes the lane's `slot_to_nonce_entry` entry first, since the id is reused.
+    fn free_empty_lane(&mut self, lane_id: u32, seq_id: AASequenceId, dec_sender_auth: bool) {
+        self.remove_indep_head(lane_id);
+        let is_2d = self.lane_meta[lane_id as usize].is_2d;
+        self.lane_meta[lane_id as usize] = LaneMeta::dead();
+        self.free_lane_ids.push(lane_id);
+        self.active_lane_count -= 1;
+        self.notify_lane_freed(lane_id, seq_id);
+
+        let idx = lane_id as usize;
+        if let Some(pages_arc) = self.lane_pages.as_mut() {
+            let pages = make_mut_fast(pages_arc);
+            let page = make_mut_fast(&mut pages[idx >> LANE_PAGE_SHIFT]);
+            page.lanes[idx & LANE_PAGE_MASK] = None;
+        }
+
+        if let hash_map::Entry::Occupied(mut entry) = self.senders.entry(seq_id.address) {
+            let s = entry.get_mut();
+            if is_2d {
+                s.extra_lanes
+                    .remove(&seq_id, lane_id, &mut self.overflow_lane_by_seq);
+            } else if s.protocol_lane == lane_id {
+                s.protocol_lane = NONE_U32;
+            }
+            if dec_sender_auth {
+                s.authority_count = s.authority_count.saturating_sub(1);
+            }
+            if s.is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
+    /// Stores metadata in a free regular slot, reusing a freed slot id first, and returns the id.
+    #[inline]
+    fn alloc_regular_slot(&mut self, evict: RegularEvictInfo, loc: RegularLoc) -> u32 {
+        if let Some(slot) = self.free_regular_slots.pop() {
+            self.regular_evict[slot as usize] = evict;
+            self.regular_loc[slot as usize] = loc;
+            slot
+        } else {
+            let slot = u32::try_from(self.regular_evict.len())
+                .ok()
+                .filter(|&slot| slot & EXPIRING_SLOT_TAG == 0)
+                .expect("regular slot id stays below EXPIRING_SLOT_TAG");
+            self.regular_evict.push(evict);
+            self.regular_loc.push(loc);
+            slot
+        }
+    }
+
+    /// Frees a regular slot. Heap entries for it become invalid; see [`EvictMinHeap`].
+    #[inline]
+    fn free_regular_slot(&mut self, slot_idx: u32) {
+        self.regular_evict[slot_idx as usize] = RegularEvictInfo::dead();
+        self.regular_loc[slot_idx as usize] = RegularLoc::zero();
+        self.free_regular_slots.push(slot_idx);
+    }
+
+    /// Makes the transaction at `tx_pos` the independent head of `lane_id`, replacing any head
+    /// the lane had.
+    #[inline]
+    fn set_indep_head(&mut self, lane_id: u32, tx_pos: u32, fee: TxFeeInfo, submission_id: u64) {
+        let head = IndepHead {
+            fee,
+            submission_id,
+            lane_id,
+            tx_pos,
+        };
+        let pos = self.lane_meta[lane_id as usize].indep_pos;
+        if pos == NONE_U32 {
+            let new_pos = self.indep_heads.len() as u32;
+            self.indep_heads.push(head);
+            self.lane_meta[lane_id as usize].indep_pos = new_pos;
+        } else {
+            self.indep_heads[pos as usize] = head;
+        }
+    }
+
+    /// Removes the independent head of `lane_id`, if any, in O(1) by swapping the last head in.
+    #[inline]
+    fn remove_indep_head(&mut self, lane_id: u32) {
+        let pos = self.lane_meta[lane_id as usize].indep_pos;
+        if pos == NONE_U32 {
+            return;
+        }
+        self.lane_meta[lane_id as usize].indep_pos = NONE_U32;
+        self.indep_heads.swap_remove(pos as usize);
+        if (pos as usize) < self.indep_heads.len() {
+            let moved_lane = self.indep_heads[pos as usize].lane_id;
+            self.lane_meta[moved_lane as usize].indep_pos = pos;
+        }
+    }
+
+    /// Pushes a pending eviction entry, unless the heap is dirty.
+    #[inline]
+    fn push_pending_evict(
+        &mut self,
+        slot_idx: u32,
+        fee: TxFeeInfo,
+        submission_id: u64,
+        tx: &TempoPooledTransaction,
+    ) {
+        if self.pending_heap_dirty {
+            return;
+        }
+        let reg_pending = self.pending_count - self.expiring_by_hash.len();
+        if self.pending_heap.len() > reg_pending.saturating_mul(2).saturating_add(256) {
+            self.pending_heap.clear();
+            self.pending_heap_dirty = true;
+            return;
+        }
+        let prio = fee.priority_u64_exact(tx, self.base_fee);
+        self.pending_heap
+            .push(EvictEntry::new(prio, submission_id, slot_idx));
+    }
+
+    /// Pushes a queued eviction entry; see [`Self::push_pending_evict`].
+    #[inline]
+    fn push_queued_evict(
+        &mut self,
+        slot_idx: u32,
+        fee: TxFeeInfo,
+        submission_id: u64,
+        tx: &TempoPooledTransaction,
+    ) {
+        if self.queued_heap_dirty {
+            return;
+        }
+        if self.queued_heap.len() > self.queued_count.saturating_mul(2).saturating_add(256) {
+            self.queued_heap.clear();
+            self.queued_heap_dirty = true;
+            return;
+        }
+        let prio = fee.priority_u64_exact(tx, self.base_fee);
+        self.queued_heap
+            .push(EvictEntry::new(prio, submission_id, slot_idx));
+    }
+
+    /// Pushes an expiring eviction entry; see [`Self::push_pending_evict`].
+    #[inline]
+    fn push_expiring_evict(
+        &mut self,
+        exp_slot: u32,
+        fee: TxFeeInfo,
+        submission_id: u64,
+        tx: &TempoPooledTransaction,
+    ) {
+        if self.expiring_heap_dirty {
+            return;
+        }
+        let exp_live = self.expiring_by_hash.len();
+        if self.expiring_heap.len() > exp_live.saturating_mul(2).saturating_add(256) {
+            self.expiring_heap.clear();
+            self.expiring_heap_dirty = true;
+            return;
+        }
+        let prio = fee.priority_u64_exact(tx, self.base_fee);
+        self.expiring_heap
+            .push(EvictEntry::new(prio, submission_id, exp_slot));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn regular_wide_priority(&self, slot_idx: usize, fee: TxFeeInfo, base_fee: u64) -> Option<u64> {
+        let loc = self.regular_loc[slot_idx];
+        let slice = self.lane_ref(loc.lane_id).txs.as_slice();
+        let tx = slice
+            .get(loc.tx_pos_hint as usize)
+            .filter(|t| t.nonce == loc.nonce)
+            .or_else(|| {
+                slice
+                    .binary_search_by_key(&loc.nonce, |t| t.nonce)
+                    .ok()
+                    .map(|p| &slice[p])
+            })
+            .map(|t| &t.transaction.transaction);
+        tx.and_then(|t| fee.priority_u64_exact(t, base_fee))
+    }
+
+    /// Rebuilds the pending heap from `regular_evict` at the current base fee in O(slab length).
+    fn rebuild_pending_heap(&mut self, allow_topk: bool) {
+        let base_fee = self.base_fee;
+        let reg_pending = self.pending_count - self.expiring_by_hash.len();
+        self.pending_heap.clear();
+        let use_topk = allow_topk && reg_pending > EVICT_TOPK_MIN_LIVE;
+        if self.pending_heap.capacity() > reg_pending.saturating_mul(4).saturating_add(4096) {
+            self.pending_heap
+                .shrink_to(reg_pending.saturating_mul(2).saturating_add(256));
+        }
+        if use_topk {
+            self.pending_heap.data.reserve(EVICT_TOPK_SIZE);
+            let mut buf = std::mem::take(&mut self.pending_heap.data);
+            let mut full = false;
+            let mut cut_has_prio = false;
+            let mut cut_prio = 0u64;
+            let mut cut_inv_sub = 0u64;
+            for (slot_idx, &meta) in self.regular_evict.iter().enumerate() {
+                if !meta.is_alive_pending() {
+                    continue;
+                }
+                if full && !meta.fee.is_wide() {
+                    if cut_has_prio {
+                        if meta.fee.max_fee >= base_fee {
+                            let p = (meta.fee.max_fee - base_fee).min(meta.fee.max_priority_fee);
+                            if p > cut_prio {
+                                continue;
+                            }
+                            let inv_sub = !meta.submission_id();
+                            if p == cut_prio && inv_sub >= cut_inv_sub {
+                                continue;
+                            }
+                            buf[0] = EvictEntry {
+                                priority: p,
+                                inv_sub_id: inv_sub,
+                                slot_idx: slot_idx as u32,
+                                has_priority: true,
+                            };
+                        } else {
+                            buf[0] = EvictEntry::new(None, meta.submission_id(), slot_idx as u32);
+                        }
+                    } else {
+                        if meta.fee.max_fee >= base_fee {
+                            continue;
+                        }
+                        let inv_sub = !meta.submission_id();
+                        if inv_sub >= cut_inv_sub {
+                            continue;
+                        }
+                        buf[0] = EvictEntry {
+                            priority: 0,
+                            inv_sub_id: inv_sub,
+                            slot_idx: slot_idx as u32,
+                            has_priority: false,
+                        };
+                    }
+                    EvictMinHeap::sift_down_max(&mut buf, 0);
+                    let root = buf[0];
+                    cut_has_prio = root.has_priority;
+                    cut_prio = root.priority;
+                    cut_inv_sub = root.inv_sub_id;
+                    continue;
+                }
+                let prio = if !meta.fee.is_wide() {
+                    meta.fee.priority_u64_fast(base_fee)
+                } else {
+                    self.regular_wide_priority(slot_idx, meta.fee, base_fee)
+                };
+                EvictMinHeap::topk_feed(
+                    &mut buf,
+                    EvictEntry::new(prio, meta.submission_id(), slot_idx as u32),
+                );
+                if buf.len() == EVICT_TOPK_SIZE {
+                    full = true;
+                    let root = buf[0];
+                    cut_has_prio = root.has_priority;
+                    cut_prio = root.priority;
+                    cut_inv_sub = root.inv_sub_id;
+                }
+            }
+            self.pending_heap.data = buf;
+            self.pending_heap.finish_topk();
+        } else {
+            self.pending_heap.data.reserve(reg_pending);
+            let mut buf = std::mem::take(&mut self.pending_heap.data);
+            for (slot_idx, &meta) in self.regular_evict.iter().enumerate() {
+                if !meta.is_alive_pending() {
+                    continue;
+                }
+                let prio = if !meta.fee.is_wide() {
+                    meta.fee.priority_u64_fast(base_fee)
+                } else {
+                    self.regular_wide_priority(slot_idx, meta.fee, base_fee)
+                };
+                buf.push(EvictEntry::new(prio, meta.submission_id(), slot_idx as u32));
+            }
+            self.pending_heap.data = buf;
+            self.pending_heap.heapify();
+        }
+        self.pending_heap_dirty = false;
+    }
+
+    /// Rebuilds the queued heap; see [`Self::rebuild_pending_heap`].
+    fn rebuild_queued_heap(&mut self, allow_topk: bool) {
+        let base_fee = self.base_fee;
+        let queued_live = self.queued_count;
+        self.queued_heap.clear();
+        let use_topk = allow_topk && queued_live > EVICT_TOPK_MIN_LIVE;
+        if self.queued_heap.capacity() > queued_live.saturating_mul(4).saturating_add(4096) {
+            self.queued_heap
+                .shrink_to(queued_live.saturating_mul(2).saturating_add(256));
+        }
+        if use_topk {
+            self.queued_heap.data.reserve(EVICT_TOPK_SIZE);
+            let mut buf = std::mem::take(&mut self.queued_heap.data);
+            let mut full = false;
+            let mut cut_has_prio = false;
+            let mut cut_prio = 0u64;
+            let mut cut_inv_sub = 0u64;
+            for (slot_idx, &meta) in self.regular_evict.iter().enumerate() {
+                if !meta.is_alive_queued() {
+                    continue;
+                }
+                if full && !meta.fee.is_wide() {
+                    if cut_has_prio {
+                        if meta.fee.max_fee >= base_fee {
+                            let p = (meta.fee.max_fee - base_fee).min(meta.fee.max_priority_fee);
+                            if p > cut_prio {
+                                continue;
+                            }
+                            let inv_sub = !meta.submission_id();
+                            if p == cut_prio && inv_sub >= cut_inv_sub {
+                                continue;
+                            }
+                            buf[0] = EvictEntry {
+                                priority: p,
+                                inv_sub_id: inv_sub,
+                                slot_idx: slot_idx as u32,
+                                has_priority: true,
+                            };
+                        } else {
+                            buf[0] = EvictEntry::new(None, meta.submission_id(), slot_idx as u32);
+                        }
+                    } else {
+                        if meta.fee.max_fee >= base_fee {
+                            continue;
+                        }
+                        let inv_sub = !meta.submission_id();
+                        if inv_sub >= cut_inv_sub {
+                            continue;
+                        }
+                        buf[0] = EvictEntry {
+                            priority: 0,
+                            inv_sub_id: inv_sub,
+                            slot_idx: slot_idx as u32,
+                            has_priority: false,
+                        };
+                    }
+                    EvictMinHeap::sift_down_max(&mut buf, 0);
+                    let root = buf[0];
+                    cut_has_prio = root.has_priority;
+                    cut_prio = root.priority;
+                    cut_inv_sub = root.inv_sub_id;
+                    continue;
+                }
+                let prio = if !meta.fee.is_wide() {
+                    meta.fee.priority_u64_fast(base_fee)
+                } else {
+                    self.regular_wide_priority(slot_idx, meta.fee, base_fee)
+                };
+                EvictMinHeap::topk_feed(
+                    &mut buf,
+                    EvictEntry::new(prio, meta.submission_id(), slot_idx as u32),
+                );
+                if buf.len() == EVICT_TOPK_SIZE {
+                    full = true;
+                    let root = buf[0];
+                    cut_has_prio = root.has_priority;
+                    cut_prio = root.priority;
+                    cut_inv_sub = root.inv_sub_id;
+                }
+            }
+            self.queued_heap.data = buf;
+            self.queued_heap.finish_topk();
+        } else {
+            self.queued_heap.data.reserve(queued_live);
+            let mut buf = std::mem::take(&mut self.queued_heap.data);
+            for (slot_idx, &meta) in self.regular_evict.iter().enumerate() {
+                if !meta.is_alive_queued() {
+                    continue;
+                }
+                let prio = if !meta.fee.is_wide() {
+                    meta.fee.priority_u64_fast(base_fee)
+                } else {
+                    self.regular_wide_priority(slot_idx, meta.fee, base_fee)
+                };
+                buf.push(EvictEntry::new(prio, meta.submission_id(), slot_idx as u32));
+            }
+            self.queued_heap.data = buf;
+            self.queued_heap.heapify();
+        }
+        self.queued_heap_dirty = false;
+    }
+
+    /// Rebuilds both pending and queued Top-K heaps in one scan over `regular_evict`.
+    fn rebuild_both_regular_heaps_topk(&mut self) {
+        let base_fee = self.base_fee;
+        let reg_pending = self.pending_count - self.expiring_by_hash.len();
+        let queued_live = self.queued_count;
+        if reg_pending <= EVICT_TOPK_MIN_LIVE || queued_live <= EVICT_TOPK_MIN_LIVE {
+            self.rebuild_queued_heap(true);
+            self.rebuild_pending_heap(true);
+            return;
+        }
+        self.pending_heap.clear();
+        self.queued_heap.clear();
+        if self.pending_heap.capacity() > reg_pending.saturating_mul(4).saturating_add(4096) {
+            self.pending_heap
+                .shrink_to(reg_pending.saturating_mul(2).saturating_add(256));
+        }
+        if self.queued_heap.capacity() > queued_live.saturating_mul(4).saturating_add(4096) {
+            self.queued_heap
+                .shrink_to(queued_live.saturating_mul(2).saturating_add(256));
+        }
+        self.pending_heap.data.reserve(EVICT_TOPK_SIZE);
+        self.queued_heap.data.reserve(EVICT_TOPK_SIZE);
+        let mut p_buf = std::mem::take(&mut self.pending_heap.data);
+        let mut q_buf = std::mem::take(&mut self.queued_heap.data);
+        let (mut p_full, mut p_has, mut p_prio, mut p_inv) = (false, false, 0u64, 0u64);
+        let (mut q_full, mut q_has, mut q_prio, mut q_inv) = (false, false, 0u64, 0u64);
+        for (slot_idx, &meta) in self.regular_evict.iter().enumerate() {
+            if !meta.is_alive() {
+                continue;
+            }
+            if meta.is_pending() {
+                if p_full && !meta.fee.is_wide() {
+                    if p_has {
+                        if meta.fee.max_fee >= base_fee {
+                            let p = (meta.fee.max_fee - base_fee).min(meta.fee.max_priority_fee);
+                            if p > p_prio {
+                                continue;
+                            }
+                            let inv_sub = !meta.submission_id();
+                            if p == p_prio && inv_sub >= p_inv {
+                                continue;
+                            }
+                            p_buf[0] = EvictEntry {
+                                priority: p,
+                                inv_sub_id: inv_sub,
+                                slot_idx: slot_idx as u32,
+                                has_priority: true,
+                            };
+                        } else {
+                            p_buf[0] = EvictEntry::new(None, meta.submission_id(), slot_idx as u32);
+                        }
+                    } else {
+                        if meta.fee.max_fee >= base_fee {
+                            continue;
+                        }
+                        let inv_sub = !meta.submission_id();
+                        if inv_sub >= p_inv {
+                            continue;
+                        }
+                        p_buf[0] = EvictEntry {
+                            priority: 0,
+                            inv_sub_id: inv_sub,
+                            slot_idx: slot_idx as u32,
+                            has_priority: false,
+                        };
+                    }
+                    EvictMinHeap::sift_down_max(&mut p_buf, 0);
+                    let root = p_buf[0];
+                    p_has = root.has_priority;
+                    p_prio = root.priority;
+                    p_inv = root.inv_sub_id;
+                    continue;
+                }
+                let prio = if !meta.fee.is_wide() {
+                    meta.fee.priority_u64_fast(base_fee)
+                } else {
+                    self.regular_wide_priority(slot_idx, meta.fee, base_fee)
+                };
+                EvictMinHeap::topk_feed(
+                    &mut p_buf,
+                    EvictEntry::new(prio, meta.submission_id(), slot_idx as u32),
+                );
+                if p_buf.len() == EVICT_TOPK_SIZE {
+                    p_full = true;
+                    let root = p_buf[0];
+                    p_has = root.has_priority;
+                    p_prio = root.priority;
+                    p_inv = root.inv_sub_id;
+                }
+            } else {
+                if q_full && !meta.fee.is_wide() {
+                    if q_has {
+                        if meta.fee.max_fee >= base_fee {
+                            let p = (meta.fee.max_fee - base_fee).min(meta.fee.max_priority_fee);
+                            if p > q_prio {
+                                continue;
+                            }
+                            let inv_sub = !meta.submission_id();
+                            if p == q_prio && inv_sub >= q_inv {
+                                continue;
+                            }
+                            q_buf[0] = EvictEntry {
+                                priority: p,
+                                inv_sub_id: inv_sub,
+                                slot_idx: slot_idx as u32,
+                                has_priority: true,
+                            };
+                        } else {
+                            q_buf[0] = EvictEntry::new(None, meta.submission_id(), slot_idx as u32);
+                        }
+                    } else {
+                        if meta.fee.max_fee >= base_fee {
+                            continue;
+                        }
+                        let inv_sub = !meta.submission_id();
+                        if inv_sub >= q_inv {
+                            continue;
+                        }
+                        q_buf[0] = EvictEntry {
+                            priority: 0,
+                            inv_sub_id: inv_sub,
+                            slot_idx: slot_idx as u32,
+                            has_priority: false,
+                        };
+                    }
+                    EvictMinHeap::sift_down_max(&mut q_buf, 0);
+                    let root = q_buf[0];
+                    q_has = root.has_priority;
+                    q_prio = root.priority;
+                    q_inv = root.inv_sub_id;
+                    continue;
+                }
+                let prio = if !meta.fee.is_wide() {
+                    meta.fee.priority_u64_fast(base_fee)
+                } else {
+                    self.regular_wide_priority(slot_idx, meta.fee, base_fee)
+                };
+                EvictMinHeap::topk_feed(
+                    &mut q_buf,
+                    EvictEntry::new(prio, meta.submission_id(), slot_idx as u32),
+                );
+                if q_buf.len() == EVICT_TOPK_SIZE {
+                    q_full = true;
+                    let root = q_buf[0];
+                    q_has = root.has_priority;
+                    q_prio = root.priority;
+                    q_inv = root.inv_sub_id;
+                }
+            }
+        }
+        self.pending_heap.data = p_buf;
+        self.pending_heap.finish_topk();
+        self.pending_heap_dirty = false;
+        self.queued_heap.data = q_buf;
+        self.queued_heap.finish_topk();
+        self.queued_heap_dirty = false;
+    }
+
+    /// Rebuilds the expiring heap from `expiring_meta`; see [`Self::rebuild_pending_heap`].
+    fn rebuild_expiring_heap(&mut self, allow_topk: bool) {
+        let base_fee = self.base_fee;
+        let exp_live = self.expiring_by_hash.len();
+        self.expiring_heap.clear();
+        let use_topk = allow_topk && exp_live > EVICT_TOPK_MIN_LIVE;
+        if self.expiring_heap.capacity() > exp_live.saturating_mul(4).saturating_add(4096) {
+            self.expiring_heap
+                .shrink_to(exp_live.saturating_mul(2).saturating_add(256));
+        }
+        if use_topk {
+            self.expiring_heap.data.reserve(EVICT_TOPK_SIZE);
+            let mut buf = std::mem::take(&mut self.expiring_heap.data);
+            let mut full = false;
+            let mut cut_has_prio = false;
+            let mut cut_prio = 0u64;
+            let mut cut_inv_sub = 0u64;
+            for (exp_slot, &meta) in self.expiring_meta.iter().enumerate() {
+                if !meta.is_alive() {
+                    continue;
+                }
+                if full && !meta.fee.is_wide() {
+                    if cut_has_prio {
+                        if meta.fee.max_fee >= base_fee {
+                            let p = (meta.fee.max_fee - base_fee).min(meta.fee.max_priority_fee);
+                            if p > cut_prio {
+                                continue;
+                            }
+                            let inv_sub = !meta.submission_id();
+                            if p == cut_prio && inv_sub >= cut_inv_sub {
+                                continue;
+                            }
+                            buf[0] = EvictEntry {
+                                priority: p,
+                                inv_sub_id: inv_sub,
+                                slot_idx: exp_slot as u32,
+                                has_priority: true,
+                            };
+                        } else {
+                            buf[0] = EvictEntry::new(None, meta.submission_id(), exp_slot as u32);
+                        }
+                    } else {
+                        if meta.fee.max_fee >= base_fee {
+                            continue;
+                        }
+                        let inv_sub = !meta.submission_id();
+                        if inv_sub >= cut_inv_sub {
+                            continue;
+                        }
+                        buf[0] = EvictEntry {
+                            priority: 0,
+                            inv_sub_id: inv_sub,
+                            slot_idx: exp_slot as u32,
+                            has_priority: false,
+                        };
+                    }
+                    EvictMinHeap::sift_down_max(&mut buf, 0);
+                    let root = buf[0];
+                    cut_has_prio = root.has_priority;
+                    cut_prio = root.priority;
+                    cut_inv_sub = root.inv_sub_id;
+                    continue;
+                }
+                let prio = if !meta.fee.is_wide() {
+                    meta.fee.priority_u64_fast(base_fee)
+                } else {
+                    let tx = self.expiring_tx_ref(exp_slot as u32);
+                    meta.fee.priority_u64_exact(&tx.transaction, base_fee)
+                };
+                EvictMinHeap::topk_feed(
+                    &mut buf,
+                    EvictEntry::new(prio, meta.submission_id(), exp_slot as u32),
+                );
+                if buf.len() == EVICT_TOPK_SIZE {
+                    full = true;
+                    let root = buf[0];
+                    cut_has_prio = root.has_priority;
+                    cut_prio = root.priority;
+                    cut_inv_sub = root.inv_sub_id;
+                }
+            }
+            self.expiring_heap.data = buf;
+            self.expiring_heap.finish_topk();
+        } else {
+            self.expiring_heap.data.reserve(exp_live);
+            let mut buf = std::mem::take(&mut self.expiring_heap.data);
+            for (exp_slot, &meta) in self.expiring_meta.iter().enumerate() {
+                if !meta.is_alive() {
+                    continue;
+                }
+                let prio = if !meta.fee.is_wide() {
+                    meta.fee.priority_u64_fast(base_fee)
+                } else {
+                    let tx = self.expiring_tx_ref(exp_slot as u32);
+                    meta.fee.priority_u64_exact(&tx.transaction, base_fee)
+                };
+                buf.push(EvictEntry::new(prio, meta.submission_id(), exp_slot as u32));
+            }
+            self.expiring_heap.data = buf;
+            self.expiring_heap.heapify();
+        }
+        self.expiring_heap_dirty = false;
+    }
+
+    /// Clears and marks dirty each heap that a bulk removal left over its compaction bound.
+    #[inline]
+    fn maybe_compact_heaps_after_bulk_removal(&mut self) {
+        let reg_pending = self.pending_count - self.expiring_by_hash.len();
+        if !self.pending_heap_dirty
+            && self.pending_heap.len() > reg_pending.saturating_mul(2).saturating_add(256)
+        {
+            self.pending_heap.clear();
+            self.pending_heap_dirty = true;
+            if self.pending_heap.capacity() > reg_pending.saturating_mul(4).saturating_add(4096) {
+                self.pending_heap
+                    .shrink_to(reg_pending.saturating_mul(2).saturating_add(256));
+            }
+        }
+        if !self.queued_heap_dirty
+            && self.queued_heap.len() > self.queued_count.saturating_mul(2).saturating_add(256)
+        {
+            self.queued_heap.clear();
+            self.queued_heap_dirty = true;
+            if self.queued_heap.capacity()
+                > self.queued_count.saturating_mul(4).saturating_add(4096)
+            {
+                self.queued_heap
+                    .shrink_to(self.queued_count.saturating_mul(2).saturating_add(256));
+            }
+        }
+        let exp_live = self.expiring_by_hash.len();
+        if !self.expiring_heap_dirty
+            && self.expiring_heap.len() > exp_live.saturating_mul(2).saturating_add(256)
+        {
+            self.expiring_heap.clear();
+            self.expiring_heap_dirty = true;
+            if self.expiring_heap.capacity() > exp_live.saturating_mul(4).saturating_add(4096) {
+                self.expiring_heap
+                    .shrink_to(exp_live.saturating_mul(2).saturating_add(256));
+            }
+        }
     }
 
     /// Entrypoint for adding a transaction.
-    ///
-    /// `on_chain_nonce` is expected to be the nonce of the sender at the time of validation.
-    /// If transaction is using 2D nonces, this is expected to be the nonce corresponding
-    /// to the transaction's nonce key.
-    ///
-    /// `hardfork` indicates the active Tempo hardfork. When T1 or later, expiring nonce
-    /// transactions (nonce_key == U256::MAX) are handled specially. Otherwise, they are
-    /// treated as regular 2D nonce transactions.
-    ///
-    /// Pending insertions enforce the subpool limits and return the evicted transactions in
-    /// `discarded`. Queued insertions don't; the caller enforces them with [`Self::discard`].
     pub(crate) fn add_transaction(
         &mut self,
         transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
         on_chain_nonce: u64,
         hardfork: tempo_chainspec::hardfork::TempoHardfork,
     ) -> PoolResult<AddedTransaction<TempoPooledTransaction>> {
-        // Handle expiring nonce transactions separately - they use expiring nonce hash as unique ID
-        // Only treat as expiring nonce if T1 hardfork is active.
-        //
-        // No `by_hash` duplicate check needed here: a duplicate transaction maps to the same
-        // expiring nonce hash, which `add_expiring_nonce_transaction` rejects.
         if hardfork.is_t1() && transaction.transaction.is_expiring_nonce() {
             return self.add_expiring_nonce_transaction(transaction);
         }
 
-        if self.contains(transaction.hash()) {
-            return Err(PoolError::new(
-                *transaction.hash(),
-                PoolErrorKind::AlreadyImported,
-            ));
+        let tx_hash = *transaction.hash();
+        if self.by_hash.contains_key(&tx_hash) {
+            return Err(PoolError::new(tx_hash, PoolErrorKind::AlreadyImported));
         }
 
         let tx_id = transaction.transaction.lane_transaction_id();
 
-        if transaction.nonce() < on_chain_nonce {
-            // outdated transaction
+        if tx_id.nonce < on_chain_nonce {
             return Err(PoolError::new(
-                *transaction.hash(),
+                tx_hash,
                 PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Consensus(
                     InvalidTransactionError::NonceNotConsistent {
-                        tx: transaction.nonce(),
+                        tx: tx_id.nonce,
                         state: on_chain_nonce,
                     },
                 )),
             ));
         }
 
-        let lane_count = self
-            .txs_by_lane
-            .get(&tx_id.seq_id)
-            .copied()
-            .unwrap_or_default();
+        let sender = tx_id.seq_id.address;
+        let is_2d = !tx_id.seq_id.nonce_key.is_zero();
+
+        // Single lookup in unified senders map retrieves both authority_count and existing lane_id.
+        let (mut existing_lane_id, mut sender_auth_count) = match self.senders.get(&sender) {
+            Some(s) => {
+                let lid = if is_2d {
+                    s.extra_lanes
+                        .find(&tx_id.seq_id, &self.overflow_lane_by_seq)
+                } else {
+                    (s.protocol_lane != NONE_U32).then_some(s.protocol_lane)
+                };
+                (lid, s.authority_count as usize)
+            }
+            None => (None, 0),
+        };
+
+        let lane_count =
+            existing_lane_id.map_or(0, |lid| self.lane_meta[lid as usize].tx_count as usize);
         if lane_count >= self.config.max_txs_per_lane && tx_id.nonce > on_chain_nonce {
             return Err(PoolError::new(
-                *transaction.hash(),
-                PoolErrorKind::SpammerExceededCapacity(transaction.sender()),
+                tx_hash,
+                PoolErrorKind::SpammerExceededCapacity(sender),
             ));
         }
 
-        // At the per-authority limit, the on-chain nonce of a lane whose transactions wait behind
-        // a gap is still added, which makes them executable, in place of the lane's highest nonce.
-        // That one must free a slot for each authority at the limit, or the transaction is
-        // rejected below. A lane with a nonce at or below the on-chain one still holds
-        // transactions the pool hasn't removed as mined, so it has no gap to fill.
+        let new_has_extra_auth = has_extra_authorities(&transaction.transaction);
+
+        // Gap-filler authority eviction when at per-authority capacity.
         let evicted = if tx_id.nonce == on_chain_nonce
-            && let Some((lowest_id, lowest)) = self.by_id.range(tx_id.seq_id.range()).next()
-            && lowest_id.nonce > tx_id.nonce
-            && !lowest.is_pending()
+            && let Some(lid) = existing_lane_id
         {
-            let highest = self.by_id.range(tx_id.seq_id.range()).next_back();
-            let highest = highest.filter(|(_, highest)| {
-                let freed = highest.inner.transaction.transaction.authorities();
-                let mut at_capacity = transaction
-                    .transaction
-                    .authorities()
-                    .into_iter()
-                    .flatten()
-                    .filter(|authority| {
-                        self.txs_by_authority.get(authority) >= self.config.max_txs_per_authority
-                    })
-                    .peekable();
-                at_capacity.peek().is_some()
-                    && at_capacity.all(|authority| freed.contains(&Some(authority)))
-            });
-            let highest = highest.map(|(id, _)| *id);
-            highest.and_then(|id| self.remove_transaction_by_id(&id))
+            let should_evict_last = {
+                let lane = self.lane_ref(lid);
+                if let Some(lowest) = lane.txs.first()
+                    && lowest.nonce > tx_id.nonce
+                    && !lowest.is_pending
+                    && let Some(highest) = lane.txs.last()
+                {
+                    if !new_has_extra_auth {
+                        // Single-authority tx: sender is always an authority of highest (same lane).
+                        sender_auth_count >= self.config.max_txs_per_authority
+                    } else {
+                        let freed = highest.transaction.transaction.authorities();
+                        let mut at_capacity = transaction
+                            .transaction
+                            .authorities()
+                            .into_iter()
+                            .flatten()
+                            .filter(|authority| {
+                                self.authority_count(authority) >= self.config.max_txs_per_authority
+                            })
+                            .peekable();
+                        at_capacity.peek().is_some()
+                            && at_capacity.all(|authority| freed.contains(&Some(authority)))
+                    }
+                } else {
+                    false
+                }
+            };
+            if should_evict_last {
+                let last_pos = self.lane_ref(lid).txs.len() - 1;
+                let ev = self.remove_lane_tx_at(lid, last_pos);
+                if !self.lane_meta[lid as usize].alive {
+                    existing_lane_id = None;
+                }
+                sender_auth_count = self.authority_count(&sender);
+                ev
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -322,199 +2588,569 @@ impl AA2dPool {
             self.metrics.inc_removed(1);
         }
 
-        // assume the transaction is not pending, will get updated later
-        let tx = Arc::new(AA2dInternalTransaction {
-            inner: AA2dStoredTransaction::new(self.next_id(), transaction.clone()),
-            is_pending: AtomicBool::new(false),
-        });
+        let fee = TxFeeInfo::from_tx(&transaction.transaction);
+        let tx_size = transaction.transaction.size();
+        let is_blob = transaction.transaction.ty() == EIP4844_TX_TYPE_ID
+            || transaction.transaction.max_fee_per_blob_gas().is_some();
 
-        // Use entry API once to both check for replacement and insert.
-        // This avoids a separate contains_key lookup.
-        let replaced = match self.by_id.entry(tx_id) {
-            Entry::Occupied(mut entry) => {
-                // Ensure the replacement transaction is not underpriced
-                if entry.get().inner.transaction.is_replacement_underpriced(
-                    &tx.inner.transaction,
-                    &self.config.price_bump_config,
-                ) {
+        // Fast path: brand-new lane (single allocation, single senders update, no 2nd lane_mut).
+        let Some(lid) = existing_lane_id else {
+            if !new_has_extra_auth {
+                if sender_auth_count >= self.config.max_txs_per_authority {
                     return Err(PoolError::new(
-                        *transaction.hash(),
-                        PoolErrorKind::ReplacementUnderpriced,
+                        tx_hash,
+                        PoolErrorKind::SpammerExceededCapacity(sender),
                     ));
                 }
+            } else if let Err(authority) = self.try_add_multi_authorities(&transaction.transaction)
+            {
+                return Err(PoolError::new(
+                    tx_hash,
+                    PoolErrorKind::SpammerExceededCapacity(authority),
+                ));
+            }
 
-                // The replacement can name a different fee payer or access key, so its
-                // authorities are checked with the replaced transaction's slots released.
-                let replaced_tx = &entry.get().inner.transaction.transaction;
-                self.txs_by_authority.remove(replaced_tx);
-                if let Some(authority) = self
-                    .txs_by_authority
-                    .at_capacity(self.config.max_txs_per_authority, &transaction.transaction)
-                {
-                    self.txs_by_authority.add(replaced_tx);
-                    return Err(PoolError::new(
-                        *transaction.hash(),
-                        PoolErrorKind::SpammerExceededCapacity(authority),
-                    ));
+            let submission_id = self.next_id();
+            let inserted_as_pending = tx_id.nonce == on_chain_nonce;
+            let slot_idx = self.alloc_regular_slot(
+                RegularEvictInfo::new(fee, submission_id, inserted_as_pending),
+                RegularLoc {
+                    nonce: tx_id.nonce,
+                    lane_id: 0,
+                    tx_pos_hint: 0,
+                },
+            );
+            let lane_tx = LaneTx {
+                nonce: tx_id.nonce,
+                submission_id,
+                fee,
+                size: tx_size,
+                slot_idx,
+                is_pending: inserted_as_pending,
+                has_extra_auth: new_has_extra_auth,
+                is_blob,
+                transaction: Arc::clone(&transaction),
+            };
+            let lid = self.alloc_lane_with_tx(
+                tx_id.seq_id,
+                lane_tx,
+                inserted_as_pending,
+                !new_has_extra_auth,
+            );
+            self.regular_loc[slot_idx as usize].lane_id = lid;
+            self.by_hash.insert(tx_hash, slot_idx);
+
+            if is_2d {
+                self.record_2d_slot(lid, &transaction.transaction);
+            }
+
+            self.metrics.inc_inserted();
+            if inserted_as_pending {
+                self.pending_count += 1;
+                self.pending_size += tx_size;
+                self.push_pending_evict(slot_idx, fee, submission_id, &transaction.transaction);
+                self.set_indep_head(lid, 0, fee, submission_id);
+                self.notify_new_pending_parts(lid, submission_id, &transaction);
+
+                let discarded = if let Some(ev) = evicted {
+                    let mut d = self.discard();
+                    d.insert(0, ev);
+                    d
+                } else {
+                    self.discard()
+                };
+
+                return Ok(AddedTransaction::Pending(AddedPendingTransaction {
+                    transaction,
+                    replaced: None,
+                    promoted: Vec::new(),
+                    discarded,
+                }));
+            }
+
+            self.queued_count += 1;
+            self.queued_size += tx_size;
+            self.push_queued_evict(slot_idx, fee, submission_id, &transaction.transaction);
+            return Ok(AddedTransaction::Parked {
+                transaction,
+                replaced: None,
+                subpool: SubPool::Queued,
+                queued_reason: Some(QueuedReason::NonceGap),
+                promoted: Vec::new(),
+            });
+        };
+
+        // Existing lane path: cached tail in lane_meta skips page/Vec chase on append & tail-replace.
+        let search = {
+            let lm = self.lane_meta[lid as usize];
+            let len = lm.tx_count as usize;
+            if len == 0 {
+                Err(0)
+            } else if tx_id.nonce > lm.last_nonce {
+                Err(len)
+            } else if tx_id.nonce == lm.last_nonce {
+                Ok(len - 1)
+            } else {
+                self.lane_ref(lid)
+                    .txs
+                    .binary_search_by_key(&tx_id.nonce, |t| t.nonce)
+            }
+        };
+
+        let has_receivers = self.has_active_receivers();
+        let mut promoted: Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> = Vec::new();
+        let mut promoted_notifications: Vec<AA2dStoredTransaction> = Vec::new();
+        let mut promoted_slots: Vec<(u32, TxFeeInfo, u64)> = Vec::new();
+
+        match search {
+            Ok(pos) => {
+                // Replacement at existing position: check price bump before cloning Arc or
+                // touching authority counts.
+                let old_has_extra_auth = {
+                    let old_entry = &self.lane_ref(lid).txs[pos];
+                    if self.is_replacement_underpriced_fast(old_entry, fee, &transaction) {
+                        return Err(PoolError::new(
+                            tx_hash,
+                            PoolErrorKind::ReplacementUnderpriced,
+                        ));
+                    }
+                    old_entry.has_extra_auth
+                };
+
+                if !old_has_extra_auth && !new_has_extra_auth {
+                    if sender_auth_count.saturating_sub(1) >= self.config.max_txs_per_authority {
+                        return Err(PoolError::new(
+                            tx_hash,
+                            PoolErrorKind::SpammerExceededCapacity(sender),
+                        ));
+                    }
+                } else {
+                    let old_tx_clone = Arc::clone(&self.lane_ref(lid).txs[pos].transaction);
+                    if let Err(authority) = self.try_replace_multi_authorities(
+                        &old_tx_clone.transaction,
+                        old_has_extra_auth,
+                        &transaction.transaction,
+                        new_has_extra_auth,
+                    ) {
+                        return Err(PoolError::new(
+                            tx_hash,
+                            PoolErrorKind::SpammerExceededCapacity(authority),
+                        ));
+                    }
                 }
-                self.txs_by_authority.add(&transaction.transaction);
 
-                let replaced = entry.insert(Arc::clone(&tx));
+                let submission_id = self.next_id();
                 #[cfg(feature = "fuzz")]
                 antithesis_sdk::assert_reachable!(
                     "AA 2D pool replaces a transaction at the same nonce"
                 );
-                self.remove_from_subpool(replaced.is_pending(), replaced.inner.size());
+
+                // Single lane_mut pass: replace entry, check pendingness, promote followers.
+                let (
+                    old_tx,
+                    old_pending,
+                    old_size,
+                    reuse_slot,
+                    inserted_as_pending,
+                    newly_pending,
+                    newly_pending_size,
+                    last_promoted_pos,
+                ) = {
+                    let lane = self.lane_mut(lid);
+                    let slice = lane.txs.as_mut_slice();
+                    let inserted_as_pending = {
+                        let start_pos = if slice[0].nonce == on_chain_nonce {
+                            Some(0)
+                        } else if tx_id.nonce == on_chain_nonce {
+                            Some(pos)
+                        } else if slice[0].nonce > on_chain_nonce {
+                            None
+                        } else {
+                            slice[..=pos]
+                                .binary_search_by_key(&on_chain_nonce, |t| t.nonce)
+                                .ok()
+                        };
+                        start_pos
+                            .is_some_and(|sp| (pos - sp) as u64 == tx_id.nonce - on_chain_nonce)
+                    };
+
+                    let entry = &mut slice[pos];
+                    let old_pending = entry.is_pending;
+                    let old_size = entry.size;
+                    let reuse_slot = entry.slot_idx;
+                    entry.submission_id = submission_id;
+                    entry.fee = fee;
+                    entry.size = tx_size;
+                    entry.is_pending = inserted_as_pending;
+                    entry.has_extra_auth = new_has_extra_auth;
+                    entry.is_blob = is_blob;
+                    let old_tx =
+                        std::mem::replace(&mut entry.transaction, Arc::clone(&transaction));
+
+                    let mut newly_pending = 0usize;
+                    let mut newly_pending_size = 0usize;
+                    let mut last_promoted_pos = pos;
+                    if inserted_as_pending {
+                        let mut next_nonce = tx_id.nonce.saturating_add(1);
+                        let mut idx = pos + 1;
+                        while idx < slice.len() {
+                            let e = &mut slice[idx];
+                            if e.nonce != next_nonce || e.is_pending {
+                                break;
+                            }
+                            e.is_pending = true;
+                            newly_pending += 1;
+                            newly_pending_size += e.size;
+                            promoted_slots.push((e.slot_idx, e.fee, e.submission_id));
+                            promoted.push(Arc::clone(&e.transaction));
+                            if has_receivers {
+                                promoted_notifications.push(AA2dStoredTransaction {
+                                    lane_id: lid,
+                                    submission_id: e.submission_id,
+                                    transaction: Arc::clone(&e.transaction),
+                                });
+                            }
+                            last_promoted_pos = idx;
+                            next_nonce = e.nonce.saturating_add(1);
+                            idx += 1;
+                        }
+                    }
+
+                    (
+                        old_tx,
+                        old_pending,
+                        old_size,
+                        reuse_slot,
+                        inserted_as_pending,
+                        newly_pending,
+                        newly_pending_size,
+                        last_promoted_pos,
+                    )
+                };
+
+                self.remove_from_subpool(old_pending, old_size);
+                self.by_hash.remove(old_tx.hash());
+                self.by_hash.insert(tx_hash, reuse_slot);
+                self.regular_evict[reuse_slot as usize] =
+                    RegularEvictInfo::new(fee, submission_id, inserted_as_pending);
+                self.regular_loc[reuse_slot as usize].tx_pos_hint = pos as u32;
+
+                if inserted_as_pending {
+                    self.pending_count += 1 + newly_pending;
+                    self.queued_count -= newly_pending;
+                    self.pending_size += tx_size + newly_pending_size;
+                    self.queued_size -= newly_pending_size;
+
+                    let lm = &mut self.lane_meta[lid as usize];
+                    let p_start = pos as u32;
+                    let p_end = (last_promoted_pos + 1) as u32;
+                    if lm.pending_start == lm.pending_end {
+                        lm.pending_start = p_start;
+                        lm.pending_end = p_end;
+                        lm.pending_range_dirty = false;
+                    } else {
+                        if p_start > lm.pending_end || p_end < lm.pending_start {
+                            lm.pending_range_dirty = true;
+                        }
+                        lm.pending_start = lm.pending_start.min(p_start);
+                        lm.pending_end = lm.pending_end.max(p_end);
+                    }
+
+                    for (i, (p_slot, p_fee, p_sub)) in promoted_slots.into_iter().enumerate() {
+                        self.regular_evict[p_slot as usize].set_pending(true);
+                        self.push_pending_evict(p_slot, p_fee, p_sub, &promoted[i].transaction);
+                    }
+                    self.push_pending_evict(
+                        reuse_slot,
+                        fee,
+                        submission_id,
+                        &transaction.transaction,
+                    );
+
+                    self.metrics.inc_inserted();
+                    if !promoted.is_empty() {
+                        self.metrics.inc_promoted(promoted.len());
+                    }
+
+                    if tx_id.nonce == on_chain_nonce {
+                        self.set_indep_head(lid, pos as u32, fee, submission_id);
+                    }
+
+                    if has_receivers {
+                        self.notify_new_pending_parts(lid, submission_id, &transaction);
+                        if let Some(notifier) = self.notifier.get() {
+                            for notif in promoted_notifications {
+                                notifier.send(notif);
+                            }
+                        }
+                    }
+
+                    let discarded = if let Some(ev) = evicted {
+                        let mut d = self.discard();
+                        d.insert(0, ev);
+                        d
+                    } else {
+                        self.discard()
+                    };
+
+                    return Ok(AddedTransaction::Pending(AddedPendingTransaction {
+                        transaction,
+                        replaced: Some(old_tx),
+                        promoted,
+                        discarded,
+                    }));
+                }
+
+                // Replaced tx is parked (queued).
                 self.queued_count += 1;
-                Some(replaced)
+                self.queued_size += tx_size;
+                if old_pending {
+                    self.recompute_lane_pending_range(lid);
+                }
+                self.metrics.inc_inserted();
+                self.push_queued_evict(reuse_slot, fee, submission_id, &transaction.transaction);
+
+                Ok(AddedTransaction::Parked {
+                    transaction,
+                    replaced: Some(old_tx),
+                    subpool: SubPool::Queued,
+                    queued_reason: Some(QueuedReason::NonceGap),
+                    promoted: Vec::new(),
+                })
             }
-            Entry::Vacant(entry) => {
-                // Check the per-authority limit for new (non-replacement) transactions
-                if let Some(authority) = self
-                    .txs_by_authority
-                    .at_capacity(self.config.max_txs_per_authority, &transaction.transaction)
+            Err(insert_pos) => {
+                // New transaction inserted into existing lane.
+                if !new_has_extra_auth {
+                    if sender_auth_count >= self.config.max_txs_per_authority {
+                        return Err(PoolError::new(
+                            tx_hash,
+                            PoolErrorKind::SpammerExceededCapacity(sender),
+                        ));
+                    }
+                    self.senders.get_mut(&sender).unwrap().authority_count += 1;
+                } else if let Err(authority) =
+                    self.try_add_multi_authorities(&transaction.transaction)
                 {
                     return Err(PoolError::new(
-                        *transaction.hash(),
+                        tx_hash,
                         PoolErrorKind::SpammerExceededCapacity(authority),
                     ));
                 }
-                self.txs_by_authority.add(&transaction.transaction);
 
-                entry.insert(Arc::clone(&tx));
-                *self.txs_by_lane.entry(tx_id.seq_id).or_default() += 1;
-                self.queued_count += 1;
-                None
-            }
-        };
-        self.queued_size += transaction.transaction.size();
+                let submission_id = self.next_id();
+                let slot_idx = self.alloc_regular_slot(
+                    RegularEvictInfo::new(fee, submission_id, false),
+                    RegularLoc {
+                        nonce: tx_id.nonce,
+                        lane_id: lid,
+                        tx_pos_hint: insert_pos as u32,
+                    },
+                );
 
-        // Cache the nonce key slot for reverse lookup, if this transaction uses 2D nonce.
-        // This must happen after successful by_id insertion to avoid leaking slot entries
-        // when the transaction is rejected (e.g., by per-authority limit or replacement check).
-        if transaction.transaction.is_aa_2d() {
-            self.record_2d_slot(&transaction.transaction);
-        }
-
-        // clean up replaced
-        if let Some(replaced) = &replaced {
-            // we only need to remove it from the hash list, because we already replaced it in the by id set,
-            // and if this is the independent transaction, it will be replaced by the new transaction below
-            self.by_hash.remove(replaced.inner.transaction.hash());
-            // Remove from eviction set
-            self.remove_eviction_key(replaced);
-        }
-
-        // insert transaction by hash
-        self.by_hash
-            .insert(*tx.inner.transaction.hash(), tx.inner.transaction.clone());
-
-        // contains transactions directly impacted by the new transaction (filled nonce gap)
-        let mut promoted = Vec::new();
-        // Track whether this transaction was inserted as pending
-        let mut inserted_as_pending = false;
-        let mut newly_pending = 0usize;
-        let mut newly_pending_size = 0usize;
-        // now we need to scan the range and mark transactions as pending, if any
-        let on_chain_id = AA2dTransactionId::new(tx_id.seq_id, on_chain_nonce);
-        // track the next nonce we expect if the transactions are gapless
-        let mut next_nonce = on_chain_id.nonce;
-
-        // scan all the transactions with the same nonce key starting with the on chain nonce
-        // to check if our new transaction was inserted as pending and perhaps promoted more transactions
-        for (existing_id, existing_tx) in self.descendant_txs(&on_chain_id) {
-            if existing_id.nonce == next_nonce {
-                match existing_id.nonce.cmp(&tx_id.nonce) {
-                    std::cmp::Ordering::Less => {
-                        // unaffected by our transaction
+                // Single lane_mut pass: insert entry, check pendingness, promote followers.
+                let (inserted_as_pending, newly_pending, newly_pending_size, last_promoted_pos) = {
+                    let lane = self.lane_mut(lid);
+                    let lane_tx = LaneTx {
+                        nonce: tx_id.nonce,
+                        submission_id,
+                        fee,
+                        size: tx_size,
+                        slot_idx,
+                        is_pending: false,
+                        has_extra_auth: new_has_extra_auth,
+                        is_blob,
+                        transaction: Arc::clone(&transaction),
+                    };
+                    if insert_pos == lane.txs.len() {
+                        lane.txs.push(lane_tx);
+                    } else {
+                        lane.txs.insert(insert_pos, lane_tx);
                     }
-                    std::cmp::Ordering::Equal => {
-                        if !existing_tx.set_pending(true) {
-                            newly_pending += 1;
-                            newly_pending_size += existing_tx.inner.size();
-                        }
-                        inserted_as_pending = true;
-                    }
-                    std::cmp::Ordering::Greater => {
-                        // if this was previously not pending we need to promote the transaction
-                        let was_pending = existing_tx.set_pending(true);
-                        if !was_pending {
-                            newly_pending += 1;
-                            newly_pending_size += existing_tx.inner.size();
-                            promoted.push(existing_tx.inner.clone());
+
+                    let slice = lane.txs.as_mut_slice();
+                    let inserted_as_pending = {
+                        let start_pos = if slice[0].nonce == on_chain_nonce {
+                            Some(0)
+                        } else if tx_id.nonce == on_chain_nonce {
+                            Some(insert_pos)
+                        } else if slice[0].nonce > on_chain_nonce {
+                            None
                         } else {
-                            // already pending, so the rest of the contiguous sequence is
-                            // already pending as well
-                            break;
+                            slice[..=insert_pos]
+                                .binary_search_by_key(&on_chain_nonce, |t| t.nonce)
+                                .ok()
+                        };
+                        start_pos.is_some_and(|sp| {
+                            (insert_pos - sp) as u64 == tx_id.nonce - on_chain_nonce
+                        })
+                    };
+
+                    let mut newly_pending = 0usize;
+                    let mut newly_pending_size = 0usize;
+                    let mut last_promoted_pos = insert_pos;
+                    if inserted_as_pending {
+                        slice[insert_pos].is_pending = true;
+                        let mut next_nonce = tx_id.nonce.saturating_add(1);
+                        let mut idx = insert_pos + 1;
+                        while idx < slice.len() {
+                            let e = &mut slice[idx];
+                            if e.nonce != next_nonce || e.is_pending {
+                                break;
+                            }
+                            e.is_pending = true;
+                            newly_pending += 1;
+                            newly_pending_size += e.size;
+                            promoted_slots.push((e.slot_idx, e.fee, e.submission_id));
+                            promoted.push(Arc::clone(&e.transaction));
+                            if has_receivers {
+                                promoted_notifications.push(AA2dStoredTransaction {
+                                    lane_id: lid,
+                                    submission_id: e.submission_id,
+                                    transaction: Arc::clone(&e.transaction),
+                                });
+                            }
+                            last_promoted_pos = idx;
+                            next_nonce = e.nonce.saturating_add(1);
+                            idx += 1;
+                        }
+                    }
+
+                    (
+                        inserted_as_pending,
+                        newly_pending,
+                        newly_pending_size,
+                        last_promoted_pos,
+                    )
+                };
+
+                self.by_hash.insert(tx_hash, slot_idx);
+
+                // Shift pending range, tail cache & indep head for the inserted position.
+                let ip = insert_pos as u32;
+                let lm = &mut self.lane_meta[lid as usize];
+                if insert_pos == lm.tx_count as usize {
+                    lm.last_nonce = tx_id.nonce;
+                }
+                lm.tx_count += 1;
+                if lm.pending_start < lm.pending_end {
+                    if ip <= lm.pending_start {
+                        lm.pending_start += 1;
+                        lm.pending_end += 1;
+                    } else if ip < lm.pending_end {
+                        lm.pending_end += 1;
+                        if !inserted_as_pending {
+                            lm.pending_range_dirty = true;
                         }
                     }
                 }
-                // continue ungapped sequence
-                next_nonce = existing_id.nonce.saturating_add(1);
-            } else {
-                // can exit early here because we hit a nonce gap
-                break;
+                if lm.indep_pos != NONE_U32 {
+                    let head = &mut self.indep_heads[lm.indep_pos as usize];
+                    if head.tx_pos >= ip {
+                        head.tx_pos += 1;
+                    }
+                }
+
+                if inserted_as_pending {
+                    self.regular_evict[slot_idx as usize].set_pending(true);
+                    self.pending_count += 1 + newly_pending;
+                    self.queued_count -= newly_pending;
+                    self.pending_size += tx_size + newly_pending_size;
+                    self.queued_size -= newly_pending_size;
+
+                    let lm = &mut self.lane_meta[lid as usize];
+                    let p_start = ip;
+                    let p_end = (last_promoted_pos + 1) as u32;
+                    if lm.pending_start == lm.pending_end {
+                        lm.pending_start = p_start;
+                        lm.pending_end = p_end;
+                        lm.pending_range_dirty = false;
+                    } else {
+                        if p_start > lm.pending_end || p_end < lm.pending_start {
+                            lm.pending_range_dirty = true;
+                        }
+                        lm.pending_start = lm.pending_start.min(p_start);
+                        lm.pending_end = lm.pending_end.max(p_end);
+                    }
+
+                    for (i, (p_slot, p_fee, p_sub)) in promoted_slots.into_iter().enumerate() {
+                        self.regular_evict[p_slot as usize].set_pending(true);
+                        self.push_pending_evict(p_slot, p_fee, p_sub, &promoted[i].transaction);
+                    }
+                    self.push_pending_evict(slot_idx, fee, submission_id, &transaction.transaction);
+
+                    self.metrics.inc_inserted();
+                    if !promoted.is_empty() {
+                        self.metrics.inc_promoted(promoted.len());
+                    }
+
+                    if tx_id.nonce == on_chain_nonce {
+                        self.set_indep_head(lid, ip, fee, submission_id);
+                    }
+
+                    if has_receivers {
+                        self.notify_new_pending_parts(lid, submission_id, &transaction);
+                        if let Some(notifier) = self.notifier.get() {
+                            for notif in promoted_notifications {
+                                notifier.send(notif);
+                            }
+                        }
+                    }
+
+                    let discarded = if let Some(ev) = evicted {
+                        let mut d = self.discard();
+                        d.insert(0, ev);
+                        d
+                    } else {
+                        self.discard()
+                    };
+
+                    return Ok(AddedTransaction::Pending(AddedPendingTransaction {
+                        transaction,
+                        replaced: None,
+                        promoted,
+                        discarded,
+                    }));
+                }
+
+                self.queued_count += 1;
+                self.queued_size += tx_size;
+                self.metrics.inc_inserted();
+                self.push_queued_evict(slot_idx, fee, submission_id, &transaction.transaction);
+
+                Ok(AddedTransaction::Parked {
+                    transaction,
+                    replaced: None,
+                    subpool: SubPool::Queued,
+                    queued_reason: Some(QueuedReason::NonceGap),
+                    promoted: Vec::new(),
+                })
             }
         }
-        self.pending_count += newly_pending;
-        self.queued_count -= newly_pending;
-        self.pending_size += newly_pending_size;
-        self.queued_size -= newly_pending_size;
+    }
 
-        // Record metrics
-        self.metrics.inc_inserted();
-
-        for promoted_tx in &promoted {
-            let promoted_id = promoted_tx.transaction.transaction.lane_transaction_id();
-            let key = EvictionKey::with_base_fee(promoted_tx, promoted_id, self.base_fee);
-            self.queued_eviction_order.remove(&key);
-            self.pending_eviction_order.insert(key);
-        }
-
-        let key = EvictionKey::with_base_fee(&tx.inner, tx_id, self.base_fee);
-        if inserted_as_pending {
-            self.pending_eviction_order.insert(key);
+    /// Resets the lane's pending range to span its first through last pending transaction.
+    fn recompute_lane_pending_range(&mut self, lane_id: u32) {
+        let info = {
+            let txs = &self.lane_ref(lane_id).txs;
+            txs.iter().position(|t| t.is_pending).map(|start| {
+                let end = txs.iter().rposition(|t| t.is_pending).unwrap() + 1;
+                let dirty = txs[start..end].iter().any(|t| !t.is_pending);
+                (start as u32, end as u32, dirty)
+            })
+        };
+        let lm = &mut self.lane_meta[lane_id as usize];
+        if let Some((start, end, dirty)) = info {
+            lm.pending_start = start;
+            lm.pending_end = end;
+            lm.pending_range_dirty = dirty;
         } else {
-            self.queued_eviction_order.insert(key);
+            lm.pending_start = 0;
+            lm.pending_end = 0;
+            lm.pending_range_dirty = false;
         }
-
-        if inserted_as_pending {
-            if !promoted.is_empty() {
-                self.metrics.inc_promoted(promoted.len());
-            }
-            // if this is the next nonce in line we can mark it as independent
-            if tx_id.nonce == on_chain_nonce {
-                self.independent_transactions.insert(tx.inner.clone());
-            }
-
-            // Notify active BestAA2dTransactions iterators about new pending transactions.
-            self.notify_new_pending(&tx.inner);
-            for promoted_tx in &promoted {
-                self.notify_new_pending(promoted_tx);
-            }
-
-            return Ok(AddedTransaction::Pending(AddedPendingTransaction {
-                transaction,
-                replaced: replaced.map(|tx| tx.inner.transaction.clone()),
-                promoted: promoted.into_iter().map(|tx| tx.transaction).collect(),
-                discarded: evicted.into_iter().chain(self.discard()).collect(),
-            }));
-        }
-
-        Ok(AddedTransaction::Parked {
-            transaction,
-            replaced: replaced.map(|tx| tx.inner.transaction.clone()),
-            subpool: SubPool::Queued,
-            queued_reason: Some(QueuedReason::NonceGap),
-            promoted: Vec::new(),
-        })
     }
 
     /// Adds an expiring nonce transaction to the pool.
-    ///
-    /// Expiring nonce transactions use the expiring nonce hash as their unique identifier instead
-    /// of (sender, nonce_key, nonce). They are always immediately pending since they don't have
-    /// sequential nonce dependencies.
     fn add_expiring_nonce_transaction(
         &mut self,
         transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
@@ -522,243 +3158,319 @@ impl AA2dPool {
         let tx_hash = *transaction.hash();
         let expiring_nonce_hash = transaction.transaction.precomputed_expiring_nonce_hash();
 
-        let expiring_nonce_entry = match self.expiring_nonce_txs.entry(expiring_nonce_hash) {
+        // One probe of `expiring_by_hash` for both duplicate check and insertion.
+        let hash_entry = match self.expiring_by_hash.entry(expiring_nonce_hash) {
             hash_map::Entry::Occupied(_) => {
                 return Err(PoolError::new(tx_hash, PoolErrorKind::AlreadyImported));
             }
             hash_map::Entry::Vacant(entry) => entry,
         };
 
-        // Check the per-authority limit
-        if let Some(authority) = self
-            .txs_by_authority
-            .at_capacity(self.config.max_txs_per_authority, &transaction.transaction)
-        {
-            return Err(PoolError::new(
-                tx_hash,
-                PoolErrorKind::SpammerExceededCapacity(authority),
-            ));
-        }
-        self.txs_by_authority.add(&transaction.transaction);
+        let sender = transaction.sender();
+        let has_extra_auth = has_extra_authorities(&transaction.transaction);
+        let max_auth = self.config.max_txs_per_authority;
 
-        // Create pending transaction
-        let pending_tx = AA2dStoredTransaction {
-            submission_id: {
-                let id = self.submission_id;
-                self.submission_id = self.submission_id.wrapping_add(1);
-                id
-            },
-            transaction: transaction.clone(),
-        };
-        let eviction_key =
-            ExpiringNonceEvictionKey::from_pending_with_base_fee(&pending_tx, self.base_fee);
-        let pending_tx_update = if self.new_transaction_notifier.receiver_count() > 0 {
-            Some(pending_tx.clone())
+        // For single-authority txs (common path), one probe of `senders` checks capacity,
+        // increments authority_count, and records the expiring slot.
+        let (exp_slot, reused_slot) = if !has_extra_auth {
+            match self.senders.entry(sender) {
+                hash_map::Entry::Occupied(mut entry) => {
+                    let s = entry.get_mut();
+                    if s.authority_count as usize >= max_auth {
+                        return Err(PoolError::new(
+                            tx_hash,
+                            PoolErrorKind::SpammerExceededCapacity(sender),
+                        ));
+                    }
+                    let reused = self.free_expiring_slots.pop();
+                    let slot = reused.unwrap_or_else(|| {
+                        u32::try_from(self.expiring_meta.len())
+                            .ok()
+                            .filter(|&slot| slot & EXPIRING_SLOT_TAG == 0)
+                            .expect("expiring slot id stays below EXPIRING_SLOT_TAG")
+                    });
+                    s.authority_count += 1;
+                    s.expiring_slots.push(slot);
+                    hash_entry.insert(slot);
+                    (slot, reused.is_some())
+                }
+                hash_map::Entry::Vacant(entry) => {
+                    if max_auth == 0 {
+                        return Err(PoolError::new(
+                            tx_hash,
+                            PoolErrorKind::SpammerExceededCapacity(sender),
+                        ));
+                    }
+                    let reused = self.free_expiring_slots.pop();
+                    let slot = reused.unwrap_or_else(|| {
+                        u32::try_from(self.expiring_meta.len())
+                            .ok()
+                            .filter(|&slot| slot & EXPIRING_SLOT_TAG == 0)
+                            .expect("expiring slot id stays below EXPIRING_SLOT_TAG")
+                    });
+                    let mut s = SenderState::new();
+                    s.authority_count = 1;
+                    s.expiring_slots = SmallU32s::one(slot);
+                    entry.insert(s);
+                    hash_entry.insert(slot);
+                    (slot, reused.is_some())
+                }
+            }
         } else {
-            None
+            // Drop `hash_entry` only on error; borrow `senders` cleanly via disjoint fields.
+            let (distinct, len) = collect_distinct_authorities(&transaction.transaction);
+            for &auth in &distinct[..len] {
+                if self
+                    .senders
+                    .get(&auth)
+                    .is_some_and(|s| s.authority_count as usize >= max_auth)
+                {
+                    return Err(PoolError::new(
+                        tx_hash,
+                        PoolErrorKind::SpammerExceededCapacity(auth),
+                    ));
+                }
+            }
+            for &auth in &distinct[..len] {
+                self.senders
+                    .entry(auth)
+                    .or_insert_with(SenderState::new)
+                    .authority_count += 1;
+            }
+            let reused = self.free_expiring_slots.pop();
+            let slot = reused.unwrap_or_else(|| {
+                u32::try_from(self.expiring_meta.len())
+                    .ok()
+                    .filter(|&slot| slot & EXPIRING_SLOT_TAG == 0)
+                    .expect("expiring slot id stays below EXPIRING_SLOT_TAG")
+            });
+            self.senders
+                .entry(sender)
+                .or_insert_with(SenderState::new)
+                .expiring_slots
+                .push(slot);
+            hash_entry.insert(slot);
+            (slot, reused.is_some())
         };
 
-        // Insert into expiring nonce map and by_hash
-        expiring_nonce_entry.insert(pending_tx);
-        self.expiring_nonce_eviction_order.insert(eviction_key);
-        if let Some(slot) = transaction.transaction.expiring_nonce_slot() {
-            let previous = self
-                .slot_to_nonce_entry
-                .insert(slot, NonceSlotEntry::ExpiringNonce(expiring_nonce_hash));
-            debug_assert!(
-                previous
-                    .is_none_or(|previous| matches!(previous, NonceSlotEntry::ExpiringNonce(_))),
-                "expiring nonce slot is also tracked as a 2D nonce lane slot"
-            );
+        let submission_id = self.next_id();
+        let fee = TxFeeInfo::from_tx(&transaction.transaction);
+        let tx_size = transaction.transaction.size();
+
+        let meta = ExpiringMeta::new(fee, submission_id, has_extra_auth);
+        if reused_slot {
+            self.expiring_meta[exp_slot as usize] = meta;
+        } else {
+            self.expiring_meta.push(meta);
         }
-        self.by_hash.insert(tx_hash, transaction.clone());
+
+        let page_idx = (exp_slot as usize) >> EXPIRING_PAGE_SHIFT;
+        let slot_in_page = (exp_slot as usize) & EXPIRING_PAGE_MASK;
+        let pages_arc = self
+            .expiring_pages
+            .get_or_insert_with(|| Arc::new(Vec::new()));
+        let pages = make_mut_fast(pages_arc);
+        if page_idx >= pages.len() {
+            pages.resize_with(page_idx + 1, || Arc::new(ExpiringPage::default()));
+        }
+        let page = make_mut_fast(&mut pages[page_idx]);
+        page.txs[slot_in_page] = Some(Arc::clone(&transaction));
+
+        self.queue_unindexed_expiring(exp_slot);
+        self.by_hash.insert(tx_hash, exp_slot | EXPIRING_SLOT_TAG);
 
         self.pending_count += 1;
-        self.pending_size += transaction.transaction.size();
+        self.pending_size += tx_size;
+
+        self.push_expiring_evict(exp_slot, fee, submission_id, &transaction.transaction);
 
         trace!(target: "txpool", hash = %tx_hash, "Added expiring nonce transaction");
-
         self.update_metrics();
 
-        // Notify active BestAA2dTransactions iterators about the new pending transaction
-        if let Some(pending_tx) = pending_tx_update {
-            let _ = self.new_transaction_notifier.send(pending_tx);
-        }
+        self.notify_new_pending_parts(NONE_U32, submission_id, &transaction);
 
-        // Expiring nonce transactions are always immediately pending
         Ok(AddedTransaction::Pending(AddedPendingTransaction {
             transaction,
             replaced: None,
-            promoted: vec![],
+            promoted: Vec::new(),
             discarded: self.discard(),
         }))
     }
 
-    /// Returns how many pending and queued transactions are in the pool.
+    #[inline]
     pub(crate) fn pending_and_queued_txn_count(&self) -> (usize, usize) {
         (self.pending_count, self.queued_count)
     }
 
-    /// Returns the reported size of pending and queued transactions in bytes.
+    #[inline]
     pub(crate) fn pending_and_queued_txn_size(&self) -> (usize, usize) {
         (self.pending_size.into(), self.queued_size.into())
     }
 
-    /// Scans the pool to recompute counts for invariant checks.
+    fn iter_regular_txs(&self) -> impl Iterator<Item = &LaneTx> + '_ {
+        self.lane_pages
+            .iter()
+            .flat_map(|pages| pages.iter())
+            .flat_map(|page| page.lanes.iter())
+            .flatten()
+            .flat_map(|lane| lane.txs.iter())
+    }
+
+    fn iter_expiring_txs(
+        &self,
+    ) -> impl Iterator<Item = &Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
+        self.expiring_pages
+            .iter()
+            .flat_map(|pages| pages.iter())
+            .flat_map(|page| page.txs.iter())
+            .flatten()
+    }
+
     #[cfg(test)]
     fn scan_pending_and_queued_txn_count(&self) -> (usize, usize) {
-        let (pending_2d, queued_2d) = self.by_id.values().fold((0, 0), |mut acc, tx| {
-            if tx.is_pending() {
+        let (pending_2d, queued_2d) = self.iter_regular_txs().fold((0, 0), |mut acc, tx| {
+            if tx.is_pending {
                 acc.0 += 1;
             } else {
                 acc.1 += 1;
             }
             acc
         });
-        // Expiring nonce txs are always pending
-        let expiring_pending = self.expiring_nonce_txs.len();
+        let expiring_pending = self.expiring_by_hash.len();
         (pending_2d + expiring_pending, queued_2d)
     }
 
-    /// Scans the pool to recompute pending and queued transaction sizes for invariant checks.
     #[cfg(test)]
     fn scan_pending_and_queued_txn_size(&self) -> (usize, usize) {
-        let (pending_2d, queued_2d) = self.by_id.values().fold((0, 0), |mut acc, tx| {
-            if tx.is_pending() {
-                acc.0 += tx.inner.size();
+        let (pending_2d, queued_2d) = self.iter_regular_txs().fold((0, 0), |mut acc, tx| {
+            if tx.is_pending {
+                acc.0 += tx.size;
             } else {
-                acc.1 += tx.inner.size();
+                acc.1 += tx.size;
             }
             acc
         });
         let expiring_pending = self
-            .expiring_nonce_txs
-            .values()
-            .map(AA2dStoredTransaction::size)
+            .iter_expiring_txs()
+            .map(|tx| tx.transaction.size())
             .sum::<usize>();
         (pending_2d + expiring_pending, queued_2d)
     }
 
-    /// Returns all transactions that where submitted with the given [`TransactionOrigin`]
     pub(crate) fn get_transactions_by_origin_iter(
         &self,
         origin: TransactionOrigin,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
         let regular = self
-            .by_id
-            .values()
-            .filter(move |tx| tx.inner.transaction.origin == origin)
-            .map(|tx| tx.inner.transaction.clone());
-        let expiring = self
-            .expiring_nonce_txs
-            .values()
+            .iter_regular_txs()
             .filter(move |tx| tx.transaction.origin == origin)
-            .map(|tx| tx.transaction.clone());
+            .map(|tx| Arc::clone(&tx.transaction));
+        let expiring = self
+            .iter_expiring_txs()
+            .filter(move |tx| tx.origin == origin)
+            .cloned();
         regular.chain(expiring)
     }
 
-    /// Returns all transactions that where submitted with the given [`TransactionOrigin`]
     pub(crate) fn get_pending_transactions_by_origin_iter(
         &self,
         origin: TransactionOrigin,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
         let regular = self
-            .by_id
-            .values()
-            .filter(move |tx| tx.is_pending() && tx.inner.transaction.origin == origin)
-            .map(|tx| tx.inner.transaction.clone());
-        // Expiring nonce txs are always pending
+            .iter_regular_txs()
+            .filter(move |tx| tx.is_pending && tx.transaction.origin == origin)
+            .map(|tx| Arc::clone(&tx.transaction));
         let expiring = self
-            .expiring_nonce_txs
-            .values()
-            .filter(move |tx| tx.transaction.origin == origin)
-            .map(|tx| tx.transaction.clone());
+            .iter_expiring_txs()
+            .filter(move |tx| tx.origin == origin)
+            .cloned();
         regular.chain(expiring)
     }
 
-    /// Returns all transactions of the address
     pub(crate) fn get_transactions_by_sender_iter(
         &self,
         sender: Address,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
-        let regular = self
-            .by_id
-            .values()
-            .filter(move |tx| tx.inner.transaction.sender() == sender)
-            .map(|tx| tx.inner.transaction.clone());
-        let expiring = self
-            .expiring_nonce_txs
-            .values()
-            .filter(move |tx| tx.transaction.sender() == sender)
-            .map(|tx| tx.transaction.clone());
+        let mut lane_ids = Vec::new();
+        let mut exp_slots = Vec::new();
+        if let Some(s) = self.senders.get(&sender) {
+            if s.protocol_lane != NONE_U32 {
+                lane_ids.push(s.protocol_lane);
+            }
+            s.extra_lanes.collect_lane_ids(&mut lane_ids);
+            exp_slots.extend_from_slice(s.expiring_slots.as_slice());
+        }
+        let regular = lane_ids
+            .into_iter()
+            .flat_map(move |lid| self.lane_ref(lid).txs.iter())
+            .map(|tx| Arc::clone(&tx.transaction));
+        let expiring = exp_slots
+            .into_iter()
+            .map(move |slot| Arc::clone(self.expiring_tx_ref(slot)));
         regular.chain(expiring)
     }
 
-    /// Returns pending transactions in the address's sequential 2D nonce lane.
     pub(crate) fn get_pending_transactions_by_address_and_nonce_key(
         &self,
         address: Address,
         nonce_key: U256,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
-        self.by_id
-            .range(AASequenceId::new(address, nonce_key).range())
-            .filter(|(_, tx)| tx.is_pending())
-            .map(|(_, tx)| tx.inner.transaction.clone())
+        let seq_id = AASequenceId::new(address, nonce_key);
+        let slice: &[LaneTx] = self
+            .find_lane_id(&seq_id)
+            .map_or(&[], |lid| self.lane_ref(lid).txs.as_slice());
+        slice
+            .iter()
+            .filter(|tx| tx.is_pending)
+            .map(|tx| Arc::clone(&tx.transaction))
     }
 
-    /// Returns the lane's pending and queued transactions with a nonce of at least `nonce`, in
-    /// nonce order.
     pub(crate) fn lane_transactions_from(
         &self,
         seq_id: AASequenceId,
         nonce: u64,
     ) -> impl DoubleEndedIterator<Item = &Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        self.by_id
-            .range(AA2dTransactionId::new(seq_id, nonce)..=*seq_id.range().end())
-            .map(|(_, tx)| &tx.inner.transaction)
+        let slice: &[LaneTx] = self.find_lane_id(&seq_id).map_or(&[], |lid| {
+            let txs = &self.lane_ref(lid).txs;
+            let start = txs.partition_point(|tx| tx.nonce < nonce);
+            &txs[start..]
+        });
+        slice.iter().map(|tx| &tx.transaction)
     }
 
-    /// Returns the nonce of the lane's executable head: the lane's on-chain nonce as of the last
-    /// state update, while the transaction with that nonce is pooled.
     pub(crate) fn lane_head_nonce(&self, seq_id: &AASequenceId) -> Option<u64> {
-        self.independent_transactions
-            .get(seq_id)
-            .map(|tx| tx.transaction.nonce())
+        let lid = self.find_lane_id(seq_id)?;
+        let indep_pos = self.lane_meta[lid as usize].indep_pos;
+        if indep_pos == NONE_U32 {
+            return None;
+        }
+        let tx_pos = self.indep_heads[indep_pos as usize].tx_pos as usize;
+        Some(self.lane_ref(lid).txs[tx_pos].nonce)
     }
 
-    /// Returns an iterator over all transaction hashes in this pool
     pub(crate) fn all_transaction_hashes_iter(&self) -> impl Iterator<Item = TxHash> {
         self.by_hash.keys().copied()
     }
 
-    /// Returns all transactions from that are queued.
     pub(crate) fn queued_transactions(
         &self,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        self.by_id
-            .values()
-            .filter(|tx| !tx.is_pending())
-            .map(|tx| tx.inner.transaction.clone())
+        self.iter_regular_txs()
+            .filter(|tx| !tx.is_pending)
+            .map(|tx| Arc::clone(&tx.transaction))
     }
 
-    /// Returns all transactions that are pending.
     pub(crate) fn pending_transactions(
         &self,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
-        // Include both regular pending 2D nonce txs and expiring nonce txs
         let regular_pending = self
-            .by_id
-            .values()
-            .filter(|tx| tx.is_pending())
-            .map(|tx| tx.inner.transaction.clone());
-        let expiring_pending = self
-            .expiring_nonce_txs
-            .values()
-            .map(|tx| tx.transaction.clone());
+            .iter_regular_txs()
+            .filter(|tx| tx.is_pending)
+            .map(|tx| Arc::clone(&tx.transaction));
+        let expiring_pending = self.iter_expiring_txs().cloned();
         regular_pending.chain(expiring_pending)
     }
 
-    /// Appends all transactions to the provided collection.
     pub(crate) fn append_all_transactions(
         &self,
         transactions: &mut AllPoolTransactions<TempoPooledTransaction>,
@@ -766,84 +3478,138 @@ impl AA2dPool {
         transactions.pending.reserve(self.pending_count);
         transactions.queued.reserve(self.queued_count);
 
-        for tx in self.by_id.values() {
-            if tx.is_pending() {
-                transactions.pending.push(tx.inner.transaction.clone());
+        for tx in self.iter_regular_txs() {
+            if tx.is_pending {
+                transactions.pending.push(Arc::clone(&tx.transaction));
             } else {
-                transactions.queued.push(tx.inner.transaction.clone());
+                transactions.queued.push(Arc::clone(&tx.transaction));
             }
         }
 
-        transactions.pending.extend(
-            self.expiring_nonce_txs
-                .values()
-                .map(|tx| tx.transaction.clone()),
-        );
+        transactions
+            .pending
+            .extend(self.iter_expiring_txs().cloned());
     }
 
-    /// Appends all transactions from `sender` to the provided collection.
     pub(crate) fn append_all_transactions_by_sender(
         &self,
         sender: Address,
         transactions: &mut AllPoolTransactions<TempoPooledTransaction>,
     ) {
-        for tx in self.by_id.values() {
-            if tx.inner.transaction.sender() != sender {
-                continue;
+        if let Some(s) = self.senders.get(&sender) {
+            let mut lane_ids = Vec::new();
+            if s.protocol_lane != NONE_U32 {
+                lane_ids.push(s.protocol_lane);
             }
-
-            if tx.is_pending() {
-                transactions.pending.push(tx.inner.transaction.clone());
-            } else {
-                transactions.queued.push(tx.inner.transaction.clone());
+            s.extra_lanes.collect_lane_ids(&mut lane_ids);
+            for lid in lane_ids {
+                for tx in &self.lane_ref(lid).txs {
+                    if tx.is_pending {
+                        transactions.pending.push(Arc::clone(&tx.transaction));
+                    } else {
+                        transactions.queued.push(Arc::clone(&tx.transaction));
+                    }
+                }
+            }
+            for &slot in s.expiring_slots.as_slice() {
+                transactions
+                    .pending
+                    .push(Arc::clone(self.expiring_tx_ref(slot)));
             }
         }
-
-        transactions.pending.extend(
-            self.expiring_nonce_txs
-                .values()
-                .filter(|tx| tx.transaction.sender() == sender)
-                .map(|tx| tx.transaction.clone()),
-        );
     }
 
-    /// Returns the best, executable transactions for this sub-pool
     pub(crate) fn best_transactions(&self) -> BestAA2dTransactions {
         self.best_transactions_with_base_fee(self.base_fee)
     }
 
-    /// Returns the best, executable transactions for this sub-pool at `base_fee`.
-    #[expect(clippy::mutable_key_type)]
     pub(crate) fn best_transactions_with_base_fee(&self, base_fee: u64) -> BestAA2dTransactions {
-        let expiring_nonce_order = if base_fee == self.base_fee {
-            self.expiring_nonce_eviction_order.clone()
-        } else {
-            self.expiring_nonce_txs
-                .values()
-                .map(|tx| ExpiringNonceEvictionKey::from_pending_with_base_fee(tx, base_fee))
-                .collect()
-        };
+        let live_receiver = Some(
+            self.notifier
+                .get_or_init(|| Arc::new(LiveBroadcast::new()))
+                .subscribe(),
+        );
+        let lane_pages = self.lane_pages.as_ref().map(Arc::clone);
+        let expiring_pages = self.expiring_pages.as_ref().map(Arc::clone);
+
+        let exp_live = self.expiring_by_hash.len();
+        let mut heap_vec = Vec::with_capacity(self.indep_heads.len() + exp_live);
+        let mut unpayable_lanes = Vec::new();
+        let mut unpayable_expiring_count = 0usize;
+
+        for head in &self.indep_heads {
+            let prio = if !head.fee.is_wide() {
+                head.fee.priority_u64_fast(base_fee)
+            } else {
+                let tx = &self.lane_ref(head.lane_id).txs[head.tx_pos as usize];
+                head.fee
+                    .priority_u64_exact(&tx.transaction.transaction, base_fee)
+            };
+            if let Some(p) = prio {
+                heap_vec.push(BestHeapEntry::snapshot_regular(
+                    p,
+                    head.submission_id,
+                    head.lane_id,
+                    head.tx_pos,
+                ));
+            } else {
+                unpayable_lanes.push((head.lane_id, head.tx_pos, head.submission_id));
+            }
+        }
+
+        if exp_live > 0 {
+            for (slot_idx, meta) in self.expiring_meta.iter().enumerate() {
+                if !meta.is_alive() {
+                    continue;
+                }
+                let prio = if !meta.fee.is_wide() {
+                    meta.fee.priority_u64_fast(base_fee)
+                } else {
+                    let tx = self.expiring_tx_ref(slot_idx as u32);
+                    meta.fee.priority_u64_exact(&tx.transaction, base_fee)
+                };
+                if let Some(p) = prio {
+                    heap_vec.push(BestHeapEntry::snapshot_expiring(
+                        p,
+                        meta.submission_id(),
+                        slot_idx as u32,
+                    ));
+                } else {
+                    unpayable_expiring_count += 1;
+                }
+            }
+        }
+
+        let heap = BestMaxHeap::from_vec(heap_vec);
 
         BestAA2dTransactions {
-            independent: self.independent_transactions.eviction_order_for(base_fee),
-            by_id: self.by_id.clone(),
-            expiring_nonce_order,
-            invalid: Default::default(),
-            new_transaction_receiver: Some(self.new_transaction_notifier.subscribe()),
+            heap,
+            lane_pages,
+            expiring_pages,
+            unpayable_lanes,
+            unpayable_expiring_count,
+            invalid_lanes: Vec::new(),
+            live_touched_lanes: Vec::new(),
+            invalid_seqs: FastSet::default(),
+            last_yielded_regular: None,
+            popped_log: Vec::new(),
+            live_overrides: None,
+            live_receiver,
             last_priority: None,
+            remaining_hint: self.by_hash.len(),
             base_fee,
         }
     }
 
-    /// Returns the transaction by hash.
+    #[inline]
     pub(crate) fn get(
         &self,
         tx_hash: &TxHash,
     ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        self.by_hash.get(tx_hash).cloned()
+        let &tagged = self.by_hash.get(tx_hash)?;
+        Some(Arc::clone(self.tx_ref_by_tagged_slot(tagged)?))
     }
 
-    /// Returns the transaction by hash.
     pub(crate) fn get_all<'a, I>(
         &self,
         tx_hashes: I,
@@ -860,13 +3626,6 @@ impl AA2dPool {
         ret
     }
 
-    /// Returns pooled transaction elements for the given hashes while respecting the size limit.
-    ///
-    /// This method collects transactions from the pool, converts them to pooled format,
-    /// and tracks the accumulated size. It stops collecting when the limit is exceeded and skips
-    /// transactions that must not be propagated.
-    ///
-    /// The `accumulated_size` is updated with the total encoded size of returned transactions.
     pub(crate) fn append_pooled_transaction_elements<'a>(
         &self,
         tx_hashes: impl IntoIterator<Item = &'a TxHash>,
@@ -875,7 +3634,10 @@ impl AA2dPool {
         out: &mut Vec<<TempoPooledTransaction as PoolTransaction>::Pooled>,
     ) {
         for tx_hash in tx_hashes {
-            let Some(tx) = self.by_hash.get(tx_hash).filter(|tx| tx.propagate) else {
+            let Some(&tagged) = self.by_hash.get(tx_hash) else {
+                continue;
+            };
+            let Some(tx) = self.tx_ref_by_tagged_slot(tagged).filter(|tx| tx.propagate) else {
                 continue;
             };
 
@@ -893,93 +3655,112 @@ impl AA2dPool {
         }
     }
 
-    /// Returns an iterator over all senders in this pool.
+    /// Returns an iterator over all senders in this pool: once per sender with lanes and once per
+    /// sender with expiring nonce transactions.
     pub(crate) fn senders_iter(&self) -> impl Iterator<Item = &Address> {
-        let regular = self
-            .by_id
-            .values()
-            .map(|tx| tx.inner.transaction.sender_ref());
-        let expiring = self
-            .expiring_nonce_txs
-            .values()
-            .map(|tx| tx.transaction.sender_ref());
-        regular.chain(expiring)
+        let lane_senders = self
+            .senders
+            .iter()
+            .filter(|(_, s)| s.has_lanes())
+            .map(|(a, _)| a);
+        let exp_senders = self
+            .senders
+            .iter()
+            .filter(|(_, s)| !s.expiring_slots.is_empty())
+            .map(|(a, _)| a);
+        lane_senders.chain(exp_senders)
     }
 
-    /// Returns all transactions that _follow_ after the given id but have the same sender.
-    ///
-    /// NOTE: The range is _inclusive_: if the transaction that belongs to `id` it will be the
-    /// first value.
-    fn descendant_txs<'a, 'b: 'a>(
-        &'a self,
-        id: &'b AA2dTransactionId,
-    ) -> impl Iterator<Item = (&'a AA2dTransactionId, &'a Arc<AA2dInternalTransaction>)> + 'a {
-        self.by_id
-            .range(id..)
-            .take_while(|(other, _)| id.seq_id == other.seq_id)
+    #[inline]
+    fn find_lane_pos_with_hint(&self, lane_id: u32, nonce: u64, hint: u32) -> Option<usize> {
+        let slice = self.lane_ref(lane_id).txs.as_slice();
+        if let Some(tx) = slice.get(hint as usize)
+            && tx.nonce == nonce
+        {
+            return Some(hint as usize);
+        }
+        slice.binary_search_by_key(&nonce, |t| t.nonce).ok()
     }
 
-    /// Returns all transactions that _follow_ after the given id and have the same sender.
-    ///
-    /// NOTE: The range is _exclusive_
-    fn descendant_txs_exclusive<'a, 'b: 'a>(
-        &'a self,
-        id: &'b AA2dTransactionId,
-    ) -> impl Iterator<Item = (&'a AA2dTransactionId, &'a Arc<AA2dInternalTransaction>)> + 'a {
-        self.by_id
-            .range((Excluded(id), Unbounded))
-            .take_while(|(other, _)| id.seq_id == other.seq_id)
-    }
-
-    /// Removes the transaction with the given id from all sets.
-    ///
-    /// This does __not__ shift the independent transaction forward or mark descendants as pending.
-    fn remove_transaction_by_id(
+    fn remove_lane_tx_at(
         &mut self,
-        id: &AA2dTransactionId,
+        lane_id: u32,
+        pos: usize,
     ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let tx = self.by_id.remove(id)?;
-        if let hash_map::Entry::Occupied(mut entry) = self.txs_by_lane.entry(id.seq_id) {
-            *entry.get_mut() -= 1;
-            if *entry.get() == 0 {
-                entry.remove();
+        let (removed, seq_id, new_len, new_last_nonce) = {
+            let lane = self.lane_mut(lane_id);
+            if pos >= lane.txs.len() {
+                return None;
+            }
+            let tx = if pos + 1 == lane.txs.len() {
+                lane.txs.pop().unwrap()
+            } else {
+                lane.txs.remove(pos)
+            };
+            let seq_id = lane.seq_id;
+            let new_len = lane.txs.len() as u32;
+            let new_last_nonce = lane.txs.last().map_or(0, |t| t.nonce);
+            (tx, seq_id, new_len, new_last_nonce)
+        };
+        let lane_now_empty = new_len == 0;
+
+        self.free_regular_slot(removed.slot_idx);
+        self.by_hash.remove(removed.transaction.hash());
+        self.remove_from_subpool(removed.is_pending, removed.size);
+
+        if lane_now_empty {
+            if self.lane_meta[lane_id as usize].slot_indexed
+                && let Some(slot) = removed.transaction.transaction.nonce_key_slot()
+            {
+                self.remove_nonce_slot_entry(slot, NonceSlotEntry::Lane(lane_id));
+            }
+            if removed.has_extra_auth {
+                self.remove_tx_authorities(&removed.transaction.transaction, true);
+                self.free_empty_lane(lane_id, seq_id, false);
+            } else {
+                self.free_empty_lane(lane_id, seq_id, true);
+            }
+        } else {
+            self.remove_tx_authorities(&removed.transaction.transaction, removed.has_extra_auth);
+            let p = pos as u32;
+            let lm = &mut self.lane_meta[lane_id as usize];
+            lm.tx_count = new_len;
+            lm.last_nonce = new_last_nonce;
+            if lm.pending_start < lm.pending_end {
+                if p < lm.pending_start {
+                    lm.pending_start -= 1;
+                    lm.pending_end -= 1;
+                } else if p < lm.pending_end {
+                    lm.pending_end -= 1;
+                    if lm.pending_start == lm.pending_end {
+                        lm.pending_start = 0;
+                        lm.pending_end = 0;
+                        lm.pending_range_dirty = false;
+                    }
+                }
+            }
+            if lm.indep_pos != NONE_U32 {
+                let head_pos = self.indep_heads[lm.indep_pos as usize].tx_pos;
+                if head_pos == p {
+                    self.remove_indep_head(lane_id);
+                } else if head_pos > p {
+                    self.indep_heads[lm.indep_pos as usize].tx_pos = head_pos - 1;
+                }
             }
         }
 
-        // Remove from eviction set
-        self.remove_eviction_key(&tx);
-
-        // Clean up cached nonce key slots if this was the last transaction of the sequence
-        if self.by_id.range(id.seq_id.range()).next().is_none()
-            && let Some(slot) = tx.inner.transaction.transaction.nonce_key_slot()
-        {
-            self.remove_nonce_slot_entry(slot, NonceSlotEntry::Sequence(id.seq_id));
-        }
-
-        self.independent_transactions
-            .remove(id.seq_id, Some(id.nonce));
-        let removed_tx = tx.inner.transaction.clone();
-        self.by_hash.remove(removed_tx.hash());
-        self.remove_from_subpool(tx.is_pending(), removed_tx.transaction.size());
-
-        self.txs_by_authority.remove(&removed_tx.transaction);
-
-        Some(removed_tx)
+        Some(removed.transaction)
     }
 
-    fn remove_eviction_key(&mut self, tx: &Arc<AA2dInternalTransaction>) {
-        let order = tx.inner.eviction_key(self.base_fee);
-        if tx.is_pending() {
-            self.pending_eviction_order.remove(&order);
-        } else {
-            self.queued_eviction_order.remove(&order);
-        }
+    fn remove_lane_tx_by_slot(
+        &mut self,
+        slot_idx: u32,
+    ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
+        let loc = self.regular_loc[slot_idx as usize];
+        let pos = self.find_lane_pos_with_hint(loc.lane_id, loc.nonce, loc.tx_pos_hint)?;
+        self.remove_lane_tx_at(loc.lane_id, pos)
     }
 
-    /// Removes the transaction by its hash from all internal sets.
-    ///
-    /// This batches demotion by seq_id to avoid O(N*N) complexity when removing many
-    /// transactions from the same sequence.
     pub(crate) fn remove_transactions<'a, I>(
         &mut self,
         tx_hashes: I,
@@ -988,109 +3769,123 @@ impl AA2dPool {
         I: Iterator<Item = &'a TxHash> + 'a,
     {
         let mut txs = Vec::new();
-        let mut seq_ids_to_demote: HashMap<AASequenceId, u64> = HashMap::default();
+        let mut lanes_to_demote: FastMap<u32, u64> = FastMap::default();
 
         for tx_hash in tx_hashes {
-            if let Some((tx, seq_id)) = self.remove_transaction_by_hash_no_demote(tx_hash) {
-                if let Some(id) = seq_id {
-                    seq_ids_to_demote
-                        .entry(id.seq_id)
-                        .and_modify(|min_nonce| {
-                            if id.nonce < *min_nonce {
-                                *min_nonce = id.nonce;
-                            }
-                        })
-                        .or_insert(id.nonce);
+            let Some(&tagged_slot) = self.by_hash.get(tx_hash) else {
+                continue;
+            };
+            if (tagged_slot & EXPIRING_SLOT_TAG) != 0 {
+                if let Some(tx) = self.remove_expiring_slot(tagged_slot & SLOT_INDEX_MASK) {
+                    txs.push(tx);
                 }
-                txs.push(tx);
+            } else {
+                if !self.regular_evict[tagged_slot as usize].is_alive() {
+                    continue;
+                }
+                let loc = self.regular_loc[tagged_slot as usize];
+                let lane_id = loc.lane_id;
+                let nonce = loc.nonce;
+                if let Some(tx) = self.remove_lane_tx_by_slot(tagged_slot) {
+                    if self.lane_meta[lane_id as usize].alive {
+                        lanes_to_demote
+                            .entry(lane_id)
+                            .and_modify(|min_n| {
+                                if nonce < *min_n {
+                                    *min_n = nonce;
+                                }
+                            })
+                            .or_insert(nonce);
+                    }
+                    txs.push(tx);
+                }
             }
         }
 
-        // Demote once per seq_id, starting from the minimum removed nonce
-        for (seq_id, min_nonce) in seq_ids_to_demote {
-            self.demote_from_nonce(&seq_id, min_nonce);
+        for (lane_id, min_nonce) in lanes_to_demote {
+            if self.lane_meta[lane_id as usize].alive {
+                self.demote_lane_from_nonce(lane_id, min_nonce);
+            }
         }
 
+        if !txs.is_empty() {
+            self.maybe_compact_heaps_after_bulk_removal();
+        }
         txs
     }
 
-    /// Removes the transaction by its hash from all internal sets.
-    ///
-    /// This does __not__ shift the independent transaction forward but it does demote descendants
-    /// to queued status since removing a transaction creates a nonce gap.
-    fn remove_transaction_by_hash(
-        &mut self,
-        tx_hash: &B256,
-    ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let (tx, id) = self.remove_transaction_by_hash_no_demote(tx_hash)?;
+    fn demote_lane_from_nonce(&mut self, lane_id: u32, min_nonce: u64) {
+        let lm = self.lane_meta[lane_id as usize];
+        if !lm.has_pending() {
+            return;
+        }
+        let pending_start = lm.pending_start as usize;
+        let pending_end = lm.pending_end as usize;
 
-        // Demote all descendants to queued status since removing this transaction creates a gap
-        if let Some(id) = id {
-            self.demote_descendants(&id);
+        let start_idx = {
+            let txs = &self.lane_ref(lane_id).txs;
+            let rel = txs[pending_start..pending_end].partition_point(|t| t.nonce <= min_nonce);
+            pending_start + rel
+        };
+        if start_idx >= pending_end {
+            return;
         }
 
-        Some(tx)
-    }
-
-    /// Internal helper that removes a transaction without demoting descendants.
-    ///
-    /// Returns the removed transaction and its AA2dTransactionId (if it was a 2D nonce tx).
-    fn remove_transaction_by_hash_no_demote(
-        &mut self,
-        tx_hash: &B256,
-    ) -> Option<(
-        Arc<ValidPoolTransaction<TempoPooledTransaction>>,
-        Option<AA2dTransactionId>,
-    )> {
-        let tx = self.by_hash.remove(tx_hash)?;
-
-        // Check if this is an expiring nonce transaction
-        if tx.transaction.is_expiring_nonce() {
-            let tx =
-                self.remove_expiring_nonce_tx(&tx.transaction.precomputed_expiring_nonce_hash())?;
-            return Some((tx, None));
-        }
-
-        // Regular 2D nonce transaction
-        let id = tx.transaction.lane_transaction_id();
-        self.remove_transaction_by_id(&id)?;
-
-        Some((tx, Some(id)))
-    }
-
-    /// Demotes all descendants of the given transaction to queued status (`is_pending = false`).
-    ///
-    /// This should be called after removing a transaction to ensure descendants don't remain
-    /// marked as pending when they're no longer executable due to the nonce gap.
-    fn demote_descendants(&mut self, id: &AA2dTransactionId) {
-        self.demote_from_nonce(&id.seq_id, id.nonce);
-    }
-
-    /// Demotes all transactions for a seq_id with nonce > min_nonce to queued status.
-    ///
-    /// This is used both for single-tx removal (demote_descendants) and batch removal
-    /// where we want to demote once per seq_id starting from the minimum removed nonce.
-    fn demote_from_nonce(&mut self, seq_id: &AASequenceId, min_nonce: u64) {
-        let start_id = AA2dTransactionId::new(*seq_id, min_nonce);
-        for (id, tx) in self
-            .by_id
-            .range((Excluded(&start_id), Unbounded))
-            .take_while(|(other, _)| *seq_id == other.seq_id)
+        let mut demoted_count = 0usize;
+        let mut demoted_size = 0usize;
+        let base_fee = self.base_fee;
+        let push_to_heap = !self.queued_heap_dirty;
+        let mut heap_entries = Vec::new();
+        let mut demoted_slots = Vec::new();
         {
-            if tx.set_pending(false) {
-                self.pending_count -= 1;
-                self.queued_count += 1;
-                self.pending_size -= tx.inner.size();
-                self.queued_size += tx.inner.size();
-                let key = EvictionKey::with_base_fee(&tx.inner, *id, self.base_fee);
-                self.pending_eviction_order.remove(&key);
-                self.queued_eviction_order.insert(key);
+            let lane = self.lane_mut(lane_id);
+            for tx in &mut lane.txs[start_idx..pending_end] {
+                if tx.is_pending {
+                    tx.is_pending = false;
+                    demoted_count += 1;
+                    demoted_size += tx.size;
+                    demoted_slots.push(tx.slot_idx);
+                    if push_to_heap {
+                        let prio = tx
+                            .fee
+                            .priority_u64_exact(&tx.transaction.transaction, base_fee);
+                        heap_entries.push(EvictEntry::new(prio, tx.submission_id, tx.slot_idx));
+                    }
+                }
+            }
+        }
+        for slot_idx in demoted_slots {
+            self.regular_evict[slot_idx as usize].set_pending(false);
+        }
+
+        if demoted_count > 0 {
+            self.pending_count -= demoted_count;
+            self.queued_count += demoted_count;
+            self.pending_size -= demoted_size;
+            self.queued_size += demoted_size;
+
+            let lm = &mut self.lane_meta[lane_id as usize];
+            lm.pending_end = start_idx as u32;
+            if lm.pending_start >= lm.pending_end {
+                lm.pending_start = 0;
+                lm.pending_end = 0;
+                lm.pending_range_dirty = false;
+            }
+            if !self.queued_heap_dirty {
+                if self.queued_heap.len() + heap_entries.len()
+                    > self.queued_count.saturating_mul(2).saturating_add(256)
+                {
+                    self.queued_heap.clear();
+                    self.queued_heap_dirty = true;
+                } else {
+                    for entry in heap_entries {
+                        self.queued_heap.push(entry);
+                    }
+                }
             }
         }
     }
 
-    /// Removes and returns all matching transactions and their dependent transactions from the
-    /// pool.
     pub(crate) fn remove_transactions_and_descendants<'a, I>(
         &mut self,
         hashes: I,
@@ -1100,212 +3895,460 @@ impl AA2dPool {
     {
         let mut removed = Vec::new();
         for hash in hashes {
-            if let Some(tx) = self.remove_transaction_by_hash(hash) {
-                let id = tx.transaction.lane_transaction_id();
-                removed.push(tx);
-                self.remove_descendants(&id, &mut removed);
+            let Some(&tagged_slot) = self.by_hash.get(hash) else {
+                continue;
+            };
+            if (tagged_slot & EXPIRING_SLOT_TAG) != 0 {
+                if let Some(tx) = self.remove_expiring_slot(tagged_slot & SLOT_INDEX_MASK) {
+                    removed.push(tx);
+                }
+                continue;
             }
+            if !self.regular_evict[tagged_slot as usize].is_alive() {
+                continue;
+            }
+            let loc = self.regular_loc[tagged_slot as usize];
+            let lane_id = loc.lane_id;
+            let Some(pos) = self.find_lane_pos_with_hint(lane_id, loc.nonce, loc.tx_pos_hint)
+            else {
+                continue;
+            };
+
+            let (drained, seq_id, new_len, new_last_nonce) = {
+                let lane = self.lane_mut(lane_id);
+                let drained: Vec<LaneTx> = lane.txs.drain(pos..).collect();
+                let new_len = lane.txs.len() as u32;
+                let new_last_nonce = lane.txs.last().map_or(0, |t| t.nonce);
+                (drained, lane.seq_id, new_len, new_last_nonce)
+            };
+            let lane_now_empty = new_len == 0;
+
+            let remove_slot = lane_now_empty && self.lane_meta[lane_id as usize].slot_indexed;
+            let mut last_nonce_slot = None;
+            let mut single_auth_decrements = 0u32;
+            for tx in drained {
+                self.by_hash.remove(tx.transaction.hash());
+                if remove_slot && last_nonce_slot.is_none() {
+                    last_nonce_slot = tx.transaction.transaction.nonce_key_slot();
+                }
+                self.free_regular_slot(tx.slot_idx);
+                self.remove_from_subpool(tx.is_pending, tx.size);
+                if tx.has_extra_auth {
+                    self.remove_tx_authorities(&tx.transaction.transaction, true);
+                } else {
+                    single_auth_decrements += 1;
+                }
+                removed.push(tx.transaction);
+            }
+
+            if lane_now_empty {
+                if let Some(slot) = last_nonce_slot {
+                    self.remove_nonce_slot_entry(slot, NonceSlotEntry::Lane(lane_id));
+                }
+                // Free lane and apply batched sender authority decrement in one senders lookup.
+                self.remove_indep_head(lane_id);
+                let is_2d = self.lane_meta[lane_id as usize].is_2d;
+                self.lane_meta[lane_id as usize] = LaneMeta::dead();
+                self.free_lane_ids.push(lane_id);
+                self.active_lane_count -= 1;
+                self.notify_lane_freed(lane_id, seq_id);
+                let idx = lane_id as usize;
+                if let Some(pages_arc) = self.lane_pages.as_mut() {
+                    let pages = make_mut_fast(pages_arc);
+                    let page = make_mut_fast(&mut pages[idx >> LANE_PAGE_SHIFT]);
+                    page.lanes[idx & LANE_PAGE_MASK] = None;
+                }
+                if let hash_map::Entry::Occupied(mut entry) = self.senders.entry(seq_id.address) {
+                    let s = entry.get_mut();
+                    if is_2d {
+                        s.extra_lanes
+                            .remove(&seq_id, lane_id, &mut self.overflow_lane_by_seq);
+                    } else if s.protocol_lane == lane_id {
+                        s.protocol_lane = NONE_U32;
+                    }
+                    s.authority_count = s.authority_count.saturating_sub(single_auth_decrements);
+                    if s.is_empty() {
+                        entry.remove();
+                    }
+                }
+            } else {
+                if single_auth_decrements > 0
+                    && let hash_map::Entry::Occupied(mut entry) = self.senders.entry(seq_id.address)
+                {
+                    let s = entry.get_mut();
+                    s.authority_count = s.authority_count.saturating_sub(single_auth_decrements);
+                    if s.is_empty() {
+                        entry.remove();
+                    }
+                }
+                let p = pos as u32;
+                let lm = &mut self.lane_meta[lane_id as usize];
+                lm.tx_count = new_len;
+                lm.last_nonce = new_last_nonce;
+                if lm.pending_start < lm.pending_end && p < lm.pending_end {
+                    lm.pending_end = p;
+                    if lm.pending_start >= lm.pending_end {
+                        lm.pending_start = 0;
+                        lm.pending_end = 0;
+                        lm.pending_range_dirty = false;
+                    }
+                }
+                if lm.indep_pos != NONE_U32 && self.indep_heads[lm.indep_pos as usize].tx_pos >= p {
+                    self.remove_indep_head(lane_id);
+                }
+            }
+        }
+
+        if !removed.is_empty() {
+            self.maybe_compact_heaps_after_bulk_removal();
         }
         removed
     }
 
-    /// Removes all transactions from the given sender.
     pub(crate) fn remove_transactions_by_sender(
         &mut self,
         sender_id: Address,
     ) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
         let mut removed = Vec::new();
-        let txs = self
-            .get_transactions_by_sender_iter(sender_id)
-            .collect::<Vec<_>>();
-        for tx in txs {
-            if tx.transaction.is_expiring_nonce() {
-                if let Some(tx) =
-                    self.remove_expiring_nonce_tx(&tx.transaction.precomputed_expiring_nonce_hash())
-                {
-                    removed.push(tx);
+        let mut lane_ids = Vec::new();
+        let mut exp_slots = Vec::new();
+
+        if let Some(s) = self.senders.get_mut(&sender_id) {
+            if s.protocol_lane != NONE_U32 {
+                lane_ids.push(s.protocol_lane);
+                s.protocol_lane = NONE_U32;
+            }
+            let extra = std::mem::take(&mut s.extra_lanes);
+            extra.collect_lane_ids(&mut lane_ids);
+            let exp = std::mem::take(&mut s.expiring_slots);
+            exp_slots.extend_from_slice(exp.as_slice());
+        }
+
+        let mut single_auth_decrements = 0u32;
+        for lane_id in lane_ids {
+            let (seq_id, txs) = {
+                let idx = lane_id as usize;
+                let pages = make_mut_fast(self.lane_pages.as_mut().unwrap());
+                let page = make_mut_fast(&mut pages[idx >> LANE_PAGE_SHIFT]);
+                let lane_arc = page.lanes[idx & LANE_PAGE_MASK].take().unwrap();
+                match Arc::try_unwrap(lane_arc) {
+                    Ok(lane) => (lane.seq_id, lane.txs),
+                    Err(shared) => (shared.seq_id, shared.txs.clone()),
                 }
-            } else if let Some(tx) =
-                self.remove_transaction_by_id(&tx.transaction.lane_transaction_id())
-            {
+            };
+            self.remove_indep_head(lane_id);
+            let lm = self.lane_meta[lane_id as usize];
+            let is_2d = lm.is_2d;
+            let slot_indexed = lm.slot_indexed;
+            self.lane_meta[lane_id as usize] = LaneMeta::dead();
+            self.free_lane_ids.push(lane_id);
+            self.active_lane_count -= 1;
+            if is_2d && !self.overflow_lane_by_seq.is_empty() {
+                self.overflow_lane_by_seq.remove(&seq_id);
+            }
+            self.notify_lane_freed(lane_id, seq_id);
+
+            let mut nonce_slot = None;
+            for tx in txs {
+                if slot_indexed && nonce_slot.is_none() {
+                    nonce_slot = tx.transaction.transaction.nonce_key_slot();
+                }
+                self.free_regular_slot(tx.slot_idx);
+                self.by_hash.remove(tx.transaction.hash());
+                self.remove_from_subpool(tx.is_pending, tx.size);
+                if tx.has_extra_auth {
+                    self.remove_tx_authorities(&tx.transaction.transaction, true);
+                } else {
+                    single_auth_decrements += 1;
+                }
+                removed.push(tx.transaction);
+            }
+            if let Some(slot) = nonce_slot {
+                self.remove_nonce_slot_entry(slot, NonceSlotEntry::Lane(lane_id));
+            }
+        }
+
+        for exp_slot in exp_slots {
+            if let Some((tx, has_extra)) = self.detach_expiring_slot_raw(exp_slot) {
+                self.by_hash.remove(tx.hash());
+                if has_extra {
+                    self.remove_tx_authorities(&tx.transaction, true);
+                } else {
+                    single_auth_decrements += 1;
+                }
                 removed.push(tx);
             }
+        }
+
+        if let hash_map::Entry::Occupied(mut entry) = self.senders.entry(sender_id) {
+            let s = entry.get_mut();
+            s.authority_count = s.authority_count.saturating_sub(single_auth_decrements);
+            if s.is_empty() {
+                entry.remove();
+            }
+        }
+
+        if !removed.is_empty() {
+            self.maybe_compact_heaps_after_bulk_removal();
         }
         removed
     }
 
-    /// Removes _only_ the descendants of the given transaction from this pool.
-    ///
-    /// All removed transactions are added to the `removed` vec.
-    fn remove_descendants(
-        &mut self,
-        tx: &AA2dTransactionId,
-        removed: &mut Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
-    ) {
-        let mut id = *tx;
-
-        // this will essentially pop _all_ descendant transactions one by one
-        loop {
-            let descendant = self.descendant_txs_exclusive(&id).map(|(id, _)| *id).next();
-            if let Some(descendant) = descendant {
-                if let Some(tx) = self.remove_transaction_by_id(&descendant) {
-                    removed.push(tx)
-                }
-                id = descendant;
-            } else {
-                return;
-            }
-        }
-    }
-
-    /// Updates the internal state based on the state changes of the `NonceManager` [`NONCE_PRECOMPILE_ADDRESS`].
-    ///
-    /// This takes changed [`AASequenceId`]s with their current on-chain nonce.
-    ///
-    /// This will prune mined transactions and promote unblocked transactions if any, returns `(promoted, mined)`
     #[cfg(test)]
     pub(crate) fn on_nonce_changes(
         &mut self,
         on_chain_ids: HashMap<AASequenceId, u64>,
     ) -> PoolUpdateResult {
         trace!(target: "txpool::2d", ?on_chain_ids, "processing nonce changes");
-
-        self.on_nonce_changes_iter(on_chain_ids)
+        let lane_changes: Vec<(u32, u64)> = on_chain_ids
+            .into_iter()
+            .filter_map(|(seq_id, nonce)| self.find_lane_id(&seq_id).map(|lid| (lid, nonce)))
+            .collect();
+        self.on_lane_nonce_changes(&lane_changes)
     }
 
-    fn on_nonce_changes_iter(
-        &mut self,
-        on_chain_ids: impl IntoIterator<Item = (AASequenceId, u64)>,
-    ) -> PoolUpdateResult {
+    fn on_lane_nonce_changes(&mut self, lane_changes: &[(u32, u64)]) -> PoolUpdateResult {
         let mut promoted = Vec::new();
-        let mut mined_ids = Vec::new();
+        let mut mined = Vec::new();
 
-        // we assume the set of changed senders is smaller than the individual accounts
-        'changes: for (sender_id, on_chain_nonce) in on_chain_ids {
-            let mut iter = self
-                .by_id
-                .range_mut((sender_id.start_bound(), Unbounded))
-                .take_while(move |(other, _)| sender_id == other.seq_id)
-                .peekable();
-
-            let Some(mut current) = iter.next() else {
+        for &(lane_id, on_chain_nonce) in lane_changes {
+            if !self.lane_meta[lane_id as usize].alive {
                 continue;
+            }
+
+            let (mined_end, total_len) = {
+                let txs = &self.lane_ref(lane_id).txs;
+                (txs.partition_point(|t| t.nonce < on_chain_nonce), txs.len())
             };
 
-            // track mined transactions
-            'mined: loop {
-                if current.0.nonce < on_chain_nonce {
-                    mined_ids.push(*current.0);
-                    let Some(next) = iter.next() else {
-                        continue 'changes;
-                    };
-                    current = next;
-                } else {
-                    break 'mined;
+            if mined_end == total_len {
+                let (seq_id, txs) = {
+                    let idx = lane_id as usize;
+                    let pages = make_mut_fast(self.lane_pages.as_mut().unwrap());
+                    let page = make_mut_fast(&mut pages[idx >> LANE_PAGE_SHIFT]);
+                    let lane_arc = page.lanes[idx & LANE_PAGE_MASK].take().unwrap();
+                    match Arc::try_unwrap(lane_arc) {
+                        Ok(lane) => (lane.seq_id, lane.txs),
+                        Err(shared) => (shared.seq_id, shared.txs.clone()),
+                    }
+                };
+                self.remove_indep_head(lane_id);
+                let lm = self.lane_meta[lane_id as usize];
+                let is_2d = lm.is_2d;
+                let slot_indexed = lm.slot_indexed;
+                self.lane_meta[lane_id as usize] = LaneMeta::dead();
+                self.free_lane_ids.push(lane_id);
+                self.active_lane_count -= 1;
+                self.notify_lane_freed(lane_id, seq_id);
+
+                let mut nonce_slot = None;
+                let mut single_auth_decrements = 0u32;
+                for tx in txs {
+                    if slot_indexed && nonce_slot.is_none() {
+                        nonce_slot = tx.transaction.transaction.nonce_key_slot();
+                    }
+                    self.free_regular_slot(tx.slot_idx);
+                    self.by_hash.remove(tx.transaction.hash());
+                    self.remove_from_subpool(tx.is_pending, tx.size);
+                    if tx.has_extra_auth {
+                        self.remove_tx_authorities(&tx.transaction.transaction, true);
+                    } else {
+                        single_auth_decrements += 1;
+                    }
+                    mined.push(tx.transaction);
+                }
+                if let Some(slot) = nonce_slot {
+                    self.remove_nonce_slot_entry(slot, NonceSlotEntry::Lane(lane_id));
+                }
+                if let hash_map::Entry::Occupied(mut entry) = self.senders.entry(seq_id.address) {
+                    let s = entry.get_mut();
+                    if is_2d {
+                        s.extra_lanes
+                            .remove(&seq_id, lane_id, &mut self.overflow_lane_by_seq);
+                    } else if s.protocol_lane == lane_id {
+                        s.protocol_lane = NONE_U32;
+                    }
+                    s.authority_count = s.authority_count.saturating_sub(single_auth_decrements);
+                    if s.is_empty() {
+                        entry.remove();
+                    }
+                }
+                continue;
+            }
+
+            if mined_end > 0 {
+                let (drained, sender) = {
+                    let lane = self.lane_mut(lane_id);
+                    let drained: Vec<LaneTx> = lane.txs.drain(0..mined_end).collect();
+                    (drained, lane.seq_id.address)
+                };
+                self.lane_meta[lane_id as usize].tx_count -= mined_end as u32;
+                let mut single_auth_decrements = 0u32;
+                for tx in drained {
+                    self.free_regular_slot(tx.slot_idx);
+                    self.by_hash.remove(tx.transaction.hash());
+                    self.remove_from_subpool(tx.is_pending, tx.size);
+                    if tx.has_extra_auth {
+                        self.remove_tx_authorities(&tx.transaction.transaction, true);
+                    } else {
+                        single_auth_decrements += 1;
+                    }
+                    mined.push(tx.transaction);
+                }
+                if single_auth_decrements > 0
+                    && let hash_map::Entry::Occupied(mut entry) = self.senders.entry(sender)
+                {
+                    let s = entry.get_mut();
+                    s.authority_count = s.authority_count.saturating_sub(single_auth_decrements);
+                    if s.is_empty() {
+                        entry.remove();
+                    }
                 }
             }
 
-            // Process remaining transactions starting from `current` (which is >= on_chain_nonce)
             let mut next_nonce = on_chain_nonce;
             let mut newly_pending = 0usize;
             let mut newly_queued = 0usize;
             let mut newly_pending_size = 0usize;
             let mut newly_queued_size = 0usize;
-            for (existing_id, existing_tx) in std::iter::once(current).chain(iter) {
-                if existing_id.nonce == next_nonce {
-                    // Promote if transaction was previously queued (not pending)
-                    let was_pending = existing_tx.set_pending(true);
-                    if !was_pending {
-                        newly_pending += 1;
-                        newly_pending_size += existing_tx.inner.size();
-                        let key = EvictionKey::with_base_fee(
-                            &existing_tx.inner,
-                            *existing_id,
-                            self.base_fee,
-                        );
-                        self.queued_eviction_order.remove(&key);
-                        self.pending_eviction_order.insert(key);
-                        promoted.push(existing_tx.inner.transaction.clone());
-                    }
+            let mut contiguous_len = 0u32;
+            let mut new_head: Option<(TxFeeInfo, u64)> = None;
+            let push_pending = !self.pending_heap_dirty;
+            let push_queued = !self.queued_heap_dirty;
+            let base_fee = self.base_fee;
+            let mut new_pending_entries = Vec::new();
+            let mut new_queued_entries = Vec::new();
+            let mut promoted_slots = Vec::new();
+            let mut demoted_slots = Vec::new();
 
-                    if existing_id.nonce == on_chain_nonce {
-                        // if this is the on chain nonce we can mark it as the next independent transaction
-                        self.independent_transactions
-                            .insert(existing_tx.inner.clone());
-                    }
-
-                    next_nonce = next_nonce.saturating_add(1);
-                } else {
-                    // Gap detected - mark this and all remaining transactions as non-pending
-                    if existing_tx.set_pending(false) {
+            {
+                let lane = self.lane_mut(lane_id);
+                for (i, entry) in lane.txs.iter_mut().enumerate() {
+                    if entry.nonce == next_nonce {
+                        if !entry.is_pending {
+                            entry.is_pending = true;
+                            newly_pending += 1;
+                            newly_pending_size += entry.size;
+                            promoted_slots.push(entry.slot_idx);
+                            if push_pending {
+                                let prio = entry
+                                    .fee
+                                    .priority_u64_exact(&entry.transaction.transaction, base_fee);
+                                new_pending_entries.push(EvictEntry::new(
+                                    prio,
+                                    entry.submission_id,
+                                    entry.slot_idx,
+                                ));
+                            }
+                            promoted.push(Arc::clone(&entry.transaction));
+                        }
+                        if i == 0 && entry.nonce == on_chain_nonce {
+                            new_head = Some((entry.fee, entry.submission_id));
+                        }
+                        contiguous_len = (i + 1) as u32;
+                        next_nonce = next_nonce.saturating_add(1);
+                    } else if entry.is_pending {
                         #[cfg(feature = "fuzz")]
                         antithesis_sdk::assert_reachable!(
                             "AA 2D pool demotes a pending transaction when its on-chain nonce moves back"
                         );
+                        entry.is_pending = false;
                         newly_queued += 1;
-                        newly_queued_size += existing_tx.inner.size();
-                        let key = EvictionKey::with_base_fee(
-                            &existing_tx.inner,
-                            *existing_id,
-                            self.base_fee,
-                        );
-                        self.pending_eviction_order.remove(&key);
-                        self.queued_eviction_order.insert(key);
+                        newly_queued_size += entry.size;
+                        demoted_slots.push(entry.slot_idx);
+                        if push_queued {
+                            let prio = entry
+                                .fee
+                                .priority_u64_exact(&entry.transaction.transaction, base_fee);
+                            new_queued_entries.push(EvictEntry::new(
+                                prio,
+                                entry.submission_id,
+                                entry.slot_idx,
+                            ));
+                        }
                     }
                 }
             }
-            self.pending_count += newly_pending;
-            self.queued_count -= newly_pending;
-            self.pending_count -= newly_queued;
-            self.queued_count += newly_queued;
+            for slot_idx in promoted_slots {
+                self.regular_evict[slot_idx as usize].set_pending(true);
+            }
+            for slot_idx in demoted_slots {
+                self.regular_evict[slot_idx as usize].set_pending(false);
+            }
+
+            self.pending_count = self.pending_count + newly_pending - newly_queued;
+            self.queued_count = self.queued_count - newly_pending + newly_queued;
             self.pending_size += newly_pending_size;
-            self.queued_size -= newly_pending_size;
             self.pending_size -= newly_queued_size;
+            self.queued_size -= newly_pending_size;
             self.queued_size += newly_queued_size;
 
-            // If no transaction was found at the on-chain nonce (next_nonce unchanged),
-            // remove any stale independent transaction entry for this seq_id.
-            // This handles reorgs where the on-chain nonce decreases.
-            if next_nonce == on_chain_nonce {
-                self.independent_transactions.remove(sender_id, None);
+            let lm = &mut self.lane_meta[lane_id as usize];
+            lm.pending_start = 0;
+            lm.pending_end = contiguous_len;
+            lm.pending_range_dirty = false;
+
+            if let Some((fee, sub_id)) = new_head {
+                self.set_indep_head(lane_id, 0, fee, sub_id);
+            } else {
+                self.remove_indep_head(lane_id);
+            }
+
+            if !new_pending_entries.is_empty() && !self.pending_heap_dirty {
+                let reg_pending = self.pending_count - self.expiring_by_hash.len();
+                if self.pending_heap.len() + new_pending_entries.len()
+                    > reg_pending.saturating_mul(2).saturating_add(256)
+                {
+                    self.pending_heap.clear();
+                    self.pending_heap_dirty = true;
+                } else {
+                    for e in new_pending_entries {
+                        self.pending_heap.push(e);
+                    }
+                }
+            }
+            if !new_queued_entries.is_empty() && !self.queued_heap_dirty {
+                if self.queued_heap.len() + new_queued_entries.len()
+                    > self.queued_count.saturating_mul(2).saturating_add(256)
+                {
+                    self.queued_heap.clear();
+                    self.queued_heap_dirty = true;
+                } else {
+                    for e in new_queued_entries {
+                        self.queued_heap.push(e);
+                    }
+                }
             }
         }
 
-        // actually remove mined transactions
-        let mut mined = Vec::with_capacity(mined_ids.len());
-        for id in mined_ids {
-            if let Some(removed) = self.remove_transaction_by_id(&id) {
-                mined.push(removed);
-            }
+        if !mined.is_empty() || !promoted.is_empty() {
+            self.maybe_compact_heaps_after_bulk_removal();
         }
 
         (promoted, mined)
     }
 
-    /// Removes lowest-priority transactions if the pool is above capacity.
-    ///
-    /// This evicts transactions with the lowest priority (based on [`TempoTipOrdering`])
-    /// to prevent DoS attacks where adversaries use vanity addresses with many leading zeroes
-    /// to avoid eviction.
-    ///
-    /// Evicts queued transactions first, then pending if either the transaction count or reported
-    /// size exceeds the configured subpool limit.
     pub(crate) fn discard(&mut self) -> Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
         let mut removed = Vec::new();
 
-        if self
+        let queued_over = self
             .config
             .queued_limit
-            .is_exceeded(self.queued_count, self.queued_size.into())
-        {
+            .is_exceeded(self.queued_count, self.queued_size.into());
+        let pending_over = self
+            .config
+            .pending_limit
+            .is_exceeded(self.pending_count, self.pending_size.into());
+
+        if queued_over && pending_over && self.queued_heap_dirty && self.pending_heap_dirty {
+            self.rebuild_both_regular_heaps_topk();
+        }
+
+        if queued_over {
             self.evict_lowest_priority(false, &mut removed);
         }
 
-        if self
-            .config
-            .pending_limit
-            .is_exceeded(self.pending_count, self.pending_size.into())
-        {
+        if pending_over {
             self.evict_lowest_priority(true, &mut removed);
         }
 
@@ -1320,37 +4363,124 @@ impl AA2dPool {
         removed
     }
 
-    /// Evicts the lowest-priority transactions from the pool.
-    ///
-    /// Removes transactions from the requested subpool in eviction order.
+    #[inline]
+    fn peek_valid_pending(&mut self) -> Option<EvictEntry> {
+        loop {
+            if let Some(top) = self.pending_heap.peek() {
+                let expected = (!top.inv_sub_id) | PENDING_BIT;
+                if self.regular_evict[top.slot_idx as usize].state_and_sub_id == expected {
+                    return Some(top);
+                }
+                self.pending_heap.pop();
+            } else if self.pending_heap.cutoff.is_some() {
+                self.rebuild_pending_heap(false);
+            } else {
+                return None;
+            }
+        }
+    }
+
+    #[inline]
+    fn peek_valid_expiring(&mut self) -> Option<EvictEntry> {
+        loop {
+            if let Some(top) = self.expiring_heap.peek() {
+                let meta = self.expiring_meta[top.slot_idx as usize];
+                if meta.is_alive() && meta.submission_id() == !top.inv_sub_id {
+                    return Some(top);
+                }
+                self.expiring_heap.pop();
+            } else if self.expiring_heap.cutoff.is_some() {
+                self.rebuild_expiring_heap(false);
+            } else {
+                return None;
+            }
+        }
+    }
+
+    #[inline]
+    fn pop_valid_queued(&mut self) -> Option<EvictEntry> {
+        loop {
+            if let Some(top) = self.queued_heap.pop() {
+                let expected = !top.inv_sub_id;
+                if self.regular_evict[top.slot_idx as usize].state_and_sub_id == expected {
+                    return Some(top);
+                }
+            } else if self.queued_heap.cutoff.is_some() {
+                self.rebuild_queued_heap(false);
+            } else {
+                return None;
+            }
+        }
+    }
+
     fn evict_lowest_priority(
         &mut self,
         evict_pending: bool,
         removed: &mut Vec<Arc<ValidPoolTransaction<TempoPooledTransaction>>>,
     ) {
         if evict_pending {
-            // For pending eviction, consider both regular 2D txs and expiring nonce txs
+            if self.pending_heap_dirty && self.pending_count > self.expiring_by_hash.len() {
+                self.rebuild_pending_heap(true);
+            }
+            if self.expiring_heap_dirty && !self.expiring_by_hash.is_empty() {
+                self.rebuild_expiring_heap(true);
+            }
+
             while self
                 .config
                 .pending_limit
                 .is_exceeded(self.pending_count, self.pending_size.into())
             {
-                if let Some(tx) = self.evict_one_pending() {
-                    removed.push(tx);
-                } else {
-                    break;
+                let worst_2d = self.peek_valid_pending();
+                let worst_exp = self.peek_valid_expiring();
+
+                match (worst_2d, worst_exp) {
+                    (Some(r), Some(e)) => {
+                        if !r.is_worse_than(&e) {
+                            self.expiring_heap.pop();
+                            if let Some(tx) = self.remove_expiring_slot(e.slot_idx) {
+                                removed.push(tx);
+                            } else {
+                                break;
+                            }
+                        } else if let Some(tx) = self.evict_2d_pending_slot(r.slot_idx) {
+                            removed.push(tx);
+                        } else {
+                            break;
+                        }
+                    }
+                    (Some(r), None) => {
+                        if let Some(tx) = self.evict_2d_pending_slot(r.slot_idx) {
+                            removed.push(tx);
+                        } else {
+                            break;
+                        }
+                    }
+                    (None, Some(e)) => {
+                        self.expiring_heap.pop();
+                        if let Some(tx) = self.remove_expiring_slot(e.slot_idx) {
+                            removed.push(tx);
+                        } else {
+                            break;
+                        }
+                    }
+                    (None, None) => break,
                 }
             }
         } else {
+            if self.queued_heap_dirty {
+                self.rebuild_queued_heap(true);
+            }
+
             while self
                 .config
                 .queued_limit
                 .is_exceeded(self.queued_count, self.queued_size.into())
             {
-                let Some(id) = self.queued_eviction_order.first().map(|key| key.tx_id) else {
+                let Some(entry) = self.pop_valid_queued() else {
                     break;
                 };
-                if let Some(tx) = self.remove_transaction_by_id(&id) {
+                if let Some(tx) = self.remove_lane_tx_by_slot(entry.slot_idx) {
                     removed.push(tx);
                 } else {
                     break;
@@ -1359,168 +4489,112 @@ impl AA2dPool {
         }
     }
 
-    /// Evicts one pending transaction, considering both regular 2D and expiring nonce txs.
-    /// Evicts the transaction with lowest priority; ties broken by submission order (newer first).
-    fn evict_one_pending(&mut self) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let worst_2d = self
-            .pending_eviction_order
-            .first()
-            .map(|key| (key.tx_id, key.priority().clone(), key.submission_id()));
-
-        let worst_expiring = self
-            .expiring_nonce_eviction_order
-            .first()
-            .map(|key| (key.priority().clone(), key.submission_id()));
-
-        match (worst_2d, worst_expiring) {
-            (Some((id, pri_2d, sid_2d)), Some((pri_exp, sid_exp))) => {
-                // Same ordering as EvictionOrderKey: lower priority first, newer first.
-                let evict_expiring = pri_exp
-                    .cmp(&pri_2d)
-                    .then_with(|| sid_2d.cmp(&sid_exp))
-                    .is_le();
-                if evict_expiring {
-                    self.evict_worst_expiring_nonce_tx()
-                } else {
-                    self.evict_2d_pending_tx(&id)
-                }
-            }
-            (Some((id, ..)), None) => self.evict_2d_pending_tx(&id),
-            (None, Some(_)) => self.evict_worst_expiring_nonce_tx(),
-            (None, None) => None,
-        }
-    }
-
-    /// Evicts the last pending transaction of the lane holding the pending transaction `id`.
-    ///
-    /// Evicting from the end of the lane's pending run keeps it contiguous, so eviction never
-    /// demotes transactions that would be promoted again once the gap is refilled.
-    fn evict_2d_pending_tx(
+    fn evict_2d_pending_slot(
         &mut self,
-        id: &AA2dTransactionId,
+        slot_idx: u32,
     ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let last_pending = self.pending_run_end(id)?;
-        self.remove_transaction_by_id(&last_pending)
+        let loc = self.regular_loc[slot_idx as usize];
+        let lane_id = loc.lane_id;
+        let lm = self.lane_meta[lane_id as usize];
+        // Fast path: when pending_range_dirty is false, all pending txs form
+        // [pending_start, pending_end), so the run end is O(1) at pending_end - 1.
+        let last_pos = if !lm.pending_range_dirty {
+            if !lm.has_pending() {
+                return None;
+            }
+            (lm.pending_end - 1) as usize
+        } else {
+            self.pending_run_end_pos(lane_id, loc.nonce)?
+        };
+        let evicted_slot = self.lane_ref(lane_id).txs[last_pos].slot_idx;
+        if evicted_slot == slot_idx {
+            self.pending_heap.pop();
+        }
+        self.remove_lane_tx_at(lane_id, last_pos)
     }
 
-    /// Returns the last pending transaction of the run that starts at the pending transaction
-    /// `id`: the last transaction of its lane before the lane's first queued one.
-    ///
-    /// A lane's pending transactions come before its queued ones, and they are usually a
-    /// contiguous nonce run, so whether a nonce is pending changes once along the lane. This finds
-    /// that change with an exponential search from `id` followed by a binary search, in
-    /// `O(log n)` lookups instead of walking the run, which made evicting a long lane quadratic.
-    ///
-    /// The pending run can skip a nonce gap: a transaction added with an older state nonce, such
-    /// as after a reorg, is pending in front of a gap that pending transactions follow. The search
-    /// then continues from the first transaction after the gap.
-    fn pending_run_end(&self, id: &AA2dTransactionId) -> Option<AA2dTransactionId> {
-        let is_pending = |nonce| {
-            self.by_id
-                .get(&AA2dTransactionId::new(id.seq_id, nonce))
-                .is_some_and(|tx| tx.is_pending())
-        };
-        if !is_pending(id.nonce) {
+    fn pending_run_end_pos(&self, lane_id: u32, nonce: u64) -> Option<usize> {
+        let lm = self.lane_meta[lane_id as usize];
+        if !lm.has_pending() {
             return None;
         }
-
-        // A pending lane end has no successor, so it ends the run.
-        let (last_id, last_tx) = self.by_id.range(id.seq_id.range()).next_back()?;
-        if last_tx.is_pending() {
-            return Some(*last_id);
+        let range = &self.lane_ref(lane_id).txs[..lm.pending_end as usize];
+        let pos = range.binary_search_by_key(&nonce, |t| t.nonce).ok()?;
+        if !range[pos].is_pending {
+            return None;
         }
-
-        let mut lo = id.nonce;
-        loop {
-            // `lo` is pending and `hi` is not.
-            let mut hi = last_id.nonce;
-            let mut step = 1u64;
-            loop {
-                let probe = lo.saturating_add(step);
-                if probe >= hi {
-                    break;
-                }
-                if is_pending(probe) {
-                    lo = probe;
-                    step = step.saturating_mul(2);
-                } else {
-                    hi = probe;
-                    break;
-                }
-            }
-            while hi - lo > 1 {
-                let mid = lo + (hi - lo) / 2;
-                if is_pending(mid) {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-
-            // The run ends at `lo` unless a pending transaction follows the nonce gap after it.
-            let end = AA2dTransactionId::new(id.seq_id, lo);
-            match self.descendant_txs_exclusive(&end).next() {
-                Some((next, tx)) if tx.is_pending() => lo = next.nonce,
-                _ => return Some(end),
-            }
+        if !lm.pending_range_dirty {
+            return Some((lm.pending_end - 1) as usize);
         }
+        Some(pos + range[pos..].partition_point(|t| t.is_pending).max(1) - 1)
     }
 
-    /// Evicts the worst expiring nonce transaction.
-    ///
-    /// Use when eviction has selected the front of
-    /// `expiring_nonce_eviction_order`; this pops it directly instead of doing a
-    /// keyed removal.
-    fn evict_worst_expiring_nonce_tx(
+    #[cfg(test)]
+    fn pending_run_end(&self, id: &AA2dTransactionId) -> Option<AA2dTransactionId> {
+        let lane_id = self.find_lane_id(&id.seq_id)?;
+        let pos = self.pending_run_end_pos(lane_id, id.nonce)?;
+        Some(AA2dTransactionId::new(
+            id.seq_id,
+            self.lane_ref(lane_id).txs[pos].nonce,
+        ))
+    }
+
+    /// Removes the expiring nonce transaction in `exp_slot` from all internal sets.
+    fn remove_expiring_slot(
         &mut self,
+        exp_slot: u32,
     ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let eviction_key = self.expiring_nonce_eviction_order.pop_first()?;
-        let pending_tx = self
-            .expiring_nonce_txs
-            .remove(&eviction_key.expiring_hash())?;
-
-        Some(self.remove_expiring_nonce_pending_tx(pending_tx))
-    }
-
-    /// Removes an expiring nonce transaction by hash.
-    ///
-    /// Use when removal starts from a hash, such as direct removal, sender
-    /// removal, or nonce-state inclusion. This path removes the matching
-    /// eviction key by lookup.
-    fn remove_expiring_nonce_tx(
-        &mut self,
-        expiring_hash: &B256,
-    ) -> Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        let pending_tx = self.expiring_nonce_txs.remove(expiring_hash)?;
-        self.expiring_nonce_eviction_order
-            .remove(&pending_tx.eviction_key(self.base_fee));
-        Some(self.remove_expiring_nonce_pending_tx(pending_tx))
-    }
-
-    /// Removes secondary state for an already-detached expiring nonce transaction.
-    ///
-    /// Call only after removing the transaction from `expiring_nonce_txs` and
-    /// handling its eviction-order entry. Shared by the pop-first eviction path
-    /// and the hash-based removal path.
-    fn remove_expiring_nonce_pending_tx(
-        &mut self,
-        pending_tx: AA2dStoredTransaction,
-    ) -> Arc<ValidPoolTransaction<TempoPooledTransaction>> {
-        self.by_hash.remove(pending_tx.transaction.hash());
-        if let Some(slot) = pending_tx.transaction.transaction.expiring_nonce_slot() {
-            let expiring_hash = pending_tx
-                .transaction
-                .transaction
-                .precomputed_expiring_nonce_hash();
-            self.remove_nonce_slot_entry(slot, NonceSlotEntry::ExpiringNonce(expiring_hash));
+        let (tx, has_extra_auth) = self.detach_expiring_slot_raw(exp_slot)?;
+        self.by_hash.remove(tx.hash());
+        if has_extra_auth {
+            self.remove_tx_authorities(&tx.transaction, true);
+            if let hash_map::Entry::Occupied(mut entry) = self.senders.entry(tx.sender()) {
+                let s = entry.get_mut();
+                s.expiring_slots.remove(exp_slot);
+                if s.is_empty() {
+                    entry.remove();
+                }
+            }
+        } else if let hash_map::Entry::Occupied(mut entry) = self.senders.entry(tx.sender()) {
+            let s = entry.get_mut();
+            s.expiring_slots.remove(exp_slot);
+            s.authority_count = s.authority_count.saturating_sub(1);
+            if s.is_empty() {
+                entry.remove();
+            }
         }
-        self.txs_by_authority
-            .remove(&pending_tx.transaction.transaction);
-        self.remove_from_subpool(true, pending_tx.size());
-        pending_tx.transaction
+        Some(tx)
     }
 
-    /// Removes a transaction's count and reported size from its current subpool.
+    /// Removes the expiring nonce transaction in `exp_slot` from pages, meta, expiring_by_hash,
+    /// nonce slot, and subpool counts (leaving `by_hash` and `senders`/authorities to caller).
+    fn detach_expiring_slot_raw(
+        &mut self,
+        exp_slot: u32,
+    ) -> Option<(Arc<ValidPoolTransaction<TempoPooledTransaction>>, bool)> {
+        let meta = *self.expiring_meta.get(exp_slot as usize)?;
+        if !meta.is_alive() {
+            return None;
+        }
+        let idx = exp_slot as usize;
+        let was_slot_indexed = meta.slot_indexed();
+        let has_extra_auth = meta.has_extra_auth();
+        let pages = make_mut_fast(self.expiring_pages.as_mut()?);
+        let page = make_mut_fast(&mut pages[idx >> EXPIRING_PAGE_SHIFT]);
+        let tx = page.txs[idx & EXPIRING_PAGE_MASK].take()?;
+        self.expiring_meta[idx] = ExpiringMeta::dead();
+        self.free_expiring_slots.push(exp_slot);
+
+        let expiring_hash = tx.transaction.precomputed_expiring_nonce_hash();
+        self.expiring_by_hash.remove(&expiring_hash);
+        if was_slot_indexed && let Some(slot) = tx.transaction.expiring_nonce_slot() {
+            self.remove_nonce_slot_entry(slot, NonceSlotEntry::ExpiringNonce(exp_slot));
+        }
+        self.remove_from_subpool(true, tx.transaction.size());
+        Some((tx, has_extra_auth))
+    }
+
+    #[inline]
     fn remove_from_subpool(&mut self, pending: bool, size: usize) {
         if pending {
             self.pending_count -= 1;
@@ -1531,61 +4605,171 @@ impl AA2dPool {
         }
     }
 
-    /// Returns a reference to the metrics for this pool
     pub fn metrics(&self) -> &AA2dPoolMetrics {
         &self.metrics
     }
 
-    /// Returns `true` if the transaction with the given hash is already included in this pool.
+    #[inline]
     pub(crate) fn contains(&self, tx_hash: &TxHash) -> bool {
         self.by_hash.contains_key(tx_hash)
     }
 
-    /// Returns hashes of transactions in the pool that can be propagated.
-    pub(crate) fn pooled_transactions_hashes_iter(&self) -> impl Iterator<Item = TxHash> {
-        self.by_hash
-            .values()
+    pub(crate) fn pooled_transactions_hashes_iter(&self) -> impl Iterator<Item = TxHash> + '_ {
+        let regular = self
+            .iter_regular_txs()
+            .filter(|tx| tx.transaction.propagate)
+            .map(|tx| *tx.transaction.hash());
+        let expiring = self
+            .iter_expiring_txs()
             .filter(|tx| tx.propagate)
-            .map(|tx| *tx.hash())
+            .map(|tx| *tx.hash());
+        regular.chain(expiring)
     }
 
-    /// Returns transactions in the pool that can be propagated
     pub(crate) fn pooled_transactions_iter(
         &self,
-    ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
-        self.by_hash.values().filter(|tx| tx.propagate).cloned()
+    ) -> impl Iterator<Item = Arc<ValidPoolTransaction<TempoPooledTransaction>>> + '_ {
+        let regular = self
+            .iter_regular_txs()
+            .filter(|tx| tx.transaction.propagate)
+            .map(|tx| Arc::clone(&tx.transaction));
+        let expiring = self.iter_expiring_txs().filter(|tx| tx.propagate).cloned();
+        regular.chain(expiring)
     }
 
-    const fn next_id(&mut self) -> u64 {
-        let id = self.submission_id;
-        self.submission_id = self.submission_id.wrapping_add(1);
-        id
-    }
-
-    /// Caches the 2D nonce key slot for the given sender and nonce key.
-    fn record_2d_slot(&mut self, transaction: &TempoPooledTransaction) {
-        let address = transaction.sender();
-        let nonce_key = transaction.nonce_key().unwrap_or_default();
-        let Some(slot) = transaction.nonce_key_slot() else {
+    #[inline]
+    fn record_2d_slot(&mut self, lane_id: u32, _transaction: &TempoPooledTransaction) {
+        self.metrics.inc_nonce_key_count(1);
+        if self.slots_need_full_scan {
             return;
-        };
-
-        trace!(target: "txpool::2d", ?address, ?nonce_key, "recording 2d nonce slot");
-        let seq_id = AASequenceId::new(address, nonce_key);
-
-        match self
-            .slot_to_nonce_entry
-            .insert(slot, NonceSlotEntry::Sequence(seq_id))
+        }
+        if self.unindexed_lanes.len() > self.active_lane_count.saturating_mul(2).saturating_add(256)
         {
-            Some(previous) => debug_assert!(
-                matches!(previous, NonceSlotEntry::Sequence(_)),
-                "2D nonce lane slot is also tracked as an expiring nonce slot"
-            ),
-            None => self.metrics.inc_nonce_key_count(1),
+            self.unindexed_lanes.clear();
+            self.unindexed_lanes.shrink_to(256);
+            self.slots_need_full_scan = true;
+            return;
+        }
+        self.unindexed_lanes.push(lane_id);
+    }
+
+    #[inline]
+    fn queue_unindexed_expiring(&mut self, exp_slot: u32) {
+        if self.slots_need_full_scan {
+            return;
+        }
+        let exp_live = self.expiring_by_hash.len();
+        if self.unindexed_expiring.len() > exp_live.saturating_mul(2).saturating_add(256) {
+            self.unindexed_expiring.clear();
+            self.unindexed_expiring.shrink_to(256);
+            self.slots_need_full_scan = true;
+            return;
+        }
+        self.unindexed_expiring.push(exp_slot);
+    }
+
+    fn sync_nonce_slot_index(&mut self) {
+        if self.slots_need_full_scan {
+            self.unindexed_lanes.clear();
+            self.unindexed_expiring.clear();
+            for lane_id in 0..self.lane_meta.len() {
+                let lm = self.lane_meta[lane_id];
+                if !lm.alive || !lm.is_2d || lm.slot_indexed {
+                    continue;
+                }
+                let lid = lane_id as u32;
+                if let Some(slot) = self.lane_ref(lid).txs[0]
+                    .transaction
+                    .transaction
+                    .nonce_key_slot()
+                {
+                    let previous = self
+                        .slot_to_nonce_entry
+                        .insert(slot, NonceSlotEntry::Lane(lid));
+                    debug_assert!(
+                        previous.is_none_or(|p| matches!(p, NonceSlotEntry::Lane(_))),
+                        "2D nonce lane slot is also tracked as an expiring nonce slot"
+                    );
+                    self.lane_meta[lane_id].slot_indexed = true;
+                }
+            }
+            for exp_slot in 0..self.expiring_meta.len() {
+                let meta = self.expiring_meta[exp_slot];
+                if !meta.is_alive() || meta.slot_indexed() {
+                    continue;
+                }
+                let slot_u32 = exp_slot as u32;
+                if let Some(slot) = self
+                    .expiring_tx_ref(slot_u32)
+                    .transaction
+                    .expiring_nonce_slot()
+                {
+                    let previous = self
+                        .slot_to_nonce_entry
+                        .insert(slot, NonceSlotEntry::ExpiringNonce(slot_u32));
+                    debug_assert!(
+                        previous.is_none_or(|p| matches!(p, NonceSlotEntry::ExpiringNonce(_))),
+                        "expiring nonce slot is also tracked as a 2D nonce lane slot"
+                    );
+                    self.expiring_meta[exp_slot].set_slot_indexed();
+                }
+            }
+            self.slots_need_full_scan = false;
+            return;
+        }
+
+        if !self.unindexed_lanes.is_empty() {
+            let mut lanes = std::mem::take(&mut self.unindexed_lanes);
+            for lid in lanes.drain(..) {
+                let lm = self.lane_meta[lid as usize];
+                if !lm.alive || !lm.is_2d || lm.slot_indexed {
+                    continue;
+                }
+                if let Some(slot) = self.lane_ref(lid).txs[0]
+                    .transaction
+                    .transaction
+                    .nonce_key_slot()
+                {
+                    let previous = self
+                        .slot_to_nonce_entry
+                        .insert(slot, NonceSlotEntry::Lane(lid));
+                    debug_assert!(
+                        previous.is_none_or(|p| matches!(p, NonceSlotEntry::Lane(_))),
+                        "2D nonce lane slot is also tracked as an expiring nonce slot"
+                    );
+                    self.lane_meta[lid as usize].slot_indexed = true;
+                }
+            }
+            self.unindexed_lanes = lanes;
+        }
+
+        if !self.unindexed_expiring.is_empty() {
+            let mut exps = std::mem::take(&mut self.unindexed_expiring);
+            for exp_slot in exps.drain(..) {
+                let meta = self.expiring_meta[exp_slot as usize];
+                if !meta.is_alive() || meta.slot_indexed() {
+                    continue;
+                }
+                if let Some(slot) = self
+                    .expiring_tx_ref(exp_slot)
+                    .transaction
+                    .expiring_nonce_slot()
+                {
+                    let previous = self
+                        .slot_to_nonce_entry
+                        .insert(slot, NonceSlotEntry::ExpiringNonce(exp_slot));
+                    debug_assert!(
+                        previous.is_none_or(|p| matches!(p, NonceSlotEntry::ExpiringNonce(_))),
+                        "expiring nonce slot is also tracked as a 2D nonce lane slot"
+                    );
+                    self.expiring_meta[exp_slot as usize].set_slot_indexed();
+                }
+            }
+            self.unindexed_expiring = exps;
         }
     }
 
-    /// Removes a tracked nonce slot, keeping it if it no longer tracks `expected`.
+    #[inline]
     fn remove_nonce_slot_entry(&mut self, slot: U256, expected: NonceSlotEntry) {
         let hash_map::Entry::Occupied(entry) = self.slot_to_nonce_entry.entry(slot) else {
             return;
@@ -1600,64 +4784,63 @@ impl AA2dPool {
         }
     }
 
-    /// Processes account nonce and nonce-precompile storage updates and updates internal state
-    /// accordingly.
-    ///
-    /// Returns the promoted transactions, the ones left below their lane's nonce or whose
-    /// expiring nonce was used, and the ones evicted over the subpool limits.
     pub(crate) fn on_state_updates(
         &mut self,
         state: &AddressMap<BundleAccount>,
     ) -> StateUpdateResult {
-        self.state_update_nonce_changes.clear();
-        self.state_update_included_expiring_nonce_hashes.clear();
-
-        let mut changes = std::mem::take(&mut self.state_update_nonce_changes);
-        let mut included_expiring_nonce_hashes =
-            std::mem::take(&mut self.state_update_included_expiring_nonce_hashes);
+        let mut lane_changes = std::mem::take(&mut self.state_update_lane_changes);
+        let mut included_expiring_slots =
+            std::mem::take(&mut self.state_update_included_expiring_slots);
+        lane_changes.clear();
+        included_expiring_slots.clear();
 
         // Protocol nonce lanes follow the account nonce, which has no `NonceManager` slot.
-        for (address, account) in state {
-            let seq_id = AASequenceId::new(*address, U256::ZERO);
-            if self.txs_by_lane.contains_key(&seq_id) {
-                let nonce = account.info.as_ref().map_or(0, |info| info.nonce);
-                changes.insert(seq_id, nonce);
-            }
-        }
-
-        // Process known nonce slot changes. A slot tracks either a 2D nonce lane or an expiring
-        // nonce transaction, so one lookup per changed slot is enough.
-        let nonce_state = state.get(&NONCE_PRECOMPILE_ADDRESS);
-        for (slot, value) in nonce_state.iter().flat_map(|account| &account.storage) {
-            match self.slot_to_nonce_entry.get(slot) {
-                Some(NonceSlotEntry::Sequence(seq_id)) => {
-                    changes.insert(*seq_id, value.present_value.saturating_to());
-                }
-                // Detect included expiring nonce transactions via their
-                // `expiring_nonce_seen` slot being set to a non-zero value.
-                Some(NonceSlotEntry::ExpiringNonce(expiring_nonce_hash))
-                    if !value.present_value.is_zero() =>
+        if !self.senders.is_empty() {
+            for (address, account) in state {
+                if let Some(s) = self.senders.get(address)
+                    && s.protocol_lane != NONE_U32
                 {
-                    included_expiring_nonce_hashes.push(*expiring_nonce_hash);
+                    let nonce = account.info.as_ref().map_or(0, |info| info.nonce);
+                    lane_changes.push((s.protocol_lane, nonce));
                 }
-                _ => {}
             }
         }
 
-        let (promoted, mut mined) = self.on_nonce_changes_iter(changes.drain());
+        // Process known nonce slot changes.
+        if let Some(nonce_state) = state.get(&NONCE_PRECOMPILE_ADDRESS)
+            && !nonce_state.storage.is_empty()
+        {
+            self.sync_nonce_slot_index();
+            if !self.slot_to_nonce_entry.is_empty() {
+                for (slot, value) in &nonce_state.storage {
+                    match self.slot_to_nonce_entry.get(slot) {
+                        Some(&NonceSlotEntry::Lane(lane_id)) => {
+                            lane_changes.push((lane_id, value.present_value.saturating_to()));
+                        }
+                        Some(&NonceSlotEntry::ExpiringNonce(exp_slot))
+                            if !value.present_value.is_zero() =>
+                        {
+                            included_expiring_slots.push(exp_slot);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
 
-        // Remove included expiring nonce transactions
-        for expiring_nonce_hash in included_expiring_nonce_hashes.drain(..) {
-            if let Some(tx) = self.remove_expiring_nonce_tx(&expiring_nonce_hash) {
+        let (promoted, mut mined) = self.on_lane_nonce_changes(&lane_changes);
+
+        for exp_slot in included_expiring_slots.drain(..) {
+            if let Some(tx) = self.remove_expiring_slot(exp_slot) {
                 mined.push(tx);
             }
         }
-        self.state_update_nonce_changes = changes;
-        self.state_update_included_expiring_nonce_hashes = included_expiring_nonce_hashes;
+        lane_changes.clear();
+        self.state_update_lane_changes = lane_changes;
+        self.state_update_included_expiring_slots = included_expiring_slots;
 
         let discarded = self.discard();
 
-        // Record metrics for all changes
         if !promoted.is_empty() {
             self.metrics.inc_promoted(promoted.len());
         }
@@ -1668,302 +4851,512 @@ impl AA2dPool {
 
         #[cfg(feature = "fuzz")]
         antithesis_sdk::assert_always!(
-            self.by_hash.len() == self.by_id.len() + self.expiring_nonce_txs.len()
-                && self.expiring_nonce_txs.len() == self.expiring_nonce_eviction_order.len(),
-            "AA 2D pool indexes agree on its transactions after a state update",
+            self.pending_count + self.queued_count == self.by_hash.len(),
+            "AA 2D pool counts match by_hash after a state update",
             &serde_json::json!({
                 "by_hash": self.by_hash.len(),
-                "by_id": self.by_id.len(),
-                "expiring_nonce": self.expiring_nonce_txs.len(),
-                "expiring_nonce_eviction_order": self.expiring_nonce_eviction_order.len(),
-            })
-        );
-        #[cfg(feature = "fuzz")]
-        antithesis_sdk::assert_always!(
-            self.pending_count == self.pending_eviction_order.len() + self.expiring_nonce_txs.len()
-                && self.queued_count == self.queued_eviction_order.len()
-                && self.by_id.len()
-                    == self.pending_eviction_order.len() + self.queued_eviction_order.len(),
-            "AA 2D pool pending and queued counts match its eviction orders after a state update",
-            &serde_json::json!({
                 "pending_count": self.pending_count,
                 "queued_count": self.queued_count,
-                "pending_eviction_order": self.pending_eviction_order.len(),
-                "queued_eviction_order": self.queued_eviction_order.len(),
-                "expiring_nonce": self.expiring_nonce_txs.len(),
-                "by_id": self.by_id.len(),
+                "expiring_nonce": self.expiring_by_hash.len(),
             })
         );
 
         (promoted, mined, discarded)
     }
 
+    #[cfg(test)]
+    fn test_get_regular(&self, id: &AA2dTransactionId) -> Option<&LaneTx> {
+        let lid = self.find_lane_id(&id.seq_id)?;
+        let lane = self.lane_ref(lid);
+        let pos = lane.txs.binary_search_by_key(&id.nonce, |t| t.nonce).ok()?;
+        Some(&lane.txs[pos])
+    }
+
+    #[cfg(test)]
+    fn test_regular_len(&self) -> usize {
+        self.by_hash.len() - self.expiring_by_hash.len()
+    }
+
+    #[cfg(test)]
+    fn test_has_indep(&self, seq_id: &AASequenceId) -> bool {
+        self.find_lane_id(seq_id)
+            .is_some_and(|lid| self.lane_meta[lid as usize].indep_pos != NONE_U32)
+    }
+
+    #[cfg(test)]
+    fn test_get_indep(
+        &self,
+        seq_id: &AASequenceId,
+    ) -> Option<&Arc<ValidPoolTransaction<TempoPooledTransaction>>> {
+        let lid = self.find_lane_id(seq_id)?;
+        let ip = self.lane_meta[lid as usize].indep_pos;
+        if ip == NONE_U32 {
+            return None;
+        }
+        let pos = self.indep_heads[ip as usize].tx_pos as usize;
+        Some(&self.lane_ref(lid).txs[pos].transaction)
+    }
+
+    #[cfg(test)]
+    fn test_indep_len(&self) -> usize {
+        self.indep_heads.len()
+    }
+
+    #[cfg(test)]
+    fn test_lane_len(&self, seq_id: &AASequenceId) -> Option<usize> {
+        self.find_lane_id(seq_id)
+            .map(|lid| self.lane_ref(lid).txs.len())
+    }
+
+    #[cfg(test)]
+    fn test_active_lanes(&self) -> usize {
+        self.active_lane_count
+    }
+
+    #[cfg(test)]
+    fn test_lane_txs(&self, seq_id: &AASequenceId) -> Vec<(AA2dTransactionId, bool)> {
+        self.find_lane_id(seq_id)
+            .map(|lid| {
+                self.lane_ref(lid)
+                    .txs
+                    .iter()
+                    .map(|t| (AA2dTransactionId::new(*seq_id, t.nonce), t.is_pending))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn test_expiring_len(&self) -> usize {
+        self.expiring_by_hash.len()
+    }
+
+    #[cfg(test)]
+    fn test_expiring_eviction_hashes(&mut self) -> Vec<B256> {
+        if self.expiring_heap_dirty || self.expiring_heap.cutoff.is_some() {
+            self.rebuild_expiring_heap(false);
+        }
+        let mut seen: HashSet<u32> = HashSet::default();
+        self.expiring_heap
+            .data
+            .iter()
+            .filter(|e| {
+                let m = self.expiring_meta[e.slot_idx as usize];
+                m.is_alive() && m.submission_id() == !e.inv_sub_id && seen.insert(e.slot_idx)
+            })
+            .map(|e| {
+                self.expiring_tx_ref(e.slot_idx)
+                    .transaction
+                    .precomputed_expiring_nonce_hash()
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn test_regular_eviction_lens(&mut self) -> (usize, usize) {
+        if self.pending_heap_dirty || self.pending_heap.cutoff.is_some() {
+            self.rebuild_pending_heap(false);
+        }
+        if self.queued_heap_dirty || self.queued_heap.cutoff.is_some() {
+            self.rebuild_queued_heap(false);
+        }
+        let valid = |heap: &EvictMinHeap, pending: bool| {
+            heap.data
+                .iter()
+                .filter(|e| {
+                    let m = self.regular_evict[e.slot_idx as usize];
+                    m.is_alive() && m.is_pending() == pending && m.submission_id() == !e.inv_sub_id
+                })
+                .map(|e| e.slot_idx)
+                .collect::<HashSet<u32>>()
+                .len()
+        };
+        (
+            valid(&self.pending_heap, true),
+            valid(&self.queued_heap, false),
+        )
+    }
+
     /// Asserts that all assumptions are valid.
     #[cfg(test)]
     pub(crate) fn assert_invariants(&self) {
-        let mut lane_counts = HashMap::default();
-        for id in self.by_id.keys() {
-            *lane_counts.entry(id.seq_id).or_insert(0usize) += 1;
-        }
-        assert_eq!(self.txs_by_lane, lane_counts);
+        let mut live_lanes = 0usize;
+        let mut regular_total = 0usize;
+        let mut live_regular_slots: HashSet<u32> = HashSet::default();
+        let mut expected_indep = 0usize;
+        let mut expected_auth_counts: AddressMap<usize> = AddressMap::default();
 
-        // `pending_run_end` searches past nonce gaps but stops at a queued transaction, so a
-        // queued transaction never sits between two pending ones in a lane.
-        let mut pending_lane = None;
-        let mut queued_after_pending = None;
-        for (id, tx) in &self.by_id {
-            if tx.is_pending() {
-                assert_ne!(
-                    queued_after_pending,
-                    Some(id.seq_id),
-                    "A queued transaction sits between pending ones before {id:?}"
-                );
-                pending_lane = Some(id.seq_id);
-            } else if pending_lane == Some(id.seq_id) {
-                queued_after_pending = Some(id.seq_id);
-            }
-        }
+        for (lane_id, lm) in self.lane_meta.iter().enumerate() {
+            let lid = lane_id as u32;
+            let page_lane = self
+                .lane_pages
+                .as_ref()
+                .and_then(|pages| pages.get(lane_id >> LANE_PAGE_SHIFT))
+                .and_then(|page| page.lanes[lane_id & LANE_PAGE_MASK].as_ref());
 
-        // Basic size constraints
-        assert!(
-            self.independent_transactions.len() <= self.by_id.len(),
-            "independent_transactions.len() ({}) > by_id.len() ({})",
-            self.independent_transactions.len(),
-            self.by_id.len()
-        );
-        // by_hash contains both regular 2D nonce txs (in by_id) and expiring nonce txs
-        assert_eq!(
-            self.by_id.len() + self.expiring_nonce_txs.len(),
-            self.by_hash.len(),
-            "by_id.len() ({}) + expiring_nonce_txs.len() ({}) != by_hash.len() ({})",
-            self.by_id.len(),
-            self.expiring_nonce_txs.len(),
-            self.by_hash.len()
-        );
-        assert_eq!(
-            self.expiring_nonce_txs.len(),
-            self.expiring_nonce_eviction_order.len(),
-            "expiring_nonce_txs.len() ({}) != expiring_nonce_eviction_order.len() ({})",
-            self.expiring_nonce_txs.len(),
-            self.expiring_nonce_eviction_order.len()
-        );
-        // With the lengths equal, this means the order holds exactly the current keys.
-        for (hash, tx) in &self.expiring_nonce_txs {
-            assert!(
-                self.expiring_nonce_eviction_order
-                    .contains(&tx.eviction_key(self.base_fee)),
-                "Expiring nonce transaction {hash:?} not in its eviction order under its current key"
-            );
-        }
-        assert_eq!(
-            self.by_id.len(),
-            self.pending_eviction_order.len() + self.queued_eviction_order.len(),
-            "by_id.len() ({}) != regular eviction order len ({})",
-            self.by_id.len(),
-            self.pending_eviction_order.len() + self.queued_eviction_order.len()
-        );
-
-        // The cached base fee used to build the independent eviction order must match
-        // the pool base fee, otherwise `order` may hold stale priorities.
-        assert_eq!(
-            self.independent_transactions.base_fee, self.base_fee,
-            "independent_transactions base_fee ({}) != pool base_fee ({})",
-            self.independent_transactions.base_fee, self.base_fee
-        );
-
-        // The independent eviction order must have exactly one entry per independent tx.
-        assert_eq!(
-            self.independent_transactions.order.len(),
-            self.independent_transactions.transactions.len(),
-            "independent order.len() ({}) != transactions.len() ({})",
-            self.independent_transactions.order.len(),
-            self.independent_transactions.transactions.len()
-        );
-
-        // All independent transactions must exist in by_id
-        for (seq_id, independent_tx) in &self.independent_transactions.transactions {
-            let tx_id = independent_tx.transaction.transaction.lane_transaction_id();
-
-            // Each independent tx must be present in the eviction order under its
-            // current eviction key and mapped back to its own id.
-            let expected_key = independent_tx.eviction_key(self.base_fee);
-            let Some(order_id) = self.independent_transactions.order.get(&expected_key) else {
-                panic!("Independent transaction {tx_id:?} not in independent order map");
-            };
-            assert_eq!(
-                order_id, &tx_id,
-                "Independent order entry for {expected_key:?} maps to {order_id:?}, expected {tx_id:?}"
-            );
-            assert!(
-                self.by_id.contains_key(&tx_id),
-                "Independent transaction {tx_id:?} not in by_id"
-            );
-            assert_eq!(
-                seq_id, &tx_id.seq_id,
-                "Independent transactions sequence ID {seq_id:?} does not match transaction sequence ID {tx_id:?}"
-            );
-
-            // Independent transactions must be pending
-            let tx_in_pool = self.by_id.get(&tx_id).unwrap();
-            assert!(
-                tx_in_pool.is_pending(),
-                "Independent transaction {tx_id:?} is not pending"
-            );
-
-            // Independent transaction should match the one in by_id
-            assert_eq!(
-                independent_tx.transaction.hash(),
-                tx_in_pool.inner.transaction.hash(),
-                "Independent transaction hash mismatch for {tx_id:?}"
-            );
-        }
-
-        // Every entry in the independent eviction order must resolve to its tx with a
-        // non-stale eviction key.
-        for (key, id) in &self.independent_transactions.order {
-            let Some(tx) = self.independent_transactions.transactions.get(&id.seq_id) else {
-                panic!("Independent order key {id:?} not in independent transactions");
-            };
-            let tx_id = tx.transaction.transaction.lane_transaction_id();
-            assert_eq!(
-                &tx_id, id,
-                "Independent order entry maps to {id:?} but stored tx has id {tx_id:?}"
-            );
-            assert_eq!(
-                &tx.eviction_key(self.base_fee),
-                key,
-                "Independent order entry for {id:?} has stale eviction key"
-            );
-        }
-
-        // Each sender should have at most one transaction in independent set
-        let mut seen_senders = std::collections::HashSet::new();
-        for id in self.independent_transactions.keys() {
-            assert!(
-                seen_senders.insert(*id),
-                "Duplicate sender {id:?} in independent transactions"
-            );
-        }
-
-        // Verify by_hash integrity
-        for (hash, tx) in &self.by_hash {
-            // Hash should match transaction hash
-            assert_eq!(
-                tx.hash(),
-                hash,
-                "Hash mismatch in by_hash: expected {:?}, got {:?}",
-                hash,
-                tx.hash()
-            );
-
-            // Expiring nonce txs are stored in expiring_nonce_txs, not by_id
-            if tx.transaction.is_expiring_nonce() {
+            if !lm.alive {
                 assert!(
-                    self.expiring_nonce_txs
-                        .contains_key(&tx.transaction.precomputed_expiring_nonce_hash()),
-                    "Expiring nonce transaction with hash {hash:?} in by_hash but not in expiring_nonce_txs"
+                    page_lane.is_none(),
+                    "dead lane_id {lid} still has LaneTxs in lane_pages"
                 );
+                assert_eq!(lm.indep_pos, NONE_U32);
                 continue;
             }
-
-            // Transaction in by_hash should exist in by_id
-            let id = tx.transaction.lane_transaction_id();
+            live_lanes += 1;
+            let lane = page_lane.expect("alive lane_id must exist in lane_pages");
             assert!(
-                self.by_id.contains_key(&id),
-                "Transaction with hash {hash:?} in by_hash but not in by_id"
+                !lane.txs.is_empty(),
+                "alive lane_id {lid} must not be empty"
             );
-
-            // The transaction in by_id should have the same hash
-            let tx_in_by_id = &self.by_id.get(&id).unwrap().inner.transaction;
+            assert_eq!(self.find_lane_id(&lane.seq_id), Some(lid));
+            assert_eq!(lm.is_2d, !lane.seq_id.nonce_key.is_zero());
             assert_eq!(
-                tx.hash(),
-                tx_in_by_id.hash(),
-                "Transaction hash mismatch between by_hash and by_id for id {id:?}"
+                lm.tx_count as usize,
+                lane.txs.len(),
+                "lane {lid} tx_count stale"
             );
-        }
-
-        // Verify by_id integrity
-        for (id, tx) in &self.by_id {
-            // Transaction in by_id should exist in by_hash
-            let hash = tx.inner.transaction.hash();
-            assert!(
-                self.by_hash.contains_key(hash),
-                "Transaction with id {id:?} in by_id but not in by_hash"
-            );
-
-            // The transaction should have the correct AA ID
-            let tx_id = tx.inner.transaction.transaction.lane_transaction_id();
             assert_eq!(
-                &tx_id, id,
-                "Transaction ID mismatch: expected {id:?}, got {tx_id:?}"
+                lm.last_nonce,
+                lane.txs.last().map_or(0, |t| t.nonce),
+                "lane {lid} last_nonce stale"
             );
-
-            // If THIS transaction is the independent transaction for its sequence, it must be pending
-            if let Some(independent_tx) = self.independent_transactions.get(&id.seq_id)
-                && independent_tx.transaction.hash() == tx.inner.transaction.hash()
+            if lm.is_2d
+                && lm.slot_indexed
+                && let Some(slot) = lane.txs[0].transaction.transaction.nonce_key_slot()
             {
-                assert!(
-                    tx.is_pending(),
-                    "Transaction {id:?} is in independent set but not pending"
+                assert_eq!(
+                    self.slot_to_nonce_entry.get(&slot),
+                    Some(&NonceSlotEntry::Lane(lid)),
+                    "2D lane {lid} does not track its nonce slot"
                 );
             }
 
-            let expected_priority = TempoTipOrdering::default()
-                .priority(&tx.inner.transaction.transaction, self.base_fee);
-            let expected_order =
-                EvictionOrderKey::new(expected_priority.clone(), tx.inner.submission_id);
-            let eviction_order = if tx.is_pending() {
-                &self.pending_eviction_order
-            } else {
-                &self.queued_eviction_order
-            };
-            let Some(eviction_key) = eviction_order.get(&expected_order) else {
-                panic!("Transaction with id {id:?} in by_id but not in its eviction order");
-            };
+            let mut seen_pending = false;
+            let mut seen_queued_after_pending = false;
+            let mut first_pending: Option<usize> = None;
+            let mut last_pending: Option<usize> = None;
+
+            for (pos, tx) in lane.txs.iter().enumerate() {
+                regular_total += 1;
+                if pos > 0 {
+                    assert!(
+                        lane.txs[pos - 1].nonce < tx.nonce,
+                        "lane {lid} nonces not strictly increasing"
+                    );
+                }
+                if tx.is_pending {
+                    assert!(
+                        !seen_queued_after_pending,
+                        "queued tx sits between pending txs in lane {lid}"
+                    );
+                    if first_pending.is_none() {
+                        first_pending = Some(pos);
+                    }
+                    last_pending = Some(pos);
+                    seen_pending = true;
+                } else if seen_pending {
+                    seen_queued_after_pending = true;
+                }
+
+                let tx_id = tx.transaction.transaction.lane_transaction_id();
+                assert_eq!(tx_id.seq_id, lane.seq_id);
+                assert_eq!(tx_id.nonce, tx.nonce);
+
+                let evict = self.regular_evict[tx.slot_idx as usize];
+                let loc = self.regular_loc[tx.slot_idx as usize];
+                assert!(evict.is_alive(), "slot {} marked dead", tx.slot_idx);
+                assert_eq!(loc.lane_id, lid);
+                assert_eq!(loc.nonce, tx.nonce);
+                assert_eq!(evict.is_pending(), tx.is_pending);
+                assert_eq!(evict.submission_id(), tx.submission_id);
+                assert_eq!(evict.fee, tx.fee);
+                assert!(live_regular_slots.insert(tx.slot_idx));
+
+                let &tagged = self
+                    .by_hash
+                    .get(tx.transaction.hash())
+                    .expect("lane tx missing from by_hash");
+                assert_eq!(tagged, tx.slot_idx);
+
+                let (distinct, len) = collect_distinct_authorities(&tx.transaction.transaction);
+                for &auth in &distinct[..len] {
+                    *expected_auth_counts.entry(auth).or_default() += 1;
+                }
+            }
+
+            match (first_pending, last_pending) {
+                (Some(s), Some(e)) => {
+                    assert_eq!(lm.pending_start, s as u32);
+                    assert_eq!(lm.pending_end, (e + 1) as u32);
+                }
+                _ => {
+                    assert_eq!(lm.pending_start, 0);
+                    assert_eq!(lm.pending_end, 0);
+                }
+            }
+
+            if lm.indep_pos != NONE_U32 {
+                expected_indep += 1;
+                let head = self.indep_heads[lm.indep_pos as usize];
+                assert_eq!(head.lane_id, lid);
+                let head_tx = &lane.txs[head.tx_pos as usize];
+                assert!(head_tx.is_pending, "independent head must be pending");
+                assert_eq!(head.submission_id, head_tx.submission_id);
+                assert_eq!(head.fee, head_tx.fee);
+            }
+        }
+
+        assert_eq!(live_lanes, self.active_lane_count);
+        assert_eq!(expected_indep, self.indep_heads.len());
+
+        let alive_meta_count = self.regular_evict.iter().filter(|m| m.is_alive()).count();
+        assert_eq!(alive_meta_count, live_regular_slots.len());
+        assert_eq!(alive_meta_count, regular_total);
+
+        let mut alive_exp = 0usize;
+        for (slot_idx, meta) in self.expiring_meta.iter().enumerate() {
+            let slot = slot_idx as u32;
+            let page_tx = self
+                .expiring_pages
+                .as_ref()
+                .and_then(|pages| pages.get(slot_idx >> EXPIRING_PAGE_SHIFT))
+                .and_then(|page| page.txs[slot_idx & EXPIRING_PAGE_MASK].as_ref());
+            if !meta.is_alive() {
+                assert!(page_tx.is_none());
+                continue;
+            }
+            alive_exp += 1;
+            let tx = page_tx.expect("alive exp_slot must have tx in expiring_pages");
+            assert!(tx.transaction.is_expiring_nonce());
+            let exp_hash = tx.transaction.precomputed_expiring_nonce_hash();
+            assert_eq!(self.expiring_by_hash.get(&exp_hash), Some(&slot));
+            let &tagged = self
+                .by_hash
+                .get(tx.hash())
+                .expect("expiring tx missing from by_hash");
+            assert_eq!(tagged, slot | EXPIRING_SLOT_TAG);
+            if meta.slot_indexed()
+                && let Some(nonce_slot) = tx.transaction.expiring_nonce_slot()
+            {
+                assert_eq!(
+                    self.slot_to_nonce_entry.get(&nonce_slot),
+                    Some(&NonceSlotEntry::ExpiringNonce(slot)),
+                    "expiring slot {slot} does not track its nonce slot"
+                );
+            }
+            let (distinct, len) = collect_distinct_authorities(&tx.transaction);
+            for &auth in &distinct[..len] {
+                *expected_auth_counts.entry(auth).or_default() += 1;
+            }
+        }
+        assert_eq!(alive_exp, self.expiring_by_hash.len());
+        assert_eq!(regular_total + alive_exp, self.by_hash.len());
+
+        for (addr, s) in &self.senders {
+            assert!(!s.is_empty(), "empty SenderState retained for {addr}");
             assert_eq!(
-                eviction_key.tx_id, *id,
-                "Eviction key for transaction {id:?} has mismatched transaction id"
+                s.authority_count as usize,
+                expected_auth_counts.get(addr).copied().unwrap_or(0),
+                "authority count mismatch for {addr}"
             );
+        }
+        for (addr, &cnt) in &expected_auth_counts {
             assert_eq!(
-                eviction_key.priority(),
-                &expected_priority,
-                "Eviction key for transaction {id:?} has stale priority"
+                self.authority_count(addr),
+                cnt,
+                "missing authority count for {addr}"
             );
         }
 
-        for (is_pending, eviction_order) in [
-            (true, &self.pending_eviction_order),
-            (false, &self.queued_eviction_order),
-        ] {
-            for key in eviction_order {
-                let Some(tx) = self.by_id.get(&key.tx_id) else {
-                    panic!("Eviction key {:?} not in by_id", key.tx_id);
+        let assert_heap_order = |name: &str, heap: &EvictMinHeap| {
+            for i in 1..heap.data.len() {
+                let parent = (i - 1) >> 2;
+                assert!(
+                    !heap.data[i].is_worse_than(&heap.data[parent]),
+                    "{name} min-heap invariant violated at {i}"
+                );
+            }
+        };
+        let assert_current_priority =
+            |name: &str, entry: &EvictEntry, tx: &TempoPooledTransaction| {
+                let expected = reth_transaction_pool::TransactionOrdering::priority(
+                    &crate::ordering::TempoTipOrdering::default(),
+                    tx,
+                    self.base_fee,
+                );
+                let got = if entry.has_priority {
+                    Priority::Value(entry.priority)
+                } else {
+                    Priority::None
                 };
                 assert_eq!(
-                    tx.is_pending(),
-                    is_pending,
-                    "Transaction {:?} is in the wrong eviction order",
-                    key.tx_id
+                    got, expected,
+                    "stale priority in {name} for slot {}",
+                    entry.slot_idx
                 );
-                assert_eq!(
-                    key.submission_id(),
-                    tx.inner.submission_id,
-                    "Eviction key {:?} has mismatched submission id",
-                    key.tx_id
+            };
+        for (name, heap, dirty, pending, live) in [
+            (
+                "pending_heap",
+                &self.pending_heap,
+                self.pending_heap_dirty,
+                true,
+                self.pending_count - self.expiring_by_hash.len(),
+            ),
+            (
+                "queued_heap",
+                &self.queued_heap,
+                self.queued_heap_dirty,
+                false,
+                self.queued_count,
+            ),
+        ] {
+            if dirty {
+                continue;
+            }
+            assert_heap_order(name, heap);
+            let mut valid: HashSet<u32> = HashSet::default();
+            for e in &heap.data {
+                let m = self.regular_evict[e.slot_idx as usize];
+                if !(m.is_alive()
+                    && m.is_pending() == pending
+                    && m.submission_id() == !e.inv_sub_id)
+                {
+                    continue;
+                }
+                if let Some(cutoff) = heap.cutoff {
+                    assert!(e.is_worse_than(&cutoff), "{name} holds entry >= cutoff");
+                }
+                let loc = self.regular_loc[e.slot_idx as usize];
+                let lane = self.lane_ref(loc.lane_id);
+                let pos = lane
+                    .txs
+                    .binary_search_by_key(&loc.nonce, |t| t.nonce)
+                    .expect("valid heap entry resolves to a lane transaction");
+                assert_current_priority(name, e, &lane.txs[pos].transaction.transaction);
+                valid.insert(e.slot_idx);
+            }
+            let expected_live = if let Some(cutoff) = heap.cutoff {
+                self.regular_evict
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, m)| {
+                        if !(m.is_alive() && m.is_pending() == pending) {
+                            return false;
+                        }
+                        let prio = if !m.fee.is_wide() {
+                            m.fee.priority_u64_fast(self.base_fee)
+                        } else {
+                            let loc = self.regular_loc[*idx];
+                            let lane = self.lane_ref(loc.lane_id);
+                            lane.txs
+                                .binary_search_by_key(&loc.nonce, |t| t.nonce)
+                                .ok()
+                                .and_then(|p| {
+                                    m.fee.priority_u64_exact(
+                                        &lane.txs[p].transaction.transaction,
+                                        self.base_fee,
+                                    )
+                                })
+                        };
+                        EvictEntry::new(prio, m.submission_id(), *idx as u32).is_worse_than(&cutoff)
+                    })
+                    .count()
+            } else {
+                live
+            };
+            assert_eq!(
+                valid.len(),
+                expected_live,
+                "{name} misses live transactions"
+            );
+        }
+        if !self.expiring_heap_dirty {
+            assert_heap_order("expiring_heap", &self.expiring_heap);
+            let mut valid: HashSet<u32> = HashSet::default();
+            for e in &self.expiring_heap.data {
+                let m = self.expiring_meta[e.slot_idx as usize];
+                if !(m.is_alive() && m.submission_id() == !e.inv_sub_id) {
+                    continue;
+                }
+                if let Some(cutoff) = self.expiring_heap.cutoff {
+                    assert!(
+                        e.is_worse_than(&cutoff),
+                        "expiring_heap holds entry >= cutoff"
+                    );
+                }
+                assert_current_priority(
+                    "expiring_heap",
+                    e,
+                    &self.expiring_tx_ref(e.slot_idx).transaction,
                 );
-                let expected_priority = TempoTipOrdering::default()
-                    .priority(&tx.inner.transaction.transaction, self.base_fee);
-                assert_eq!(
-                    key.priority(),
-                    &expected_priority,
-                    "Eviction key {:?} has stale priority",
-                    key.tx_id
-                );
+                valid.insert(e.slot_idx);
+            }
+            let expected_live = if let Some(cutoff) = self.expiring_heap.cutoff {
+                self.expiring_meta
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, m)| {
+                        if !m.is_alive() {
+                            return false;
+                        }
+                        let prio = if !m.fee.is_wide() {
+                            m.fee.priority_u64_fast(self.base_fee)
+                        } else {
+                            m.fee.priority_u64_exact(
+                                &self.expiring_tx_ref(*idx as u32).transaction,
+                                self.base_fee,
+                            )
+                        };
+                        EvictEntry::new(prio, m.submission_id(), *idx as u32).is_worse_than(&cutoff)
+                    })
+                    .count()
+            } else {
+                self.expiring_by_hash.len()
+            };
+            assert_eq!(
+                valid.len(),
+                expected_live,
+                "expiring_heap misses live transactions"
+            );
+        }
+
+        for (slot, entry) in &self.slot_to_nonce_entry {
+            match *entry {
+                NonceSlotEntry::Lane(lane_id) => {
+                    assert!(
+                        self.lane_meta
+                            .get(lane_id as usize)
+                            .is_some_and(|lm| lm.alive && lm.is_2d && lm.slot_indexed),
+                        "nonce slot {slot} tracks lane {lane_id}, which is not a live indexed 2D lane"
+                    );
+                    assert_eq!(
+                        self.lane_ref(lane_id).txs[0]
+                            .transaction
+                            .transaction
+                            .nonce_key_slot(),
+                        Some(*slot),
+                        "nonce slot {slot} tracks lane {lane_id} of another nonce key"
+                    );
+                }
+                NonceSlotEntry::ExpiringNonce(exp_slot) => {
+                    assert!(
+                        self.expiring_meta
+                            .get(exp_slot as usize)
+                            .is_some_and(|m| m.is_alive() && m.slot_indexed()),
+                        "nonce slot {slot} tracks dead or unindexed expiring slot {exp_slot}"
+                    );
+                    assert_eq!(
+                        self.expiring_tx_ref(exp_slot)
+                            .transaction
+                            .expiring_nonce_slot(),
+                        Some(*slot),
+                        "nonce slot {slot} tracks expiring slot {exp_slot} of another transaction"
+                    );
+                }
             }
         }
 
-        // Verify pending/queued consistency
-        // pending_and_queued_txn_count includes expiring nonce txs in pending count
         let (pending_count, queued_count) = self.pending_and_queued_txn_count();
         let (scanned_pending, scanned_queued) = self.scan_pending_and_queued_txn_count();
         assert_eq!(
@@ -1971,15 +5364,7 @@ impl AA2dPool {
             (scanned_pending, scanned_queued),
             "cached counts ({pending_count}, {queued_count}) != scanned counts ({scanned_pending}, {scanned_queued})"
         );
-        assert_eq!(
-            pending_count + queued_count,
-            self.by_id.len() + self.expiring_nonce_txs.len(),
-            "Pending ({}) + queued ({}) != total transactions (by_id: {} + expiring: {})",
-            pending_count,
-            queued_count,
-            self.by_id.len(),
-            self.expiring_nonce_txs.len()
-        );
+        assert_eq!(pending_count + queued_count, self.by_hash.len());
 
         let (pending_size, queued_size) = self.pending_and_queued_txn_size();
         let (scanned_pending_size, scanned_queued_size) = self.scan_pending_and_queued_txn_size();
@@ -1989,161 +5374,27 @@ impl AA2dPool {
             "cached sizes ({pending_size}, {queued_size}) != scanned sizes ({scanned_pending_size}, {scanned_queued_size})"
         );
 
-        // Verify quota compliance - counts and reported sizes don't exceed limits
-        assert!(
-            pending_count <= self.config.pending_limit.max_txs,
-            "pending_count {} exceeds limit {}",
-            pending_count,
-            self.config.pending_limit.max_txs
-        );
-        assert!(
-            queued_count <= self.config.queued_limit.max_txs,
-            "queued_count {} exceeds limit {}",
-            queued_count,
-            self.config.queued_limit.max_txs
-        );
-        assert!(
-            pending_size <= self.config.pending_limit.max_size,
-            "pending_size {} exceeds limit {}",
-            pending_size,
-            self.config.pending_limit.max_size
-        );
-        assert!(
-            queued_size <= self.config.queued_limit.max_size,
-            "queued_size {} exceeds limit {}",
-            queued_size,
-            self.config.queued_limit.max_size
-        );
-
-        // Verify expiring nonce txs integrity
-        for (hash, pending_tx) in &self.expiring_nonce_txs {
-            let tx_hash = *pending_tx.transaction.hash();
-            assert!(
-                self.by_hash.contains_key(&tx_hash),
-                "Expiring nonce tx {tx_hash:?} not in by_hash (expiring hash {hash:?})"
-            );
-            assert!(
-                self.expiring_nonce_eviction_order
-                    .iter()
-                    .any(|key| key.expiring_hash() == *hash
-                        && key.submission_id() == pending_tx.submission_id),
-                "Expiring nonce tx {tx_hash:?} not in expiring_nonce_eviction_order"
-            );
-            assert!(
-                pending_tx.transaction.transaction.is_expiring_nonce(),
-                "Transaction in expiring_nonce_txs is not an expiring nonce tx"
-            );
-        }
-
-        for key in &self.expiring_nonce_eviction_order {
-            let expiring_hash = key.expiring_hash();
-            let Some(pending_tx) = self.expiring_nonce_txs.get(&expiring_hash) else {
-                panic!("Expiring nonce eviction key {expiring_hash:?} not in expiring_nonce_txs");
-            };
-            assert_eq!(
-                key.submission_id(),
-                pending_tx.submission_id,
-                "Expiring nonce eviction key {expiring_hash:?} has mismatched submission id"
-            );
-            assert_eq!(
-                key.transaction.hash(),
-                pending_tx.transaction.hash(),
-                "Expiring nonce eviction key {expiring_hash:?} has mismatched transaction hash"
-            );
-        }
-    }
-}
-
-#[derive(Debug, Default, derive_more::Deref)]
-struct IndependentTransactions {
-    /// Regular 2D nonce independent, pending, executable transactions, one per
-    /// sequence id.
-    ///
-    /// Expiring nonce transactions are not included here because they are keyed
-    /// by expiring nonce hash, not `AASequenceId`.
-    #[deref]
-    transactions: HashMap<AASequenceId, AA2dStoredTransaction>,
-    /// Eviction order of the independent transactions, based on the latest known basefee.
-    order: BTreeMap<EvictionOrderKey, AA2dTransactionId>,
-    /// The latest known basefee.
-    base_fee: u64,
-}
-
-impl IndependentTransactions {
-    fn insert(&mut self, tx: AA2dStoredTransaction) {
-        let id = tx.transaction.transaction.lane_transaction_id();
-
-        let key = tx.eviction_key(self.base_fee);
-        if let Some(old) = self.transactions.insert(id.seq_id, tx) {
-            self.order.remove(&old.eviction_key(self.base_fee));
-        }
-        self.order.insert(key, id);
-    }
-
-    fn remove(
-        &mut self,
-        seq_id: AASequenceId,
-        nonce: Option<u64>,
-    ) -> Option<AA2dStoredTransaction> {
-        // Only remove from independent_transactions if this is the independent transaction
-        match self.transactions.entry(seq_id) {
-            hash_map::Entry::Occupied(entry) => {
-                // If nonce was provided, only remove transaction if it matches
-                if nonce.is_none_or(|nonce| entry.get().transaction.nonce() == nonce) {
-                    let tx = entry.remove();
-                    self.order.remove(&tx.eviction_key(self.base_fee));
-                    return Some(tx);
-                }
-            }
-            hash_map::Entry::Vacant(_) => {}
-        };
-        None
-    }
-
-    fn on_new_base_fee(&mut self, base_fee: u64) {
-        self.order = self.eviction_order_for(base_fee);
-        self.base_fee = base_fee;
-    }
-
-    fn eviction_order_for(&self, base_fee: u64) -> BTreeMap<EvictionOrderKey, AA2dTransactionId> {
-        if base_fee == self.base_fee {
-            return self.order.clone();
-        }
-
-        self.transactions
-            .iter()
-            .map(|(seq_id, tx)| {
-                (
-                    tx.eviction_key(base_fee),
-                    AA2dTransactionId::new(*seq_id, tx.transaction.nonce()),
-                )
-            })
-            .collect()
+        assert!(pending_count <= self.config.pending_limit.max_txs);
+        assert!(queued_count <= self.config.queued_limit.max_txs);
+        assert!(pending_size <= self.config.pending_limit.max_size);
+        assert!(queued_size <= self.config.queued_limit.max_size);
     }
 }
 
 /// What a tracked `NonceManager` storage slot belongs to.
-///
-/// A slot is either the `nonces` entry of a regular 2D nonce lane or the `expiring_nonce_seen`
-/// entry of an expiring nonce transaction. The two mappings live at different storage roots, so a
-/// slot can never be both; insertion asserts this in debug builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NonceSlotEntry {
-    /// `nonces[account][nonce_key]`, identifying the lane the slot tracks.
-    Sequence(AASequenceId),
-    /// `expiring_nonce_seen[hash]`, identifying the expiring nonce transaction it tracks.
-    ExpiringNonce(B256),
+    Lane(u32),
+    ExpiringNonce(u32),
 }
 
 /// Default maximum number of transactions per authority in the AA 2D pool.
-///
-/// This limit prevents a single account from monopolizing pool capacity.
 pub const DEFAULT_MAX_TXS_PER_AUTHORITY: usize = 64;
 
 /// Default maximum number of pending and queued transactions in one regular 2D nonce lane.
 pub const DEFAULT_MAX_TXS_PER_LANE: usize = 1024;
 
-/// Settings for the [`AA2dPoolConfig`]
+/// Settings for the [`AA2dPool`]
 #[derive(Debug, Clone)]
 pub struct AA2dPoolConfig {
     /// Price bump (in %) for the transaction pool underpriced check.
@@ -2152,17 +5403,9 @@ pub struct AA2dPoolConfig {
     pub pending_limit: SubPoolLimit,
     /// Maximum number of queued (non-executable) transactions
     pub queued_limit: SubPoolLimit,
-    /// Maximum number of transactions naming the same authority: as sender, key authorization
-    /// signer, separate fee payer or access key.
-    ///
-    /// Bounds how many pooled transactions one account can invalidate with a single state
-    /// change (DoS protection). At the limit, the on-chain nonce of a lane whose transactions
-    /// wait behind a gap is still added in place of the lane's highest nonce, if that frees a
-    /// slot for each authority at the limit, to allow gap filling.
+    /// Maximum number of transactions naming the same authority.
     pub max_txs_per_authority: usize,
     /// Admission limit for pending plus queued transactions per `(sender, nonce_key)` lane.
-    /// The current on-chain nonce is admitted even at capacity to allow gap filling.
-    /// Expiring nonce transactions are independent and do not use this limit.
     pub max_txs_per_lane: usize,
 }
 
@@ -2178,424 +5421,541 @@ impl Default for AA2dPoolConfig {
     }
 }
 
+/// A pooled transaction with its submission id, as sent to live iterators.
 #[derive(Debug, Clone)]
 struct AA2dStoredTransaction {
+    lane_id: u32,
     submission_id: u64,
     transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
 }
 
-impl AA2dStoredTransaction {
-    fn new(
-        submission_id: u64,
-        transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
-    ) -> Self {
-        Self {
-            submission_id,
-            transaction,
-        }
-    }
-
-    /// Returns the eviction key for this transaction.
-    fn eviction_key(&self, base_fee: u64) -> EvictionOrderKey {
-        EvictionOrderKey::new(
-            TempoTipOrdering::default().priority(&self.transaction.transaction, base_fee),
-            self.submission_id,
-        )
-    }
-
-    /// Returns the transaction's reported in-memory size.
-    fn size(&self) -> usize {
-        self.transaction.transaction.size()
-    }
+/// Live regular transaction stored inside [`LiveOverrides`].
+#[derive(Debug, Clone)]
+struct LiveRegularTx {
+    submission_id: u64,
+    fee: TxFeeInfo,
+    transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
 }
 
+/// Overlay of the transactions an iterator received from the live feed, on top of its snapshot.
 #[derive(Debug)]
-struct AA2dInternalTransaction {
-    /// Keeps track of the transaction without an ordering priority.
-    inner: AA2dStoredTransaction,
-    /// Whether this transaction is pending/executable.
-    ///
-    /// If it's not pending, it is queued.
-    ///
-    /// Uses `AtomicBool` so status can be updated while iterating `by_id`; the
-    /// corresponding eviction key is moved between the pending and queued sets.
-    is_pending: AtomicBool,
-}
-
-impl AA2dInternalTransaction {
-    /// Returns whether this transaction is pending/executable.
-    fn is_pending(&self) -> bool {
-        self.is_pending.load(Ordering::Relaxed)
-    }
-
-    /// Sets the pending status of this transaction, returning the previous value.
-    fn set_pending(&self, pending: bool) -> bool {
-        self.is_pending.swap(pending, Ordering::Relaxed)
-    }
-}
-
-/// Minimal ordering key for eviction set lookups.
-///
-/// [`EvictionKey`] and [`ExpiringNonceEvictionKey`] borrow as this type so BTreeSet
-/// lookup APIs like `remove`, `contains`, and `get` do not need to construct a full
-/// key with a cloned transaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct EvictionOrderKey {
-    priority: Priority<u64>,
-    submission_id: u64,
-}
-
-impl EvictionOrderKey {
-    fn new(priority: Priority<u64>, submission_id: u64) -> Self {
-        Self {
-            priority,
-            submission_id,
-        }
-    }
-}
-
-impl Ord for EvictionOrderKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.priority
-            .cmp(&other.priority)
-            .then_with(|| other.submission_id.cmp(&self.submission_id))
-    }
-}
-
-impl PartialOrd for EvictionOrderKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// Ordering key for `AA2dPool::expiring_nonce_eviction_order`.
-///
-/// Expiring nonce transactions are not stored in `by_id` and therefore cannot
-/// use `AA2dTransactionId`. The key
-/// carries the transaction so `BestAA2dTransactions` can clone only the ordered
-/// index and pop expiring nonce transactions directly from it.
-///
-/// Order:
-/// 1. Priority ascending (lowest priority evicted first)
-/// 2. Submission ID descending (newer transactions evicted first among equal priority)
-///
-/// `submission_id` is unique for live entries.
-#[derive(Debug, Clone)]
-struct ExpiringNonceEvictionKey {
-    order: EvictionOrderKey,
-    transaction: Arc<ValidPoolTransaction<TempoPooledTransaction>>,
-}
-
-impl ExpiringNonceEvictionKey {
-    fn from_pending_with_base_fee(tx: &AA2dStoredTransaction, base_fee: u64) -> Self {
-        Self {
-            order: tx.eviction_key(base_fee),
-            transaction: tx.transaction.clone(),
-        }
-    }
-
-    fn from_pending_owned(tx: PendingTransaction<TxOrdering>) -> Self {
-        Self {
-            order: EvictionOrderKey::new(tx.priority, tx.submission_id),
-            transaction: tx.transaction,
-        }
-    }
-
-    fn into_transaction(self) -> PendingTransaction<TxOrdering> {
-        PendingTransaction {
-            submission_id: self.order.submission_id,
-            priority: self.order.priority,
-            transaction: self.transaction,
-        }
-    }
-
-    fn priority(&self) -> &Priority<u64> {
-        &self.order.priority
-    }
-
-    fn submission_id(&self) -> u64 {
-        self.order.submission_id
-    }
-
-    fn expiring_hash(&self) -> B256 {
-        self.transaction
-            .transaction
-            .precomputed_expiring_nonce_hash()
-    }
-}
-
-impl Borrow<EvictionOrderKey> for ExpiringNonceEvictionKey {
-    fn borrow(&self) -> &EvictionOrderKey {
-        &self.order
-    }
-}
-
-impl PartialEq for ExpiringNonceEvictionKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.order == other.order
-    }
-}
-
-impl Eq for ExpiringNonceEvictionKey {}
-
-impl Ord for ExpiringNonceEvictionKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.order.cmp(&other.order)
-    }
-}
-
-impl PartialOrd for ExpiringNonceEvictionKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// Key for ordering transactions by eviction priority.
-///
-/// Orders by:
-/// 1. Priority ascending (lowest priority evicted first)
-/// 2. Submission ID descending (newer transactions evicted first among same priority)
-///
-/// This is the inverse of the execution order (where highest priority, oldest submission wins).
-/// Newer transactions are evicted first to preserve older transactions that have been waiting longer.
-#[derive(Debug, Clone)]
-struct EvictionKey {
-    /// The transaction's unique identifier (cached for lookup during eviction).
-    tx_id: AA2dTransactionId,
-    /// Priority and submission ID snapshot used for eviction ordering.
-    order: EvictionOrderKey,
-}
-
-impl EvictionKey {
-    fn with_base_fee(tx: &AA2dStoredTransaction, tx_id: AA2dTransactionId, base_fee: u64) -> Self {
-        Self {
-            order: tx.eviction_key(base_fee),
-            tx_id,
-        }
-    }
-
-    /// Returns the transaction's priority.
-    fn priority(&self) -> &Priority<u64> {
-        &self.order.priority
-    }
-
-    /// Returns the submission ID.
-    fn submission_id(&self) -> u64 {
-        self.order.submission_id
-    }
-}
-
-impl Borrow<EvictionOrderKey> for EvictionKey {
-    fn borrow(&self) -> &EvictionOrderKey {
-        &self.order
-    }
-}
-
-impl PartialEq for EvictionKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.submission_id() == other.submission_id()
-    }
-}
-
-impl Eq for EvictionKey {}
-
-impl Ord for EvictionKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Lower priority first (evict lowest priority)
-        self.priority()
-            .cmp(other.priority())
-            // Then newer submission first (evict newer transactions among same priority)
-            // This preserves older transactions that have been waiting longer
-            .then_with(|| other.submission_id().cmp(&self.submission_id()))
-    }
-}
-
-impl PartialOrd for EvictionKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// Maximum number of new transactions to drain from the channel per `next()` call.
-const MAX_NEW_TRANSACTIONS_PER_BATCH: usize = 16;
-
-/// Determines how a newly received transaction should be handled based on its priority
-/// relative to transactions already yielded by the iterator.
-enum IncomingAA2dTransaction {
-    /// Priority ≤ last yielded — safe to add to both `by_id` and `independent`.
-    Process(PendingTransaction<TxOrdering>),
-    /// Priority > last yielded — add only to `by_id` for nonce chain lookups, not `independent`.
-    Stash(PendingTransaction<TxOrdering>),
-}
-
-enum PoppedAA2dTransaction {
-    Regular(AA2dTransactionId, PendingTransaction<TxOrdering>),
-    Expiring(PendingTransaction<TxOrdering>),
+struct LiveOverrides {
+    /// Snapshot lane ids learned incrementally from freed-lane records (or full scan on overflow).
+    seq_to_lane: FastMap<AASequenceId, u32>,
+    full_seq_index_built: bool,
+    /// Snapshot `pack_snap_pos(lane_id, tx_pos)` entries already popped or superseded by live txs.
+    popped_snapshot: FastSet<u64>,
+    /// Live regular transactions, superseding snapshot entries with the same id.
+    by_id: FastMap<AA2dTransactionId, LiveRegularTx>,
+    /// Heap payload table for `BEST_TAG_LIVE_REGULAR`: `(id, submission_id, snap_lane_id)`.
+    live_regular_entries: Vec<(AA2dTransactionId, u64, u32)>,
+    /// Heap payload table for `BEST_TAG_LIVE_EXPIRING`; `None` once yielded.
+    live_expiring_txs: Vec<Option<Arc<ValidPoolTransaction<TempoPooledTransaction>>>>,
+    /// Live regular txs that could not pay `base_fee`, invalidated once the heap runs empty.
+    unpayable_live: Vec<(AA2dTransactionId, u64)>,
+    /// Scratch buffer for draining live batches.
+    batch_buf: Vec<AA2dStoredTransaction>,
 }
 
 /// A snapshot of the sub-pool containing all executable transactions.
 #[derive(Debug)]
 pub(crate) struct BestAA2dTransactions {
-    /// Regular 2D nonce independent pending transactions sorted by their priority.
-    ///
-    /// Expiring nonce transactions are not included here because they are keyed
-    /// by expiring nonce hash, not `AA2dTransactionId`.
-    independent: BTreeMap<EvictionOrderKey, AA2dTransactionId>,
-    /// Regular 2D nonce pending transactions grouped by their unique identifier.
-    ///
-    /// Expiring nonce transactions are not stored in `by_id`; they are tracked
-    /// separately by `expiring_nonce_order`.
-    by_id: BTreeMap<AA2dTransactionId, Arc<AA2dInternalTransaction>>,
-    /// Expiring nonce pending transactions in eviction order. The best
-    /// transaction is at the back of the set, and the key carries the pending
-    /// transaction so this snapshot does not clone the pool's expiring hash map.
-    expiring_nonce_order: BTreeSet<ExpiringNonceEvictionKey>,
-
-    /// There might be the case where a yielded transactions is invalid, this will track it.
-    invalid: HashSet<AASequenceId>,
-    /// Live feed of new pending transactions arriving after this iterator was created.
-    new_transaction_receiver: Option<broadcast::Receiver<AA2dStoredTransaction>>,
-    /// Priority of the most recently yielded transaction, used to maintain ordering invariant.
+    heap: BestMaxHeap,
+    lane_pages: Option<Arc<Vec<Arc<LanePage>>>>,
+    expiring_pages: Option<Arc<Vec<Arc<ExpiringPage>>>>,
+    unpayable_lanes: Vec<(u32, u32, u64)>,
+    unpayable_expiring_count: usize,
+    invalid_lanes: Vec<u64>,
+    live_touched_lanes: Vec<u64>,
+    invalid_seqs: FastSet<AASequenceId>,
+    last_yielded_regular: Option<(usize, u32)>,
+    popped_log: Vec<u64>,
+    live_overrides: Option<Box<LiveOverrides>>,
+    live_receiver: Option<LiveReceiver>,
     last_priority: Option<Priority<u64>>,
-    /// Base fee used to filter and prioritize this block-building snapshot.
+    remaining_hint: usize,
     base_fee: u64,
 }
 
 impl BestAA2dTransactions {
-    /// Removes the best regular transaction from the set.
-    fn pop_best_regular(&mut self) -> Option<(AA2dTransactionId, PendingTransaction<TxOrdering>)> {
-        let (key, id) = self.independent.pop_last()?;
-
-        let tx = PendingTransaction {
-            submission_id: key.submission_id,
-            priority: key.priority,
-            transaction: self.by_id.remove(&id)?.inner.transaction.clone(),
-        };
-
-        Some((id, tx))
+    #[inline(always)]
+    fn get_lane(&self, lane_id: u32) -> &LaneTxs {
+        let idx = lane_id as usize;
+        self.lane_pages.as_ref().expect("lane_pages must exist")[idx >> LANE_PAGE_SHIFT].lanes
+            [idx & LANE_PAGE_MASK]
+            .as_deref()
+            .expect("snapshot lane_id must exist")
     }
 
-    /// Removes the best expiring nonce transaction from the set.
-    fn pop_best_expiring_nonce(&mut self) -> Option<PendingTransaction<TxOrdering>> {
-        let key = self.expiring_nonce_order.pop_last()?;
-        Some(key.into_transaction())
+    #[inline(always)]
+    fn get_lane_opt(&self, lane_id: u32) -> Option<&LaneTxs> {
+        let idx = lane_id as usize;
+        self.lane_pages.as_ref()?.get(idx >> LANE_PAGE_SHIFT)?.lanes[idx & LANE_PAGE_MASK]
+            .as_deref()
     }
 
-    /// Removes the best regular or expiring nonce transaction.
-    fn pop_best(&mut self) -> Option<PoppedAA2dTransaction> {
-        match (
-            self.independent.last_key_value().map(|(key, _)| key),
-            self.expiring_nonce_order.last(),
-        ) {
-            (Some(regular), Some(expiring)) => {
-                if regular
-                    .priority
-                    .cmp(expiring.priority())
-                    .then_with(|| expiring.submission_id().cmp(&regular.submission_id))
-                    .is_ge()
-                {
-                    let (id, tx) = self.pop_best_regular()?;
-                    Some(PoppedAA2dTransaction::Regular(id, tx))
-                } else {
-                    self.pop_best_expiring_nonce()
-                        .map(PoppedAA2dTransaction::Expiring)
-                }
-            }
-            (Some(_), None) => {
-                let (id, tx) = self.pop_best_regular()?;
-                Some(PoppedAA2dTransaction::Regular(id, tx))
-            }
-            (None, Some(_)) => self
-                .pop_best_expiring_nonce()
-                .map(PoppedAA2dTransaction::Expiring),
-            (None, None) => None,
-        }
-    }
-
-    /// Non-blocking read on the new pending transactions subscription channel.
-    fn try_recv(&mut self) -> Option<IncomingAA2dTransaction> {
-        loop {
-            match self.new_transaction_receiver.as_mut()?.try_recv() {
-                Ok(tx) => {
-                    let priority = TempoTipOrdering::default()
-                        .priority(&tx.transaction.transaction, self.base_fee);
-                    let tx = PendingTransaction {
-                        submission_id: tx.submission_id,
-                        transaction: tx.transaction,
-                        priority,
-                    };
-                    if let Some(last_priority) = &self.last_priority
-                        && &tx.priority > last_priority
+    #[inline(always)]
+    fn prefetch_next_top(&self) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(next_top) = self.heap.peek() {
+            match next_top.tag() {
+                BEST_TAG_SNAPSHOT_REGULAR => {
+                    let idx = next_top.lane_id() as usize;
+                    if let Some(pages) = self.lane_pages.as_ref()
+                        && let Some(lane_arc) =
+                            &pages[idx >> LANE_PAGE_SHIFT].lanes[idx & LANE_PAGE_MASK]
                     {
-                        // Higher priority than what we already yielded — stash in `by_id`
-                        // only (not `independent`) to preserve nonce chain lookups.
-                        return Some(IncomingAA2dTransaction::Stash(tx));
-                    }
-                    return Some(IncomingAA2dTransaction::Process(tx));
-                }
-                Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                    // The oldest notifications were dropped and are lost to this iterator, which
-                    // can then still yield a transaction they replaced, as it would for any
-                    // replacement that arrives after the iterator was created.
-                }
-                Err(_) => return None,
-            }
-        }
-    }
-
-    /// Drains new pending transactions from the broadcast channel and inserts them.
-    fn add_new_transactions(&mut self) {
-        for _ in 0..MAX_NEW_TRANSACTIONS_PER_BATCH {
-            if let Some(incoming) = self.try_recv() {
-                let (tx, process) = match incoming {
-                    IncomingAA2dTransaction::Process(tx) => (tx, true),
-                    IncomingAA2dTransaction::Stash(tx) => (tx, false),
-                };
-                if tx.transaction.transaction.is_expiring_nonce() {
-                    if process && can_pay_base_fee(&tx, self.base_fee) {
-                        self.expiring_nonce_order
-                            .insert(ExpiringNonceEvictionKey::from_pending_owned(tx));
-                    }
-                } else {
-                    let id = tx.transaction.transaction.lane_transaction_id();
-                    // A live update may replace a transaction that was already in the
-                    // snapshot. Overwrite `by_id` first and remove the returned transaction's
-                    // ordering key so the same ID can never have two independent entries.
-                    let previous = self.by_id.insert(
-                        id,
-                        Arc::new(AA2dInternalTransaction {
-                            inner: AA2dStoredTransaction {
-                                submission_id: tx.submission_id,
-                                transaction: tx.transaction,
-                            },
-                            is_pending: AtomicBool::new(true),
-                        }),
-                    );
-                    if let Some(previous) = previous {
-                        self.independent
-                            .remove(&previous.inner.eviction_key(self.base_fee));
-                    }
-                    if process {
-                        // Only mark as independent if no ancestor is already tracked
-                        if !self.by_id.contains_key(&AA2dTransactionId::new(
-                            id.seq_id,
-                            id.nonce.saturating_sub(1),
-                        )) || id.nonce == 0
-                        {
-                            let key = EvictionOrderKey::new(tx.priority, tx.submission_id);
-                            self.independent.insert(key, id);
+                        let ptr = Arc::as_ptr(lane_arc) as *const i8;
+                        // SAFETY: `_mm_prefetch` is an architectural non-faulting cache hint on a
+                        // valid live `Arc<LaneTxs>` pointer owned by `self.lane_pages`.
+                        unsafe {
+                            std::arch::x86_64::_mm_prefetch(ptr, std::arch::x86_64::_MM_HINT_T0);
                         }
                     }
                 }
-            } else {
-                break;
+                BEST_TAG_SNAPSHOT_EXPIRING => {
+                    let idx = next_top.slot_idx() as usize;
+                    if let Some(pages) = self.expiring_pages.as_ref()
+                        && let Some(tx_arc) =
+                            &pages[idx >> EXPIRING_PAGE_SHIFT].txs[idx & EXPIRING_PAGE_MASK]
+                    {
+                        let ptr = Arc::as_ptr(tx_arc) as *const i8;
+                        // SAFETY: `_mm_prefetch` is an architectural non-faulting cache hint on a
+                        // valid live `Arc` pointer owned by `self.expiring_pages`.
+                        unsafe {
+                            std::arch::x86_64::_mm_prefetch(ptr, std::arch::x86_64::_MM_HINT_T0);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
-}
 
-fn can_pay_base_fee(tx: &PendingTransaction<TxOrdering>, base_fee: u64) -> bool {
-    tx.transaction.transaction.max_fee_per_gas() >= u128::from(base_fee)
+    #[inline(always)]
+    fn get_expiring_tx(&self, exp_slot: u32) -> &Arc<ValidPoolTransaction<TempoPooledTransaction>> {
+        let idx = exp_slot as usize;
+        self.expiring_pages
+            .as_ref()
+            .expect("expiring_pages must exist")[idx >> EXPIRING_PAGE_SHIFT]
+            .txs[idx & EXPIRING_PAGE_MASK]
+            .as_ref()
+            .expect("snapshot exp_slot must exist")
+    }
+
+    #[inline(always)]
+    fn is_lane_invalid_fast(&self, lane_id: u32) -> bool {
+        if self.invalid_lanes.is_empty() {
+            return false;
+        }
+        let word = (lane_id as usize) >> 6;
+        word < self.invalid_lanes.len() && ((self.invalid_lanes[word] >> (lane_id & 63)) & 1) != 0
+    }
+
+    #[inline]
+    fn set_invalid_lane(&mut self, lane_id: u32) {
+        let word = (lane_id as usize) >> 6;
+        if word >= self.invalid_lanes.len() {
+            self.invalid_lanes.resize(word + 1, 0);
+        }
+        self.invalid_lanes[word] |= 1u64 << (lane_id & 63);
+    }
+
+    #[inline(always)]
+    fn is_lane_live_touched(&self, lane_id: u32) -> bool {
+        if self.live_touched_lanes.is_empty() {
+            return false;
+        }
+        let word = (lane_id as usize) >> 6;
+        word < self.live_touched_lanes.len()
+            && ((self.live_touched_lanes[word] >> (lane_id & 63)) & 1) != 0
+    }
+
+    #[inline]
+    fn set_lane_live_touched(&mut self, lane_id: u32) {
+        let word = (lane_id as usize) >> 6;
+        if word >= self.live_touched_lanes.len() {
+            self.live_touched_lanes.resize(word + 1, 0);
+        }
+        self.live_touched_lanes[word] |= 1u64 << (lane_id & 63);
+    }
+
+    fn ensure_live_overrides(&mut self) -> &mut LiveOverrides {
+        if self.live_overrides.is_none() {
+            self.live_overrides = Some(Box::new(LiveOverrides {
+                seq_to_lane: FastMap::default(),
+                full_seq_index_built: false,
+                popped_snapshot: FastSet::default(),
+                by_id: FastMap::default(),
+                live_regular_entries: Vec::new(),
+                live_expiring_txs: Vec::new(),
+                unpayable_live: Vec::new(),
+                batch_buf: Vec::new(),
+            }));
+        }
+        self.live_overrides.as_deref_mut().unwrap()
+    }
+
+    #[inline]
+    fn flush_popped_log(&mut self) {
+        if !self.popped_log.is_empty()
+            && let Some(live) = self.live_overrides.as_deref_mut()
+        {
+            live.popped_snapshot.extend(self.popped_log.drain(..));
+        }
+    }
+
+    fn build_full_seq_to_lane(&mut self) {
+        let Some(pages) = self.lane_pages.as_ref() else {
+            self.live_overrides
+                .as_deref_mut()
+                .unwrap()
+                .full_seq_index_built = true;
+            return;
+        };
+        let live = self.live_overrides.as_deref_mut().unwrap();
+        if live.full_seq_index_built {
+            return;
+        }
+        live.seq_to_lane.clear();
+        for (p_idx, page) in pages.iter().enumerate() {
+            let base = p_idx << LANE_PAGE_SHIFT;
+            for (slot, lane_opt) in page.lanes.iter().enumerate() {
+                if let Some(lane) = lane_opt {
+                    live.seq_to_lane.insert(lane.seq_id, (base + slot) as u32);
+                }
+            }
+        }
+        live.full_seq_index_built = true;
+    }
+
+    /// Resolves `seq_id` to its snapshot lane id in O(1) using `hint_lane_id` and incremental
+    /// freed-lane tracking from `LiveBroadcast` (avoiding full-table scans on lane frees).
+    fn resolve_snapshot_lane_id(
+        &mut self,
+        seq_id: &AASequenceId,
+        hint_lane_id: u32,
+    ) -> Option<u32> {
+        if hint_lane_id != NONE_U32
+            && self
+                .get_lane_opt(hint_lane_id)
+                .is_some_and(|l| l.seq_id == *seq_id)
+        {
+            return Some(hint_lane_id);
+        }
+
+        let need_full_build = if !self.live_overrides.as_deref().unwrap().full_seq_index_built
+            && let Some(rx) = &mut self.live_receiver
+            && rx.has_unsynced_frees()
+        {
+            let pages = self.lane_pages.as_ref();
+            let live = self.live_overrides.as_deref_mut().unwrap();
+            rx.sync_freed_lanes(|freed_seq, freed_lid| {
+                let idx = freed_lid as usize;
+                let matches_snapshot = pages
+                    .and_then(|ps| ps.get(idx >> LANE_PAGE_SHIFT))
+                    .and_then(|p| p.lanes[idx & LANE_PAGE_MASK].as_deref())
+                    .is_some_and(|l| l.seq_id == freed_seq);
+                if matches_snapshot {
+                    live.seq_to_lane.entry(freed_seq).or_insert(freed_lid);
+                }
+            })
+        } else {
+            false
+        };
+
+        if need_full_build {
+            self.build_full_seq_to_lane();
+        }
+
+        self.live_overrides
+            .as_deref()
+            .unwrap()
+            .seq_to_lane
+            .get(seq_id)
+            .copied()
+    }
+
+    fn add_new_transactions(&mut self) {
+        let Some(rx) = &mut self.live_receiver else {
+            return;
+        };
+        if !rx.has_pending() {
+            return;
+        }
+        let mut batch = {
+            let live = self.ensure_live_overrides();
+            std::mem::take(&mut live.batch_buf)
+        };
+        batch.clear();
+        self.live_receiver
+            .as_mut()
+            .unwrap()
+            .drain_batch(&mut batch, MAX_NEW_TRANSACTIONS_PER_BATCH);
+
+        let mut flushed_log = false;
+        for stored in batch.drain(..) {
+            let fee = TxFeeInfo::from_tx(&stored.transaction.transaction);
+            let priority = fee.priority_exact(&stored.transaction.transaction, self.base_fee);
+            let process = !matches!(&self.last_priority, Some(last) if &priority > last);
+
+            if stored.transaction.transaction.is_expiring_nonce() {
+                if process && let Priority::Value(p) = priority {
+                    let live = self.live_overrides.as_deref_mut().unwrap();
+                    let idx = live.live_expiring_txs.len() as u32;
+                    live.live_expiring_txs.push(Some(stored.transaction));
+                    self.heap
+                        .push(BestHeapEntry::live_expiring(p, stored.submission_id, idx));
+                    self.remaining_hint += 1;
+                }
+                continue;
+            }
+
+            if !flushed_log {
+                self.flush_popped_log();
+                flushed_log = true;
+            }
+
+            let id = stored.transaction.transaction.lane_transaction_id();
+            let snap_lane_id = self.resolve_snapshot_lane_id(&id.seq_id, stored.lane_id);
+            if let Some(lid) = snap_lane_id {
+                self.set_lane_live_touched(lid);
+            }
+
+            let (was_present_unpopped, has_ancestor) = {
+                let live = self.live_overrides.as_deref_mut().unwrap();
+                let in_live = live.by_id.contains_key(&id);
+                let snap_pos = snap_lane_id.and_then(|lane_id| {
+                    let idx = lane_id as usize;
+                    let lane = self.lane_pages.as_ref().unwrap()[idx >> LANE_PAGE_SHIFT].lanes
+                        [idx & LANE_PAGE_MASK]
+                        .as_deref()
+                        .unwrap();
+                    lane.txs
+                        .binary_search_by_key(&id.nonce, |t| t.nonce)
+                        .ok()
+                        .map(|p| pack_snap_pos(lane_id, p as u32))
+                });
+                let in_snap_unpopped = if let Some(sp) = snap_pos {
+                    live.popped_snapshot.insert(sp)
+                } else {
+                    false
+                };
+                live.by_id.insert(
+                    id,
+                    LiveRegularTx {
+                        submission_id: stored.submission_id,
+                        fee,
+                        transaction: stored.transaction,
+                    },
+                );
+                let has_ancestor = if id.nonce == 0 {
+                    false
+                } else {
+                    let prev_id = AA2dTransactionId::new(id.seq_id, id.nonce - 1);
+                    if live.by_id.contains_key(&prev_id) {
+                        true
+                    } else if let Some(lane_id) = snap_lane_id {
+                        let idx = lane_id as usize;
+                        let lane = self.lane_pages.as_ref().unwrap()[idx >> LANE_PAGE_SHIFT].lanes
+                            [idx & LANE_PAGE_MASK]
+                            .as_deref()
+                            .unwrap();
+                        lane.txs
+                            .binary_search_by_key(&prev_id.nonce, |t| t.nonce)
+                            .ok()
+                            .is_some_and(|p| {
+                                !live
+                                    .popped_snapshot
+                                    .contains(&pack_snap_pos(lane_id, p as u32))
+                            })
+                    } else {
+                        false
+                    }
+                };
+                (in_live || in_snap_unpopped, has_ancestor)
+            };
+
+            if !was_present_unpopped {
+                self.remaining_hint += 1;
+            }
+
+            if process && !has_ancestor {
+                let live = self.live_overrides.as_deref_mut().unwrap();
+                match priority {
+                    Priority::Value(p) => {
+                        let idx = live.live_regular_entries.len() as u32;
+                        live.live_regular_entries.push((
+                            id,
+                            stored.submission_id,
+                            snap_lane_id.unwrap_or(NONE_U32),
+                        ));
+                        self.heap
+                            .push(BestHeapEntry::live_regular(p, stored.submission_id, idx));
+                    }
+                    Priority::None => {
+                        live.unpayable_live.push((id, stored.submission_id));
+                    }
+                }
+            }
+        }
+
+        if let Some(live) = self.live_overrides.as_deref_mut() {
+            live.batch_buf = batch;
+        }
+    }
+
+    fn drain_unpayable_on_empty(&mut self) {
+        if self.unpayable_expiring_count > 0 {
+            self.remaining_hint = self
+                .remaining_hint
+                .saturating_sub(self.unpayable_expiring_count);
+            self.unpayable_expiring_count = 0;
+        }
+        let unpayable_lanes = std::mem::take(&mut self.unpayable_lanes);
+        for (lane_id, tx_pos, _sub_id) in unpayable_lanes {
+            let already_superseded = self
+                .live_overrides
+                .as_deref_mut()
+                .is_some_and(|live| !live.popped_snapshot.insert(pack_snap_pos(lane_id, tx_pos)));
+            if already_superseded {
+                continue;
+            }
+            self.remaining_hint = self.remaining_hint.saturating_sub(1);
+            if !self.is_lane_invalid_fast(lane_id) {
+                self.set_invalid_lane(lane_id);
+            }
+        }
+        if let Some(live) = self.live_overrides.as_deref_mut() {
+            let unpayable_live = std::mem::take(&mut live.unpayable_live);
+            for (id, sub_id) in unpayable_live {
+                let matches = live
+                    .by_id
+                    .get(&id)
+                    .is_some_and(|tx| tx.submission_id == sub_id);
+                if matches {
+                    live.by_id.remove(&id);
+                    self.remaining_hint = self.remaining_hint.saturating_sub(1);
+                    self.invalid_seqs.insert(id.seq_id);
+                }
+            }
+        }
+    }
+
+    fn unlock_next_with_live(
+        &mut self,
+        next_id: AA2dTransactionId,
+        snap_lane_id: Option<u32>,
+        next_pos_hint: Option<u32>,
+    ) {
+        if let Some((fee, sub_id, tx_arc)) = self
+            .live_overrides
+            .as_deref()
+            .unwrap()
+            .by_id
+            .get(&next_id)
+            .map(|t| (t.fee, t.submission_id, Arc::clone(&t.transaction)))
+        {
+            let prio = fee.priority_u64_exact(&tx_arc.transaction, self.base_fee);
+            let live = self.live_overrides.as_deref_mut().unwrap();
+            match prio {
+                Some(p) => {
+                    let idx = live.live_regular_entries.len() as u32;
+                    live.live_regular_entries.push((
+                        next_id,
+                        sub_id,
+                        snap_lane_id.unwrap_or(NONE_U32),
+                    ));
+                    self.heap.push(BestHeapEntry::live_regular(p, sub_id, idx));
+                }
+                None => {
+                    live.unpayable_live.push((next_id, sub_id));
+                }
+            }
+            return;
+        }
+
+        let snap = snap_lane_id.and_then(|lane_id| {
+            let lane = self.get_lane(lane_id);
+            if let Some(next_pos) = next_pos_hint {
+                lane.txs
+                    .get(next_pos as usize)
+                    .filter(|t| t.nonce == next_id.nonce)
+                    .map(|_| (lane_id, next_pos))
+            } else {
+                lane.txs
+                    .binary_search_by_key(&next_id.nonce, |t| t.nonce)
+                    .ok()
+                    .map(|p| (lane_id, p as u32))
+            }
+        });
+
+        if let Some((lane_id, next_pos)) = snap {
+            if self
+                .live_overrides
+                .as_deref()
+                .unwrap()
+                .popped_snapshot
+                .contains(&pack_snap_pos(lane_id, next_pos))
+            {
+                return;
+            }
+            let next_tx = &self.get_lane(lane_id).txs[next_pos as usize];
+            match next_tx
+                .fee
+                .priority_u64_exact(&next_tx.transaction.transaction, self.base_fee)
+            {
+                Some(p) => {
+                    self.heap.push(BestHeapEntry::snapshot_regular(
+                        p,
+                        next_tx.submission_id,
+                        lane_id,
+                        next_pos,
+                    ));
+                }
+                None => {
+                    self.unpayable_lanes
+                        .push((lane_id, next_pos, next_tx.submission_id));
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn test_live_independent_ids(&self) -> Vec<AA2dTransactionId> {
+        let mut out = Vec::new();
+        for &e in &self.heap.data {
+            match e.tag() {
+                BEST_TAG_SNAPSHOT_REGULAR => {
+                    let lane_id = e.lane_id();
+                    let tx_pos = e.tx_pos();
+                    if self.live_overrides.as_deref().is_some_and(|l| {
+                        l.popped_snapshot.contains(&pack_snap_pos(lane_id, tx_pos))
+                    }) {
+                        continue;
+                    }
+                    let lane = self.get_lane(lane_id);
+                    out.push(AA2dTransactionId::new(
+                        lane.seq_id,
+                        lane.txs[tx_pos as usize].nonce,
+                    ));
+                }
+                BEST_TAG_LIVE_REGULAR => {
+                    let live = self.live_overrides.as_deref().unwrap();
+                    let (id, sub_id, _) = live.live_regular_entries[e.slot_idx() as usize];
+                    if live
+                        .by_id
+                        .get(&id)
+                        .is_some_and(|t| t.submission_id == sub_id)
+                    {
+                        out.push(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
 }
 
 impl Iterator for BestAA2dTransactions {
@@ -2603,70 +5963,245 @@ impl Iterator for BestAA2dTransactions {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            self.add_new_transactions();
-            let best = match self.pop_best()? {
-                PoppedAA2dTransaction::Regular(id, best) => {
-                    if self.invalid.contains(&id.seq_id) {
-                        continue;
-                    }
-                    if !can_pay_base_fee(&best, self.base_fee) {
-                        self.invalid.insert(id.seq_id);
-                        continue;
-                    }
-                    // Advance transaction that just got unlocked, if any.
-                    if let Some(unlocked) = self.by_id.get(&id.unlocks()) {
-                        let key = unlocked.inner.eviction_key(self.base_fee);
-                        self.independent.insert(key, id.unlocks());
-                    }
-                    best
-                }
-                PoppedAA2dTransaction::Expiring(best) => {
-                    if !can_pay_base_fee(&best, self.base_fee) {
-                        continue;
-                    }
-                    best
-                }
-            };
-            if self.new_transaction_receiver.is_some() {
-                self.last_priority = Some(best.priority);
+            if let Some(rx) = &self.live_receiver
+                && rx.has_pending()
+            {
+                self.add_new_transactions();
             }
-            return Some(best.transaction);
+
+            let Some(top) = self.heap.peek() else {
+                self.drain_unpayable_on_empty();
+                return None;
+            };
+
+            match top.tag() {
+                BEST_TAG_SNAPSHOT_REGULAR => {
+                    let lane_id = top.lane_id();
+                    let tx_pos = top.tx_pos();
+
+                    // Untouched snapshot lanes stay on the fast replace_top path even after live
+                    // updates have arrived for other lanes.
+                    if !self.is_lane_live_touched(lane_id) {
+                        if self.is_lane_invalid_fast(lane_id) {
+                            self.heap.pop();
+                            self.remaining_hint = self.remaining_hint.saturating_sub(1);
+                            if self.live_receiver.is_some() {
+                                self.popped_log.push(pack_snap_pos(lane_id, tx_pos));
+                            }
+                            continue;
+                        }
+
+                        let lane = self.get_lane(lane_id);
+                        if !self.invalid_seqs.is_empty() && self.invalid_seqs.contains(&lane.seq_id)
+                        {
+                            self.set_invalid_lane(lane_id);
+                            self.heap.pop();
+                            self.remaining_hint = self.remaining_hint.saturating_sub(1);
+                            if self.live_receiver.is_some() {
+                                self.popped_log.push(pack_snap_pos(lane_id, tx_pos));
+                            }
+                            continue;
+                        }
+
+                        let cur_tx = &lane.txs[tx_pos as usize];
+                        let tx_arc = Arc::clone(&cur_tx.transaction);
+                        let cur_nonce = cur_tx.nonce;
+
+                        let next_pos = tx_pos + 1;
+                        let unlock = cur_nonce.checked_add(1).and_then(|next_nonce| {
+                            let next_tx = lane.txs.get(next_pos as usize)?;
+                            if next_tx.nonce != next_nonce {
+                                return None;
+                            }
+                            let prio = if !next_tx.fee.is_wide() {
+                                next_tx.fee.priority_u64_fast(self.base_fee)
+                            } else {
+                                next_tx.fee.priority_u64_exact(
+                                    &next_tx.transaction.transaction,
+                                    self.base_fee,
+                                )
+                            };
+                            Some((prio, next_tx.submission_id))
+                        });
+
+                        match unlock {
+                            Some((Some(prio), next_sub_id)) => {
+                                self.heap.replace_top(BestHeapEntry::snapshot_regular(
+                                    prio,
+                                    next_sub_id,
+                                    lane_id,
+                                    next_pos,
+                                ));
+                            }
+                            Some((None, next_sub_id)) => {
+                                self.heap.pop();
+                                self.unpayable_lanes.push((lane_id, next_pos, next_sub_id));
+                            }
+                            None => {
+                                self.heap.pop();
+                            }
+                        }
+
+                        self.prefetch_next_top();
+                        self.remaining_hint = self.remaining_hint.saturating_sub(1);
+                        if self.live_receiver.is_some() {
+                            self.popped_log.push(pack_snap_pos(lane_id, tx_pos));
+                            self.last_priority = Some(Priority::Value(top.priority));
+                        }
+                        self.last_yielded_regular = Some((Arc::as_ptr(&tx_arc) as usize, lane_id));
+                        return Some(tx_arc);
+                    }
+
+                    // Live-touched snapshot lane: coordinate with popped_snapshot and live.by_id.
+                    self.heap.pop();
+                    let newly_popped = self
+                        .live_overrides
+                        .as_deref_mut()
+                        .unwrap()
+                        .popped_snapshot
+                        .insert(pack_snap_pos(lane_id, tx_pos));
+                    if !newly_popped {
+                        continue;
+                    }
+                    self.remaining_hint = self.remaining_hint.saturating_sub(1);
+                    let seq_id = self.get_lane(lane_id).seq_id;
+                    if self.is_lane_invalid_fast(lane_id)
+                        || (!self.invalid_seqs.is_empty() && self.invalid_seqs.contains(&seq_id))
+                    {
+                        continue;
+                    }
+                    let (tx_arc, cur_nonce) = {
+                        let cur = &self.get_lane(lane_id).txs[tx_pos as usize];
+                        (Arc::clone(&cur.transaction), cur.nonce)
+                    };
+                    if let Some(next_nonce) = cur_nonce.checked_add(1) {
+                        self.unlock_next_with_live(
+                            AA2dTransactionId::new(seq_id, next_nonce),
+                            Some(lane_id),
+                            Some(tx_pos + 1),
+                        );
+                    }
+                    if self.live_receiver.is_some() {
+                        self.last_priority = Some(Priority::Value(top.priority));
+                    }
+                    self.last_yielded_regular = Some((Arc::as_ptr(&tx_arc) as usize, lane_id));
+                    return Some(tx_arc);
+                }
+                BEST_TAG_SNAPSHOT_EXPIRING => {
+                    self.heap.pop();
+                    let tx_arc = Arc::clone(self.get_expiring_tx(top.slot_idx()));
+                    self.prefetch_next_top();
+                    self.remaining_hint = self.remaining_hint.saturating_sub(1);
+                    if self.live_receiver.is_some() {
+                        self.last_priority = Some(Priority::Value(top.priority));
+                    }
+                    self.last_yielded_regular = None;
+                    return Some(tx_arc);
+                }
+                BEST_TAG_LIVE_EXPIRING => {
+                    self.heap.pop();
+                    let Some(tx) = self
+                        .live_overrides
+                        .as_deref_mut()
+                        .unwrap()
+                        .live_expiring_txs[top.slot_idx() as usize]
+                        .take()
+                    else {
+                        continue;
+                    };
+                    self.remaining_hint = self.remaining_hint.saturating_sub(1);
+                    if self.live_receiver.is_some() {
+                        self.last_priority = Some(Priority::Value(top.priority));
+                    }
+                    self.last_yielded_regular = None;
+                    return Some(tx);
+                }
+                BEST_TAG_LIVE_REGULAR => {
+                    self.heap.pop();
+                    let live_idx = top.slot_idx() as usize;
+                    let (id, entry_sub_id, snap_lid_raw) =
+                        self.live_overrides.as_deref().unwrap().live_regular_entries[live_idx];
+                    let Some(live_tx) = ({
+                        let live = self.live_overrides.as_deref_mut().unwrap();
+                        if live
+                            .by_id
+                            .get(&id)
+                            .is_some_and(|t| t.submission_id == entry_sub_id)
+                        {
+                            live.by_id.remove(&id)
+                        } else {
+                            None
+                        }
+                    }) else {
+                        continue;
+                    };
+                    self.remaining_hint = self.remaining_hint.saturating_sub(1);
+                    let snap_lane_id = (snap_lid_raw != NONE_U32).then_some(snap_lid_raw);
+                    let is_invalid = (!self.invalid_seqs.is_empty()
+                        && self.invalid_seqs.contains(&id.seq_id))
+                        || snap_lane_id.is_some_and(|lid| self.is_lane_invalid_fast(lid));
+                    if is_invalid {
+                        continue;
+                    }
+                    if let Some(next_nonce) = id.nonce.checked_add(1) {
+                        self.unlock_next_with_live(
+                            AA2dTransactionId::new(id.seq_id, next_nonce),
+                            snap_lane_id,
+                            None,
+                        );
+                    }
+                    if self.live_receiver.is_some() {
+                        self.last_priority = Some(Priority::Value(top.priority));
+                    }
+                    self.last_yielded_regular =
+                        snap_lane_id.map(|lid| (Arc::as_ptr(&live_tx.transaction) as usize, lid));
+                    return Some(live_tx.transaction);
+                }
+                _ => unreachable!(),
+            }
         }
     }
 
+    #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (
-            0,
-            self.by_id
-                .len()
-                .checked_add(self.expiring_nonce_order.len()),
-        )
+        (0, Some(self.remaining_hint))
     }
 }
 
 impl BestTransactions for BestAA2dTransactions {
     fn mark_invalid(&mut self, transaction: &Self::Item, _kind: InvalidPoolTransactionError) {
-        // Skip invalidation for expiring nonce transactions - they are independent
-        // and should not block other expiring nonce txs from the same sender
         if transaction.transaction.is_expiring_nonce() {
             return;
         }
-
-        self.invalid
-            .insert(transaction.transaction.lane_transaction_id().seq_id);
+        if let Some((last_ptr, lane_id)) = self.last_yielded_regular
+            && last_ptr == Arc::as_ptr(transaction) as usize
+        {
+            self.set_invalid_lane(lane_id);
+            if self.live_overrides.is_some() {
+                self.invalid_seqs
+                    .insert(transaction.transaction.lane_transaction_id().seq_id);
+            }
+            return;
+        }
+        let seq_id = transaction.transaction.lane_transaction_id().seq_id;
+        self.invalid_seqs.insert(seq_id);
+        if let Some(live) = self.live_overrides.as_deref()
+            && let Some(&lid) = live.seq_to_lane.get(&seq_id)
+        {
+            self.set_invalid_lane(lid);
+        }
     }
 
     fn no_updates(&mut self) {
-        self.new_transaction_receiver.take();
+        self.live_receiver.take();
         self.last_priority.take();
+        self.popped_log.clear();
     }
 
     fn set_skip_blobs(&mut self, _skip_blobs: bool) {}
 }
 
 /// Key for identifying a unique sender sequence in 2D nonce system.
-///
-/// This combines the sender address with its nonce key, which
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub struct AASequenceId {
     /// The sender address.
@@ -2680,20 +6215,9 @@ impl AASequenceId {
     pub const fn new(address: Address, nonce_key: U256) -> Self {
         Self { address, nonce_key }
     }
-
-    const fn start_bound(self) -> std::ops::Bound<AA2dTransactionId> {
-        std::ops::Bound::Included(AA2dTransactionId::new(self, 0))
-    }
-
-    /// Returns a range of transactions for this sequence.
-    const fn range(self) -> std::ops::RangeInclusive<AA2dTransactionId> {
-        AA2dTransactionId::new(self, 0)..=AA2dTransactionId::new(self, u64::MAX)
-    }
 }
 
 /// Unique identifier for an AA transaction.
-///
-/// Identified by its sender, nonce key and nonce for that nonce key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub struct AA2dTransactionId {
     /// Uniquely identifies the accounts nonce key sequence
@@ -2709,6 +6233,7 @@ impl AA2dTransactionId {
     }
 
     /// Returns the next transaction in the sequence.
+    #[cfg(test)]
     pub(crate) fn unlocks(&self) -> Self {
         Self::new(self.seq_id, self.nonce.saturating_add(1))
     }
@@ -2724,7 +6249,7 @@ mod tests {
     use super::*;
     use crate::test_utils::{TxBuilder, sponsor, wrap_valid_tx};
     use alloy_eips::eip2930::AccessList;
-    use alloy_primitives::{Address, Bytes, Signature, U256};
+    use alloy_primitives::{Address, B256, Bytes, Signature, U256};
     use alloy_signer_local::PrivateKeySigner;
     use evm2::evm::AccountInfo;
     use reth_primitives_traits::Recovered;
@@ -2809,7 +6334,7 @@ mod tests {
         let seq_id = AASequenceId::new(sender, nonce_key);
         let tx1_id = AA2dTransactionId::new(seq_id, 1);
         assert!(
-            !pool.independent_transactions.contains_key(&tx1_id.seq_id),
+            !pool.test_has_indep(&tx1_id.seq_id),
             "Transaction 1 should not be in independent set yet"
         );
 
@@ -2855,24 +6380,24 @@ mod tests {
         // Verify both transactions are now pending
         let tx0_id = AA2dTransactionId::new(seq_id, 0);
         assert!(
-            pool.by_id.get(&tx0_id).unwrap().is_pending(),
+            pool.test_get_regular(&tx0_id).unwrap().is_pending,
             "Transaction 0 should be pending"
         );
         assert!(
-            pool.by_id.get(&tx1_id).unwrap().is_pending(),
+            pool.test_get_regular(&tx1_id).unwrap().is_pending,
             "Transaction 1 should be pending after promotion"
         );
 
         // Verify tx0 (at on-chain nonce) is in independent set
         assert!(
-            pool.independent_transactions.contains_key(&tx0_id.seq_id),
+            pool.test_has_indep(&tx0_id.seq_id),
             "Transaction 0 should be in independent set (at on-chain nonce)"
         );
 
         // Verify the independent transaction for this sequence is tx0, not tx1
-        let independent_tx = pool.independent_transactions.get(&seq_id).unwrap();
+        let independent_tx = pool.test_get_indep(&seq_id).unwrap();
         assert_eq!(
-            independent_tx.transaction.hash(),
+            independent_tx.hash(),
             &tx0_hash,
             "Independent transaction should be tx0, not tx1"
         );
@@ -2919,14 +6444,14 @@ mod tests {
         let seq_id = AASequenceId::new(sender, nonce_key);
         let tx_id = AA2dTransactionId::new(seq_id, 0);
         assert!(
-            pool.independent_transactions.contains_key(&tx_id.seq_id),
+            pool.test_has_indep(&tx_id.seq_id),
             "Initial transaction should be in independent set"
         );
 
         // Verify the transaction in independent set is tx_low
-        let independent_tx = pool.independent_transactions.get(&tx_id.seq_id).unwrap();
+        let independent_tx = pool.test_get_indep(&tx_id.seq_id).unwrap();
         assert_eq!(
-            independent_tx.transaction.hash(),
+            independent_tx.hash(),
             &tx_low_hash,
             "Independent set should contain tx_low"
         );
@@ -2995,25 +6520,25 @@ mod tests {
 
         // Verify independent set is updated with new transaction
         assert!(
-            pool.independent_transactions.contains_key(&tx_id.seq_id),
+            pool.test_has_indep(&tx_id.seq_id),
             "Transaction ID should still be in independent set"
         );
 
-        let independent_tx_after = pool.independent_transactions.get(&tx_id.seq_id).unwrap();
+        let independent_tx_after = pool.test_get_indep(&tx_id.seq_id).unwrap();
         assert_eq!(
-            independent_tx_after.transaction.hash(),
+            independent_tx_after.hash(),
             &tx_high_hash,
             "Independent set should now contain tx_high (not tx_low)"
         );
 
         // Verify the transaction in by_id is the new one
-        let tx_in_pool = pool.by_id.get(&tx_id).unwrap();
+        let tx_in_pool = pool.test_get_regular(&tx_id).unwrap();
         assert_eq!(
-            tx_in_pool.inner.transaction.hash(),
+            tx_in_pool.transaction.hash(),
             &tx_high_hash,
             "Transaction in by_id should be tx_high"
         );
-        assert!(tx_in_pool.is_pending(), "Transaction should be pending");
+        assert!(tx_in_pool.is_pending, "Transaction should be pending");
 
         pool.assert_invariants();
     }
@@ -3075,7 +6600,7 @@ mod tests {
         let seq_id = AASequenceId::new(sender, nonce_key);
         let tx0_id = AA2dTransactionId::new(seq_id, 0);
         assert!(
-            pool.independent_transactions.contains_key(&tx0_id.seq_id),
+            pool.test_has_indep(&tx0_id.seq_id),
             "Transaction 0 should be in independent set"
         );
 
@@ -3133,21 +6658,21 @@ mod tests {
         let tx6_id = AA2dTransactionId::new(seq_id, 6);
 
         assert!(
-            !pool.by_id.get(&tx3_id).unwrap().is_pending(),
+            !pool.test_get_regular(&tx3_id).unwrap().is_pending,
             "Transaction 3 should be queued (gap at nonce 2)"
         );
         assert!(
-            !pool.by_id.get(&tx4_id).unwrap().is_pending(),
+            !pool.test_get_regular(&tx4_id).unwrap().is_pending,
             "Transaction 4 should be queued"
         );
         assert!(
-            !pool.by_id.get(&tx6_id).unwrap().is_pending(),
+            !pool.test_get_regular(&tx6_id).unwrap().is_pending,
             "Transaction 6 should be queued"
         );
 
         // Verify independent set is empty (no transaction at on-chain nonce)
         assert!(
-            pool.independent_transactions.is_empty(),
+            (pool.test_indep_len() == 0),
             "Independent set should be empty (gap at on-chain nonce 2)"
         );
 
@@ -3189,30 +6714,30 @@ mod tests {
 
         // Verify transactions 3 and 4 are now pending
         assert!(
-            pool.by_id.get(&tx3_id).unwrap().is_pending(),
+            pool.test_get_regular(&tx3_id).unwrap().is_pending,
             "Transaction 3 should be pending"
         );
         assert!(
-            pool.by_id.get(&tx4_id).unwrap().is_pending(),
+            pool.test_get_regular(&tx4_id).unwrap().is_pending,
             "Transaction 4 should be pending"
         );
 
         // Verify transaction 6 is still queued
         assert!(
-            !pool.by_id.get(&tx6_id).unwrap().is_pending(),
+            !pool.test_get_regular(&tx6_id).unwrap().is_pending,
             "Transaction 6 should still be queued (gap at nonce 5)"
         );
 
         // Verify transaction 3 is the independent transaction (at on-chain nonce)
         assert!(
-            pool.independent_transactions.contains_key(&tx3_id.seq_id),
+            pool.test_has_indep(&tx3_id.seq_id),
             "Transaction 3 should be in independent set (at on-chain nonce 3)"
         );
 
         // Verify the independent transaction is tx3 specifically, not tx4 or tx6
-        let independent_tx = pool.independent_transactions.get(&seq_id).unwrap();
+        let independent_tx = pool.test_get_indep(&seq_id).unwrap();
         assert_eq!(
-            independent_tx.transaction.hash(),
+            independent_tx.hash(),
             &tx3_hash,
             "Independent transaction should be tx3 (nonce 3), not tx4 or tx6"
         );
@@ -3369,7 +6894,7 @@ mod tests {
         let seq_id = AASequenceId::new(sender, nonce_key);
         let tx0_id = AA2dTransactionId::new(seq_id, 0);
         assert!(
-            pool.independent_transactions.contains_key(&tx0_id.seq_id),
+            pool.test_has_indep(&tx0_id.seq_id),
             "tx0 should be in independent set"
         );
 
@@ -3412,7 +6937,7 @@ mod tests {
 
         // Verify tx2 is pending before removal
         assert!(
-            pool.by_id.get(&tx2_id).unwrap().is_pending(),
+            pool.test_get_regular(&tx2_id).unwrap().is_pending,
             "tx2 should be pending before removal"
         );
 
@@ -3421,15 +6946,22 @@ mod tests {
         assert_eq!(removed.len(), 1, "Should remove tx1");
 
         // Verify tx1 is removed from pool
-        assert!(!pool.by_id.contains_key(&tx1_id), "tx1 should be removed");
+        assert!(
+            !pool.test_get_regular(&tx1_id).is_some(),
+            "tx1 should be removed"
+        );
         assert!(!pool.contains(&tx1_hash), "tx1 should be removed");
 
         // Verify tx0 and tx2 remain
-        assert_eq!(pool.by_id.len(), 2, "Should have 2 transactions left");
+        assert_eq!(
+            pool.test_regular_len(),
+            2,
+            "Should have 2 transactions left"
+        );
 
         // Verify tx2 is now demoted to queued since tx1 removal creates a gap
         assert!(
-            !pool.by_id.get(&tx2_id).unwrap().is_pending(),
+            !pool.test_get_regular(&tx2_id).unwrap().is_pending,
             "tx2 should be demoted to queued after tx1 removal creates a gap"
         );
 
@@ -3489,16 +7021,16 @@ mod tests {
         let tx_b0_id = AA2dTransactionId::new(sender_b_id, 0);
 
         assert_eq!(
-            pool.independent_transactions.len(),
+            pool.test_indep_len(),
             2,
             "Should have 2 independent transactions"
         );
         assert!(
-            pool.independent_transactions.contains_key(&tx_a0_id.seq_id),
+            pool.test_has_indep(&tx_a0_id.seq_id),
             "Sender A's tx0 should be independent"
         );
         assert!(
-            pool.independent_transactions.contains_key(&tx_b0_id.seq_id),
+            pool.test_has_indep(&tx_b0_id.seq_id),
             "Sender B's tx0 should be independent"
         );
 
@@ -3527,16 +7059,16 @@ mod tests {
         // Verify independent set now has A's tx1 and B's tx0
         let tx_a1_id = AA2dTransactionId::new(sender_a_id, 1);
         assert_eq!(
-            pool.independent_transactions.len(),
+            pool.test_indep_len(),
             2,
             "Should still have 2 independent transactions"
         );
         assert!(
-            pool.independent_transactions.contains_key(&tx_a1_id.seq_id),
+            pool.test_has_indep(&tx_a1_id.seq_id),
             "Sender A's tx1 should now be independent"
         );
         assert!(
-            pool.independent_transactions.contains_key(&tx_b0_id.seq_id),
+            pool.test_has_indep(&tx_b0_id.seq_id),
             "Sender B's tx0 should still be independent"
         );
 
@@ -3623,7 +7155,7 @@ mod tests {
 
         // Verify independent set has the final replacement
         let tx0_id = AA2dTransactionId::new(seq_id, 0);
-        assert!(pool.independent_transactions.contains_key(&tx0_id.seq_id));
+        assert!(pool.test_has_indep(&tx0_id.seq_id));
 
         pool.assert_invariants();
     }
@@ -3674,29 +7206,26 @@ mod tests {
 
         // Only tx0 should be pending, rest should be queued
         let tx0_id = AA2dTransactionId::new(seq_id, 0);
-        assert!(pool.by_id.get(&tx0_id).unwrap().is_pending());
+        assert!(pool.test_get_regular(&tx0_id).unwrap().is_pending);
         assert!(
             !pool
-                .by_id
-                .get(&AA2dTransactionId::new(seq_id, 5))
+                .test_get_regular(&AA2dTransactionId::new(seq_id, 5))
                 .unwrap()
-                .is_pending()
+                .is_pending
         );
         assert!(
             !pool
-                .by_id
-                .get(&AA2dTransactionId::new(seq_id, 10))
+                .test_get_regular(&AA2dTransactionId::new(seq_id, 10))
                 .unwrap()
-                .is_pending()
+                .is_pending
         );
         assert!(
             !pool
-                .by_id
-                .get(&AA2dTransactionId::new(seq_id, 15))
+                .test_get_regular(&AA2dTransactionId::new(seq_id, 15))
                 .unwrap()
-                .is_pending()
+                .is_pending
         );
-        assert_eq!(pool.independent_transactions.len(), 1);
+        assert_eq!(pool.test_indep_len(), 1);
 
         // Fill gap [1,2,3,4]
         for nonce in 1..=4 {
@@ -3719,24 +7248,22 @@ mod tests {
         for nonce in 0..=5 {
             let id = AA2dTransactionId::new(seq_id, nonce);
             assert!(
-                pool.by_id.get(&id).unwrap().is_pending(),
+                pool.test_get_regular(&id).unwrap().is_pending,
                 "Nonce {nonce} should be pending"
             );
         }
         // [10, 15] should still be queued
         assert!(
             !pool
-                .by_id
-                .get(&AA2dTransactionId::new(seq_id, 10))
+                .test_get_regular(&AA2dTransactionId::new(seq_id, 10))
                 .unwrap()
-                .is_pending()
+                .is_pending
         );
         assert!(
             !pool
-                .by_id
-                .get(&AA2dTransactionId::new(seq_id, 15))
+                .test_get_regular(&AA2dTransactionId::new(seq_id, 15))
                 .unwrap()
-                .is_pending()
+                .is_pending
         );
 
         // Fill gap [6,7,8,9]
@@ -3760,17 +7287,16 @@ mod tests {
         for nonce in 0..=10 {
             let id = AA2dTransactionId::new(seq_id, nonce);
             assert!(
-                pool.by_id.get(&id).unwrap().is_pending(),
+                pool.test_get_regular(&id).unwrap().is_pending,
                 "Nonce {nonce} should be pending"
             );
         }
         // Only [15] should be queued
         assert!(
             !pool
-                .by_id
-                .get(&AA2dTransactionId::new(seq_id, 15))
+                .test_get_regular(&AA2dTransactionId::new(seq_id, 15))
                 .unwrap()
-                .is_pending()
+                .is_pending
         );
 
         // Fill final gap [11,12,13,14]
@@ -3794,7 +7320,7 @@ mod tests {
         for nonce in 0..=15 {
             let id = AA2dTransactionId::new(seq_id, nonce);
             assert!(
-                pool.by_id.get(&id).unwrap().is_pending(),
+                pool.test_get_regular(&id).unwrap().is_pending,
                 "Nonce {nonce} should be pending"
             );
         }
@@ -3832,16 +7358,15 @@ mod tests {
         // All should be pending
         for nonce in 0..=4 {
             assert!(
-                pool.by_id
-                    .get(&AA2dTransactionId::new(seq_id, nonce))
+                pool.test_get_regular(&AA2dTransactionId::new(seq_id, nonce))
                     .unwrap()
-                    .is_pending()
+                    .is_pending
             );
         }
 
         // Remove nonce 2 from the middle
         let tx2_id = AA2dTransactionId::new(seq_id, 2);
-        let tx2_hash = *pool.by_id.get(&tx2_id).unwrap().inner.transaction.hash();
+        let tx2_hash = *pool.test_get_regular(&tx2_id).unwrap().transaction.hash();
         let removed = pool.remove_transactions([&tx2_hash].into_iter());
         assert_eq!(removed.len(), 1, "Should remove transaction");
 
@@ -3849,7 +7374,7 @@ mod tests {
         assert_eq!(pending_count + queued_count, 4);
 
         // Transaction 2 should be gone
-        assert!(!pool.by_id.contains_key(&tx2_id));
+        assert!(!pool.test_get_regular(&tx2_id).is_some());
 
         // Note: Current implementation doesn't automatically re-scan after removal
         // So we verify that the removal succeeded but don't expect automatic gap detection
@@ -3893,8 +7418,8 @@ mod tests {
         .unwrap();
 
         // Only tx0 should be in independent set
-        assert_eq!(pool.independent_transactions.len(), 1);
-        assert!(pool.independent_transactions.contains_key(&seq_id));
+        assert_eq!(pool.test_indep_len(), 1);
+        assert!(pool.test_has_indep(&seq_id));
 
         // Verify initial state: tx0 pending, tx2 and tx4 queued
         let (pending_count, queued_count) = pool.pending_and_queued_txn_count();
@@ -3916,8 +7441,8 @@ mod tests {
         assert_eq!(queued_count, 1);
 
         // Still only tx0 in independent set
-        assert_eq!(pool.independent_transactions.len(), 1);
-        assert!(pool.independent_transactions.contains_key(&seq_id));
+        assert_eq!(pool.test_indep_len(), 1);
+        assert!(pool.test_has_indep(&seq_id));
 
         // Fill second gap: insert [3]
         let tx3 = TxBuilder::aa(sender).nonce_key(nonce_key).nonce(3).build();
@@ -3943,8 +7468,8 @@ mod tests {
         assert_eq!(promoted.len(), 0);
 
         // Now tx2 should be in independent set
-        assert_eq!(pool.independent_transactions.len(), 1);
-        assert!(pool.independent_transactions.contains_key(&seq_id));
+        assert_eq!(pool.test_indep_len(), 1);
+        assert!(pool.test_has_indep(&seq_id));
 
         // Verify [2,3,4] remain in pool
         let (pending_count, queued_count) = pool.pending_and_queued_txn_count();
@@ -3996,12 +7521,12 @@ mod tests {
             };
             for nonce in 0..TXS_PER_SENDER {
                 let id = AA2dTransactionId::new(seq_id, nonce);
-                assert!(pool.by_id.get(&id).unwrap().is_pending());
+                assert!(pool.test_get_regular(&id).unwrap().is_pending);
             }
         }
 
         // Independent set should have exactly NUM_SENDERS transactions (one per sender at nonce 0)
-        assert_eq!(pool.independent_transactions.len(), NUM_SENDERS);
+        assert_eq!(pool.test_indep_len(), NUM_SENDERS);
         for (sender, nonce_key) in &senders {
             let seq_id = AASequenceId {
                 address: *sender,
@@ -4009,7 +7534,7 @@ mod tests {
             };
             let tx0_id = AA2dTransactionId::new(seq_id, 0);
             assert!(
-                pool.independent_transactions.contains_key(&tx0_id.seq_id),
+                pool.test_has_indep(&tx0_id.seq_id),
                 "Sender {sender:?} should have tx0 in independent set"
             );
         }
@@ -4039,7 +7564,7 @@ mod tests {
         );
 
         // Independent set should still have NUM_SENDERS transactions (now at nonce 1)
-        assert_eq!(pool.independent_transactions.len(), NUM_SENDERS);
+        assert_eq!(pool.test_indep_len(), NUM_SENDERS);
         for (sender, nonce_key) in &senders {
             let seq_id = AASequenceId {
                 address: *sender,
@@ -4047,7 +7572,7 @@ mod tests {
             };
             let tx1_id = AA2dTransactionId::new(seq_id, 1);
             assert!(
-                pool.independent_transactions.contains_key(&tx1_id.seq_id),
+                pool.test_has_indep(&tx1_id.seq_id),
                 "Sender {sender:?} should have tx1 in independent set"
             );
         }
@@ -4091,8 +7616,8 @@ mod tests {
         .unwrap();
 
         // Only tx0 should be in independent set
-        assert_eq!(pool.independent_transactions.len(), 1);
-        assert!(pool.independent_transactions.contains_key(&seq_id));
+        assert_eq!(pool.test_indep_len(), 1);
+        assert!(pool.test_has_indep(&seq_id));
 
         // Verify initial state: tx0 pending, tx3 and tx5 queued
         let (pending_count, queued_count) = pool.pending_and_queued_txn_count();
@@ -4122,8 +7647,8 @@ mod tests {
         assert_eq!(queued_count, 1, "tx5 should still be queued");
 
         // Still only tx0 in independent set (at on-chain nonce 0)
-        assert_eq!(pool.independent_transactions.len(), 1);
-        assert!(pool.independent_transactions.contains_key(&seq_id));
+        assert_eq!(pool.test_indep_len(), 1);
+        assert!(pool.test_has_indep(&seq_id));
 
         let mut on_chain_ids = HashMap::default();
         on_chain_ids.insert(seq_id, 3u64);
@@ -4135,13 +7660,13 @@ mod tests {
         // tx3 was already pending, so no promotions expected
         // After mining, tx3 should be in independent set
         assert_eq!(
-            pool.independent_transactions.len(),
+            pool.test_indep_len(),
             1,
             "Should have one independent transaction"
         );
         let key = AA2dTransactionId::new(seq_id, 3);
         assert!(
-            pool.independent_transactions.contains_key(&key.seq_id),
+            pool.test_has_indep(&key.seq_id),
             "tx3 should be in independent set"
         );
 
@@ -5692,12 +9217,13 @@ mod tests {
             }
             pool.assert_invariants();
 
-            for (id, tx) in pool.by_id.range(seq_id.range()) {
-                let walked = tx
-                    .is_pending()
+            let lane_txs = pool.test_lane_txs(&seq_id);
+            for (idx, (id, is_pending)) in lane_txs.iter().enumerate() {
+                let walked = is_pending
                     .then(|| {
-                        pool.descendant_txs(id)
-                            .take_while(|(_, tx)| tx.is_pending())
+                        lane_txs[idx..]
+                            .iter()
+                            .take_while(|(_, p)| *p)
                             .last()
                             .map(|(id, _)| *id)
                     })
@@ -5709,6 +9235,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A pending transaction added with an `on_chain_nonce` ahead of the pool's last state update, as
+    /// when validation races a block, can leave a queued transaction inside its lane's pending
+    /// range: lane [5 pending, 7 queued, 10 queued] at state nonce 5, then nonce 8 added with state
+    /// nonce 8. Pending eviction removes the end of the pending run that starts at the cheapest
+    /// transaction, which stops at the next queued one, so the queued transaction stays and only
+    /// that run shrinks. The lane is consistent again after the next nonce change.
+    #[test_case::test_case(5 => 5)]
+    #[test_case::test_case(8 => 8)]
+    fn test_stale_on_chain_nonce_pending_eviction(cheapest: u64) -> u64 {
+        let mut pool = AA2dPool::new(AA2dPoolConfig {
+            pending_limit: SubPoolLimit {
+                max_txs: 1,
+                max_size: usize::MAX,
+            },
+            queued_limit: SubPoolLimit {
+                max_txs: 10,
+                max_size: usize::MAX,
+            },
+            ..Default::default()
+        });
+        let sender = Address::random();
+        let seq_id = AASequenceId::new(sender, U256::ONE);
+        let mut add = |nonce: u64, on_chain_nonce: u64| {
+            let tx = TxBuilder::aa(sender)
+                .nonce_key(U256::ONE)
+                .nonce(nonce)
+                .max_fee(30_000_000_000)
+                .max_priority_fee(if nonce == cheapest { 1 } else { 5_000_000_000 })
+                .build();
+            pool.add_transaction(
+                Arc::new(wrap_valid_tx(tx, TransactionOrigin::Local)),
+                on_chain_nonce,
+                TempoHardfork::T1,
+            )
+            .unwrap()
+        };
+        for nonce in [5, 7, 10] {
+            add(nonce, 5);
+        }
+        let AddedTransaction::Pending(added) = add(8, 8) else {
+            panic!("nonce 8 at state nonce 8 is pending");
+        };
+        assert_eq!(added.discarded.len(), 1);
+        let evicted = added.discarded[0].nonce();
+
+        let id = |nonce| AA2dTransactionId::new(seq_id, nonce);
+        let expected_lane = match evicted {
+            5 => vec![(id(7), false), (id(8), true), (id(10), false)],
+            8 => vec![(id(5), true), (id(7), false), (id(10), false)],
+            other => panic!("evicted unexpected nonce {other}"),
+        };
+        assert_eq!(pool.test_lane_txs(&seq_id), expected_lane);
+        assert_eq!(pool.pending_and_queued_txn_count(), (1, 2));
+
+        let (_, mined) = pool.on_nonce_changes(HashMap::from_iter([(seq_id, 8)]));
+        assert_eq!(mined.len(), if evicted == 5 { 1 } else { 2 });
+        pool.assert_invariants();
+        evicted
     }
 
     /// Evicting a lane whose head is the cheapest pending transaction removes the lane's last
@@ -6180,7 +9766,7 @@ mod tests {
         assert_eq!(pending.promoted.len(), 3);
         assert!(pending.discarded.is_empty());
         assert!(hashes.iter().all(|hash| pool.contains(hash)));
-        assert_eq!(pool.txs_by_lane[&seq_id], 4);
+        assert_eq!(pool.test_lane_len(&seq_id).unwrap(), 4);
         pool.assert_invariants();
 
         // The on-chain nonce remains replaceable, subject to the usual price bump.
@@ -6191,7 +9777,7 @@ mod tests {
         let replacement = pool
             .add_transaction(make_tx(0, 2_000_000_000), 0, TempoHardfork::T1)
             .unwrap();
-        assert_eq!(pool.txs_by_lane[&seq_id], 4);
+        assert_eq!(pool.test_lane_len(&seq_id).unwrap(), 4);
         pool.remove_transactions(std::iter::once(&hashes[2]));
         assert!(
             pool.add_transaction(make_tx(4, 1_000_000_000), 0, TempoHardfork::T1)
@@ -6203,7 +9789,7 @@ mod tests {
         pool.assert_invariants();
 
         pool.on_nonce_changes(HashMap::from_iter([(seq_id, 5)]));
-        assert!(!pool.txs_by_lane.contains_key(&seq_id));
+        assert!(!pool.test_lane_len(&seq_id).is_some());
         pool.assert_invariants();
     }
 
@@ -6223,7 +9809,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(pool.txs_by_lane.len(), 3);
+        assert_eq!(pool.test_active_lanes(), 3);
         pool.assert_invariants();
     }
 
@@ -6246,7 +9832,7 @@ mod tests {
             );
             assert_eq!(result.is_ok(), key == U256::MAX);
         }
-        assert!(pool.txs_by_lane.is_empty());
+        assert!((pool.test_active_lanes() == 0));
         pool.assert_invariants();
     }
 
@@ -6383,7 +9969,7 @@ mod tests {
         assert_eq!(hashes_of(&added.discarded), hashes[2..]);
         assert_eq!(pool.pending_and_queued_txn_count(), (4, 0));
         for authority in [sender, access_key.address(), fee_payer.address()] {
-            assert_eq!(pool.txs_by_authority.get(&authority), 3);
+            assert_eq!(pool.authority_count(&authority), 3);
         }
 
         // Once nonce 0 is mined the lane is executable from nonce 1, so a replay of nonce 0 that
@@ -6444,7 +10030,7 @@ mod tests {
 
         assert_eq!(pool.remove_transactions([&first_hash].into_iter()).len(), 1);
         add_expiring(&mut pool, sponsored()).unwrap();
-        assert_eq!(pool.txs_by_authority.get(&fee_payer.address()), 2);
+        assert_eq!(pool.authority_count(&fee_payer.address()), 2);
         pool.assert_invariants();
     }
 
@@ -6501,11 +10087,11 @@ mod tests {
             "unexpected error: {:?}",
             err.kind
         );
-        assert_eq!(pool.txs_by_authority.get(&sender), 1);
-        assert_eq!(pool.txs_by_authority.get(&fee_payer.address()), 2);
+        assert_eq!(pool.authority_count(&sender), 1);
+        assert_eq!(pool.authority_count(&fee_payer.address()), 2);
 
         add_expiring(&mut pool, build(2_000_000_000).build()).unwrap();
-        assert_eq!(pool.txs_by_authority.get(&sender), 1);
+        assert_eq!(pool.authority_count(&sender), 1);
         pool.assert_invariants();
     }
 
@@ -6944,10 +10530,8 @@ mod tests {
     #[test]
     fn on_state_updates_clears_scratch_buffers_without_nonce_state() {
         let mut pool = AA2dPool::default();
-        pool.state_update_nonce_changes
-            .insert(AASequenceId::new(Address::random(), U256::ONE), 1);
-        pool.state_update_included_expiring_nonce_hashes
-            .push(B256::random());
+        pool.state_update_lane_changes.push((0, 1));
+        pool.state_update_included_expiring_slots.push(0);
 
         let state = AddressMap::default();
         let (promoted, mined, discarded) = pool.on_state_updates(&state);
@@ -6955,8 +10539,8 @@ mod tests {
         assert!(promoted.is_empty());
         assert!(mined.is_empty());
         assert!(discarded.is_empty());
-        assert!(pool.state_update_nonce_changes.is_empty());
-        assert!(pool.state_update_included_expiring_nonce_hashes.is_empty());
+        assert!(pool.state_update_lane_changes.is_empty());
+        assert!(pool.state_update_included_expiring_slots.is_empty());
     }
 
     #[test]
@@ -7017,8 +10601,8 @@ mod tests {
         assert_eq!(queued, 0);
 
         pool.assert_invariants();
-        assert!(pool.state_update_nonce_changes.is_empty());
-        assert!(pool.state_update_included_expiring_nonce_hashes.is_empty());
+        assert!(pool.state_update_lane_changes.is_empty());
+        assert!(pool.state_update_included_expiring_slots.is_empty());
     }
 
     #[test]
@@ -7343,7 +10927,7 @@ mod tests {
         assert_eq!(queued, 0);
 
         assert_eq!(
-            pool.independent_transactions.len(),
+            pool.test_indep_len(),
             2,
             "Two nonce keys = two independent txs"
         );
@@ -7379,7 +10963,7 @@ mod tests {
         assert_eq!(pending, 2);
         assert_eq!(queued, 0);
 
-        assert_eq!(pool.independent_transactions.len(), 2);
+        assert_eq!(pool.test_indep_len(), 2);
 
         pool.assert_invariants();
     }
@@ -7424,13 +11008,9 @@ mod tests {
         let (pending, queued) = pool.pending_and_queued_txn_count();
         assert_eq!(pending, 3, "All transactions should be pending");
         assert_eq!(queued, 0);
-        assert_eq!(pool.independent_transactions.len(), 1);
+        assert_eq!(pool.test_indep_len(), 1);
         assert_eq!(
-            pool.independent_transactions
-                .get(&seq_id)
-                .unwrap()
-                .transaction
-                .nonce(),
+            pool.test_get_indep(&seq_id).unwrap().nonce(),
             3,
             "tx3 should be independent initially"
         );
@@ -7448,13 +11028,9 @@ mod tests {
         let (pending, queued) = pool.pending_and_queued_txn_count();
         assert_eq!(pending, 1, "Only tx5 should remain pending");
         assert_eq!(queued, 0);
-        assert_eq!(pool.independent_transactions.len(), 1);
+        assert_eq!(pool.test_indep_len(), 1);
         assert_eq!(
-            pool.independent_transactions
-                .get(&seq_id)
-                .unwrap()
-                .transaction
-                .hash(),
+            pool.test_get_indep(&seq_id).unwrap().hash(),
             &tx5_hash,
             "tx5 should be independent after mining"
         );
@@ -7477,7 +11053,7 @@ mod tests {
 
         // No tx at on_chain_nonce=3, so independent_transactions should be cleared
         assert!(
-            !pool.independent_transactions.contains_key(&seq_id),
+            !pool.test_has_indep(&seq_id),
             "independent_transactions should not contain stale entry after reorg"
         );
 
@@ -7565,14 +11141,7 @@ mod tests {
         assert_eq!(queued, 0);
 
         // tx3 should be independent (at on_chain_nonce)
-        assert_eq!(
-            pool.independent_transactions
-                .get(&seq_id)
-                .unwrap()
-                .transaction
-                .nonce(),
-            3,
-        );
+        assert_eq!(pool.test_get_indep(&seq_id).unwrap().nonce(), 3,);
 
         // All txs should be in the pool
         assert!(pool.contains(&tx3_hash));
@@ -7629,7 +11198,7 @@ mod tests {
         let (pending, queued) = pool.pending_and_queued_txn_count();
         assert_eq!(pending, 4, "All transactions should be pending initially");
         assert_eq!(queued, 0);
-        assert_eq!(pool.independent_transactions.len(), 1);
+        assert_eq!(pool.test_indep_len(), 1);
         pool.assert_invariants();
 
         // Step 2: Remove tx6 to create a gap at nonce 6
@@ -7761,8 +11330,8 @@ mod tests {
         assert_eq!(pending, 1, "Expected 1 pending transaction");
         assert_eq!(queued, 0, "Expected 0 queued transactions");
         assert!(pool.by_hash.contains_key(&tx1_hash));
-        assert_eq!(pool.expiring_nonce_txs.len(), 1);
-        assert_expiring_eviction_index_len(&pool, 1);
+        assert_eq!(pool.test_expiring_len(), 1);
+        assert_expiring_eviction_index_len(&mut pool, 1);
         pool.assert_invariants();
     }
 
@@ -7804,8 +11373,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(pool.expiring_nonce_txs.len(), 1);
-        assert_expiring_eviction_index_len(&pool, 1);
+        assert_eq!(pool.test_expiring_len(), 1);
+        assert_expiring_eviction_index_len(&mut pool, 1);
         assert!(pool.by_hash.contains_key(&tx_hash));
         pool.assert_invariants();
 
@@ -7816,12 +11385,12 @@ mod tests {
 
         // Both maps must be empty
         assert!(
-            pool.expiring_nonce_txs.is_empty(),
+            (pool.test_expiring_len() == 0),
             "expiring_nonce_txs not cleaned up"
         );
         assert!(
-            pool.expiring_nonce_eviction_order.is_empty(),
-            "expiring_nonce_eviction_order not cleaned up"
+            pool.test_expiring_eviction_hashes().is_empty(),
+            "expiring eviction heap not cleaned up"
         );
         assert!(
             !pool.by_hash.contains_key(&tx_hash),
@@ -7859,8 +11428,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_expiring_eviction_index_len(&pool, 1);
-        assert_expiring_eviction_index_contains(&pool, expiring_hash);
+        assert_expiring_eviction_index_len(&mut pool, 1);
+        assert_expiring_eviction_index_contains(&mut pool, expiring_hash);
 
         let mut storage = HashMap::default();
         storage.insert(
@@ -7880,12 +11449,12 @@ mod tests {
         assert!(discarded.is_empty());
         assert_eq!(mined[0].hash(), &tx_hash);
         assert!(!pool.contains(&tx_hash));
-        assert!(pool.expiring_nonce_txs.is_empty());
+        assert!((pool.test_expiring_len() == 0));
         assert!(pool.slot_to_nonce_entry.is_empty());
-        assert_expiring_eviction_index_len(&pool, 0);
+        assert_expiring_eviction_index_len(&mut pool, 0);
         pool.assert_invariants();
-        assert!(pool.state_update_nonce_changes.is_empty());
-        assert!(pool.state_update_included_expiring_nonce_hashes.is_empty());
+        assert!(pool.state_update_lane_changes.is_empty());
+        assert!(pool.state_update_included_expiring_slots.is_empty());
     }
 
     /// Pool with pending limit of 2 for eviction tests.
@@ -7903,27 +11472,26 @@ mod tests {
         })
     }
 
-    fn assert_expiring_eviction_index_len(pool: &AA2dPool, len: usize) {
-        assert_eq!(pool.expiring_nonce_txs.len(), len);
-        assert_eq!(pool.expiring_nonce_eviction_order.len(), len);
+    fn assert_expiring_eviction_index_len(pool: &mut AA2dPool, len: usize) {
+        assert_eq!(pool.test_expiring_len(), len);
+        assert_eq!(pool.test_expiring_eviction_hashes().len(), len);
         pool.assert_invariants();
     }
 
-    fn assert_expiring_eviction_index_contains(pool: &AA2dPool, expiring_hash: B256) {
+    fn assert_expiring_eviction_index_contains(pool: &mut AA2dPool, expiring_hash: B256) {
         assert!(
-            pool.expiring_nonce_eviction_order
-                .iter()
-                .any(|key| key.expiring_hash() == expiring_hash),
-            "expiring_nonce_eviction_order should contain {expiring_hash:?}"
+            pool.test_expiring_eviction_hashes()
+                .contains(&expiring_hash),
+            "expiring eviction heap should contain {expiring_hash:?}"
         );
     }
 
-    fn assert_expiring_eviction_index_missing(pool: &AA2dPool, expiring_hash: B256) {
+    fn assert_expiring_eviction_index_missing(pool: &mut AA2dPool, expiring_hash: B256) {
         assert!(
-            pool.expiring_nonce_eviction_order
-                .iter()
-                .all(|key| key.expiring_hash() != expiring_hash),
-            "expiring_nonce_eviction_order should not contain {expiring_hash:?}"
+            !pool
+                .test_expiring_eviction_hashes()
+                .contains(&expiring_hash),
+            "expiring eviction heap should not contain {expiring_hash:?}"
         );
     }
 
@@ -8163,10 +11731,10 @@ mod tests {
         assert!(!pool.contains(tx_low.hash()));
         assert!(pool.contains(tx_mid.hash()));
         assert!(pool.contains(tx_high.hash()));
-        assert_expiring_eviction_index_len(&pool, 2);
-        assert_expiring_eviction_index_missing(&pool, low_expiring_hash);
-        assert_expiring_eviction_index_contains(&pool, mid_expiring_hash);
-        assert_expiring_eviction_index_contains(&pool, high_expiring_hash);
+        assert_expiring_eviction_index_len(&mut pool, 2);
+        assert_expiring_eviction_index_missing(&mut pool, low_expiring_hash);
+        assert_expiring_eviction_index_contains(&mut pool, mid_expiring_hash);
+        assert_expiring_eviction_index_contains(&mut pool, high_expiring_hash);
     }
 
     #[test]
@@ -8218,8 +11786,8 @@ mod tests {
         assert!(pool.contains(tx_old_1.hash()));
         assert!(pool.contains(tx_old_2.hash()));
         assert!(!pool.contains(tx_new.hash()));
-        assert_expiring_eviction_index_len(&pool, 2);
-        assert_expiring_eviction_index_missing(&pool, new_expiring_hash);
+        assert_expiring_eviction_index_len(&mut pool, 2);
+        assert_expiring_eviction_index_missing(&mut pool, new_expiring_hash);
     }
 
     #[test]
@@ -8239,12 +11807,13 @@ mod tests {
         )
         .unwrap();
 
-        assert!(
-            pool.pending_eviction_order.is_empty() && pool.queued_eviction_order.is_empty(),
+        assert_eq!(
+            pool.test_regular_eviction_lens(),
+            (0, 0),
             "expiring nonce txs should not be inserted into regular eviction orders"
         );
-        assert_expiring_eviction_index_len(&pool, 1);
-        assert_expiring_eviction_index_contains(&pool, expiring_hash);
+        assert_expiring_eviction_index_len(&mut pool, 1);
+        assert_expiring_eviction_index_contains(&mut pool, expiring_hash);
     }
 
     #[test]
@@ -8319,7 +11888,7 @@ mod tests {
         // Verify we have 2 pending
         let (pending, _) = pool.pending_and_queued_txn_count();
         assert_eq!(pending, 2, "Should have 2 pending transactions");
-        assert_expiring_eviction_index_len(&pool, 2);
+        assert_expiring_eviction_index_len(&mut pool, 2);
 
         // Remove one via hash
         let removed = pool.remove_transactions(std::iter::once(&tx1_hash));
@@ -8331,8 +11900,8 @@ mod tests {
             pending, 1,
             "Should have 1 pending transaction after removal"
         );
-        assert_expiring_eviction_index_len(&pool, 1);
-        assert_expiring_eviction_index_missing(&pool, tx1_expiring_hash);
+        assert_expiring_eviction_index_len(&mut pool, 1);
+        assert_expiring_eviction_index_missing(&mut pool, tx1_expiring_hash);
 
         // This will fail if pending_count wasn't decremented
         pool.assert_invariants();
@@ -8360,8 +11929,8 @@ mod tests {
 
         let (pending, _) = pool.pending_and_queued_txn_count();
         assert_eq!(pending, 1);
-        assert_expiring_eviction_index_len(&pool, 1);
-        assert_expiring_eviction_index_contains(&pool, expiring_hash);
+        assert_expiring_eviction_index_len(&mut pool, 1);
+        assert_expiring_eviction_index_contains(&mut pool, expiring_hash);
 
         // Remove via remove_transactions (uses remove_transaction_by_hash_no_demote)
         let removed = pool.remove_transactions(std::iter::once(&tx_hash));
@@ -8369,8 +11938,8 @@ mod tests {
 
         let (pending, _) = pool.pending_and_queued_txn_count();
         assert_eq!(pending, 0);
-        assert_expiring_eviction_index_len(&pool, 0);
-        assert_expiring_eviction_index_missing(&pool, expiring_hash);
+        assert_expiring_eviction_index_len(&mut pool, 0);
+        assert_expiring_eviction_index_missing(&mut pool, expiring_hash);
     }
 
     #[test]
@@ -8399,7 +11968,7 @@ mod tests {
 
         let (pending, _) = pool.pending_and_queued_txn_count();
         assert_eq!(pending, 2);
-        assert_expiring_eviction_index_len(&pool, 2);
+        assert_expiring_eviction_index_len(&mut pool, 2);
 
         // Remove via remove_transactions_by_sender
         let removed = pool.remove_transactions_by_sender(sender);
@@ -8407,7 +11976,7 @@ mod tests {
 
         let (pending, _) = pool.pending_and_queued_txn_count();
         assert_eq!(pending, 0);
-        assert_expiring_eviction_index_len(&pool, 0);
+        assert_expiring_eviction_index_len(&mut pool, 0);
     }
 
     #[test]
@@ -8436,6 +12005,7 @@ mod tests {
         )
         .unwrap();
 
+        pool.sync_nonce_slot_index();
         assert_eq!(pool.slot_to_nonce_entry.len(), 1);
 
         for i in 2..12u64 {
@@ -8454,6 +12024,7 @@ mod tests {
             );
         }
 
+        pool.sync_nonce_slot_index();
         assert_eq!(
             pool.slot_to_nonce_entry.len(),
             1,
@@ -8567,14 +12138,15 @@ mod tests {
         best.add_new_transactions();
 
         let id_b = AA2dTransactionId::new(AASequenceId::new(sender_b, U256::ZERO), 0);
-        let unique_ids: HashSet<_> = best.independent.values().copied().collect();
+        let indep_ids = best.test_live_independent_ids();
+        let unique_ids: HashSet<_> = indep_ids.iter().copied().collect();
         assert_eq!(
-            best.independent.len(),
+            indep_ids.len(),
             unique_ids.len(),
             "each transaction ID must have at most one ordering entry"
         );
         assert_eq!(
-            best.independent.values().filter(|id| **id == id_b).count(),
+            indep_ids.iter().filter(|id| **id == id_b).count(),
             usize::from(replacement_is_yielded),
             "the replacement ID must have at most one ordering entry"
         );
