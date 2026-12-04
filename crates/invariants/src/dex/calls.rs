@@ -91,18 +91,27 @@ pub(super) fn read(diff: &Diff) -> Option<Vec<DexCall>> {
     )
 }
 
-/// Whether a TIP-20 transfer in `diff` moved the DEX's balance outside every committed call into
-/// it, `None` when calls were not traced.
-pub(super) fn moved_outside(diff: &Diff) -> Option<bool> {
+/// What TIP-20 transfers in `diff` outside every committed call into the DEX paid it, over all
+/// tokens, `None` when calls were not traced.
+pub(super) fn paid_in(diff: &Diff) -> Option<U512> {
     diff.calls.as_ref()?;
-    Some(diff.logs.iter().enumerate().any(|(i, log)| {
-        is_tip20_prefix(log.address)
-            && tip20::transfer(&log.data)
-                .is_some_and(|t| t.from == STABLECOIN_DEX_ADDRESS || t.to == STABLECOIN_DEX_ADDRESS)
+    let mut paid = U512::ZERO;
+    for (i, log) in diff.logs.iter().enumerate() {
+        if !is_tip20_prefix(log.address) {
+            continue;
+        }
+        let Some(t) = tip20::transfer(&log.data) else {
+            continue;
+        };
+        if t.to == STABLECOIN_DEX_ADDRESS
             && !diff
                 .calls_to(STABLECOIN_DEX_ADDRESS)
                 .any(|frame| frame.committed && frame.logs.contains(&i))
-    }))
+        {
+            paid += U512::from(t.amount);
+        }
+    }
+    Some(paid)
 }
 
 fn call(diff: &Diff, frame: &Frame, alone: bool) -> Option<DexCall> {

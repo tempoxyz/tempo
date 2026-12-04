@@ -26,7 +26,7 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-AMM-BLOCKED-MINT` |  |  |  |  | TEMPO-AMM33 | An account the validator token's transfer policy forbids sending never mints LP with it. |
 | `TEMPO-DEX-CUSTODY` |  |  |  |  | TEMPO-DEX10 | The DEX holds, of each token, at least its users' internal balances of it plus its live orders' escrow in it. |
 | `TEMPO-DEX-CUSTODY-STEP` |  |  |  |  |  | The DEX's holdings of each token never fall by more than what it owes in it. |
-| `TEMPO-DEX-DUST` |  |  |  |  | TEMPO-DEX8 | A step raises what the DEX holds beyond what it owes, over all its tokens, by at most one unit per order it fills plus one per book it fills them in, unless a transfer outside its calls paid it. |
+| `TEMPO-DEX-DUST` |  |  |  |  | TEMPO-DEX8 | A step raises what the DEX holds beyond what it owes, over all its tokens, by at most one unit per order it fills plus one per book it fills them in, plus what transfers outside its calls paid it. |
 | `TEMPO-DEX-ORDER-ID` |  |  |  |  | TEMPO-DEX1 | The next order ID only grows, and each order a step creates or places takes a distinct ID the step moved it past. |
 | `TEMPO-DEX-ORDER-RECORD` |  |  |  |  |  | Every order record a step writes or links to decodes as a legacy, V1 or V2 order, or as none. |
 | `TEMPO-DEX-LEVEL-LIQUIDITY` |  |  | T12 |  | TEMPO-DEX11 | Before T12, a level's total liquidity moves by exactly the remaining amounts of the orders entering, leaving or filling at it. |

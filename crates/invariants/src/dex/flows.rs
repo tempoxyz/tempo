@@ -51,9 +51,9 @@ pub struct Flows {
     /// The committed calls into it that place, cancel or swap, in order, `None` when calls were
     /// not traced. A system step's logs are dropped, so only a transaction's are judged.
     pub calls: Option<Vec<DexCall>>,
-    /// Whether a TIP-20 transfer outside its calls moved its balance, `None` when calls were not
-    /// traced or the step ran no transaction.
-    pub moved_outside: Option<bool>,
+    /// What TIP-20 transfers outside its calls paid it, over all tokens, `None` when calls were
+    /// not traced or the step ran no transaction.
+    pub paid_in: Option<U512>,
 }
 
 impl Flows {
@@ -287,7 +287,7 @@ impl Flows {
             missing,
             books,
             calls: diff.ran.tx().and_then(|_| calls::read(diff)),
-            moved_outside: diff.ran.tx().and_then(|_| calls::moved_outside(diff)),
+            paid_in: diff.ran.tx().and_then(|_| calls::paid_in(diff)),
         }
     }
 
