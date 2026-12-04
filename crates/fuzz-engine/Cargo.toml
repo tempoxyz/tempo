@@ -38,6 +38,8 @@ tempo-primitives = { workspace = true, features = ["reth", "mock-crypto"] }
 [dev-dependencies]
 tempo-primitives = { workspace = true, features = ["test-utils"] }
 alloy-sol-types.workspace = true
+p256 = { workspace = true, features = ["ecdsa"] }
+sha2.workspace = true
 commonware-codec.workspace = true
 test-case.workspace = true
 tempo-dkg-onchain-artifacts = { workspace = true, features = ["test-utils"] }

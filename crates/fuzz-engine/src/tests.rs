@@ -7,7 +7,7 @@ use alloy_consensus::{
     SignableTransaction, TxLegacy, proofs::calculate_transaction_root, transaction::Recovered,
 };
 use alloy_eips::{Decodable2718, Encodable2718, eip2935::HISTORY_STORAGE_ADDRESS};
-use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address};
+use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address, uint};
 use alloy_sol_types::SolCall;
 use bincode::Options as _;
 use commonware_codec::Encode as _;
@@ -54,8 +54,9 @@ use tempo_primitives::{
     transaction::{
         Call, TempoTransaction,
         tt_signature::{
-            P256N_HALF, PrimitiveSignature, SIGNATURE_TYPE_KEYCHAIN, SIGNATURE_TYPE_P256,
-            TempoSignature, p256_keypair,
+            P256_ORDER, P256SignatureWithPreHash, PrimitiveSignature, SIGNATURE_TYPE_KEYCHAIN,
+            SIGNATURE_TYPE_KEYCHAIN_V2, TempoSignature, WebAuthnSignature, normalize_p256_s,
+            p256_keypair,
         },
     },
 };
@@ -1334,6 +1335,13 @@ fn each_receipt_after_a_blocks_first_is_judged_for_its_cumulative_gas() {
 
 #[test]
 fn signature_verifier_checks_arm_and_hold_on_traced_calls() {
+    use alloy_consensus::crypto::secp256k1::{recover_signer, sign_message};
+    use p256::ecdsa::signature::hazmat::PrehashSigner as _;
+    use sha2::{Digest as _, Sha256};
+
+    const SECP256K1N: U256 =
+        uint!(0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141_U256);
+
     let hash = B256::repeat_byte(0xAB);
     let recover_cd = |sig: Vec<u8>| {
         Bytes::from(
@@ -1344,34 +1352,113 @@ fn signature_verifier_checks_arm_and_hold_on_traced_calls() {
             .abi_encode(),
         )
     };
-    let valid_secp = mock::secp256k1(SENDER, &hash).as_bytes().to_vec();
-    let high_s_p256 = [
-        &[SIGNATURE_TYPE_P256][..],
-        &[1; 32],
-        &(P256N_HALF + U256::ONE).to_be_bytes::<32>(),
-        &[1; 65],
-    ]
-    .concat();
-    let inputs = [
-        recover_cd(valid_secp.clone()),
-        ISignatureVerifier::verifyCall {
-            signer: SENDER,
-            hash,
-            signature: valid_secp.into(),
-        }
-        .abi_encode()
-        .into(),
-        recover_cd(high_s_p256),
-        recover_cd(Vec::new()),
-        recover_cd([vec![0x05], vec![1; 65]].concat()),
-        recover_cd([vec![SIGNATURE_TYPE_KEYCHAIN], vec![1; 85]].concat()),
+    let verify_cd = |signer: Address, sig: Vec<u8>| {
+        Bytes::from(
+            ISignatureVerifier::verifyCall {
+                signer,
+                hash,
+                signature: sig.into(),
+            }
+            .abi_encode(),
+        )
+    };
+
+    let secp_sig = sign_message(B256::repeat_byte(0x11), hash).expect("valid test secp256k1 key");
+    let secp_signer = recover_signer(&secp_sig, hash).expect("valid test secp256k1 signature");
+    let valid_secp = secp_sig.as_bytes().to_vec();
+    let high_s_secp = Signature::new(secp_sig.r(), SECP256K1N - secp_sig.s(), !secp_sig.v())
+        .as_bytes()
+        .to_vec();
+
+    let (p256_key, pub_key_x, pub_key_y, p256_signer) = p256_keypair();
+    let sign_p256 = |digest: B256| -> (B256, B256, B256) {
+        let sig: p256::ecdsa::Signature = p256_key
+            .sign_prehash(digest.as_slice())
+            .expect("valid P256 signing key");
+        let bytes = sig.to_bytes();
+        let r = B256::from_slice(&bytes[..32]);
+        let low_s = normalize_p256_s(&bytes[32..]).expect("non-zero P256 s");
+        let high_s = B256::from(P256_ORDER - U256::from_be_bytes(low_s.0));
+        (r, low_s, high_s)
+    };
+    let p256_bytes = |r, s| {
+        PrimitiveSignature::P256(P256SignatureWithPreHash {
+            r,
+            s,
+            pub_key_x,
+            pub_key_y,
+            pre_hash: false,
+        })
+        .to_bytes()
+        .to_vec()
+    };
+    let (p256_r, p256_low_s, p256_high_s) = sign_p256(hash);
+    let valid_p256 = p256_bytes(p256_r, p256_low_s);
+    let high_s_p256 = p256_bytes(p256_r, p256_high_s);
+
+    let webauthn_data = mock::webauthn_data(&hash);
+    let (auth_data, client_data) = webauthn_data.split_at(37);
+    let client_hash = Sha256::digest(client_data);
+    let wa_digest = B256::from_slice(&Sha256::digest(
+        [auth_data, client_hash.as_slice()].concat(),
+    ));
+    let webauthn_bytes = |r, s| {
+        PrimitiveSignature::WebAuthn(WebAuthnSignature {
+            webauthn_data: webauthn_data.clone(),
+            r,
+            s,
+            pub_key_x,
+            pub_key_y,
+        })
+        .to_bytes()
+        .to_vec()
+    };
+    let (wa_r, wa_low_s, wa_high_s) = sign_p256(wa_digest);
+    let valid_webauthn = webauthn_bytes(wa_r, wa_low_s);
+    let high_s_webauthn = webauthn_bytes(wa_r, wa_high_s);
+
+    let keychain_v1 = [vec![SIGNATURE_TYPE_KEYCHAIN], vec![1; 85]].concat();
+    let keychain_v2 = [vec![SIGNATURE_TYPE_KEYCHAIN_V2], vec![1; 85]].concat();
+
+    let cases = [
+        (recover_cd(valid_secp.clone()), TxOutcome::Success),
+        (verify_cd(secp_signer, valid_secp), TxOutcome::Success),
+        (recover_cd(valid_p256.clone()), TxOutcome::Success),
+        (verify_cd(p256_signer, valid_p256), TxOutcome::Success),
+        (recover_cd(valid_webauthn.clone()), TxOutcome::Success),
+        (verify_cd(p256_signer, valid_webauthn), TxOutcome::Success),
+        (recover_cd(high_s_secp.clone()), TxOutcome::Revert),
+        (verify_cd(secp_signer, high_s_secp), TxOutcome::Revert),
+        (recover_cd(high_s_p256.clone()), TxOutcome::Revert),
+        (verify_cd(p256_signer, high_s_p256), TxOutcome::Revert),
+        (recover_cd(high_s_webauthn.clone()), TxOutcome::Revert),
+        (verify_cd(p256_signer, high_s_webauthn), TxOutcome::Revert),
+        (recover_cd(Vec::new()), TxOutcome::Revert),
+        (
+            recover_cd([vec![0x05], vec![1; 65]].concat()),
+            TxOutcome::Revert,
+        ),
+        (recover_cd(keychain_v1.clone()), TxOutcome::Revert),
+        (verify_cd(secp_signer, keychain_v1), TxOutcome::Revert),
+        (recover_cd(keychain_v2.clone()), TxOutcome::Revert),
+        (verify_cd(secp_signer, keychain_v2), TxOutcome::Revert),
     ];
+    let (inputs, expected): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
     let txs = inputs
         .into_iter()
         .enumerate()
         .map(|(nonce, input)| call(nonce as u64, SIGNATURE_VERIFIER_ADDRESS, input, 1_000_000))
         .collect();
     let outcome = run(genesis(), vec![t4_block(txs)]);
+    assert_eq!(outcome.error, ErrorClass::None);
+    assert_eq!(
+        outcome
+            .receipts
+            .iter()
+            .map(|r| r.outcome.clone())
+            .collect::<Vec<_>>(),
+        expected
+    );
     assert_eq!(outcome.invariant_failures, []);
     for check in signature_verifier::CHECKS {
         assert!(counts(&outcome, check.id).1 > 0, "{} never armed", check.id);
