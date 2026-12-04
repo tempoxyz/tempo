@@ -6,11 +6,7 @@ use alloy_primitives::{Address, KECCAK256_EMPTY, U256};
 use evm2::evm::{AccountInfo, Database as _};
 use invariants_core::{Checked, Observe, ObserveError, Probe, Report, StepChecked, Violation};
 use tempo_evm::TempoEvmEnv;
-use tempo_invariants::{
-    Check, Ran, TempoHardfork,
-    configurable_account::{Leaf, LeafChange},
-    model,
-};
+use tempo_invariants::{AccountState, Change, Check, Ran, TempoHardfork, model};
 use tempo_precompiles::storage::account_config_commitment;
 
 use super::{
@@ -138,12 +134,24 @@ impl<'a, E: Engine> model::Reader for EvmReader<'a, E> {
         (!self.db.pre.missed()).then_some(word)
     }
 
-    fn leaf(&mut self, account: Address) -> Option<LeafChange> {
+    fn sload_before(&mut self, address: Address, slot: U256) -> Option<U256> {
+        let (effects, _) = self.before.as_ref()?;
+        if let Some(word) = effects
+            .net
+            .get(&address)
+            .and_then(|account| account.original_slot(&slot))
+        {
+            return Some(word);
+        }
+        self.sload(address, slot)
+    }
+
+    fn account(&mut self, account: Address) -> Option<Change<AccountState>> {
         let (effects, _) = self.before.as_ref()?;
         let before = account_at(self.db, Some(effects.net), account)?;
-        Some(LeafChange {
-            before: leaf(before, self.spec)?,
-            after: leaf(account_at(self.db, None, account)?, self.spec)?,
+        Some(Change {
+            before: account_state(before, self.spec)?,
+            after: account_state(account_at(self.db, None, account)?, self.spec)?,
         })
     }
 
@@ -201,12 +209,14 @@ fn account_at(db: &Db, net: Option<&Net>, address: Address) -> Option<Option<Acc
     (!db.pre.missed()).then_some(info)
 }
 
-/// The commitment and code hash of `info`, an account at `spec`.
-fn leaf(info: Option<AccountInfo>, spec: TempoHardfork) -> Option<Leaf> {
+/// Core account fields of `info` at `spec`.
+fn account_state(info: Option<AccountInfo>, spec: TempoHardfork) -> Option<AccountState> {
     let Some(info) = info else {
-        return Some(Leaf::EMPTY);
+        return Some(AccountState::EMPTY);
     };
-    Some(Leaf {
+    Some(AccountState {
+        nonce: info.nonce,
+        balance: info.balance,
         commitment: account_config_commitment(&info, spec).ok()?,
         code_hash: info.code_hash,
     })

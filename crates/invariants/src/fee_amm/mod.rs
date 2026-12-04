@@ -57,7 +57,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     // Fees are collected for the block's beneficiary, and a step that distributes another
     // validator's fees names it in its logs.
     let mut validators: Vec<Address> = logged_addresses(scope.logs())
-        .chain([scope.beneficiary])
+        .chain([scope.block.beneficiary])
         .collect();
     validators.sort_unstable();
     validators.dedup();
@@ -511,7 +511,7 @@ mod tests {
     use test_case::test_case;
 
     use crate::{
-        Check, Checked, Observe, Ran, StepChecked, TempoHardfork, configurable_account::LeafChange,
+        AccountState, BlockEnv, Change, Check, Checked, Observe, Ran, StepChecked, TempoHardfork,
         storage::Diff,
     };
 
@@ -540,7 +540,11 @@ mod tests {
             None
         }
 
-        fn leaf(&mut self, _: Address) -> Option<LeafChange> {
+        fn sload_before(&mut self, _: Address, _: U256) -> Option<U256> {
+            None
+        }
+
+        fn account(&mut self, _: Address) -> Option<Change<AccountState>> {
             None
         }
 
@@ -610,7 +614,7 @@ mod tests {
             tokens: &[A, B],
             holders: &[],
             changed: &[],
-            beneficiary: Address::ZERO,
+            block: BlockEnv::default(),
             diff: diff.as_ref(),
             selected: &|_| true,
         };
