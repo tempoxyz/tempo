@@ -51,7 +51,7 @@ use tempo_precompiles::{
 use tempo_primitives::{
     TempoHeader, TempoTxEnvelope,
     crypto::mock,
-    ed25519::PublicKey as Ed25519PublicKey,
+    ed25519::PublicKey,
     is_tip20_prefix,
     transaction::{
         Call, TempoTransaction,
@@ -1333,9 +1333,12 @@ fn each_receipt_after_a_blocks_first_is_judged_for_its_cumulative_gas() {
 
 #[test]
 fn validator_config_v1_and_v2_changes_hold_every_check_they_arm() {
-    let _ = crate::crypto::enable();
+    assert!(
+        crate::crypto::enable(),
+        "no input ran before mocks were enabled"
+    );
     let val = |b: u8| Address::repeat_byte(b);
-    let pk = |seed: u64| B256::from(Ed25519PublicKey::from_seed(seed));
+    let pk = |seed: u64| B256::from(PublicKey::from_seed(seed));
     let sign_v2 =
         |key: B256, ns: &[u8], addr: Address, ing: &str, egr: &str, fee: Option<Address>| {
             let mut hasher = Keccak256::new();
@@ -1610,10 +1613,10 @@ fn validator_config_v1_and_v2_changes_hold_every_check_they_arm() {
         outcome.receipts
     );
     assert_eq!(outcome.invariant_failures, []);
-    for check in validator_config::V1_CHECKS
+    for check in validator_config::v1::CHECKS
         .iter()
         .map(|c| c.id)
-        .chain(validator_config::V2_CHECKS.iter().map(|c| c.id))
+        .chain(validator_config::v2::CHECKS.iter().map(|c| c.id))
     {
         assert!(counts(&outcome, check).1 > 0, "{check} is not armed");
     }

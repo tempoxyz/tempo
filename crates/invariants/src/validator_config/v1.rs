@@ -11,7 +11,8 @@ use invariants_core::{Frame, check, ensure};
 use tempo_precompiles::validator_config::ValidatorConfig;
 
 use super::{
-    IValidatorConfig, MAX_SCAN, VALIDATOR_CONFIG_ADDRESS, Words, committed_calls, v1_validators,
+    IValidatorConfig, MAX_SCAN, MAX_VEC_INDEX, VALIDATOR_CONFIG_ADDRESS, Words, committed_calls,
+    v1_validators,
 };
 use crate::{
     Check, Verdict,
@@ -223,7 +224,9 @@ impl Flows {
         let mut array_before = BTreeMap::new();
         let mut array_after = BTreeMap::new();
         for &idx in &array_indices {
-            if let Ok(i) = usize::try_from(idx) {
+            if idx <= MAX_VEC_INDEX
+                && let Ok(i) = usize::try_from(idx)
+            {
                 let slot = &v1.validators_array[i];
                 if let Some(addr) = after_words.slot(slot) {
                     array_after.insert(idx, addr);
@@ -258,7 +261,9 @@ impl Flows {
             }
         }
         for idx in extra_indices {
-            if let Ok(i) = usize::try_from(idx) {
+            if idx <= MAX_VEC_INDEX
+                && let Ok(i) = usize::try_from(idx)
+            {
                 let slot = &v1.validators_array[i];
                 if let Some(addr) = after_words.slot(slot) {
                     array_after.insert(idx, addr);
@@ -305,7 +310,7 @@ fn load_record(words: &Words<'_>, addr: Address) -> Option<Record> {
     })
 }
 
-fn decode_call(frame: &Frame) -> Option<V1Call> {
+pub(super) fn decode_call(frame: &Frame) -> Option<V1Call> {
     let selector: [u8; 4] = frame.input.get(..4)?.try_into().ok()?;
     let called = match selector {
         ownerCall::SELECTOR

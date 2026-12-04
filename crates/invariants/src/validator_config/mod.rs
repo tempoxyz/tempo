@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use alloy_primitives::{Address, B256, Keccak256, U256};
 use invariants_core::{CallKind, Frame};
 use tempo_precompiles::{
-    error::{Result as StorageResult, TempoPrecompileError},
+    error::TempoPrecompileError,
     storage::{
         Layout, LayoutCtx, Mapping, Slot, Storable, StorableType, StorageOps,
         bytes_like::BytesLikeHandler, vec::VecHandler,
@@ -25,19 +25,39 @@ use crate::{
 pub mod v1;
 pub mod v2;
 
-pub use v1::CHECKS as V1_CHECKS;
-pub use v2::CHECKS as V2_CHECKS;
-
 /// Upper bound on array entries scanned when reading contract state around a step.
 pub(crate) const MAX_SCAN: usize = 256;
 
-/// Checks ValidatorConfig V1 and V2 when the scope selects them.
+/// Upper bound on decoded endpoint string byte length to avoid unbounded storage reads on
+/// corrupted pre-states. T14+ V2 caps endpoints at 255 bytes; V1 and pre-T14 V2 have no length
+/// cap, so 64 KiB exceeds what a single block can write while bounding corrupted length slots.
+const MAX_ENDPOINT_LEN: usize = 64 * 1024;
+
+/// Upper bound on dynamic array indices dereferenced from storage so slot offset math
+/// (`idx * T::SLOTS`) cannot overflow.
+pub(crate) const MAX_VEC_INDEX: u64 = u32::MAX as u64;
+
+/// Checks ValidatorConfig V1 and V2 when the scope selects them or when a step committed a
+/// mutating call or log against the precompile with an empty storage diff.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
-    if (scope.selected)(&VALIDATOR_CONFIG_ADDRESS) {
+    if (scope.selected)(&VALIDATOR_CONFIG_ADDRESS)
+        || (reader.is_precompile(&VALIDATOR_CONFIG_ADDRESS)
+            && scope.diff.is_some_and(|diff| {
+                committed_calls(diff, VALIDATOR_CONFIG_ADDRESS)
+                    .any(|frame| v1::decode_call(frame).is_some())
+            }))
+    {
         let flows = v1::Flows::read(reader, scope.diff);
         reader.run(v1::CHECKS, &flows);
     }
-    if (scope.selected)(&VALIDATOR_CONFIG_V2_ADDRESS) {
+    if (scope.selected)(&VALIDATOR_CONFIG_V2_ADDRESS)
+        || (reader.is_precompile(&VALIDATOR_CONFIG_V2_ADDRESS)
+            && scope.diff.is_some_and(|diff| {
+                committed_calls(diff, VALIDATOR_CONFIG_V2_ADDRESS)
+                    .any(|frame| v2::decode_call(diff, frame).is_some())
+                    || diff.logs_from(VALIDATOR_CONFIG_V2_ADDRESS).next().is_some()
+            }))
+    {
         let flows = v2::Flows::read(reader, scope.diff, scope.block_number);
         reader.run(v2::CHECKS, &flows);
     }
@@ -111,10 +131,18 @@ impl<'a> Words<'a> {
         Some(storage::value(word, slot.ctx()))
     }
 
-    /// Reads a dynamic string at `handler`, returning `None` when the pre-state lacks any slot
-    /// or when stored bytes fail to decode.
+    /// Reads a dynamic string at `handler`, returning `None` when the pre-state lacks any slot,
+    /// when a long string's length exceeds [`MAX_ENDPOINT_LEN`], or when stored bytes fail to
+    /// decode.
     pub(crate) fn string(&self, handler: &BytesLikeHandler<String>) -> Option<String> {
         self.missed.set(false);
+        let base = self.load(handler.base_slot()).ok()?;
+        if base.bit(0) {
+            let len = usize::try_from((base - U256::from(1)) >> 1).ok()?;
+            if len > MAX_ENDPOINT_LEN {
+                return None;
+            }
+        }
         String::load(self, handler.base_slot(), LayoutCtx::FULL).ok()
     }
 
@@ -130,7 +158,7 @@ impl<'a> Words<'a> {
 }
 
 impl StorageOps for Words<'_> {
-    fn load(&self, slot: U256) -> StorageResult<U256> {
+    fn load(&self, slot: U256) -> tempo_precompiles::error::Result<U256> {
         if let Some(word) = self
             .undo
             .and_then(|diff| word_before(diff, self.address, slot))
@@ -143,7 +171,7 @@ impl StorageOps for Words<'_> {
         }
     }
 
-    fn store(&mut self, _: U256, _: U256) -> StorageResult<()> {
+    fn store(&mut self, _: U256, _: U256) -> tempo_precompiles::error::Result<()> {
         unreachable!("validator config checks only read storage")
     }
 }
@@ -275,11 +303,16 @@ impl StorableType for V2Record {
 }
 
 impl Storable for V2Record {
-    fn load<S: StorageOps>(_: &S, _: U256, _: LayoutCtx) -> StorageResult<Self> {
+    fn load<S: StorageOps>(_: &S, _: U256, _: LayoutCtx) -> tempo_precompiles::error::Result<Self> {
         unreachable!("V2Record is a layout-only mirror, never loaded from storage")
     }
 
-    fn store<S: StorageOps>(&self, _: &mut S, _: U256, _: LayoutCtx) -> StorageResult<()> {
+    fn store<S: StorageOps>(
+        &self,
+        _: &mut S,
+        _: U256,
+        _: LayoutCtx,
+    ) -> tempo_precompiles::error::Result<()> {
         unreachable!("V2Record is a layout-only mirror, never stored")
     }
 }
@@ -310,12 +343,9 @@ pub(crate) mod test_util {
 
     use alloy_primitives::{Address, Log, U256};
     use invariants_core::{Call, Effects, FnViews, Frame, Outcome, Probe, SlotChange};
-    use tempo_precompiles::{
-        error::Result as StorageResult,
-        storage::{
-            LayoutCtx, Slot, Storable, StorageCtx, StorageOps, hashmap::HashMapStorageProvider,
-            slot_keys,
-        },
+    use tempo_precompiles::storage::{
+        LayoutCtx, Slot, Storable, StorageCtx, StorageOps, hashmap::HashMapStorageProvider,
+        slot_keys,
     };
 
     use crate::{
@@ -330,12 +360,12 @@ pub(crate) mod test_util {
     pub(crate) struct Account<'a>(pub(crate) &'a mut State, pub(crate) Address);
 
     impl StorageOps for Account<'_> {
-        fn store(&mut self, slot: U256, value: U256) -> StorageResult<()> {
+        fn store(&mut self, slot: U256, value: U256) -> tempo_precompiles::error::Result<()> {
             self.0.insert((self.1, slot), value);
             Ok(())
         }
 
-        fn load(&self, slot: U256) -> StorageResult<U256> {
+        fn load(&self, slot: U256) -> tempo_precompiles::error::Result<U256> {
             Ok(self.0.get(&(self.1, slot)).copied().unwrap_or_default())
         }
     }
@@ -463,5 +493,141 @@ pub(crate) mod test_util {
         };
         let diff = Diff::new(effects, &keys.into_inner(), |_| true);
         (After::new(after), diff)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{Address, Bytes, U256};
+    use alloy_sol_types::SolCall;
+    use invariants_core::{CallKind, Frame, Outcome, Report};
+
+    use super::{
+        test_util::{After, NoViews, State, put_string, run_step},
+        *,
+    };
+    use crate::{
+        Check, Checked, Observe, Ran, StepChecked, TempoHardfork,
+        configurable_account::LeafChange,
+        model::{Reader, Scope},
+    };
+
+    #[test]
+    fn words_string_rejects_oversized_long_string_length_without_reading_chunks() {
+        let base_slot = U256::from(42);
+        let mut state = State::new();
+        let huge = (U256::from(u32::MAX) << 1) | U256::from(1);
+        state.insert((VALIDATOR_CONFIG_V2_ADDRESS, base_slot), huge);
+
+        let reads = Cell::new(0usize);
+        let sload = |addr: Address, slot: U256| {
+            reads.set(reads.get() + 1);
+            Some(state.get(&(addr, slot)).copied().unwrap_or_default())
+        };
+        let words = Words::after(VALIDATOR_CONFIG_V2_ADDRESS, &sload);
+        let handler = BytesLikeHandler::<String>::new(base_slot, VALIDATOR_CONFIG_V2_ADDRESS);
+
+        assert_eq!(words.string(&handler), None);
+        assert_eq!(reads.get(), 1);
+
+        let mut ok_state = State::new();
+        let long_endpoint = "a".repeat(600);
+        put_string(
+            &mut ok_state,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            base_slot,
+            &long_endpoint,
+        );
+        let ok_sload = |addr: Address, slot: U256| {
+            Some(ok_state.get(&(addr, slot)).copied().unwrap_or_default())
+        };
+        let ok_words = Words::after(VALIDATOR_CONFIG_V2_ADDRESS, &ok_sload);
+        assert_eq!(ok_words.string(&handler), Some(long_endpoint));
+    }
+
+    struct RecordingReader {
+        inner: After,
+        broken: Vec<String>,
+    }
+
+    impl Reader for RecordingReader {
+        type Views = NoViews;
+
+        fn after(&mut self) -> &mut NoViews {
+            self.inner.after()
+        }
+
+        fn spec(&self) -> TempoHardfork {
+            TempoHardfork::latest()
+        }
+
+        fn is_precompile(&self, _: &Address) -> bool {
+            true
+        }
+
+        fn check<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
+        where
+            M: Observe + Checked<TempoHardfork> + StepChecked<Ran, TempoHardfork>,
+        {
+        }
+
+        fn sload(&mut self, address: Address, slot: U256) -> Option<U256> {
+            self.inner.sload(address, slot)
+        }
+
+        fn leaf(&mut self, _: Address) -> Option<LeafChange> {
+            None
+        }
+
+        fn run<C>(&mut self, checks: &[Check<C>], ctx: &C) {
+            let mut report = Report::default();
+            report.run(checks, ctx, Some(&TempoHardfork::T4));
+            self.broken
+                .extend(report.violations.into_iter().map(|v| v.id.into_owned()));
+        }
+
+        fn probe<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
+        where
+            M: invariants_core::Probe + Checked<TempoHardfork>,
+        {
+        }
+    }
+
+    #[test]
+    fn check_runs_on_committed_mutating_call_with_empty_storage_diff() {
+        let frame = Frame {
+            parent: None,
+            kind: CallKind::Call,
+            caller: Address::repeat_byte(0x99),
+            target: VALIDATOR_CONFIG_V2_ADDRESS,
+            value: U256::ZERO,
+            input: Bytes::from(
+                IValidatorConfigV2::setNetworkIdentityRotationEpochCall { epoch: 5 }.abi_encode(),
+            ),
+            outcome: Outcome::Return(Bytes::new()),
+            logs: 0..0,
+            committed: true,
+        };
+        let (after, diff) = run_step(|_| {}, |_| {}, Vec::new(), Some(vec![frame]));
+        let mut reader = RecordingReader {
+            inner: after,
+            broken: Vec::new(),
+        };
+        let scope = Scope {
+            tokens: &[],
+            holders: &[],
+            changed: &[],
+            beneficiary: Address::ZERO,
+            block_number: 10,
+            diff: Some(&diff),
+            selected: &|_| false,
+        };
+        check(&mut reader, &scope);
+        assert!(
+            reader.broken.iter().any(|id| id == v2::AUTHZ),
+            "expected {} on empty-diff committed call, got {:?}",
+            v2::AUTHZ,
+            reader.broken
+        );
     }
 }
