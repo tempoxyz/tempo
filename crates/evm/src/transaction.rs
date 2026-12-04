@@ -14,7 +14,11 @@ use std::{borrow::Borrow, ops::Deref, sync::Arc};
 use tempo_chainspec::{
     constants::gas::TEMPO_T1_TX_GAS_LIMIT_CAP, gas_params::EIP7702_PER_EMPTY_ACCOUNT_COST_T1,
 };
-use tempo_primitives::{AASigned, TempoTxEnvelope};
+use tempo_primitives::{AASigned, TempoTxEnvelope, transaction::TempoSignedAuthorization};
+
+/// Tempo authorization lists at least this long recover their authorities in parallel.
+#[cfg(feature = "engine")]
+const PARALLEL_AUTHORIZATION_THRESHOLD: usize = 16;
 
 /// Identifies the kind of execution represented by a transaction environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +37,9 @@ pub enum ExecutionContext {
 pub struct TempoAaTx {
     transaction: Arc<Recovered<AASigned>>,
     fee_payer: Option<Address>,
+    /// Authorities of `tempo_authorization_list`, in list order, with `None` for signatures that
+    /// don't recover. `None` when the list was not recovered up front.
+    authorities: Option<Arc<[Option<Address>]>>,
     expiring_nonce_idx: Option<usize>,
     override_key_id: Option<Address>,
 }
@@ -44,9 +51,15 @@ impl TempoAaTx {
             .tx()
             .recover_fee_payer(transaction.signer())
             .ok();
+        let tx = transaction.inner().tx();
+        let authorities = (!tx.tempo_authorization_list.is_empty()
+            && tx.tempo_authorization_list.len() as u64
+                <= max_affordable_authorizations(tx.gas_limit))
+        .then(|| recover_tempo_authorities(&tx.tempo_authorization_list));
         Self {
             transaction: Arc::new(transaction),
             fee_payer,
+            authorities,
             expiring_nonce_idx: None,
             override_key_id: None,
         }
@@ -68,6 +81,28 @@ impl TempoAaTx {
 
     fn set_override_key_id(&mut self, key_id: Option<Address>) {
         self.override_key_id = key_id;
+    }
+
+    /// Returns each `tempo_authorization_list` entry with its authority, or `None` if its
+    /// signature doesn't recover.
+    ///
+    /// Uses the authorities recovered when the transaction was converted, and recovers on demand
+    /// when the list was too long for its gas limit to recover up front.
+    pub fn authorizations(
+        &self,
+    ) -> impl Iterator<Item = (&TempoSignedAuthorization, Option<Address>)> {
+        let authorities = self.authorities.as_deref();
+        self.tx()
+            .tempo_authorization_list
+            .iter()
+            .enumerate()
+            .map(move |(index, authorization)| {
+                let authority = match authorities.and_then(|authorities| authorities.get(index)) {
+                    Some(authority) => *authority,
+                    None => authorization.recover_authority().ok(),
+                };
+                (authorization, authority)
+            })
     }
 }
 
@@ -267,17 +302,14 @@ impl From<Recovered<TempoTxEnvelope>> for TempoEvmTx {
             )),
             TempoTxEnvelope::Eip7702(transaction) => {
                 let transaction = transaction.strip_signature();
-                // Execution checks intrinsic gas, which charges every authorization at least
-                // `EIP7702_PER_EMPTY_ACCOUNT_COST_T1`, and the T1+ gas cap before it reads an
-                // authority. Lists past that budget stay unrecovered and recover on demand.
-                let max_authorizations = transaction.gas_limit.min(TEMPO_T1_TX_GAS_LIMIT_CAP)
-                    / u64::from(EIP7702_PER_EMPTY_ACCOUNT_COST_T1);
-                let transaction =
-                    if transaction.authorization_list.len() as u64 > max_authorizations {
-                        LazyTxEip7702::from_signed_authorizations(transaction)
-                    } else {
-                        LazyTxEip7702::from_recovered_authorizations(transaction)
-                    };
+                // Lists past the intrinsic gas budget stay unrecovered and recover on demand.
+                let transaction = if transaction.authorization_list.len() as u64
+                    > max_affordable_authorizations(transaction.gas_limit)
+                {
+                    LazyTxEip7702::from_signed_authorizations(transaction)
+                } else {
+                    reth_evm_ethereum::recover_authorizations(transaction)
+                };
                 Self::Eip7702(Recovered::new_unchecked(transaction, signer))
             }
             TempoTxEnvelope::AA(transaction) => Self::AA(TempoAaTx::new(Recovered::new_unchecked(
@@ -286,6 +318,36 @@ impl From<Recovered<TempoTxEnvelope>> for TempoEvmTx {
             ))),
         }
     }
+}
+
+/// Returns the most authorizations a transaction with `gas_limit` can pay intrinsic gas for.
+///
+/// Execution checks intrinsic gas, which charges every authorization at least
+/// `EIP7702_PER_EMPTY_ACCOUNT_COST_T1`, and the T1+ gas cap before it reads an authority, so
+/// recovering a longer list up front is wasted work.
+fn max_affordable_authorizations(gas_limit: u64) -> u64 {
+    gas_limit.min(TEMPO_T1_TX_GAS_LIMIT_CAP) / u64::from(EIP7702_PER_EMPTY_ACCOUNT_COST_T1)
+}
+
+/// Recovers the authorities of a Tempo authorization list, in parallel for large lists.
+fn recover_tempo_authorities(
+    authorizations: &[TempoSignedAuthorization],
+) -> Arc<[Option<Address>]> {
+    #[cfg(feature = "engine")]
+    if authorizations.len() >= PARALLEL_AUTHORIZATION_THRESHOLD {
+        use rayon::prelude::*;
+
+        return authorizations
+            .par_iter()
+            .map(|authorization| authorization.recover_authority().ok())
+            .collect::<Vec<_>>()
+            .into();
+    }
+
+    authorizations
+        .iter()
+        .map(|authorization| authorization.recover_authority().ok())
+        .collect()
 }
 
 /// Cached EVM2 transaction plus the identity of the signed transaction it came from.
@@ -641,13 +703,18 @@ mod tests {
     use alloy_signer_local::PrivateKeySigner;
     use core::num::NonZeroU64;
     use evm2::ethereum::LazyAuthorization;
+    use p256::ecdsa::signature::hazmat::PrehashSigner;
     use proptest::prelude::*;
     use tempo_chainspec::TempoHardfork;
     use tempo_primitives::{
         TempoSignature, TempoTransaction,
         transaction::{
-            Call, envelope::TEMPO_SYSTEM_TX_SIGNATURE, tempo_transaction::TEMPO_EXPIRING_NONCE_KEY,
-            tt_signature::PrimitiveSignature,
+            Call,
+            envelope::TEMPO_SYSTEM_TX_SIGNATURE,
+            tempo_transaction::TEMPO_EXPIRING_NONCE_KEY,
+            tt_signature::{
+                P256SignatureWithPreHash, PrimitiveSignature, normalize_p256_s, p256_keypair,
+            },
         },
     };
 
@@ -755,6 +822,161 @@ mod tests {
                 "{fork} raises the tx gas cap past the EIP-7702 recovery budget"
             );
         }
+    }
+
+    /// Authorizations of every recovery outcome: secp256k1 and P256 signatures that recover and
+    /// secp256k1 signatures that don't.
+    fn mixed_tempo_authorizations(count: usize) -> Vec<TempoSignedAuthorization> {
+        let secp256k1 = PrivateKeySigner::random();
+        let (p256, pub_key_x, pub_key_y, _) = p256_keypair();
+        (0..count)
+            .map(|index| {
+                let authorization = Authorization {
+                    chain_id: U256::ONE,
+                    address: Address::with_last_byte(0x42),
+                    nonce: index as u64,
+                };
+                let hash = authorization.signature_hash();
+                let signature = match index % 3 {
+                    0 => PrimitiveSignature::Secp256k1(secp256k1.sign_hash_sync(&hash).unwrap()),
+                    1 => {
+                        let signature: p256::ecdsa::Signature =
+                            p256.sign_prehash(hash.as_slice()).unwrap();
+                        let bytes = signature.to_bytes();
+                        PrimitiveSignature::P256(P256SignatureWithPreHash {
+                            r: B256::from_slice(&bytes[..32]),
+                            s: normalize_p256_s(&bytes[32..]).unwrap(),
+                            pub_key_x,
+                            pub_key_y,
+                            pre_hash: false,
+                        })
+                    }
+                    _ => {
+                        PrimitiveSignature::Secp256k1(Signature::new(U256::ZERO, U256::ZERO, false))
+                    }
+                };
+                TempoSignedAuthorization::new_unchecked(
+                    authorization,
+                    TempoSignature::Primitive(signature),
+                )
+            })
+            .collect()
+    }
+
+    fn sequential_authorities(authorizations: &[TempoSignedAuthorization]) -> Vec<Option<Address>> {
+        authorizations
+            .iter()
+            .map(|authorization| authorization.recover_authority().ok())
+            .collect()
+    }
+
+    #[test]
+    fn eip7702_parallel_recovery_matches_sequential() {
+        let signer = PrivateKeySigner::random();
+        // Past the parallel threshold, with every other signature failing to recover.
+        let authorization_list = (0..40)
+            .map(|index| {
+                let authorization = Authorization {
+                    chain_id: U256::ONE,
+                    address: Address::with_last_byte(0x42),
+                    nonce: index,
+                };
+                if index % 2 == 0 {
+                    let signature = signer
+                        .sign_hash_sync(&authorization.signature_hash())
+                        .unwrap();
+                    SignedAuthorization::new_unchecked(
+                        authorization,
+                        u8::from(signature.v()),
+                        signature.r(),
+                        signature.s(),
+                    )
+                } else {
+                    SignedAuthorization::new_unchecked(authorization, 0, U256::ZERO, U256::ZERO)
+                }
+            })
+            .collect::<Vec<_>>();
+        let expected = authorization_list
+            .iter()
+            .map(|authorization| authorization.recover_authority().ok())
+            .collect::<Vec<_>>();
+        let transaction = convert(TempoTxEnvelope::Eip7702(
+            TxEip7702 {
+                gas_limit: TEMPO_T1_TX_GAS_LIMIT_CAP,
+                authorization_list,
+                ..Default::default()
+            }
+            .into_signed(Signature::test_signature()),
+        ));
+        let authorizations = transaction.as_eip7702().unwrap().authorizations();
+
+        assert!(expected.contains(&None) && expected.contains(&Some(signer.address())));
+        assert_eq!(
+            authorizations
+                .map(|authorization| match authorization {
+                    LazyAuthorization::Recovered { authority, .. } => authority,
+                    LazyAuthorization::Signed(_) => panic!("authority was not recovered"),
+                })
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn aa_authorities_match_sequential_recovery() {
+        // Below and past the parallel threshold.
+        for count in [3, 40] {
+            let authorizations = mixed_tempo_authorizations(count);
+            let expected = sequential_authorities(&authorizations);
+            let env = aa_env(
+                TempoTransaction {
+                    gas_limit: TEMPO_T1_TX_GAS_LIMIT_CAP,
+                    tempo_authorization_list: authorizations,
+                    ..Default::default()
+                },
+                SIGNER,
+            );
+            let aa = env.as_aa().unwrap();
+
+            assert!(expected.contains(&None));
+            assert_eq!(aa.authorities.as_deref(), Some(expected.as_slice()));
+            assert_eq!(
+                aa.authorizations()
+                    .map(|(_, authority)| authority)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn aa_recovers_authorizations_only_when_gas_covers_them() {
+        let authorizations = mixed_tempo_authorizations(3);
+        let expected = sequential_authorities(&authorizations);
+        let aa_env_with_gas = |gas_limit| {
+            aa_env(
+                TempoTransaction {
+                    gas_limit,
+                    tempo_authorization_list: authorizations.clone(),
+                    ..Default::default()
+                },
+                SIGNER,
+            )
+        };
+        let per_authorization = u64::from(EIP7702_PER_EMPTY_ACCOUNT_COST_T1);
+        let covered = aa_env_with_gas(3 * per_authorization);
+        let uncovered = aa_env_with_gas(3 * per_authorization - 1);
+        let uncovered = uncovered.as_aa().unwrap();
+
+        assert!(covered.as_aa().unwrap().authorities.is_some());
+        assert!(uncovered.authorities.is_none());
+        assert_eq!(
+            uncovered
+                .authorizations()
+                .map(|(_, authority)| authority)
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
 
     #[test]
