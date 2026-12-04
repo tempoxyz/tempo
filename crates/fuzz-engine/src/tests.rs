@@ -1193,9 +1193,12 @@ fn mock_signatures_verify_end_to_end() {
     &[
         "TEMPO-AMM-BURN-PRO-RATA",
         "TEMPO-AMM-EXIT",
-        fee_amm::MINT_SUPPLY,
-        fee_amm::MINT_BALANCE,
-        fee_amm::MINT_RESERVE,
+        fee_amm::POOL_SHAPE,
+        fee_amm::LP_SUPPLY,
+        fee_amm::POOL_FLOW,
+        fee_amm::LP_BALANCE,
+        fee_amm::SETTLE,
+        fee_amm::CALL,
     ];
     "an LP mint"
 )]

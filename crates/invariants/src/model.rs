@@ -85,10 +85,11 @@ pub trait Reader {
 /// Whether `diff` could break `contract`'s model: it wrote its storage, moved its balance of a
 /// TIP-20 or logged its events; for the fee manager, paused or unpaused a token, which gates its
 /// pools' LP exits; for the DEX, changed a transfer policy, which decides whether its orders are
-/// stale, or committed a call into it, which may wrongly leave its books unchanged.
+/// stale; for either, committed a call into it, which may wrongly leave its books unchanged.
 pub fn touched(diff: &Diff, contract: Address) -> bool {
     diff.logs_from(contract).next().is_some()
-        || contract == STABLECOIN_DEX_ADDRESS && diff.calls_to(contract).any(|f| f.committed)
+        || [TIP_FEE_MANAGER_ADDRESS, STABLECOIN_DEX_ADDRESS].contains(&contract)
+            && diff.calls_to(contract).any(|f| f.committed)
         || diff.contracts().any(|written| {
             written == contract
                 || contract == STABLECOIN_DEX_ADDRESS && written == TIP403_REGISTRY_ADDRESS
@@ -130,4 +131,18 @@ pub fn logged_addresses<'a>(
         .flat_map(|log| log.topics())
         .filter(|topic| topic[..12] == [0; 12])
         .map(|topic| Address::from_word(*topic))
+}
+
+/// `slot`'s value before and after the step, `None` when the state lacks it.
+pub(crate) fn around<R: Reader, T: Storable + Copy>(
+    reader: &R,
+    diff: &Diff,
+    slot: &Slot<T>,
+) -> Option<Change<T>> {
+    slot.changed(diff).or_else(|| {
+        reader.read(slot).map(|value| Change {
+            before: value,
+            after: value,
+        })
+    })
 }
