@@ -299,3 +299,77 @@ enum SigningShareErrorKind {
     #[error("failed writing to file")]
     Write(#[source] std::io::Error),
 }
+
+/// A validator's Falcon-512 key: the post-quantum half of its votes.
+///
+/// Stored as the hex encoding of its 32-byte seed.
+#[derive(Clone, Debug)]
+pub struct PqSigningKey {
+    inner: tempo_pq::scheme::FalconPrivateKey,
+}
+
+impl PqSigningKey {
+    pub fn into_inner(self) -> tempo_pq::scheme::FalconPrivateKey {
+        self.inner
+    }
+
+    /// Generates a fresh, cryptographically random key using `rng`.
+    pub fn random<R: CryptoRng>(rng: R) -> Self {
+        Self {
+            inner: tempo_pq::scheme::FalconPrivateKey::random(rng),
+        }
+    }
+
+    /// Returns the Falcon-512 public key.
+    pub fn public_key(&self) -> tempo_pq::scheme::FalconPublicKey {
+        self.inner.public_key()
+    }
+
+    pub fn read_from_file<P: AsRef<Path>>(path: P) -> Result<Self, PqSigningKeyError> {
+        let hex = std::fs::read_to_string(path).map_err(PqSigningKeyErrorKind::Read)?;
+        Self::try_from_hex(hex.trim())
+    }
+
+    pub fn try_from_hex(hex: &str) -> Result<Self, PqSigningKeyError> {
+        let bytes = const_hex::decode(hex).map_err(PqSigningKeyErrorKind::Hex)?;
+        let inner =
+            tempo_pq::scheme::FalconPrivateKey::decode(commonware_codec::Copying(&bytes[..]))
+                .map_err(PqSigningKeyErrorKind::Parse)?;
+        Ok(Self { inner })
+    }
+
+    /// Writes the hex-encoded seed to `path`.
+    pub fn write_to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), PqSigningKeyError> {
+        std::fs::write(
+            path,
+            const_hex::encode_prefixed(self.inner.encode().as_ref()),
+        )
+        .map_err(PqSigningKeyErrorKind::Write)?;
+        Ok(())
+    }
+}
+
+impl From<tempo_pq::scheme::FalconPrivateKey> for PqSigningKey {
+    fn from(inner: tempo_pq::scheme::FalconPrivateKey) -> Self {
+        Self { inner }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct PqSigningKeyError {
+    #[from]
+    inner: PqSigningKeyErrorKind,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum PqSigningKeyErrorKind {
+    #[error("failed decoding file contents as hex-encoded bytes")]
+    Hex(#[source] const_hex::FromHexError),
+    #[error("failed parsing hex-decoded bytes as a falcon-512 private key seed")]
+    Parse(#[source] commonware_codec::Error),
+    #[error("failed reading file")]
+    Read(#[source] std::io::Error),
+    #[error("failed writing to file")]
+    Write(#[source] std::io::Error),
+}

@@ -8,14 +8,14 @@
 //! not been persisted alongside its certificate.
 
 use std::{future::Future, sync::LazyLock};
+use tempo_pq::scheme::Scheme;
 
 use commonware_consensus::{
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Activity},
+    simplex::types::Activity,
     types::{FixedEpocher, Height, Round},
 };
 use commonware_cryptography::{
     Digested, Signer as _,
-    bls12381::primitives::variant::MinSig,
     ed25519::{PrivateKey, PublicKey},
 };
 use commonware_math::algebra::Random as _;
@@ -45,7 +45,7 @@ mod test;
 pub(super) use actor::Driver;
 pub(super) use ingress::Mailbox;
 
-type ConsensusActivity = Activity<Scheme<PublicKey, MinSig>, Digest>;
+type ConsensusActivity = Activity<Scheme, Digest>;
 
 // Follow mode uses an opaque resolver that ignores peer targets, but Commonware
 // requires a non-empty target list. Reusing one placeholder lets overflow

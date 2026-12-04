@@ -184,6 +184,15 @@ impl ConsensusConfig {
             )
             .unwrap(),
             is_next_full_dkg: false,
+            pq_keys: tempo_pq::scheme::FalconKeys::try_from_iter(self.validators.iter().map(
+                |validator| {
+                    (
+                        validator.public_key(),
+                        validator.pq_signing_key.public_key(),
+                    )
+                },
+            ))
+            .unwrap(),
         }
     }
 }
@@ -193,6 +202,7 @@ pub(crate) struct Validator {
     pub(crate) addr: SocketAddr,
     pub(crate) signing_key: SigningKey,
     pub(crate) signing_share: SigningShare,
+    pub(crate) pq_signing_key: tempo_consensus_config::PqSigningKey,
 }
 
 impl Validator {
@@ -209,6 +219,10 @@ impl Validator {
 
     pub(crate) fn dst_signing_share(&self, path: impl AsRef<Path>) -> PathBuf {
         self.dst_dir(path).join("signing.share")
+    }
+
+    pub(crate) fn dst_pq_signing_key(&self, path: impl AsRef<Path>) -> PathBuf {
+        self.dst_dir(path).join("pq-signing.key")
     }
 }
 
@@ -855,18 +869,40 @@ fn initialize_validator_config_v2(
                 message.as_slice(),
             );
 
-            v2.add_validator(
+            let index = v2
+                .add_validator(
+                    admin,
+                    IValidatorConfigV2::addValidatorCall {
+                        validatorAddress: validator_address,
+                        publicKey: pubkey,
+                        ingress: config.ingress.to_string(),
+                        egress: config.egress.to_string(),
+                        feeRecipient: validator_address,
+                        signature: signature.encode().into(),
+                    },
+                )
+                .wrap_err("failed to add validator to V2")?;
+
+            // Register the Falcon-512 key with its proof of possession over
+            // keccak256(chainId || contract || publicKey).
+            let pq_signing_key = validator.pq_signing_key.clone().into_inner();
+            let mut hasher = alloy_primitives::Keccak256::new();
+            hasher.update(chain_id.to_be_bytes());
+            hasher.update(tempo_precompiles::VALIDATOR_CONFIG_V2_ADDRESS.as_slice());
+            hasher.update(pubkey.as_slice());
+            let proof = pq_signing_key.sign(
+                tempo_precompiles::validator_config_v2::VALIDATOR_NS_SET_PQ_KEY,
+                hasher.finalize().as_slice(),
+            );
+            v2.set_pq_public_key(
                 admin,
-                IValidatorConfigV2::addValidatorCall {
-                    validatorAddress: validator_address,
-                    publicKey: pubkey,
-                    ingress: config.ingress.to_string(),
-                    egress: config.egress.to_string(),
-                    feeRecipient: validator_address,
-                    signature: signature.encode().into(),
+                IValidatorConfigV2::setPqPublicKeyCall {
+                    idx: index,
+                    pqPublicKey: pq_signing_key.public_key().encode().to_vec().into(),
+                    signature: proof.encode().to_vec().into(),
                 },
             )
-            .wrap_err("failed to add validator to V2")?;
+            .wrap_err("failed to register the validator's falcon-512 key")?;
 
             println!(
                 "added validator (v2)\
@@ -923,6 +959,7 @@ fn generate_consensus_config(
                 addr,
                 signing_key: SigningKey::from(signing_key),
                 signing_share: SigningShare::from(signing_share),
+                pq_signing_key: tempo_consensus_config::PqSigningKey::random(&mut rng),
             }
         })
         .collect();

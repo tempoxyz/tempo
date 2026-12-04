@@ -37,10 +37,11 @@
 //! Only that instruction installs the next epoch's scheme and allows hints
 //! for its boundary. This repeats until the node catches up to the network.
 use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
+use tempo_pq::scheme::Scheme;
 
 use alloy_consensus::BlockHeader as _;
 use commonware_consensus::{
-    simplex::{self, config::Floor, elector, scheme::bls12381_threshold::vrf::Scheme},
+    simplex::{self, config::Floor, elector},
     types::{Epoch, EpochDelta, Epocher as _, Height},
 };
 use commonware_cryptography::ed25519::PublicKey;
@@ -290,6 +291,7 @@ where
             public,
             share,
             participants,
+            pq_keys,
         }: EpochTransition,
         vote_mux: &mut MuxHandle<impl Sender<PublicKey = PublicKey>>,
         certificates_mux: &mut MuxHandle<impl Sender<PublicKey = PublicKey>>,
@@ -313,13 +315,46 @@ where
 
         // Register the new signing scheme with the scheme provider.
         let is_signer = matches!(share, Some(..));
+        let pq_signers = pq_keys.len();
         let scheme = if let Some(share) = share {
-            info!("we have a share for this epoch, participating as a signer",);
-            Scheme::signer(crate::config::NAMESPACE, participants, public, share)
-                .expect("our private share must match our slice of the public key")
+            match Scheme::signer(
+                crate::config::NAMESPACE,
+                participants.clone(),
+                public.clone(),
+                share,
+                pq_keys.clone(),
+                self.config.pq_signer.clone(),
+            ) {
+                Ok(scheme) => {
+                    info!(
+                        pq_signers,
+                        "we have a share for this epoch, participating as a signer"
+                    );
+                    scheme
+                }
+                Err(tempo_pq::scheme::Error::FalconKeyNotRegistered(index)) => {
+                    warn!(
+                        %index,
+                        pq_signers,
+                        "we have a share for this epoch, but the boundary outcome holds no or a \
+                        different Falcon-512 key for us than our configured one; participating \
+                        as a verifier. Register the key with ValidatorConfigV2.setPqPublicKey",
+                    );
+                    Scheme::verifier(crate::config::NAMESPACE, participants, public, pq_keys)
+                        .expect("outcomes only carry keys of signers")
+                }
+                Err(error) => {
+                    return Err(eyre::Report::new(error))
+                        .wrap_err("our private share must match our slice of the public key");
+                }
+            }
         } else {
-            info!("we don't have a share for this epoch, participating as a verifier",);
-            Scheme::verifier(crate::config::NAMESPACE, participants, public)
+            info!(
+                pq_signers,
+                "we don't have a share for this epoch, participating as a verifier"
+            );
+            Scheme::verifier(crate::config::NAMESPACE, participants, public, pq_keys)
+                .expect("outcomes only carry keys of signers")
         };
 
         self.config.scheme_provider.register(epoch, scheme.clone());
@@ -397,7 +432,9 @@ where
                 epoch,
                 floor,
                 scheme,
-                elector: elector::Random::<commonware_cryptography::Sha256>::new(elector),
+                elector: tempo_pq::scheme::Elector(elector::Random::<
+                    commonware_cryptography::Sha256,
+                >::new(elector)),
                 strategy: Sequential,
 
                 reporter: application.clone(),

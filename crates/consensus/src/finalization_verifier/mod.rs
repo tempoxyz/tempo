@@ -1,17 +1,16 @@
 //! Verification of Tempo consensus finalization certificates.
 
 use std::sync::Arc;
+use tempo_pq::scheme::Scheme;
 
 use alloy_consensus::BlockHeader as _;
-use commonware_codec::{DecodeExt as _, ReadExt as _};
+use commonware_codec::ReadExt as _;
 use commonware_consensus::{
     Epochable as _,
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Finalization},
+    simplex::types::Finalization,
     types::{Epocher as _, FixedEpocher, Height},
 };
-use commonware_cryptography::{
-    bls12381::primitives::variant::MinSig, certificate::Provider as _, ed25519::PublicKey,
-};
+use commonware_cryptography::certificate::Provider as _;
 use commonware_parallel::Sequential;
 use rand_core::CryptoRng;
 use reth_consensus::ConsensusError;
@@ -34,14 +33,14 @@ mod test;
 pub(crate) struct FinalizationVerifier {
     scheme_provider: SchemeProvider,
     network_identity: NetworkIdentity,
-    network_scheme: Arc<Scheme<PublicKey, MinSig>>,
+    network_scheme: Arc<Scheme>,
     epoch_strategy: FixedEpocher,
 }
 
 impl FinalizationVerifier {
     /// Create a verifier anchored at the supplied network identity.
     pub(crate) fn new(network_identity: NetworkIdentity, epoch_strategy: FixedEpocher) -> Self {
-        let network_scheme = Arc::new(Scheme::certificate_verifier(
+        let network_scheme = Arc::new(Scheme::classical_certificate_verifier(
             NAMESPACE,
             network_identity.identity,
         ));
@@ -80,7 +79,10 @@ impl FinalizationVerifier {
             return false;
         }
 
-        self.network_scheme = Arc::new(Scheme::certificate_verifier(NAMESPACE, identity.identity));
+        self.network_scheme = Arc::new(Scheme::classical_certificate_verifier(
+            NAMESPACE,
+            identity.identity,
+        ));
         self.network_identity = identity;
         true
     }
@@ -96,7 +98,7 @@ impl FinalizationVerifier {
         let outcome = OnchainDkgOutcome::read(&mut commonware_codec::Copying(extra_data))?;
         self.scheme_provider.register(
             outcome.epoch(),
-            Scheme::certificate_verifier(NAMESPACE, *outcome.network_identity()),
+            crate::epoch::verifier_for_outcome(&outcome),
         );
         Ok(outcome)
     }
@@ -106,7 +108,7 @@ impl FinalizationVerifier {
         &self,
         rng: &mut impl CryptoRng,
         certified: &CertifiedBlock,
-    ) -> Result<Finalization<Scheme<PublicKey, MinSig>, Digest>, Error> {
+    ) -> Result<Finalization<Scheme, Digest>, Error> {
         validate_body_against_header(certified.block.body(), certified.block.header())
             .map_err(Error::BlockBodyMismatch)?;
 
@@ -114,7 +116,10 @@ impl FinalizationVerifier {
         // bytes opaque and decoding them at each consumer.
         let bytes = alloy_primitives::hex::decode(&certified.certificate)
             .map_err(|error| Error::MalformedCertificate(error.into()))?;
-        let finalization = Finalization::<Scheme<PublicKey, MinSig>, Digest>::decode(bytes)
+        let finalization = <Finalization<Scheme, Digest> as commonware_codec::Decode>::decode_cfg(
+            commonware_codec::Copying(bytes.as_slice()),
+            &<tempo_pq::scheme::Scheme as commonware_cryptography::certificate::Verifier>::certificate_codec_config_unbounded(),
+        )
             .map_err(|error| Error::MalformedCertificate(error.into()))?;
 
         if finalization.proposal.payload.0 != certified.block.hash() {
@@ -145,7 +150,7 @@ impl FinalizationVerifier {
     pub(crate) fn verify_certificate<R: CryptoRng>(
         &self,
         rng: &mut R,
-        finalization: &Finalization<Scheme<PublicKey, MinSig>, Digest>,
+        finalization: &Finalization<Scheme, Digest>,
     ) -> Result<(), CertificateVerificationError> {
         let epoch = finalization.epoch();
         let (scheme, used_network_identity) = match self.scheme_provider.scheme(epoch) {

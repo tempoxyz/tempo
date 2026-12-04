@@ -69,6 +69,7 @@ tempo-consensus.workspace = true
 tempo-node.workspace = true
 tempo-node-launcher.workspace = true
 tempo-precompiles = { workspace = true, features = ["rpc"] }
+tempo-pq.workspace = true
 
 tokio.workspace = true
 tracing.workspace = true

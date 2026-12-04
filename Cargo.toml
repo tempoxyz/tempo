@@ -40,6 +40,7 @@ members = [
   "crates/payload/types",
   "crates/precompiles",
   "crates/precompiles-macros",
+  "crates/pq",
   "crates/primitives",
   "crates/contracts",
   "crates/telemetry-util",
@@ -104,6 +105,23 @@ split-debuginfo = "unpacked"
 # the other (e.g. `glob` via bindgen) changes hash and rebuilds librocksdb-sys (~3.5 min).
 [profile.dev.build-override]
 debug = "line-tables-only"
+
+# Falcon-512 signing and verification are on the consensus hot path and are orders of
+# magnitude slower unoptimized, which stalls multi-validator tests.
+[profile.dev.package.fn-dsa-comm]
+opt-level = 3
+
+[profile.dev.package.fn-dsa-kgen]
+opt-level = 3
+
+[profile.dev.package.fn-dsa-sign]
+opt-level = 3
+
+[profile.dev.package.fn-dsa-vrfy]
+opt-level = 3
+
+[profile.dev.package.ml-kem]
+opt-level = 3
 
 # Meant for testing - all optimizations, but with debug assertions and overflow checks.
 [profile.hivetests]
@@ -242,6 +260,7 @@ tempo-payload-builder = { path = "crates/payload/builder", default-features = fa
 tempo-payload-types = { path = "crates/payload/types", default-features = false }
 tempo-precompiles = { path = "crates/precompiles", default-features = false }
 tempo-precompiles-macros = { path = "crates/precompiles-macros" }
+tempo-pq = { path = "crates/pq" }
 tempo-primitives = { path = "crates/primitives", default-features = false }
 tempo-contracts = { path = "crates/contracts", default-features = false, features = ["serde"] }
 zone-primitives = { path = "crates/zones/primitives", default-features = false }

@@ -66,6 +66,13 @@ pub struct Builder<TBlocker, TPeerManager> {
 
     pub partition_prefix: String,
     pub signer: PrivateKey,
+    /// The Falcon-512 key that signs the post-quantum half of this validator's votes and
+    /// authenticates its p2p handshakes. Its public key must be registered with
+    /// ValidatorConfigV2 under [`Self::signer`]'s public key.
+    pub pq_signer: tempo_pq::scheme::FalconPrivateKey,
+    /// The Falcon-512 keys the p2p handshake authenticates peers with, kept up to date with
+    /// the keys peers registered in ValidatorConfigV2.
+    pub pq_directory: tempo_pq::handshake::Directory,
     pub share: Option<Share>,
 
     pub mailbox_size: NonZeroUsize,
@@ -144,6 +151,12 @@ where
             identity = %self.signer.public_key(),
             "using public ed25519 verifying key derived from provided private ed25519 signing key",
         );
+        info!(
+            pq_key_prefix = %alloy_primitives::hex::encode(
+                &commonware_cryptography::Signer::public_key(&self.pq_signer).as_ref()[..8]
+            ),
+            "using Falcon-512 key for the post-quantum half of votes",
+        );
 
         let page_cache_ref = CacheRef::new(
             storage::BUFFER_POOL_PAGE_SIZE,
@@ -190,6 +203,7 @@ where
                 oracle: self.peer_manager.clone(),
                 epoch_strategy: epoch_strategy.clone(),
                 max_peers: self.max_peers,
+                pq_directory: self.pq_directory.clone(),
             },
         );
 
@@ -321,6 +335,7 @@ where
             partition_prefix: format!("{}_epoch_manager", self.partition_prefix),
             views_to_track: ViewDelta::new(self.views_to_track),
             inactive_time_before_leader_skip: self.inactive_time_before_leader_skip,
+            pq_signer: self.pq_signer.clone(),
         };
 
         Ok(Engine {

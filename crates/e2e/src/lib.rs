@@ -69,11 +69,18 @@ fn generate_consensus_node_config(
     )
     .unwrap();
 
+    let pq_keys = tempo_pq::scheme::FalconKeys::try_from_iter(
+        signer_keys
+            .iter()
+            .map(|key| (key.public_key(), pq_signing_key(key).public_key())),
+    )
+    .unwrap();
     let onchain_dkg_outcome = OnchainDkgOutcome {
         epoch: 0,
         output: initial_dkg_outcome,
         next_players: shares.keys().clone(),
         is_next_full_dkg: false,
+        pq_keys,
     };
 
     let verifier_keys = repeat_with(|| PrivateKey::random(&mut *rng))
@@ -101,6 +108,43 @@ fn generate_consensus_node_config(
     .unwrap();
 
     (onchain_dkg_outcome, validators)
+}
+
+/// Returns the Falcon-512 key of the validator with Ed25519 key `private_key`.
+///
+/// Derived from the Ed25519 seed, so a test only has to keep track of one key per validator.
+pub fn pq_signing_key(private_key: &PrivateKey) -> tempo_pq::scheme::FalconPrivateKey {
+    use commonware_codec::DecodeExt as _;
+    let seed = alloy_primitives::keccak256(
+        [
+            &b"TEMPO_E2E_PQ_SIGNING_KEY"[..],
+            private_key.encode().as_ref(),
+        ]
+        .concat(),
+    );
+    tempo_pq::scheme::FalconPrivateKey::decode(commonware_codec::Copying(seed.as_slice()))
+        .expect("32 bytes are a falcon seed")
+}
+
+/// Signs the proof of possession that `ValidatorConfigV2.setPqPublicKey` requires.
+pub fn sign_set_pq_public_key(
+    chain_id: u64,
+    private_key: &PrivateKey,
+) -> (alloy_primitives::Bytes, alloy_primitives::Bytes) {
+    let pq_key = pq_signing_key(private_key);
+    let mut hasher = alloy_primitives::Keccak256::new();
+    hasher.update(chain_id.to_be_bytes());
+    hasher.update(tempo_precompiles::VALIDATOR_CONFIG_V2_ADDRESS.as_slice());
+    hasher.update(private_key.public_key().encode().as_ref());
+    let message = hasher.finalize();
+    let signature = pq_key.sign(
+        tempo_precompiles::validator_config_v2::VALIDATOR_NS_SET_PQ_KEY,
+        message.as_slice(),
+    );
+    (
+        pq_key.public_key().encode().to_vec().into(),
+        signature.encode().to_vec().into(),
+    )
 }
 
 /// Configuration for a validator.

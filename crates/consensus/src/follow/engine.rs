@@ -11,11 +11,11 @@
 //! so nodes can switch between validator and follower modes without data migration.
 
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use tempo_pq::scheme::Scheme;
 
 use commonware_broadcast::buffered;
 use commonware_consensus::{
     Reporters,
-    simplex::scheme::bls12381_threshold::vrf::Scheme,
     types::{Epoch, FixedEpocher},
 };
 use commonware_cryptography::ed25519::PublicKey;
@@ -99,7 +99,10 @@ impl<TUpstream> Config<TUpstream> {
         // Pin the binary's identity before marshal or any actor registers an epoch scheme.
         scheme_provider.register(
             Epoch::new(self.network_identity.from_epoch),
-            Scheme::certificate_verifier(crate::config::NAMESPACE, self.network_identity.identity),
+            Scheme::classical_certificate_verifier(
+                crate::config::NAMESPACE,
+                self.network_identity.identity,
+            ),
         );
 
         let page_cache_ref = CacheRef::new(

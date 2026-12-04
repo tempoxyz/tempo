@@ -10,18 +10,15 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
+use tempo_pq::scheme::Scheme;
 
 use alloy_consensus::{BlockHeader as _, Header};
 use alloy_primitives::Bytes;
 use commonware_codec::Encode as _;
 use commonware_consensus::{
-    simplex::{
-        scheme::bls12381_threshold::vrf::Scheme,
-        types::{Activity, Finalization},
-    },
+    simplex::types::{Activity, Finalization},
     types::{Epoch, Height, Round},
 };
-use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
 use parking_lot::Mutex;
 use reth_node_core::primitives::SealedBlock;
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
@@ -36,7 +33,7 @@ use crate::{
 
 pub(crate) use crate::test_utils::{DkgFixture, dkg_fixture};
 
-type ConsensusActivity = Activity<Scheme<PublicKey, MinSig>, Digest>;
+type ConsensusActivity = Activity<Scheme, Digest>;
 
 pub(crate) const EPOCH_LENGTH: NonZeroU64 = NonZeroU64::new(10).expect("epoch length is nonzero");
 
@@ -78,14 +75,14 @@ fn make_block_with_parent(
 pub(crate) fn make_finalization(
     block: &Block,
     epoch: Epoch,
-    schemes: &[Scheme<PublicKey, MinSig>],
-) -> Finalization<Scheme<PublicKey, MinSig>, Digest> {
+    schemes: &[Scheme],
+) -> Finalization<Scheme, Digest> {
     make_certificate(block.digest(), epoch, block.number(), schemes)
 }
 
 pub(crate) fn make_certified_block(
     block: Block,
-    finalization: &Finalization<Scheme<PublicKey, MinSig>, Digest>,
+    finalization: &Finalization<Scheme, Digest>,
 ) -> CertifiedBlock {
     CertifiedBlock {
         epoch: finalization.proposal.round.epoch().get(),

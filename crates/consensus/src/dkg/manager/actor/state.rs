@@ -663,6 +663,13 @@ pub(super) struct State {
     pub(super) share: ShareState,
     pub(super) players: ordered::Set<PublicKey>,
     pub(super) is_full_dkg: bool,
+    /// The Falcon-512 keys of the dealers (this epoch's signers), from the boundary outcome.
+    ///
+    /// Persisted after the other fields only when not empty, and flagged in the byte that holds
+    /// `is_full_dkg` (see [`full_dkg_and_pq_keys_flags`]), so states written before keys existed
+    /// still decode. The metadata store writes entries back to back, so whether keys follow
+    /// cannot be told from the bytes that remain.
+    pub(super) pq_keys: tempo_pq::scheme::FalconKeys,
 }
 
 impl State {
@@ -692,7 +699,12 @@ impl EncodeSize for State {
             // Until the next state migration, the unused syncers field must
             // still be written to remain backwards compatible.
             + self.legacy_syncers().encode_size()
-            + self.is_full_dkg.encode_size()
+            + 1u8.encode_size()
+            + if self.pq_keys.is_empty() {
+                0
+            } else {
+                self.pq_keys.encode_size()
+            }
     }
 }
 
@@ -706,7 +718,10 @@ impl Write for State {
         // Until the next state migration, the unused syncers field must
         // still be written to remain backwards compatible.
         self.legacy_syncers().write(buf);
-        self.is_full_dkg.write(buf);
+        full_dkg_and_pq_keys_flags::encode(self.is_full_dkg, !self.pq_keys.is_empty()).write(buf);
+        if !self.pq_keys.is_empty() {
+            self.pq_keys.write(buf);
+        }
     }
 }
 
@@ -726,7 +741,12 @@ impl Read for State {
         // Until the next state migration, the unused syncers field must still be read to remain backwards compatible.
         ordered::Set::<PublicKey>::read_cfg(buf, &(RangeCfg::from(0..=(u16::MAX as usize)), ()))?;
 
-        let is_full_dkg = ReadExt::read(buf)?;
+        let (is_full_dkg, has_pq_keys) = full_dkg_and_pq_keys_flags::decode(ReadExt::read(buf)?)?;
+        let pq_keys = if has_pq_keys {
+            Read::read_cfg(buf, &(RangeCfg::from(1..=(u16::MAX as usize)), (), ()))?
+        } else {
+            tempo_pq::scheme::FalconKeys::default()
+        };
 
         Ok(Self {
             epoch,
@@ -735,7 +755,29 @@ impl Read for State {
             share,
             players,
             is_full_dkg,
+            pq_keys,
         })
+    }
+}
+
+/// The byte after the legacy syncers: bit 0 is `is_full_dkg`, bit 1 says whether `pq_keys`
+/// follow. States written before keys existed hold 0 or 1 there, a bool.
+mod full_dkg_and_pq_keys_flags {
+    const FULL_DKG: u8 = 0b01;
+    const PQ_KEYS: u8 = 0b10;
+
+    pub(super) fn encode(is_full_dkg: bool, has_pq_keys: bool) -> u8 {
+        (if is_full_dkg { FULL_DKG } else { 0 }) | (if has_pq_keys { PQ_KEYS } else { 0 })
+    }
+
+    pub(super) fn decode(flags: u8) -> Result<(bool, bool), commonware_codec::Error> {
+        if flags & !(FULL_DKG | PQ_KEYS) != 0 {
+            return Err(commonware_codec::Error::Invalid(
+                "dkg::State",
+                "unknown flags after the legacy syncers",
+            ));
+        }
+        Ok((flags & FULL_DKG != 0, flags & PQ_KEYS != 0))
     }
 }
 
@@ -1260,6 +1302,7 @@ mod tests {
             share: ShareState::Plaintext(None),
             players: pubkeys,
             is_full_dkg: false,
+            pq_keys: Default::default(),
         }
     }
 

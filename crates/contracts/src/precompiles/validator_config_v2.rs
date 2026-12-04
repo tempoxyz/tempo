@@ -61,6 +61,10 @@ crate::sol! {
         /// Check if V2 has been initialized
         function isInitialized() external view returns (bool);
 
+        /// Get the post-quantum (Falcon-512) consensus key registered for an Ed25519 public key.
+        /// Empty if none is registered.
+        function pqPublicKey(bytes32 publicKey) external view returns (bytes memory);
+
         // =====================================================================
         // Mutate functions
         // =====================================================================
@@ -112,6 +116,14 @@ crate::sol! {
         /// Set the epoch for next network identity rotation via full DKG ceremony (owner only)
         function setNetworkIdentityRotationEpoch(uint64 epoch) external;
 
+        /// Register the post-quantum (Falcon-512) consensus key of an active validator (owner or
+        /// validator). Replaces a key registered earlier for the same Ed25519 public key.
+        function setPqPublicKey(
+            uint64 idx,
+            bytes calldata pqPublicKey,
+            bytes calldata signature
+        ) external;
+
         /// Migrate a single validator from V1 (owner only)
         function migrateValidator(uint64 idx) external;
 
@@ -141,6 +153,7 @@ crate::sol! {
         event ValidatorMigrated(uint64 indexed index, address indexed validatorAddress, bytes32 publicKey);
         event NetworkIdentityRotationEpochSet(uint64 indexed previousEpoch, uint64 indexed nextEpoch);
         event Initialized(uint64 height);
+        event PqPublicKeySet(uint64 indexed index, bytes32 indexed publicKey, bytes pqPublicKey, address caller);
         event SkippedValidatorMigration(uint64 indexed index, address indexed validatorAddress, bytes32 publicKey);
 
         // =====================================================================
@@ -154,6 +167,7 @@ crate::sol! {
         error InvalidIp(string input, string reason);
         error InvalidOwner();
         error InvalidPublicKey();
+        error InvalidPqPublicKey();
         error InvalidSignature();
         error InvalidSignatureFormat();
         error InvalidValidatorAddress();
@@ -162,6 +176,7 @@ crate::sol! {
         error NotIp(string input, string backtrace);
         error NotIpPort(string input, string backtrace);
         error PublicKeyAlreadyExists();
+        error PqPublicKeyAlreadyExists();
         error Unauthorized();
         error AddressAlreadyHasValidator();
         error ValidatorAlreadyDeactivated();

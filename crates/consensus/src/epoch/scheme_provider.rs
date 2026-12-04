@@ -4,17 +4,13 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
+use tempo_pq::scheme::Scheme;
 
-use commonware_consensus::{simplex::scheme::bls12381_threshold::vrf::Scheme, types::Epoch};
-use commonware_cryptography::{
-    bls12381::primitives::variant::MinSig,
-    certificate::{Provider, Scoped},
-    ed25519::PublicKey,
-};
+use commonware_consensus::types::Epoch;
+use commonware_cryptography::certificate::{Provider, Scoped};
 #[derive(Clone)]
-#[expect(clippy::type_complexity)]
 pub(crate) struct SchemeProvider {
-    inner: Arc<Mutex<HashMap<Epoch, Arc<Scheme<PublicKey, MinSig>>>>>,
+    inner: Arc<Mutex<HashMap<Epoch, Arc<Scheme>>>>,
 }
 
 impl SchemeProvider {
@@ -27,7 +23,7 @@ impl SchemeProvider {
     /// Replace an epoch's scheme only if its network identity is unchanged.
     ///
     /// Panics if the epoch already has a scheme with a different network identity.
-    pub(crate) fn register(&self, epoch: Epoch, scheme: Scheme<PublicKey, MinSig>) -> bool {
+    pub(crate) fn register(&self, epoch: Epoch, scheme: Scheme) -> bool {
         let mut schemes = self.inner.lock().unwrap();
         if let Some(existing) = schemes.get(&epoch) {
             assert_eq!(
@@ -49,7 +45,7 @@ impl SchemeProvider {
 
 impl Provider for SchemeProvider {
     type Scope = Epoch;
-    type Scheme = Scheme<PublicKey, MinSig>;
+    type Scheme = Scheme;
 
     fn scoped(&self, scope: Self::Scope) -> Option<Scoped<Self::Scheme>> {
         self.inner
@@ -75,16 +71,23 @@ mod tests {
             let provider = SchemeProvider::new();
             assert!(provider.register(
                 epoch,
-                Scheme::certificate_verifier(NAMESPACE, *fixture.outcome.network_identity()),
-            ));
-            assert!(!provider.register(
-                epoch,
-                Scheme::verifier(
+                Scheme::classical_certificate_verifier(
                     NAMESPACE,
-                    fixture.outcome.players().clone(),
-                    fixture.outcome.sharing().clone(),
+                    *fixture.outcome.network_identity()
                 ),
             ));
+            assert!(
+                !provider.register(
+                    epoch,
+                    Scheme::verifier(
+                        NAMESPACE,
+                        fixture.outcome.players().clone(),
+                        fixture.outcome.sharing().clone(),
+                        fixture.outcome.pq_keys.clone(),
+                    )
+                    .expect("fixture keys belong to its players"),
+                )
+            );
             assert_eq!(
                 provider.scheme(epoch).unwrap().participants(),
                 fixture.outcome.players(),
@@ -105,7 +108,10 @@ mod tests {
             let provider = SchemeProvider::new();
             provider.register(
                 epoch,
-                Scheme::certificate_verifier(NAMESPACE, *fixture.outcome.network_identity()),
+                Scheme::classical_certificate_verifier(
+                    NAMESPACE,
+                    *fixture.outcome.network_identity(),
+                ),
             );
             assert!(provider.register(epoch.previous().unwrap(), rotated.schemes[0].clone()));
             assert!(provider.register(epoch.next(), rotated.schemes[0].clone()));
@@ -124,15 +130,23 @@ mod tests {
             let provider = SchemeProvider::new();
             provider.register(
                 epoch,
-                Scheme::certificate_verifier(NAMESPACE, *fixture.outcome.network_identity()),
+                Scheme::classical_certificate_verifier(
+                    NAMESPACE,
+                    *fixture.outcome.network_identity(),
+                ),
             );
             let candidate = match kind {
-                0 => Scheme::certificate_verifier(NAMESPACE, *rotated.outcome.network_identity()),
+                0 => Scheme::classical_certificate_verifier(
+                    NAMESPACE,
+                    *rotated.outcome.network_identity(),
+                ),
                 1 => Scheme::verifier(
                     NAMESPACE,
                     rotated.outcome.players().clone(),
                     rotated.outcome.sharing().clone(),
-                ),
+                    rotated.outcome.pq_keys.clone(),
+                )
+                .expect("fixture keys belong to its players"),
                 _ => rotated.schemes[0].clone(),
             };
             provider.register(epoch, candidate);

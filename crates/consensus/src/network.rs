@@ -1,23 +1,20 @@
 //! The consensus p2p network and the size limit of its messages.
 use std::num::NonZeroU32;
+use tempo_pq::scheme::Scheme;
 
 use commonware_consensus::{
     marshal::{self, standard::Standard},
-    simplex::{self, scheme::bls12381_threshold::vrf::Scheme},
+    simplex,
 };
-use commonware_cryptography::{
-    ChaCha20Poly1305,
-    bls12381::primitives::variant::MinSig,
-    ed25519::{PrivateKey, PublicKey},
-};
+use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_p2p::{authenticated::lookup, utils::mux};
 use commonware_runtime::Supervisor as _;
-use commonware_stream::{
-    SakeCups,
-    cups::{self, Cups},
-    sake::{self, Sake},
-};
+use commonware_stream::cups::{self, Cups};
 use eyre::OptionExt as _;
+use tempo_pq::{
+    handshake::{Directory, HybridSake, HybridSakeCups},
+    scheme::FalconPrivateKey,
+};
 
 use crate::{
     Args,
@@ -38,33 +35,34 @@ use crate::{
 /// starting the p2p network panic instead.
 pub(crate) fn max_message_size(max_participants: NonZeroU32) -> u32 {
     commonware_p2p::max_message_size([
-        mux::prefixed(
-            simplex::max_payload_size::<Scheme<PublicKey, MinSig>, Digest>(max_participants.get()),
-        ),
-        marshal::max_payload_size::<Standard<Block>, Scheme<PublicKey, MinSig>>(
+        mux::prefixed(simplex::max_payload_size::<Scheme, Digest>(
             max_participants.get(),
-            &(),
-        ),
+        )),
+        marshal::max_payload_size::<Standard<Block>, Scheme>(max_participants.get(), &()),
         mux::prefixed(dkg::max_message_size(max_participants)),
     ])
 }
 
-/// Pins the v2026.9.0 wire protocol (SAKE V0, CUPS V0) so that validators on
-/// either commonware release can talk during a rolling upgrade. Versions are
-/// not negotiated: moving to V1 needs every validator to switch together.
+/// Authenticates peers with the hybrid handshake: X25519 + ML-KEM-768 key exchange, signed
+/// by both the Ed25519 identity and the Falcon-512 key that `directory` holds for each peer.
+///
+/// The handshake is not compatible with SAKE, so every validator must switch to it together;
+/// records keep CUPS V1 over ChaCha20-Poly1305.
 fn p2p_upgrader(
     signing_key: PrivateKey,
+    pq_signing_key: FalconPrivateKey,
+    directory: Directory,
     synchrony_bound: std::time::Duration,
     max_handshake_age: std::time::Duration,
-) -> SakeCups<PrivateKey, ChaCha20Poly1305> {
+) -> HybridSakeCups {
     Cups::new(
-        Sake {
-            signer: signing_key,
+        HybridSake {
+            signer: tempo_pq::hybrid::PrivateKey::from_parts(signing_key, pq_signing_key),
+            directory,
             synchrony_bound,
             max_handshake_age,
-            version: sake::Version::V0,
         },
-        cups::Version::V0,
+        cups::Version::V1,
     )
 }
 
@@ -73,9 +71,11 @@ pub(crate) async fn instantiate(
     context: &commonware_runtime::tokio::Context,
     config: &Args,
     signing_key: PrivateKey,
+    pq_signing_key: FalconPrivateKey,
+    directory: Directory,
     max_message_size: u32,
 ) -> eyre::Result<(
-    lookup::Network<commonware_runtime::tokio::Context, SakeCups<PrivateKey, ChaCha20Poly1305>>,
+    lookup::Network<commonware_runtime::tokio::Context, HybridSakeCups>,
     lookup::Oracle<PublicKey>,
 )> {
     // TODO: Find out why `union_unique` should be used. This is the only place
@@ -85,6 +85,8 @@ pub(crate) async fn instantiate(
         namespace,
         handshake: p2p_upgrader(
             signing_key,
+            pq_signing_key,
+            directory,
             config.synchrony_bound.into_duration(),
             config.handshake_stale_after.into_duration(),
         ),
@@ -128,6 +130,6 @@ mod tests {
     /// reviewed: all peers must agree on it.
     #[test]
     fn max_message_size_for_20_validators_is_pinned() {
-        assert_eq!(max_message_size(commonware_utils::NZU32!(20)), 8_388_780);
+        assert_eq!(max_message_size(commonware_utils::NZU32!(20)), 8_402_116);
     }
 }
