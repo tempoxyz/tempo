@@ -183,12 +183,13 @@ enum Call {
 
 /// Frames that called `recover` or `verify` on the SignatureVerifier precompile.
 fn sv_frames(diff: &Diff) -> impl Iterator<Item = &Frame> {
-    diff.calls_to(SIGNATURE_VERIFIER_ADDRESS).filter(|frame| {
-        matches!(
-            frame.input.first_chunk::<4>(),
-            Some(&recoverCall::SELECTOR | &verifyCall::SELECTOR)
-        )
-    })
+    diff.precompile_calls(SIGNATURE_VERIFIER_ADDRESS)
+        .filter(|frame| {
+            matches!(
+                frame.input.first_chunk::<4>(),
+                Some(&recoverCall::SELECTOR | &verifyCall::SELECTOR)
+            )
+        })
 }
 
 /// Classifies `frame`'s input, skipping halted calls and expected non-canonical ABI reverts.
@@ -319,7 +320,7 @@ mod tests {
         (sig, signer)
     }
 
-    fn diff_with(input: Bytes, outcome: Outcome) -> Diff {
+    fn diff_with_runs(input: Bytes, outcome: Outcome, active: bool) -> Diff {
         let frame = Frame {
             parent: None,
             kind: CallKind::StaticCall,
@@ -339,8 +340,12 @@ mod tests {
                 ran: Ran::PreBlock,
             },
             &SlotKeys::default(),
-            |_| true,
+            move |_| active,
         )
+    }
+
+    fn diff_with(input: Bytes, outcome: Outcome) -> Diff {
+        diff_with_runs(input, outcome, true)
     }
 
     fn judge(id: &str, input: Bytes, outcome: Outcome) -> (u64, u64) {
@@ -454,10 +459,57 @@ mod tests {
         let mut report = Report::default();
         report.run(
             CHECKS,
-            &diff_with(oversized.into(), invalid_signature()),
+            &diff_with(oversized.clone().into(), invalid_signature()),
             Some(&TempoHardfork::T2),
         );
         assert!(report.violations.is_empty());
         assert_eq!(report.counts[SIZE].armed, 0);
+
+        // Oversized calldata is also checked by REVERT.
+        assert_eq!(
+            judge(REVERT, oversized.clone().into(), invalid_format()),
+            (1, 0)
+        );
+        assert_eq!(
+            judge(REVERT, oversized.clone().into(), invalid_signature()),
+            (1, 1)
+        );
+
+        // Chains that do not run SignatureVerifier as a precompile (such as Zones at T13) must not
+        // arm any check even when the fork is >= T3 and the codeless address returns empty success.
+        let mut inactive_report = Report::default();
+        inactive_report.run(
+            CHECKS,
+            &diff_with_runs(oversized.into(), Outcome::Return(Bytes::new()), false),
+            Some(&TempoHardfork::T13),
+        );
+        assert!(inactive_report.violations.is_empty());
+        for check in CHECKS {
+            assert_eq!(inactive_report.counts[check.id].armed, 0, "{}", check.id);
+        }
+    }
+
+    #[test_case(
+        [recoverCall::SELECTOR.as_slice(), &[0xff; 8]].concat().into(),
+        Outcome::Return(Bytes::new())
+        => (1, 1) ; "malformed abi returning breaks"
+    )]
+    #[test_case(
+        [recoverCall::SELECTOR.as_slice(), &[0xff; 8]].concat().into(),
+        Outcome::Revert(Bytes::new())
+        => (0, 0) ; "malformed abi reverting is unarmed"
+    )]
+    #[test_case(
+        recoverCall { hash: HASH, signature: valid_secp256k1().0.into() }.abi_encode().into(),
+        invalid_signature()
+        => (1, 0) ; "valid sig reverting with known error holds"
+    )]
+    #[test_case(
+        recoverCall { hash: HASH, signature: valid_secp256k1().0.into() }.abi_encode().into(),
+        Outcome::Revert(Bytes::from_static(&[0xde, 0xad]))
+        => (1, 1) ; "valid sig reverting with unknown error breaks"
+    )]
+    fn revert_check_edge_branches(input: Bytes, outcome: Outcome) -> (u64, u64) {
+        judge(REVERT, input, outcome)
     }
 }
