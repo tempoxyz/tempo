@@ -141,7 +141,7 @@ impl Flows {
                     })
             })
         };
-        // Only the keys: an order's record has a versioned layout, which `Order::load_stored` reads.
+        // Only the keys: `Order::load_stored` reads a record's versioned layout.
         for (id, _) in Mapping::<u128, Order>::new(slots::ORDERS, address).changed(diff) {
             let before = match load(&before, id) {
                 Ok(before) => before,
@@ -433,9 +433,7 @@ impl Book {
 /// A level of a book: one side's orders at one tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Level {
-    /// The book's key.
     pub book: B256,
-    /// Whether it holds bids, rather than asks.
     pub is_bid: bool,
     pub tick: i16,
 }
@@ -458,12 +456,11 @@ impl fmt::Display for Level {
     }
 }
 
-/// The DEX's storage after a step, or before it with the step's writes undone, read through a
+/// The DEX's storage after a step, or before it when it undoes the step's writes, read through a
 /// [`Reader`] as the storage types load it. A slot the state lacks fails to load with a
 /// [`TempoPrecompileError::Database`] error. It stores nothing.
 struct Words<'a, R> {
     reader: &'a R,
-    /// The step's writes to undo, `None` for the storage after it.
     undo: Option<&'a Diff>,
 }
 

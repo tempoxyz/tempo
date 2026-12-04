@@ -1250,9 +1250,8 @@ fn every_slot_an_approval_a_dex_order_and_an_lp_mint_change_belongs_to_a_field()
     assert_eq!(counts(&outcome, storage::LAYOUT), (changed, changed, 0));
 }
 
-/// A book's life: orders placed at a shared and a fresh level, filled across levels, a flip order
-/// flipping, and a cancel. T4 keeps legacy records, strict flips and level totals, T8 writes V2
-/// records and flips in place, and T12 stops keeping level totals.
+/// T4 keeps legacy records, strict flips and level totals, T8 writes V2 records and flips in place,
+/// and T12 stops keeping level totals.
 #[test_case(TempoHardfork::T4)]
 #[test_case(TempoHardfork::T8)]
 #[test_case(TempoHardfork::T12)]

@@ -430,13 +430,9 @@ impl Handler<Order> for OrderHandler {
 }
 
 impl Order {
-    /// Loads order `order_id` from the stablecoin DEX's storage as `storage` reads it, whichever
-    /// layout its record has. A V2 record's book index resolves through `book`, else through the
-    /// `book_keys` it holds. `None` when the ID holds no order, as once the order is filled or
-    /// cancelled, which the record's first word alone tells.
-    ///
-    /// The layout comes from the record's version byte, which a legacy record leaves zero, so a
-    /// record written at any hardfork decodes.
+    /// Loads order `order_id` from the DEX's `storage` in whichever layout its record has, so a
+    /// record written at any hardfork decodes. A V2 record's book index resolves through `book`,
+    /// else `book_keys`. `None` when the ID holds no order, as once it is filled or cancelled.
     ///
     /// # Errors
     /// - `Fatal` — the version byte names no layout
@@ -466,9 +462,9 @@ impl Order {
         Ok((!order.maker.is_zero()).then_some(order))
     }
 
-    /// The words of order `order_id`'s record holding its links, `prev` and `next`, each with the
-    /// bits of it they take, in the layout its first word `slot0` names, legacy when `None`, as before
-    /// T8, when the DEX writes a record's links without reading its first word.
+    /// The slots holding order `order_id`'s `prev` and `next` links, each with its bit mask, in the
+    /// layout its first word `slot0` names. `None` reads as legacy, as before T8, when the DEX
+    /// writes a record's links without reading its first word.
     ///
     /// # Errors
     /// - `Fatal` — the version byte names no layout
@@ -922,8 +918,6 @@ mod tests {
         Ok(())
     }
 
-    /// A record of any layout loads as the order it stores, at any hardfork, and an emptied one
-    /// as none.
     #[test_matrix(
         [OrderVersion::Legacy, OrderVersion::V1, OrderVersion::V2],
         [TempoHardfork::T7, TempoHardfork::T8]
