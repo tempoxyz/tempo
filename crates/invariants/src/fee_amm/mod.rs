@@ -614,6 +614,7 @@ mod tests {
             timestamp: U256::ZERO,
             chain_id: 0,
             spec: TempoHardfork::default(),
+            kind: tempo_primitives::TempoEvmKind::L1,
             diff: diff.as_ref(),
             selected: &|_| true,
         };

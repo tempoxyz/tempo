@@ -25,6 +25,7 @@ use crate::{
 /// Reads models from the state after a step and, with its `effects`, from the state before it, and
 /// checks them into a report at the step's hardfork. Views run as `E` calls them.
 pub(super) struct EvmReader<'a, E> {
+    engine: &'a E,
     db: &'a Db,
     /// Views of the state after the step.
     after: EvmViews<'a, E>,
@@ -47,6 +48,7 @@ impl<'a, E: Engine> EvmReader<'a, E> {
         report: &'a mut Report,
     ) -> Self {
         Self {
+            engine,
             db,
             after: EvmViews::new(
                 engine,
@@ -133,6 +135,9 @@ impl<'a, E: Engine> model::Reader for EvmReader<'a, E> {
     }
 
     fn sload(&mut self, address: Address, slot: U256) -> Option<U256> {
+        if let Some(word) = self.engine.mirrored_sload(address, slot, self.spec) {
+            return Some(word);
+        }
         self.db.pre.restore_missed(false);
         let word = self.db.view().get_storage(&address, &slot).ok()?;
         (!self.db.pre.missed()).then_some(word)

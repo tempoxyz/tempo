@@ -39,12 +39,22 @@ pub(crate) fn check<R: Reader>(reader: &mut R, token: Address, diff: &Diff, scop
     } else {
         Vec::new()
     };
+    let non_static: Vec<&Frame> = frames
+        .iter()
+        .copied()
+        .filter(|frame| frame.kind != CallKind::StaticCall)
+        .collect();
+    // Exclude steps where fees or another precompile mutated this token outside the single frame.
     let alone = diff.calls.is_some()
-        && frames
+        && non_static.len() == 1
+        && !diff
+            .logs
             .iter()
-            .filter(|frame| frame.kind != CallKind::StaticCall)
-            .count()
-            == 1;
+            .enumerate()
+            .any(|(i, log)| log.address == token && !non_static[0].logs.contains(&i))
+        && handler.balances[TIP_FEE_MANAGER_ADDRESS]
+            .changed(diff)
+            .is_none();
 
     let reward_call = build_reward_call(reader, &handler, diff, &frames, alone);
     let disabled = build_reward_disabled(&handler, diff, &frames);

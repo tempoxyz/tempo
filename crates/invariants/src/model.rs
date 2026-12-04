@@ -6,7 +6,7 @@ use tempo_precompiles::{
     storage::{Slot, Storable},
     tip20::TIP20Token,
 };
-use tempo_primitives::is_tip20_prefix;
+use tempo_primitives::{TempoEvmKind, is_tip20_prefix};
 
 use crate::{
     Check, Checked, Observe, Ran, StepChecked, TempoHardfork, Views,
@@ -29,6 +29,8 @@ pub struct Scope<'a> {
     pub chain_id: u64,
     /// The active Tempo hardfork.
     pub spec: TempoHardfork,
+    /// Whether the chain executes as Tempo L1 or a zone.
+    pub kind: TempoEvmKind,
     /// The accounts the step changed, sorted.
     pub changed: &'a [Address],
     /// What the step did and wrote to the protocol contracts, `None` for a state checked on its

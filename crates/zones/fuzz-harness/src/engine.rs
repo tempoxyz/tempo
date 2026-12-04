@@ -19,10 +19,11 @@ use tempo_fuzz_engine::{Area, Chain, Engine, Rejection, chain_spec_on, genesis_c
 use tempo_fuzz_types::{ChainSpecInput, ErrorClass, HarnessInputKind};
 use tempo_precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, STORAGE_CREDITS_ADDRESS,
-    tip20::is_tip20_prefix,
+    TIP403_REGISTRY_ADDRESS,
+    tip20::{self, is_tip20_prefix},
 };
 use tempo_primitives::{
-    TempoHeader, TempoTxEnvelope,
+    TempoEvmKind, TempoHeader, TempoTxEnvelope,
     transaction::envelope::{TEMPO_SYSTEM_TX_SENDER, TEMPO_SYSTEM_TX_SIGNATURE},
 };
 use zone_chainspec::ZoneChainSpec;
@@ -75,6 +76,7 @@ impl Engine for Zone {
         .1;
     const INPUTS: &'static [HarnessInputKind] =
         &[HarnessInputKind::State, HarnessInputKind::Blockchain];
+    const KIND: TempoEvmKind = TempoEvmKind::Zone;
 
     fn chain(&self, input: &ChainSpecInput) -> Result<Chain<Self>, Rejection> {
         let (_, zone_id) = decode_zone_chain_id(input.chain_id)
@@ -134,6 +136,19 @@ impl Engine for Zone {
             }
             _ => Address::ZERO,
         }
+    }
+
+    /// Mirrors L1 TIP-403 registry storage and T15+ TIP-20 pause flags, matching
+    /// `L1OverlayDB::get_storage`.
+    fn mirrored_sload(&self, address: Address, slot: U256, spec: TempoHardfork) -> Option<U256> {
+        let mirrored = address == TIP403_REGISTRY_ADDRESS
+            || (spec.is_t15() && is_tip20_prefix(address) && slot == tip20::slots::PAUSED);
+        mirrored.then(|| {
+            self.l1
+                .read_l1_storage(address, B256::from(slot), 0)
+                .unwrap_or_default()
+                .into()
+        })
     }
 
     /// `advanceTempo` to the direct child of the Tempo block the zone last imported, at the zone

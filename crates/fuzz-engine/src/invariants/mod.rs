@@ -254,6 +254,7 @@ pub(crate) fn check<E: Engine>(
         timestamp: env.block.timestamp,
         chain_id: env.version.chain_id,
         spec: env.spec,
+        kind: E::KIND,
         diff: diff.as_ref(),
         selected: &selected,
     };

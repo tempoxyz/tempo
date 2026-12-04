@@ -5,7 +5,7 @@
 use std::sync::{Arc, LazyLock};
 
 use alloy_consensus::transaction::Recovered;
-use alloy_primitives::Address;
+use alloy_primitives::{Address, U256};
 use evm2::evm::Cache;
 use reth_consensus::{Consensus, HeaderValidator};
 use reth_evm::{BlockExecutionError, BlockExecutorFactory, ConfigureEvm};
@@ -13,7 +13,9 @@ use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork, spec::TempoConsen
 use tempo_evm::{TempoEvm, TempoEvmConfig, TempoEvmEnv, consensus::TempoConsensus};
 use tempo_fuzz_types::{ChainSpecInput, HarnessInputKind};
 use tempo_invariants::Area;
-use tempo_primitives::{Block, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope};
+use tempo_primitives::{
+    Block, TempoEvmKind, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope,
+};
 
 use crate::{Rejection, chain, state};
 
@@ -74,6 +76,8 @@ pub trait Engine {
     const HARDFORKS: &'static [TempoHardfork];
     /// The input modes the harness executes.
     const INPUTS: &'static [HarnessInputKind];
+    /// Whether the chain executes as Tempo L1 or a zone.
+    const KIND: TempoEvmKind = TempoEvmKind::L1;
 
     /// The chain `input` describes, or why it is not executable.
     fn chain(&self, input: &ChainSpecInput) -> Result<Chain<Self>, Rejection>;
@@ -90,6 +94,12 @@ pub trait Engine {
     /// account-scoped view only to the account it reads, that account. `Address::ZERO` by default.
     fn view_caller(&self, _target: Address, _input: &[u8]) -> Address {
         Address::ZERO
+    }
+
+    /// Storage mirrored from another chain (such as L1 TIP-403 and T15+ pause slots on a zone),
+    /// `None` when `(address, slot)` is read from local state.
+    fn mirrored_sload(&self, _address: Address, _slot: U256, _spec: TempoHardfork) -> Option<U256> {
+        None
     }
 
     /// Transactions that open a block (header built by the harness) before the input's, built

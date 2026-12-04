@@ -1602,3 +1602,77 @@ fn each_receipt_after_a_blocks_first_is_judged_for_its_cumulative_gas() {
     let outcome = run(genesis(), vec![block]);
     assert_eq!(counts(&outcome, "TEMPO-BLOCK-GAS-MONOTONIC"), (2, 2, 0));
 }
+
+#[test]
+fn tip20_invariants_handle_in_process_dex_spend_and_fee_token_reward_distribution() {
+    let base = Address::with_last_byte(1) | PATH_USD_ADDRESS;
+    let approve = ITIP20::approveCall {
+        spender: STABLECOIN_DEX_ADDRESS,
+        amount: U256::from(200_000_000u64),
+    };
+    let place = IStablecoinDEX::placeCall {
+        token: base,
+        amount: 100_000_000,
+        isBid: false,
+        tick: 10,
+    };
+    let priced = |nonce: u64, to: Address, input: Vec<u8>| {
+        TempoTxEnvelope::Legacy(
+            TxLegacy {
+                chain_id: Some(CHAIN_ID),
+                nonce,
+                gas_price: 10_000_000_000,
+                gas_limit: 5_000_000,
+                to: TxKind::Call(to),
+                value: U256::ZERO,
+                input: input.into(),
+            }
+            .into_signed(Signature::test_signature()),
+        )
+        .encoded_2718()
+        .into()
+    };
+    let txs = vec![
+        call(0, base, approve.abi_encode().into(), 1_000_000),
+        call(
+            1,
+            STABLECOIN_DEX_ADDRESS,
+            IStablecoinDEX::createPairCall { base }.abi_encode().into(),
+            5_000_000,
+        ),
+        call(
+            2,
+            STABLECOIN_DEX_ADDRESS,
+            place.abi_encode().into(),
+            5_000_000,
+        ),
+        call(
+            3,
+            PATH_USD_ADDRESS,
+            ITIP20::setRewardRecipientCall { recipient: SENDER }
+                .abi_encode()
+                .into(),
+            1_000_000,
+        ),
+        priced(
+            4,
+            PATH_USD_ADDRESS,
+            ITIP20::distributeRewardCall {
+                amount: U256::from(10_000u64),
+            }
+            .abi_encode(),
+        ),
+    ];
+    let outcome = run(genesis(), vec![t4_block(txs)]);
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success),
+        "{:?}",
+        outcome.receipts
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    assert!(counts(&outcome, tip20::calls::ALLOWANCE).1 > 0);
+    assert!(counts(&outcome, tip20::rewards::REWARD_CALL).1 > 0);
+}
