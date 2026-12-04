@@ -36,8 +36,9 @@ env:
   CARGO_HTTP_TIMEOUT: "180"
   CARGO_TERM_COLOR: always
   RUSTC_WRAPPER: "sccache"
-  # Foundry master at the evm2 35aa328 bump (foundry-rs/foundry#18673).
-  FOUNDRY_REF: 84bb00c3e2bb8bc13372d3faf9ef777b4e1120db
+  # foundry-rs/foundry#19023 (SLH-DSA-SHA2-128s signature type) on master at the evm2 35aa328
+  # bump (foundry-rs/foundry#18673). Move back to master once #19023 merges.
+  FOUNDRY_REF: 0c18e2947058e1da6728f01a29f1de88745c63ea
 
 jobs:
   check-specs-changes:
