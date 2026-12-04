@@ -7,8 +7,8 @@ pub mod dispatch;
 
 use crate::{
     error::{Result, TempoPrecompileError},
-    storage::{Handler, Mapping, StorageCtx},
-    tip_fee_manager::amm::{FeeRoute, Pool, compute_amount_out},
+    storage::{Handler, Mapping, Slot, StorageCtx, StorageKey},
+    tip_fee_manager::amm::{FeeRoute, PlannedRoute, Pool},
     tip20::{ITIP20, TIP20Token, validate_usd_currency},
     tip20_factory::TIP20Factory,
     tip403_registry::AuthRole,
@@ -64,9 +64,17 @@ impl TipFeeManager {
         self.__initialize()
     }
 
+    /// Returns the storage slot of `validator`'s preferred fee token (`validator_tokens[validator]`).
+    pub fn validator_token_slot(&self, validator: Address) -> U256 {
+        validator.mapping_slot(self.validator_tokens.slot())
+    }
+
     /// Returns the validator's preferred fee token, falling back to [`DEFAULT_FEE_TOKEN`].
     pub fn get_validator_token(&self, beneficiary: Address) -> Result<Address> {
-        let token = self.validator_tokens[beneficiary].read()?;
+        // Same slot as `self.validator_tokens[beneficiary]`, without populating the mapping's
+        // handler cache (a heap allocation) for this one-shot read.
+        let token =
+            Slot::<Address>::new(self.validator_token_slot(beneficiary), self.address).read()?;
 
         if token.is_zero() {
             Ok(DEFAULT_FEE_TOKEN)
@@ -177,9 +185,12 @@ impl TipFeeManager {
         tip20_token.transfer_fee_pre_tx(fee_payer, max_amount)?;
 
         if !skip_liquidity_check {
-            let (route, ..) = self.plan_fee_route(user_token, validator_token, max_amount)?;
-            let route = route.ok_or_else(TIPFeeAMMError::insufficient_liquidity)?;
-            self.reserve_fee_liquidity(user_token, validator_token, max_amount, route)?;
+            let plan =
+                self.plan_fee_route_inner(user_token, validator_token, max_amount, |_, _| {})?;
+            if plan.route.is_none() {
+                return Err(TIPFeeAMMError::insufficient_liquidity().into());
+            }
+            self.reserve_fee_liquidity(plan)?;
         }
 
         // Return the user's token preference
@@ -187,32 +198,31 @@ impl TipFeeManager {
     }
 
     /// Reserves AMM liquidity needed to settle the selected fee route after transaction execution.
-    fn reserve_fee_liquidity(
-        &mut self,
-        user_token: Address,
-        validator_token: Address,
-        max_amount: U256,
-        route: FeeRoute,
-    ) -> Result<()> {
-        match route {
-            FeeRoute::SameToken => {}
-            FeeRoute::Direct if self.storage.spec().is_t1c() => {
-                let amount_out: u128 = compute_amount_out(max_amount)?
+    ///
+    /// Uses the pool ids and swap outputs the planner already computed for the selected route.
+    fn reserve_fee_liquidity(&mut self, plan: PlannedRoute) -> Result<()> {
+        match plan.route {
+            None | Some(FeeRoute::SameToken) => {}
+            Some(FeeRoute::Direct) if self.storage.spec().is_t1c() => {
+                let amount_out: u128 = plan
+                    .amount_out
                     .try_into()
                     .map_err(|_| TempoPrecompileError::under_overflow())?;
-                self.reserve_pool_liquidity(self.pool_id(user_token, validator_token), amount_out)?;
+                self.reserve_pool_liquidity(plan.first_pool, amount_out)?;
             }
-            FeeRoute::Direct => {}
-            FeeRoute::TwoHop(intermediate) => {
+            Some(FeeRoute::Direct) => {}
+            Some(FeeRoute::TwoHop(intermediate)) => {
                 // T5+ implies T1C+, so reservation is always required here.
-                let out1: u128 = compute_amount_out(max_amount)?
+                let out1: u128 = plan
+                    .amount_out
                     .try_into()
                     .map_err(|_| TempoPrecompileError::under_overflow())?;
-                let out2: u128 = compute_amount_out(U256::from(out1))?
+                let out2: u128 = plan
+                    .amount_out2
                     .try_into()
                     .map_err(|_| TempoPrecompileError::under_overflow())?;
-                self.reserve_pool_liquidity(self.pool_id(user_token, intermediate), out1)?;
-                self.reserve_pool_liquidity(self.pool_id(intermediate, validator_token), out2)?;
+                self.reserve_pool_liquidity(plan.first_pool, out1)?;
+                self.reserve_pool_liquidity(plan.second_pool, out2)?;
                 self.two_hop_intermediate.t_write(intermediate)?;
             }
         }
@@ -247,21 +257,19 @@ impl TipFeeManager {
         let hop_token = self.two_hop_intermediate.t_read()?;
         let validator_token = self.get_validator_token(beneficiary)?;
 
+        // The swaps return `compute_amount_out` of their input, and a zero spend swaps nothing
+        // and credits zero, so the credited amount is the last swap's output.
         let amount = if fee_token == validator_token {
             actual_spending
+        } else if actual_spending.is_zero() {
+            U256::ZERO
         } else if hop_token.is_zero() {
             // Single-hop (direct) swap
-            if !actual_spending.is_zero() {
-                self.execute_fee_swap(fee_token, validator_token, actual_spending)?;
-            }
-            compute_amount_out(actual_spending)?
+            self.execute_fee_swap(fee_token, validator_token, actual_spending)?
         } else {
             // Two-hop swap (only in T5+): each hop applies M = 9970/10000 sequentially
-            if !actual_spending.is_zero() {
-                let out1 = self.execute_fee_swap(fee_token, hop_token, actual_spending)?;
-                self.execute_fee_swap(hop_token, validator_token, out1)?;
-            }
-            compute_amount_out(compute_amount_out(actual_spending)?)?
+            let out1 = self.execute_fee_swap(fee_token, hop_token, actual_spending)?;
+            self.execute_fee_swap(hop_token, validator_token, out1)?
         };
 
         self.increment_collected_fees(beneficiary, validator_token, amount)?;
@@ -280,7 +288,13 @@ impl TipFeeManager {
             return Ok(());
         }
 
-        self.collected_fees[validator][token].sinc(amount)?;
+        // Same slot as `self.collected_fees[validator][token]`, without populating the nested
+        // mappings' handler caches (heap allocations) for this one-shot update.
+        Slot::<U256>::new(
+            token.mapping_slot(validator.mapping_slot(self.collected_fees.slot())),
+            self.address,
+        )
+        .sinc(amount)?;
 
         Ok(())
     }
@@ -334,6 +348,7 @@ mod tests {
         error::TempoPrecompileError,
         storage::{ContractStorage, StorageCtx, hashmap::HashMapStorageProvider},
         test_util::{FeeAmmSetup, TIP20Setup},
+        tip_fee_manager::amm::compute_amount_out,
         tip20::{ITIP20, TIP20Token},
         tip403_registry::{ITIP403Registry, TIP403Registry},
     };
