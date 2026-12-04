@@ -23,6 +23,8 @@ pub struct Scope<'a> {
     pub holders: &'a [Address],
     /// The block's fee recipient.
     pub beneficiary: Address,
+    /// The block's height.
+    pub block_number: u64,
     /// The accounts the step changed, sorted.
     pub changed: &'a [Address],
     /// What the step did and wrote to the protocol contracts, `None` for a state checked on its
@@ -46,6 +48,12 @@ pub trait Reader {
 
     /// Views of the state after the step, for reads that choose which models to check.
     fn after(&mut self) -> &mut Self::Views;
+
+    /// The hardfork at which the step ran.
+    fn spec(&self) -> TempoHardfork;
+
+    /// Whether the chain runs `address` as a precompile.
+    fn is_precompile(&self, address: &Address) -> bool;
 
     /// Reads the model `at` names at `contract` after the step and, with a step, before it, and
     /// runs its checks and step checks. A read that fails breaks `view`.

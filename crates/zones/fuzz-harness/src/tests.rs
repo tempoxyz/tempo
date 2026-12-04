@@ -254,9 +254,9 @@ fn t15_transfers_follow_identity_enforcement() {
         let counts = &outcome.invariant_counts[id];
         assert!(counts.armed > 0, "{id} never armed: {counts:?}");
     }
-    // Zones run no fee AMM or DEX, so their invariants judge nothing.
+    // Zones run no fee AMM, DEX or validator config, so their invariants judge nothing.
     let counts = &outcome.invariant_counts;
-    for area in [Area::FeeAmm, Area::Dex] {
+    for area in [Area::FeeAmm, Area::Dex, Area::ValidatorConfig] {
         let mut ids = area.checks().into_iter().map(|check| check.id());
         assert!(
             ids.all(|id| counts.get(id).is_none_or(|counts| counts.evaluated == 0)),
@@ -385,7 +385,7 @@ fn the_c_abi_takes_a_zone_input_and_reports_zone_capabilities() {
     assert_eq!(capabilities.supported_hardforks.as_slice(), Zone::HARDFORKS);
     let listed = |id: &str| capabilities.invariants.iter().any(|info| info.id == id);
     assert!(Area::Tip20.checks().iter().all(|check| listed(check.id())));
-    for area in [Area::FeeAmm, Area::Dex] {
+    for area in [Area::FeeAmm, Area::Dex, Area::ValidatorConfig] {
         let ids = area.checks().into_iter().map(|check| check.id());
         assert!(
             !ids.chain(area.view().map(|(id, _)| id)).any(listed),
