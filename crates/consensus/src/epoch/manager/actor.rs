@@ -41,7 +41,7 @@ use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
 use alloy_consensus::BlockHeader as _;
 use commonware_consensus::{
     simplex::{self, config::Floor, elector},
-    types::{Epoch, EpochDelta, Epocher as _, Height},
+    types::{Epoch, EpochDelta, Epocher as _, Height, TermLength, ViewDelta},
 };
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_macros::select;
@@ -379,7 +379,12 @@ where
                 epoch,
                 floor,
                 scheme,
-                elector: elector::RoundRobin::<commonware_cryptography::Sha256>::default(),
+                elector: elector::RoundRobin::<commonware_cryptography::Sha256>::default()
+                    .with_term(
+                        TermLength::new(commonware_utils::NZU32!(3)),
+                        self.config.inactive_time_before_leader_skip,
+                        ViewDelta::zero(),
+                    ),
                 strategy: Sequential,
 
                 reporter: application.clone(),
