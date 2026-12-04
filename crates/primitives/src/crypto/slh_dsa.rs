@@ -328,7 +328,7 @@ mod tests {
             &sig,
             &payload.hash_slh_dsa_message()
         ));
-        let mut tampered = sig.clone();
+        let mut tampered = sig;
         tampered[100] ^= 1;
         assert!(!verify_slh_dsa_256s(&pk, &tampered, &payload));
         assert!(derive_slh_dsa_256s_owner_id(&pk).is_some());

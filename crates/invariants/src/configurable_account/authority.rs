@@ -95,7 +95,11 @@ fn quorum(
             .signatures()
             .iter()
             .map(|approval| Approval {
-                owner: approval.approval_owner(&digest).ok(),
+                // A `configV0` owner ID is `0x00 * 12 || address`.
+                owner: approval
+                    .approval_owner(&digest)
+                    .ok()
+                    .map(Address::from_word),
                 len: approval.encoded_length(),
                 slh_dsa: approval.is_slh_dsa(),
             })
