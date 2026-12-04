@@ -78,6 +78,7 @@ manual_string_new = "warn"
 uninlined_format_args = "warn"
 use_self = "warn"
 redundant_clone = "warn"
+items_after_test_module = "warn"
 cast_lossless = "deny"
 default_constructed_unit_structs = "allow"
 

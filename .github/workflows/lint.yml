@@ -352,6 +352,29 @@ jobs:
             exit 1
           fi
 
+  repo-hygiene:
+    name: repo hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run repo hygiene unit tests
+        run: PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_check_*.py' -v
+      - name: Check repo hygiene
+        run: python3 scripts/check_repo_hygiene.py
+      - name: Check Rust style on PR diff
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/check_rust_style_diff.py --base "${{ github.event.pull_request.base.sha }}"
+
   lint-success:
     name: lint success
     runs-on: ubuntu-latest
@@ -368,6 +391,7 @@ jobs:
       - zepter
       - no-std
       - readme
+      - repo-hygiene
     timeout-minutes: 30
     steps:
       - name: Secure runner
