@@ -11,7 +11,8 @@ use invariants_core::{Frame, check, ensure};
 use tempo_precompiles::validator_config::ValidatorConfig;
 
 use super::{
-    IValidatorConfig, MAX_SCAN, VALIDATOR_CONFIG_ADDRESS, Words, committed_calls, v1_validators,
+    IValidatorConfig, MAX_SCAN, MAX_VEC_INDEX, VALIDATOR_CONFIG_ADDRESS, Words, committed_calls,
+    v1_validators,
 };
 use crate::{
     Check, Verdict,
@@ -223,7 +224,9 @@ impl Flows {
         let mut array_before = BTreeMap::new();
         let mut array_after = BTreeMap::new();
         for &idx in &array_indices {
-            if let Ok(i) = usize::try_from(idx) {
+            if idx <= MAX_VEC_INDEX
+                && let Ok(i) = usize::try_from(idx)
+            {
                 let slot = &v1.validators_array[i];
                 if let Some(addr) = after_words.slot(slot) {
                     array_after.insert(idx, addr);
@@ -258,7 +261,9 @@ impl Flows {
             }
         }
         for idx in extra_indices {
-            if let Ok(i) = usize::try_from(idx) {
+            if idx <= MAX_VEC_INDEX
+                && let Ok(i) = usize::try_from(idx)
+            {
                 let slot = &v1.validators_array[i];
                 if let Some(addr) = after_words.slot(slot) {
                     array_after.insert(idx, addr);
@@ -303,6 +308,11 @@ fn load_record(words: &Words<'_>, addr: Address) -> Option<Record> {
         inbound_address: words.string(&handler.inbound_address)?,
         outbound_address: words.string(&handler.outbound_address)?,
     })
+}
+
+/// Returns whether `diff` holds any committed mutating (or unknown-selector) call to V1.
+pub(crate) fn has_mutating_call(diff: &Diff) -> bool {
+    committed_calls(diff, VALIDATOR_CONFIG_ADDRESS).any(|frame| decode_call(frame).is_some())
 }
 
 fn decode_call(frame: &Frame) -> Option<V1Call> {

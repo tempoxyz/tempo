@@ -188,7 +188,7 @@ areas! {
         view: configurable_account::VIEW => "The configurable account precompile's views answer.",
     }
     ValidatorConfig {
-        model: validator_config::check => [validator_config::V1_CHECKS, validator_config::V2_CHECKS],
+        model: validator_config::check => [validator_config::v1::CHECKS, validator_config::v2::CHECKS],
     }
     Keychain {
         unrun: [keychain::CHECKS],
