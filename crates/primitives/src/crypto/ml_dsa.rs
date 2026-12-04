@@ -157,7 +157,7 @@ mod tests {
     use crate::crypto::{
         SLH_DSA_CONFIGURABLE_MESSAGE_CONTEXT, SLH_DSA_MESSAGE_CONTEXT, SLH_DSA_TX_CONTEXT,
     };
-    use alloy_primitives::hex;
+    use alloy_primitives::{address, hex};
     use ml_dsa::{B32, ExpandedSigningKey, ExpandedSigningKeyBytes, SigningKey};
     use serde_json::Value;
 
@@ -239,6 +239,40 @@ mod tests {
                 case["tcId"]
             );
         }
+    }
+
+    /// Cross-implementation vector (RustCrypto, fips204, libcrux, ox/noble, dilithium-py): seed
+    /// `0x42 * 32` signs `X = 0x00..=0xff` in the `tempo:tx:v1` role, deterministically.
+    #[test]
+    fn interop_vector_tx_role() {
+        let key = signing_key(0x42);
+        let pk = public_key(&key);
+        let payload = SlhDsaPayload::tx(&(0..=255u8).collect::<Vec<_>>());
+        assert_eq!(
+            payload.ml_dsa_message(),
+            B512::from(hex!(
+                "1e7b80bc8edc552c8feeb2780e111477e5bc70465fac1a77b29b35980c3f0ce4a036a6c9462036824bd56801e62af7e9feba5c22ed8a5af877bf7de117dcac6d"
+            ))
+        );
+        assert_eq!(
+            sha2::Sha256::digest(&pk).as_slice(),
+            hex!("45a9a541defc3959ee916f5fa0a692dd5fb2141256e8ae59d700cf1fea16aafa")
+        );
+        let signature = sign(&key, &payload);
+        assert_eq!(
+            sha2::Sha256::digest(&signature).as_slice(),
+            hex!("55a5730d546fe0ccca99abad77e73a465edc01dfcacdb93f9fbd0cf397463970")
+        );
+        assert!(verify_ml_dsa_87(&pk, &signature, &payload));
+        assert_eq!(
+            derive_ml_dsa_87_address(&pk),
+            address!("0x6420af2356bb55641b75a9dac5d21629c4b02f8e")
+        );
+        // ox's vector: seed `0x07 * 32`.
+        assert_eq!(
+            derive_ml_dsa_87_address(&public_key(&signing_key(0x07))),
+            address!("0xde12ea8d985871cc98883b2765d1630c614132ff")
+        );
     }
 
     #[test]

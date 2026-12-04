@@ -15,6 +15,10 @@ pub const SLH_DSA_128S_VERIFY_GAS: u64 = 200_000;
 
 /// Gas cost for ML-DSA-87 (`0x0a`) signature verification, excluding the calldata cost of its
 /// encoding (TIP-1193).
+///
+/// Provisional: TIP-1193 sets 150,000 for an accelerated verifier and about 450,000 for a portable
+/// one such as RustCrypto `ml-dsa`, and leaves it unscheduled until a verifier is pinned.
+// TODO: settle once TIP-1193 pins the production verifier.
 pub const ML_DSA_87_VERIFY_GAS: u64 = 150_000;
 
 /// Base gas of one `KECCAK256`.
