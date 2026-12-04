@@ -1,10 +1,12 @@
 //! The stablecoin DEX invariants.
 
+use std::collections::BTreeSet;
+
 use alloy_primitives::U512;
 use invariants_core::{check, ensure};
 use tempo_precompiles::stablecoin_dex::Order;
 
-use super::{Books, Escrow, Flows, Level, calls};
+use super::{Books, Escrow, Flows, IStablecoinDEX::IStablecoinDEXEvents, Level, calls};
 use crate::{Check, Checked, Ran, Step, StepChecked, TempoHardfork, Verdict, storage::Change};
 
 /// The DEX's views answer. Counted by runners that read the model, not judged by a check here.
@@ -65,14 +67,30 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: ORDER_ID,
-        doc: "The next order ID only grows, and each order a step creates takes an ID the step moved it past.",
+        doc: "The next order ID only grows, and each order a step creates or places takes a distinct ID the step moved it past.",
         covers: ["TEMPO-DEX1"],
         judge: |f: &Flows| {
-            let created: Vec<u128> = f
+            // An order placed and cancelled within the step leaves no record, only its event.
+            let placed: Vec<u128> = f
+                .calls
+                .iter()
+                .flatten()
+                .flat_map(|call| &call.events)
+                .filter_map(|event| match event {
+                    IStablecoinDEXEvents::OrderPlaced(e) => Some(e.orderId),
+                    _ => None,
+                })
+                .collect();
+            let distinct: BTreeSet<u128> = placed.iter().copied().collect();
+            if distinct.len() < placed.len() {
+                return Some(Verdict::Broken(format!("placed orders {placed:?} reuse an ID")));
+            }
+            let created: BTreeSet<u128> = f
                 .orders
                 .iter()
                 .filter(|(_, c)| c.before.is_none() && c.after.is_some())
                 .map(|(&id, _)| id)
+                .chain(distinct)
                 .collect();
             let verdict = match f.next_order_id {
                 None if created.is_empty() => return None,
