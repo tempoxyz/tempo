@@ -20,7 +20,7 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-FEE-CALL` |  |  |  |  | TEMPO-AMM5, TEMPO-AMM7, TEMPO-AMM8, TEMPO-AMM10, TEMPO-AMM11, TEMPO-AMM12, TEMPO-FEE1, TEMPO-FEE2 | Each committed `mint`, `burn`, `rebalanceSwap`, `setUserToken`, `setValidatorToken` and `distributeFees` emits exactly its one event, naming its caller and arguments, with the amounts it returned; a burn pays its amounts to `to`, a rebalance takes `amountIn` from its caller and pays `amountOut` to `to`, and a distribution emits `FeesDistributed` for every fee collected, or nothing when none were. |
 | `TEMPO-FEE-TRANSIENT` |  |  |  |  | TEMPO-FEE13, TEMPO-FEE14 | No step writes the fee manager's transient fee swap reservations or two-hop intermediate to persistent storage. |
 | `TEMPO-AMM-BURN-PRO-RATA` |  |  |  |  | TEMPO-AMM17 | A burn pays `liquidity * reserve / totalSupply` of each token, rounded down. |
-| `TEMPO-AMM-EXIT` |  |  |  |  | TEMPO-AMM24, TEMPO-AMM34 | An LP holder burning its whole position never halts or panics. |
+| `TEMPO-AMM-EXIT` |  |  |  |  |  | An LP holder burning its whole position never halts or panics. |
 | `TEMPO-DEX-CUSTODY` |  |  |  |  | TEMPO-DEX10 | The DEX holds, of each token, at least its users' internal balances of it plus its live orders' escrow in it. |
 | `TEMPO-DEX-CUSTODY-STEP` |  |  |  |  |  | The DEX's holdings of each token never fall by more than what it owes in it. |
 | `TEMPO-DEX-ORDER-ID` |  |  |  |  | TEMPO-DEX1 | The next order ID only grows, and each order a step creates takes an ID the step moved it past. |

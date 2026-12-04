@@ -222,7 +222,6 @@ pub const CHECKS: &[Check<Exit>] = &[
     check! {
         id: EXIT,
         doc: "An LP holder burning its whole position never halts or panics.",
-        covers: ["TEMPO-AMM24", "TEMPO-AMM34"],
         over: |e: &Exit| turns(e),
         judge: |_, turn| match turn.burn.outcome.as_ref()? {
             Outcome::Halt => Some(Verdict::Broken("halted".to_string())),
