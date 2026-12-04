@@ -64,6 +64,54 @@ impl AmmLiquidityCache {
         Ok(this)
     }
 
+    /// Fast read-only liquidity check using only the in-memory cache.
+    ///
+    /// Returns `Some(true)` if cached reserves are definitely sufficient, `Some(false)` if
+    /// all candidate pools are cached and insufficient, or `None` if a state lookup is needed.
+    pub(crate) fn has_cached_liquidity(&self, user_token: Address, fee: U256) -> Option<bool> {
+        let inner = self.inner.read();
+        if inner.unique_tokens.contains(&user_token) {
+            return Some(true);
+        }
+        let out1 = compute_amount_out(fee).ok()?;
+        let out2 = if inner.hardfork.is_t5() {
+            Some(compute_amount_out(out1).ok()?)
+        } else {
+            None
+        };
+        let mut any_missing = false;
+        for &validator_token in &inner.unique_tokens {
+            let direct = inner
+                .pool_cache
+                .get(&(user_token, validator_token))
+                .copied();
+            let mut defer = match direct {
+                Some(r) if r >= out1 => return Some(true),
+                Some(_) => false,
+                None => true,
+            };
+            if let Some(out2) = out2 {
+                if let Some(hop) = inner.quote_token_cache.get(&user_token).copied() {
+                    if !hop.is_zero() && hop != validator_token {
+                        let r1 = inner.pool_cache.get(&(user_token, hop)).copied();
+                        let r2 = inner.pool_cache.get(&(hop, validator_token)).copied();
+                        match (r1, r2) {
+                            (Some(r1), Some(r2)) if r1 >= out1 && r2 >= out2 => return Some(true),
+                            (Some(_), Some(_)) => {}
+                            _ => defer = true,
+                        }
+                    }
+                } else {
+                    defer = true;
+                }
+            }
+            if defer {
+                any_missing = true;
+            }
+        }
+        if any_missing { None } else { Some(false) }
+    }
+
     /// Checks whether there's enough liquidity in at least one of the AMM pools used by recent
     /// validators for the given fee token and fee amount. On T5+, as per [TIP-1033], considers
     /// the two-hop fallback through an intermediate `userToken.quoteToken()`.
@@ -1127,5 +1175,53 @@ mod tests {
         let cache = AmmLiquidityCache::with_unique_tokens(vec![token_a]);
         assert!(cache.track_tokens(&[token_b, token_b]));
         assert_eq!(cache.inner.read().unique_tokens.len(), 2);
+    }
+
+    #[test]
+    fn test_has_cached_liquidity_true_false_and_none() {
+        let user = Address::repeat_byte(0x11);
+        let validator = Address::repeat_byte(0x22);
+
+        let own = AmmLiquidityCache {
+            inner: Arc::new(RwLock::new(AmmLiquidityCacheInner {
+                unique_tokens: vec![user],
+                ..Default::default()
+            })),
+        };
+        assert_eq!(own.has_cached_liquidity(user, U256::from(100)), Some(true));
+
+        let missing = AmmLiquidityCache {
+            inner: Arc::new(RwLock::new(AmmLiquidityCacheInner {
+                unique_tokens: vec![validator],
+                ..Default::default()
+            })),
+        };
+        assert_eq!(missing.has_cached_liquidity(user, U256::from(100)), None);
+
+        let sufficient = AmmLiquidityCache {
+            inner: Arc::new(RwLock::new(AmmLiquidityCacheInner {
+                unique_tokens: vec![validator],
+                pool_cache: [((user, validator), U256::from(10_000))]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            })),
+        };
+        assert_eq!(
+            sufficient.has_cached_liquidity(user, U256::from(100)),
+            Some(true)
+        );
+
+        let insufficient = AmmLiquidityCache {
+            inner: Arc::new(RwLock::new(AmmLiquidityCacheInner {
+                unique_tokens: vec![validator],
+                pool_cache: [((user, validator), U256::from(1))].into_iter().collect(),
+                ..Default::default()
+            })),
+        };
+        assert_eq!(
+            insufficient.has_cached_liquidity(user, U256::from(100)),
+            Some(false)
+        );
     }
 }

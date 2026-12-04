@@ -7,9 +7,20 @@ use crate::{
 };
 
 use alloy_consensus::{Transaction, transaction::Recovered};
-use alloy_primitives::{Address, B256, U256};
-use evm2::{EvmFeatures, evm::DynDatabase, registry::HandlerError};
-use parking_lot::RwLock;
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
+use evm2::{
+    EvmFeatures,
+    ethereum::{
+        validate_execution_gas_limit_cap, validate_floor_gas, validate_intrinsic_gas,
+        validate_tx_gas_limit_cap,
+    },
+    evm::DynDatabase,
+    interpreter::gas::{COLD_SLOAD_COST, WARM_SSTORE_RESET},
+    registry::HandlerError,
+    version::GasId,
+};
+use parking_lot::{Mutex, RwLock};
+use rayon::prelude::*;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_evm::{BlockExecutorFactory, ConfigureEvm, EvmEnv as _, database::StateProviderDatabase};
 use reth_primitives_traits::{
@@ -30,26 +41,32 @@ use std::{
         Arc,
         atomic::{AtomicU8, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tempo_chainspec::{
     hardfork::{TempoHardfork, TempoHardforks},
     spec::TEMPO_T7_BASE_FEE_FLOOR,
 };
 use tempo_evm::{
-    FeePaymentError, TempoEvm, TempoEvmConfig, TempoEvmEnv, TempoEvmTypes, TempoInvalidTransaction,
-    TempoStateAccess, fee_token_inference_target,
+    FeePaymentError, ResolvedFeeToken, TempoEvm, TempoEvmConfig, TempoEvmEnv, TempoEvmTypes,
+    TempoInvalidTransaction, TempoStateAccess, fee_token_inference_target,
 };
 use tempo_precompiles::{
+    NONCE_PRECOMPILE_ADDRESS,
     configurable_account::CONFIGURABLE_ACCOUNT_CODE_HASH,
     nonce::{INonce, NonceManager},
     storage::StorageActions,
+    tip20::TIP20Token,
     tip20_factory::TIP20Factory,
+    tip403_registry::ALLOW_ALL_POLICY_ID,
 };
 use tempo_primitives::{
     Block, MAX_WEBAUTHN_SIGNATURE_LENGTH, TempoAddressExt, TempoHeader, TempoPrimitives,
     subblock::has_sub_block_nonce_key_prefix,
-    transaction::{TEMPO_EXPIRING_NONCE_KEY, TempoTransaction, tt_signature::PrimitiveSignature},
+    transaction::{
+        TEMPO_EXPIRING_NONCE_KEY, TempoTransaction,
+        tt_signature::{PrimitiveSignature, TempoSignature},
+    },
 };
 
 // Reject AA txs where `valid_before` is too close to current time (or already expired) to prevent block invalidation.
@@ -89,6 +106,43 @@ const MAX_KEYCHAIN_CALL_SCOPES: u8 = 64;
 const MAX_KEYCHAIN_SELECTOR_RULES_PER_SCOPE: u8 = 64;
 /// Maximum number of recipients per selector rule.
 const MAX_KEYCHAIN_RECIPIENTS_PER_SELECTOR: u8 = 64;
+/// Gas cost for expiring nonce transactions (matches `tempo_evm::handler::EXPIRING_NONCE_GAS`).
+const EXPIRING_NONCE_GAS: u64 = 2 * COLD_SLOAD_COST as u64 + 100 + 3 * WARM_SSTORE_RESET as u64;
+/// Maximum number of pooled tip state providers reused across validations in the same epoch.
+const MAX_POOLED_STATE_PROVIDERS: usize = 16;
+/// Maximum reuse age of a pooled tip state provider (expired entries are dropped on next
+/// checkout, release, or head advance).
+const MAX_POOLED_PROVIDER_AGE: Duration = Duration::from_secs(2);
+const MAX_TXPOOL_VALIDATION_WORKERS: usize = 8;
+
+fn txpool_validation_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get().clamp(1, MAX_TXPOOL_VALIDATION_WORKERS));
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|idx| format!("txpool-val-{idx}"))
+            .build()
+        {
+            Ok(pool) => Some(pool),
+            Err(err) => {
+                tracing::warn!(
+                    target: "txpool",
+                    %err,
+                    "failed to build txpool validation rayon pool; falling back to sequential validation"
+                );
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// Minimum batch size to fan validation out across rayon worker threads.
+const PARALLEL_VALIDATION_MIN_BATCH: usize = 1024;
+/// Chunk size for parallel validation batches so epoch advances are observed promptly.
+const PARALLEL_VALIDATION_EPOCH_CHUNK: usize = 512;
 
 /// Validator for Tempo transactions.
 #[derive(Debug)]
@@ -112,6 +166,9 @@ pub struct TempoTransactionValidator<Client, EvmConfig = TempoEvmConfig> {
     /// Tip hash and cache of state reads shared across validation calls, replaced on each
     /// `on_new_head_block`.
     cached_state: RwLock<(B256, Arc<StateCache>)>,
+    /// Pool of open state providers anchored to `(admission_epoch, tip_hash)` to avoid
+    /// reopening an MDBX read transaction on every single-tx RPC admission.
+    cached_providers: StateProviderPool,
     /// The Tempo hardfork active at the current tip, stored as an index into
     /// [`TempoHardfork::VARIANTS`] and updated on each `on_new_head_block`.
     ///
@@ -161,6 +218,7 @@ where
             address_filter: AddressFilter::default(),
             cached_evm_env: parking_lot::RwLock::new(evm_env),
             cached_state: RwLock::new((latest_header.hash(), Arc::new(StateCache::default()))),
+            cached_providers: StateProviderPool::new(latest_header.hash()),
             active_hardfork,
             metrics: ValidationMetrics::default(),
             admission_epoch: RwLock::default(),
@@ -403,75 +461,516 @@ where
     /// Transactions validated against one state share an EVM and the validator's tip-scoped
     /// [`StateCache`], so repeated state reads are served from memory across transactions and
     /// across concurrent validation calls.
-    pub(crate) fn validate_each<TTag>(
+    pub(crate) fn validate_each<TTag: Send>(
         &self,
         transactions: impl IntoIterator<Item = (TTag, TransactionOrigin, TempoPooledTransaction)>,
         mut on_outcome: impl FnMut(TTag, u64, TransactionValidationOutcome<TempoPooledTransaction>),
     ) {
         let start = Instant::now();
         let mut transactions = transactions.into_iter().peekable();
-        // Runs once per admission epoch: the state opened here serves the transactions that
-        // follow until the epoch advances.
-        while transactions.peek().is_some() {
-            // Not `read`, which would park behind an advance that waits on an admission's insert.
-            let admission_epoch = *self.admission_epoch.read_recursive();
-            let (state_provider, cached_state) = match self.latest_state_provider_and_cache() {
-                Ok(provider_and_cache) => provider_and_cache,
-                Err(err) => {
-                    for (tag, _, transaction) in transactions {
-                        on_outcome(
-                            tag,
-                            admission_epoch,
-                            TransactionValidationOutcome::Error(
-                                *transaction.hash(),
-                                Box::new(err.clone()),
-                            ),
-                        );
+        if transactions.size_hint().0 >= PARALLEL_VALIDATION_MIN_BATCH
+            && let Some(pool) = txpool_validation_pool()
+        {
+            let rt_handle = tokio::runtime::Handle::try_current().ok();
+            let mut pending: std::collections::VecDeque<(
+                TTag,
+                TransactionOrigin,
+                TempoPooledTransaction,
+            )> = std::collections::VecDeque::new();
+            while !pending.is_empty() || transactions.peek().is_some() {
+                let admission_epoch = *self.admission_epoch.read_recursive();
+                let mut chunk_items = Vec::with_capacity(PARALLEL_VALIDATION_EPOCH_CHUNK);
+                while chunk_items.len() < PARALLEL_VALIDATION_EPOCH_CHUNK {
+                    if let Some(item) = pending.pop_front() {
+                        chunk_items.push(item);
+                    } else if let Some(item) = transactions.next() {
+                        chunk_items.push(item);
+                    } else {
+                        break;
                     }
-                    break;
                 }
-            };
-            let db = StateCacheDb::new(
-                &cached_state,
-                StateProviderDatabase::new(
-                    (&state_provider as &dyn StateProvider).into_evm_state_provider(),
-                ),
-            );
-            let mut evm_env = self
-                .cached_evm_env
-                .read()
-                .clone()
-                .with_nonce_check_disabled();
-            evm_env.version.features.remove(EvmFeatures::BASE_FEE_CHECK);
+                let evm_env = self.validation_evm_env();
+                let subchunk_size =
+                    (chunk_items.len() / pool.current_num_threads().max(1)).clamp(16, 128);
+                let mut buckets: Vec<Vec<(TTag, TransactionOrigin, TempoPooledTransaction)>> =
+                    Vec::with_capacity(chunk_items.len().div_ceil(subchunk_size));
+                let mut it = chunk_items.into_iter();
+                loop {
+                    let sub: Vec<_> = it.by_ref().take(subchunk_size).collect();
+                    if sub.is_empty() {
+                        break;
+                    }
+                    buckets.push(sub);
+                }
+                let results: Vec<_> = pool.install(|| {
+                    buckets
+                        .into_par_iter()
+                        .map(|sub| {
+                            let _rt_guard = rt_handle.as_ref().map(|h| h.enter());
+                            self.validate_subchunk(admission_epoch, &evm_env, sub)
+                        })
+                        .collect()
+                });
+                for (sub_results, leftovers) in results {
+                    for (tag, outcome) in sub_results {
+                        on_outcome(tag, admission_epoch, outcome);
+                    }
+                    pending.extend(leftovers);
+                }
+            }
+            self.metrics.batch_duration_seconds.record(start.elapsed());
+            return;
+        }
 
-            // Reuse the configured EVM and its loaded reads for every transaction of this epoch.
-            let mut evm = self.inner.evm_config().evm_with_env(db, evm_env);
-            evm.ext_mut().skip_valid_after_check = true;
-            evm.ext_mut().skip_liquidity_check = true;
+        while transactions.peek().is_some() {
+            let admission_epoch = *self.admission_epoch.read_recursive();
+            let (tip, opened_at, state_provider, cached_state) =
+                match self.acquire_provider_and_cache(admission_epoch) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        for (tag, _, transaction) in transactions {
+                            on_outcome(
+                                tag,
+                                admission_epoch,
+                                TransactionValidationOutcome::Error(
+                                    *transaction.hash(),
+                                    Box::new(err.clone()),
+                                ),
+                            );
+                        }
+                        break;
+                    }
+                };
+            let evm_env = self.validation_evm_env();
+            let mut lazy_evm: Option<TempoEvm<'_>> = None;
+            let mut had_error = false;
 
             for (tag, origin, transaction) in transactions.by_ref() {
-                on_outcome(
-                    tag,
-                    admission_epoch,
-                    self.validate_one_with_evm(origin, transaction, &mut evm),
-                );
+                let outcome = match self.try_validate_fast(
+                    origin,
+                    transaction,
+                    &*state_provider,
+                    &cached_state,
+                    &evm_env,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(transaction) => {
+                        let evm = lazy_evm.get_or_insert_with(|| {
+                            let db = StateCacheDb::new(
+                                &cached_state,
+                                StateProviderDatabase::new(
+                                    (&state_provider as &dyn StateProvider)
+                                        .into_evm_state_provider(),
+                                ),
+                            );
+                            let mut evm = self.inner.evm_config().evm_with_env(db, evm_env.clone());
+                            evm.ext_mut().skip_valid_after_check = true;
+                            evm.ext_mut().skip_liquidity_check = true;
+                            evm
+                        });
+                        self.validate_one_with_evm(origin, transaction, evm, &cached_state)
+                    }
+                };
+                if matches!(outcome, TransactionValidationOutcome::Error(..)) {
+                    had_error = true;
+                }
+                on_outcome(tag, admission_epoch, outcome);
                 if *self.admission_epoch.read_recursive() != admission_epoch {
                     break;
                 }
             }
+            drop(lazy_evm);
+            self.release_provider(admission_epoch, tip, opened_at, state_provider, had_error);
         }
         self.metrics.batch_duration_seconds.record(start.elapsed());
     }
 
-    /// Returns the current tip's state provider and matching read cache.
+    fn validation_evm_env(&self) -> TempoEvmEnv {
+        let mut evm_env = self
+            .cached_evm_env
+            .read()
+            .clone()
+            .with_nonce_check_disabled();
+        evm_env.version.features.remove(EvmFeatures::BASE_FEE_CHECK);
+        evm_env
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn validate_subchunk<TTag>(
+        &self,
+        admission_epoch: u64,
+        evm_env: &TempoEvmEnv,
+        items: Vec<(TTag, TransactionOrigin, TempoPooledTransaction)>,
+    ) -> (
+        Vec<(TTag, TransactionValidationOutcome<TempoPooledTransaction>)>,
+        Vec<(TTag, TransactionOrigin, TempoPooledTransaction)>,
+    ) {
+        let (tip, opened_at, state_provider, cached_state) =
+            match self.acquire_provider_and_cache(admission_epoch) {
+                Ok(v) => v,
+                Err(err) => {
+                    return (
+                        items
+                            .into_iter()
+                            .map(|(tag, _, tx)| {
+                                (
+                                    tag,
+                                    TransactionValidationOutcome::Error(
+                                        *tx.hash(),
+                                        Box::new(err.clone()),
+                                    ),
+                                )
+                            })
+                            .collect(),
+                        Vec::new(),
+                    );
+                }
+            };
+
+        let mut out = Vec::with_capacity(items.len());
+        let mut leftovers = Vec::new();
+        let mut lazy_evm: Option<TempoEvm<'_>> = None;
+        let mut had_error = false;
+        let mut iter = items.into_iter();
+
+        while let Some((tag, origin, transaction)) = iter.next() {
+            if *self.admission_epoch.read_recursive() != admission_epoch {
+                leftovers.push((tag, origin, transaction));
+                leftovers.extend(iter);
+                break;
+            }
+            let outcome = match self.try_validate_fast(
+                origin,
+                transaction,
+                &*state_provider,
+                &cached_state,
+                evm_env,
+            ) {
+                Ok(outcome) => outcome,
+                Err(transaction) => {
+                    let evm = lazy_evm.get_or_insert_with(|| {
+                        let db = StateCacheDb::new(
+                            &cached_state,
+                            StateProviderDatabase::new(
+                                (&state_provider as &dyn StateProvider).into_evm_state_provider(),
+                            ),
+                        );
+                        let mut evm = self.inner.evm_config().evm_with_env(db, evm_env.clone());
+                        evm.ext_mut().skip_valid_after_check = true;
+                        evm.ext_mut().skip_liquidity_check = true;
+                        evm
+                    });
+                    self.validate_one_with_evm(origin, transaction, evm, &cached_state)
+                }
+            };
+            if matches!(outcome, TransactionValidationOutcome::Error(..)) {
+                had_error = true;
+            }
+            out.push((tag, outcome));
+        }
+
+        drop(lazy_evm);
+        self.release_provider(admission_epoch, tip, opened_at, state_provider, had_error);
+        (out, leftovers)
+    }
+
+    fn acquire_provider_and_cache(
+        &self,
+        admission_epoch: u64,
+    ) -> ProviderResult<(B256, Instant, StateProviderBox, Arc<StateCache>)> {
+        let tip = self.inner.client().chain_info()?.best_hash;
+        {
+            let mut pool = self.cached_providers.0.lock();
+            if pool.0 == admission_epoch && pool.1 == tip {
+                while let Some((opened_at, provider)) = pool.2.pop() {
+                    if opened_at.elapsed() <= MAX_POOLED_PROVIDER_AGE {
+                        drop(pool);
+                        return Ok((tip, opened_at, provider, self.state_cache_for_tip(tip)));
+                    }
+                }
+            }
+        }
+        let opened_at = Instant::now();
+        let tip_provider = self.inner.client().state_by_block_hash(tip);
+        match tip_provider {
+            Ok(provider) => Ok((tip, opened_at, provider, self.state_cache_for_tip(tip))),
+            Err(err) => {
+                tracing::debug!(
+                    target: "txpool",
+                    %err,
+                    %tip,
+                    "no state provider for tip, validating against latest state"
+                );
+                Ok((
+                    B256::ZERO,
+                    opened_at,
+                    self.inner.client().latest()?,
+                    Arc::new(StateCache::default()),
+                ))
+            }
+        }
+    }
+
+    fn release_provider(
+        &self,
+        admission_epoch: u64,
+        tip: B256,
+        opened_at: Instant,
+        provider: StateProviderBox,
+        had_error: bool,
+    ) {
+        if had_error || tip.is_zero() || opened_at.elapsed() > MAX_POOLED_PROVIDER_AGE {
+            return;
+        }
+        if *self.admission_epoch.read_recursive() != admission_epoch {
+            return;
+        }
+        let mut pool = self.cached_providers.0.lock();
+        if pool.0 != admission_epoch || pool.1 != tip {
+            pool.0 = admission_epoch;
+            pool.1 = tip;
+            pool.2.clear();
+        }
+        if pool.2.len() < MAX_POOLED_STATE_PROVIDERS {
+            pool.2.push((opened_at, provider));
+        }
+    }
+
+    /// Zero-EVM validation fast path for standard T14+ single-call Secp256k1 expiring-nonce
+    /// AA transactions with an explicit TIP-20 fee token that is already verified as valid,
+    /// unpaused, and using `ALLOW_ALL_POLICY_ID` for this tip.
     ///
-    /// Using one tip hash prevents a concurrent head update from pairing old state with a new cache.
+    /// Returns `Err(transaction)` on any cache miss, non-standard shape, or potential rejection
+    /// so the caller falls back to full EVM validation for exact error reporting and cache warming.
+    #[allow(clippy::result_large_err)]
+    fn try_validate_fast(
+        &self,
+        origin: TransactionOrigin,
+        transaction: TempoPooledTransaction,
+        state_provider: &dyn StateProvider,
+        cached_state: &StateCache,
+        evm_env: &TempoEvmEnv,
+    ) -> Result<TransactionValidationOutcome<TempoPooledTransaction>, TempoPooledTransaction> {
+        // Only run the zero-EVM fast path for the standard L1 TempoEvmConfig; custom EVM
+        // configurations (such as zone overlays) stay on the full EVM validation path.
+        let Some(tempo_evm_config) =
+            (self.inner.evm_config() as &dyn std::any::Any).downcast_ref::<TempoEvmConfig>()
+        else {
+            return Err(transaction);
+        };
+        if !tempo_evm_config.supports_fast_pool_validation() {
+            return Err(transaction);
+        }
+        let spec = self.active_hardfork();
+        if !spec.is_t14()
+            || !evm_env.version.features.contains(EvmFeatures::FEE_CHARGE)
+            || !evm_env.version.features.contains(EvmFeatures::EIP3607)
+            || !cached_state.is_expiring_nonce_ring_ready()
+        {
+            return Err(transaction);
+        }
+
+        if transaction.inner().is_system_tx()
+            || transaction.max_fee_per_gas() < self.minimum_fee_cap
+            || transaction.encoded_length() > self.inner.max_tx_input_bytes()
+        {
+            return Err(transaction);
+        }
+
+        let Some(aa_tx) = transaction.inner().as_aa() else {
+            return Err(transaction);
+        };
+        let tx = aa_tx.tx();
+        if tx.nonce_key != TEMPO_EXPIRING_NONCE_KEY
+            || tx.fee_payer_signature.is_some()
+            || tx.key_authorization.is_some()
+            || !tx.tempo_authorization_list.is_empty()
+            || !tx.access_list.is_empty()
+            || !matches!(
+                aa_tx.signature(),
+                TempoSignature::Primitive(PrimitiveSignature::Secp256k1(_))
+            )
+            || tx.calls.len() != 1
+        {
+            return Err(transaction);
+        }
+
+        let call = &tx.calls[0];
+        if !call.to.is_call() || !call.value.is_zero() || call.input.len() > MAX_CALL_INPUT_SIZE {
+            return Err(transaction);
+        }
+
+        let Some(fee_token) = tx.fee_token else {
+            return Err(transaction);
+        };
+        if !cached_state.is_fast_fee_token(&fee_token) {
+            return Err(transaction);
+        }
+
+        if self.address_filter.check(&transaction).is_err()
+            || self.ensure_pool_time_bounds(tx).is_err()
+        {
+            return Err(transaction);
+        }
+
+        let Some(valid_before) = tx.valid_before.map(|v| v.get()) else {
+            return Err(transaction);
+        };
+        let block_ts = evm_env.block.timestamp.saturating_to::<u64>();
+        if valid_before <= block_ts
+            || valid_before > block_ts.saturating_add(spec.expiring_nonce_max_expiry_secs())
+        {
+            return Err(transaction);
+        }
+
+        if tx.chain_id != evm_env.version.chain_id
+            || tx.max_priority_fee_per_gas > tx.max_fee_per_gas
+            || U256::from(tx.gas_limit) > evm_env.block.gas_limit
+            || validate_tx_gas_limit_cap(&evm_env.version, tx.gas_limit).is_err()
+        {
+            return Err(transaction);
+        }
+
+        // Exact intrinsic and floor gas for a single CALL Secp256k1 expiring-nonce AA tx.
+        let params = &evm_env.version.gas_params;
+        let non_zero = call.input.iter().filter(|&&b| b != 0).count() as u64;
+        let tokens =
+            (call.input.len() as u64 - non_zero).saturating_add(non_zero.saturating_mul(4));
+        let intrinsic = params
+            .get(GasId::TxBaseStipend)
+            .saturating_add(tokens.saturating_mul(params.get(GasId::TxTokenCost)))
+            .saturating_add(EXPIRING_NONCE_GAS);
+        let floor = if evm_env.version.features.contains(EvmFeatures::EIP7623) {
+            params
+                .get(GasId::TxFloorCostBase)
+                .saturating_add(tokens.saturating_mul(params.get(GasId::TxFloorCostPerToken)))
+        } else {
+            0
+        };
+        if validate_intrinsic_gas(tx.gas_limit, intrinsic, 0).is_err()
+            || validate_floor_gas(tx.gas_limit, floor).is_err()
+            || validate_execution_gas_limit_cap(&evm_env.version, tx.gas_limit, intrinsic, floor)
+                .is_err()
+        {
+            return Err(transaction);
+        }
+
+        let sender = transaction.sender();
+        let sender_account = match cached_state.get_account_or_load(&sender, state_provider) {
+            Ok(account) => account,
+            Err(_) => return Err(transaction),
+        };
+        if let Some(ref info) = sender_account
+            && info.code_hash != KECCAK256_EMPTY
+        {
+            return Err(transaction);
+        }
+
+        let max_fee = transaction.fee_token_cost();
+        let token = TIP20Token::from_address_unchecked(fee_token);
+        let balance_slot = token.balances[sender].slot();
+        let balance =
+            match cached_state.get_storage_or_load(fee_token, balance_slot, state_provider) {
+                Ok(b) => b,
+                Err(_) => return Err(transaction),
+            };
+        if balance < max_fee {
+            return Err(transaction);
+        }
+
+        // Verify sender is opted out of rewards (`reward_recipient == Address::ZERO`) so
+        // `transfer_fee_pre_tx` does not touch `opted_in_supply`.
+        let reward_slot = token.user_reward_info[sender].base_slot();
+        match cached_state.get_storage_or_load(fee_token, reward_slot, state_provider) {
+            Ok(v) if v.is_zero() => {}
+            _ => return Err(transaction),
+        }
+
+        if !self.disable_fee_amm_check
+            && self
+                .amm_liquidity_cache
+                .has_cached_liquidity(fee_token, max_fee)
+                != Some(true)
+        {
+            return Err(transaction);
+        }
+
+        // Single uncached storage read for expiring nonce replay protection.
+        let Some(seen_slot) = transaction.expiring_nonce_slot() else {
+            return Err(transaction);
+        };
+        match state_provider.storage(NONCE_PRECOMPILE_ADDRESS, seen_slot.into()) {
+            Ok(None) => {}
+            Ok(Some(v)) if v.saturating_to::<u64>() <= block_ts => {}
+            _ => return Err(transaction),
+        }
+
+        transaction.set_resolved_fee_token(ResolvedFeeToken::Selected(fee_token));
+        let account_reader = FastAccountReader {
+            sender,
+            account: sender_account.map(Account::from),
+            state_provider,
+        };
+        let inner_validation =
+            self.inner
+                .validate_one_with_state_provider(origin, transaction, &account_reader);
+        match inner_validation {
+            TransactionValidationOutcome::Valid {
+                balance,
+                state_nonce,
+                bytecode_hash,
+                transaction,
+                propagate,
+                authorities,
+            } => {
+                if let Err(err) = self.address_filter.check_recovered(
+                    transaction.transaction(),
+                    authorities.as_deref().unwrap_or_default(),
+                ) {
+                    return Ok(TransactionValidationOutcome::Invalid(
+                        transaction.into_transaction(),
+                        InvalidPoolTransactionError::other(err),
+                    ));
+                }
+                transaction.transaction().fee_balance_slot();
+                let _ = transaction.transaction().expiring_nonce_slot();
+                let _ = transaction.transaction().nonce_key_slot();
+                transaction.transaction().precalculate_keccak_slots();
+                Ok(TransactionValidationOutcome::Valid {
+                    balance,
+                    state_nonce,
+                    bytecode_hash,
+                    transaction,
+                    propagate,
+                    authorities,
+                })
+            }
+            outcome => Ok(outcome),
+        }
+    }
+
+    #[cfg(test)]
     fn latest_state_provider_and_cache(
         &self,
     ) -> ProviderResult<(StateProviderBox, Arc<StateCache>)> {
         let tip = self.inner.client().chain_info()?.best_hash;
         let tip_provider = self.inner.client().state_by_block_hash(tip);
         self.provider_and_cache_for_tip(tip, tip_provider)
+    }
+
+    #[cfg(test)]
+    fn provider_and_cache_for_tip(
+        &self,
+        tip: B256,
+        tip_provider: ProviderResult<StateProviderBox>,
+    ) -> ProviderResult<(StateProviderBox, Arc<StateCache>)> {
+        match tip_provider {
+            Ok(provider) => Ok((provider, self.state_cache_for_tip(tip))),
+            Err(_) => Ok((
+                self.inner.client().latest()?,
+                Arc::new(StateCache::default()),
+            )),
+        }
     }
 
     /// Returns the shared cache if its tip matches `tip_hash`, otherwise a fresh cache.
@@ -484,31 +983,6 @@ where
         }
     }
 
-    /// Uses the tip's cache when its state provider is available.
-    ///
-    /// Falls back to `latest()` with a private cache because the fallback state's tip is unknown.
-    fn provider_and_cache_for_tip(
-        &self,
-        tip: B256,
-        tip_provider: ProviderResult<StateProviderBox>,
-    ) -> ProviderResult<(StateProviderBox, Arc<StateCache>)> {
-        match tip_provider {
-            Ok(provider) => Ok((provider, self.state_cache_for_tip(tip))),
-            Err(err) => {
-                tracing::debug!(
-                    target: "txpool",
-                    %err,
-                    %tip,
-                    "no state provider for tip, validating against latest state"
-                );
-                Ok((
-                    self.inner.client().latest()?,
-                    Arc::new(StateCache::default()),
-                ))
-            }
-        }
-    }
-
     /// Validates one transaction with the given throwaway EVM.
     ///
     /// Registered handlers validate the transaction; temporary writes are discarded.
@@ -517,6 +991,7 @@ where
         origin: TransactionOrigin,
         transaction: TempoPooledTransaction,
         evm: &mut TempoEvm<'_>,
+        cached_state: &StateCache,
     ) -> TransactionValidationOutcome<TempoPooledTransaction> {
         // Get the hardfork active at the current tip
         let spec = self.active_hardfork();
@@ -660,6 +1135,36 @@ where
                     }),
                 );
             }
+        }
+
+        // Warm fast-path tip caches once EVM validation has confirmed expiring-nonce ring
+        // capacity and fee-token validity.
+        if spec.is_t1()
+            && transaction
+                .inner()
+                .as_aa()
+                .is_some_and(|aa| aa.tx().nonce_key == TEMPO_EXPIRING_NONCE_KEY)
+        {
+            cached_state.mark_expiring_nonce_ring_ready();
+        }
+        let fee_token_addr = fee_token.address();
+        if spec.is_t14()
+            && fee_token_addr.is_tip20()
+            && !cached_state.has_fast_fee_token_entry(&fee_token_addr)
+            && let Ok(eligible) = evm.overlay_db_mut().with_read_only_storage_ctx(
+                spec,
+                StorageActions::disabled(),
+                || {
+                    let token = TIP20Token::from_address_unchecked(fee_token_addr);
+                    Ok::<_, tempo_precompiles::error::TempoPrecompileError>(
+                        !token.paused()?
+                            && token.transfer_policy_id()? == ALLOW_ALL_POLICY_ID
+                            && token.currency()?.as_str() == tempo_precompiles::tip20::USD_CURRENCY,
+                    )
+                },
+            )
+        {
+            cached_state.record_fast_fee_token(fee_token_addr, eligible);
         }
 
         // Cache the resolved fee token from EVM validation for pool maintenance.
@@ -940,6 +1445,7 @@ where
 
         // State changed, drop all cached reads and anchor the new cache to this tip.
         *self.cached_state.write() = (new_tip_block.hash(), Arc::new(StateCache::default()));
+        self.cached_providers.0.lock().2.clear();
 
         // Reth calls this before it updates its pool for the new tip, so the advance comes after
         // everything refreshed above and before that repair.
@@ -949,6 +1455,50 @@ where
 
 /// Adapts an EVM2 database back into the account info reader interface
 /// expected by the inner ETH transaction validator.
+/// Minimal [`AccountReader`]/[`BytecodeReader`] for the fast validation path where the
+/// sender account has already been loaded and confirmed to have empty bytecode.
+type StateProviderPoolInner = (u64, B256, Vec<(Instant, StateProviderBox)>);
+struct StateProviderPool(Mutex<StateProviderPoolInner>);
+
+impl StateProviderPool {
+    fn new(tip: B256) -> Self {
+        Self(Mutex::new((0, tip, Vec::new())))
+    }
+}
+
+impl std::fmt::Debug for StateProviderPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let guard = self.0.lock();
+        f.debug_struct("StateProviderPool")
+            .field("epoch", &guard.0)
+            .field("tip", &guard.1)
+            .field("pooled", &guard.2.len())
+            .finish()
+    }
+}
+
+struct FastAccountReader<'a> {
+    sender: Address,
+    account: Option<Account>,
+    state_provider: &'a dyn StateProvider,
+}
+
+impl AccountReader for FastAccountReader<'_> {
+    fn basic_account(&self, address: &Address) -> ProviderResult<Option<Account>> {
+        if *address == self.sender {
+            Ok(self.account.clone())
+        } else {
+            self.state_provider.basic_account(address)
+        }
+    }
+}
+
+impl BytecodeReader for FastAccountReader<'_> {
+    fn bytecode_by_hash(&self, code_hash: &B256) -> ProviderResult<Option<Bytecode>> {
+        self.state_provider.bytecode_by_hash(code_hash)
+    }
+}
+
 struct CachedAccountInfoReader<DB> {
     db: RefCell<DB>,
     configurable_sender: Option<Address>,
@@ -3592,7 +4142,12 @@ mod tests {
             registry,
             NoPrecompiles::default(),
         );
-        let result = validator.validate_one_with_evm(TransactionOrigin::External, tx, &mut evm);
+        let result = validator.validate_one_with_evm(
+            TransactionOrigin::External,
+            tx,
+            &mut evm,
+            &StateCache::default(),
+        );
         let fatal = match result {
             TransactionValidationOutcome::Error(_, error) => {
                 match expected {
