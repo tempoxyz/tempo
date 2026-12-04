@@ -961,6 +961,10 @@ def init-local-e2e-side [
     for file in ["signing.key" "signing.share" "enode.key" "enode.identity"] {
         cp $"($generated_node_dir)/($file)" $"($node_dir)/($file)"
     }
+    let ml_dsa_src = $"($generated_node_dir)/ml_dsa_signing.key"
+    if ($ml_dsa_src | path exists) {
+        cp $ml_dsa_src $"($node_dir)/ml_dsa_signing.key"
+    }
     $trusted_peers | save -f $generated_trusted_peers
 
     bench-save-e2e-meta $datadir $meta_dir ($marker | insert validator_role $role) [[$generated_genesis "genesis.json"] [$generated_trusted_peers "trusted-peers.txt"]]
@@ -1099,20 +1103,9 @@ def run-local-e2e-phase [run: record, ctx: record] {
 
     let a_rpc = "http://127.0.0.1:8545"
     let b_rpc = "http://127.0.0.1:8645"
-    let ml_dsa_keys_file = $"($LOCALNET_DIR)/ml-dsa-keys-($phase).json"
-    let ml_dsa_args = if (node-arg-parses $run.tempo ["--consensus.ml-dsa-keys-file" $ml_dsa_keys_file]) {
-        let derive_res = (^$run.tempo consensus derive-ml-dsa-keys --output $ml_dsa_keys_file --passphrase "tempo-localnet-signing-key-secret" $"($ctx.a.node_dir)/signing.key" $"($ctx.b.node_dir)/signing.key" | complete)
-        if $derive_res.exit_code != 0 {
-            error make { msg: $"Failed to derive ML-DSA-65 keys for ($phase): ($derive_res.stderr)" }
-        }
-        ["--consensus.ml-dsa-keys-file" $ml_dsa_keys_file]
-    } else {
-        []
-    }
     let a_base_args = (build-base-args $genesis $ctx.a.datadir $a_log_dir "0.0.0.0" 8545 9001)
         | append ["--log.file.format" "json"]
         | append (build-e2e-consensus-args $ctx.a.node_dir $ctx.trusted_peers $ctx.a.consensus_port $ctx.a.ip)
-        | append $ml_dsa_args
         | append $local_reth_args
         | append (log-filter-args $ctx.loud)
         | append (if $ctx.gas_limit != "" { ["--builder.gaslimit" $ctx.gas_limit] } else { [] })
@@ -1122,7 +1115,6 @@ def run-local-e2e-phase [run: record, ctx: record] {
     let b_base_args = (build-base-args $genesis $ctx.b.datadir $b_log_dir "0.0.0.0" 8645 9101)
         | append ["--log.file.format" "json"]
         | append (build-e2e-consensus-args $ctx.b.node_dir $ctx.trusted_peers $ctx.b.consensus_port $ctx.b.ip)
-        | append $ml_dsa_args
         | append $local_reth_args
         | append (log-filter-args $ctx.loud)
         | append (if $ctx.gas_limit != "" { ["--builder.gaslimit" $ctx.gas_limit] } else { [] })

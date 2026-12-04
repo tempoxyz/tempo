@@ -28,6 +28,7 @@ pub mod tip403_registry;
 pub mod tip_fee_manager;
 pub mod validator_config;
 pub mod validator_config_v2;
+pub mod validator_config_v3;
 pub mod zone_factory;
 pub mod zone_verifier;
 
@@ -56,6 +57,7 @@ use crate::{
     tip403_registry::TIP403Registry,
     validator_config::ValidatorConfig,
     validator_config_v2::ValidatorConfigV2,
+    validator_config_v3::ValidatorConfigV3,
     zone_factory::ZoneFactory,
     zone_verifier::ZoneVerifier,
 };
@@ -85,8 +87,8 @@ pub use tempo_contracts::precompiles::{
     RECEIVE_POLICY_GUARD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS, STABLECOIN_DEX_ADDRESS,
     STORAGE_CREDITS_ADDRESS, SYSTEM_PRECOMPILES, TIP_FEE_MANAGER_ADDRESS,
     TIP20_CHANNEL_RESERVE_ADDRESS, TIP20_FACTORY_ADDRESS, TIP403_REGISTRY_ADDRESS,
-    VALIDATOR_CONFIG_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS, ZONE_FACTORY_ADDRESS,
-    ZONE_MESSENGER_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS, ZONE_VERIFIER_ADDRESS,
+    VALIDATOR_CONFIG_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS, VALIDATOR_CONFIG_V3_ADDRESS,
+    ZONE_FACTORY_ADDRESS, ZONE_MESSENGER_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS, ZONE_VERIFIER_ADDRESS,
 };
 
 // Re-export storage layout helpers for read-only contexts (e.g., pool validation)
@@ -267,6 +269,8 @@ impl<T: EvmTypesHost, B> TempoPrecompiles<T, B> {
             AccountKeychain::new().call(calldata, caller)
         } else if address == VALIDATOR_CONFIG_V2_ADDRESS {
             ValidatorConfigV2::new().call(calldata, caller)
+        } else if address == VALIDATOR_CONFIG_V3_ADDRESS {
+            ValidatorConfigV3::new().call(calldata, caller)
         } else if address == SIGNATURE_VERIFIER_ADDRESS {
             SignatureVerifier::new().call(calldata, caller)
         } else if address == RECEIVE_POLICY_GUARD_ADDRESS {
@@ -388,6 +392,7 @@ pub fn storage_layout(address: Address) -> Option<&'static [FieldLayout]> {
         VALIDATOR_CONFIG_ADDRESS => validator_config::slots::FIELDS,
         ACCOUNT_KEYCHAIN_ADDRESS => account_keychain::slots::FIELDS,
         VALIDATOR_CONFIG_V2_ADDRESS => validator_config_v2::slots::FIELDS,
+        VALIDATOR_CONFIG_V3_ADDRESS => validator_config_v3::slots::FIELDS,
         SIGNATURE_VERIFIER_ADDRESS => signature_verifier::slots::FIELDS,
         RECEIVE_POLICY_GUARD_ADDRESS => receive_policy_guard::slots::FIELDS,
         STORAGE_CREDITS_ADDRESS => return None,

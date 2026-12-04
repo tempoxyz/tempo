@@ -34,13 +34,14 @@ use tempo_chainspec::{
     cli::TempoHardforkArgs,
     spec::{TEMPO_T0_BASE_FEE, TEMPO_T1_BASE_FEE},
 };
-use tempo_consensus_config::{SigningKey, SigningShare};
+use tempo_consensus_config::{MlDsaSigningKey, SigningKey, SigningShare};
 use tempo_contracts::{
     CREATEX_ADDRESS, MULTICALL3_ADDRESS, SAFE_DEPLOYER_ADDRESS,
     contracts::{CreateX, Multicall3, SafeDeployer},
     precompiles::{
-        INITIAL_FACTORY_OWNER, IValidatorConfigV2, createTokenCall, initial_zone_factory_state,
-        t13_zone_factory_state, t14_zone_factory_state, t15_zone_factory_state,
+        INITIAL_FACTORY_OWNER, IValidatorConfigV2, IValidatorConfigV3, createTokenCall,
+        initial_zone_factory_state, t13_zone_factory_state, t14_zone_factory_state,
+        t15_zone_factory_state,
     },
 };
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
@@ -64,6 +65,7 @@ use tempo_precompiles::{
     tip20_factory::TIP20Factory,
     tip403_registry::TIP403Registry,
     validator_config_v2::ValidatorConfigV2,
+    validator_config_v3::{VALIDATOR_V3_NS_ADD, ValidatorConfigV3},
 };
 
 /// OpenUSD's creator and salt on Tempo mainnet and testnet, which derive its address there.
@@ -176,12 +178,6 @@ pub(crate) struct ConsensusConfig {
 }
 impl ConsensusConfig {
     pub(crate) fn to_genesis_dkg_outcome(&self) -> OnchainDkgOutcome {
-        let ml_dsa_keys = tempo_dkg_onchain_artifacts::MlDsaKeys::try_from_iter(
-            self.validators
-                .iter()
-                .map(|v| (v.public_key(), v.signing_key.ml_dsa_public_key())),
-        )
-        .unwrap();
         OnchainDkgOutcome {
             epoch: 0,
             output: self.output.clone(),
@@ -190,7 +186,6 @@ impl ConsensusConfig {
             )
             .unwrap(),
             is_next_full_dkg: false,
-            ml_dsa_keys,
         }
     }
 }
@@ -199,6 +194,7 @@ impl ConsensusConfig {
 pub(crate) struct Validator {
     pub(crate) addr: SocketAddr,
     pub(crate) signing_key: SigningKey,
+    pub(crate) ml_dsa_signing_key: MlDsaSigningKey,
     pub(crate) signing_share: SigningShare,
 }
 
@@ -212,6 +208,10 @@ impl Validator {
     }
     pub(crate) fn dst_signing_key(&self, path: impl AsRef<Path>) -> PathBuf {
         self.dst_dir(path).join("signing.key")
+    }
+
+    pub(crate) fn dst_ml_dsa_signing_key(&self, path: impl AsRef<Path>) -> PathBuf {
+        self.dst_dir(path).join("ml_dsa_signing.key")
     }
 
     pub(crate) fn dst_signing_share(&self, path: impl AsRef<Path>) -> PathBuf {
@@ -397,6 +397,16 @@ impl GenesisArgs {
 
         println!("Initializing validator config v2");
         initialize_validator_config_v2(
+            validator_admin,
+            &mut evm,
+            &consensus_config,
+            &validator_onchain_addresses,
+            self.no_dkg_in_genesis,
+            self.chain_id,
+        )?;
+
+        println!("Initializing validator config v3 (post-quantum ML-DSA-65)");
+        initialize_validator_config_v3(
             validator_admin,
             &mut evm,
             &consensus_config,
@@ -886,6 +896,82 @@ fn initialize_validator_config_v2(
     })
 }
 
+/// Initializes the post-quantum [`ValidatorConfigV3`] contract at genesis, registering each
+/// validator's Ed25519 identity key and independent ML-DSA-65 public key with dual
+/// proof-of-possession signatures.
+fn initialize_validator_config_v3(
+    admin: Address,
+    evm: &mut GenesisEvm,
+    consensus_config: &Option<ConsensusConfig>,
+    onchain_validator_addresses: &[Address],
+    no_dkg_in_genesis: bool,
+    chain_id: u64,
+) -> eyre::Result<()> {
+    with_genesis_storage(evm, || {
+        let mut v3 = ValidatorConfigV3::new();
+        v3.initialize(admin)
+            .wrap_err("failed to initialize validator config v3")?;
+
+        if no_dkg_in_genesis {
+            return Ok(());
+        }
+
+        let Some(consensus_config) = consensus_config.clone() else {
+            return Ok(());
+        };
+
+        let num_validators = consensus_config.validators.len();
+        if onchain_validator_addresses.len() < num_validators {
+            return Err(eyre!(
+                "need {} addresses for all validators, but only {} were provided",
+                num_validators,
+                onchain_validator_addresses.len()
+            ));
+        }
+
+        println!("writing {num_validators} validators into v3 (PQ) contract");
+        for (i, validator) in consensus_config.validators.iter().enumerate() {
+            let validator_address = onchain_validator_addresses[i];
+            let public_key = validator.public_key();
+            let pubkey: B256 = public_key.encode().as_ref().try_into().unwrap();
+            let ml_dsa_public_key = validator.ml_dsa_signing_key.public_key();
+            let addr = validator.addr;
+
+            let config = tempo_validator_config::ValidatorConfigV3 {
+                chain_id,
+                validator_address,
+                public_key: pubkey,
+                ml_dsa_public_key: ml_dsa_public_key.clone(),
+                ingress: addr,
+                egress: addr.ip(),
+            };
+
+            let message = config.add_validator_message_hash(validator_address);
+            let ed_sk = validator.signing_key.clone().into_inner();
+            let pq_sk = validator.ml_dsa_signing_key.clone().into_inner();
+            let ed_sig = ed_sk.sign(VALIDATOR_V3_NS_ADD, message.as_slice());
+            let pq_sig = pq_sk.sign(VALIDATOR_V3_NS_ADD, message.as_slice());
+
+            v3.add_validator(
+                admin,
+                IValidatorConfigV3::addValidatorCall {
+                    validatorAddress: validator_address,
+                    publicKey: pubkey,
+                    mlDsaPublicKey: ml_dsa_public_key.encode().into(),
+                    ingress: config.ingress.to_string(),
+                    egress: config.egress.to_string(),
+                    feeRecipient: validator_address,
+                    signature: ed_sig.encode().into(),
+                    mlDsaSignature: pq_sig.encode().into(),
+                },
+            )
+            .wrap_err("failed to add validator to V3")?;
+        }
+
+        Ok(())
+    })
+}
+
 /// Generates the consensus configs of the validators.
 fn generate_consensus_config(
     validators: &[SocketAddr],
@@ -929,6 +1015,7 @@ fn generate_consensus_config(
             Validator {
                 addr,
                 signing_key: SigningKey::from(signing_key),
+                ml_dsa_signing_key: MlDsaSigningKey::random(&mut rng),
                 signing_share: SigningShare::from(signing_share),
             }
         })

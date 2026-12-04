@@ -1,8 +1,8 @@
 //! Authenticate the startup tip and register its trusted identity before actors start.
 
+use crate::alias::verification_strategy;
 use commonware_consensus::types::{Epoch, Height};
 use commonware_cryptography::certificate::Provider as _;
-use commonware_parallel::Sequential;
 use eyre::{OptionExt as _, ensure};
 use rand_core::CryptoRng;
 use tempo_chainspec::NetworkIdentity;
@@ -65,7 +65,7 @@ pub(crate) fn verify_finalized_tip(
                 .scheme(cert_epoch)
                 .ok_or_eyre("missing registered ML-DSA-65 scheme for finalized tip epoch")?;
             ensure!(
-                certificate.verify(rng, scheme.as_ref(), &Sequential),
+                certificate.verify(rng, scheme.as_ref(), &verification_strategy()),
                 "finalized tip certificate at height `{}` in epoch `{cert_epoch}` failed ML-DSA-65 verification",
                 height,
             );

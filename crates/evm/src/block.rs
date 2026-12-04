@@ -31,8 +31,9 @@ use tempo_contracts::precompiles::{
     ADDRESS_REGISTRY_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, CURRENT_COMMITTEE_ADDRESS,
     ICurrentCommittee, INITIAL_FACTORY_OWNER, InitialZoneFactoryAccount,
     RECEIVE_POLICY_GUARD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS, STORAGE_CREDITS_ADDRESS,
-    TIP20_CHANNEL_RESERVE_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS, initial_zone_factory_state,
-    t13_zone_factory_state, t14_zone_factory_state, t15_zone_factory_state,
+    TIP20_CHANNEL_RESERVE_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS, VALIDATOR_CONFIG_V3_ADDRESS,
+    initial_zone_factory_state, t13_zone_factory_state, t14_zone_factory_state,
+    t15_zone_factory_state,
 };
 use tempo_primitives::{SubBlockMetadata, TempoReceipt, TempoTxEnvelope, TempoTxType};
 use tracing::trace;
@@ -536,8 +537,7 @@ impl<'a> TempoBlockExecutor<'a> {
         })?;
         let current_epoch = block_number / epoch_length;
         let next_epoch = current_epoch + 1;
-        let mut expected = config.boundary_outcome(next_epoch, proposed.output.clone());
-        expected.ml_dsa_keys = proposed.ml_dsa_keys.clone();
+        let expected = config.boundary_outcome(next_epoch, proposed.output.clone());
         if proposed != expected {
             return Err(BlockValidationError::msg(format!(
                 "boundary block DKG outcome does not match the parent state:                 epoch {} (expected {}), next players {:?} (expected {:?}),                 full DKG {} (expected {})",
@@ -876,6 +876,7 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         // Deploy 0xEF marker bytecode to precompiles at their activation hardforks.
         if self.evm().config_spec_id().is_t2() {
             self.deploy_precompile_at_boundary(VALIDATOR_CONFIG_V2_ADDRESS, &[])?;
+            self.deploy_precompile_at_boundary(VALIDATOR_CONFIG_V3_ADDRESS, &[])?;
         }
         if self.evm().config_spec_id().is_t3() {
             self.deploy_precompile_at_boundary(SIGNATURE_VERIFIER_ADDRESS, &[])?;

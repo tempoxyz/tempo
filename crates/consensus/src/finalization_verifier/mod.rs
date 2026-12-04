@@ -1,7 +1,5 @@
 //! Verification of Tempo consensus finalization certificates.
 
-use std::sync::Arc;
-
 use alloy_consensus::BlockHeader as _;
 use commonware_codec::{Decode as _, ReadExt as _};
 use commonware_consensus::{
@@ -10,19 +8,19 @@ use commonware_consensus::{
     types::{Epocher as _, FixedEpocher, Height},
 };
 use commonware_cryptography::certificate::{Provider as _, Verifier as _};
-use commonware_parallel::Sequential;
 use rand_core::CryptoRng;
 use reth_consensus::ConsensusError;
 use tempo_chainspec::NetworkIdentity;
-use tempo_dkg_onchain_artifacts::{MlDsaKeys, OnchainDkgOutcome};
+use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_evm::consensus::validate_body_against_header;
 use tempo_node::rpc::consensus::CertifiedBlock;
 
 use crate::{
-    alias::{ConsensusScheme, resolve_ml_dsa_participants},
+    alias::{ConsensusScheme, verification_strategy},
     config::NAMESPACE,
     consensus::Digest,
     epoch::SchemeProvider,
+    validators::PqKeyProvider,
 };
 
 #[cfg(test)]
@@ -37,7 +35,7 @@ mod test;
 pub(crate) struct FinalizationVerifier {
     scheme_provider: SchemeProvider,
     network_identity: NetworkIdentity,
-    fallback_ml_dsa_keys: Option<Arc<MlDsaKeys>>,
+    pq_key_provider: PqKeyProvider,
     epoch_strategy: FixedEpocher,
 }
 
@@ -47,7 +45,7 @@ impl FinalizationVerifier {
         Self {
             scheme_provider: SchemeProvider::new(),
             network_identity,
-            fallback_ml_dsa_keys: None,
+            pq_key_provider: PqKeyProvider::empty(),
             epoch_strategy,
         }
     }
@@ -59,12 +57,9 @@ impl FinalizationVerifier {
         }
     }
 
-    pub(crate) fn with_fallback_ml_dsa_keys(
-        self,
-        fallback_ml_dsa_keys: Option<Arc<MlDsaKeys>>,
-    ) -> Self {
+    pub(crate) fn with_pq_key_provider(self, pq_key_provider: PqKeyProvider) -> Self {
         Self {
-            fallback_ml_dsa_keys,
+            pq_key_provider,
             ..self
         }
     }
@@ -102,11 +97,7 @@ impl FinalizationVerifier {
         extra_data: &[u8],
     ) -> Result<OnchainDkgOutcome, commonware_codec::Error> {
         let outcome = OnchainDkgOutcome::read(&mut commonware_codec::Copying(extra_data))?;
-        if let Ok(participants) = resolve_ml_dsa_participants(
-            outcome.players(),
-            outcome.ml_dsa_keys(),
-            self.fallback_ml_dsa_keys.as_deref(),
-        ) {
+        if let Ok(participants) = self.pq_key_provider.resolve(outcome.players()) {
             self.scheme_provider.register(
                 outcome.epoch(),
                 ConsensusScheme::verifier(NAMESPACE, participants),
@@ -172,7 +163,7 @@ impl FinalizationVerifier {
             });
         };
 
-        if !finalization.verify(rng, scheme.as_ref(), &Sequential) {
+        if !finalization.verify(rng, scheme.as_ref(), &verification_strategy()) {
             return Err(CertificateVerificationError::Invalid);
         }
 

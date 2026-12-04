@@ -18,7 +18,6 @@ use futures::channel::mpsc;
 use rand_core::CryptoRng;
 use reth_provider::HeaderProvider as _;
 use tempo_chainspec::{NetworkIdentity, TempoChainSpec};
-use tempo_dkg_onchain_artifacts::MlDsaKeys;
 use tempo_node::TempoFullNode;
 use tempo_primitives::TempoHeader;
 use tokio::sync::oneshot;
@@ -100,8 +99,8 @@ pub(crate) struct Config<TExecutionLayer, TMarshal, TBlocker> {
     /// This node's initial share of the bls12381 private key.
     pub(crate) initial_share: Option<Share>,
 
-    /// Fallback ML-DSA-65 public keys when booting on a pre-PQ genesis.
-    pub(crate) fallback_ml_dsa_keys: Option<Arc<MlDsaKeys>>,
+    /// Resolves validator ML-DSA-65 public keys from on-chain ValidatorConfigV3.
+    pub(crate) pq_key_provider: crate::validators::PqKeyProvider,
 }
 
 /// Execution-layer reads used by the DKG manager.

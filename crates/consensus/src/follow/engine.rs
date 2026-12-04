@@ -92,17 +92,8 @@ impl<TUpstream> Config<TUpstream> {
         TContext: Clock + Rng + CryptoRng + Metrics + Pacer + Spawner + Storage + Send + 'static,
     {
         let scheme_provider = SchemeProvider::new();
-        let fallback_ml_dsa_keys = {
-            use commonware_codec::ReadExt as _;
-            let chain_spec = self.execution_node.chain_spec();
-            let genesis_extra = chain_spec.inner.genesis_header().inner.extra_data.as_ref();
-            tempo_dkg_onchain_artifacts::OnchainDkgOutcome::read(&mut commonware_codec::Copying(
-                genesis_extra,
-            ))
-            .ok()
-            .filter(|outcome| !outcome.ml_dsa_keys.is_empty())
-            .map(|outcome| Arc::new(outcome.ml_dsa_keys))
-        };
+        let pq_key_provider =
+            crate::validators::PqKeyProvider::from_node(self.execution_node.clone());
 
         let page_cache_ref = CacheRef::new(
             storage::BUFFER_POOL_PAGE_SIZE,
@@ -132,7 +123,7 @@ impl<TUpstream> Config<TUpstream> {
                 finalized_blocks_retention: self.finalized_blocks_retention,
                 epoch_strategy: epoch_strategy.clone(),
                 scheme_provider: scheme_provider.clone(),
-                fallback_ml_dsa_keys: fallback_ml_dsa_keys.clone(),
+                pq_key_provider: pq_key_provider.clone(),
             },
         )
         .await
@@ -196,7 +187,7 @@ impl<TUpstream> Config<TUpstream> {
             context.child("driver"),
             driver::Config {
                 execution_provider: self.execution_node.provider.clone(),
-                fallback_ml_dsa_keys,
+                pq_key_provider,
                 scheme_provider: scheme_provider.clone(),
                 network_identity: self.network_identity,
                 last_finalized_height,

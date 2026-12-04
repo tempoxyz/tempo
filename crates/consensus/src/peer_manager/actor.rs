@@ -19,8 +19,8 @@ use commonware_runtime::{
 use commonware_utils::ordered;
 use eyre::{OptionExt as _, WrapErr as _};
 use futures::{StreamExt as _, channel::mpsc};
-use tempo_dkg_onchain_artifacts::{MlDsaKeys, OnchainDkgOutcome};
-use tempo_precompiles::validator_config_v2::ValidatorConfigV2;
+use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
+use tempo_precompiles::validator_config_v3::ValidatorConfigV3;
 use tempo_primitives::TempoHeader;
 use tracing::{Span, debug, error, info_span, instrument, warn};
 
@@ -28,7 +28,7 @@ use crate::{
     executor,
     network::P2pSuite,
     utils::public_key_to_b256,
-    validators::{DecodedValidatorV2, ExecutionNode, read_validator_config_at_block_hash},
+    validators::{DecodedValidatorV3, ExecutionNode, read_validator_config_at_block_hash},
 };
 
 /// The interval on which peer sets are refreshed during normal operation.
@@ -51,7 +51,6 @@ where
     /// The latest finalized block reported by the executor.
     latest_finalized: Option<executor::Finalized>,
     max_peers: NonZeroU32,
-    fallback_ml_dsa_keys: Option<Arc<MlDsaKeys>>,
     mailbox: mpsc::UnboundedReceiver<MessageWithCause>,
 
     peers: Gauge,
@@ -74,7 +73,6 @@ where
             execution_node,
             epoch_strategy,
             max_peers,
-            fallback_ml_dsa_keys,
         }: super::Config<TPeerManager, TExecutionNode>,
         mailbox: mpsc::UnboundedReceiver<MessageWithCause>,
     ) -> Self {
@@ -91,7 +89,6 @@ where
             epoch_strategy,
             latest_finalized: None,
             max_peers,
-            fallback_ml_dsa_keys,
             mailbox,
             peers,
             last_tracked_peers: None,
@@ -193,12 +190,7 @@ where
         })?;
 
         let peers = PeersBuilder::with_dkg_outcome(&onchain_outcome)
-            .resolve_at_hash(
-                self.execution_node.as_ref(),
-                finalized.digest.0,
-                onchain_outcome.ml_dsa_keys(),
-                self.fallback_ml_dsa_keys.as_deref(),
-            )
+            .resolve_at_hash(self.execution_node.as_ref(), finalized.digest.0)
             .wrap_err("failed reading peer set from execution layer")?;
 
         debug!(
@@ -334,78 +326,65 @@ impl PeersBuilder {
     }
 
     #[instrument(skip_all, fields(%hash))]
-    fn resolve_at_hash(
-        self,
-        node: impl ExecutionNode,
-        hash: B256,
-        outcome_ml_dsa_keys: &MlDsaKeys,
-        fallback_ml_dsa_keys: Option<&MlDsaKeys>,
-    ) -> eyre::Result<Peers> {
+    fn resolve_at_hash(self, node: impl ExecutionNode, hash: B256) -> eyre::Result<Peers> {
         let Self { primary, secondary } = self;
-        let resolve_suite = |peer: &PublicKey| -> Option<P2pSuite> {
-            outcome_ml_dsa_keys
-                .get_value(peer)
-                .or_else(|| fallback_ml_dsa_keys.and_then(|f| f.get_value(peer)))
-                .cloned()
-                .map(P2pSuite::from)
-        };
         let (_, _, (primary, secondary)) = read_validator_config_at_block_hash(
             node,
             hash,
-            |config: &ValidatorConfigV2| {
+            |config: &ValidatorConfigV3| {
                 let mut active_validators = HashMap::new();
                 for (i, raw) in config
                     .get_active_validators()
-                    .wrap_err("failed reading active validator set from contract")?
+                    .wrap_err("failed reading active validator set from ValidatorConfigV3")?
                     .into_iter()
                     .enumerate()
                 {
                     if let Ok(decoded) =
-                        DecodedValidatorV2::decode_from_contract(raw).inspect_err(|error| {
+                        DecodedValidatorV3::decode_from_contract(raw).inspect_err(|error| {
                             warn!(
-                                    %error,
-                                    position = i,
-                                    "failed decoding active validator in contract",
+                                %error,
+                                position = i,
+                                "failed decoding active validator in ValidatorConfigV3",
                             )
                         })
                         && active_validators
-                            .insert(decoded.public_key().clone(), decoded.to_p2p_address())
+                            .insert(
+                                decoded.public_key().clone(),
+                                (
+                                    decoded.to_p2p_address(),
+                                    P2pSuite::from(decoded.ml_dsa_public_key().clone()),
+                                ),
+                            )
                             .is_some()
                     {
                         warn!(
                             duplicate = %decoded.public_key(),
-                            "found duplicate public keys",
+                            "found duplicate public keys in ValidatorConfigV3",
                         );
                     }
                 }
                 debug!(
-                    ?active_validators,
-                    "read active validators from contract, now extending with \
-                    historic peers that are still in the peer set but no \
-                    longer marked active",
+                    active = active_validators.len(),
+                    "read active validators from ValidatorConfigV3, extending with historic DKG peers",
                 );
-                let primary = ordered::Map::from_iter_dedup(primary.into_iter().filter_map(|peer| {
-                    let (key, addr) = active_validators.remove_entry(&peer).unwrap_or_else(|| {
+                let primary = ordered::Map::from_iter_dedup(primary.into_iter().map(|peer| {
+                    active_validators.remove_entry(&peer).unwrap_or_else(|| {
                         let decoded = config
                             .validator_by_public_key(public_key_to_b256(&peer))
                             .map_err(eyre::Report::new)
-                            .and_then(DecodedValidatorV2::decode_from_contract)
+                            .and_then(DecodedValidatorV3::decode_from_contract)
                             .wrap_err_with(|| {
-                                format!(
-                                    "failed to read DKG peer `{peer}` from validator config contract"
-                                )
+                                format!("failed to read DKG peer {peer} from ValidatorConfigV3")
                             })
-                            .expect(
-                                "invariant: DKG peers must have an entry in the \
-                                smart contract and be well formed",
-                            );
-                        (decoded.public_key().clone(), decoded.to_p2p_address())
-                    });
-                    let suite = resolve_suite(&key).or_else(|| {
-                        warn!(%key, "missing ML-DSA-65 public key for primary peer; skipping");
-                        None
-                    })?;
-                    Some((key, (addr, suite)))
+                            .expect("invariant: DKG peers must have an entry in ValidatorConfigV3");
+                        (
+                            decoded.public_key().clone(),
+                            (
+                                decoded.to_p2p_address(),
+                                P2pSuite::from(decoded.ml_dsa_public_key().clone()),
+                            ),
+                        )
+                    })
                 }));
 
                 for peer in secondary {
@@ -413,29 +392,23 @@ impl PeersBuilder {
                         let decoded = config
                             .validator_by_public_key(public_key_to_b256(&peer))
                             .map_err(eyre::Report::new)
-                            .and_then(DecodedValidatorV2::decode_from_contract)
+                            .and_then(DecodedValidatorV3::decode_from_contract)
                             .wrap_err_with(|| {
                                 format!(
-                                    "failed to read next DKG peer `{peer}` from validator config contract"
+                                    "failed to read next DKG peer {peer} from ValidatorConfigV3"
                                 )
                             })
                             .expect(
-                                "invariant: next DKG peers must have an entry in the \
-                                smart contract and be well formed",
+                                "invariant: next DKG peers must have an entry in ValidatorConfigV3",
                             );
-                        slot.insert_entry(decoded.to_p2p_address());
+                        slot.insert_entry((
+                            decoded.to_p2p_address(),
+                            P2pSuite::from(decoded.ml_dsa_public_key().clone()),
+                        ));
                     }
                 }
 
-                let secondary = ordered::Map::from_iter_dedup(
-                    active_validators.into_iter().filter_map(|(key, addr)| {
-                        let suite = resolve_suite(&key).or_else(|| {
-                            warn!(%key, "missing ML-DSA-65 public key for secondary peer; skipping");
-                            None
-                        })?;
-                        Some((key, (addr, suite)))
-                    }),
-                );
+                let secondary = ordered::Map::from_iter_dedup(active_validators);
 
                 Ok((primary, secondary))
             },

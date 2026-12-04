@@ -1,37 +1,29 @@
 //! A collection of aliases and shared initialization for frequently used
 //! (primarily commonware) types.
 
-use commonware_cryptography::{
-    ed25519::PublicKey,
-    ml_dsa::{self, MlDsa65},
-};
-use commonware_utils::{TryFromIterator as _, ordered};
-use eyre::{OptionExt as _, WrapErr as _};
-use tempo_dkg_onchain_artifacts::MlDsaKeys;
+use std::{num::NonZeroUsize, sync::LazyLock};
+
+use commonware_cryptography::{ed25519::PublicKey, ml_dsa::MlDsa65};
+use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
 
 /// Simplex certificate scheme backed by FIPS 204 ML-DSA-65 from Commonware stack 5916.
 pub(crate) type ConsensusScheme =
     commonware_consensus::simplex::scheme::ml_dsa::Scheme<PublicKey, MlDsa65>;
 
-/// Resolves the ordered BiMap of Ed25519 identity to ML-DSA-65 public keys for `players`,
-/// falling back to `fallback` when booting against a pre-PQ snapshot.
-pub(crate) fn resolve_ml_dsa_participants(
-    players: &ordered::Set<PublicKey>,
-    outcome_keys: &MlDsaKeys,
-    fallback: Option<&MlDsaKeys>,
-) -> eyre::Result<ordered::BiMap<PublicKey, ml_dsa::PublicKey<MlDsa65>>> {
-    let pairs = players
-        .iter()
-        .map(|pk| {
-            let ml_pk = outcome_keys
-                .get_value(pk)
-                .or_else(|| fallback.and_then(|f| f.get_value(pk)))
-                .ok_or_eyre(format!("missing ML-DSA-65 public key for validator `{pk}`"))?;
-            Ok((pk.clone(), ml_pk.clone()))
-        })
-        .collect::<eyre::Result<Vec<_>>>()?;
-    ordered::BiMap::try_from_iter(pairs)
-        .wrap_err("duplicate Ed25519 or ML-DSA-65 validator public key")
+/// Shared parallel verification strategy for ML-DSA-65 certificate and batch verification.
+///
+/// Uses Commonware's adaptive Rayon pool (capped at 8 workers) so small committees
+/// incur minimal dispatch overhead while larger committees parallelize signature checks.
+pub(crate) fn verification_strategy() -> Rayon {
+    static STRATEGY: LazyLock<Rayon> = LazyLock::new(|| {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 8))
+            .unwrap_or(2);
+        let threads = NonZeroUsize::new(threads).expect("clamped >= 1");
+        Rayon::new(ThreadPoolBuilder::new(threads))
+            .expect("failed to initialize ML-DSA verification rayon pool")
+    });
+    STRATEGY.clone()
 }
 
 pub(crate) mod marshal {
@@ -45,7 +37,7 @@ pub(crate) mod marshal {
         types::{Epoch, Epocher as _, FixedEpocher, Height, Round, ViewDelta},
     };
     use commonware_cryptography::Digested;
-    use commonware_parallel::Sequential;
+    use commonware_parallel::Rayon;
     use commonware_runtime::{Clock, Metrics, Spawner, Storage, buffer::paged::CacheRef};
     use commonware_storage::archive::{Archive as _, Identifier, immutable};
     use commonware_utils::acknowledgement::Exact;
@@ -54,17 +46,18 @@ pub(crate) mod marshal {
     use reth_ethereum::{chainspec::EthChainSpec, provider::db::DatabaseEnv};
     use reth_node_builder::NodeTypesWithDBAdapter;
     use reth_provider::{BlockReader as _, providers::BlockchainProvider};
-    use tempo_dkg_onchain_artifacts::{MlDsaKeys, OnchainDkgOutcome};
+    use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
     use tempo_node::{TempoFullNode, node::TempoNode};
     use tempo_primitives::TempoHeader;
     use tracing::{info, instrument};
 
-    use super::{ConsensusScheme, resolve_ml_dsa_participants};
+    use super::{ConsensusScheme, verification_strategy};
     use crate::{
         consensus::{Digest, block::Block},
         epoch::SchemeProvider,
         gossip::Certificate,
         storage::{self, Hybrid, hybrid::HeaderSource},
+        validators::PqKeyProvider,
     };
 
     pub(crate) type Actor<TContext> = core::Actor<
@@ -74,7 +67,7 @@ pub(crate) mod marshal {
         immutable::Archive<TContext, Digest, Certificate>,
         Hybrid<TContext, BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, DatabaseEnv>>>,
         FixedEpocher,
-        Sequential,
+        Rayon,
         Exact,
     >;
 
@@ -111,8 +104,8 @@ pub(crate) mod marshal {
         /// the engine, so the caller passes it in.
         pub scheme_provider: SchemeProvider,
 
-        /// Fallback ML-DSA-65 public keys when booting on a pre-PQ genesis.
-        pub fallback_ml_dsa_keys: Option<Arc<MlDsaKeys>>,
+        /// Resolves validator ML-DSA-65 public keys from on-chain ValidatorConfigV3.
+        pub pq_key_provider: PqKeyProvider,
     }
 
     /// Marshal actor + mailbox + the height marshal will resume from,
@@ -241,7 +234,7 @@ pub(crate) mod marshal {
                 &config.scheme_provider,
                 &finalized_blocks,
                 finalization,
-                config.fallback_ml_dsa_keys.as_deref(),
+                &config.pq_key_provider,
             )
             .await?;
         }
@@ -265,7 +258,7 @@ pub(crate) mod marshal {
                 max_repair: storage::MAX_REPAIR,
                 max_pending_acks: config.max_pending_acks,
                 block_codec_config: (),
-                strategy: Sequential,
+                strategy: verification_strategy(),
             },
         )
         .await;
@@ -444,7 +437,7 @@ pub(crate) mod marshal {
             BlockchainProvider<NodeTypesWithDBAdapter<TempoNode, DatabaseEnv>>,
         >,
         finalization: &Certificate,
-        fallback_ml_dsa_keys: Option<&MlDsaKeys>,
+        pq_key_provider: &PqKeyProvider,
     ) -> eyre::Result<()>
     where
         TContext: Clock + Metrics + Storage + CryptoRng + Send + Sync + 'static,
@@ -468,15 +461,12 @@ pub(crate) mod marshal {
             onchain_outcome.epoch,
         );
 
-        let participants = resolve_ml_dsa_participants(
-            onchain_outcome.players(),
-            onchain_outcome.ml_dsa_keys(),
-            fallback_ml_dsa_keys,
-        )?;
+        let participants =
+            pq_key_provider.resolve_at_hash(header.hash_slow(), onchain_outcome.players())?;
         let scheme = ConsensusScheme::verifier(crate::config::NAMESPACE, participants);
 
         ensure!(
-            finalization.verify(context, &scheme, &Sequential),
+            finalization.verify(context, &scheme, &verification_strategy()),
             "finalized floor failed verification"
         );
 

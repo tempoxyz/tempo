@@ -216,6 +216,21 @@ impl GenerateShadowfork {
                         signing_key_dst.display()
                     )
                 })?;
+            let ml_dsa_signing_key_dst = target_dir.join("ml_dsa_signing.key");
+            validator
+                .ml_dsa_signing_key
+                .write_to_file_encrypted(
+                    &ml_dsa_signing_key_dst,
+                    tempo_consensus_config::SigningKeyPassphrase::from(
+                        SHADOWFORK_SIGNING_KEY_SECRET,
+                    ),
+                )
+                .wrap_err_with(|| {
+                    format!(
+                        "failed writing ML-DSA signing key to `{}`",
+                        ml_dsa_signing_key_dst.display()
+                    )
+                })?;
 
             let signing_share_dst = target_dir.join("signing.share");
             std::fs::write(&signing_share_dst, validator.signing_share.to_string()).wrap_err_with(

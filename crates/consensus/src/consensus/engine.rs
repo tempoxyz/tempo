@@ -27,7 +27,6 @@ use commonware_runtime::{
 use commonware_utils::NZDuration;
 use eyre::{OptionExt as _, WrapErr as _, ensure};
 use rand_core::{CryptoRng, Rng};
-use tempo_dkg_onchain_artifacts::{MlDsaKeys, OnchainDkgOutcome};
 use tempo_node::TempoFullNode;
 use tracing::info;
 
@@ -67,9 +66,9 @@ pub struct Builder<TBlocker, TPeerManager> {
 
     pub partition_prefix: String,
     pub signer: PrivateKey,
+    pub ml_dsa_signer:
+        commonware_cryptography::ml_dsa::PrivateKey<commonware_cryptography::ml_dsa::MlDsa65>,
     pub share: Option<Share>,
-    /// Optional fallback ML-DSA-65 public keys (used when booting on a pre-PQ genesis).
-    pub fallback_ml_dsa_keys: Option<Arc<MlDsaKeys>>,
 
     pub mailbox_size: NonZeroUsize,
     pub max_peers: NonZeroU32,
@@ -155,16 +154,8 @@ where
 
         let scheme_provider = SchemeProvider::new();
 
-        // Also read genesis block 0 ML-DSA-65 keys as fallback across epoch boundaries.
-        let fallback_ml_dsa_keys = self.fallback_ml_dsa_keys.or_else(|| {
-            use commonware_codec::ReadExt as _;
-            let chain_spec = execution_node.chain_spec();
-            let genesis_extra = chain_spec.inner.genesis_header().inner.extra_data.as_ref();
-            let outcome =
-                OnchainDkgOutcome::read(&mut commonware_codec::Copying(genesis_extra)).ok()?;
-            (!outcome.ml_dsa_keys.is_empty()).then(|| Arc::new(outcome.ml_dsa_keys))
-        });
-        let ml_dsa_signer = tempo_consensus_config::derive_ml_dsa_key(&self.signer);
+        let pq_key_provider = crate::validators::PqKeyProvider::from_node(execution_node.clone());
+        let ml_dsa_signer = self.ml_dsa_signer;
 
         let max_pending_acks = alias::marshal::max_pending_acks(&execution_node)?;
 
@@ -192,7 +183,7 @@ where
                 finalized_blocks_retention: self.finalized_blocks_retention,
                 epoch_strategy: epoch_strategy.clone(),
                 scheme_provider: scheme_provider.clone(),
-                fallback_ml_dsa_keys: fallback_ml_dsa_keys.clone(),
+                pq_key_provider: pq_key_provider.clone(),
             },
         ))
         .await
@@ -205,7 +196,6 @@ where
                 oracle: self.peer_manager.clone(),
                 epoch_strategy: epoch_strategy.clone(),
                 max_peers: self.max_peers,
-                fallback_ml_dsa_keys: fallback_ml_dsa_keys.clone(),
             },
         );
 
@@ -295,7 +285,7 @@ where
                 me: self.signer.clone(),
                 blocker: self.blocker.clone(),
                 partition_prefix: format!("{}_dkg_manager", self.partition_prefix),
-                fallback_ml_dsa_keys,
+                pq_key_provider,
             },
         )
         .await

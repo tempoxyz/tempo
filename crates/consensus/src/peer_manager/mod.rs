@@ -54,7 +54,6 @@ use commonware_runtime::{Clock, Metrics, Spawner};
 use commonware_utils::ordered;
 use futures::channel::mpsc;
 use reth_provider::HeaderProvider as _;
-use tempo_dkg_onchain_artifacts::MlDsaKeys;
 use tempo_node::TempoFullNode;
 use tempo_primitives::TempoHeader;
 
@@ -127,8 +126,6 @@ pub(crate) struct Config<TOracle, TExecutionNode> {
     /// The P2P network's maximum peer set size. The network panics on larger
     /// peer sets; a warning is logged past 2/3 of it.
     pub(crate) max_peers: NonZeroU32,
-    /// Fallback ML-DSA-65 public keys when booting on a pre-PQ genesis.
-    pub(crate) fallback_ml_dsa_keys: Option<Arc<MlDsaKeys>>,
 }
 
 /// Initializes the actor. It reads no peers until the executor reports a

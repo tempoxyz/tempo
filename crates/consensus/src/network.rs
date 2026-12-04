@@ -80,16 +80,14 @@ pub(crate) async fn instantiate(
     context: &commonware_runtime::tokio::Context,
     config: &Args,
     signing_key: PrivateKey,
+    ml_dsa_signer: ml_dsa::PrivateKey<MlDsa65>,
     max_message_size: u32,
 ) -> eyre::Result<(
     lookup::Network<commonware_runtime::tokio::Context, P2pUpgrader>,
     lookup::Oracle<PublicKey, P2pSuite>,
 )> {
-    // TODO: Find out why `union_unique` should be used. This is the only place
-    // where `NAMESPACE` is used at all. We follow alto's example for now.
     let namespace = commonware_utils::union_unique(crate::config::NAMESPACE, b"_P2P");
     let name = signing_key.public_key();
-    let ml_dsa_signer = tempo_consensus_config::derive_ml_dsa_key(&signing_key);
     let cfg = lookup::Config {
         namespace,
         handshake: p2p_upgrader(

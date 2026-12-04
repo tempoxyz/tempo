@@ -38,6 +38,7 @@
 //! for its boundary. This repeats until the node catches up to the network.
 use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
 
+use crate::alias::verification_strategy;
 use alloy_consensus::BlockHeader as _;
 use commonware_consensus::{
     simplex::{self, config::Floor, elector},
@@ -49,7 +50,6 @@ use commonware_p2p::{
     Blocker, Receiver, Sender,
     utils::mux::{Builder as _, MuxHandle, Muxer},
 };
-use commonware_parallel::Sequential;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Network, Spawner, Storage, spawn_cell,
     telemetry::metrics::{Counter, Gauge, GaugeExt as _, MetricsExt as _},
@@ -385,7 +385,7 @@ where
                         self.config.inactive_time_before_leader_skip,
                         ViewDelta::zero(),
                     ),
-                strategy: Sequential,
+                strategy: verification_strategy(),
 
                 reporter: application.clone(),
                 partition: format!(

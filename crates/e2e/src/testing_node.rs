@@ -8,6 +8,7 @@ use commonware_cryptography::{
     Signer as _,
     bls12381::primitives::group::Share,
     ed25519::{PrivateKey, PublicKey},
+    ml_dsa::{self, MlDsa65},
 };
 use commonware_p2p::simulated::Oracle;
 use commonware_runtime::{Handle, Supervisor as _, deterministic::Context};
@@ -55,8 +56,10 @@ where
 {
     /// Unique identifier for this node
     pub uid: String,
-    /// Public key of the validator
+    /// Ed25519 signing key of the validator
     pub private_key: PrivateKey,
+    /// ML-DSA-65 signing key of the validator
+    pub ml_dsa_private_key: ml_dsa::PrivateKey<MlDsa65>,
     /// Simulated network oracle for test environments
     pub oracle: Oracle<PublicKey, TClock>,
     /// Running consensus handle (None if consensus is stopped)
@@ -118,6 +121,7 @@ where
     pub fn new(
         uid: String,
         private_key: PrivateKey,
+        ml_dsa_private_key: ml_dsa::PrivateKey<MlDsa65>,
         oracle: Oracle<PublicKey, TClock>,
         share: Option<Share>,
         network_identity: tempo_chainspec::NetworkIdentity,
@@ -148,6 +152,7 @@ where
         Self {
             uid,
             private_key,
+            ml_dsa_private_key,
             oracle,
             share,
             network_identity,
@@ -344,8 +349,8 @@ where
             peer_manager: self.oracle.socket_manager(),
             partition_prefix: self.partition_prefix.clone(),
             signer: self.private_key.clone(),
+            ml_dsa_signer: self.ml_dsa_private_key.clone(),
             share: self.share.clone(),
-            fallback_ml_dsa_keys: None,
             mailbox_size: commonware_utils::NZUsize!(1024),
             max_peers: commonware_utils::NZU32!(128),
             deque_size: 10,

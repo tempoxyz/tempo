@@ -141,6 +141,19 @@ impl GenerateLocalnet {
                         signing_key_dst.display()
                     )
                 })?;
+            let ml_dsa_signing_key_dst = validator.dst_ml_dsa_signing_key(&output);
+            validator
+                .ml_dsa_signing_key
+                .write_to_file_encrypted(
+                    &ml_dsa_signing_key_dst,
+                    tempo_consensus_config::SigningKeyPassphrase::from(LOCALNET_SIGNING_KEY_SECRET),
+                )
+                .wrap_err_with(|| {
+                    format!(
+                        "failed writing ML-DSA signing key to `{}`",
+                        ml_dsa_signing_key_dst.display()
+                    )
+                })?;
             let signing_share_dst = validator.dst_signing_share(&output);
             std::fs::write(&signing_share_dst, config.consensus_on_disk_signing_share)
                 .wrap_err_with(|| {

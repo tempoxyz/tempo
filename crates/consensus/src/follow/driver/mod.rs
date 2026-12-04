@@ -9,6 +9,7 @@
 
 use std::{future::Future, sync::LazyLock};
 
+use crate::validators::PqKeyProvider;
 use commonware_consensus::{
     simplex::types::Activity,
     types::{FixedEpocher, Height, Round},
@@ -27,7 +28,6 @@ use reth_provider::{
     providers::{BlockchainProvider, ProviderNodeTypes},
 };
 use tempo_chainspec::NetworkIdentity;
-use tempo_dkg_onchain_artifacts::MlDsaKeys;
 use tempo_primitives::TempoHeader;
 
 use crate::{
@@ -58,7 +58,7 @@ pub(super) struct Config<P, M> {
     pub(super) execution_provider: P,
     pub(super) scheme_provider: SchemeProvider,
     pub(super) network_identity: NetworkIdentity,
-    pub(super) fallback_ml_dsa_keys: Option<std::sync::Arc<MlDsaKeys>>,
+    pub(super) pq_key_provider: PqKeyProvider,
 
     pub(super) last_finalized_height: Height,
     pub(super) finalized_tip: Option<(Height, Certificate)>,

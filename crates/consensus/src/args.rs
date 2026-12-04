@@ -17,7 +17,7 @@ use crate::network_identity::NetworkIdentity;
 use commonware_cryptography::ed25519::PublicKey;
 use eyre::Context;
 use tempo_chainspec::{TempoChainSpec, TempoHardforks as _};
-use tempo_consensus_config::{SigningKey, SigningKeyPassphrase};
+use tempo_consensus_config::{MlDsaSigningKey, SigningKey, SigningKeyPassphrase};
 use tempo_payload_types::estimator::{DEFAULT_NETWORK_BUDGET, DEFAULT_TARGET_BLOCK_TIME};
 
 const PASSPHRASE_SECRET_WAIT_WARNING_INTERVAL: Duration = Duration::from_secs(5);
@@ -113,10 +113,14 @@ pub struct Args {
     #[arg(long = "consensus.signing-share")]
     pub signing_share: Option<PathBuf>,
 
-    /// Optional JSON file mapping Ed25519 validator public keys (hex) to ML-DSA-65 public keys (hex),
-    /// used as fallback when booting against a pre-PQ genesis snapshot.
-    #[arg(long = "consensus.ml-dsa-keys-file", value_name = "PATH")]
-    pub ml_dsa_keys_file: Option<PathBuf>,
+    /// The file containing the FIPS 204 ML-DSA-65 signing key for post-quantum
+    /// consensus voting and P2P handshakes.
+    ///
+    /// When omitted and --consensus.signing-key is provided, defaults to a
+    /// sibling file named ml_dsa_signing.key in the same directory.
+    /// Encrypted with --consensus.secret when that flag is set.
+    #[arg(long = "consensus.ml-dsa-signing-key", value_name = "PATH")]
+    ml_dsa_signing_key: Option<PathBuf>,
 
     /// Consensus network bls network identity key. Otherwise derived from genesis
     #[arg(
@@ -480,9 +484,17 @@ pub struct Args {
     )]
     pub gossip_peer_frame_rate: NonZeroU32,
 
+    /// Cache for the passphrase read from --consensus.secret so a FIFO is read at most once.
+    #[clap(skip)]
+    loaded_secret: Arc<tokio::sync::OnceCell<Option<SigningKeyPassphrase>>>,
+
     /// Cache for the signing key loaded from CLI-provided file.
     #[clap(skip)]
     loaded_signing_key: Arc<tokio::sync::OnceCell<Option<SigningKey>>>,
+
+    /// Cache for the ML-DSA-65 signing key loaded from CLI-provided (or sibling) file.
+    #[clap(skip)]
+    loaded_ml_dsa_signing_key: Arc<tokio::sync::OnceCell<Option<MlDsaSigningKey>>>,
 
     /// Where to store consensus data. If not set, this will be derived from
     /// `--datadir`.
@@ -626,36 +638,88 @@ impl Args {
             .clone())
     }
 
+    async fn secret_passphrase(&self) -> eyre::Result<Option<SigningKeyPassphrase>> {
+        Ok(self
+            .loaded_secret
+            .get_or_try_init(|| async {
+                let Some(secret) = self.secret.as_ref() else {
+                    return Ok::<_, eyre::Report>(None);
+                };
+                let passphrase = read_secret(secret)
+                    .await
+                    .wrap_err_with(|| format!("failed reading secret from {}", secret.display()))?;
+                Ok(Some(passphrase))
+            })
+            .await?
+            .clone())
+    }
+
     async fn load_signing_key(&self) -> eyre::Result<Option<SigningKey>> {
-        Ok(match (self.signing_key.as_ref(), self.secret.as_ref()) {
-            (Some(path), Some(secret)) => {
-                let passphrase = read_secret(secret).await.wrap_err_with(|| {
-                    format!("failed reading secret from `{}`", secret.display())
-                })?;
-                Some(
-                    SigningKey::read_from_file_encrypted(path, passphrase).wrap_err_with(|| {
-                        format!(
-                            "failed reading ed25519 signing key from file `{}`",
-                            path.display()
-                        )
-                    })?,
-                )
-            }
-            (Some(path), None) => Some(
-                SigningKey::read_from_file_unencrypted(path).wrap_err_with(|| {
+        let Some(path) = self.signing_key.as_ref() else {
+            return Ok(None);
+        };
+        if let Some(passphrase) = self.secret_passphrase().await? {
+            Ok(Some(
+                SigningKey::read_from_file_encrypted(path, passphrase).wrap_err_with(|| {
                     format!(
-                        "failed reading private ed25519 signing key from file `{}`",
+                        "failed reading ed25519 signing key from file {}",
                         path.display()
                     )
                 })?,
-            ),
-            (None, Some(_secret)) => {
-                unreachable!(
-                    "clap enforces that `--consensus.secret` requires `--consensus.signing-key` to point at the encrypted key file"
-                );
-            }
-            (None, None) => None,
-        })
+            ))
+        } else {
+            Ok(Some(
+                SigningKey::read_from_file_unencrypted(path).wrap_err_with(|| {
+                    format!(
+                        "failed reading private ed25519 signing key from file {}",
+                        path.display()
+                    )
+                })?,
+            ))
+        }
+    }
+
+    /// Returns the ML-DSA-65 signing key loaded from --consensus.ml-dsa-signing-key
+    /// (or sibling ml_dsa_signing.key beside --consensus.signing-key).
+    pub(crate) async fn ml_dsa_signing_key(&self) -> eyre::Result<Option<MlDsaSigningKey>> {
+        Ok(self
+            .loaded_ml_dsa_signing_key
+            .get_or_try_init(|| async { self.load_ml_dsa_signing_key().await })
+            .await
+            .wrap_err("failed reading ML-DSA-65 signing key")?
+            .clone())
+    }
+
+    async fn load_ml_dsa_signing_key(&self) -> eyre::Result<Option<MlDsaSigningKey>> {
+        let path = self.ml_dsa_signing_key.clone().or_else(|| {
+            self.signing_key
+                .as_ref()
+                .map(|p| p.with_file_name("ml_dsa_signing.key"))
+        });
+        let Some(path) = path else {
+            return Ok(None);
+        };
+        if let Some(passphrase) = self.secret_passphrase().await? {
+            Ok(Some(
+                MlDsaSigningKey::read_from_file_encrypted(&path, passphrase).wrap_err_with(
+                    || {
+                        format!(
+                            "failed reading encrypted ML-DSA-65 signing key from file {}",
+                            path.display()
+                        )
+                    },
+                )?,
+            ))
+        } else {
+            Ok(Some(
+                MlDsaSigningKey::read_from_file_unencrypted(&path).wrap_err_with(|| {
+                    format!(
+                        "failed reading private ML-DSA-65 signing key from file {}",
+                        path.display()
+                    )
+                })?,
+            ))
+        }
     }
 
     /// Returns the public key derived from the configured signing key, if any.
@@ -676,39 +740,6 @@ impl Args {
             from_epoch,
             identity: identity.0,
         })
-    }
-
-    /// Loads fallback ML-DSA-65 public keys from `--consensus.ml-dsa-keys-file`, if configured.
-    pub fn ml_dsa_keys(&self) -> eyre::Result<Option<tempo_dkg_onchain_artifacts::MlDsaKeys>> {
-        use commonware_codec::DecodeExt as _;
-        use commonware_cryptography::ml_dsa::{self, MlDsa65};
-        use commonware_utils::TryFromIterator as _;
-
-        let Some(path) = self.ml_dsa_keys_file.as_ref() else {
-            return Ok(None);
-        };
-        let contents = std::fs::read_to_string(path)
-            .wrap_err_with(|| format!("failed reading ML-DSA-65 keys file `{}`", path.display()))?;
-        let raw: std::collections::BTreeMap<String, String> = serde_json::from_str(&contents)
-            .wrap_err_with(|| format!("failed parsing ML-DSA-65 keys file `{}`", path.display()))?;
-        let pairs = raw
-            .into_iter()
-            .map(|(ed_hex, ml_hex)| {
-                let ed_bytes = alloy_primitives::hex::decode(ed_hex.trim())
-                    .wrap_err("invalid hex for Ed25519 public key")?;
-                let ed_pk = PublicKey::decode(commonware_runtime::IoBuf::from(ed_bytes))
-                    .wrap_err("invalid Ed25519 public key")?;
-                let ml_bytes = alloy_primitives::hex::decode(ml_hex.trim())
-                    .wrap_err("invalid hex for ML-DSA-65 public key")?;
-                let ml_pk =
-                    ml_dsa::PublicKey::<MlDsa65>::decode(commonware_runtime::IoBuf::from(ml_bytes))
-                        .wrap_err("invalid ML-DSA-65 public key")?;
-                Ok((ed_pk, ml_pk))
-            })
-            .collect::<eyre::Result<Vec<_>>>()?;
-        let map = tempo_dkg_onchain_artifacts::MlDsaKeys::try_from_iter(pairs)
-            .wrap_err("duplicate Ed25519 public key in ML-DSA keys file")?;
-        Ok(Some(map))
     }
 }
 

@@ -51,10 +51,11 @@ use tempo_node::{
     rpc::consensus::{TempoConsensusApiServer, TempoConsensusRpc},
 };
 use tempo_precompiles::{
-    VALIDATOR_CONFIG_V2_ADDRESS,
+    VALIDATOR_CONFIG_V2_ADDRESS, VALIDATOR_CONFIG_V3_ADDRESS,
     validator_config_v2::{
         IValidatorConfigV2, VALIDATOR_NS_ADD, VALIDATOR_NS_ROTATE, ValidatorConfigV2,
     },
+    validator_config_v3::{IValidatorConfigV3, VALIDATOR_V3_NS_ADD, ValidatorConfigV3},
 };
 use tokio::sync::oneshot;
 
@@ -191,6 +192,7 @@ impl Builder {
 
         // Just remove whatever is already written into chainspec.
         genesis.alloc.remove(&VALIDATOR_CONFIG_V2_ADDRESS);
+        genesis.alloc.remove(&VALIDATOR_CONFIG_V3_ADDRESS);
 
         let mut evm = create_genesis_evm(genesis_evm_env(genesis.config.chain_id));
         with_genesis_storage(&mut evm, || {
@@ -198,6 +200,11 @@ impl Builder {
             validator_config_v2
                 .initialize(admin())
                 .wrap_err("failed to initialize validator config v2")
+                .unwrap();
+            let mut validator_config_v3 = ValidatorConfigV3::new();
+            validator_config_v3
+                .initialize(admin())
+                .wrap_err("failed to initialize validator config v3")
                 .unwrap();
 
             for (public_key, validator) in validators {
@@ -207,17 +214,20 @@ impl Builder {
                     egress,
                     fee_recipient,
                     private_key,
+                    ml_dsa_private_key,
                     share: Some(_),
                 } = validator
                 {
+                    let ingress_str = ingress.to_string();
+                    let egress_str = egress.ip().to_string();
                     validator_config_v2
                         .add_validator(
                             admin(),
                             IValidatorConfigV2::addValidatorCall {
                                 validatorAddress: address,
                                 publicKey: public_key.encode().as_ref().try_into().unwrap(),
-                                ingress: ingress.to_string(),
-                                egress: egress.ip().to_string(),
+                                ingress: ingress_str.clone(),
+                                egress: egress_str.clone(),
                                 feeRecipient: fee_recipient,
                                 signature: sign_add_validator_args(
                                     genesis.config.chain_id,
@@ -229,6 +239,37 @@ impl Builder {
                                 )
                                 .encode()
                                 .into(),
+                            },
+                        )
+                        .unwrap();
+
+                    let ml_dsa_pk_bytes = ml_dsa_private_key.public_key().encode();
+                    let ml_dsa_pk_hash = alloy_primitives::keccak256(&ml_dsa_pk_bytes);
+                    let mut v3_hasher = Keccak256::new();
+                    v3_hasher.update(genesis.config.chain_id.to_be_bytes());
+                    v3_hasher.update(VALIDATOR_CONFIG_V3_ADDRESS.as_slice());
+                    v3_hasher.update(address.as_slice());
+                    v3_hasher.update([u8::try_from(ingress_str.len()).unwrap()]);
+                    v3_hasher.update(ingress_str.as_bytes());
+                    v3_hasher.update([u8::try_from(egress_str.len()).unwrap()]);
+                    v3_hasher.update(egress_str.as_bytes());
+                    v3_hasher.update(ml_dsa_pk_hash.as_slice());
+                    v3_hasher.update(fee_recipient.as_slice());
+                    let v3_msg = v3_hasher.finalize();
+                    let ed_sig = private_key.sign(VALIDATOR_V3_NS_ADD, v3_msg.as_slice());
+                    let pq_sig = ml_dsa_private_key.sign(VALIDATOR_V3_NS_ADD, v3_msg.as_slice());
+                    validator_config_v3
+                        .add_validator(
+                            admin(),
+                            IValidatorConfigV3::addValidatorCall {
+                                validatorAddress: address,
+                                publicKey: public_key.encode().as_ref().try_into().unwrap(),
+                                mlDsaPublicKey: ml_dsa_pk_bytes.to_vec().into(),
+                                ingress: ingress_str,
+                                egress: egress_str,
+                                feeRecipient: fee_recipient,
+                                signature: ed_sig.encode().to_vec().into(),
+                                mlDsaSignature: pq_sig.encode().to_vec().into(),
                             },
                         )
                         .unwrap();

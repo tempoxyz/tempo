@@ -19,6 +19,7 @@ use commonware_cryptography::{
         primitives::{group::Share, sharing::Mode},
     },
     ed25519::{PrivateKey, PublicKey},
+    ml_dsa::{self, MlDsa65},
 };
 use commonware_math::algebra::Random as _;
 use commonware_p2p::simulated::{self, Link, Network, Oracle};
@@ -74,15 +75,6 @@ fn generate_consensus_node_config(
         output: initial_dkg_outcome,
         next_players: shares.keys().clone(),
         is_next_full_dkg: false,
-        ml_dsa_keys: tempo_dkg_onchain_artifacts::MlDsaKeys::try_from_iter(signer_keys.iter().map(
-            |sk| {
-                (
-                    sk.public_key(),
-                    tempo_consensus::derive_ml_dsa_key(sk).public_key(),
-                )
-            },
-        ))
-        .unwrap(),
     };
 
     let verifier_keys = repeat_with(|| PrivateKey::random(&mut *rng))
@@ -96,12 +88,14 @@ fn generate_consensus_node_config(
             .enumerate()
             .map(|(i, private_key)| {
                 let public_key = private_key.public_key();
+                let ml_dsa_private_key = ml_dsa::PrivateKey::<MlDsa65>::random(&mut *rng);
                 let config = ConsensusNodeConfig {
                     address: crate::execution_runtime::validator(i as u32),
                     ingress: SocketAddr::from(([127, 0, 0, (i + 1) as u8], 8000)),
                     egress: SocketAddr::from(([127, 0, 0, (i + 1) as u8], 0)),
                     fee_recipient,
                     private_key,
+                    ml_dsa_private_key,
                     share: shares.get_value(&public_key).cloned(),
                 };
                 (public_key, config)
@@ -120,6 +114,7 @@ pub struct ConsensusNodeConfig {
     pub egress: SocketAddr,
     pub fee_recipient: Address,
     pub private_key: PrivateKey,
+    pub ml_dsa_private_key: ml_dsa::PrivateKey<MlDsa65>,
     pub share: Option<Share>,
 }
 
@@ -346,6 +341,7 @@ pub async fn setup_validators(
             address,
             ingress,
             private_key,
+            ml_dsa_private_key,
             share,
             ..
         } = consensus_node_config;
@@ -362,6 +358,7 @@ pub async fn setup_validators(
         nodes.push(TestingNode::new(
             uid,
             private_key,
+            ml_dsa_private_key,
             oracle,
             share,
             network_identity.clone(),

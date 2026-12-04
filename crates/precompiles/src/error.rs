@@ -28,7 +28,7 @@ use tempo_contracts::{
         FeeManagerError, NonceError, ReceivePolicyGuardError, RolesAuthError,
         SignatureVerifierError, StablecoinDEXError, StorageCreditsError, TIP20ChannelReserveError,
         TIP20FactoryError, TIP403RegistryError, TIPFeeAMMError, UnknownFunctionSelector,
-        ValidatorConfigError, ValidatorConfigV2Error, ZoneFactoryError,
+        ValidatorConfigError, ValidatorConfigV2Error, ValidatorConfigV3Error, ZoneFactoryError,
     },
 };
 use tempo_primitives::transaction::ConfigurableAccountConfigError;
@@ -93,6 +93,10 @@ pub enum TempoPrecompileError {
     /// Error from validator config v2
     #[error("Validator config v2 error: {0:?}")]
     ValidatorConfigV2Error(ValidatorConfigV2Error),
+
+    /// Error from validator config v3
+    #[error("Validator config v3 error: {0:?}")]
+    ValidatorConfigV3Error(ValidatorConfigV3Error),
 
     /// Error from account keychain precompile
     #[error("Account keychain error: {0:?}")]
@@ -191,6 +195,7 @@ impl From<TempoPrecompileError> for HandlerError {
             | TempoPrecompileError::StorageDeltaUnderflow(_)
             | TempoPrecompileError::ValidatorConfigError(_)
             | TempoPrecompileError::ValidatorConfigV2Error(_)
+            | TempoPrecompileError::ValidatorConfigV3Error(_)
             | TempoPrecompileError::AccountKeychainError(_)
             | TempoPrecompileError::SignatureVerifierError(_)
             | TempoPrecompileError::ReceivePolicyGuardError(_)
@@ -261,6 +266,7 @@ impl TempoPrecompileError {
             Self::TIP403RegistryError(e) => e.selector(),
             Self::ValidatorConfigError(e) => e.selector(),
             Self::ValidatorConfigV2Error(e) => e.selector(),
+            Self::ValidatorConfigV3Error(e) => e.selector(),
             Self::AccountKeychainError(e) => e.selector(),
             Self::SignatureVerifierError(e) => e.selector(),
             Self::ReceivePolicyGuardError(e) => e.selector(),
@@ -309,6 +315,7 @@ impl TempoPrecompileError {
             | Self::TIP403RegistryError(_)
             | Self::ValidatorConfigError(_)
             | Self::ValidatorConfigV2Error(_)
+            | Self::ValidatorConfigV3Error(_)
             | Self::AccountKeychainError(_)
             | Self::SignatureVerifierError(_)
             | Self::ReceivePolicyGuardError(_)
@@ -361,6 +368,7 @@ impl TempoPrecompileError {
             }
             Self::ValidatorConfigError(e) => e.abi_encode().into(),
             Self::ValidatorConfigV2Error(e) => e.abi_encode().into(),
+            Self::ValidatorConfigV3Error(e) => e.abi_encode().into(),
             Self::AccountKeychainError(e) => e.abi_encode().into(),
             Self::SignatureVerifierError(e) => e.abi_encode().into(),
             Self::ReceivePolicyGuardError(e) => e.abi_encode().into(),
@@ -452,6 +460,7 @@ pub fn error_decoder_registry() -> TempoPrecompileErrorRegistry {
     add_errors_to_registry(&mut registry, TempoPrecompileError::NonceError);
     add_errors_to_registry(&mut registry, TempoPrecompileError::ValidatorConfigError);
     add_errors_to_registry(&mut registry, TempoPrecompileError::ValidatorConfigV2Error);
+    add_errors_to_registry(&mut registry, TempoPrecompileError::ValidatorConfigV3Error);
     add_errors_to_registry(&mut registry, TempoPrecompileError::AccountKeychainError);
     add_errors_to_registry(&mut registry, TempoPrecompileError::SignatureVerifierError);
     add_errors_to_registry(&mut registry, TempoPrecompileError::ReceivePolicyGuardError);
