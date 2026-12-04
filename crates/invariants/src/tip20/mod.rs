@@ -40,8 +40,6 @@ pub use checks::{
 };
 pub use roles::{ROLE_AUTHZ, Roles};
 
-/// Maximum quote-token hops walked to detect cycles.
-const MAX_QUOTE_DEPTH: usize = 64;
 /// Safety cap on decoded metadata string slots (well above any EVM block's SSTORE capacity).
 const MAX_METADATA_BYTES: usize = 4 << 20;
 
@@ -463,10 +461,7 @@ fn read_quote_chain<R: Reader>(reader: &mut R, token: Address) -> Option<Result<
     let first_quote = reader.read(&handler.quote_token)?;
     let mut seen = BTreeSet::from([token]);
     let mut cur = first_quote;
-    for _ in 0..MAX_QUOTE_DEPTH {
-        if cur.is_zero() || !is_tip20_prefix(cur) {
-            break;
-        }
+    while !cur.is_zero() && is_tip20_prefix(cur) {
         if !seen.insert(cur) {
             return Some(Err("quote token chain cycles".to_string()));
         }
@@ -474,9 +469,6 @@ fn read_quote_chain<R: Reader>(reader: &mut R, token: Address) -> Option<Result<
             break;
         };
         cur = next;
-    }
-    if seen.contains(&cur) {
-        return Some(Err("quote token chain cycles".to_string()));
     }
     if !first_quote.is_zero()
         && is_tip20_prefix(first_quote)
@@ -720,5 +712,66 @@ pub(crate) mod tests {
             SUPPLY_BALANCES,
             &diff(false, Vec::new(), supply, &[(HOLDER, balance)]),
         )
+    }
+
+    #[test]
+    fn quote_chain_handles_missing_slots_and_long_chains() {
+        struct ExactReader(BTreeMap<(Address, U256), U256>);
+        impl Reader for ExactReader {
+            type Views = NoViews;
+            fn after(&mut self) -> &mut NoViews {
+                unreachable!()
+            }
+            fn spec(&self) -> TempoHardfork {
+                TempoHardfork::default()
+            }
+            fn is_precompile(&self, _: &Address) -> bool {
+                false
+            }
+            fn check<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
+            where
+                M: crate::Observe + Checked<TempoHardfork> + crate::StepChecked<Ran, TempoHardfork>,
+            {
+                unreachable!()
+            }
+            fn sload(&mut self, address: Address, slot: U256) -> Option<U256> {
+                self.0.get(&(address, slot)).copied()
+            }
+            fn leaf(&mut self, _: Address) -> Option<LeafChange> {
+                None
+            }
+            fn run<C>(&mut self, _: &[Check<C>], _: &C) {}
+            fn probe<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
+            where
+                M: invariants_core::Probe + Checked<TempoHardfork>,
+            {
+                unreachable!()
+            }
+        }
+
+        let tok = |id: u8| {
+            let mut bytes = TOKEN.into_array();
+            bytes[19] = id;
+            Address::from(bytes)
+        };
+        let set_quote = |map: &mut BTreeMap<(Address, U256), U256>, token: Address, q: Address| {
+            let slot = TIP20Token::from_address_unchecked(token).quote_token.slot();
+            map.insert((token, slot), q.into_word().into());
+        };
+
+        // Missing quote_token slot on hop must not report a false cycle.
+        let mut missing = ExactReader(BTreeMap::new());
+        set_quote(&mut missing.0, tok(1), tok(2));
+        assert_eq!(read_quote_chain(&mut missing, tok(1)), Some(Ok(())));
+
+        // Acyclic chain longer than 64 hops passes, and closing it into a cycle fails.
+        let mut long = ExactReader(BTreeMap::new());
+        for i in 1..=70u8 {
+            let next = if i == 70 { Address::ZERO } else { tok(i + 1) };
+            set_quote(&mut long.0, tok(i), next);
+        }
+        assert_eq!(read_quote_chain(&mut long, tok(1)), Some(Ok(())));
+        set_quote(&mut long.0, tok(70), tok(1));
+        assert!(matches!(read_quote_chain(&mut long, tok(1)), Some(Err(_))));
     }
 }

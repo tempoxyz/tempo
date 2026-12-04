@@ -18,13 +18,13 @@ use tempo_contracts::{
         PATH_USD_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, STABLECOIN_DEX_ADDRESS,
         TIP403_REGISTRY_ADDRESS,
     },
-    zones::ZONE_OUTBOX_ADDRESS,
+    zones::{ZONE_OUTBOX_ADDRESS, ZoneDepositAddress},
 };
 use tempo_precompiles::{
     storage::ContractStorage,
     tip20::{EIP712_DOMAIN_TYPEHASH, PERMIT_TYPEHASH, TIP20Token, U128_MAX, VERSION_HASH},
 };
-use tempo_primitives::{is_tip20_prefix, transaction::PrimitiveSignature};
+use tempo_primitives::{TempoAddressExt, is_tip20_prefix, transaction::PrimitiveSignature};
 
 use super::{
     CallCheck, MAX_METADATA_BYTES, PolicyRole, ReadString, around, frame_logs, has_event,
@@ -670,6 +670,9 @@ fn resolved_target(
     to: Address,
     amount: U256,
 ) -> Address {
+    if !(to.is_virtual() || ZoneDepositAddress::decode(&to).is_some()) {
+        return to;
+    }
     if let Some(receiver) = guard_blocked_receiver(diff, frame, token) {
         return receiver;
     }
