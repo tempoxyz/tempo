@@ -2,6 +2,7 @@
 //! on a chain that enables them at genesis, and their rejection on one that does not.
 use super::*;
 use alloy::{
+    consensus::SignableTransaction,
     primitives::B512,
     sol_types::{SolError, SolEvent},
 };
@@ -9,7 +10,7 @@ use jsonrpsee::types::error::INVALID_PARAMS_CODE;
 use tempo_contracts::precompiles::{ISignatureVerifier, SIGNATURE_VERIFIER_ADDRESS};
 use tempo_evm::transaction_error::ConfigurableAccountError;
 use tempo_primitives::{
-    crypto::{slh_dsa_128s_message, slh_dsa_256s_message},
+    crypto::{SlhDsaPayload, slh_dsa_128s_message, slh_dsa_256s_message},
     gas::SECP256K1_VERIFY_GAS,
     transaction::{
         AccountConfig, ConfigurableAccountConfigV1, ConfigurableAccountOwnerV1,
@@ -39,11 +40,11 @@ impl SlhDsaOwner {
         derive_slh_dsa_128s_address(&self.public_key)
     }
 
-    /// Deterministic HashSLH-DSA signature over `digest` (FIPS 205 Algorithm 23).
-    fn sign(&self, digest: B256) -> PrimitiveSignature {
+    /// Deterministic HashSLH-DSA signature over a TIP-1190 role `payload` (FIPS 205 Algorithm 23).
+    fn sign(&self, payload: &SlhDsaPayload) -> PrimitiveSignature {
         let addrnd: [u8; 16] = self.public_key[..16].try_into().unwrap();
         let signature = slhdsa::sha2_128s::slh_sign_internal(
-            &slh_dsa_128s_message(digest.as_slice()),
+            &slh_dsa_128s_message(payload.context, &payload.message),
             &self.secret_key,
             &addrnd,
         );
@@ -75,11 +76,11 @@ impl SlhDsa256sOwner {
         derive_slh_dsa_256s_owner_id(&self.public_key).expect("seed derives an allowed owner ID")
     }
 
-    /// Deterministic HashSLH-DSA signature over `digest` (FIPS 205 Algorithm 23).
-    fn sign(&self, digest: B256) -> PrimitiveSignature {
+    /// Deterministic HashSLH-DSA signature over a TIP-1190 role `payload` (FIPS 205 Algorithm 23).
+    fn sign(&self, payload: &SlhDsaPayload) -> PrimitiveSignature {
         let addrnd: [u8; 32] = self.public_key[..32].try_into().unwrap();
         let signature = slhdsa::shake_256s::slh_sign_internal(
-            &slh_dsa_256s_message(digest.as_slice()),
+            &slh_dsa_256s_message(payload.context, &payload.message),
             &self.secret_key,
             &addrnd,
         );
@@ -156,21 +157,46 @@ fn two_of_two_v1(salt: B256, mut owner_ids: [B256; 2]) -> ConfigurableAccountCon
     }
 }
 
-/// The outer signature of `tx` under `config` by the owner `approvals`, each signing the
-/// configurable account digest, in the order given.
+/// What an owner approval of a configurable account's own transaction signs: classical owners
+/// sign the configurable account `digest`, SLH-DSA owners the TIP-1190 `configurableTx` payload.
+struct Target {
+    digest: B256,
+    payload: SlhDsaPayload,
+}
+
+impl Target {
+    fn tx(tx: &TempoTransaction, account: Address, version: u64) -> Self {
+        let mut signing_bytes = Vec::new();
+        tx.encode_for_signing(&mut signing_bytes);
+        Self {
+            digest: configurable_account_digest(tx.signature_hash(), account, version),
+            payload: SlhDsaPayload::configurable_tx(&signing_bytes, account, version),
+        }
+    }
+
+    /// `verifyConfigurableAccount` of `hash`: the TIP-1190 `configurableMessage` payload.
+    fn message(hash: B256, account: Address, version: u64) -> Self {
+        Self {
+            digest: configurable_account_digest(hash, account, version),
+            payload: SlhDsaPayload::configurable_message(hash, account, version),
+        }
+    }
+}
+
+/// The outer signature of `tx` under `config` by the owner `approvals`, in the order given.
 fn signed_by_all(
     account: Address,
     config: impl Into<AccountConfig>,
     tx: &TempoTransaction,
-    approvals: &[&dyn Fn(B256) -> PrimitiveSignature],
+    approvals: &[&dyn Fn(&Target) -> PrimitiveSignature],
 ) -> TempoSignature {
     let config = config.into();
-    let digest = configurable_account_digest(tx.signature_hash(), account, config.version());
+    let target = Target::tx(tx, account, config.version());
     TempoSignature::ConfigurableAccount(
         ConfigurableAccountSignature::try_new(
             account,
             config,
-            approvals.iter().map(|approve| approve(digest)).collect(),
+            approvals.iter().map(|approve| approve(&target)).collect(),
         )
         .expect("bounded owner approvals"),
     )
@@ -181,11 +207,11 @@ fn signed_by(
     account: Address,
     config: &ConfigurableAccountConfig,
     tx: &TempoTransaction,
-    approve: impl FnOnce(B256) -> eyre::Result<PrimitiveSignature>,
+    approve: impl FnOnce(&Target) -> eyre::Result<PrimitiveSignature>,
 ) -> eyre::Result<TempoSignature> {
-    let digest = configurable_account_digest(tx.signature_hash(), account, config.version);
+    let target = Target::tx(tx, account, config.version);
     Ok(TempoSignature::ConfigurableAccount(
-        ConfigurableAccountSignature::try_new(account, config.clone(), vec![approve(digest)?])
+        ConfigurableAccountSignature::try_new(account, config.clone(), vec![approve(&target)?])
             .expect("one bounded owner approval"),
     ))
 }
@@ -198,7 +224,7 @@ async fn verify(
     slh: &SlhDsaOwner,
 ) -> Result<bool, alloy::contract::Error> {
     let hash = B256::repeat_byte(0x5a);
-    let approval = slh.sign(configurable_account_digest(hash, account, config.version));
+    let approval = slh.sign(&Target::message(hash, account, config.version).payload);
     let signature = TempoSignature::ConfigurableAccount(
         ConfigurableAccountSignature::try_new(account, config.clone(), vec![approval])
             .expect("one bounded owner approval"),
@@ -217,6 +243,7 @@ async fn estimate(
     owner: Address,
     key_type: PrimitiveSignatureType,
 ) -> eyre::Result<u64> {
+    let owner = owner.into_word();
     let request = TempoTransactionRequest {
         inner: TransactionRequest {
             from: Some(account),
@@ -257,7 +284,9 @@ async fn slh_dsa_owner_signs_and_removes_the_passkey() -> eyre::Result<()> {
 
     // The first send, signed by the SLH-DSA owner, registers the account.
     let tx = create_basic_aa_tx(chain_id, 0, vec![noop()], GAS_LIMIT);
-    let signature = signed_by(account, &initial, &tx, |digest| Ok(slh.sign(digest)))?;
+    let signature = signed_by(account, &initial, &tx, |target| {
+        Ok(slh.sign(&target.payload))
+    })?;
     let registration = submit(&mut env, tx, signature, true).await?;
     assert_eq!(
         commitment(&env, account).await?,
@@ -272,7 +301,7 @@ async fn slh_dsa_owner_signs_and_removes_the_passkey() -> eyre::Result<()> {
         account,
         &initial,
         slh.address(),
-        PrimitiveSignatureType::SlhDsa,
+        PrimitiveSignatureType::SlhDsa128,
     )
     .await?;
     let p256_estimate = estimate(
@@ -289,7 +318,9 @@ async fn slh_dsa_owner_signs_and_removes_the_passkey() -> eyre::Result<()> {
         "SLH-DSA {slh_estimate} vs P256 {p256_estimate}"
     );
     let tx = create_basic_aa_tx(chain_id, 1, vec![noop()], slh_estimate);
-    let signature = signed_by(account, &initial, &tx, |digest| Ok(slh.sign(digest)))?;
+    let signature = signed_by(account, &initial, &tx, |target| {
+        Ok(slh.sign(&target.payload))
+    })?;
     let send = submit(&mut env, tx, signature, true).await?;
     assert!(
         send.gas_used() <= slh_estimate,
@@ -315,7 +346,9 @@ async fn slh_dsa_owner_signs_and_removes_the_passkey() -> eyre::Result<()> {
         .abi_encode(),
     );
     let tx = create_basic_aa_tx(chain_id, 2, vec![update], GAS_LIMIT);
-    let signature = signed_by(account, &initial, &tx, |digest| Ok(slh.sign(digest)))?;
+    let signature = signed_by(account, &initial, &tx, |target| {
+        Ok(slh.sign(&target.payload))
+    })?;
     submit(&mut env, tx, signature, true).await?;
     assert_eq!(
         commitment(&env, account).await?,
@@ -330,7 +363,9 @@ async fn slh_dsa_owner_signs_and_removes_the_passkey() -> eyre::Result<()> {
     let error = rejection(
         &env,
         tx.clone(),
-        signed_by(account, &quantum_only, &tx, |digest| passkey.sign(digest))?,
+        signed_by(account, &quantum_only, &tx, |target| {
+            passkey.sign(target.digest)
+        })?,
     )
     .await;
     assert_rpc_error(&error, INVALID_PARAMS_CODE, "invalid transaction signature")?;
@@ -338,7 +373,7 @@ async fn slh_dsa_owner_signs_and_removes_the_passkey() -> eyre::Result<()> {
     reject_with(
         &env,
         tx.clone(),
-        signed_by(account, &initial, &tx, |digest| passkey.sign(digest))?,
+        signed_by(account, &initial, &tx, |target| passkey.sign(target.digest))?,
         TempoInvalidTransaction::ConfigurableAccount(
             ConfigurableAccountError::ConfigurationCommitmentMismatch {
                 expected: quantum_only.commitment().unwrap(),
@@ -348,7 +383,9 @@ async fn slh_dsa_owner_signs_and_removes_the_passkey() -> eyre::Result<()> {
     )
     .await?;
     // The SLH-DSA owner still signs.
-    let signature = signed_by(account, &quantum_only, &tx, |digest| Ok(slh.sign(digest)))?;
+    let signature = signed_by(account, &quantum_only, &tx, |target| {
+        Ok(slh.sign(&target.payload))
+    })?;
     submit(&mut env, tx, signature, true).await?;
     Ok(())
 }
@@ -380,11 +417,13 @@ async fn slh_dsa_owner_rejected_when_inactive() -> eyre::Result<()> {
     reject_with(
         &env,
         tx.clone(),
-        signed_by(account, &initial, &tx, |digest| Ok(slh.sign(digest)))?,
+        signed_by(account, &initial, &tx, |target| {
+            Ok(slh.sign(&target.payload))
+        })?,
         TempoInvalidTransaction::ConfigurableAccount(ConfigurableAccountError::SlhDsaInactive),
     )
     .await?;
-    let signature = signed_by(account, &initial, &tx, |digest| passkey.sign(digest))?;
+    let signature = signed_by(account, &initial, &tx, |target| passkey.sign(target.digest))?;
     submit(&mut env, tx, signature, true).await?;
     Ok(())
 }
@@ -404,11 +443,12 @@ async fn ecdsa_and_slh_dsa_128s_sign_two_of_two() -> eyre::Result<()> {
     let config = two_of_two(B256::repeat_byte(0x83), [ecdsa.address(), slh.address()]);
     let account = config.derive_account().unwrap();
     env.fund_account(account).await?;
-    let ecdsa_sign =
-        |digest: B256| PrimitiveSignature::Secp256k1(ecdsa.sign_hash_sync(&digest).unwrap());
-    let slh_sign = |digest: B256| slh.sign(digest);
+    let ecdsa_sign = |target: &Target| {
+        PrimitiveSignature::Secp256k1(ecdsa.sign_hash_sync(&target.digest).unwrap())
+    };
+    let slh_sign = |target: &Target| slh.sign(&target.payload);
     // Approvals go in ascending owner order.
-    let both: [&dyn Fn(B256) -> PrimitiveSignature; 2] = if ecdsa.address() < slh.address() {
+    let both: [&dyn Fn(&Target) -> PrimitiveSignature; 2] = if ecdsa.address() < slh.address() {
         [&ecdsa_sign, &slh_sign]
     } else {
         [&slh_sign, &ecdsa_sign]
@@ -425,7 +465,7 @@ async fn ecdsa_and_slh_dsa_128s_sign_two_of_two() -> eyre::Result<()> {
     // Either owner alone is short of the threshold, so sender recovery fails.
     let tx = create_basic_aa_tx(chain_id, 1, vec![noop()], GAS_LIMIT);
     for single in [
-        &ecdsa_sign as &dyn Fn(B256) -> PrimitiveSignature,
+        &ecdsa_sign as &dyn Fn(&Target) -> PrimitiveSignature,
         &slh_sign,
     ] {
         let error = rejection(
@@ -450,14 +490,15 @@ async fn ecdsa_and_slh_dsa_128s_sign_two_of_two() -> eyre::Result<()> {
     let ecdsa_config = two_of_two(B256::repeat_byte(0x85), [ecdsa.address(), other.address()]);
     let ecdsa_account = ecdsa_config.derive_account().unwrap();
     env.fund_account(ecdsa_account).await?;
-    let other_sign =
-        |digest: B256| PrimitiveSignature::Secp256k1(other.sign_hash_sync(&digest).unwrap());
-    let both_ecdsa: [&dyn Fn(B256) -> PrimitiveSignature; 2] = if ecdsa.address() < other.address()
-    {
-        [&ecdsa_sign, &other_sign]
-    } else {
-        [&other_sign, &ecdsa_sign]
+    let other_sign = |target: &Target| {
+        PrimitiveSignature::Secp256k1(other.sign_hash_sync(&target.digest).unwrap())
     };
+    let both_ecdsa: [&dyn Fn(&Target) -> PrimitiveSignature; 2] =
+        if ecdsa.address() < other.address() {
+            [&ecdsa_sign, &other_sign]
+        } else {
+            [&other_sign, &ecdsa_sign]
+        };
     for nonce in 0..2 {
         let tx = create_basic_aa_tx(chain_id, nonce, vec![noop()], GAS_LIMIT);
         let signature = signed_by_all(ecdsa_account, ecdsa_config.clone(), &tx, &both_ecdsa);
@@ -492,11 +533,12 @@ async fn ecdsa_and_slh_dsa_256s_sign_two_of_two_config_v1() -> eyre::Result<()> 
     );
     let account = config.derive_account().unwrap();
     env.fund_account(account).await?;
-    let ecdsa_sign =
-        |digest: B256| PrimitiveSignature::Secp256k1(ecdsa.sign_hash_sync(&digest).unwrap());
-    let slh_sign = |digest: B256| slh.sign(digest);
+    let ecdsa_sign = |target: &Target| {
+        PrimitiveSignature::Secp256k1(ecdsa.sign_hash_sync(&target.digest).unwrap())
+    };
+    let slh_sign = |target: &Target| slh.sign(&target.payload);
     // A 20-byte owner ID starts with 12 zero bytes, so it always sorts first.
-    let both: [&dyn Fn(B256) -> PrimitiveSignature; 2] = [&ecdsa_sign, &slh_sign];
+    let both: [&dyn Fn(&Target) -> PrimitiveSignature; 2] = [&ecdsa_sign, &slh_sign];
 
     let tx = create_basic_aa_tx(chain_id, 0, vec![noop()], GAS_LIMIT);
     let signature = signed_by_all(account, config.clone(), &tx, &both);
@@ -534,7 +576,7 @@ async fn ecdsa_and_slh_dsa_256s_sign_two_of_two_config_v1() -> eyre::Result<()> 
 
     let tx = create_basic_aa_tx(chain_id, 1, vec![noop()], GAS_LIMIT);
     for single in [
-        &ecdsa_sign as &dyn Fn(B256) -> PrimitiveSignature,
+        &ecdsa_sign as &dyn Fn(&Target) -> PrimitiveSignature,
         &slh_sign,
     ] {
         let error = rejection(
@@ -550,12 +592,12 @@ async fn ecdsa_and_slh_dsa_256s_sign_two_of_two_config_v1() -> eyre::Result<()> 
 
     // ERC-1271-style verification of the same 2-of-2 quorum over a message.
     let hash = B256::repeat_byte(0x5a);
-    let digest = configurable_account_digest(hash, account, 0);
+    let target = Target::message(hash, account, 0);
     let signature = TempoSignature::ConfigurableAccount(
         ConfigurableAccountSignature::try_new(
             account,
             config.clone(),
-            vec![ecdsa_sign(digest), slh.sign(digest)],
+            vec![ecdsa_sign(&target), slh.sign(&target.payload)],
         )
         .expect("bounded owner approvals"),
     );
@@ -596,11 +638,96 @@ async fn config_v1_rejected_when_inactive() -> eyre::Result<()> {
             account,
             config,
             &tx,
-            &[&|digest| sign(&keys[0], digest), &|digest| {
-                sign(&keys[1], digest)
-            }],
+            &[
+                &|target: &Target| sign(&keys[0], target.digest),
+                &|target: &Target| sign(&keys[1], target.digest),
+            ],
         ),
         TempoInvalidTransaction::ConfigurableAccount(ConfigurableAccountError::SlhDsaInactive),
     )
     .await
+}
+
+/// The tempo-pq demo flow: an EOA migrates with `upgradeAccountV1` to a sole SLH-DSA-SHAKE-256s
+/// owner, whose simulation returns the commitment it then stores with `AccountV1Upgraded`, and the
+/// account sends with that owner's TIP-1190 `configurableTx` approval.
+#[tokio::test(flavor = "multi_thread")]
+async fn eoa_upgrades_to_slh_dsa_256s_owner_with_upgrade_account_v1() -> eyre::Result<()> {
+    let mut env = environment_with_genesis(|genesis| {
+        genesis["config"]["slhDsaTime"] = json!(0);
+    })
+    .await?;
+    let chain_id = env.chain_id();
+    let root = signer(0xb1);
+    let account = root.address();
+    env.fund_account(account).await?;
+    let slh = SlhDsa256sOwner::new(0xb2);
+    let config = ConfigurableAccountConfigV1 {
+        salt: keccak256([CONFIGURABLE_ACCOUNT_UPGRADE_DOMAIN, account.as_slice()].concat()),
+        version: 1,
+        threshold: 1,
+        owners: vec![ConfigurableAccountOwnerV1 {
+            owner_id: slh.owner_id(),
+            weight: 1,
+        }],
+    };
+    let expected = keccak256(config.commitment_preimage()?);
+    let owners = vec![IConfigurableAccount::ConfigurableAccountOwnerV1 {
+        ownerId: slh.owner_id(),
+        weight: 1,
+    }];
+    let upgrade = Call::new(
+        CONFIGURABLE_ACCOUNT_ADDRESS,
+        IConfigurableAccount::upgradeAccountV1Call {
+            threshold: 1,
+            owners: owners.clone(),
+        }
+        .abi_encode(),
+    );
+
+    // A simulation returns the commitment and writes nothing.
+    assert_eq!(
+        env.provider()
+            .call(call_request(account, upgrade.input.clone()))
+            .latest()
+            .await?,
+        Bytes::from(IConfigurableAccount::upgradeAccountV1Call::abi_encode_returns(&expected))
+    );
+    assert_eq!(commitment(&env, account).await?, B256::ZERO);
+
+    // The root signs the upgrade.
+    let tx = create_basic_aa_tx(chain_id, 0, vec![upgrade], GAS_LIMIT);
+    let signature = TempoSignature::Primitive(PrimitiveSignature::Secp256k1(
+        root.sign_hash_sync(&tx.signature_hash())?,
+    ));
+    let receipt = submit(&mut env, tx, signature, true).await?;
+    assert_eq!(commitment(&env, account).await?, expected);
+    let upgraded = receipt
+        .logs()
+        .iter()
+        .filter(|log| log.address() == CONFIGURABLE_ACCOUNT_ADDRESS)
+        .map(|log| IConfigurableAccount::AccountV1Upgraded::decode_log(&log.inner))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(upgraded.len(), 1);
+    assert_eq!(
+        upgraded[0].data,
+        IConfigurableAccount::AccountV1Upgraded {
+            account,
+            commitment: expected,
+            salt: config.salt,
+            threshold: 1,
+            owners,
+        }
+    );
+
+    // The SLH-DSA owner sends for the account.
+    let tx = create_basic_aa_tx(chain_id, 1, vec![noop()], GAS_LIMIT);
+    let signature = signed_by_all(
+        account,
+        config,
+        &tx,
+        &[&|target: &Target| slh.sign(&target.payload)],
+    );
+    submit(&mut env, tx, signature, true).await?;
+    Ok(())
 }

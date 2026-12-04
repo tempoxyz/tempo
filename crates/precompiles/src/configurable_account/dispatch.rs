@@ -28,6 +28,15 @@ impl Precompile for ConfigurableAccount {
                     upgradeAccount(call) => mutate(call, msg_sender, |sender, c| {
                         self.upgrade_account(sender, c.threshold, c.owners)
                     }),
+                    deriveAccountV1(call) => view(call, |c| {
+                        self.derive_account_v1(c.salt, c.threshold, &c.owners)
+                    }),
+                    updateConfigV1(call) => mutate(call, msg_sender, |sender, c| {
+                        self.update_config_v1(sender, &c.current, c.threshold, c.owners)
+                    }),
+                    upgradeAccountV1(call) => mutate(call, msg_sender, |sender, c| {
+                        self.upgrade_account_v1(sender, c.threshold, c.owners)
+                    }),
                 }
             }
         )

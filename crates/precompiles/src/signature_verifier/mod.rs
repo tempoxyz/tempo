@@ -252,7 +252,7 @@ impl SignatureVerifier {
             return Ok(false);
         }
 
-        signature.verify_approvals(hash).map_err(|error| {
+        signature.verify_message_approvals(hash).map_err(|error| {
             trace!(%error, "invalid configurable account approvals");
             SignatureVerifierError::invalid_signature()
         })?;

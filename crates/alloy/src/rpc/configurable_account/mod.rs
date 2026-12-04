@@ -1,4 +1,4 @@
-use alloy_primitives::{Address, Bytes};
+use alloy_primitives::{Address, B256, Bytes};
 use alloy_rlp::decode_exact;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use tempo_primitives::transaction::ConfigurableAccountConfig;
@@ -22,8 +22,10 @@ pub struct ConfigurableAccountSimulationSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConfigurableAccountSimulationApproval {
-    /// Configured owner whose approval is modeled.
-    pub owner: Address,
+    /// Configured owner whose approval is modeled: its 32-byte owner ID. A 20-byte address is
+    /// accepted for a classical owner and stands for `0x00 * 12 || address`.
+    #[serde(with = "serde_owner_id")]
+    pub owner: B256,
     /// Omission conservatively models a maximum-size `WebAuthn` approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_type: Option<PrimitiveSignatureType>,
@@ -45,7 +47,35 @@ pub enum PrimitiveSignatureType {
     WebAuthn,
     /// An SLH-DSA-SHA2-128s signature, modeled at its fixed 7,889 bytes with every byte nonzero, so
     /// the estimate is an upper bound on its calldata gas.
-    SlhDsa,
+    #[serde(alias = "slhDsa")]
+    SlhDsa128,
+    /// An SLH-DSA-SHAKE-256s signature (`configV1` owners only), modeled at its fixed 29,857 bytes
+    /// with every byte nonzero.
+    SlhDsa256,
+}
+
+/// Serializes an owner ID as a 20-byte address when it embeds one, and accepts either form.
+mod serde_owner_id {
+    use super::*;
+    pub(super) fn serialize<S: Serializer>(owner: &B256, serializer: S) -> Result<S::Ok, S::Error> {
+        if owner[..12] == [0u8; 12] {
+            Address::from_word(*owner).serialize(serializer)
+        } else {
+            owner.serialize(serializer)
+        }
+    }
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<B256, D::Error> {
+        let bytes = Bytes::deserialize(deserializer)?;
+        match bytes.len() {
+            20 => Ok(Address::from_slice(&bytes).into_word()),
+            32 => Ok(B256::from_slice(&bytes)),
+            _ => Err(D::Error::custom(
+                "owner must be a 20-byte address or 32-byte owner ID",
+            )),
+        }
+    }
 }
 
 mod serde_configurable_account_config {

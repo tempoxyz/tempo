@@ -104,6 +104,14 @@ impl AASigned {
         alloy_primitives::keccak256(self.encoded_2718())
     }
 
+    /// Returns the transaction's signing bytes (`encode_for_signing`), whose keccak256 is
+    /// [`Self::signature_hash`].
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(self.tx.payload_len_for_signature());
+        self.tx.encode_for_signing(&mut buf);
+        buf
+    }
+
     /// Calculate the signing hash for the transaction.
     pub fn signature_hash(&self) -> B256 {
         #[allow(clippy::useless_conversion)]
@@ -141,7 +149,14 @@ impl AASigned {
         &self,
         sig_hash: &B256,
     ) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
-        let signer = self.signature.recover_signer(sig_hash)?;
+        let signer = match &self.signature {
+            // SLH-DSA approvals of the account's own transaction sign its signing bytes (TIP-1190
+            // `configurableTx`), not the signing hash.
+            TempoSignature::ConfigurableAccount(signature) if signature.has_slh_dsa_approval() => {
+                signature.recover_tx_account(*sig_hash, &self.signing_bytes())?
+            }
+            signature => signature.recover_signer(sig_hash)?,
+        };
         if let Some(auth) = &self.tx.key_authorization
             && let Some(signature) = auth.signature().as_configurable_account()
         {

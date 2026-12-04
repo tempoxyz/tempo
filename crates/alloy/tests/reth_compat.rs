@@ -52,7 +52,7 @@ fn config() -> ConfigurableAccountConfig {
 
 fn approval(owner: u8) -> ConfigurableAccountSimulationApproval {
     ConfigurableAccountSimulationApproval {
-        owner: Address::repeat_byte(owner),
+        owner: Address::repeat_byte(owner).into_word(),
         key_type: Some(PrimitiveSignatureType::Secp256k1),
         key_data: None,
     }

@@ -27,11 +27,55 @@ pub const SLH_DSA_128S_ADDRESS_DOMAIN: &[u8] = b"tempo:slh-dsa:sha2-128s:address
 /// Domain prefix of the SLH-DSA-SHAKE-256s 32-byte owner ID derivation.
 pub const SLH_DSA_256S_OWNER_DOMAIN: &[u8] = b"tempo:slh-dsa:shake-256s:owner:v1";
 
-/// FIPS 205 context string of configurable account owner approvals.
-///
-/// Every SLH-DSA approval signs the 32-byte configurable account digest, the message classical
-/// owners sign, so one context covers every role that accepts SLH-DSA.
-pub const SLH_DSA_OWNER_APPROVAL_CONTEXT: &[u8] = b"tempo:configurable-account:v1";
+/// FIPS 205 context of an SLH-DSA owner approval of a configurable account's own transaction
+/// (TIP-1190 §3, role `configurableTx`).
+pub const SLH_DSA_CONFIGURABLE_TX_CONTEXT: &[u8] = b"tempo:configurable-account:tx:v1";
+
+/// FIPS 205 context of an SLH-DSA owner approval of a configurable account message, verified by
+/// `verifyConfigurableAccount` (TIP-1190 §3, role `configurableMessage`).
+pub const SLH_DSA_CONFIGURABLE_MESSAGE_CONTEXT: &[u8] = b"tempo:configurable-account:message:v1";
+
+/// What an SLH-DSA owner signs for one TIP-1190 §3 role: the role's FIPS 205 context and its
+/// message `X`, which HashSLH-DSA prehashes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlhDsaPayload {
+    /// FIPS 205 context string of the role.
+    pub context: &'static [u8],
+    /// Role message `X`.
+    pub message: Vec<u8>,
+}
+
+impl SlhDsaPayload {
+    /// Role `configurableTx`: `X = S || account || version`, where `S` is the transaction's
+    /// signing bytes (`encode_for_signing`) and `version` is the configuration version as 8
+    /// big-endian bytes.
+    pub fn configurable_tx(signing_bytes: &[u8], account: Address, version: u64) -> Self {
+        Self::configurable(
+            SLH_DSA_CONFIGURABLE_TX_CONTEXT,
+            signing_bytes,
+            account,
+            version,
+        )
+    }
+
+    /// Role `configurableMessage`: `X = hash || account || version`.
+    pub fn configurable_message(hash: B256, account: Address, version: u64) -> Self {
+        Self::configurable(
+            SLH_DSA_CONFIGURABLE_MESSAGE_CONTEXT,
+            hash.as_slice(),
+            account,
+            version,
+        )
+    }
+
+    fn configurable(context: &'static [u8], signed: &[u8], account: Address, version: u64) -> Self {
+        let mut message = Vec::with_capacity(signed.len() + 20 + 8);
+        message.extend_from_slice(signed);
+        message.extend_from_slice(account.as_slice());
+        message.extend_from_slice(&version.to_be_bytes());
+        Self { context, message }
+    }
+}
 
 /// DER-encoded OID of SHA-256 (`2.16.840.1.101.3.4.2.1`), the `0x06` prehash.
 const OID_SHA256: [u8; 11] = [
@@ -70,46 +114,46 @@ pub fn derive_slh_dsa_256s_owner_id(public_key: &B512) -> Option<B256> {
 
 /// The HashSLH-DSA-SHA2-128s message `M' = 0x01 || len(ctx) || ctx || OID || SHA256(message)`
 /// that an owner signs with `slh_sign_internal` over `message` (FIPS 205 Algorithm 23).
-pub fn slh_dsa_128s_message(message: &[u8]) -> Vec<u8> {
+pub fn slh_dsa_128s_message(context: &[u8], message: &[u8]) -> Vec<u8> {
     let digest: [u8; 32] = Sha256::digest(message).into();
-    format_message(&OID_SHA256, &digest)
+    format_message(context, &OID_SHA256, &digest)
 }
 
 /// The HashSLH-DSA-SHAKE-256s message `M' = 0x01 || len(ctx) || ctx || OID ||
 /// SHAKE256(message, 512)` that an owner signs with `slh_sign_internal` over `message` (FIPS 205
 /// Algorithm 23).
-pub fn slh_dsa_256s_message(message: &[u8]) -> Vec<u8> {
+pub fn slh_dsa_256s_message(context: &[u8], message: &[u8]) -> Vec<u8> {
     let mut digest = [0u8; 64];
     slhdsa::shake256::shake256(message, &mut digest);
-    format_message(&OID_SHAKE256, &digest)
+    format_message(context, &OID_SHAKE256, &digest)
 }
 
 /// Whether `signature` is a HashSLH-DSA-SHA2-128s signature (FIPS 205 Algorithm 25, SHA-256
-/// prehash) by `public_key` over `digest` under [`SLH_DSA_OWNER_APPROVAL_CONTEXT`].
-pub fn verify_slh_dsa_128s(public_key: &B256, signature: &[u8], digest: &B256) -> bool {
+/// prehash) by `public_key` over `payload`.
+pub fn verify_slh_dsa_128s(public_key: &B256, signature: &[u8], payload: &SlhDsaPayload) -> bool {
     slhdsa::sha2_128s::slh_verify_internal(
-        &slh_dsa_128s_message(digest.as_slice()),
+        &slh_dsa_128s_message(payload.context, &payload.message),
         signature,
         public_key.as_ref(),
     )
 }
 
 /// Whether `signature` is a HashSLH-DSA-SHAKE-256s signature (FIPS 205 Algorithm 25, 512-bit
-/// SHAKE256 prehash) by `public_key` over `digest` under [`SLH_DSA_OWNER_APPROVAL_CONTEXT`].
-pub fn verify_slh_dsa_256s(public_key: &B512, signature: &[u8], digest: &B256) -> bool {
+/// SHAKE256 prehash) by `public_key` over `payload`.
+pub fn verify_slh_dsa_256s(public_key: &B512, signature: &[u8], payload: &SlhDsaPayload) -> bool {
     slhdsa::shake_256s::slh_verify_internal(
-        &slh_dsa_256s_message(digest.as_slice()),
+        &slh_dsa_256s_message(payload.context, &payload.message),
         signature,
         public_key.as_ref(),
     )
 }
 
-fn format_message(oid: &[u8; 11], prehash: &[u8]) -> Vec<u8> {
-    let mut message =
-        Vec::with_capacity(2 + SLH_DSA_OWNER_APPROVAL_CONTEXT.len() + oid.len() + prehash.len());
+fn format_message(context: &[u8], oid: &[u8; 11], prehash: &[u8]) -> Vec<u8> {
+    debug_assert!(context.len() <= 255);
+    let mut message = Vec::with_capacity(2 + context.len() + oid.len() + prehash.len());
     message.push(0x01);
-    message.push(SLH_DSA_OWNER_APPROVAL_CONTEXT.len() as u8);
-    message.extend_from_slice(SLH_DSA_OWNER_APPROVAL_CONTEXT);
+    message.push(context.len() as u8);
+    message.extend_from_slice(context);
     message.extend_from_slice(oid);
     message.extend_from_slice(prehash);
     message
@@ -129,63 +173,69 @@ mod tests {
 
     #[test]
     fn hash_slh_dsa_round_trip() {
-        let digest = B256::repeat_byte(0x42);
+        let account = Address::repeat_byte(0x11);
+        let payload = SlhDsaPayload::configurable_tx(&[0x76, 0x01, 0x02], account, 0);
+        let other_role = SlhDsaPayload {
+            context: SLH_DSA_CONFIGURABLE_MESSAGE_CONTEXT,
+            message: payload.message.clone(),
+        };
+        let other_version = SlhDsaPayload::configurable_tx(&[0x76, 0x01, 0x02], account, 1);
 
         let (mut sk, mut pk) = ([0u8; 64], [0u8; 32]);
         slhdsa::sha2_128s::keygen(&[7; 48], &mut sk, &mut pk);
         let sig = slhdsa::sha2_128s::slh_sign_internal(
-            &slh_dsa_128s_message(digest.as_slice()),
+            &slh_dsa_128s_message(payload.context, &payload.message),
             &sk,
             &[9; 16],
         );
-        assert!(verify_slh_dsa_128s(&B256::from(pk), &sig, &digest));
-        assert!(!verify_slh_dsa_128s(
-            &B256::from(pk),
-            &sig,
-            &B256::repeat_byte(0x43)
-        ));
+        assert!(verify_slh_dsa_128s(&B256::from(pk), &sig, &payload));
+        assert!(!verify_slh_dsa_128s(&B256::from(pk), &sig, &other_role));
+        assert!(!verify_slh_dsa_128s(&B256::from(pk), &sig, &other_version));
         // A pure-mode signature over the same message and context never verifies.
-        let pure = slhdsa::sha2_128s::sign_deterministic(
-            digest.as_slice(),
-            SLH_DSA_OWNER_APPROVAL_CONTEXT,
-            &sk,
-        )
-        .unwrap();
-        assert!(!verify_slh_dsa_128s(&B256::from(pk), &pure, &digest));
+        let pure =
+            slhdsa::sha2_128s::sign_deterministic(&payload.message, payload.context, &sk).unwrap();
+        assert!(!verify_slh_dsa_128s(&B256::from(pk), &pure, &payload));
 
         let (mut sk, mut pk) = ([0u8; 128], [0u8; 64]);
         slhdsa::shake_256s::keygen(&[7; 96], &mut sk, &mut pk);
         let sig = slhdsa::shake_256s::slh_sign_internal(
-            &slh_dsa_256s_message(digest.as_slice()),
+            &slh_dsa_256s_message(payload.context, &payload.message),
             &sk,
             &[9; 32],
         );
-        assert!(verify_slh_dsa_256s(&B512::from(pk), &sig, &digest));
-        assert!(!verify_slh_dsa_256s(
-            &B512::from(pk),
-            &sig,
-            &B256::repeat_byte(0x43)
-        ));
+        assert!(verify_slh_dsa_256s(&B512::from(pk), &sig, &payload));
+        assert!(!verify_slh_dsa_256s(&B512::from(pk), &sig, &other_role));
     }
 
-    /// Cross-checks the hand-formatted `M'` against rust-pq's HashSLH-DSA signer, built only
-    /// under its `platform-sha2` feature, through a signature fixed by deterministic signing.
+    #[test]
+    fn role_payloads_match_tip_1190() {
+        let account = Address::repeat_byte(0x22);
+        let tx = SlhDsaPayload::configurable_tx(&[0xaa; 5], account, 7);
+        assert_eq!(tx.context, b"tempo:configurable-account:tx:v1");
+        assert_eq!(
+            tx.message,
+            [&[0xaa; 5][..], account.as_slice(), &7u64.to_be_bytes()].concat()
+        );
+        let message = SlhDsaPayload::configurable_message(B256::repeat_byte(0xbb), account, 0);
+        assert_eq!(message.context, b"tempo:configurable-account:message:v1");
+        assert_eq!(
+            message.message,
+            [&[0xbb; 32][..], account.as_slice(), &[0u8; 8][..]].concat()
+        );
+    }
+
     #[test]
     fn message_formats_match_fips_205() {
-        let m = slh_dsa_128s_message(&[0xab; 32]);
+        let context = SLH_DSA_CONFIGURABLE_TX_CONTEXT;
+        let m = slh_dsa_128s_message(context, &[0xab; 32]);
         assert_eq!(m[0], 0x01);
-        assert_eq!(usize::from(m[1]), SLH_DSA_OWNER_APPROVAL_CONTEXT.len());
-        assert_eq!(
-            &m[2 + SLH_DSA_OWNER_APPROVAL_CONTEXT.len()..][..11],
-            &OID_SHA256
-        );
-        assert_eq!(m.len(), 2 + SLH_DSA_OWNER_APPROVAL_CONTEXT.len() + 11 + 32);
-        let m = slh_dsa_256s_message(&[0xab; 32]);
-        assert_eq!(
-            &m[2 + SLH_DSA_OWNER_APPROVAL_CONTEXT.len()..][..11],
-            &OID_SHAKE256
-        );
-        assert_eq!(m.len(), 2 + SLH_DSA_OWNER_APPROVAL_CONTEXT.len() + 11 + 64);
+        assert_eq!(usize::from(m[1]), context.len());
+        assert_eq!(&m[2..2 + context.len()], context);
+        assert_eq!(&m[2 + context.len()..][..11], &OID_SHA256);
+        assert_eq!(m.len(), 2 + context.len() + 11 + 32);
+        let m = slh_dsa_256s_message(context, &[0xab; 32]);
+        assert_eq!(&m[2 + context.len()..][..11], &OID_SHAKE256);
+        assert_eq!(m.len(), 2 + context.len() + 11 + 64);
     }
 
     #[test]

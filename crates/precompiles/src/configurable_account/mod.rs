@@ -7,7 +7,10 @@ use crate::{
     error::{Result, TempoPrecompileError},
     storage::{ConfigCommitmentWriteGas, Handler, account_config_commitment},
 };
-use alloy::primitives::{Address, B256, KECCAK256_EMPTY};
+use alloy::{
+    primitives::{Address, B256, KECCAK256_EMPTY},
+    sol_types::SolCall,
+};
 pub use tempo_chainspec::is_valid_native_account as valid_account;
 use tempo_contracts::precompiles::{
     CONFIGURABLE_ACCOUNT_ADDRESS, ConfigurableAccountError, ConfigurableAccountEvent,
@@ -15,7 +18,8 @@ use tempo_contracts::precompiles::{
 };
 use tempo_precompiles_macros::{Storable, contract};
 use tempo_primitives::transaction::{
-    AccountConfig, ConfigurableAccountConfig, ConfigurableAccountOwner,
+    AccountConfig, ConfigurableAccountConfig, ConfigurableAccountConfigV1,
+    ConfigurableAccountOwner, ConfigurableAccountOwnerV1,
     configurable_account::CONFIGURABLE_ACCOUNT_UPGRADE_DOMAIN,
 };
 
@@ -126,6 +130,81 @@ impl ConfigurableAccount {
         )
     }
 
+    fn derive_account_v1(
+        &self,
+        salt: B256,
+        threshold: u8,
+        owners: &[IConfigurableAccount::ConfigurableAccountOwnerV1],
+    ) -> Result<Address> {
+        self.require_tip1190(IConfigurableAccount::deriveAccountV1Call::SELECTOR)?;
+        let config = config_v1(salt, 0, threshold, owners);
+        // Reject an invalid configuration before charging the derivation gas.
+        config.validate()?;
+        let config = AccountConfig::V1(config);
+        self.storage.deduct_gas(
+            config
+                .derivation_gas()
+                .ok_or(TempoPrecompileError::OutOfGas)?,
+        )?;
+        let account = config.derive_account()?;
+        if !valid_account(account, self.storage.spec()) {
+            return Err(ConfigurableAccountError::invalid_account().into());
+        }
+        Ok(account)
+    }
+
+    /// Replaces `sender`'s current configuration (`configV0` or `configV1`, RLP-encoded) with the
+    /// next version of a `configV1` configuration (TIP-1190), with the checks of
+    /// [`Self::update_config`].
+    fn update_config_v1(
+        &mut self,
+        sender: Address,
+        current: &[u8],
+        threshold: u8,
+        owners: Vec<IConfigurableAccount::ConfigurableAccountOwnerV1>,
+    ) -> Result<()> {
+        self.require_tip1190(IConfigurableAccount::updateConfigV1Call::SELECTOR)?;
+        if sender.is_zero() || self.directly_authorized_account.t_read()? != sender {
+            return Err(
+                ConfigurableAccountError::unauthorized_configurable_account_caller().into(),
+            );
+        }
+        let current: AccountConfig = alloy::rlp::decode_exact(current)
+            .map_err(|_| ConfigurableAccountError::invalid_config())?;
+        let stored = self.get_config_commitment(sender)?;
+        // `current` is not validated: only validated configurations are stored, so an invalid one
+        // cannot match the stored hash and is rejected as stale.
+        let preimage = match &current {
+            AccountConfig::V0(config) => config.commitment_preimage(),
+            AccountConfig::V1(config) => config.commitment_preimage(),
+        }
+        .map_err(|_| ConfigurableAccountError::invalid_config())?;
+        if stored != self.storage.keccak256(&preimage)? {
+            return Err(ConfigurableAccountError::invalid_config().into());
+        }
+        let salt = match &current {
+            AccountConfig::V0(config) => config.salt,
+            AccountConfig::V1(config) => config.salt,
+        };
+        let version = current
+            .version()
+            .checked_add(1)
+            .ok_or_else(ConfigurableAccountError::invalid_config)?;
+        let next = config_v1(salt, version, threshold, &owners);
+        next.validate_for_account(sender)?;
+        let hash = self.storage.keccak256(&next.commitment_preimage()?)?;
+        if hash.is_zero() {
+            return Err(ConfigurableAccountError::invalid_config().into());
+        }
+        self.storage
+            .set_config_commitment(sender, hash, ConfigCommitmentWriteGas::Precompile)?;
+        self.emit_event(
+            ConfigurableAccountEvent::configurable_account_config_v_1_updated(
+                sender, hash, salt, version, threshold, owners,
+            ),
+        )
+    }
+
     /// Installs a version-one configuration for `sender`, an EOA that signed with its root key.
     ///
     /// Checks fail in TIP-1113's order, so the first failing condition decides the error. The
@@ -136,6 +215,60 @@ impl ConfigurableAccount {
         threshold: u8,
         owners: Vec<IConfigurableAccount::ConfigurableAccountOwner>,
     ) -> Result<B256> {
+        let salt = self.upgrade_salt(sender)?;
+        let upgraded = config(salt, 1, threshold, &owners);
+        upgraded
+            .validate_for_account(sender)
+            .map_err(|_| ConfigurableAccountError::invalid_config())?;
+        let hash = self.storage.keccak256(
+            &upgraded
+                .commitment_preimage()
+                .map_err(|_| ConfigurableAccountError::invalid_config())?,
+        )?;
+        if hash.is_zero() {
+            return Err(ConfigurableAccountError::invalid_config().into());
+        }
+        self.storage
+            .set_config_commitment(sender, hash, ConfigCommitmentWriteGas::Precompile)?;
+        self.emit_event(ConfigurableAccountEvent::account_upgraded(
+            sender, hash, salt, threshold, owners,
+        ))?;
+        Ok(hash)
+    }
+
+    /// Installs a version-one `configV1` configuration for `sender` (TIP-1190), with the checks
+    /// and salt of [`Self::upgrade_account`].
+    fn upgrade_account_v1(
+        &mut self,
+        sender: Address,
+        threshold: u8,
+        owners: Vec<IConfigurableAccount::ConfigurableAccountOwnerV1>,
+    ) -> Result<B256> {
+        self.require_tip1190(IConfigurableAccount::upgradeAccountV1Call::SELECTOR)?;
+        let salt = self.upgrade_salt(sender)?;
+        let upgraded = config_v1(salt, 1, threshold, &owners);
+        upgraded
+            .validate_for_account(sender)
+            .map_err(|_| ConfigurableAccountError::invalid_config())?;
+        let hash = self.storage.keccak256(
+            &upgraded
+                .commitment_preimage()
+                .map_err(|_| ConfigurableAccountError::invalid_config())?,
+        )?;
+        if hash.is_zero() {
+            return Err(ConfigurableAccountError::invalid_config().into());
+        }
+        self.storage
+            .set_config_commitment(sender, hash, ConfigCommitmentWriteGas::Precompile)?;
+        self.emit_event(ConfigurableAccountEvent::account_v_1_upgraded(
+            sender, hash, salt, threshold, owners,
+        ))?;
+        Ok(hash)
+    }
+
+    /// Checks that `sender` may migrate itself in this transaction and returns its upgrade salt
+    /// `keccak256("tempo:configurable-account:upgrade" || sender)`.
+    fn upgrade_salt(&mut self, sender: Address) -> Result<B256> {
         // Only the transaction's own sender may migrate itself.
         if self.tx_origin.t_read()? != sender {
             return Err(ConfigurableAccountError::upgrade_must_be_direct_call().into());
@@ -163,27 +296,20 @@ impl ConfigurableAccount {
         if !commitment.is_zero() {
             return Err(ConfigurableAccountError::account_already_configurable().into());
         }
-        let salt = self
-            .storage
-            .keccak256(&[CONFIGURABLE_ACCOUNT_UPGRADE_DOMAIN, sender.as_slice()].concat())?;
-        let upgraded = config(salt, 1, threshold, &owners);
-        upgraded
-            .validate_for_account(sender)
-            .map_err(|_| ConfigurableAccountError::invalid_config())?;
-        let hash = self.storage.keccak256(
-            &upgraded
-                .commitment_preimage()
-                .map_err(|_| ConfigurableAccountError::invalid_config())?,
-        )?;
-        if hash.is_zero() {
-            return Err(ConfigurableAccountError::invalid_config().into());
-        }
         self.storage
-            .set_config_commitment(sender, hash, ConfigCommitmentWriteGas::Precompile)?;
-        self.emit_event(ConfigurableAccountEvent::account_upgraded(
-            sender, hash, salt, threshold, owners,
-        ))?;
-        Ok(hash)
+            .keccak256(&[CONFIGURABLE_ACCOUNT_UPGRADE_DOMAIN, sender.as_slice()].concat())
+    }
+
+    /// Where TIP-1190 is inactive, its methods do not exist.
+    fn require_tip1190(&self, selector: [u8; 4]) -> Result<()> {
+        if self
+            .storage
+            .with_block_env(|block| block.ext.slh_dsa_owner_signatures)
+        {
+            Ok(())
+        } else {
+            Err(TempoPrecompileError::UnknownFunctionSelector(selector))
+        }
     }
 
     /// Registers `account` at its initial `config` when it has no commitment yet, and emits
@@ -241,6 +367,28 @@ pub fn config(
             .iter()
             .map(|owner| ConfigurableAccountOwner {
                 owner: owner.owner,
+                weight: owner.weight,
+            })
+            .collect(),
+    }
+}
+
+/// Builds the `configV1` configuration with the given `salt`, `version`, `threshold` and
+/// `owners`.
+pub fn config_v1(
+    salt: B256,
+    version: u64,
+    threshold: u8,
+    owners: &[IConfigurableAccount::ConfigurableAccountOwnerV1],
+) -> ConfigurableAccountConfigV1 {
+    ConfigurableAccountConfigV1 {
+        salt,
+        version,
+        threshold,
+        owners: owners
+            .iter()
+            .map(|owner| ConfigurableAccountOwnerV1 {
+                owner_id: owner.ownerId,
                 weight: owner.weight,
             })
             .collect(),

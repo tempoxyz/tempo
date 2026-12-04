@@ -5,7 +5,10 @@ use super::{
         SLH_DSA_256S_SIGNATURE_ENCODED_LENGTH,
     },
 };
-use crate::gas::{SECP256K1_VERIFY_GAS, keccak_gas};
+use crate::{
+    crypto::SlhDsaPayload,
+    gas::{SECP256K1_VERIFY_GAS, keccak_gas},
+};
 use alloc::vec::Vec;
 use alloy_consensus::crypto::RecoveryError;
 use alloy_eips::eip7623::{STANDARD_TOKEN_COST, tokens_in_calldata};
@@ -249,6 +252,28 @@ impl ConfigurableAccountConfigV1 {
     /// total owner weight.
     pub fn validate(&self) -> Result<u8, ConfigurableAccountConfigError> {
         self.validate_inner(None)
+    }
+
+    /// Performs [`Self::validate`], rejects initial self-ownership, and caps the RLP encoding at
+    /// [`MAX_CONFIGURABLE_ACCOUNT_CONFIG_V1_BYTES`].
+    pub fn validate_for_account(
+        &self,
+        account: Address,
+    ) -> Result<u8, ConfigurableAccountConfigError> {
+        AccountConfig::V1(self.clone()).validate_for_account(account)
+    }
+
+    /// Encodes the canonical configuration-commitment preimage.
+    ///
+    /// This checks that the owner count is encodable; callers must separately validate the config
+    /// before relying on the resulting hash.
+    pub fn commitment_preimage(&self) -> Result<Vec<u8>, ConfigurableAccountConfigError> {
+        let mut input = Vec::with_capacity(self.commitment_preimage_len());
+        input.extend_from_slice(CONFIGURABLE_ACCOUNT_CONFIG_V1_DOMAIN);
+        input.extend_from_slice(self.salt.as_slice());
+        input.extend_from_slice(&self.version.to_be_bytes());
+        self.append_owner_set(&mut input)?;
+        Ok(input)
     }
 
     /// Derives the account address from the initial configuration.
@@ -710,19 +735,73 @@ impl ConfigurableAccountSignature {
 
     /// Verifies the owner approvals against this configuration, without checking account state.
     ///
+    /// For roles that do not accept SLH-DSA approvals: an SLH-DSA approval fails to verify. Use
+    /// [`Self::verify_tx_approvals`] or [`Self::verify_message_approvals`] for the roles that do.
+    ///
     /// Caches a successful digest, so repeated checks of the same role are free.
     pub fn verify_approvals(
         &self,
         inner_digest: B256,
     ) -> Result<(), ConfigurableAccountQuorumError> {
+        self.verify_approvals_with(inner_digest, || None)
+    }
+
+    /// Verifies the owner approvals of the account's own transaction, whose signing bytes
+    /// (`encode_for_signing`) are `signing_bytes` and signing hash is `inner_digest`.
+    ///
+    /// SLH-DSA approvals sign the TIP-1190 `configurableTx` payload
+    /// ([`SlhDsaPayload::configurable_tx`]).
+    pub fn verify_tx_approvals(
+        &self,
+        inner_digest: B256,
+        signing_bytes: &[u8],
+    ) -> Result<(), ConfigurableAccountQuorumError> {
+        self.verify_approvals_with(inner_digest, || {
+            Some(SlhDsaPayload::configurable_tx(
+                signing_bytes,
+                self.account(),
+                self.config.version(),
+            ))
+        })
+    }
+
+    /// Verifies the owner approvals of `hash` for `verifyConfigurableAccount`.
+    ///
+    /// SLH-DSA approvals sign the TIP-1190 `configurableMessage` payload
+    /// ([`SlhDsaPayload::configurable_message`]).
+    pub fn verify_message_approvals(
+        &self,
+        hash: B256,
+    ) -> Result<(), ConfigurableAccountQuorumError> {
+        self.verify_approvals_with(hash, || {
+            Some(SlhDsaPayload::configurable_message(
+                hash,
+                self.account(),
+                self.config.version(),
+            ))
+        })
+    }
+
+    fn verify_approvals_with(
+        &self,
+        inner_digest: B256,
+        slh_dsa: impl FnOnce() -> Option<SlhDsaPayload>,
+    ) -> Result<(), ConfigurableAccountQuorumError> {
         if self.verified_digest.get() == Some(&inner_digest) {
             return Ok(());
         }
         let digest = self.digest(inner_digest);
+        let slh_dsa = if self.has_slh_dsa_approval() {
+            slh_dsa()
+        } else {
+            None
+        };
         let mut weight = ConfigurableAccountWeightAccumulator::new(self.config.threshold())?;
         for (approval_index, approval) in self.signatures.iter().enumerate() {
             let (owner, owner_weight) = approval
-                .recover_owner(&digest, |owner_id| self.config.owner_weight(owner_id))
+                .recover_owner(&digest, slh_dsa.as_ref(), |owner_id| {
+                    self.config.owner_weight(owner_id)
+                })
                 .map_err(|error| match error {
                     OwnerRecoveryError::InvalidSignature => {
                         ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed {
@@ -839,6 +918,18 @@ impl ConfigurableAccountSignature {
     /// against state.
     pub fn recover_account(&self, inner_digest: B256) -> Result<Address, RecoveryError> {
         self.verify_approvals(inner_digest)
+            .map_err(|_| RecoveryError::new())?;
+        Ok(self.account)
+    }
+
+    /// Verifies the owner quorum of the account's own transaction and returns the named account;
+    /// see [`Self::verify_tx_approvals`].
+    pub fn recover_tx_account(
+        &self,
+        inner_digest: B256,
+        signing_bytes: &[u8],
+    ) -> Result<Address, RecoveryError> {
+        self.verify_tx_approvals(inner_digest, signing_bytes)
             .map_err(|_| RecoveryError::new())?;
         Ok(self.account)
     }

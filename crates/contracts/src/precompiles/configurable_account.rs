@@ -50,7 +50,20 @@ sol! {
             ConfigurableAccountOwner[] owners
         );
 
+        event AccountV1Upgraded(
+            address indexed account,
+            bytes32 indexed commitment,
+            bytes32 salt,
+            uint8 threshold,
+            ConfigurableAccountOwnerV1[] owners
+        );
+
         function deriveAccount(bytes32 salt, uint8 threshold, ConfigurableAccountOwner[] calldata owners)
+            external
+            pure
+            returns (address account);
+        /// Derives the address of a TIP-1190 `configV1` account from its initial configuration.
+        function deriveAccountV1(bytes32 salt, uint8 threshold, ConfigurableAccountOwnerV1[] calldata owners)
             external
             pure
             returns (address account);
@@ -63,6 +76,17 @@ sol! {
         /// Migrates `msg.sender` using `threshold` and sorted `owners`, returning the stored hash.
         /// Only a top-level call in a direct primitive-root transaction may invoke it.
         function upgradeAccount(uint8 threshold, ConfigurableAccountOwner[] calldata owners)
+            external
+            returns (bytes32 commitment);
+        /// Replaces `msg.sender`'s configuration, RLP-encoded in `current` (either format), with
+        /// the next version of a `configV1` configuration (TIP-1190).
+        function updateConfigV1(
+            bytes calldata current,
+            uint8 threshold,
+            ConfigurableAccountOwnerV1[] calldata owners
+        ) external;
+        /// Migrates `msg.sender` to a `configV1` configuration (TIP-1190), like `upgradeAccount`.
+        function upgradeAccountV1(uint8 threshold, ConfigurableAccountOwnerV1[] calldata owners)
             external
             returns (bytes32 commitment);
 

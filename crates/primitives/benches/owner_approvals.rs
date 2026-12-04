@@ -10,7 +10,8 @@ use p256::ecdsa::{SigningKey, signature::hazmat::PrehashSigner};
 use std::hint::black_box;
 use tempo_primitives::{
     crypto::{
-        slh_dsa_128s_message, slh_dsa_256s_message, verify_slh_dsa_128s, verify_slh_dsa_256s,
+        SlhDsaPayload, slh_dsa_128s_message, slh_dsa_256s_message, verify_slh_dsa_128s,
+        verify_slh_dsa_256s,
     },
     transaction::{
         AccountConfig, ConfigurableAccountConfig, ConfigurableAccountConfigV1,
@@ -23,7 +24,11 @@ use tempo_primitives::{
 
 const INNER_DIGEST: B256 = B256::repeat_byte(0x11);
 
-type Signer<'a> = &'a dyn Fn(B256) -> PrimitiveSignature;
+/// Stand-in transaction signing bytes; verification does not recompute `INNER_DIGEST` from them.
+const SIGNING_BYTES: &[u8] = &[0x76; 160];
+
+/// Signs an owner approval: classical keys sign the digest, SLH-DSA keys the role payload.
+type Signer<'a> = &'a dyn Fn(B256, &SlhDsaPayload) -> PrimitiveSignature;
 
 struct Keys {
     ecdsa: PrivateKeySigner,
@@ -64,9 +69,9 @@ impl Keys {
         })
     }
 
-    fn slh128(&self, digest: B256) -> PrimitiveSignature {
+    fn slh128(&self, payload: &SlhDsaPayload) -> PrimitiveSignature {
         let signature = slhdsa::sha2_128s::slh_sign_internal(
-            &slh_dsa_128s_message(digest.as_slice()),
+            &slh_dsa_128s_message(payload.context, &payload.message),
             &self.slh128.0,
             &[0; 16],
         );
@@ -76,9 +81,9 @@ impl Keys {
         })
     }
 
-    fn slh256(&self, digest: B256) -> PrimitiveSignature {
+    fn slh256(&self, payload: &SlhDsaPayload) -> PrimitiveSignature {
         let signature = slhdsa::shake_256s::slh_sign_internal(
-            &slh_dsa_256s_message(digest.as_slice()),
+            &slh_dsa_256s_message(payload.context, &payload.message),
             &self.slh256.0,
             &[0; 32],
         );
@@ -96,11 +101,15 @@ fn two_of_two(
 ) -> ConfigurableAccountSignature {
     let account = config.derive_account().unwrap();
     let digest = configurable_account_digest(INNER_DIGEST, account, 0);
+    let payload = SlhDsaPayload::configurable_tx(SIGNING_BYTES, account, 0);
     owners.sort_by_key(|(owner, _)| *owner);
     ConfigurableAccountSignature::try_new(
         account,
         config,
-        owners.into_iter().map(|(_, sign)| sign(digest)).collect(),
+        owners
+            .into_iter()
+            .map(|(_, sign)| sign(digest, &payload))
+            .collect(),
     )
     .unwrap()
 }
@@ -149,7 +158,8 @@ fn owner_approvals(c: &mut Criterion) {
             })
         });
     }
-    let PrimitiveSignature::SlhDsa128s(slh128) = keys.slh128(digest) else {
+    let payload = SlhDsaPayload::configurable_tx(SIGNING_BYTES, Address::ZERO, 0);
+    let PrimitiveSignature::SlhDsa128s(slh128) = keys.slh128(&payload) else {
         unreachable!()
     };
     group.bench_function("slh_dsa_sha2_128s", |b| {
@@ -157,11 +167,11 @@ fn owner_approvals(c: &mut Criterion) {
             assert!(verify_slh_dsa_128s(
                 black_box(&slh128.public_key),
                 black_box(&slh128.signature),
-                black_box(&digest),
+                black_box(&payload),
             ))
         })
     });
-    let PrimitiveSignature::SlhDsa256s(slh256) = keys.slh256(digest) else {
+    let PrimitiveSignature::SlhDsa256s(slh256) = keys.slh256(&payload) else {
         unreachable!()
     };
     group.bench_function("slh_dsa_shake_256s", |b| {
@@ -169,16 +179,16 @@ fn owner_approvals(c: &mut Criterion) {
             assert!(verify_slh_dsa_256s(
                 black_box(&slh256.public_key),
                 black_box(&slh256.signature),
-                black_box(&digest),
+                black_box(&payload),
             ))
         })
     });
     group.finish();
 
-    let ecdsa = |digest| Keys::ecdsa(&keys.ecdsa, digest);
-    let ecdsa2 = |digest| Keys::ecdsa(&keys.ecdsa2, digest);
-    let slh128 = |digest| keys.slh128(digest);
-    let slh256 = |digest| keys.slh256(digest);
+    let ecdsa = |digest, _: &SlhDsaPayload| Keys::ecdsa(&keys.ecdsa, digest);
+    let ecdsa2 = |digest, _: &SlhDsaPayload| Keys::ecdsa(&keys.ecdsa2, digest);
+    let slh128 = |_, payload: &SlhDsaPayload| keys.slh128(payload);
+    let slh256 = |_, payload: &SlhDsaPayload| keys.slh256(payload);
     let ecdsa_id = keys.ecdsa.address().into_word();
     let ecdsa2_id = keys.ecdsa2.address().into_word();
     let slh128_id = derive_slh_dsa_128s_address(&keys.slh128.1.into()).into_word();
@@ -212,7 +222,11 @@ fn owner_approvals(c: &mut Criterion) {
         group.bench_function(name, |b| {
             b.iter_batched(
                 || alloy_rlp::decode_exact::<ConfigurableAccountSignature>(&encoded).unwrap(),
-                |signature| signature.verify_approvals(INNER_DIGEST).unwrap(),
+                |signature| {
+                    signature
+                        .verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES)
+                        .unwrap()
+                },
                 BatchSize::SmallInput,
             )
         });
@@ -225,10 +239,10 @@ fn owner_approvals(c: &mut Criterion) {
         b.iter(|| Keys::ecdsa(&keys.ecdsa, black_box(digest)))
     });
     group.bench_function("slh_dsa_sha2_128s", |b| {
-        b.iter(|| keys.slh128(black_box(digest)))
+        b.iter(|| keys.slh128(black_box(&payload)))
     });
     group.bench_function("slh_dsa_shake_256s", |b| {
-        b.iter(|| keys.slh256(black_box(digest)))
+        b.iter(|| keys.slh256(black_box(&payload)))
     });
     group.finish();
 }

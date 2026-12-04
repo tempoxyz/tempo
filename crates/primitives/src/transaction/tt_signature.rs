@@ -433,29 +433,36 @@ impl PrimitiveSignature {
         }
     }
 
-    /// Recovers the 32-byte owner ID of a configurable account owner approval over `digest`
-    /// and its configured weight from `owner_weight`.
+    /// Recovers the 32-byte owner ID of a configurable account owner approval and its configured
+    /// weight from `owner_weight`.
     ///
-    /// Classical approvals recover a 20-byte address, embedded as `0x00 * 12 || address`. SLH-DSA
-    /// approvals derive the owner ID from their embedded public key and verify only once
-    /// `owner_weight` knows it, so a non-owner key costs no SLH-DSA verification.
+    /// Classical approvals recover a 20-byte address over `digest`, embedded as
+    /// `0x00 * 12 || address`. SLH-DSA approvals derive the owner ID from their embedded public key
+    /// and verify over the TIP-1190 role payload `slh_dsa` only once `owner_weight` knows it, so a
+    /// non-owner key costs no SLH-DSA verification. Without `slh_dsa`, the role does not accept
+    /// SLH-DSA approvals and they fail to verify.
     pub(crate) fn recover_owner(
         &self,
         digest: &B256,
+        slh_dsa: Option<&crypto::SlhDsaPayload>,
         owner_weight: impl Fn(B256) -> Option<u8>,
     ) -> Result<(B256, u8), OwnerRecoveryError> {
         let (owner_id, verified) = match self {
             Self::SlhDsa128s(sig) => {
                 let owner_id = derive_slh_dsa_128s_address(&sig.public_key).into_word();
                 let weight = owner_weight(owner_id).ok_or(OwnerRecoveryError::NotOwner)?;
-                let verified = crypto::verify_slh_dsa_128s(&sig.public_key, &sig.signature, digest);
+                let verified = slh_dsa.is_some_and(|payload| {
+                    crypto::verify_slh_dsa_128s(&sig.public_key, &sig.signature, payload)
+                });
                 ((owner_id, weight), verified)
             }
             Self::SlhDsa256s(sig) => {
                 let owner_id = derive_slh_dsa_256s_owner_id(&sig.public_key)
                     .ok_or(OwnerRecoveryError::InvalidSignature)?;
                 let weight = owner_weight(owner_id).ok_or(OwnerRecoveryError::NotOwner)?;
-                let verified = crypto::verify_slh_dsa_256s(&sig.public_key, &sig.signature, digest);
+                let verified = slh_dsa.is_some_and(|payload| {
+                    crypto::verify_slh_dsa_256s(&sig.public_key, &sig.signature, payload)
+                });
                 ((owner_id, weight), verified)
             }
             _ => {
@@ -2289,7 +2296,7 @@ mod compact_tests {
 mod slh_dsa_tests {
     use super::*;
     use crate::{
-        crypto::{slh_dsa_128s_message, slh_dsa_256s_message},
+        crypto::{SlhDsaPayload, slh_dsa_128s_message, slh_dsa_256s_message},
         transaction::{
             AccountConfig, ConfigurableAccountConfig, ConfigurableAccountConfigV1,
             ConfigurableAccountOwner, ConfigurableAccountOwnerV1, ConfigurableAccountQuorumError,
@@ -2302,11 +2309,19 @@ mod slh_dsa_tests {
 
     const INNER_DIGEST: B256 = B256::repeat_byte(0x11);
 
-    fn sign_128s(seed: u8, digest: B256) -> PrimitiveSignature {
+    /// Stand-in transaction signing bytes `S`; verification does not recompute `INNER_DIGEST`.
+    const SIGNING_BYTES: &[u8] = b"\x76tempo transaction signing bytes";
+
+    /// An unrelated payload, for approvals that only need a valid encoding or owner ID.
+    fn any_payload() -> SlhDsaPayload {
+        SlhDsaPayload::configurable_message(INNER_DIGEST, Address::ZERO, 0)
+    }
+
+    fn sign_128s(seed: u8, payload: &SlhDsaPayload) -> PrimitiveSignature {
         let (mut sk, mut pk) = ([0u8; 64], [0u8; 32]);
         slhdsa::sha2_128s::keygen(&[seed; 48], &mut sk, &mut pk);
         let signature = slhdsa::sha2_128s::slh_sign_internal(
-            &slh_dsa_128s_message(digest.as_slice()),
+            &slh_dsa_128s_message(payload.context, &payload.message),
             &sk,
             &[0; 16],
         );
@@ -2316,11 +2331,11 @@ mod slh_dsa_tests {
         })
     }
 
-    fn sign_256s(seed: u8, digest: B256) -> PrimitiveSignature {
+    fn sign_256s(seed: u8, payload: &SlhDsaPayload) -> PrimitiveSignature {
         let (mut sk, mut pk) = ([0u8; 128], [0u8; 64]);
         slhdsa::shake_256s::keygen(&[seed; 96], &mut sk, &mut pk);
         let signature = slhdsa::shake_256s::slh_sign_internal(
-            &slh_dsa_256s_message(digest.as_slice()),
+            &slh_dsa_256s_message(payload.context, &payload.message),
             &sk,
             &[0; 32],
         );
@@ -2359,17 +2374,17 @@ mod slh_dsa_tests {
         }
     }
 
-    /// Signs a 2-of-2 of one secp256k1 key and `slh`'s key under `config`, approvals in
-    /// ascending owner order.
+    /// Signs a 2-of-2 transaction approval of one secp256k1 key and `slh`'s key under `config`,
+    /// approvals in ascending owner order. `slh` gets the TIP-1190 `configurableTx` payload.
     fn two_of_two(
         config: AccountConfig,
         ecdsa: &PrivateKeySigner,
-        slh: impl Fn(B256) -> PrimitiveSignature,
+        slh: impl Fn(&SlhDsaPayload) -> PrimitiveSignature,
     ) -> Result<ConfigurableAccountSignature, ConfigurableAccountSignatureError> {
         let account = config.derive_account().unwrap();
         let digest = configurable_account_digest(INNER_DIGEST, account, 0);
         let ecdsa_approval = PrimitiveSignature::Secp256k1(ecdsa.sign_hash_sync(&digest).unwrap());
-        let slh_approval = slh(digest);
+        let slh_approval = slh(&SlhDsaPayload::configurable_tx(SIGNING_BYTES, account, 0));
         let mut approvals = vec![
             (ecdsa.address().into_word(), ecdsa_approval),
             (owner_id(&slh_approval), slh_approval),
@@ -2388,8 +2403,8 @@ mod slh_dsa_tests {
     #[test]
     fn encodings_have_tip_1190_lengths_and_decode_only_as_owner_approvals() {
         for (approval, length) in [
-            (sign_128s(1, INNER_DIGEST), 7_889),
-            (sign_256s(1, INNER_DIGEST), 29_857),
+            (sign_128s(1, &any_payload()), 7_889),
+            (sign_256s(1, &any_payload()), 29_857),
         ] {
             let bytes = approval.to_bytes();
             assert_eq!(bytes.len(), length);
@@ -2414,7 +2429,7 @@ mod slh_dsa_tests {
     #[test]
     fn ecdsa_and_slh_dsa_128s_two_of_two_config_v0() {
         let ecdsa = PrivateKeySigner::from_bytes(&B256::repeat_byte(3)).unwrap();
-        let slh_owner = owner_id(&sign_128s(4, B256::ZERO));
+        let slh_owner = owner_id(&sign_128s(4, &any_payload()));
         let mut owners = vec![
             ConfigurableAccountOwner {
                 owner: ecdsa.address(),
@@ -2432,15 +2447,29 @@ mod slh_dsa_tests {
             threshold: 2,
             owners,
         };
-        let signature = two_of_two(config.into(), &ecdsa, |digest| sign_128s(4, digest)).unwrap();
-        assert_eq!(signature.verify_approvals(INNER_DIGEST), Ok(()));
-        // The same key over another digest fails verification.
+        let signature = two_of_two(config.into(), &ecdsa, |payload| sign_128s(4, payload)).unwrap();
+        assert_eq!(
+            signature.verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES),
+            Ok(())
+        );
+        // Roles without an SLH-DSA payload, and the message role, reject a transaction approval.
+        for result in [
+            signature.verify_approvals(INNER_DIGEST),
+            signature.verify_message_approvals(INNER_DIGEST),
+            signature.verify_tx_approvals(INNER_DIGEST, b"other signing bytes"),
+        ] {
+            assert!(matches!(
+                result,
+                Err(ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed { .. })
+            ));
+        }
+        // The same key over another payload fails verification.
         let signature = two_of_two(signature.config().clone(), &ecdsa, |_| {
-            sign_128s(4, B256::repeat_byte(0x99))
+            sign_128s(4, &any_payload())
         })
         .unwrap();
         assert!(matches!(
-            signature.verify_approvals(INNER_DIGEST),
+            signature.verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES),
             Err(ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed { .. })
         ));
     }
@@ -2448,23 +2477,28 @@ mod slh_dsa_tests {
     #[test]
     fn ecdsa_and_slh_dsa_256s_two_of_two_config_v1() {
         let ecdsa = PrivateKeySigner::from_bytes(&B256::repeat_byte(5)).unwrap();
-        let slh_owner = owner_id(&sign_256s(6, B256::ZERO));
+        let slh_owner = owner_id(&sign_256s(6, &any_payload()));
         let config = config_v1(&[ecdsa.address().into_word(), slh_owner]);
-        let signature =
-            two_of_two(config.clone().into(), &ecdsa, |digest| sign_256s(6, digest)).unwrap();
-        assert_eq!(signature.verify_approvals(INNER_DIGEST), Ok(()));
+        let signature = two_of_two(config.clone().into(), &ecdsa, |payload| {
+            sign_256s(6, payload)
+        })
+        .unwrap();
+        assert_eq!(
+            signature.verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES),
+            Ok(())
+        );
         assert_ne!(signature.config_commitment(), B256::ZERO,);
         // A key outside the configuration is rejected before any SLH-DSA verification.
-        let signature = two_of_two(config.into(), &ecdsa, |digest| sign_256s(7, digest)).unwrap();
+        let signature = two_of_two(config.into(), &ecdsa, |payload| sign_256s(7, payload)).unwrap();
         assert_eq!(
-            signature.verify_approvals(INNER_DIGEST),
+            signature.verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES),
             Err(ConfigurableAccountQuorumError::SignerNotOwner)
         );
     }
 
     #[test]
     fn slh_dsa_256s_requires_config_v1() {
-        let approval = sign_256s(8, INNER_DIGEST);
+        let approval = sign_256s(8, &any_payload());
         let config = ConfigurableAccountConfig {
             salt: B256::repeat_byte(0x44),
             version: 0,
