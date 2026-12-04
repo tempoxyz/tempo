@@ -5,7 +5,7 @@ description: Irreducible Rust and protocol judgment calls enforced in review on 
 
 # Tempo Rust Style
 
-Mechanically enforceable rules live in `Cargo.toml`, `clippy.toml`, `deny.toml`, `.github/workflows/lint.yml`, and `scripts/check_rust_style_diff.py`. Follow these judgment calls that automated checks cannot catch.
+Mechanically enforceable rules live in `Cargo.toml`, `clippy.toml`, `deny.toml`, and `.github/workflows/lint.yml`. Follow these judgment calls that automated checks cannot catch.
 
 ## Scope & minimalism
 
