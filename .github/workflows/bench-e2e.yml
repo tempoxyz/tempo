@@ -652,12 +652,18 @@ jobs:
 
           TXGEN_GIT_URL="https://github.com/tempoxyz/txgen"
           install_args=(--git "$TXGEN_GIT_URL" --locked)
-          if [ -n "$BENCH_TXGEN_REF" ]; then
-            TXGEN_REV="$(git ls-remote "$TXGEN_GIT_URL" "$BENCH_TXGEN_REF" "refs/heads/$BENCH_TXGEN_REF" "refs/tags/$BENCH_TXGEN_REF" | awk 'BEGIN { rev = "" } /\^\{\}$/ { rev = $1; exit } rev == "" { rev = $1 } END { if (rev != "") print rev }')"
-            install_args+=(--rev "${TXGEN_REV:-$BENCH_TXGEN_REF}")
+          # Pin the commit (the default branch's head without txgen-ref) so each run records it.
+          lookup="${BENCH_TXGEN_REF:-HEAD}"
+          TXGEN_REV="$(git ls-remote "$TXGEN_GIT_URL" "$lookup" "refs/heads/$lookup" "refs/tags/$lookup" | awk 'BEGIN { rev = "" } /\^\{\}$/ { rev = $1; exit } rev == "" { rev = $1 } END { if (rev != "") print rev }')"
+          TXGEN_REV="${TXGEN_REV:-$BENCH_TXGEN_REF}"
+          if [ -n "$TXGEN_REV" ]; then
+            install_args+=(--rev "$TXGEN_REV")
           fi
 
           cargo install "${install_args[@]}" txgen-tempo bench-cli
+          if [[ "$TXGEN_REV" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "BENCH_TXGEN_SHA=$TXGEN_REV" >> "$GITHUB_ENV"
+          fi
           echo "TXGEN_TEMPO_BIN=$CARGO_BIN_DIR/txgen-tempo" >> "$GITHUB_ENV"
           echo "TXGEN_BENCH_BIN=$CARGO_BIN_DIR/bench" >> "$GITHUB_ENV"
           command -v txgen-tempo

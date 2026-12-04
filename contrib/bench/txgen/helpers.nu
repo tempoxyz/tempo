@@ -534,6 +534,29 @@ def txgen-scenario-metadata-args [scenario: string, spec_path: string] {
         | append (if $resolved != $scenario { ["-m" $"requested_preset=($scenario)"] } else { [] })
 }
 
+# Extra run metadata from TXGEN_RUN_METADATA in bench-env: comma-separated key=value pairs, such as
+# a caller's labels for what the run measured. A key the harness sets itself is an error.
+def txgen-run-metadata-args [value: string, reserved: list<string>] {
+    let pairs = ($value | str trim | split row "," | where { |pair| $pair != "" })
+    let entries = ($pairs | each { |pair|
+        let parsed = ($pair | parse --regex '^(?<key>[a-z][a-z0-9_]*)=(?<value>[A-Za-z0-9._:/+-]+)$')
+        if ($parsed | is-empty) {
+            error make { msg: $"TXGEN_RUN_METADATA entries are key=value with a lowercase key and no spaces: ($pair)" }
+        }
+        $parsed | first
+    })
+    let keys = ($entries | get -o key | default [])
+    for key in $keys {
+        if $key in $reserved {
+            error make { msg: $"TXGEN_RUN_METADATA cannot set ($key), which the bench harness sets" }
+        }
+    }
+    if ($keys | uniq | length) != ($keys | length) {
+        error make { msg: "TXGEN_RUN_METADATA sets a key more than once" }
+    }
+    $entries | each { |entry| ["-m" $"($entry.key)=($entry.value)"] } | flatten
+}
+
 def txgen-account-mnemonic [] {
     $TXGEN_HELPER_ACCOUNT_MNEMONIC
 }
@@ -1824,6 +1847,9 @@ def txgen-run-preset-pipeline [
         | append (txgen-scenario-metadata-args $scenario $spec_path)
         | append (if $pr_number != "" { ["-m" $"pr_number=($pr_number)"] } else { [] })
         | append (if $initial_db_size_bytes > 0 { ["-m" $"initial_db_size_bytes=($initial_db_size_bytes)"] } else { [] })
+        | append (if ($env.BENCH_TXGEN_SHA? | default "") != "" { ["-m" $"txgen_commit_sha=($env.BENCH_TXGEN_SHA)"] } else { [] })
+    let metadata_keys = ($metadata_args | where { |arg| $arg != "-m" } | each { |pair| $pair | split row "=" | first })
+    let metadata_args = ($metadata_args | append (txgen-run-metadata-args ($env.TXGEN_RUN_METADATA? | default "") $metadata_keys))
     let bench_cmd = $bench_base_cmd | append $report_args | append $metadata_args
 
     let bench_env_export = if $bench_env != "" { $"export ($bench_env) && " } else { "" }

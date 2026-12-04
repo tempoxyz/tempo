@@ -11,6 +11,12 @@ assert equal (txgen-scenario-metadata-args default $default.spec_path) ["-m" "pr
 assert equal (txgen-scenario-metadata-args public-mix $default.spec_path) ["-m" "preset=public-mix" "-m" "scenario=public-mix"]
 assert equal (txgen-scenario-metadata-args public $default.spec_path) ["-m" "preset=public-mix" "-m" "scenario=public"]
 assert equal (txgen-parse-tip20-scenario default) null
+# Callers label runs through TXGEN_RUN_METADATA; keys the harness sets and malformed pairs are refused.
+assert equal (txgen-run-metadata-args "" [target_tps]) []
+assert equal (txgen-run-metadata-args "run_file=r1a2b3,scale=0.5" [target_tps]) ["-m" "run_file=r1a2b3" "-m" "scale=0.5"]
+assert error { txgen-run-metadata-args "target_tps=1" [target_tps] }
+assert error { txgen-run-metadata-args "scale=5,scale=6" [] }
+assert error { txgen-run-metadata-args "run file=x" [] }
 
 # Keep the old workload available only through an explicit name/scenario.
 let existing = (txgen-parse-tip20-scenario tip20_existing_recipients)
