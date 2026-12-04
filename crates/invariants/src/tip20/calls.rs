@@ -14,6 +14,7 @@ use tempo_contracts::{
             PauseStateUpdate, QuoteTokenUpdate, SupplyCapUpdate, TransferPolicyUpdate,
             TransferWithMemo,
         },
+        ITIP403Registry::{BlacklistUpdated, WhitelistUpdated},
         PATH_USD_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, STABLECOIN_DEX_ADDRESS,
         TIP403_REGISTRY_ADDRESS,
     },
@@ -28,8 +29,8 @@ use tempo_primitives::{
 };
 
 use super::{
-    MAX_METADATA_BYTES, PolicyRole, is_protected_burn_address, is_valid_logo_uri,
-    policy_authorized, read_string, token_policy_id, transfer,
+    MAX_METADATA_BYTES, PolicyRole, ReadString, is_protected_burn_address, is_valid_logo_uri,
+    policy_authorized, read_string, token_policy_id, transfer, watched_policy_ids,
 };
 use crate::{
     Check, Checked, TempoHardfork, Verdict,
@@ -61,7 +62,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, token: Address, diff: &Diff, scop
     let pause = build_pause(reader, &handler, diff, scope.spec, &frames);
     let policies = build_policies(reader, token, diff, scope, &frames);
     let burns = build_protected_burns(token, scope.spec, &frames);
-    let calls = build_calls(token, diff, &frames);
+    let calls = build_calls(reader, token, diff, &frames);
 
     if allowances.is_empty()
         && permits.is_empty()
@@ -481,22 +482,27 @@ fn build_permits<R: Reader>(
         return Vec::new();
     }
 
-    let domain_separator = (!permits.is_empty())
-        .then(|| read_string(reader, &handler.name, MAX_METADATA_BYTES))
-        .flatten()
-        .map(|name| {
-            let name_hash = keccak256(name.as_bytes());
-            keccak256(
-                (
-                    EIP712_DOMAIN_TYPEHASH,
-                    name_hash,
-                    VERSION_HASH,
-                    U256::from(scope.chain_id),
-                    token,
-                )
-                    .abi_encode(),
-            )
-        });
+    let domain_separator: Result<Option<B256>, &'static str> = if permits.is_empty() {
+        Ok(None)
+    } else {
+        match read_string(reader, &handler.name, Some(MAX_METADATA_BYTES)) {
+            ReadString::Ok(name) => {
+                let name_hash = keccak256(name.as_bytes());
+                Ok(Some(keccak256(
+                    (
+                        EIP712_DOMAIN_TYPEHASH,
+                        name_hash,
+                        VERSION_HASH,
+                        U256::from(scope.chain_id),
+                        token,
+                    )
+                        .abi_encode(),
+                )))
+            }
+            ReadString::Missing => Ok(None),
+            ReadString::Invalid(reason) => Err(reason),
+        }
+    };
     let now = scope.timestamp;
 
     owners
@@ -522,7 +528,14 @@ fn build_permits<R: Reader>(
                     error = Some(format!("permit committed with non-canonical v={}", call.v));
                     break;
                 }
-                if let (Some(domain), Some(cur_nonce)) = (domain_separator, nonce) {
+                let domain = match domain_separator {
+                    Ok(domain) => domain,
+                    Err(reason) => {
+                        error = Some(format!("token name invalid for EIP-712 domain: {reason}"));
+                        break;
+                    }
+                };
+                if let (Some(domain), Some(cur_nonce)) = (domain, nonce) {
                     let struct_hash = keccak256(
                         (
                             PERMIT_TYPEHASH,
@@ -665,15 +678,25 @@ fn build_pause<R: Reader>(
     Some(PauseReplay { error })
 }
 
-fn policy_mutated_after(diff: &Diff, token: Address, log_end: usize) -> bool {
+fn policy_mutated_after(diff: &Diff, token: Address, watched: &[u64], log_end: usize) -> bool {
     diff.logs
         .get(log_end..)
         .unwrap_or_default()
         .iter()
         .any(|log| {
-            log.address == TIP403_REGISTRY_ADDRESS
-                || (log.address == token
-                    && TransferPolicyUpdate::decode_log_data(&log.data).is_ok())
+            if log.address == token {
+                return TransferPolicyUpdate::decode_log_data(&log.data).is_ok();
+            }
+            if log.address != TIP403_REGISTRY_ADDRESS || watched.is_empty() {
+                return false;
+            }
+            if let Ok(e) = WhitelistUpdated::decode_log_data(&log.data) {
+                return watched.contains(&e.policyId);
+            }
+            if let Ok(e) = BlacklistUpdated::decode_log_data(&log.data) {
+                return watched.contains(&e.policyId);
+            }
+            false
         })
 }
 
@@ -719,11 +742,12 @@ fn build_policies<R: Reader>(
     let Some(policy_id) = token_policy_id(reader, token, spec) else {
         return out;
     };
+    let watched = watched_policy_ids(reader, policy_id);
     for &frame in frames {
         let Some(sel) = selector(frame) else {
             continue;
         };
-        if policy_mutated_after(diff, token, frame.logs.end) {
+        if policy_mutated_after(diff, token, &watched, frame.logs.end) {
             continue;
         }
         let logs = frame_logs(diff, frame);
@@ -932,10 +956,22 @@ fn has_memo(
         .any(|e| e.from == from && e.to == to && e.amount == amount && e.memo == memo)
 }
 
-fn build_calls(token: Address, diff: &Diff, frames: &[&Frame]) -> Vec<TokenCall> {
+fn build_calls<R: Reader>(
+    reader: &mut R,
+    token: Address,
+    diff: &Diff,
+    frames: &[&Frame],
+) -> Vec<TokenCall> {
+    let last_logo_idx = frames
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, frame)| selector(frame) == Some(ITIP20::setLogoURICall::SELECTOR))
+        .map(|(idx, _)| idx);
     frames
         .iter()
-        .filter_map(|frame| {
+        .enumerate()
+        .filter_map(|(idx, frame)| {
             let sel = selector(frame)?;
             let logs = frame_logs(diff, frame);
             let blocked = is_guard_blocked(logs);
@@ -1163,13 +1199,32 @@ fn build_calls(token: Address, diff: &Diff, frames: &[&Frame]) -> Vec<TokenCall>
                         .filter(|log| log.address == token)
                         .filter_map(|log| LogoURIUpdated::decode_log_data(&log.data).ok())
                         .any(|e| e.updater == frame.caller && e.newLogoURI == c.newLogoURI);
-                    let err = if !is_valid_logo_uri(&c.newLogoURI) {
+                    let mut err = if !is_valid_logo_uri(&c.newLogoURI) {
                         Some("setLogoURI accepted invalid logoURI".to_string())
                     } else if !announced {
                         Some("setLogoURI missing LogoURIUpdated event".to_string())
                     } else {
                         None
                     };
+                    if err.is_none() && last_logo_idx == Some(idx) {
+                        let handler = TIP20Token::from_address_unchecked(token);
+                        match read_string(
+                            reader,
+                            &handler.logo_uri,
+                            Some(TIP20Token::MAX_LOGO_URI_BYTES),
+                        ) {
+                            ReadString::Ok(stored) if stored != c.newLogoURI => {
+                                err = Some(format!(
+                                    "setLogoURI stored {stored:?} != {:?}",
+                                    c.newLogoURI
+                                ));
+                            }
+                            ReadString::Invalid(reason) => {
+                                err = Some(format!("setLogoURI stored invalid logoURI: {reason}"));
+                            }
+                            ReadString::Ok(_) | ReadString::Missing => {}
+                        }
+                    }
                     ("setLogoURI", err)
                 }
                 ITIP20::changeTransferPolicyIdCall::SELECTOR => {
@@ -1556,5 +1611,194 @@ mod tests {
         .call(ALICE, spender, &dummy, Outcome::Return(Bytes::new()));
         let report = run_calls(spec, kind, 0, BTreeMap::new(), effects, &keys);
         report.counts[ALLOWANCE].fired
+    }
+
+    fn encode_string_storage(
+        address: Address,
+        base_slot: U256,
+        value: &str,
+    ) -> BTreeMap<(Address, U256), U256> {
+        let mut storage = BTreeMap::new();
+        let bytes = value.as_bytes();
+        if bytes.len() <= 31 {
+            let mut word = [0u8; 32];
+            word[..bytes.len()].copy_from_slice(bytes);
+            word[31] = (bytes.len() as u8) << 1;
+            storage.insert((address, base_slot), U256::from_be_bytes(word));
+        } else {
+            storage.insert((address, base_slot), U256::from(bytes.len() * 2 + 1));
+            let start: U256 = keccak256(base_slot.to_be_bytes::<32>()).into();
+            for (idx, chunk) in bytes.chunks(32).enumerate() {
+                let mut word = [0u8; 32];
+                word[..chunk.len()].copy_from_slice(chunk);
+                storage.insert(
+                    (address, start + U256::from(idx)),
+                    U256::from_be_bytes(word),
+                );
+            }
+        }
+        storage
+    }
+
+    #[test]
+    fn permit_verifies_signer_for_long_token_name() {
+        let handler = TIP20Token::from_address_unchecked(TOKEN);
+        let keys = RefCell::default();
+        let nonce_slot = slot_keys::record(&keys, || handler.permit_nonces[ALICE].slot());
+        let keys = keys.into_inner();
+        let long_name = "T".repeat(5000);
+        let storage = encode_string_storage(TOKEN, handler.name.base_slot(), &long_name);
+        let permit = ITIP20::permitCall {
+            owner: ALICE,
+            spender: BOB,
+            value: U256::from(1),
+            deadline: U256::from(200),
+            v: 27,
+            r: B256::repeat_byte(1),
+            s: B256::repeat_byte(2),
+        };
+        let effects = Effects {
+            changes: vec![SlotChange {
+                address: TOKEN,
+                slot: nonce_slot,
+                before: U256::ZERO,
+                after: U256::ONE,
+            }],
+            logs: Vec::new(),
+            calls: None,
+            ran: Ran::Tx(tx::tests::tx(21_000, 21_000)),
+        }
+        .call(BOB, TOKEN, &permit, Outcome::Return(Bytes::new()));
+        let report = run_calls(
+            TempoHardfork::T4,
+            TempoEvmKind::L1,
+            100,
+            storage,
+            effects,
+            &keys,
+        );
+        assert_eq!(report.counts[PERMIT].armed, 1);
+        assert_eq!(report.counts[PERMIT].fired, 1);
+    }
+
+    #[test]
+    fn policy_ignores_unrelated_tip403_events() {
+        use tempo_contracts::precompiles::ITIP403Registry::{
+            PolicyCreated, PolicyType, WhitelistUpdated,
+        };
+
+        let handler = TIP20Token::from_address_unchecked(TOKEN);
+        // Policy 0 (REJECT_ALL) is immutable so unrelated TIP-403 events must not skip the check.
+        let storage = BTreeMap::from([((TOKEN, handler.transfer_policy_id.slot()), U256::ZERO)]);
+        let xfer = ITIP20::transferCall {
+            to: BOB,
+            amount: U256::ONE,
+        };
+        let created_log = Log::new_unchecked(
+            TIP403_REGISTRY_ADDRESS,
+            PolicyCreated {
+                policyId: 5,
+                updater: ALICE,
+                policyType: PolicyType::WHITELIST,
+            }
+            .encode_topics()
+            .into_iter()
+            .map(|t| t.0)
+            .collect(),
+            PolicyCreated {
+                policyId: 5,
+                updater: ALICE,
+                policyType: PolicyType::WHITELIST,
+            }
+            .encode_data()
+            .into(),
+        );
+        let wl_log = Log::new_unchecked(
+            TIP403_REGISTRY_ADDRESS,
+            WhitelistUpdated {
+                policyId: 5,
+                updater: ALICE,
+                account: ALICE,
+                allowed: true,
+            }
+            .encode_topics()
+            .into_iter()
+            .map(|t| t.0)
+            .collect(),
+            WhitelistUpdated {
+                policyId: 5,
+                updater: ALICE,
+                account: ALICE,
+                allowed: true,
+            }
+            .encode_data()
+            .into(),
+        );
+        let mut effects = Effects {
+            changes: Vec::new(),
+            logs: Vec::new(),
+            calls: None,
+            ran: Ran::Tx(tx::tests::tx(21_000, 21_000)),
+        }
+        .call(
+            ALICE,
+            TOKEN,
+            &xfer,
+            Outcome::Return(Bytes::from(U256::ONE.to_be_bytes::<32>())),
+        );
+        effects.logs.push(created_log);
+        effects.logs.push(wl_log);
+        let keys = tempo_precompiles::storage::slot_keys::SlotKeys::default();
+        let report = run_calls(
+            TempoHardfork::T4,
+            TempoEvmKind::L1,
+            0,
+            storage,
+            effects,
+            &keys,
+        );
+        assert_eq!(report.counts[POLICY].armed, 1);
+        assert_eq!(report.counts[POLICY].fired, 1);
+    }
+
+    #[test_case("" => 1 ; "announced logoURI not persisted")]
+    #[test_case("https://example.com/other.png" => 1 ; "persisted logoURI differs from calldata")]
+    #[test_case("https://example.com/logo.png" => 0 ; "persisted logoURI matches calldata")]
+    fn set_logo_uri_verifies_stored_value(stored_uri: &str) -> u64 {
+        let handler = TIP20Token::from_address_unchecked(TOKEN);
+        let storage = encode_string_storage(TOKEN, handler.logo_uri.base_slot(), stored_uri);
+        let requested = "https://example.com/logo.png".to_string();
+        let call = ITIP20::setLogoURICall {
+            newLogoURI: requested.clone(),
+        };
+        let event = LogoURIUpdated {
+            updater: ALICE,
+            newLogoURI: requested,
+        };
+        let log = Log::new_unchecked(
+            TOKEN,
+            event.encode_topics().into_iter().map(|t| t.0).collect(),
+            event.encode_data().into(),
+        );
+        let mut effects = Effects {
+            changes: Vec::new(),
+            logs: Vec::new(),
+            calls: None,
+            ran: Ran::Tx(tx::tests::tx(21_000, 21_000)),
+        }
+        .call(ALICE, TOKEN, &call, Outcome::Return(Bytes::new()));
+        effects.logs.push(log);
+        effects.calls.as_mut().unwrap()[0].logs = 0..1;
+        let keys = tempo_precompiles::storage::slot_keys::SlotKeys::default();
+        let report = run_calls(
+            TempoHardfork::T15,
+            TempoEvmKind::L1,
+            0,
+            storage,
+            effects,
+            &keys,
+        );
+        assert_eq!(report.counts[CALL].armed, 1);
+        report.counts[CALL].fired
     }
 }

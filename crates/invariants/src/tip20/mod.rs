@@ -41,8 +41,8 @@ pub use roles::{ROLE_AUTHZ, Roles};
 
 /// Maximum quote-token hops walked before reporting a cycle.
 const MAX_QUOTE_DEPTH: usize = 64;
-/// Maximum byte length read from untrusted string metadata slots.
-const MAX_METADATA_BYTES: usize = 4096;
+/// Safety cap on decoded metadata string slots (well above any EVM block's SSTORE capacity).
+const MAX_METADATA_BYTES: usize = 4 << 20;
 
 /// Checks each token's storage invariants and, when a step ran, its traced calls, roles, rewards
 /// and factory deployments.
@@ -214,36 +214,72 @@ pub(crate) fn read_bytes_len<R: Reader>(
     }
 }
 
-/// Decodes a Solidity-encoded `String` from storage up to `max_len` bytes, `None` when
-/// unreadable, over `max_len`, or not valid UTF-8.
+/// Result of decoding a Solidity-encoded `String` from storage.
+pub(crate) enum ReadString {
+    /// A required storage slot was absent from the reader.
+    Missing,
+    /// Decoded UTF-8 string.
+    Ok(String),
+    /// Malformed Solidity length encoding, oversized length, or invalid UTF-8.
+    Invalid(&'static str),
+}
+
+impl ReadString {
+    pub(crate) fn ok(self) -> Option<String> {
+        match self {
+            Self::Ok(value) => Some(value),
+            Self::Missing | Self::Invalid(_) => None,
+        }
+    }
+}
+
+/// Decodes a Solidity-encoded `String` from storage up to `max_len` bytes.
 pub(crate) fn read_string<R: Reader>(
     reader: &mut R,
     field: &BytesLikeHandler<String>,
-    max_len: usize,
-) -> Option<String> {
-    let base = reader.sload(field.address(), field.base_slot())?;
+    max_len: Option<usize>,
+) -> ReadString {
+    let Some(base) = reader.sload(field.address(), field.base_slot()) else {
+        return ReadString::Missing;
+    };
     if (base.byte(0) & 1) == 0 {
         let len = usize::from(base.byte(0) >> 1);
-        if len > 31 || len > max_len {
-            return None;
+        if len > 31 {
+            return ReadString::Invalid("short string length exceeds 31");
+        }
+        if max_len.is_some_and(|max| len > max) {
+            return ReadString::Invalid("string exceeds maximum length");
         }
         let bytes = base.to_be_bytes::<32>();
-        return String::from_utf8(bytes[..len].to_vec()).ok();
+        return match String::from_utf8(bytes[..len].to_vec()) {
+            Ok(value) => ReadString::Ok(value),
+            Err(_) => ReadString::Invalid("invalid UTF-8"),
+        };
     }
-    let len = usize::try_from((base - U256::ONE) >> 1).ok()?;
-    if len > max_len {
-        return None;
+    let Ok(len) = usize::try_from((base - U256::ONE) >> 1) else {
+        return ReadString::Invalid("string length overflows usize");
+    };
+    if len < 32 {
+        return ReadString::Invalid("long string shorter than 32 bytes");
+    }
+    if max_len.is_some_and(|max| len > max) {
+        return ReadString::Invalid("string exceeds maximum length");
     }
     let slot_start: U256 = keccak256(field.base_slot().to_be_bytes::<32>()).into();
     let chunks = len.div_ceil(32);
     let mut data = Vec::with_capacity(len);
     for i in 0..chunks {
-        let word = reader.sload(field.address(), slot_start + U256::from(i))?;
+        let Some(word) = reader.sload(field.address(), slot_start + U256::from(i)) else {
+            return ReadString::Missing;
+        };
         let chunk = word.to_be_bytes::<32>();
         let take = if i + 1 == chunks { len - i * 32 } else { 32 };
         data.extend_from_slice(&chunk[..take]);
     }
-    String::from_utf8(data).ok()
+    match String::from_utf8(data) {
+        Ok(value) => ReadString::Ok(value),
+        Err(_) => ReadString::Invalid("invalid UTF-8"),
+    }
 }
 
 /// Whether `uri` passes TIP-1026 length and scheme rules: empty, or at most 256 bytes with a
@@ -334,6 +370,29 @@ pub(crate) fn policy_authorized<R: Reader>(
     simple_policy_authorized_with_type(reader, policy_id, user, policy_type)
 }
 
+/// Non-builtin TIP-403 policy IDs whose whitelist/blacklist mutations can affect `policy_id`.
+pub(crate) fn watched_policy_ids<R: Reader>(reader: &mut R, policy_id: u64) -> Vec<u64> {
+    if builtin_policy_auth(policy_id).is_some() {
+        return Vec::new();
+    }
+    let registry = TIP403Registry::new();
+    if reader.read(&registry.policy_records[policy_id].base.policy_type)
+        == Some(PolicyType::COMPOUND as u8)
+    {
+        let compound = &registry.policy_records[policy_id].compound;
+        return [
+            reader.read(&compound.sender_policy_id),
+            reader.read(&compound.recipient_policy_id),
+            reader.read(&compound.mint_recipient_policy_id),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|id| builtin_policy_auth(*id).is_none())
+        .collect();
+    }
+    vec![policy_id]
+}
+
 fn builtin_policy_auth(policy_id: u64) -> Option<bool> {
     match policy_id {
         ALLOW_ALL_POLICY_ID => Some(true),
@@ -396,14 +455,17 @@ fn read_quote_chain<R: Reader>(reader: &mut R, token: Address) -> Option<QuoteCh
     }
     let usd_quote_currency = if !first_quote.is_zero()
         && is_tip20_prefix(first_quote)
-        && read_string(reader, &handler.currency, MAX_METADATA_BYTES).as_deref()
+        && read_string(reader, &handler.currency, Some(MAX_METADATA_BYTES))
+            .ok()
+            .as_deref()
             == Some(USD_CURRENCY)
     {
         read_string(
             reader,
             &TIP20Token::from_address_unchecked(first_quote).currency,
-            MAX_METADATA_BYTES,
+            Some(MAX_METADATA_BYTES),
         )
+        .ok()
     } else {
         None
     };
@@ -419,8 +481,15 @@ fn read_logo_uri<R: Reader>(reader: &mut R, handler: &TIP20Token) -> Option<Logo
     let valid = if len > TIP20Token::MAX_LOGO_URI_BYTES {
         false
     } else {
-        let uri = read_string(reader, &handler.logo_uri, TIP20Token::MAX_LOGO_URI_BYTES)?;
-        is_valid_logo_uri(&uri)
+        match read_string(
+            reader,
+            &handler.logo_uri,
+            Some(TIP20Token::MAX_LOGO_URI_BYTES),
+        ) {
+            ReadString::Missing => return None,
+            ReadString::Ok(uri) => is_valid_logo_uri(&uri),
+            ReadString::Invalid(_) => false,
+        }
     };
     Some(LogoUri {
         token: handler.address(),

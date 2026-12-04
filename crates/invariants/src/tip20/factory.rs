@@ -6,7 +6,7 @@ use alloy_primitives::{Address, B256, KECCAK256_EMPTY};
 use alloy_sol_types::{SolCall, SolEvent};
 use invariants_core::{Frame, check};
 use tempo_contracts::precompiles::{
-    ITIP20::LogoURIUpdated,
+    ITIP20::{LogoURIUpdated, setLogoURICall},
     ITIP20Factory::{TokenCreated, getTokenAddressCall, isTIP20Call},
     TIP20_FACTORY_ADDRESS, createTokenCall, createTokenWithLogoCall,
 };
@@ -16,7 +16,7 @@ use tempo_precompiles::{
 };
 use tempo_primitives::is_tip20_prefix;
 
-use super::{MAX_METADATA_BYTES, is_valid_logo_uri, read_string};
+use super::{MAX_METADATA_BYTES, ReadString, is_valid_logo_uri, read_string};
 use crate::{Check, Checked, TempoHardfork, Verdict, model::Reader, storage::Diff};
 
 pub const FACTORY_CREATE: &str = "TEMPO-TIP20-FACTORY-CREATE";
@@ -309,7 +309,7 @@ fn check_create<R: Reader>(
             .map(|(currency, _)| currency.clone())
             .or_else(|| {
                 let quote = TIP20Token::from_address_unchecked(args.quote_token);
-                read_string(reader, &quote.currency, MAX_METADATA_BYTES)
+                read_string(reader, &quote.currency, Some(MAX_METADATA_BYTES)).ok()
             });
         if let Some(quote_currency) = quote_currency
             && quote_currency != USD_CURRENCY
@@ -342,19 +342,31 @@ fn check_create<R: Reader>(
 
     if error.is_none() {
         let token = TIP20Token::from_address_unchecked(expected);
-        if let Some(stored) = read_string(reader, &token.name, MAX_METADATA_BYTES)
-            && stored != args.name
-        {
-            error = Some(format!("stored name {stored:?} != {:?}", args.name));
-        } else if let Some(stored) = read_string(reader, &token.symbol, MAX_METADATA_BYTES)
-            && stored != args.symbol
-        {
-            error = Some(format!("stored symbol {stored:?} != {:?}", args.symbol));
-        } else if let Some(stored) = read_string(reader, &token.currency, MAX_METADATA_BYTES)
-            && stored != args.currency
-        {
-            error = Some(format!("stored currency {stored:?} != {:?}", args.currency));
+        error = match read_string(reader, &token.name, Some(MAX_METADATA_BYTES)) {
+            ReadString::Ok(stored) if stored != args.name => {
+                Some(format!("stored name {stored:?} != {:?}", args.name))
+            }
+            ReadString::Invalid(reason) => Some(format!("stored name invalid: {reason}")),
+            ReadString::Ok(_) | ReadString::Missing => None,
         }
+        .or_else(
+            || match read_string(reader, &token.symbol, Some(MAX_METADATA_BYTES)) {
+                ReadString::Ok(stored) if stored != args.symbol => {
+                    Some(format!("stored symbol {stored:?} != {:?}", args.symbol))
+                }
+                ReadString::Invalid(reason) => Some(format!("stored symbol invalid: {reason}")),
+                ReadString::Ok(_) | ReadString::Missing => None,
+            },
+        )
+        .or_else(
+            || match read_string(reader, &token.currency, Some(MAX_METADATA_BYTES)) {
+                ReadString::Ok(stored) if stored != args.currency => {
+                    Some(format!("stored currency {stored:?} != {:?}", args.currency))
+                }
+                ReadString::Invalid(reason) => Some(format!("stored currency invalid: {reason}")),
+                ReadString::Ok(_) | ReadString::Missing => None,
+            },
+        );
     }
 
     if error.is_none()
@@ -383,6 +395,31 @@ fn check_create<R: Reader>(
         }
     }
 
+    if error.is_none() {
+        let logo_updated_later = diff.calls_to(expected).any(|f| {
+            f.committed
+                && f.logs.start >= frame.logs.end
+                && f.input.get(..4) == Some(setLogoURICall::SELECTOR.as_slice())
+        });
+        if !logo_updated_later {
+            let token = TIP20Token::from_address_unchecked(expected);
+            let expected_logo = args.logo_uri.as_deref().unwrap_or("");
+            match read_string(
+                reader,
+                &token.logo_uri,
+                Some(TIP20Token::MAX_LOGO_URI_BYTES),
+            ) {
+                ReadString::Ok(stored) if stored != expected_logo => {
+                    error = Some(format!("stored logoURI {stored:?} != {expected_logo:?}"));
+                }
+                ReadString::Invalid(reason) => {
+                    error = Some(format!("stored logoURI invalid: {reason}"));
+                }
+                ReadString::Ok(_) | ReadString::Missing => {}
+            }
+        }
+    }
+
     created_in_step.insert(expected, (args.currency, frame.logs.end));
     CreateCall {
         caller: args.caller,
@@ -393,7 +430,13 @@ fn check_create<R: Reader>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::b256;
+    use crate::{Ran, Views, configurable_account::LeafChange, tx};
+    use alloy_primitives::{Bytes, Log, U256, address, b256, keccak256};
+    use invariants_core::{Effects, Outcome, Report};
+    use std::sync::Arc;
+    use tempo_contracts::precompiles::PATH_USD_ADDRESS;
+    use tempo_precompiles::storage::slot_keys::SlotKeys;
+    use test_case::test_case;
 
     /// TEMPO-1026-2: legacy 6-arg `createToken` selector and `TokenCreated` topic0 are unchanged.
     #[test]
@@ -403,5 +446,166 @@ mod tests {
             TokenCreated::SIGNATURE_HASH,
             b256!("44f7b8011db3e3647a530b4ff635726de5fafc8fa8ad10f0f31c0eb9dd52fc65")
         );
+    }
+
+    struct NoViews;
+    impl Views for NoViews {
+        type Error = std::convert::Infallible;
+        fn call(
+            &mut self,
+            _: &[invariants_core::Call],
+        ) -> Result<Vec<Option<Outcome>>, Self::Error> {
+            unreachable!()
+        }
+        fn partial(&self) -> bool {
+            false
+        }
+    }
+
+    struct MemReader {
+        storage: BTreeMap<(Address, U256), U256>,
+        report: Report,
+    }
+
+    impl Reader for MemReader {
+        type Views = NoViews;
+        fn after(&mut self) -> &mut NoViews {
+            unreachable!()
+        }
+        fn check<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
+        where
+            M: crate::Observe + Checked<TempoHardfork> + crate::StepChecked<Ran, TempoHardfork>,
+        {
+            unreachable!()
+        }
+        fn sload(&mut self, address: Address, slot: U256) -> Option<U256> {
+            Some(
+                self.storage
+                    .get(&(address, slot))
+                    .copied()
+                    .unwrap_or_default(),
+            )
+        }
+        fn leaf(&mut self, _: Address) -> Option<LeafChange> {
+            None
+        }
+        fn run<C>(&mut self, checks: &[Check<C>], ctx: &C) {
+            self.report.run(checks, ctx, Some(&TempoHardfork::T15));
+        }
+        fn probe<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
+        where
+            M: invariants_core::Probe + Checked<TempoHardfork>,
+        {
+            unreachable!()
+        }
+    }
+
+    fn insert_string(
+        storage: &mut BTreeMap<(Address, U256), U256>,
+        address: Address,
+        base_slot: U256,
+        value: &str,
+    ) {
+        let bytes = value.as_bytes();
+        if bytes.len() <= 31 {
+            let mut word = [0u8; 32];
+            word[..bytes.len()].copy_from_slice(bytes);
+            word[31] = (bytes.len() as u8) << 1;
+            storage.insert((address, base_slot), U256::from_be_bytes(word));
+        } else {
+            storage.insert((address, base_slot), U256::from(bytes.len() * 2 + 1));
+            let start: U256 = keccak256(base_slot.to_be_bytes::<32>()).into();
+            for (idx, chunk) in bytes.chunks(32).enumerate() {
+                let mut word = [0u8; 32];
+                word[..chunk.len()].copy_from_slice(chunk);
+                storage.insert(
+                    (address, start + U256::from(idx)),
+                    U256::from_be_bytes(word),
+                );
+            }
+        }
+    }
+
+    #[test_case("" => 1 ; "announced logoURI not persisted")]
+    #[test_case("https://example.com/logo.png" => 0 ; "persisted logoURI matches calldata")]
+    fn create_token_with_logo_verifies_stored_logo_uri(stored_logo: &str) -> u64 {
+        let caller = address!("00000000000000000000000000000000000000aa");
+        let salt = b256!("0000000000000000000000000000000000000000000000000000000000000001");
+        let (expected, _) = compute_tip20_address(caller, salt);
+        let requested_logo = "https://example.com/logo.png".to_string();
+        let call = createTokenWithLogoCall {
+            name: "Demo".to_string(),
+            symbol: "DMO".to_string(),
+            currency: "USD".to_string(),
+            quoteToken: PATH_USD_ADDRESS,
+            admin: caller,
+            salt,
+            logoURI: requested_logo.clone(),
+        };
+        let created = TokenCreated {
+            token: expected,
+            name: "Demo".to_string(),
+            symbol: "DMO".to_string(),
+            currency: "USD".to_string(),
+            quoteToken: PATH_USD_ADDRESS,
+            admin: caller,
+            salt,
+        };
+        let logo_ev = LogoURIUpdated {
+            updater: caller,
+            newLogoURI: requested_logo,
+        };
+        let logs = vec![
+            Log::new_unchecked(
+                TIP20_FACTORY_ADDRESS,
+                created.encode_topics().into_iter().map(|t| t.0).collect(),
+                created.encode_data().into(),
+            ),
+            Log::new_unchecked(
+                expected,
+                logo_ev.encode_topics().into_iter().map(|t| t.0).collect(),
+                logo_ev.encode_data().into(),
+            ),
+        ];
+        let mut effects = Effects {
+            changes: Vec::new(),
+            logs: Vec::new(),
+            calls: None,
+            ran: Ran::Tx(tx::tests::tx(21_000, 21_000)),
+        }
+        .call(
+            caller,
+            TIP20_FACTORY_ADDRESS,
+            &call,
+            Outcome::Return(Bytes::from(expected.into_word().0)),
+        );
+        effects.logs = logs;
+        effects.calls.as_mut().unwrap()[0].logs = 0..2;
+        let mut storage = BTreeMap::new();
+        let quote = TIP20Token::from_address_unchecked(PATH_USD_ADDRESS);
+        insert_string(
+            &mut storage,
+            PATH_USD_ADDRESS,
+            quote.currency.base_slot(),
+            "USD",
+        );
+        let token = TIP20Token::from_address_unchecked(expected);
+        insert_string(&mut storage, expected, token.name.base_slot(), "Demo");
+        insert_string(&mut storage, expected, token.symbol.base_slot(), "DMO");
+        insert_string(&mut storage, expected, token.currency.base_slot(), "USD");
+        insert_string(
+            &mut storage,
+            expected,
+            token.logo_uri.base_slot(),
+            stored_logo,
+        );
+        let diff = Diff::new(Arc::new(effects), &SlotKeys::default(), |_| true);
+        let mut reader = MemReader {
+            storage,
+            report: Report::default(),
+        };
+        check(&mut reader, &diff);
+        assert_eq!(reader.report.counts[FACTORY_CREATE].armed, 1);
+        reader.report.counts[FACTORY_CREATE].fired
     }
 }
