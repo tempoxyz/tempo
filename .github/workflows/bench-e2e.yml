@@ -668,6 +668,10 @@ jobs:
           fi
 
           cargo install "${install_args[@]}" txgen-tempo bench-cli
+          # ls-remote doesn't list an abbreviated hash, so take the commit cargo recorded installing.
+          if ! [[ "$TXGEN_REV" =~ ^[0-9a-f]{40}$ ]]; then
+            TXGEN_REV="$(awk -F '#' 'index($0, "\"txgen-tempo ") == 1 { print substr($2, 1, 40); exit }' "${CARGO_HOME:-$HOME/.cargo}/.crates.toml")"
+          fi
           if [[ "$TXGEN_REV" =~ ^[0-9a-f]{40}$ ]]; then
             echo "BENCH_TXGEN_SHA=$TXGEN_REV" >> "$GITHUB_ENV"
           fi
