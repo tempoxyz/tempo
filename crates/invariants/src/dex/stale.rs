@@ -9,7 +9,14 @@ use std::{
 use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::SolCall;
 use invariants_core::{Outcome, Probe, Simulate, check};
-use tempo_contracts::precompiles::{ITIP20, ITIP403Registry, TIP403_REGISTRY_ADDRESS};
+use tempo_contracts::precompiles::{
+    ITIP20,
+    ITIP403Registry::{
+        self,
+        ITIP403RegistryErrors::{InvalidPolicyType, PolicyNotFound},
+    },
+    TIP403_REGISTRY_ADDRESS,
+};
 
 use super::{At, Escrow, IStablecoinDEX};
 use crate::{Batch, Check, Checked, ObserveError, TempoHardfork, Verdict};
@@ -24,37 +31,6 @@ const CANCELLER: Address = Address::repeat_byte(0x5a);
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stale {
     pub cancels: Vec<StaleCancel>,
-}
-
-/// A stale order, how cancelling it ended, and its maker's internal balance of its escrow around
-/// the cancel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StaleCancel {
-    pub maker: Address,
-    pub escrow: Escrow,
-    /// Whether the escrow token's policy blocks the maker sending.
-    pub sender_blocked: bool,
-    /// Whether the payout token's policy blocks the maker receiving.
-    pub recipient_blocked: bool,
-    /// The maker's internal balance of the escrow token before the cancel.
-    pub before: Option<Outcome>,
-    pub outcome: Option<Outcome>,
-    /// Reading the order after the cancel.
-    pub read: Option<Outcome>,
-    /// The maker's internal balance of the escrow token after the cancel.
-    pub after: Option<Outcome>,
-}
-
-impl fmt::Display for StaleCancel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "order {} of {}", self.escrow.order, self.maker)
-    }
-}
-
-impl fmt::Display for Stale {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} stale orders", self.cancels.len())
-    }
 }
 
 impl Probe for Stale {
@@ -209,8 +185,8 @@ impl Probe for Stale {
             .collect();
         let answers = batch.run(views)?;
 
-        // Each blocked order cancelled on its own copy of the state, so one an exact pre-state cannot
-        // answer leaves the others judged.
+        // Each blocked order cancelled on its own copy of the state, so one an exact pre-state
+        // cannot answer leaves the others judged.
         let mut cancels = Vec::new();
         for ((maker, escrow, sender_blocked, recipient_blocked), before) in
             blocked.into_iter().zip(balances)
@@ -222,8 +198,8 @@ impl Probe for Stale {
                 dex,
                 &IStablecoinDEX::cancelStaleOrderCall { orderId: order },
             );
-            // The balance after, read before the read back, whose miss on slots a deleted order never wrote
-            // would leave it unanswered.
+            // The balance after, read before the read back, whose miss on slots a deleted order
+            // never wrote would leave it unanswered.
             let after = batch.push(
                 None,
                 dex,
@@ -249,10 +225,42 @@ impl Probe for Stale {
     }
 }
 
+impl fmt::Display for Stale {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} stale orders", self.cancels.len())
+    }
+}
+
+/// A stale order and how cancelling it went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleCancel {
+    /// The order's maker.
+    pub maker: Address,
+    /// The order's escrow.
+    pub escrow: Escrow,
+    /// Whether the escrow token's policy blocks the maker sending.
+    pub sender_blocked: bool,
+    /// Whether the payout token's policy blocks the maker receiving.
+    pub recipient_blocked: bool,
+    /// The maker's internal balance of the escrow token before the cancel.
+    pub before: Option<Outcome>,
+    /// How the cancel ended.
+    pub outcome: Option<Outcome>,
+    /// Reading the order after the cancel.
+    pub read: Option<Outcome>,
+    /// The maker's internal balance of the escrow token after the cancel.
+    pub after: Option<Outcome>,
+}
+
+impl fmt::Display for StaleCancel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "order {} of {}", self.escrow.order, self.maker)
+    }
+}
+
 /// Whether a policy lookup denies the user: it returned false, or failed as the DEX takes for a
 /// denial. Nothing answering it is no denial.
 fn denied<C: SolCall<Return = bool>>(outcome: Option<&Outcome>) -> bool {
-    use ITIP403Registry::ITIP403RegistryErrors::{InvalidPolicyType, PolicyNotFound};
     outcome.is_some_and(|o| {
         o.returns::<C>() == Some(false)
             || matches!(

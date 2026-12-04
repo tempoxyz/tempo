@@ -119,9 +119,9 @@ pub fn transfer(log: &LogData) -> Option<Transfer> {
         .flatten()
 }
 
-/// What `from` sent `to` of `token` in `logs`: its transfers to it, plus those the receive policy
-/// guard holds for it, each receipt of `from`'s, whoever it names, consuming an earlier transfer to
-/// the guard that funds it.
+/// What `from` sent `to` of `token` in `logs`, including what the receive policy guard holds for
+/// `to`. Each receipt of `from`'s, whatever its recipient, consumes the earlier transfer to the
+/// guard that funds it.
 pub(crate) fn received(logs: &[Log], from: Address, to: Address, token: Address) -> U256 {
     let mut sum = U256::ZERO;
     let mut funded = Vec::new();

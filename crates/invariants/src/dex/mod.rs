@@ -350,7 +350,7 @@ mod tests {
 
     /// `count` asks queued at tick 10 of the pair of [`BASE`] and pathUSD, and the DEX holding
     /// their escrow.
-    fn asks(state: &mut State, count: u128) {
+    fn put_asks(state: &mut State, count: u128) {
         let dex = StablecoinDEX::new();
         let book = &dex.books[key()];
         put(state, &book.base, BASE);
@@ -371,7 +371,7 @@ mod tests {
     }
 
     /// Sets the first word of order 3's record to `word`.
-    fn third_order_word(state: &mut State, word: U256) {
+    fn put_third_order_word(state: &mut State, word: U256) {
         state.insert(
             (STABLECOIN_DEX_ADDRESS, 3u128.mapping_slot(slots::ORDERS)),
             word,
@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn flows_read_what_a_step_wrote_and_the_orders_it_links_to() {
-        let (after, diff) = step(|state| asks(state, 1), |state| asks(state, 2));
+        let (after, diff) = step(|state| put_asks(state, 1), |state| put_asks(state, 2));
         let flows = Flows::read(&after, &diff);
         assert_eq!(
             flows.orders,
@@ -497,7 +497,7 @@ mod tests {
 
         // Filling order 2 alone leaves order 1, which links to it, unwritten.
         let (after, diff) = step(
-            |state| asks(state, 2),
+            |state| put_asks(state, 2),
             |state| {
                 let mut filled = ask(2, 2);
                 filled.fill(1).unwrap();
@@ -514,7 +514,7 @@ mod tests {
 
     #[test]
     fn flows_are_unread_where_the_state_lacks_a_slot_and_an_unknown_record_is_undecodable() {
-        let (mut after, diff) = step(|state| asks(state, 1), |state| asks(state, 2));
+        let (mut after, diff) = step(|state| put_asks(state, 1), |state| put_asks(state, 2));
         let bitmap = StablecoinDEX::new().books[key()].bid_bitmap[0].slot();
         after.lacks = Some((STABLECOIN_DEX_ADDRESS, bitmap));
         let flows = Flows::read(&after, &diff);
@@ -524,20 +524,20 @@ mod tests {
         // Version 3 in the byte V1 and V2 records keep their version in.
         let unknown = U256::from(3) << 248;
         let (after, diff) = step(
-            |state| asks(state, 1),
-            |state| third_order_word(state, unknown),
+            |state| put_asks(state, 1),
+            |state| put_third_order_word(state, unknown),
         );
         let flows = Flows::read(&after, &diff);
         assert_eq!(flows.undecodable.keys().collect::<Vec<_>>(), [&3]);
         assert_eq!(fired(&flows), [ORDER_RECORD]);
 
-        // Nor does one a step rewrites, holding no order before it.
+        // An unknown record the step clears is undecodable before it.
         let (after, diff) = step(
             |state| {
-                asks(state, 1);
-                third_order_word(state, unknown);
+                put_asks(state, 1);
+                put_third_order_word(state, unknown);
             },
-            |state| third_order_word(state, U256::ZERO),
+            |state| put_third_order_word(state, U256::ZERO),
         );
         let flows = Flows::read(&after, &diff);
         assert_eq!(fired(&flows), [ORDER_RECORD]);
@@ -546,7 +546,7 @@ mod tests {
     #[test]
     fn each_flow_check_breaks_on_the_books_it_guards() {
         let key = key();
-        let (after, diff) = step(|state| asks(state, 1), |state| asks(state, 2));
+        let (after, diff) = step(|state| put_asks(state, 1), |state| put_asks(state, 2));
         let flows = Flows::read(&after, &diff);
         let broken = |edit: &dyn Fn(&mut Flows)| {
             let mut flows = flows.clone();
@@ -612,16 +612,12 @@ mod tests {
                 alone: false,
             }])
         };
-        let order_id = |f: &Flows| fired(f).contains(&Cow::Borrowed(ORDER_ID));
-        let with = |edit: &dyn Fn(&mut Flows)| {
-            let mut flows = flows.clone();
-            edit(&mut flows);
-            order_id(&flows)
-        };
-        assert!(!with(&|f| f.calls = placing(&[2])));
-        assert!(with(&|f| f.calls = placing(&[2, 2])));
-        assert!(with(&|f| f.calls = placing(&[1])));
-        assert!(with(&|f| {
+        let breaks_order_id =
+            |edit: &dyn Fn(&mut Flows)| broken(edit).contains(&Cow::Borrowed(ORDER_ID));
+        assert!(!breaks_order_id(&|f| f.calls = placing(&[2])));
+        assert!(breaks_order_id(&|f| f.calls = placing(&[2, 2])));
+        assert!(breaks_order_id(&|f| f.calls = placing(&[1])));
+        assert!(breaks_order_id(&|f| {
             f.orders.remove(&2);
             f.next_order_id = None;
             f.calls = placing(&[2]);

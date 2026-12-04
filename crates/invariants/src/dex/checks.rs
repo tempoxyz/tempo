@@ -9,8 +9,8 @@ use tempo_precompiles::stablecoin_dex::Order;
 use super::{
     Books, Escrow, Flows,
     IStablecoinDEX::IStablecoinDEXEvents,
-    Level,
-    calls::{self, Called},
+    Level, OrderPlaced,
+    calls::{self, Called, DexCall},
 };
 use crate::{Check, Checked, Ran, Step, StepChecked, TempoHardfork, Verdict, storage::Change};
 
@@ -80,17 +80,11 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         covers: ["TEMPO-DEX8"],
         judge: |f: &Flows| {
             let direct_transfers = f.direct_transfers?;
-            // A book is its base token, from the order's book or, for an order placed and fully
-            // filled within the step, its `OrderPlaced`; a fill with neither counts as its own book.
+            // A fill's book is its order's base token, from the order's record or, for one placed and
+            // fully filled within the step, its `OrderPlaced`; a fill with neither is its own book.
             let calls = f.calls.as_ref()?;
-            let placed: BTreeMap<u128, Address> = calls
-                .iter()
-                .flat_map(|call| &call.events)
-                .filter_map(|event| match event {
-                    IStablecoinDEXEvents::OrderPlaced(e) => Some((e.orderId, e.token)),
-                    _ => None,
-                })
-                .collect();
+            let placed: BTreeMap<u128, Address> =
+                orders_placed(calls).map(|e| (e.orderId, e.token)).collect();
             let (mut fills, mut hops) = (0, 0);
             for call in calls {
                 let mut books = BTreeSet::new();
@@ -135,16 +129,8 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         covers: ["TEMPO-DEX1"],
         judge: |f: &Flows| {
             // An order placed and cancelled within the step leaves no record, only its event.
-            let placed: Vec<u128> = f
-                .calls
-                .iter()
-                .flatten()
-                .flat_map(|call| &call.events)
-                .filter_map(|event| match event {
-                    IStablecoinDEXEvents::OrderPlaced(e) => Some(e.orderId),
-                    _ => None,
-                })
-                .collect();
+            let placed: Vec<u128> =
+                orders_placed(f.calls.iter().flatten()).map(|e| e.orderId).collect();
             let distinct: BTreeSet<u128> = placed.iter().copied().collect();
             if distinct.len() < placed.len() {
                 return Some(Verdict::Broken(format!("placed orders {placed:?} reuse an ID")));
@@ -351,10 +337,10 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: CALL,
-        doc: "Each committed `place` and `placeFlip` emits its `OrderPlaced` and stores the order it asked for, escrowing exactly its escrow; each `cancel` and `cancelStaleOrder` emits its `OrderCancelled`, deletes the order, the caller's own for `cancel`, and refunds its escrow to its maker; and each swap stays within its `minAmountOut` or `maxAmountIn`, takes exactly its amount in and pays exactly its amount out; and each `withdraw` pays exactly its amount to the caller out of its internal balance. The order a call wrote and what it moved through internal balances are judged only when it is the step's only call into the DEX other than a static call.",
+        doc: "Each committed `place` and `placeFlip` emits its `OrderPlaced` and stores the order it asked for, escrowing exactly its escrow; each `cancel` and `cancelStaleOrder` emits its `OrderCancelled`, deletes the order, the caller's own for `cancel`, and refunds its escrow to its maker; each swap stays within its `minAmountOut` or `maxAmountIn`, takes exactly its amount in and pays exactly its amount out; and each `withdraw` pays exactly its amount to the caller out of its internal balance. The order a call wrote and what it moved through internal balances are judged only when it is the step's only non-static call into the DEX.",
         covers: ["TEMPO-DEX2", "TEMPO-DEX3", "TEMPO-DEX4", "TEMPO-DEX5", "TEMPO-DEX6", "TEMPO-DEX19"],
         over: |flows: &Flows| flows.calls.iter().flatten(),
-        judge: |f, call| calls::judge(f, call),
+        judge: |f, call| Some(calls::judge(f, call)),
     },
     check! {
         id: SWAP_PLACES,
@@ -387,4 +373,17 @@ impl Checked<TempoHardfork> for Books {
 /// [`FLOW_CHECKS`] judge what a step changed of the books, so they have no step checks.
 impl StepChecked<Ran, TempoHardfork> for Books {
     const STEP_CHECKS: &'static [Check<Step<Self, Ran>>] = &[];
+}
+
+/// The `OrderPlaced` events of `calls`, in order.
+fn orders_placed<'a>(
+    calls: impl IntoIterator<Item = &'a DexCall>,
+) -> impl Iterator<Item = &'a OrderPlaced> {
+    calls
+        .into_iter()
+        .flat_map(|call| &call.events)
+        .filter_map(|event| match event {
+            IStablecoinDEXEvents::OrderPlaced(e) => Some(e),
+            _ => None,
+        })
 }

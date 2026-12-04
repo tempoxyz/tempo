@@ -1,7 +1,5 @@
-//! The committed calls into the DEX that place, cancel or swap, paired with the events each
-//! emitted and the tokens it moved: an order a call places or cancels is the one it names, and
-//! escrows or refunds exactly its escrow, and a swap stays within its limits and moves exactly its
-//! amounts.
+//! The committed calls into the DEX that place, cancel, swap or withdraw, judged against the events
+//! each emitted and the tokens it moved.
 
 use std::fmt;
 
@@ -48,9 +46,9 @@ pub enum Called {
     },
     /// A `cancel`, or a `cancelStaleOrder` when `stale`.
     Cancel { id: u128, stale: bool },
-    /// With the amount out it returned.
+    /// A `swapExactAmountIn`, with the amount out it returned.
     SwapIn(swapExactAmountInCall, Option<u128>),
-    /// With the amount in it returned.
+    /// A `swapExactAmountOut`, with the amount in it returned.
     SwapOut(swapExactAmountOutCall, Option<u128>),
     /// A `withdraw` of `amount` of `token`.
     Withdraw { token: Address, amount: u128 },
@@ -96,23 +94,21 @@ pub(super) fn read(diff: &Diff) -> Option<Vec<DexCall>> {
 /// What TIP-20 transfers outside the DEX's calls paid it, `None` when calls were not traced.
 pub(super) fn direct_transfers(diff: &Diff) -> Option<U512> {
     diff.calls.as_ref()?;
-    let mut paid = U512::ZERO;
-    for (i, log) in diff.logs.iter().enumerate() {
-        if !is_tip20_prefix(log.address) {
-            continue;
-        }
-        let Some(t) = tip20::transfer(&log.data) else {
-            continue;
-        };
-        if t.to == STABLECOIN_DEX_ADDRESS
-            && t.from != STABLECOIN_DEX_ADDRESS
-            && !diff
-                .calls_to(STABLECOIN_DEX_ADDRESS)
-                .any(|frame| frame.committed && frame.logs.contains(&i))
-        {
-            paid += U512::from(t.amount);
-        }
-    }
+    let paid = diff
+        .logs
+        .iter()
+        .enumerate()
+        .filter(|(_, log)| is_tip20_prefix(log.address))
+        .filter_map(|(i, log)| Some((i, tip20::transfer(&log.data)?)))
+        .filter(|(i, t)| {
+            t.to == STABLECOIN_DEX_ADDRESS
+                && t.from != STABLECOIN_DEX_ADDRESS
+                && !diff
+                    .calls_to(STABLECOIN_DEX_ADDRESS)
+                    .any(|frame| frame.committed && frame.logs.contains(i))
+        })
+        .map(|(_, t)| U512::from(t.amount))
+        .sum();
     Some(paid)
 }
 
@@ -185,11 +181,9 @@ fn call(diff: &Diff, frame: &Frame, alone: bool) -> Option<DexCall> {
     })
 }
 
-/// Whether `call` emitted the events its arguments, caller and return value say, placed or
-/// cancelled the order it names with exactly its escrow, or swapped within its limits for exactly
-/// its amounts. The orders it wrote and what it moved through internal balances are judged only
-/// when the call is the step's only one into the DEX other than a static call.
-pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
+/// Whether `call` emitted the events and moved the tokens its arguments, caller and return value
+/// say, judging the orders and internal balances it changed only when it is [`DexCall::alone`].
+pub(super) fn judge(f: &Flows, call: &DexCall) -> Verdict {
     let caller = call.caller;
     let mut wrong = Vec::new();
     let swap = match call.called {
@@ -208,7 +202,7 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
                     IStablecoinDEXEvents::PairCreated(_),
                     IStablecoinDEXEvents::OrderPlaced(e),
                 ] => e,
-                events => return Some(Verdict::Broken(format!("emitted {events:?}"))),
+                events => return Verdict::Broken(format!("emitted {events:?}")),
             };
             let order_id = placed.orderId;
             let asked = (
@@ -297,7 +291,7 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
         }
         Called::SwapIn(ref c, out) => {
             let Some(out) = out else {
-                return Some(Verdict::Broken("returned no amount out".into()));
+                return Verdict::Broken("returned no amount out".into());
             };
             if out < c.minAmountOut {
                 wrong.push(format!(
@@ -309,7 +303,7 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
         }
         Called::SwapOut(ref c, amount_in) => {
             let Some(amount_in) = amount_in else {
-                return Some(Verdict::Broken("returned no amount in".into()));
+                return Verdict::Broken("returned no amount in".into());
             };
             if amount_in > c.maxAmountIn {
                 wrong.push(format!(
@@ -383,24 +377,19 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
             ));
         }
     }
-    Some(if wrong.is_empty() {
+    if wrong.is_empty() {
         Verdict::Holds
     } else {
         Verdict::Broken(wrong.join("; "))
-    })
-}
-
-/// What `from` transferred `to` in `token` during `call`.
-fn moved(call: &DexCall, from: Address, to: Address, token: Address) -> U512 {
-    transfers(call, token)
-        .filter(|t| (t.from, t.to) == (from, to))
-        .map(|t| U512::from(t.amount))
-        .sum()
+    }
 }
 
 /// What `from` transferred the DEX and anyone else in `token` during `call`.
 fn paid(call: &DexCall, from: Address, token: Address) -> (U512, U512) {
-    let sent = moved(call, from, STABLECOIN_DEX_ADDRESS, token);
+    let sent = transfers(call, token)
+        .filter(|t| (t.from, t.to) == (from, STABLECOIN_DEX_ADDRESS))
+        .map(|t| U512::from(t.amount))
+        .sum();
     (sent, spent(call, from, token) - sent)
 }
 

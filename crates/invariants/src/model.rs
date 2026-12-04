@@ -82,11 +82,10 @@ pub trait Reader {
         M: Probe + Checked<TempoHardfork>;
 }
 
-/// Whether `diff` wrote `contract`'s storage, moved its balance of a TIP-20 or logged its events,
-/// the only ways a step can break the invariants of a contract's model, or, for the fee manager,
-/// paused or unpaused a token, which decides whether its pools' LP can exit, or, for the DEX,
-/// changed a transfer policy, which decides whether its orders are stale, or committed a call into
-/// it, which a call that should have changed its books but did not breaks.
+/// Whether `diff` could break `contract`'s model: it wrote its storage, moved its balance of a
+/// TIP-20 or logged its events; for the fee manager, paused or unpaused a token, which gates its
+/// pools' LP exits; for the DEX, changed a transfer policy, which decides whether its orders are
+/// stale, or committed a call into it, which may wrongly leave its books unchanged.
 pub fn touched(diff: &Diff, contract: Address) -> bool {
     diff.logs_from(contract).next().is_some()
         || contract == STABLECOIN_DEX_ADDRESS && diff.calls_to(contract).any(|f| f.committed)
