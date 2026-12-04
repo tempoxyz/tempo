@@ -1,0 +1,1432 @@
+//! Committed TIP-20 calls judged against storage changes, events, pause state, TIP-403 policies,
+//! EIP-2612 permits and protected burn addresses.
+
+use std::{collections::BTreeSet, fmt};
+
+use alloy_primitives::{Address, B256, Log, Signature, U256, keccak256};
+use alloy_sol_types::{SolCall, SolEvent, SolValue};
+use invariants_core::{Frame, check, ensure};
+use tempo_contracts::{
+    precompiles::{
+        IReceivePolicyGuard::TransferBlocked,
+        ITIP20::{
+            self, Approval, Burn, BurnAt, BurnBlocked, LogoURIUpdated, Mint, NextQuoteTokenSet,
+            PauseStateUpdate, QuoteTokenUpdate, SupplyCapUpdate, TransferPolicyUpdate,
+            TransferWithMemo,
+        },
+        PATH_USD_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS,
+    },
+    zones::ZoneDepositAddress,
+};
+use tempo_precompiles::{
+    storage::ContractStorage,
+    tip20::{EIP712_DOMAIN_TYPEHASH, PERMIT_TYPEHASH, TIP20Token, U128_MAX, VERSION_HASH},
+};
+use tempo_primitives::{TempoAddressExt, is_tip20_prefix, transaction::PrimitiveSignature};
+
+use super::{
+    MAX_METADATA_BYTES, PolicyRole, is_protected_burn_address, is_valid_logo_uri,
+    policy_authorized, read_string, token_policy_id, transfer,
+};
+use crate::{
+    Check, Checked, TempoHardfork, Verdict,
+    model::{self, Reader, Scope},
+    storage::{Change, Changed, Diff},
+};
+
+pub const ALLOWANCE: &str = "TEMPO-TIP20-ALLOWANCE";
+pub const PERMIT: &str = "TEMPO-TIP20-PERMIT";
+pub const PAUSE: &str = "TEMPO-TIP20-PAUSE";
+pub const POLICY: &str = "TEMPO-TIP20-POLICY";
+pub const PROTECTED_BURN: &str = "TEMPO-TIP20-PROTECTED-BURN";
+pub const CALL: &str = "TEMPO-TIP20-CALL";
+
+/// Checks committed calls, allowances, permits, pause state, policy enforcement and protected
+/// burns for `token` in `diff`.
+pub(crate) fn check<R: Reader>(reader: &mut R, token: Address, diff: &Diff, scope: &Scope<'_>) {
+    if diff.calls.is_none() || diff.ran.tx().is_none() {
+        return;
+    }
+    let handler = TIP20Token::from_address_unchecked(token);
+    let frames: Vec<&Frame> = diff
+        .calls_to(token)
+        .filter(|frame| frame.committed)
+        .collect();
+
+    let allowances = build_allowances(reader, &handler, diff, &frames);
+    let permits = build_permits(reader, &handler, diff, scope, &frames);
+    let pause = build_pause(reader, &handler, diff, scope.spec, &frames);
+    let policies = build_policies(reader, token, diff, scope.spec, &frames);
+    let burns = build_protected_burns(token, scope.spec, &frames);
+    let calls = build_calls(token, diff, &frames);
+
+    if allowances.is_empty()
+        && permits.is_empty()
+        && pause.is_none()
+        && policies.is_empty()
+        && burns.is_empty()
+        && calls.is_empty()
+    {
+        return;
+    }
+    let ctx = TokenCalls {
+        token,
+        allowances,
+        permits,
+        pause,
+        policies,
+        burns,
+        calls,
+    };
+    reader.run(CHECKS, &ctx);
+}
+
+/// Traced TIP-20 call checks for one token in one step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenCalls {
+    /// The token judged.
+    pub token: Address,
+    allowances: Vec<AllowanceReplay>,
+    permits: Vec<PermitReplay>,
+    pause: Option<PauseReplay>,
+    policies: Vec<PolicyCall>,
+    burns: Vec<ProtectedBurn>,
+    calls: Vec<TokenCall>,
+}
+
+impl fmt::Display for TokenCalls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "token={}", self.token)
+    }
+}
+
+/// Committed TIP-20 call, allowance, permit, pause, policy and protected-burn checks.
+pub const CHECKS: &[Check<TokenCalls>] = &[
+    check! {
+        id: ALLOWANCE,
+        doc: "Each allowance changes only through `approve`, `permit`, `transferFrom` and `transferFromWithMemo`: approvals and permits set it and emit `Approval`, finite allowances fall by each transfer's amount, and `U256::MAX` allowances stay unchanged.",
+        covers: ["TEMPO-TIP3", "TEMPO-TIP4", "TEMPO-TIP5", "TEMPO-TIP36"],
+        over: |c: &TokenCalls| &c.allowances,
+        judge: |_, replay| {
+            if let Some(err) = &replay.error {
+                return Some(Verdict::Broken(err.clone()));
+            }
+            Some(Verdict::Holds)
+        },
+    },
+    check! {
+        id: PERMIT,
+        doc: "From T2, each committed `permit` has `deadline >= block.timestamp`, recovers `owner` from the EIP-712 permit digest for the owner's current nonce, and increments `permit_nonces[owner]` by one, while nonces change only on committed permits.",
+        covers: ["TEMPO-TIP32", "TEMPO-TIP33", "TEMPO-TIP34", "TEMPO-TIP35"],
+        since: TempoHardfork::T2,
+        over: |c: &TokenCalls| &c.permits,
+        judge: |_, replay| {
+            if let Some(err) = &replay.error {
+                return Some(Verdict::Broken(err.clone()));
+            }
+            Some(Verdict::Holds)
+        },
+    },
+    check! {
+        id: PAUSE,
+        doc: "No transfer or active reward call commits while a token is paused (nor mint, burn, `burnBlocked` or `burnAt` from T3), and `paused` changes only through `pause` and `unpause`.",
+        covers: ["TEMPO-TIP17"],
+        judge: |c: &TokenCalls| {
+            let pause = c.pause.as_ref()?;
+            if let Some(err) = &pause.error {
+                return Some(Verdict::Broken(err.clone()));
+            }
+            Some(Verdict::Holds)
+        },
+    },
+    check! {
+        id: POLICY,
+        doc: "Committed transfers, mints, reward calls and `burnBlocked` obey the token's TIP-403 transfer policy: transfer senders and recipients are authorized, and `burnBlocked` targets are blocked from sending.",
+        covers: ["TEMPO-TIP16", "TEMPO-TIP23"],
+        over: |c: &TokenCalls| &c.policies,
+        judge: |_, call| {
+            if let Some(err) = &call.error {
+                return Some(Verdict::Broken(err.clone()));
+            }
+            Some(Verdict::Holds)
+        },
+    },
+    check! {
+        id: PROTECTED_BURN,
+        doc: "Neither `burnBlocked` nor `burnAt` ever commits on a protected system custody address.",
+        covers: ["TEMPO-TIP24"],
+        over: |c: &TokenCalls| &c.burns,
+        judge: |_, burn| {
+            ensure!(
+                !burn.protected,
+                "{} burned from protected address {}",
+                burn.function,
+                burn.from
+            )
+        },
+    },
+    check! {
+        id: CALL,
+        doc: "Each committed transfer, mint, burn, `burnBlocked`, `burnAt`, `setSupplyCap`, `setLogoURI`, `changeTransferPolicyId`, `setNextQuoteToken` and `completeQuoteTokenUpdate` returns its expected value and emits the matching events.",
+        covers: ["TEMPO-TIP1", "TEMPO-TIP2", "TEMPO-TIP6", "TEMPO-TIP8", "TEMPO-TIP9", "TEMPO-TIP23"],
+        over: |c: &TokenCalls| &c.calls,
+        judge: |_, call| {
+            if let Some(err) = &call.error {
+                return Some(Verdict::Broken(err.clone()));
+            }
+            Some(Verdict::Holds)
+        },
+    },
+];
+
+impl Checked<TempoHardfork> for TokenCalls {
+    const CHECKS: &'static [Check<Self>] = CHECKS;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AllowanceReplay {
+    owner: Address,
+    spender: Address,
+    error: Option<String>,
+}
+
+impl fmt::Display for AllowanceReplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "owner={} spender={}", self.owner, self.spender)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PermitReplay {
+    owner: Address,
+    error: Option<String>,
+}
+
+impl fmt::Display for PermitReplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "owner={}", self.owner)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PauseReplay {
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PolicyCall {
+    function: &'static str,
+    caller: Address,
+    error: Option<String>,
+}
+
+impl fmt::Display for PolicyCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} called {}", self.caller, self.function)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProtectedBurn {
+    function: &'static str,
+    from: Address,
+    protected: bool,
+}
+
+impl fmt::Display for ProtectedBurn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}({})", self.function, self.from)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TokenCall {
+    function: &'static str,
+    caller: Address,
+    error: Option<String>,
+}
+
+impl fmt::Display for TokenCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} called {}", self.caller, self.function)
+    }
+}
+
+enum AllowanceOp {
+    Approve {
+        amount: U256,
+        returned: Option<bool>,
+        event: bool,
+    },
+    Permit {
+        value: U256,
+        event: bool,
+    },
+    Spend {
+        function: &'static str,
+        amount: U256,
+        returned: Option<bool>,
+    },
+}
+
+fn selector(frame: &Frame) -> Option<[u8; 4]> {
+    frame.input.get(..4)?.try_into().ok()
+}
+
+fn frame_logs<'a>(diff: &'a Diff, frame: &Frame) -> &'a [Log] {
+    diff.logs.get(frame.logs.clone()).unwrap_or_default()
+}
+
+fn has_approval(
+    logs: &[Log],
+    token: Address,
+    owner: Address,
+    spender: Address,
+    amount: U256,
+) -> bool {
+    logs.iter()
+        .filter(|log| log.address == token)
+        .filter_map(|log| Approval::decode_log_data(&log.data).ok())
+        .any(|e| e.owner == owner && e.spender == spender && e.amount == amount)
+}
+
+fn build_allowances<R: Reader>(
+    reader: &mut R,
+    handler: &TIP20Token,
+    diff: &Diff,
+    frames: &[&Frame],
+) -> Vec<AllowanceReplay> {
+    let token = handler.address();
+    let mut pairs = BTreeSet::new();
+    for (owner, spenders) in handler.allowances.changed(diff) {
+        for (spender, slot) in spenders.changed(diff) {
+            if slot.changed(diff).is_some() {
+                pairs.insert((owner, spender));
+            }
+        }
+    }
+    let mut ops: Vec<((Address, Address), AllowanceOp)> = Vec::new();
+    for &frame in frames {
+        let Some(sel) = selector(frame) else {
+            continue;
+        };
+        let logs = frame_logs(diff, frame);
+        match sel {
+            ITIP20::approveCall::SELECTOR => {
+                let Some(call) = frame.decode::<ITIP20::approveCall>() else {
+                    continue;
+                };
+                let pair = (frame.caller, call.spender);
+                pairs.insert(pair);
+                ops.push((
+                    pair,
+                    AllowanceOp::Approve {
+                        amount: call.amount,
+                        returned: frame.outcome.returns::<ITIP20::approveCall>(),
+                        event: has_approval(logs, token, pair.0, pair.1, call.amount),
+                    },
+                ));
+            }
+            ITIP20::permitCall::SELECTOR => {
+                let Some(call) = frame.decode::<ITIP20::permitCall>() else {
+                    continue;
+                };
+                let pair = (call.owner, call.spender);
+                pairs.insert(pair);
+                ops.push((
+                    pair,
+                    AllowanceOp::Permit {
+                        value: call.value,
+                        event: has_approval(logs, token, pair.0, pair.1, call.value),
+                    },
+                ));
+            }
+            ITIP20::transferFromCall::SELECTOR => {
+                let Some(call) = frame.decode::<ITIP20::transferFromCall>() else {
+                    continue;
+                };
+                let pair = (call.from, frame.caller);
+                pairs.insert(pair);
+                ops.push((
+                    pair,
+                    AllowanceOp::Spend {
+                        function: "transferFrom",
+                        amount: call.amount,
+                        returned: frame.outcome.returns::<ITIP20::transferFromCall>(),
+                    },
+                ));
+            }
+            ITIP20::transferFromWithMemoCall::SELECTOR => {
+                let Some(call) = frame.decode::<ITIP20::transferFromWithMemoCall>() else {
+                    continue;
+                };
+                let pair = (call.from, frame.caller);
+                pairs.insert(pair);
+                ops.push((
+                    pair,
+                    AllowanceOp::Spend {
+                        function: "transferFromWithMemo",
+                        amount: call.amount,
+                        returned: frame.outcome.returns::<ITIP20::transferFromWithMemoCall>(),
+                    },
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    pairs
+        .into_iter()
+        .filter_map(|(owner, spender)| {
+            let change = model::around(reader, diff, &handler.allowances[owner][spender])?;
+            let mut cur = change.before;
+            let mut error = None;
+            for (_, op) in ops.iter().filter(|(pair, _)| *pair == (owner, spender)) {
+                match *op {
+                    AllowanceOp::Approve {
+                        amount,
+                        returned,
+                        event,
+                    } => {
+                        if returned != Some(true) {
+                            error = Some(format!("approve returned {returned:?}, expected true"));
+                            break;
+                        }
+                        if !event {
+                            error = Some("approve did not emit matching Approval".to_string());
+                            break;
+                        }
+                        cur = amount;
+                    }
+                    AllowanceOp::Permit { value, event } => {
+                        if !event {
+                            error = Some("permit did not emit matching Approval".to_string());
+                            break;
+                        }
+                        cur = value;
+                    }
+                    AllowanceOp::Spend {
+                        function,
+                        amount,
+                        returned,
+                    } => {
+                        if returned != Some(true) {
+                            error =
+                                Some(format!("{function} returned {returned:?}, expected true"));
+                            break;
+                        }
+                        if amount > cur {
+                            error = Some(format!("{function} spent {amount} over allowance {cur}"));
+                            break;
+                        }
+                        if cur != U256::MAX {
+                            cur -= amount;
+                        }
+                    }
+                }
+            }
+            if error.is_none() && cur != change.after {
+                error = Some(format!(
+                    "allowance ended at {}, replayed to {cur} (before {})",
+                    change.after, change.before
+                ));
+            }
+            Some(AllowanceReplay {
+                owner,
+                spender,
+                error,
+            })
+        })
+        .collect()
+}
+
+fn build_permits<R: Reader>(
+    reader: &mut R,
+    handler: &TIP20Token,
+    diff: &Diff,
+    scope: &Scope<'_>,
+    frames: &[&Frame],
+) -> Vec<PermitReplay> {
+    let token = handler.address();
+    let mut owners = BTreeSet::new();
+    for (owner, slot) in handler.permit_nonces.changed(diff) {
+        if slot.changed(diff).is_some() {
+            owners.insert(owner);
+        }
+    }
+    let permits: Vec<ITIP20::permitCall> = frames
+        .iter()
+        .filter(|frame| selector(frame) == Some(ITIP20::permitCall::SELECTOR))
+        .filter_map(|frame| frame.decode::<ITIP20::permitCall>())
+        .inspect(|call| {
+            owners.insert(call.owner);
+        })
+        .collect();
+    if owners.is_empty() {
+        return Vec::new();
+    }
+
+    let domain_separator = (!permits.is_empty())
+        .then(|| read_string(reader, &handler.name, MAX_METADATA_BYTES))
+        .flatten()
+        .map(|name| {
+            let name_hash = keccak256(name.as_bytes());
+            keccak256(
+                (
+                    EIP712_DOMAIN_TYPEHASH,
+                    name_hash,
+                    VERSION_HASH,
+                    U256::from(scope.chain_id),
+                    token,
+                )
+                    .abi_encode(),
+            )
+        });
+    let now = scope.timestamp;
+
+    owners
+        .into_iter()
+        .filter_map(|owner| {
+            let change = model::around(reader, diff, &handler.permit_nonces[owner]);
+            let owner_permits: Vec<&ITIP20::permitCall> =
+                permits.iter().filter(|p| p.owner == owner).collect();
+            if change.is_none() && owner_permits.is_empty() {
+                return None;
+            }
+            let mut nonce = change.map(|c| c.before);
+            let mut error = None;
+            for call in owner_permits {
+                if call.deadline < now {
+                    error = Some(format!(
+                        "permit committed past deadline {} < timestamp {now}",
+                        call.deadline
+                    ));
+                    break;
+                }
+                if call.v != 27 && call.v != 28 {
+                    error = Some(format!("permit committed with non-canonical v={}", call.v));
+                    break;
+                }
+                if let (Some(domain), Some(cur_nonce)) = (domain_separator, nonce) {
+                    let struct_hash = keccak256(
+                        (
+                            PERMIT_TYPEHASH,
+                            call.owner,
+                            call.spender,
+                            call.value,
+                            cur_nonce,
+                            call.deadline,
+                        )
+                            .abi_encode(),
+                    );
+                    let mut preimage = [0u8; 66];
+                    preimage[0] = 0x19;
+                    preimage[1] = 0x01;
+                    preimage[2..34].copy_from_slice(domain.as_slice());
+                    preimage[34..66].copy_from_slice(struct_hash.as_slice());
+                    let digest = keccak256(preimage);
+                    let sig = Signature::from_scalars_and_parity(call.r, call.s, call.v == 28);
+                    let recovered = PrimitiveSignature::Secp256k1(sig)
+                        .recover_signer(&digest)
+                        .ok()
+                        .filter(|addr| !addr.is_zero());
+                    if recovered != Some(call.owner) {
+                        error = Some(format!(
+                            "permit signer {recovered:?} does not match owner {}",
+                            call.owner
+                        ));
+                        break;
+                    }
+                }
+                if let Some(cur_nonce) = nonce {
+                    let Some(next) = cur_nonce.checked_add(U256::ONE) else {
+                        error = Some("permit nonce overflowed U256".to_string());
+                        break;
+                    };
+                    nonce = Some(next);
+                }
+            }
+            if error.is_none()
+                && let (Some(change), Some(expected)) = (change, nonce)
+                && expected != change.after
+            {
+                error = Some(format!(
+                    "permit nonce ended at {}, expected {expected} (before {})",
+                    change.after, change.before
+                ));
+            }
+            Some(PermitReplay { owner, error })
+        })
+        .collect()
+}
+
+fn is_pause_gated(sel: [u8; 4], spec: TempoHardfork) -> Option<&'static str> {
+    Some(match sel {
+        ITIP20::transferCall::SELECTOR => "transfer",
+        ITIP20::transferWithMemoCall::SELECTOR => "transferWithMemo",
+        ITIP20::transferFromCall::SELECTOR => "transferFrom",
+        ITIP20::transferFromWithMemoCall::SELECTOR => "transferFromWithMemo",
+        ITIP20::claimRewardsCall::SELECTOR => "claimRewards",
+        ITIP20::setRewardRecipientCall::SELECTOR if !spec.is_t7() => "setRewardRecipient",
+        ITIP20::distributeRewardCall::SELECTOR if !spec.is_t7() => "distributeReward",
+        ITIP20::mintCall::SELECTOR if spec.is_t3() => "mint",
+        ITIP20::mintWithMemoCall::SELECTOR if spec.is_t3() => "mintWithMemo",
+        ITIP20::burnCall::SELECTOR if spec.is_t3() => "burn",
+        ITIP20::burnWithMemoCall::SELECTOR if spec.is_t3() => "burnWithMemo",
+        ITIP20::burnBlockedCall::SELECTOR if spec.is_t3() => "burnBlocked",
+        ITIP20::burnAtCall::SELECTOR if spec.is_t12() => "burnAt",
+        _ => return None,
+    })
+}
+
+fn build_pause<R: Reader>(
+    reader: &mut R,
+    handler: &TIP20Token,
+    diff: &Diff,
+    spec: TempoHardfork,
+    frames: &[&Frame],
+) -> Option<PauseReplay> {
+    let token = handler.address();
+    let relevant = handler.paused.changed(diff).is_some()
+        || frames.iter().any(|frame| {
+            selector(frame).is_some_and(|sel| {
+                sel == ITIP20::pauseCall::SELECTOR
+                    || sel == ITIP20::unpauseCall::SELECTOR
+                    || is_pause_gated(sel, spec).is_some()
+            })
+        });
+    if !relevant {
+        return None;
+    }
+    let Change { before, after } = model::around(reader, diff, &handler.paused)?;
+    let mut paused = before;
+    let mut error = None;
+    for &frame in frames {
+        let Some(sel) = selector(frame) else {
+            continue;
+        };
+        let logs = frame_logs(diff, frame);
+        match sel {
+            ITIP20::pauseCall::SELECTOR => {
+                let announced = logs
+                    .iter()
+                    .filter(|log| log.address == token)
+                    .filter_map(|log| PauseStateUpdate::decode_log_data(&log.data).ok())
+                    .any(|e| e.updater == frame.caller && e.isPaused);
+                if !announced {
+                    error = Some("pause did not emit PauseStateUpdate(caller, true)".to_string());
+                    break;
+                }
+                paused = true;
+            }
+            ITIP20::unpauseCall::SELECTOR => {
+                let announced = logs
+                    .iter()
+                    .filter(|log| log.address == token)
+                    .filter_map(|log| PauseStateUpdate::decode_log_data(&log.data).ok())
+                    .any(|e| e.updater == frame.caller && !e.isPaused);
+                if !announced {
+                    error =
+                        Some("unpause did not emit PauseStateUpdate(caller, false)".to_string());
+                    break;
+                }
+                paused = false;
+            }
+            _ => {
+                if let Some(function) = is_pause_gated(sel, spec)
+                    && paused
+                {
+                    error = Some(format!("{function} committed while token was paused"));
+                    break;
+                }
+            }
+        }
+    }
+    if error.is_none() && paused != after {
+        error = Some(format!(
+            "paused ended at {after}, replayed to {paused} (before {before})"
+        ));
+    }
+    Some(PauseReplay { error })
+}
+
+fn policy_mutated_after(diff: &Diff, token: Address, log_end: usize) -> bool {
+    diff.logs
+        .get(log_end..)
+        .unwrap_or_default()
+        .iter()
+        .any(|log| {
+            log.address == TIP403_REGISTRY_ADDRESS
+                || (log.address == token
+                    && TransferPolicyUpdate::decode_log_data(&log.data).is_ok())
+        })
+}
+
+fn is_guard_blocked(logs: &[Log]) -> bool {
+    logs.iter().any(|log| {
+        log.address == RECEIVE_POLICY_GUARD_ADDRESS
+            && TransferBlocked::decode_log_data(&log.data).is_ok()
+    })
+}
+
+/// Resolves the physical recipient target from a call's logs (following a virtual or zone-deposit
+/// second-hop `Transfer(to, master, amount)`). Returns `None` for guard-blocked virtual/zone
+/// recipients whose master address is not logged directly.
+fn resolved_target(logs: &[Log], token: Address, to: Address, amount: U256) -> Option<Address> {
+    if is_guard_blocked(logs) {
+        if to.is_virtual() || ZoneDepositAddress::decode(&to).is_some() {
+            return None;
+        }
+        return Some(to);
+    }
+    let transfers: Vec<_> = logs
+        .iter()
+        .filter(|log| log.address == token)
+        .filter_map(|log| transfer(&log.data))
+        .collect();
+    if let Some(hop) = transfers.windows(2).find(|w| {
+        w[0].to == to && w[0].amount == amount && w[1].from == to && w[1].amount == amount
+    }) {
+        return Some(hop[1].to);
+    }
+    Some(to)
+}
+
+fn build_policies<R: Reader>(
+    reader: &mut R,
+    token: Address,
+    diff: &Diff,
+    spec: TempoHardfork,
+    frames: &[&Frame],
+) -> Vec<PolicyCall> {
+    let mut out = Vec::new();
+    let Some(policy_id) = token_policy_id(reader, token, spec) else {
+        return out;
+    };
+    for &frame in frames {
+        let Some(sel) = selector(frame) else {
+            continue;
+        };
+        if policy_mutated_after(diff, token, frame.logs.end) {
+            continue;
+        }
+        let logs = frame_logs(diff, frame);
+        match sel {
+            ITIP20::transferCall::SELECTOR
+            | ITIP20::transferWithMemoCall::SELECTOR
+            | ITIP20::transferFromCall::SELECTOR
+            | ITIP20::transferFromWithMemoCall::SELECTOR => {
+                let (function, from, to, amount) = match sel {
+                    ITIP20::transferCall::SELECTOR => {
+                        let Some(c) = frame.decode::<ITIP20::transferCall>() else {
+                            continue;
+                        };
+                        ("transfer", frame.caller, c.to, c.amount)
+                    }
+                    ITIP20::transferWithMemoCall::SELECTOR => {
+                        let Some(c) = frame.decode::<ITIP20::transferWithMemoCall>() else {
+                            continue;
+                        };
+                        ("transferWithMemo", frame.caller, c.to, c.amount)
+                    }
+                    ITIP20::transferFromCall::SELECTOR => {
+                        let Some(c) = frame.decode::<ITIP20::transferFromCall>() else {
+                            continue;
+                        };
+                        ("transferFrom", c.from, c.to, c.amount)
+                    }
+                    ITIP20::transferFromWithMemoCall::SELECTOR => {
+                        let Some(c) = frame.decode::<ITIP20::transferFromWithMemoCall>() else {
+                            continue;
+                        };
+                        ("transferFromWithMemo", c.from, c.to, c.amount)
+                    }
+                    _ => continue,
+                };
+                let Some(sender_ok) =
+                    policy_authorized(reader, policy_id, from, PolicyRole::Sender, spec)
+                else {
+                    continue;
+                };
+                let recipient_ok = resolved_target(logs, token, to, amount).and_then(|target| {
+                    policy_authorized(reader, policy_id, target, PolicyRole::Recipient, spec)
+                });
+                let error = if !sender_ok {
+                    Some(format!("sender {from} forbidden by policy {policy_id}"))
+                } else if recipient_ok == Some(false) {
+                    Some(format!("recipient {to} forbidden by policy {policy_id}"))
+                } else {
+                    None
+                };
+                out.push(PolicyCall {
+                    function,
+                    caller: frame.caller,
+                    error,
+                });
+            }
+            ITIP20::mintCall::SELECTOR | ITIP20::mintWithMemoCall::SELECTOR => {
+                let (function, to, amount) = if sel == ITIP20::mintCall::SELECTOR {
+                    let Some(c) = frame.decode::<ITIP20::mintCall>() else {
+                        continue;
+                    };
+                    ("mint", c.to, c.amount)
+                } else {
+                    let Some(c) = frame.decode::<ITIP20::mintWithMemoCall>() else {
+                        continue;
+                    };
+                    ("mintWithMemo", c.to, c.amount)
+                };
+                let Some(target) = resolved_target(logs, token, to, amount) else {
+                    continue;
+                };
+                let Some(mint_ok) =
+                    policy_authorized(reader, policy_id, target, PolicyRole::MintRecipient, spec)
+                else {
+                    continue;
+                };
+                // Zones credit L1-escrowed tokens under recipient authorization from T13.
+                let ok = mint_ok
+                    || (spec.is_t13()
+                        && policy_authorized(
+                            reader,
+                            policy_id,
+                            target,
+                            PolicyRole::Recipient,
+                            spec,
+                        )
+                        .unwrap_or(false));
+                out.push(PolicyCall {
+                    function,
+                    caller: frame.caller,
+                    error: (!ok).then(|| {
+                        format!("mint recipient {target} forbidden by policy {policy_id}")
+                    }),
+                });
+            }
+            ITIP20::burnBlockedCall::SELECTOR => {
+                let Some(c) = frame.decode::<ITIP20::burnBlockedCall>() else {
+                    continue;
+                };
+                let Some(sender_ok) =
+                    policy_authorized(reader, policy_id, c.from, PolicyRole::Sender, spec)
+                else {
+                    continue;
+                };
+                out.push(PolicyCall {
+                    function: "burnBlocked",
+                    caller: frame.caller,
+                    error: sender_ok
+                        .then(|| format!("burnBlocked burned from authorized account {}", c.from)),
+                });
+            }
+            ITIP20::distributeRewardCall::SELECTOR if !spec.is_t7() => {
+                let (Some(sender_ok), Some(token_ok)) = (
+                    policy_authorized(reader, policy_id, frame.caller, PolicyRole::Sender, spec),
+                    policy_authorized(reader, policy_id, token, PolicyRole::Recipient, spec),
+                ) else {
+                    continue;
+                };
+                let error = (!sender_ok || !token_ok)
+                    .then(|| format!("distributeReward forbidden by policy {policy_id}"));
+                out.push(PolicyCall {
+                    function: "distributeReward",
+                    caller: frame.caller,
+                    error,
+                });
+            }
+            ITIP20::claimRewardsCall::SELECTOR => {
+                let (Some(token_ok), Some(caller_ok)) = (
+                    policy_authorized(reader, policy_id, token, PolicyRole::Sender, spec),
+                    policy_authorized(reader, policy_id, frame.caller, PolicyRole::Recipient, spec),
+                ) else {
+                    continue;
+                };
+                let error = (!token_ok || !caller_ok)
+                    .then(|| format!("claimRewards forbidden by policy {policy_id}"));
+                out.push(PolicyCall {
+                    function: "claimRewards",
+                    caller: frame.caller,
+                    error,
+                });
+            }
+            ITIP20::setRewardRecipientCall::SELECTOR if !spec.is_t7() => {
+                let Some(c) = frame.decode::<ITIP20::setRewardRecipientCall>() else {
+                    continue;
+                };
+                if c.recipient.is_zero() {
+                    continue;
+                }
+                let (Some(sender_ok), Some(rec_ok)) = (
+                    policy_authorized(reader, policy_id, frame.caller, PolicyRole::Sender, spec),
+                    policy_authorized(reader, policy_id, c.recipient, PolicyRole::Recipient, spec),
+                ) else {
+                    continue;
+                };
+                let error = (!sender_ok || !rec_ok)
+                    .then(|| format!("setRewardRecipient forbidden by policy {policy_id}"));
+                out.push(PolicyCall {
+                    function: "setRewardRecipient",
+                    caller: frame.caller,
+                    error,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn build_protected_burns(
+    token: Address,
+    spec: TempoHardfork,
+    frames: &[&Frame],
+) -> Vec<ProtectedBurn> {
+    frames
+        .iter()
+        .filter_map(|frame| {
+            let (function, from) = match selector(frame)? {
+                ITIP20::burnBlockedCall::SELECTOR => (
+                    "burnBlocked",
+                    frame.decode::<ITIP20::burnBlockedCall>()?.from,
+                ),
+                ITIP20::burnAtCall::SELECTOR => {
+                    ("burnAt", frame.decode::<ITIP20::burnAtCall>()?.from)
+                }
+                _ => return None,
+            };
+            Some(ProtectedBurn {
+                function,
+                from,
+                protected: is_protected_burn_address(token, from, spec),
+            })
+        })
+        .collect()
+}
+
+fn has_transfer(logs: &[Log], token: Address, from: Address, to: Address, amount: U256) -> bool {
+    logs.iter()
+        .filter(|log| log.address == token)
+        .filter_map(|log| transfer(&log.data))
+        .any(|t| t.from == from && t.to == to && t.amount == amount)
+}
+
+fn has_memo(
+    logs: &[Log],
+    token: Address,
+    from: Address,
+    to: Address,
+    amount: U256,
+    memo: B256,
+) -> bool {
+    logs.iter()
+        .filter(|log| log.address == token)
+        .filter_map(|log| TransferWithMemo::decode_log_data(&log.data).ok())
+        .any(|e| e.from == from && e.to == to && e.amount == amount && e.memo == memo)
+}
+
+fn build_calls(token: Address, diff: &Diff, frames: &[&Frame]) -> Vec<TokenCall> {
+    frames
+        .iter()
+        .filter_map(|frame| {
+            let sel = selector(frame)?;
+            let logs = frame_logs(diff, frame);
+            let blocked = is_guard_blocked(logs);
+            let (function, error) = match sel {
+                ITIP20::transferCall::SELECTOR => {
+                    let c = frame.decode::<ITIP20::transferCall>()?;
+                    let to = if blocked {
+                        RECEIVE_POLICY_GUARD_ADDRESS
+                    } else {
+                        c.to
+                    };
+                    let err = if frame.outcome.returns::<ITIP20::transferCall>() != Some(true) {
+                        Some("transfer did not return true".to_string())
+                    } else if !has_transfer(logs, token, frame.caller, to, c.amount) {
+                        Some(format!(
+                            "transfer did not emit Transfer({}, {to}, {})",
+                            frame.caller, c.amount
+                        ))
+                    } else {
+                        None
+                    };
+                    ("transfer", err)
+                }
+                ITIP20::transferWithMemoCall::SELECTOR => {
+                    let c = frame.decode::<ITIP20::transferWithMemoCall>()?;
+                    let to = if blocked {
+                        RECEIVE_POLICY_GUARD_ADDRESS
+                    } else {
+                        c.to
+                    };
+                    let err = if !has_transfer(logs, token, frame.caller, to, c.amount) {
+                        Some(format!(
+                            "transferWithMemo missing Transfer({}, {to}, {})",
+                            frame.caller, c.amount
+                        ))
+                    } else if !blocked
+                        && !has_memo(logs, token, frame.caller, c.to, c.amount, c.memo)
+                    {
+                        Some("transferWithMemo missing TransferWithMemo event".to_string())
+                    } else {
+                        None
+                    };
+                    ("transferWithMemo", err)
+                }
+                ITIP20::transferFromCall::SELECTOR => {
+                    let c = frame.decode::<ITIP20::transferFromCall>()?;
+                    let to = if blocked {
+                        RECEIVE_POLICY_GUARD_ADDRESS
+                    } else {
+                        c.to
+                    };
+                    let err = if frame.outcome.returns::<ITIP20::transferFromCall>() != Some(true) {
+                        Some("transferFrom did not return true".to_string())
+                    } else if !has_transfer(logs, token, c.from, to, c.amount) {
+                        Some(format!(
+                            "transferFrom missing Transfer({}, {to}, {})",
+                            c.from, c.amount
+                        ))
+                    } else {
+                        None
+                    };
+                    ("transferFrom", err)
+                }
+                ITIP20::transferFromWithMemoCall::SELECTOR => {
+                    let c = frame.decode::<ITIP20::transferFromWithMemoCall>()?;
+                    let to = if blocked {
+                        RECEIVE_POLICY_GUARD_ADDRESS
+                    } else {
+                        c.to
+                    };
+                    let err = if frame.outcome.returns::<ITIP20::transferFromWithMemoCall>()
+                        != Some(true)
+                    {
+                        Some("transferFromWithMemo did not return true".to_string())
+                    } else if !has_transfer(logs, token, c.from, to, c.amount) {
+                        Some(format!(
+                            "transferFromWithMemo missing Transfer({}, {to}, {})",
+                            c.from, c.amount
+                        ))
+                    } else if !blocked && !has_memo(logs, token, c.from, c.to, c.amount, c.memo) {
+                        Some("transferFromWithMemo missing TransferWithMemo event".to_string())
+                    } else {
+                        None
+                    };
+                    ("transferFromWithMemo", err)
+                }
+                ITIP20::mintCall::SELECTOR => {
+                    let c = frame.decode::<ITIP20::mintCall>()?;
+                    let to = if blocked {
+                        RECEIVE_POLICY_GUARD_ADDRESS
+                    } else {
+                        c.to
+                    };
+                    let has_mint = logs
+                        .iter()
+                        .filter(|log| log.address == token)
+                        .filter_map(|log| Mint::decode_log_data(&log.data).ok())
+                        .any(|e| e.to == to && e.amount == c.amount);
+                    let err = if !has_transfer(logs, token, Address::ZERO, to, c.amount) {
+                        Some(format!("mint missing Transfer(0, {to}, {})", c.amount))
+                    } else if !has_mint {
+                        Some(format!("mint missing Mint({to}, {})", c.amount))
+                    } else {
+                        None
+                    };
+                    ("mint", err)
+                }
+                ITIP20::mintWithMemoCall::SELECTOR => {
+                    let c = frame.decode::<ITIP20::mintWithMemoCall>()?;
+                    let to = if blocked {
+                        RECEIVE_POLICY_GUARD_ADDRESS
+                    } else {
+                        c.to
+                    };
+                    let has_mint = logs
+                        .iter()
+                        .filter(|log| log.address == token)
+                        .filter_map(|log| Mint::decode_log_data(&log.data).ok())
+                        .any(|e| e.to == to && e.amount == c.amount);
+                    let err = if !has_transfer(logs, token, Address::ZERO, to, c.amount) {
+                        Some(format!(
+                            "mintWithMemo missing Transfer(0, {to}, {})",
+                            c.amount
+                        ))
+                    } else if !has_mint {
+                        Some(format!("mintWithMemo missing Mint({to}, {})", c.amount))
+                    } else if !blocked
+                        && !has_memo(logs, token, Address::ZERO, c.to, c.amount, c.memo)
+                    {
+                        Some("mintWithMemo missing TransferWithMemo event".to_string())
+                    } else {
+                        None
+                    };
+                    ("mintWithMemo", err)
+                }
+                ITIP20::burnCall::SELECTOR => {
+                    let c = frame.decode::<ITIP20::burnCall>()?;
+                    let has_burn = logs
+                        .iter()
+                        .filter(|log| log.address == token)
+                        .filter_map(|log| Burn::decode_log_data(&log.data).ok())
+                        .any(|e| e.from == frame.caller && e.amount == c.amount);
+                    let err = if !has_transfer(logs, token, frame.caller, Address::ZERO, c.amount) {
+                        Some("burn missing Transfer(caller, 0, amount)".to_string())
+                    } else if !has_burn {
+                        Some("burn missing Burn event".to_string())
+                    } else {
+                        None
+                    };
+                    ("burn", err)
+                }
+                ITIP20::burnWithMemoCall::SELECTOR => {
+                    let c = frame.decode::<ITIP20::burnWithMemoCall>()?;
+                    let has_burn = logs
+                        .iter()
+                        .filter(|log| log.address == token)
+                        .filter_map(|log| Burn::decode_log_data(&log.data).ok())
+                        .any(|e| e.from == frame.caller && e.amount == c.amount);
+                    let err = if !has_transfer(logs, token, frame.caller, Address::ZERO, c.amount) {
+                        Some("burnWithMemo missing Transfer(caller, 0, amount)".to_string())
+                    } else if !has_memo(logs, token, frame.caller, Address::ZERO, c.amount, c.memo)
+                    {
+                        Some("burnWithMemo missing TransferWithMemo event".to_string())
+                    } else if !has_burn {
+                        Some("burnWithMemo missing Burn event".to_string())
+                    } else {
+                        None
+                    };
+                    ("burnWithMemo", err)
+                }
+                ITIP20::burnBlockedCall::SELECTOR => {
+                    let c = frame.decode::<ITIP20::burnBlockedCall>()?;
+                    let has_burn = logs
+                        .iter()
+                        .filter(|log| log.address == token)
+                        .filter_map(|log| BurnBlocked::decode_log_data(&log.data).ok())
+                        .any(|e| e.from == c.from && e.amount == c.amount);
+                    let err = if !has_transfer(logs, token, c.from, Address::ZERO, c.amount) {
+                        Some("burnBlocked missing Transfer(from, 0, amount)".to_string())
+                    } else if !has_burn {
+                        Some("burnBlocked missing BurnBlocked event".to_string())
+                    } else {
+                        None
+                    };
+                    ("burnBlocked", err)
+                }
+                ITIP20::burnAtCall::SELECTOR => {
+                    let c = frame.decode::<ITIP20::burnAtCall>()?;
+                    let has_burn = logs
+                        .iter()
+                        .filter(|log| log.address == token)
+                        .filter_map(|log| BurnAt::decode_log_data(&log.data).ok())
+                        .any(|e| {
+                            e.burner == frame.caller && e.from == c.from && e.amount == c.amount
+                        });
+                    let err = if !has_transfer(logs, token, c.from, Address::ZERO, c.amount) {
+                        Some("burnAt missing Transfer(from, 0, amount)".to_string())
+                    } else if !has_burn {
+                        Some("burnAt missing BurnAt event".to_string())
+                    } else {
+                        None
+                    };
+                    ("burnAt", err)
+                }
+                ITIP20::setSupplyCapCall::SELECTOR => {
+                    let c = frame.decode::<ITIP20::setSupplyCapCall>()?;
+                    let announced = logs
+                        .iter()
+                        .filter(|log| log.address == token)
+                        .filter_map(|log| SupplyCapUpdate::decode_log_data(&log.data).ok())
+                        .any(|e| e.updater == frame.caller && e.newSupplyCap == c.newSupplyCap);
+                    let err = if c.newSupplyCap > U128_MAX {
+                        Some(format!("setSupplyCap {} exceeds U128_MAX", c.newSupplyCap))
+                    } else if !announced {
+                        Some("setSupplyCap missing SupplyCapUpdate event".to_string())
+                    } else {
+                        None
+                    };
+                    ("setSupplyCap", err)
+                }
+                ITIP20::setLogoURICall::SELECTOR => {
+                    let c = frame.decode::<ITIP20::setLogoURICall>()?;
+                    let announced = logs
+                        .iter()
+                        .filter(|log| log.address == token)
+                        .filter_map(|log| LogoURIUpdated::decode_log_data(&log.data).ok())
+                        .any(|e| e.updater == frame.caller && e.newLogoURI == c.newLogoURI);
+                    let err = if !is_valid_logo_uri(&c.newLogoURI) {
+                        Some("setLogoURI accepted invalid logoURI".to_string())
+                    } else if !announced {
+                        Some("setLogoURI missing LogoURIUpdated event".to_string())
+                    } else {
+                        None
+                    };
+                    ("setLogoURI", err)
+                }
+                ITIP20::changeTransferPolicyIdCall::SELECTOR => {
+                    let c = frame.decode::<ITIP20::changeTransferPolicyIdCall>()?;
+                    let announced = logs
+                        .iter()
+                        .filter(|log| log.address == token)
+                        .filter_map(|log| TransferPolicyUpdate::decode_log_data(&log.data).ok())
+                        .any(|e| e.updater == frame.caller && e.newPolicyId == c.newPolicyId);
+                    let err = (!announced)
+                        .then(|| "changeTransferPolicyId missing TransferPolicyUpdate".to_string());
+                    ("changeTransferPolicyId", err)
+                }
+                ITIP20::setNextQuoteTokenCall::SELECTOR => {
+                    let c = frame.decode::<ITIP20::setNextQuoteTokenCall>()?;
+                    let announced = logs
+                        .iter()
+                        .filter(|log| log.address == token)
+                        .filter_map(|log| NextQuoteTokenSet::decode_log_data(&log.data).ok())
+                        .any(|e| e.updater == frame.caller && e.nextQuoteToken == c.newQuoteToken);
+                    let err = if token == PATH_USD_ADDRESS {
+                        Some("pathUSD accepted setNextQuoteToken".to_string())
+                    } else if !is_tip20_prefix(c.newQuoteToken) {
+                        Some(format!(
+                            "setNextQuoteToken accepted non-TIP20 {}",
+                            c.newQuoteToken
+                        ))
+                    } else if !announced {
+                        Some("setNextQuoteToken missing NextQuoteTokenSet".to_string())
+                    } else {
+                        None
+                    };
+                    ("setNextQuoteToken", err)
+                }
+                ITIP20::completeQuoteTokenUpdateCall::SELECTOR => {
+                    let announced = logs
+                        .iter()
+                        .filter(|log| log.address == token)
+                        .filter_map(|log| QuoteTokenUpdate::decode_log_data(&log.data).ok())
+                        .any(|e| e.updater == frame.caller);
+                    let err = (!announced)
+                        .then(|| "completeQuoteTokenUpdate missing QuoteTokenUpdate".to_string());
+                    ("completeQuoteTokenUpdate", err)
+                }
+                _ => return None,
+            };
+            Some(TokenCall {
+                function,
+                caller: frame.caller,
+                error,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::{Bytes, address};
+    use invariants_core::{Effects, Outcome, Report, SlotChange};
+    use std::{cell::RefCell, collections::BTreeMap};
+    use tempo_contracts::precompiles::TIP_FEE_MANAGER_ADDRESS;
+    use tempo_precompiles::storage::slot_keys;
+    use test_case::test_case;
+
+    use crate::{Ran, configurable_account::LeafChange, tx};
+
+    const TOKEN: Address = address!("0x20C0000000000000000000000000000000000001");
+    const ALICE: Address = address!("0x0000000000000000000000000000000000000a11");
+    const BOB: Address = address!("0x0000000000000000000000000000000000000b0b");
+
+    struct MemReader {
+        storage: BTreeMap<(Address, U256), U256>,
+        report: Report,
+        spec: TempoHardfork,
+    }
+
+    struct NoViews;
+
+    impl crate::Views for NoViews {
+        type Error = std::convert::Infallible;
+        fn call(
+            &mut self,
+            _: &[invariants_core::Call],
+        ) -> Result<Vec<Option<Outcome>>, Self::Error> {
+            unreachable!()
+        }
+        fn partial(&self) -> bool {
+            false
+        }
+    }
+
+    impl Reader for MemReader {
+        type Views = NoViews;
+        fn after(&mut self) -> &mut NoViews {
+            unreachable!()
+        }
+        fn check<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
+        where
+            M: crate::Observe + Checked<TempoHardfork> + crate::StepChecked<Ran, TempoHardfork>,
+        {
+            unreachable!()
+        }
+        fn sload(&mut self, address: Address, slot: U256) -> Option<U256> {
+            Some(
+                self.storage
+                    .get(&(address, slot))
+                    .copied()
+                    .unwrap_or_default(),
+            )
+        }
+        fn leaf(&mut self, _: Address) -> Option<LeafChange> {
+            None
+        }
+        fn run<C>(&mut self, checks: &[Check<C>], ctx: &C) {
+            self.report.run(checks, ctx, Some(&self.spec));
+        }
+        fn probe<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
+        where
+            M: invariants_core::Probe + Checked<TempoHardfork>,
+        {
+            unreachable!()
+        }
+    }
+
+    fn run_calls(
+        spec: TempoHardfork,
+        timestamp: u64,
+        storage: BTreeMap<(Address, U256), U256>,
+        effects: Effects<Ran>,
+        keys: &tempo_precompiles::storage::slot_keys::SlotKeys,
+    ) -> Report {
+        let diff = Diff::new(effects, keys, |_| true);
+        let mut reader = MemReader {
+            storage,
+            report: Report::default(),
+            spec,
+        };
+        let scope = Scope {
+            tokens: &[TOKEN],
+            holders: &[],
+            beneficiary: Address::ZERO,
+            timestamp: U256::from(timestamp),
+            chain_id: 42431,
+            spec,
+            changed: &[],
+            diff: Some(&diff),
+            selected: &|_| true,
+        };
+        check(&mut reader, TOKEN, &diff, &scope);
+        reader.report
+    }
+
+    #[test]
+    fn allowance_replay_detects_overspend_and_infinite_mutation() {
+        let handler = TIP20Token::from_address_unchecked(TOKEN);
+        let keys = RefCell::default();
+        let slot = slot_keys::record(&keys, || handler.allowances[ALICE][BOB].slot());
+        let keys = keys.into_inner();
+        let ret_true = Outcome::Return(Bytes::from(U256::from(1).to_be_bytes::<32>()));
+        let call = ITIP20::transferFromCall {
+            from: ALICE,
+            to: BOB,
+            amount: U256::from(10),
+        };
+        // Overspend: allowance 5 -> 0 on transferFrom of 10.
+        let effects = Effects {
+            changes: vec![SlotChange {
+                address: TOKEN,
+                slot,
+                before: U256::from(5),
+                after: U256::ZERO,
+            }],
+            logs: Vec::new(),
+            calls: None,
+            ran: Ran::Tx(tx::tests::tx(21_000, 21_000)),
+        }
+        .call(BOB, TOKEN, &call, ret_true.clone());
+        let report = run_calls(TempoHardfork::T4, 0, BTreeMap::new(), effects, &keys);
+        assert_eq!(report.counts[ALLOWANCE].fired, 1);
+
+        // Infinite allowance mutated on transferFrom.
+        let effects = Effects {
+            changes: vec![SlotChange {
+                address: TOKEN,
+                slot,
+                before: U256::MAX,
+                after: U256::MAX - U256::from(10),
+            }],
+            logs: Vec::new(),
+            calls: None,
+            ran: Ran::Tx(tx::tests::tx(21_000, 21_000)),
+        }
+        .call(BOB, TOKEN, &call, ret_true);
+        let report = run_calls(TempoHardfork::T4, 0, BTreeMap::new(), effects, &keys);
+        assert_eq!(report.counts[ALLOWANCE].fired, 1);
+    }
+
+    #[test_case(100, 99 => 1 ; "expired deadline")]
+    #[test_case(100, 200 => 1 ; "invalid signer")]
+    fn permit_violation_fires(timestamp: u64, deadline: u64) -> u64 {
+        let handler = TIP20Token::from_address_unchecked(TOKEN);
+        let keys = RefCell::default();
+        let nonce_slot = slot_keys::record(&keys, || handler.permit_nonces[ALICE].slot());
+        let keys = keys.into_inner();
+        let permit = ITIP20::permitCall {
+            owner: ALICE,
+            spender: BOB,
+            value: U256::from(1),
+            deadline: U256::from(deadline),
+            v: 27,
+            r: B256::repeat_byte(1),
+            s: B256::repeat_byte(2),
+        };
+        let effects = Effects {
+            changes: vec![SlotChange {
+                address: TOKEN,
+                slot: nonce_slot,
+                before: U256::ZERO,
+                after: U256::ONE,
+            }],
+            logs: Vec::new(),
+            calls: None,
+            ran: Ran::Tx(tx::tests::tx(21_000, 21_000)),
+        }
+        .call(BOB, TOKEN, &permit, Outcome::Return(Bytes::new()));
+        let report = run_calls(
+            TempoHardfork::T4,
+            timestamp,
+            BTreeMap::new(),
+            effects,
+            &keys,
+        );
+        report.counts[PERMIT].fired
+    }
+
+    #[test]
+    fn paused_transfer_and_protected_burn_fire() {
+        let handler = TIP20Token::from_address_unchecked(TOKEN);
+        let storage = BTreeMap::from([((TOKEN, handler.paused.slot()), U256::ONE)]);
+        let xfer = ITIP20::transferCall {
+            to: BOB,
+            amount: U256::ONE,
+        };
+        let burn = ITIP20::burnBlockedCall {
+            from: TIP_FEE_MANAGER_ADDRESS,
+            amount: U256::ONE,
+        };
+        let effects = Effects {
+            changes: Vec::new(),
+            logs: Vec::new(),
+            calls: None,
+            ran: Ran::Tx(tx::tests::tx(21_000, 21_000)),
+        }
+        .call(
+            ALICE,
+            TOKEN,
+            &xfer,
+            Outcome::Return(Bytes::from(U256::ONE.to_be_bytes::<32>())),
+        )
+        .call(ALICE, TOKEN, &burn, Outcome::Return(Bytes::new()));
+        let keys = tempo_precompiles::storage::slot_keys::SlotKeys::default();
+        let report = run_calls(TempoHardfork::T4, 0, storage, effects, &keys);
+        assert_eq!(report.counts[PAUSE].fired, 1);
+        assert_eq!(report.counts[PROTECTED_BURN].fired, 1);
+        assert_eq!(report.counts[CALL].fired, 2);
+    }
+}

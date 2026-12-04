@@ -12,7 +12,7 @@ use crate::{
     Check, Checked, Observe, Ran, StepChecked, TempoHardfork, Views,
     configurable_account::LeafChange,
     fee_amm::TIP_FEE_MANAGER_ADDRESS,
-    storage::{self, Changed, Diff},
+    storage::{self, Change, Changed, Diff},
 };
 
 /// What a runner checks: the accounts its state holds, and the step that led to it.
@@ -23,6 +23,12 @@ pub struct Scope<'a> {
     pub holders: &'a [Address],
     /// The block's fee recipient.
     pub beneficiary: Address,
+    /// The block's timestamp in seconds.
+    pub timestamp: U256,
+    /// The chain's EIP-155 chain ID.
+    pub chain_id: u64,
+    /// The active Tempo hardfork.
+    pub spec: TempoHardfork,
     /// The accounts the step changed, sorted.
     pub changed: &'a [Address],
     /// What the step did and wrote to the protocol contracts, `None` for a state checked on its
@@ -104,4 +110,18 @@ pub fn logged_addresses<'a>(
         .flat_map(|log| log.topics())
         .filter(|topic| topic[..12] == [0; 12])
         .map(|topic| Address::from_word(*topic))
+}
+
+/// `slot`'s value before and after the step, `None` when the state lacks it.
+pub(crate) fn around<R: Reader, T: Storable + Copy>(
+    reader: &mut R,
+    diff: &Diff,
+    slot: &Slot<T>,
+) -> Option<Change<T>> {
+    slot.changed(diff).or_else(|| {
+        reader.read(slot).map(|value| Change {
+            before: value,
+            after: value,
+        })
+    })
 }

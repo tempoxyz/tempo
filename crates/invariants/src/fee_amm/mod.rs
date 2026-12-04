@@ -611,6 +611,9 @@ mod tests {
             holders: &[],
             changed: &[],
             beneficiary: Address::ZERO,
+            timestamp: U256::ZERO,
+            chain_id: 0,
+            spec: TempoHardfork::default(),
             diff: diff.as_ref(),
             selected: &|_| true,
         };

@@ -169,7 +169,15 @@ macro_rules! areas {
 areas! {
     Tip20 {
         diff: [tip20::DIFF_CHECKS],
-        model: tip20::check => [tip20::CHECKS, tip20::roles::CHECKS],
+        model: tip20::check => [
+            tip20::CHECKS,
+            tip20::QUOTE_CHECKS,
+            tip20::LOGO_CHECKS,
+            tip20::roles::CHECKS,
+            tip20::calls::CHECKS,
+            tip20::rewards::CHECKS,
+            tip20::factory::CHECKS,
+        ],
     }
     FeeAmm {
         model: fee_amm::check => [fee_amm::CHECKS, fee_amm::FLOW_CHECKS, fee_amm::exit::CHECKS],
