@@ -10,7 +10,7 @@ use tempo_primitives::test_utils::signers;
 
 use super::{
     L1_TIMEOUT, L1TestNode, ZoneAccount, ZoneCreationConfig, ZoneLaunch, ZoneTestNode,
-    spawn_sequencer,
+    spawn_sequencer, spawn_sequencer_with_config,
 };
 
 /// pathUSD the portal admin and each zone sequencer receive for L1 gas.
@@ -205,6 +205,22 @@ impl Zone {
             &self.node,
             self.portal_address,
             self.sequencer.clone(),
+        )
+        .await
+    }
+
+    /// Spawns the zone's sequencer with custom withdrawal planner limits.
+    pub(crate) async fn spawn_sequencer_with_limits(
+        &self,
+        withdrawal_batch_limits: zone_sequencer::WithdrawalBatchLimits,
+    ) -> zone_sequencer::ZoneSequencerHandle {
+        spawn_sequencer_with_config(
+            &self.l1,
+            &self.node,
+            self.portal_address,
+            self.sequencer.clone(),
+            zone_sequencer::BatchAnchorConfig::default(),
+            withdrawal_batch_limits,
         )
         .await
     }
