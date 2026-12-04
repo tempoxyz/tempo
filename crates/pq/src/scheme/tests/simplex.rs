@@ -61,7 +61,7 @@ struct Run {
     leader_timeout: Duration,
     certification_timeout: Duration,
     skip_timeout: Duration,
-    /// A participant whose Falcon key the committee did not register. It runs with a key map
+    /// A participant whose ML-DSA key the committee did not register. It runs with a key map
     /// that registers its own key, so it signs votes every other validator rejects.
     unregistered: Option<Participant>,
 }
@@ -85,8 +85,8 @@ impl Run {
         }
     }
 
-    /// Like [`Self::all_online`], with `unregistered` left out of the committee's Falcon keys.
-    fn without_falcon_key(n: u32, seed: u64, unregistered: Participant) -> Self {
+    /// Like [`Self::all_online`], with `unregistered` left out of the committee's ML-DSA keys.
+    fn without_ml_dsa_key(n: u32, seed: u64, unregistered: Participant) -> Self {
         Self {
             unregistered: Some(unregistered),
             ..Self::all_online(n, seed)
@@ -112,7 +112,7 @@ impl Run {
         }
     }
 
-    /// Runs the network until every validator with a registered Falcon key finalized
+    /// Runs the network until every validator with a registered ML-DSA key finalized
     /// `required`, checks their reporters with `check`, and returns the runtime's audit state.
     ///
     /// Every validator must block the unregistered one for its votes, and nobody else.
@@ -391,9 +391,9 @@ fn all_online_ten_validators() {
 }
 
 #[test]
-fn all_online_without_one_falcon_key() {
+fn all_online_without_one_ml_dsa_key() {
     timed("all_online n=5, one unregistered", || {
-        Run::without_falcon_key(5, 0, Participant::new(2)).execute(check_all_online)
+        Run::without_ml_dsa_key(5, 0, Participant::new(2)).execute(check_all_online)
     });
 }
 

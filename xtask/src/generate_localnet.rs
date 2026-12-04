@@ -155,7 +155,7 @@ impl GenerateLocalnet {
                 .write_to_file(&pq_signing_key_dst)
                 .wrap_err_with(|| {
                     format!(
-                        "failed writing falcon-512 signing key to `{}`",
+                        "failed writing ML-DSA-65 signing key to `{}`",
                         pq_signing_key_dst.display()
                     )
                 })?;

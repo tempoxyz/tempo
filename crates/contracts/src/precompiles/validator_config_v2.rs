@@ -61,7 +61,7 @@ crate::sol! {
         /// Check if V2 has been initialized
         function isInitialized() external view returns (bool);
 
-        /// Get the post-quantum (Falcon-512) consensus key registered for an Ed25519 public key.
+        /// Get the post-quantum (ML-DSA-65) consensus key registered for an Ed25519 public key.
         /// Empty if none is registered.
         function pqPublicKey(bytes32 publicKey) external view returns (bytes memory);
 
@@ -116,7 +116,7 @@ crate::sol! {
         /// Set the epoch for next network identity rotation via full DKG ceremony (owner only)
         function setNetworkIdentityRotationEpoch(uint64 epoch) external;
 
-        /// Register the post-quantum (Falcon-512) consensus key of an active validator (owner or
+        /// Register the post-quantum (ML-DSA-65) consensus key of an active validator (owner or
         /// validator). Replaces a key registered earlier for the same Ed25519 public key.
         function setPqPublicKey(
             uint64 idx,

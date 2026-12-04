@@ -1,33 +1,33 @@
-//! Simplex certificates that need a break of both BLS12-381 and Falcon-512 to forge.
+//! Simplex certificates that need a break of both BLS12-381 and ML-DSA-65 to forge.
 //!
 //! Tempo's committee signs with a BLS12-381 threshold key from its DKG. Its certificates are
 //! constant-size and carry the seed the leader elector draws from, but a quantum computer can
 //! recover the group secret from the public polynomial and forge any of them. This scheme keeps
-//! the threshold signature as the classical half and adds a post-quantum half: one Falcon-512
+//! the threshold signature as the classical half and adds a post-quantum half: one ML-DSA-65
 //! signature per signer, from a key each validator registers next to its Ed25519 identity.
 //!
 //! ```text
 //! vote          +---------------------------------+------------------------+
-//! 762 B         | BLS vote + seed partials (96)   | Falcon-512 sig (666)   |
+//! 3405 B        | BLS vote + seed partials (96)   | ML-DSA-65 sig (3309)  |
 //!               +---------------------------------+------------------------+
 //!
 //! certificate   +----------------------------+---------+-----------------------+
-//! 96 + ~k*666 B | BLS vote + seed (96)       | signers | k x Falcon-512 (666)  |
+//! 96 + ~k*3309 B| BLS vote + seed (96)       | signers | k x ML-DSA-65 (3309) |
 //!               +----------------------------+---------+-----------------------+
 //! ```
 //!
 //! # Rules
 //!
 //! - **Both halves must verify.** An attestation or certificate is valid only if its BLS half
-//!   verifies under the committee's polynomial and every Falcon half verifies under its signer's
+//!   verifies under the committee's polynomial and every ML-DSA half verifies under its signer's
 //!   registered key. No signer or verifier accepts one half alone.
-//! - **Each half has its own namespace.** The Falcon half signs under the simplex namespace
+//! - **Each half has its own namespace.** The ML-DSA half signs under the simplex namespace
 //!   prefixed with [`PQ_NAMESPACE_LABEL`], so neither half is valid where the other scheme is
 //!   checked.
-//! - **A certificate's Falcon half is a quorum of its own.** It carries a signer bitmap over the
-//!   whole committee and one Falcon signature per set bit; it must hold at least a quorum of the
+//! - **A certificate's ML-DSA half is a quorum of its own.** It carries a signer bitmap over the
+//!   whole committee and one ML-DSA signature per set bit; it must hold at least a quorum of the
 //!   whole committee's distinct signers, independent of the threshold half.
-//! - **A participant without a Falcon key is silent.** The Falcon keys may cover a subset of the
+//! - **A participant without an ML-DSA key is silent.** The ML-DSA keys may cover a subset of the
 //!   committee. A participant without one cannot contribute attestations or certificate
 //!   signatures, but still counts toward the committee size the quorum is drawn from.
 //! - **Leader election is unchanged.** [`Elector`] draws from the BLS seed, as today. A quantum
@@ -72,10 +72,10 @@ use commonware_utils::{
 };
 use rand_core::CryptoRng;
 
-use crate::falcon::{self, FnDsa512};
+use commonware_cryptography::ml_dsa::{self, MlDsa65};
 
-/// Label prefixed to the simplex namespace before the Falcon half signs or verifies.
-pub const PQ_NAMESPACE_LABEL: &[u8] = b"_TEMPO_PQ_FALCON512_V1";
+/// Label prefixed to the simplex namespace before the ML-DSA half signs or verifies.
+pub const PQ_NAMESPACE_LABEL: &[u8] = b"_TEMPO_PQ_MLDSA65_V1";
 
 /// The classical half: Tempo's BLS12-381 threshold VRF scheme.
 pub type Classical = threshold::Scheme<ed25519::PublicKey, MinSig>;
@@ -83,50 +83,50 @@ pub type Classical = threshold::Scheme<ed25519::PublicKey, MinSig>;
 /// The network identity: the committee's BLS12-381 group public key.
 pub type Identity = <MinSig as Variant>::Public;
 
-/// A validator's Falcon-512 public key.
-pub type FalconPublicKey = falcon::PublicKey<FnDsa512>;
+/// A validator's ML-DSA-65 public key.
+pub type MlDsaPublicKey = ml_dsa::PublicKey<MlDsa65>;
 
-/// A validator's Falcon-512 private key.
-pub type FalconPrivateKey = falcon::PrivateKey<FnDsa512>;
+/// A validator's ML-DSA-65 private key.
+pub type MlDsaPrivateKey = ml_dsa::PrivateKey<MlDsa65>;
 
-/// A Falcon-512 signature.
-pub type FalconSignature = falcon::Signature<FnDsa512>;
+/// An ML-DSA-65 signature.
+pub type MlDsaSignature = ml_dsa::Signature<MlDsa65>;
 
-/// The Falcon-512 keys of a committee, keyed by the Ed25519 identity they are registered under.
+/// The ML-DSA-65 keys of a committee, keyed by the Ed25519 identity they are registered under.
 ///
 /// The keys may cover a subset of the committee, so a participant's key is looked up by its
 /// identity, never by its position in this map.
-pub type FalconKeys = ordered::Map<ed25519::PublicKey, FalconPublicKey>;
+pub type MlDsaKeys = ordered::Map<ed25519::PublicKey, MlDsaPublicKey>;
 
 /// Errors from constructing a [`Scheme`].
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
-    /// A Falcon key is registered for an identity outside the committee.
-    #[error("falcon keys are registered for identities outside the committee")]
+    /// An ML-DSA key is registered for an identity outside the committee.
+    #[error("ml_dsa keys are registered for identities outside the committee")]
     KeysOutsideCommittee,
     /// The local BLS share does not match the committee's polynomial.
     #[error("the local share does not match the committee's polynomial")]
     ShareDoesNotMatchPolynomial,
-    /// The local Falcon key differs from the one registered for the local share's index.
-    #[error("the local falcon key is not the one registered for participant {0}")]
-    FalconKeyNotRegistered(Participant),
+    /// The local ML-DSA key differs from the one registered for the local share's index.
+    #[error("the local ml_dsa key is not the one registered for participant {0}")]
+    MlDsaKeyNotRegistered(Participant),
 }
 
 /// The post-quantum half of the scheme.
 #[derive(Clone, Debug)]
 struct PostQuantum {
-    /// Falcon keys by identity, for a subset of the committee.
-    keys: Arc<FalconKeys>,
-    /// The committee size, which Falcon quorums and signer bitmaps are over.
+    /// ML-DSA keys by identity, for a subset of the committee.
+    keys: Arc<MlDsaKeys>,
+    /// The committee size, which ML-DSA quorums and signer bitmaps are over.
     participants: u32,
-    /// The local Falcon key, present only on a signer.
-    signer: Option<FalconPrivateKey>,
+    /// The local ML-DSA key, present only on a signer.
+    signer: Option<MlDsaPrivateKey>,
     /// Simplex namespaces derived from the labelled base namespace.
     namespace: Namespace,
 }
 
 /// A simplex signing scheme whose attestations and certificates are a BLS12-381 threshold
-/// signature and Falcon-512 signatures, both required.
+/// signature and ML-DSA-65 signatures, both required.
 #[derive(Clone, Debug)]
 pub struct Scheme {
     classical: Classical,
@@ -140,7 +140,7 @@ fn post_quantum_namespace(namespace: &[u8]) -> Namespace {
 
 fn require_keys_in_committee(
     participants: &ordered::Set<ed25519::PublicKey>,
-    keys: &FalconKeys,
+    keys: &MlDsaKeys,
 ) -> Result<(), Error> {
     if keys
         .iter()
@@ -158,24 +158,24 @@ fn committee_size(participants: &ordered::Set<ed25519::PublicKey>) -> u32 {
 impl Scheme {
     /// Creates a scheme that signs and verifies both halves.
     ///
-    /// `falcon_keys` may only hold keys for identities in `participants`, and `falcon_signer`
+    /// `ml_dsa_keys` may only hold keys for identities in `participants`, and `ml_dsa_signer`
     /// must be the key registered for the participant that holds `share`.
     pub fn signer(
         namespace: &[u8],
         participants: ordered::Set<ed25519::PublicKey>,
         polynomial: Sharing<MinSig>,
         share: Share,
-        falcon_keys: FalconKeys,
-        falcon_signer: FalconPrivateKey,
+        ml_dsa_keys: MlDsaKeys,
+        ml_dsa_signer: MlDsaPrivateKey,
     ) -> Result<Self, Error> {
-        require_keys_in_committee(&participants, &falcon_keys)?;
+        require_keys_in_committee(&participants, &ml_dsa_keys)?;
         let index = share.index;
         let registered = participants
             .key(index)
-            .and_then(|identity| falcon_keys.get_value(identity))
-            .ok_or(Error::FalconKeyNotRegistered(index))?;
-        if *registered != falcon_signer.public_key() {
-            return Err(Error::FalconKeyNotRegistered(index));
+            .and_then(|identity| ml_dsa_keys.get_value(identity))
+            .ok_or(Error::MlDsaKeyNotRegistered(index))?;
+        if *registered != ml_dsa_signer.public_key() {
+            return Err(Error::MlDsaKeyNotRegistered(index));
         }
         let size = committee_size(&participants);
         let classical = Classical::signer(namespace, participants, polynomial, share)
@@ -183,9 +183,9 @@ impl Scheme {
         Ok(Self {
             classical,
             post_quantum: Some(PostQuantum {
-                keys: Arc::new(falcon_keys),
+                keys: Arc::new(ml_dsa_keys),
                 participants: size,
-                signer: Some(falcon_signer),
+                signer: Some(ml_dsa_signer),
                 namespace: post_quantum_namespace(namespace),
             }),
         })
@@ -193,19 +193,19 @@ impl Scheme {
 
     /// Creates a scheme that verifies both halves of attestations and certificates.
     ///
-    /// `falcon_keys` may only hold keys for identities in `participants`.
+    /// `ml_dsa_keys` may only hold keys for identities in `participants`.
     pub fn verifier(
         namespace: &[u8],
         participants: ordered::Set<ed25519::PublicKey>,
         polynomial: Sharing<MinSig>,
-        falcon_keys: FalconKeys,
+        ml_dsa_keys: MlDsaKeys,
     ) -> Result<Self, Error> {
-        require_keys_in_committee(&participants, &falcon_keys)?;
+        require_keys_in_committee(&participants, &ml_dsa_keys)?;
         let size = committee_size(&participants);
         Ok(Self {
             classical: Classical::verifier(namespace, participants, polynomial),
             post_quantum: Some(PostQuantum {
-                keys: Arc::new(falcon_keys),
+                keys: Arc::new(ml_dsa_keys),
                 participants: size,
                 signer: None,
                 namespace: post_quantum_namespace(namespace),
@@ -215,7 +215,7 @@ impl Scheme {
 
     /// Creates a certificate verifier that checks **only the BLS12-381 half**.
     ///
-    /// For callers that hold the network identity but not the committee's Falcon keys. A
+    /// For callers that hold the network identity but not the committee's ML-DSA keys. A
     /// certificate it accepts is only as hard to forge as BLS12-381, which a quantum computer
     /// breaks. It rejects every attestation, and [`Scheme::participants`] panics.
     pub fn classical_certificate_verifier(namespace: &[u8], identity: Identity) -> Self {
@@ -230,14 +230,14 @@ impl Scheme {
         &self.classical
     }
 
-    /// Returns whether this scheme checks the Falcon half.
+    /// Returns whether this scheme checks the ML-DSA half.
     pub const fn checks_post_quantum(&self) -> bool {
         self.post_quantum.is_some()
     }
 
-    /// Returns the committee's Falcon keys, if this scheme checks the Falcon half. They may cover
+    /// Returns the committee's ML-DSA keys, if this scheme checks the ML-DSA half. They may cover
     /// a subset of the committee.
-    pub fn falcon_keys(&self) -> Option<&FalconKeys> {
+    pub fn ml_dsa_keys(&self) -> Option<&MlDsaKeys> {
         self.post_quantum.as_ref().map(|pq| pq.keys.as_ref())
     }
 
@@ -269,16 +269,16 @@ impl Scheme {
         self.classical.participants()
     }
 
-    /// Returns the Falcon key registered for participant `signer`, or `None` if this scheme does
-    /// not check the Falcon half, `signer` is not a participant, or it registered no key.
-    fn falcon_key(&self, signer: Participant) -> Option<&FalconPublicKey> {
+    /// Returns the ML-DSA key registered for participant `signer`, or `None` if this scheme does
+    /// not check the ML-DSA half, `signer` is not a participant, or it registered no key.
+    fn ml_dsa_key(&self, signer: Participant) -> Option<&MlDsaPublicKey> {
         let pq = self.post_quantum.as_ref()?;
         let identity = self.classical.participants().key(signer)?;
         pq.keys.get_value(identity)
     }
 
-    /// Verifies the Falcon half of `certificate` against `pq`, this scheme's post-quantum half.
-    fn verify_falcon_certificate<D: Digest>(
+    /// Verifies the ML-DSA half of `certificate` against `pq`, this scheme's post-quantum half.
+    fn verify_ml_dsa_certificate<D: Digest>(
         &self,
         pq: &PostQuantum,
         subject: &Subject<'_, D>,
@@ -287,17 +287,17 @@ impl Scheme {
     ) -> bool {
         let signers = &certificate.signers;
         if signers.len() != Widen::widen(pq.participants)
-            || signers.count() != certificate.falcon.len()
+            || signers.count() != certificate.ml_dsa.len()
             || signers.count() < Widen::widen(N3f1::quorum(pq.participants))
         {
             return false;
         }
         let namespace = subject.namespace(&pq.namespace);
         let message = subject.message();
-        let entries: Vec<_> = signers.iter().zip(&certificate.falcon).collect();
+        let entries: Vec<_> = signers.iter().zip(&certificate.ml_dsa).collect();
         strategy
             .map_collect_vec(entries, |(signer, signature)| {
-                let (Some(key), Some(signature)) = (self.falcon_key(signer), signature.get())
+                let (Some(key), Some(signature)) = (self.ml_dsa_key(signer), signature.get())
                 else {
                     return false;
                 };
@@ -334,7 +334,7 @@ impl certificate::Verifier for Scheme {
         D: Digest,
     {
         if let Some(pq) = &self.post_quantum
-            && !self.verify_falcon_certificate(pq, &subject, certificate, strategy)
+            && !self.verify_ml_dsa_certificate(pq, &subject, certificate, strategy)
         {
             return false;
         }
@@ -356,7 +356,7 @@ impl certificate::Verifier for Scheme {
         let certificates: Vec<_> = certificates.into_iter().collect();
         if let Some(pq) = &self.post_quantum
             && !certificates.iter().all(|(subject, certificate)| {
-                self.verify_falcon_certificate(pq, subject, certificate, strategy)
+                self.verify_ml_dsa_certificate(pq, subject, certificate, strategy)
             })
         {
             return false;
@@ -379,7 +379,7 @@ impl certificate::Verifier for Scheme {
     fn max_certificate_size(participants: u32) -> usize {
         threshold::Certificate::<MinSig>::SIZE
             + BitMap::<1>::max_encode_size(u64::from(participants))
-            + max_items_size(Widen::widen(participants), FalconSignature::SIZE)
+            + max_items_size(Widen::widen(participants), MlDsaSignature::SIZE)
     }
 
     fn certificate_codec_config(&self) -> usize {
@@ -408,8 +408,8 @@ impl certificate::Scheme for Scheme {
 
     fn sign<D: Digest>(&self, subject: Subject<'_, D>) -> Option<Attestation<Self>> {
         let pq = self.post_quantum.as_ref()?;
-        let falcon_signer = pq.signer.as_ref()?;
-        let falcon = falcon_signer.sign(subject.namespace(&pq.namespace), &subject.message());
+        let ml_dsa_signer = pq.signer.as_ref()?;
+        let ml_dsa = ml_dsa_signer.sign(subject.namespace(&pq.namespace), &subject.message());
         let classical = self.classical.sign(subject)?;
         let classical_signature = classical
             .signature
@@ -420,7 +420,7 @@ impl certificate::Scheme for Scheme {
             signer: classical.signer,
             signature: Lazy::from(Signature {
                 classical: classical_signature,
-                falcon,
+                ml_dsa,
             }),
         })
     }
@@ -441,14 +441,14 @@ impl certificate::Scheme for Scheme {
         };
         let (Some(signature), Some(key)) = (
             attestation.signature.get(),
-            self.falcon_key(attestation.signer),
+            self.ml_dsa_key(attestation.signer),
         ) else {
             return false;
         };
         if !key.verify(
             subject.namespace(&pq.namespace),
             &subject.message(),
-            &signature.falcon,
+            &signature.ml_dsa,
         ) {
             return false;
         }
@@ -478,24 +478,24 @@ impl certificate::Scheme for Scheme {
             return Verification::new(Vec::new(), invalid.into_iter().collect());
         };
 
-        // Falcon has no batch verification: check each half alone, so a failure names its signer.
+        // ML-DSA has no batch verification: check each half alone, so a failure names its signer.
         let namespace = subject.namespace(&pq.namespace);
         let message = subject.message();
-        let falcon_valid = strategy.map_collect_vec(&attestations, |attestation| {
+        let ml_dsa_valid = strategy.map_collect_vec(&attestations, |attestation| {
             let (Some(signature), Some(key)) = (
                 attestation.signature.get(),
-                self.falcon_key(attestation.signer),
+                self.ml_dsa_key(attestation.signer),
             ) else {
                 return false;
             };
-            key.verify(namespace, &message, &signature.falcon)
+            key.verify(namespace, &message, &signature.ml_dsa)
         });
 
         let mut invalid = BTreeSet::new();
         let mut classical = Vec::with_capacity(attestations.len());
-        for (attestation, falcon_valid) in attestations.iter().zip(falcon_valid) {
+        for (attestation, ml_dsa_valid) in attestations.iter().zip(ml_dsa_valid) {
             match Self::classical_attestation(attestation) {
-                Some(converted) if falcon_valid => classical.push(converted),
+                Some(converted) if ml_dsa_valid => classical.push(converted),
                 _ => {
                     invalid.insert(attestation.signer);
                 }
@@ -553,13 +553,13 @@ impl certificate::Scheme for Scheme {
         let mut classical = Vec::new();
         for attestation in attestations {
             let signer = attestation.signer;
-            self.falcon_key(signer)
+            self.ml_dsa_key(signer)
                 .ok_or(AssemblyError::UnknownSigner(signer))?;
             let signature = attestation
                 .signature
                 .get()
                 .ok_or(AssemblyError::MalformedSignature(signer))?;
-            entries.push((signer, signature.falcon.clone()));
+            entries.push((signer, signature.ml_dsa.clone()));
             classical.push(Attestation::<Classical> {
                 signer,
                 signature: Lazy::from(signature.classical.clone()),
@@ -567,7 +567,7 @@ impl certificate::Scheme for Scheme {
         }
 
         entries.sort_by_key(|(signer, _)| *signer);
-        let (signers, falcon): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+        let (signers, ml_dsa): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
         let signers = Signers::try_from((self.classical.participants(), signers))?;
         let quorum = N3f1::quorum(pq.participants);
         let found = u32::try_from(signers.count()).expect("signer count fits in u32");
@@ -581,30 +581,30 @@ impl certificate::Scheme for Scheme {
         Ok(Certificate {
             classical,
             signers,
-            falcon: falcon.into_iter().map(Lazy::from).collect(),
+            ml_dsa: ml_dsa.into_iter().map(Lazy::from).collect(),
         })
     }
 
     fn is_attributable() -> bool {
-        // The Falcon halves are attributable, but evidence handling stays as it is for the
+        // The ML-DSA halves are attributable, but evidence handling stays as it is for the
         // threshold scheme alone until it is reviewed for the combined scheme.
         false
     }
 }
 
-/// A vote's signature: the BLS vote and seed partials and a Falcon-512 signature.
+/// A vote's signature: the BLS vote and seed partials and an ML-DSA-65 signature.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Signature {
     /// The BLS12-381 vote and seed partial signatures.
     pub classical: threshold::Signature<MinSig>,
-    /// The Falcon-512 signature over the same subject.
-    pub falcon: FalconSignature,
+    /// The ML-DSA-65 signature over the same subject.
+    pub ml_dsa: MlDsaSignature,
 }
 
 impl Write for Signature {
     fn write(&self, buf: &mut impl BufMut) {
         self.classical.write(buf);
-        self.falcon.write(buf);
+        self.ml_dsa.write(buf);
     }
 }
 
@@ -614,38 +614,38 @@ impl Read for Signature {
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         Ok(Self {
             classical: threshold::Signature::read(buf)?,
-            falcon: FalconSignature::read(buf)?,
+            ml_dsa: MlDsaSignature::read(buf)?,
         })
     }
 }
 
 impl FixedSize for Signature {
-    const SIZE: usize = threshold::Signature::<MinSig>::SIZE + FalconSignature::SIZE;
+    const SIZE: usize = threshold::Signature::<MinSig>::SIZE + MlDsaSignature::SIZE;
 }
 
 /// A certificate: the recovered BLS threshold signature, then a signer bitmap over the
-/// committee and one Falcon-512 signature per signer in ascending signer order.
+/// committee and one ML-DSA-65 signature per signer in ascending signer order.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Certificate {
     /// The recovered BLS12-381 vote and seed signatures.
     pub classical: threshold::Certificate<MinSig>,
-    /// The participants whose Falcon signatures follow.
+    /// The participants whose ML-DSA signatures follow.
     pub signers: Signers,
-    /// Falcon-512 signatures ordered by signer index.
-    pub falcon: Vec<Lazy<FalconSignature>>,
+    /// ML-DSA-65 signatures ordered by signer index.
+    pub ml_dsa: Vec<Lazy<MlDsaSignature>>,
 }
 
 impl Write for Certificate {
     fn write(&self, buf: &mut impl BufMut) {
         self.classical.write(buf);
         self.signers.write(buf);
-        self.falcon.write(buf);
+        self.ml_dsa.write(buf);
     }
 }
 
 impl EncodeSize for Certificate {
     fn encode_size(&self) -> usize {
-        self.classical.encode_size() + self.signers.encode_size() + self.falcon.encode_size()
+        self.classical.encode_size() + self.signers.encode_size() + self.ml_dsa.encode_size()
     }
 }
 
@@ -660,8 +660,8 @@ impl Read for Certificate {
         if signers.count() == 0 {
             return Err(CodecError::Invalid(NAME, "certificate contains no signers"));
         }
-        let falcon = Vec::<Lazy<FalconSignature>>::read_range(buf, ..=*participants)?;
-        if signers.count() != falcon.len() {
+        let ml_dsa = Vec::<Lazy<MlDsaSignature>>::read_range(buf, ..=*participants)?;
+        if signers.count() != ml_dsa.len() {
             return Err(CodecError::Invalid(
                 NAME,
                 "signer and signature counts differ",
@@ -670,7 +670,7 @@ impl Read for Certificate {
         Ok(Self {
             classical,
             signers,
-            falcon,
+            ml_dsa,
         })
     }
 }
@@ -751,18 +751,18 @@ mod tests {
     const NAMESPACE: &[u8] = b"tempo-pq-scheme-tests";
     const N: u32 = 5;
 
-    /// Index of a byte inside the Falcon nonce: flipping it keeps the signature decodable but
-    /// breaks verification.
-    const FALCON_NONCE_BYTE: usize = 7;
+    /// Index of a byte inside the ML-DSA commitment hash: flipping it keeps the signature decodable
+    /// but breaks verification.
+    const MLDSA_COMMITMENT_BYTE: usize = 7;
 
     /// SHA-256 of the encoded finalization certificate built by [`pinned_certificate_encoding`].
     const PINNED_CERTIFICATE_SHA256: &str =
-        "5123b85b178ffb89dd63b252c82a8010de580e3a9bf32dc6b5e3fbf3d11b7cc4";
+        "03f71397f9da75944ca91ed356876ae608b1560fc95ad76ec91204a9cdd7cdf4";
 
-    /// Builds the Falcon key map that registers each key under the identity it is paired with.
-    fn falcon_keys<'a>(
-        entries: impl IntoIterator<Item = (&'a ed25519::PublicKey, &'a FalconPrivateKey)>,
-    ) -> FalconKeys {
+    /// Builds the ML-DSA key map that registers each key under the identity it is paired with.
+    fn ml_dsa_keys<'a>(
+        entries: impl IntoIterator<Item = (&'a ed25519::PublicKey, &'a MlDsaPrivateKey)>,
+    ) -> MlDsaKeys {
         entries
             .into_iter()
             .map(|(identity, key)| (identity.clone(), key.public_key()))
@@ -772,12 +772,12 @@ mod tests {
     }
 
     /// Builds hybrid signers and a verifier over commonware's BLS threshold fixture, with one
-    /// Falcon-512 key per participant.
+    /// ML-DSA-65 key per participant.
     pub(super) fn fixture<R: CryptoRng>(rng: &mut R, namespace: &[u8], n: u32) -> Fixture<Scheme> {
         fixture_with_unregistered(rng, namespace, n, &[])
     }
 
-    /// Like [`fixture`], but the committee's key map leaves out the Falcon keys of
+    /// Like [`fixture`], but the committee's key map leaves out the ML-DSA keys of
     /// `unregistered`. Each of their own schemes registers every key, its own included, so it
     /// still signs, and every other scheme rejects what it signs.
     pub(super) fn fixture_with_unregistered<R: CryptoRng>(
@@ -788,14 +788,12 @@ mod tests {
     ) -> Fixture<Scheme> {
         let classical = threshold::fixture::<MinSig, _>(rng, namespace, n);
         let participants = classical.verifier.participants().clone();
-        let falcon: Vec<_> = (0..n)
-            .map(|_| FalconPrivateKey::random(&mut *rng))
-            .collect();
-        let all = falcon_keys(participants.iter().zip(&falcon));
-        let committee = falcon_keys(
+        let ml_dsa: Vec<_> = (0..n).map(|_| MlDsaPrivateKey::random(&mut *rng)).collect();
+        let all = ml_dsa_keys(participants.iter().zip(&ml_dsa));
+        let committee = ml_dsa_keys(
             participants
                 .iter()
-                .zip(&falcon)
+                .zip(&ml_dsa)
                 .enumerate()
                 .filter(|(index, _)| !unregistered.contains(&Participant::from_usize(*index)))
                 .map(|(_, entry)| entry),
@@ -810,14 +808,14 @@ mod tests {
                 } else {
                     committee.clone()
                 };
-                let falcon = falcon[usize::from(share.index)].clone();
+                let ml_dsa = ml_dsa[usize::from(share.index)].clone();
                 Scheme::signer(
                     namespace,
                     participants.clone(),
                     scheme.polynomial().clone(),
                     share,
                     keys,
-                    falcon,
+                    ml_dsa,
                 )
                 .expect("fixture keys are registered")
             })
@@ -892,11 +890,12 @@ mod tests {
         }
     }
 
-    /// Returns `signature` with one nonce bit flipped.
-    fn flip_falcon(signature: &FalconSignature) -> FalconSignature {
+    /// Returns `signature` with one commitment hash bit flipped.
+    fn flip_ml_dsa(signature: &MlDsaSignature) -> MlDsaSignature {
         let mut raw = signature.encode().to_vec();
-        raw[FALCON_NONCE_BYTE] ^= 1;
-        FalconSignature::decode(bytes::Bytes::from(raw)).expect("nonce bits do not affect decoding")
+        raw[MLDSA_COMMITMENT_BYTE] ^= 1;
+        MlDsaSignature::decode(bytes::Bytes::from(raw))
+            .expect("any signature of the right length decodes")
     }
 
     fn verify_attestation(
@@ -970,7 +969,7 @@ mod tests {
     }
 
     #[test]
-    fn attestation_rejects_bad_falcon_half() {
+    fn attestation_rejects_bad_ml_dsa_half() {
         let Fixture {
             schemes, verifier, ..
         } = fixture(&mut test_rng(), NAMESPACE, N);
@@ -985,40 +984,42 @@ mod tests {
             &attestation,
             Signature {
                 classical: signature(&attestation).classical.clone(),
-                falcon: flip_falcon(&signature(&attestation).falcon),
+                ml_dsa: flip_ml_dsa(&signature(&attestation).ml_dsa),
             },
         );
         assert!(!verify_attestation(&verifier, notarize, &flipped));
 
-        // Another signer's Falcon half over the same subject.
+        // Another signer's ML-DSA half over the same subject.
         let swapped = with_signature(
             &attestation,
             Signature {
                 classical: signature(&attestation).classical.clone(),
-                falcon: signature(&other).falcon.clone(),
+                ml_dsa: signature(&other).ml_dsa.clone(),
             },
         );
         assert!(!verify_attestation(&verifier, notarize, &swapped));
 
-        // The signer's own Falcon half over another subject.
+        // The signer's own ML-DSA half over another subject.
         let wrong_subject = with_signature(
             &attestation,
             Signature {
                 classical: signature(&attestation).classical.clone(),
-                falcon: signature(&nullified).falcon.clone(),
+                ml_dsa: signature(&nullified).ml_dsa.clone(),
             },
         );
         assert!(!verify_attestation(&verifier, notarize, &wrong_subject));
 
-        // A Falcon half that does not decode.
+        // An ML-DSA half with a malformed hint. FIPS 204 has no invalid encoding of a signature
+        // of the right length, so it decodes, and verification rejects it.
         let mut raw = signature(&attestation).encode().to_vec();
-        raw[threshold::Signature::<MinSig>::SIZE] ^= 0xff;
-        let undecodable = Attestation::<Scheme> {
+        let last = raw.len() - 1;
+        raw[last] = 0xff;
+        let malformed = Attestation::<Scheme> {
             signer: attestation.signer,
             signature: Lazy::deferred(&mut bytes::Bytes::from(raw), ()),
         };
-        assert!(undecodable.signature.get().is_none());
-        assert!(!verify_attestation(&verifier, notarize, &undecodable));
+        assert!(malformed.signature.get().is_some());
+        assert!(!verify_attestation(&verifier, notarize, &malformed));
 
         assert!(verify_attestation(&verifier, notarize, &attestation));
     }
@@ -1038,7 +1039,7 @@ mod tests {
             &attestation,
             Signature {
                 classical: signature(&other).classical.clone(),
-                falcon: signature(&attestation).falcon.clone(),
+                ml_dsa: signature(&attestation).ml_dsa.clone(),
             },
         );
         assert!(!verify_attestation(&verifier, notarize, &swapped));
@@ -1050,7 +1051,7 @@ mod tests {
                 &attestation,
                 Signature {
                     classical: signature(&other).classical.clone(),
-                    falcon: signature(&attestation).falcon.clone(),
+                    ml_dsa: signature(&attestation).ml_dsa.clone(),
                 },
             );
             assert!(!verify_attestation(&verifier, notarize, &wrong_subject));
@@ -1079,20 +1080,20 @@ mod tests {
         let proposal = proposal(3, 1);
         let [notarize, ..] = subjects(&proposal);
         let mut attestations = sign_all(&schemes, notarize);
-        let bad_falcon = attestations[1].signer;
+        let bad_ml_dsa = attestations[1].signer;
         let bad_bls = attestations[3].signer;
         attestations[1] = with_signature(
             &attestations[1],
             Signature {
                 classical: signature(&attestations[1]).classical.clone(),
-                falcon: flip_falcon(&signature(&attestations[1]).falcon),
+                ml_dsa: flip_ml_dsa(&signature(&attestations[1]).ml_dsa),
             },
         );
         attestations[3] = with_signature(
             &attestations[3],
             Signature {
                 classical: signature(&attestations[4]).classical.clone(),
-                falcon: signature(&attestations[3]).falcon.clone(),
+                ml_dsa: signature(&attestations[3]).ml_dsa.clone(),
             },
         );
 
@@ -1104,10 +1105,10 @@ mod tests {
         );
         let mut invalid = verification.invalid.clone();
         invalid.sort();
-        assert_eq!(invalid, vec![bad_falcon, bad_bls]);
+        assert_eq!(invalid, vec![bad_ml_dsa, bad_bls]);
         let expected: Vec<_> = attestations
             .iter()
-            .filter(|a| a.signer != bad_falcon && a.signer != bad_bls)
+            .filter(|a| a.signer != bad_ml_dsa && a.signer != bad_bls)
             .cloned()
             .collect();
         assert_eq!(verification.verified, expected);
@@ -1126,21 +1127,21 @@ mod tests {
         assert!(verify_certificate(&verifier, notarize, &certificate));
         assert!(verify_certificate(&verifier, nullify, &nullification));
 
-        // A flipped bit in one Falcon signature.
+        // A flipped bit in one ML-DSA signature.
         let mut flipped = certificate.clone();
-        flipped.falcon[1] = Lazy::from(flip_falcon(flipped.falcon[1].get().expect("decodes")));
+        flipped.ml_dsa[1] = Lazy::from(flip_ml_dsa(flipped.ml_dsa[1].get().expect("decodes")));
         assert!(!verify_certificate(&verifier, notarize, &flipped));
 
-        // One Falcon signature (and its signer) removed: below quorum.
+        // One ML-DSA signature (and its signer) removed: below quorum.
         let mut short = certificate.clone();
         let signers: Vec<_> = certificate.signers.iter().collect();
         short.signers = Signers::new(N, signers[1..].iter().copied()).expect("valid signers");
-        short.falcon.remove(0);
+        short.ml_dsa.remove(0);
         assert!(!verify_certificate(&verifier, notarize, &short));
 
-        // One Falcon signature removed but its signer kept.
+        // One ML-DSA signature removed but its signer kept.
         let mut missing = certificate.clone();
-        missing.falcon.pop();
+        missing.ml_dsa.pop();
         assert!(!verify_certificate(&verifier, notarize, &missing));
 
         // A signer bitmap over a larger committee.
@@ -1162,13 +1163,13 @@ mod tests {
         assert!(!verify_certificate(&verifier, notarize, &renamed));
 
         // The classical half of the nullification, checked against the notarization's subject:
-        // the Falcon half is valid but the BLS half is for another subject.
+        // the ML-DSA half is valid but the BLS half is for another subject.
         let mut classical_swapped = certificate.clone();
         classical_swapped.classical = nullification.classical;
         assert!(!verify_certificate(&verifier, notarize, &classical_swapped));
 
         // The same certificate checked against the nullification's subject: the BLS half is valid
-        // but the Falcon half is for another subject.
+        // but the ML-DSA half is for another subject.
         assert!(!verify_certificate(&verifier, nullify, &classical_swapped));
 
         // A batch with one bad certificate fails.
@@ -1197,7 +1198,7 @@ mod tests {
         let certificate = assemble(&verifier, &sign_all(&schemes, notarize));
 
         let mut missing = certificate.clone();
-        missing.falcon.pop();
+        missing.ml_dsa.pop();
         assert!(matches!(
             Certificate::decode_cfg(missing.encode(), &Widen::widen(N)),
             Err(CodecError::Invalid(_, "signer and signature counts differ"))
@@ -1206,7 +1207,7 @@ mod tests {
         let empty = Certificate {
             classical: certificate.classical.clone(),
             signers: Signers::new(N, []).expect("valid signers"),
-            falcon: Vec::new(),
+            ml_dsa: Vec::new(),
         };
         assert!(matches!(
             Certificate::decode_cfg(empty.encode(), &Widen::widen(N)),
@@ -1254,12 +1255,12 @@ mod tests {
     }
 
     #[test]
-    fn falcon_half_does_not_verify_without_label() {
+    fn ml_dsa_half_does_not_verify_without_label() {
         let mut rng = test_rng();
         let classical = threshold::fixture::<MinSig, _>(&mut rng, NAMESPACE, N);
         let participants = classical.verifier.participants().clone();
-        let falcon: Vec<_> = (0..N).map(|_| FalconPrivateKey::random(&mut rng)).collect();
-        let keys = falcon_keys(participants.iter().zip(&falcon));
+        let ml_dsa: Vec<_> = (0..N).map(|_| MlDsaPrivateKey::random(&mut rng)).collect();
+        let keys = ml_dsa_keys(participants.iter().zip(&ml_dsa));
         let share = classical.schemes[0].share().expect("signs").clone();
         let index = usize::from(share.index);
         let scheme = Scheme::signer(
@@ -1268,7 +1269,7 @@ mod tests {
             classical.verifier.polynomial().clone(),
             share,
             keys,
-            falcon[index].clone(),
+            ml_dsa[index].clone(),
         )
         .expect("keys match");
 
@@ -1277,17 +1278,17 @@ mod tests {
         let labelled = post_quantum_namespace(NAMESPACE);
         for subject in subjects(&proposal) {
             let attestation = scheme.sign(subject).expect("signs");
-            let half = &signature(&attestation).falcon;
-            let key = falcon[index].public_key();
+            let half = &signature(&attestation).ml_dsa;
+            let key = ml_dsa[index].public_key();
             assert!(key.verify(subject.namespace(&labelled), &subject.message(), half));
             assert!(!key.verify(subject.namespace(&plain), &subject.message(), half));
 
-            // A Falcon signature under the plain simplex namespace is not a valid Falcon half.
+            // An ML-DSA signature under the plain simplex namespace is not a valid ML-DSA half.
             let unlabelled = with_signature(
                 &attestation,
                 Signature {
                     classical: signature(&attestation).classical.clone(),
-                    falcon: falcon[index].sign(subject.namespace(&plain), &subject.message()),
+                    ml_dsa: ml_dsa[index].sign(subject.namespace(&plain), &subject.message()),
                 },
             );
             assert!(!verify_attestation(&scheme, subject, &unlabelled));
@@ -1302,7 +1303,7 @@ mod tests {
         let classical_only =
             Scheme::classical_certificate_verifier(NAMESPACE, *verifier.identity());
         assert!(!classical_only.checks_post_quantum());
-        assert!(classical_only.falcon_keys().is_none());
+        assert!(classical_only.ml_dsa_keys().is_none());
         assert_eq!(
             classical_only.certificate_codec_config(),
             Scheme::certificate_codec_config_unbounded()
@@ -1315,10 +1316,10 @@ mod tests {
         assert!(verify_certificate(&classical_only, notarize, &certificate));
         assert!(!verify_certificate(&classical_only, nullify, &certificate));
 
-        // It does not look at the Falcon half: a certificate the full verifier rejects for its
-        // Falcon half passes. This is the documented weakening, not a property to rely on.
+        // It does not look at the ML-DSA half: a certificate the full verifier rejects for its
+        // ML-DSA half passes. This is the documented weakening, not a property to rely on.
         let mut flipped = certificate;
-        flipped.falcon[0] = Lazy::from(flip_falcon(flipped.falcon[0].get().expect("decodes")));
+        flipped.ml_dsa[0] = Lazy::from(flip_ml_dsa(flipped.ml_dsa[0].get().expect("decodes")));
         assert!(!verify_certificate(&verifier, notarize, &flipped));
         assert!(verify_certificate(&classical_only, notarize, &flipped));
 
@@ -1356,16 +1357,16 @@ mod tests {
         let polynomial = classical.verifier.polynomial().clone();
         let share = classical.schemes[0].share().expect("signs").clone();
         let index = usize::from(share.index);
-        let falcon: Vec<_> = (0..N).map(|_| FalconPrivateKey::random(&mut rng)).collect();
-        let keys = falcon_keys(participants.iter().zip(&falcon));
-        let signer = |keys: FalconKeys, share: Share, falcon: FalconPrivateKey| {
+        let ml_dsa: Vec<_> = (0..N).map(|_| MlDsaPrivateKey::random(&mut rng)).collect();
+        let keys = ml_dsa_keys(participants.iter().zip(&ml_dsa));
+        let signer = |keys: MlDsaKeys, share: Share, ml_dsa: MlDsaPrivateKey| {
             Scheme::signer(
                 NAMESPACE,
                 participants.clone(),
                 polynomial.clone(),
                 share,
                 keys,
-                falcon,
+                ml_dsa,
             )
         };
 
@@ -1373,15 +1374,15 @@ mod tests {
         let outsider = ed25519::PrivateKey::random(&mut rng).public_key();
         let mut identities: Vec<_> = participants.iter().cloned().collect();
         identities[index] = outsider;
-        let replaced = falcon_keys(identities.iter().zip(&falcon));
+        let replaced = ml_dsa_keys(identities.iter().zip(&ml_dsa));
         let mut identities: Vec<_> = participants.iter().cloned().collect();
         identities.push(ed25519::PrivateKey::random(&mut rng).public_key());
-        let mut extra_keys = falcon.clone();
-        extra_keys.push(FalconPrivateKey::random(&mut rng));
-        let extra = falcon_keys(identities.iter().zip(&extra_keys));
+        let mut extra_keys = ml_dsa.clone();
+        extra_keys.push(MlDsaPrivateKey::random(&mut rng));
+        let extra = ml_dsa_keys(identities.iter().zip(&extra_keys));
         for keys in [replaced, extra] {
             assert_eq!(
-                signer(keys.clone(), share.clone(), falcon[index].clone()).unwrap_err(),
+                signer(keys.clone(), share.clone(), ml_dsa[index].clone()).unwrap_err(),
                 Error::KeysOutsideCommittee
             );
             assert_eq!(
@@ -1391,36 +1392,36 @@ mod tests {
             );
         }
 
-        // Another participant's Falcon key, and a key nobody registered.
-        for falcon_signer in [
-            falcon[(index + 1) % falcon.len()].clone(),
-            FalconPrivateKey::random(&mut rng),
+        // Another participant's ML-DSA key, and a key nobody registered.
+        for ml_dsa_signer in [
+            ml_dsa[(index + 1) % ml_dsa.len()].clone(),
+            MlDsaPrivateKey::random(&mut rng),
         ] {
             assert_eq!(
-                signer(keys.clone(), share.clone(), falcon_signer).unwrap_err(),
-                Error::FalconKeyNotRegistered(share.index)
+                signer(keys.clone(), share.clone(), ml_dsa_signer).unwrap_err(),
+                Error::MlDsaKeyNotRegistered(share.index)
             );
         }
 
         // Keys for a subset of the committee: a verifier and the registered participants
         // construct, the participant without a key cannot sign.
-        let subset = falcon_keys(
+        let subset = ml_dsa_keys(
             participants
                 .iter()
-                .zip(&falcon)
+                .zip(&ml_dsa)
                 .enumerate()
                 .filter(|(i, _)| *i != index)
                 .map(|(_, entry)| entry),
         );
         assert_eq!(
-            signer(subset.clone(), share.clone(), falcon[index].clone()).unwrap_err(),
-            Error::FalconKeyNotRegistered(share.index)
+            signer(subset.clone(), share.clone(), ml_dsa[index].clone()).unwrap_err(),
+            Error::MlDsaKeyNotRegistered(share.index)
         );
         let registered_share = classical.schemes[1].share().expect("signs").clone();
         let registered = signer(
             subset.clone(),
             registered_share.clone(),
-            falcon[usize::from(registered_share.index)].clone(),
+            ml_dsa[usize::from(registered_share.index)].clone(),
         )
         .expect("registered participant signs");
         assert_eq!(
@@ -1435,7 +1436,7 @@ mod tests {
             subset.clone(),
         )
         .expect("subset is in the committee");
-        assert_eq!(verifier.falcon_keys(), Some(&subset));
+        assert_eq!(verifier.ml_dsa_keys(), Some(&subset));
         assert_eq!(verifier.certificate_codec_config(), Widen::widen(N));
         assert!(verifier.me().is_none());
 
@@ -1447,25 +1448,25 @@ mod tests {
             .find_map(|scheme| scheme.share().filter(|s| s.index == share.index).cloned())
             .expect("same index");
         assert_eq!(
-            signer(keys.clone(), foreign_share, falcon[index].clone()).unwrap_err(),
+            signer(keys.clone(), foreign_share, ml_dsa[index].clone()).unwrap_err(),
             Error::ShareDoesNotMatchPolynomial
         );
 
         let scheme =
-            signer(keys.clone(), share.clone(), falcon[index].clone()).expect("keys match");
+            signer(keys.clone(), share.clone(), ml_dsa[index].clone()).expect("keys match");
         assert_eq!(scheme.me(), Some(Membership::Signer(share.index)));
-        assert_eq!(scheme.falcon_keys(), Some(&keys));
+        assert_eq!(scheme.ml_dsa_keys(), Some(&keys));
         assert!(scheme.checks_post_quantum());
     }
 
     #[test]
-    fn participant_without_falcon_key_cannot_contribute() {
+    fn participant_without_ml_dsa_key_cannot_contribute() {
         let unregistered = Participant::new(2);
         let Fixture {
             schemes, verifier, ..
         } = fixture_with_unregistered(&mut test_rng(), NAMESPACE, N, &[unregistered]);
         assert_eq!(
-            verifier.falcon_keys().map(|keys| keys.len()),
+            verifier.ml_dsa_keys().map(|keys| keys.len()),
             Some(Widen::widen(N - 1))
         );
         let own = schemes
@@ -1517,12 +1518,12 @@ mod tests {
         assert!(verify_certificate(&verifier, notarize, &certificate));
         assert!(verify_certificate(peer, notarize, &certificate));
 
-        // The Falcon quorum is over the whole committee: three signatures would be a quorum of
+        // The ML-DSA quorum is over the whole committee: three signatures would be a quorum of
         // the four registered keys, but not of the five participants.
         let mut short = certificate.clone();
         let signers: Vec<_> = certificate.signers.iter().collect();
         short.signers = Signers::new(N, signers[..3].iter().copied()).expect("valid signers");
-        short.falcon.pop();
+        short.ml_dsa.pop();
         assert!(!verify_certificate(&verifier, notarize, &short));
 
         // A certificate containing its signature, assembled where its key is registered, fails
@@ -1539,7 +1540,7 @@ mod tests {
     }
 
     #[test]
-    fn too_few_falcon_keys_cannot_reach_quorum() {
+    fn too_few_ml_dsa_keys_cannot_reach_quorum() {
         let unregistered = [Participant::new(1), Participant::new(3)];
         let Fixture {
             schemes, verifier, ..

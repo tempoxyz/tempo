@@ -15,7 +15,7 @@ use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_pq::scheme::Scheme;
 
 /// Returns the scheme that verifies both halves of the votes and certificates of the epoch that
-/// `outcome` starts: its signers, their polynomial, and the Falcon keys it carries.
+/// `outcome` starts: its signers, their polynomial, and the ML-DSA keys it carries.
 pub(crate) fn verifier_for_outcome(outcome: &OnchainDkgOutcome) -> Scheme {
     Scheme::verifier(
         crate::config::NAMESPACE,

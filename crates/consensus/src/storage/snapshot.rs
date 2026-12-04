@@ -445,7 +445,7 @@ mod tests {
     use commonware_macros::test_traced;
     use commonware_runtime::{Runner as _, deterministic};
     use commonware_utils::Participant;
-    use tempo_pq::scheme::FalconSignature;
+    use tempo_pq::scheme::MlDsaSignature;
 
     use super::*;
     use crate::storage::{
@@ -495,8 +495,8 @@ mod tests {
                     ),
                 },
                 signers: Signers::new(1, [Participant::new(0)]).expect("one signer in range"),
-                falcon: vec![Lazy::deferred(
-                    &mut commonware_codec::Copying(&[0u8; FalconSignature::SIZE][..]),
+                ml_dsa: vec![Lazy::deferred(
+                    &mut commonware_codec::Copying(&[0u8; MlDsaSignature::SIZE][..]),
                     (),
                 )],
             },

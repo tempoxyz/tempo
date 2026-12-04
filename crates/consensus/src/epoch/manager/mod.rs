@@ -34,8 +34,8 @@ where
     pub(crate) partition_prefix: String,
     pub(crate) views_to_track: ViewDelta,
     pub(crate) inactive_time_before_leader_skip: Duration,
-    /// This validator's Falcon-512 key, the post-quantum half of its votes.
-    pub(crate) pq_signer: tempo_pq::scheme::FalconPrivateKey,
+    /// This validator's ML-DSA-65 key, the post-quantum half of its votes.
+    pub(crate) pq_signer: tempo_pq::scheme::MlDsaPrivateKey,
 }
 
 pub(crate) fn init<TContext, TBlocker>(

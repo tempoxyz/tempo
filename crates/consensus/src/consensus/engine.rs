@@ -66,11 +66,11 @@ pub struct Builder<TBlocker, TPeerManager> {
 
     pub partition_prefix: String,
     pub signer: PrivateKey,
-    /// The Falcon-512 key that signs the post-quantum half of this validator's votes and
+    /// The ML-DSA-65 key that signs the post-quantum half of this validator's votes and
     /// authenticates its p2p handshakes. Its public key must be registered with
     /// ValidatorConfigV2 under [`Self::signer`]'s public key.
-    pub pq_signer: tempo_pq::scheme::FalconPrivateKey,
-    /// The Falcon-512 keys the p2p handshake authenticates peers with, kept up to date with
+    pub pq_signer: tempo_pq::scheme::MlDsaPrivateKey,
+    /// The ML-DSA-65 keys the p2p handshake authenticates peers with, kept up to date with
     /// the keys peers registered in ValidatorConfigV2.
     pub pq_directory: tempo_pq::handshake::Directory,
     pub share: Option<Share>,
@@ -155,7 +155,7 @@ where
             pq_key_prefix = %alloy_primitives::hex::encode(
                 &commonware_cryptography::Signer::public_key(&self.pq_signer).as_ref()[..8]
             ),
-            "using Falcon-512 key for the post-quantum half of votes",
+            "using ML-DSA-65 key for the post-quantum half of votes",
         );
 
         let page_cache_ref = CacheRef::new(

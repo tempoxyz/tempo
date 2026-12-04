@@ -132,7 +132,7 @@ fn assemble_boundary_outcome(
     output: Output<MinSig, PublicKey>,
     next_players: ordered::Set<PublicKey>,
     next_full_dkg_epoch: u64,
-    pq_keys: tempo_pq::scheme::FalconKeys,
+    pq_keys: tempo_pq::scheme::MlDsaKeys,
 ) -> OnchainDkgOutcome {
     let next_epoch = epoch_strategy
         .containing(parent_height)

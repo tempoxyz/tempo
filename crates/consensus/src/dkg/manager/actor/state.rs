@@ -663,13 +663,13 @@ pub(super) struct State {
     pub(super) share: ShareState,
     pub(super) players: ordered::Set<PublicKey>,
     pub(super) is_full_dkg: bool,
-    /// The Falcon-512 keys of the dealers (this epoch's signers), from the boundary outcome.
+    /// The ML-DSA-65 keys of the dealers (this epoch's signers), from the boundary outcome.
     ///
     /// Persisted after the other fields only when not empty, and flagged in the byte that holds
     /// `is_full_dkg` (see [`full_dkg_and_pq_keys_flags`]), so states written before keys existed
     /// still decode. The metadata store writes entries back to back, so whether keys follow
     /// cannot be told from the bytes that remain.
-    pub(super) pq_keys: tempo_pq::scheme::FalconKeys,
+    pub(super) pq_keys: tempo_pq::scheme::MlDsaKeys,
 }
 
 impl State {
@@ -745,7 +745,7 @@ impl Read for State {
         let pq_keys = if has_pq_keys {
             Read::read_cfg(buf, &(RangeCfg::from(1..=(u16::MAX as usize)), (), ()))?
         } else {
-            tempo_pq::scheme::FalconKeys::default()
+            tempo_pq::scheme::MlDsaKeys::default()
         };
 
         Ok(Self {

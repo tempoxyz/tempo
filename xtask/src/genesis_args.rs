@@ -184,7 +184,7 @@ impl ConsensusConfig {
             )
             .unwrap(),
             is_next_full_dkg: false,
-            pq_keys: tempo_pq::scheme::FalconKeys::try_from_iter(self.validators.iter().map(
+            pq_keys: tempo_pq::scheme::MlDsaKeys::try_from_iter(self.validators.iter().map(
                 |validator| {
                     (
                         validator.public_key(),
@@ -883,7 +883,7 @@ fn initialize_validator_config_v2(
                 )
                 .wrap_err("failed to add validator to V2")?;
 
-            // Register the Falcon-512 key with its proof of possession over
+            // Register the ML-DSA-65 key with its proof of possession over
             // keccak256(chainId || contract || publicKey).
             let pq_signing_key = validator.pq_signing_key.clone().into_inner();
             let mut hasher = alloy_primitives::Keccak256::new();
@@ -902,7 +902,7 @@ fn initialize_validator_config_v2(
                     signature: proof.encode().to_vec().into(),
                 },
             )
-            .wrap_err("failed to register the validator's falcon-512 key")?;
+            .wrap_err("failed to register the validator's ML-DSA-65 key")?;
 
             println!(
                 "added validator (v2)\

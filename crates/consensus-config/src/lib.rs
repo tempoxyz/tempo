@@ -300,28 +300,28 @@ enum SigningShareErrorKind {
     Write(#[source] std::io::Error),
 }
 
-/// A validator's Falcon-512 key: the post-quantum half of its votes.
+/// A validator's ML-DSA-65 key: the post-quantum half of its votes.
 ///
 /// Stored as the hex encoding of its 32-byte seed.
 #[derive(Clone, Debug)]
 pub struct PqSigningKey {
-    inner: tempo_pq::scheme::FalconPrivateKey,
+    inner: tempo_pq::scheme::MlDsaPrivateKey,
 }
 
 impl PqSigningKey {
-    pub fn into_inner(self) -> tempo_pq::scheme::FalconPrivateKey {
+    pub fn into_inner(self) -> tempo_pq::scheme::MlDsaPrivateKey {
         self.inner
     }
 
     /// Generates a fresh, cryptographically random key using `rng`.
     pub fn random<R: CryptoRng>(rng: R) -> Self {
         Self {
-            inner: tempo_pq::scheme::FalconPrivateKey::random(rng),
+            inner: tempo_pq::scheme::MlDsaPrivateKey::random(rng),
         }
     }
 
-    /// Returns the Falcon-512 public key.
-    pub fn public_key(&self) -> tempo_pq::scheme::FalconPublicKey {
+    /// Returns the ML-DSA-65 public key.
+    pub fn public_key(&self) -> tempo_pq::scheme::MlDsaPublicKey {
         self.inner.public_key()
     }
 
@@ -333,7 +333,7 @@ impl PqSigningKey {
     pub fn try_from_hex(hex: &str) -> Result<Self, PqSigningKeyError> {
         let bytes = const_hex::decode(hex).map_err(PqSigningKeyErrorKind::Hex)?;
         let inner =
-            tempo_pq::scheme::FalconPrivateKey::decode(commonware_codec::Copying(&bytes[..]))
+            tempo_pq::scheme::MlDsaPrivateKey::decode(commonware_codec::Copying(&bytes[..]))
                 .map_err(PqSigningKeyErrorKind::Parse)?;
         Ok(Self { inner })
     }
@@ -349,8 +349,8 @@ impl PqSigningKey {
     }
 }
 
-impl From<tempo_pq::scheme::FalconPrivateKey> for PqSigningKey {
-    fn from(inner: tempo_pq::scheme::FalconPrivateKey) -> Self {
+impl From<tempo_pq::scheme::MlDsaPrivateKey> for PqSigningKey {
+    fn from(inner: tempo_pq::scheme::MlDsaPrivateKey) -> Self {
         Self { inner }
     }
 }
@@ -366,7 +366,7 @@ pub struct PqSigningKeyError {
 enum PqSigningKeyErrorKind {
     #[error("failed decoding file contents as hex-encoded bytes")]
     Hex(#[source] const_hex::FromHexError),
-    #[error("failed parsing hex-decoded bytes as a falcon-512 private key seed")]
+    #[error("failed parsing hex-decoded bytes as an ML-DSA-65 private key seed")]
     Parse(#[source] commonware_codec::Error),
     #[error("failed reading file")]
     Read(#[source] std::io::Error),

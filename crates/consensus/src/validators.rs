@@ -115,14 +115,14 @@ pub(crate) fn read_active_peers(
     Ok(ordered::Map::try_from_iter(all).expect("hashmaps don't contain duplicates"))
 }
 
-/// Returns the Falcon-512 keys registered in the validator config v2 contract for `signers`.
+/// Returns the ML-DSA-65 keys registered in the validator config v2 contract for `signers`.
 ///
 /// Signers without a key, or whose key fails to decode, are left out, as the execution layer
 /// does when it checks the boundary outcome (`DkgCeremonyConfig::boundary_outcome`).
 pub(crate) fn read_pq_keys(
     config: &ValidatorConfigV2,
     signers: &ordered::Set<PublicKey>,
-) -> eyre::Result<tempo_pq::scheme::FalconKeys> {
+) -> eyre::Result<tempo_pq::scheme::MlDsaKeys> {
     let mut keys = Vec::new();
     for signer in signers {
         let raw = config
@@ -131,12 +131,12 @@ pub(crate) fn read_pq_keys(
         if raw.is_empty() {
             continue;
         }
-        match tempo_pq::scheme::FalconPublicKey::decode(commonware_codec::Copying(raw.as_ref())) {
+        match tempo_pq::scheme::MlDsaPublicKey::decode(commonware_codec::Copying(raw.as_ref())) {
             Ok(key) => keys.push((signer.clone(), key)),
             Err(error) => warn!(%signer, %error, "skipping post-quantum key that does not decode"),
         }
     }
-    Ok(tempo_pq::scheme::FalconKeys::try_from_iter(keys).expect("signers are distinct"))
+    Ok(tempo_pq::scheme::MlDsaKeys::try_from_iter(keys).expect("signers are distinct"))
 }
 
 /// Reads the validator state at the given block hash.

@@ -339,15 +339,15 @@ fn start_with(context: &mut deterministic::Context, verify_rate: NonZeroU32) -> 
 /// The frame is the message ID, the proposal and the BLS threshold certificate,
 /// followed by the post-quantum half of the hybrid certificate: the signer
 /// bitmap (a 4-validator committee as a big-endian `u64`, then the bitmap
-/// `0b0111` for signers 0, 1 and 2), the number of Falcon-512 signatures as a
+/// `0b0111` for signers 0, 1 and 2), the number of ML-DSA-65 signatures as a
 /// varint, and the signatures. The signatures are a fixed filler, because this
 /// test pins the layout, not their validity.
 #[test]
 fn full_frame_layout_is_frozen() {
-    const FALCON_SIGNATURE_SIZE: usize = 666;
+    const MLDSA_SIGNATURE_SIZE: usize = 3309;
     assert_eq!(
-        <tempo_pq::scheme::FalconSignature as commonware_codec::FixedSize>::SIZE,
-        FALCON_SIGNATURE_SIZE,
+        <tempo_pq::scheme::MlDsaSignature as commonware_codec::FixedSize>::SIZE,
+        MLDSA_SIGNATURE_SIZE,
     );
 
     let mut frame = alloy_primitives::hex::decode(concat!(
@@ -357,7 +357,7 @@ fn full_frame_layout_is_frozen() {
         "03",
     ))
     .expect("golden frame is valid hex");
-    frame.extend(std::iter::repeat_n(0xab, 3 * FALCON_SIGNATURE_SIZE));
+    frame.extend(std::iter::repeat_n(0xab, 3 * MLDSA_SIGNATURE_SIZE));
 
     let certificate: Certificate =
         gossip::wire::decode(&frame, &certificate_codec_config_unbounded())
@@ -368,7 +368,7 @@ fn full_frame_layout_is_frozen() {
         certificate.certificate.signers.iter().collect::<Vec<_>>(),
         [0, 1, 2].map(commonware_utils::Participant::new),
     );
-    assert_eq!(certificate.certificate.falcon.len(), 3);
+    assert_eq!(certificate.certificate.ml_dsa.len(), 3);
     assert_eq!(
         gossip::wire::encode(&certificate).as_ref(),
         frame.as_slice(),
