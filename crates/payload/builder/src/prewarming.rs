@@ -214,15 +214,19 @@ impl BestTransactionsPrewarming {
                 }
 
                 let actions = evm.ext().actions.take_replay()?;
+                let spec = evm.config_spec_id();
                 let expiring_nonce = tx
                     .transaction
                     .is_expiring_nonce()
                     .then(|| {
                         let valid_before = tx.transaction.inner().as_aa()?.tx().valid_before?.get();
-                        Some(ExpiringNonceReplay {
-                            hash: tx.transaction.expiring_nonce_hash()?,
+                        Some(ExpiringNonceReplay::from_pending_state(
+                            tx.transaction.expiring_nonce_hash()?,
                             valid_before,
-                        })
+                            &result.pending_state,
+                            expiring_nonce_offset,
+                            spec,
+                        ))
                     })
                     .flatten();
 
@@ -232,8 +236,6 @@ impl BestTransactionsPrewarming {
                     expiring_nonce = expiring_nonce.is_some(),
                     "Generated replay for transaction"
                 );
-
-                let spec = evm.config_spec_id();
                 match StorageActionReplay::new(result, actions, expiring_nonce, spec) {
                     Ok(replay) => Some(Box::new(replay)),
                     Err(err) => {

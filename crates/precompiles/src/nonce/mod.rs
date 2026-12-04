@@ -144,7 +144,9 @@ impl NonceManager {
         // 3. Get current pointer (bounded in [0, CAPACITY)) and use directly as index
         let ptr = self.expiring_nonce_ring_ptr.read()?;
         let idx = ptr;
-        let old_hash = self.expiring_nonce_ring[idx].read()?;
+        let mut ring_entry =
+            crate::storage::Slot::<B256>::new(expiring_nonce_ring_slot(idx), self.address);
+        let old_hash = ring_entry.read()?;
 
         // 4. If there's an existing entry, check if it's expired (can be evicted)
         // Safety check: buffer is sized so entries should always be expired, but verify
@@ -160,7 +162,7 @@ impl NonceManager {
         }
 
         // 5. Insert new entry
-        self.expiring_nonce_ring[idx].write(expiring_nonce_hash)?;
+        ring_entry.write(expiring_nonce_hash)?;
         self.expiring_nonce_seen[expiring_nonce_hash].write(valid_before)?;
 
         // 6. Advance pointer (wraps at CAPACITY, not u32::MAX)
@@ -169,6 +171,30 @@ impl NonceManager {
 
         Ok(())
     }
+}
+
+const RING_SLOT_CHUNK_SIZE: usize = 1024;
+const RING_SLOT_CHUNKS: usize = 3072;
+
+static EXPIRING_NONCE_RING_SLOTS: [std::sync::OnceLock<Box<[U256; RING_SLOT_CHUNK_SIZE]>>;
+    RING_SLOT_CHUNKS] = [const { std::sync::OnceLock::new() }; RING_SLOT_CHUNKS];
+
+/// Returns the cached storage slot for `NonceManager::expiring_nonce_ring[ptr]`.
+#[inline]
+pub fn expiring_nonce_ring_slot(ptr: u32) -> U256 {
+    let idx = ptr as usize;
+    let chunk_idx = idx / RING_SLOT_CHUNK_SIZE;
+    if chunk_idx < RING_SLOT_CHUNKS {
+        let chunk = EXPIRING_NONCE_RING_SLOTS[chunk_idx].get_or_init(|| {
+            let nonce_manager = NonceManager::new();
+            let base = (chunk_idx * RING_SLOT_CHUNK_SIZE) as u32;
+            Box::new(core::array::from_fn(|offset| {
+                nonce_manager.expiring_nonce_ring[base + offset as u32].slot()
+            }))
+        });
+        return chunk[idx % RING_SLOT_CHUNK_SIZE];
+    }
+    NonceManager::new().expiring_nonce_ring[ptr].slot()
 }
 
 #[cfg(test)]
