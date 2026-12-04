@@ -10,7 +10,7 @@ use tempo_contracts::precompiles::{ISignatureVerifier, SIGNATURE_VERIFIER_ADDRES
 use tempo_evm::transaction_error::ConfigurableAccountError;
 use tempo_primitives::{
     crypto::{SlhDsaPayload, ml_dsa_test_utils},
-    gas::SECP256K1_VERIFY_GAS,
+    gas::{ML_DSA_87_VERIFY_GAS, SECP256K1_VERIFY_GAS},
     transaction::{MlDsa87Signature, derive_ml_dsa_87_address},
 };
 
@@ -49,6 +49,14 @@ type Approve<'a> = &'a dyn Fn(&Target) -> PrimitiveSignature;
 fn ascending<'a>(mut approvals: Vec<(Address, Approve<'a>)>) -> Vec<Approve<'a>> {
     approvals.sort_by_key(|(owner, _)| *owner);
     approvals.into_iter().map(|(_, approve)| approve).collect()
+}
+
+/// The verification gas of a configurable account `signature`.
+fn verification_gas(signature: &TempoSignature) -> u64 {
+    signature
+        .as_configurable_account()
+        .and_then(ConfigurableAccountSignature::verification_gas)
+        .expect("a bounded configurable account signature")
 }
 
 /// A standalone ML-DSA-87 sender signs over TIP-1190 `tx`.
@@ -118,12 +126,7 @@ async fn ecdsa_slh_dsa_and_ml_dsa_sign_three_of_three() -> eyre::Result<()> {
         assert_rpc_error(&error, INVALID_PARAMS_CODE, "invalid transaction signature")?;
     }
     let signature = signed_by_all(account, mixed.clone(), &tx, &all);
-    let ml_gas = signature
-        .primitive_signatures()
-        .iter()
-        .find(|approval| approval.is_ml_dsa())
-        .map(PrimitiveSignature::verification_gas)
-        .unwrap();
+    let mixed_gas = verification_gas(&signature);
     let mixed_send = submit(&mut env, tx, signature, true).await?;
 
     // The same registered send with the ML-DSA owner swapped for a second ECDSA key.
@@ -149,12 +152,17 @@ async fn ecdsa_slh_dsa_and_ml_dsa_sign_three_of_three() -> eyre::Result<()> {
     for nonce in 0..2 {
         let tx = create_basic_aa_tx(chain_id, nonce, vec![noop()], GAS_LIMIT);
         let signature = signed_by_all(other_account, other_config.clone(), &tx, &approvals);
+        let ecdsa_gas = verification_gas(&signature);
         let ecdsa_send = submit(&mut env, tx, signature, true).await?;
+        // Registered sends of the same shape differ only by their quorums' verification gas: the
+        // ML-DSA approval's 150,000 plus its encoding against a secp256k1 recovery, and the
+        // calldata of the other approvals.
         if nonce == 1 {
             assert_eq!(
                 mixed_send.gas_used() - ecdsa_send.gas_used(),
-                ml_gas - SECP256K1_VERIFY_GAS
+                mixed_gas - ecdsa_gas
             );
+            assert!(mixed_gas - ecdsa_gas > ML_DSA_87_VERIFY_GAS - SECP256K1_VERIFY_GAS);
         }
     }
 

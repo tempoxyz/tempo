@@ -214,7 +214,10 @@ mod tests {
     /// Hedged `ML-DSA.Sign` framing as Tempo signers use it: `M' = 0x00 || len(ctx) || ctx || M`
     /// with fresh `rnd`.
     #[test]
-    #[expect(deprecated, reason = "ACVP sigGen vectors carry the expanded key, not its seed")]
+    #[expect(
+        deprecated,
+        reason = "ACVP sigGen vectors carry the expanded key, not its seed"
+    )]
     fn acvp_hedged_sig_gen() {
         for case in acvp("sigGenHedged") {
             let key = ExpandedSigningKey::<MlDsa87>::from_expanded(
