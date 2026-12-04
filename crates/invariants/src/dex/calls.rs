@@ -34,7 +34,7 @@ pub struct DexCall {
     pub alone: bool,
 }
 
-/// A call that places, cancels, swaps or withdraws, with what it returned, `None` when that does not decode.
+/// A call that places, cancels, swaps or withdraws, with what it returned when that decodes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Called {
     /// A `place`, or a `placeFlip` with its flip tick, with the order ID it returned.
@@ -73,8 +73,7 @@ impl fmt::Display for DexCall {
     }
 }
 
-/// The committed calls into the DEX in `diff` that place, cancel, swap or withdraw, in order, `None` when
-/// calls were not traced.
+/// The DEX calls in `diff` that place, cancel, swap or withdraw, `None` when calls were not traced.
 pub(super) fn read(diff: &Diff) -> Option<Vec<DexCall>> {
     diff.calls.as_ref()?;
     let committed: Vec<&Frame> = diff
