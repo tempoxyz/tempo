@@ -26,8 +26,8 @@ use std::{path::PathBuf, time::Duration};
 use tempo_contracts::{
     precompiles::{ITIP20, PATH_USD_ADDRESS},
     zones::{
-        DepositPayload, IZoneInbox, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState,
-        ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, ZonePortal,
+        DepositPayload, IZoneIdentity, IZoneInbox, IZoneOutbox, TEMPO_STATE_ADDRESS, TempoState,
+        ZONE_IDENTITY_ADDRESS, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, ZonePortal,
     },
 };
 use tempo_primitives::transaction::calc_gas_balance_spending;
@@ -62,6 +62,8 @@ const USD: u128 = 1_000_000;
 /// Zone accounts `first-seed` funds so transfers and withdrawals can start right away.
 const SEED_ACCOUNTS: usize = 8;
 const SEED_AMOUNT: u128 = 1_000 * USD;
+/// Workload accounts one `addMembers` call adds.
+const ADD_MEMBERS_BATCH: usize = 100;
 /// What a new L1 depositor receives on top of its deposit, for L1 fees.
 const NEW_DEPOSITOR_FEE_BUDGET: u128 = 10 * USD;
 /// Below this zone balance an account is not picked as a sender, so fees always fit.
@@ -114,7 +116,8 @@ struct Antithesis {
 
 #[derive(Debug, clap::Subcommand)]
 enum Command {
-    /// Approves the portal for every funder and funds the first zone accounts.
+    /// Approves the portal for every funder, puts every workload account in one org and turns on
+    /// ZoneIdentity enforcement, then funds the first zone accounts.
     Seed,
     /// Deposits from a funder or a new L1 account to a new or existing zone account.
     Deposit,
@@ -210,10 +213,14 @@ impl Context {
         )
         .await?;
         let funder = Account::at(*FUNDER_INDICES.start())?;
+        self.seed_identity(&funder).await?;
         let zone = self.random_zone();
         let mut pending = Vec::with_capacity(SEED_ACCOUNTS);
         for _ in 0..SEED_ACCOUNTS {
-            let account = self.ledger.new_account()?;
+            let account = self
+                .ledger
+                .new_account()?
+                .ok_or_eyre("workload accounts exhausted while seeding")?;
             let from_block = zone.get_block_number().await?;
             let deposit = self
                 .send_deposit(&funder, account.address(), SEED_AMOUNT)
@@ -234,6 +241,78 @@ impl Context {
         Ok(())
     }
 
+    /// Zone transfers need ZoneIdentity enforcement and an org edge that allows them, and while
+    /// enforced the zone credits deposits only to org members. Provisioning made the portal admin
+    /// the registrar without enforcing. Funds the admin on the zone, has it put every workload
+    /// account in one org whose edge to itself is open for pathUSD and which accepts deposits from
+    /// and withdrawals to any Tempo address, then turns on enforcement. Seed deposits sent after
+    /// it anchor past enforcement, so once they are credited every zone transfer follows the org.
+    async fn seed_identity(&self, funder: &Account) -> eyre::Result<()> {
+        let admin = Account::at(ADMIN_INDEX)?;
+        let node = random_index(self.zones.len());
+        let from_block = self.zones[node].get_block_number().await?;
+        let deposit = self
+            .send_deposit(funder, admin.address(), SEED_AMOUNT)
+            .await?
+            .ok_or_else(|| eyre!("admin seed deposit reverted"))?;
+        let outcome = self
+            .wait_deposit_outcome(&self.zones[node], &deposit, from_block)
+            .await?;
+        eyre::ensure!(
+            outcome == Some(DepositOutcome::Credited),
+            "admin seed deposit {deposit:?} was not credited within {BRIDGE_WAIT:?}: {outcome:?}"
+        );
+
+        let zone = self.wallet(&admin, &self.zone_urls[node]);
+        let identity = IZoneIdentity::new(ZONE_IDENTITY_ADDRESS, &zone);
+        let gas_price = zone.get_gas_price().await?;
+        macro_rules! confirm {
+            ($call:expr, $what:expr) => {{
+                let receipt = $call
+                    .gas_price(gas_price)
+                    .send()
+                    .await?
+                    .with_timeout(Some(RECEIPT_TIMEOUT))
+                    .get_receipt()
+                    .await?;
+                eyre::ensure!(receipt.status(), "{} reverted", $what);
+            }};
+        }
+        let org = identity.createOrg(admin.address()).call().await?;
+        confirm!(identity.createOrg(admin.address()), "createOrg");
+        let members = ledger::workload_addresses()?;
+        for batch in members.chunks(ADD_MEMBERS_BATCH) {
+            confirm!(identity.addMembers(org, batch.to_vec()), "addMembers");
+        }
+        let tokens = vec![PATH_USD_ADDRESS];
+        confirm!(identity.setEdge(org, org, tokens.clone(), true), "setEdge");
+        confirm!(
+            identity.setL1Policy(
+                org,
+                tokens,
+                IZoneIdentity::L1Policy {
+                    openDeposit: true,
+                    openWithdrawal: true,
+                },
+            ),
+            "setL1Policy"
+        );
+
+        let receipt = ZonePortal::new(self.portal, self.wallet(&admin, &self.l1_url))
+            .setIdentityConfig(admin.address(), true)
+            .send()
+            .await?
+            .with_timeout(Some(RECEIPT_TIMEOUT))
+            .get_receipt()
+            .await?;
+        eyre::ensure!(receipt.status(), "setIdentityConfig reverted");
+        println!(
+            "seed: org {org} holds {} workload accounts; ZoneIdentity enforced",
+            members.len()
+        );
+        Ok(())
+    }
+
     async fn deposit(&self) -> eyre::Result<()> {
         let amount = random_between(USD, 50 * USD);
         // A quarter of deposits come from a new L1 account, growing the L1 trie as well.
@@ -242,7 +321,9 @@ impl Context {
             let Some((funder, _funder_lease)) = self.lease_funder()? else {
                 return Ok(());
             };
-            let depositor = self.ledger.new_account()?;
+            let Some(depositor) = self.ledger.new_account()? else {
+                return Ok(());
+            };
             let lease = self
                 .ledger
                 .try_lease(&depositor)?
@@ -375,12 +456,17 @@ impl Context {
             return Ok(());
         };
         // Half of withdrawals pay a new L1 address, growing the L1 trie.
-        let new_recipient = random_below(2) == 0;
-        let to = if new_recipient {
-            self.ledger.new_account()?.address()
+        let new_account = if random_below(2) == 0 {
+            self.ledger.new_account()?
         } else {
-            self.random_existing_account(None)?
-                .map_or(sender.address(), |account| account.address())
+            None
+        };
+        let new_recipient = new_account.is_some();
+        let to = match new_account {
+            Some(account) => account.address(),
+            None => self
+                .random_existing_account(None)?
+                .map_or(sender.address(), |account| account.address()),
         };
         let url = &self.zone_urls[node];
         let zone = self.wallet(&sender, url);
@@ -418,7 +504,7 @@ impl Context {
         }
         let l1_from_block = self.l1.get_block_number().await?;
         let receipt = outbox
-            .requestWithdrawal(
+            .requestWithdrawal_0(
                 PATH_USD_ADDRESS,
                 to,
                 amount,
@@ -484,7 +570,10 @@ impl Context {
         let token = ITIP20::new(PATH_USD_ADDRESS, &zone);
         let mut pending: Vec<(Address, PendingTransactionBuilder<_>)> = Vec::new();
         for _ in 0..count {
-            let to = self.ledger.new_account()?.address();
+            let Some(to) = self.ledger.new_account()? else {
+                break;
+            };
+            let to = to.address();
             let tx = token
                 .transfer(to, U256::from(amount))
                 .gas(TIP20_TX_GAS)
@@ -690,7 +779,7 @@ impl Context {
             tag: encrypted.tag.into(),
         };
         let receipt = portal
-            .deposit(
+            .deposit_0(
                 PATH_USD_ADDRESS,
                 amount,
                 key_index,
@@ -910,12 +999,20 @@ impl Context {
     /// Picks a recipient other than `sender`: a new account half of the time, otherwise an
     /// existing one. Returns the address and whether it is new.
     fn pick_recipient(&self, sender: Address) -> eyre::Result<(Address, bool)> {
-        if random_below(2) == 0 {
-            return Ok((self.ledger.new_account()?.address(), true));
+        if random_below(2) == 0
+            && let Some(account) = self.ledger.new_account()?
+        {
+            return Ok((account.address(), true));
         }
         match self.random_existing_account(Some(sender))? {
             Some(account) => Ok((account.address(), false)),
-            None => Ok((self.ledger.new_account()?.address(), true)),
+            None => Ok((
+                self.ledger
+                    .new_account()?
+                    .ok_or_eyre("no recipient account")?
+                    .address(),
+                true,
+            )),
         }
     }
 

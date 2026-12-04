@@ -5,13 +5,42 @@
 use crate::store::WINCODE;
 use alloy_primitives::{B256, U256};
 use reth_primitives_traits::Account;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::{Deref, DerefMut},
+};
 use wincode::{SchemaRead, SchemaWrite};
 
-/// One block's input: its canonical block, the pre-state it reads and the historical
-/// changesets used to check its state changes. All values originate in the archive DB.
-#[derive(Debug, SchemaRead, SchemaWrite)]
+/// One block's input: what [`StoredInput`] holds, and the Tempo L1 state a zone block reads.
+///
+/// It is stored as two wincode values, the [`StoredInput`] then the [`L1Reads`] when there are
+/// any, so Tempo L1 payloads keep their encoding. Only [`crate::store::encode`] writes it, and
+/// it has no wincode encoding of its own, so no encoding can leave out its L1 reads.
+#[derive(Debug)]
 pub struct Input {
+    pub stored: StoredInput,
+    /// Tempo L1 state a zone block reads; empty for a Tempo L1 block.
+    pub l1: L1Reads,
+}
+
+impl Deref for Input {
+    type Target = StoredInput;
+
+    fn deref(&self) -> &StoredInput {
+        &self.stored
+    }
+}
+
+impl DerefMut for Input {
+    fn deref_mut(&mut self) -> &mut StoredInput {
+        &mut self.stored
+    }
+}
+
+/// The stored part of a block's input: its canonical block, the pre-state it reads and the
+/// historical changesets used to check its state changes. All values originate in the archive DB.
+#[derive(Debug, SchemaRead, SchemaWrite)]
+pub struct StoredInput {
     pub number: u64,
     pub parent: [u8; 32],
     pub block: Block,
@@ -24,6 +53,21 @@ pub struct Input {
     pub code: BTreeSet<[u8; 32]>,
     pub hashes: BTreeMap<u64, [u8; 32]>,
     pub phases: Option<Phases>,
+}
+
+/// The Tempo L1 storage a zone block reads, with the value each read returned. Replay serves L1
+/// reads only from here, so a read the block did not record fails it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SchemaRead, SchemaWrite)]
+pub struct L1Reads(pub BTreeMap<L1Read, [u8; 32]>);
+
+/// One read of Tempo L1 state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, SchemaRead, SchemaWrite)]
+pub struct L1Read {
+    /// The L1 block the read is anchored at.
+    pub block: u64,
+    pub account: [u8; 20],
+    /// The storage slot read, or `None` for the account's TIP-1108 configuration commitment.
+    pub slot: Option<[u8; 32]>,
 }
 
 /// Canonical block and historical pre-change expectations, not replay-derived outputs.
@@ -52,31 +96,63 @@ pub struct ChangeSet {
 pub struct Info {
     nonce: u64,
     balance: [u8; 32],
-    code_hash: Option<[u8; 32]>,
+    code: Code,
+}
+
+/// An account's code hash and chain-specific extension. Tags 0 and 1 encode like the
+/// `Option<[u8; 32]>` code hash corpora stored before extensions, so those still decode.
+#[derive(Clone, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
+#[wincode(tag_encoding = "u8")]
+enum Code {
+    #[wincode(tag = 0)]
+    Empty,
+    #[wincode(tag = 1)]
+    Hash([u8; 32]),
+    #[wincode(tag = 2)]
+    Extended {
+        code_hash: Option<[u8; 32]>,
+        extension: Vec<u8>,
+    },
 }
 
 impl Info {
-    pub fn capture(account: &Account) -> eyre::Result<Self> {
-        let info = Self {
+    pub fn capture(account: &Account) -> Self {
+        let code_hash = account.bytecode_hash.map(|h| h.0);
+        let code = if account.extension.is_empty() {
+            code_hash.map_or(Code::Empty, Code::Hash)
+        } else {
+            Code::Extended {
+                code_hash,
+                extension: account.extension.to_vec(),
+            }
+        };
+        Self {
             nonce: account.nonce,
             balance: account.balance.to_be_bytes(),
-            code_hash: account.bytecode_hash.map(|h| h.0),
-        };
-        eyre::ensure!(info.account() == *account, "unsupported account extension");
-        Ok(info)
+            code,
+        }
     }
 
     pub fn account(&self) -> Account {
+        let (code_hash, extension) = match &self.code {
+            Code::Empty => (None, Vec::new()),
+            Code::Hash(hash) => (Some(*hash), Vec::new()),
+            Code::Extended {
+                code_hash,
+                extension,
+            } => (*code_hash, extension.clone()),
+        };
         Account {
             nonce: self.nonce,
             balance: U256::from_be_bytes(self.balance),
-            bytecode_hash: self.code_hash.map(B256::from),
+            bytecode_hash: code_hash.map(B256::from),
             ..Default::default()
         }
+        .with_extension(extension)
     }
 }
 
-impl Input {
+impl StoredInput {
     /// Bitmaps marking `changeset` within this input's witness. Every changed key must be in
     /// the witness with the same pre-value.
     pub fn mark(&self, changeset: &ChangeSet) -> eyre::Result<(Vec<u8>, Vec<u8>)> {
@@ -222,7 +298,28 @@ pub struct Change {
 pub struct InfoChange {
     pub nonce: Option<u64>,
     pub balance: Option<[u8; 32]>,
-    pub code_hash: Option<Option<[u8; 32]>>,
+    pub code: CodeChange,
+}
+
+/// Change to an account's code hash and extension. Tags 0 and 1 encode like the
+/// `Option<Option<[u8; 32]>>` code hash change corpora stored before extensions, so those still
+/// decode.
+#[derive(Clone, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
+#[wincode(tag_encoding = "u8")]
+pub enum CodeChange {
+    /// Code hash and extension unchanged.
+    #[wincode(tag = 0)]
+    Keep,
+    /// Sets the code hash (None: no code); the extension is unchanged.
+    #[wincode(tag = 1)]
+    Hash(Option<[u8; 32]>),
+    /// Sets the extension (empty: none), and the code hash as [`Self::Hash`] does when
+    /// `code_hash` is Some.
+    #[wincode(tag = 2)]
+    Extended {
+        code_hash: Option<Option<[u8; 32]>>,
+        extension: Vec<u8>,
+    },
 }
 
 /// Pre- and post-execution system changes of a block.
@@ -277,4 +374,87 @@ fn marked<K: Ord + Copy, V: Clone>(witness: &BTreeMap<K, V>, bits: &[u8]) -> BTr
         .filter(|(i, _)| bits[i / 8] & (1 << (i % 8)) != 0)
         .map(|(_, (key, value))| (*key, value.clone()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wincode::config::{deserialize_exact, serialize};
+
+    /// `Info` as corpora stored it before account extensions.
+    #[derive(SchemaWrite)]
+    struct LegacyInfo {
+        nonce: u64,
+        balance: [u8; 32],
+        code_hash: Option<[u8; 32]>,
+    }
+
+    /// `InfoChange` as corpora stored it before account extensions.
+    #[derive(SchemaWrite)]
+    struct LegacyInfoChange {
+        nonce: Option<u64>,
+        balance: Option<[u8; 32]>,
+        code_hash: Option<Option<[u8; 32]>>,
+    }
+
+    fn account(code_hash: Option<B256>, extension: &[u8]) -> Account {
+        Account {
+            nonce: 7,
+            balance: U256::from(42),
+            bytecode_hash: code_hash,
+            ..Default::default()
+        }
+        .with_extension(extension.to_vec())
+    }
+
+    #[test]
+    fn legacy_info_decodes() {
+        for code_hash in [None, Some([0xab; 32])] {
+            let legacy = LegacyInfo {
+                nonce: 7,
+                balance: U256::from(42).to_be_bytes(),
+                code_hash,
+            };
+            let bytes = serialize(&legacy, WINCODE).unwrap();
+            let info: Info = deserialize_exact(&bytes, WINCODE).unwrap();
+            let account = account(code_hash.map(B256::from), &[]);
+            assert_eq!(info.account(), account);
+            assert_eq!(serialize(&Info::capture(&account), WINCODE).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn legacy_info_change_decodes() {
+        for (legacy, expected) in [
+            (None, CodeChange::Keep),
+            (Some(None), CodeChange::Hash(None)),
+            (Some(Some([0xab; 32])), CodeChange::Hash(Some([0xab; 32]))),
+        ] {
+            let legacy = LegacyInfoChange {
+                nonce: Some(1),
+                balance: None,
+                code_hash: legacy,
+            };
+            let bytes = serialize(&legacy, WINCODE).unwrap();
+            let change: InfoChange = deserialize_exact(&bytes, WINCODE).unwrap();
+            assert_eq!(
+                change,
+                InfoChange {
+                    nonce: Some(1),
+                    balance: None,
+                    code: expected,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn extension_round_trips() {
+        for code_hash in [None, Some(B256::repeat_byte(0xab))] {
+            let account = account(code_hash, &[0x82, 0xaa]);
+            let bytes = serialize(&Info::capture(&account), WINCODE).unwrap();
+            let info: Info = deserialize_exact(&bytes, WINCODE).unwrap();
+            assert_eq!(info.account(), account);
+        }
+    }
 }

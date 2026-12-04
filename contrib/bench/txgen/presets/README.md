@@ -20,10 +20,10 @@ The generator accepts `--nonce-ring-hardfork` (default: latest); comparisons use
 the higher hardfork for their shared dump. Cached bloat and snapshots must match
 the current bloat version and selected ring hardfork to be reused.
 
-All txgen bench presets and scenarios interpret mix weights as target gas shares
-by default (`public-mix`: transfer 80%, mint 5%, MPP 15%), in both local and
-e2e runners. The harness confirms setup, reuses the setup bindings,
-and invokes txgen with `--gas-weighted-mix`. Txgen simulates one workload item
+All txgen bench presets and scenarios except `public-mix` interpret mix weights as
+target gas shares, in both local and e2e runners: the harness confirms setup, reuses the
+setup bindings, and invokes txgen with `--gas-weighted-mix`. `public-mix` weights are
+transaction shares, run without that flag here as in the multi-region runner. Txgen simulates one workload item
 per kind at startup and every 10 seconds; a sampling failure aborts the run.
 Actual included shares are recorded in the report's `block_composition` and
 copied to `summary.json` under `per_run[].block_composition` (the report's
@@ -38,6 +38,11 @@ also keeps the transfer-only series under its existing state key.
 Reports resolve aliases to the concrete scenario and record the selected preset.
 The original alias is retained separately as `requested_preset`; workload category
 metadata describes the mix without changing historical transfer-only labels.
+
+`public-mix` weights come from mainnet's transaction mix blended with a projection of
+mid-2027 traffic as transaction shares; `public-mix-gas` carries the same blend as gas
+shares, so zone settlement and Earn take the block share they take on mainnet. Each file's
+header has the table.
 
 `zone-portal-throughput` and `vault-throughput` isolate one public-mix workload for
 L1 saturation runs: they include `public-mix.yml`, run its full fixture setup, and

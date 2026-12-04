@@ -386,7 +386,7 @@ jobs:
       BENCH_TRACY_OFFSET: ${{ inputs.tracy-offset }}
       BENCH_OTLP: ${{ inputs.otlp != false && inputs.otlp != 'false' }}
       BENCH_VALSCOPE: ${{ inputs.valscope == true || inputs.valscope == 'true' }}
-      BENCH_FEATURES: ${{ (inputs.otlp != false && inputs.otlp != 'false') && 'jemalloc,asm-keccak,keccak-cache-global,otlp' || 'jemalloc,asm-keccak,keccak-cache-global' }}
+      BENCH_FEATURES: ${{ (inputs.otlp != false && inputs.otlp != 'false') && 'jemalloc,asm-keccak,keccak-cache-global,otlp,min-debug-logs' || 'jemalloc,asm-keccak,keccak-cache-global,min-debug-logs' }}
       BENCH_BASELINE_FEATURES: ${{ inputs.baseline-features }}
       BENCH_FEATURE_FEATURES: ${{ inputs.feature-features }}
       BENCH_BASELINE_ARGS: ${{ inputs.baseline-args }}
@@ -421,7 +421,7 @@ jobs:
       SLACK_BENCH_CHANNEL: ${{ secrets.SLACK_BENCH_CHANNEL }}
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Reset workspace directory
         run: |
@@ -468,14 +468,14 @@ jobs:
 
       - name: Fetch GitHub token via STS
         id: github-sts
-        uses: tempoxyz/gh-actions/actions/github-sts@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/github-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           policy: bench-e2e
 
       - name: Fetch ValScope token via STS
         id: valscope-sts
         if: env.BENCH_VALSCOPE == 'true'
-        uses: tempoxyz/gh-actions/actions/github-sts@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/github-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           scope: tempoxyz/valscope
           policy: tempo-bench-e2e
@@ -621,10 +621,10 @@ jobs:
               body: buildBody('Resolving refs...'),
             });
 
-      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
-          toolchain: 1.98.1
-      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+          toolchain: 1.100.0
+      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         continue-on-error: true
 
       # `--jit` needs a binary built with the `jit` feature; build both sides with it so that
@@ -1077,6 +1077,7 @@ jobs:
           fi
 
       - name: Upload results
+        id: upload-results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -1089,7 +1090,7 @@ jobs:
         id: github-sts-reporting
         if: always() && steps.github-sts.outcome == 'success'
         timeout-minutes: 2
-        uses: tempoxyz/gh-actions/actions/github-sts@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/github-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           policy: bench-e2e
 
@@ -1098,6 +1099,7 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           BENCH_RESULTS_DIR: ${{ steps.results-dir.outputs.path }}
+          BENCH_RESULTS_ARTIFACT_URL: ${{ steps.upload-results.outputs.artifact-url }}
           BENCH_VALSCOPE_PUBLISHED_URL: ${{ steps.publish-valscope-static.outputs.url }}
         with:
           github-token: ${{ steps.github-sts-reporting.outputs.token }}
@@ -1218,26 +1220,18 @@ jobs:
               }
             }
 
-            // Tracy profile links (URLs produced by tempo.nu upload-tracy-profile).
+            // Tracy profiles ship in the results artifact; open them with the Tracy profiler.
             // Local e2e enables Tracy only on validator a to keep one node per capture.
             let tracySection = '';
             if (process.env.BENCH_TRACY && process.env.BENCH_TRACY !== 'off') {
-              const links = [];
-              for (const run of runs) {
-                try {
-                  const viewerUrl = fs.readFileSync(`${resultsDir}/tracy-${run}-url.txt`, 'utf8').trim();
-                  let profileUrl = '';
-                  try {
-                    profileUrl = fs.readFileSync(`${resultsDir}/tracy-${run}-profile-url.txt`, 'utf8').trim();
-                  } catch (e) {}
-                  if (viewerUrl) {
-                    const profileLink = profileUrl ? ` | [Tracy Profile](${profileUrl})` : '';
-                    links.push(`- **${run} / validator a**: [Tracy Viewer](${viewerUrl})${profileLink}`);
-                  }
-                } catch (e) {}
-              }
-              if (links.length > 0) {
-                tracySection = `\n\n### Tracy Profiles\n\n${links.join('\n')}\n`;
+              const profiles = runs
+                .map(run => `tracy-profile-${run}.tracy`)
+                .filter(name => fs.existsSync(`${resultsDir}/${name}`));
+              if (profiles.length > 0) {
+                const artifactUrl = process.env.BENCH_RESULTS_ARTIFACT_URL || '';
+                const artifact = artifactUrl ? `[\`tempo-bench-results\`](${artifactUrl})` : '`tempo-bench-results`';
+                const files = profiles.map(name => `\`${name}\``).join(', ');
+                tracySection = `\n\n### Tracy Profiles\n\nValidator a's profiles are in the ${artifact} artifact: ${files}. Open them with the [Tracy profiler](https://github.com/wolfpld/tracy).\n`;
               }
             }
 

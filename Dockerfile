@@ -9,6 +9,9 @@ ARG VERGEN_GIT_SHA
 ARG VERGEN_GIT_SHA_SHORT
 ARG EXTRA_RUSTFLAGS=""
 
+# .cargo/config.toml makes smolgen idempotent by default; images keep the real build timestamp.
+ENV VERGEN_IDEMPOTENT=0
+
 COPY . .
 
 # Build ALL binaries in one pass - they share compiled artifacts
@@ -28,7 +31,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked,id=cargo-
     --mount=type=cache,target=$SCCACHE_DIR,sharing=locked,id=sccache-${TARGETARCH} \
     RUSTFLAGS="-C link-arg=-fuse-ld=mold ${EXTRA_RUSTFLAGS}" \
     cargo build --profile ${RUST_PROFILE} \
-        --bin tempo --features "${RUST_FEATURES},localnet,custom-pcrs"
+        --bin tempo --features "${RUST_FEATURES},localnet"
 
 FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8 AS base
 
