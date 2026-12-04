@@ -96,16 +96,13 @@ pub(super) fn read(diff: &Diff) -> Option<Vec<DexCall>> {
 /// it, `None` when calls were not traced.
 pub(super) fn moved_outside(diff: &Diff) -> Option<bool> {
     diff.calls.as_ref()?;
-    let inside: Vec<_> = diff
-        .calls_to(STABLECOIN_DEX_ADDRESS)
-        .filter(|frame| frame.committed)
-        .map(|frame| frame.logs.clone())
-        .collect();
     Some(diff.logs.iter().enumerate().any(|(i, log)| {
         is_tip20_prefix(log.address)
-            && !inside.iter().any(|logs| logs.contains(&i))
             && tip20::transfer(&log.data)
                 .is_some_and(|t| t.from == STABLECOIN_DEX_ADDRESS || t.to == STABLECOIN_DEX_ADDRESS)
+            && !diff
+                .calls_to(STABLECOIN_DEX_ADDRESS)
+                .any(|frame| frame.committed && frame.logs.contains(&i))
     }))
 }
 

@@ -481,14 +481,15 @@ pub struct Planned {
 
 impl Planned {
     /// What the fee manager read before `diff`'s transaction to plan the route of its fee in
-    /// `token` to `validator_token`, two hops running through `hop`. `None` when the step
-    /// changed the beneficiary's validator token or the state lacks a reserve.
+    /// `token` to `validator_token` that took `route`'s pools. `None` when the step changed the
+    /// beneficiary's validator token or the state lacks a reserve.
     fn read<R: Reader>(
         reader: &R,
         diff: &Diff,
         beneficiary: Address,
-        (token, validator_token): (Address, Address),
-        hop: Option<Address>,
+        token: Address,
+        validator_token: Address,
+        route: &[(Address, Address)],
     ) -> Option<Self> {
         let manager = TipFeeManager::new();
         if manager.validator_tokens[beneficiary]
@@ -497,16 +498,17 @@ impl Planned {
         {
             return None;
         }
-        let reserve = |user: Address, validator: Address| {
+        let reserve = |(user, validator): (Address, Address)| {
             let pool = &manager.pools[manager.pool_id(user, validator)];
             Some(model::around(reader, diff, &pool.reserve_validator_token)?.before)
         };
         Some(Self {
             out: checks::swap_out(diff.ran.tx()?.fee_limit)?,
-            direct: reserve(token, validator_token)?,
-            hops: match hop {
-                Some(hop) => Some([reserve(token, hop)?, reserve(hop, validator_token)?]),
-                None => None,
+            direct: reserve((token, validator_token))?,
+            hops: match *route {
+                [_] => None,
+                [first, second] => Some([reserve(first)?, reserve(second)?]),
+                _ => return None,
             },
         })
     }
@@ -569,25 +571,14 @@ impl Settled {
                 }
             }
         };
-        let planned = match (paid, route.as_deref()) {
-            (Some((token, _)), Some([_])) => {
-                Planned::read(reader, diff, beneficiary, (token, validator_token), None)
-            }
-            (Some((token, _)), Some([(_, hop), _])) => Planned::read(
-                reader,
-                diff,
-                beneficiary,
-                (token, validator_token),
-                Some(*hop),
-            ),
-            _ => None,
-        };
         Some(Self {
+            planned: paid.zip(route.as_deref()).and_then(|((token, _), route)| {
+                Planned::read(reader, diff, beneficiary, token, validator_token, route)
+            }),
             paid,
             swapped,
             route,
             credit,
-            planned,
         })
     }
 }

@@ -76,19 +76,12 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
             if f.moved_outside? {
                 return None;
             }
-            let filled: Vec<u128> = f
-                .calls
-                .as_ref()?
-                .iter()
-                .flat_map(|call| &call.events)
-                .filter_map(|event| match event {
-                    IStablecoinDEXEvents::OrderFilled(e) => Some(e.orderId),
-                    _ => None,
-                })
-                .collect();
-            let mut books = BTreeSet::new();
-            for id in &filled {
-                books.insert(f.orders.get(id)?.before.as_ref()?.book_key);
+            let (mut fills, mut books) = (0, BTreeSet::new());
+            for event in f.calls.as_ref()?.iter().flat_map(|call| &call.events) {
+                if let IStablecoinDEXEvents::OrderFilled(e) = event {
+                    fills += 1;
+                    books.insert(f.orders.get(&e.orderId)?.before.as_ref()?.book_key);
+                }
             }
             // Held after plus owed before, against held before plus owed after.
             let (mut gained, mut kept) = (U512::ZERO, U512::ZERO);
@@ -101,12 +94,10 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
                 gained += owed.before;
                 kept += owed.after;
             }
-            let bound = filled.len() + books.len();
             ensure!(
-                gained <= kept + U512::from(bound),
-                "dust rose by {}, filling {} orders in {} books",
+                gained <= kept + U512::from(fills + books.len()),
+                "dust rose by {}, filling {fills} orders in {} books",
                 gained - kept,
-                filled.len(),
                 books.len()
             )
         },

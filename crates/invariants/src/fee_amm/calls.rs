@@ -91,11 +91,14 @@ fn call<R: Reader>(reader: &R, diff: &Diff, frame: &Frame) -> Option<FeeCall> {
                 tip20::received(logs, TIP_FEE_MANAGER_ADDRESS, call.to, call.userToken),
                 tip20::received(logs, TIP_FEE_MANAGER_ADDRESS, call.to, call.validatorToken),
             );
-            let paid = frame
-                .outcome
-                .returns::<ITIPFeeAMM::burnCall>()
-                .map(|paid| (paid.amountUserToken, paid.amountValidatorToken));
-            Called::Burn(call, paid, received)
+            Called::Burn(
+                call,
+                frame
+                    .outcome
+                    .returns::<ITIPFeeAMM::burnCall>()
+                    .map(|paid| (paid.amountUserToken, paid.amountValidatorToken)),
+                received,
+            )
         }
         ITIPFeeAMM::rebalanceSwapCall::SELECTOR => {
             let call: ITIPFeeAMM::rebalanceSwapCall = frame.decode()?;
