@@ -257,9 +257,13 @@ fn owner_approval_bytes() -> impl Strategy<Value = Vec<u8>> {
         prop::collection::vec(any::<u8>(), 128..=192)
             .prop_map(|fields| [vec![0x02], fields].concat()),
         prop::collection::vec(any::<u8>(), 0..=192),
-        // SLH-DSA: valid and off-by-one lengths.
-        prop::collection::vec(any::<u8>(), 7_887..=7_889)
-            .prop_map(|fields| [vec![0x06], fields].concat()),
+        // SLH-DSA: valid and off-by-one lengths, and unknown parameter sets.
+        prop::collection::vec(any::<u8>(), 7_887..=7_889).prop_map(|fields| [
+            vec![0x06, 0x01],
+            fields
+        ]
+        .concat()),
+        prop::collection::vec(any::<u8>(), 7_889).prop_map(|fields| [vec![0x06], fields].concat()),
     ]
 }
 
@@ -287,7 +291,7 @@ fn arbitrary_bounded_approvals() {
                 ConfigurableAccountSignature::arbitrary(&mut Unstructured::new(&input)).unwrap();
             approval_counts[signature.signatures().len() - 1] = true;
             for approval in signature.signatures() {
-                if approval.is_slh_dsa() {
+                if let PrimitiveSignature::SlhDsa128s(_) = approval {
                     assert_eq!(
                         approval.encoded_length(),
                         tempo_primitives::transaction::SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH
@@ -306,6 +310,7 @@ fn arbitrary_bounded_approvals() {
                             == MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES;
                     }
                     PrimitiveSignature::SlhDsa128s(_) => primitive_types[3] = true,
+                    PrimitiveSignature::SlhDsa256s(_) => unreachable!("configV0 rejects 0x07"),
                 }
             }
             let bytes = alloy_rlp::encode(&signature);
@@ -736,7 +741,7 @@ fn configurable_account_quorum_reports_the_first_broken_rule(
     // Records each recovered owner with its configured weight, in order.
     let mut accumulator = ConfigurableAccountWeightAccumulator::new(threshold)?;
     for &(owner, weight) in approvals {
-        accumulator.record_owner(owner, weight)?;
+        accumulator.record_owner(owner.into_word(), weight)?;
     }
     accumulator.finish()
 }
@@ -988,7 +993,7 @@ proptest! {
             Ok(signatures) => {
                 let decoded = decoded.unwrap();
                 prop_assert_eq!(decoded.account(), account);
-                prop_assert_eq!(decoded.config(), &config);
+                prop_assert_eq!(decoded.config().as_v0(), Some(&config));
                 prop_assert_eq!(decoded.signatures(), signatures.as_slice());
 
                 let reencoded = alloy_rlp::encode(&decoded);

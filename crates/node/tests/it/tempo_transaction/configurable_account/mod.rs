@@ -128,13 +128,13 @@ impl ConfigurableAccount {
             fee_token: Some(DEFAULT_FEE_TOKEN),
             configurable_account_simulation: Some(ConfigurableAccountSimulationSpec {
                 signer: None,
-                config: self.config.clone(),
+                config: self.config.clone().into(),
                 approvals: self
                     .config
                     .owners
                     .iter()
                     .map(|owner| ConfigurableAccountSimulationApproval {
-                        owner: owner.owner,
+                        owner: owner.owner.into_word(),
                         key_type: None,
                         key_data: None,
                     })
@@ -248,7 +248,9 @@ impl OwnerKey {
             SignatureType::WebAuthn => |digest, key, x, y| {
                 sign_webauthn_primitive(digest, key, x, y, "https://native.example")
             },
-            SignatureType::ConfigurableAccount | SignatureType::SlhDsa128s => {
+            SignatureType::ConfigurableAccount
+            | SignatureType::SlhDsa128s
+            | SignatureType::SlhDsa256s => {
                 panic!("fixture owners must use secp256k1, P256 or WebAuthn signatures")
             }
         };

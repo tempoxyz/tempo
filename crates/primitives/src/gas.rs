@@ -9,9 +9,15 @@ pub const P256_VERIFY_GAS: u64 = 8_000;
 /// Gas cost for WebAuthn signature verification.
 pub const WEBAUTHN_VERIFY_GAS: u64 = 8_000;
 
-/// Gas cost for SLH-DSA-SHA2-128s (`0x06`) owner approval verification, excluding the calldata
-/// cost of its encoding (TIP-1190).
+/// Gas cost for SLH-DSA-SHA2-128s (`0x06`) signature verification, excluding its calldata.
+///
+/// TIP-1190's provisional price: the 0.183 ms accelerated verification median at 1 gas per ns.
 pub const SLH_DSA_128S_VERIFY_GAS: u64 = 200_000;
+
+/// Gas cost for SLH-DSA-SHAKE-256s (`0x07`) signature verification, excluding its calldata.
+///
+/// TIP-1190's provisional price: the 0.986 ms accelerated verification median at 1 gas per ns.
+pub const SLH_DSA_256S_VERIFY_GAS: u64 = 1_000_000;
 
 /// Base gas of one `KECCAK256`.
 const KECCAK256_BASE_GAS: u64 = 30;

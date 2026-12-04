@@ -6,7 +6,7 @@ use alloy_consensus::{
     EthereumTxEnvelope, SignableTransaction, TxEip4844, error::ValueError, transaction::Recovered,
 };
 use alloy_network::{NetworkTransactionBuilder, TxSigner};
-use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
+use alloy_primitives::{Address, B256, B512, Bytes, Signature, TxKind, U256};
 use reth_primitives_traits::SealedHeader;
 use reth_rpc_convert::{
     FromConsensusHeader, SignTxRequestError, SignableTxRequest, TryIntoSimTx, TryIntoTxEnv,
@@ -15,12 +15,12 @@ use reth_rpc_eth_types::EthApiError;
 use tempo_evm::{RecoveredTxEnvelope, TempoEvmEnv, TempoTxEnv};
 use tempo_primitives::{
     SignatureType, TempoHeader, TempoSignature, TempoTxEnvelope, TempoTxType,
-    crypto::SLH_DSA_128S_SIGNATURE_LENGTH,
+    crypto::{SLH_DSA_128S_SIGNATURE_LENGTH, SLH_DSA_256S_SIGNATURE_LENGTH},
     transaction::{
         ConfigurableAccountQuorumError, ConfigurableAccountSignature,
         ConfigurableAccountWeightAccumulator, KeychainSignature,
         MAX_CONFIGURABLE_ACCOUNT_SIGNATURES, MAX_WEBAUTHN_SIGNATURE_LENGTH, PrimitiveSignature,
-        SlhDsa128sSignature,
+        SlhDsa128sSignature, SlhDsa256sSignature,
         tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
     },
 };
@@ -218,7 +218,7 @@ impl ConfigurableAccountSimulationSpec {
     ) -> Result<ConfigurableAccountSignature, EthApiError> {
         let quorum_error =
             |error: ConfigurableAccountQuorumError| EthApiError::InvalidParams(error.to_string());
-        let mut weight = ConfigurableAccountWeightAccumulator::new(self.config.threshold)
+        let mut weight = ConfigurableAccountWeightAccumulator::new(self.config.threshold())
             .map_err(quorum_error)?;
         let mut signatures = Vec::with_capacity(
             self.approvals
@@ -251,7 +251,8 @@ impl ConfigurableAccountSimulationSpec {
 /// Creates a mock AA signature for gas estimation based on key type hints.
 ///
 /// Returns `None` for a configurable-account key type, whose configuration witness a primitive
-/// placeholder cannot stand in for, and for an SLH-DSA access key, which no keychain accepts.
+/// placeholder cannot stand in for, for an SLH-DSA-SHA2-128s access key, which no keychain
+/// accepts, and for SLH-DSA-SHAKE-256s, which signs only as an owner approval.
 fn create_mock_tempo_sig(
     key_type: &SignatureType,
     key_data: Option<&Bytes>,
@@ -260,7 +261,7 @@ fn create_mock_tempo_sig(
     is_t1c: bool,
 ) -> Option<TempoSignature> {
     let key_type = match key_type {
-        SignatureType::ConfigurableAccount => return None,
+        SignatureType::ConfigurableAccount | SignatureType::SlhDsa256s => return None,
         SignatureType::SlhDsa128s if key_id.is_some() => return None,
         SignatureType::SlhDsa128s => PrimitiveSignatureType::SlhDsa128,
         SignatureType::Secp256k1 => PrimitiveSignatureType::Secp256k1,
@@ -317,6 +318,10 @@ fn create_mock_primitive_signature(
         PrimitiveSignatureType::SlhDsa128 => PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
             public_key: B256::repeat_byte(0xff),
             signature: Bytes::from(vec![0xff; SLH_DSA_128S_SIGNATURE_LENGTH]),
+        }),
+        PrimitiveSignatureType::SlhDsa256 => PrimitiveSignature::SlhDsa256s(SlhDsa256sSignature {
+            public_key: B512::repeat_byte(0xff),
+            signature: Bytes::from(vec![0xff; SLH_DSA_256S_SIGNATURE_LENGTH]),
         }),
     }
 }

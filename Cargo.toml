@@ -109,6 +109,18 @@ debug = "line-tables-only"
 [profile.dev.package.slh-dsa]
 opt-level = 3
 
+# SLH-DSA-SHAKE-256s hashes through these.
+[profile.dev.package.sha3]
+opt-level = 3
+
+# `slh-dsa`'s generic signing and verification is instantiated here; SLH-DSA-SHAKE-256s takes
+# minutes per signature unoptimized.
+[profile.dev.package.tempo-primitives]
+opt-level = 3
+
+[profile.dev.package.keccak]
+opt-level = 3
+
 # Meant for testing - all optimizations, but with debug assertions and overflow checks.
 [profile.hivetests]
 inherits = "test"
@@ -420,6 +432,7 @@ serde = { version = "1.0.228", features = ["derive"], default-features = false }
 serde_json = { version = "1.0.149", features = ["alloc", "raw_value"], default-features = false }
 schnellru = "0.2"
 sha2 = { version = "0.10", default-features = false }
+sha3 = { version = "0.11", default-features = false }
 # SLH-DSA (FIPS 205). Pinned to 0.2.0-rc.5, whose SHA2 parameter sets match 0.2.0.
 slh-dsa = { version = "=0.2.0-rc.5", default-features = false }
 tar = "0.4.46"

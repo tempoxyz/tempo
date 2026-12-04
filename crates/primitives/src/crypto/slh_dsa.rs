@@ -1,20 +1,33 @@
-//! HashSLH-DSA-SHA2-128s (FIPS 205 with a SHA-256 prehash) signatures
-//! (TIP-1190, signature type `0x06`).
+//! HashSLH-DSA-SHA2-128s (FIPS 205 with a SHA-256 prehash, TIP-1190 signature type `0x06`) and
+//! HashSLH-DSA-SHAKE-256s (512-bit SHAKE256 prehash, owner approval type `0x07`) signatures.
 //!
 //! Verification formats the HashSLH-DSA message `M'` (FIPS 205 Algorithm 25) here and checks it
 //! with RustCrypto `slh-dsa`'s `slh_verify_internal` (Algorithm 20): the crate's public API is
 //! pure-mode SLH-DSA only, which TIP-1190 never accepts.
 
 use alloc::vec::Vec;
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, B512};
 use sha2::{Digest, Sha256};
-use slh_dsa::{Sha2_128s, Signature, VerifyingKey};
+use sha3::{
+    Shake256,
+    digest::{ExtendableOutput, Update},
+};
+use slh_dsa::{Sha2_128s, Shake256s, Signature, VerifyingKey};
 
 /// Public key length of SLH-DSA-SHA2-128s: `PK.seed || PK.root`.
 pub const SLH_DSA_128S_PUBLIC_KEY_LENGTH: usize = 32;
 
 /// Signature length of SLH-DSA-SHA2-128s.
 pub const SLH_DSA_128S_SIGNATURE_LENGTH: usize = 7_856;
+
+/// Public key length of SLH-DSA-SHAKE-256s: `PK.seed || PK.root`.
+pub const SLH_DSA_256S_PUBLIC_KEY_LENGTH: usize = 64;
+
+/// Signature length of SLH-DSA-SHAKE-256s.
+pub const SLH_DSA_256S_SIGNATURE_LENGTH: usize = 29_792;
+
+/// Domain prefix of the SLH-DSA-SHAKE-256s 32-byte owner ID derivation.
+pub const SLH_DSA_256S_OWNER_DOMAIN: &[u8] = b"tempo:slh-dsa:shake-256s:owner:v1";
 
 /// Domain prefix of the SLH-DSA-SHA2-128s address derivation.
 pub const SLH_DSA_128S_ADDRESS_DOMAIN: &[u8] = b"tempo:slh-dsa:sha2-128s:address:v1";
@@ -37,6 +50,11 @@ pub const SLH_DSA_MESSAGE_CONTEXT: &[u8] = b"tempo:message:v1";
 /// DER-encoded OID of SHA-256 (`2.16.840.1.101.3.4.2.1`), the HashSLH-DSA prehash.
 const OID_SHA256: [u8; 11] = [
     0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+];
+
+/// DER-encoded OID of SHAKE256 (`2.16.840.1.101.3.4.2.12`), the `0x07` prehash.
+const OID_SHAKE256: [u8; 11] = [
+    0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0c,
 ];
 
 /// What an SLH-DSA owner signs for one TIP-1190 §3 role: the role's FIPS 205 context and its
@@ -100,14 +118,28 @@ impl SlhDsaPayload {
     /// The HashSLH-DSA message `M' = 0x01 || len(ctx) || ctx || OID || SHA256(X)` that an owner
     /// signs with `slh_sign_internal` (FIPS 205 Algorithm 23).
     pub fn hash_slh_dsa_message(&self) -> Vec<u8> {
+        self.format(&OID_SHA256, &Sha256::digest(&self.message))
+    }
+
+    /// The HashSLH-DSA-SHAKE-256s message `M' = 0x01 || len(ctx) || ctx || OID ||
+    /// SHAKE256(X, 512)` that an SLH-DSA-SHAKE-256s owner signs with `slh_sign_internal`.
+    pub fn hash_slh_dsa_256s_message(&self) -> Vec<u8> {
+        let mut digest = [0u8; 64];
+        Shake256::default()
+            .chain(&self.message)
+            .finalize_xof_into(&mut digest);
+        self.format(&OID_SHAKE256, &digest)
+    }
+
+    fn format(&self, oid: &[u8], digest: &[u8]) -> Vec<u8> {
         let context_len =
             u8::try_from(self.context.len()).expect("TIP-1190 contexts are at most 255 bytes");
-        let mut message = Vec::with_capacity(2 + self.context.len() + OID_SHA256.len() + 32);
+        let mut message = Vec::with_capacity(2 + self.context.len() + oid.len() + digest.len());
         message.push(0x01);
         message.push(context_len);
         message.extend_from_slice(self.context);
-        message.extend_from_slice(&OID_SHA256);
-        message.extend_from_slice(&Sha256::digest(&self.message));
+        message.extend_from_slice(oid);
+        message.extend_from_slice(digest);
         message
     }
 }
@@ -121,6 +153,43 @@ pub fn derive_slh_dsa_128s_address(public_key: &B256) -> Address {
         .finalize()
         .into();
     Address::from_word(B256::from(digest))
+}
+
+/// Derives the 32-byte owner ID of an SLH-DSA-SHAKE-256s public key:
+/// `SHAKE256("tempo:slh-dsa:shake-256s:owner:v1" || public_key, 256)`.
+///
+/// Returns `None` for an ID with 12 leading zero bytes, which would alias a 20-byte address.
+pub fn derive_slh_dsa_256s_owner_id(public_key: &B512) -> Option<B256> {
+    let mut owner_id = B256::ZERO;
+    Shake256::default()
+        .chain(SLH_DSA_256S_OWNER_DOMAIN)
+        .chain(public_key)
+        .finalize_xof_into(owner_id.as_mut_slice());
+    (owner_id[..12] != [0u8; 12]).then_some(owner_id)
+}
+
+/// Whether `signature` is a HashSLH-DSA-SHAKE-256s signature (FIPS 205 Algorithm 25, 512-bit
+/// SHAKE256 prehash) by `public_key` over the already formatted HashSLH-DSA message
+/// ([`SlhDsaPayload::hash_slh_dsa_256s_message`]).
+pub fn verify_slh_dsa_256s_message(
+    public_key: &B512,
+    signature: &[u8],
+    hash_slh_dsa_message: &[u8],
+) -> bool {
+    let (Ok(public_key), Ok(signature)) = (
+        VerifyingKey::<Shake256s>::try_from(public_key.as_slice()),
+        Signature::<Shake256s>::try_from(signature),
+    ) else {
+        return false;
+    };
+    public_key
+        .slh_verify_internal(&[hash_slh_dsa_message], &signature)
+        .is_ok()
+}
+
+/// Whether `signature` is a HashSLH-DSA-SHAKE-256s signature by `public_key` over `payload`.
+pub fn verify_slh_dsa_256s(public_key: &B512, signature: &[u8], payload: &SlhDsaPayload) -> bool {
+    verify_slh_dsa_256s_message(public_key, signature, &payload.hash_slh_dsa_256s_message())
 }
 
 /// Whether `signature` is a HashSLH-DSA-SHA2-128s signature (FIPS 205 Algorithm 25, SHA-256
@@ -168,6 +237,22 @@ pub mod slh_dsa_test_utils {
     /// The deterministic HashSLH-DSA signature of `payload` by `key`.
     pub fn sign(key: &SigningKey<Sha2_128s>, payload: &SlhDsaPayload) -> Vec<u8> {
         key.slh_sign_internal(&[&payload.hash_slh_dsa_message()], None)
+            .to_bytes()
+            .to_vec()
+    }
+    /// A deterministic SLH-DSA-SHAKE-256s signing key derived from `seed`.
+    pub fn signing_key_256s(seed: u8) -> SigningKey<Shake256s> {
+        SigningKey::slh_keygen_internal(&[seed; 32], &[seed ^ 0xff; 32], &[seed; 32])
+    }
+
+    /// The 64-byte public key of `key`.
+    pub fn public_key_256s(key: &SigningKey<Shake256s>) -> B512 {
+        B512::from_slice(&key.as_ref().to_bytes())
+    }
+
+    /// The deterministic HashSLH-DSA-SHAKE-256s signature of `payload` by `key`.
+    pub fn sign_256s(key: &SigningKey<Shake256s>, payload: &SlhDsaPayload) -> Vec<u8> {
+        key.slh_sign_internal(&[&payload.hash_slh_dsa_256s_message()], None)
             .to_bytes()
             .to_vec()
     }
@@ -219,6 +304,34 @@ mod tests {
             .to_bytes()
             .to_vec();
         assert!(!verify_slh_dsa_128s(&pk, &pure, &payload));
+    }
+
+    #[test]
+    fn hash_slh_dsa_256s_round_trip() {
+        let account = Address::repeat_byte(0x11);
+        let payload = SlhDsaPayload::configurable_tx(&[0x76, 0x01, 0x02], account, 0);
+        let key = signing_key_256s(7);
+        let pk = public_key_256s(&key);
+        let sig = sign_256s(&key, &payload);
+        assert_eq!(pk.len(), SLH_DSA_256S_PUBLIC_KEY_LENGTH);
+        assert_eq!(sig.len(), SLH_DSA_256S_SIGNATURE_LENGTH);
+        assert!(verify_slh_dsa_256s(&pk, &sig, &payload));
+
+        // Another role, the 128s prehash, or a tampered signature does not verify.
+        let other_role = SlhDsaPayload {
+            context: SLH_DSA_CONFIGURABLE_MESSAGE_CONTEXT,
+            message: payload.message.clone(),
+        };
+        assert!(!verify_slh_dsa_256s(&pk, &sig, &other_role));
+        assert!(!verify_slh_dsa_256s_message(
+            &pk,
+            &sig,
+            &payload.hash_slh_dsa_message()
+        ));
+        let mut tampered = sig.clone();
+        tampered[100] ^= 1;
+        assert!(!verify_slh_dsa_256s(&pk, &tampered, &payload));
+        assert!(derive_slh_dsa_256s_owner_id(&pk).is_some());
     }
 
     #[test]

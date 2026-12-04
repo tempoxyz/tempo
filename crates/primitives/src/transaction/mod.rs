@@ -12,7 +12,8 @@ pub use tt_authorization::{MAGIC, RecoveredTempoAuthorization, TempoSignedAuthor
 pub use tt_signature::{
     AccountSignature, AccountSignatureError, KeychainSignature, KeychainVersion,
     KeychainVersionError, PrimitiveSignature, SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH,
-    SlhDsa128sSignature, TempoSignature, derive_p256_address, derive_slh_dsa_128s_address,
+    SLH_DSA_256S_SIGNATURE_ENCODED_LENGTH, SlhDsa128sSignature, SlhDsa256sSignature,
+    TempoSignature, derive_p256_address, derive_slh_dsa_128s_address, derive_slh_dsa_256s_owner_id,
 };
 
 pub use crate::address::TIP20_TOKEN_PREFIX as TIP20_PAYMENT_PREFIX;

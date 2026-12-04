@@ -57,6 +57,7 @@ base64.workspace = true
 commonware-cryptography.workspace = true
 p256 = { workspace = true, features = ["ecdsa"] }
 sha2.workspace = true
+sha3.workspace = true
 slh-dsa.workspace = true
 
 [dev-dependencies]
@@ -74,6 +75,7 @@ alloy-primitives = { workspace = true, features = [
 alloy-signer.workspace = true
 alloy-sol-types.workspace = true
 alloy-signer-local.workspace = true
+criterion.workspace = true
 commonware-cryptography = { workspace = true, features = ["arbitrary"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
@@ -176,3 +178,8 @@ rpc = [
 	"dep:reth-evm",
 	"dep:alloy-network",
 ]
+
+[[bench]]
+name = "owner_approvals"
+harness = false
+required-features = ["test-utils"]

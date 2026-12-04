@@ -6,13 +6,19 @@ use super::{
     },
 };
 use crate::{
-    crypto::{self, SLH_DSA_128S_PUBLIC_KEY_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH},
-    gas::{P256_VERIFY_GAS, SECP256K1_VERIFY_GAS, SLH_DSA_128S_VERIFY_GAS, WEBAUTHN_VERIFY_GAS},
+    crypto::{
+        self, SLH_DSA_128S_PUBLIC_KEY_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH,
+        SLH_DSA_256S_PUBLIC_KEY_LENGTH, SLH_DSA_256S_SIGNATURE_LENGTH, SlhDsaPayload,
+    },
+    gas::{
+        P256_VERIFY_GAS, SECP256K1_VERIFY_GAS, SLH_DSA_128S_VERIFY_GAS, SLH_DSA_256S_VERIFY_GAS,
+        WEBAUTHN_VERIFY_GAS,
+    },
 };
 use alloc::vec::Vec;
 use alloy_consensus::crypto::RecoveryError;
 use alloy_eips::eip7623::{STANDARD_TOKEN_COST, tokens_in_calldata};
-use alloy_primitives::{Address, B256, Bytes, Signature, keccak256};
+use alloy_primitives::{Address, B256, B512, Bytes, Signature, keccak256};
 use alloy_rlp::{BufMut, Decodable, Encodable, Error as RlpError, Header, decode_exact};
 use sha2::{Digest, Sha256};
 
@@ -20,7 +26,8 @@ use sha2::{Digest, Sha256};
 use p256 as _;
 
 pub use crate::crypto::{
-    P256_ORDER, P256N_HALF, derive_p256_address, derive_slh_dsa_128s_address, normalize_p256_s,
+    P256_ORDER, P256N_HALF, derive_p256_address, derive_slh_dsa_128s_address,
+    derive_slh_dsa_256s_owner_id, normalize_p256_s,
 };
 
 #[cfg(not(feature = "std"))]
@@ -42,6 +49,15 @@ pub const SIGNATURE_TYPE_SLH_DSA_128S: u8 = 0x06;
 /// (7,856)`.
 pub const SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH: usize =
     1 + SLH_DSA_128S_PUBLIC_KEY_LENGTH + SLH_DSA_128S_SIGNATURE_LENGTH;
+
+/// SLH-DSA-SHAKE-256s owner approval type identifier (TIP-1190). Decodes only as a configurable
+/// account owner approval, and only in a `configV1` witness.
+pub const SIGNATURE_TYPE_SLH_DSA_256S: u8 = 0x07;
+
+/// Encoded length of an SLH-DSA-SHAKE-256s owner approval: `0x07 || public_key (64) || signature
+/// (29,792)`.
+pub const SLH_DSA_256S_SIGNATURE_ENCODED_LENGTH: usize =
+    1 + SLH_DSA_256S_PUBLIC_KEY_LENGTH + SLH_DSA_256S_SIGNATURE_LENGTH;
 
 /// P256 signature with pre-hash flag
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -134,6 +150,41 @@ impl SlhDsa128sSignature {
     }
 }
 
+/// HashSLH-DSA-SHAKE-256s signature (FIPS 205, 512-bit SHAKE256 prehash) with its public key
+/// (TIP-1190). Valid only as a configurable account owner approval in a `configV1` witness,
+/// whose owner is the 32-byte ID [`derive_slh_dsa_256s_owner_id`].
+///
+/// Encoded as `0x07 || public_key || signature`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+pub struct SlhDsa256sSignature {
+    /// `PK.seed || PK.root`.
+    pub public_key: B512,
+    /// The 29,792-byte signature; decoding rejects any other length.
+    pub signature: Bytes,
+}
+
+/// The HashSLH-DSA messages `M'` of one TIP-1190 role, prehashed once per parameter set that its
+/// owner approvals use.
+pub struct SlhDsaMessages {
+    sha2_128s: Option<Vec<u8>>,
+    shake_256s: Option<Vec<u8>>,
+}
+
+impl SlhDsaMessages {
+    /// Prehashes `payload` for each SLH-DSA parameter set among `approvals`.
+    pub fn new(payload: &SlhDsaPayload, approvals: &[PrimitiveSignature]) -> Self {
+        let uses = |f: fn(&PrimitiveSignature) -> bool| approvals.iter().any(f);
+        Self {
+            sha2_128s: uses(|a| matches!(a, PrimitiveSignature::SlhDsa128s(_)))
+                .then(|| payload.hash_slh_dsa_message()),
+            shake_256s: uses(|a| matches!(a, PrimitiveSignature::SlhDsa256s(_)))
+                .then(|| payload.hash_slh_dsa_256s_message()),
+        }
+    }
+}
+
 /// Primitive signature types that can be used standalone or within a Keychain signature.
 /// This enum contains only the base signature types: Secp256k1, P256, WebAuthn, and SLH-DSA,
 /// which is valid only as a configurable account owner approval or a standalone signature (see
@@ -166,6 +217,11 @@ pub enum PrimitiveSignature {
     /// RLP encoding.
     #[cfg_attr(feature = "serde", serde(skip_deserializing))]
     SlhDsa128s(SlhDsa128sSignature),
+
+    /// HashSLH-DSA-SHAKE-256s signature with embedded public key (29,857 bytes). Decodes only as
+    /// a configurable account owner approval (see [`Self::from_owner_approval_bytes`]).
+    #[cfg_attr(feature = "serde", serde(skip_deserializing))]
+    SlhDsa256s(SlhDsa256sSignature),
 }
 
 impl PrimitiveSignature {
@@ -179,21 +235,26 @@ impl PrimitiveSignature {
     /// account owner approval, which [`Self::from_owner_approval_bytes`] decodes, or a standalone
     /// signature, which [`Self::from_standalone_bytes`] decodes.
     pub fn from_bytes(data: &[u8]) -> Result<Self, &'static str> {
-        Self::decode_typed(data, false)
+        Self::decode_typed(data, false, false)
     }
 
     /// Parses a transaction's own signature or an `ISignatureVerifier.recover` signature:
     /// [`Self::from_bytes`], plus SLH-DSA.
     pub fn from_standalone_bytes(data: &[u8]) -> Result<Self, &'static str> {
-        Self::decode_typed(data, true)
+        Self::decode_typed(data, true, false)
     }
 
-    /// Parses a configurable account owner approval: [`Self::from_bytes`], plus SLH-DSA.
+    /// Parses a configurable account owner approval: [`Self::from_bytes`], plus SLH-DSA-SHA2-128s
+    /// and SLH-DSA-SHAKE-256s.
     pub fn from_owner_approval_bytes(data: &[u8]) -> Result<Self, &'static str> {
-        Self::decode_typed(data, true)
+        Self::decode_typed(data, true, true)
     }
 
-    fn decode_typed(data: &[u8], allow_slh_dsa: bool) -> Result<Self, &'static str> {
+    fn decode_typed(
+        data: &[u8],
+        allow_slh_dsa: bool,
+        allow_slh_dsa_256s: bool,
+    ) -> Result<Self, &'static str> {
         if data.is_empty() {
             return Err("Signature data is empty");
         }
@@ -260,6 +321,17 @@ impl PrimitiveSignature {
                     signature: Bytes::copy_from_slice(signature),
                 }))
             }
+            SIGNATURE_TYPE_SLH_DSA_256S if allow_slh_dsa_256s => {
+                if sig_data.len() != SLH_DSA_256S_PUBLIC_KEY_LENGTH + SLH_DSA_256S_SIGNATURE_LENGTH
+                {
+                    return Err("Invalid SLH-DSA-SHAKE-256s signature length");
+                }
+                let (public_key, signature) = sig_data.split_at(SLH_DSA_256S_PUBLIC_KEY_LENGTH);
+                Ok(Self::SlhDsa256s(SlhDsa256sSignature {
+                    public_key: B512::from_slice(public_key),
+                    signature: Bytes::copy_from_slice(signature),
+                }))
+            }
 
             _ => Err("Unknown signature type identifier"),
         }
@@ -306,6 +378,11 @@ impl PrimitiveSignature {
                 out.put_slice(slh_dsa_sig.public_key.as_slice());
                 out.put_slice(&slh_dsa_sig.signature);
             }
+            Self::SlhDsa256s(slh_dsa_sig) => {
+                out.put_u8(SIGNATURE_TYPE_SLH_DSA_256S);
+                out.put_slice(slh_dsa_sig.public_key.as_slice());
+                out.put_slice(&slh_dsa_sig.signature);
+            }
         }
     }
 
@@ -322,6 +399,9 @@ impl PrimitiveSignature {
             Self::SlhDsa128s(slh_dsa_sig) => {
                 1 + SLH_DSA_128S_PUBLIC_KEY_LENGTH + slh_dsa_sig.signature.len()
             }
+            Self::SlhDsa256s(slh_dsa_sig) => {
+                1 + SLH_DSA_256S_PUBLIC_KEY_LENGTH + slh_dsa_sig.signature.len()
+            }
         }
     }
 
@@ -332,6 +412,7 @@ impl PrimitiveSignature {
             Self::P256(_) => SignatureType::P256,
             Self::WebAuthn(_) => SignatureType::WebAuthn,
             Self::SlhDsa128s(_) => SignatureType::SlhDsa128s,
+            Self::SlhDsa256s(_) => SignatureType::SlhDsa256s,
         }
     }
 
@@ -342,6 +423,7 @@ impl PrimitiveSignature {
                 Self::Secp256k1(_) | Self::P256(_) => 0,
                 Self::WebAuthn(webauthn_sig) => webauthn_sig.webauthn_data.len(),
                 Self::SlhDsa128s(slh_dsa_sig) => slh_dsa_sig.signature.len(),
+                Self::SlhDsa256s(slh_dsa_sig) => slh_dsa_sig.signature.len(),
             }
     }
 
@@ -395,7 +477,7 @@ impl PrimitiveSignature {
                     &webauthn_sig.pub_key_y,
                 ))
             }
-            Self::SlhDsa128s(_) => Err(RecoveryError::new()),
+            Self::SlhDsa128s(_) | Self::SlhDsa256s(_) => Err(RecoveryError::new()),
         }
     }
 
@@ -411,6 +493,8 @@ impl PrimitiveSignature {
             Self::SlhDsa128s(sig) => {
                 sig.recover(&crypto::SlhDsaPayload::tx(signing_bytes).hash_slh_dsa_message())
             }
+            // Never a standalone signature.
+            Self::SlhDsa256s(_) => Err(RecoveryError::new()),
             _ => self.recover_signer(sig_hash),
         }
     }
@@ -422,37 +506,43 @@ impl PrimitiveSignature {
             Self::SlhDsa128s(sig) => {
                 sig.recover(&crypto::SlhDsaPayload::message(*hash).hash_slh_dsa_message())
             }
+            Self::SlhDsa256s(_) => Err(RecoveryError::new()),
             _ => self.recover_signer(hash),
         }
     }
 
-    /// The owner of a configurable account owner approval: the signer recovered over `digest`
-    /// for a classical approval, or the address derived from an SLH-DSA approval's embedded public
-    /// key, whose signature `verify_slh_dsa` still has to check.
-    pub fn approval_owner(&self, digest: &B256) -> Result<Address, RecoveryError> {
+    /// The 32-byte owner ID of a configurable account owner approval: the signer recovered over
+    /// `digest` for a classical approval, or the ID derived from an SLH-DSA approval's embedded
+    /// public key, whose signature `verify_slh_dsa` still has to check. A 20-byte owner address
+    /// is the ID `0x00 * 12 || address`.
+    pub fn approval_owner(&self, digest: &B256) -> Result<B256, RecoveryError> {
         match self {
-            Self::SlhDsa128s(sig) => Ok(derive_slh_dsa_128s_address(&sig.public_key)),
-            _ => self.recover_signer(digest),
+            Self::SlhDsa128s(sig) => Ok(derive_slh_dsa_128s_address(&sig.public_key).into_word()),
+            Self::SlhDsa256s(sig) => {
+                derive_slh_dsa_256s_owner_id(&sig.public_key).ok_or_else(RecoveryError::new)
+            }
+            _ => self.recover_signer(digest).map(|owner| owner.into_word()),
         }
     }
 
-    /// Whether an SLH-DSA approval verifies over a TIP-1190 role's HashSLH-DSA message
-    /// ([`crypto::SlhDsaPayload::hash_slh_dsa_message`]). Always `true` for classical approvals,
-    /// which [`Self::approval_owner`] already verified.
-    pub(crate) fn verify_slh_dsa(&self, hash_slh_dsa_message: &[u8]) -> bool {
+    /// Whether an SLH-DSA approval verifies over a TIP-1190 role's HashSLH-DSA message of its
+    /// parameter set. Always `true` for classical approvals, which [`Self::approval_owner`]
+    /// already verified.
+    pub(crate) fn verify_slh_dsa(&self, messages: &SlhDsaMessages) -> bool {
         match self {
-            Self::SlhDsa128s(sig) => crypto::verify_slh_dsa_128s_message(
-                &sig.public_key,
-                &sig.signature,
-                hash_slh_dsa_message,
-            ),
+            Self::SlhDsa128s(sig) => messages.sha2_128s.as_deref().is_some_and(|message| {
+                crypto::verify_slh_dsa_128s_message(&sig.public_key, &sig.signature, message)
+            }),
+            Self::SlhDsa256s(sig) => messages.shake_256s.as_deref().is_some_and(|message| {
+                crypto::verify_slh_dsa_256s_message(&sig.public_key, &sig.signature, message)
+            }),
             _ => true,
         }
     }
 
-    /// Whether this is an SLH-DSA signature (`0x06`).
+    /// Whether this is an SLH-DSA signature (`0x06` or `0x07`).
     pub const fn is_slh_dsa(&self) -> bool {
-        matches!(self, Self::SlhDsa128s(_))
+        matches!(self, Self::SlhDsa128s(_) | Self::SlhDsa256s(_))
     }
 
     /// Gas to verify the signature itself, excluding any calldata cost.
@@ -462,6 +552,7 @@ impl PrimitiveSignature {
             Self::P256(_) => P256_VERIFY_GAS,
             Self::WebAuthn(_) => WEBAUTHN_VERIFY_GAS,
             Self::SlhDsa128s(_) => SLH_DSA_128S_VERIFY_GAS,
+            Self::SlhDsa256s(_) => SLH_DSA_256S_VERIFY_GAS,
         }
     }
 
@@ -477,7 +568,7 @@ impl PrimitiveSignature {
                 self.base_verification_gas()
                     + tokens_in_calldata(&sig.webauthn_data) * STANDARD_TOKEN_COST
             }
-            Self::SlhDsa128s(_) => {
+            Self::SlhDsa128s(_) | Self::SlhDsa256s(_) => {
                 self.base_verification_gas()
                     + tokens_in_calldata(&self.to_bytes()) * STANDARD_TOKEN_COST
             }
@@ -743,6 +834,19 @@ impl<'a> arbitrary::Arbitrary<'a> for SlhDsa128sSignature {
     }
 }
 
+#[cfg(any(test, feature = "arbitrary"))]
+impl<'a> arbitrary::Arbitrary<'a> for SlhDsa256sSignature {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let public_key = u.arbitrary()?;
+        let mut signature = alloc::vec![0u8; SLH_DSA_256S_SIGNATURE_LENGTH];
+        u.fill_buffer(&mut signature)?;
+        Ok(Self {
+            public_key,
+            signature: signature.into(),
+        })
+    }
+}
+
 // Manual Arbitrary implementation that excludes cached_key_id (cache field)
 #[cfg(any(test, feature = "arbitrary"))]
 impl<'a> arbitrary::Arbitrary<'a> for KeychainSignature {
@@ -796,7 +900,7 @@ impl AccountSignature {
                     .map(Self::ConfigurableAccount)
                     .map_err(|_| AccountSignatureError::InvalidConfigurableAccount)
             }
-            _ => PrimitiveSignature::decode_typed(data, allow_slh_dsa)
+            _ => PrimitiveSignature::decode_typed(data, allow_slh_dsa, false)
                 .map(Self::Primitive)
                 .map_err(AccountSignatureError::Primitive),
         }

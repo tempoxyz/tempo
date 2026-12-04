@@ -1,14 +1,22 @@
-//! SLH-DSA-SHA2-128s configurable account owner approvals (TIP-1190, signature type `0x06`)
-//! from T15, and their rejection before it.
+//! SLH-DSA configurable account owner approvals (TIP-1190, signature types `0x06` and `0x07`) and
+//! `configV1` accounts from T15, and their rejection before it.
 use super::*;
-use alloy::{consensus::SignableTransaction, sol_types::SolError};
+use alloy::{
+    consensus::SignableTransaction,
+    primitives::B512,
+    sol_types::{SolError, SolEvent},
+};
 use jsonrpsee::types::error::INVALID_PARAMS_CODE;
 use tempo_contracts::precompiles::{ISignatureVerifier, SIGNATURE_VERIFIER_ADDRESS};
 use tempo_evm::transaction_error::ConfigurableAccountError;
 use tempo_primitives::{
     crypto::{SlhDsaPayload, slh_dsa_test_utils},
     gas::SECP256K1_VERIFY_GAS,
-    transaction::{SlhDsa128sSignature, derive_slh_dsa_128s_address},
+    transaction::{
+        AccountConfig, ConfigurableAccountConfigV1, ConfigurableAccountOwnerV1,
+        SlhDsa128sSignature, SlhDsa256sSignature, derive_slh_dsa_128s_address,
+        derive_slh_dsa_256s_owner_id,
+    },
 };
 
 /// An SLH-DSA-SHA2-128s owner key.
@@ -35,6 +43,36 @@ impl SlhDsaOwner {
         PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
             public_key: self.public_key,
             signature: slh_dsa_test_utils::sign(&key, payload).into(),
+        })
+    }
+}
+
+/// An SLH-DSA-SHAKE-256s owner key, whose owner is a 32-byte owner ID.
+struct SlhDsa256sOwner {
+    seed: u8,
+    public_key: B512,
+}
+
+impl SlhDsa256sOwner {
+    fn new(seed: u8) -> Self {
+        Self {
+            seed,
+            public_key: slh_dsa_test_utils::public_key_256s(&slh_dsa_test_utils::signing_key_256s(
+                seed,
+            )),
+        }
+    }
+
+    fn owner_id(&self) -> B256 {
+        derive_slh_dsa_256s_owner_id(&self.public_key).expect("seed derives an allowed owner ID")
+    }
+
+    /// Deterministic HashSLH-DSA signature over a TIP-1190 role `payload`.
+    fn sign(&self, payload: &SlhDsaPayload) -> PrimitiveSignature {
+        let key = slh_dsa_test_utils::signing_key_256s(self.seed);
+        PrimitiveSignature::SlhDsa256s(SlhDsa256sSignature {
+            public_key: self.public_key,
+            signature: slh_dsa_test_utils::sign_256s(&key, payload).into(),
         })
     }
 }
@@ -96,6 +134,23 @@ fn two_of_two(salt: B256, owners: [Address; 2]) -> ConfigurableAccountConfig {
     }
 }
 
+/// A 2-of-2 `configV1` of `owner_ids`, each of weight one.
+fn two_of_two_v1(salt: B256, mut owner_ids: [B256; 2]) -> ConfigurableAccountConfigV1 {
+    owner_ids.sort();
+    ConfigurableAccountConfigV1 {
+        salt,
+        version: 0,
+        threshold: 2,
+        owners: owner_ids
+            .into_iter()
+            .map(|owner_id| ConfigurableAccountOwnerV1 {
+                owner_id,
+                weight: 1,
+            })
+            .collect(),
+    }
+}
+
 /// What an owner approval of a configurable account's own transaction signs: classical owners
 /// sign the configurable account `digest`, SLH-DSA owners the TIP-1190 `configurableTx` payload.
 struct Target {
@@ -125,11 +180,12 @@ impl Target {
 /// The outer signature of `tx` under `config` by the owner `approvals`, in the order given.
 fn signed_by_all(
     account: Address,
-    config: ConfigurableAccountConfig,
+    config: impl Into<AccountConfig>,
     tx: &TempoTransaction,
     approvals: &[&dyn Fn(&Target) -> PrimitiveSignature],
 ) -> TempoSignature {
-    let target = Target::tx(tx, account, config.version);
+    let config = config.into();
+    let target = Target::tx(tx, account, config.version());
     TempoSignature::ConfigurableAccount(
         ConfigurableAccountSignature::try_new(
             account,
@@ -181,6 +237,7 @@ async fn estimate(
     owner: Address,
     key_type: PrimitiveSignatureType,
 ) -> eyre::Result<u64> {
+    let owner = owner.into_word();
     let request = TempoTransactionRequest {
         inner: TransactionRequest {
             from: Some(account),
@@ -191,7 +248,7 @@ async fn estimate(
         fee_token: Some(DEFAULT_FEE_TOKEN),
         configurable_account_simulation: Some(ConfigurableAccountSimulationSpec {
             signer: None,
-            config: config.clone(),
+            config: config.clone().into(),
             approvals: vec![ConfigurableAccountSimulationApproval {
                 owner,
                 key_type: Some(key_type),
@@ -613,5 +670,221 @@ async fn standalone_slh_dsa_eoa_upgrades() -> eyre::Result<()> {
     .await?;
     let signature = account.sign(&tx)?;
     account.submit(&mut env, tx, signature, true).await?;
+    Ok(())
+}
+
+/// A 2-of-2 `configV1` account of one secp256k1 key (owner ID `0x00 * 12 || address`) and one
+/// SLH-DSA-SHAKE-256s key (32-byte owner ID): both approvals register it with
+/// `ConfigurableAccountConfigV1Updated` and send, either alone is short of the threshold, and
+/// `verifyConfigurableAccount` accepts the quorum over a message.
+#[tokio::test(flavor = "multi_thread")]
+async fn ecdsa_and_slh_dsa_256s_sign_two_of_two_config_v1() -> eyre::Result<()> {
+    let mut env = t15_environment().await?;
+    let chain_id = env.chain_id();
+    let ecdsa = signer(0x91);
+    let slh = SlhDsa256sOwner::new(0x92);
+    let config = two_of_two_v1(
+        B256::repeat_byte(0x93),
+        [ecdsa.address().into_word(), slh.owner_id()],
+    );
+    let account = config.derive_account().unwrap();
+    env.fund_account(account).await?;
+    let ecdsa_sign = |target: &Target| {
+        PrimitiveSignature::Secp256k1(ecdsa.sign_hash_sync(&target.digest).unwrap())
+    };
+    let slh_sign = |target: &Target| slh.sign(&target.payload);
+    // A 20-byte owner ID starts with 12 zero bytes, so it always sorts first.
+    let both: [&dyn Fn(&Target) -> PrimitiveSignature; 2] = [&ecdsa_sign, &slh_sign];
+
+    let tx = create_basic_aa_tx(chain_id, 0, vec![noop()], GAS_LIMIT);
+    let signature = signed_by_all(account, config.clone(), &tx, &both);
+    let expected = match &signature {
+        TempoSignature::ConfigurableAccount(signature) => signature.config_commitment(),
+        _ => unreachable!(),
+    };
+    let registration = submit(&mut env, tx, signature, true).await?;
+    assert_eq!(commitment(&env, account).await?, expected);
+    let registered = registration
+        .logs()
+        .iter()
+        .filter(|log| log.address() == CONFIGURABLE_ACCOUNT_ADDRESS)
+        .map(|log| IConfigurableAccount::ConfigurableAccountConfigV1Updated::decode_log(&log.inner))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(registered.len(), 1);
+    assert_eq!(
+        registered[0].data,
+        IConfigurableAccount::ConfigurableAccountConfigV1Updated {
+            account,
+            commitment: expected,
+            salt: config.salt,
+            version: 0,
+            threshold: 2,
+            owners: config
+                .owners
+                .iter()
+                .map(|owner| IConfigurableAccount::ConfigurableAccountOwnerV1 {
+                    ownerId: owner.owner_id,
+                    weight: owner.weight,
+                })
+                .collect(),
+        }
+    );
+
+    let tx = create_basic_aa_tx(chain_id, 1, vec![noop()], GAS_LIMIT);
+    for single in [
+        &ecdsa_sign as &dyn Fn(&Target) -> PrimitiveSignature,
+        &slh_sign,
+    ] {
+        let error = rejection(
+            &env,
+            tx.clone(),
+            signed_by_all(account, config.clone(), &tx, &[single]),
+        )
+        .await;
+        assert_rpc_error(&error, INVALID_PARAMS_CODE, "invalid transaction signature")?;
+    }
+    let signature = signed_by_all(account, config.clone(), &tx, &both);
+    submit(&mut env, tx, signature, true).await?;
+
+    // ERC-1271-style verification of the same 2-of-2 quorum over a message.
+    let hash = B256::repeat_byte(0x5a);
+    let target = Target::message(hash, account, 0);
+    let signature = TempoSignature::ConfigurableAccount(
+        ConfigurableAccountSignature::try_new(
+            account,
+            config.clone(),
+            vec![ecdsa_sign(&target), slh.sign(&target.payload)],
+        )
+        .expect("bounded owner approvals"),
+    );
+    let verifier = ISignatureVerifier::new(SIGNATURE_VERIFIER_ADDRESS, env.provider());
+    assert!(
+        verifier
+            .verifyConfigurableAccount(account, hash, signature.to_bytes())
+            .call()
+            .await?
+    );
+    Ok(())
+}
+
+/// Before T15, a `configV1` account is rejected before execution even when
+/// signed only by classical owners.
+#[tokio::test(flavor = "multi_thread")]
+async fn config_v1_rejected_when_inactive() -> eyre::Result<()> {
+    let mut env = environment().await?;
+    let chain_id = env.chain_id();
+    let first = signer(0xa1);
+    let second = signer(0xa2);
+    let config = two_of_two_v1(
+        B256::repeat_byte(0xa3),
+        [first.address().into_word(), second.address().into_word()],
+    );
+    let account = config.derive_account().unwrap();
+    env.fund_account(account).await?;
+    let mut keys = [first, second];
+    keys.sort_by_key(|key| key.address());
+    let sign = |key: &PrivateKeySigner, digest: B256| {
+        PrimitiveSignature::Secp256k1(key.sign_hash_sync(&digest).unwrap())
+    };
+    let tx = create_basic_aa_tx(chain_id, 0, vec![noop()], GAS_LIMIT);
+    reject_with(
+        &env,
+        tx.clone(),
+        signed_by_all(
+            account,
+            config,
+            &tx,
+            &[
+                &|target: &Target| sign(&keys[0], target.digest),
+                &|target: &Target| sign(&keys[1], target.digest),
+            ],
+        ),
+        TempoInvalidTransaction::ConfigurableAccount(ConfigurableAccountError::SlhDsaInactive),
+    )
+    .await
+}
+
+/// The tempo-pq demo flow: an EOA migrates with `upgradeAccountV1` to a sole SLH-DSA-SHAKE-256s
+/// owner, whose simulation returns the commitment it then stores with `AccountV1Upgraded`, and the
+/// account sends with that owner's TIP-1190 `configurableTx` approval.
+#[tokio::test(flavor = "multi_thread")]
+async fn eoa_upgrades_to_slh_dsa_256s_owner_with_upgrade_account_v1() -> eyre::Result<()> {
+    let mut env = t15_environment().await?;
+    let chain_id = env.chain_id();
+    let root = signer(0xb1);
+    let account = root.address();
+    env.fund_account(account).await?;
+    let slh = SlhDsa256sOwner::new(0xb2);
+    let config = ConfigurableAccountConfigV1 {
+        salt: keccak256([CONFIGURABLE_ACCOUNT_UPGRADE_DOMAIN, account.as_slice()].concat()),
+        version: 1,
+        threshold: 1,
+        owners: vec![ConfigurableAccountOwnerV1 {
+            owner_id: slh.owner_id(),
+            weight: 1,
+        }],
+    };
+    let expected = keccak256(
+        config
+            .commitment_preimage()
+            .map_err(|e| eyre::eyre!("{e:?}"))?,
+    );
+    let owners = vec![IConfigurableAccount::ConfigurableAccountOwnerV1 {
+        ownerId: slh.owner_id(),
+        weight: 1,
+    }];
+    let upgrade = Call::new(
+        CONFIGURABLE_ACCOUNT_ADDRESS,
+        IConfigurableAccount::upgradeAccountV1Call {
+            threshold: 1,
+            owners: owners.clone(),
+        }
+        .abi_encode(),
+    );
+
+    // A simulation returns the commitment and writes nothing.
+    assert_eq!(
+        env.provider()
+            .call(call_request(account, upgrade.input.clone()))
+            .latest()
+            .await?,
+        Bytes::from(IConfigurableAccount::upgradeAccountV1Call::abi_encode_returns(&expected))
+    );
+    assert_eq!(commitment(&env, account).await?, B256::ZERO);
+
+    // The root signs the upgrade.
+    let tx = create_basic_aa_tx(chain_id, 0, vec![upgrade], GAS_LIMIT);
+    let signature = TempoSignature::Primitive(PrimitiveSignature::Secp256k1(
+        root.sign_hash_sync(&tx.signature_hash())?,
+    ));
+    let receipt = submit(&mut env, tx, signature, true).await?;
+    assert_eq!(commitment(&env, account).await?, expected);
+    let upgraded = receipt
+        .logs()
+        .iter()
+        .filter(|log| log.address() == CONFIGURABLE_ACCOUNT_ADDRESS)
+        .map(|log| IConfigurableAccount::AccountV1Upgraded::decode_log(&log.inner))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(upgraded.len(), 1);
+    assert_eq!(
+        upgraded[0].data,
+        IConfigurableAccount::AccountV1Upgraded {
+            account,
+            commitment: expected,
+            salt: config.salt,
+            threshold: 1,
+            owners,
+        }
+    );
+
+    // The SLH-DSA owner sends for the account.
+    let tx = create_basic_aa_tx(chain_id, 1, vec![noop()], GAS_LIMIT);
+    let signature = signed_by_all(
+        account,
+        config,
+        &tx,
+        &[&|target: &Target| slh.sign(&target.payload)],
+    );
+    submit(&mut env, tx, signature, true).await?;
     Ok(())
 }

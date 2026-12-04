@@ -368,8 +368,8 @@ pub enum ConfigurableAccountError {
     /// The approvals do not satisfy the configuration's quorum.
     #[error("{0}")]
     Quorum(ConfigurableAccountQuorumError),
-    /// An SLH-DSA signature or owner approval before T15.
-    #[error("SLH-DSA signatures are not active before T15")]
+    /// An SLH-DSA signature or owner approval, or a `configV1` configuration, before T15.
+    #[error("SLH-DSA signatures and configV1 are not active before T15")]
     SlhDsaInactive,
 }
 

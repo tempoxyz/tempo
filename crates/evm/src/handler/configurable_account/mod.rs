@@ -209,7 +209,8 @@ pub(crate) fn verify(
             for role in aa.configurable_roles().into_iter().flatten() {
                 let inner_digest = role.signed.inner_digest(aa);
                 match role.signed {
-                    // SLH-DSA approvals sign the transaction's signing bytes (TIP-1190).
+                    // SLH-DSA approvals sign the transaction's signing bytes (TIP-1190
+                    // `configurableTx`).
                     ConfigurableRoleSigned::Transaction
                         if role.signature.has_slh_dsa_approval() =>
                     {
@@ -335,16 +336,16 @@ fn validate_configurable_roles(
     if roles.iter().any(Option::is_some) && !spec.is_t14() {
         return Err(ConfigurableAccountError::UnsupportedContext.into());
     }
-    // SLH-DSA owner approvals (TIP-1190) activate at T15 and authorize only the account's own
-    // transaction.
+    // TIP-1190 signatures (SLH-DSA approvals or a `configV1` configuration) activate at T15, and
+    // SLH-DSA approvals authorize only the account's own transaction.
     for role in roles.iter().flatten() {
-        if role.signature.has_slh_dsa_approval() {
-            if !spec.is_t15() {
-                return Err(ConfigurableAccountError::SlhDsaInactive.into());
-            }
-            if !matches!(role.signed, ConfigurableRoleSigned::Transaction) {
-                return Err(ConfigurableAccountError::InvalidSignatureContext.into());
-            }
+        if role.signature.uses_tip1190() && !spec.is_t15() {
+            return Err(ConfigurableAccountError::SlhDsaInactive.into());
+        }
+        if role.signature.has_slh_dsa_approval()
+            && !matches!(role.signed, ConfigurableRoleSigned::Transaction)
+        {
+            return Err(ConfigurableAccountError::InvalidSignatureContext.into());
         }
     }
     if spec.is_t14() && aa.signature().is_keychain() {
@@ -406,7 +407,9 @@ fn validate_configurable_roles(
                 // TIP-1108 prices the commitment write like account creation.
                 extra_gas += gas.get(GasId::NewAccountCost);
                 // `register_commitments` emits the registration event without metering.
-                let event = registration_event(address, signature.config()).into_log_data();
+                let event =
+                    registration_event(address, signature.config(), signature.config_commitment())
+                        .into_log_data();
                 extra_gas +=
                     u64::from(LOG) + gas.log_cost(event.topics().len() as u8, event.data.len());
                 state_gas += gas.new_account_state_gas();

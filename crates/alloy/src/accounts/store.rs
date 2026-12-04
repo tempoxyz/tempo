@@ -2572,7 +2572,7 @@ fn writable_signature(
             }
         }
         // A primitive authorization signature never decodes as SLH-DSA.
-        PrimitiveSignature::SlhDsa128s(_) => {
+        PrimitiveSignature::SlhDsa128s(_) | PrimitiveSignature::SlhDsa256s(_) => {
             return Err(TempoAccountsError::InvalidAuthorization(
                 "SLH-DSA signs only as a configurable account owner",
             ));

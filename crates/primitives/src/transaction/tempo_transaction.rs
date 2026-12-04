@@ -42,9 +42,12 @@ pub enum SignatureType {
     WebAuthn = 2,
     /// A configurable delegate authenticated by its primitive owner quorum (T14).
     ConfigurableAccount = 3,
-    /// An SLH-DSA-SHA2-128s owner approval (TIP-1190). Not yet an access key type: RLP decoding
-    /// and the keychain reject it.
+    /// An SLH-DSA-SHA2-128s owner approval. Never an access key type: RLP decoding and the
+    /// keychain reject it.
     SlhDsa128s = 4,
+    /// An SLH-DSA-SHAKE-256s owner approval. Never an access key type: RLP decoding and the
+    /// keychain reject it.
+    SlhDsa256s = 5,
 }
 
 impl From<SignatureType> for u8 {
@@ -55,6 +58,7 @@ impl From<SignatureType> for u8 {
             SignatureType::WebAuthn => 2,
             SignatureType::ConfigurableAccount => 3,
             SignatureType::SlhDsa128s => 4,
+            SignatureType::SlhDsa256s => 5,
         }
     }
 }
@@ -69,7 +73,7 @@ impl From<SignatureType> for AbiSignatureType {
             SignatureType::WebAuthn => Self::WebAuthn,
             SignatureType::ConfigurableAccount => Self::ConfigurableAccount,
             // Not a keychain key type; the keychain rejects the invalid value.
-            SignatureType::SlhDsa128s => Self::__Invalid,
+            SignatureType::SlhDsa128s | SignatureType::SlhDsa256s => Self::__Invalid,
         }
     }
 }
@@ -106,7 +110,7 @@ impl alloy_rlp::Decodable for SignatureType {
             1 => Ok(Self::P256),
             2 => Ok(Self::WebAuthn),
             3 => Ok(Self::ConfigurableAccount),
-            // SLH-DSA (4) is not a key authorization key type.
+            // SLH-DSA (4, 5) is not a key authorization key type.
             _ => Err(alloy_rlp::Error::Custom("Invalid signature type")),
         }
     }

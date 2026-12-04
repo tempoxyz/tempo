@@ -52,7 +52,7 @@ fn config() -> ConfigurableAccountConfig {
 
 fn approval(owner: u8) -> ConfigurableAccountSimulationApproval {
     ConfigurableAccountSimulationApproval {
-        owner: Address::repeat_byte(owner),
+        owner: Address::repeat_byte(owner).into_word(),
         key_type: Some(PrimitiveSignatureType::Secp256k1),
         key_data: None,
     }
@@ -63,7 +63,7 @@ fn spec(
 ) -> ConfigurableAccountSimulationSpec {
     ConfigurableAccountSimulationSpec {
         signer: None,
-        config: config(),
+        config: config().into(),
         approvals,
     }
 }
@@ -192,7 +192,7 @@ fn grant_simulation_signs_the_grant_with_mock_owner_approvals() {
         .as_configurable_account()
         .expect("the grant carries the mock quorum");
     assert_eq!(signature.account(), admin);
-    assert_eq!(signature.config(), &config());
+    assert_eq!(signature.config().as_v0(), Some(&config()));
     assert_eq!(signature.signatures().len(), 2);
 }
 

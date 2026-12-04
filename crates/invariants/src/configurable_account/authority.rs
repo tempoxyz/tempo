@@ -30,7 +30,7 @@ pub fn authority(tx: &TempoTxEnvelope, sender: Address) -> Authority {
         TempoSignature::ConfigurableAccount(signature) => {
             authority
                 .quorums
-                .push(quorum(Role::Sender, signature, signature_hash));
+                .extend(quorum(Role::Sender, signature, signature_hash));
         }
         TempoSignature::Keychain(keychain) => {
             authority.access_key_type = Some(keychain.signature.signature_type().into());
@@ -40,7 +40,7 @@ pub fn authority(tx: &TempoTxEnvelope, sender: Address) -> Authority {
                         KeychainSignature::signing_hash(signature_hash, keychain.user_address);
                     authority
                         .quorums
-                        .push(quorum(Role::AccessKey, signature, inner));
+                        .extend(quorum(Role::AccessKey, signature, inner));
                 }
                 AccountSignature::Primitive(_) => {
                     if let Ok(key_id) = keychain.key_id(&signature_hash) {
@@ -61,7 +61,7 @@ pub fn authority(tx: &TempoTxEnvelope, sender: Address) -> Authority {
                 let digest = grant.signature_hash();
                 authority
                     .quorums
-                    .push(quorum(Role::KeyAuthorization, signature, digest));
+                    .extend(quorum(Role::KeyAuthorization, signature, digest));
             }
             AccountSignature::Primitive(_) => {
                 if let Ok(signer) = grant.recover_signer() {
@@ -78,14 +78,19 @@ pub fn authority(tx: &TempoTxEnvelope, sender: Address) -> Authority {
     authority
 }
 
-/// `signature`'s quorum, its approvals recovered over the TIP-1107 digest.
-fn quorum(role: Role, signature: &ConfigurableAccountSignature, inner_digest: B256) -> Quorum {
+/// `signature`'s quorum, its approvals recovered over the TIP-1107 digest, or `None` for a
+/// TIP-1190 `configV1` configuration, which the TIP-1107 model does not cover.
+fn quorum(
+    role: Role,
+    signature: &ConfigurableAccountSignature,
+    inner_digest: B256,
+) -> Option<Quorum> {
     let account = signature.account();
     let digest = signature.digest(inner_digest);
-    Quorum {
+    Some(Quorum {
         role,
         account,
-        config: spec::from_primitive(signature.config()),
+        config: spec::from_primitive(signature.config().as_v0()?),
         approvals: signature
             .signatures()
             .iter()
@@ -95,5 +100,5 @@ fn quorum(role: Role, signature: &ConfigurableAccountSignature, inner_digest: B2
                 slh_dsa: approval.is_slh_dsa(),
             })
             .collect(),
-    }
+    })
 }
