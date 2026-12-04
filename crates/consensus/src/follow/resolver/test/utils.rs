@@ -11,17 +11,8 @@ use std::{
 
 use alloy_consensus::Header;
 use bytes::Bytes;
-use commonware_codec::{Encode as _, FixedSize, types::lazy::Lazy};
-use commonware_consensus::{
-    simplex::{
-        scheme::bls12381_threshold::vrf::{
-            Certificate as VrfCertificate, Scheme, Signature as VrfSignature,
-        },
-        types::{Finalization, Proposal},
-    },
-    types::{Epoch, Height, Round, View},
-};
-use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
+use commonware_codec::Encode as _;
+use commonware_consensus::types::{Epoch, Height};
 use parking_lot::Mutex;
 use reth_node_core::primitives::SealedBlock;
 use tempo_node::rpc::consensus::CertifiedBlock;
@@ -49,17 +40,8 @@ pub(super) fn make_block(height: u64) -> Block {
 pub(super) fn make_certified_block(height: Height) -> (CertifiedBlock, Bytes) {
     let block = make_block(height.get());
     let digest = block.digest();
-    let signature_bytes = [0u8; <VrfSignature<MinSig> as FixedSize>::SIZE];
-    let finalization = Finalization::<Scheme<PublicKey, MinSig>, Digest> {
-        proposal: Proposal::new(
-            Round::new(Epoch::zero(), View::new(height.get())),
-            View::zero(),
-            digest,
-        ),
-        certificate: VrfCertificate {
-            signature: Lazy::deferred(&mut commonware_codec::Copying(&signature_bytes[..]), ()),
-        },
-    };
+    let finalization =
+        crate::test_utils::make_dummy_certificate(digest, Epoch::zero(), height.get());
     let value = (finalization.clone(), block.clone()).encode();
     let certified = CertifiedBlock {
         epoch: 0,

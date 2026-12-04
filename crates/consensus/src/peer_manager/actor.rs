@@ -437,7 +437,7 @@ mod tests {
     };
 
     use alloy_consensus::Header;
-    use alloy_primitives::{Address as AlloyAddress, B256, Keccak256, U256};
+    use alloy_primitives::{Address as AlloyAddress, B256, Keccak256, U256, keccak256};
     use commonware_actor::Feedback;
     use commonware_codec::Encode as _;
     use commonware_cryptography::{
@@ -447,6 +447,7 @@ mod tests {
             primitives::{sharing::Mode, variant::MinSig},
         },
         ed25519::PrivateKey,
+        ml_dsa::{self, MlDsa65},
     };
     use commonware_p2p::{PeerSetSubscription, TrackedPeers};
     use commonware_runtime::{Runner as _, deterministic::Runner};
@@ -459,14 +460,12 @@ mod tests {
     };
     use tempo_node::evm::{TempoEvm, TempoEvmConfig};
     use tempo_precompiles::{
+        VALIDATOR_CONFIG_V3_ADDRESS,
         storage::{StorageCtx, hashmap::HashMapStorageProvider},
-        validator_config_v2::{IValidatorConfigV2, VALIDATOR_NS_ADD},
+        validator_config_v3::{IValidatorConfigV3, VALIDATOR_V3_NS_ADD},
     };
 
     use super::*;
-
-    const VALIDATOR_CONFIG_V2_ADDRESS: AlloyAddress =
-        alloy_primitives::address!("0xCCCCCCCC00000000000000000000000000000001");
 
     struct TestExecutionNode {
         hash: B256,
@@ -536,23 +535,21 @@ mod tests {
         }
     }
 
-    impl AddressableManager for RecordingOracle {
-        fn track<R>(&mut self, id: u64, peers: R) -> Feedback
-        where
-            R: Into<AddressableTrackedPeers<PublicKey>> + Send,
-        {
-            let peers = peers.into();
-            self.tracked.lock().unwrap().push((
-                id,
-                Peers {
-                    primary: peers.primary,
-                    secondary: peers.secondary,
-                },
-            ));
+    impl PeerOracle for RecordingOracle {
+        fn track_peers(
+            &mut self,
+            id: u64,
+            primary: ordered::Map<PublicKey, (Address, P2pSuite)>,
+            secondary: ordered::Map<PublicKey, (Address, P2pSuite)>,
+        ) -> Feedback {
+            self.tracked
+                .lock()
+                .unwrap()
+                .push((id, Peers { primary, secondary }));
             Feedback::Ok
         }
 
-        fn overwrite(&mut self, _peers: ordered::Map<PublicKey, Address>) -> Feedback {
+        fn overwrite_addresses(&mut self, _peers: ordered::Map<PublicKey, Address>) -> Feedback {
             panic!("test expects a peer membership change")
         }
     }
@@ -560,6 +557,7 @@ mod tests {
     struct ValidatorFixture {
         private_key: PrivateKey,
         public_key: PublicKey,
+        ml_dsa_private_key: ml_dsa::PrivateKey<MlDsa65>,
         validator_address: AlloyAddress,
         ingress: String,
         egress: String,
@@ -569,6 +567,7 @@ mod tests {
     fn peer(seed: u8) -> ValidatorFixture {
         let private_key = PrivateKey::from_seed(u64::from(seed));
         let public_key = private_key.public_key();
+        let ml_dsa_private_key = crate::test_utils::ml_dsa_key_for_ed25519(&public_key);
         let validator_address = AlloyAddress::repeat_byte(seed);
         let egress_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, seed));
         let ingress_socket = SocketAddr::new(egress_ip, 8000 + u16::from(seed));
@@ -580,6 +579,7 @@ mod tests {
         ValidatorFixture {
             private_key,
             public_key,
+            ml_dsa_private_key,
             validator_address,
             ingress: ingress_socket.to_string(),
             egress: egress_ip.to_string(),
@@ -588,29 +588,38 @@ mod tests {
     }
 
     impl ValidatorFixture {
-        fn add_validator_call(&self) -> IValidatorConfigV2::addValidatorCall {
+        fn add_validator_call(&self) -> IValidatorConfigV3::addValidatorCall {
+            let ml_dsa_pk_bytes = self.ml_dsa_private_key.public_key().encode();
+            let ml_dsa_pk_hash = keccak256(&ml_dsa_pk_bytes);
             let mut hasher = Keccak256::new();
             hasher.update(1u64.to_be_bytes());
-            hasher.update(VALIDATOR_CONFIG_V2_ADDRESS.as_slice());
+            hasher.update(VALIDATOR_CONFIG_V3_ADDRESS.as_slice());
             hasher.update(self.validator_address.as_slice());
             hasher.update([self.ingress.len() as u8]);
             hasher.update(self.ingress.as_bytes());
             hasher.update([self.egress.len() as u8]);
             hasher.update(self.egress.as_bytes());
+            hasher.update(ml_dsa_pk_hash.as_slice());
             hasher.update(self.validator_address.as_slice());
             let message = hasher.finalize();
             let signature = self
                 .private_key
-                .sign(VALIDATOR_NS_ADD, message.as_slice())
+                .sign(VALIDATOR_V3_NS_ADD, message.as_slice())
+                .encode();
+            let ml_dsa_signature = self
+                .ml_dsa_private_key
+                .sign(VALIDATOR_V3_NS_ADD, message.as_slice())
                 .encode();
 
-            IValidatorConfigV2::addValidatorCall {
+            IValidatorConfigV3::addValidatorCall {
                 validatorAddress: self.validator_address,
                 publicKey: public_key_to_b256(&self.public_key),
+                mlDsaPublicKey: ml_dsa_pk_bytes.into(),
                 ingress: self.ingress.clone(),
                 egress: self.egress.clone(),
                 feeRecipient: self.validator_address,
                 signature: signature.into(),
+                mlDsaSignature: ml_dsa_signature.into(),
             }
         }
     }
@@ -622,7 +631,7 @@ mod tests {
         let owner = AlloyAddress::repeat_byte(0xAA);
 
         StorageCtx::enter(&mut storage, || -> eyre::Result<()> {
-            let mut config = ValidatorConfigV2::new();
+            let mut config = ValidatorConfigV3::new();
             config.initialize(owner)?;
             for validator in validators {
                 config.add_validator(owner, validator.add_validator_call())?;
@@ -674,14 +683,20 @@ mod tests {
         })
     }
 
-    fn assert_peer(map: &ordered::Map<PublicKey, Address>, validator: &ValidatorFixture) {
+    fn assert_peer(
+        map: &ordered::Map<PublicKey, (Address, P2pSuite)>,
+        validator: &ValidatorFixture,
+    ) {
         assert_eq!(
-            map.get_value(&validator.public_key),
+            map.get_value(&validator.public_key).map(|(addr, _)| addr),
             Some(&validator.p2p_address),
         );
     }
 
-    fn assert_no_peer(map: &ordered::Map<PublicKey, Address>, validator: &ValidatorFixture) {
+    fn assert_no_peer(
+        map: &ordered::Map<PublicKey, (Address, P2pSuite)>,
+        validator: &ValidatorFixture,
+    ) {
         assert!(map.get_value(&validator.public_key).is_none());
     }
 

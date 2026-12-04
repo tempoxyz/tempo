@@ -431,16 +431,7 @@ mod tests {
     //! codec without being decoded.
 
     use alloy_primitives::B256;
-    use commonware_codec::{FixedSize, types::lazy::Lazy};
-    use commonware_consensus::{
-        simplex::{
-            scheme::bls12381_threshold::vrf::{
-                Certificate as VrfCertificate, Signature as VrfSignature,
-            },
-            types::Proposal,
-        },
-        types::{Epoch, Round, View},
-    };
+    use commonware_consensus::types::Epoch;
     use commonware_macros::test_traced;
     use commonware_runtime::{Runner as _, deterministic};
 
@@ -476,21 +467,8 @@ mod tests {
     ///
     /// The threshold signature is garbage bytes deferred behind [`Lazy`];
     /// anchor selection never decodes it.
-    fn make_finalization(
-        height: u64,
-        digest: Digest,
-    ) -> Finalization<Scheme<PublicKey, MinSig>, Digest> {
-        let signature_bytes = [0u8; <VrfSignature<MinSig> as FixedSize>::SIZE];
-        Finalization {
-            proposal: Proposal::new(
-                Round::new(Epoch::zero(), View::new(height)),
-                View::zero(),
-                digest,
-            ),
-            certificate: VrfCertificate {
-                signature: Lazy::deferred(&mut commonware_codec::Copying(&signature_bytes[..]), ()),
-            },
-        }
+    fn make_finalization(height: u64, digest: Digest) -> crate::gossip::Certificate {
+        crate::test_utils::make_dummy_certificate(digest, Epoch::zero(), height)
     }
 
     async fn put_cert(

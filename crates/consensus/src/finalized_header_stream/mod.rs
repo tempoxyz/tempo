@@ -28,7 +28,11 @@ use tempo_node::rpc::consensus::{CertifiedBlock, Query};
 use tempo_primitives::TempoHeader;
 use tracing::{info, instrument, warn};
 
-use crate::finalization_verifier::{Error as VerificationError, FinalizationVerifier};
+use crate::{
+    epoch::SchemeProvider,
+    finalization_verifier::{Error as VerificationError, FinalizationVerifier},
+    validators::PqKeyProvider,
+};
 
 #[cfg(test)]
 mod test;
@@ -52,11 +56,13 @@ pub struct Config {
     pub chunk_size: u64,
     /// Delay before polling again when the latest certificate has not advanced.
     pub poll_interval: Duration,
+    pub(crate) scheme_provider: Option<SchemeProvider>,
+    pub(crate) pq_key_provider: PqKeyProvider,
 }
 
 impl Config {
     /// Create a stream configuration with conservative fetching defaults.
-    pub const fn new(
+    pub fn new(
         start_after: B256,
         network_identity: Option<NetworkIdentity>,
         epoch_length: NonZeroU64,
@@ -68,7 +74,21 @@ impl Config {
             fetch_concurrency: DEFAULT_FETCH_CONCURRENCY,
             chunk_size: DEFAULT_CHUNK_SIZE,
             poll_interval: DEFAULT_POLL_INTERVAL,
+            scheme_provider: None,
+            pq_key_provider: PqKeyProvider::empty(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_pq_key_provider(mut self, pq_key_provider: PqKeyProvider) -> Self {
+        self.pq_key_provider = pq_key_provider;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_scheme_provider(mut self, scheme_provider: SchemeProvider) -> Self {
+        self.scheme_provider = Some(scheme_provider);
+        self
     }
 }
 
@@ -144,14 +164,24 @@ where
             .expect("failed to get epoch containing start block");
 
         let verifier = if let Some(identity) = &config.network_identity {
-            let mut verifier = FinalizationVerifier::new(identity.clone(), epoch_strategy.clone());
+            let mut verifier = FinalizationVerifier::new(identity.clone(), epoch_strategy.clone())
+                .with_pq_key_provider(config.pq_key_provider.clone());
+            if let Some(scheme_provider) = &config.scheme_provider {
+                verifier = verifier.with_scheme_provider(scheme_provider.clone());
+            }
 
             // If the start block is one or more epoch transitions ahead of the initial identity,
             // check if it could make sense to fetch the identity by reading latest processed boundary block.
             if start_block_epoch.epoch().get() >= identity.from_epoch {
                 if start_block_epoch.last().get() == start_after.number {
                     // Always fetch identity from start block if it's the last block in its epoch.
-                    verifier = verifier_from_start(&rpc, &epoch_strategy, start_after).await?;
+                    verifier = verifier_from_start(
+                        &rpc,
+                        &epoch_strategy,
+                        start_after,
+                        config.pq_key_provider.clone(),
+                    )
+                    .await?;
                 } else {
                     let latest_finalization = rpc.finalization(Query::Latest).await?;
 
@@ -162,7 +192,13 @@ where
                             .decode_and_verify(&mut rng, &latest_finalization)
                             .is_err_and(|error| error.is_signature_mismatch())
                     {
-                        verifier = verifier_from_start(&rpc, &epoch_strategy, start_after).await?;
+                        verifier = verifier_from_start(
+                            &rpc,
+                            &epoch_strategy,
+                            start_after,
+                            config.pq_key_provider.clone(),
+                        )
+                        .await?;
                     }
                 }
             }
@@ -170,7 +206,13 @@ where
             verifier
         } else {
             // If we don't have an initial identity, our only option is to fetch identity from the start block.
-            verifier_from_start(&rpc, &epoch_strategy, start_after).await?
+            verifier_from_start(
+                &rpc,
+                &epoch_strategy,
+                start_after,
+                config.pq_key_provider.clone(),
+            )
+            .await?
         };
 
         if let Some(configured) = &config.network_identity {
@@ -387,6 +429,7 @@ async fn verifier_from_start<P>(
     rpc: &Rpc<P>,
     strategy: &FixedEpocher,
     start: BlockNumHash,
+    pq_key_provider: PqKeyProvider,
 ) -> Result<FinalizationVerifier, Error>
 where
     P: Provider<TempoNetwork>,
@@ -404,13 +447,21 @@ where
         reason: error.to_string(),
     })?;
 
-    Ok(FinalizationVerifier::new(
+    let verifier = FinalizationVerifier::new(
         NetworkIdentity {
             from_epoch: outcome.epoch,
             identity: *outcome.network_identity(),
         },
         strategy.clone(),
-    ))
+    )
+    .with_pq_key_provider(pq_key_provider);
+    verifier
+        .decode_dkg_outcome_and_register_boundary(boundary_header.extra_data().as_ref())
+        .map_err(|error| Error::MalformedBoundary {
+            height: boundary_header.number(),
+            reason: error.to_string(),
+        })?;
+    Ok(verifier)
 }
 
 fn latest_boundary_at_or_before(strategy: &FixedEpocher, height: u64) -> Result<u64, Error> {

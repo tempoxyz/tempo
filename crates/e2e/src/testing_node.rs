@@ -206,6 +206,7 @@ where
     pub fn adopt_identity_from(&mut self, identity_source: Self) {
         self.uid = identity_source.uid;
         self.private_key = identity_source.private_key;
+        self.ml_dsa_private_key = identity_source.ml_dsa_private_key;
         self.partition_prefix = identity_source.partition_prefix;
         self.share = identity_source.share;
         self.network_identity = identity_source.network_identity;

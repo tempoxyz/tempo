@@ -184,24 +184,29 @@ pub(crate) fn read_pq_participants(
         .wrap_err("duplicate Ed25519 or ML-DSA-65 validator public key in ValidatorConfigV3")
 }
 
+type ResolveLatestFn = dyn Fn(
+        &ordered::Set<PublicKey>,
+    ) -> eyre::Result<ordered::BiMap<PublicKey, ml_dsa::PublicKey<MlDsa65>>>
+    + Send
+    + Sync;
+type ResolveAtHashFn = dyn Fn(
+        B256,
+        &ordered::Set<PublicKey>,
+    ) -> eyre::Result<ordered::BiMap<PublicKey, ml_dsa::PublicKey<MlDsa65>>>
+    + Send
+    + Sync;
+
 /// Resolves validator ML-DSA-65 public keys from on-chain ValidatorConfigV3 state.
 #[derive(Clone)]
 pub(crate) struct PqKeyProvider {
-    resolve_latest: Arc<
-        dyn Fn(
-                &ordered::Set<PublicKey>,
-            ) -> eyre::Result<ordered::BiMap<PublicKey, ml_dsa::PublicKey<MlDsa65>>>
-            + Send
-            + Sync,
-    >,
-    resolve_at_hash: Arc<
-        dyn Fn(
-                B256,
-                &ordered::Set<PublicKey>,
-            ) -> eyre::Result<ordered::BiMap<PublicKey, ml_dsa::PublicKey<MlDsa65>>>
-            + Send
-            + Sync,
-    >,
+    resolve_latest: Arc<ResolveLatestFn>,
+    resolve_at_hash: Arc<ResolveAtHashFn>,
+}
+
+impl std::fmt::Debug for PqKeyProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqKeyProvider").finish_non_exhaustive()
+    }
 }
 
 impl PqKeyProvider {
@@ -242,17 +247,6 @@ impl PqKeyProvider {
         }
     }
 
-    /// Creates a provider backed by an in-memory map (for unit tests).
-    #[cfg(test)]
-    pub(crate) fn from_map(keys: ordered::BiMap<PublicKey, ml_dsa::PublicKey<MlDsa65>>) -> Self {
-        let keys = Arc::new(keys);
-        let keys_at = keys.clone();
-        Self {
-            resolve_latest: Arc::new(move |players| resolve_from_map(&keys, players)),
-            resolve_at_hash: Arc::new(move |_, players| resolve_from_map(&keys_at, players)),
-        }
-    }
-
     /// Creates a provider that always fails when no execution state is attached.
     pub(crate) fn empty() -> Self {
         Self {
@@ -262,6 +256,18 @@ impl PqKeyProvider {
             resolve_at_hash: Arc::new(|_, _| {
                 Err(eyre!("no ValidatorConfigV3 key provider configured"))
             }),
+        }
+    }
+
+    /// Creates a provider that deterministically derives ML-DSA-65 public keys
+    /// from Ed25519 public keys (for unit tests without execution state).
+    #[cfg(test)]
+    pub(crate) fn deterministic() -> Self {
+        let resolve =
+            |players: &ordered::Set<PublicKey>| Ok(crate::test_utils::pq_participants_for(players));
+        Self {
+            resolve_latest: Arc::new(resolve),
+            resolve_at_hash: Arc::new(move |_, players| resolve(players)),
         }
     }
 
@@ -281,23 +287,6 @@ impl PqKeyProvider {
     ) -> eyre::Result<ordered::BiMap<PublicKey, ml_dsa::PublicKey<MlDsa65>>> {
         (self.resolve_at_hash)(block_hash, players).or_else(|_| (self.resolve_latest)(players))
     }
-}
-
-#[cfg(test)]
-fn resolve_from_map(
-    keys: &ordered::BiMap<PublicKey, ml_dsa::PublicKey<MlDsa65>>,
-    players: &ordered::Set<PublicKey>,
-) -> eyre::Result<ordered::BiMap<PublicKey, ml_dsa::PublicKey<MlDsa65>>> {
-    let pairs = players
-        .iter()
-        .map(|pk| {
-            let ml_pk = keys
-                .get_value(pk)
-                .ok_or_eyre(format!("missing ML-DSA-65 public key for {pk}"))?;
-            Ok((pk.clone(), ml_pk.clone()))
-        })
-        .collect::<eyre::Result<Vec<_>>>()?;
-    ordered::BiMap::try_from_iter(pairs).wrap_err("duplicate validator key in test map")
 }
 
 /// Reads the validator state at the given block hash.
@@ -427,7 +416,7 @@ pub(crate) struct DecodedValidatorV3 {
 }
 
 impl DecodedValidatorV3 {
-    #[instrument(ret(Display, level = Level::DEBUG), err(level = Level::WARN))]
+    #[instrument(skip(mlDsaPublicKey), ret(Display, level = Level::DEBUG), err(level = Level::WARN))]
     pub(crate) fn decode_from_contract(
         IValidatorConfigV3::Validator {
             publicKey,
@@ -480,9 +469,9 @@ impl DecodedValidatorV3 {
 impl std::fmt::Display for DecodedValidatorV3 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_fmt(format_args!(
-            "public key = {}, ml_dsa_public_key = {}, ingress = {}, egress = {}, added_at_height: {}, deleted_at_height = {}, index = {}, address = {}",
+            "public key = {}, ml_dsa_public_key_bytes = {}, ingress = {}, egress = {}, added_at_height: {}, deleted_at_height = {}, index = {}, address = {}",
             self.public_key,
-            self.ml_dsa_public_key,
+            self.ml_dsa_public_key.as_ref().len(),
             self.ingress,
             self.egress,
             self.added_at_height,

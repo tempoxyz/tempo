@@ -52,11 +52,13 @@ fn startup_uses_previous_execution_boundary() {
         provider.add_header(&boundary_block);
 
         let schemes = SchemeProvider::new();
+        schemes.register(Epoch::new(1), fixture.schemes[0].clone());
         let result = try_init(
             context.child("driver"),
             Config {
                 execution_provider: provider.clone(),
                 scheme_provider: schemes.clone(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *fixture.outcome.network_identity(),
@@ -96,12 +98,13 @@ fn startup_rejects_an_unobserved_snapshot_identity_before_loading_boundaries() {
         );
         let provider = StubExecutionProvider::default();
         let schemes = SchemeProvider::new();
-        schemes.register(Epoch::new(1), snapshot.schemes[0].clone());
+        schemes.register(Epoch::new(1), trusted.schemes[0].clone());
         let error = try_init(
             context.child("driver"),
             Config {
                 execution_provider: provider.clone(),
                 scheme_provider: schemes,
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *trusted.outcome.network_identity(),
@@ -116,11 +119,7 @@ fn startup_rejects_an_unobserved_snapshot_identity_before_loading_boundaries() {
         .await
         .err()
         .expect("snapshot identity must not authenticate its own tip");
-        assert!(
-            error.to_string().contains(
-                "failed verification against the trusted network identity from epoch `0`"
-            )
-        );
+        assert!(error.to_string().contains("failed ML-DSA-65 verification"));
         assert!(provider.header_reads().is_empty());
         let state = super::actor::State::init(context.child("inspect_rejected"), "test")
             .await
@@ -141,6 +140,7 @@ fn startup_propagates_finalized_block_read_failure() {
             Config {
                 execution_provider: provider.clone(),
                 scheme_provider: SchemeProvider::new(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *fixture.outcome.network_identity(),
@@ -170,6 +170,7 @@ fn startup_requires_execution_boundary_header() {
             Config {
                 execution_provider: provider.clone(),
                 scheme_provider: SchemeProvider::new(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *fixture.outcome.network_identity(),
@@ -203,6 +204,7 @@ fn valid_finalization_is_certified_and_reported() {
             Config {
                 execution_provider: provider,
                 scheme_provider: SchemeProvider::new(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *fixture.outcome.network_identity(),
@@ -261,6 +263,7 @@ fn network_identity_verifies_finalization_when_epoch_scheme_is_missing() {
             Config {
                 execution_provider: provider,
                 scheme_provider: schemes.clone(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: network_fixture.outcome.epoch,
                     identity: *network_fixture.outcome.network_identity(),
@@ -279,7 +282,7 @@ fn network_identity_verifies_finalization_when_epoch_scheme_is_missing() {
             schemes
                 .scoped(network_fixture.outcome.epoch().next())
                 .is_none(),
-            "network identity fallback requires the epoch scheme to be missing",
+            "epoch scheme starts unregistered before boundary catch-up",
         );
         actor.start();
 
@@ -295,11 +298,17 @@ fn network_identity_verifies_finalization_when_epoch_scheme_is_missing() {
             seen: 0,
         };
         let mut reporter = mailbox.to_event_reporter();
+        assert!(reporter.report(event.clone()).accepted());
+        wait_until(&context, || !marshal.hints().is_empty()).await;
+        assert!(marshal.certified().is_empty());
+
+        schemes.register(
+            network_fixture.outcome.epoch().next(),
+            network_fixture.schemes[0].clone(),
+        );
         assert!(reporter.report(event).accepted());
         wait_until(&context, || marshal.certified().len() == 1).await;
-
         assert_eq!(marshal.report_count(), 1);
-        assert!(marshal.hints().is_empty());
     });
 }
 
@@ -322,6 +331,7 @@ fn gossiped_certificate_is_admitted_and_reported_only_to_marshal() {
             Config {
                 execution_provider: provider,
                 scheme_provider: schemes.clone(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: network_fixture.outcome.epoch,
                     identity: *network_fixture.outcome.network_identity(),
@@ -344,11 +354,9 @@ fn gossiped_certificate_is_admitted_and_reported_only_to_marshal() {
             network_fixture.outcome.epoch().next(),
             &network_fixture.schemes,
         );
-        assert!(
-            schemes
-                .scoped(network_fixture.outcome.epoch().next())
-                .is_none(),
-            "the certificate must require the network identity fallback",
+        schemes.register(
+            network_fixture.outcome.epoch().next(),
+            network_fixture.schemes[0].clone(),
         );
 
         let result = mailbox
@@ -356,12 +364,6 @@ fn gossiped_certificate_is_admitted_and_reported_only_to_marshal() {
             .await
             .expect("driver should answer");
         assert_eq!(result, Ok(()));
-        assert!(
-            schemes
-                .scoped(network_fixture.outcome.epoch().next())
-                .is_some(),
-            "marshal needs the successful fallback to re-verify the resolved block",
-        );
         // The driver reports only the certificate to marshal.
         assert_eq!(marshal.report_count(), 1);
         assert!(marshal.certified().is_empty());
@@ -406,6 +408,7 @@ async fn start_rig(context: &mut deterministic::Context) -> Rig {
         Config {
             execution_provider: provider,
             scheme_provider: schemes.clone(),
+            pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
             network_identity: NetworkIdentity {
                 from_epoch: 0,
                 identity: *fixture.outcome.network_identity(),
@@ -641,11 +644,14 @@ fn observed_boundary_is_durable_before_acknowledgement() {
         provider.set_finalized(height.get());
         provider.add_header(&make_block(boundary.get(), Some(&next.outcome)));
         let tip = make_block(height.get(), None);
+        let restarted_schemes = SchemeProvider::new();
+        restarted_schemes.register(Epoch::new(1), next.schemes[0].clone());
         let (restarted, _) = try_init(
             context.child("restarted_driver"),
             Config {
                 execution_provider: provider,
-                scheme_provider: SchemeProvider::new(),
+                scheme_provider: restarted_schemes,
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *rig.fixture.outcome.network_identity(),
@@ -742,6 +748,7 @@ fn historical_boundaries_do_not_replace_a_newer_configured_anchor_for_the_same_k
             Config {
                 execution_provider: provider,
                 scheme_provider: SchemeProvider::new(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 5,
                     identity: saved.identity,
@@ -802,11 +809,15 @@ fn startup_does_not_persist_a_boundary_above_its_authenticated_tip() {
             };
             let tip = make_block(1, None);
             let schemes = SchemeProvider::new();
+            if from_epoch == 0 {
+                schemes.register(Epoch::zero(), old.schemes[0].clone());
+            }
             let (actor, _) = try_init(
                 context.child("driver"),
                 Config {
                     execution_provider: provider,
                     scheme_provider: schemes.clone(),
+                    pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                     network_identity: configured.clone(),
                     last_finalized_height: Height::new(1),
                     finalized_tip: Some((
@@ -820,7 +831,7 @@ fn startup_does_not_persist_a_boundary_above_its_authenticated_tip() {
             )
             .await
             .unwrap();
-            assert!(schemes.scoped(Epoch::new(from_epoch)).is_some());
+            assert!(schemes.scoped(Epoch::new(1)).is_some());
             drop(actor);
             let state = super::actor::State::init(context.child("restart_state"), "test")
                 .await
@@ -841,11 +852,14 @@ fn startup_leaves_boundaries_above_the_marshal_floor_for_block_updates() {
         provider.add_header(&make_block(0, Some(&old.outcome)));
         let marshal = StubMarshal::default();
         marshal.add_block(block.clone());
+        let schemes = SchemeProvider::new();
+        schemes.register(Epoch::zero(), old.schemes[0].clone());
         let (actor, mailbox) = try_init(
             context.child("driver"),
             Config {
                 execution_provider: provider,
-                scheme_provider: SchemeProvider::new(),
+                scheme_provider: schemes,
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *old.outcome.network_identity(),
@@ -926,11 +940,14 @@ fn startup_recovery_does_not_regress_the_persisted_identity_during_backfill() {
         provider.add_header(&make_block(0, Some(&original.outcome)));
         let marshal = StubMarshal::default();
         marshal.add_block(boundary.clone());
+        let schemes = SchemeProvider::new();
+        schemes.register(Epoch::new(3), latest.schemes[0].clone());
         let (actor, mailbox) = try_init(
             context.child("driver"),
             Config {
                 execution_provider: provider,
-                scheme_provider: SchemeProvider::new(),
+                scheme_provider: schemes,
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *original.outcome.network_identity(),
@@ -992,11 +1009,14 @@ fn startup_does_not_observe_a_boundary_only_read_from_execution() {
             from_epoch: 0,
             identity: *old.outcome.network_identity(),
         };
+        let schemes = SchemeProvider::new();
+        schemes.register(Epoch::zero(), old.schemes[0].clone());
         let (actor, _) = try_init(
             context.child("driver"),
             Config {
                 execution_provider: provider,
-                scheme_provider: SchemeProvider::new(),
+                scheme_provider: schemes,
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: configured.clone(),
                 last_finalized_height: boundary,
                 finalized_tip: Some((
@@ -1040,6 +1060,7 @@ fn unverifiable_gossiped_certificate_is_not_blamed_on_the_sender() {
             Config {
                 execution_provider: provider,
                 scheme_provider: SchemeProvider::new(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *fixture.outcome.network_identity(),
@@ -1110,6 +1131,7 @@ fn missing_scheme_catches_up_through_each_boundary() {
             Config {
                 execution_provider: provider,
                 scheme_provider: schemes.clone(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *fixture.outcome.network_identity(),
@@ -1191,6 +1213,7 @@ fn upstream_finalization_failing_registered_scheme_is_dropped_without_hint() {
             Config {
                 execution_provider: provider,
                 scheme_provider: SchemeProvider::new(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *fixture.outcome.network_identity(),
@@ -1257,6 +1280,7 @@ fn finalization_failing_the_identity_fallback_hints_current_epoch_boundary() {
             Config {
                 execution_provider: provider,
                 scheme_provider: SchemeProvider::new(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *fixture.outcome.network_identity(),
@@ -1338,6 +1362,24 @@ fn rotation_boundary_retires_the_previous_identity_fallback() {
         );
         assert!(rig.marshal.certified().is_empty());
 
+        // Deliver epoch one's boundary to install epoch two's rotated ML-DSA-65 scheme.
+        let mut rotated_epoch_two = rotated.outcome.clone();
+        rotated_epoch_two.epoch = 2;
+        let (ack, waiter) = Exact::handle();
+        let _ = rig.mailbox.to_marshal_reporter().report(Update::Block(
+            make_block(
+                strategy.last(Epoch::new(1)).unwrap().get(),
+                Some(&rotated_epoch_two),
+            )
+            .into(),
+            ack,
+        ));
+        context
+            .timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("epoch one boundary acknowledgement deadline")
+            .expect("epoch one boundary should be acknowledged");
+
         // The same block signed with the rotated identity verifies.
         let finalization = make_finalization(&block, Epoch::new(2), &rotated.schemes);
         assert!(
@@ -1367,6 +1409,7 @@ fn mismatched_finalization_digest_is_dropped_without_stopping_driver() {
             Config {
                 execution_provider: provider,
                 scheme_provider: SchemeProvider::new(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *fixture.outcome.network_identity(),
@@ -1433,6 +1476,7 @@ fn scheme_before_network_identity_epoch_is_required() {
             Config {
                 execution_provider: provider,
                 scheme_provider: schemes.clone(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: missing_fixture.outcome.epoch + 1,
                     identity: *missing_fixture.outcome.network_identity(),
@@ -1488,6 +1532,7 @@ fn gossiped_certificate_without_a_usable_identity_needs_scheme() {
             Config {
                 execution_provider: provider,
                 scheme_provider: SchemeProvider::new(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: missing_fixture.outcome.epoch + 1,
                     identity: *missing_fixture.outcome.network_identity(),
@@ -1554,6 +1599,7 @@ fn boundary_update_registers_scheme_before_acknowledging() {
             Config {
                 execution_provider: provider,
                 scheme_provider: schemes.clone(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *fixture.outcome.network_identity(),
@@ -1596,6 +1642,7 @@ fn non_boundary_update_is_acknowledged_without_registering_a_scheme() {
             Config {
                 execution_provider: provider,
                 scheme_provider: schemes.clone(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *fixture.outcome.network_identity(),
@@ -1649,11 +1696,13 @@ fn startup_installs_missing_consensus_epoch_scheme_from_marshal() {
         marshal.add_block(make_block(boundary.get(), Some(&recovered_outcome)));
 
         let schemes = SchemeProvider::new();
+        schemes.register(current_epoch, fixture.schemes[0].clone());
         let (actor, _mailbox) = try_init(
             context.child("driver"),
             Config {
                 execution_provider: provider,
                 scheme_provider: schemes.clone(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *fixture.outcome.network_identity(),
@@ -1711,11 +1760,13 @@ fn startup_seeds_from_the_execution_finalized_boundary_without_reading_marshal()
         ));
         let marshal = StubMarshal::default();
         let schemes = SchemeProvider::new();
+        schemes.register(Epoch::new(3), fixture.schemes[0].clone());
         let result = try_init(
             context.child("driver"),
             Config {
                 execution_provider: provider.clone(),
                 scheme_provider: schemes.clone(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *fixture.outcome.network_identity(),
@@ -1756,6 +1807,7 @@ fn non_finalized_events_are_ignored() {
             Config {
                 execution_provider: provider,
                 scheme_provider: SchemeProvider::new(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *fixture.outcome.network_identity(),
@@ -1800,11 +1852,14 @@ fn startup_bounds_the_execution_boundary_by_the_tip_epoch() {
         // The execution layer is finalized two epochs past the tip's epoch.
         provider.set_finalized(3 * EPOCH_LENGTH.get() + 1);
         provider.add_header(&make_block(tip_epoch_last.get(), Some(&next.outcome)));
+        let schemes = SchemeProvider::new();
+        schemes.register(Epoch::new(1), current.schemes[0].clone());
         let result = try_init(
             context.child("driver"),
             Config {
                 execution_provider: provider.clone(),
-                scheme_provider: SchemeProvider::new(),
+                scheme_provider: schemes,
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *current.outcome.network_identity(),
@@ -1841,11 +1896,14 @@ fn startup_rejects_a_boundary_outcome_for_another_epoch() {
         let provider = StubExecutionProvider::default();
         provider.set_finalized(tip_epoch_last.get());
         provider.add_header(&make_block(tip_epoch_last.get(), Some(&future.outcome)));
+        let schemes = SchemeProvider::new();
+        schemes.register(Epoch::new(1), current.schemes[0].clone());
         let error = try_init(
             context.child("driver"),
             Config {
                 execution_provider: provider,
-                scheme_provider: SchemeProvider::new(),
+                scheme_provider: schemes,
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 0,
                     identity: *current.outcome.network_identity(),
@@ -1897,6 +1955,7 @@ fn startup_rejects_a_marshal_boundary_for_another_epoch() {
             Config {
                 execution_provider: provider,
                 scheme_provider: schemes.clone(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 5,
                     identity: *trusted.outcome.network_identity(),
@@ -1941,6 +2000,7 @@ fn startup_rejects_a_floor_past_the_epoch_after_the_tip_behind_a_lagging_executi
             Config {
                 execution_provider: provider.clone(),
                 scheme_provider: SchemeProvider::new(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 5,
                     identity: *trusted.outcome.network_identity(),
@@ -1988,11 +2048,13 @@ fn startup_restores_the_scheme_carried_by_an_exact_boundary_floor() {
         let marshal = StubMarshal::default();
         marshal.add_block(floor_block.clone());
         let schemes = SchemeProvider::new();
+        schemes.register(Epoch::new(1), first.schemes[0].clone());
         let (actor, _mailbox) = try_init(
             context.child("driver"),
             Config {
                 execution_provider: provider,
                 scheme_provider: schemes.clone(),
+                pq_key_provider: crate::validators::PqKeyProvider::deterministic(),
                 network_identity: NetworkIdentity {
                     from_epoch: 1,
                     identity: *first.outcome.network_identity(),

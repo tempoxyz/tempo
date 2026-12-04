@@ -157,10 +157,13 @@ impl FinalizationVerifier {
     ) -> Result<(), CertificateVerificationError> {
         let epoch = finalization.epoch();
         let Some(scheme) = self.scheme_provider.scheme(epoch) else {
-            return Err(CertificateVerificationError::IdentityUnavailable {
-                epoch: epoch.get(),
-                identity_from_epoch: self.network_identity.from_epoch,
-            });
+            if epoch.get() < self.network_identity.from_epoch {
+                return Err(CertificateVerificationError::IdentityUnavailable {
+                    epoch: epoch.get(),
+                    identity_from_epoch: self.network_identity.from_epoch,
+                });
+            }
+            return Err(CertificateVerificationError::FallbackVerificationFailed);
         };
 
         if !finalization.verify(rng, scheme.as_ref(), &verification_strategy()) {

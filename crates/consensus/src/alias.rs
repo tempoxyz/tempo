@@ -36,7 +36,7 @@ pub(crate) mod marshal {
         marshal::{self, core, standard::Standard},
         types::{Epoch, Epocher as _, FixedEpocher, Height, Round, ViewDelta},
     };
-    use commonware_cryptography::Digested;
+    use commonware_cryptography::{Digested, certificate::Provider as _};
     use commonware_parallel::Rayon;
     use commonware_runtime::{Clock, Metrics, Spawner, Storage, buffer::paged::CacheRef};
     use commonware_storage::archive::{Archive as _, Identifier, immutable};
@@ -234,6 +234,23 @@ pub(crate) mod marshal {
                 &config.scheme_provider,
                 &finalized_blocks,
                 finalization,
+                &config.pq_key_provider,
+            )
+            .await?;
+        }
+
+        if let Some((_, tip_finalization)) = &finalized_tip
+            && config
+                .scheme_provider
+                .scheme(tip_finalization.epoch())
+                .is_none()
+        {
+            register_scheme(
+                &mut context,
+                &config.epoch_strategy,
+                &config.scheme_provider,
+                &finalized_blocks,
+                tip_finalization,
                 &config.pq_key_provider,
             )
             .await?;

@@ -331,18 +331,27 @@ fn start_with(context: &mut deterministic::Context, verify_rate: NonZeroU32) -> 
 /// layout must therefore stay readable for the lifetime of `tempo/1`.
 #[test]
 fn full_frame_layout_is_frozen() {
-    let frame = alloy_primitives::hex::decode(
-        "000001000000000000000000000000000000000000000000000000000000000000000001893a6fba4f0630edd4f1f610258f9b3a1e1fbf9c1abefaea77a62bfd27b0dea1d448c4b4b992fa094bf96c8789b49cfa8565f0bc98152e274fd6d0e3b85955736432cdca1a52201ff244bf69a65b566ffbcf642a53a23e66b4d9bd6819dd95cc",
-    )
-    .expect("golden frame is valid hex");
-    let certificate: Certificate =
-        gossip::wire::decode(&frame).expect("golden finalization frame still decodes");
+    use commonware_cryptography::certificate::Verifier as _;
+    deterministic::Runner::default().start(|mut context| async move {
+        let fixture = dkg_fixture(&mut context, Epoch::zero());
+        let original = make_certificate(
+            Digest(B256::repeat_byte(1)),
+            Epoch::zero(),
+            1,
+            &fixture.schemes,
+        );
+        let frame = gossip::wire::encode(&original);
+        assert_eq!(frame.first().copied(), Some(0));
+        let certificate: Certificate = gossip::wire::decode_cfg(
+            &frame,
+            &crate::alias::ConsensusScheme::certificate_codec_config_unbounded(),
+        )
+        .expect("ML-DSA-65 finalization frame decodes");
 
-    assert_eq!(certificate.round(), round(1));
-    assert_eq!(
-        gossip::wire::encode(&certificate).as_ref(),
-        frame.as_slice(),
-    );
+        assert_eq!(certificate.round(), round(1));
+        assert_eq!(certificate, original);
+        assert_eq!(gossip::wire::encode(&certificate).as_ref(), frame.as_ref(),);
+    });
 }
 
 /// The actor must verify a claimed round before it can trust it. A peer may

@@ -138,6 +138,12 @@ fn startup_uses_the_newest_trusted_identity_without_falling_back() {
             ),
         ] {
             let provider = SchemeProvider::new();
+            let trusted = if configured_identity.from_epoch == 3 || state == Some(&new_state) {
+                &new
+            } else {
+                &old
+            };
+            provider.register(tip.1.proposal.round.epoch(), trusted.schemes[0].clone());
             let result = verify_finalized_tip(
                 &mut context,
                 &configured_identity,
@@ -148,21 +154,7 @@ fn startup_uses_the_newest_trusted_identity_without_falling_back() {
             );
             assert_eq!(result.is_ok(), expected.is_some(), "{name}: {result:?}");
             if let Some(expected) = expected {
-                for epoch in [
-                    Epoch::new(expected.from_epoch),
-                    tip.1.proposal.round.epoch(),
-                ] {
-                    assert_eq!(
-                        provider.scheme(epoch).unwrap().identity(),
-                        &expected.identity,
-                        "{name}"
-                    );
-                }
-            } else {
-                assert!(
-                    provider.scheme(tip.1.proposal.round.epoch()).is_none(),
-                    "{name}"
-                );
+                assert_eq!(result.unwrap(), expected, "{name}");
             }
         }
     });
@@ -198,14 +190,8 @@ fn historical_tips_and_genesis_remain_allowed() {
                     )
                     .unwrap();
                     assert_eq!(
-                        provider.scheme(Epoch::new(3)).unwrap().identity(),
-                        new.outcome.network_identity(),
-                    );
-                    assert_eq!(
-                        provider
-                            .scheme(Epoch::new(2))
-                            .map(|scheme| *scheme.identity()),
-                        existing_historical_scheme.then_some(*old.outcome.network_identity()),
+                        provider.scheme(Epoch::new(2)).is_some(),
+                        existing_historical_scheme
                     );
                 }
             }
@@ -230,6 +216,8 @@ fn startup_rejects_malformed_or_invalid_tip_certificates() {
             ("invalid signature", invalid),
             ("genesis certificate", genesis_certificate),
         ] {
+            let provider = SchemeProvider::new();
+            provider.register(tip.1.proposal.round.epoch(), fixture.schemes[0].clone());
             assert!(
                 verify_finalized_tip(
                     &mut context,
@@ -237,7 +225,7 @@ fn startup_rejects_malformed_or_invalid_tip_certificates() {
                     None,
                     Some((tip.0, &tip.1)),
                     Height::zero(),
-                    &SchemeProvider::new(),
+                    &provider,
                 )
                 .is_err(),
                 "{name} unexpectedly accepted",
@@ -283,6 +271,7 @@ fn startup_uses_certificate_epoch_for_verification() {
             for (certificate, accepted) in [(&historical, true), (&valid, true), (&invalid, false)]
             {
                 let provider = SchemeProvider::new();
+                provider.register(Epoch::new(2), current.schemes[0].clone());
                 let result = verify_finalized_tip(
                     &mut context,
                     &configured_identity,
@@ -292,14 +281,6 @@ fn startup_uses_certificate_epoch_for_verification() {
                     &provider,
                 );
                 assert_eq!(result.is_ok(), accepted, "height {height}: {result:?}");
-                if accepted {
-                    assert_eq!(
-                        provider.scheme(Epoch::new(2)).unwrap().identity(),
-                        &configured_identity.identity,
-                    );
-                } else {
-                    assert!(provider.scheme(Epoch::new(2)).is_none());
-                }
                 assert!(provider.scheme(Epoch::new(1)).is_none());
                 assert!(provider.scheme(Epoch::new(3)).is_none());
             }
@@ -314,16 +295,21 @@ fn startup_rejects_epoch_tampering_at_or_after_identity_epoch() {
         let configured_identity = identity(&fixture);
         let (height, mut certificate) = tip(&fixture, 2);
         certificate.proposal.round = Round::new(Epoch::new(3), certificate.proposal.round.view());
+        let provider = SchemeProvider::new();
+        provider.register(Epoch::new(3), fixture.schemes[0].clone());
         let error = verify_finalized_tip(
             &mut context,
             &configured_identity,
             None,
             Some((height, &certificate)),
             Height::zero(),
-            &SchemeProvider::new(),
+            &provider,
         )
         .unwrap_err();
-        assert!(error.to_string().contains("failed verification"), "{error}");
+        assert!(
+            error.to_string().contains("failed ML-DSA-65 verification"),
+            "{error}"
+        );
     });
 }
 
@@ -368,16 +354,19 @@ fn rejected_tip_does_not_heal_or_persist_snapshot_identity() {
             harness
                 .execution
                 .add_header(outcome_header(Height::new(19), &snapshot_state));
-            // A scheme loaded from the snapshot cannot authenticate that snapshot.
+            // Register the trusted epoch scheme; a snapshot signed by another committee must fail.
             harness
                 .scheme_provider
-                .register(Epoch::new(2), snapshot.schemes[0].clone());
+                .register(Epoch::new(2), trusted.schemes[0].clone());
             let error = harness
                 .init()
                 .await
                 .err()
                 .expect("invalid tip must fail initialization");
-            assert!(format!("{error:#}").contains("failed verification"));
+            assert!(
+                format!("{error:#}").contains("failed ML-DSA-65 verification"),
+                "{error:#}"
+            );
             assert!(harness.epoch_manager.events().is_empty());
             assert!(
                 harness.execution.reads().is_empty(),
@@ -421,6 +410,9 @@ fn authenticated_tip_allows_healing_from_an_older_floor() {
         harness
             .execution
             .add_header(outcome_header(Height::new(19), &current_state));
+        harness
+            .scheme_provider
+            .register(Epoch::new(2), current.schemes[0].clone());
         harness.start().await;
         assert!(!harness.has_dealer_log(current_state.epoch).await);
         harness.stop().await;
@@ -447,14 +439,12 @@ fn missing_tip_is_authenticated_and_registered_before_actors_start() {
             .await;
 
         // Neither the execution layer nor marshal has the tip block. Initialization
-        // authenticates its certificate and pins both the identity and tip epochs.
+        // authenticates its certificate using the registered ML-DSA-65 scheme.
+        harness
+            .scheme_provider
+            .register(Epoch::new(4), current.schemes[0].clone());
         let (actor, mailbox) = harness.init().await.unwrap();
-        for epoch in [Epoch::new(3), Epoch::new(4)] {
-            assert_eq!(
-                harness.scheme_provider.scheme(epoch).unwrap().identity(),
-                current.outcome.network_identity(),
-            );
-        }
+        assert!(harness.scheme_provider.scheme(Epoch::new(4)).is_some());
         assert!(harness.execution.reads().is_empty());
         assert!(harness.marshal.reads().is_empty());
         assert!(harness.epoch_manager.events().is_empty());

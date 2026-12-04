@@ -120,7 +120,7 @@ where
         );
         let elector_version = context.gauge(
             "elector_version",
-            "the elector version in the most recently started epoch (0 = V0, 1 = V1)",
+            "the elector version in the most recently started epoch (0 = V0, 1 = V1, 2 = RoundRobin)",
         );
         let deferred_verification = context.gauge(
             "deferred_verification",
