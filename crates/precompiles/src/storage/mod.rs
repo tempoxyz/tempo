@@ -24,6 +24,7 @@ pub use types::mapping as slots;
 
 use alloy::primitives::{Address, B256, Bytes, LogData, Signature, U256};
 use evm2::{
+    bytecode::Bytecode,
     evm::{AccountInfo, StateCheckpoint},
     version::{GasId, GasParams},
 };
@@ -110,6 +111,34 @@ pub trait PrecompileStorageProvider {
         address: Address,
         f: &mut dyn FnMut(&AccountInfo),
     ) -> Result<()>;
+
+    /// Executes a closure with the account info and raw code of `address`, charging the same
+    /// account-access gas as [`Self::with_account_info`].
+    ///
+    /// The default passes the code held in the account info, and fails with
+    /// [`TempoPrecompileError::Fatal`] when the account has code that the info does not carry.
+    fn with_account_code(
+        &mut self,
+        address: Address,
+        f: &mut dyn FnMut(&AccountInfo, &Bytecode),
+    ) -> Result<()> {
+        let mut loaded = true;
+        self.with_account_info(address, &mut |info| {
+            if info.is_empty_code_hash() {
+                f(info, &Bytecode::default());
+            } else if let Some(code) = &info.code {
+                f(info, code);
+            } else {
+                loaded = false;
+            }
+        })?;
+        if !loaded {
+            return Err(TempoPrecompileError::Fatal(format!(
+                "code of {address} is not loaded"
+            )));
+        }
+        Ok(())
+    }
 
     /// Reads the warm transaction caller without a second account-access charge.
     /// Normal transaction setup has already loaded this caller. Production rejects a cold

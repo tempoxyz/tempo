@@ -4,6 +4,7 @@ use alloy::{
 };
 use evm2::{
     Evm, EvmTypes,
+    bytecode::Bytecode,
     evm::{AccountInfo, StateCheckpoint, precompile::PrecompileOutput},
     interpreter::GasTracker,
     precompiles::{PrecompileError, PrecompileResult},
@@ -115,6 +116,22 @@ impl StorageCtx {
         Self::try_with_storage(|s| {
             s.with_account_info(address, &mut |info| {
                 result = Some(f(info));
+            })
+        })?;
+        result.unwrap()
+    }
+
+    /// Executes a closure with the account info and raw code of `address`, charging normal
+    /// account-access gas, and returns the closure's result.
+    pub fn with_account_code<T>(
+        &self,
+        address: Address,
+        mut f: impl FnMut(&AccountInfo, &Bytecode) -> Result<T>,
+    ) -> Result<T> {
+        let mut result: Option<Result<T>> = None;
+        Self::try_with_storage(|s| {
+            s.with_account_code(address, &mut |info, code| {
+                result = Some(f(info, code));
             })
         })?;
         result.unwrap()
@@ -410,6 +427,20 @@ impl StorageCtx {
     /// at call time, so a migration earlier in the block counts.
     pub fn is_retired_root(&self, address: Address) -> Result<bool> {
         Ok(self.spec().is_t14() && !self.config_commitment(address)?.is_zero())
+    }
+
+    /// Returns whether `address` is retired as a signer under the retirement-aware recovery rule
+    /// (EIP-8151): its raw code is neither empty nor exactly an EIP-7702 delegation indicator.
+    ///
+    /// A registered or migrated configurable account holds the TIP-1107 code marker, so it is
+    /// retired, as is any address with contract code. Charges account access for `address`
+    /// (cold 2,600, warm 100) and warms it. Callers gate it on T15.
+    pub fn is_retired(&self, address: Address) -> Result<bool> {
+        // `is_eip7702` holds exactly for `0xef0100 || address`.
+        self.with_account_code(
+            address,
+            |_, code| Ok(!code.is_empty() && !code.is_eip7702()),
+        )
     }
 }
 
