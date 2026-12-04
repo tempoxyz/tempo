@@ -75,8 +75,8 @@ use tempo_alloy::{
     provider::ext::{TempoProviderBuilderExt as _, TempoProviderExt as _},
 };
 use tempo_chainspec::{
-    spec::{TempoHardforks as _, chainspec_from_chain_id},
-    zone_verifier::PcrPolicy,
+    spec::TempoHardforks as _,
+    zone_verifier::{self, PcrPolicy},
 };
 use tempo_contracts::zones::{
     LegacyTempoAdvanced, TempoAdvanced, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS,
@@ -652,7 +652,7 @@ where
         let chain_id = chain_spec.genesis().config.chain_id;
         let (parent_chain_id, genesis_zone_id) = decode_zone_chain_id(chain_id)?;
         let check_l1_pcrs = (self.sequencer_config.is_some() || self.prover_addresses.is_some())
-            && chainspec_from_chain_id(parent_chain_id).is_none();
+            && !zone_verifier::is_built_in_chain(parent_chain_id);
         let (l1_chain_id, portal_zone_id, ()) = tokio::try_join!(
             async { l1_provider.get_chain_id().await.map_err(eyre::Report::from) },
             async {

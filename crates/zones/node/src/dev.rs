@@ -13,10 +13,7 @@ use alloy_provider::{PendingTransactionBuilder, Provider, ProviderBuilder};
 use alloy_signer_local::PrivateKeySigner;
 use eyre::WrapErr as _;
 use tempo_alloy::{TempoNetwork, provider::ext::TempoProviderExt as _};
-use tempo_chainspec::{
-    spec::chainspec_from_chain_id,
-    zone_verifier::{self, APPROVED_PCRS},
-};
+use tempo_chainspec::zone_verifier::{self, APPROVED_PCRS};
 use tempo_contracts::{
     precompiles::{ITIP20, PATH_USD_ADDRESS},
     zones::{ZONE_FACTORY_ADDRESS, ZoneFactory},
@@ -154,7 +151,7 @@ pub async fn provision_zone(config: ProvisionConfig) -> eyre::Result<Provisioned
     let (mut genesis, anchor_block_number) =
         crate::genesis::l1_anchored_genesis(&anchor_header, initial_token)?;
     genesis.config.chain_id = chain_id;
-    if chainspec_from_chain_id(parent_chain_id).is_none() {
+    if !zone_verifier::is_built_in_chain(parent_chain_id) {
         let pcrs = pcrs_res.wrap_err("failed reading L1 tempo_zoneVerifierPcrs")?;
         if pcrs != **APPROVED_PCRS {
             genesis.config.extra_fields.insert(

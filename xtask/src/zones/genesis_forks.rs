@@ -9,11 +9,9 @@ use tempo_alloy::{TempoNetwork, provider::ext::TempoProviderExt as _, rpc::ForkS
 use tempo_chainspec::{
     cli::TempoHardforkArgs,
     hardfork::TempoHardfork,
-    spec::chainspec_from_chain_id,
     zone_verifier::{self, APPROVED_PCRS, PcrPolicy},
 };
 use tokio::time::timeout;
-use zone_chainspec::tempo_chain_spec_for_l1;
 use zone_primitives::constants::decode_l1_chain_id;
 
 const L1_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -150,12 +148,9 @@ pub(crate) async fn resolve_l1_forks(
                     .wrap_err("failed reading L1 chain ID")
             },
             async {
-                provider
-                    .get_fork_schedule()
-                    .await
-                    .wrap_err(
-                        "failed reading tempo_forkSchedule; no implicit fork defaults are allowed",
-                    )
+                provider.get_fork_schedule().await.wrap_err(
+                    "failed reading tempo_forkSchedule; no implicit fork defaults are allowed",
+                )
             },
             async {
                 provider
@@ -168,21 +163,14 @@ pub(crate) async fn resolve_l1_forks(
         )?;
         let mut resolved =
             ResolvedForks::from_schedule(parent_chain_id, header.timestamp(), schedule)?;
-        if chainspec_from_chain_id(parent_chain_id).is_none() {
+        if !zone_verifier::is_built_in_chain(parent_chain_id) {
             let pcrs = pcrs_res.wrap_err("failed reading tempo_zoneVerifierPcrs")?;
             if pcrs != **APPROVED_PCRS {
-                if let Some(known) = tempo_chain_spec_for_l1(parent_chain_id) {
-                    ensure!(
-                        pcrs == *known.zone_verifier_pcrs,
-                        "L1 chain {parent_chain_id} reported zoneVerifier PCRs that do not match its built-in policy"
-                    );
-                } else {
-                    pcrs.validate_for_chain(parent_chain_id, |fork| {
-                        resolved.activations.contains_key(&fork)
-                    })
-                    .wrap_err("invalid L1 zoneVerifier PCRs")?;
-                    resolved.zone_verifier_pcrs = Some(pcrs);
-                }
+                pcrs.validate_for_chain(parent_chain_id, |fork| {
+                    resolved.activations.contains_key(&fork)
+                })
+                .wrap_err("invalid L1 zoneVerifier PCRs")?;
+                resolved.zone_verifier_pcrs = Some(pcrs);
             }
         }
         Ok(resolved)

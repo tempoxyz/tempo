@@ -494,7 +494,7 @@ mod tests {
 
         let mut local_l1_genesis = DEV.genesis().clone();
         local_l1_genesis.config.chain_id = 31_337;
-        let local_l1 = TempoChainSpec::from_genesis(with_zone_verifier(local_l1_genesis, "22"));
+        let local_l1 = TempoChainSpec::from_genesis(local_l1_genesis);
         let mut local_zone_genesis = DEV.genesis().clone();
         local_zone_genesis.config.chain_id = zone_chain_id(31_337, 16).unwrap();
         let local_zone =

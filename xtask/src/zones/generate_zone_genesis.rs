@@ -848,32 +848,22 @@ mod tests {
         let custom =
             zone_chainspec::test_utils::pcr_policy([TempoHardfork::T12, TempoHardfork::T13], "22");
         let custom_json = serde_json::to_value(&custom).unwrap();
-        let asserter = Asserter::new();
-        push_l1(&asserter, 1_337, &custom_json);
-        let provider =
-            ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter);
-        assert_eq!(
-            resolve_l1_forks(&provider, &TempoHardforkArgs::default())
+        for chain_id in [4217, 1_337] {
+            let asserter = Asserter::new();
+            push_l1(&asserter, chain_id, &custom_json);
+            let provider =
+                ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter);
+            let built_in_forks = resolve_l1_forks(&provider, &TempoHardforkArgs::default())
                 .await
-                .unwrap_err()
-                .to_string(),
-            "L1 chain 1337 reported zoneVerifier PCRs that do not match its built-in policy"
-        );
-
-        let asserter = Asserter::new();
-        push_l1(&asserter, 4217, &custom_json);
-        let provider =
-            ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter);
-        let mainnet_forks = resolve_l1_forks(&provider, &TempoHardforkArgs::default())
-            .await
-            .unwrap();
-        let mut mainnet_config = alloy::genesis::ChainConfig::default();
-        mainnet_forks.write_to(&mut mainnet_config);
-        assert!(
-            !mainnet_config
-                .extra_fields
-                .contains_key(tempo_chainspec::zone_verifier::GENESIS_KEY)
-        );
+                .unwrap();
+            let mut built_in_config = alloy::genesis::ChainConfig::default();
+            built_in_forks.write_to(&mut built_in_config);
+            assert!(
+                !built_in_config
+                    .extra_fields
+                    .contains_key(tempo_chainspec::zone_verifier::GENESIS_KEY)
+            );
+        }
 
         let asserter = Asserter::new();
         push_l1(&asserter, 31_318, &custom_json);
