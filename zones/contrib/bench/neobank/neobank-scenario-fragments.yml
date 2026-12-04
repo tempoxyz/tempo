@@ -563,6 +563,7 @@ fragments:
           event: WithdrawalBounceBackProcessed
           where:
             zoneFallbackRecipient: { param: fallback_recipient }
+            fallbackNonce: { var: request_result.args.fallbackNonce }
             token: { param: input_token }
             amount: { param: amount }
           max_block_range: 1000
