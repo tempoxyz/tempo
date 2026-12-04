@@ -1,18 +1,24 @@
 //! The stablecoin DEX invariants.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_primitives::U512;
+use alloy_primitives::{Address, B256, U512};
 use invariants_core::{check, ensure};
 use tempo_precompiles::stablecoin_dex::Order;
 
-use super::{Books, Escrow, Flows, IStablecoinDEX::IStablecoinDEXEvents, Level, calls};
+use super::{
+    Books, Escrow, Flows,
+    IStablecoinDEX::IStablecoinDEXEvents,
+    Level,
+    calls::{self, Called},
+};
 use crate::{Check, Checked, Ran, Step, StepChecked, TempoHardfork, Verdict, storage::Change};
 
 /// The DEX's views answer. Counted by runners that read the model, not judged by a check here.
 pub const VIEW: &str = "TEMPO-DEX-VIEW";
 pub const DEX_CUSTODY: &str = "TEMPO-DEX-CUSTODY";
 pub const CUSTODY_STEP: &str = "TEMPO-DEX-CUSTODY-STEP";
+pub const DUST: &str = "TEMPO-DEX-DUST";
 pub const ORDER_ID: &str = "TEMPO-DEX-ORDER-ID";
 pub const ORDER_RECORD: &str = "TEMPO-DEX-ORDER-RECORD";
 pub const LEVEL_LIQUIDITY: &str = "TEMPO-DEX-LEVEL-LIQUIDITY";
@@ -23,6 +29,14 @@ pub const BEST_TICK: &str = "TEMPO-DEX-BEST-TICK";
 pub const FLIP_TICK: &str = "TEMPO-DEX-FLIP-TICK";
 pub const FLIP_TICK_STRICT: &str = "TEMPO-DEX-FLIP-TICK-STRICT";
 pub const CALL: &str = "TEMPO-DEX-CALL";
+pub const SWAP_PLACES: &str = "TEMPO-DEX-SWAP-PLACES";
+
+/// An order's book: its key from its record, else its base token from its `OrderPlaced`.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum FilledBook {
+    Key(B256),
+    Base(Address),
+}
 
 pub const CHECKS: &[Check<Books>] = &[check! {
     id: DEX_CUSTODY,
@@ -62,6 +76,65 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
                 held.after,
                 owed.before,
                 owed.after
+            )
+        },
+    },
+    // Fills round in the DEX's favour, by at most one unit an order and one a book swapped
+    // through; placing, cancelling and withdrawing move exactly what they owe.
+    check! {
+        id: DUST,
+        doc: "A step raises what the DEX holds beyond what it owes, over all its tokens, by at most one unit per order it fills plus one per book each call fills them in, plus what transfers outside its calls paid it.",
+        covers: ["TEMPO-DEX8"],
+        judge: |f: &Flows| {
+            let direct_transfers = f.direct_transfers?;
+            // An order placed and fully filled within the step has no record, so its book is its
+            // base token from its `OrderPlaced`, and a fill of one with neither counts as a book of
+            // its own.
+            let calls = f.calls.as_ref()?;
+            let placed: BTreeMap<u128, Address> = calls
+                .iter()
+                .flat_map(|call| &call.events)
+                .filter_map(|event| match event {
+                    IStablecoinDEXEvents::OrderPlaced(e) => Some((e.orderId, e.token)),
+                    _ => None,
+                })
+                .collect();
+            let (mut fills, mut hops) = (0, 0);
+            for call in calls {
+                let mut books = BTreeSet::new();
+                for event in &call.events {
+                    if let IStablecoinDEXEvents::OrderFilled(e) = event {
+                        fills += 1;
+                        let order = f.orders.get(&e.orderId);
+                        match order.and_then(|o| o.before.as_ref().or(o.after.as_ref())) {
+                            Some(order) => {
+                                books.insert(FilledBook::Key(order.book_key));
+                            }
+                            None => match placed.get(&e.orderId) {
+                                Some(&base) => {
+                                    books.insert(FilledBook::Base(base));
+                                }
+                                None => hops += 1,
+                            },
+                        }
+                    }
+                }
+                hops += books.len();
+            }
+            let (mut gained, mut kept) = (U512::ZERO, U512::ZERO);
+            for token in f.tokens() {
+                let owed = f.owed(token)?;
+                if let Some(held) = f.held.get(&token) {
+                    gained += U512::from(held.after);
+                    kept += U512::from(held.before);
+                }
+                gained += owed.before;
+                kept += owed.after;
+            }
+            ensure!(
+                gained <= kept + direct_transfers + U512::from(fills + hops),
+                "dust rose by {}, filling {fills} orders over {hops} books, {direct_transfers} transferred to it directly",
+                gained - kept
             )
         },
     },
@@ -287,10 +360,28 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: CALL,
-        doc: "Each committed `place` and `placeFlip` emits its `OrderPlaced` and stores the order it asked for, escrowing exactly its escrow; each `cancel` and `cancelStaleOrder` emits its `OrderCancelled`, deletes the order, the caller's own for `cancel`, and refunds its escrow to its maker; and each swap stays within its `minAmountOut` or `maxAmountIn`, takes exactly its amount in and pays exactly its amount out. The order a call wrote and what it moved through internal balances are judged only when it is the step's only call into the DEX other than a static call.",
+        doc: "Each committed `place` and `placeFlip` emits its `OrderPlaced` and stores the order it asked for, escrowing exactly its escrow; each `cancel` and `cancelStaleOrder` emits its `OrderCancelled`, deletes the order, the caller's own for `cancel`, and refunds its escrow to its maker; and each swap stays within its `minAmountOut` or `maxAmountIn`, takes exactly its amount in and pays exactly its amount out; and each `withdraw` pays exactly its amount to the caller out of its internal balance. The order a call wrote and what it moved through internal balances are judged only when it is the step's only call into the DEX other than a static call.",
         covers: ["TEMPO-DEX2", "TEMPO-DEX3", "TEMPO-DEX4", "TEMPO-DEX5", "TEMPO-DEX6", "TEMPO-DEX19"],
         over: |flows: &Flows| flows.calls.iter().flatten(),
         judge: |f, call| calls::judge(f, call),
+    },
+    check! {
+        id: SWAP_PLACES,
+        doc: "From T5, a swap never emits `OrderPlaced`: a flip order it fills flips in place under its ID.",
+        tip: "TIP-1056",
+        since: TempoHardfork::T5,
+        over: |flows: &Flows| flows.calls.iter().flatten(),
+        judge: |_, call| {
+            if !matches!(call.called, Called::SwapIn(..) | Called::SwapOut(..)) {
+                return None;
+            }
+            let placed = call
+                .events
+                .iter()
+                .filter(|event| matches!(event, IStablecoinDEXEvents::OrderPlaced(_)))
+                .count();
+            ensure!(placed == 0, "emitted {placed} `OrderPlaced`")
+        },
     },
 ];
 

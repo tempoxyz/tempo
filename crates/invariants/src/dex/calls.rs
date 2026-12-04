@@ -8,16 +8,17 @@ use std::fmt;
 use alloy_primitives::{Address, Log, U256, U512};
 use alloy_sol_types::{SolCall, SolEventInterface};
 use invariants_core::{CallKind, Frame};
+use tempo_primitives::is_tip20_prefix;
 
 use super::{Flows, IStablecoinDEX, STABLECOIN_DEX_ADDRESS};
 use crate::{Verdict, storage::Diff, tip20};
 
 use IStablecoinDEX::{
     IStablecoinDEXEvents, cancelCall, cancelStaleOrderCall, placeCall, placeFlipCall,
-    swapExactAmountInCall, swapExactAmountOutCall,
+    swapExactAmountInCall, swapExactAmountOutCall, withdrawCall,
 };
 
-/// A committed call into the DEX that places, cancels or swaps, with what it emitted.
+/// A committed call into the DEX that places, cancels, swaps or withdraws, with what it emitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DexCall {
     /// Who called.
@@ -33,7 +34,7 @@ pub struct DexCall {
     pub alone: bool,
 }
 
-/// A call that places, cancels or swaps, with what it returned, `None` when that does not decode.
+/// A call that places, cancels, swaps or withdraws, with what it returned when that decodes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Called {
     /// A `place`, or a `placeFlip` with its flip tick, with the order ID it returned.
@@ -51,6 +52,8 @@ pub enum Called {
     SwapIn(swapExactAmountInCall, Option<u128>),
     /// With the amount in it returned.
     SwapOut(swapExactAmountOutCall, Option<u128>),
+    /// A `withdraw` of `amount` of `token`.
+    Withdraw { token: Address, amount: u128 },
 }
 
 impl fmt::Display for DexCall {
@@ -64,13 +67,13 @@ impl fmt::Display for DexCall {
             Called::Cancel { stale: true, .. } => "cancelStaleOrder",
             Called::SwapIn(..) => "swapExactAmountIn",
             Called::SwapOut(..) => "swapExactAmountOut",
+            Called::Withdraw { .. } => "withdraw",
         };
         write!(f, "{} called {function}", self.caller)
     }
 }
 
-/// The committed calls into the DEX in `diff` that place, cancel or swap, in order, `None` when
-/// calls were not traced.
+/// The DEX calls in `diff` that place, cancel, swap or withdraw, `None` when calls were not traced.
 pub(super) fn read(diff: &Diff) -> Option<Vec<DexCall>> {
     diff.calls.as_ref()?;
     let committed: Vec<&Frame> = diff
@@ -88,6 +91,29 @@ pub(super) fn read(diff: &Diff) -> Option<Vec<DexCall>> {
             .filter_map(|frame| call(diff, frame, alone))
             .collect(),
     )
+}
+
+/// What TIP-20 transfers outside the DEX's calls paid it, `None` when calls were not traced.
+pub(super) fn direct_transfers(diff: &Diff) -> Option<U512> {
+    diff.calls.as_ref()?;
+    let mut paid = U512::ZERO;
+    for (i, log) in diff.logs.iter().enumerate() {
+        if !is_tip20_prefix(log.address) {
+            continue;
+        }
+        let Some(t) = tip20::transfer(&log.data) else {
+            continue;
+        };
+        if t.to == STABLECOIN_DEX_ADDRESS
+            && t.from != STABLECOIN_DEX_ADDRESS
+            && !diff
+                .calls_to(STABLECOIN_DEX_ADDRESS)
+                .any(|frame| frame.committed && frame.logs.contains(&i))
+        {
+            paid += U512::from(t.amount);
+        }
+    }
+    Some(paid)
 }
 
 fn call(diff: &Diff, frame: &Frame, alone: bool) -> Option<DexCall> {
@@ -131,6 +157,13 @@ fn call(diff: &Diff, frame: &Frame, alone: bool) -> Option<DexCall> {
             frame.decode()?,
             frame.outcome.returns::<swapExactAmountOutCall>(),
         ),
+        withdrawCall::SELECTOR => {
+            let c: withdrawCall = frame.decode()?;
+            Called::Withdraw {
+                token: c.token,
+                amount: c.amount,
+            }
+        }
         _ => return None,
     };
     let logs = diff
@@ -285,6 +318,23 @@ pub(super) fn judge(f: &Flows, call: &DexCall) -> Option<Verdict> {
                 ));
             }
             Some((c.tokenIn, amount_in, c.tokenOut, c.amountOut))
+        }
+        Called::Withdraw { token, amount } => {
+            let amount = U512::from(amount);
+            let sent = spent(call, STABLECOIN_DEX_ADDRESS, token);
+            let received = U512::from(tip20::received(
+                &call.logs,
+                STABLECOIN_DEX_ADDRESS,
+                caller,
+                token,
+            ));
+            let (before, after) = internal(f, caller, token);
+            if sent != amount || received != amount || call.alone && before != after + amount {
+                wrong.push(format!(
+                    "withdrew {amount} of {token}, sending {sent}, {received} to the caller, and moved its internal balance from {before} to {after}"
+                ));
+            }
+            None
         }
     };
     if let Some((token_in, amount_in, token_out, amount_out)) = swap {
