@@ -1035,7 +1035,7 @@ fn filter_earlier_block(block: Option<BlockId>) -> Option<BlockId> {
     block.filter(|block| !block.is_latest() && !block.is_pending())
 }
 
-/// Fails with `E`'s `Unauthorized()` revert unless `ZoneIdentity.canRead` allows all `reads`.
+/// Fails with `E`'s `Unauthorized()` revert unless `ZoneIdentity` allows all `reads` at the latest block.
 fn ensure_can_read<E, P>(
     provider: &P,
     reads: alloy_map::HashSet<DelegatedRead>,
@@ -1049,7 +1049,7 @@ where
     }
     match read_access::identity_allows(provider, |identity| {
         for read in reads {
-            if !identity.can_read(read.reader, read.account)? {
+            if !identity.allows_read(&read)? {
                 return Ok(false);
             }
         }

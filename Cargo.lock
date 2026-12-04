@@ -14444,7 +14444,7 @@ dependencies = [
  "commonware-storage",
  "commonware-stream",
  "commonware-utils",
- "const_format",
+ "const-str",
  "derive_more",
  "eyre",
  "futures",

@@ -8,7 +8,7 @@ use alloy_consensus::BlockHeader as _;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_provider::{DynProvider, PendingTransactionBuilder, Provider, ProviderBuilder};
 use alloy_rpc_types_eth::{Log, TransactionRequest};
-use alloy_sol_types::{SolCall, SolEvent, SolInterface};
+use alloy_sol_types::{SolCall, SolError, SolEvent, SolInterface};
 use eyre::OptionExt;
 use futures::{SinkExt as _, StreamExt as _};
 use tempo_chainspec::{
@@ -18,7 +18,8 @@ use tempo_chainspec::{
 use tempo_contracts::{
     precompiles::ITIP20,
     zones::{
-        IZoneIdentity, IZoneOutbox, ZONE_IDENTITY_ADDRESS, ZONE_OUTBOX_ADDRESS, ZoneIdentityError,
+        IZoneIdentity, IZoneOutbox, Unauthorized, ZONE_IDENTITY_ADDRESS, ZONE_OUTBOX_ADDRESS,
+        ZoneIdentityError,
     },
 };
 use tempo_precompiles::PATH_USD_ADDRESS;
@@ -146,6 +147,25 @@ async fn assert_transfer(
     assert_eq!(
         revert_of(zone, from, PATH_USD_ADDRESS, call).await?,
         (!allowed).then(|| forbids(from, to)),
+        "transfer {from} -> {to}"
+    );
+    Ok(())
+}
+
+/// Asserts a transfer reverts with `Unauthorized`, as every transfer does while the portal does
+/// not enforce ZoneIdentity.
+async fn assert_transfers_disabled(
+    zone: &ZoneTestNode,
+    from: Address,
+    to: Address,
+) -> eyre::Result<()> {
+    let call = ITIP20::transferCall {
+        to,
+        amount: U256::ONE,
+    };
+    assert_eq!(
+        revert_of(zone, from, PATH_USD_ADDRESS, call).await?,
+        Some(Unauthorized {}.abi_encode().into()),
         "transfer {from} -> {to}"
     );
     Ok(())
@@ -367,8 +387,9 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     assert!(edge(org_a, org_a).await?);
     assert!(!edge(org_a, org_b).await?);
 
-    // Until the portal enforces it, edges change nothing.
-    assert_transfer(&zone, alice.address, carol.address, true).await?;
+    // Until the portal enforces ZoneIdentity, no transfer is admitted, even along an open edge.
+    assert_transfers_disabled(&zone, alice.address, alice.address).await?;
+    assert_transfers_disabled(&zone, alice.address, carol.address).await?;
 
     fixture.seed_identity_config(registrar.address, true);
 
@@ -776,7 +797,23 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         }
         eyre::Ok(())
     };
+    // An allowance names two parties; a reader of either reads it, at any block.
+    let allowance = (
+        PATH_USD_ADDRESS,
+        Bytes::from(
+            ITIP20::allowanceCall {
+                owner: dave.address,
+                spender: alice.address,
+            }
+            .abi_encode(),
+        ),
+    );
     assert_call("eth_call", 170, &before_reader, &balance, true).await?;
+    for method in ["eth_call", "eth_estimateGas"] {
+        assert_call(method, 170, &before_reader, &allowance, true).await?;
+        assert_call(method, 170, "latest", &allowance, true).await?;
+        assert_call(method, 162, &before_reader, &allowance, false).await?;
+    }
 
     // Removing the reader revokes its reads of every block.
     let remove_reader = IZoneIdentity::setReaderCall {
@@ -832,6 +869,8 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         ("eth_estimateGas", 163, before, &balance, true),
         ("eth_estimateGas", 161, before, &balance, true),
         ("eth_estimateGas", 170, before, &balance, false),
+        ("eth_call", 170, before, &allowance, false),
+        ("eth_call", 161, before, &allowance, true),
         // At an earlier block, even a denied read that does not revert at `latest` fails the call.
         ("eth_call", 170, "latest", &can_read, true),
         ("eth_call", 170, before, &can_read, false),
@@ -839,12 +878,13 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         assert_call(method, index, block, call, allowed).await?;
     }
 
-    // Turning enforcement off on Tempo lifts every edge check.
+    // Turning enforcement off on Tempo disables transfers again.
     fixture.seed_identity_config(registrar.address, false);
     fixture.inject_empty_block(zone.deposit_queue());
     let height = zone.provider().get_block_number().await? + 1;
     zone.wait_for_block_number(height, DEFAULT_TIMEOUT).await?;
-    assert_transfer(&zone, dave.address, alice.address, true).await?;
+    assert_transfers_disabled(&zone, dave.address, alice.address).await?;
+    assert_transfers_disabled(&zone, alice.address, bob.address).await?;
     // Reads do not depend on enforcement.
     assert_eq!(
         revert_of(&zone, admin_a.address, PATH_USD_ADDRESS, balance_of_alice).await?,

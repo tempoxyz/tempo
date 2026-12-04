@@ -10409,7 +10409,21 @@ mod tests {
             .build();
         let expiring_low_hash = *expiring_low.hash();
 
-        for tx in [regular_low, expiring_high, regular_mid, expiring_low] {
+        // A nonce gap keeps this one queued.
+        let regular_queued = TxBuilder::aa(Address::random())
+            .nonce_key(U256::from(3))
+            .nonce(1)
+            .max_fee(max_fee)
+            .max_priority_fee(4_000_000_000)
+            .build();
+
+        for tx in [
+            regular_low,
+            expiring_high,
+            regular_mid,
+            expiring_low,
+            regular_queued,
+        ] {
             pool.add_transaction(
                 Arc::new(wrap_valid_tx(tx, TransactionOrigin::Local)),
                 0,
@@ -10433,6 +10447,11 @@ mod tests {
                 regular_low_hash,
             ]
         );
+
+        // The fee cap now caps every tip above 2 gwei, so the pending, queued and expiring nonce
+        // orders all get new keys.
+        pool.set_base_fee(28_000_000_000);
+        pool.assert_invariants();
     }
 
     #[test]
