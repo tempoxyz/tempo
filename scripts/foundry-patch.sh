@@ -148,13 +148,21 @@ else
 fi
 
 # ── 4. Patch [patch.crates-io] ──────────────────────────────────────────────
-# Upstream foundry pins some tempo crates to git revisions in [patch.crates-io].
-# Replace those with local paths so Cargo doesn't conflict. Tempo's own git
-# patches for other crates (e.g. reth-core) only apply inside the Tempo
-# workspace, so carry them over too.
+# Upstream foundry may pin some tempo crates to git revisions in
+# [patch.crates-io]. Replace only those with local paths so Cargo doesn't
+# conflict: patching the others would move the older crates.io tempo-* releases
+# that Foundry's other dependencies (such as mpp) use onto the local crates,
+# which they don't build against. Tempo's own git patches for other crates (e.g.
+# reth-core) only apply inside the Tempo workspace, so carry them over too.
+FOUNDRY_CRATES_IO_PATCHED="$(awk '
+  /^\[patch\.crates-io\]/ { in_section = 1; next }
+  in_section && /^\[/ { exit }
+  in_section && $1 ~ /^tempo-/ { print $1 }
+' "$FOUNDRY_CARGO")"
 CRATES_IO_PATCHES="$({
   while IFS=$'\t' read -r crate path; do
     [[ -n "$crate" ]] || continue
+    grep -qxF "$crate" <<< "$FOUNDRY_CRATES_IO_PATCHED" || continue
     printf '%s\t%s = { path = "%s/%s" }\n' "$crate" "$crate" "$TEMPO_ROOT" "$path"
   done <<< "$PATCHES"
   awk '
