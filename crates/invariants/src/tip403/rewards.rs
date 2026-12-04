@@ -7,7 +7,9 @@ use std::fmt;
 use alloy_primitives::Address;
 use alloy_sol_types::{SolCall, SolEvent};
 use invariants_core::{Frame, check, ensure};
-use tempo_contracts::precompiles::{ITIP20, RECEIVE_POLICY_GUARD_ADDRESS};
+use tempo_contracts::precompiles::{
+    ITIP20, ITIP20Factory, RECEIVE_POLICY_GUARD_ADDRESS, TIP20_FACTORY_ADDRESS,
+};
 use tempo_precompiles::{
     tip20::TIP20Token,
     tip403_registry::{ALLOW_ALL_POLICY_ID, REJECT_ALL_POLICY_ID, TIP403Registry},
@@ -18,7 +20,7 @@ use super::{ITIP403RegistryEvents, PolicyType, TIP403_REGISTRY_ADDRESS, policy_e
 use crate::{
     Check, Checked, TempoHardfork,
     model::{self, Reader},
-    storage::{Changed, Diff},
+    storage::Diff,
     view,
 };
 
@@ -190,10 +192,21 @@ fn token_policy_at<R: Reader>(
         .get(..frame.logs.start)
         .unwrap_or_default()
         .iter()
-        .filter(|log| log.address == token)
-        .filter_map(|log| ITIP20::TransferPolicyUpdate::decode_log_data(&log.data).ok())
-        .last()
-        .map(|e| e.newPolicyId);
+        .filter_map(|log| {
+            if log.address == token {
+                ITIP20::TransferPolicyUpdate::decode_log_data(&log.data)
+                    .ok()
+                    .map(|e| e.newPolicyId)
+            } else if log.address == TIP20_FACTORY_ADDRESS {
+                ITIP20Factory::TokenCreated::decode_log_data(&log.data)
+                    .ok()
+                    .filter(|e| e.token == token)
+                    .map(|_| ALLOW_ALL_POLICY_ID)
+            } else {
+                None
+            }
+        })
+        .last();
     if prior.is_some() {
         return prior;
     }
@@ -211,11 +224,8 @@ fn token_policy_at<R: Reader>(
 
     // Policy changed later in the step, so read the pre-step binding or legacy token slot.
     let binding = &TIP403Registry::new().token_transfer_policies[token];
-    if binding.is_set.changed(diff).is_some() || binding.policy_id.changed(diff).is_some() {
-        let is_set_before = model::around(reader, diff, &binding.is_set)?.before;
-        if is_set_before {
-            return Some(model::around(reader, diff, &binding.policy_id)?.before);
-        }
+    if model::around(reader, diff, &binding.is_set)?.before {
+        return Some(model::around(reader, diff, &binding.policy_id)?.before);
     }
     let legacy = &TIP20Token::from_address_unchecked(token).transfer_policy_id;
     model::around(reader, diff, legacy).map(|c| c.before)
