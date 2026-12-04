@@ -31,7 +31,10 @@ const RESERVED_SIZE: u64 = 1024;
 
 /// Checks committed TIP-20 factory `createToken`, `getTokenAddress` and `isTIP20` calls in `diff`.
 pub(crate) fn check<R: Reader>(reader: &mut R, diff: &Diff) {
-    if diff.calls.is_none() || diff.ran.tx().is_none() {
+    if !reader.is_precompile(&TIP20_FACTORY_ADDRESS)
+        || diff.calls.is_none()
+        || diff.ran.tx().is_none()
+    {
         return;
     }
     let total_token_created = diff
@@ -503,5 +506,32 @@ mod tests {
         check(&mut reader, &diff);
         assert_eq!(reader.report.counts[FACTORY_CREATE].armed, 1);
         reader.report.counts[FACTORY_CREATE].fired
+    }
+
+    #[test]
+    fn skips_calls_when_factory_precompile_is_absent() {
+        let effects = Effects {
+            changes: Vec::new(),
+            logs: Vec::new(),
+            calls: None,
+            ran: Ran::Tx(tx::tests::tx(21_000, 21_000)),
+        }
+        .call(
+            address!("00000000000000000000000000000000000000aa"),
+            TIP20_FACTORY_ADDRESS,
+            &isTIP20Call {
+                token: PATH_USD_ADDRESS,
+            },
+            Outcome::Return(Bytes::new()),
+        );
+        let diff = Diff::new(Arc::new(effects), &SlotKeys::default(), |_| true);
+        let mut reader = MemReader {
+            storage: BTreeMap::new(),
+            report: Report::default(),
+            spec: TempoHardfork::T15,
+            is_zone: true,
+        };
+        check(&mut reader, &diff);
+        assert!(!reader.report.counts.contains_key(FACTORY_VIEWS));
     }
 }

@@ -18,13 +18,13 @@ use tempo_contracts::{
         PATH_USD_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, STABLECOIN_DEX_ADDRESS,
         TIP403_REGISTRY_ADDRESS,
     },
-    zones::{ZONE_OUTBOX_ADDRESS, ZoneDepositAddress},
+    zones::ZONE_OUTBOX_ADDRESS,
 };
 use tempo_precompiles::{
     storage::ContractStorage,
     tip20::{EIP712_DOMAIN_TYPEHASH, PERMIT_TYPEHASH, TIP20Token, U128_MAX, VERSION_HASH},
 };
-use tempo_primitives::{TempoAddressExt, is_tip20_prefix, transaction::PrimitiveSignature};
+use tempo_primitives::{is_tip20_prefix, transaction::PrimitiveSignature};
 
 use super::{
     CallCheck, MAX_METADATA_BYTES, PolicyRole, ReadString, around, frame_logs, has_event,
@@ -628,19 +628,53 @@ fn policy_mutated_after(
         })
 }
 
-fn is_guard_blocked(logs: &[Log]) -> bool {
-    has_event::<TransferBlocked>(logs, RECEIVE_POLICY_GUARD_ADDRESS, |_| true)
+/// Returns the resolved receiver from a `TransferBlocked` log emitted directly by `frame`,
+/// ignoring logs from nested child frames such as `ZonePortal.depositVirtual` fee payouts.
+fn guard_blocked_receiver(diff: &Diff, frame: &Frame, token: Address) -> Option<Address> {
+    let logs = frame_logs(diff, frame);
+    let mut frame_idx = None;
+    for (offset, log) in logs.iter().enumerate() {
+        if log.address != RECEIVE_POLICY_GUARD_ADDRESS {
+            continue;
+        }
+        let Ok(event) = TransferBlocked::decode_log_data(&log.data) else {
+            continue;
+        };
+        if event.token != token {
+            continue;
+        }
+        let log_idx = frame.logs.start + offset;
+        let idx = *frame_idx.get_or_insert_with(|| {
+            diff.calls
+                .as_deref()
+                .and_then(|all| all.iter().position(|f| std::ptr::eq(f, frame)))
+        });
+        let from_child = idx.is_some_and(|parent| {
+            diff.calls.as_deref().unwrap_or_default()[parent + 1..]
+                .iter()
+                .any(|child| child.parent == Some(parent) && child.logs.contains(&log_idx))
+        });
+        if !from_child {
+            return Some(event.receiver);
+        }
+    }
+    None
 }
 
-/// Resolves the physical recipient target from a call's logs (following a virtual or zone-deposit
-/// second-hop `Transfer(to, master, amount)`). Returns `None` for guard-blocked virtual/zone
-/// recipients whose master address is not logged directly.
-fn resolved_target(logs: &[Log], token: Address, to: Address, amount: U256) -> Option<Address> {
-    if is_guard_blocked(logs) {
-        return (!(to.is_virtual() || ZoneDepositAddress::decode(&to).is_some())).then_some(to);
+/// Resolves the physical recipient target from a call's logs (either the receiver in its own
+/// `TransferBlocked` event or a virtual/zone-deposit second-hop `Transfer(to, master, amount)`).
+fn resolved_target(
+    diff: &Diff,
+    frame: &Frame,
+    token: Address,
+    to: Address,
+    amount: U256,
+) -> Address {
+    if let Some(receiver) = guard_blocked_receiver(diff, frame, token) {
+        return receiver;
     }
     let mut prev: Option<super::Transfer> = None;
-    for cur in logs
+    for cur in frame_logs(diff, frame)
         .iter()
         .filter(|log| log.address == token)
         .filter_map(|log| transfer(&log.data))
@@ -651,11 +685,11 @@ fn resolved_target(logs: &[Log], token: Address, to: Address, amount: U256) -> O
             && cur.from == to
             && cur.amount == amount
         {
-            return Some(cur.to);
+            return cur.to;
         }
         prev = Some(cur);
     }
-    Some(to)
+    to
 }
 
 fn build_policies<R: Reader>(
@@ -678,7 +712,6 @@ fn build_policies<R: Reader>(
         if policy_mutated_after(diff, token, &watched, frame.logs.end) {
             continue;
         }
-        let logs = frame_logs(diff, frame);
         let entry = match sel {
             ITIP20::transferCall::SELECTOR
             | ITIP20::transferWithMemoCall::SELECTOR
@@ -716,9 +749,9 @@ fn build_policies<R: Reader>(
                 else {
                     continue;
                 };
-                let recipient_ok = resolved_target(logs, token, to, amount).and_then(|target| {
-                    policy_authorized(reader, policy_id, target, PolicyRole::Recipient, spec)
-                });
+                let target = resolved_target(diff, frame, token, to, amount);
+                let recipient_ok =
+                    policy_authorized(reader, policy_id, target, PolicyRole::Recipient, spec);
                 let result = if !sender_ok {
                     Err(format!("sender {from} forbidden by policy {policy_id}"))
                 } else if recipient_ok == Some(false) {
@@ -740,9 +773,7 @@ fn build_policies<R: Reader>(
                     };
                     ("mintWithMemo", c.to, c.amount)
                 };
-                let Some(target) = resolved_target(logs, token, to, amount) else {
-                    continue;
-                };
+                let target = resolved_target(diff, frame, token, to, amount);
                 // Zones credit L1-escrowed tokens under recipient authorization from T13.
                 let role = if is_zone && spec.is_t13() {
                     PolicyRole::Recipient
@@ -908,7 +939,7 @@ fn check_call<R: Reader>(
 ) -> Option<(&'static str, Result<(), String>)> {
     let sel = selector(frame)?;
     let logs = frame_logs(diff, frame);
-    let blocked = is_guard_blocked(logs);
+    let blocked = guard_blocked_receiver(diff, frame, token).is_some();
     let check_xfer = |from, to, amount, memo: Option<B256>, guard: bool| -> Result<(), String> {
         let actual_to = if guard {
             RECEIVE_POLICY_GUARD_ADDRESS
@@ -1487,5 +1518,92 @@ mod tests {
         );
         assert_eq!(report.counts[CALL].armed, 1);
         report.counts[CALL].fired
+    }
+
+    #[test]
+    fn nested_guard_block_does_not_mark_outer_transfer_blocked() {
+        let deposit = address!("00000000000000000000000000000000000000dd");
+        let portal = address!("00000000000000000000000000000000000000ee");
+        let admin = address!("00000000000000000000000000000000000000ff");
+        let amount = U256::from(100);
+        let fee = U256::from(5);
+
+        let mut effects = empty_tx()
+            .call(
+                ALICE,
+                TOKEN,
+                &ITIP20::transferCall {
+                    to: deposit,
+                    amount,
+                },
+                ret_true(),
+            )
+            .call(
+                portal,
+                TOKEN,
+                &ITIP20::transferCall {
+                    to: admin,
+                    amount: fee,
+                },
+                ret_true(),
+            );
+        effects.logs = vec![
+            Log {
+                address: TOKEN,
+                data: super::super::Transfer {
+                    from: ALICE,
+                    to: deposit,
+                    amount,
+                }
+                .encode_log_data(),
+            },
+            Log {
+                address: TOKEN,
+                data: super::super::Transfer {
+                    from: deposit,
+                    to: portal,
+                    amount,
+                }
+                .encode_log_data(),
+            },
+            Log {
+                address: TOKEN,
+                data: super::super::Transfer {
+                    from: portal,
+                    to: RECEIVE_POLICY_GUARD_ADDRESS,
+                    amount: fee,
+                }
+                .encode_log_data(),
+            },
+            Log {
+                address: RECEIVE_POLICY_GUARD_ADDRESS,
+                data: TransferBlocked {
+                    token: TOKEN,
+                    receiver: admin,
+                    blockedNonce: 1,
+                    amount: fee,
+                    receiptVersion: 1,
+                    receipt: Bytes::new(),
+                }
+                .encode_log_data(),
+            },
+        ];
+        let calls = effects.calls.as_mut().unwrap();
+        calls[0].logs = 0..4;
+        calls[1].parent = Some(0);
+        calls[1].logs = 2..4;
+
+        let report = run_calls(
+            TempoHardfork::T15,
+            false,
+            0,
+            BTreeMap::new(),
+            effects,
+            &SlotKeys::default(),
+        );
+        assert_eq!(
+            (report.counts[CALL].armed, report.counts[CALL].fired),
+            (2, 0)
+        );
     }
 }

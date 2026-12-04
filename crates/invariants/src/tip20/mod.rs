@@ -40,7 +40,7 @@ pub use checks::{
 };
 pub use roles::{ROLE_AUTHZ, Roles};
 
-/// Maximum quote-token hops walked before reporting a cycle.
+/// Maximum quote-token hops walked to detect cycles.
 const MAX_QUOTE_DEPTH: usize = 64;
 /// Safety cap on decoded metadata string slots (well above any EVM block's SSTORE capacity).
 const MAX_METADATA_BYTES: usize = 4 << 20;
@@ -475,7 +475,7 @@ fn read_quote_chain<R: Reader>(reader: &mut R, token: Address) -> Option<Result<
         };
         cur = next;
     }
-    if !cur.is_zero() && is_tip20_prefix(cur) && seen.len() > MAX_QUOTE_DEPTH {
+    if seen.contains(&cur) {
         return Some(Err("quote token chain cycles".to_string()));
     }
     if !first_quote.is_zero()
@@ -519,7 +519,7 @@ pub(crate) mod tests {
 
     use alloy_primitives::address;
     use invariants_core::{Effects, Outcome, SlotChange};
-    use tempo_contracts::zones::ZONE_OUTBOX_ADDRESS;
+    use tempo_contracts::{precompiles::TIP20_FACTORY_ADDRESS, zones::ZONE_OUTBOX_ADDRESS};
     use tempo_precompiles::{storage::slot_keys, tip20::TIP20Token};
     use test_case::test_case;
 
@@ -558,7 +558,11 @@ pub(crate) mod tests {
             self.spec
         }
         fn is_precompile(&self, address: &Address) -> bool {
-            self.is_zone && *address == ZONE_OUTBOX_ADDRESS
+            if self.is_zone {
+                *address == ZONE_OUTBOX_ADDRESS
+            } else {
+                *address == TIP20_FACTORY_ADDRESS
+            }
         }
         fn check<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
         where
