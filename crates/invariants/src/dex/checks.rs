@@ -1,16 +1,19 @@
 //! The stablecoin DEX invariants.
 
+use std::collections::BTreeSet;
+
 use alloy_primitives::U512;
 use invariants_core::{check, ensure};
 use tempo_precompiles::stablecoin_dex::Order;
 
-use super::{Books, Escrow, Flows, Level, calls};
+use super::{Books, Escrow, Flows, IStablecoinDEX::IStablecoinDEXEvents, Level, calls};
 use crate::{Check, Checked, Ran, Step, StepChecked, TempoHardfork, Verdict, storage::Change};
 
 /// The DEX's views answer. Counted by runners that read the model, not judged by a check here.
 pub const VIEW: &str = "TEMPO-DEX-VIEW";
 pub const DEX_CUSTODY: &str = "TEMPO-DEX-CUSTODY";
 pub const CUSTODY_STEP: &str = "TEMPO-DEX-CUSTODY-STEP";
+pub const DUST: &str = "TEMPO-DEX-DUST";
 pub const ORDER_ID: &str = "TEMPO-DEX-ORDER-ID";
 pub const ORDER_RECORD: &str = "TEMPO-DEX-ORDER-RECORD";
 pub const LEVEL_LIQUIDITY: &str = "TEMPO-DEX-LEVEL-LIQUIDITY";
@@ -60,6 +63,51 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
                 held.after,
                 owed.before,
                 owed.after
+            )
+        },
+    },
+    // Fills round in the DEX's favour, by at most one unit an order and one a book swapped
+    // through; placing, cancelling and withdrawing move exactly what they owe.
+    check! {
+        id: DUST,
+        doc: "A step raises what the DEX holds beyond what it owes, over all its tokens, by at most one unit per order it fills plus one per book it fills them in, unless a transfer outside its calls paid it.",
+        covers: ["TEMPO-DEX8"],
+        judge: |f: &Flows| {
+            if f.moved_outside? {
+                return None;
+            }
+            let filled: Vec<u128> = f
+                .calls
+                .as_ref()?
+                .iter()
+                .flat_map(|call| &call.events)
+                .filter_map(|event| match event {
+                    IStablecoinDEXEvents::OrderFilled(e) => Some(e.orderId),
+                    _ => None,
+                })
+                .collect();
+            let mut books = BTreeSet::new();
+            for id in &filled {
+                books.insert(f.orders.get(id)?.before.as_ref()?.book_key);
+            }
+            // Held after plus owed before, against held before plus owed after.
+            let (mut gained, mut kept) = (U512::ZERO, U512::ZERO);
+            for token in f.tokens() {
+                let owed = f.owed(token)?;
+                if let Some(held) = f.held.get(&token) {
+                    gained += U512::from(held.after);
+                    kept += U512::from(held.before);
+                }
+                gained += owed.before;
+                kept += owed.after;
+            }
+            let bound = filled.len() + books.len();
+            ensure!(
+                gained <= kept + U512::from(bound),
+                "dust rose by {}, filling {} orders in {} books",
+                gained - kept,
+                filled.len(),
+                books.len()
             )
         },
     },

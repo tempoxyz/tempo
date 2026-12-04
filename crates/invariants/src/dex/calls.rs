@@ -9,6 +9,8 @@ use alloy_primitives::{Address, Log, U256, U512};
 use alloy_sol_types::{SolCall, SolEventInterface};
 use invariants_core::{CallKind, Frame};
 
+use tempo_primitives::is_tip20_prefix;
+
 use super::{Flows, IStablecoinDEX, STABLECOIN_DEX_ADDRESS};
 use crate::{Verdict, storage::Diff, tip20};
 
@@ -88,6 +90,23 @@ pub(super) fn read(diff: &Diff) -> Option<Vec<DexCall>> {
             .filter_map(|frame| call(diff, frame, alone))
             .collect(),
     )
+}
+
+/// Whether a TIP-20 transfer in `diff` moved the DEX's balance outside every committed call into
+/// it, `None` when calls were not traced.
+pub(super) fn moved_outside(diff: &Diff) -> Option<bool> {
+    diff.calls.as_ref()?;
+    let inside: Vec<_> = diff
+        .calls_to(STABLECOIN_DEX_ADDRESS)
+        .filter(|frame| frame.committed)
+        .map(|frame| frame.logs.clone())
+        .collect();
+    Some(diff.logs.iter().enumerate().any(|(i, log)| {
+        is_tip20_prefix(log.address)
+            && !inside.iter().any(|logs| logs.contains(&i))
+            && tip20::transfer(&log.data)
+                .is_some_and(|t| t.from == STABLECOIN_DEX_ADDRESS || t.to == STABLECOIN_DEX_ADDRESS)
+    }))
 }
 
 fn call(diff: &Diff, frame: &Frame, alone: bool) -> Option<DexCall> {

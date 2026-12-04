@@ -21,6 +21,7 @@ pub const DISTRIBUTE: &str = "TEMPO-FEE-DISTRIBUTE";
 pub const TOKEN_SET: &str = "TEMPO-FEE-TOKEN-SET";
 pub const TRANSIENT: &str = "TEMPO-FEE-TRANSIENT";
 pub const SETTLE: &str = "TEMPO-FEE-SETTLE";
+pub const ROUTE: &str = "TEMPO-FEE-ROUTE";
 pub const CALL: &str = "TEMPO-FEE-CALL";
 
 pub const CHECKS: &[Check<Flows>] = &[
@@ -218,6 +219,28 @@ pub const CHECKS: &[Check<Flows>] = &[
                 wrong.push(format!("fees of {} not credited {}", f.beneficiary, s.credit));
             }
             ensure!(wrong.is_empty(), "settling {:?}: {}", s.paid, wrong.join("; "))
+        },
+    },
+    check! {
+        id: ROUTE,
+        doc: "A fee swaps directly when the direct pool's validator reserve before the transaction covers what its most fee swaps to, and through the fee token's quote token only when it does not and both hops' reserves cover theirs.",
+        covers: ["TEMPO-FEE8"],
+        judge: |f: &Flows| {
+            let planned = f.settled.as_ref()?.planned?;
+            let covers = |reserve: u128, out: U256| reserve != 0 && U256::from(reserve) >= out;
+            let direct = covers(planned.direct, planned.out);
+            match planned.hops {
+                None => ensure!(direct, "swapped directly for {} out of {}", planned.out, planned.direct),
+                Some([first, second]) => {
+                    let second_out = swap_out(planned.out)?;
+                    ensure!(
+                        !direct && covers(first, planned.out) && covers(second, second_out),
+                        "swapped through two hops of {first} and {second} for {} and {second_out}, the direct pool holding {}",
+                        planned.out,
+                        planned.direct
+                    )
+                }
+            }
         },
     },
     check! {

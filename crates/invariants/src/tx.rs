@@ -28,6 +28,7 @@ pub(crate) mod tests {
             sender: Default::default(),
             success: true,
             gas_spent,
+            fee_limit: Default::default(),
             authority: Default::default(),
         }
     }

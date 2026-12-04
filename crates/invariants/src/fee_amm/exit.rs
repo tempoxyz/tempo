@@ -1,17 +1,23 @@
-//! Every observed LP holder of a pool burning its whole position in turn, on a throwaway copy of
-//! the state.
+//! Every observed LP holder of a pool burning its whole position in turn, and every observed
+//! account a validator token's transfer policy forbids sending minting with it, on throwaway
+//! copies of the state.
 
 use std::fmt;
 
 use alloy_primitives::{Address, U256};
-use alloy_sol_types::{ContractError, GenericContractError};
-use invariants_core::{Outcome, Probe, Simulate, check, ensure_eq};
+use alloy_sol_types::{ContractError, GenericContractError, SolCall};
+use invariants_core::{Answers, Handle, Outcome, Probe, Simulate, check, ensure, ensure_eq};
+use tempo_contracts::precompiles::{ITIP20, ITIP403Registry, TIP403_REGISTRY_ADDRESS};
+use tempo_precompiles::tip403_registry::ALLOW_ALL_POLICY_ID;
+use tempo_primitives::is_tip20_prefix;
 
 use super::{ITIPFeeAMM, MIN_LIQUIDITY};
 use crate::{Batch, Check, Checked, ObserveError, TempoHardfork, Verdict, optional};
 
 pub const BURN_PRO_RATA: &str = "TEMPO-AMM-BURN-PRO-RATA";
 pub const EXIT: &str = "TEMPO-AMM-EXIT";
+pub const BLOCKED_BURN: &str = "TEMPO-AMM-BLOCKED-BURN";
+pub const BLOCKED_MINT: &str = "TEMPO-AMM-BLOCKED-MINT";
 
 /// A pool before its observed LP holders exit it, and how each exit ended, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,20 +34,38 @@ pub struct Exit {
     pub total_supply: U256,
     /// The holders' burns, in the order they ran.
     pub burns: Vec<ExitBurn>,
+    /// The mints of the accounts the validator token's policy forbids sending, each on its own
+    /// copy of the state.
+    pub mints: Vec<BlockedMint>,
 }
 
 impl Probe for Exit {
     type At<'a> = At<'a>;
 
-    /// Reads the pool and the holders' LP balances, then burns each nonzero balance in turn. An
-    /// uninitialized pool, or a holder's balance nothing answers, is not burned.
+    /// Reads the pool, the holders' LP balances and what the tokens' pauses and transfer policies
+    /// allow them, then burns each nonzero balance in turn. An uninitialized pool, or a holder's
+    /// balance nothing answers, is not burned. Then each actor the validator token's policy forbids
+    /// sending mints with its whole balance of it.
     fn probe<V: Simulate>(views: &mut V, at: At<'_>) -> Result<Self, ObserveError<V::Error>> {
         let At {
             fee_manager,
             user_token,
             validator_token,
             holders,
+            ..
         } = at;
+        let tokens = [user_token, validator_token];
+        let mut batch = Batch::default();
+        let policies =
+            tokens.map(|token| batch.push(None, token, &ITIP20::transferPolicyIdCall {}));
+        let paused = tokens.map(|token| batch.push(None, token, &ITIP20::pausedCall {}));
+        let answers = batch.run(views)?;
+        let policy = policies.map(|read| {
+            answers
+                .outcome(&read)?
+                .returns::<ITIP20::transferPolicyIdCall>()
+        });
+        let pauses = paused.map(|read| answers.outcome(&read)?.returns::<ITIP20::pausedCall>());
         let mut batch = Batch::default();
         let id = batch.push(
             None,
@@ -77,13 +101,48 @@ impl Probe for Exit {
                 (user, batch.push(None, fee_manager, &call))
             })
             .collect();
+        // Whether each token's policy lets an account send it, or receive it.
+        let sender = |batch: &mut Batch, user: Address| {
+            policy.map(|id| {
+                Some(batch.push(
+                    None,
+                    TIP403_REGISTRY_ADDRESS,
+                    &ITIP403Registry::isAuthorizedSenderCall {
+                        policyId: id?,
+                        user,
+                    },
+                ))
+            })
+        };
+        let recipient = |batch: &mut Batch, user: Address| {
+            policy.map(|id| {
+                Some(batch.push(
+                    None,
+                    TIP403_REGISTRY_ADDRESS,
+                    &ITIP403Registry::isAuthorizedRecipientCall {
+                        policyId: id?,
+                        user,
+                    },
+                ))
+            })
+        };
+        let manager_sends = sender(&mut batch, fee_manager);
+        let holder_auth: Vec<_> = holders
+            .iter()
+            .map(|&holder| (sender(&mut batch, holder), recipient(&mut batch, holder)))
+            .collect();
         let answers = batch.run(views)?;
         let pool = answers.decode(&pool)?;
         let total_supply = answers.decode(&supply)?;
+        let manager_sends = all(&answers, manager_sends);
+        let unpaused = match pauses {
+            [Some(user), Some(validator)] => Some(!user && !validator),
+            _ => None,
+        };
 
         let mut batch = Batch::default();
         let mut burns = Vec::new();
-        for (holder, read) in balances {
+        for ((holder, read), (sends, receives)) in balances.into_iter().zip(holder_auth) {
             if total_supply >= MIN_LIQUIDITY
                 && let Some(liquidity) = optional(views, answers.decode(&read))?
                 && !liquidity.is_zero()
@@ -94,27 +153,117 @@ impl Probe for Exit {
                     liquidity,
                     to: holder,
                 };
+                let (sends, receives) = (all(&answers, sends), all(&answers, receives));
+                // The zero address and token addresses never receive a transfer.
+                let receivable = !holder.is_zero() && !is_tip20_prefix(holder);
+                let access = match (manager_sends, sends, receives, unpaused) {
+                    (Some(manager), Some(sends), Some(receives), Some(unpaused)) => Some(Access {
+                        free: unpaused
+                            && receivable
+                            && [manager, sends, receives].iter().flatten().all(|&a| a),
+                        forbidden: manager.iter().chain(&receives).any(|&a| !a),
+                    }),
+                    _ => None,
+                };
                 let burn = batch.push(Some(holder), fee_manager, &call);
-                burns.push((holder, liquidity, burn));
+                burns.push((holder, liquidity, access, burn));
             }
         }
         let answers = batch.simulate(views)?;
+        let burns = burns
+            .into_iter()
+            .map(|(holder, liquidity, access, burn)| ExitBurn {
+                holder,
+                liquidity,
+                access,
+                outcome: answers.outcome(&burn).cloned(),
+            })
+            .collect();
+
+        let mints = match policy[1] {
+            Some(id) if id != ALLOW_ALL_POLICY_ID => mints(views, at, id)?,
+            _ => Vec::new(),
+        };
         Ok(Self {
             user_token,
             validator_token,
             reserve_user: U256::from(pool.reserveUserToken),
             reserve_validator: U256::from(pool.reserveValidatorToken),
             total_supply,
-            burns: burns
-                .into_iter()
-                .map(|(holder, liquidity, burn)| ExitBurn {
-                    holder,
-                    liquidity,
-                    outcome: answers.outcome(&burn).cloned(),
-                })
-                .collect(),
+            burns,
+            mints,
         })
     }
+}
+
+/// Whether each of a pair of authorization reads said yes, `None` when a policy was not read or a
+/// read went unanswered or reverted, as they do before T2.
+fn all<C: SolCall<Return = bool>>(
+    answers: &Answers,
+    reads: [Option<Handle<C>>; 2],
+) -> Option<[bool; 2]> {
+    let mut allowed = [false; 2];
+    for (yes, read) in allowed.iter_mut().zip(&reads) {
+        *yes = answers.outcome(read.as_ref()?)?.returns::<C>()?;
+    }
+    Some(allowed)
+}
+
+/// Each actor the validator token's policy `policy` forbids sending, minting with its whole
+/// nonzero balance of it, each on its own copy of the state.
+fn mints<V: Simulate>(
+    views: &mut V,
+    at: At<'_>,
+    policy: u64,
+) -> Result<Vec<BlockedMint>, ObserveError<V::Error>> {
+    let mut batch = Batch::default();
+    let reads: Vec<_> = at
+        .actors
+        .iter()
+        .map(|&user| {
+            let sends = batch.push(
+                None,
+                TIP403_REGISTRY_ADDRESS,
+                &ITIP403Registry::isAuthorizedSenderCall {
+                    policyId: policy,
+                    user,
+                },
+            );
+            let balance = batch.push(
+                None,
+                at.validator_token,
+                &ITIP20::balanceOfCall { account: user },
+            );
+            (user, sends, balance)
+        })
+        .collect();
+    let answers = batch.run(views)?;
+    let mut mints = Vec::new();
+    for (minter, sends, balance) in reads {
+        if answers
+            .outcome(&sends)
+            .and_then(|o| o.returns::<ITIP403Registry::isAuthorizedSenderCall>())
+            == Some(false)
+            && let Some(amount) = optional(views, answers.decode(&balance))?
+            && !amount.is_zero()
+        {
+            let mut batch = Batch::default();
+            let call = ITIPFeeAMM::mintCall {
+                userToken: at.user_token,
+                validatorToken: at.validator_token,
+                amountValidatorToken: amount,
+                to: minter,
+            };
+            let mint = batch.push(Some(minter), at.fee_manager, &call);
+            let outcome = batch.simulate(views)?.outcome(&mint).cloned();
+            mints.push(BlockedMint {
+                minter,
+                amount,
+                outcome,
+            });
+        }
+    }
+    Ok(mints)
 }
 
 impl fmt::Display for Exit {
@@ -130,8 +279,36 @@ pub struct ExitBurn {
     pub holder: Address,
     /// Its whole LP balance, burned.
     pub liquidity: U256,
+    /// What the tokens' pauses and transfer policies allow it, `None` when a read went unanswered.
+    pub access: Option<Access>,
     /// `None` when nothing answered it.
     pub outcome: Option<Outcome>,
+}
+
+/// What the pool tokens' pauses and transfer policies allow a holder's burn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Access {
+    /// Neither token is paused, the holder can receive transfers, and both policies let the fee
+    /// manager send and the holder send and receive, so nothing stands in the burn's way.
+    pub free: bool,
+    /// A policy forbids the fee manager sending a token or the holder receiving it.
+    pub forbidden: bool,
+}
+
+/// An account the validator token's transfer policy forbids sending, minting with its whole
+/// balance of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedMint {
+    pub minter: Address,
+    pub amount: U256,
+    /// `None` when nothing answered it.
+    pub outcome: Option<Outcome>,
+}
+
+impl fmt::Display for BlockedMint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} mints with {}", self.minter, self.amount)
+    }
 }
 
 /// The fee manager, the pool, and the accounts whose LP to burn.
@@ -145,6 +322,8 @@ pub struct At<'a> {
     pub validator_token: Address,
     /// The accounts whose LP to burn.
     pub holders: &'a [Address],
+    /// The accounts to mint with when the validator token's policy forbids them sending it.
+    pub actors: &'a [Address],
 }
 
 /// A burn with the pool as the burns before it left it.
@@ -221,16 +400,44 @@ pub const CHECKS: &[Check<Exit>] = &[
     },
     check! {
         id: EXIT,
-        doc: "An LP holder burning its whole position never halts or panics.",
+        doc: "An LP holder burning its whole position never halts or panics, and succeeds whenever neither token is paused and their transfer policies let it send and receive them and the fee manager send them.",
+        covers: ["TEMPO-AMM24"],
         over: |e: &Exit| turns(e),
         judge: |_, turn| match turn.burn.outcome.as_ref()? {
             Outcome::Halt => Some(Verdict::Broken("halted".to_string())),
+            Outcome::Return(_) => Some(Verdict::Holds),
             outcome => match outcome.revert::<GenericContractError>() {
                 Some(ContractError::Panic(panic)) => {
                     Some(Verdict::Broken(format!("panicked with code {}", panic.code)))
                 }
-                _ => Some(Verdict::Holds),
+                _ => ensure!(
+                    !turn.burn.access.is_some_and(|a| a.free),
+                    "reverted with {outcome:?} with nothing in its way"
+                ),
             },
+        },
+    },
+    check! {
+        id: BLOCKED_BURN,
+        doc: "A burn never succeeds while a pool token's transfer policy forbids the fee manager sending it or the holder receiving it.",
+        covers: ["TEMPO-AMM32"],
+        over: |e: &Exit| turns(e),
+        judge: |_, turn| {
+            let outcome = turn.burn.outcome.as_ref()?;
+            if !turn.burn.access?.forbidden {
+                return None;
+            }
+            ensure!(!outcome.succeeded(), "burned {} LP", turn.burn.liquidity)
+        },
+    },
+    check! {
+        id: BLOCKED_MINT,
+        doc: "An account the validator token's transfer policy forbids sending never mints LP with it.",
+        covers: ["TEMPO-AMM33"],
+        over: |e: &Exit| e.mints.iter(),
+        judge: |_, mint| {
+            let outcome = mint.outcome.as_ref()?;
+            ensure!(!outcome.succeeded(), "minted")
         },
     },
 ];
@@ -264,6 +471,7 @@ mod tests {
         let burn = |holder, liquidity: u64, outcome| ExitBurn {
             holder,
             liquidity: U256::from(liquidity),
+            access: None,
             outcome,
         };
         Exit {
@@ -273,6 +481,7 @@ mod tests {
             reserve_validator: U256::from(3000),
             total_supply: U256::from(2000),
             burns: vec![burn(ALICE, 1000, alice), burn(BOB, 500, bob)],
+            mints: Vec::new(),
         }
     }
 
