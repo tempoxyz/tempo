@@ -7,7 +7,6 @@ use eyre::Result;
 use reth_provider::StateProofProvider;
 use reth_trie::{
     AccountProof, ExecutionWitnessMode, HashedPostState, MultiProofTargetsV2, ProofV2Target,
-    TrieInput,
 };
 
 /// Mirrors `EthState::get_multi_proof` once the block's state provider is resolved: one V2
@@ -51,5 +50,5 @@ pub(crate) fn witness(
             );
         }
     }
-    Ok(state.witness(TrieInput::default(), post_state, ExecutionWitnessMode::Legacy)?)
+    Ok(state.witness(post_state, ExecutionWitnessMode::Legacy)?)
 }

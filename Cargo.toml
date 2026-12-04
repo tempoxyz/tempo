@@ -326,7 +326,7 @@ evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "5ee1db674fe56911dd03f2
 evm2-macros = { git = "https://github.com/alloy-rs/evm2", rev = "5ee1db674fe56911dd03f2da11cfb483b1cf287f" }
 evm2-jit = { git = "https://github.com/alloy-rs/evm2", rev = "5ee1db674fe56911dd03f2da11cfb483b1cf287f", default-features = false }
 alloy-genesis = { version = "2.7.0", default-features = false }
-alloy-hardforks = "0.4.11"
+alloy-hardforks = "0.4.12"
 alloy-json-rpc = "2.7.0"
 alloy-network = { version = "2.7.0", default-features = false }
 alloy-provider = { version = "2.7.0", default-features = false }
