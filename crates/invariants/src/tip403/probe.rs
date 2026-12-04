@@ -4,19 +4,16 @@
 use std::{collections::BTreeMap, fmt};
 
 use alloy_primitives::Address;
-use alloy_sol_types::{SolCall, SolError};
+use alloy_sol_types::SolCall;
 use invariants_core::{Answers, Handle, Outcome, Probe, Simulate, check, ensure, ensure_eq};
-use tempo_contracts::{
-    precompiles::ITIP403Registry::{
-        ITIP403RegistryErrors::{
-            self, IncompatiblePolicyType, PolicyNotFound, PolicyNotSimple, Unauthorized,
-        },
-        PolicyType, compoundPolicyDataCall, createCompoundPolicyCall, isAuthorizedCall,
-        isAuthorizedMintRecipientCall, isAuthorizedRecipientCall, isAuthorizedSenderCall,
-        modifyPolicyBlacklistCall, modifyPolicyWhitelistCall, policyDataCall, policyExistsCall,
-        policyIdCounterCall, setPolicyAdminCall,
+use tempo_contracts::precompiles::ITIP403Registry::{
+    ITIP403RegistryErrors::{
+        self, IncompatiblePolicyType, PolicyNotFound, PolicyNotSimple, Unauthorized,
     },
-    zones::OnlyPrecompiles,
+    PolicyType, compoundPolicyDataCall, createCompoundPolicyCall, isAuthorizedCall,
+    isAuthorizedMintRecipientCall, isAuthorizedRecipientCall, isAuthorizedSenderCall,
+    modifyPolicyBlacklistCall, modifyPolicyWhitelistCall, policyDataCall, policyExistsCall,
+    policyIdCounterCall, setPolicyAdminCall,
 };
 use tempo_precompiles::tip403_registry::{ALLOW_ALL_POLICY_ID, REJECT_ALL_POLICY_ID};
 
@@ -138,14 +135,14 @@ impl Probe for PolicyProbe {
         }
 
         let answers = batch.run(views)?;
-        let view_counter = view_outcome(&answers, &h_counter);
+        let view_counter = answers.outcome(&h_counter).cloned();
         let builtin_exists = h_builtin_exists.map(|h| ret(&answers, &h));
         let (non_existent_id, non_existent_exists, non_existent_auth) =
             if let Some((h_ex, h_au)) = h_non_existent {
                 (
                     at.counter,
-                    view_outcome(&answers, &h_ex),
-                    view_outcome(&answers, &h_au),
+                    answers.outcome(&h_ex).cloned(),
+                    answers.outcome(&h_au).cloned(),
                 )
             } else if let Some(id) = view_counter
                 .as_ref()
@@ -164,8 +161,8 @@ impl Probe for PolicyProbe {
                 let fb_ans = fb.run(views)?;
                 (
                     Some(id),
-                    view_outcome(&fb_ans, &h_ex),
-                    view_outcome(&fb_ans, &h_au),
+                    fb_ans.outcome(&h_ex).cloned(),
+                    fb_ans.outcome(&h_au).cloned(),
                 )
             } else {
                 (None, None, None)
@@ -178,9 +175,11 @@ impl Probe for PolicyProbe {
                 stored_type: target.policy_type,
                 stored_admin: target.admin,
                 stored_compound: target.compound,
-                exists: view_outcome(&answers, &h_exists),
-                view_data: view_outcome(&answers, &h_data),
-                view_compound: h_compound.as_ref().and_then(|h| view_outcome(&answers, h)),
+                exists: answers.outcome(&h_exists).cloned(),
+                view_data: answers.outcome(&h_data).cloned(),
+                view_compound: h_compound
+                    .as_ref()
+                    .and_then(|h| answers.outcome(h).cloned()),
             })
             .collect();
 
@@ -565,9 +564,23 @@ pub const CHECKS: &[Check<PolicyProbe>] = &[
         since: TempoHardfork::T2,
         over: |p: &PolicyProbe| p.delegations.iter(),
         judge: |_, d| {
-            let actual = [d.actual.sender?, d.actual.recipient?, d.actual.mint?];
-            let expected = [d.expected[0]?, d.expected[1]?, d.expected[2]?];
-            ensure_eq!(actual, expected, "compound subs {:?} disagreed on directional auth", d.subs)
+            let mut armed = false;
+            for (role, actual, expected) in [
+                ("sender", d.actual.sender, d.expected[0]),
+                ("recipient", d.actual.recipient, d.expected[1]),
+                ("mint", d.actual.mint, d.expected[2]),
+            ] {
+                if let (Some(a), Some(e)) = (actual, expected) {
+                    armed = true;
+                    if a != e {
+                        return Some(Verdict::Broken(format!(
+                            "compound subs {:?} disagreed on {role} auth: actual={a}, expected={e}",
+                            d.subs
+                        )));
+                    }
+                }
+            }
+            armed.then_some(Verdict::Holds)
         },
     },
     check! {
@@ -663,13 +676,6 @@ fn read_auth(answers: &Answers, h: &AuthHandles) -> AuthTuple {
     }
 }
 
-fn view_outcome<C: SolCall>(answers: &Answers, handle: &Handle<C>) -> Option<Outcome> {
-    answers
-        .outcome(handle)
-        .filter(|o| !matches!(o, Outcome::Revert(d) if d.starts_with(&OnlyPrecompiles::SELECTOR)))
-        .cloned()
-}
-
 fn reject_immutable<V: Simulate>(
     views: &mut V,
     out: &mut Vec<RejectionProbe>,
@@ -755,8 +761,7 @@ fn reject_compound_sub<V: Simulate>(
     Ok(())
 }
 
-/// Runs one isolated mutation simulation on its own throwaway overlay, dropping zone
-/// `OnlyPrecompiles` reverts as unanswered.
+/// Runs one isolated mutation simulation on its own throwaway overlay.
 fn simulate_rejection<V: Simulate, C: SolCall>(
     views: &mut V,
     kind: RejectionKind,
@@ -767,7 +772,7 @@ fn simulate_rejection<V: Simulate, C: SolCall>(
 ) -> Result<RejectionProbe, ObserveError<V::Error>> {
     let mut batch = Batch::default();
     let handle = batch.push(Some(caller), REG, call);
-    let outcome = view_outcome(&batch.simulate(views)?, &handle);
+    let outcome = batch.simulate(views)?.outcome(&handle).cloned();
     Ok(RejectionProbe {
         kind,
         id,

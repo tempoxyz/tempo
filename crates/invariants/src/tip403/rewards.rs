@@ -4,7 +4,7 @@ use std::fmt;
 
 use alloy_primitives::Address;
 use alloy_sol_types::{SolCall, SolEvent};
-use invariants_core::{Frame, check, ensure};
+use invariants_core::{Frame, check};
 use tempo_contracts::precompiles::{
     ITIP20, ITIP20Factory, RECEIVE_POLICY_GUARD_ADDRESS, TIP20_FACTORY_ADDRESS,
 };
@@ -15,7 +15,7 @@ use tempo_precompiles::{
 use tempo_primitives::is_tip20_prefix;
 
 use super::{ITIP403RegistryEvents, PolicyType, around, prior_events};
-use crate::{Check, Checked, TempoHardfork, Verdict, model::Reader, storage::Diff, view};
+use crate::{Check, Checked, TempoHardfork, Verdict, model::Reader, storage::Diff};
 
 pub const REWARD_DISTRIBUTE: &str = "TEMPO-TIP403-REWARD-DISTRIBUTE";
 pub const REWARD_CLAIM: &str = "TEMPO-TIP403-REWARD-CLAIM";
@@ -91,14 +91,13 @@ struct RewardCall {
 }
 
 fn judge_reward(c: &RewardCall) -> Option<Verdict> {
-    let (s, r) = (c.sender_auth?, c.recipient_auth?);
-    ensure!(
-        s && r,
-        "policy {:?}: sender {} auth={s}, recipient {} auth={r}",
-        c.policy_id,
-        c.sender,
-        c.recipient
-    )
+    if c.sender_auth == Some(false) || c.recipient_auth == Some(false) {
+        return Some(Verdict::Broken(format!(
+            "policy {:?}: sender {} auth={:?}, recipient {} auth={:?}",
+            c.policy_id, c.sender, c.sender_auth, c.recipient, c.recipient_auth
+        )));
+    }
+    (c.sender_auth? && c.recipient_auth?).then_some(Verdict::Holds)
 }
 
 /// Directional TIP-403 authorization checks on TIP-20 reward calls.
@@ -182,20 +181,9 @@ fn token_policy_at<R: Reader>(
         return Some(pid);
     }
 
-    let changed_later = diff
-        .logs
-        .get(frame.logs.start..)
-        .unwrap_or_default()
-        .iter()
-        .filter(|log| log.address == token)
-        .any(|log| ITIP20::TransferPolicyUpdate::decode_log_data(&log.data).is_ok());
-    if !changed_later {
-        return view(reader.after(), token, ITIP20::transferPolicyIdCall {}).ok();
-    }
-
-    // Policy changed later in the step, so read the pre-step binding or legacy token slot.
+    // No prior policy change in this step, so read the pre-step registry binding or legacy slot.
     let binding = &TIP403Registry::new().token_transfer_policies[token];
-    if around(reader, diff, &binding.is_set)?.before {
+    if around(reader, diff, &binding.is_set).is_some_and(|c| c.before) {
         return Some(around(reader, diff, &binding.policy_id)?.before);
     }
     around(

@@ -41,8 +41,8 @@ impl fmt::Display for RegistryCall {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Called {
-    CreatePolicy(createPolicyCall, Option<u64>),
-    CreatePolicyWithAccounts(createPolicyWithAccountsCall, Option<u64>),
+    CreatePolicy(createPolicyCall, Option<u64>, Option<u8>),
+    CreatePolicyWithAccounts(createPolicyWithAccountsCall, Option<u64>, Option<u8>),
     SetPolicyAdmin(setPolicyAdminCall, Option<Address>, Option<u8>),
     ModifyWhitelist(modifyPolicyWhitelistCall, Option<Address>, Option<u8>),
     ModifyBlacklist(modifyPolicyBlacklistCall, Option<Address>, Option<u8>),
@@ -82,10 +82,18 @@ pub(super) fn judge(call: &RegistryCall) -> Option<Verdict> {
     let caller = call.caller;
     match (&call.called, call.events.as_slice()) {
         (
-            Called::CreatePolicy(c, ret),
+            Called::CreatePolicy(c, ret, stored_type),
             [Ev::PolicyCreated(created), Ev::PolicyAdminUpdated(admin)],
-        ) => judge_created_pair(caller, *ret, c.policyType, c.admin, created, admin),
-        (Called::CreatePolicyWithAccounts(c, ret), events) => {
+        ) => judge_created_pair(
+            caller,
+            *ret,
+            *stored_type,
+            c.policyType,
+            c.admin,
+            created,
+            admin,
+        ),
+        (Called::CreatePolicyWithAccounts(c, ret, stored_type), events) => {
             let n = c.accounts.len();
             if events.len() != n + 2 {
                 return Some(Verdict::Broken(format!(
@@ -102,9 +110,15 @@ pub(super) fn judge(call: &RegistryCall) -> Option<Verdict> {
                     &events[n..]
                 )));
             };
-            if let Some(Verdict::Broken(msg)) =
-                judge_created_pair(caller, *ret, c.policyType, c.admin, created, admin)
-            {
+            if let Some(Verdict::Broken(msg)) = judge_created_pair(
+                caller,
+                *ret,
+                *stored_type,
+                c.policyType,
+                c.admin,
+                created,
+                admin,
+            ) {
                 return Some(Verdict::Broken(msg));
             }
             let id = created.policyId;
@@ -193,6 +207,7 @@ pub(super) fn judge(call: &RegistryCall) -> Option<Verdict> {
 fn judge_created_pair(
     caller: Address,
     ret: Option<u64>,
+    stored_type: Option<u8>,
     requested_type: PolicyType,
     expected_admin: Address,
     created: &ITIP403Registry::PolicyCreated,
@@ -207,23 +222,44 @@ fn judge_created_pair(
         created.policyId >= 2
             && ret == Some(created.policyId)
             && (created.updater, created.policyType) == (caller, expected_type)
+            && stored_type.is_none_or(|t| t == expected_type as u8)
             && (admin.policyId, admin.updater, admin.admin)
                 == (created.policyId, caller, expected_admin),
-        "returned {ret:?}, emitted {created:?} and {admin:?}"
+        "returned {ret:?}, stored_type {stored_type:?}, emitted {created:?} and {admin:?}"
     )
 }
 
 fn registry_call<R: Reader>(reader: &mut R, diff: &Diff, frame: &Frame) -> Option<RegistryCall> {
     let &selector = frame.input.first_chunk::<4>()?;
     let called = match selector {
-        createPolicyCall::SELECTOR => Called::CreatePolicy(
-            frame.decode::<createPolicyCall>()?,
-            frame.outcome.returns::<createPolicyCall>(),
-        ),
-        createPolicyWithAccountsCall::SELECTOR => Called::CreatePolicyWithAccounts(
-            frame.decode::<createPolicyWithAccountsCall>()?,
-            frame.outcome.returns::<createPolicyWithAccountsCall>(),
-        ),
+        createPolicyCall::SELECTOR => {
+            let ret = frame.outcome.returns::<createPolicyCall>();
+            let stored_type = ret.and_then(|id| {
+                around(
+                    reader,
+                    diff,
+                    &TIP403Registry::new().policy_records[id].base.policy_type,
+                )
+                .map(|c| c.after)
+            });
+            Called::CreatePolicy(frame.decode::<createPolicyCall>()?, ret, stored_type)
+        }
+        createPolicyWithAccountsCall::SELECTOR => {
+            let ret = frame.outcome.returns::<createPolicyWithAccountsCall>();
+            let stored_type = ret.and_then(|id| {
+                around(
+                    reader,
+                    diff,
+                    &TIP403Registry::new().policy_records[id].base.policy_type,
+                )
+                .map(|c| c.after)
+            });
+            Called::CreatePolicyWithAccounts(
+                frame.decode::<createPolicyWithAccountsCall>()?,
+                ret,
+                stored_type,
+            )
+        }
         setPolicyAdminCall::SELECTOR => {
             let call = frame.decode::<setPolicyAdminCall>()?;
             let (admin, ty) = policy_state_at(reader, diff, frame, call.policyId);
