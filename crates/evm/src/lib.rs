@@ -410,6 +410,36 @@ impl ConfigureEvm for TempoEvmConfig {
     }
 }
 
+/// Maximum number of per-contract storage tables retained across blocks in a worker EVM cache.
+const MAX_RETAINED_WORKER_STORAGE_ACCOUNTS: usize = 256;
+
+/// Resets a worker [`evm::TempoEvm`] for a new block without dropping its `CacheDB` allocations
+/// or contract cache, provided the spec hardfork is unchanged.
+///
+/// Returns `true` if the EVM was reset in place, or `false` if the caller must rebuild it.
+pub fn reset_worker_evm_within_spec(evm: &mut evm::TempoEvm<'_>, evm_env: TempoEvmEnv) -> bool {
+    if evm.config_spec_id() != evm_env.spec {
+        return false;
+    }
+    let cache = &mut evm.overlay_db_mut().cache;
+    cache.accounts.clear();
+    if cache.storage.len() > MAX_RETAINED_WORKER_STORAGE_ACCOUNTS {
+        cache.storage.clear();
+    } else {
+        for storage in cache.storage.values_mut() {
+            storage.slots.clear();
+            storage.wiped = false;
+        }
+    }
+    cache.block_hashes.clear();
+    evm.ext().actions.clear();
+    evm.set_block_and_execution_config_within_spec(
+        evm_env.block,
+        evm2::ExecutionConfig::for_spec_and_version(evm_env.spec, evm_env.version),
+    );
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
