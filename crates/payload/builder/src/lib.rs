@@ -434,7 +434,9 @@ where
 
         if let Some(handle) = state_root_handle.as_mut() {
             let mut hook = handle.take_state_hook();
-            executor.set_state_hook(move |state| hook.on_state(state));
+            let mut coalesced =
+                tempo_evm::CoalescingStateHook::new(move |state| hook.on_state(state));
+            executor.set_state_hook(move |state| coalesced.on_state(state));
         }
 
         executor.apply_pre_execution_changes().map_err(|err| {
