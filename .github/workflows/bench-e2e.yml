@@ -657,9 +657,10 @@ jobs:
           if [ -z "$lookup" ]; then
             TXGEN_REV="$(git ls-remote "$TXGEN_GIT_URL" HEAD | awk '$2 == "HEAD" { print $1; exit }')"
           else
-            # An annotated tag's commit is listed only when its peeled ref is asked for by name. ls-remote
-            # matches patterns by their last components, so only the exact names asked for count.
-            TXGEN_REV="$(git ls-remote "$TXGEN_GIT_URL" "$lookup" "refs/heads/$lookup" "refs/tags/$lookup" "refs/tags/$lookup^{}" | awk -v ref="$lookup" 'BEGIN { rev = "" } $2 != ref && $2 != "refs/heads/" ref && $2 != "refs/tags/" ref && $2 != "refs/tags/" ref "^{}" { next } /\^\{\}$/ { rev = $1; exit } rev == "" { rev = $1 } END { if (rev != "") print rev }')"
+            # The branch wins, then the tag's commit (listed for an annotated tag only when its peeled ref is
+            # asked for by name), then the tag. ls-remote matches patterns by their last components, so only
+            # these exact names count.
+            TXGEN_REV="$(git ls-remote "$TXGEN_GIT_URL" "refs/heads/$lookup" "refs/tags/$lookup" "refs/tags/$lookup^{}" | awk -v ref="$lookup" '$2 == "refs/heads/" ref { r[1] = $1 } $2 == "refs/tags/" ref "^{}" { r[2] = $1 } $2 == "refs/tags/" ref { r[3] = $1 } END { for (i = 1; i <= 3; i++) if (i in r) { print r[i]; exit } }')"
           fi
           TXGEN_REV="${TXGEN_REV:-$BENCH_TXGEN_REF}"
           if [ -n "$TXGEN_REV" ]; then
