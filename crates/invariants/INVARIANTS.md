@@ -46,6 +46,21 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-ACCOUNT-MARKER-INSTALL` |  |  |  | TIP-1107 |  | Only registration and migration install the marker. |
 | `TEMPO-ACCOUNT-GRANT-DELEGATE` |  |  |  | TIP-1111 |  | A key-type-3 grant names a delegate other than the parent, outside the reserved spaces, without other code. |
 | `TEMPO-ACCOUNT-MARKER-KEPT` |  |  |  | TIP-1107 |  | Nothing changes or clears the marker. |
+| `TEMPO-VA-MASTER-IMMUTABLE` |  | T3 |  | TIP-1022 | TEMPO-VA2 | A registered virtual-address master ID is never overwritten or cleared, and only a valid master address is stored. |
+| `TEMPO-VA-REGISTER` |  | T3 |  | TIP-1022 | TEMPO-VA1, TEMPO-VA2 | Each committed `registerVirtualMaster` passes 32-bit PoW for a valid master, returns and stores the derived `masterId` without collision, emits `MasterRegistered`, and nothing else writes the registry. |
+| `TEMPO-VA-ZERO-BALANCE` |  | T3 |  | TIP-1022 | TEMPO-VA10 | A virtual address never gains a TIP-20 balance. |
+| `TEMPO-VA-FORWARD-CALL` |  | T3 |  | TIP-1022 | TEMPO-VA6, TEMPO-VA7, TEMPO-VA8, TEMPO-VA9, TEMPO-VA11, TEMPO-VA12, TEMPO-VA13 | Each committed TIP-20 transfer or mint to a virtual address resolves to a registered master, returns true when boolean, and emits the two-hop, memo and mint events (or diverts to the receive policy guard for the master). |
+| `TEMPO-VA-ALLOWANCE` |  | T3 |  | TIP-1022 | TEMPO-VA8 | Each `transferFrom` and `transferFromWithMemo` to a virtual address decrements finite allowance by its amount and leaves infinite allowance unchanged. |
+| `TEMPO-VA-POLICY-ON-MASTER` |  | T3 |  | TIP-1022 | TEMPO-VA14 | A committed TIP-20 transfer or mint to a virtual address is authorized under the token's transfer policy for the resolved master. |
+| `TEMPO-VA-POLICY-REJECT` |  | T3 |  | TIP-1022 | TEMPO-VA15 | TIP-403 policy operations reject virtual addresses and never store one as a policy member or receive-policy account. |
+| `TEMPO-VA-REWARD-STORAGE` |  | T3 |  | TIP-1022 | TEMPO-VA16 | A virtual address is never stored as a TIP-20 reward recipient, and a committed `setRewardRecipient` to a virtual alias emits no logs. |
+| `TEMPO-VA-REWARD-REJECT` |  | T3 | T7 | TIP-1022 | TEMPO-VA16 | Before T7, `setRewardRecipient` rejects virtual addresses. |
+| `TEMPO-VA-DECODE` |  | T3 |  | TIP-1022 | TEMPO-VA3, TEMPO-VA5 | `isVirtualAddress` and `decodeVirtualAddress` round-trip every virtual address and return false/zero with passthrough `resolveRecipient` for non-virtual addresses. |
+| `TEMPO-VA-RESOLVE` |  | T3 |  | TIP-1022 | TEMPO-VA4, TEMPO-VA6 | `getMaster`, `resolveVirtualAddress` and `resolveRecipient` agree with registry storage, resolving registered virtual aliases to their master and reverting with `VirtualAddressUnregistered` on unregistered ones. |
+| `TEMPO-VA-POLICY-PROBE` |  | T3 |  | TIP-1022 | TEMPO-VA15 | `createPolicyWithAccounts` reverts with `VirtualAddressNotAllowed` and leaves `policyIdCounter` unchanged when given a virtual address. |
+| `TEMPO-VA-BLOCKED-MASTER` |  | T3 |  | TIP-1022 | TEMPO-VA14 | A transfer to a virtual address whose resolved master is forbidden by the token's transfer policy reverts with `PolicyForbids`. |
+| `TEMPO-VA-REWARD-REJECT-PROBE` |  | T3 | T7 | TIP-1022 | TEMPO-VA16 | Before T7, `setRewardRecipient` reverts with `InvalidRecipient` when passed a virtual address. |
+| `TEMPO-VA-REWARD-NOOP-PROBE` |  | T7 |  | TIP-1022 | TEMPO-VA16 | From T7, `setRewardRecipient` with a virtual address leaves `rewardRecipient` and `optedInSupply` unchanged. |
 | `TEMPO-KEYCHAIN-REVOKED-KEY-SPENDS` |  |  |  |  |  | A revoked access key never spends. |
 | `TEMPO-KEYCHAIN-EXPIRED-KEY-SPENDS` |  |  |  |  |  | An access key never spends at or past its expiry. |
 | `TEMPO-KEYCHAIN-SPEND-LIMIT` |  |  |  |  |  | An access key with enforced limits never spends more than its remaining limit. |

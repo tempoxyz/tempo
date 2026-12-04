@@ -79,14 +79,14 @@ pub struct TokenTransferPolicy {
 
 /// Per-account TIP-1028 receive policy configuration.
 #[derive(Debug, Clone, Default, Storable)]
-struct ReceivePolicy {
+pub struct ReceivePolicy {
     config: ReceivePolicyConfig,
     recovery_address: Address,
 }
 
 /// Per-account TIP-1028 receive policy configuration. Packed in a single slot.
 #[derive(Debug, Clone, Default, Storable)]
-struct ReceivePolicyConfig {
+pub struct ReceivePolicyConfig {
     /// Whether the account has configured a receive policy.
     has_receive_policy: bool,
     /// Policy ID authorizing senders for inbound transfers.

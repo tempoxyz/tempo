@@ -31,6 +31,7 @@ pub mod receive_policy;
 pub mod storage;
 pub mod tip20;
 pub mod tx;
+pub mod virtual_addresses;
 
 /// A Tempo check, applying from and until the hardforks its metadata names.
 pub type Check<C> = invariants_core::Check<C, TempoHardfork>;
@@ -185,6 +186,13 @@ areas! {
             configurable_account::LEAF_CHECKS,
         ],
         view: configurable_account::VIEW => "The configurable account precompile's views answer.",
+    }
+    VirtualAddresses {
+        model: virtual_addresses::check => [
+            virtual_addresses::CHECKS,
+            virtual_addresses::probe::CHECKS,
+        ],
+        view: virtual_addresses::VIEW => "The address registry's views answer.",
     }
     Keychain {
         unrun: [keychain::CHECKS],
