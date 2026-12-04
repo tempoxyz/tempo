@@ -52,6 +52,10 @@ impl SignatureVerifier {
             && let Some(keychain_sig) = sig.as_keychain()
             && let Some(delegate) = keychain_sig.signature.as_configurable_account()
         {
+            // SLH-DSA approvals never authorize an access key.
+            if delegate.has_slh_dsa_approval() {
+                return Err(SignatureVerifierError::invalid_format().into());
+            }
             if keychain_sig.user_address != account {
                 return Ok(false);
             }
@@ -172,6 +176,10 @@ impl SignatureVerifier {
         let Some(signature) = signature.as_configurable_account() else {
             return Err(SignatureVerifierError::invalid_format().into());
         };
+        // SLH-DSA owner approvals (TIP-1190) are malformed before T15.
+        if signature.has_slh_dsa_approval() && !self.storage.spec().is_t15() {
+            return Err(SignatureVerifierError::invalid_format().into());
+        }
         Ok(self
             .verify_configurable_signature(account, hash, signature)?
             .is_some())
@@ -234,7 +242,7 @@ impl SignatureVerifier {
             return Ok(false);
         }
 
-        signature.verify_approvals(hash).map_err(|error| {
+        signature.verify_message_approvals(hash).map_err(|error| {
             trace!(%error, "invalid configurable account approvals");
             SignatureVerifierError::invalid_signature()
         })?;

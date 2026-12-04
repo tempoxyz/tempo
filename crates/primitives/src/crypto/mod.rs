@@ -5,12 +5,20 @@ mod ed25519;
 mod p256;
 #[cfg(feature = "std")]
 mod p384;
+mod slh_dsa;
 mod webauthn;
 
 pub use ed25519::verify_ed25519;
 pub use p256::{P256_ORDER, P256N_HALF, derive_p256_address, normalize_p256_s, verify_p256};
 #[cfg(feature = "std")]
 pub use p384::{verify_p384_der, verify_p384_fixed};
+#[cfg(any(test, feature = "test-utils"))]
+pub use slh_dsa::test_utils as slh_dsa_test_utils;
+pub use slh_dsa::{
+    SLH_DSA_128S_ADDRESS_DOMAIN, SLH_DSA_128S_PUBLIC_KEY_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH,
+    SLH_DSA_CONFIGURABLE_MESSAGE_CONTEXT, SLH_DSA_CONFIGURABLE_TX_CONTEXT, SlhDsaPayload,
+    derive_slh_dsa_128s_address, verify_slh_dsa_128s,
+};
 pub use webauthn::verify_webauthn;
 
 #[cfg(feature = "mock-crypto")]
