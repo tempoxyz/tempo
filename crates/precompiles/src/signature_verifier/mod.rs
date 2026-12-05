@@ -18,7 +18,7 @@ use tracing::trace;
 
 /// Largest `verifyConfigurableAccount` or `verifyKeychain` signature carrying an SLH-DSA approval:
 /// eight 7,889-byte approvals, the `configV0` witness and margin (TIP-1190).
-pub const MAX_VERIFIER_CONFIG_SIG_BYTES: usize = 131_072;
+const MAX_VERIFIER_CONFIG_SIG_BYTES: usize = 131_072;
 
 #[contract(addr = SIGNATURE_VERIFIER_ADDRESS)]
 pub struct SignatureVerifier {}
@@ -154,7 +154,7 @@ impl SignatureVerifier {
     }
 
     /// Decodes a `verifyKeychain` or `verifyKeychainAdmin` signature. SLH-DSA (TIP-1190) is
-    /// malformed before T15, and from T15 within at most [`MAX_VERIFIER_CONFIG_SIG_BYTES`].
+    /// malformed before T15, and from T15 within at most `MAX_VERIFIER_CONFIG_SIG_BYTES`.
     fn decode_keychain_signature(&self, signature: &[u8]) -> Result<TempoSignature> {
         let sig = TempoSignature::from_bytes(signature)
             .map_err(|_| SignatureVerifierError::invalid_format())?;
