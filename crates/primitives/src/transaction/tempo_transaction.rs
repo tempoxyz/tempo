@@ -42,7 +42,7 @@ pub enum SignatureType {
     WebAuthn = 2,
     /// A configurable delegate authenticated by its primitive owner quorum (T14).
     ConfigurableAccount = 3,
-    /// An SLH-DSA-SHA2-128s owner approval (TIP-1190). Not yet an access key type: RLP decoding
+    /// An SLH-DSA-SHAKE-128s owner approval (TIP-1190). Not yet an access key type: RLP decoding
     /// and the keychain reject it.
     SlhDsa128s = 4,
     /// An ML-DSA-87 signature (TIP-1193). Not yet an access key type: RLP decoding and the keychain

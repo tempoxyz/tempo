@@ -45,7 +45,7 @@ pub enum PrimitiveSignatureType {
     P256,
     /// A `WebAuthn` P256 assertion.
     WebAuthn,
-    /// An SLH-DSA-SHA2-128s signature (TIP-1190), modeled at its fixed 7,889 bytes with every
+    /// An SLH-DSA-SHAKE-128s signature (TIP-1190), modeled at its fixed 7,889 bytes with every
     /// byte nonzero, so the estimate is an upper bound on its calldata gas.
     #[serde(alias = "slhDsa", alias = "slhDsa128s")]
     SlhDsa128,

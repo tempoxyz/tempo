@@ -66,7 +66,7 @@ fn standalone(ml: &MlDsaOwner, tx: &TempoTransaction) -> TempoSignature {
     TempoSignature::Primitive(ml.sign(&SlhDsaPayload::tx(&signing_bytes)))
 }
 
-/// A 3-of-3 account of one secp256k1, one SLH-DSA-SHA2-128s and one ML-DSA-87 key registers and
+/// A 3-of-3 account of one secp256k1, one SLH-DSA-SHAKE-128s and one ML-DSA-87 key registers and
 /// sends with all three approvals, any two are short of the threshold, the ML-DSA approval costs
 /// exactly its verification and encoding gas over an ECDSA one, and `verifyConfigurableAccount`
 /// accepts the mixed quorum.

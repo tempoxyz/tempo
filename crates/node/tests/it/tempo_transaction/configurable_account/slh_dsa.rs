@@ -1,4 +1,4 @@
-//! SLH-DSA-SHA2-128s configurable account owner approvals (TIP-1190, signature type `0x06`)
+//! SLH-DSA-SHAKE-128s configurable account owner approvals (TIP-1190, signature type `0x06`)
 //! from T15, and their rejection before it.
 use super::*;
 use alloy::{consensus::SignableTransaction, sol_types::SolError};
@@ -11,7 +11,7 @@ use tempo_primitives::{
     transaction::{SlhDsa128sSignature, derive_slh_dsa_128s_address},
 };
 
-/// An SLH-DSA-SHA2-128s owner key.
+/// An SLH-DSA-SHAKE-128s owner key.
 pub(super) struct SlhDsaOwner {
     seed: u8,
     public_key: B256,
@@ -246,9 +246,9 @@ async fn slh_dsa_owner_signs_and_removes_the_passkey() -> eyre::Result<()> {
         PrimitiveSignatureType::P256,
     )
     .await?;
-    // 200,000 - 8,000 verification plus 7,889 nonzero bytes against 130 P256 bytes.
+    // 400,000 - 8,000 verification plus 7,889 nonzero bytes against 130 P256 bytes.
     assert!(
-        slh_estimate >= p256_estimate + 192_000 + 120_000,
+        slh_estimate >= p256_estimate + 392_000 + 120_000,
         "SLH-DSA {slh_estimate} vs P256 {p256_estimate}"
     );
     let tx = create_basic_aa_tx(chain_id, 1, vec![noop()], slh_estimate);
@@ -362,7 +362,7 @@ async fn slh_dsa_owner_rejected_when_inactive() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A 2-of-2 account of one secp256k1 key and one SLH-DSA-SHA2-128s key: both
+/// A 2-of-2 account of one secp256k1 key and one SLH-DSA-SHAKE-128s key: both
 /// approvals register it and send, either alone is short of the threshold, and the SLH-DSA
 /// approval costs exactly its verification and encoding gas over a second ECDSA approval.
 #[tokio::test(flavor = "multi_thread")]
@@ -445,7 +445,7 @@ async fn ecdsa_and_slh_dsa_128s_sign_two_of_two() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A standalone SLH-DSA-SHA2-128s sender signs over TIP-1190 `tx`.
+/// A standalone SLH-DSA-SHAKE-128s sender signs over TIP-1190 `tx`.
 fn standalone(slh: &SlhDsaOwner, tx: &TempoTransaction) -> TempoSignature {
     let mut signing_bytes = Vec::new();
     tx.encode_for_signing(&mut signing_bytes);
