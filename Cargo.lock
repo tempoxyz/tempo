@@ -14421,6 +14421,7 @@ dependencies = [
  "eyre",
  "futures",
  "http 1.5.0",
+ "ml-dsa",
  "p256 0.13.2",
  "reqwest 0.13.5",
  "reth-primitives-traits",
