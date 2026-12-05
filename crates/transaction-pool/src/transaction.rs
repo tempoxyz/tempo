@@ -229,12 +229,12 @@ impl TempoPooledTransaction {
         self.inner().is_aa()
     }
 
-    /// Returns the nonce key of this transaction if it's an [`AASigned`](tempo_primitives::AASigned) transaction.
+    /// Returns the nonce key of this transaction if it's an [`AASigned`] transaction.
     pub fn nonce_key(&self) -> Option<U256> {
         self.inner.transaction.nonce_key()
     }
 
-    /// Returns a reference to the nonce key if this is an [`AASigned`](tempo_primitives::AASigned) transaction.
+    /// Returns a reference to the nonce key if this is an [`AASigned`] transaction.
     pub fn nonce_key_ref(&self) -> Option<&U256> {
         self.inner.transaction.nonce_key_ref()
     }
