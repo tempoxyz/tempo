@@ -2,13 +2,17 @@
 //! wrote against the `Transfer` events it emitted, all read from its storage.
 
 use alloy_primitives::{Address, Log, LogData, U256};
-use alloy_sol_types::SolEvent;
+use alloy_sol_types::{SolEvent, SolType};
 use tempo_precompiles::tip20::TIP20Token;
 use tempo_primitives::is_tip20_prefix;
 
 use crate::model::{Reader, Scope};
 
-use tempo_contracts::precompiles::ITIP20::{Burn, BurnAt, BurnBlocked, Mint};
+use tempo_contracts::precompiles::{
+    IReceivePolicyGuard::{ClaimReceiptV1, TransferBlocked},
+    ITIP20::{Burn, BurnAt, BurnBlocked, Mint},
+    RECEIVE_POLICY_GUARD_ADDRESS,
+};
 
 pub use tempo_contracts::precompiles::ITIP20::{self, Transfer};
 
@@ -113,6 +117,42 @@ pub fn transfer(log: &LogData) -> Option<Transfer> {
     (log.data.len() == 32)
         .then(|| Transfer::decode_log_data(log).ok())
         .flatten()
+}
+
+/// What `from` sent `to` of `token` in `logs`, including what the receive policy guard holds for
+/// `to`. Each receipt of `from`'s, whatever its recipient, consumes the earlier transfer to the
+/// guard that funds it.
+pub(crate) fn received(logs: &[Log], from: Address, to: Address, token: Address) -> U256 {
+    let mut sum = U256::ZERO;
+    let mut funded = Vec::new();
+    // The guard numbers its receipts, so a repeated one holds nothing more.
+    let mut seen = Vec::new();
+    for log in logs {
+        if log.address == token
+            && let Some(t) = transfer(&log.data)
+            && t.from == from
+        {
+            if t.to == to {
+                sum = sum.saturating_add(t.amount);
+            } else if t.to == RECEIVE_POLICY_GUARD_ADDRESS {
+                funded.push(t.amount);
+            }
+        } else if log.address == RECEIVE_POLICY_GUARD_ADDRESS
+            && let Ok(b) = TransferBlocked::decode_log_data(&log.data)
+            && b.token == token
+            && let Ok(r) = ClaimReceiptV1::abi_decode(&b.receipt)
+            && r.originator == from
+            && !seen.contains(&b.receipt)
+            && let Some(i) = funded.iter().position(|&amount| amount == b.amount)
+        {
+            seen.push(b.receipt.clone());
+            let amount = funded.swap_remove(i);
+            if r.recipient == to {
+                sum = sum.saturating_add(amount);
+            }
+        }
+    }
+    sum
 }
 
 #[cfg(test)]

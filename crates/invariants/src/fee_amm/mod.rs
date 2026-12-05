@@ -21,7 +21,7 @@ use tempo_primitives::is_tip20_prefix;
 
 use crate::{
     Batch, Observe, ObserveError, Views,
-    model::{Reader, Scope, logged_addresses},
+    model::{self, Reader, Scope, logged_addresses},
     storage::{Change, Changed, Diff},
 };
 
@@ -127,18 +127,7 @@ impl Flows {
     pub fn new(diff: &Diff, pairs: &[(Address, Address)]) -> Self {
         let manager = TipFeeManager::new();
         let fee_manager = TIP_FEE_MANAGER_ADDRESS;
-        let held = diff
-            .contracts()
-            .filter(|&token| is_tip20_prefix(token))
-            .filter_map(|token| {
-                let balances = TIP20Token::from_address_unchecked(token).balances;
-                let (_, balance) = balances
-                    .changed(diff)
-                    .into_iter()
-                    .find(|(holder, _)| *holder == fee_manager)?;
-                Some((token, balance.changed(diff)?))
-            })
-            .collect();
+        let held = model::held(diff, fee_manager);
         let written: BTreeSet<B256> = manager
             .pools
             .changed(diff)
@@ -536,7 +525,7 @@ mod tests {
         {
         }
 
-        fn sload(&mut self, _: Address, _: U256) -> Option<U256> {
+        fn sload(&self, _: Address, _: U256) -> Option<U256> {
             None
         }
 
