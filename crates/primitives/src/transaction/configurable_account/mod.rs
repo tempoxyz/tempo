@@ -1,10 +1,16 @@
-use super::{tempo_transaction::MAX_WEBAUTHN_SIGNATURE_LENGTH, tt_signature::PrimitiveSignature};
-use crate::gas::{SECP256K1_VERIFY_GAS, keccak_gas};
+use super::{
+    tempo_transaction::MAX_WEBAUTHN_SIGNATURE_LENGTH,
+    tt_signature::{PrimitiveSignature, SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH},
+};
+use crate::{
+    crypto::SlhDsaPayload,
+    gas::{SECP256K1_VERIFY_GAS, keccak_gas},
+};
 use alloc::vec::Vec;
 use alloy_consensus::crypto::RecoveryError;
 use alloy_eips::eip7623::{STANDARD_TOKEN_COST, tokens_in_calldata};
 use alloy_primitives::{Address, B256, Keccak256, keccak256};
-use alloy_rlp::{BufMut, Decodable, Encodable, Error as RlpError};
+use alloy_rlp::{BufMut, Decodable, Encodable, Error as RlpError, Header};
 
 #[cfg(not(feature = "std"))]
 use once_cell::race::OnceBox as OnceLock;
@@ -28,7 +34,8 @@ pub const MAX_CONFIGURABLE_ACCOUNT_OWNERS: usize = 48;
 /// Maximum number of owner approvals allowed in one configurable account signature.
 pub const MAX_CONFIGURABLE_ACCOUNT_SIGNATURES: usize = 8;
 
-/// Maximum encoded byte length for one primitive owner approval.
+/// Maximum encoded byte length for one primitive owner approval other than SLH-DSA, which must be
+/// exactly [`SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH`].
 pub const MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES: usize = 1 + MAX_WEBAUTHN_SIGNATURE_LENGTH;
 
 /// Domain prefix for configurable account address derivation.
@@ -258,11 +265,13 @@ pub struct ConfigurableAccountSignature {
     ///
     /// Each approval is a primitive signature; recursive authorization is not supported.
     signatures: Vec<PrimitiveSignature>,
-    /// Inner digest whose owner quorum last verified.
+    /// Inner digest whose owner quorum last verified, hashed with the role's SLH-DSA payload when
+    /// the approvals include SLH-DSA, and whether it was so hashed: a digest verified untyped
+    /// never matches a role's key, nor the reverse.
     ///
     /// Excluded from encoding, equality and hashing.
     #[rlp(skip)]
-    verified_digest: OnceLock<B256>,
+    verified_digest: OnceLock<(B256, bool)>,
 }
 
 // Equality and hashing exclude the verification cache.
@@ -319,6 +328,12 @@ impl ConfigurableAccountSignature {
         &self.signatures
     }
 
+    /// Whether any owner approval is an SLH-DSA signature, which authorizes only the account's own
+    /// transactions and `verifyConfigurableAccount`, and only from T15.
+    pub fn has_slh_dsa_approval(&self) -> bool {
+        self.signatures.iter().any(PrimitiveSignature::is_slh_dsa)
+    }
+
     /// Returns the configurable account owner-approval digest for this signature.
     pub fn digest(&self, inner_digest: B256) -> B256 {
         configurable_account_digest(inner_digest, self.account(), self.config.version)
@@ -341,7 +356,11 @@ impl ConfigurableAccountSignature {
             return Err(ConfigurableAccountSignatureError::TooManySignatures);
         }
         for signature in &self.signatures {
-            if signature.encoded_length() > MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES {
+            if signature.is_slh_dsa() {
+                if signature.encoded_length() != SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH {
+                    return Err(ConfigurableAccountSignatureError::InvalidSlhDsaSignatureLength);
+                }
+            } else if signature.encoded_length() > MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES {
                 return Err(ConfigurableAccountSignatureError::OwnerSignatureTooLarge);
             }
         }
@@ -350,20 +369,86 @@ impl ConfigurableAccountSignature {
 
     /// Verifies the owner approvals against this configuration, without checking account state.
     ///
+    /// For roles that do not accept SLH-DSA approvals: an SLH-DSA approval fails to verify. Use
+    /// [`Self::verify_tx_approvals`] or [`Self::verify_message_approvals`] for the roles that do.
+    ///
     /// Caches a successful digest, so repeated checks of the same role are free.
     pub fn verify_approvals(
         &self,
         inner_digest: B256,
     ) -> Result<(), ConfigurableAccountQuorumError> {
-        if self.verified_digest.get() == Some(&inner_digest) {
+        self.verify_approvals_with(inner_digest, || None)
+    }
+
+    /// Verifies the owner approvals of the account's own transaction, whose signing bytes
+    /// (`encode_for_signing`) are `signing_bytes` and signing hash is `inner_digest`.
+    ///
+    /// SLH-DSA approvals sign [`SlhDsaPayload::configurable_tx`] (TIP-1190).
+    pub fn verify_tx_approvals(
+        &self,
+        inner_digest: B256,
+        signing_bytes: &[u8],
+    ) -> Result<(), ConfigurableAccountQuorumError> {
+        self.verify_approvals_with(inner_digest, || {
+            Some(SlhDsaPayload::configurable_tx(
+                signing_bytes,
+                self.account(),
+                self.config.version,
+            ))
+        })
+    }
+
+    /// Verifies the owner approvals of `hash` for `verifyConfigurableAccount`.
+    ///
+    /// SLH-DSA approvals sign [`SlhDsaPayload::configurable_message`] (TIP-1190).
+    pub fn verify_message_approvals(
+        &self,
+        hash: B256,
+    ) -> Result<(), ConfigurableAccountQuorumError> {
+        self.verify_approvals_with(hash, || {
+            Some(SlhDsaPayload::configurable_message(
+                hash,
+                self.account(),
+                self.config.version,
+            ))
+        })
+    }
+
+    fn verify_approvals_with(
+        &self,
+        inner_digest: B256,
+        slh_dsa: impl FnOnce() -> Option<SlhDsaPayload>,
+    ) -> Result<(), ConfigurableAccountQuorumError> {
+        // The role payload is prehashed once (TIP-1190): every SLH-DSA approval verifies against
+        // the same HashSLH-DSA message `M'`.
+        let slh_dsa = if self.has_slh_dsa_approval() {
+            slh_dsa().map(|payload| payload.hash_slh_dsa_message())
+        } else {
+            None
+        };
+        // SLH-DSA approvals sign a role payload, so the cache keys on it (through `M'`, which binds
+        // the role's context and payload hash) as well as the digest: one role verifying must not
+        // verify another role over the same digest.
+        let cache_key = match &slh_dsa {
+            None => (inner_digest, false),
+            Some(message) => (keccak256([inner_digest.as_slice(), message].concat()), true),
+        };
+        if self.verified_digest.get() == Some(&cache_key) {
             return Ok(());
         }
         let digest = self.digest(inner_digest);
         let mut weight = ConfigurableAccountWeightAccumulator::new(self.config.threshold)?;
         for (approval_index, approval) in self.signatures.iter().enumerate() {
-            let owner = approval.recover_signer(&digest).map_err(|_| {
-                ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed { approval_index }
-            })?;
+            let recovery_failed =
+                ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed { approval_index };
+            // An SLH-DSA approval's owner comes from its embedded public key; its signature is
+            // checked below, once the whole quorum is otherwise valid.
+            if approval.is_slh_dsa() && slh_dsa.is_none() {
+                return Err(recovery_failed);
+            }
+            let owner = approval
+                .approval_owner(&digest)
+                .map_err(|_| recovery_failed)?;
             let owner_weight = self
                 .config
                 .owner_weight(owner)
@@ -374,8 +459,21 @@ impl ConfigurableAccountSignature {
             }
         }
         weight.finish()?;
+        // SLH-DSA verification is by far the costliest check, so it runs last: membership,
+        // ordering and quorum of every approval already passed.
+        if let Some(message) = &slh_dsa {
+            for (approval_index, approval) in self.signatures.iter().enumerate() {
+                if !approval.verify_slh_dsa(message) {
+                    return Err(
+                        ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed {
+                            approval_index,
+                        },
+                    );
+                }
+            }
+        }
         #[allow(clippy::useless_conversion)]
-        self.verified_digest.get_or_init(|| inner_digest.into());
+        self.verified_digest.get_or_init(|| cache_key.into());
         Ok(())
     }
 
@@ -456,6 +554,19 @@ impl ConfigurableAccountSignature {
             .try_fold(0u64, u64::checked_add)
     }
 
+    /// [`Self::verification_gas`] as charged by precompile helpers, whose input cost already
+    /// covers the approval bytes: each SLH-DSA approval costs only its base verification gas
+    /// (TIP-1190). Returns `None` if the cost overflows `u64`.
+    pub fn precompile_verification_gas(&self) -> Option<u64> {
+        let slh_dsa_calldata_gas = self
+            .signatures
+            .iter()
+            .filter(|signature| signature.is_slh_dsa())
+            .map(|signature| signature.verification_gas() - signature.base_verification_gas())
+            .try_fold(0u64, u64::checked_add)?;
+        self.verification_gas()?.checked_sub(slh_dsa_calldata_gas)
+    }
+
     /// Verification gas this signature adds on top of the base 21k, which already covers one
     /// secp256k1 verification. Returns `None` if the cost overflows `u64`.
     pub fn intrinsic_verification_gas(&self) -> Option<u64> {
@@ -472,6 +583,18 @@ impl ConfigurableAccountSignature {
             .map_err(|_| RecoveryError::new())?;
         Ok(self.account)
     }
+
+    /// Verifies the owner quorum of the account's own transaction and returns the named account;
+    /// see [`Self::verify_tx_approvals`].
+    pub fn recover_tx_account(
+        &self,
+        inner_digest: B256,
+        signing_bytes: &[u8],
+    ) -> Result<Address, RecoveryError> {
+        self.verify_tx_approvals(inner_digest, signing_bytes)
+            .map_err(|_| RecoveryError::new())?;
+        Ok(self.account)
+    }
 }
 
 impl Decodable for ConfigurableAccountSignature {
@@ -482,11 +605,28 @@ impl Decodable for ConfigurableAccountSignature {
         struct WireSignature {
             account: Address,
             config: ConfigurableAccountConfig,
-            signatures: Vec<PrimitiveSignature>,
+            signatures: Vec<OwnerApproval>,
         }
         let wire = <WireSignature as Decodable>::decode(buf)?;
-        Self::try_new(wire.account, wire.config, wire.signatures)
+        let signatures = wire
+            .signatures
+            .into_iter()
+            .map(|approval| approval.0)
+            .collect();
+        Self::try_new(wire.account, wire.config, signatures)
             .map_err(|error| RlpError::Custom(error.as_str()))
+    }
+}
+
+/// One owner approval on the wire, decoded by [`PrimitiveSignature::from_owner_approval_bytes`].
+struct OwnerApproval(PrimitiveSignature);
+
+impl Decodable for OwnerApproval {
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        let bytes = Header::decode_bytes(buf, false)?;
+        PrimitiveSignature::from_owner_approval_bytes(bytes)
+            .map(Self)
+            .map_err(RlpError::Custom)
     }
 }
 
@@ -561,6 +701,8 @@ pub enum ConfigurableAccountSignatureError {
     /// An encoded primitive owner approval exceeds
     /// [`MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES`].
     OwnerSignatureTooLarge,
+    /// An SLH-DSA owner approval is not exactly [`SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH`] bytes.
+    InvalidSlhDsaSignatureLength,
 }
 
 impl ConfigurableAccountSignatureError {
@@ -572,6 +714,9 @@ impl ConfigurableAccountSignatureError {
             Self::EmptySignatures => "configurable account signatures cannot be empty",
             Self::TooManySignatures => "too many configurable account signatures",
             Self::OwnerSignatureTooLarge => "configurable account owner signature too large",
+            Self::InvalidSlhDsaSignatureLength => {
+                "configurable account SLH-DSA owner signature has the wrong length"
+            }
         }
     }
 }
@@ -819,7 +964,12 @@ mod arbitrary_impl {
             let len = u.int_in_range(1..=MAX_CONFIGURABLE_ACCOUNT_SIGNATURES)?;
             let mut signatures = Vec::with_capacity(len);
             for _ in 0..len {
-                let mut signature = PrimitiveSignature::arbitrary(u)?;
+                // Standalone generation excludes SLH-DSA, which only an owner approval may be.
+                let mut signature = if u.ratio(1, 4)? {
+                    PrimitiveSignature::SlhDsa128s(u.arbitrary()?)
+                } else {
+                    PrimitiveSignature::arbitrary(u)?
+                };
                 if let PrimitiveSignature::WebAuthn(signature) = &mut signature {
                     // Standalone primitive generation is unbounded; an owner approval is not.
                     let len = signature

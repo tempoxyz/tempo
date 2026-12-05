@@ -24,11 +24,22 @@ impl SignatureVerifier {
         self.__initialize()
     }
 
+    /// `recover`: from T15 also accepts SLH-DSA (TIP-1190), signed under `tempo:message:v1`.
     pub fn recover(&self, hash: B256, signature: &[u8]) -> Result<Address> {
         // Parse and validate signature (handles size checks + type disambiguation).
-        let sig = PrimitiveSignature::from_bytes(signature)
-            .map_err(|_| SignatureVerifierError::invalid_format())?;
-        self.recover_primitive(hash, &sig)
+        let sig = if self.storage.spec().is_t15() {
+            PrimitiveSignature::from_standalone_bytes(signature)
+        } else {
+            PrimitiveSignature::from_bytes(signature)
+        }
+        .map_err(|_| SignatureVerifierError::invalid_format())?;
+        if !sig.is_slh_dsa() {
+            return self.recover_primitive(hash, &sig);
+        }
+        // Charge verification gas before performing verification.
+        self.storage.deduct_gas(sig.base_verification_gas())?;
+        sig.recover_message_signer(&hash)
+            .map_err(|_| SignatureVerifierError::invalid_signature().into())
     }
 
     fn recover_primitive(&self, hash: B256, sig: &PrimitiveSignature) -> Result<Address> {
@@ -52,6 +63,10 @@ impl SignatureVerifier {
             && let Some(keychain_sig) = sig.as_keychain()
             && let Some(delegate) = keychain_sig.signature.as_configurable_account()
         {
+            // SLH-DSA approvals never authorize an access key.
+            if delegate.has_slh_dsa_approval() {
+                return Err(SignatureVerifierError::invalid_format().into());
+            }
             if keychain_sig.user_address != account {
                 return Ok(false);
             }
@@ -172,6 +187,10 @@ impl SignatureVerifier {
         let Some(signature) = signature.as_configurable_account() else {
             return Err(SignatureVerifierError::invalid_format().into());
         };
+        // SLH-DSA owner approvals (TIP-1190) are malformed before T15.
+        if signature.has_slh_dsa_approval() && !self.storage.spec().is_t15() {
+            return Err(SignatureVerifierError::invalid_format().into());
+        }
         Ok(self
             .verify_configurable_signature(account, hash, signature)?
             .is_some())
@@ -222,7 +241,7 @@ impl SignatureVerifier {
             0
         };
         let verification_gas = signature
-            .verification_gas()
+            .precompile_verification_gas()
             .and_then(|gas| gas.checked_add(initial_proof_gas))
             .ok_or(TempoPrecompileError::OutOfGas)?;
         self.storage.deduct_gas(verification_gas)?;
@@ -234,7 +253,7 @@ impl SignatureVerifier {
             return Ok(false);
         }
 
-        signature.verify_approvals(hash).map_err(|error| {
+        signature.verify_message_approvals(hash).map_err(|error| {
             trace!(%error, "invalid configurable account approvals");
             SignatureVerifierError::invalid_signature()
         })?;

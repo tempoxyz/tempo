@@ -27,7 +27,10 @@ pub use tempo_contracts::precompiles::{
 };
 use tempo_contracts::zones::ZoneDepositAddress;
 use tempo_precompiles_macros::{Storable, contract};
-use tempo_primitives::{TempoAddressExt, transaction::tt_signature::TempoSignature};
+use tempo_primitives::{
+    SECP256K1_SIGNATURE_LENGTH, TempoAddressExt,
+    transaction::tt_signature::{SIGNATURE_TYPE_SLH_DSA_128S, TempoSignature},
+};
 
 /// 15 minute grace period between `requestClose` and `withdraw`.
 pub const CLOSE_GRACE_PERIOD: u64 = 15 * 60;
@@ -907,8 +910,10 @@ impl TIP20ChannelReserve {
         let expected_signer = self.expected_signer(descriptor);
         if self.storage.spec().is_t15() {
             let commitment = opening_commitment(descriptor, state);
+            // SLH-DSA owner approvals never sign vouchers: such a signature is malformed.
             if let Ok(TempoSignature::ConfigurableAccount(signature)) =
                 TempoSignature::from_bytes(signature)
+                && !signature.has_slh_dsa_approval()
             {
                 let valid = SignatureVerifier::new()
                     .verify_configurable_signature_against(
@@ -934,6 +939,13 @@ impl TIP20ChannelReserve {
             if !commitment.is_zero() {
                 return Err(TIP20ChannelReserveError::invalid_signature().into());
             }
+        }
+        // SLH-DSA never signs payment channel vouchers (TIP-1190). Every encoding other than a bare
+        // 65-byte secp256k1 signature starts with its type byte.
+        if signature.len() != SECP256K1_SIGNATURE_LENGTH
+            && signature.first() == Some(&SIGNATURE_TYPE_SLH_DSA_128S)
+        {
+            return Err(TIP20ChannelReserveError::invalid_signature().into());
         }
         let is_t15 = self.storage.spec().is_t15();
         let signer = SignatureVerifier::new()
@@ -3364,6 +3376,66 @@ mod tests {
             assert_eq!(
                 token.balance_of(ITIP20::balanceOfCall { account: payee })?,
                 U256::from(50)
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_t15_slh_dsa_voucher_rejected() -> eyre::Result<()> {
+        use tempo_primitives::{
+            crypto::{SlhDsaPayload, derive_slh_dsa_128s_address, slh_dsa_test_utils},
+            transaction::tt_signature::{PrimitiveSignature, SlhDsa128sSignature},
+        };
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
+        let payer = Address::random();
+        let payee = Address::random();
+        let salt = B256::random();
+        let key = slh_dsa_test_utils::signing_key(9);
+        let public_key = slh_dsa_test_utils::public_key(&key);
+        let signer = derive_slh_dsa_128s_address(&public_key);
+
+        StorageCtx::enter(&mut storage, || {
+            let token = TIP20Setup::path_usd(payee)
+                .with_issuer(payee)
+                .with_mint(payer, U256::from(1_000u128))
+                .apply()?;
+            let mut reserve = TIP20ChannelReserve::new();
+            reserve.initialize()?;
+            let expiring_nonce_hash = seed_expiring_nonce_hash(&mut reserve)?;
+            let channel_id = reserve.open(
+                payer,
+                open_call(payee, Address::ZERO, token.address(), 100, salt, signer),
+            )?;
+            let descriptor = descriptor(
+                payer,
+                payee,
+                Address::ZERO,
+                token.address(),
+                salt,
+                signer,
+                expiring_nonce_hash,
+            );
+            let digest =
+                reserve.get_voucher_digest(ITIP20ChannelReserve::getVoucherDigestCall {
+                    channelId: channel_id,
+                    cumulativeAmount: U96::from(30),
+                })?;
+            // A valid SLH-DSA signature by the voucher signer, as `recover` accepts it from T15.
+            let signature = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+                public_key,
+                signature: slh_dsa_test_utils::sign(&key, &SlhDsaPayload::message(digest)).into(),
+            })
+            .to_bytes();
+            assert_eq!(
+                SignatureVerifier::new().recover(digest, &signature)?,
+                signer
+            );
+
+            assert!(!reserve.verify_voucher(verify_call(&descriptor, 30, signature.clone()))?);
+            assert_eq!(
+                reserve.settle(payee, settle_call(&descriptor, 30, signature)),
+                Err(TIP20ChannelReserveError::invalid_signature().into())
             );
             Ok(())
         })

@@ -42,6 +42,10 @@ pub enum SignatureType {
     WebAuthn = 2,
     /// A configurable delegate authenticated by its primitive owner quorum (T14).
     ConfigurableAccount = 3,
+    /// An SLH-DSA-SHAKE-128s owner approval (TIP-1190). Not yet an access key type: RLP decoding
+    /// and the keychain reject it. Also deserializes from TIP-1190's simulation name `slhDsa128`.
+    #[cfg_attr(feature = "serde", serde(alias = "slhDsa128"))]
+    SlhDsa128s = 4,
 }
 
 impl From<SignatureType> for u8 {
@@ -51,6 +55,7 @@ impl From<SignatureType> for u8 {
             SignatureType::P256 => 1,
             SignatureType::WebAuthn => 2,
             SignatureType::ConfigurableAccount => 3,
+            SignatureType::SlhDsa128s => 4,
         }
     }
 }
@@ -64,6 +69,8 @@ impl From<SignatureType> for AbiSignatureType {
             SignatureType::P256 => Self::P256,
             SignatureType::WebAuthn => Self::WebAuthn,
             SignatureType::ConfigurableAccount => Self::ConfigurableAccount,
+            // Not a keychain key type; the keychain rejects the invalid value.
+            SignatureType::SlhDsa128s => Self::__Invalid,
         }
     }
 }
@@ -100,6 +107,7 @@ impl alloy_rlp::Decodable for SignatureType {
             1 => Ok(Self::P256),
             2 => Ok(Self::WebAuthn),
             3 => Ok(Self::ConfigurableAccount),
+            // SLH-DSA (4) is not a key authorization key type.
             _ => Err(alloy_rlp::Error::Custom("Invalid signature type")),
         }
     }
@@ -1070,6 +1078,21 @@ mod tests {
         .encode(&mut out);
         out.extend_from_slice(&payload);
         out
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn slh_dsa_signature_type_accepts_tip_1190_simulation_name() {
+        for name in ["\"slhDsa128s\"", "\"slhDsa128\""] {
+            assert_eq!(
+                serde_json::from_str::<SignatureType>(name).unwrap(),
+                SignatureType::SlhDsa128s
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&SignatureType::SlhDsa128s).unwrap(),
+            "\"slhDsa128s\""
+        );
     }
 
     #[test]
