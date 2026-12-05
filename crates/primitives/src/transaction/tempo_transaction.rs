@@ -43,7 +43,8 @@ pub enum SignatureType {
     /// A configurable delegate authenticated by its primitive owner quorum (T14).
     ConfigurableAccount = 3,
     /// An SLH-DSA-SHAKE-128s owner approval (TIP-1190). Not yet an access key type: RLP decoding
-    /// and the keychain reject it.
+    /// and the keychain reject it. Also deserializes from TIP-1190's simulation name `slhDsa128`.
+    #[cfg_attr(feature = "serde", serde(alias = "slhDsa128"))]
     SlhDsa128s = 4,
     /// An ML-DSA-87 signature (TIP-1193). Not yet an access key type: RLP decoding and the keychain
     /// reject it.
@@ -1081,6 +1082,21 @@ mod tests {
         .encode(&mut out);
         out.extend_from_slice(&payload);
         out
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn slh_dsa_signature_type_accepts_tip_1190_simulation_name() {
+        for name in ["\"slhDsa128s\"", "\"slhDsa128\""] {
+            assert_eq!(
+                serde_json::from_str::<SignatureType>(name).unwrap(),
+                SignatureType::SlhDsa128s
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&SignatureType::SlhDsa128s).unwrap(),
+            "\"slhDsa128s\""
+        );
     }
 
     #[test]

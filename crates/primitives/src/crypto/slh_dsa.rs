@@ -282,7 +282,7 @@ mod tests {
         assert!(verify_slh_dsa_128s_message(&pk, expected, &m));
 
         // Another prehash OID, a double prehash or pure mode does not verify.
-        let mut wrong_oid = m.clone();
+        let mut wrong_oid = m;
         wrong_oid[2 + context.len() + 10] = 0x01;
         assert!(!verify_slh_dsa_128s_message(&pk, expected, &wrong_oid));
         let double = hash_slh_dsa_message(context, &shake256::<PREHASH_LENGTH>(&[message]));
