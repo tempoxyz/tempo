@@ -11,7 +11,7 @@ use tempo_contracts::precompiles::{
 use tempo_evm::transaction_error::ConfigurableAccountError;
 use tempo_primitives::{
     crypto::{SlhDsaPayload, slh_dsa_test_utils},
-    gas::SECP256K1_VERIFY_GAS,
+    gas::{SECP256K1_VERIFY_GAS, SLH_DSA_128S_VERIFY_GAS},
     transaction::{
         KeyAuthorization, SignedKeyAuthorization, SlhDsa128sSignature, derive_slh_dsa_128s_address,
     },
@@ -908,5 +908,69 @@ async fn slh_dsa_access_keys_rejected_when_inactive() -> eyre::Result<()> {
     );
     let signature = secp_access_key_signed(&key, &tx, slh.address())?;
     reject_with(&env, tx, signature, inactive()).await?;
+    Ok(())
+}
+
+/// `eth_estimateGas` for a Keychain V2 transaction by a registered SLH-DSA access key covers its
+/// send when the request names the key type. A request that omits it is modeled with a
+/// secp256k1 signature, which the key does not accept, so estimation fails rather than returning
+/// a limit too low for the SLH-DSA verification.
+#[tokio::test(flavor = "multi_thread")]
+async fn slh_dsa_access_key_estimate_covers_the_send() -> eyre::Result<()> {
+    let mut env = t15_environment().await?;
+    let chain_id = env.chain_id();
+    let root = signer(0xad);
+    let account = root.address();
+    let slh = SlhDsaOwner::new(0xae);
+    env.fund_account(account).await?;
+
+    let authorize = authorizeKeyCall {
+        keyId: slh.address(),
+        signatureType: KeychainSignatureType::SlhDsa128,
+        config: KeyRestrictions::unrestricted(),
+    };
+    let tx = create_basic_aa_tx(
+        chain_id,
+        0,
+        vec![Call::new(ACCOUNT_KEYCHAIN_ADDRESS, authorize.abi_encode())],
+        GAS_LIMIT,
+    );
+    let signature = TempoSignature::from(root.sign_hash_sync(&tx.signature_hash())?);
+    submit(&mut env, tx, signature, true).await?;
+
+    let request = |key_type: Option<SignatureType>| TempoTransactionRequest {
+        inner: TransactionRequest {
+            from: Some(account),
+            to: Some(noop().to),
+            ..Default::default()
+        },
+        fee_token: Some(DEFAULT_FEE_TOKEN),
+        key_id: Some(slh.address()),
+        key_type,
+        ..Default::default()
+    };
+    let estimate = tempo_provider(&env)
+        .estimate_gas(request(Some(SignatureType::SlhDsa128s)))
+        .latest()
+        .await?;
+    tempo_provider(&env)
+        .estimate_gas(request(None))
+        .latest()
+        .await
+        .expect_err("a secp256k1 model of an SLH-DSA access key must not estimate");
+
+    let tx = create_basic_aa_tx(chain_id, 1, vec![noop()], estimate);
+    let signature = slh_access_key_signed(&slh, &tx, account);
+    let send = submit(&mut env, tx, signature, true).await?;
+    assert!(
+        send.gas_used() <= estimate,
+        "{} > {estimate}",
+        send.gas_used()
+    );
+    assert!(
+        send.gas_used() > SLH_DSA_128S_VERIFY_GAS,
+        "{}",
+        send.gas_used()
+    );
     Ok(())
 }
