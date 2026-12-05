@@ -37,6 +37,33 @@ pub const SLH_DSA_TX_CONTEXT: &[u8] = b"tempo:tx:v1";
 /// `verify` (TIP-1190 §2).
 pub const SLH_DSA_MESSAGE_CONTEXT: &[u8] = b"tempo:message:v1";
 
+/// FIPS 205 context of a direct SLH-DSA access key signing a Keychain V2 transaction (TIP-1190 §2).
+pub const SLH_DSA_KEYCHAIN_TX_CONTEXT: &[u8] = b"tempo:keychain:tx:v1";
+
+/// FIPS 205 context of an SLH-DSA owner approval of a configurable delegate signing a Keychain V2
+/// transaction (TIP-1190 §2).
+pub const SLH_DSA_CONFIGURABLE_KEYCHAIN_TX_CONTEXT: &[u8] =
+    b"tempo:configurable-account:keychain:v1";
+
+/// FIPS 205 context of an SLH-DSA root signing an inline key authorization (TIP-1190 §2).
+pub const SLH_DSA_KEY_AUTH_CONTEXT: &[u8] = b"tempo:key-auth:v1";
+
+/// FIPS 205 context of an SLH-DSA owner approval of a configurable account signing an inline key
+/// authorization (TIP-1190 §2).
+pub const SLH_DSA_CONFIGURABLE_KEY_AUTH_CONTEXT: &[u8] = b"tempo:configurable-account:key-auth:v1";
+
+/// FIPS 205 context of a direct SLH-DSA access key checked by `verifyKeychain` and
+/// `verifyKeychainAdmin` (TIP-1190 §2).
+pub const SLH_DSA_KEYCHAIN_MESSAGE_CONTEXT: &[u8] = b"tempo:keychain:message:v1";
+
+/// FIPS 205 context of an SLH-DSA owner approval of a configurable delegate checked by
+/// `verifyKeychain` (TIP-1190 §2).
+pub const SLH_DSA_CONFIGURABLE_KEYCHAIN_MESSAGE_CONTEXT: &[u8] =
+    b"tempo:configurable-account:keychain-message:v1";
+
+/// Keychain V2 envelope prefix that leads every keychain role's payload.
+const KEYCHAIN_V2_PREFIX: u8 = 0x04;
+
 /// DER-encoded OID of SHAKE256 (`2.16.840.1.101.3.4.2.12`), the HashSLH-DSA prehash.
 const OID_SHAKE256: [u8; 11] = [
     0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0c,
@@ -117,6 +144,93 @@ impl SlhDsaPayload {
             account,
             version,
         )
+    }
+
+    /// A direct access key signing a Keychain V2 transaction: `X = 0x04 || S || user_address`.
+    pub fn keychain_tx(signing_bytes: &[u8], user_address: Address) -> Self {
+        Self::keychain(SLH_DSA_KEYCHAIN_TX_CONTEXT, signing_bytes, user_address)
+    }
+
+    /// A configurable delegate signing a Keychain V2 transaction:
+    /// `X = 0x04 || S || user_address || delegate_account || version`.
+    pub fn configurable_keychain_tx(
+        signing_bytes: &[u8],
+        user_address: Address,
+        delegate_account: Address,
+        version: u64,
+    ) -> Self {
+        Self::configurable_keychain(
+            SLH_DSA_CONFIGURABLE_KEYCHAIN_TX_CONTEXT,
+            signing_bytes,
+            user_address,
+            delegate_account,
+            version,
+        )
+    }
+
+    /// A root signing an inline key authorization: `X = K`, the authorization's unsigned RLP.
+    pub fn key_auth(authorization_rlp: &[u8]) -> Self {
+        Self {
+            context: SLH_DSA_KEY_AUTH_CONTEXT,
+            message: authorization_rlp.to_vec(),
+        }
+    }
+
+    /// A configurable account signing an inline key authorization:
+    /// `X = K || account || version`.
+    pub fn configurable_key_auth(authorization_rlp: &[u8], account: Address, version: u64) -> Self {
+        Self::configurable(
+            SLH_DSA_CONFIGURABLE_KEY_AUTH_CONTEXT,
+            authorization_rlp,
+            account,
+            version,
+        )
+    }
+
+    /// A direct access key for `verifyKeychain` / `verifyKeychainAdmin`:
+    /// `X = 0x04 || hash || account`.
+    pub fn keychain_message(hash: B256, account: Address) -> Self {
+        Self::keychain(SLH_DSA_KEYCHAIN_MESSAGE_CONTEXT, hash.as_slice(), account)
+    }
+
+    /// A configurable delegate for `verifyKeychain`:
+    /// `X = 0x04 || hash || account || delegate_account || version`.
+    pub fn configurable_keychain_message(
+        hash: B256,
+        account: Address,
+        delegate_account: Address,
+        version: u64,
+    ) -> Self {
+        Self::configurable_keychain(
+            SLH_DSA_CONFIGURABLE_KEYCHAIN_MESSAGE_CONTEXT,
+            hash.as_slice(),
+            account,
+            delegate_account,
+            version,
+        )
+    }
+
+    fn keychain(context: &'static [u8], signed: &[u8], user_address: Address) -> Self {
+        let mut message = Vec::with_capacity(1 + signed.len() + 20);
+        message.push(KEYCHAIN_V2_PREFIX);
+        message.extend_from_slice(signed);
+        message.extend_from_slice(user_address.as_slice());
+        Self { context, message }
+    }
+
+    fn configurable_keychain(
+        context: &'static [u8],
+        signed: &[u8],
+        user_address: Address,
+        delegate_account: Address,
+        version: u64,
+    ) -> Self {
+        let mut payload = Self::keychain(context, signed, user_address);
+        payload
+            .message
+            .extend_from_slice(delegate_account.as_slice());
+        payload.message.extend_from_slice(&version.to_be_bytes());
+        payload
     }
 
     fn configurable(context: &'static [u8], signed: &[u8], account: Address, version: u64) -> Self {

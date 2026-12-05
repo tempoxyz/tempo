@@ -426,6 +426,57 @@ impl PrimitiveSignature {
         }
     }
 
+    /// Recovers a direct access key that signed a Keychain V2 transaction for `user_address`:
+    /// SLH-DSA verifies [`crypto::SlhDsaPayload::keychain_tx`] (TIP-1190), every other type
+    /// `inner_digest`, the keychain signing hash.
+    pub fn recover_keychain_tx_signer(
+        &self,
+        inner_digest: &B256,
+        signing_bytes: &[u8],
+        user_address: Address,
+    ) -> Result<Address, RecoveryError> {
+        match self {
+            Self::SlhDsa128s(sig) => sig.recover(
+                &crypto::SlhDsaPayload::keychain_tx(signing_bytes, user_address)
+                    .hash_slh_dsa_message(),
+            ),
+            _ => self.recover_signer(inner_digest),
+        }
+    }
+
+    /// Recovers the root that signed an inline key authorization whose unsigned RLP is
+    /// `authorization_rlp`: SLH-DSA verifies [`crypto::SlhDsaPayload::key_auth`] (TIP-1190), every
+    /// other type `sig_hash`, the authorization's signature hash.
+    pub fn recover_key_auth_signer(
+        &self,
+        sig_hash: &B256,
+        authorization_rlp: &[u8],
+    ) -> Result<Address, RecoveryError> {
+        match self {
+            Self::SlhDsa128s(sig) => sig.recover(
+                &crypto::SlhDsaPayload::key_auth(authorization_rlp).hash_slh_dsa_message(),
+            ),
+            _ => self.recover_signer(sig_hash),
+        }
+    }
+
+    /// Recovers a direct access key for `verifyKeychain` / `verifyKeychainAdmin` of `hash` on
+    /// behalf of `account`: SLH-DSA verifies [`crypto::SlhDsaPayload::keychain_message`]
+    /// (TIP-1190), every other type `inner_digest`, the keychain signing hash.
+    pub fn recover_keychain_message_signer(
+        &self,
+        inner_digest: &B256,
+        hash: &B256,
+        account: Address,
+    ) -> Result<Address, RecoveryError> {
+        match self {
+            Self::SlhDsa128s(sig) => sig.recover(
+                &crypto::SlhDsaPayload::keychain_message(*hash, account).hash_slh_dsa_message(),
+            ),
+            _ => self.recover_signer(inner_digest),
+        }
+    }
+
     /// The owner of a configurable account owner approval: the signer recovered over `digest`
     /// for a classical approval, or the address derived from an SLH-DSA approval's embedded public
     /// key, whose signature `verify_slh_dsa` still has to check.
@@ -654,20 +705,17 @@ impl KeychainSignature {
         &self,
         sig_hash: &B256,
     ) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
-        if self.is_legacy() && self.signature.is_configurable_account() {
-            return Err(RecoveryError::new());
-        }
-        // SLH-DSA approvals authorize only an account's own transactions, not an access key.
-        if self
-            .signature
-            .as_configurable_account()
-            .is_some_and(ConfigurableAccountSignature::has_slh_dsa_approval)
+        if self.is_legacy() && (self.signature.is_configurable_account() || self.carries_slh_dsa())
         {
             return Err(RecoveryError::new());
         }
         // Check if already cached
         if let Some(cached) = self.cached_key_id.get() {
             return Ok(*cached);
+        }
+        // SLH-DSA signs the transaction's signing bytes, not its hash: see `key_id_for_tx`.
+        if self.carries_slh_dsa() {
+            return Err(RecoveryError::new());
         }
 
         // Not cached - recover and cache
@@ -676,6 +724,51 @@ impl KeychainSignature {
         #[allow(clippy::useless_conversion)]
         let _ = self.cached_key_id.set(key_id.into());
         Ok(key_id)
+    }
+
+    /// Gets the access key ID of a keychain transaction signature whose signing hash is `sig_hash`
+    /// and signing bytes (`encode_for_signing`) are `signing_bytes`, caching it.
+    ///
+    /// Unlike [`Self::key_id`], this verifies SLH-DSA approvals, which sign the role payloads of
+    /// TIP-1190 rather than the keychain signing hash.
+    pub fn key_id_for_tx(
+        &self,
+        sig_hash: &B256,
+        signing_bytes: &[u8],
+    ) -> Result<Address, RecoveryError> {
+        if self.is_legacy() && (self.signature.is_configurable_account() || self.carries_slh_dsa())
+        {
+            return Err(RecoveryError::new());
+        }
+        if let Some(cached) = self.cached_key_id.get() {
+            return Ok(*cached);
+        }
+
+        let effective_hash = self.effective_sig_hash(sig_hash);
+        let key_id = match &self.signature {
+            AccountSignature::Primitive(signature) => signature.recover_keychain_tx_signer(
+                &effective_hash,
+                signing_bytes,
+                self.user_address,
+            )?,
+            AccountSignature::ConfigurableAccount(signature) => {
+                signature
+                    .verify_keychain_tx_approvals(effective_hash, signing_bytes, self.user_address)
+                    .map_err(|_| RecoveryError::new())?;
+                signature.account()
+            }
+        };
+        #[allow(clippy::useless_conversion)]
+        let _ = self.cached_key_id.set(key_id.into());
+        Ok(key_id)
+    }
+
+    /// Whether the access key's approval is or includes an SLH-DSA signature (TIP-1190).
+    pub fn carries_slh_dsa(&self) -> bool {
+        self.signature
+            .primitive_signatures()
+            .iter()
+            .any(PrimitiveSignature::is_slh_dsa)
     }
 
     /// Returns true if this is a legacy V1 keychain signature.
@@ -777,7 +870,11 @@ fn type_identifier(data: &[u8]) -> Option<u8> {
 #[cfg_attr(feature = "serde", serde(untagged))]
 #[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
 pub enum AccountSignature {
-    /// An existing primitive approval.
+    /// An existing primitive approval, including SLH-DSA (TIP-1190).
+    #[cfg_attr(
+        feature = "serde",
+        serde(deserialize_with = "deserialize_standalone_primitive")
+    )]
     Primitive(PrimitiveSignature),
     /// An account's primitive-owner quorum.
     ConfigurableAccount(ConfigurableAccountSignature),
@@ -927,7 +1024,7 @@ impl Encodable for AccountSignature {
 impl Decodable for AccountSignature {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let bytes = Header::decode_bytes(buf, false)?;
-        Self::from_bytes(bytes, false).map_err(|error| RlpError::Custom(error.as_str()))
+        Self::from_bytes(bytes, true).map_err(|error| RlpError::Custom(error.as_str()))
     }
 }
 
@@ -1006,7 +1103,7 @@ impl TempoSignature {
     /// - If length is 65 bytes: treat as secp256k1 signature (no type identifier)
     /// - Otherwise: first byte is the signature type identifier
     ///
-    /// A direct SLH-DSA signature decodes; one inside a keychain envelope does not.
+    /// SLH-DSA decodes as a direct signature or a Keychain V2 access key, not inside Keychain V1.
     pub fn from_bytes(data: &[u8]) -> Result<Self, &'static str> {
         if data.is_empty() {
             return Err("Signature data is empty");
@@ -1029,8 +1126,10 @@ impl TempoSignature {
             let user_address = Address::from_slice(&sig_data[0..20]);
             let inner_sig_bytes = &sig_data[20..];
 
-            // A bounded direct approval cannot contain another keychain.
-            let inner_signature = AccountSignature::from_bytes(inner_sig_bytes, false)?;
+            // A bounded direct approval cannot contain another keychain. SLH-DSA access keys
+            // (TIP-1190) sign only Keychain V2 transactions.
+            let inner_signature =
+                AccountSignature::from_bytes(inner_sig_bytes, version == KeychainVersion::V2)?;
             if version == KeychainVersion::V1 && inner_signature.is_configurable_account() {
                 return Err(AccountSignatureError::ConfigurableAccountInKeychainV1.into());
             }
@@ -1160,6 +1259,14 @@ impl TempoSignature {
     /// Whether this is a standalone SLH-DSA signature (TIP-1190).
     pub const fn is_slh_dsa(&self) -> bool {
         matches!(self, Self::Primitive(signature) if signature.is_slh_dsa())
+    }
+
+    /// Whether any primitive signature this carries, directly, as an access key or as an owner
+    /// approval, is SLH-DSA (TIP-1190).
+    pub fn carries_slh_dsa(&self) -> bool {
+        self.primitive_signatures()
+            .iter()
+            .any(PrimitiveSignature::is_slh_dsa)
     }
 
     /// Check if this is a Keychain signature
@@ -2407,9 +2514,17 @@ mod slh_dsa_tests {
             TempoSignature::from_bytes(&bytes).unwrap(),
             TempoSignature::Primitive(approval.clone())
         );
-        // Never inside a keychain envelope.
+        // A Keychain V2 access key (TIP-1190), never a Keychain V1 one.
         let keychain = [&[SIGNATURE_TYPE_KEYCHAIN_V2][..], &[0x11; 20], &bytes].concat();
-        assert!(TempoSignature::from_bytes(&keychain).is_err());
+        assert_eq!(
+            TempoSignature::from_bytes(&keychain).unwrap(),
+            TempoSignature::Keychain(KeychainSignature::new(
+                Address::repeat_byte(0x11),
+                approval.clone()
+            ))
+        );
+        let keychain_v1 = [&[SIGNATURE_TYPE_KEYCHAIN][..], &[0x11; 20], &bytes].concat();
+        assert!(TempoSignature::from_bytes(&keychain_v1).is_err());
         assert!(PrimitiveSignature::from_owner_approval_bytes(&bytes[..7_888]).is_err());
         assert!(PrimitiveSignature::from_standalone_bytes(&bytes[..7_888]).is_err());
         assert!(
@@ -2424,18 +2539,24 @@ mod slh_dsa_tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn slh_dsa_deserializes_only_as_transaction_signature() {
+    fn slh_dsa_deserializes_only_as_transaction_or_access_key_signature() {
         let approval = sign(1, &tx_payload(Address::ZERO));
         let json = serde_json::to_string(&approval).unwrap();
         assert!(serde_json::from_str::<PrimitiveSignature>(&json).is_err());
-        assert!(serde_json::from_str::<AccountSignature>(&json).is_err());
+        assert_eq!(
+            serde_json::from_str::<AccountSignature>(&json).unwrap(),
+            AccountSignature::Primitive(approval.clone())
+        );
         assert_eq!(
             serde_json::from_str::<TempoSignature>(&json).unwrap(),
             TempoSignature::Primitive(approval.clone())
         );
         let keychain = TempoSignature::Keychain(KeychainSignature::new(Address::ZERO, approval));
         let json = serde_json::to_string(&keychain).unwrap();
-        assert!(serde_json::from_str::<TempoSignature>(&json).is_err());
+        assert_eq!(
+            serde_json::from_str::<TempoSignature>(&json).unwrap(),
+            keychain
+        );
 
         // Classical signatures keep their format.
         let classical = TempoSignature::from(ecdsa().sign_hash_sync(&INNER_DIGEST).unwrap());
@@ -2503,6 +2624,136 @@ mod slh_dsa_tests {
         assert_eq!(
             classical.recover_message_signer(&INNER_DIGEST).unwrap(),
             ecdsa.address()
+        );
+    }
+
+    #[test]
+    fn access_key_roles_recover_only_in_their_own_context() {
+        let owner = slh_owner(1);
+        let user = Address::repeat_byte(0x22);
+        let hash = keccak256(SIGNING_BYTES);
+
+        let keychain = sign(1, &SlhDsaPayload::keychain_tx(SIGNING_BYTES, user));
+        assert_eq!(
+            keychain
+                .recover_keychain_tx_signer(&INNER_DIGEST, SIGNING_BYTES, user)
+                .unwrap(),
+            owner
+        );
+        assert!(
+            keychain
+                .recover_keychain_tx_signer(&INNER_DIGEST, SIGNING_BYTES, Address::ZERO)
+                .is_err()
+        );
+        assert!(
+            keychain
+                .recover_tx_signer(&INNER_DIGEST, SIGNING_BYTES)
+                .is_err()
+        );
+
+        let key_auth = sign(1, &SlhDsaPayload::key_auth(SIGNING_BYTES));
+        assert_eq!(
+            key_auth
+                .recover_key_auth_signer(&INNER_DIGEST, SIGNING_BYTES)
+                .unwrap(),
+            owner
+        );
+        assert!(
+            key_auth
+                .recover_tx_signer(&INNER_DIGEST, SIGNING_BYTES)
+                .is_err()
+        );
+
+        let message = sign(1, &SlhDsaPayload::keychain_message(hash, user));
+        assert_eq!(
+            message
+                .recover_keychain_message_signer(&INNER_DIGEST, &hash, user)
+                .unwrap(),
+            owner
+        );
+        assert!(
+            message
+                .recover_keychain_message_signer(&INNER_DIGEST, &hash, Address::ZERO)
+                .is_err()
+        );
+        assert!(message.recover_message_signer(&hash).is_err());
+
+        // A keychain signature recovers its SLH-DSA key only with the signing bytes.
+        let signature = KeychainSignature::new(user, keychain);
+        assert!(signature.key_id(&INNER_DIGEST).is_err());
+        assert_eq!(
+            signature
+                .key_id_for_tx(&INNER_DIGEST, SIGNING_BYTES)
+                .unwrap(),
+            owner
+        );
+        assert_eq!(signature.key_id(&INNER_DIGEST).unwrap(), owner);
+        assert!(
+            KeychainSignature::new(user, message)
+                .key_id_for_tx(&INNER_DIGEST, SIGNING_BYTES)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn configurable_delegate_approvals_bind_their_keychain_role() {
+        let ecdsa = ecdsa();
+        let config = config(&ecdsa, 1);
+        let user = Address::repeat_byte(0x22);
+        // The classical approval signs the configurable digest of INNER_DIGEST.
+        let effective = INNER_DIGEST;
+        let delegate = two_of_two(
+            &config,
+            &ecdsa,
+            1,
+            |account| SlhDsaPayload::configurable_keychain_tx(SIGNING_BYTES, user, account, 0),
+            false,
+        );
+        delegate
+            .verify_keychain_tx_approvals(effective, SIGNING_BYTES, user)
+            .unwrap();
+        assert!(
+            delegate
+                .verify_tx_approvals(effective, SIGNING_BYTES)
+                .is_err()
+        );
+        assert!(
+            delegate
+                .verify_keychain_tx_approvals(effective, SIGNING_BYTES, Address::ZERO)
+                .is_err()
+        );
+
+        let hash = keccak256(SIGNING_BYTES);
+        let message = two_of_two(
+            &config,
+            &ecdsa,
+            1,
+            |account| SlhDsaPayload::configurable_keychain_message(hash, user, account, 0),
+            false,
+        );
+        message
+            .verify_keychain_message_approvals(effective, hash, user)
+            .unwrap();
+        assert!(
+            message
+                .verify_keychain_tx_approvals(effective, SIGNING_BYTES, user)
+                .is_err()
+        );
+
+        let key_auth = two_of_two(
+            &config,
+            &ecdsa,
+            1,
+            |account| SlhDsaPayload::configurable_key_auth(SIGNING_BYTES, account, 0),
+            false,
+        );
+        key_auth
+            .verify_key_auth_approvals(INNER_DIGEST, SIGNING_BYTES)
+            .unwrap();
+        assert!(
+            key_auth
+                .verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES)
+                .is_err()
         );
     }
 

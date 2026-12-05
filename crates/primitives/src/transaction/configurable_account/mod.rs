@@ -414,6 +414,64 @@ impl ConfigurableAccountSignature {
         })
     }
 
+    /// Verifies the owner approvals of a configurable delegate signing a Keychain V2 transaction
+    /// for `user_address`, whose keychain signing hash is `inner_digest`.
+    ///
+    /// SLH-DSA approvals sign [`SlhDsaPayload::configurable_keychain_tx`] (TIP-1190).
+    pub fn verify_keychain_tx_approvals(
+        &self,
+        inner_digest: B256,
+        signing_bytes: &[u8],
+        user_address: Address,
+    ) -> Result<(), ConfigurableAccountQuorumError> {
+        self.verify_approvals_with(inner_digest, || {
+            Some(SlhDsaPayload::configurable_keychain_tx(
+                signing_bytes,
+                user_address,
+                self.account(),
+                self.config.version,
+            ))
+        })
+    }
+
+    /// Verifies the owner approvals of an inline key authorization, whose unsigned RLP is
+    /// `authorization_rlp` and signature hash is `inner_digest`.
+    ///
+    /// SLH-DSA approvals sign [`SlhDsaPayload::configurable_key_auth`] (TIP-1190).
+    pub fn verify_key_auth_approvals(
+        &self,
+        inner_digest: B256,
+        authorization_rlp: &[u8],
+    ) -> Result<(), ConfigurableAccountQuorumError> {
+        self.verify_approvals_with(inner_digest, || {
+            Some(SlhDsaPayload::configurable_key_auth(
+                authorization_rlp,
+                self.account(),
+                self.config.version,
+            ))
+        })
+    }
+
+    /// Verifies the owner approvals of a configurable delegate for `verifyKeychain` of `hash`
+    /// on behalf of `account`, whose keychain signing hash is `inner_digest`.
+    ///
+    /// SLH-DSA approvals sign [`SlhDsaPayload::configurable_keychain_message`] (TIP-1190).
+    pub fn verify_keychain_message_approvals(
+        &self,
+        inner_digest: B256,
+        hash: B256,
+        account: Address,
+    ) -> Result<(), ConfigurableAccountQuorumError> {
+        self.verify_approvals_with(inner_digest, || {
+            Some(SlhDsaPayload::configurable_keychain_message(
+                hash,
+                account,
+                self.account(),
+                self.config.version,
+            ))
+        })
+    }
+
     fn verify_approvals_with(
         &self,
         inner_digest: B256,

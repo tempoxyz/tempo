@@ -314,9 +314,15 @@ impl KeyAuthorization {
 
     /// Computes the authorization message hash for this key authorization.
     pub fn signature_hash(&self) -> B256 {
+        keccak256(self.signing_bytes())
+    }
+
+    /// The authorization's unsigned RLP `K`, which [`Self::signature_hash`] hashes and SLH-DSA
+    /// keys sign (TIP-1190).
+    pub fn signing_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         self.encode(&mut buf);
-        keccak256(&buf)
+        buf
     }
 
     /// Returns whether any token limit uses periodic reset semantics.
@@ -462,7 +468,12 @@ impl SignedKeyAuthorization {
             return Ok(*signer);
         }
 
-        let signer = signature.recover_signer(&self.authorization.signature_hash())?;
+        let signer = if signature.is_slh_dsa() {
+            let authorization_rlp = self.authorization.signing_bytes();
+            signature.recover_key_auth_signer(&keccak256(&authorization_rlp), &authorization_rlp)?
+        } else {
+            signature.recover_signer(&self.authorization.signature_hash())?
+        };
         self.cache_signer(signer);
 
         Ok(signer)
@@ -479,6 +490,19 @@ impl SignedKeyAuthorization {
             AccountSignature::Primitive(_) => self.recover_signer(),
             AccountSignature::ConfigurableAccount(signature) => Ok(signature.account()),
         }
+    }
+
+    /// Verifies the owner quorum of a configurable account signature, whose SLH-DSA approvals sign
+    /// the authorization's unsigned RLP (TIP-1190). `Ok` for a primitive signature, which
+    /// [`Self::recover_signer`] verifies.
+    pub fn verify_approvals(&self) -> Result<(), RecoveryError> {
+        let AccountSignature::ConfigurableAccount(signature) = &self.signature else {
+            return Ok(());
+        };
+        let authorization_rlp = self.authorization.signing_bytes();
+        signature
+            .verify_key_auth_approvals(keccak256(&authorization_rlp), &authorization_rlp)
+            .map_err(|_| RecoveryError::new())
     }
 
     #[cfg(feature = "std")]
@@ -517,11 +541,7 @@ impl<'a> arbitrary::Arbitrary<'a> for KeyAuthorization {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
         Ok(Self {
             chain_id: u.arbitrary()?,
-            // SLH-DSA is not an access key type, so it does not decode.
-            key_type: match u.arbitrary()? {
-                SignatureType::SlhDsa128s => SignatureType::Secp256k1,
-                key_type => key_type,
-            },
+            key_type: u.arbitrary()?,
             key_id: u.arbitrary()?,
             // Zero (including exhausted input) represents an absent expiry.
             expiry: u.arbitrary::<Option<u64>>()?.and_then(NonZeroU64::new),

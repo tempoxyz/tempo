@@ -159,14 +159,16 @@ impl AASigned {
             TempoSignature::Primitive(signature) if signature.is_slh_dsa() => {
                 signature.recover_tx_signer(sig_hash, &self.signing_bytes())?
             }
+            // An SLH-DSA access key, or a configurable delegate with SLH-DSA approvals, signs
+            // the keychain role payloads of TIP-1190.
+            TempoSignature::Keychain(signature) if signature.carries_slh_dsa() => {
+                signature.key_id_for_tx(sig_hash, &self.signing_bytes())?;
+                signature.user_address
+            }
             signature => signature.recover_signer(sig_hash)?,
         };
-        if let Some(auth) = &self.tx.key_authorization
-            && let Some(signature) = auth.signature().as_configurable_account()
-        {
-            signature
-                .verify_approvals(auth.signature_hash())
-                .map_err(|_| alloy_consensus::crypto::RecoveryError::new())?;
+        if let Some(auth) = &self.tx.key_authorization {
+            auth.verify_approvals()?;
         }
         Ok(signer)
     }
@@ -333,9 +335,26 @@ impl AASigned {
     /// Does nothing for other signature types. A failed recovery caches nothing, and the
     /// transaction then serializes without `keyId`.
     pub fn populate_key_id(&self) {
-        if let TempoSignature::Keychain(keychain_sig) = &self.signature {
-            let _ = keychain_sig.key_id(&self.signature_hash());
-        }
+        let _ = self.access_key_id();
+    }
+
+    /// Recovers and caches a keychain signature's access key ID, verifying the TIP-1190 role
+    /// payloads of an SLH-DSA access key or delegate approval. `None` for other signature types.
+    pub fn access_key_id(
+        &self,
+    ) -> Option<Result<alloy_primitives::Address, alloy_consensus::crypto::RecoveryError>> {
+        let TempoSignature::Keychain(keychain_sig) = &self.signature else {
+            return None;
+        };
+        let signature_hash = self.signature_hash();
+        Some(if keychain_sig.carries_slh_dsa() {
+            // A cached ID (`key_id` returns it) skips re-encoding the signing bytes.
+            keychain_sig
+                .key_id(&signature_hash)
+                .or_else(|_| keychain_sig.key_id_for_tx(&signature_hash, &self.signing_bytes()))
+        } else {
+            keychain_sig.key_id(&signature_hash)
+        })
     }
 }
 

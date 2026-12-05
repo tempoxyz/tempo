@@ -21,7 +21,7 @@ impl Precompile for AccountKeychain {
             return err;
         }
 
-        if self.rejects_configurable_account_type(calldata) {
+        if self.rejects_inactive_signature_type(calldata) {
             return self.storage.revert_result(Bytes::new());
         }
 
@@ -109,15 +109,16 @@ impl Precompile for AccountKeychain {
 }
 
 impl AccountKeychain {
-    // TODO: remove after T14 is active.
-    /// Whether `calldata` authorizes a ConfigurableAccount key from T11 until T14.
+    // TODO: remove after T15 is active.
+    /// Whether `calldata` authorizes a ConfigurableAccount key from T11 until T14, or an
+    /// SlhDsa128 key from T11 until T15.
     ///
-    /// From T11 the strict ABI decoder reverts on an out-of-range `signatureType`; until T14,
-    /// value 3 reverts the same way. Peeks the `signatureType` head word (second parameter of all
-    /// four calls) instead of decoding the call twice.
-    fn rejects_configurable_account_type(&self, calldata: &[u8]) -> bool {
+    /// From T11 the strict ABI decoder reverts on an out-of-range `signatureType`; value 3 reverts
+    /// the same way until T14 and value 4 until T15. Peeks the `signatureType` head word (second
+    /// parameter of all four calls) instead of decoding the call twice.
+    fn rejects_inactive_signature_type(&self, calldata: &[u8]) -> bool {
         let spec = self.storage.spec();
-        if !spec.is_t11() || spec.is_t14() {
+        if !spec.is_t11() || spec.is_t15() {
             return false;
         }
 
@@ -134,11 +135,18 @@ impl AccountKeychain {
             return false;
         }
 
+        // From T14 `authorizeAdminKey` is an unknown selector, whatever its key type.
+        if spec.is_t14() && selector == authorizeAdminKeyCall::SELECTOR {
+            return false;
+        }
+
         // Too short to hold the word: the regular dispatch fails the decode and reverts.
         let Some(signature_type) = calldata.get(36..68) else {
             return false;
         };
-        U256::from_be_slice(signature_type) == U256::from(SignatureType::ConfigurableAccount as u8)
+        let signature_type = U256::from_be_slice(signature_type);
+        (signature_type == U256::from(SignatureType::ConfigurableAccount as u8) && !spec.is_t14())
+            || signature_type == U256::from(SignatureType::SlhDsa128 as u8)
     }
 }
 

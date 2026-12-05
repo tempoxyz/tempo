@@ -183,8 +183,10 @@ impl TempoTransactionRequest {
         } else if let Some(grant) = &self.key_authorization
             && let Some(signature) = grant.signature().as_configurable_account()
         {
+            // SLH-DSA approvals sign the authorization's unsigned RLP (TIP-1190).
+            let authorization_rlp = grant.authorization().signing_bytes();
             signature
-                .verify_approvals(grant.signature_hash())
+                .verify_key_auth_approvals(grant.signature_hash(), &authorization_rlp)
                 .map_err(|error| EthApiError::InvalidParams(error.to_string()))?;
         }
         let Some(spec) = self.configurable_account_simulation.as_ref() else {
@@ -251,7 +253,8 @@ impl ConfigurableAccountSimulationSpec {
 /// Creates a mock AA signature for gas estimation based on key type hints.
 ///
 /// Returns `None` for a configurable-account key type, whose configuration witness a primitive
-/// placeholder cannot stand in for, and for an SLH-DSA access key, which no keychain accepts.
+/// placeholder cannot stand in for, and for an SLH-DSA access key under a V1 keychain signature,
+/// which accepts only classical keys.
 fn create_mock_tempo_sig(
     key_type: &SignatureType,
     key_data: Option<&Bytes>,
@@ -261,7 +264,7 @@ fn create_mock_tempo_sig(
 ) -> Option<TempoSignature> {
     let key_type = match key_type {
         SignatureType::ConfigurableAccount => return None,
-        SignatureType::SlhDsa128s if key_id.is_some() => return None,
+        SignatureType::SlhDsa128s if key_id.is_some() && !is_t1c => return None,
         SignatureType::SlhDsa128s => PrimitiveSignatureType::SlhDsa128,
         SignatureType::Secp256k1 => PrimitiveSignatureType::Secp256k1,
         SignatureType::P256 => PrimitiveSignatureType::P256,
