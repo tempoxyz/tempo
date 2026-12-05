@@ -10,6 +10,7 @@ use tempo_primitives::{
     gas::SECP256K1_VERIFY_GAS,
     transaction::{SlhDsa128sSignature, derive_slh_dsa_128s_address},
 };
+use tempo_transaction_pool::transaction::MAX_AA_TX_ENCODED_BYTES;
 
 /// An SLH-DSA-SHAKE-128s owner key.
 struct SlhDsaOwner {
@@ -539,6 +540,43 @@ async fn standalone_slh_dsa_rejected_when_inactive() -> eyre::Result<()> {
         Some(ISignatureVerifier::InvalidFormat {}.abi_encode().into())
     );
     Ok(())
+}
+
+/// Before T15, RPC rejects an SLH-DSA sender as inactive without verifying its signature: one
+/// over other transaction bytes gets the same error as a valid one, not a signature error.
+#[tokio::test(flavor = "multi_thread")]
+async fn unverifiable_slh_dsa_rejected_as_inactive() -> eyre::Result<()> {
+    let env = environment().await?;
+    let slh = SlhDsaOwner::new(0x94);
+    let tx = create_basic_aa_tx(env.chain_id(), 0, vec![noop()], GAS_LIMIT);
+    let other = create_basic_aa_tx(env.chain_id(), 1, vec![noop()], GAS_LIMIT);
+    reject_with(
+        &env,
+        tx,
+        standalone(&slh, &other),
+        TempoInvalidTransaction::ConfigurableAccount(ConfigurableAccountError::SlhDsaInactive),
+    )
+    .await
+}
+
+/// RPC rejects a Tempo transaction above the pool's encoded size limit before recovering its
+/// sender: its unverifiable signature gets the size error, not a signature error.
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_tempo_transaction_rejected_before_recovery() -> eyre::Result<()> {
+    let env = t15_environment().await?;
+    let call = Call::new(
+        Address::repeat_byte(0x73),
+        vec![0u8; MAX_AA_TX_ENCODED_BYTES],
+    );
+    let tx = create_basic_aa_tx(env.chain_id(), 0, vec![call], GAS_LIMIT);
+    // An all-zero secp256k1 signature, which recovers no sender.
+    let signature = TempoSignature::default();
+    let size = TempoTxEnvelope::from(tx.clone().into_signed(signature.clone())).encode_2718_len();
+    assert_rpc_error(
+        &rejection(&env, tx, signature).await,
+        EthRpcErrorCode::InvalidInput.code(),
+        &format!("oversized data: transaction size {size}, limit {MAX_AA_TX_ENCODED_BYTES}"),
+    )
 }
 
 /// From T15, `recover` and `verify` accept an SLH-DSA signature in the `tempo:message:v1`
