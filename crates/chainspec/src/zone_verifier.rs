@@ -31,6 +31,9 @@ pub static APPROVED_PCRS: LazyLock<Arc<PcrPolicy>> = LazyLock::new(|| {
 /// PCR0, PCR1 and PCR2 of one prover image.
 pub type Pcrs = [[u8; 48]; 3];
 
+/// SHA-256 OCI digest of a prover container image run in Google Confidential Space.
+pub type ImageDigest = [u8; 32];
+
 /// Accepted Nitro prover measurements by hardfork, in fork order. Each entry replaces the image of
 /// the one before it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,11 +68,18 @@ impl PcrPolicy {
 
     /// Returns the measurements accepted with `hardfork` active, or `None` before the first entry.
     pub fn at(&self, hardfork: TempoHardfork) -> Option<Pcrs> {
-        self.0
-            .iter()
-            .rev()
-            .find(|entry| hardfork >= entry.fork)
-            .map(|entry| entry.pcrs)
+        self.entry_at(hardfork).map(|entry| entry.pcrs)
+    }
+
+    /// Returns the Confidential Space container image digest accepted with `hardfork` active, or
+    /// `None` when the active entry sets none.
+    pub fn confidential_space_at(&self, hardfork: TempoHardfork) -> Option<ImageDigest> {
+        self.entry_at(hardfork)
+            .and_then(|entry| entry.confidential_space)
+    }
+
+    fn entry_at(&self, hardfork: TempoHardfork) -> Option<&Entry> {
+        self.0.iter().rev().find(|entry| hardfork >= entry.fork)
     }
 
     fn from_raw(entries: Vec<RawEntry>) -> Result<Self, PolicyError> {
@@ -91,9 +101,14 @@ impl PcrPolicy {
                     .pcrs
                     .parse()
                     .ok_or(PolicyError::Pcrs(index))?;
+                let confidential_space = entry
+                    .confidential_space_v1
+                    .map(|image| image.parse().ok_or(PolicyError::ImageDigest(index)))
+                    .transpose()?;
                 Ok(Entry {
                     fork: entry.hardfork,
                     pcrs,
+                    confidential_space,
                 })
             })
             .collect::<Result<_, _>>()
@@ -110,6 +125,8 @@ pub enum PolicyError {
     Empty,
     #[error("entry {0} has PCRs that are not nonzero 48-byte hex")]
     Pcrs(usize),
+    #[error("entry {0} has a Confidential Space image digest that is not sha256:<64 hex>")]
+    ImageDigest(usize),
     #[error("chain {0} uses the compiled-in zone verifier PCRs")]
     BuiltInChain(u64),
     #[error("entry {0} is not for a later hardfork than the entry before it")]
@@ -122,6 +139,7 @@ pub enum PolicyError {
 struct Entry {
     fork: TempoHardfork,
     pcrs: Pcrs,
+    confidential_space: Option<ImageDigest>,
 }
 
 #[derive(Deserialize)]
@@ -129,6 +147,34 @@ struct Entry {
 struct RawEntry {
     hardfork: TempoHardfork,
     nitro_v1: Image,
+    /// Optional second prover image, run in Google Confidential Space. When set, the zone
+    /// verifier's dual-attestation mode accepts proofs from it.
+    #[serde(default)]
+    confidential_space_v1: Option<ConfidentialSpaceImage>,
+}
+
+/// A prover container image run in Google Confidential Space.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConfidentialSpaceImage {
+    #[serde(rename = "commit")]
+    _commit: IgnoredAny,
+    #[serde(rename = "image")]
+    _image: IgnoredAny,
+    image_digest: String,
+}
+
+impl ConfidentialSpaceImage {
+    /// Parses `sha256:<64 lowercase hex>`, rejecting zero.
+    fn parse(&self) -> Option<ImageDigest> {
+        let hex_digest = self.image_digest.strip_prefix("sha256:")?;
+        if hex_digest.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return None;
+        }
+        hex::decode_to_array(hex_digest)
+            .ok()
+            .filter(|digest| *digest != [0; 32])
+    }
 }
 
 /// A prover image. `commit` and `image` record its provenance for review and CI.
@@ -179,6 +225,43 @@ mod tests {
 
     fn for_chain(entries: Value, chain_id: u64) -> Result<PcrPolicy, PolicyError> {
         PcrPolicy::for_chain(&entries, chain_id, |fork| fork <= TempoHardfork::T14)
+    }
+
+    fn confidential_space(digest: &str) -> Value {
+        json!({"commit": "c", "image": "i", "imageDigest": digest})
+    }
+
+    #[test]
+    fn confidential_space_image_follows_its_entry() {
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let policy = for_chain(
+            json!([
+                {"hardfork": "T13", "nitroV1": image("11")},
+                {"hardfork": "T14", "nitroV1": image("22"), "confidentialSpaceV1": confidential_space(&digest)},
+            ]),
+            1,
+        )
+        .unwrap();
+        assert_eq!(policy.confidential_space_at(TempoHardfork::T12), None);
+        assert_eq!(policy.confidential_space_at(TempoHardfork::T13), None);
+        assert_eq!(
+            policy.confidential_space_at(TempoHardfork::T14),
+            Some([0xab; 32])
+        );
+    }
+
+    #[test_case("sha256:00" ; "short")]
+    #[test_case("sha512:abababababababababababababababababababababababababababababababab" ; "algorithm")]
+    #[test_case("sha256:ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB" ; "uppercase")]
+    #[test_case("sha256:0000000000000000000000000000000000000000000000000000000000000000" ; "zero")]
+    fn rejects_bad_confidential_space_digest(digest: &str) {
+        assert!(matches!(
+            for_chain(
+                json!([{"hardfork": "T14", "nitroV1": image("11"), "confidentialSpaceV1": confidential_space(digest)}]),
+                1,
+            ),
+            Err(PolicyError::ImageDigest(0))
+        ));
     }
 
     #[test]
