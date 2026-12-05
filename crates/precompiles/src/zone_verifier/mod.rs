@@ -4,59 +4,95 @@ mod attestation;
 pub mod dispatch;
 
 use alloy::{
-    primitives::{Address, B256, U256, keccak256},
-    sol_types::SolStruct,
+    primitives::{Address, B256, Bytes, U256, hex, keccak256},
+    sol_types::{SolStruct, SolValue},
 };
-pub use tempo_chainspec::zone_verifier::{APPROVED_PCRS, PcrPolicy, Pcrs};
+use tempo_chainspec::hardfork::TempoHardfork;
+pub use tempo_chainspec::zone_verifier::{APPROVED_PCRS, ImageDigest, PcrPolicy, Pcrs};
+use tempo_confidential_space_attestation::CONFIDENTIAL_SPACE_ROOT_DER;
 pub use tempo_contracts::precompiles::IZoneVerifier;
 use tempo_contracts::precompiles::{
+    NITRO_CONFIDENTIAL_SPACE_VERIFIER_CONFIG_V1 as MODE_NITRO_CONFIDENTIAL_SPACE_V1,
     NITRO_VERIFIER_CONFIG_V1 as MODE_NITRO_V1, NO_PROOF_FALLBACK_VERIFIER as MODE_NO_PROOF,
     NitroBatchAttestation, ZONE_VERIFIER_ADDRESS,
 };
 use tempo_nitro_attestation::AWS_NITRO_ROOT_DER;
 use tempo_precompiles_macros::contract;
 
-use self::attestation::verify_attestation_with_root;
+use self::attestation::{verify_attestation_with_root, verify_confidential_space_with_root};
 use crate::{error::Result, zone_factory::portal_address};
 
 const MAX_FUTURE_SKEW_MILLIS: u64 = 300_000;
+
+/// First hardfork accepting [`MODE_NITRO_CONFIDENTIAL_SPACE_V1`].
+const CONFIDENTIAL_SPACE_FORK: TempoHardfork = TempoHardfork::T15;
+
+/// Roots and measurements a proof is checked against.
+struct Policy<'a> {
+    nitro_root: &'a [u8],
+    pcrs: Option<Pcrs>,
+    confidential_space_root: &'a [u8],
+    confidential_space_image: Option<ImageDigest>,
+}
 
 #[contract(addr = ZONE_VERIFIER_ADDRESS)]
 pub struct ZoneVerifier {}
 
 impl ZoneVerifier {
-    /// Verifies against the chain's PCRs.
+    /// Verifies against the chain's PCRs and Confidential Space image.
     pub fn verify(&self, portal: Address, call: IZoneVerifier::verifyCall) -> Result<bool> {
-        let pcrs = self.storage.zone_verifier_pcrs().at(self.storage.spec());
-        self.verify_with_policy(portal, call, AWS_NITRO_ROOT_DER, pcrs)
+        let spec = self.storage.spec();
+        let policy = self.storage.zone_verifier_pcrs();
+        self.verify_with_policy(
+            portal,
+            call,
+            Policy {
+                nitro_root: AWS_NITRO_ROOT_DER,
+                pcrs: policy.at(spec),
+                confidential_space_root: CONFIDENTIAL_SPACE_ROOT_DER,
+                confidential_space_image: policy.confidential_space_at(spec),
+            },
+        )
     }
 
     fn verify_with_policy(
         &self,
         portal: Address,
         call: IZoneVerifier::verifyCall,
-        root_der: &[u8],
-        approved_pcrs: Option<Pcrs>,
+        policy: Policy<'_>,
     ) -> Result<bool> {
         // The zone ID binds the portal domain only when the caller is its canonical portal.
         if portal != portal_address(call.zoneId) {
             return Ok(false);
         }
 
-        match call.verifierConfig.as_ref() {
-            MODE_NITRO_V1 if !call.proof.is_empty() => {}
+        let (nitro_document, confidential_space) = match call.verifierConfig.as_ref() {
+            MODE_NITRO_V1 if !call.proof.is_empty() => (call.proof.clone(), None),
+            MODE_NITRO_CONFIDENTIAL_SPACE_V1
+                if self.storage.spec() >= CONFIDENTIAL_SPACE_FORK && !call.proof.is_empty() =>
+            {
+                // Check policy before charging gas, so chains without an approved image keep
+                // the pre-fork cost of an unknown mode.
+                let Some(image) = policy.confidential_space_image else {
+                    return Ok(false);
+                };
+                let Some((nitro, token)) = decode_dual_proof(&call.proof) else {
+                    return Ok(false);
+                };
+                (nitro, Some((token, image)))
+            }
             // Allow temporary rollout fallback. A later hardfork will remove `NoProof` mode.
             mode => return Ok(matches!(mode, MODE_NO_PROOF) && call.proof.is_empty()),
-        }
+        };
 
         let block_timestamp = self.storage.timestamp().saturating_to::<u64>();
         let Some(attestation) =
-            verify_attestation_with_root(call.proof.as_ref(), block_timestamp, root_der)?
+            verify_attestation_with_root(&nitro_document, block_timestamp, policy.nitro_root)?
         else {
             return Ok(false);
         };
 
-        let Some(approved_pcrs) = approved_pcrs else {
+        let Some(approved_pcrs) = policy.pcrs else {
             return Ok(false);
         };
         if !approved_pcrs.iter().enumerate().all(|(index, expected)| {
@@ -77,8 +113,38 @@ impl ZoneVerifier {
         }
 
         let commitment = batch_commitment(self.storage.chain_id(), &call);
-        Ok(attestation.user_data.as_slice() == commitment.as_slice())
+        if attestation.user_data.as_slice() != commitment.as_slice() {
+            return Ok(false);
+        }
+
+        // The second attestation must come from the approved Confidential Space image and bind the
+        // same batch commitment, as its only `eat_nonce`.
+        let Some((token, image)) = confidential_space else {
+            return Ok(true);
+        };
+        let Some(attestation) = verify_confidential_space_with_root(
+            &token,
+            block_timestamp,
+            policy.confidential_space_root,
+        )?
+        else {
+            return Ok(false);
+        };
+        let image_matches = attestation
+            .image_digest
+            .strip_prefix("sha256:")
+            .and_then(|digest| hex::decode_to_array::<_, 32>(digest).ok())
+            .is_some_and(|digest| digest == image);
+        Ok(image_matches
+            && matches!(attestation.nonces.as_slice(), [nonce] if *nonce == hex::encode(commitment)))
     }
+}
+
+/// Decodes `abi.encode(bytes nitroDocument, bytes confidentialSpaceToken)`, accepting only its
+/// canonical encoding.
+fn decode_dual_proof(proof: &[u8]) -> Option<(Bytes, Bytes)> {
+    let decoded = <(Bytes, Bytes)>::abi_decode_params(proof).ok()?;
+    (decoded.abi_encode_params() == proof).then_some(decoded)
 }
 
 fn batch_commitment(chain_id: u64, call: &IZoneVerifier::verifyCall) -> B256 {
@@ -123,6 +189,177 @@ mod tests {
     use test_case::test_case;
 
     const BLOCK_TIMESTAMP: u64 = attestation::tests::BLOCK_TIMESTAMP;
+    const IMAGE: ImageDigest = [0xab; 32];
+
+    fn nitro_policy(root: &[u8], pcrs: Option<Pcrs>) -> Policy<'_> {
+        Policy {
+            nitro_root: root,
+            pcrs,
+            confidential_space_root: CONFIDENTIAL_SPACE_ROOT_DER,
+            confidential_space_image: None,
+        }
+    }
+
+    /// A dual-mode call with both attestations over its commitment.
+    fn dual_call(
+        token: impl FnOnce(&str) -> Vec<u8>,
+    ) -> (IZoneVerifier::verifyCall, Vec<u8>, Pcrs, Vec<u8>) {
+        let mut call = call();
+        call.verifierConfig = Bytes::from_static(MODE_NITRO_CONFIDENTIAL_SPACE_V1);
+        let commitment = batch_commitment(1, &call);
+        let (nitro, root, pcrs) = attestation::tests::fixture(commitment.as_ref());
+        let token = token(&hex::encode(commitment));
+        call.proof = (Bytes::from(nitro.clone()), Bytes::from(token))
+            .abi_encode_params()
+            .into();
+        (call, root, pcrs, nitro)
+    }
+
+    fn dual_policy(root: &[u8], pcrs: Pcrs) -> Policy<'_> {
+        Policy {
+            nitro_root: root,
+            pcrs: Some(pcrs),
+            confidential_space_root: attestation::tests::CONFIDENTIAL_SPACE_TEST_ROOT,
+            confidential_space_image: Some(IMAGE),
+        }
+    }
+
+    fn verify_at(
+        hardfork: TempoHardfork,
+        call: IZoneVerifier::verifyCall,
+        policy: Policy<'_>,
+    ) -> bool {
+        let mut storage = HashMapStorageProvider::new_with_spec(1, hardfork);
+        storage.set_timestamp(U256::from(BLOCK_TIMESTAMP));
+        StorageCtx::enter(&mut storage, || {
+            ZoneVerifier::new()
+                .verify_with_policy(portal_address(call.zoneId), call, policy)
+                .unwrap()
+        })
+    }
+
+    fn token(nonce: &str) -> Vec<u8> {
+        attestation::tests::confidential_space_token(serde_json::json!(nonce), &IMAGE)
+    }
+
+    #[test]
+    fn dual_mode_requires_both_attestations_of_the_same_batch() {
+        let (call, root, pcrs, nitro) = dual_call(token);
+        assert!(verify_at(
+            CONFIDENTIAL_SPACE_FORK,
+            call.clone(),
+            dual_policy(&root, pcrs)
+        ));
+
+        // Not before its fork, and not without an approved image.
+        let before = TempoHardfork::VARIANTS[CONFIDENTIAL_SPACE_FORK.variant_index() as usize - 1];
+        assert!(!verify_at(before, call.clone(), dual_policy(&root, pcrs)));
+        let mut no_image = dual_policy(&root, pcrs);
+        no_image.confidential_space_image = None;
+        assert!(!verify_at(CONFIDENTIAL_SPACE_FORK, call.clone(), no_image));
+
+        // The Nitro document alone is not enough.
+        let mut nitro_only = call.clone();
+        nitro_only.proof = nitro.clone().into();
+        assert!(!verify_at(
+            CONFIDENTIAL_SPACE_FORK,
+            nitro_only,
+            dual_policy(&root, pcrs)
+        ));
+        let mut empty_token = call.clone();
+        empty_token.proof = (Bytes::from(nitro), Bytes::new())
+            .abi_encode_params()
+            .into();
+        assert!(!verify_at(
+            CONFIDENTIAL_SPACE_FORK,
+            empty_token,
+            dual_policy(&root, pcrs)
+        ));
+
+        // A trailing byte makes the proof non-canonical.
+        let mut padded = call.clone();
+        let mut proof = padded.proof.to_vec();
+        proof.push(0);
+        padded.proof = proof.into();
+        assert!(!verify_at(
+            CONFIDENTIAL_SPACE_FORK,
+            padded,
+            dual_policy(&root, pcrs)
+        ));
+
+        // Both attestations bind the batch and the verifier config.
+        let mut altered = call.clone();
+        altered.anchorBlockNumber += 1;
+        assert!(!verify_at(
+            CONFIDENTIAL_SPACE_FORK,
+            altered,
+            dual_policy(&root, pcrs)
+        ));
+        let mut nitro_mode = call;
+        nitro_mode.verifierConfig = Bytes::from_static(MODE_NITRO_V1);
+        assert!(!verify_at(
+            CONFIDENTIAL_SPACE_FORK,
+            nitro_mode,
+            dual_policy(&root, pcrs)
+        ));
+    }
+
+    #[test]
+    fn dual_mode_rejects_wrong_token_binding_or_image() {
+        type Token = Box<dyn FnOnce(&str) -> Vec<u8>>;
+        let other_batch = hex::encode(B256::repeat_byte(7));
+        let cases: [(&str, Token); 5] = [
+            ("other nonce", Box::new(move |_| token(&other_batch))),
+            (
+                "uppercase nonce",
+                Box::new(|nonce| token(&nonce.to_uppercase())),
+            ),
+            ("0x nonce", Box::new(|nonce| token(&format!("0x{nonce}")))),
+            (
+                "extra nonce",
+                Box::new(|nonce| {
+                    attestation::tests::confidential_space_token(
+                        serde_json::json!([nonce, "extra"]),
+                        &IMAGE,
+                    )
+                }),
+            ),
+            (
+                "other image",
+                Box::new(|nonce| {
+                    attestation::tests::confidential_space_token(
+                        serde_json::json!(nonce),
+                        &[0xcd; 32],
+                    )
+                }),
+            ),
+        ];
+        for (case, token) in cases {
+            let (call, root, pcrs, _) = dual_call(token);
+            assert!(
+                !verify_at(CONFIDENTIAL_SPACE_FORK, call, dual_policy(&root, pcrs)),
+                "accepted {case}"
+            );
+        }
+
+        // Google's production root does not accept the test chain.
+        let (call, root, pcrs, _) = dual_call(token);
+        let mut production_root = dual_policy(&root, pcrs);
+        production_root.confidential_space_root = CONFIDENTIAL_SPACE_ROOT_DER;
+        assert!(!verify_at(CONFIDENTIAL_SPACE_FORK, call, production_root));
+    }
+
+    #[test]
+    fn nitro_mode_is_unchanged_after_confidential_space_fork() {
+        let mut call = call();
+        let (proof, root, pcrs) = attestation::tests::fixture(batch_commitment(1, &call).as_ref());
+        call.proof = proof.into();
+        assert!(verify_at(
+            CONFIDENTIAL_SPACE_FORK,
+            call,
+            nitro_policy(&root, Some(pcrs))
+        ));
+    }
 
     fn call() -> IZoneVerifier::verifyCall {
         IZoneVerifier::verifyCall {
@@ -217,14 +454,14 @@ mod tests {
             let verifier = ZoneVerifier::new();
             assert!(
                 verifier
-                    .verify_with_policy(portal, call.clone(), &root, Some(pcrs))
+                    .verify_with_policy(portal, call.clone(), nitro_policy(&root, Some(pcrs)))
                     .unwrap()
             );
 
             for caller in [Address::repeat_byte(0x77), portal_address(call.zoneId + 1)] {
                 assert!(
                     !verifier
-                        .verify_with_policy(caller, call.clone(), &root, Some(pcrs))
+                        .verify_with_policy(caller, call.clone(), nitro_policy(&root, Some(pcrs)))
                         .unwrap()
                 );
             }
@@ -236,8 +473,7 @@ mod tests {
                     .verify_with_policy(
                         portal_address(other_zone.zoneId),
                         other_zone,
-                        &root,
-                        Some(pcrs),
+                        nitro_policy(&root, Some(pcrs)),
                     )
                     .unwrap()
             );
@@ -246,7 +482,7 @@ mod tests {
             altered.anchorBlockNumber += 1;
             assert!(
                 !verifier
-                    .verify_with_policy(portal, altered, &root, Some(pcrs))
+                    .verify_with_policy(portal, altered, nitro_policy(&root, Some(pcrs)))
                     .unwrap()
             );
             // Reusing the same proof must not let a quorum store a height different
@@ -260,14 +496,14 @@ mod tests {
                 altered.nextZoneHeight = height;
                 assert!(
                     !verifier
-                        .verify_with_policy(portal, altered, &root, Some(pcrs))
+                        .verify_with_policy(portal, altered, nitro_policy(&root, Some(pcrs)))
                         .unwrap(),
                     "accepted a proof for a different Zone height: {height}"
                 );
             }
             assert!(
                 !verifier
-                    .verify_with_policy(portal, call, &root, None)
+                    .verify_with_policy(portal, call, nitro_policy(&root, None))
                     .unwrap()
             );
         });
@@ -306,7 +542,7 @@ mod tests {
             let mut candidate = call.clone();
             candidate.proof = proof.into();
             ZoneVerifier::new()
-                .verify_with_policy(portal, candidate, &root, Some(pcrs))
+                .verify_with_policy(portal, candidate, nitro_policy(&root, Some(pcrs)))
                 .unwrap()
         })
     }
@@ -323,7 +559,7 @@ mod tests {
             let verifier = ZoneVerifier::new();
             assert!(
                 verifier
-                    .verify_with_policy(portal, call.clone(), &root, Some(pcrs))
+                    .verify_with_policy(portal, call.clone(), nitro_policy(&root, Some(pcrs)))
                     .unwrap()
             );
             assert!(
@@ -331,8 +567,7 @@ mod tests {
                     .verify_with_policy(
                         portal,
                         call.clone(),
-                        &root,
-                        APPROVED_PCRS.at(TempoHardfork::T12)
+                        nitro_policy(&root, APPROVED_PCRS.at(TempoHardfork::T12))
                     )
                     .unwrap()
             );

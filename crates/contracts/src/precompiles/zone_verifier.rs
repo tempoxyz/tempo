@@ -6,6 +6,10 @@ pub use crate::zones::IZoneVerifier;
 pub const NITRO_VERIFIER_CONFIG_V1: &[u8] = &[1];
 /// Canonical one-byte configuration selecting temporary proofless fallback settlement.
 pub const NO_PROOF_FALLBACK_VERIFIER: &[u8] = &[2];
+/// Canonical one-byte configuration requiring both a Nitro attestation and a Google Confidential
+/// Space attestation of the same batch. The proof is `abi.encode(bytes nitroDocument, bytes
+/// confidentialSpaceToken)`.
+pub const NITRO_CONFIDENTIAL_SPACE_VERIFIER_CONFIG_V1: &[u8] = &[3];
 
 crate::sol! {
     /// EIP-712 statement committed to a Nitro attestation's `user_data`.
