@@ -152,8 +152,14 @@ where
     /// [`MAX_AA_TX_ENCODED_BYTES`](tempo_transaction_pool::transaction::MAX_AA_TX_ENCODED_BYTES),
     /// and one signed with SLH-DSA before T15, each of whose signatures takes about a millisecond
     /// to verify.
+    ///
+    /// A node that forwards raw transactions skips the SLH-DSA check: its destination decides
+    /// which hardfork applies, and its own tip may still be before T15 when the destination's is not.
     fn check_raw_transaction(&self, tx: &[u8]) -> Result<(), EthApiError> {
         TempoPooledTransaction::ensure_raw_aa_size(tx).map_err(pool_error)?;
+        if self.inner.raw_tx_forwarder().is_some() {
+            return Ok(());
+        }
         let spec = self.pool().active_hardfork();
         // From T15 SLH-DSA signatures are valid, so the extra decode only runs before it.
         if !spec.is_t15() && tx.first() == Some(&TEMPO_TX_TYPE_ID) {
