@@ -348,7 +348,10 @@ impl AASigned {
         };
         let signature_hash = self.signature_hash();
         Some(if keychain_sig.carries_slh_dsa() {
-            keychain_sig.key_id_for_tx(&signature_hash, &self.signing_bytes())
+            // A cached ID (`key_id` returns it) skips re-encoding the signing bytes.
+            keychain_sig
+                .key_id(&signature_hash)
+                .or_else(|_| keychain_sig.key_id_for_tx(&signature_hash, &self.signing_bytes()))
         } else {
             keychain_sig.key_id(&signature_hash)
         })
