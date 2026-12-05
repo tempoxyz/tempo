@@ -1002,9 +1002,18 @@ fn ensure_aa_size(size: usize) -> Result<(), InvalidPoolTransactionError> {
     Ok(())
 }
 
-/// Whether a decoded Tempo transaction is too large to recover, such as one received from a peer.
-fn exceeds_aa_size(transaction: &TempoTxEnvelope) -> bool {
-    transaction.is_aa() && ensure_aa_size(transaction.encode_2718_len()).is_err()
+/// Whether a decoded transaction, such as one received from a peer, is an SLH-DSA-signed Tempo
+/// transaction too large to recover.
+///
+/// Each SLH-DSA approval hashes the whole signing payload, so recovering one costs up to eight
+/// passes over it. Reth scores a failed recovery against the sending peer, so other oversized
+/// transactions are recovered (one hash of the payload, like any Ethereum transaction) and left
+/// to the validator's `OversizedData` rejection, which carries no peer penalty. No honest peer
+/// relays an oversized SLH-DSA transaction: every node accepting SLH-DSA enforces this limit.
+fn refuses_recovery(transaction: &TempoTxEnvelope) -> bool {
+    transaction.as_aa().is_some_and(|aa| {
+        ensure_aa_size(transaction.encode_2718_len()).is_err() && aa.has_slh_dsa_signature()
+    })
 }
 
 impl InMemorySize for TempoPooledTransaction {
@@ -1055,7 +1064,7 @@ impl PoolTransaction for TempoPooledTransaction {
     }
 
     fn try_recover(pooled: Self::Pooled) -> Result<Self, Self::Pooled> {
-        if exceeds_aa_size(&pooled) {
+        if refuses_recovery(&pooled) {
             return Err(pooled);
         }
         match pooled.recover_signer() {
@@ -1068,7 +1077,7 @@ impl PoolTransaction for TempoPooledTransaction {
         pooled: Self::Pooled,
         cache: &SenderRecoveryCache,
     ) -> Result<Self, Self::Pooled> {
-        if exceeds_aa_size(&pooled) {
+        if refuses_recovery(&pooled) {
             return Err(pooled);
         }
         match cache.recover(&pooled) {
@@ -2254,7 +2263,7 @@ mod tests {
     }
 
     #[test]
-    fn decoded_tempo_transaction_above_size_limit_not_recovered() {
+    fn decoded_slh_dsa_transaction_above_size_limit_not_recovered() {
         let signer = PrivateKeySigner::from_bytes(&B256::with_last_byte(1)).unwrap();
         let sign = |input_len| {
             let unsigned = aa_envelope(TempoSignature::default(), input_len);
@@ -2262,25 +2271,34 @@ mod tests {
             let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
             TempoTxEnvelope::from(tx.into_signed(signature.into()))
         };
-        let oversized = sign(MAX_AA_TX_ENCODED_BYTES);
-        assert!(oversized.encode_2718_len() > MAX_AA_TX_ENCODED_BYTES);
         let cache = SenderRecoveryCache::new(4);
-        assert!(TempoPooledTransaction::try_recover(oversized.clone()).is_err());
-        assert!(TempoPooledTransaction::try_recover_with_cache(oversized, &cache).is_err());
 
-        let small = sign(1024);
-        assert_eq!(
-            TempoPooledTransaction::try_recover(small.clone())
-                .unwrap()
-                .sender(),
-            signer.address()
+        // An oversized SLH-DSA transaction is refused before its signature is verified.
+        let slh_dsa = aa_envelope(
+            TempoSignature::Primitive(unverifiable_slh_dsa()),
+            MAX_AA_TX_ENCODED_BYTES,
         );
-        assert_eq!(
-            TempoPooledTransaction::try_recover_with_cache(small, &cache)
-                .unwrap()
-                .sender(),
-            signer.address()
-        );
+        assert!(slh_dsa.encode_2718_len() > MAX_AA_TX_ENCODED_BYTES);
+        assert!(TempoPooledTransaction::try_recover(slh_dsa.clone()).is_err());
+        assert!(TempoPooledTransaction::try_recover_with_cache(slh_dsa, &cache).is_err());
+
+        // Other transactions recover at any size, so a failed recovery (scored against a peer)
+        // never stands in for the validator's size rejection.
+        for input_len in [1024, MAX_AA_TX_ENCODED_BYTES] {
+            let tx = sign(input_len);
+            assert_eq!(
+                TempoPooledTransaction::try_recover(tx.clone())
+                    .unwrap()
+                    .sender(),
+                signer.address()
+            );
+            assert_eq!(
+                TempoPooledTransaction::try_recover_with_cache(tx, &cache)
+                    .unwrap()
+                    .sender(),
+                signer.address()
+            );
+        }
     }
 
     #[test]

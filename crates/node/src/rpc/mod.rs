@@ -147,8 +147,8 @@ where
         Self { inner: eth_api }
     }
 
-    /// Rejects a raw transaction the pool would never admit, with checks cheap enough to run
-    /// before sender recovery verifies its signatures: a Tempo transaction above
+    /// Rejects a raw transaction submitted to the pool that it would never admit, with checks
+    /// cheap enough to run before sender recovery verifies its signatures: a Tempo transaction above
     /// [`MAX_AA_TX_ENCODED_BYTES`](tempo_transaction_pool::transaction::MAX_AA_TX_ENCODED_BYTES),
     /// and one signed with SLH-DSA before T15, each of whose signatures takes about a millisecond
     /// to verify.
@@ -539,7 +539,9 @@ where
         &self,
         tx: &[u8],
     ) -> Result<Recovered<TempoTxEnvelope>, EthApiError> {
-        self.check_raw_transaction(tx)?;
+        // Simulations resolve their own block, which may be past T15 while the pool's tip is not,
+        // so only the fork-independent size limit applies before recovery.
+        TempoPooledTransaction::ensure_raw_aa_size(tx).map_err(pool_error)?;
         let transaction = self.inner.recover_raw_pooled_transaction(tx)?;
         if transaction.inner().is_system_tx() {
             return Err(EthApiError::InvalidTransactionSignature);
