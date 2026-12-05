@@ -34,11 +34,11 @@ pub const SIGNATURE_TYPE_P256: u8 = 0x01;
 pub const SIGNATURE_TYPE_WEBAUTHN: u8 = 0x02;
 pub const SIGNATURE_TYPE_KEYCHAIN: u8 = 0x03;
 pub const SIGNATURE_TYPE_KEYCHAIN_V2: u8 = 0x04;
-/// SLH-DSA-SHA2-128s signature type identifier (TIP-1190). Decodes only as a configurable account
+/// SLH-DSA-SHAKE-128s signature type identifier (TIP-1190). Decodes only as a configurable account
 /// owner approval.
 pub const SIGNATURE_TYPE_SLH_DSA_128S: u8 = 0x06;
 
-/// Encoded length of an SLH-DSA-SHA2-128s signature: `0x06 || public_key (32) || signature
+/// Encoded length of an SLH-DSA-SHAKE-128s signature: `0x06 || public_key (32) || signature
 /// (7,856)`.
 pub const SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH: usize =
     1 + SLH_DSA_128S_PUBLIC_KEY_LENGTH + SLH_DSA_128S_SIGNATURE_LENGTH;
@@ -103,7 +103,7 @@ fn split_p256_signature_fields(
     (r, s, pub_key_x, pub_key_y, pre_hash[0] != 0)
 }
 
-/// HashSLH-DSA-SHA2-128s signature (FIPS 205, SHA-256 prehash) with its public key (TIP-1190).
+/// HashSLH-DSA-SHAKE-128s signature (FIPS 205, SHAKE256 prehash) with its public key (TIP-1190).
 ///
 /// Encoded as `0x06 || public_key || signature`. Valid as a configurable account owner approval
 /// and as a standalone transaction or `ISignatureVerifier` signature, each over its own FIPS 205
@@ -159,7 +159,7 @@ pub enum PrimitiveSignature {
     /// WebAuthn signature with variable-length authenticator data
     WebAuthn(WebAuthnSignature),
 
-    /// HashSLH-DSA-SHA2-128s signature with embedded public key (7,889 bytes). Decodes only as a
+    /// HashSLH-DSA-SHAKE-128s signature with embedded public key (7,889 bytes). Decodes only as a
     /// configurable account owner approval (see [`Self::from_owner_approval_bytes`]) or a
     /// standalone signature (see [`Self::from_standalone_bytes`]), so it deserializes only as a
     /// transaction's own [`TempoSignature::Primitive`]: owner approvals deserialize through their
@@ -252,7 +252,7 @@ impl PrimitiveSignature {
             SIGNATURE_TYPE_SLH_DSA_128S if allow_slh_dsa => {
                 if sig_data.len() != SLH_DSA_128S_PUBLIC_KEY_LENGTH + SLH_DSA_128S_SIGNATURE_LENGTH
                 {
-                    return Err("Invalid SLH-DSA-SHA2-128s signature length");
+                    return Err("Invalid SLH-DSA-SHAKE-128s signature length");
                 }
                 let (public_key, signature) = sig_data.split_at(SLH_DSA_128S_PUBLIC_KEY_LENGTH);
                 Ok(Self::SlhDsa128s(SlhDsa128sSignature {
@@ -489,7 +489,7 @@ impl PrimitiveSignature {
     /// - Secp256k1: 0
     /// - P256: 5000
     /// - WebAuthn: 5000 + calldata cost of `webauthn_data`
-    /// - SLH-DSA-SHA2-128s: 197,000 + calldata cost of its whole encoding
+    /// - SLH-DSA-SHAKE-128s: 197,000 + calldata cost of its whole encoding
     pub fn intrinsic_verification_gas(&self) -> u64 {
         // Every signature type costs at least a secp256k1 verification, so this cannot underflow.
         self.verification_gas() - SECP256K1_VERIFY_GAS

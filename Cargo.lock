@@ -15130,6 +15130,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sha3 0.11.0",
  "slh-dsa",
  "tempo-contracts",
  "test-case",
