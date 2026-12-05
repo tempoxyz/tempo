@@ -6,8 +6,11 @@
 //! access-key metadata needed for gas estimation, and signs through Alloy's
 //! standard wallet interfaces.
 
+mod ml_dsa;
 mod p256;
 mod store;
+
+pub use ml_dsa::TempoMlDsa87Signer;
 
 pub use store::{
     TempoAccessKey, TempoAccountsError, TempoAccountsKeyAuthorization, TempoAccountsStore,

@@ -1157,6 +1157,7 @@ async fn configurable_account_rpc_fill_and_access_list_preserve_authority() -> e
                 PrimitiveSignature::Secp256k1(_) => (PrimitiveSignatureType::Secp256k1, None),
                 PrimitiveSignature::P256(_) => (PrimitiveSignatureType::P256, None),
                 PrimitiveSignature::SlhDsa128s(_) => (PrimitiveSignatureType::SlhDsa128, None),
+                PrimitiveSignature::MlDsa87(_) => (PrimitiveSignatureType::MlDsa87, None),
                 PrimitiveSignature::WebAuthn(signature) => (
                     PrimitiveSignatureType::WebAuthn,
                     Some(Bytes::from(

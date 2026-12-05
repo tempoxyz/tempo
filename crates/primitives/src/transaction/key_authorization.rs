@@ -517,9 +517,9 @@ impl<'a> arbitrary::Arbitrary<'a> for KeyAuthorization {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
         Ok(Self {
             chain_id: u.arbitrary()?,
-            // SLH-DSA is not an access key type, so it does not decode.
+            // SLH-DSA and ML-DSA are not access key types, so they do not decode.
             key_type: match u.arbitrary()? {
-                SignatureType::SlhDsa128s => SignatureType::Secp256k1,
+                SignatureType::SlhDsa128s | SignatureType::MlDsa87 => SignatureType::Secp256k1,
                 key_type => key_type,
             },
             key_id: u.arbitrary()?,

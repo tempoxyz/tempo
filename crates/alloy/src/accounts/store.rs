@@ -2571,10 +2571,10 @@ fn writable_signature(
                 },
             }
         }
-        // A primitive authorization signature never decodes as SLH-DSA.
-        PrimitiveSignature::SlhDsa128s(_) => {
+        // A primitive authorization signature never decodes as SLH-DSA or ML-DSA.
+        PrimitiveSignature::SlhDsa128s(_) | PrimitiveSignature::MlDsa87(_) => {
             return Err(TempoAccountsError::InvalidAuthorization(
-                "SLH-DSA signs only as a configurable account owner",
+                "post-quantum keys sign only as a configurable account owner or sender",
             ));
         }
     })

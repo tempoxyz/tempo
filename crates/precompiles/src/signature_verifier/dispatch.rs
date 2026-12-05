@@ -102,6 +102,7 @@ mod tests {
     use tempo_primitives::transaction::tt_signature::{
         KeychainSignature, PrimitiveSignature, TempoSignature,
     };
+    use test_case::test_case;
 
     fn call_verify_keychain(
         account: Address,
@@ -497,12 +498,34 @@ mod tests {
         )
     }
 
-    #[test]
-    fn test_slh_dsa_recover_and_verify_from_t15() -> eyre::Result<()> {
+    fn ml_signature(
+        seed: u8,
+        payload: &tempo_primitives::crypto::SlhDsaPayload,
+    ) -> (Address, alloy::primitives::Bytes) {
+        use tempo_primitives::{
+            crypto::{derive_ml_dsa_87_address, ml_dsa_test_utils},
+            transaction::tt_signature::MlDsa87Signature,
+        };
+        let key = ml_dsa_test_utils::signing_key(seed);
+        let public_key = ml_dsa_test_utils::public_key(&key);
+        let signature = PrimitiveSignature::MlDsa87(MlDsa87Signature {
+            public_key: public_key.clone().into(),
+            signature: ml_dsa_test_utils::sign(&key, payload).into(),
+        });
+        (derive_ml_dsa_87_address(&public_key), signature.to_bytes())
+    }
+
+    /// A post-quantum signature helper: the signer address and encoded signature of `payload`.
+    type PostQuantumSigner =
+        fn(u8, &tempo_primitives::crypto::SlhDsaPayload) -> (Address, alloy::primitives::Bytes);
+
+    #[test_case(slh_signature)]
+    #[test_case(ml_signature)]
+    fn test_post_quantum_recover_and_verify_from_t15(sign: PostQuantumSigner) -> eyre::Result<()> {
         use tempo_primitives::crypto::SlhDsaPayload;
         with_storage(TempoHardfork::T15, || {
             let hash = B256::repeat_byte(0xA5);
-            let (owner, signature) = slh_signature(7, &SlhDsaPayload::message(hash));
+            let (owner, signature) = sign(7, &SlhDsaPayload::message(hash));
 
             let calldata = ISignatureVerifier::recoverCall {
                 hash,
@@ -533,10 +556,7 @@ mod tests {
             // A different hash, or a transaction-context signature, does not recover.
             for (hash, signature) in [
                 (B256::ZERO, signature),
-                (
-                    hash,
-                    slh_signature(7, &SlhDsaPayload::tx(hash.as_slice())).1,
-                ),
+                (hash, sign(7, &SlhDsaPayload::tx(hash.as_slice())).1),
             ] {
                 let calldata = ISignatureVerifier::recoverCall { hash, signature }.abi_encode();
                 let result = SignatureVerifier::new().call(&calldata, Address::ZERO);
@@ -546,18 +566,19 @@ mod tests {
         })
     }
 
-    #[test]
-    fn test_slh_dsa_recover_rejected_before_t15() -> eyre::Result<()> {
+    #[test_case(slh_signature)]
+    #[test_case(ml_signature)]
+    fn test_post_quantum_recover_rejected_before_t15(sign: PostQuantumSigner) -> eyre::Result<()> {
         use tempo_primitives::crypto::SlhDsaPayload;
         with_storage(TempoHardfork::T14, || {
             let hash = B256::repeat_byte(0xA5);
-            let (_, signature) = slh_signature(7, &SlhDsaPayload::message(hash));
+            let (_, signature) = sign(7, &SlhDsaPayload::message(hash));
             let calldata = ISignatureVerifier::recoverCall { hash, signature }.abi_encode();
             let result = SignatureVerifier::new().call(&calldata, Address::ZERO);
             expect_precompile_revert(&result, SignatureVerifierError::invalid_format());
 
             // Decoding alone also rejects it before T15.
-            let (_, signature) = slh_signature(7, &SlhDsaPayload::message(hash));
+            let (_, signature) = sign(7, &SlhDsaPayload::message(hash));
             assert!(SignatureVerifier::new().recover(hash, &signature).is_err());
             Ok(())
         })

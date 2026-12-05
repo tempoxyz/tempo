@@ -93,7 +93,7 @@ impl TempoSignedAuthorization {
 
     /// Decodes the authorization from RLP bytes, including the signature.
     ///
-    /// SLH-DSA never signs an authorization (TIP-1190).
+    /// SLH-DSA and ML-DSA never sign an authorization (TIP-1190, TIP-1193).
     fn decode_fields(buf: &mut &[u8]) -> RlpResult<Self> {
         let this = Self {
             inner: Authorization {
@@ -103,9 +103,9 @@ impl TempoSignedAuthorization {
             },
             signature: Decodable::decode(buf)?,
         };
-        if this.signature.is_slh_dsa() {
+        if this.signature.is_post_quantum() {
             return Err(alloy_rlp::Error::Custom(
-                "SLH-DSA cannot sign an authorization",
+                "post-quantum signatures cannot sign an authorization",
             ));
         }
         Ok(this)

@@ -317,7 +317,7 @@ impl TempoInvalidTransaction {
                 | ConfigurableAccountError::InvalidSignatureContext
                 | ConfigurableAccountError::Quorum(_) => true,
                 ConfigurableAccountError::UnsupportedContext
-                | ConfigurableAccountError::SlhDsaInactive
+                | ConfigurableAccountError::PostQuantumInactive
                 | ConfigurableAccountError::InvalidAccount { .. }
                 | ConfigurableAccountError::ConfigurationCommitmentMismatch { .. } => false,
             },
@@ -368,9 +368,9 @@ pub enum ConfigurableAccountError {
     /// The approvals do not satisfy the configuration's quorum.
     #[error("{0}")]
     Quorum(ConfigurableAccountQuorumError),
-    /// An SLH-DSA signature or owner approval before T15.
-    #[error("SLH-DSA signatures are not active before T15")]
-    SlhDsaInactive,
+    /// An SLH-DSA or ML-DSA signature or owner approval before T15.
+    #[error("post-quantum signatures are not active before T15")]
+    PostQuantumInactive,
 }
 
 /// Authority role a primitive key can fill in a transaction (TIP-1113).

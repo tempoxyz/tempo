@@ -24,7 +24,8 @@ impl SignatureVerifier {
         self.__initialize()
     }
 
-    /// `recover`: from T15 also accepts SLH-DSA (TIP-1190), signed under `tempo:message:v1`.
+    /// `recover`: from T15 also accepts SLH-DSA (TIP-1190) and ML-DSA (TIP-1193), signed under
+    /// `tempo:message:v1`.
     pub fn recover(&self, hash: B256, signature: &[u8]) -> Result<Address> {
         // Parse and validate signature (handles size checks + type disambiguation).
         let sig = if self.storage.spec().is_t15() {
@@ -33,7 +34,7 @@ impl SignatureVerifier {
             PrimitiveSignature::from_bytes(signature)
         }
         .map_err(|_| SignatureVerifierError::invalid_format())?;
-        if !sig.is_slh_dsa() {
+        if !sig.is_post_quantum() {
             return self.recover_primitive(hash, &sig);
         }
         // Charge verification gas before performing verification.
@@ -63,8 +64,8 @@ impl SignatureVerifier {
             && let Some(keychain_sig) = sig.as_keychain()
             && let Some(delegate) = keychain_sig.signature.as_configurable_account()
         {
-            // SLH-DSA approvals never authorize an access key.
-            if delegate.has_slh_dsa_approval() {
+            // Post-quantum approvals never authorize an access key.
+            if delegate.has_post_quantum_approval() {
                 return Err(SignatureVerifierError::invalid_format().into());
             }
             if keychain_sig.user_address != account {
@@ -187,8 +188,8 @@ impl SignatureVerifier {
         let Some(signature) = signature.as_configurable_account() else {
             return Err(SignatureVerifierError::invalid_format().into());
         };
-        // SLH-DSA owner approvals (TIP-1190) are malformed before T15.
-        if signature.has_slh_dsa_approval() && !self.storage.spec().is_t15() {
+        // Post-quantum owner approvals (TIP-1190, TIP-1193) are malformed before T15.
+        if signature.has_post_quantum_approval() && !self.storage.spec().is_t15() {
             return Err(SignatureVerifierError::invalid_format().into());
         }
         Ok(self

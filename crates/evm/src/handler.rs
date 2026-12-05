@@ -1401,16 +1401,16 @@ fn prepare_aa(
         return Err(TempoInvalidTransaction::SubblockTransactionsDisabled.into());
     }
 
-    // A configurable-account quorum or an SLH-DSA key cannot sign an EIP-7702 delegation.
+    // A configurable-account quorum or a post-quantum key cannot sign an EIP-7702 delegation.
     if tx.tempo_authorization_list.iter().any(|authorization| {
         authorization.signature().is_or_wraps_configurable_account()
-            || authorization.signature().is_slh_dsa()
+            || authorization.signature().is_post_quantum()
     }) {
         return Err(ConfigurableAccountError::InvalidSignatureContext.into());
     }
-    // Standalone SLH-DSA senders (TIP-1190) activate at T15.
-    if signed.signature().is_slh_dsa() && !spec.is_t15() {
-        return Err(ConfigurableAccountError::SlhDsaInactive.into());
+    // Standalone SLH-DSA and ML-DSA senders (TIP-1190, TIP-1193) activate at T15.
+    if signed.signature().is_post_quantum() && !spec.is_t15() {
+        return Err(ConfigurableAccountError::PostQuantumInactive.into());
     }
     // Validate AA transaction structure (calls list, CREATE rules)
     validate_calls(&tx.calls, !tx.tempo_authorization_list.is_empty())

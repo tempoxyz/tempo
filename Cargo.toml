@@ -109,6 +109,10 @@ debug = "line-tables-only"
 [profile.dev.package.slh-dsa]
 opt-level = 3
 
+# ML-DSA signing in tests is slow unoptimized.
+[profile.dev.package.ml-dsa]
+opt-level = 3
+
 # SLH-DSA-SHAKE-128s's Keccak code is all #[inline], so it compiles at the opt-level of the crate
 # that instantiates SLH-DSA, which is tempo-primitives: unoptimized, one signature takes minutes.
 [profile.dev.package.tempo-primitives]
@@ -430,6 +434,8 @@ sha3 = { version = "0.11", default-features = false }
 # SLH-DSA (FIPS 205). Pinned to 0.2.0-rc.5, whose SHAKE parameter sets match 0.2.0 (which only
 # moves its SHAKE256 from the sha3 crate to shake).
 slh-dsa = { version = "=0.2.0-rc.5", default-features = false }
+# ML-DSA (FIPS 204).
+ml-dsa = { version = "0.1.2", default-features = false }
 tar = "0.4.46"
 tempfile = "3.24.0"
 thiserror = "2.0.18"

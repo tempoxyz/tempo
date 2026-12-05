@@ -46,6 +46,9 @@ pub enum SignatureType {
     /// and the keychain reject it. Also deserializes from TIP-1190's simulation name `slhDsa128`.
     #[cfg_attr(feature = "serde", serde(alias = "slhDsa128"))]
     SlhDsa128s = 4,
+    /// An ML-DSA-87 signature (TIP-1193). Not yet an access key type: RLP decoding and the keychain
+    /// reject it.
+    MlDsa87 = 5,
 }
 
 impl From<SignatureType> for u8 {
@@ -56,6 +59,7 @@ impl From<SignatureType> for u8 {
             SignatureType::WebAuthn => 2,
             SignatureType::ConfigurableAccount => 3,
             SignatureType::SlhDsa128s => 4,
+            SignatureType::MlDsa87 => 5,
         }
     }
 }
@@ -70,7 +74,7 @@ impl From<SignatureType> for AbiSignatureType {
             SignatureType::WebAuthn => Self::WebAuthn,
             SignatureType::ConfigurableAccount => Self::ConfigurableAccount,
             // Not a keychain key type; the keychain rejects the invalid value.
-            SignatureType::SlhDsa128s => Self::__Invalid,
+            SignatureType::SlhDsa128s | SignatureType::MlDsa87 => Self::__Invalid,
         }
     }
 }
@@ -107,7 +111,7 @@ impl alloy_rlp::Decodable for SignatureType {
             1 => Ok(Self::P256),
             2 => Ok(Self::WebAuthn),
             3 => Ok(Self::ConfigurableAccount),
-            // SLH-DSA (4) is not a key authorization key type.
+            // SLH-DSA (4) and ML-DSA (5) are not key authorization key types.
             _ => Err(alloy_rlp::Error::Custom("Invalid signature type")),
         }
     }

@@ -6,8 +6,14 @@ use super::{
     },
 };
 use crate::{
-    crypto::{self, SLH_DSA_128S_PUBLIC_KEY_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH},
-    gas::{P256_VERIFY_GAS, SECP256K1_VERIFY_GAS, SLH_DSA_128S_VERIFY_GAS, WEBAUTHN_VERIFY_GAS},
+    crypto::{
+        self, ML_DSA_87_PUBLIC_KEY_LENGTH, ML_DSA_87_SIGNATURE_LENGTH, PreparedPayload,
+        SLH_DSA_128S_PUBLIC_KEY_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH, SlhDsaPayload,
+    },
+    gas::{
+        ML_DSA_87_VERIFY_GAS, P256_VERIFY_GAS, SECP256K1_VERIFY_GAS, SLH_DSA_128S_VERIFY_GAS,
+        WEBAUTHN_VERIFY_GAS,
+    },
 };
 use alloc::vec::Vec;
 use alloy_consensus::crypto::RecoveryError;
@@ -20,7 +26,8 @@ use sha2::{Digest, Sha256};
 use p256 as _;
 
 pub use crate::crypto::{
-    P256_ORDER, P256N_HALF, derive_p256_address, derive_slh_dsa_128s_address, normalize_p256_s,
+    P256_ORDER, P256N_HALF, derive_ml_dsa_87_address, derive_p256_address,
+    derive_slh_dsa_128s_address, normalize_p256_s,
 };
 
 #[cfg(not(feature = "std"))]
@@ -42,6 +49,14 @@ pub const SIGNATURE_TYPE_SLH_DSA_128S: u8 = 0x06;
 /// (7,856)`.
 pub const SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH: usize =
     1 + SLH_DSA_128S_PUBLIC_KEY_LENGTH + SLH_DSA_128S_SIGNATURE_LENGTH;
+/// ML-DSA-87 signature type identifier (TIP-1193). Decodes where SLH-DSA (`0x06`) does.
+///
+/// `0x07` is TIP-1191's SLH-DSA-SHAKE-256s and `0x08`/`0x09` are TIP-1189's bunker envelopes.
+pub const SIGNATURE_TYPE_ML_DSA_87: u8 = 0x0a;
+
+/// Encoded length of an ML-DSA-87 signature: `0x0a || public_key (2,592) || signature (4,627)`.
+pub const ML_DSA_87_SIGNATURE_ENCODED_LENGTH: usize =
+    1 + ML_DSA_87_PUBLIC_KEY_LENGTH + ML_DSA_87_SIGNATURE_LENGTH;
 
 /// P256 signature with pre-hash flag
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -134,6 +149,31 @@ impl SlhDsa128sSignature {
     }
 }
 
+/// Pure-mode ML-DSA-87 signature (FIPS 204) with its public key (TIP-1193).
+///
+/// Encoded as `0x0a || public_key || signature`. Valid wherever [`SlhDsa128sSignature`] is, each
+/// role signing `SHA-512(X)` of its TIP-1190 payload `X` under the role's FIPS 204 context.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+pub struct MlDsa87Signature {
+    /// The 2,592-byte encoded public key; decoding rejects any other length.
+    pub public_key: Bytes,
+    /// The 4,627-byte signature; decoding rejects any other length.
+    pub signature: Bytes,
+}
+
+impl MlDsa87Signature {
+    /// The address of the embedded public key, if the signature verifies over `payload`.
+    fn recover(&self, payload: &SlhDsaPayload) -> Result<Address, RecoveryError> {
+        if crypto::verify_ml_dsa_87(&self.public_key, &self.signature, payload) {
+            Ok(derive_ml_dsa_87_address(&self.public_key))
+        } else {
+            Err(RecoveryError::new())
+        }
+    }
+}
+
 /// Primitive signature types that can be used standalone or within a Keychain signature.
 /// This enum contains only the base signature types: Secp256k1, P256, WebAuthn, and SLH-DSA,
 /// which is valid only as a configurable account owner approval or a standalone signature (see
@@ -166,6 +206,11 @@ pub enum PrimitiveSignature {
     /// RLP encoding.
     #[cfg_attr(feature = "serde", serde(skip_deserializing))]
     SlhDsa128s(SlhDsa128sSignature),
+
+    /// Pure-mode ML-DSA-87 signature with embedded public key (7,220 bytes, TIP-1193). Decodes and
+    /// deserializes exactly where [`Self::SlhDsa128s`] does.
+    #[cfg_attr(feature = "serde", serde(skip_deserializing))]
+    MlDsa87(MlDsa87Signature),
 }
 
 impl PrimitiveSignature {
@@ -193,7 +238,7 @@ impl PrimitiveSignature {
         Self::decode_typed(data, true)
     }
 
-    fn decode_typed(data: &[u8], allow_slh_dsa: bool) -> Result<Self, &'static str> {
+    fn decode_typed(data: &[u8], allow_post_quantum: bool) -> Result<Self, &'static str> {
         if data.is_empty() {
             return Err("Signature data is empty");
         }
@@ -249,7 +294,7 @@ impl PrimitiveSignature {
                     webauthn_data: Bytes::copy_from_slice(webauthn_data),
                 }))
             }
-            SIGNATURE_TYPE_SLH_DSA_128S if allow_slh_dsa => {
+            SIGNATURE_TYPE_SLH_DSA_128S if allow_post_quantum => {
                 if sig_data.len() != SLH_DSA_128S_PUBLIC_KEY_LENGTH + SLH_DSA_128S_SIGNATURE_LENGTH
                 {
                     return Err("Invalid SLH-DSA-SHAKE-128s signature length");
@@ -257,6 +302,16 @@ impl PrimitiveSignature {
                 let (public_key, signature) = sig_data.split_at(SLH_DSA_128S_PUBLIC_KEY_LENGTH);
                 Ok(Self::SlhDsa128s(SlhDsa128sSignature {
                     public_key: B256::from_slice(public_key),
+                    signature: Bytes::copy_from_slice(signature),
+                }))
+            }
+            SIGNATURE_TYPE_ML_DSA_87 if allow_post_quantum => {
+                if sig_data.len() != ML_DSA_87_PUBLIC_KEY_LENGTH + ML_DSA_87_SIGNATURE_LENGTH {
+                    return Err("Invalid ML-DSA-87 signature length");
+                }
+                let (public_key, signature) = sig_data.split_at(ML_DSA_87_PUBLIC_KEY_LENGTH);
+                Ok(Self::MlDsa87(MlDsa87Signature {
+                    public_key: Bytes::copy_from_slice(public_key),
                     signature: Bytes::copy_from_slice(signature),
                 }))
             }
@@ -306,6 +361,11 @@ impl PrimitiveSignature {
                 out.put_slice(slh_dsa_sig.public_key.as_slice());
                 out.put_slice(&slh_dsa_sig.signature);
             }
+            Self::MlDsa87(ml_dsa_sig) => {
+                out.put_u8(SIGNATURE_TYPE_ML_DSA_87);
+                out.put_slice(&ml_dsa_sig.public_key);
+                out.put_slice(&ml_dsa_sig.signature);
+            }
         }
     }
 
@@ -322,6 +382,9 @@ impl PrimitiveSignature {
             Self::SlhDsa128s(slh_dsa_sig) => {
                 1 + SLH_DSA_128S_PUBLIC_KEY_LENGTH + slh_dsa_sig.signature.len()
             }
+            Self::MlDsa87(ml_dsa_sig) => {
+                1 + ml_dsa_sig.public_key.len() + ml_dsa_sig.signature.len()
+            }
         }
     }
 
@@ -332,6 +395,7 @@ impl PrimitiveSignature {
             Self::P256(_) => SignatureType::P256,
             Self::WebAuthn(_) => SignatureType::WebAuthn,
             Self::SlhDsa128s(_) => SignatureType::SlhDsa128s,
+            Self::MlDsa87(_) => SignatureType::MlDsa87,
         }
     }
 
@@ -342,6 +406,9 @@ impl PrimitiveSignature {
                 Self::Secp256k1(_) | Self::P256(_) => 0,
                 Self::WebAuthn(webauthn_sig) => webauthn_sig.webauthn_data.len(),
                 Self::SlhDsa128s(slh_dsa_sig) => slh_dsa_sig.signature.len(),
+                Self::MlDsa87(ml_dsa_sig) => {
+                    ml_dsa_sig.public_key.len() + ml_dsa_sig.signature.len()
+                }
             }
     }
 
@@ -351,8 +418,8 @@ impl PrimitiveSignature {
     /// - secp256k1: Uses standard ecrecover (signature verification + address recovery)
     /// - P256: Verifies P256 signature then derives address from public key
     /// - WebAuthn: Parses WebAuthn data, verifies P256 signature, derives address
-    /// - SLH-DSA: always rejected; it signs a role's FIPS 205 context, not a bare digest (see
-    ///   [`Self::recover_tx_signer`] and [`Self::recover_message_signer`])
+    /// - SLH-DSA and ML-DSA: always rejected; they sign a role's FIPS 205/204 context, not a bare
+    ///   digest (see [`Self::recover_tx_signer`] and [`Self::recover_message_signer`])
     pub fn recover_signer(
         &self,
         sig_hash: &B256,
@@ -395,13 +462,13 @@ impl PrimitiveSignature {
                     &webauthn_sig.pub_key_y,
                 ))
             }
-            Self::SlhDsa128s(_) => Err(RecoveryError::new()),
+            Self::SlhDsa128s(_) | Self::MlDsa87(_) => Err(RecoveryError::new()),
         }
     }
 
-    /// Recovers the sender of a transaction signed by this standalone signature: SLH-DSA verifies
-    /// over the transaction's signing bytes under `tempo:tx:v1` (TIP-1190), every other type over
-    /// `sig_hash`.
+    /// Recovers the sender of a transaction signed by this standalone signature: SLH-DSA and ML-DSA
+    /// verify over the transaction's signing bytes under `tempo:tx:v1` (TIP-1190, TIP-1193), every
+    /// other type over `sig_hash`.
     pub fn recover_tx_signer(
         &self,
         sig_hash: &B256,
@@ -409,43 +476,53 @@ impl PrimitiveSignature {
     ) -> Result<Address, RecoveryError> {
         match self {
             Self::SlhDsa128s(sig) => {
-                sig.recover(&crypto::SlhDsaPayload::tx(signing_bytes).hash_slh_dsa_message())
+                sig.recover(&SlhDsaPayload::tx(signing_bytes).hash_slh_dsa_message())
             }
+            Self::MlDsa87(sig) => sig.recover(&SlhDsaPayload::tx(signing_bytes)),
             _ => self.recover_signer(sig_hash),
         }
     }
 
-    /// Recovers the signer of `hash` for `ISignatureVerifier.recover` and `verify`: SLH-DSA
-    /// verifies under `tempo:message:v1` (TIP-1190), every other type over `hash` itself.
+    /// Recovers the signer of `hash` for `ISignatureVerifier.recover` and `verify`: SLH-DSA and
+    /// ML-DSA verify under `tempo:message:v1` (TIP-1190, TIP-1193), every other type over `hash`
+    /// itself.
     pub fn recover_message_signer(&self, hash: &B256) -> Result<Address, RecoveryError> {
         match self {
             Self::SlhDsa128s(sig) => {
-                sig.recover(&crypto::SlhDsaPayload::message(*hash).hash_slh_dsa_message())
+                sig.recover(&SlhDsaPayload::message(*hash).hash_slh_dsa_message())
             }
+            Self::MlDsa87(sig) => sig.recover(&SlhDsaPayload::message(*hash)),
             _ => self.recover_signer(hash),
         }
     }
 
     /// The owner of a configurable account owner approval: the signer recovered over `digest`
-    /// for a classical approval, or the address derived from an SLH-DSA approval's embedded public
-    /// key, whose signature `verify_slh_dsa` still has to check.
+    /// for a classical approval, or the address derived from a post-quantum approval's embedded
+    /// public key, whose signature `verify_post_quantum` still has to check.
     pub fn approval_owner(&self, digest: &B256) -> Result<Address, RecoveryError> {
         match self {
             Self::SlhDsa128s(sig) => Ok(derive_slh_dsa_128s_address(&sig.public_key)),
+            Self::MlDsa87(sig) => Ok(derive_ml_dsa_87_address(&sig.public_key)),
             _ => self.recover_signer(digest),
         }
     }
 
-    /// Whether an SLH-DSA approval verifies over a TIP-1190 role's HashSLH-DSA message
-    /// ([`crypto::SlhDsaPayload::hash_slh_dsa_message`]). Always `true` for classical approvals,
-    /// which [`Self::approval_owner`] already verified.
-    pub(crate) fn verify_slh_dsa(&self, hash_slh_dsa_message: &[u8]) -> bool {
+    /// Whether a post-quantum approval verifies over a TIP-1190 role payload prehashed for its
+    /// scheme ([`PreparedPayload`]); `false` if `prepared` lacks that scheme's message. Always
+    /// `true` for classical approvals, which [`Self::approval_owner`] already verified.
+    pub(crate) fn verify_post_quantum(&self, prepared: &PreparedPayload) -> bool {
         match self {
-            Self::SlhDsa128s(sig) => crypto::verify_slh_dsa_128s_message(
-                &sig.public_key,
-                &sig.signature,
-                hash_slh_dsa_message,
-            ),
+            Self::SlhDsa128s(sig) => prepared.slh_dsa.as_ref().is_some_and(|message| {
+                crypto::verify_slh_dsa_128s_message(&sig.public_key, &sig.signature, message)
+            }),
+            Self::MlDsa87(sig) => prepared.ml_dsa.as_ref().is_some_and(|message| {
+                crypto::verify_ml_dsa_87_message(
+                    &sig.public_key,
+                    &sig.signature,
+                    prepared.context,
+                    message,
+                )
+            }),
             _ => true,
         }
     }
@@ -455,6 +532,17 @@ impl PrimitiveSignature {
         matches!(self, Self::SlhDsa128s(_))
     }
 
+    /// Whether this is an ML-DSA-87 signature (`0x0a`).
+    pub const fn is_ml_dsa(&self) -> bool {
+        matches!(self, Self::MlDsa87(_))
+    }
+
+    /// Whether this is a post-quantum signature (SLH-DSA or ML-DSA), which signs a TIP-1190 role
+    /// payload rather than a digest.
+    pub const fn is_post_quantum(&self) -> bool {
+        self.is_slh_dsa() || self.is_ml_dsa()
+    }
+
     /// Gas to verify the signature itself, excluding any calldata cost.
     pub const fn base_verification_gas(&self) -> u64 {
         match self {
@@ -462,12 +550,13 @@ impl PrimitiveSignature {
             Self::P256(_) => P256_VERIFY_GAS,
             Self::WebAuthn(_) => WEBAUTHN_VERIFY_GAS,
             Self::SlhDsa128s(_) => SLH_DSA_128S_VERIFY_GAS,
+            Self::MlDsa87(_) => ML_DSA_87_VERIFY_GAS,
         }
     }
 
     /// Full gas to verify the signature: [`Self::base_verification_gas`] plus, for `WebAuthn`,
-    /// the calldata cost of `webauthn_data` and, for SLH-DSA, of the whole encoding
-    /// `type || public_key || signature` (TIP-1190).
+    /// the calldata cost of `webauthn_data` and, for SLH-DSA and ML-DSA, of the whole encoding
+    /// `type || public_key || signature` (TIP-1190, TIP-1193).
     ///
     /// This does not subtract the ecrecover baseline already covered by ordinary intrinsic gas.
     pub fn verification_gas(&self) -> u64 {
@@ -477,7 +566,7 @@ impl PrimitiveSignature {
                 self.base_verification_gas()
                     + tokens_in_calldata(&sig.webauthn_data) * STANDARD_TOKEN_COST
             }
-            Self::SlhDsa128s(_) => {
+            Self::SlhDsa128s(_) | Self::MlDsa87(_) => {
                 self.base_verification_gas()
                     + tokens_in_calldata(&self.to_bytes()) * STANDARD_TOKEN_COST
             }
@@ -490,6 +579,7 @@ impl PrimitiveSignature {
     /// - P256: 5000
     /// - WebAuthn: 5000 + calldata cost of `webauthn_data`
     /// - SLH-DSA-SHAKE-128s: 197,000 + calldata cost of its whole encoding
+    /// - ML-DSA-87: [`ML_DSA_87_VERIFY_GAS`] - 3,000 + calldata cost of its whole encoding
     pub fn intrinsic_verification_gas(&self) -> u64 {
         // Every signature type costs at least a secp256k1 verification, so this cannot underflow.
         self.verification_gas() - SECP256K1_VERIFY_GAS
@@ -657,11 +747,11 @@ impl KeychainSignature {
         if self.is_legacy() && self.signature.is_configurable_account() {
             return Err(RecoveryError::new());
         }
-        // SLH-DSA approvals authorize only an account's own transactions, not an access key.
+        // Post-quantum approvals authorize only an account's own transactions, not an access key.
         if self
             .signature
             .as_configurable_account()
-            .is_some_and(ConfigurableAccountSignature::has_slh_dsa_approval)
+            .is_some_and(ConfigurableAccountSignature::has_post_quantum_approval)
         {
             return Err(RecoveryError::new());
         }
@@ -718,7 +808,8 @@ impl core::hash::Hash for KeychainSignature {
     }
 }
 
-// Standalone signatures never decode as SLH-DSA, so generation leaves it to owner approvals.
+// Standalone signatures never decode as SLH-DSA or ML-DSA, so generation leaves them to owner
+// approvals.
 #[cfg(any(test, feature = "arbitrary"))]
 impl<'a> arbitrary::Arbitrary<'a> for PrimitiveSignature {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
@@ -726,6 +817,20 @@ impl<'a> arbitrary::Arbitrary<'a> for PrimitiveSignature {
             0 => Self::Secp256k1(u.arbitrary()?),
             1 => Self::P256(u.arbitrary()?),
             _ => Self::WebAuthn(u.arbitrary()?),
+        })
+    }
+}
+
+#[cfg(any(test, feature = "arbitrary"))]
+impl<'a> arbitrary::Arbitrary<'a> for MlDsa87Signature {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let mut public_key = alloc::vec![0u8; ML_DSA_87_PUBLIC_KEY_LENGTH];
+        u.fill_buffer(&mut public_key)?;
+        let mut signature = alloc::vec![0u8; ML_DSA_87_SIGNATURE_LENGTH];
+        u.fill_buffer(&mut signature)?;
+        Ok(Self {
+            public_key: public_key.into(),
+            signature: signature.into(),
         })
     }
 }
@@ -784,9 +889,9 @@ pub enum AccountSignature {
 }
 
 impl AccountSignature {
-    /// Decodes a direct approval, rejecting recursive keychain envelopes, and SLH-DSA unless
-    /// `allow_slh_dsa`.
-    fn from_bytes(data: &[u8], allow_slh_dsa: bool) -> Result<Self, AccountSignatureError> {
+    /// Decodes a direct approval, rejecting recursive keychain envelopes, and SLH-DSA and ML-DSA
+    /// unless `allow_post_quantum`.
+    fn from_bytes(data: &[u8], allow_post_quantum: bool) -> Result<Self, AccountSignatureError> {
         match type_identifier(data) {
             Some(SIGNATURE_TYPE_KEYCHAIN | SIGNATURE_TYPE_KEYCHAIN_V2) => {
                 Err(AccountSignatureError::Keychain)
@@ -796,7 +901,7 @@ impl AccountSignature {
                     .map(Self::ConfigurableAccount)
                     .map_err(|_| AccountSignatureError::InvalidConfigurableAccount)
             }
-            _ => PrimitiveSignature::decode_typed(data, allow_slh_dsa)
+            _ => PrimitiveSignature::decode_typed(data, allow_post_quantum)
                 .map(Self::Primitive)
                 .map_err(AccountSignatureError::Primitive),
         }
@@ -1006,7 +1111,7 @@ impl TempoSignature {
     /// - If length is 65 bytes: treat as secp256k1 signature (no type identifier)
     /// - Otherwise: first byte is the signature type identifier
     ///
-    /// A direct SLH-DSA signature decodes; one inside a keychain envelope does not.
+    /// A direct SLH-DSA or ML-DSA signature decodes; one inside a keychain envelope does not.
     pub fn from_bytes(data: &[u8]) -> Result<Self, &'static str> {
         if data.is_empty() {
             return Err("Signature data is empty");
@@ -1043,7 +1148,7 @@ impl TempoSignature {
             }));
         }
 
-        // A standalone SLH-DSA transaction signature (TIP-1190).
+        // A standalone SLH-DSA or ML-DSA transaction signature (TIP-1190, TIP-1193).
         Ok(AccountSignature::from_bytes(data, true)?.into())
     }
 
@@ -1157,9 +1262,10 @@ impl TempoSignature {
         }
     }
 
-    /// Whether this is a standalone SLH-DSA signature (TIP-1190).
-    pub const fn is_slh_dsa(&self) -> bool {
-        matches!(self, Self::Primitive(signature) if signature.is_slh_dsa())
+    /// Whether this is a standalone post-quantum signature: SLH-DSA (TIP-1190) or ML-DSA
+    /// (TIP-1193).
+    pub const fn is_post_quantum(&self) -> bool {
+        matches!(self, Self::Primitive(signature) if signature.is_post_quantum())
     }
 
     /// Check if this is a Keychain signature
@@ -1274,13 +1380,13 @@ impl From<AccountSignature> for TempoSignature {
 }
 
 /// Deserializes a transaction's own primitive signature, which, unlike a nested
-/// [`PrimitiveSignature`], may be SLH-DSA (TIP-1190).
+/// [`PrimitiveSignature`], may be SLH-DSA (TIP-1190) or ML-DSA (TIP-1193).
 #[cfg(feature = "serde")]
 fn deserialize_standalone_primitive<'de, D>(deserializer: D) -> Result<PrimitiveSignature, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    /// [`PrimitiveSignature`]'s serde format, with SLH-DSA deserializable.
+    /// [`PrimitiveSignature`]'s serde format, with SLH-DSA and ML-DSA deserializable.
     #[derive(serde::Deserialize)]
     #[serde(tag = "type", rename_all = "camelCase")]
     enum Standalone {
@@ -1288,6 +1394,7 @@ where
         P256(P256SignatureWithPreHash),
         WebAuthn(WebAuthnSignature),
         SlhDsa128s(SlhDsa128sSignature),
+        MlDsa87(MlDsa87Signature),
     }
 
     Ok(
@@ -1296,6 +1403,7 @@ where
             Standalone::P256(signature) => PrimitiveSignature::P256(signature),
             Standalone::WebAuthn(signature) => PrimitiveSignature::WebAuthn(signature),
             Standalone::SlhDsa128s(signature) => PrimitiveSignature::SlhDsa128s(signature),
+            Standalone::MlDsa87(signature) => PrimitiveSignature::MlDsa87(signature),
         },
     )
 }
@@ -2542,7 +2650,7 @@ mod slh_dsa_tests {
         let ecdsa = ecdsa();
         let config = config(&ecdsa, 4);
         let signature = two_of_two(&config, &ecdsa, 4, tx_payload, false);
-        assert!(signature.has_slh_dsa_approval());
+        assert!(signature.has_post_quantum_approval());
         assert_eq!(
             signature.verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES),
             Ok(())
@@ -2630,7 +2738,305 @@ mod slh_dsa_tests {
         });
         assert_eq!(
             ConfigurableAccountSignature::try_new(account, config, vec![short]).unwrap_err(),
-            ConfigurableAccountSignatureError::InvalidSlhDsaSignatureLength
+            ConfigurableAccountSignatureError::InvalidPostQuantumSignatureLength
+        );
+    }
+}
+
+#[cfg(test)]
+mod ml_dsa_tests {
+    use super::*;
+    use crate::{
+        crypto::{ml_dsa_test_utils, slh_dsa_test_utils},
+        transaction::{
+            ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountQuorumError,
+            ConfigurableAccountSignatureError, TempoSignedAuthorization,
+            configurable_account_digest,
+        },
+    };
+    use alloy_eips::eip7702::Authorization;
+    use alloy_primitives::U256;
+    use alloy_signer::SignerSync;
+    use alloy_signer_local::PrivateKeySigner;
+
+    const INNER_DIGEST: B256 = B256::repeat_byte(0x11);
+
+    /// Stand-in transaction signing bytes `S`; verification does not recompute `INNER_DIGEST`.
+    const SIGNING_BYTES: &[u8] = b"\x76tempo transaction signing bytes";
+
+    fn ecdsa() -> PrivateKeySigner {
+        PrivateKeySigner::from_bytes(&B256::repeat_byte(3)).unwrap()
+    }
+
+    fn ml_dsa(seed: u8, payload: &SlhDsaPayload) -> PrimitiveSignature {
+        let key = ml_dsa_test_utils::signing_key(seed);
+        PrimitiveSignature::MlDsa87(MlDsa87Signature {
+            public_key: ml_dsa_test_utils::public_key(&key).into(),
+            signature: ml_dsa_test_utils::sign(&key, payload).into(),
+        })
+    }
+
+    fn ml_owner(seed: u8) -> Address {
+        derive_ml_dsa_87_address(&ml_dsa_test_utils::public_key(
+            &ml_dsa_test_utils::signing_key(seed),
+        ))
+    }
+
+    fn slh_dsa(seed: u8, payload: &SlhDsaPayload) -> PrimitiveSignature {
+        let key = slh_dsa_test_utils::signing_key(seed);
+        PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+            public_key: slh_dsa_test_utils::public_key(&key),
+            signature: slh_dsa_test_utils::sign(&key, payload).into(),
+        })
+    }
+
+    fn slh_owner(seed: u8) -> Address {
+        derive_slh_dsa_128s_address(&slh_dsa_test_utils::public_key(
+            &slh_dsa_test_utils::signing_key(seed),
+        ))
+    }
+
+    /// A 3-of-3 configuration of `ecdsa`, the SLH-DSA key `1` and the ML-DSA key `2`.
+    fn mixed_config(ecdsa: &PrivateKeySigner) -> ConfigurableAccountConfig {
+        let mut owners: Vec<_> = [ecdsa.address(), slh_owner(1), ml_owner(2)]
+            .into_iter()
+            .map(|owner| ConfigurableAccountOwner { owner, weight: 1 })
+            .collect();
+        owners.sort_by_key(|owner| owner.owner);
+        ConfigurableAccountConfig {
+            salt: B256::repeat_byte(0x44),
+            version: 0,
+            threshold: 3,
+            owners,
+        }
+    }
+
+    /// Approvals of `config` by `ecdsa`, SLH-DSA key `1` and ML-DSA key `ml_seed` in ascending owner
+    /// order; the post-quantum keys sign the payload `payload` picks for the account.
+    fn mixed_quorum(
+        config: &ConfigurableAccountConfig,
+        ecdsa: &PrivateKeySigner,
+        ml_seed: u8,
+        payload: impl Fn(Address) -> SlhDsaPayload,
+    ) -> ConfigurableAccountSignature {
+        let account = config.derive_account().unwrap();
+        let digest = configurable_account_digest(INNER_DIGEST, account, 0);
+        let mut approvals = vec![
+            (
+                ecdsa.address(),
+                PrimitiveSignature::Secp256k1(ecdsa.sign_hash_sync(&digest).unwrap()),
+            ),
+            (slh_owner(1), slh_dsa(1, &payload(account))),
+            (ml_owner(ml_seed), ml_dsa(ml_seed, &payload(account))),
+        ];
+        approvals.sort_by_key(|(owner, _)| *owner);
+        ConfigurableAccountSignature::try_new(
+            account,
+            config.clone(),
+            approvals
+                .into_iter()
+                .map(|(_, approval)| approval)
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    fn tx_payload(account: Address) -> SlhDsaPayload {
+        SlhDsaPayload::configurable_tx(SIGNING_BYTES, account, 0)
+    }
+
+    #[test]
+    fn encoding_has_tip_1193_length_and_decodes_only_where_allowed() {
+        let signature = ml_dsa(1, &tx_payload(Address::ZERO));
+        let bytes = signature.to_bytes();
+        assert_eq!(bytes.len(), 7_220);
+        assert_eq!(bytes[0], SIGNATURE_TYPE_ML_DSA_87);
+        assert_eq!(
+            signature.encoded_length(),
+            ML_DSA_87_SIGNATURE_ENCODED_LENGTH
+        );
+        assert_eq!(signature.signature_type(), SignatureType::MlDsa87);
+        assert_eq!(
+            PrimitiveSignature::from_owner_approval_bytes(&bytes).unwrap(),
+            signature
+        );
+        assert_eq!(
+            PrimitiveSignature::from_standalone_bytes(&bytes).unwrap(),
+            signature
+        );
+        assert_eq!(
+            PrimitiveSignature::from_bytes(&bytes),
+            Err("Unknown signature type identifier")
+        );
+        assert_eq!(
+            TempoSignature::from_bytes(&bytes).unwrap(),
+            TempoSignature::Primitive(signature.clone())
+        );
+        // Never inside a keychain envelope.
+        let keychain = [&[SIGNATURE_TYPE_KEYCHAIN_V2][..], &[0x11; 20], &bytes].concat();
+        assert!(TempoSignature::from_bytes(&keychain).is_err());
+        for malformed in [&bytes[..7_219], &[&bytes[..], &[0]].concat()] {
+            assert_eq!(
+                PrimitiveSignature::from_owner_approval_bytes(malformed),
+                Err("Invalid ML-DSA-87 signature length")
+            );
+        }
+        assert!(signature.recover_signer(&INNER_DIGEST).is_err());
+        assert_eq!(
+            signature.verification_gas(),
+            ML_DSA_87_VERIFY_GAS + tokens_in_calldata(&bytes) * STANDARD_TOKEN_COST
+        );
+        assert_eq!(
+            signature.intrinsic_verification_gas(),
+            signature.verification_gas() - SECP256K1_VERIFY_GAS
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn ml_dsa_deserializes_only_as_transaction_signature() {
+        let signature = ml_dsa(1, &tx_payload(Address::ZERO));
+        let json = serde_json::to_string(&signature).unwrap();
+        assert!(serde_json::from_str::<PrimitiveSignature>(&json).is_err());
+        assert_eq!(
+            serde_json::from_str::<TempoSignature>(&json).unwrap(),
+            TempoSignature::Primitive(signature)
+        );
+    }
+
+    #[test]
+    fn standalone_signature_recovers_only_in_its_own_context() {
+        let owner = ml_owner(1);
+        let tx = ml_dsa(1, &SlhDsaPayload::tx(SIGNING_BYTES));
+        assert_eq!(
+            tx.recover_tx_signer(&INNER_DIGEST, SIGNING_BYTES).unwrap(),
+            owner
+        );
+        assert!(tx.recover_tx_signer(&INNER_DIGEST, b"other").is_err());
+        assert!(tx.recover_signer(&INNER_DIGEST).is_err());
+        assert!(
+            tx.recover_message_signer(&keccak256(SIGNING_BYTES))
+                .is_err()
+        );
+
+        let message = ml_dsa(1, &SlhDsaPayload::message(INNER_DIGEST));
+        assert_eq!(
+            message.recover_message_signer(&INNER_DIGEST).unwrap(),
+            owner
+        );
+        assert!(message.recover_message_signer(&B256::ZERO).is_err());
+        assert!(
+            message
+                .recover_tx_signer(&INNER_DIGEST, INNER_DIGEST.as_slice())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn secp256k1_slh_dsa_and_ml_dsa_three_of_three() {
+        let ecdsa = ecdsa();
+        let config = mixed_config(&ecdsa);
+        let signature = mixed_quorum(&config, &ecdsa, 2, tx_payload);
+        assert!(signature.has_post_quantum_approval());
+        assert_eq!(
+            signature.verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES),
+            Ok(())
+        );
+        // No other role or payload reuses the cached result.
+        for result in [
+            signature.verify_approvals(INNER_DIGEST),
+            signature.verify_message_approvals(INNER_DIGEST),
+            signature.verify_tx_approvals(INNER_DIGEST, b"other signing bytes"),
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed { .. })
+                ),
+                "{result:?}"
+            );
+        }
+
+        let message = mixed_quorum(&config, &ecdsa, 2, |account| {
+            SlhDsaPayload::configurable_message(INNER_DIGEST, account, 0)
+        });
+        assert_eq!(message.verify_message_approvals(INNER_DIGEST), Ok(()));
+        assert!(
+            message
+                .verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES)
+                .is_err()
+        );
+
+        // A keychain never accepts a post-quantum delegate quorum.
+        let keychain = KeychainSignature::new(Address::repeat_byte(9), signature);
+        assert!(keychain.key_id(&INNER_DIGEST).is_err());
+    }
+
+    #[test]
+    fn bad_ml_dsa_approval_fails_at_its_index() {
+        let ecdsa = ecdsa();
+        let config = mixed_config(&ecdsa);
+        let account = config.derive_account().unwrap();
+        let mut approvals = mixed_quorum(&config, &ecdsa, 2, tx_payload)
+            .signatures()
+            .to_vec();
+        let index = approvals
+            .iter()
+            .position(PrimitiveSignature::is_ml_dsa)
+            .unwrap();
+        // Signed for another account: owner, order and quorum hold, the signature does not.
+        approvals[index] = ml_dsa(2, &tx_payload(Address::ZERO));
+        let bad =
+            ConfigurableAccountSignature::try_new(account, config.clone(), approvals).unwrap();
+        assert_eq!(
+            bad.verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES),
+            Err(
+                ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed {
+                    approval_index: index
+                }
+            )
+        );
+        // A key outside the configuration is rejected before any signature check.
+        let outsider = mixed_quorum(&config, &ecdsa, 3, tx_payload);
+        assert!(matches!(
+            outsider.verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES),
+            Err(ConfigurableAccountQuorumError::SignerNotOwner
+                | ConfigurableAccountQuorumError::SignersNotAscending)
+        ));
+    }
+
+    #[test]
+    fn ml_dsa_approval_must_have_exact_length() {
+        let config = mixed_config(&ecdsa());
+        let account = config.derive_account().unwrap();
+        let short = PrimitiveSignature::MlDsa87(MlDsa87Signature {
+            public_key: vec![0; ML_DSA_87_PUBLIC_KEY_LENGTH].into(),
+            signature: vec![0; ML_DSA_87_SIGNATURE_LENGTH - 1].into(),
+        });
+        assert_eq!(
+            ConfigurableAccountSignature::try_new(account, config, vec![short]).unwrap_err(),
+            ConfigurableAccountSignatureError::InvalidPostQuantumSignatureLength
+        );
+    }
+
+    #[test]
+    fn authorization_rejects_ml_dsa() {
+        let signature = TempoSignature::Primitive(ml_dsa(1, &SlhDsaPayload::message(INNER_DIGEST)));
+        assert!(signature.is_post_quantum());
+        let auth = TempoSignedAuthorization::new_unchecked(
+            Authorization {
+                chain_id: U256::from(1),
+                address: Address::repeat_byte(1),
+                nonce: 0,
+            },
+            signature,
+        );
+        let encoded = alloy_rlp::encode(&auth);
+        assert_eq!(
+            TempoSignedAuthorization::decode(&mut encoded.as_slice()),
+            Err(alloy_rlp::Error::Custom(
+                "post-quantum signatures cannot sign an authorization"
+            ))
         );
     }
 }

@@ -29,7 +29,9 @@ use tempo_contracts::zones::ZoneDepositAddress;
 use tempo_precompiles_macros::{Storable, contract};
 use tempo_primitives::{
     SECP256K1_SIGNATURE_LENGTH, TempoAddressExt,
-    transaction::tt_signature::{SIGNATURE_TYPE_SLH_DSA_128S, TempoSignature},
+    transaction::tt_signature::{
+        SIGNATURE_TYPE_ML_DSA_87, SIGNATURE_TYPE_SLH_DSA_128S, TempoSignature,
+    },
 };
 
 /// 15 minute grace period between `requestClose` and `withdraw`.
@@ -910,10 +912,10 @@ impl TIP20ChannelReserve {
         let expected_signer = self.expected_signer(descriptor);
         if self.storage.spec().is_t15() {
             let commitment = opening_commitment(descriptor, state);
-            // SLH-DSA owner approvals never sign vouchers: such a signature is malformed.
+            // Post-quantum owner approvals never sign vouchers: such a signature is malformed.
             if let Ok(TempoSignature::ConfigurableAccount(signature)) =
                 TempoSignature::from_bytes(signature)
-                && !signature.has_slh_dsa_approval()
+                && !signature.has_post_quantum_approval()
             {
                 let valid = SignatureVerifier::new()
                     .verify_configurable_signature_against(
@@ -940,10 +942,12 @@ impl TIP20ChannelReserve {
                 return Err(TIP20ChannelReserveError::invalid_signature().into());
             }
         }
-        // SLH-DSA never signs payment channel vouchers (TIP-1190). Every encoding other than a bare
-        // 65-byte secp256k1 signature starts with its type byte.
+        // SLH-DSA and ML-DSA never sign payment channel vouchers (TIP-1190, TIP-1193). Every
+        // encoding other than a bare 65-byte secp256k1 signature starts with its type byte.
         if signature.len() != SECP256K1_SIGNATURE_LENGTH
-            && signature.first() == Some(&SIGNATURE_TYPE_SLH_DSA_128S)
+            && signature.first().is_some_and(|signature_type| {
+                [SIGNATURE_TYPE_SLH_DSA_128S, SIGNATURE_TYPE_ML_DSA_87].contains(signature_type)
+            })
         {
             return Err(TIP20ChannelReserveError::invalid_signature().into());
         }
@@ -3381,19 +3385,63 @@ mod tests {
         })
     }
 
-    #[test]
-    fn test_t15_slh_dsa_voucher_rejected() -> eyre::Result<()> {
+    #[test_case(tempo_primitives::SignatureType::SlhDsa128s)]
+    #[test_case(tempo_primitives::SignatureType::MlDsa87)]
+    fn test_t15_post_quantum_voucher_rejected(
+        key_type: tempo_primitives::SignatureType,
+    ) -> eyre::Result<()> {
         use tempo_primitives::{
-            crypto::{SlhDsaPayload, derive_slh_dsa_128s_address, slh_dsa_test_utils},
-            transaction::tt_signature::{PrimitiveSignature, SlhDsa128sSignature},
+            SignatureType,
+            crypto::{
+                SlhDsaPayload, derive_ml_dsa_87_address, derive_slh_dsa_128s_address,
+                ml_dsa_test_utils, slh_dsa_test_utils,
+            },
+            transaction::tt_signature::{
+                MlDsa87Signature, PrimitiveSignature, SlhDsa128sSignature,
+            },
         };
         let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
         let payer = Address::random();
         let payee = Address::random();
         let salt = B256::random();
-        let key = slh_dsa_test_utils::signing_key(9);
-        let public_key = slh_dsa_test_utils::public_key(&key);
-        let signer = derive_slh_dsa_128s_address(&public_key);
+        // The voucher signer and its `tempo:message:v1` signature of a digest.
+        let (signer, sign): (Address, Box<dyn Fn(B256) -> PrimitiveSignature>) = match key_type {
+            SignatureType::SlhDsa128s => {
+                let key = slh_dsa_test_utils::signing_key(9);
+                let public_key = slh_dsa_test_utils::public_key(&key);
+                (
+                    derive_slh_dsa_128s_address(&public_key),
+                    Box::new(move |digest| {
+                        PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+                            public_key,
+                            signature: slh_dsa_test_utils::sign(
+                                &key,
+                                &SlhDsaPayload::message(digest),
+                            )
+                            .into(),
+                        })
+                    }),
+                )
+            }
+            SignatureType::MlDsa87 => {
+                let key = ml_dsa_test_utils::signing_key(9);
+                let public_key = ml_dsa_test_utils::public_key(&key);
+                (
+                    derive_ml_dsa_87_address(&public_key),
+                    Box::new(move |digest| {
+                        PrimitiveSignature::MlDsa87(MlDsa87Signature {
+                            public_key: public_key.clone().into(),
+                            signature: ml_dsa_test_utils::sign(
+                                &key,
+                                &SlhDsaPayload::message(digest),
+                            )
+                            .into(),
+                        })
+                    }),
+                )
+            }
+            _ => unreachable!("only post-quantum key types"),
+        };
 
         StorageCtx::enter(&mut storage, || {
             let token = TIP20Setup::path_usd(payee)
@@ -3421,12 +3469,9 @@ mod tests {
                     channelId: channel_id,
                     cumulativeAmount: U96::from(30),
                 })?;
-            // A valid SLH-DSA signature by the voucher signer, as `recover` accepts it from T15.
-            let signature = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
-                public_key,
-                signature: slh_dsa_test_utils::sign(&key, &SlhDsaPayload::message(digest)).into(),
-            })
-            .to_bytes();
+            // A valid post-quantum signature by the voucher signer, as `recover` accepts it from
+            // T15.
+            let signature = sign(digest).to_bytes();
             assert_eq!(
                 SignatureVerifier::new().recover(digest, &signature)?,
                 signer
