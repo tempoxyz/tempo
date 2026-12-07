@@ -22,7 +22,7 @@ on:
         type: boolean
         default: true
       tempo-hardfork:
-        description: Tempo L1 hardfork for both phases; empty uses t14 for cold-accounts, else t13.
+        description: Tempo L1 hardfork for both phases; empty uses t15.
         type: string
         required: false
       region:
@@ -182,8 +182,9 @@ jobs:
       BENCH_RUN_KIND: ${{ inputs.run-type || 'manual' }}
       BENCH_PROVER: ${{ (inputs.prover == false || inputs.prover == 'false') && 'false' || 'true' }}
       BENCH_REGION: ${{ inputs.region || 'us-east-1' }}
-      # cold-accounts only makes commitment reads from T14.
-      BENCH_TEMPO_HARDFORK: ${{ inputs['tempo-hardfork'] || (inputs.preset == 'cold-accounts' && 't14') || 't13' }}
+      # The L1 snapshot installs the current ZonePortal runtime, which is T15's. Sequencers encode
+      # processWithdrawals for the active L1 fork's portal, so an earlier fork reverts every batch.
+      BENCH_TEMPO_HARDFORK: ${{ inputs['tempo-hardfork'] || 't15' }}
       BENCH_PRESET: ${{ inputs.preset || 'full-journey' }}
       BENCH_ACCOUNTS: ${{ inputs.accounts || '20' }}
       BENCH_COUNT: ${{ inputs.count }}
