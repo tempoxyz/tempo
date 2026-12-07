@@ -1509,7 +1509,7 @@ pub(crate) struct ZoneLaunch {
     pub(crate) deposit_allowlist_relay: Option<zone_node::DepositAllowlistAdmin>,
     /// TIP-1094 address keys in version order, which the sequencer initializes once T15 is active.
     pub(crate) virtual_address_keys: Vec<B256>,
-    /// Rejects pool transactions whose sender holds no enabled zone token.
+    /// Rejects pool transactions whose sender and fee payer hold no enabled zone token.
     pub(crate) require_enabled_token_balance: bool,
     /// Installs the dev org in genesis; see [`install_dev_org`].
     pub(crate) dev_org: bool,

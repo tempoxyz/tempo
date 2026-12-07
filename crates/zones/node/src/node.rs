@@ -267,7 +267,7 @@ pub struct ZoneNode {
     allowlist_mirror: AllowlistMirror,
     /// Whether a consumer outside this builder drains the deposit queue.
     external_deposit_consumer: bool,
-    /// Whether pool admission requires the sender to hold an enabled zone token.
+    /// Whether pool admission requires the sender or fee payer to hold an enabled zone token.
     require_enabled_token_balance: bool,
 }
 
@@ -323,7 +323,7 @@ impl ZoneNode {
         }
     }
 
-    /// Reject pool transactions whose sender holds no balance of any token enabled for the zone.
+    /// Reject pool transactions whose sender and fee payer hold no token enabled for the zone.
     pub fn with_enabled_token_balance_admission(mut self) -> Self {
         self.require_enabled_token_balance = true;
         self
@@ -1909,7 +1909,7 @@ pub struct ZonePoolBuilder {
     l1_state_cache: L1StateCache,
     /// Allowlist that transfer calls must satisfy. `None` admits every transfer.
     transfer_allowlist: Option<Arc<dyn TransferAllowlist>>,
-    /// Whether senders must hold a nonzero balance of an enabled zone token.
+    /// Whether the sender or fee payer must hold a nonzero balance of an enabled zone token.
     require_enabled_token_balance: bool,
 }
 
@@ -1925,7 +1925,7 @@ impl ZonePoolBuilder {
         }
     }
 
-    /// Reject transactions whose sender holds no balance of any token enabled for the zone.
+    /// Reject transactions whose sender and fee payer hold no token enabled for the zone.
     pub(crate) fn with_enabled_token_balance_check(mut self) -> Self {
         self.require_enabled_token_balance = true;
         self
@@ -1939,11 +1939,20 @@ impl ZonePoolBuilder {
     }
 }
 
+/// Accepts the transaction when its sender or its fee payer holds a nonzero balance of an
+/// enabled zone token, so a funded sponsor can submit for an account that holds none yet.
 fn validate_has_enabled_token_balance(
     provider: &impl StateProviderFactory,
     enabled_tokens: &EnabledTokenRegistry,
-    sender: Address,
+    tx: &TempoPooledTransaction,
 ) -> Result<(), InvalidPoolTransactionError> {
+    let sender = *tx.sender_ref();
+    let fee_payer = tx.fee_payer().map_err(|_| {
+        InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(HandlerError::External(
+            "could not recover the transaction fee payer".into(),
+        )))
+    })?;
+
     let state = provider.latest().map_err(|err| {
         warn!(%err, "Failed to read latest state for zone token-balance admission check");
         InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(HandlerError::External(
@@ -1951,22 +1960,31 @@ fn validate_has_enabled_token_balance(
         )))
     })?;
 
+    let accounts: &[Address] = if fee_payer == sender {
+        &[sender]
+    } else {
+        &[sender, fee_payer]
+    };
     for token in enabled_tokens.read().iter().copied() {
-        let slot = TIP20Token::from_address_unchecked(token).balances[sender].slot();
-        let balance = state.storage(token, slot.into()).map_err(|err| {
-            warn!(%err, %sender, "Failed to read zone token balance during pool admission");
-            InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(
-                HandlerError::External("could not verify balance of an enabled zone token".into()),
-            ))
-        })?;
-        if balance.is_some_and(|balance| !balance.is_zero()) {
-            return Ok(());
+        for &account in accounts {
+            let slot = TIP20Token::from_address_unchecked(token).balances[account].slot();
+            let balance = state.storage(token, slot.into()).map_err(|err| {
+                warn!(%err, %account, "Failed to read zone token balance during pool admission");
+                InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(
+                    HandlerError::External(
+                        "could not verify balance of an enabled zone token".into(),
+                    ),
+                ))
+            })?;
+            if balance.is_some_and(|balance| !balance.is_zero()) {
+                return Ok(());
+            }
         }
     }
 
     Err(InvalidPoolTransactionError::other(
         TempoPoolTransactionError::Evm(HandlerError::External(
-            "sender must hold a nonzero balance of an enabled zone token".into(),
+            "sender or fee payer must hold a nonzero balance of an enabled zone token".into(),
         )),
     ))
 }
@@ -2011,7 +2029,7 @@ where
                 validate_transfer_calls(allowlist.as_ref(), tx)?;
             }
             if require_enabled_token_balance {
-                validate_has_enabled_token_balance(&provider, &enabled_tokens, *tx.sender_ref())?;
+                validate_has_enabled_token_balance(&provider, &enabled_tokens, tx)?;
             }
             Ok(())
         });

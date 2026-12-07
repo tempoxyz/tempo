@@ -848,7 +848,7 @@ pub struct ZoneArgs {
     )]
     pub deposit_allowlist_admin: Option<Address>,
 
-    /// Reject pool transactions whose sender holds no balance of any token enabled for the zone.
+    /// Reject pool transactions whose sender and fee payer hold no token enabled for the zone.
     #[arg(
         long = "txpool.require-enabled-token-balance",
         env = "TXPOOL_REQUIRE_ENABLED_TOKEN_BALANCE"
