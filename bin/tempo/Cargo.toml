@@ -130,6 +130,7 @@ opentelemetry-otlp = { version = "0.32", default-features = false, optional = tr
 pyroscope = { workspace = true, optional = true }
 pyroscope_pprofrs = { workspace = true, optional = true }
 tracy-client = { workspace = true, optional = true }
+commonware-allocator = { git = "https://github.com/commonwarexyz/monorepo", rev = "d6e5c0e4903947ef8174992aae49ead55e7e9f45" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 antithesis-instrumentation = { workspace = true, optional = true }
@@ -153,7 +154,7 @@ path = "src/localnet.rs"
 required-features = ["localnet"]
 
 [features]
-default = ["asm-keccak", "jemalloc", "otlp", "keccak-cache-global"]
+default = ["asm-keccak", "otlp", "keccak-cache-global"]
 
 # Link Antithesis's coverage runtime shim, for binaries built with its sancov flags (see
 # contrib/antithesis/zones/Dockerfile). Linux only.
@@ -206,12 +207,9 @@ js-tracer = [
 	"tempo-node/js-tracer",
 ]
 
-jemalloc = [
-	"reth-cli-util/jemalloc",
-	"reth-ethereum-cli/jemalloc",
-	"reth-ethereum/jemalloc",
-	"tempo-node/jemalloc",
-]
+# Allocator benchmark: jemalloc is disabled so the benchmark harness, which
+# always passes the jemalloc feature, builds the allocator set in main.rs.
+jemalloc = []
 jemalloc-prof = [
 	"reth-cli-util/jemalloc",
 	"reth-cli-util/jemalloc-prof",

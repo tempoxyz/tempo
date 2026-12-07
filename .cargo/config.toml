@@ -12,3 +12,7 @@ docs = "doc --workspace --all-features --no-deps"
 # stops tracking HEAD. Builds that ship set VERGEN_IDEMPOTENT=0 in the environment, which Cargo
 # does not override.
 VERGEN_IDEMPOTENT = "1"
+
+# Keep C allocations on mimalloc in the allocator benchmark.
+[env]
+CFLAGS = { value = "-DMI_MALLOC_OVERRIDE=1", force = true }

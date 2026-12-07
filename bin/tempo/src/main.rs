@@ -1,7 +1,8 @@
 //! Binary entrypoint for the Tempo node.
 
 #[global_allocator]
-static ALLOC: reth_cli_util::allocator::Allocator = reth_cli_util::allocator::new_allocator();
+static ALLOC: commonware_allocator::mimalloc::MiMalloc =
+    commonware_allocator::mimalloc::MiMalloc::new(commonware_allocator::mimalloc::Config::DEFAULT);
 
 /// Compile-time jemalloc configuration for heap profiling.
 ///
@@ -15,5 +16,6 @@ static ALLOC: reth_cli_util::allocator::Allocator = reth_cli_util::allocator::ne
 static MALLOC_CONF: &[u8] = b"prof:true,prof_active:true,lg_prof_sample:19\0";
 
 fn main() -> eyre::Result<()> {
+    eprintln!("allocator benchmark: commonware mimalloc (defaults)");
     tempo::tempo_main()
 }
