@@ -27,6 +27,7 @@ pub mod dex;
 pub mod fee_amm;
 pub mod keychain;
 pub mod model;
+pub mod nonce;
 pub mod receive_policy;
 pub mod signature_verifier;
 pub mod storage;
@@ -213,7 +214,16 @@ areas! {
         view: virtual_addresses::VIEW => "The address registry's views answer.",
     }
     Keychain {
-        unrun: [keychain::CHECKS],
+        model: keychain::check => [
+            keychain::CHECKS,
+            keychain::FLOW_CHECKS,
+            keychain::probe::CHECKS,
+        ],
+        view: keychain::VIEW => "The account keychain's views answer.",
+    }
+    Nonce {
+        model: nonce::check => [nonce::CHECKS, nonce::probe::CHECKS],
+        view: nonce::VIEW => "The nonce manager's views answer.",
     }
     ReceivePolicy {
         unrun: [receive_policy::CHECKS],
