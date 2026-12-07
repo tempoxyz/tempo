@@ -1226,7 +1226,10 @@ interface IZoneInbox {
     );
 
     event WithdrawalBounceBackProcessed(
-        address indexed zoneFallbackRecipient, address token, uint128 amount
+        address indexed zoneFallbackRecipient,
+        uint64 indexed fallbackNonce,
+        address token,
+        uint128 amount
     );
 
     event WithdrawalBounceBackPending(

@@ -6,7 +6,7 @@ use std::{
     rc::Rc,
 };
 
-use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, map::HashMap};
+use alloy_primitives::{Address, B256, Bytes, U256, map::HashMap};
 use evm2::{
     bytecode::Bytecode,
     evm::{AccountInfo, SystemTx, TxResult},
@@ -64,19 +64,6 @@ impl<'a, E: Engine> EvmViews<'a, E> {
         self.evm.precompiles().contains(address)
     }
 
-    /// Whether `address` is an active precompile or a deployed contract loaded in the overlay.
-    fn has_code(&self, address: &Address) -> bool {
-        self.is_precompile(address)
-            || self
-                .evm
-                .overlay_db()
-                .cache
-                .accounts
-                .get(address)
-                .and_then(Option::as_ref)
-                .is_some_and(|info| info.code_hash != KECCAK256_EMPTY)
-    }
-
     /// How `call` ended. `Ok(None)` when nothing answers: its target has no code, or the call read
     /// a key the pre-state lacks. `Err` when the EVM could not run it.
     fn call_one(&mut self, call: &Call) -> Output {
@@ -93,7 +80,7 @@ impl<'a, E: Engine> EvmViews<'a, E> {
         } else {
             match result {
                 Err(err) => Err(ViewFailed::new(call, err)),
-                Ok(executed) => Ok(outcome(executed.result(), false)),
+                Ok(executed) => Ok(outcome(executed.result())),
             }
         };
         let mut reads = self.reads.borrow_mut();
@@ -122,16 +109,19 @@ impl<'a, E: Engine> EvmViews<'a, E> {
     }
 }
 
-/// How an executed call ended. Empty returns count as no answer when `allow_empty` is false
-/// (view calls against absent code), and as `Outcome::Return` when `allow_empty` is true
-/// (simulated calls targeting a precompile or deployed contract).
-fn outcome(result: &TxResult<TempoEvmTypes>, allow_empty: bool) -> Option<Outcome> {
+/// How an executed view ended, with an empty return as no answer, since no view returns nothing.
+fn outcome(result: &TxResult<TempoEvmTypes>) -> Option<Outcome> {
+    Some(ran(result)).filter(|o| !matches!(o, Outcome::Return(data) if data.is_empty()))
+}
+
+/// How an executed call ended.
+fn ran(result: &TxResult<TempoEvmTypes>) -> Outcome {
     if result.is_success() {
-        (allow_empty || !result.output.is_empty()).then(|| Outcome::Return(result.output.clone()))
+        Outcome::Return(result.output.clone())
     } else if result.is_revert() {
-        Some(Outcome::Revert(result.output.clone()))
+        Outcome::Revert(result.output.clone())
     } else {
-        Some(Outcome::Halt)
+        Outcome::Halt
     }
 }
 
@@ -153,7 +143,8 @@ impl<E: Engine> Views for EvmViews<'_, E> {
 }
 
 /// Runs the calls on the EVM's own overlay, cleared before and after, so nothing persists and
-/// nothing is cached: an answer depends on the calls before it.
+/// nothing is cached: an answer depends on the calls before it. A call that writes may return
+/// nothing, so an empty return is an answer.
 impl<E: Engine> Simulate for EvmViews<'_, E> {
     fn simulate(&mut self, calls: &[Call]) -> Result<Vec<Option<Outcome>>, ViewFailed> {
         self.clear_overlay();
@@ -167,12 +158,14 @@ impl<E: Engine> Simulate for EvmViews<'_, E> {
                     return Ok(None);
                 }
                 let tx = self.system_tx(call);
-                let result = match self.evm.system_call(tx) {
-                    Ok(executed) => executed.commit(),
-                    Err(_) if self.pre_state.missed() => return Ok(None),
-                    Err(err) => return Err(ViewFailed::new(call, err)),
-                };
-                Ok(outcome(&result, self.has_code(&call.to)).filter(|_| !self.pre_state.missed()))
+                match self.evm.system_call(tx) {
+                    Ok(executed) => {
+                        let outcome = ran(&executed.commit());
+                        Ok((!self.pre_state.missed()).then_some(outcome))
+                    }
+                    Err(_) if self.pre_state.missed() => Ok(None),
+                    Err(err) => Err(ViewFailed::new(call, err)),
+                }
             })
             .collect();
         self.clear_overlay();
