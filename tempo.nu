@@ -8,7 +8,8 @@ source contrib/bench/txgen/helpers.nu
 const BENCH_DIR = "contrib/bench"
 const LOCALNET_DIR = "localnet"
 const LOGS_DIR = "contrib/bench/logs"
-const RUSTFLAGS = "-C target-cpu=native -C force-frame-pointers=yes"
+# Allocator benchmark: bcmalloc is a WIP commonware module, compiled only with this cfg.
+const RUSTFLAGS = "-C target-cpu=native -C force-frame-pointers=yes --cfg commonware_stability_WIP"
 const DEFAULT_PROFILE = "profiling"
 const DEFAULT_FEATURES = "jemalloc,asm-keccak"
 const BENCH_WORKTREES_DIR = ".bench-worktrees"
