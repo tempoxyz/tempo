@@ -109,3 +109,7 @@ harness = false
 [[bench]]
 name = "dex_execution"
 harness = false
+
+[[bench]]
+name = "signature_verifier_execution"
+harness = false

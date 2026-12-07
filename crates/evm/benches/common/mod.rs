@@ -304,12 +304,21 @@ pub(crate) fn sign_precompile_call(
     to: Address,
     input: Bytes,
 ) -> Recovered<TempoTxEnvelope> {
+    sign_call(signer, to, input, TXGEN_GAS_LIMIT)
+}
+
+pub(crate) fn sign_call(
+    signer: &PrivateKeySigner,
+    to: Address,
+    input: Bytes,
+    gas_limit: u64,
+) -> Recovered<TempoTxEnvelope> {
     let tx = TempoTransaction {
         chain_id: CHAIN_ID,
         fee_token: Some(PATH_USD_ADDRESS),
         max_priority_fee_per_gas: TXGEN_FEE_PER_GAS,
         max_fee_per_gas: TXGEN_FEE_PER_GAS,
-        gas_limit: TXGEN_GAS_LIMIT,
+        gas_limit,
         calls: vec![Call::new(to, input)],
         access_list: Default::default(),
         nonce_key: TEMPO_EXPIRING_NONCE_KEY,
