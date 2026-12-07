@@ -130,6 +130,11 @@ pub(crate) struct CreateZone {
     #[arg(long, default_value_t = 30_000_000)]
     gas_limit: u64,
 
+    /// Parent L1 genesis whose `zoneVerifier` PCRs the zone genesis copies. Omit it when the L1
+    /// uses the compiled-in PCRs.
+    #[arg(long, value_name = "PATH")]
+    l1_genesis: Option<PathBuf>,
+
     #[command(flatten)]
     forks: TempoHardforkArgs,
 }
@@ -562,6 +567,7 @@ impl CreateZone {
             with_createx: true,
             with_safe_deployer: true,
             with_create2_factory: true,
+            l1_genesis: self.l1_genesis.clone(),
             forks: self.forks,
         };
         genesis_cmd.generate(forks, anchor.rlp).await?;
@@ -684,6 +690,7 @@ mod tests {
             creation_tx: None,
             base_fee_per_gas: 1,
             gas_limit: 30_000_000,
+            l1_genesis: None,
             forks: TempoHardforkArgs::default(),
         }
     }

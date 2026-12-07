@@ -8,8 +8,9 @@ use alloy_consensus::BlockHeader as _;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_provider::{DynProvider, PendingTransactionBuilder, Provider, ProviderBuilder};
 use alloy_rpc_types_eth::{Log, TransactionRequest};
-use alloy_sol_types::{SolCall, SolEvent, SolInterface};
+use alloy_sol_types::{SolCall, SolError, SolEvent, SolInterface};
 use eyre::OptionExt;
+use futures::{SinkExt as _, StreamExt as _};
 use tempo_chainspec::{
     hardfork::TempoHardfork,
     spec::{TEMPO_T0_BASE_FEE, TempoHardforks},
@@ -17,16 +18,22 @@ use tempo_chainspec::{
 use tempo_contracts::{
     precompiles::ITIP20,
     zones::{
-        IZoneIdentity, IZoneOutbox, ZONE_IDENTITY_ADDRESS, ZONE_OUTBOX_ADDRESS, ZoneIdentityError,
+        IZoneIdentity, IZoneOutbox, Unauthorized, ZONE_IDENTITY_ADDRESS, ZONE_OUTBOX_ADDRESS,
+        ZoneIdentityError,
     },
 };
 use tempo_precompiles::PATH_USD_ADDRESS;
+use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
 use zone_chainspec::{ZoneChainSpec, test_utils::set_tempo_fork};
 
 use crate::utils::{
     DEFAULT_TIMEOUT, L1Fixture, WITHDRAWAL_TX_GAS, ZoneTestNode, build_auth_token, now_secs,
     signer_at, start_local_zone_with_fixture_and_withdrawal_batch_interval, start_redacted_rpc_url,
 };
+
+/// A WebSocket connection to the redacted RPC.
+type RedactedWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// pathUSD each zone account receives before T15, for fees and transfers.
 const FUNDING: u128 = 100_000_000;
@@ -140,6 +147,25 @@ async fn assert_transfer(
     assert_eq!(
         revert_of(zone, from, PATH_USD_ADDRESS, call).await?,
         (!allowed).then(|| forbids(from, to)),
+        "transfer {from} -> {to}"
+    );
+    Ok(())
+}
+
+/// Asserts a transfer reverts with `Unauthorized`, as every transfer does while the portal does
+/// not enforce ZoneIdentity.
+async fn assert_transfers_disabled(
+    zone: &ZoneTestNode,
+    from: Address,
+    to: Address,
+) -> eyre::Result<()> {
+    let call = ITIP20::transferCall {
+        to,
+        amount: U256::ONE,
+    };
+    assert_eq!(
+        revert_of(zone, from, PATH_USD_ADDRESS, call).await?,
+        Some(Unauthorized {}.abi_encode().into()),
         "transfer {from} -> {to}"
     );
     Ok(())
@@ -361,8 +387,9 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     assert!(edge(org_a, org_a).await?);
     assert!(!edge(org_a, org_b).await?);
 
-    // Until the portal enforces it, edges change nothing.
-    assert_transfer(&zone, alice.address, carol.address, true).await?;
+    // Until the portal enforces ZoneIdentity, no transfer is admitted, even along an open edge.
+    assert_transfers_disabled(&zone, alice.address, alice.address).await?;
+    assert_transfers_disabled(&zone, alice.address, carol.address).await?;
 
     fixture.seed_identity_config(registrar.address, true);
 
@@ -683,10 +710,54 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     };
     // The first poll covers the install block.
     assert_eq!(filter_changes().await?, [pooled_tx]);
+    let ws_url = {
+        let mut url = redacted.clone();
+        url.set_scheme("ws")
+            .map_err(|_| eyre::eyre!("failed to derive websocket URL"))?;
+        url
+    };
+    let connect_ws = async || {
+        let mut request = ws_url.as_str().into_client_request()?;
+        request.headers_mut().insert(
+            "x-authorization-token",
+            build_auth_token(&signer_at(170), 0, chain_id).parse()?,
+        );
+        eyre::Ok(tokio_tungstenite::connect_async(request).await?.0)
+    };
+    let subscribe = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "eth_subscribe",
+        "params": ["logs", new_filter],
+        "id": 1
+    })
+    .to_string();
+    let next_ws_message = async |ws: &mut RedactedWs| {
+        tokio::time::timeout(DEFAULT_TIMEOUT, ws.next())
+            .await
+            .map_err(|_| eyre::eyre!("timed out waiting for websocket message"))
+    };
+    let mut reader_ws = connect_ws().await?;
+    reader_ws
+        .send(Message::Text(subscribe.clone().into()))
+        .await?;
+    let Some(Ok(Message::Text(response))) = next_ws_message(&mut reader_ws).await? else {
+        eyre::bail!("expected a subscription response");
+    };
+    let response = serde_json::from_str::<serde_json::Value>(&response)?;
+    assert!(response["result"].is_string(), "{response}");
     let to_carol = alice.transfer(carol.address, 1).await?;
     let polled_tx = *to_carol.tx_hash();
     assert_eq!(mine(&mut fixture, &zone, vec![to_carol]).await?, [true]);
     assert_eq!(filter_changes().await?, [polled_tx]);
+    let Some(Ok(Message::Text(notification))) = next_ws_message(&mut reader_ws).await? else {
+        eyre::bail!("expected a log notification");
+    };
+    let notification = serde_json::from_str::<serde_json::Value>(&notification)?;
+    assert_eq!(
+        notification["params"]["result"]["transactionHash"],
+        serde_json::json!(polled_tx),
+        "{notification}"
+    );
     let balance_of_alice = ITIP20::balanceOfCall {
         account: alice.address,
     };
@@ -726,7 +797,23 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         }
         eyre::Ok(())
     };
+    // An allowance names two parties; a reader of either reads it, at any block.
+    let allowance = (
+        PATH_USD_ADDRESS,
+        Bytes::from(
+            ITIP20::allowanceCall {
+                owner: dave.address,
+                spender: alice.address,
+            }
+            .abi_encode(),
+        ),
+    );
     assert_call("eth_call", 170, &before_reader, &balance, true).await?;
+    for method in ["eth_call", "eth_estimateGas"] {
+        assert_call(method, 170, &before_reader, &allowance, true).await?;
+        assert_call(method, 170, "latest", &allowance, true).await?;
+        assert_call(method, 162, &before_reader, &allowance, false).await?;
+    }
 
     // Removing the reader revokes its reads of every block.
     let remove_reader = IZoneIdentity::setReaderCall {
@@ -746,8 +833,32 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         [auditor_updated.clone(), auditor_updated]
     );
     let to_carol = alice.transfer(carol.address, 1).await?;
+    let revoked_tx = *to_carol.tx_hash();
     assert_eq!(mine(&mut fixture, &zone, vec![to_carol]).await?, [true]);
     assert_eq!(filter_changes().await?, Vec::<B256>::new());
+    // The revoked reader's subscription closes its session at the first log it may no longer
+    // read, without delivering it; a new subscription is refused.
+    loop {
+        match next_ws_message(&mut reader_ws).await? {
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+            Some(Ok(Message::Text(text))) => {
+                let message = serde_json::from_str::<serde_json::Value>(&text)?;
+                assert_ne!(
+                    message["params"]["result"]["transactionHash"],
+                    serde_json::json!(revoked_tx),
+                    "{message}"
+                );
+            }
+            Some(Ok(_)) => {}
+        }
+    }
+    let mut reader_ws = connect_ws().await?;
+    reader_ws.send(Message::Text(subscribe.into())).await?;
+    let Some(Ok(Message::Text(response))) = next_ws_message(&mut reader_ws).await? else {
+        eyre::bail!("expected a subscription response");
+    };
+    let response = serde_json::from_str::<serde_json::Value>(&response)?;
+    assert_eq!(response["error"]["code"], -32602, "{response}");
     let before = before_reader.as_str();
     for (method, index, block, call, allowed) in [
         ("eth_call", 163, before, &balance, true),
@@ -758,6 +869,8 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         ("eth_estimateGas", 163, before, &balance, true),
         ("eth_estimateGas", 161, before, &balance, true),
         ("eth_estimateGas", 170, before, &balance, false),
+        ("eth_call", 170, before, &allowance, false),
+        ("eth_call", 161, before, &allowance, true),
         // At an earlier block, even a denied read that does not revert at `latest` fails the call.
         ("eth_call", 170, "latest", &can_read, true),
         ("eth_call", 170, before, &can_read, false),
@@ -765,12 +878,13 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         assert_call(method, index, block, call, allowed).await?;
     }
 
-    // Turning enforcement off on Tempo lifts every edge check.
+    // Turning enforcement off on Tempo disables transfers again.
     fixture.seed_identity_config(registrar.address, false);
     fixture.inject_empty_block(zone.deposit_queue());
     let height = zone.provider().get_block_number().await? + 1;
     zone.wait_for_block_number(height, DEFAULT_TIMEOUT).await?;
-    assert_transfer(&zone, dave.address, alice.address, true).await?;
+    assert_transfers_disabled(&zone, dave.address, alice.address).await?;
+    assert_transfers_disabled(&zone, alice.address, bob.address).await?;
     // Reads do not depend on enforcement.
     assert_eq!(
         revert_of(&zone, admin_a.address, PATH_USD_ADDRESS, balance_of_alice).await?,
