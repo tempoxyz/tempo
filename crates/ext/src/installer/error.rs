@@ -44,8 +44,11 @@ pub enum InstallerError {
     #[error("signature verification failed for {0}")]
     SignatureVerificationFailed(String),
 
-    #[error("insecure download URL: {0} (requires https://, file://, or local path)")]
+    #[error("insecure download URL: {0} (requires https://, or file:// with a local manifest)")]
     InsecureDownloadUrl(String),
+
+    #[error("{what} exceeds the size limit of {limit} bytes")]
+    TooLarge { what: &'static str, limit: u64 },
 
     #[error("checksum mismatch for {binary}: expected {expected}, got {actual}")]
     ChecksumMismatch {

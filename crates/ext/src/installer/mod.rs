@@ -19,7 +19,8 @@ use verify::{decode_public_key, sha256_hex, verify_signature};
 
 use minisign_verify::PublicKey;
 use std::{
-    env, fs, io,
+    env, fs,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -27,11 +28,30 @@ use tempfile::TempDir;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum size of an extension binary.
+const MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Builds an HTTP client with a 30-second timeout for manifest/binary fetches.
 pub(super) fn http_client() -> Result<reqwest::blocking::Client, InstallerError> {
     Ok(reqwest::blocking::Client::builder()
         .timeout(HTTP_TIMEOUT)
         .build()?)
+}
+
+/// Copies `reader` into `writer`, failing with [`InstallerError::TooLarge`]
+/// once more than `limit` bytes have been read. `what` names the artifact in
+/// the error.
+pub(super) fn copy_limited(
+    reader: impl Read,
+    writer: &mut impl Write,
+    limit: u64,
+    what: &'static str,
+) -> Result<(), InstallerError> {
+    let copied = io::copy(&mut reader.take(limit + 1), writer)?;
+    if copied > limit {
+        return Err(InstallerError::TooLarge { what, limit });
+    }
+    Ok(())
 }
 
 /// Parses a `file://` URL into a local path using the `url` crate.
@@ -88,6 +108,9 @@ struct ResolvedInstall {
     skill_sha256: Option<String>,
     /// Base64-encoded minisign signature of the skill file.
     skill_signature: Option<String>,
+    /// Whether the binary and skill may be read from `file://` URLs. `false`
+    /// when the manifest was fetched over HTTPS.
+    allow_local_artifacts: bool,
     /// Decoded public key used for signature verification.
     public_key: PublicKey,
     /// Temp directory holding the download; kept alive until install completes.
@@ -193,6 +216,7 @@ impl Installer {
                 resolved.skill_sha256.as_deref(),
                 resolved.skill_signature.as_deref(),
                 &resolved.public_key,
+                resolved.allow_local_artifacts,
                 dry_run,
                 quiet,
             );
@@ -251,6 +275,8 @@ impl Installer {
             .get(&platform_key)
             .ok_or_else(|| InstallerError::ExtensionNotInManifest(platform_key.to_string()))?;
 
+        // A remotely hosted manifest must not point at local files.
+        let allow_local_artifacts = !manifest_loc.starts_with("https://");
         let download_dir = TempDir::new()?;
         let src = download_extension(
             &binary,
@@ -259,6 +285,7 @@ impl Installer {
             metadata,
             &public_key_parsed,
             download_dir.path(),
+            allow_local_artifacts,
             dry_run,
         )?;
         let dst = self.bin_dir.join(executable_name(&binary));
@@ -271,6 +298,7 @@ impl Installer {
             skill_url: manifest.skill.clone(),
             skill_sha256: manifest.skill_sha256.clone(),
             skill_signature: manifest.skill_signature.clone(),
+            allow_local_artifacts,
             public_key: public_key_parsed,
             _download_dir: download_dir,
         })
@@ -358,7 +386,9 @@ pub(crate) fn fallback_bin_dir() -> Option<PathBuf> {
 }
 
 /// Downloads an extension binary, verifies its checksum and signature, and
-/// returns the path to the verified file in `download_dir`.
+/// returns the path to the verified file in `download_dir`. `file://` URLs are
+/// rejected unless `allow_local` is set.
+#[allow(clippy::too_many_arguments)]
 fn download_extension(
     binary: &str,
     platform_key: &str,
@@ -366,6 +396,7 @@ fn download_extension(
     metadata: &ReleaseBinary,
     public_key: &PublicKey,
     download_dir: &Path,
+    allow_local: bool,
     dry_run: bool,
 ) -> Result<Option<PathBuf>, InstallerError> {
     if dry_run {
@@ -384,14 +415,20 @@ fn download_extension(
     }
 
     if metadata.url.starts_with("https://") {
-        let mut response = http_client()?
+        let response = http_client()?
             .get(&metadata.url)
             .send()?
             .error_for_status()?;
         let mut file = fs::File::create(&dst)?;
-        io::copy(&mut response, &mut file)?;
-    } else if let Some(path) = file_url_to_path(&metadata.url) {
-        fs::copy(path, &dst)?;
+        copy_limited(response, &mut file, MAX_BINARY_BYTES, "extension binary")?;
+    } else if let Some(path) = file_url_to_path(&metadata.url).filter(|_| allow_local) {
+        let mut file = fs::File::create(&dst)?;
+        copy_limited(
+            fs::File::open(path)?,
+            &mut file,
+            MAX_BINARY_BYTES,
+            "extension binary",
+        )?;
     } else {
         return Err(InstallerError::InsecureDownloadUrl(metadata.url.clone()));
     }
@@ -460,8 +497,98 @@ fn is_newer(manifest_version: &str, installed_version: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::file_url_to_path;
+    use super::{
+        InstallerError, MAX_BINARY_BYTES, ReleaseBinary, copy_limited, decode_public_key,
+        download_extension, file_url_to_path,
+    };
     use std::path::Path;
+
+    #[test]
+    fn copy_limited_allows_exact_limit() {
+        let mut out = Vec::new();
+        copy_limited(&[0u8; 4][..], &mut out, 4, "test").unwrap();
+        assert_eq!(out.len(), 4);
+    }
+
+    #[test]
+    fn copy_limited_rejects_over_limit() {
+        let mut out = Vec::new();
+        let result = copy_limited(&[0u8; 5][..], &mut out, 4, "test");
+        assert!(
+            matches!(
+                result,
+                Err(InstallerError::TooLarge {
+                    what: "test",
+                    limit: 4
+                })
+            ),
+            "expected TooLarge, got: {result:?}"
+        );
+    }
+
+    fn file_binary(path: &Path) -> ReleaseBinary {
+        ReleaseBinary {
+            url: format!("file://{}", path.display()),
+            sha256: String::new(),
+            signature: None,
+        }
+    }
+
+    fn test_public_key() -> minisign_verify::PublicKey {
+        let minisign::KeyPair { pk, .. } =
+            minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        decode_public_key(&pk.to_base64()).unwrap()
+    }
+
+    #[test]
+    fn download_extension_rejects_file_url_when_local_disallowed() {
+        let src = tempfile::NamedTempFile::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let metadata = file_binary(src.path());
+
+        let result = download_extension(
+            "tempo-test",
+            "tempo-test-linux-amd64",
+            "1.0.0",
+            &metadata,
+            &test_public_key(),
+            dir.path(),
+            false,
+            false,
+        );
+        assert!(
+            matches!(&result, Err(InstallerError::InsecureDownloadUrl(url)) if *url == metadata.url),
+            "expected InsecureDownloadUrl, got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn download_extension_rejects_oversized_binary() {
+        let src = tempfile::NamedTempFile::new().unwrap();
+        src.as_file().set_len(MAX_BINARY_BYTES + 1).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        let result = download_extension(
+            "tempo-test",
+            "tempo-test-linux-amd64",
+            "1.0.0",
+            &file_binary(src.path()),
+            &test_public_key(),
+            dir.path(),
+            true,
+            false,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(InstallerError::TooLarge {
+                    what: "extension binary",
+                    limit: MAX_BINARY_BYTES
+                })
+            ),
+            "expected TooLarge, got: {result:?}"
+        );
+    }
 
     #[test]
     fn file_url_unix_absolute() {

@@ -1,13 +1,17 @@
 //! Agent skill installation and removal across coding assistants.
 
 use minisign_verify::PublicKey;
-use std::fs;
+use std::{fs, io};
 
 use crate::installer::{
+    copy_limited,
     error::InstallerError,
     file_url_to_path, home_dir, http_client,
     verify::{sha256_hex, verify_signature},
 };
+
+/// Maximum size of a skill file.
+const MAX_SKILL_BYTES: u64 = 1024 * 1024;
 
 const AGENT_SKILL_DIRS: &[(&str, &str)] = &[
     (".agents", "universal"),
@@ -29,7 +33,8 @@ const AGENT_SKILL_DIRS: &[(&str, &str)] = &[
 ];
 
 /// Downloads, verifies, and installs an extension's agent skill file into every
-/// detected coding assistant's skills directory.
+/// detected coding assistant's skills directory. `file://` URLs are rejected
+/// unless `allow_local` is set.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn install_skill(
     extension: &str,
@@ -38,6 +43,7 @@ pub(super) fn install_skill(
     expected_sha256: Option<&str>,
     encoded_signature: Option<&str>,
     public_key: &PublicKey,
+    allow_local: bool,
     dry_run: bool,
     quiet: bool,
 ) {
@@ -48,7 +54,7 @@ pub(super) fn install_skill(
         return;
     }
 
-    let content = match download_skill(url) {
+    let content = match download_skill(url, allow_local) {
         Ok(content) => content,
         Err(err) => {
             tracing::warn!("skill download failed for tempo-{extension}: {err}");
@@ -120,17 +126,27 @@ pub(super) fn install_skill(
     }
 }
 
-/// Fetches the skill file content from `url` (HTTPS or `file://`).
-fn download_skill(url: &str) -> Result<String, InstallerError> {
+/// Fetches the skill file content from `url` (HTTPS, or `file://` when
+/// `allow_local` is set).
+fn download_skill(url: &str, allow_local: bool) -> Result<String, InstallerError> {
     tracing::debug!("downloading skill from {url}");
 
+    let mut body = Vec::new();
     if url.starts_with("https://") {
-        Ok(http_client()?.get(url).send()?.error_for_status()?.text()?)
-    } else if let Some(path) = file_url_to_path(url) {
-        Ok(fs::read_to_string(path)?)
+        let response = http_client()?.get(url).send()?.error_for_status()?;
+        copy_limited(response, &mut body, MAX_SKILL_BYTES, "skill file")?;
+    } else if let Some(path) = file_url_to_path(url).filter(|_| allow_local) {
+        copy_limited(
+            fs::File::open(path)?,
+            &mut body,
+            MAX_SKILL_BYTES,
+            "skill file",
+        )?;
     } else {
-        Err(InstallerError::InsecureDownloadUrl(url.to_string()))
+        return Err(InstallerError::InsecureDownloadUrl(url.to_string()));
     }
+
+    String::from_utf8(body).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err).into())
 }
 
 /// Removes an extension's skill directory from all detected coding assistants.
@@ -151,5 +167,51 @@ pub(super) fn remove_skill(extension: &str, dry_run: bool) {
                 tracing::debug!("removed skill {}", skill_dir.display());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn download_skill_reads_file_url_when_local_allowed() {
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(b"skill").unwrap();
+        let url = format!("file://{}", tmp.path().display());
+
+        assert_eq!(download_skill(&url, true).unwrap(), "skill");
+    }
+
+    #[test]
+    fn download_skill_rejects_file_url_when_local_disallowed() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let url = format!("file://{}", tmp.path().display());
+
+        let result = download_skill(&url, false);
+        assert!(
+            matches!(&result, Err(InstallerError::InsecureDownloadUrl(u)) if *u == url),
+            "expected InsecureDownloadUrl, got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn download_skill_rejects_oversized_file() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.as_file().set_len(MAX_SKILL_BYTES + 1).unwrap();
+        let url = format!("file://{}", tmp.path().display());
+
+        let result = download_skill(&url, true);
+        assert!(
+            matches!(
+                result,
+                Err(InstallerError::TooLarge {
+                    what: "skill file",
+                    limit: MAX_SKILL_BYTES
+                })
+            ),
+            "expected TooLarge, got: {result:?}"
+        );
     }
 }

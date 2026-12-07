@@ -69,7 +69,7 @@ This prevents an attacker from taking a validly-signed binary for one extension 
 
 ### URL scheme enforcement
 
-Binary and manifest download URLs must use `https://` or `file://`. Any other scheme (including `http://`) is rejected.
+Binary and manifest download URLs must use `https://` or `file://`. Any other scheme (including `http://`) is rejected. A manifest fetched over `https://` may only reference `https://` binaries and skills. Manifests are capped at 1 MiB, skills at 1 MiB and binaries at 512 MiB.
 
 ## Environment Variables
 

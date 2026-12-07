@@ -1,9 +1,12 @@
 //! Release manifest fetching and validation.
 
-use crate::installer::{error::InstallerError, file_url_to_path, http_client};
+use crate::installer::{copy_limited, error::InstallerError, file_url_to_path, http_client};
 
 use serde::Deserialize;
-use std::{collections::HashMap, fs};
+use std::{collections::HashMap, fs, path::Path};
+
+/// Maximum size of a release manifest.
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 /// Deserialized release manifest describing available binaries for an extension.
 #[derive(Debug, Clone, Deserialize)]
@@ -25,7 +28,7 @@ pub(super) struct ReleaseManifest {
 /// A single platform binary entry within a release manifest.
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct ReleaseBinary {
-    /// Download URL (`https://` or `file://`).
+    /// Download URL (`https://`, or `file://` when the manifest is local).
     pub(super) url: String,
     /// Expected SHA-256 hex digest of the binary.
     pub(super) sha256: String,
@@ -35,21 +38,18 @@ pub(super) struct ReleaseBinary {
 
 /// Fetches and deserializes a release manifest from a URL or local path.
 pub(super) fn load_manifest(location: &str) -> Result<ReleaseManifest, InstallerError> {
-    let body = if location.starts_with("https://") {
-        http_client()?
-            .get(location)
-            .send()?
-            .error_for_status()?
-            .text()?
-    } else if let Some(path) = file_url_to_path(location) {
-        fs::read_to_string(path)
-            .map_err(|_| InstallerError::ReleaseManifestNotFound(location.to_string()))?
+    let mut body = Vec::new();
+    if location.starts_with("https://") {
+        let response = http_client()?.get(location).send()?.error_for_status()?;
+        copy_limited(response, &mut body, MAX_MANIFEST_BYTES, "release manifest")?;
     } else {
-        fs::read_to_string(location)
-            .map_err(|_| InstallerError::ReleaseManifestNotFound(location.to_string()))?
-    };
+        let path = file_url_to_path(location).unwrap_or_else(|| Path::new(location).to_path_buf());
+        let file = fs::File::open(path)
+            .map_err(|_| InstallerError::ReleaseManifestNotFound(location.to_string()))?;
+        copy_limited(file, &mut body, MAX_MANIFEST_BYTES, "release manifest")?;
+    }
 
-    Ok(serde_json::from_str(&body)?)
+    Ok(serde_json::from_slice(&body)?)
 }
 
 /// Returns `true` if `location` is an HTTPS URL, a `file://` URL, or a local
@@ -197,6 +197,24 @@ mod tests {
         let url = format!("file://{}", tmp.path().display());
         let manifest = load_manifest(&url).unwrap();
         assert_eq!(manifest.version, "4.0.0");
+    }
+
+    #[test]
+    fn load_manifest_rejects_oversized_file() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.as_file().set_len(MAX_MANIFEST_BYTES + 1).unwrap();
+
+        let result = load_manifest(tmp.path().to_str().unwrap());
+        assert!(
+            matches!(
+                result,
+                Err(InstallerError::TooLarge {
+                    what: "release manifest",
+                    limit: MAX_MANIFEST_BYTES
+                })
+            ),
+            "expected TooLarge, got: {result:?}"
+        );
     }
 
     #[test]
