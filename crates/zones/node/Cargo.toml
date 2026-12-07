@@ -174,13 +174,7 @@ cli = [
 ]
 # Historical execution corpus commands (`tempo-zone corpus fill/replay/gc`).
 corpus = ["cli", "dep:tempo-corpus", "tempo-corpus/cli", "dep:reth-cli", "dep:reth-cli-util"]
-jemalloc = [
-  "reth-cli-util?/jemalloc",
-  "reth-ethereum?/jemalloc",
-  "reth-node-core/jemalloc",
-  "tempo-node/jemalloc",
-  "zone-node/jemalloc",
-]
+jemalloc = []
 keccak-cache-global = [
   "alloy-primitives/keccak-cache-global",
   "reth-ethereum?/keccak-cache-global",
