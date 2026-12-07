@@ -773,9 +773,10 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
 
             // Only the first attempt may process withdrawals atomically. A combined transaction
             // declares more gas than settlement alone, so after any failure retries submit the
-            // batch by itself and leave the slot to the standalone processor. A retry cannot
-            // replace a combined transaction that is still pending, since it reuses that nonce
-            // without a fee bump.
+            // batch by itself and leave the slot to the standalone processor. A retry reuses the
+            // nonce without a fee bump, so it cannot replace a combined transaction that is still
+            // pending; the combined transaction carries a short validity window and a failed
+            // send waits for it to lapse before the retry settles alone.
             let atomic_slot = (attempt == 1).then_some(AtomicWithdrawalSlot {
                 withdrawals: &withdrawals,
                 max_batch_gas: self.config.withdrawal_batch_limits.max_batch_gas,
@@ -848,31 +849,26 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
                             "Withdrawals processed in the batch submission transaction"
                         );
                     }
-                    // Store withdrawals under the logical portal queue index assigned on-chain.
-                    // A slot drained with the submission has nothing left for the standalone
-                    // processor. A partly processed slot is stored whole; the processor trims
-                    // the consumed prefix against the slot's on-chain hash.
-                    if withdrawals_processed == withdrawals.len() && withdrawals_processed > 0 {
-                        self.metrics.atomic_withdrawal_slots_total.increment(1);
-                    } else if let Some(portal_index) = portal_index {
-                        if !withdrawals.is_empty() {
-                            let count = withdrawals.len();
-                            let mut store = self.withdrawal_store.lock();
-                            if !store.add_batch(portal_index, withdrawals) {
-                                debug!(
-                                    portal_index,
-                                    count,
-                                    "Withdrawal cache full; dropped reconstructible far-tail payload"
+                    let withdrawal_count = withdrawals.len();
+                    match hand_off_submitted_slot(
+                        &self.withdrawal_store,
+                        portal_index,
+                        withdrawals,
+                        withdrawals_processed,
+                    ) {
+                        SubmittedSlot::Drained => {
+                            self.metrics.atomic_withdrawal_slots_total.increment(1);
+                        }
+                        SubmittedSlot::Stored | SubmittedSlot::Empty => {}
+                        SubmittedSlot::Unindexed => {
+                            if !batch_data.withdrawal_queue_hash.is_zero() || withdrawal_count > 0 {
+                                warn!(
+                                    withdrawal_queue_hash = %batch_data.withdrawal_queue_hash,
+                                    withdrawal_count,
+                                    "submitBatch emitted NO_QUEUE_INDEX for a batch that locally had withdrawals"
                                 );
                             }
                         }
-                    } else if !batch_data.withdrawal_queue_hash.is_zero() || !withdrawals.is_empty()
-                    {
-                        warn!(
-                            withdrawal_queue_hash = %batch_data.withdrawal_queue_hash,
-                            withdrawal_count = withdrawals.len(),
-                            "submitBatch emitted NO_QUEUE_INDEX for a batch that locally had withdrawals"
-                        );
                     }
 
                     self.withdrawal_notify.notify_one();
@@ -1088,6 +1084,50 @@ where
             }
         }
     })
+}
+
+/// Where a submitted slot's withdrawals went once its batch landed on L1.
+#[derive(Debug, PartialEq, Eq)]
+enum SubmittedSlot {
+    /// The submission transaction processed the whole slot.
+    Drained,
+    /// The slot was cached for the standalone processor.
+    Stored,
+    /// The slot had no withdrawals.
+    Empty,
+    /// The portal assigned no queue index, so there is nowhere to store the slot.
+    Unindexed,
+}
+
+/// Hands a submitted slot's withdrawals to the standalone processor unless the submission
+/// transaction already processed all of them.
+///
+/// Withdrawals are stored under the portal queue index assigned on-chain. A partly processed
+/// slot is stored whole; the processor trims the consumed prefix against the slot's on-chain
+/// hash.
+fn hand_off_submitted_slot(
+    store: &SharedWithdrawalStore,
+    portal_index: Option<u64>,
+    withdrawals: Vec<abi::Withdrawal>,
+    processed: usize,
+) -> SubmittedSlot {
+    if processed > 0 && processed == withdrawals.len() {
+        return SubmittedSlot::Drained;
+    }
+    let Some(portal_index) = portal_index else {
+        return SubmittedSlot::Unindexed;
+    };
+    if withdrawals.is_empty() {
+        return SubmittedSlot::Empty;
+    }
+    let count = withdrawals.len();
+    if !store.lock().add_batch(portal_index, withdrawals) {
+        debug!(
+            portal_index,
+            count, "Withdrawal cache full; dropped reconstructible far-tail payload"
+        );
+    }
+    SubmittedSlot::Stored
 }
 
 #[cfg(test)]
@@ -1654,5 +1694,68 @@ mod tests {
 
         backoff.reset_after_run(MAX_RESTART_BACKOFF);
         assert_eq!(backoff.next_delay(), INITIAL_RESTART_BACKOFF);
+    }
+
+    fn slot_withdrawals(count: u8) -> Vec<abi::Withdrawal> {
+        (1..=count)
+            .map(|i| abi::Withdrawal {
+                token: Address::repeat_byte(0x10),
+                senderTag: B256::repeat_byte(0x11),
+                to: Address::with_last_byte(i),
+                amount: u128::from(i),
+                memo: B256::ZERO,
+                gasLimit: 0,
+                fallbackNonce: 1,
+                callbackData: Default::default(),
+                encryptedSender: Default::default(),
+                senderOrg: 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fully_drained_slot_is_not_stored() {
+        let store = SharedWithdrawalStore::new();
+        let disposition = hand_off_submitted_slot(&store, Some(4), slot_withdrawals(3), 3);
+
+        assert_eq!(disposition, SubmittedSlot::Drained);
+        assert_eq!(store.lock().batch_count(), 0);
+    }
+
+    #[test]
+    fn partly_drained_slot_is_stored_whole() {
+        let store = SharedWithdrawalStore::new();
+        let withdrawals = slot_withdrawals(3);
+        let disposition = hand_off_submitted_slot(&store, Some(4), withdrawals.clone(), 1);
+
+        assert_eq!(disposition, SubmittedSlot::Stored);
+        let store = store.lock();
+        assert_eq!(store.batch_count(), 1);
+        assert_eq!(store.get_batch(4), Some(&withdrawals));
+    }
+
+    #[test]
+    fn undrained_slot_is_stored() {
+        let store = SharedWithdrawalStore::new();
+        let withdrawals = slot_withdrawals(2);
+        let disposition = hand_off_submitted_slot(&store, Some(0), withdrawals.clone(), 0);
+
+        assert_eq!(disposition, SubmittedSlot::Stored);
+        assert_eq!(store.lock().get_batch(0), Some(&withdrawals));
+    }
+
+    #[test]
+    fn empty_or_unindexed_slot_is_not_stored() {
+        let store = SharedWithdrawalStore::new();
+
+        assert_eq!(
+            hand_off_submitted_slot(&store, Some(0), Vec::new(), 0),
+            SubmittedSlot::Empty
+        );
+        assert_eq!(
+            hand_off_submitted_slot(&store, None, slot_withdrawals(2), 1),
+            SubmittedSlot::Unindexed
+        );
+        assert_eq!(store.lock().batch_count(), 0);
     }
 }
