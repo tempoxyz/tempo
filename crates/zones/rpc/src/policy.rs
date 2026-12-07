@@ -10,7 +10,7 @@ use alloy_sol_types::SolCall;
 use tempo_alloy::rpc::TempoTransactionRequest;
 use tempo_contracts::{
     precompiles::{
-        ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS,
+        ACCOUNT_KEYCHAIN_ADDRESS, ITIP20, NONCE_PRECOMPILE_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS,
         STORAGE_CREDITS_ADDRESS,
     },
     zones::{
@@ -75,28 +75,40 @@ pub fn enforce_registration_party(
     Ok(())
 }
 
-/// Whether every target of `request` is allowed when simulating as another readable account.
+/// Whether every target of `request` is allowed when simulating as another readable account `from`.
 ///
 /// Limits delegated simulations to account-scoped precompiles and user-initiated withdrawal/refund
 /// calls so `ZoneIdentity`, `ZoneAddressRegistry`, sequencer-only views, and deployed contracts
-/// stay bound to the authenticated caller.
-pub fn is_delegated_simulation_request(request: &TempoTransactionRequest) -> bool {
+/// stay bound to the authenticated caller. On TIP-20 tokens, `transferFrom` and
+/// `transferFromWithMemo` are allowed only when their owner argument equals `from`.
+pub fn is_delegated_simulation_request(request: &TempoTransactionRequest, from: Address) -> bool {
     let allowed = |to: TxKind, input: &[u8]| {
         let Some(target) = to.to().copied() else {
             return false;
         };
         let selector = input.get(..4);
-        is_tip20_prefix(target)
-            || matches!(
-                target,
-                NONCE_PRECOMPILE_ADDRESS
-                    | ACCOUNT_KEYCHAIN_ADDRESS
-                    | STORAGE_CREDITS_ADDRESS
-                    | RECEIVE_POLICY_GUARD_ADDRESS
-            )
-            || (target == ZONE_OUTBOX_ADDRESS
-                && (selector == Some(IZoneOutbox::requestWithdrawal_0Call::SELECTOR.as_slice())
-                    || selector == Some(IZoneOutbox::requestWithdrawal_1Call::SELECTOR.as_slice())))
+        if is_tip20_prefix(target) {
+            return match selector {
+                Some(s) if s == ITIP20::transferFromCall::SELECTOR => {
+                    ITIP20::transferFromCall::abi_decode_validate(input)
+                        .is_ok_and(|call| call.from == from)
+                }
+                Some(s) if s == ITIP20::transferFromWithMemoCall::SELECTOR => {
+                    ITIP20::transferFromWithMemoCall::abi_decode_validate(input)
+                        .is_ok_and(|call| call.from == from)
+                }
+                _ => true,
+            };
+        }
+        matches!(
+            target,
+            NONCE_PRECOMPILE_ADDRESS
+                | ACCOUNT_KEYCHAIN_ADDRESS
+                | STORAGE_CREDITS_ADDRESS
+                | RECEIVE_POLICY_GUARD_ADDRESS
+        ) || (target == ZONE_OUTBOX_ADDRESS
+            && (selector == Some(IZoneOutbox::requestWithdrawal_0Call::SELECTOR.as_slice())
+                || selector == Some(IZoneOutbox::requestWithdrawal_1Call::SELECTOR.as_slice())))
             || (target == ZONE_INBOX_ADDRESS
                 && selector == Some(IZoneInbox::claimRefundCall::SELECTOR.as_slice()))
     };
@@ -186,18 +198,15 @@ pub fn verify_raw_tx_sender(data: &[u8], auth: &AuthContext) -> Result<(), JsonR
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::{Address, Bytes, TxKind, U256};
+    use super::*;
+    use alloy_primitives::{B256, Bytes, U256};
     use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
-    use tempo_alloy::rpc::TempoTransactionRequest;
-    use tempo_primitives::transaction::Call;
-
     use tempo_contracts::{
         precompiles::{PATH_USD_ADDRESS, TIP403_REGISTRY_ADDRESS},
         zones::ZONE_IDENTITY_ADDRESS,
     };
+    use tempo_primitives::transaction::Call;
     use test_case::test_case;
-
-    use super::*;
 
     fn call_target(byte: u8) -> TxKind {
         TxKind::Call(Address::repeat_byte(byte))
@@ -308,31 +317,104 @@ mod tests {
         );
     }
 
-    #[test_case(Some(TxKind::Call(PATH_USD_ADDRESS)), &[] => true; "tip20")]
-    #[test_case(Some(TxKind::Call(NONCE_PRECOMPILE_ADDRESS)), &[] => true; "nonce")]
-    #[test_case(Some(TxKind::Call(ACCOUNT_KEYCHAIN_ADDRESS)), &[] => true; "keychain")]
-    #[test_case(Some(TxKind::Call(STORAGE_CREDITS_ADDRESS)), &[] => true; "storage_credits")]
-    #[test_case(Some(TxKind::Call(RECEIVE_POLICY_GUARD_ADDRESS)), &[] => true; "receive_policy_guard")]
-    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &IZoneOutbox::requestWithdrawal_0Call::SELECTOR => true; "outbox_request_withdrawal_v0")]
-    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &IZoneOutbox::requestWithdrawal_1Call::SELECTOR => true; "outbox_request_withdrawal_v1")]
-    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &IZoneOutbox::getPendingWithdrawalsCall::SELECTOR => false; "outbox_pending_withdrawals")]
-    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &[] => false; "outbox_empty")]
-    #[test_case(Some(TxKind::Call(ZONE_INBOX_ADDRESS)), &IZoneInbox::claimRefundCall::SELECTOR => true; "inbox_claim_refund")]
-    #[test_case(Some(TxKind::Call(ZONE_INBOX_ADDRESS)), &IZoneInbox::refundsCall::SELECTOR => false; "inbox_refunds")]
-    #[test_case(Some(TxKind::Call(ZONE_IDENTITY_ADDRESS)), &[] => false; "zone_identity")]
-    #[test_case(Some(TxKind::Call(ZONE_ADDRESS_REGISTRY_ADDRESS)), &[] => false; "address_registry")]
-    #[test_case(Some(TxKind::Call(TIP403_REGISTRY_ADDRESS)), &[] => false; "tip403")]
-    #[test_case(Some(call_target(0x42)), &[] => false; "arbitrary_contract")]
-    #[test_case(Some(TxKind::Create), &[] => false; "explicit_create")]
-    #[test_case(None, &[] => false; "implicit_create")]
+    #[test_case(Some(TxKind::Call(PATH_USD_ADDRESS)), &[] => true)]
+    #[test_case(Some(TxKind::Call(NONCE_PRECOMPILE_ADDRESS)), &[] => true)]
+    #[test_case(Some(TxKind::Call(ACCOUNT_KEYCHAIN_ADDRESS)), &[] => true)]
+    #[test_case(Some(TxKind::Call(STORAGE_CREDITS_ADDRESS)), &[] => true)]
+    #[test_case(Some(TxKind::Call(RECEIVE_POLICY_GUARD_ADDRESS)), &[] => true)]
+    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &IZoneOutbox::requestWithdrawal_0Call::SELECTOR => true)]
+    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &IZoneOutbox::requestWithdrawal_1Call::SELECTOR => true)]
+    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &IZoneOutbox::getPendingWithdrawalsCall::SELECTOR => false)]
+    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &[] => false)]
+    #[test_case(Some(TxKind::Call(ZONE_INBOX_ADDRESS)), &IZoneInbox::claimRefundCall::SELECTOR => true)]
+    #[test_case(Some(TxKind::Call(ZONE_INBOX_ADDRESS)), &IZoneInbox::refundsCall::SELECTOR => false)]
+    #[test_case(Some(TxKind::Call(ZONE_IDENTITY_ADDRESS)), &[] => false)]
+    #[test_case(Some(TxKind::Call(ZONE_ADDRESS_REGISTRY_ADDRESS)), &[] => false)]
+    #[test_case(Some(TxKind::Call(TIP403_REGISTRY_ADDRESS)), &[] => false)]
+    #[test_case(Some(call_target(0x42)), &[] => false)]
+    #[test_case(Some(TxKind::Create), &[] => false)]
+    #[test_case(None, &[] => false)]
     fn delegated_simulation_request_single_target(to: Option<TxKind>, input: &[u8]) -> bool {
         let mut request = call_request(to);
         request.inner.input = TransactionInput::new(Bytes::copy_from_slice(input));
-        is_delegated_simulation_request(&request)
+        is_delegated_simulation_request(&request, Address::repeat_byte(0x01))
+    }
+
+    #[test]
+    fn delegated_simulation_request_tip20_transfer_from() {
+        let from = Address::repeat_byte(0x01);
+        let other = Address::repeat_byte(0x02);
+        let req_with = |input: Vec<u8>| {
+            let mut request = call_request(Some(TxKind::Call(PATH_USD_ADDRESS)));
+            request.inner.input = TransactionInput::new(Bytes::from(input));
+            request
+        };
+
+        let self_transfer = ITIP20::transferFromCall {
+            from,
+            to: other,
+            amount: U256::from(1),
+        }
+        .abi_encode();
+        assert!(is_delegated_simulation_request(
+            &req_with(self_transfer),
+            from
+        ));
+
+        let other_transfer = ITIP20::transferFromCall {
+            from: other,
+            to: from,
+            amount: U256::from(1),
+        }
+        .abi_encode();
+        assert!(!is_delegated_simulation_request(
+            &req_with(other_transfer),
+            from
+        ));
+
+        let self_memo = ITIP20::transferFromWithMemoCall {
+            from,
+            to: other,
+            amount: U256::from(1),
+            memo: B256::ZERO,
+        }
+        .abi_encode();
+        assert!(is_delegated_simulation_request(&req_with(self_memo), from));
+
+        let other_memo = ITIP20::transferFromWithMemoCall {
+            from: other,
+            to: from,
+            amount: U256::from(1),
+            memo: B256::ZERO,
+        }
+        .abi_encode();
+        assert!(!is_delegated_simulation_request(
+            &req_with(other_memo),
+            from
+        ));
+
+        // Truncated and non-canonically padded transferFrom calldata fail closed.
+        assert!(!is_delegated_simulation_request(
+            &req_with(ITIP20::transferFromCall::SELECTOR.to_vec()),
+            from
+        ));
+        let mut dirty_padding = ITIP20::transferFromCall {
+            from,
+            to: other,
+            amount: U256::from(1),
+        }
+        .abi_encode();
+        dirty_padding[4] = 1;
+        assert!(!is_delegated_simulation_request(
+            &req_with(dirty_padding),
+            from
+        ));
     }
 
     #[test]
     fn delegated_simulation_request_aa_batches() {
+        let from = Address::repeat_byte(0x01);
+        let other = Address::repeat_byte(0x02);
         let mut request = call_request(None);
         request.calls = vec![
             Call {
@@ -346,14 +428,32 @@ mod tests {
                 input: Bytes::copy_from_slice(&IZoneOutbox::requestWithdrawal_1Call::SELECTOR),
             },
         ];
-        assert!(is_delegated_simulation_request(&request));
+        assert!(is_delegated_simulation_request(&request, from));
 
         // Any disallowed call in the batch rejects the whole request.
+        let mut with_other_transfer_from = request.clone();
+        with_other_transfer_from.calls.push(Call {
+            to: TxKind::Call(PATH_USD_ADDRESS),
+            value: U256::ZERO,
+            input: Bytes::from(
+                ITIP20::transferFromCall {
+                    from: other,
+                    to: from,
+                    amount: U256::from(1),
+                }
+                .abi_encode(),
+            ),
+        });
+        assert!(!is_delegated_simulation_request(
+            &with_other_transfer_from,
+            from
+        ));
+
         request.calls.push(Call {
             to: TxKind::Call(ZONE_IDENTITY_ADDRESS),
             value: U256::ZERO,
             input: Bytes::default(),
         });
-        assert!(!is_delegated_simulation_request(&request));
+        assert!(!is_delegated_simulation_request(&request, from));
     }
 }

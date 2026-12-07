@@ -1306,7 +1306,7 @@ where
             zone_rpc::policy::enforce_contract_creation(request, auth.caller)?;
             return Ok(None);
         }
-        if from.is_zero() || !zone_rpc::policy::is_delegated_simulation_request(request) {
+        if from.is_zero() || !zone_rpc::policy::is_delegated_simulation_request(request, from) {
             return Err(JsonRpcError::account_mismatch());
         }
         let Some(ReadAccess::Delegated { latest }) = self.read_access(auth.caller, from)? else {
