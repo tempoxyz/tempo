@@ -66,7 +66,11 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         if !orders.is_empty() {
             reader.probe::<Stale>(at, dex, VIEW);
         }
-        reader.run(FLOW_CHECKS, &Flows::read(reader, diff));
+        // A step that fills a ghost order left from before T1A cannot balance, so skip it.
+        let flows = Flows::read(reader, diff);
+        if !flows.ghost_fill() {
+            reader.run(FLOW_CHECKS, &flows);
+        }
     }
 }
 

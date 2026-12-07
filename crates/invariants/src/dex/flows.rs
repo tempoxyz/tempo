@@ -18,7 +18,9 @@ use tempo_precompiles::{
 };
 
 use super::{
-    Escrow, STABLECOIN_DEX_ADDRESS,
+    Escrow,
+    IStablecoinDEX::IStablecoinDEXEvents,
+    STABLECOIN_DEX_ADDRESS,
     calls::{self, DexCall},
 };
 use crate::{
@@ -288,6 +290,17 @@ impl Flows {
             calls: diff.ran.tx().and_then(|_| calls::read(diff)),
             direct_transfers: diff.ran.tx().and_then(|_| calls::direct_transfers(diff)),
         }
+    }
+
+    /// Whether a call filled a ghost order: a level's link to an order whose record is empty,
+    /// which Moderato's books still hold from before T1A. Execution fills it as an empty order
+    /// with no maker and walks on into the other side's book, so the step's books never balance.
+    pub fn ghost_fill(&self) -> bool {
+        self.calls
+            .iter()
+            .flatten()
+            .flat_map(|call| &call.events)
+            .any(|event| matches!(event, IStablecoinDEXEvents::OrderFilled(e) if e.maker.is_zero()))
     }
 
     /// Whether the record of order `id`, which a written order or level links to, was not read.
