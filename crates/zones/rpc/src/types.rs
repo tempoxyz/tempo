@@ -251,31 +251,6 @@ pub struct ZoneInfoResponse {
     pub tempo_block_number: U64,
 }
 
-/// Response payload for `zone_getUnsealedTransactionReceipt`: the outcome of a transaction the
-/// sequencer executed in the Zone block it is still filling.
-///
-/// Unsealed: the block is neither canonical nor settled on Tempo yet. The sequencer seals every
-/// transaction it served this way into that block, but only the sequencer vouches for it until
-/// the block is canonical (then `eth_getTransactionReceipt` returns it) and settled.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UnsealedTransactionReceiptResponse {
-    /// Hash of the transaction.
-    pub transaction_hash: B256,
-    /// Sender of the transaction.
-    pub from: Address,
-    /// Number of the open Zone block the transaction executed in.
-    pub block_number: U64,
-    /// Tempo block the open Zone block imports.
-    pub tempo_block_number: U64,
-    /// Whether the transaction succeeded.
-    pub success: bool,
-    /// Gas used by this transaction alone.
-    pub gas_used: U64,
-    /// The sender's logs, redacted as in `eth_getTransactionReceipt`.
-    pub logs: Vec<alloy_rpc_types_eth::Log>,
-}
-
 /// Most user tags one `zone_deriveDepositAddresses` call accepts.
 pub const MAX_DERIVE_DEPOSIT_ADDRESSES: usize = 1024;
 
@@ -573,7 +548,6 @@ define_methods! {
     ZoneGetZoneInfo => "zone_getZoneInfo",
     ZoneGetEncryptionKey => "zone_getEncryptionKey",
     ZoneDeriveDepositAddresses => "zone_deriveDepositAddresses",
-    ZoneGetUnsealedTransactionReceipt => "zone_getUnsealedTransactionReceipt",
     EthGetTransactionByHash => "eth_getTransactionByHash",
     EthGetTransactionReceipt => "eth_getTransactionReceipt",
     EthGetLogs => "eth_getLogs",

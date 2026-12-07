@@ -102,7 +102,6 @@ use tempo_contracts::zones::{
 use tempo_evm::TempoEvmEnv;
 use zone_evm::ZoneEvmConfig;
 use zone_p2p::{LeadershipSchedule, PeerTip, ZoneManifest};
-use zone_payload::OpenBlock;
 use zone_precompiles::{
     is_zone_precompile,
     zone_identity::{DelegatedRead, audit_reads},
@@ -1135,20 +1134,17 @@ pub struct ZoneRpc<Api: EthApiTypes> {
     /// Maps filter IDs to their owners. The reth filter registry remains the source of truth for
     /// filter liveness.
     filter_owners: Arc<Mutex<HashMap<FilterId, FilterOwner>>>,
-    /// Zone block the sequencer is still filling, served as unsealed receipts.
-    open_block: OpenBlock,
 }
 
 impl<Api: EthApiTypes + 'static> ZoneRpc<Api> {
-    /// Wrap reth's [`EthHandlers`] (api + filter + pubsub), an L1 provider, the node's L1 state
-    /// cache, which commitment reads share with execution, and the sequencer's open Zone block.
+    /// Wrap reth's [`EthHandlers`] (api + filter + pubsub), an L1 provider, and the node's L1 state
+    /// cache, which commitment reads share with execution.
     pub fn new(
         eth: EthHandlers<Api>,
         config: zone_rpc::RedactedRpcConfig,
         enabled_tokens: EnabledTokenRegistry,
         l1_provider: DynProvider<TempoNetwork>,
         l1_state_cache: L1StateCache,
-        open_block: OpenBlock,
     ) -> Self {
         let l1_state = L1StateProvider::new_raw(
             L1StateProviderConfig::default(),
@@ -1163,7 +1159,6 @@ impl<Api: EthApiTypes + 'static> ZoneRpc<Api> {
             l1_provider,
             l1_state,
             filter_owners: Arc::new(Mutex::new(HashMap::new())),
-            open_block,
         };
         rpc.spawn_filter_owner_pruner();
         rpc
@@ -1517,37 +1512,6 @@ where
             receipt = zone_rpc::filter::filter_receipt_logs(receipt);
 
             to_raw(&receipt)
-        })
-    }
-
-    fn zone_get_unsealed_transaction_receipt(&self, hash: B256, auth: AuthContext) -> BoxFut<'_> {
-        Box::pin(async move {
-            let Some(unsealed) = self.open_block.transaction(hash) else {
-                return Ok(raw_null());
-            };
-            if self.read_access(auth.caller, unsealed.sender)?.is_none() {
-                return Ok(raw_null());
-            }
-            let logs = unsealed
-                .receipt
-                .logs
-                .into_iter()
-                .map(|inner| Log {
-                    inner,
-                    block_number: Some(unsealed.block_number),
-                    transaction_hash: Some(hash),
-                    ..Default::default()
-                })
-                .collect();
-            to_raw(&zone_rpc::types::UnsealedTransactionReceiptResponse {
-                transaction_hash: hash,
-                from: unsealed.sender,
-                block_number: U64::from(unsealed.block_number),
-                tempo_block_number: U64::from(unsealed.tempo_block_number),
-                success: unsealed.receipt.success,
-                gas_used: U64::from(unsealed.gas_used),
-                logs: zone_rpc::filter::filter_logs(logs, LogScope::Account(unsealed.sender)),
-            })
         })
     }
 

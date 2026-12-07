@@ -4,7 +4,7 @@
 //! followed by pool transactions and a withdrawal batch finalization.
 
 use crate::{
-    OpenBlock, TransferAllowlist, WithdrawalRevealEncryptor,
+    TransferAllowlist, WithdrawalRevealEncryptor,
     abi::{self, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS},
     validate_transfer_calls,
 };
@@ -105,7 +105,6 @@ pub struct ZonePayloadFactory {
     withdrawal_reveal_encryptor: Option<Arc<dyn WithdrawalRevealEncryptor>>,
     transfer_allowlist: Option<Arc<dyn TransferAllowlist>>,
     virtual_address_keys: Vec<(u8, VirtualAddressKey)>,
-    open_block: OpenBlock,
 }
 
 impl ZonePayloadFactory {
@@ -116,15 +115,7 @@ impl ZonePayloadFactory {
             withdrawal_reveal_encryptor: None,
             transfer_allowlist: None,
             virtual_address_keys: Vec::new(),
-            open_block: OpenBlock::default(),
         }
-    }
-
-    /// Publish every rebuild of the open Zone block to `open_block`, which RPC serves as unsealed
-    /// receipts and the engine seals.
-    pub fn with_open_block(mut self, open_block: OpenBlock) -> Self {
-        self.open_block = open_block;
-        self
     }
 
     /// TIP-1094: address keys to initialize, each with its version. From T15, each block this
@@ -193,7 +184,6 @@ where
             transfer_allowlist: self.transfer_allowlist.clone(),
             metrics: ZonePayloadBuilderMetrics::default(),
             virtual_address_keys: self.virtual_address_keys.clone(),
-            open_block: self.open_block.clone(),
         })
     }
 }
@@ -219,8 +209,6 @@ pub struct ZonePayloadBuilder<Provider> {
     metrics: ZonePayloadBuilderMetrics,
     /// TIP-1094 address key version 1, initialized once when still unset.
     virtual_address_keys: Vec<(u8, VirtualAddressKey)>,
-    /// Receives every rebuild of the open Zone block that added transactions.
-    open_block: OpenBlock,
 }
 
 impl<Provider> PayloadBuilder for ZonePayloadBuilder<Provider>
@@ -423,9 +411,10 @@ where
 
         if let Some(pool_txs) = pool_txs {
             // A rebuild of the open block first re-executes the previous rebuild's pool
-            // transactions in order, so every transaction already served as an unsealed receipt
-            // keeps its position and outcome. Execution is deterministic: the parent, the
-            // attributes and the preceding transactions are unchanged.
+            // transactions in order, so each rebuild only appends to the one before it and a
+            // transaction already included keeps its position and outcome. Execution is
+            // deterministic: the parent, the attributes and the preceding transactions are
+            // unchanged.
             let pinned = best_payload
                 .as_ref()
                 .map(pinned_pool_transactions)
@@ -575,7 +564,6 @@ where
         }
         // Keep the job rebuilding on its interval: each rebuild adds the transactions that
         // arrived since, until the engine seals the block.
-        self.open_block.publish(final_imported.number(), &payload);
         Ok(BuildOutcome::Better {
             payload,
             cached_reads,

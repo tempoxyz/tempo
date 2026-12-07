@@ -38,7 +38,7 @@ use zone_p2p::{
     BackfillCommand, BackfillRequest, BackfillResponse, LeadershipSchedule, P2pCommand, P2pEvent,
     P2pPeerId,
 };
-use zone_payload::{OpenBlock, ZonePayloadTypes};
+use zone_payload::ZonePayloadTypes;
 use zone_sequencer::{
     SettlementManager, SettlementProver, ZoneSequencerConfig, ZoneSequencerHandle,
     ZoneSequencerProvider, resolve_portal_zone_anchor, spawn_zone_sequencer,
@@ -97,8 +97,6 @@ pub(crate) struct RoleControllerContext<P, Pool> {
     pub peer_tips: PeerTipRegistry,
     /// Live role/readiness snapshot shared with the status RPC.
     pub status: SharedRoleStatus,
-    /// Zone block the leader is still filling, shared with the payload builder and RPC.
-    pub open_block: OpenBlock,
 }
 
 /// Live role and promotion-readiness snapshot for observability and the status RPC.
@@ -1087,10 +1085,7 @@ where
     ))
     .with_deposit_allowlist(sequencer.config.deposit_allowlist.clone())
     .with_zone_state(crate::engine::zone_state_reader(context.provider.clone()))
-    .with_open_block(
-        context.open_block.clone(),
-        sequencer.config.seal_after_anchor,
-    )
+    .with_open_block()
 }
 
 #[cfg(test)]

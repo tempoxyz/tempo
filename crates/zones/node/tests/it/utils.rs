@@ -1209,7 +1209,6 @@ impl ZoneTestNode {
             virtual_address_keys,
             require_enabled_token_balance,
             dev_org,
-            seal_after_anchor,
         } = config;
         let tasks = Runtime::test();
         let is_local_dummy_l1 = matches!(l1, ZoneL1::Stub(_));
@@ -1333,7 +1332,6 @@ impl ZoneTestNode {
                     withdrawal_poll_interval: Duration::from_secs(5),
                     withdrawal_batch_limits: Default::default(),
                     deposit_allowlist: deposit_allowlist.clone(),
-                    seal_after_anchor,
                 });
             }
         }
@@ -1373,7 +1371,6 @@ impl ZoneTestNode {
             });
 
         let deposit_queue = zone_node.deposit_queue();
-        let open_block = zone_node.open_block();
         let enabled_tokens = zone_node.enabled_tokens();
         let l1_state_cache = zone_node.l1_state_cache();
         let l1_block_tracker = zone_node.l1_block_tracker();
@@ -1432,8 +1429,7 @@ impl ZoneTestNode {
                 None,
             )
             .with_deposit_allowlist(deposit_allowlist)
-            .with_zone_state(zone_node::engine::zone_state_reader(provider.clone()))
-            .with_open_block(open_block.clone(), seal_after_anchor);
+            .with_zone_state(zone_node::engine::zone_state_reader(provider.clone()));
             node_handle
                 .node
                 .task_executor
@@ -1461,7 +1457,6 @@ impl ZoneTestNode {
             let enabled_tokens = rpc_enabled_tokens.clone();
             let l1_provider = rpc_l1_provider.clone();
             let l1_state_cache = rpc_l1_state_cache.clone();
-            let open_block = open_block.clone();
             Box::pin(async move {
                 Ok(Arc::new(zone_node::rpc::ZoneRpc::new(
                     eth_handlers,
@@ -1469,7 +1464,6 @@ impl ZoneTestNode {
                     enabled_tokens,
                     l1_provider,
                     l1_state_cache,
-                    open_block,
                 )) as Arc<dyn zone_node::rpc::ZoneRpcApi>)
             })
                 as Pin<Box<dyn Future<Output = eyre::Result<Arc<dyn zone_node::rpc::ZoneRpcApi>>>>>
@@ -1523,9 +1517,6 @@ pub(crate) struct ZoneLaunch {
     pub(crate) require_enabled_token_balance: bool,
     /// Installs the dev org in genesis; see [`install_dev_org`].
     pub(crate) dev_org: bool,
-    /// How long after its Tempo anchor's timestamp the sequencer seals a Zone block. Zero seals
-    /// each block as soon as it is built.
-    pub(crate) seal_after_anchor: Duration,
 }
 
 impl ZoneLaunch {
@@ -1560,7 +1551,6 @@ impl Default for ZoneLaunch {
             virtual_address_keys: Vec::new(),
             require_enabled_token_balance: false,
             dev_org: true,
-            seal_after_anchor: Duration::ZERO,
         }
     }
 }
@@ -3777,7 +3767,6 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
                         virtual_address_keys: Vec::new(),
                         require_enabled_token_balance: false,
                         dev_org: true,
-                        seal_after_anchor: Duration::ZERO,
                     })
                 },
             )),
@@ -3807,7 +3796,6 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
                     virtual_address_keys: Vec::new(),
                     require_enabled_token_balance: false,
                     dev_org: true,
-                    seal_after_anchor: Duration::ZERO,
                 })
                 .await
                 .map(Some)
@@ -4454,7 +4442,12 @@ fn build_redacted_rpc_ctx(
 /// - A running zone node with L1 state cache seeded
 /// - A redacted RPC server on a random port
 /// - Sequencer credentials for testing access control
-pub(crate) async fn start_zone_with_redacted_rpc(
+pub(crate) async fn start_zone_with_redacted_rpc() -> eyre::Result<RedactedRpcTestCtx> {
+    start_zone_with_redacted_rpc_launch(ZoneLaunch::default()).await
+}
+
+/// [`start_zone_with_redacted_rpc`] with the zone launched from `launch`.
+pub(crate) async fn start_zone_with_redacted_rpc_launch(
     launch: ZoneLaunch,
 ) -> eyre::Result<RedactedRpcTestCtx> {
     let sequencer_signer = alloy_signer_local::PrivateKeySigner::random();

@@ -192,15 +192,6 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
     /// current Tempo L1 head.
     fn zone_get_encryption_key(&self, auth: AuthContext) -> BoxFut<'_>;
 
-    /// `zone_getUnsealedTransactionReceipt(hash)` — returns the outcome of a transaction executed
-    /// in the Zone block the sequencer is still filling.
-    ///
-    /// Returns `null` when the transaction is not in the open block (still pending, already sealed,
-    /// or unknown) or when `auth.caller` may not read the sender.
-    fn zone_get_unsealed_transaction_receipt(&self, _hash: B256, _auth: AuthContext) -> BoxFut<'_> {
-        Box::pin(async { Err(JsonRpcError::method_disabled()) })
-    }
-
     /// `zone_deriveDepositAddresses(request)` — derives TIP-1094 deposit addresses for a master
     /// ID whose recipient or creator is the authenticated caller, from the last settled zone block.
     fn zone_derive_deposit_addresses(
@@ -352,18 +343,6 @@ pub async fn dispatch(
         }
         Method::ZoneGetEncryptionKey => {
             api_result(id, method, api.zone_get_encryption_key(auth.clone()).await)
-        }
-        Method::ZoneGetUnsealedTransactionReceipt => {
-            let (hash,) = match parse_params::<(B256,)>(raw, &id, "expected [txHash]") {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            api_result(
-                id,
-                method,
-                api.zone_get_unsealed_transaction_receipt(hash, auth.clone())
-                    .await,
-            )
         }
         Method::ZoneDeriveDepositAddresses => {
             let (request,) = match parse_params::<(crate::types::DeriveDepositAddressesRequest,)>(
