@@ -1299,11 +1299,9 @@ where
     ) -> Result<Option<(Address, BlockId)>, JsonRpcError> {
         let Some(from) = TransactionBuilder::from(&*request) else {
             request.set_from(auth.caller);
-            zone_rpc::policy::enforce_contract_creation(request, auth.caller)?;
             return Ok(None);
         };
         if from == auth.caller {
-            zone_rpc::policy::enforce_contract_creation(request, auth.caller)?;
             return Ok(None);
         }
         if from.is_zero() || !zone_rpc::policy::is_delegated_simulation_request(request, from) {
@@ -1694,7 +1692,7 @@ where
     ) -> BoxFut<'_> {
         Box::pin(async move {
             // Filling estimates gas outside the read audit, so it never simulates another account.
-            zone_rpc::policy::enforce_authorized(&mut request, &auth)?;
+            zone_rpc::policy::enforce_from(&mut request, &auth)?;
             // Filling without a gas limit estimates gas, which simulates the call.
             if request.inner.gas.is_none() {
                 zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;

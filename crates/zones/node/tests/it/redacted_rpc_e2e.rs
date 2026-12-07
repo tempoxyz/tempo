@@ -1280,12 +1280,15 @@ async fn test_simulation_validation_rejects_create_and_overrides() -> eyre::Resu
             .await?;
         assert_eq!(
             create_resp["error"]["code"].as_i64().unwrap(),
-            -32602,
-            "{method} should reject create-style requests",
+            -32003,
+            "{method} should reject create-style requests: {create_resp}",
         );
-        assert_eq!(
-            create_resp["error"]["message"].as_str().unwrap(),
-            "contract creation not supported on zones",
+        assert!(
+            create_resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("contract creation is not supported"),
+            "{method} unexpected create error: {create_resp}",
         );
 
         let user_override_resp = ctx
@@ -1312,23 +1315,6 @@ async fn test_simulation_validation_rejects_create_and_overrides() -> eyre::Resu
             "state overrides not allowed",
         );
     }
-
-    let fill_resp = ctx
-        .call_as_user(
-            "eth_fillTransaction",
-            json!([
-                {
-                    "gas": "0x5208",
-                }
-            ]),
-            &user_signer,
-        )
-        .await?;
-    assert_eq!(fill_resp["error"]["code"].as_i64().unwrap(), -32602);
-    assert_eq!(
-        fill_resp["error"]["message"].as_str().unwrap(),
-        "contract creation not supported on zones",
-    );
 
     Ok(())
 }

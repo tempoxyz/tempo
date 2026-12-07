@@ -19,18 +19,8 @@ use tempo_contracts::{
     },
 };
 use tempo_primitives::{TempoTxEnvelope, is_tip20_prefix, transaction::FEE_PAYER_SIGNATURE_MARKER};
-use zone_primitives::constants::CONTRACT_DEPLOYER_ALLOWLIST;
 
 use crate::{auth::AuthContext, types::JsonRpcError};
-
-/// Enforce all redacted RPC authorization rules for simulation-style requests.
-pub fn enforce_authorized(
-    request: &mut TempoTransactionRequest,
-    auth: &AuthContext,
-) -> Result<(), JsonRpcError> {
-    enforce_from(request, auth)?;
-    enforce_contract_creation(request, auth.caller)
-}
 
 /// Whether `caller` may derive a TIP-1094 master ID's addresses and read its registration: it is
 /// the master ID's recipient or its nonzero creator. A zero caller never qualifies, so an
@@ -154,38 +144,6 @@ pub fn enforce_from(
     }
 }
 
-/// Apply the protocol contract-deployer allowlist to create-style transaction requests.
-///
-/// Plain Ethereum-style create requests (`to = null`) and Tempo AA calls to `TxKind::Create`
-/// are rejected with `-32602 Invalid params` unless the caller is a protocol-allowed deployer.
-pub fn enforce_contract_creation(
-    request: &TempoTransactionRequest,
-    caller: Address,
-) -> Result<(), JsonRpcError> {
-    enforce_contract_creation_with_allowlist(request, caller, CONTRACT_DEPLOYER_ALLOWLIST)
-}
-
-fn enforce_contract_creation_with_allowlist(
-    request: &TempoTransactionRequest,
-    caller: Address,
-    allowlist: &[Address],
-) -> Result<(), JsonRpcError> {
-    if allowlist.contains(&caller) {
-        return Ok(());
-    }
-
-    let outer_create = request.inner.to.is_some_and(|to| to.is_create());
-    let implicit_plain_create = request.calls.is_empty() && request.inner.to.is_none();
-    let tempo_create = request.calls.iter().any(|call| call.to.is_create());
-    if outer_create || implicit_plain_create || tempo_create {
-        return Err(JsonRpcError::invalid_params(
-            "contract creation not supported on zones",
-        ));
-    }
-
-    Ok(())
-}
-
 /// Decode a raw transaction and verify the recovered sender matches the
 /// authenticated caller. Returns `-32003 Transaction rejected` on mismatch.
 pub fn verify_raw_tx_sender(data: &[u8], auth: &AuthContext) -> Result<(), JsonRpcError> {
@@ -228,63 +186,6 @@ mod tests {
             },
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn contract_creation_policy_allows_standard_call_request() {
-        let request = call_request(Some(call_target(0x11)));
-        assert!(enforce_contract_creation(&request, Address::repeat_byte(0x01)).is_ok());
-    }
-
-    #[test]
-    fn contract_creation_policy_rejects_plain_create_request() {
-        let request = call_request(None);
-        let err = enforce_contract_creation(&request, Address::repeat_byte(0x01)).unwrap_err();
-        assert_eq!(err.code, -32602);
-        assert_eq!(err.message, "contract creation not supported on zones");
-    }
-
-    #[test]
-    fn contract_creation_policy_rejects_explicit_outer_create_request() {
-        let request = call_request(Some(TxKind::Create));
-        let err = enforce_contract_creation(&request, Address::repeat_byte(0x01)).unwrap_err();
-        assert_eq!(err.code, -32602);
-        assert_eq!(err.message, "contract creation not supported on zones");
-    }
-
-    #[test]
-    fn contract_creation_policy_allows_tempo_calls_without_outer_to() {
-        let mut request = call_request(None);
-        request.calls = vec![Call {
-            to: call_target(0x22),
-            value: U256::ZERO,
-            input: Bytes::default(),
-        }];
-
-        assert!(enforce_contract_creation(&request, Address::repeat_byte(0x01)).is_ok());
-    }
-
-    #[test]
-    fn contract_creation_policy_rejects_tempo_create_call() {
-        let mut request = call_request(None);
-        request.calls = vec![Call {
-            to: TxKind::Create,
-            value: U256::ZERO,
-            input: Bytes::default(),
-        }];
-
-        let err = enforce_contract_creation(&request, Address::repeat_byte(0x01)).unwrap_err();
-        assert_eq!(err.code, -32602);
-        assert_eq!(err.message, "contract creation not supported on zones");
-    }
-
-    #[test]
-    fn contract_creation_policy_allows_designated_deployer() {
-        let caller = Address::repeat_byte(0x11);
-        let request = call_request(None);
-
-        assert!(enforce_contract_creation_with_allowlist(&request, caller, &[]).is_err());
-        assert!(enforce_contract_creation_with_allowlist(&request, caller, &[caller]).is_ok());
     }
 
     #[test]
