@@ -834,17 +834,6 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         ZONE_OUTBOX_ADDRESS,
         Bytes::from(IZoneOutbox::getPendingWithdrawalsCall {}.abi_encode()),
     );
-    let transfer_from_dave = (
-        PATH_USD_ADDRESS,
-        Bytes::from(
-            ITIP20::transferFromCall {
-                from: dave.address,
-                to: carol.address,
-                amount: U256::from(1),
-            }
-            .abi_encode(),
-        ),
-    );
     let arbitrary_target = (carol.address, Bytes::new());
     let simulate_as =
         async |method: &str, index: u32, from: Address, (to, input): &(Address, Bytes)| {
@@ -862,13 +851,8 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
                 );
             }
         }
-        // Disallowed targets and third-party transferFrom stay bound to the authenticated caller.
-        for call in [
-            &can_read,
-            &pending_withdrawals,
-            &transfer_from_dave,
-            &arbitrary_target,
-        ] {
+        // Disallowed targets stay bound to the authenticated caller.
+        for call in [&can_read, &pending_withdrawals, &arbitrary_target] {
             let body = simulate_as(method, 170, alice.address, call).await?;
             assert_eq!(
                 body["error"]["code"].as_i64(),

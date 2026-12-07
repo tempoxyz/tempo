@@ -1304,7 +1304,7 @@ where
         if from == auth.caller {
             return Ok(None);
         }
-        if from.is_zero() || !zone_rpc::policy::is_delegated_simulation_request(request, from) {
+        if from.is_zero() || !zone_rpc::policy::is_delegated_simulation_request(request) {
             return Err(JsonRpcError::account_mismatch());
         }
         let Some(ReadAccess::Delegated { latest }) = self.read_access(auth.caller, from)? else {

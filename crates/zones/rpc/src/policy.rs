@@ -10,7 +10,7 @@ use alloy_sol_types::SolCall;
 use tempo_alloy::rpc::TempoTransactionRequest;
 use tempo_contracts::{
     precompiles::{
-        ACCOUNT_KEYCHAIN_ADDRESS, ITIP20, NONCE_PRECOMPILE_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS,
+        ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS,
         STORAGE_CREDITS_ADDRESS,
     },
     zones::{
@@ -65,14 +65,13 @@ pub fn enforce_registration_party(
     Ok(())
 }
 
-/// Whether every target of `request` is allowed when simulating as another readable account `from`.
+/// Whether every target of `request` is allowed when simulating as another readable account.
 ///
 /// Limits delegated simulations to account-scoped precompiles and user-initiated withdrawal/refund
 /// calls so `ZoneIdentity`, `ZoneAddressRegistry`, sequencer-only views, and deployed contracts
 /// stay bound to the authenticated caller. Rejects non-marker `fee_payer_signature` values so
-/// delegated simulations cannot debit another sponsor, and allows TIP-20 `transferFrom` /
-/// `transferFromWithMemo` only when their owner argument equals `from`.
-pub fn is_delegated_simulation_request(request: &TempoTransactionRequest, from: Address) -> bool {
+/// delegated simulations cannot debit another sponsor.
+pub fn is_delegated_simulation_request(request: &TempoTransactionRequest) -> bool {
     if !matches!(
         request.fee_payer_signature,
         None | Some(FEE_PAYER_SIGNATURE_MARKER)
@@ -84,28 +83,17 @@ pub fn is_delegated_simulation_request(request: &TempoTransactionRequest, from: 
             return false;
         };
         let selector = input.get(..4);
-        if is_tip20_prefix(target) {
-            return match selector {
-                Some(s) if s == ITIP20::transferFromCall::SELECTOR => {
-                    ITIP20::transferFromCall::abi_decode_validate(input)
-                        .is_ok_and(|call| call.from == from)
-                }
-                Some(s) if s == ITIP20::transferFromWithMemoCall::SELECTOR => {
-                    ITIP20::transferFromWithMemoCall::abi_decode_validate(input)
-                        .is_ok_and(|call| call.from == from)
-                }
-                _ => true,
-            };
-        }
-        matches!(
-            target,
-            NONCE_PRECOMPILE_ADDRESS
-                | ACCOUNT_KEYCHAIN_ADDRESS
-                | STORAGE_CREDITS_ADDRESS
-                | RECEIVE_POLICY_GUARD_ADDRESS
-        ) || (target == ZONE_OUTBOX_ADDRESS
-            && (selector == Some(IZoneOutbox::requestWithdrawal_0Call::SELECTOR.as_slice())
-                || selector == Some(IZoneOutbox::requestWithdrawal_1Call::SELECTOR.as_slice())))
+        is_tip20_prefix(target)
+            || matches!(
+                target,
+                NONCE_PRECOMPILE_ADDRESS
+                    | ACCOUNT_KEYCHAIN_ADDRESS
+                    | STORAGE_CREDITS_ADDRESS
+                    | RECEIVE_POLICY_GUARD_ADDRESS
+            )
+            || (target == ZONE_OUTBOX_ADDRESS
+                && (selector == Some(IZoneOutbox::requestWithdrawal_0Call::SELECTOR.as_slice())
+                    || selector == Some(IZoneOutbox::requestWithdrawal_1Call::SELECTOR.as_slice())))
             || (target == ZONE_INBOX_ADDRESS
                 && selector == Some(IZoneInbox::claimRefundCall::SELECTOR.as_slice()))
     };
@@ -164,7 +152,7 @@ pub fn verify_raw_tx_sender(data: &[u8], auth: &AuthContext) -> Result<(), JsonR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::{B256, Bytes, U256};
+    use alloy_primitives::{Bytes, U256};
     use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
     use tempo_contracts::{
         precompiles::{PATH_USD_ADDRESS, TIP403_REGISTRY_ADDRESS},
@@ -245,84 +233,11 @@ mod tests {
     fn delegated_simulation_request_single_target(to: Option<TxKind>, input: &[u8]) -> bool {
         let mut request = call_request(to);
         request.inner.input = TransactionInput::new(Bytes::copy_from_slice(input));
-        is_delegated_simulation_request(&request, Address::repeat_byte(0x01))
-    }
-
-    #[test]
-    fn delegated_simulation_request_tip20_transfer_from() {
-        let from = Address::repeat_byte(0x01);
-        let other = Address::repeat_byte(0x02);
-        let req_with = |input: Vec<u8>| {
-            let mut request = call_request(Some(TxKind::Call(PATH_USD_ADDRESS)));
-            request.inner.input = TransactionInput::new(Bytes::from(input));
-            request
-        };
-
-        let self_transfer = ITIP20::transferFromCall {
-            from,
-            to: other,
-            amount: U256::from(1),
-        }
-        .abi_encode();
-        assert!(is_delegated_simulation_request(
-            &req_with(self_transfer),
-            from
-        ));
-
-        let other_transfer = ITIP20::transferFromCall {
-            from: other,
-            to: from,
-            amount: U256::from(1),
-        }
-        .abi_encode();
-        assert!(!is_delegated_simulation_request(
-            &req_with(other_transfer),
-            from
-        ));
-
-        let self_memo = ITIP20::transferFromWithMemoCall {
-            from,
-            to: other,
-            amount: U256::from(1),
-            memo: B256::ZERO,
-        }
-        .abi_encode();
-        assert!(is_delegated_simulation_request(&req_with(self_memo), from));
-
-        let other_memo = ITIP20::transferFromWithMemoCall {
-            from: other,
-            to: from,
-            amount: U256::from(1),
-            memo: B256::ZERO,
-        }
-        .abi_encode();
-        assert!(!is_delegated_simulation_request(
-            &req_with(other_memo),
-            from
-        ));
-
-        // Truncated and non-canonically padded transferFrom calldata fail closed.
-        assert!(!is_delegated_simulation_request(
-            &req_with(ITIP20::transferFromCall::SELECTOR.to_vec()),
-            from
-        ));
-        let mut dirty_padding = ITIP20::transferFromCall {
-            from,
-            to: other,
-            amount: U256::from(1),
-        }
-        .abi_encode();
-        dirty_padding[4] = 1;
-        assert!(!is_delegated_simulation_request(
-            &req_with(dirty_padding),
-            from
-        ));
+        is_delegated_simulation_request(&request)
     }
 
     #[test]
     fn delegated_simulation_request_aa_batches() {
-        let from = Address::repeat_byte(0x01);
-        let other = Address::repeat_byte(0x02);
         let mut request = call_request(None);
         request.calls = vec![
             Call {
@@ -336,47 +251,28 @@ mod tests {
                 input: Bytes::copy_from_slice(&IZoneOutbox::requestWithdrawal_1Call::SELECTOR),
             },
         ];
-        assert!(is_delegated_simulation_request(&request, from));
+        assert!(is_delegated_simulation_request(&request));
 
         // Any disallowed call in the batch rejects the whole request.
-        let mut with_other_transfer_from = request.clone();
-        with_other_transfer_from.calls.push(Call {
-            to: TxKind::Call(PATH_USD_ADDRESS),
-            value: U256::ZERO,
-            input: Bytes::from(
-                ITIP20::transferFromCall {
-                    from: other,
-                    to: from,
-                    amount: U256::from(1),
-                }
-                .abi_encode(),
-            ),
-        });
-        assert!(!is_delegated_simulation_request(
-            &with_other_transfer_from,
-            from
-        ));
-
         request.calls.push(Call {
             to: TxKind::Call(ZONE_IDENTITY_ADDRESS),
             value: U256::ZERO,
             input: Bytes::default(),
         });
-        assert!(!is_delegated_simulation_request(&request, from));
+        assert!(!is_delegated_simulation_request(&request));
     }
 
     #[test]
     fn delegated_simulation_request_fee_payer_signature() {
-        let from = Address::repeat_byte(0x01);
         let mut request = call_request(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)));
         request.inner.input = TransactionInput::new(Bytes::copy_from_slice(
             &IZoneOutbox::requestWithdrawal_0Call::SELECTOR,
         ));
-        assert!(is_delegated_simulation_request(&request, from));
+        assert!(is_delegated_simulation_request(&request));
 
         // The sponsor gas-estimation marker carries no sponsor and is stripped before execution.
         request.fee_payer_signature = Some(FEE_PAYER_SIGNATURE_MARKER);
-        assert!(is_delegated_simulation_request(&request, from));
+        assert!(is_delegated_simulation_request(&request));
 
         // Any real fee payer signature is rejected.
         request.fee_payer_signature = Some(alloy_primitives::Signature::new(
@@ -384,6 +280,6 @@ mod tests {
             U256::from(1),
             false,
         ));
-        assert!(!is_delegated_simulation_request(&request, from));
+        assert!(!is_delegated_simulation_request(&request));
     }
 }
