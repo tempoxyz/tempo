@@ -574,6 +574,9 @@ async fn assert_handoff_stalls_without_incoming_quorum(
 }
 
 async fn handoff_activated_during_fault(cluster: &RealP2pCluster) -> eyre::Result<bool> {
+    // A may still hold its last Zone block open for a Tempo block it will never see. That block
+    // carries A's own pre-activation anchor and seals once the hold cap passes, so measure after.
+    tokio::time::sleep(zone_node::engine::MAX_OPEN_BLOCK_HOLD + Duration::from_millis(500)).await;
     let a_height_before_wait = cluster.nodes[OUTGOING_LEADER]
         .provider()
         .get_block_number()
