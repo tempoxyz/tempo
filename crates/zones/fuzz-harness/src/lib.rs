@@ -9,6 +9,7 @@
 //! runs either.
 
 mod accounts;
+mod chain;
 mod consensus;
 mod engine;
 mod types;
@@ -24,18 +25,23 @@ use tempo_primitives::TempoTxEnvelope;
 
 pub use accounts::Last;
 pub use consensus::ZoneConsensus;
-pub use engine::{L1, Zone};
-pub use types::{L1StateInput, ZoneHarnessInput};
+pub use engine::{L1, L1Chain, Zone};
+pub use types::{L1Input, L1StateInput, ZoneHarnessInput};
 
 /// Executes `input` on a zone that reads its L1 state. Returns the outcome and, unless its error
 /// is `None`, why it stopped short.
 pub fn run(input: ZoneHarnessInput) -> (TempoHarnessOutcome, Option<Rejection>) {
-    let (senders, named) = watched(&input.input);
-    tempo_fuzz_engine::run(&Zone::new(input.l1, senders, named), input.input)
+    match input.l1 {
+        L1Input::State(l1) => {
+            let (senders, named) = watched(&input.input);
+            tempo_fuzz_engine::run(&Zone::new(L1::state(l1), senders, named), input.input)
+        }
+        L1Input::Chain(tempo) => chain::run(&tempo, input.input),
+    }
 }
 
 /// The accounts `input` names, which the account checks watch: its senders, and its pre-state's.
-fn watched(input: &TempoHarnessInput) -> (Vec<Address>, Vec<Address>) {
+pub(crate) fn watched(input: &TempoHarnessInput) -> (Vec<Address>, Vec<Address>) {
     match input {
         // The zone engine rejects transaction inputs before running any check.
         TempoHarnessInput::Transaction(_) => (Vec::new(), Vec::new()),
