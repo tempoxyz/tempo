@@ -14770,6 +14770,7 @@ dependencies = [
  "reth-primitives-traits",
  "reth-trie-common",
  "serde",
+ "serde_json",
  "tempo-chainspec",
  "tempo-contracts",
  "tempo-dkg-onchain-artifacts",
@@ -14828,6 +14829,7 @@ version = "1.19.2"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
+ "evm2",
  "invariants-core",
  "tempo-contracts",
  "tempo-hardfork",

@@ -48,6 +48,8 @@ pub struct Tx {
     pub success: bool,
     /// The gas it spent before the refund, execution and state gas together.
     pub gas_spent: u64,
+    /// The most fee it may pay, which the fee manager plans its fee swap for.
+    pub fee_limit: U256,
     /// Who its signatures authorize it for.
     pub authority: configurable_account::Authority,
 }
@@ -172,11 +174,11 @@ areas! {
         model: tip20::check => [tip20::CHECKS, tip20::roles::CHECKS],
     }
     FeeAmm {
-        model: fee_amm::check => [fee_amm::CHECKS, fee_amm::FLOW_CHECKS, fee_amm::exit::CHECKS],
+        model: fee_amm::check => [fee_amm::CHECKS, fee_amm::exit::CHECKS],
         view: fee_amm::VIEW => "The fee manager's views answer.",
     }
     Dex {
-        model: dex::check => [dex::CHECKS, dex::STEP_CHECKS],
+        model: dex::check => [dex::CHECKS, dex::FLOW_CHECKS, dex::stale::CHECKS],
         view: dex::VIEW => "The stablecoin DEX's views answer.",
     }
     ConfigurableAccount {
@@ -206,11 +208,6 @@ areas! {
 /// Every Tempo check, whatever its context.
 pub fn all() -> impl Iterator<Item = &'static dyn AnyCheck<TempoHardfork>> {
     Area::ALL.iter().flat_map(|area| area.checks())
-}
-
-/// `value` as text, `missing` when there is none.
-fn or_text(value: Option<U256>, missing: &str) -> String {
-    value.map_or_else(|| missing.to_string(), |value| value.to_string())
 }
 
 #[cfg(test)]
