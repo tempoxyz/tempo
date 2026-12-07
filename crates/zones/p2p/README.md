@@ -166,9 +166,9 @@ members included:
 {"jsonrpc": "2.0", "id": 1, "method": "zone_forceRecovery", "params": [{"leader": "0x2222222222222222222222222222222222222222", "recoveryBlockHash": "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}
 ```
 
-`leader` is the `secp256k1_address` of a quorum member. The hash must be the highest live canonical
-head among the surviving quorum members (`eth_getBlockByNumber("latest")`), not
-`zone_getSequencerInfo`'s `localTip`, which reports the persisted tip and can trail it. Nodes
+`leader` is the `secp256k1_address` of a quorum member. The hash must be the highest
+`zone_getSequencerInfo` `localTip` among the surviving quorum members. Sequencers persist every
+block, so once the leader stops that tip matches their live head. Nodes
 backfill only from quorum members, so unwind any node, RPC-only members included, whose head is
 past that block. A node rejects the directive until the block is persisted and in its canonical
 chain, so retry a node that is still backfilling or persisting. The recovery anchor and Portal

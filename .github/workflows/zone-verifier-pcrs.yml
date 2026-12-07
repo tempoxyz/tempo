@@ -6,12 +6,12 @@ on:
   push:
     branches: [main]
     paths:
-      - "crates/precompiles/src/zone_verifier/pcrs.json"
+      - "crates/chainspec/src/zone_verifier/pcrs.json"
       - ".github/scripts/verify-zone-verifier-pcrs.sh"
       - ".github/workflows/zone-verifier-pcrs.yml"
   pull_request:
     paths:
-      - "crates/precompiles/src/zone_verifier/pcrs.json"
+      - "crates/chainspec/src/zone_verifier/pcrs.json"
       - ".github/scripts/verify-zone-verifier-pcrs.sh"
       - ".github/workflows/zone-verifier-pcrs.yml"
   merge_group:

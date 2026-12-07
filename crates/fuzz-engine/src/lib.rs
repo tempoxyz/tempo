@@ -20,7 +20,7 @@ mod state;
 mod trace;
 
 pub use chain::chain_spec_on;
-pub use engine::{BlockConsensus, Chain, Engine, EvmConfig, Tempo};
+pub use engine::{BlockConsensus, Chain, Engine, EvmConfig, Tempo, dev_genesis, set_genesis};
 pub use execute::run;
 pub use rejection::Rejection;
 pub use state::genesis_cache;

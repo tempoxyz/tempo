@@ -2392,43 +2392,6 @@ contract ZonePortalTest is BaseTest {
         vm.stopPrank();
     }
 
-    function test_setTransfersEnabled_defaultsOffAndToggles() public {
-        assertFalse(portal.transfersEnabled());
-
-        vm.expectEmit(false, false, false, true);
-        emit IZonePortal.TransfersEnabledUpdated(true);
-        vm.prank(admin);
-        portal.setTransfersEnabled(true);
-        assertTrue(portal.transfersEnabled());
-
-        vm.expectEmit(false, false, false, true);
-        emit IZonePortal.TransfersEnabledUpdated(false);
-        vm.prank(admin);
-        portal.setTransfersEnabled(false);
-        assertFalse(portal.transfersEnabled());
-    }
-
-    function test_setTransfersEnabled_revertsIfNotAdmin() public {
-        vm.prank(alice);
-        vm.expectRevert(IZonePortal.NotAdmin.selector);
-        portal.setTransfersEnabled(true);
-    }
-
-    function test_setTransfersEnabled_revertsAfterAccessPolicyAbdication() public {
-        vm.prank(admin);
-        portal.abdicate(Capability.AccessPolicy);
-        vm.warp(block.timestamp + 30 days);
-
-        vm.prank(admin);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                IZonePortal.CapabilityAbdicated.selector, Capability.AccessPolicy
-            )
-        );
-        portal.setTransfersEnabled(true);
-        assertFalse(portal.transfersEnabled());
-    }
-
     function test_setIdentityConfig_revertsAfterAccessPolicyAbdication() public {
         vm.prank(admin);
         portal.abdicate(Capability.AccessPolicy);
@@ -2454,8 +2417,6 @@ contract ZonePortalTest is BaseTest {
         portal.setIdentityConfig(registrar, true);
         assertEq(address(uint160(_identityWord())), registrar);
         assertEq(_identityWord() >> 160, 1);
-        // The transfer flag sharing the slot is untouched.
-        assertFalse(portal.transfersEnabled());
 
         vm.prank(admin);
         portal.setIdentityConfig(registrar, false);
@@ -2463,9 +2424,9 @@ contract ZonePortalTest is BaseTest {
         assertEq(_identityWord() >> 160, 0);
     }
 
-    /// Registrar and enforcement flag: slot 28 from byte 10 on.
+    /// Registrar and enforcement flag: slot 28 from byte 9 on.
     function _identityWord() internal view returns (uint256) {
-        return uint256(vm.load(address(portal), bytes32(uint256(28)))) >> 80;
+        return uint256(vm.load(address(portal), bytes32(uint256(28)))) >> 72;
     }
 
     function test_setIdentityConfig_revertsIfNotAdmin() public {
@@ -4985,6 +4946,86 @@ contract ZonePortalTest is BaseTest {
 
         // But callback should NOT have been called
         assertEq(successfulReceiver.callCount(), callCountBefore);
+    }
+
+    function test_plainWithdrawal_paysOutMemo() public {
+        bytes32 memo = keccak256("invoice-42");
+        Withdrawal memory w = _processPlainWithdrawalTo(bob, memo, false);
+
+        vm.expectEmit(true, true, true, true, address(pathUSD));
+        emit ITIP20.TransferWithMemo(address(portal), bob, 500e6, memo);
+        vm.expectEmit(true, true, false, true, address(portal));
+        emit IZonePortal.WithdrawalProcessed(bob, w.senderTag, address(pathUSD), 500e6, true);
+
+        uint256 bobBalanceBefore = pathUSD.balanceOf(bob);
+        portal.processWithdrawals(_singleWithdrawal(w), bytes32(0));
+        assertEq(pathUSD.balanceOf(bob), bobBalanceBefore + 500e6);
+    }
+
+    function test_plainWithdrawal_zeroMemoEmitsNoMemoEvent() public {
+        Withdrawal memory w = _processPlainWithdrawalTo(bob, bytes32(0), false);
+
+        vm.recordLogs();
+        portal.processWithdrawals(_singleWithdrawal(w), bytes32(0));
+
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i; i < logs.length; ++i) {
+            assertTrue(logs[i].topics[0] != ITIP20.TransferWithMemo.selector);
+        }
+    }
+
+    function test_plainWithdrawal_memoTransferFailureBouncesBack() public {
+        bytes32 memo = keccak256("invoice-42");
+        Withdrawal memory w = _processPlainWithdrawalTo(bob, memo, true);
+
+        uint256 bobBalanceBefore = pathUSD.balanceOf(bob);
+        vm.expectEmit(true, true, false, true, address(portal));
+        emit IZonePortal.WithdrawalProcessed(bob, w.senderTag, address(pathUSD), 500e6, false);
+        portal.processWithdrawals(_singleWithdrawal(w), bytes32(0));
+        assertEq(pathUSD.balanceOf(bob), bobBalanceBefore);
+    }
+
+    /// @dev Deposits 1000e6 from alice and submits a batch holding one 500e6 plain withdrawal to
+    ///      `to` with `memo`. With `pausePathUSD`, pathUSD is paused so the payout fails.
+    function _processPlainWithdrawalTo(
+        address to,
+        bytes32 memo,
+        bool pausePathUSD
+    )
+        internal
+        returns (Withdrawal memory w)
+    {
+        vm.startPrank(alice);
+        pathUSD.approve(address(portal), 1000e6);
+        _deposit(portal, address(pathUSD), alice, 1000e6, bytes32(""), alice);
+        vm.stopPrank();
+
+        w = _withdrawal(address(pathUSD), alice, to, 500e6, memo, 0, alice, "");
+        bytes32 wHash = hasher.hashWithTail(w, bytes32(0));
+
+        vm.roll(block.number + 1);
+        _submitBatch(
+            portal,
+            uint64(block.number - 1),
+            0,
+            BlockTransition({ prevBlockHash: portal.blockHash(), nextBlockHash: keccak256("s1") }),
+            DepositQueueTransition({
+                prevProcessedHash: bytes32(0),
+                nextProcessedHash: portal.currentDepositQueueHash(),
+                prevDepositNumber: 0,
+                nextDepositNumber: 0
+            }),
+            wHash,
+            "",
+            ""
+        );
+
+        if (pausePathUSD) {
+            vm.startPrank(pathUSDAdmin);
+            pathUSD.grantRole(_PAUSE_ROLE, pathUSDAdmin);
+            pathUSD.pause();
+            vm.stopPrank();
+        }
     }
 
     function test_withdrawal_receivePolicyBlocked_enqueuesBounceBack() public {

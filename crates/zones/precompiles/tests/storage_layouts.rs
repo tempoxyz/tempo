@@ -47,11 +47,6 @@ fn zone_portal_slot_constants_match_solidity() {
     .map(|(name, slot)| RustStorageSlot::new(name, slot));
     let packed = [
         (
-            "transfersEnabled",
-            portal::slots::TRANSFERS_ENABLED,
-            portal::slots::TRANSFERS_ENABLED_OFFSET,
-        ),
-        (
             "depositBucketBase",
             portal::slots::DEPOSIT_BUCKET_BASE,
             portal::slots::DEPOSIT_BUCKET_BASE_OFFSET,
@@ -75,6 +70,16 @@ fn zone_portal_slot_constants_match_solidity() {
             "depositPriceBlock",
             portal::slots::DEPOSIT_PRICE_BLOCK,
             portal::slots::DEPOSIT_PRICE_BLOCK_OFFSET,
+        ),
+        (
+            "_identityRegistrar",
+            portal::slots::IDENTITY_REGISTRAR,
+            portal::slots::IDENTITY_REGISTRAR_OFFSET,
+        ),
+        (
+            "_identityEnforced",
+            portal::slots::IDENTITY_ENFORCED,
+            portal::slots::IDENTITY_ENFORCED_OFFSET,
         ),
         (
             "depositPriceTier",
