@@ -206,6 +206,10 @@ jobs:
             echo "$RETH_TOML" | grep -m1 "github.com/$1\", rev = " | sed 's/.*rev = "\([^"]*\)".*/\1/' || true
           }
           set_pin() {
+            if ! grep -Eq "github\.com/$1\", rev = \"[0-9a-f]{7,40}\"" Cargo.toml; then
+              echo "::error::Upstream pins $1 from Git, but Tempo has no matching pin to update"
+              return 1
+            fi
             find . -name 'Cargo.toml' -exec sed -i "s|github.com/$1\", rev = \"[0-9a-f]*\"|github.com/$1\", rev = \"$2\"|g" {} +
             echo "Set $1 rev: $2"
           }
@@ -236,12 +240,19 @@ jobs:
           import tomllib
           from pathlib import Path
 
-          upstream = tomllib.loads(sys.argv[1])["workspace"]["dependencies"]
+          upstream = tomllib.loads(sys.argv[1])
           manifest = Path("Cargo.toml")
           text = manifest.read_text()
 
+          def require_unpatched(*names):
+              for patches in upstream.get("patch", {}).values():
+                  for name, spec in patches.items():
+                      package = spec.get("package", name) if isinstance(spec, dict) else name
+                      if package in names:
+                          raise SystemExit(f"Upstream still patches {package}; refusing to switch it to crates.io")
+
           def requirement(name):
-              dep = upstream.get(name, {})
+              dep = upstream["workspace"]["dependencies"].get(name, {})
               if isinstance(dep, str):
                   return dep
               if dep.keys() & {"git", "path", "registry", "workspace"} or "version" not in dep:
@@ -258,6 +269,8 @@ jobs:
               print(f"Set {name} crates.io requirement: {version}")
 
           if not sys.argv[3]:
+              require_unpatched("reth-codecs", "reth-codecs-derive", "reth-primitives-traits",
+                                "reth-rpc-traits", "reth-zstd-compressors")
               core_patch = r'^reth-[\w-]+ = \{ git = "https://github\.com/paradigmxyz/reth-core", rev = "[^"]+" \}\n'
               text = re.sub(core_patch, "", text, flags=re.M)
               text = text.replace("\n\n# reth-core\n", "\n")
@@ -265,6 +278,7 @@ jobs:
                   set_version(name, requirement(name))
 
           if not sys.argv[4]:
+              require_unpatched("evm2", "evm2-jit", "evm2-inspectors", "evm2-macros")
               evm2_patch = r'^\[patch\."https://github\.com/alloy-rs/evm2"\]\n(?:evm2[\w-]* = [^\n]+\n)+\n?'
               text = re.sub(evm2_patch, "", text, flags=re.M)
               text = re.sub(r'^# evm2 is patched through[^\n]*\n# rejects a patch from the same source\.\n', "", text, flags=re.M)
