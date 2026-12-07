@@ -91,7 +91,7 @@ impl TempoAaTx {
                         signature,
                         signed: ConfigurableRoleSigned::Keychain(keychain.user_address),
                     }),
-                TempoSignature::Primitive(_) => None,
+                TempoSignature::Primitive(_) | TempoSignature::BenchmarkPadded(_) => None,
             },
             self.tx().key_authorization.as_ref().and_then(|auth| {
                 Some(ConfigurableRole {
@@ -149,7 +149,7 @@ impl TempoTxEnv {
     /// Whether the sender signs with a bare primitive key, as every non-AA transaction does.
     fn signed_by_primitive_root(&self) -> bool {
         self.as_aa().is_none_or(|aa| match aa.signature() {
-            TempoSignature::Primitive(_) => true,
+            TempoSignature::Primitive(_) | TempoSignature::BenchmarkPadded(_) => true,
             TempoSignature::Keychain(_) | TempoSignature::ConfigurableAccount(_) => false,
         })
     }

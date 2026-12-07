@@ -9,7 +9,7 @@ use crate::{
     crypto,
     gas::{P256_VERIFY_GAS, SECP256K1_VERIFY_GAS, WEBAUTHN_VERIFY_GAS},
 };
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use alloy_consensus::crypto::RecoveryError;
 use alloy_eips::eip7623::{STANDARD_TOKEN_COST, tokens_in_calldata};
 use alloy_primitives::{Address, B256, Bytes, Signature, keccak256};
@@ -32,6 +32,57 @@ pub const SIGNATURE_TYPE_P256: u8 = 0x01;
 pub const SIGNATURE_TYPE_WEBAUTHN: u8 = 0x02;
 pub const SIGNATURE_TYPE_KEYCHAIN: u8 = 0x03;
 pub const SIGNATURE_TYPE_KEYCHAIN_V2: u8 = 0x04;
+
+pub(crate) const BENCHMARK_SIGNATURE_TYPE: u8 = 0xff;
+const BENCHMARK_SIGNATURE_LEN: usize = 7 * 1024;
+
+/// A secp256k1 transaction signature with an opaque, fixed-size benchmark payload.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "Bytes", into = "Bytes"))]
+pub struct BenchmarkSignature {
+    signature: PrimitiveSignature,
+    padding: Bytes,
+}
+
+impl TryFrom<Bytes> for BenchmarkSignature {
+    type Error = &'static str;
+
+    fn try_from(bytes: Bytes) -> Result<Self, Self::Error> {
+        if bytes.len() != BENCHMARK_SIGNATURE_LEN || bytes[0] != BENCHMARK_SIGNATURE_TYPE {
+            return Err("Invalid benchmark signature encoding");
+        }
+        let end = 1 + SECP256K1_SIGNATURE_LENGTH;
+        Ok(Self {
+            signature: PrimitiveSignature::from_bytes(&bytes[1..end])?,
+            padding: bytes.slice(end..),
+        })
+    }
+}
+
+impl From<BenchmarkSignature> for Bytes {
+    fn from(signature: BenchmarkSignature) -> Self {
+        TempoSignature::BenchmarkPadded(Box::new(signature)).to_bytes()
+    }
+}
+
+#[cfg(any(test, feature = "arbitrary"))]
+impl<'a> arbitrary::Arbitrary<'a> for BenchmarkSignature {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let seed = u.arbitrary::<[u8; 16]>()?;
+        let r = alloy_primitives::U256::from_le_slice(&seed);
+        let s = r;
+        let signature = PrimitiveSignature::Secp256k1(Signature::new(r, s, u.arbitrary()?));
+        let padding = alloc::vec![u.arbitrary::<u8>()?; BENCHMARK_SIGNATURE_LEN - 1 - SECP256K1_SIGNATURE_LENGTH].into();
+        Ok(Self { signature, padding })
+    }
+}
+
+impl BenchmarkSignature {
+    pub(super) fn recover(&self, sig_hash: &B256) -> Result<Address, RecoveryError> {
+        self.signature.recover_signer(sig_hash)
+    }
+}
 
 /// P256 signature with pre-hash flag
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -793,6 +844,9 @@ pub enum TempoSignature {
 
     /// Configurable account signature.
     ConfigurableAccount(ConfigurableAccountSignature),
+
+    /// A padded secp256k1 signature accepted only by opted-in benchmark validators.
+    BenchmarkPadded(Box<BenchmarkSignature>),
 }
 
 impl TempoSignature {
@@ -801,6 +855,7 @@ impl TempoSignature {
     pub fn primitive_signatures(&self) -> &[PrimitiveSignature] {
         match self {
             Self::Primitive(signature) => core::slice::from_ref(signature),
+            Self::BenchmarkPadded(signature) => core::slice::from_ref(&signature.signature),
             Self::Keychain(signature) => signature.signature.primitive_signatures(),
             Self::ConfigurableAccount(signature) => signature.signatures(),
         }
@@ -814,6 +869,15 @@ impl TempoSignature {
     pub fn from_bytes(data: &[u8]) -> Result<Self, &'static str> {
         if data.is_empty() {
             return Err("Signature data is empty");
+        }
+
+        if type_identifier(data) == Some(BENCHMARK_SIGNATURE_TYPE) {
+            if data.len() != BENCHMARK_SIGNATURE_LEN {
+                return Err("Invalid benchmark signature encoding");
+            }
+            return BenchmarkSignature::try_from(Bytes::copy_from_slice(data))
+                .map(Box::new)
+                .map(Self::BenchmarkPadded);
         }
 
         // Check if this is a Keychain signature before decoding a direct approval.
@@ -858,7 +922,7 @@ impl TempoSignature {
     pub fn to_bytes(&self) -> Bytes {
         match self {
             Self::Primitive(primitive_sig) => primitive_sig.to_bytes(),
-            Self::Keychain(_) | Self::ConfigurableAccount(_) => {
+            Self::Keychain(_) | Self::ConfigurableAccount(_) | Self::BenchmarkPadded(_) => {
                 let mut bytes = Vec::with_capacity(self.encoded_length());
                 self.encode_bytes_into(&mut bytes);
                 Bytes::from(bytes)
@@ -871,6 +935,11 @@ impl TempoSignature {
     pub fn encode_bytes_into(&self, out: &mut dyn alloy_rlp::BufMut) {
         match self {
             Self::Primitive(primitive_sig) => primitive_sig.encode_bytes_into(out),
+            Self::BenchmarkPadded(signature) => {
+                out.put_u8(BENCHMARK_SIGNATURE_TYPE);
+                signature.signature.encode_bytes_into(out);
+                out.put_slice(&signature.padding);
+            }
             Self::Keychain(keychain_sig) => {
                 // Format: type_byte | user_address (20 bytes) | inner_signature
                 let type_byte = match keychain_sig.version {
@@ -895,6 +964,7 @@ impl TempoSignature {
     pub fn encoded_length(&self) -> usize {
         match self {
             Self::Primitive(primitive_sig) => primitive_sig.encoded_length(),
+            Self::BenchmarkPadded(_) => BENCHMARK_SIGNATURE_LEN,
             Self::Keychain(keychain_sig) => 1 + 20 + keychain_sig.signature.encoded_length(),
             Self::ConfigurableAccount(configurable_account_sig) => {
                 configurable_account_sig.encoded_length()
@@ -906,6 +976,7 @@ impl TempoSignature {
     pub fn primitive_signature_type(&self) -> Option<SignatureType> {
         match self {
             Self::Primitive(primitive_sig) => Some(primitive_sig.signature_type()),
+            Self::BenchmarkPadded(_) => Some(SignatureType::Secp256k1),
             Self::Keychain(keychain_sig) => keychain_sig.signature.primitive_signature_type(),
             Self::ConfigurableAccount(_) => None,
         }
@@ -915,6 +986,9 @@ impl TempoSignature {
     pub fn size(&self) -> usize {
         match self {
             Self::Primitive(primitive_sig) => primitive_sig.size(),
+            Self::BenchmarkPadded(signature) => {
+                1 + signature.signature.size() + signature.padding.len()
+            }
             Self::Keychain(keychain_sig) => 1 + 20 + keychain_sig.signature.size(),
             Self::ConfigurableAccount(configurable_account_sig) => {
                 1 + configurable_account_sig.size()
@@ -947,6 +1021,8 @@ impl TempoSignature {
     ) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
         match self {
             Self::Primitive(primitive_sig) => primitive_sig.recover_signer(sig_hash),
+            // Only AASigned may opt in to this signature, with an explicit test chain ID.
+            Self::BenchmarkPadded(_) => Err(RecoveryError::new()),
             Self::Keychain(keychain_sig) => {
                 // Ensure validity of the keychain signature and cache the key id
                 keychain_sig.key_id(sig_hash)?;

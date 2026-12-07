@@ -378,6 +378,7 @@ pub(crate) async fn authenticate_token(
                 config_commitment,
             }
         }
+        TempoSignature::BenchmarkPadded(_) => return Err(AuthError::InvalidSignature.into()),
         TempoSignature::ConfigurableAccount(configurable_signature) => {
             // The owners' configuration must be the account's Tempo commitment at the anchor, or
             // derive the account while it has none. Before T14 zones reject configurable accounts.

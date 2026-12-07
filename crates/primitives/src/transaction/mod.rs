@@ -26,7 +26,9 @@ pub use tempo_transaction::{
     MAX_WEBAUTHN_SIGNATURE_LENGTH, P256_SIGNATURE_LENGTH, SECP256K1_SIGNATURE_LENGTH,
     SignatureType, TEMPO_EXPIRING_NONCE_KEY, TEMPO_TX_TYPE_ID, TempoTransaction, validate_calls,
 };
-pub use tt_signed::AASigned;
+pub use tt_signed::{
+    AASigned, PADDED_SIGNATURE_BENCHMARK_CHAIN_ID, enable_benchmark_padded_signatures,
+};
 
 use alloc::vec::Vec;
 use alloy_consensus::SignableTransaction;

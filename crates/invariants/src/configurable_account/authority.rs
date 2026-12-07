@@ -26,7 +26,9 @@ pub fn authority(tx: &TempoTxEnvelope, sender: Address) -> Authority {
     };
     let signature_hash = aa.signature_hash();
     match aa.signature() {
-        TempoSignature::Primitive(_) => authority.keys.push(key(Role::Sender, sender)),
+        TempoSignature::Primitive(_) | TempoSignature::BenchmarkPadded(_) => {
+            authority.keys.push(key(Role::Sender, sender))
+        }
         TempoSignature::ConfigurableAccount(signature) => {
             authority
                 .quorums

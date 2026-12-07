@@ -17,12 +17,22 @@ use alloy_rlp::{BufMut, Encodable};
 use core::{
     fmt::Debug,
     hash::{Hash, Hasher},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 #[cfg(not(feature = "std"))]
 use once_cell::race::OnceBox as OnceLock;
 #[cfg(feature = "std")]
 use std::sync::OnceLock;
+
+/// Chain ID used by the isolated TIP-20 benchmark.
+pub const PADDED_SIGNATURE_BENCHMARK_CHAIN_ID: u64 = 42429;
+static PADDED_SIGNATURES_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Enables padded signatures on the isolated benchmark chain for this process.
+pub fn enable_benchmark_padded_signatures() {
+    PADDED_SIGNATURES_ENABLED.store(true, Ordering::Relaxed);
+}
 
 /// A transaction with an AA signature and hash seal.
 ///
@@ -141,7 +151,16 @@ impl AASigned {
         &self,
         sig_hash: &B256,
     ) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
-        let signer = self.signature.recover_signer(sig_hash)?;
+        let signer = if let TempoSignature::BenchmarkPadded(signature) = &self.signature {
+            if self.tx.chain_id != PADDED_SIGNATURE_BENCHMARK_CHAIN_ID
+                || !PADDED_SIGNATURES_ENABLED.load(Ordering::Relaxed)
+            {
+                return Err(alloy_consensus::crypto::RecoveryError::new());
+            }
+            signature.recover(sig_hash)?
+        } else {
+            self.signature.recover_signer(sig_hash)?
+        };
         if let Some(auth) = &self.tx.key_authorization
             && let Some(signature) = auth.signature().as_configurable_account()
         {
@@ -940,6 +959,39 @@ pub(crate) mod tests {
         let h1 = signed.expiring_nonce_hash(sender);
         let h2 = signed.expiring_nonce_hash(sender);
         assert_eq!(h1, h2, "expiring_nonce_hash must be deterministic");
+    }
+
+    #[test]
+    fn padded_signature_recovers_only_on_the_opted_in_benchmark_chain() {
+        use super::super::tt_signature::BENCHMARK_SIGNATURE_TYPE;
+
+        let signer = PrivateKeySigner::from_bytes(&B256::with_last_byte(1)).unwrap();
+        let tx = TempoTransaction {
+            chain_id: PADDED_SIGNATURE_BENCHMARK_CHAIN_ID,
+            ..make_tx()
+        };
+        let signature = sign_hash(&signer, &tx.signature_hash());
+        let mut bytes = alloc::vec![0xaa; 7 * 1024];
+        bytes[0] = BENCHMARK_SIGNATURE_TYPE;
+        bytes[1..66].copy_from_slice(&signature.to_bytes());
+        let signature = TempoSignature::from_bytes(&bytes).unwrap();
+        assert_eq!(signature.to_bytes().as_ref(), bytes);
+        assert_eq!(
+            TempoSignature::from_bytes(&bytes[..bytes.len() - 1]),
+            Err("Invalid benchmark signature encoding")
+        );
+
+        let signed = tx.clone().into_signed(signature.clone());
+        assert!(signed.recover_signer().is_err());
+
+        enable_benchmark_padded_signatures();
+        let benchmark_sender = signed.recover_signer();
+        let wrong_chain = TempoTransaction { chain_id: 1, ..tx }.into_signed(signature);
+        let wrong_chain_sender = wrong_chain.recover_signer();
+        PADDED_SIGNATURES_ENABLED.store(false, Ordering::Relaxed);
+
+        assert_eq!(benchmark_sender.unwrap(), signer.address());
+        assert!(wrong_chain_sender.is_err());
     }
 
     #[test]

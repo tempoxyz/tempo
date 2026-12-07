@@ -187,7 +187,9 @@ fn tempo_signature_roundtrip_keychain_from_token_bytes(root_account: Address, ve
         TempoSignature::Keychain(keychain) => {
             assert_eq!(keychain.key_id(&token.digest).unwrap(), expected_key_id);
         }
-        TempoSignature::Primitive(_) | TempoSignature::ConfigurableAccount(_) => {
+        TempoSignature::Primitive(_)
+        | TempoSignature::ConfigurableAccount(_)
+        | TempoSignature::BenchmarkPadded(_) => {
             panic!("expected keychain signature")
         }
     }

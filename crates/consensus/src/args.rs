@@ -172,6 +172,14 @@ pub struct Args {
     )]
     pub bench_large_blocks: bool,
 
+    /// Accept the 7 KiB padded secp256k1 transaction signature on the isolated TIP-20 chain.
+    #[arg(
+        long = "consensus.bench-padded-signatures",
+        hide = true,
+        requires = "bench_large_blocks"
+    )]
+    pub bench_padded_signatures: bool,
+
     /// Benchmark-only coding marshal: notarize on an assigned shard, certify on a verified block.
     #[arg(long = "consensus.bench-erasure-coded-broadcast", hide = true)]
     pub bench_erasure_coded_broadcast: bool,
