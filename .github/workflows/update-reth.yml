@@ -213,13 +213,77 @@ jobs:
           # Tempo patches alloy-rs/evm2 with DaniPopes/evm2; keep both at the evm2 rev reth builds with.
           EVM2_REV=$(reth_pin DaniPopes/evm2)
           [ -n "$EVM2_REV" ] || EVM2_REV=$(reth_pin alloy-rs/evm2)
-          if [ -z "$RETH_CORE_REV" ] || [ -z "$EVM2_REV" ]; then
-            echo "::error::Could not read reth-core or evm2 rev from reth ${NEW_REV}"
-            exit 1
+          if [ -n "$RETH_CORE_REV" ]; then
+            set_pin paradigmxyz/reth-core "$RETH_CORE_REV"
           fi
-          set_pin paradigmxyz/reth-core "$RETH_CORE_REV"
-          set_pin alloy-rs/evm2 "$EVM2_REV"
-          set_pin DaniPopes/evm2 "$EVM2_REV"
+          if [ -n "$EVM2_REV" ]; then
+            set_pin alloy-rs/evm2 "$EVM2_REV"
+            set_pin DaniPopes/evm2 "$EVM2_REV"
+          fi
+
+          # When upstream releases these crates instead of patching them from Git,
+          # use the same registry dependencies to keep Cargo's crate types unified.
+          if [ -z "$RETH_CORE_REV" ] || [ -z "$EVM2_REV" ]; then
+            RETH_LOCK=$(mktemp)
+            trap 'rm -f "$RETH_LOCK"' EXIT
+            if [ -z "$EVM2_REV" ]; then
+              # evm2-macros is transitive in Reth; its version is in the lockfile.
+              gh api "repos/paradigmxyz/reth/contents/Cargo.lock?ref=${NEW_REV}" -H 'Accept: application/vnd.github.raw' > "$RETH_LOCK"
+            fi
+            python3 - "$RETH_TOML" "$RETH_LOCK" "$RETH_CORE_REV" "$EVM2_REV" <<'PY'
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          upstream = tomllib.loads(sys.argv[1])["workspace"]["dependencies"]
+          manifest = Path("Cargo.toml")
+          text = manifest.read_text()
+
+          def requirement(name):
+              dep = upstream.get(name, {})
+              if isinstance(dep, str):
+                  return dep
+              if dep.keys() & {"git", "path", "registry", "workspace"} or "version" not in dep:
+                  raise SystemExit(f"Expected a crates.io requirement for upstream {name}")
+              return dep["version"]
+
+          def set_version(name, version):
+              global text
+              source = r'(?:git = "[^"]+", rev = "[^"]+"|version = "[^"]+")'
+              pattern = rf'^({re.escape(name)} = \{{ ){source}(?=,| \}})'
+              text, count = re.subn(pattern, lambda m: f'{m[1]}version = "{version}"', text, flags=re.M)
+              if count != 1:
+                  raise SystemExit(f"Expected one workspace dependency for {name}, found {count}")
+              print(f"Set {name} crates.io requirement: {version}")
+
+          if not sys.argv[3]:
+              core_patch = r'^reth-[\w-]+ = \{ git = "https://github\.com/paradigmxyz/reth-core", rev = "[^"]+" \}\n'
+              text = re.sub(core_patch, "", text, flags=re.M)
+              text = text.replace("\n\n# reth-core\n", "\n")
+              for name in ("reth-codecs", "reth-primitives-traits"):
+                  set_version(name, requirement(name))
+
+          if not sys.argv[4]:
+              evm2_patch = r'^\[patch\."https://github\.com/alloy-rs/evm2"\]\n(?:evm2[\w-]* = [^\n]+\n)+\n?'
+              text = re.sub(evm2_patch, "", text, flags=re.M)
+              text = re.sub(r'^# evm2 is patched through[^\n]*\n# rejects a patch from the same source\.\n', "", text, flags=re.M)
+              for name in ("evm2", "evm2-jit"):
+                  set_version(name, requirement(name))
+              lock = tomllib.loads(Path(sys.argv[2]).read_text())
+              macros = [
+                  pkg["version"] for pkg in lock["package"]
+                  if pkg["name"] == "evm2-macros"
+                  and pkg.get("source") == "registry+https://github.com/rust-lang/crates.io-index"
+              ]
+              if len(macros) != 1:
+                  raise SystemExit("Expected one crates.io evm2-macros version in upstream Cargo.lock")
+              set_version("evm2-macros", macros[0])
+
+          tomllib.loads(text)
+          manifest.write_text(text)
+          PY
+          fi
 
       # ── commit rev bump if changed ──────────────────────────────
       - name: Commit reth rev bump
