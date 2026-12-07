@@ -1,7 +1,32 @@
 //! Binary entrypoint for the Tempo node.
 
+/// Non-inlined wrapper around bcmalloc: inlining its fast paths into the tempo binary
+/// crashes rustc 1.100's LLVM (InstCombine SIGSEGV) under the profiling profile.
+use core::alloc::GlobalAlloc as _;
+
+struct NoInlineBcmalloc(commonware_allocator::bcmalloc::Bcmalloc);
+
+unsafe impl core::alloc::GlobalAlloc for NoInlineBcmalloc {
+    #[inline(never)]
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        unsafe { self.0.alloc(layout) }
+    }
+    #[inline(never)]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
+        unsafe { self.0.dealloc(ptr, layout) }
+    }
+    #[inline(never)]
+    unsafe fn alloc_zeroed(&self, layout: core::alloc::Layout) -> *mut u8 {
+        unsafe { self.0.alloc_zeroed(layout) }
+    }
+    #[inline(never)]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: core::alloc::Layout, new_size: usize) -> *mut u8 {
+        unsafe { self.0.realloc(ptr, layout, new_size) }
+    }
+}
+
 #[global_allocator]
-static ALLOC: commonware_allocator::bcmalloc::Bcmalloc = commonware_allocator::bcmalloc::Bcmalloc::new();
+static ALLOC: NoInlineBcmalloc = NoInlineBcmalloc(commonware_allocator::bcmalloc::Bcmalloc::new());
 
 /// Compile-time jemalloc configuration for heap profiling.
 ///
