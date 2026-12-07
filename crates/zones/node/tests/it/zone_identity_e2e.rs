@@ -876,6 +876,19 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
                 "{method} disallowed target as Alice: {body}"
             );
         }
+        // A real feePayerSignature on a delegated simulation is rejected with -32004.
+        let sponsored = serde_json::json!({
+            "from": alice.address,
+            "to": withdraw_to_offramp.0,
+            "input": withdraw_to_offramp.1,
+            "feePayerSignature": { "r": "0x1", "s": "0x1", "v": "0x1b" },
+        });
+        let body = rpc(170, method, serde_json::json!([sponsored, "latest"])).await?;
+        assert_eq!(
+            body["error"]["code"].as_i64(),
+            Some(-32004),
+            "{method} sponsored delegated simulation as Alice: {body}"
+        );
     }
     // eth_fillTransaction never simulates as another account.
     let fill_body = rpc(

@@ -18,7 +18,7 @@ use tempo_contracts::{
         ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS,
     },
 };
-use tempo_primitives::{TempoTxEnvelope, is_tip20_prefix};
+use tempo_primitives::{TempoTxEnvelope, is_tip20_prefix, transaction::FEE_PAYER_SIGNATURE_MARKER};
 use zone_primitives::constants::CONTRACT_DEPLOYER_ALLOWLIST;
 
 use crate::{auth::AuthContext, types::JsonRpcError};
@@ -79,9 +79,16 @@ pub fn enforce_registration_party(
 ///
 /// Limits delegated simulations to account-scoped precompiles and user-initiated withdrawal/refund
 /// calls so `ZoneIdentity`, `ZoneAddressRegistry`, sequencer-only views, and deployed contracts
-/// stay bound to the authenticated caller. On TIP-20 tokens, `transferFrom` and
-/// `transferFromWithMemo` are allowed only when their owner argument equals `from`.
+/// stay bound to the authenticated caller. Rejects non-marker `fee_payer_signature` values so
+/// delegated simulations cannot debit another sponsor, and allows TIP-20 `transferFrom` /
+/// `transferFromWithMemo` only when their owner argument equals `from`.
 pub fn is_delegated_simulation_request(request: &TempoTransactionRequest, from: Address) -> bool {
+    if !matches!(
+        request.fee_payer_signature,
+        None | Some(FEE_PAYER_SIGNATURE_MARKER)
+    ) {
+        return false;
+    }
     let allowed = |to: TxKind, input: &[u8]| {
         let Some(target) = to.to().copied() else {
             return false;
@@ -454,6 +461,28 @@ mod tests {
             value: U256::ZERO,
             input: Bytes::default(),
         });
+        assert!(!is_delegated_simulation_request(&request, from));
+    }
+
+    #[test]
+    fn delegated_simulation_request_fee_payer_signature() {
+        let from = Address::repeat_byte(0x01);
+        let mut request = call_request(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)));
+        request.inner.input = TransactionInput::new(Bytes::copy_from_slice(
+            &IZoneOutbox::requestWithdrawal_0Call::SELECTOR,
+        ));
+        assert!(is_delegated_simulation_request(&request, from));
+
+        // The sponsor gas-estimation marker carries no sponsor and is stripped before execution.
+        request.fee_payer_signature = Some(FEE_PAYER_SIGNATURE_MARKER);
+        assert!(is_delegated_simulation_request(&request, from));
+
+        // Any real fee payer signature is rejected.
+        request.fee_payer_signature = Some(alloy_primitives::Signature::new(
+            U256::from(1),
+            U256::from(1),
+            false,
+        ));
         assert!(!is_delegated_simulation_request(&request, from));
     }
 }
