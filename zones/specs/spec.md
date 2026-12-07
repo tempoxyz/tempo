@@ -830,7 +830,7 @@ currentDepositQueueHash = keccak256(abi.encode(DepositType.WithdrawalBounceBack,
 
 **Zone-side handling.** The next time the sequencer calls `ZoneInbox.advanceTempo`, the inbox sees a `WithdrawalBounceBack` entry, decodes `fallbackNonce` from `to`, and calls `ZoneOutbox.consumeFallbackRecipient(fallbackNonce)`. The outbox returns and deletes the mapped recipient, after which the inbox attempts `IZoneToken.mint(zoneFallbackRecipient, amount)` wrapped in `try/catch`.
 
-If the mint succeeds, the inbox emits `WithdrawalBounceBackProcessed(zoneFallbackRecipient, token, amount)`. If it reverts, the inbox credits the Zone-local refund registry and emits `WithdrawalBounceBackPending(...)`. Either way the bounce-back deposit is fully retired.
+If the mint succeeds, the inbox emits `WithdrawalBounceBackProcessed(zoneFallbackRecipient, fallbackNonce, token, amount)`; before T15 the event has no `fallbackNonce`. If it reverts, the inbox credits the Zone-local refund registry and emits `WithdrawalBounceBackPending(...)`. Either way the bounce-back deposit is fully retired.
 
 The parked balance is exposed through `ZoneInbox.refunds(token, owner)`, which requires its immediate `msg.sender` to equal `owner` or belong to the active sequencer set. Enforcing this at the getter prevents call-forwarding contracts from exposing another account's refund balance. Owners and sequencers must query the getter directly rather than through a multicall contract.
 
@@ -2197,7 +2197,10 @@ interface IZoneInbox {
     ///         with `tempoRefundRecipient == address(0)`) was minted successfully to the
     ///         original `zoneFallbackRecipient` on the zone.
     event WithdrawalBounceBackProcessed(
-        address indexed zoneFallbackRecipient, address token, uint128 amount
+        address indexed zoneFallbackRecipient,
+        uint64 indexed fallbackNonce,
+        address token,
+        uint128 amount
     );
     /// @notice Emitted when the zone-side refund mint for a withdrawal-bounce-back
     ///         deposit reverted (e.g. zone TIP-403 policy forbids the recipient) and

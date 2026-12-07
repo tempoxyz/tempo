@@ -5,7 +5,10 @@ use alloy_sol_types::{SolCall, SolError, SolEvent, SolInterface, SolValue};
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
     precompiles::UnknownFunctionSelector,
-    zones::{DEPOSITS_PER_BUCKET, MAX_UNPROCESSED_TOKEN_ENABLEMENTS},
+    zones::{
+        DEPOSITS_PER_BUCKET, LegacyWithdrawalBounceBackProcessed,
+        MAX_UNPROCESSED_TOKEN_ENABLEMENTS, WithdrawalBounceBackProcessed,
+    },
 };
 use tempo_precompiles::{
     PATH_USD_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS,
@@ -917,6 +920,45 @@ fn withdrawal_bounce_back_consumes_fallback_nonce() -> eyre::Result<()> {
         env.with_storage(|| ZoneOutbox::new().fallback_recipient(nonce))?,
         Address::ZERO
     );
+    Ok(())
+}
+
+#[test_case(TempoHardfork::T13 ; "before t15")]
+#[test_case(TempoHardfork::T15 ; "from t15")]
+fn withdrawal_bounce_back_processed_carries_fallback_nonce_from_t15(
+    hardfork: TempoHardfork,
+) -> eyre::Result<()> {
+    let mut env = ZoneSpec { hardfork, ..spec() }.apply()?;
+    let nonce = 9u64;
+    env.with_storage(|| ZoneOutbox::new().seed_fallback_recipient(nonce, BOB))?;
+    let deposit = WithdrawalBounceBackDeposit {
+        token: PATH_USD_ADDRESS,
+        to: Address::left_padding_from(&nonce.to_be_bytes()),
+        amount: 321,
+    };
+    let queued = env.queue_deposit(DepositType::WithdrawalBounceBack, deposit);
+
+    env.advance_tempo(vec![queued], Vec::new(), Vec::new())?;
+
+    let logs = env.ctx.logs();
+    let current = logs
+        .iter()
+        .filter_map(|log| WithdrawalBounceBackProcessed::decode_log(log).ok())
+        .collect::<Vec<_>>();
+    let legacy = logs
+        .iter()
+        .filter_map(|log| LegacyWithdrawalBounceBackProcessed::decode_log(log).ok())
+        .count();
+    if hardfork >= TempoHardfork::T15 {
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].zoneFallbackRecipient, BOB);
+        assert_eq!(current[0].fallbackNonce, nonce);
+        assert_eq!(current[0].amount, 321);
+        assert_eq!(legacy, 0);
+    } else {
+        assert!(current.is_empty());
+        assert_eq!(legacy, 1);
+    }
     Ok(())
 }
 

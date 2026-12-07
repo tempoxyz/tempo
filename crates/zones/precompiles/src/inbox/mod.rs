@@ -556,14 +556,15 @@ impl ZoneInbox {
         outbox: &mut ZoneOutbox,
         deposit: WithdrawalBounceBackDeposit,
     ) -> ZoneResult<()> {
-        let fallback_nonce = u64::from_be_bytes(
-            deposit.to.as_slice()[12..]
-                .try_into()
-                .expect("address suffix is eight bytes"),
-        );
-        let recipient = outbox.consume_fallback_recipient(ZONE_INBOX_ADDRESS, fallback_nonce)?;
+        let recipient =
+            outbox.consume_fallback_recipient(ZONE_INBOX_ADDRESS, deposit.fallback_nonce())?;
         if self.try_mint(deposit.token, recipient, deposit.amount)? {
-            self.emit_event(deposit.withdrawal_bounce_back_processed_event(recipient))?;
+            // +T15: The event carries the withdrawal's `fallbackNonce`.
+            if self.storage.spec().is_t15() {
+                self.emit_event(deposit.withdrawal_bounce_back_processed_event(recipient))?;
+            } else {
+                self.emit_event(deposit.legacy_withdrawal_bounce_back_processed_event(recipient))?;
+            }
         } else {
             let slot = self.withdrawal_bounce_backs[deposit.token][recipient].slot();
             Slot::<U256>::new(slot, self.address).sinc(U256::from(deposit.amount))?;
