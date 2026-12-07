@@ -971,7 +971,7 @@ pub(crate) mod tests {
             ..make_tx()
         };
         let signature = sign_hash(&signer, &tx.signature_hash());
-        let mut bytes = alloc::vec![0xaa; 7 * 1024];
+        let mut bytes = alloc::vec![0xaa; 1024];
         bytes[0] = BENCHMARK_SIGNATURE_TYPE;
         bytes[1..66].copy_from_slice(&signature.to_bytes());
         let signature = TempoSignature::from_bytes(&bytes).unwrap();

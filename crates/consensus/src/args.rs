@@ -172,7 +172,7 @@ pub struct Args {
     )]
     pub bench_large_blocks: bool,
 
-    /// Accept the 7 KiB padded secp256k1 transaction signature on the isolated TIP-20 chain.
+    /// Accept the 1 KiB padded secp256k1 transaction signature on the isolated TIP-20 chain.
     #[arg(
         long = "consensus.bench-padded-signatures",
         hide = true,
