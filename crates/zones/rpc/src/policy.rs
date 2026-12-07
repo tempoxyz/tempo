@@ -5,11 +5,20 @@
 use alloy_consensus::transaction::SignerRecoverable;
 use alloy_eips::eip2718::Decodable2718;
 use alloy_network::TransactionBuilder;
-use alloy_primitives::Address;
+use alloy_primitives::{Address, TxKind};
 use alloy_sol_types::SolCall;
 use tempo_alloy::rpc::TempoTransactionRequest;
-use tempo_contracts::zones::{IZoneAddressRegistry, ZONE_ADDRESS_REGISTRY_ADDRESS};
-use tempo_primitives::TempoTxEnvelope;
+use tempo_contracts::{
+    precompiles::{
+        ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS,
+        STORAGE_CREDITS_ADDRESS,
+    },
+    zones::{
+        IZoneAddressRegistry, IZoneInbox, IZoneOutbox, ZONE_ADDRESS_REGISTRY_ADDRESS,
+        ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS,
+    },
+};
+use tempo_primitives::{TempoTxEnvelope, is_tip20_prefix};
 use zone_primitives::constants::CONTRACT_DEPLOYER_ALLOWLIST;
 
 use crate::{auth::AuthContext, types::JsonRpcError};
@@ -64,6 +73,48 @@ pub fn enforce_registration_party(
         ));
     }
     Ok(())
+}
+
+/// Whether every target of `request` is allowed when simulating as another readable account.
+///
+/// Limits delegated simulations to account-scoped precompiles and user-initiated withdrawal/refund
+/// calls so `ZoneIdentity`, `ZoneAddressRegistry`, sequencer-only views, and deployed contracts
+/// stay bound to the authenticated caller.
+pub fn is_delegated_simulation_request(request: &TempoTransactionRequest) -> bool {
+    let allowed = |to: TxKind, input: &[u8]| {
+        let Some(target) = to.to().copied() else {
+            return false;
+        };
+        let selector = input.get(..4);
+        is_tip20_prefix(target)
+            || matches!(
+                target,
+                NONCE_PRECOMPILE_ADDRESS
+                    | ACCOUNT_KEYCHAIN_ADDRESS
+                    | STORAGE_CREDITS_ADDRESS
+                    | RECEIVE_POLICY_GUARD_ADDRESS
+            )
+            || (target == ZONE_OUTBOX_ADDRESS
+                && (selector == Some(IZoneOutbox::requestWithdrawal_0Call::SELECTOR.as_slice())
+                    || selector == Some(IZoneOutbox::requestWithdrawal_1Call::SELECTOR.as_slice())))
+            || (target == ZONE_INBOX_ADDRESS
+                && selector == Some(IZoneInbox::claimRefundCall::SELECTOR.as_slice()))
+    };
+    let outer_input = request
+        .inner
+        .input
+        .input()
+        .map(|input| input.as_ref())
+        .unwrap_or_default();
+    if request.calls.is_empty() {
+        request.inner.to.is_some_and(|to| allowed(to, outer_input))
+    } else {
+        request.inner.to.is_none_or(|to| allowed(to, outer_input))
+            && request
+                .calls
+                .iter()
+                .all(|call| allowed(call.to, &call.input))
+    }
 }
 
 /// Enforce that `from` matches the authenticated caller.
@@ -140,10 +191,13 @@ mod tests {
     use tempo_alloy::rpc::TempoTransactionRequest;
     use tempo_primitives::transaction::Call;
 
-    use super::{
-        IZoneAddressRegistry, SolCall, ZONE_ADDRESS_REGISTRY_ADDRESS, enforce_contract_creation,
-        enforce_contract_creation_with_allowlist, enforce_registration_party,
+    use tempo_contracts::{
+        precompiles::{PATH_USD_ADDRESS, TIP403_REGISTRY_ADDRESS},
+        zones::ZONE_IDENTITY_ADDRESS,
     };
+    use test_case::test_case;
+
+    use super::*;
 
     fn call_target(byte: u8) -> TxKind {
         TxKind::Call(Address::repeat_byte(byte))
@@ -252,5 +306,54 @@ mod tests {
                 .message,
             REFUSED
         );
+    }
+
+    #[test_case(Some(TxKind::Call(PATH_USD_ADDRESS)), &[] => true; "tip20")]
+    #[test_case(Some(TxKind::Call(NONCE_PRECOMPILE_ADDRESS)), &[] => true; "nonce")]
+    #[test_case(Some(TxKind::Call(ACCOUNT_KEYCHAIN_ADDRESS)), &[] => true; "keychain")]
+    #[test_case(Some(TxKind::Call(STORAGE_CREDITS_ADDRESS)), &[] => true; "storage_credits")]
+    #[test_case(Some(TxKind::Call(RECEIVE_POLICY_GUARD_ADDRESS)), &[] => true; "receive_policy_guard")]
+    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &IZoneOutbox::requestWithdrawal_0Call::SELECTOR => true; "outbox_request_withdrawal_v0")]
+    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &IZoneOutbox::requestWithdrawal_1Call::SELECTOR => true; "outbox_request_withdrawal_v1")]
+    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &IZoneOutbox::getPendingWithdrawalsCall::SELECTOR => false; "outbox_pending_withdrawals")]
+    #[test_case(Some(TxKind::Call(ZONE_OUTBOX_ADDRESS)), &[] => false; "outbox_empty")]
+    #[test_case(Some(TxKind::Call(ZONE_INBOX_ADDRESS)), &IZoneInbox::claimRefundCall::SELECTOR => true; "inbox_claim_refund")]
+    #[test_case(Some(TxKind::Call(ZONE_INBOX_ADDRESS)), &IZoneInbox::refundsCall::SELECTOR => false; "inbox_refunds")]
+    #[test_case(Some(TxKind::Call(ZONE_IDENTITY_ADDRESS)), &[] => false; "zone_identity")]
+    #[test_case(Some(TxKind::Call(ZONE_ADDRESS_REGISTRY_ADDRESS)), &[] => false; "address_registry")]
+    #[test_case(Some(TxKind::Call(TIP403_REGISTRY_ADDRESS)), &[] => false; "tip403")]
+    #[test_case(Some(call_target(0x42)), &[] => false; "arbitrary_contract")]
+    #[test_case(Some(TxKind::Create), &[] => false; "explicit_create")]
+    #[test_case(None, &[] => false; "implicit_create")]
+    fn delegated_simulation_request_single_target(to: Option<TxKind>, input: &[u8]) -> bool {
+        let mut request = call_request(to);
+        request.inner.input = TransactionInput::new(Bytes::copy_from_slice(input));
+        is_delegated_simulation_request(&request)
+    }
+
+    #[test]
+    fn delegated_simulation_request_aa_batches() {
+        let mut request = call_request(None);
+        request.calls = vec![
+            Call {
+                to: TxKind::Call(PATH_USD_ADDRESS),
+                value: U256::ZERO,
+                input: Bytes::default(),
+            },
+            Call {
+                to: TxKind::Call(ZONE_OUTBOX_ADDRESS),
+                value: U256::ZERO,
+                input: Bytes::copy_from_slice(&IZoneOutbox::requestWithdrawal_1Call::SELECTOR),
+            },
+        ];
+        assert!(is_delegated_simulation_request(&request));
+
+        // Any disallowed call in the batch rejects the whole request.
+        request.calls.push(Call {
+            to: TxKind::Call(ZONE_IDENTITY_ADDRESS),
+            value: U256::ZERO,
+            input: Bytes::default(),
+        });
+        assert!(!is_delegated_simulation_request(&request));
     }
 }

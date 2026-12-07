@@ -815,6 +815,117 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         assert_call(method, 162, &before_reader, &allowance, false).await?;
     }
 
+    // A reader or org admin simulates allowlisted precompiles as a member it can read.
+    let transfer_to_carol = (
+        PATH_USD_ADDRESS,
+        Bytes::from(
+            ITIP20::transferCall {
+                to: carol.address,
+                amount: U256::from(1),
+            }
+            .abi_encode(),
+        ),
+    );
+    let withdraw_to_offramp = (
+        ZONE_OUTBOX_ADDRESS,
+        Bytes::from(withdraw(offramp).abi_encode()),
+    );
+    let pending_withdrawals = (
+        ZONE_OUTBOX_ADDRESS,
+        Bytes::from(IZoneOutbox::getPendingWithdrawalsCall {}.abi_encode()),
+    );
+    let arbitrary_target = (carol.address, Bytes::new());
+    let simulate_as =
+        async |method: &str, index: u32, from: Address, (to, input): &(Address, Bytes)| {
+            let call = serde_json::json!({ "from": from, "to": to, "input": input });
+            rpc(index, method, serde_json::json!([call, "latest"])).await
+        };
+    for method in ["eth_call", "eth_estimateGas"] {
+        for call in [&balance, &transfer_to_carol, &withdraw_to_offramp] {
+            for (index, code) in [(170, None), (161, None), (162, Some(-32004))] {
+                let body = simulate_as(method, index, alice.address, call).await?;
+                assert_eq!(
+                    body["error"]["code"].as_i64(),
+                    code,
+                    "{method} as Alice by signer {index}: {body}"
+                );
+            }
+        }
+        // Disallowed targets stay bound to the authenticated caller.
+        for call in [&can_read, &pending_withdrawals, &arbitrary_target] {
+            let body = simulate_as(method, 170, alice.address, call).await?;
+            assert_eq!(
+                body["error"]["code"].as_i64(),
+                Some(-32004),
+                "{method} disallowed target as Alice: {body}"
+            );
+        }
+    }
+    // eth_fillTransaction never simulates as another account.
+    let fill_body = rpc(
+        170,
+        "eth_fillTransaction",
+        serde_json::json!([{ "from": alice.address, "to": PATH_USD_ADDRESS, "input": transfer_to_carol.1 }]),
+    )
+    .await?;
+    assert_eq!(fill_body["error"]["code"].as_i64(), Some(-32004));
+
+    // Simulating as Bob, admin of org C, never grants transitive read access to org C's members.
+    let erin = Party::new(&zone, 171);
+    fixture.seed_no_commitment(erin.address);
+    let create = IZoneIdentity::createOrgCall { admin: bob.address };
+    let pending = registrar.send(ZONE_IDENTITY_ADDRESS, create).await?;
+    assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
+    let org_c = org_b + 1;
+    let add_erin = IZoneIdentity::addMembersCall {
+        orgId: org_c,
+        accounts: vec![erin.address],
+    };
+    let pending = bob.send(ZONE_IDENTITY_ADDRESS, add_erin).await?;
+    assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
+    let balance_of = |account| {
+        let call = ITIP20::balanceOfCall { account };
+        (PATH_USD_ADDRESS, Bytes::from(call.abi_encode()))
+    };
+    let balance_of_bob = balance_of(bob.address);
+    let balance_of_erin = balance_of(erin.address);
+    let policy_of_c = (
+        ZONE_IDENTITY_ADDRESS,
+        Bytes::from(
+            IZoneIdentity::l1PolicyCall {
+                orgId: org_c,
+                token: PATH_USD_ADDRESS,
+            }
+            .abi_encode(),
+        ),
+    );
+    for method in ["eth_call", "eth_estimateGas"] {
+        // Bob directly reads Erin, and reader 170 reads Bob's own balance via delegated from.
+        for (index, call) in [(164, &balance_of_erin), (170, &balance_of_bob)] {
+            let body = simulate_as(method, index, bob.address, call).await?;
+            assert!(
+                body.get("error").is_none(),
+                "{method} as Bob by signer {index}: {body}"
+            );
+        }
+        // Disallowed ZoneIdentity target returns -32004.
+        let body = simulate_as(method, 170, bob.address, &policy_of_c).await?;
+        assert_eq!(
+            body["error"]["code"].as_i64(),
+            Some(-32004),
+            "{method} ZoneIdentity as Bob: {body}"
+        );
+        // 2-hop read of Erin via Bob is rejected with Unauthorized().
+        for index in [170, 161] {
+            let body = simulate_as(method, index, bob.address, &balance_of_erin).await?;
+            assert_eq!(
+                body["error"]["data"].as_str(),
+                Some(unauthorized.as_str()),
+                "{method} 2-hop read as Bob by signer {index}: {body}"
+            );
+        }
+    }
+
     // Removing the reader revokes its reads of every block.
     let remove_reader = IZoneIdentity::setReaderCall {
         orgId: org_a,
@@ -824,6 +935,8 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     let pending = admin_a.send(ZONE_IDENTITY_ADDRESS, remove_reader).await?;
     assert_eq!(mine(&mut fixture, &zone, vec![pending]).await?, [true]);
     assert_history(&before_reader, false).await?;
+    let revoked = simulate_as("eth_call", 170, alice.address, &balance).await?;
+    assert_eq!(revoked["error"]["code"].as_i64(), Some(-32004));
     assert_tx(before_reader_tx, 170, false).await?;
     assert_tx(before_reader_tx, 161, true).await?;
     assert_eq!(alice_logs(170).await?, []);
