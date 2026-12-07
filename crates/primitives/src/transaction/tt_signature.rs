@@ -426,7 +426,7 @@ impl PrimitiveSignature {
 
     /// The owner of a configurable account owner approval: the signer recovered over `digest`
     /// for a classical approval, or the address derived from an SLH-DSA approval's embedded public
-    /// key, whose signature [`SlhDsa128sSignature::verify`] still has to check.
+    /// key, whose signature still has to be verified.
     pub fn approval_owner(&self, digest: &B256) -> Result<Address, RecoveryError> {
         match self {
             Self::SlhDsa128s(sig) => Ok(derive_slh_dsa_128s_address(&sig.public_key)),
