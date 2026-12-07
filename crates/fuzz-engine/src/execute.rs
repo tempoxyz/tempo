@@ -652,6 +652,10 @@ impl<E: Engine> BlockRun<'_, E> {
             sender,
             success: receipt.outcome == TxOutcome::Success,
             gas_spent: receipt.gas.total_gas_spent,
+            fee_limit: tempo_primitives::transaction::calc_gas_balance_spending(
+                gas_limit,
+                effective_gas_price,
+            ),
             authority,
         };
         let scope = InvariantScope::Transaction {
