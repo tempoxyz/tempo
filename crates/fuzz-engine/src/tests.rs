@@ -1239,6 +1239,93 @@ fn mock_signatures_verify_end_to_end() {
     );
 }
 
+/// An access key spends under the pathUSD limit its root granted it, and the keychain's checks
+/// judge the spends of a key the state before them already knew.
+#[test]
+fn an_access_key_spending_within_its_limit_holds_the_keychain_checks() {
+    use tempo_invariants::keychain;
+    use tempo_primitives::transaction::{
+        KeyAuthorization, KeychainSignature, SignatureType, TokenLimit,
+    };
+
+    assert!(crate::crypto::enable(), "mocks are enabled");
+    let key = address!("00000000000000000000000000000000000000c1");
+    let transfer = |amount: u64| {
+        Call::new(
+            PATH_USD_ADDRESS,
+            ITIP20::transferCall {
+                to: RECIPIENT,
+                amount: U256::from(amount),
+            }
+            .abi_encode(),
+        )
+    };
+    let signed = |aa: TempoTransaction| {
+        let hash = KeychainSignature::signing_hash(aa.signature_hash(), SENDER);
+        let signature = PrimitiveSignature::Secp256k1(mock::secp256k1(key, &hash));
+        let envelope = TempoTxEnvelope::AA(aa.into_signed(TempoSignature::Keychain(
+            KeychainSignature::new(SENDER, signature),
+        )));
+        Bytes::from(envelope.encoded_2718())
+    };
+    let grant = KeyAuthorization {
+        chain_id: CHAIN_ID,
+        key_type: SignatureType::Secp256k1,
+        key_id: key,
+        expiry: None,
+        limits: Some(vec![TokenLimit {
+            token: PATH_USD_ADDRESS,
+            limit: U256::from(10u64.pow(12)),
+            period: 0,
+        }]),
+        allowed_calls: None,
+        witness: None,
+        is_admin: false,
+        account: None,
+    };
+    let root = PrimitiveSignature::Secp256k1(mock::secp256k1(SENDER, &grant.signature_hash()));
+    let aa = |nonce: u64, amount: u64| TempoTransaction {
+        chain_id: CHAIN_ID,
+        fee_token: Some(PATH_USD_ADDRESS),
+        calls: vec![transfer(amount)],
+        gas_limit: 3_000_000,
+        nonce,
+        ..Default::default()
+    };
+    let txs = vec![
+        signed(TempoTransaction {
+            key_authorization: Some(grant.into_signed(root)),
+            ..aa(0, 5)
+        }),
+        signed(aa(1, 7)),
+    ];
+    let block = TempoBlock {
+        senders: Vec::new(),
+        ..t4_block(txs)
+    };
+    let (outcome, rejection) = run_on(&Tempo, input(genesis(), vec![block]));
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success),
+        "{:?}",
+        outcome.receipts
+    );
+    assert!(
+        outcome.invariant_failures.is_empty(),
+        "{:?}",
+        outcome.invariant_failures
+    );
+    // The grant's own spend is not judged: the state before it did not know the key.
+    for id in [keychain::REVOKED, keychain::EXPIRED, keychain::SPEND_LIMIT] {
+        assert_eq!(counts(&outcome, id), (1, 1, 0), "{id}");
+    }
+    let (evaluated, armed, fired) = counts(&outcome, keychain::VIEW);
+    assert!(evaluated > 0 && armed == evaluated && fired == 0);
+}
+
 // The dev account holds pathUSD's issuer role, so its traced mint is judged.
 #[test_case(
     call(
