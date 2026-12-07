@@ -164,7 +164,15 @@ pub struct Args {
     )]
     pub verification_mode: VerificationMode,
 
-    /// Benchmark-only Reed–Solomon dispersal of proposal broadcasts.
+    /// Raise the RLP block limit to 128 MiB on an isolated benchmark network.
+    #[arg(
+        long = "consensus.bench-large-blocks",
+        hide = true,
+        requires = "signing_key"
+    )]
+    pub bench_large_blocks: bool,
+
+    /// Benchmark-only coding marshal: notarize on an assigned shard, certify on a verified block.
     #[arg(long = "consensus.bench-erasure-coded-broadcast", hide = true)]
     pub bench_erasure_coded_broadcast: bool,
 

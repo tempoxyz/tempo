@@ -27,7 +27,6 @@ use reth_basic_payload_builder::{
     is_better_payload,
 };
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
-use reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
 use reth_engine_tree::tree::{
     CachedStateMetrics, CachedStateMetricsSource, CachedStateProvider,
     instrumented_state::InstrumentedStateProvider,
@@ -58,7 +57,8 @@ use std::{
 use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardforks, spec::SYSTEM_TX_COUNT};
 use tempo_evm::{
     StorageActionReplayError, TempoEvmConfig, TempoInvalidTransaction, TempoNextBlockEnvAttributes,
-    TempoStateAccess, TempoTxResult, consensus::MAX_BLOCK_TRANSACTIONS,
+    TempoStateAccess, TempoTxResult,
+    consensus::{MAX_BLOCK_TRANSACTIONS, max_rlp_block_size},
 };
 use tempo_payload_types::{
     Estimator, TempoBuiltPayload, TempoPayloadAttributes, ValidationLatencyWorkload,
@@ -447,10 +447,10 @@ where
 
         let (roots_tx, roots_rx) = self.spawn_roots_task();
 
-        if is_osaka && estimated_rlp_block_size > MAX_RLP_BLOCK_SIZE {
+        if is_osaka && estimated_rlp_block_size > max_rlp_block_size() {
             return Err(PayloadBuilderError::other(ConsensusError::BlockTooLarge {
                 rlp_length: estimated_rlp_block_size,
-                max_rlp_length: MAX_RLP_BLOCK_SIZE,
+                max_rlp_length: max_rlp_block_size(),
             }));
         }
 
@@ -618,12 +618,12 @@ where
                 block_transaction_length(&tx.transaction, tx.transaction.encoded_length());
             let estimated_block_size_with_tx = estimated_rlp_block_size + tx_rlp_length;
 
-            if is_osaka && estimated_block_size_with_tx > MAX_RLP_BLOCK_SIZE {
+            if is_osaka && estimated_block_size_with_tx > max_rlp_block_size() {
                 best_txs.mark_invalid(
                     &pool_tx,
                     InvalidPoolTransactionError::OversizedData {
                         size: estimated_block_size_with_tx,
-                        limit: MAX_RLP_BLOCK_SIZE,
+                        limit: max_rlp_block_size(),
                     },
                 );
                 self.metrics.inc_pool_tx_skipped("oversized_block");
@@ -998,10 +998,10 @@ where
                 .build_time_multiplier_last
                 .set(self.estimator.build_time_multiplier(finished_at));
         }
-        if is_osaka && estimated_rlp_block_size > MAX_RLP_BLOCK_SIZE {
+        if is_osaka && estimated_rlp_block_size > max_rlp_block_size() {
             return Err(PayloadBuilderError::other(ConsensusError::BlockTooLarge {
                 rlp_length: estimated_rlp_block_size,
-                max_rlp_length: MAX_RLP_BLOCK_SIZE,
+                max_rlp_length: max_rlp_block_size(),
             }));
         }
         let final_workload = ValidationLatencyWorkload::new(gas_used, total_transactions);

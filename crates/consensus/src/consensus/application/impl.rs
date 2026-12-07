@@ -615,6 +615,76 @@ where
     }
 }
 
+/// Keeps the execution application unchanged when Simplex votes on coding commitments.
+#[derive(Clone)]
+pub(crate) struct Coded(pub(crate) Inner);
+
+impl<TContext> commonware_consensus::Application<TContext> for Coded
+where
+    TContext: Rng + Spawner + commonware_runtime::Metrics + Clock,
+{
+    type SigningScheme = Scheme<PublicKey, MinSig>;
+    type Context = Context<crate::consensus::coded::Commitment, PublicKey>;
+    type Block = crate::consensus::coded::Candidate;
+    type Input = ();
+
+    async fn propose(
+        &mut self,
+        (runtime, context): (TContext, Self::Context),
+        mut ancestry: impl Ancestry<Self::Block>,
+        (): (),
+    ) -> Option<Digested<Self::Block>> {
+        use crate::consensus::coded::{Candidate, execution_block, execution_context};
+
+        let propose_start = Instant::now();
+        let parent = execution_block(ancestry.next().await?);
+        let parent_commitment = context.parent.1;
+        let execution = self
+            .0
+            .build(&runtime, execution_context(context), &parent, propose_start)
+            .await
+            .ok()?;
+        let digest = execution.digest();
+        info!(proposal.digest = %digest, "constructed proposal");
+        Some(Digested::precomputed(
+            Candidate {
+                execution,
+                parent: parent_commitment,
+            },
+            digest,
+        ))
+    }
+
+    async fn verify(
+        &mut self,
+        (runtime, context): (TContext, Self::Context),
+        mut ancestry: impl Ancestry<Self::Block>,
+    ) -> bool {
+        use crate::consensus::coded::{execution_block, execution_context};
+
+        let Some(block) = ancestry.next().await.map(execution_block) else {
+            return std::future::pending().await;
+        };
+        let parent = if self.0.is_boundary(block.height()) {
+            let Some(parent) = ancestry.next().await.map(execution_block) else {
+                return std::future::pending().await;
+            };
+            Some(parent)
+        } else {
+            None
+        };
+        let ancestry = commonware_consensus::marshal::ancestry::from_iter(
+            std::iter::once(block).chain(parent),
+        );
+        commonware_consensus::Application::verify(
+            &mut self.0,
+            (runtime, execution_context(context)),
+            ancestry,
+        )
+        .await
+    }
+}
+
 impl Reporter for Inner {
     type Activity = Update<Block>;
 
