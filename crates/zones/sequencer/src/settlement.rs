@@ -150,13 +150,19 @@ const SUBMIT_BATCH_GAS_LIMIT: u64 = 2_000_000;
 
 /// Withdrawal gas a settlement transaction may reserve on top of [`SUBMIT_BATCH_GAS_LIMIT`].
 ///
-/// The settlement budget is the smaller of the planner budget and this fixed ceiling, which
-/// matches the standalone processor's default budget and holds eight simple withdrawals. It
-/// bounds how much of the L1 general gas lane a combined transaction declares; a slot that does
+/// The settlement budget is the smaller of the planner budget and this ceiling, so a combined
+/// transaction is never larger than a `processWithdrawals` the standalone processor could
+/// already submit: settlement plus withdrawals fill at most
+/// [`MAX_WITHDRAWAL_BATCH_GAS`](crate::withdrawals::MAX_WITHDRAWAL_BATCH_GAS). A slot that does
 /// not fit leaves its rest queued for the standalone processor. Settlement liveness does not rest
 /// on this size: a combined transaction expires after [`ATOMIC_SETTLEMENT_VALIDITY_SECS`], and
 /// retries then submit the batch alone.
-const MAX_ATOMIC_WITHDRAWAL_GAS: u64 = crate::withdrawals::DEFAULT_MAX_WITHDRAWAL_BATCH_GAS;
+const MAX_ATOMIC_WITHDRAWAL_GAS: u64 =
+    crate::withdrawals::MAX_WITHDRAWAL_BATCH_GAS - SUBMIT_BATCH_GAS_LIMIT;
+const _: () = assert!(
+    MAX_ATOMIC_WITHDRAWAL_GAS + SUBMIT_BATCH_GAS_LIMIT
+        <= crate::withdrawals::MAX_WITHDRAWAL_BATCH_GAS
+);
 
 /// Seconds of L1 time a combined settlement transaction stays valid (`valid_before`).
 ///
@@ -3012,9 +3018,17 @@ mod tests {
     }
 
     #[test]
-    fn atomic_withdrawal_budget_holds_eight_simple_withdrawals() {
+    fn atomic_withdrawal_budget_holds_sixteen_simple_withdrawals() {
         assert_eq!(
-            build_withdrawal_batches(&simple_withdrawals(9), MAX_ATOMIC_WITHDRAWAL_GAS)[0].len(),
+            build_withdrawal_batches(&simple_withdrawals(17), MAX_ATOMIC_WITHDRAWAL_GAS)[0].len(),
+            16
+        );
+        assert_eq!(
+            build_withdrawal_batches(
+                &simple_withdrawals(9),
+                crate::withdrawals::DEFAULT_MAX_WITHDRAWAL_BATCH_GAS
+            )[0]
+            .len(),
             8
         );
     }
@@ -3156,7 +3170,7 @@ mod tests {
         let asserter = Asserter::new();
         let submitter =
             BatchSubmitter::new(Address::ZERO, mock_l1(asserter.clone()), test_chain_spec());
-        let withdrawals = simple_withdrawals(9);
+        let withdrawals = simple_withdrawals(17);
         let submit_call = test_submit_batch_call(&withdrawals);
         let build = async |budget: u64| {
             submitter
