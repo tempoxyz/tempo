@@ -673,8 +673,10 @@ if [[ "$ZONES_BENCH_NEOBANK_PRESET" == "private-withdrawal" ||
       "$ZONES_BENCH_NEOBANK_PRESET" == "swapped-redemption" ]]; then
     initial_share_supply="$(read_l1_uint "$ZONES_BENCH_EARN_VAULT" 'totalEarnShares()(uint256)')"
     initial_earn_supply="$(read_l1_uint "$ZONES_BENCH_EARN_TOKEN" 'totalSupply()(uint256)')"
+    # EarnToken supply includes the vault's one-unit residue from before the warmup.
+    expected_initial_earn_supply="$(bigint_eval "$warmup_earn_supply_before + $earn_warmup_amount")"
     [[ "$initial_share_supply" == "$earn_warmup_amount" &&
-       "$initial_earn_supply" == "$earn_warmup_amount" ]] ||
+       "$initial_earn_supply" == "$expected_initial_earn_supply" ]] ||
         die "$ZONES_BENCH_NEOBANK_PRESET position setup requires only the startup Earn warmup position"
 
     stage_start redemption_position_setup
@@ -700,8 +702,9 @@ if [[ "$ZONES_BENCH_NEOBANK_PRESET" == "private-withdrawal" ||
     expected_redemption_position="$(bigint_eval "$swapped_redemption_total_position + $earn_warmup_amount")"
     [[ "$positioned_share_supply" == "$expected_redemption_position" ]] ||
         die "$ZONES_BENCH_NEOBANK_PRESET share supply $positioned_share_supply does not equal $expected_redemption_position"
-    [[ "$positioned_earn_supply" == "$expected_redemption_position" ]] ||
-        die "$ZONES_BENCH_NEOBANK_PRESET EarnToken supply $positioned_earn_supply does not equal $expected_redemption_position"
+    expected_redemption_earn_position="$(bigint_eval "$expected_redemption_position + $warmup_earn_supply_before")"
+    [[ "$positioned_earn_supply" == "$expected_redemption_earn_position" ]] ||
+        die "$ZONES_BENCH_NEOBANK_PRESET EarnToken supply $positioned_earn_supply does not equal $expected_redemption_earn_position"
     verify_reward_zone_balances \
         seeded "$swapped_redemption_total_position" \
         "$swapped_redemption_position_per_account"
@@ -873,8 +876,9 @@ if [[ "$ZONES_BENCH_NEOBANK_PRESET" == "private-withdrawal" ||
     expected_redemption_remaining="$(bigint_eval "$swapped_redemption_expected_remaining + $earn_warmup_amount")"
     [[ "$final_share_supply" == "$expected_redemption_remaining" ]] ||
         die "terminal $ZONES_BENCH_NEOBANK_PRESET share supply $final_share_supply does not equal $expected_redemption_remaining"
-    [[ "$final_earn_supply" == "$expected_redemption_remaining" ]] ||
-        die "terminal $ZONES_BENCH_NEOBANK_PRESET EarnToken supply $final_earn_supply does not equal $expected_redemption_remaining"
+    expected_redemption_earn_remaining="$(bigint_eval "$expected_redemption_remaining + $warmup_earn_supply_before")"
+    [[ "$final_earn_supply" == "$expected_redemption_earn_remaining" ]] ||
+        die "terminal $ZONES_BENCH_NEOBANK_PRESET EarnToken supply $final_earn_supply does not equal $expected_redemption_earn_remaining"
     verify_reward_zone_balances \
         distributed_remaining "$swapped_redemption_expected_remaining" \
         "$ZONES_BENCH_WITHDRAWAL_AMOUNT" \
