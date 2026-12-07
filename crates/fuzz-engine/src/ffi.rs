@@ -117,8 +117,8 @@ pub unsafe fn genesis(out_ptr: *mut u8, out_len: usize, out_written: *mut usize)
 }
 
 /// Makes Tempo L1's genesis pre-states start from the JSON genesis in `input`, as
-/// `tempo_fuzz_set_genesis_v1` does. `FUZZ_REJECT` if it does not decode, or an input already
-/// ran or another genesis was set.
+/// `tempo_fuzz_set_genesis_v1` does. `FUZZ_REJECT` if it does not decode, or another genesis is
+/// already in use.
 pub fn set_genesis(input: &[u8]) -> c_int {
     match serde_json::from_slice(input).map(crate::set_genesis) {
         Ok(true) => FUZZ_ACCEPT,

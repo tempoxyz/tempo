@@ -84,7 +84,8 @@ pub unsafe extern "C" fn tempo_fuzz_genesis_v1(
 
 /// Makes genesis pre-states start from the JSON genesis in `in_ptr` instead of the dev genesis,
 /// as a differential run does to give every revision the same one. Returns `FUZZ_ACCEPT` once it
-/// is set, and `FUZZ_REJECT` if it does not decode, or an input already ran or a genesis was set.
+/// is the one in use, and `FUZZ_REJECT` if it does not decode, or an input already ran or another
+/// genesis was set.
 ///
 /// # Safety
 ///
