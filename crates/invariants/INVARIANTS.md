@@ -1,6 +1,6 @@
 # Tempo invariants
 
-Generated from each check's metadata by `the_catalog_lists_every_check`.
+Generated from each check's metadata by `the_catalog_lists_every_check`. No harness runs `TEMPO-KEYCHAIN-REVOKED-KEY-SPENDS`, `TEMPO-KEYCHAIN-EXPIRED-KEY-SPENDS`, `TEMPO-KEYCHAIN-SPEND-LIMIT`, `TEMPO-RECEIVE-POLICY-CLAIM-AUTHORITY` yet.
 
 | ID | Severity | Since | Until | Spec | Covers | Invariant |
 |---|---|---|---|---|---|---|

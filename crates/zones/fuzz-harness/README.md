@@ -23,6 +23,11 @@ zone chain ID, with the Tempo L1 the zone reads, one of:
   takes the chain's hardfork schedule and its blocks' timestamps, and may have
   no more blocks than the chain; what the chain breaks is reported with its
   subjects prefixed `on Tempo:`.
+- `Recorded`: the state a zone read at each L1 block, as a zone corpus records
+  it, a read at L1 block `n` served from block `n`'s state. A recorded zone
+  block given as its RLP header imports the real Tempo headers it imported, so
+  replay reads exactly what the node read; a block whose header the harness
+  builds imports a made-up header, as with `State`.
 
 Blocks execute with the zone node's `ZoneEvmConfig` and block executor, after
 its consensus checks, from the zone dev genesis, on hardforks T13 and later;
@@ -35,8 +40,9 @@ given as an RLP header executes exactly its own transactions, as the node
 imports it, so a zone block replays with its own `advanceTempo`.
 
 Zones run no fee AMM or stablecoin DEX, so their invariants are skipped. A zone mirrors Tempo's
-configurable account commitments rather than keeping its own, so in place of the TIP-1107 account
-invariants every step from T14 checks TIP-1154 (`TEMPO-ZONE-ACCOUNT-*`, in
+configurable account commitments rather than keeping its own, so in place of the TIP-1107
+commitment and leaf invariants (the signature, quorum and grant checks still run) every step from
+T14 checks TIP-1154 (`TEMPO-ZONE-ACCOUNT-*`, in
 [`tempo-invariants`](../../invariants/src/zone_account)): what the zone shows of its system
 contracts, the input's accounts and those L1 commits to, against L1's commitments at the zone's
 anchor. On L1 state given as storage, the same at every block, they cannot see a commitment change

@@ -28,6 +28,7 @@ tempo-primitives.workspace = true
 
 # reth
 reth-chainspec = { workspace = true, default-features = true }
+reth-consensus.workspace = true
 reth-evm.workspace = true
 reth-evm-ethereum.workspace = true
 reth-execution-types.workspace = true
