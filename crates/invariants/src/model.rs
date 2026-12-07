@@ -27,6 +27,12 @@ pub struct Scope<'a> {
     pub holders: &'a [Address],
     /// The block's fee recipient.
     pub beneficiary: Address,
+    /// The block's timestamp in seconds.
+    pub timestamp: U256,
+    /// The chain's EIP-155 chain ID.
+    pub chain_id: u64,
+    /// The block's height.
+    pub block_number: u64,
     /// The accounts the step changed, sorted.
     pub changed: &'a [Address],
     /// What the step did and wrote to the protocol contracts, `None` for a state checked on its
@@ -51,6 +57,12 @@ pub trait Reader {
     /// Views of the state after the step, for reads that choose which models to check.
     fn after(&mut self) -> &mut Self::Views;
 
+    /// The hardfork at which the step ran.
+    fn spec(&self) -> TempoHardfork;
+
+    /// Whether the chain runs `address` as a precompile.
+    fn is_precompile(&self, address: &Address) -> bool;
+
     /// Reads the model `at` names at `contract` after the step and, with a step, before it, and
     /// runs its checks and step checks. A read that fails breaks `view`.
     fn check<M>(&mut self, at: M::At<'_>, contract: Address, view: &'static str)
@@ -58,10 +70,10 @@ pub trait Reader {
         M: Observe + Checked<TempoHardfork> + StepChecked<Ran, TempoHardfork>;
 
     /// The word at `address`'s `slot` after the step, `None` when the state lacks it.
-    fn sload(&self, address: Address, slot: U256) -> Option<U256>;
+    fn sload(&mut self, address: Address, slot: U256) -> Option<U256>;
 
     /// The value `slot` holds after the step, `None` when the state lacks it.
-    fn read<T: Storable>(&self, slot: &Slot<T>) -> Option<T> {
+    fn read<T: Storable>(&mut self, slot: &Slot<T>) -> Option<T> {
         Some(storage::value(
             self.sload(slot.address(), slot.slot())?,
             slot.ctx(),
@@ -135,7 +147,7 @@ pub fn logged_addresses<'a>(
 
 /// `slot`'s value before and after the step, `None` when the state lacks it.
 pub(crate) fn around<R: Reader, T: Storable + Copy>(
-    reader: &R,
+    reader: &mut R,
     diff: &Diff,
     slot: &Slot<T>,
 ) -> Option<Change<T>> {

@@ -251,6 +251,9 @@ pub(crate) fn check<E: Engine>(
         holders: &all_holders,
         changed: &changed,
         beneficiary: env.block.beneficiary,
+        timestamp: env.block.timestamp,
+        chain_id: env.version.chain_id,
+        block_number: env.block.number.saturating_to(),
         diff: diff.as_ref(),
         selected: &selected,
     };
