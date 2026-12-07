@@ -428,9 +428,7 @@ impl Flows {
             let key_flow = keys
                 .iter()
                 .find(|k| k.account == account && k.key_id == key_id);
-            let authorized_expiry = key_flow
-                .and_then(|k| k.authorized.first())
-                .map(|a| a.expiry);
+            let authorized_expiry = key_flow.and_then(|k| k.authorized.last()).map(|a| a.expiry);
             let revoked_in_step = key_flow.is_some_and(|k| !k.revoked.is_empty());
             limits.push(LimitFlow {
                 account,
@@ -1062,6 +1060,65 @@ mod tests {
                 admin_authorized: 0,
                 revoked: Vec::new(),
                 limit_updated,
+            }],
+            ..base_flows()
+        };
+        let expected: Vec<String> = expected.into_iter().map(str::to_string).collect();
+        assert_eq!(fired(&flows, spec), expected);
+    }
+
+    #[test_case(TempoHardfork::Genesis, 0, 2_000, vec![], vec![] ; "genesis_zero_expiry_then_nonzero_holds")]
+    #[test_case(TempoHardfork::Genesis, 0, 0, vec![], vec![] ; "genesis_repeated_zero_expiry_holds")]
+    #[test_case(TempoHardfork::Genesis, 1_500, 2_000, vec![], vec![KEY_EVENTS] ; "genesis_nonzero_then_reauth_breaks")]
+    #[test_case(TempoHardfork::T0, 0, 2_000, vec![], vec![KEY_EVENTS] ; "t0_repeated_auth_breaks")]
+    #[test_case(TempoHardfork::Genesis, 0, 2_000, vec![1], vec![KEY_EVENTS] ; "genesis_revoke_before_last_auth_breaks")]
+    fn repeated_key_authorized_respects_pre_t0_zero_expiry(
+        spec: TempoHardfork,
+        first_expiry: u64,
+        second_expiry: u64,
+        revoked: Vec<usize>,
+        expected: Vec<&str>,
+    ) {
+        let account = Address::repeat_byte(0x11);
+        let key_id = Address::repeat_byte(0x22);
+        let is_revoked = !revoked.is_empty();
+        let after = if is_revoked {
+            AuthorizedKey {
+                is_revoked: true,
+                ..Default::default()
+            }
+        } else {
+            AuthorizedKey {
+                signature_type: StoredSignatureType::P256,
+                expiry: second_expiry,
+                enforce_limits: false,
+                is_revoked: false,
+                is_admin: false,
+            }
+        };
+        let flows = Flows {
+            spec,
+            keys: vec![KeyFlow {
+                account,
+                key_id,
+                written: true,
+                before: Some(StoredKey::Valid(AuthorizedKey::default())),
+                after: Some(StoredKey::Valid(after)),
+                authorized: vec![
+                    AuthorizedEvent {
+                        order: 0,
+                        signature_type: StoredSignatureType::Secp256k1 as u8,
+                        expiry: first_expiry,
+                    },
+                    AuthorizedEvent {
+                        order: 2,
+                        signature_type: StoredSignatureType::P256 as u8,
+                        expiry: second_expiry,
+                    },
+                ],
+                admin_authorized: 0,
+                revoked,
+                limit_updated: false,
             }],
             ..base_flows()
         };

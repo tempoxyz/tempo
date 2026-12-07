@@ -329,6 +329,9 @@ fn build_initial_limits<R: Reader>(
                 IAccountKeychainEvents::AccessKeySpend(e) => {
                     e.account == caller && e.publicKey == key_id && e.token == token
                 }
+                IAccountKeychainEvents::KeyAuthorized(e) => {
+                    e.account == caller && e.publicKey == key_id
+                }
                 _ => false,
             });
             InitialLimitCheck {

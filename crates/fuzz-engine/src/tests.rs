@@ -2801,3 +2801,107 @@ fn keychain_lifecycle_spend_and_views_hold_every_check_they_arm(hardfork: TempoH
         }
     }
 }
+
+#[test]
+fn genesis_repeated_zero_expiry_authorize_key_holds() {
+    let spec = chain::chain_spec(&ChainSpecInput::default()).unwrap();
+    let header_input = BlockHeaderInput::Context(context(TempoHardfork::Genesis, 0));
+    let timestamp = chain::header(&spec, &header_input).unwrap().inner.timestamp;
+    let key_id = address!("000000000000000000000000000000000000aa09");
+
+    // Pre-T0 allows expiry == 0, which leaves the key absent so a second authorizeKey_0 in the
+    // same transaction commits with different limits and a nonzero expiry.
+    let batch_tx = TempoTransaction {
+        chain_id: CHAIN_ID,
+        fee_token: Some(PATH_USD_ADDRESS),
+        nonce_key: U256::ZERO,
+        nonce: 0,
+        gas_limit: 3_000_000,
+        calls: vec![
+            Call::new(
+                ACCOUNT_KEYCHAIN_ADDRESS,
+                IAccountKeychain::authorizeKey_0Call {
+                    keyId: key_id,
+                    signatureType: IAccountKeychain::SignatureType::Secp256k1,
+                    expiry: 0,
+                    enforceLimits: true,
+                    limits: vec![IAccountKeychain::LegacyTokenLimit {
+                        token: PATH_USD_ADDRESS,
+                        amount: U256::from(100u64),
+                    }],
+                }
+                .abi_encode(),
+            ),
+            Call::new(
+                ACCOUNT_KEYCHAIN_ADDRESS,
+                IAccountKeychain::authorizeKey_0Call {
+                    keyId: key_id,
+                    signatureType: IAccountKeychain::SignatureType::P256,
+                    expiry: timestamp + 3_600,
+                    enforceLimits: true,
+                    limits: vec![IAccountKeychain::LegacyTokenLimit {
+                        token: PATH_USD_ADDRESS,
+                        amount: U256::from(250u64),
+                    }],
+                }
+                .abi_encode(),
+            ),
+            Call::new(
+                ACCOUNT_KEYCHAIN_ADDRESS,
+                IAccountKeychain::updateSpendingLimitCall {
+                    keyId: key_id,
+                    token: address!("0000000000000000000000000000000000000099"),
+                    newLimit: U256::from(300u64),
+                }
+                .abi_encode(),
+            ),
+        ],
+        ..Default::default()
+    };
+    let tx: Bytes = TempoTxEnvelope::AA(batch_tx.into_signed(TempoSignature::Primitive(
+        PrimitiveSignature::Secp256k1(Signature::test_signature()),
+    )))
+    .encoded_2718()
+    .into();
+
+    let header = context(TempoHardfork::Genesis, 0);
+    let system_input: Bytes = [
+        &[0xc0u8][..],
+        &U256::from(header.block_number).to_be_bytes::<32>(),
+    ]
+    .concat()
+    .into();
+    let system_tx: Bytes = TempoTxEnvelope::Legacy(
+        TxLegacy {
+            chain_id: Some(CHAIN_ID),
+            nonce: 0,
+            gas_price: 0,
+            gas_limit: 0,
+            to: TxKind::Call(Address::ZERO),
+            value: U256::ZERO,
+            input: system_input,
+        }
+        .into_signed(Signature::new(U256::ZERO, U256::ZERO, false)),
+    )
+    .encoded_2718()
+    .into();
+
+    let (outcome, rejection) = run_on(
+        &Tempo,
+        input(
+            genesis(),
+            vec![TempoBlock {
+                header: header_input,
+                txs: vec![tx, system_tx],
+                senders: vec![SENDER, Address::ZERO],
+            }],
+        ),
+    );
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.receipts.len(), 2);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(outcome.invariant_failures, []);
+    assert!(counts(&outcome, keychain::KEY_EVENTS).1 > 0);
+    assert!(counts(&outcome, keychain::CALL).1 > 0);
+    assert!(counts(&outcome, keychain::LIMITS).1 > 0);
+}

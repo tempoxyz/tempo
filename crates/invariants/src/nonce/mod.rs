@@ -266,6 +266,7 @@ mod tests {
     #[test_case(5, 4, vec![4], vec![MONOTONIC] ; "decrease_breaks")]
     #[test_case(u64::MAX, 0, vec![0], vec![MONOTONIC] ; "wrap_breaks")]
     #[test_case(0, 1, vec![], vec![MONOTONIC] ; "missing_event_breaks")]
+    #[test_case(u64::MAX, u64::MAX, vec![0], vec![MONOTONIC] ; "spurious_event_at_max_breaks")]
     fn monotonic_enforces_sequential_increments(
         before: u64,
         after: u64,

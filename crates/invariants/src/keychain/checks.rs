@@ -226,7 +226,13 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
             if !f.tx_success && !has_events && newly_authorized {
                 return Some(Verdict::Holds);
             }
-            if k.authorized.len() > 1 {
+            // Before T0, authorizeKey accepts expiry == 0 and treats stored expiry == 0 as absent,
+            // so the same key can be authorized again in one step while prior authorizations set expiry == 0.
+            let repeated_zero_expiry_ok = !f.spec.is_t0()
+                && k.authorized[..k.authorized.len().saturating_sub(1)]
+                    .iter()
+                    .all(|a| a.expiry == 0);
+            if k.authorized.len() > 1 && !repeated_zero_expiry_ok {
                 return Some(Verdict::Broken(format!(
                     "key emitted {} KeyAuthorized events in one step",
                     k.authorized.len()
@@ -238,7 +244,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
                     k.revoked.len()
                 )));
             }
-            if let Some(auth) = k.authorized.first() {
+            if let Some(auth) = k.authorized.last() {
                 if k.key_id.is_zero() {
                     return Some(Verdict::Broken(
                         "KeyAuthorized emitted for zero keyId".to_string(),

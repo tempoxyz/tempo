@@ -47,6 +47,12 @@ pub const CHECKS: &[Check<Flows>] = &[
             if !f.tx_success && lane.events.is_empty() && delta == 1 {
                 return Some(Verdict::Holds);
             }
+            if delta == 0 {
+                return Some(Verdict::Broken(format!(
+                    "nonce {} unchanged but emitted NonceIncremented events {:?}",
+                    change.before, lane.events
+                )));
+            }
             let expected = (change.before + 1)..=change.after;
             ensure!(
                 lane.events.len() as u64 == delta && lane.events.iter().copied().eq(expected),
