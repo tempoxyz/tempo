@@ -1429,7 +1429,8 @@ impl ZoneTestNode {
                 None,
             )
             .with_deposit_allowlist(deposit_allowlist)
-            .with_zone_state(zone_node::engine::zone_state_reader(provider.clone()));
+            .with_zone_state(zone_node::engine::zone_state_reader(provider.clone()))
+            .with_open_block();
             node_handle
                 .node
                 .task_executor
