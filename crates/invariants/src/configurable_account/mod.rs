@@ -45,13 +45,20 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         .collect();
     accounts.sort_unstable();
     accounts.dedup();
-    // The keychain reads are the signature checks', in [check_signatures].
+    let mut keys: Vec<_> = tx
+        .authority
+        .access_keys()
+        .map(|(key, _)| (tx.sender, key))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    // Admin-key reads are the signature checks', in [check_signatures].
     let at = At {
         precompile: CONFIGURABLE_ACCOUNT_ADDRESS,
         accounts: &accounts,
         keychain: ACCOUNT_KEYCHAIN_ADDRESS,
         admins: &[],
-        keys: &[],
+        keys: &keys,
     };
     reader.check::<Commitments>(at, CONFIGURABLE_ACCOUNT_ADDRESS, VIEW);
     let leaves = Leaves {
@@ -65,26 +72,22 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     reader.run(Leaves::CHECKS, &leaves);
 }
 
-/// Checks a transaction's signatures against the keychain's grants and keys, the configurations
-/// they carry, and the delegates its grants name: what holds of configurable accounts on a chain
-/// that keeps no commitments of its own.
+/// Checks a transaction's signatures against the keychain's admin keys, the configurations they
+/// carry, and the delegates its grants name: what holds of configurable accounts without reading
+/// any commitments.
 pub(crate) fn check_signatures<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let Some(tx) = scope.diff.and_then(|diff| diff.ran.tx()) else {
         return;
     };
-    let mut access_keys: Vec<Address> = tx.authority.access_keys().map(|(key, _)| key).collect();
-    access_keys.sort_unstable();
-    access_keys.dedup();
     let admins = tx.authority.admin_queries(tx.sender);
-    let keys: Vec<_> = access_keys.iter().map(|&key| (tx.sender, key)).collect();
     let at = At {
         precompile: CONFIGURABLE_ACCOUNT_ADDRESS,
-        accounts: &access_keys,
+        accounts: &[],
         keychain: ACCOUNT_KEYCHAIN_ADDRESS,
         admins: &admins,
-        keys: &keys,
+        keys: &[],
     };
-    reader.check::<Signatures>(at, CONFIGURABLE_ACCOUNT_ADDRESS, SIGNATURE_VIEW);
+    reader.check::<Signatures>(at, ACCOUNT_KEYCHAIN_ADDRESS, SIGNATURE_VIEW);
     let delegates = delegate_grants(ACCOUNT_KEYCHAIN_ADDRESS, scope.logs(), tx);
     if delegates.is_empty() {
         return;
@@ -170,8 +173,8 @@ impl Observe for Commitments {
     }
 }
 
-/// The keychain's grants and admin keys a transaction's signatures name, and its access keys'
-/// commitments: [Commitments] read for [SIGNATURE_CHECKS].
+/// The keychain's admin keys a transaction's signatures name: [Commitments] read for
+/// [SIGNATURE_CHECKS], without any commitment reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signatures(Commitments);
 

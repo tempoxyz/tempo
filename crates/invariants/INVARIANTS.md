@@ -93,13 +93,13 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-ACCOUNT-ROOT-KEY-RETIRED` |  | T14 |  | TIP-1113 |  | An ordinary signature is never authority for an account with a commitment. |
 | `TEMPO-ACCOUNT-FAILED-ROLLBACK` |  |  |  | TIP-1107 |  | A failed transaction keeps no owner update or migration, only registration. |
 | `TEMPO-ACCOUNT-DERIVED-ADDRESS` |  |  |  | TIP-1107 |  | A registering account's address is outside the reserved address spaces. |
+| `TEMPO-ACCOUNT-ACCESS-KEY-TYPE` |  | T14 |  | TIP-1111 |  | An access key signs as the key type its grant stores, except that a configurable signature may use an ordinary grant whose key ID already has a commitment. |
 | `TEMPO-ACCOUNT-MARKER` |  |  |  | TIP-1107 |  | An account with a commitment has the 0xef marker as code. |
 | `TEMPO-ACCOUNT-MARKER-INSTALL` |  |  |  | TIP-1107 |  | Only registration and migration install the marker. |
 | `TEMPO-ACCOUNT-MARKER-KEPT` |  |  |  | TIP-1107 |  | Nothing changes or clears the marker. |
 | `TEMPO-ACCOUNT-CONFIG-RULES` |  |  |  | TIP-1107 |  | Every carried or announced configuration passes the configuration rules. |
 | `TEMPO-ACCOUNT-FORK-GATED` |  |  | T14 | TIP-1111 |  | Before T14, no configurable signatures or key-type-3 grants. |
 | `TEMPO-ACCOUNT-GRANT-SIGNER` |  | T14 |  | TIP-1111 |  | An inline grant is signed by its parent's own key or quorum, or by an admin key the parent already had that also signs the transaction. |
-| `TEMPO-ACCOUNT-ACCESS-KEY-TYPE` |  | T14 |  | TIP-1111 |  | An access key signs as the key type its grant stores, except that a configurable signature may use an ordinary grant whose key ID already has a commitment. |
 | `TEMPO-ACCOUNT-GRANT-AUTHORITY` |  | T14 |  | TIP-1111 |  | Grants change only in the parent's own transactions, by its key or quorum, and never as an admin key. |
 | `TEMPO-ACCOUNT-GRANT-DELEGATE` |  |  |  | TIP-1111 |  | A key-type-3 grant names a delegate other than the parent, outside the reserved spaces, without other code. |
 | `TEMPO-VAL-APPEND-ONLY` |  |  |  |  | TEMPO-VAL2 | The V1 validator count never decreases. |
@@ -161,5 +161,6 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-ZONE-ACCOUNT-NO-AUTHORIZATION-LIST` |  | T14 |  | TIP-1154 |  | No zone transaction carries an authorization list. |
 | `TEMPO-ZONE-ACCOUNT-QUORUM-COMMITMENT` |  | T14 |  | TIP-1154 |  | A configurable-account signature matches Tempo's commitment at the anchor, or derives its unregistered account at version zero. |
 | `TEMPO-ZONE-ACCOUNT-ROOT-KEY-RETIRED` |  | T14 |  | TIP-1154 |  | An ordinary signature never authorizes for an account with a Tempo commitment at the anchor. |
+| `TEMPO-ZONE-ACCOUNT-ACCESS-KEY-TYPE` |  | T14 |  | TIP-1154 |  | An access key signs as the key type its grant stores, except that a configurable signature may use an ordinary grant whose key ID has a Tempo commitment at the anchor. |
 | `TEMPO-ZONE-ACCOUNT-STATE-CLEAN` |  | T14 |  | TIP-1154 |  | Zone state never stores a commitment or the account marker. |
 | `TEMPO-ZONE-ACCOUNT-CODE-SERVED` |  | T14 |  | TIP-1154 |  | The zone serves the marker for an eligible account without code that has a Tempo commitment, its stored code otherwise. |

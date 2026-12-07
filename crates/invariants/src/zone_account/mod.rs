@@ -15,7 +15,7 @@ use alloy_primitives::{Address, B256, Bytes, FixedBytes, U256};
 use alloy_sol_types::SolCall;
 use invariants_core::{Call, Outcome};
 use tempo_contracts::{
-    precompiles::IConfigurableAccountShim::onERC721ReceivedCall,
+    precompiles::{IAccountKeychain::KeyInfo, IConfigurableAccountShim::onERC721ReceivedCall},
     zones::TempoState::{tempoBlockHashCall, tempoBlockNumberCall},
 };
 
@@ -61,6 +61,8 @@ pub struct Zone {
     coded: BTreeSet<Address>,
     /// The observed accounts the zone never reads Tempo for, whatever their code.
     reserved: BTreeSet<Address>,
+    /// Keychain grants read before a step for its non-inline access keys.
+    keys: BTreeMap<(Address, Address), KeyInfo>,
 }
 
 impl Zone {
@@ -148,6 +150,7 @@ impl Observe for Zone {
             marked,
             coded,
             reserved,
+            keys: BTreeMap::new(),
         })
     }
 }
@@ -193,6 +196,31 @@ impl Mirror {
     /// Tempo's commitments at the zone's anchor, when read.
     pub const fn tempo_side(&self) -> Option<&Tempo> {
         self.tempo.as_ref()
+    }
+
+    /// Records an access key's stored keychain grant before a step, its Tempo commitment at the
+    /// anchor, and whether it was ineligible on the zone before the step.
+    pub fn add_access_key(
+        &mut self,
+        parent: Address,
+        key: Address,
+        info: KeyInfo,
+        tempo: Option<B256>,
+        reserved: bool,
+        coded: bool,
+    ) {
+        self.zone.keys.insert((parent, key), info);
+        if let Some(commitment) = tempo
+            && let Some(tempo_side) = self.tempo.as_mut()
+        {
+            tempo_side.of.entry(key).or_insert(commitment);
+        }
+        if reserved {
+            self.zone.reserved.insert(key);
+        }
+        if coded {
+            self.zone.coded.insert(key);
+        }
     }
 
     /// Why `account` reads nothing from Tempo on this zone, `None` when it is eligible.

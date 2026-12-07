@@ -211,7 +211,7 @@ areas! {
             configurable_account::SIGNATURE_CHECKS,
             configurable_account::DELEGATE_CHECKS,
         ],
-        view: configurable_account::SIGNATURE_VIEW => "The keychain and configurable account views the signature checks read answer.",
+        view: configurable_account::SIGNATURE_VIEW => "The keychain views the signature checks read answer.",
     }
     ValidatorConfig {
         model: validator_config::check => [validator_config::v1::CHECKS, validator_config::v2::CHECKS],

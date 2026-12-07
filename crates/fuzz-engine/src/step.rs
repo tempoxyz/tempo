@@ -10,11 +10,16 @@ use tempo_evm::TempoEvmEnv;
 use tempo_fuzz_types::{InvariantFailure, InvariantScope};
 use tempo_invariants::{Ran, configurable_account::Leaf};
 
-use crate::{engine::Engine, invariants, state::Db};
+use crate::{
+    engine::Engine,
+    invariants::{self, PreView},
+    state::{Db, Net},
+};
 
 /// The state after an execution step, with what the step did, as [`Engine::check_step`] reads it.
 pub struct StepState<'a, C> {
     pub(crate) db: &'a Db,
+    pub(crate) net: Option<&'a Net>,
     pub(crate) evm_config: &'a C,
     pub(crate) env: &'a TempoEvmEnv,
     /// The accounts the step changed or, for a pre-state checked on its own, the ones it lists.
@@ -86,6 +91,23 @@ impl<C> StepState<'_, C> {
     /// The state after the step, as a database to execute over.
     pub fn database(&self) -> impl Database + '_ {
         self.db.view()
+    }
+
+    /// The state before the step, as a database to execute over; `None` for a pre-state checked on
+    /// its own.
+    pub fn database_before(&self) -> Option<impl Database + '_> {
+        let net = self.net?;
+        Some(PreView {
+            reader: self.db.view(),
+            net,
+        })
+    }
+
+    /// `address` in the state before the step; `None` when it is missing from an exact pre-state,
+    /// `Some(None)` when it did not exist, `None` for a pre-state checked on its own.
+    pub fn account_before(&self, address: Address) -> Option<Option<AccountInfo>> {
+        self.net?;
+        invariants::account_at(self.db, self.net, address)
     }
 }
 
