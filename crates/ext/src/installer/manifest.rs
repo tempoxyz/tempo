@@ -1,6 +1,8 @@
 //! Release manifest fetching and validation.
 
-use crate::installer::{copy_limited, error::InstallerError, file_url_to_path, http_client};
+use crate::installer::{
+    HTTP_TIMEOUT, copy_limited, error::InstallerError, file_url_to_path, http_client,
+};
 
 use serde::Deserialize;
 use std::{collections::HashMap, fs, path::Path};
@@ -40,7 +42,13 @@ pub(super) struct ReleaseBinary {
 pub(super) fn load_manifest(location: &str) -> Result<ReleaseManifest, InstallerError> {
     let mut body = Vec::new();
     if location.starts_with("https://") {
-        let response = http_client()?.get(location).send()?.error_for_status()?;
+        // A per-request timeout bounds the whole exchange, body included; the
+        // client-level timeout only bounds each individual read.
+        let response = http_client()?
+            .get(location)
+            .timeout(HTTP_TIMEOUT)
+            .send()?
+            .error_for_status()?;
         copy_limited(response, &mut body, MAX_MANIFEST_BYTES, "release manifest")?;
     } else {
         let path = file_url_to_path(location).unwrap_or_else(|| Path::new(location).to_path_buf());

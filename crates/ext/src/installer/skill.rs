@@ -4,7 +4,7 @@ use minisign_verify::PublicKey;
 use std::{fs, io};
 
 use crate::installer::{
-    copy_limited,
+    HTTP_TIMEOUT, copy_limited,
     error::InstallerError,
     file_url_to_path, home_dir, http_client,
     verify::{sha256_hex, verify_signature},
@@ -133,7 +133,12 @@ fn download_skill(url: &str, allow_local: bool) -> Result<String, InstallerError
 
     let mut body = Vec::new();
     if url.starts_with("https://") {
-        let response = http_client()?.get(url).send()?.error_for_status()?;
+        // Per-request timeout so the deadline covers the body, not just each read.
+        let response = http_client()?
+            .get(url)
+            .timeout(HTTP_TIMEOUT)
+            .send()?
+            .error_for_status()?;
         copy_limited(response, &mut body, MAX_SKILL_BYTES, "skill file")?;
     } else if let Some(path) = file_url_to_path(url).filter(|_| allow_local) {
         copy_limited(

@@ -26,7 +26,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum size of an extension binary.
 const MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
