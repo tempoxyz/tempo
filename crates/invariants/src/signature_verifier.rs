@@ -3,10 +3,10 @@
 use std::fmt;
 
 use alloy_primitives::{Address, B256, Bytes, U256, uint};
-use alloy_sol_types::SolCall;
+use alloy_sol_types::{SolCall, SolInterface};
 use invariants_core::{Effects, Outcome, check, ensure};
 use tempo_contracts::precompiles::{
-    ISignatureVerifier::{recoverCall, verifyCall},
+    ISignatureVerifier::{ISignatureVerifierCalls, recoverCall, verifyCall},
     SignatureVerifierError,
 };
 use tempo_precompiles::{
@@ -60,39 +60,35 @@ impl Calls {
             .calls_to(SIGNATURE_VERIFIER_ADDRESS)
             .filter(|frame| !matches!(frame.outcome, Outcome::Halt))
             .filter_map(|frame| {
-                let in_bounds = frame.input.len() <= MAX_CALLDATA_LEN;
-                let (method, decoded) = match *frame.input.first_chunk::<4>()? {
-                    recoverCall::SELECTOR => (
-                        "recover",
-                        in_bounds.then(|| {
-                            recoverCall::abi_decode_with_config(&frame.input, config)
-                                .ok()
-                                .map(|c| (None, c.hash, c.signature))
-                        }),
-                    ),
-                    verifyCall::SELECTOR => (
-                        "verify",
-                        in_bounds.then(|| {
-                            verifyCall::abi_decode_with_config(&frame.input, config)
-                                .ok()
-                                .map(|c| (Some(c.signer), c.hash, c.signature))
-                        }),
-                    ),
+                let method = match *frame.input.first_chunk::<4>()? {
+                    recoverCall::SELECTOR => "recover",
+                    verifyCall::SELECTOR => "verify",
                     _ => return None,
                 };
-                let call = match decoded {
-                    None => Call::Oversized,
-                    Some(None) => Call::MalformedAbi,
-                    Some(Some((signer, hash, signature))) => Call::Decoded {
-                        signer,
-                        expected: PrimitiveSignature::from_bytes(&signature)
-                            .map_err(|_| SignatureVerifierError::invalid_format())
-                            .and_then(|sig| {
-                                sig.recover_signer(&hash)
-                                    .map_err(|_| SignatureVerifierError::invalid_signature())
-                            }),
-                        signature,
-                    },
+                let call = if frame.input.len() > MAX_CALLDATA_LEN {
+                    Call::Oversized
+                } else {
+                    match ISignatureVerifierCalls::abi_decode_with_config(&frame.input, config) {
+                        Ok(ISignatureVerifierCalls::recover(c)) => {
+                            Some((None, c.hash, c.signature))
+                        }
+                        Ok(ISignatureVerifierCalls::verify(c)) => {
+                            Some((Some(c.signer), c.hash, c.signature))
+                        }
+                        _ => None,
+                    }
+                    .map_or(Call::MalformedAbi, |(signer, hash, signature)| {
+                        Call::Decoded {
+                            signer,
+                            expected: PrimitiveSignature::from_bytes(&signature)
+                                .map_err(|_| SignatureVerifierError::invalid_format())
+                                .and_then(|sig| {
+                                    sig.recover_signer(&hash)
+                                        .map_err(|_| SignatureVerifierError::invalid_signature())
+                                }),
+                            signature,
+                        }
+                    })
                 };
                 Some(TracedCall {
                     method,
@@ -305,7 +301,6 @@ fn ensure_error(outcome: &Outcome, want: SignatureVerifierError) -> Option<Verdi
 mod tests {
     use super::*;
 
-    use alloy_sol_types::SolInterface;
     use invariants_core::{CallKind, Frame, Report};
     use test_case::test_case;
 
@@ -501,6 +496,43 @@ mod tests {
                 SIZE,
                 gapped,
                 Outcome::Revert(Bytes::new()),
+                TempoHardfork::T3
+            ),
+            (1, 1)
+        );
+
+        // Short recover calldata fails SolInterface::MIN_DATA_LENGTH even before T11.
+        let short = Bytes::from(
+            [
+                recoverCall::SELECTOR.as_slice(),
+                &[0xaa; 32],
+                &U256::from(0x40).to_be_bytes::<32>(),
+            ]
+            .concat(),
+        );
+        assert_eq!(
+            judge_at(
+                SIZE,
+                short.clone(),
+                Outcome::Revert(Bytes::new()),
+                TempoHardfork::T3
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            judge_at(
+                REVERT,
+                short.clone(),
+                Outcome::Revert(Bytes::new()),
+                TempoHardfork::T3
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            judge_at(
+                REVERT,
+                short,
+                Outcome::Return(Bytes::new()),
                 TempoHardfork::T3
             ),
             (1, 1)
