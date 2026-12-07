@@ -1,17 +1,15 @@
 use super::*;
-use crate::{
-    abi::DepositType,
-    subscriber::{FINALIZED_CATCH_UP_INTERVAL, FINALIZED_CATCH_UP_WINDOW, L1SubscriberError},
-};
+use crate::{abi::DepositType, subscriber::L1SubscriberError};
 use alloy_consensus::{Header, ReceiptWithBloom, Sealable as _, TxReceipt as _};
 use alloy_primitives::{Bloom, Bytes, U64, address};
 use alloy_rpc_types_eth::{Header as RpcHeader, TransactionReceipt};
 use alloy_sol_types::SolEvent;
 use alloy_transport::mock::Asserter;
 use k256::{AffinePoint, ProjectivePoint, Scalar};
+use reth_metrics::metrics::{Counter, atomics::AtomicU64};
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use serde::Deserialize;
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, sync::atomic::Ordering, time::Duration};
 use tempo_alloy::rpc::{TempoHeaderResponse, TempoTransactionReceipt};
 use tempo_contracts::precompiles::{ITIP20, TIP403_REGISTRY_ADDRESS};
 use tempo_primitives::{TempoReceipt, TempoTxType};
@@ -870,18 +868,24 @@ async fn test_follow_finalized_uses_new_heads_to_sync_missing_finalized_range() 
     assert!(asserter.read_q().is_empty());
 }
 
-/// Run [`L1Subscriber::follow_finalized`] on one head notification for an idle second.
-///
-/// The stream stays open, so the subscriber only stops on an error, including a read the mock
-/// has no response for.
-async fn follow_one_head(
+/// Run the subscriber for a paused second with heads spaced beyond the catch-up window.
+/// The stream stays open, so the subscriber should run until the timeout.
+async fn follow_heads<const N: usize>(
     subscriber: &L1Subscriber<MockEthProvider>,
     asserter: &Asserter,
-    head: u64,
+    heads: [u64; N],
 ) {
     let l1_provider =
         ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter.clone());
-    let heads = futures::stream::iter([Ok(head)]).chain(futures::stream::pending());
+    let heads = futures::stream::iter(heads)
+        .enumerate()
+        .then(|(i, head)| async move {
+            if i > 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Ok(head)
+        })
+        .chain(futures::stream::pending());
     let followed = tokio::time::timeout(
         Duration::from_secs(1),
         subscriber.follow_finalized(&l1_provider, Box::pin(heads)),
@@ -894,9 +898,17 @@ async fn follow_one_head(
     assert!(asserter.read_q().is_empty());
 }
 
+fn capture_counter(counter: &mut Counter) -> Arc<AtomicU64> {
+    let value = Arc::new(AtomicU64::new(0));
+    *counter = Counter::from_arc(value.clone());
+    value
+}
+
 #[tokio::test(start_paused = true)]
 async fn test_follow_finalized_rereads_finalized_until_it_reaches_the_notified_head() {
-    let subscriber = test_subscriber(9);
+    let mut subscriber = test_subscriber(9);
+    let hits = capture_counter(&mut subscriber.subscriber_metrics.finalized_catch_up_hits);
+    let reads = capture_counter(&mut subscriber.subscriber_metrics.finalized_catch_up_reads);
     let asserter = Asserter::new();
 
     let header_10 = make_test_header(10);
@@ -916,8 +928,10 @@ async fn test_follow_finalized_rereads_finalized_until_it_reaches_the_notified_h
     push_header_and_empty_receipts(&asserter, header_11.clone());
     asserter.push_success(&Some(header_response(header_11.clone())));
 
-    follow_one_head(&subscriber, &asserter, 11).await;
+    follow_heads(&subscriber, &asserter, [11]).await;
 
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
     assert_eq!(
         subscriber
             .deposit_queue
@@ -938,7 +952,9 @@ async fn test_follow_finalized_rereads_finalized_until_it_reaches_the_notified_h
 
 #[tokio::test(start_paused = true)]
 async fn test_follow_finalized_stops_rereading_after_the_catch_up_window() {
-    let subscriber = test_subscriber(9);
+    let mut subscriber = test_subscriber(9);
+    let expiries = capture_counter(&mut subscriber.subscriber_metrics.finalized_catch_up_expiries);
+    let reads = capture_counter(&mut subscriber.subscriber_metrics.finalized_catch_up_reads);
     let asserter = Asserter::new();
     let header_10 = make_test_header(10);
 
@@ -950,12 +966,15 @@ async fn test_follow_finalized_stops_rereading_after_the_catch_up_window() {
     // Head 11 is announced, but the finalized tag never reaches it.
     asserter.push_success(&Some(header_response(header_10.clone())));
     asserter.push_success(&Some(header_response(header_10.clone())));
-    for _ in 0..FINALIZED_CATCH_UP_WINDOW.as_millis() / FINALIZED_CATCH_UP_INTERVAL.as_millis() {
+    // The five re-reads are spaced by 5, 10, 20, 40 and 80 ms; the next would be past the window.
+    for _ in 0..5 {
         asserter.push_success(&Some(header_response(header_10.clone())));
     }
 
-    follow_one_head(&subscriber, &asserter, 11).await;
+    follow_heads(&subscriber, &asserter, [11]).await;
 
+    assert_eq!(reads.load(Ordering::Relaxed), 5);
+    assert_eq!(expiries.load(Ordering::Relaxed), 1);
     assert_eq!(
         subscriber
             .deposit_queue
@@ -968,8 +987,92 @@ async fn test_follow_finalized_stops_rereading_after_the_catch_up_window() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn test_follow_finalized_bounds_rereads_per_head_when_finality_trails() {
+    let mut subscriber = test_subscriber(9);
+    let reads = capture_counter(&mut subscriber.subscriber_metrics.finalized_catch_up_reads);
+    let asserter = Asserter::new();
+
+    let header_9 = make_test_header(9);
+    asserter.push_success(&Some(header_response(header_9.clone())));
+    asserter.push_success(&Some(header_response(header_9.clone())));
+
+    let mut parent_hash = header_9.hash_slow();
+    for number in 10..=12 {
+        // Each head sync ingests its finalized parent, and the five re-reads see no advance.
+        let finalized = make_chained_header(number, parent_hash);
+        parent_hash = finalized.hash_slow();
+        asserter.push_success(&Some(header_response(finalized.clone())));
+        push_header_and_empty_receipts(&asserter, finalized.clone());
+        asserter.push_success(&Some(header_response(finalized.clone())));
+        for _ in 0..5 {
+            asserter.push_success(&Some(header_response(finalized.clone())));
+        }
+    }
+
+    follow_heads(&subscriber, &asserter, [11, 12, 13]).await;
+
+    assert_eq!(reads.load(Ordering::Relaxed), 15);
+    assert_eq!(
+        subscriber
+            .deposit_queue
+            .drain()
+            .iter()
+            .map(|block| block.header.number())
+            .collect::<Vec<_>>(),
+        vec![10, 11, 12]
+    );
+}
+
+#[test_case::test_case(false)]
+#[test_case::test_case(true)]
+#[tokio::test(start_paused = true)]
+async fn test_follow_finalized_keeps_following_after_a_failed_reread(missing_header: bool) {
+    let mut subscriber = test_subscriber(9);
+    let failures = capture_counter(&mut subscriber.subscriber_metrics.fetch_failures);
+    let reads = capture_counter(&mut subscriber.subscriber_metrics.finalized_catch_up_reads);
+    let asserter = Asserter::new();
+
+    let header_10 = make_test_header(10);
+    let header_11 = make_chained_header(11, header_10.hash_slow());
+    let header_12 = make_chained_header(12, header_11.hash_slow());
+
+    asserter.push_success(&Some(header_response(header_10.clone())));
+    push_header_and_empty_receipts(&asserter, header_10.clone());
+    asserter.push_success(&Some(header_response(header_10.clone())));
+
+    asserter.push_success(&Some(header_response(header_10.clone())));
+    asserter.push_success(&Some(header_response(header_10)));
+    if missing_header {
+        asserter.push_success(&None::<TempoHeaderResponse>);
+    } else {
+        asserter.push_failure_msg("finalized read unavailable");
+    }
+
+    // The failed catch-up read does not disrupt ingestion on the next head notification.
+    asserter.push_success(&Some(header_response(header_12.clone())));
+    push_header_and_empty_receipts(&asserter, header_11);
+    push_header_and_empty_receipts(&asserter, header_12.clone());
+    asserter.push_success(&Some(header_response(header_12)));
+
+    follow_heads(&subscriber, &asserter, [11, 12]).await;
+
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    assert_eq!(failures.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        subscriber
+            .deposit_queue
+            .drain()
+            .iter()
+            .map(|block| block.header.number())
+            .collect::<Vec<_>>(),
+        vec![10, 11, 12]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn test_follow_finalized_does_not_reread_a_finalized_head() {
-    let subscriber = test_subscriber(9);
+    let mut subscriber = test_subscriber(9);
+    let reads = capture_counter(&mut subscriber.subscriber_metrics.finalized_catch_up_reads);
     let asserter = Asserter::new();
 
     let header_10 = make_test_header(10);
@@ -985,8 +1088,9 @@ async fn test_follow_finalized_does_not_reread_a_finalized_head() {
     push_header_and_empty_receipts(&asserter, header_11.clone());
     asserter.push_success(&Some(header_response(header_11)));
 
-    follow_one_head(&subscriber, &asserter, 11).await;
+    follow_heads(&subscriber, &asserter, [11]).await;
 
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
     assert_eq!(
         subscriber
             .deposit_queue

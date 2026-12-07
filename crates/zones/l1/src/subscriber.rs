@@ -483,19 +483,17 @@ impl L1BlockTracker {
 /// Poll interval for the HTTP block filter fallback (500ms, matching L1 block time).
 const HTTP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Interval between re-reads of a finalized tag that trails the notified L1 head.
+/// Initial delay before re-reading a finalized tag that trails the notified L1 head.
 ///
 /// Reth announces a new head before it applies the finalized hash of the same forkchoice update,
 /// and validators announce notarized heads before finalizing them. Without re-reading, the block
 /// finalized just after its head notification waits for the next one, about one L1 block.
-pub(crate) const FINALIZED_CATCH_UP_INTERVAL: std::time::Duration =
-    std::time::Duration::from_millis(5);
+const FINALIZED_CATCH_UP_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// How long after a head notification the subscriber keeps re-reading a trailing finalized tag.
+/// How long after syncing on a head notification the subscriber may start a catch-up read.
 ///
 /// Bounds the reads per L1 block on a node whose finalized tag always trails its head.
-pub(crate) const FINALIZED_CATCH_UP_WINDOW: std::time::Duration =
-    std::time::Duration::from_millis(200);
+const FINALIZED_CATCH_UP_WINDOW: std::time::Duration = std::time::Duration::from_millis(200);
 
 type L1ProcessedEvents = (
     L1PortalEvents,
@@ -628,9 +626,12 @@ type HeaderStream = Pin<Box<dyn Stream<Item = Result<u64, L1SubscriberError>> + 
 /// A notified L1 head that the finalized tag has not reached yet.
 #[derive(Debug, Clone, Copy)]
 struct TrailingHead {
+    /// Height of the notified head.
     number: u64,
     /// When the subscriber stops re-reading the finalized tag for this head.
     deadline: tokio::time::Instant,
+    /// Delay until the next re-read, doubled after each attempt.
+    delay: std::time::Duration,
 }
 
 impl<P> L1Subscriber<P>
@@ -775,12 +776,16 @@ where
         &self,
         l1_provider: &impl Provider<TempoNetwork>,
     ) -> Result<u64, L1SubscriberError> {
-        Ok(l1_provider
+        l1_provider
             .get_header_by_number(BlockNumberOrTag::Finalized)
             .await
-            .inspect_err(|_| self.subscriber_metrics.fetch_failures.increment(1))?
-            .map(|header| header.number())
-            .ok_or_eyre("L1 finalized block is not available")?)
+            .map_err(L1SubscriberError::from)
+            .and_then(|header| {
+                Ok(header
+                    .ok_or_eyre("L1 finalized block is not available")?
+                    .number())
+            })
+            .inspect_err(|_| self.subscriber_metrics.fetch_failures.increment(1))
     }
 
     /// Synchronize all missing blocks through the current finalized L1 head.
@@ -851,10 +856,9 @@ where
     /// Follow finalized L1 using transport-specific head notifications as wakeups.
     ///
     /// Canonical block selection is always based on the `finalized` tag read by
-    /// [`Self::sync_to_finalized`]. A notified head number only tells the subscriber which
-    /// height the finalized tag is about to reach: while the tag trails it, the subscriber
-    /// re-reads the tag every [`FINALIZED_CATCH_UP_INTERVAL`] for up to
-    /// [`FINALIZED_CATCH_UP_WINDOW`] instead of waiting for the next head notification.
+    /// [`Self::sync_to_finalized`]. While the tag trails the notified head, the subscriber
+    /// re-reads the tag with exponential backoff for up to [`FINALIZED_CATCH_UP_WINDOW`].
+    /// If a re-read fails, the subscriber waits for the next head notification.
     pub(crate) async fn follow_finalized(
         &self,
         l1_provider: &impl Provider<TempoNetwork>,
@@ -872,24 +876,46 @@ where
                 head = stream.next() => {
                     let head = head.ok_or_eyre("L1 head notification stream ended")??;
                     next_block = self.sync_to_finalized(l1_provider, next_block).await?;
-                    trailing = Some(TrailingHead {
+                    trailing = (next_block <= head).then(|| TrailingHead {
                         number: head,
                         deadline: tokio::time::Instant::now() + FINALIZED_CATCH_UP_WINDOW,
+                        delay: FINALIZED_CATCH_UP_INITIAL_DELAY,
                     });
                 }
-                () = tokio::time::sleep(FINALIZED_CATCH_UP_INTERVAL), if trailing.is_some() => {
+                Some(mut head) = async {
+                    let head = trailing?;
+                    let next_read = tokio::time::Instant::now() + head.delay;
+                    tokio::time::sleep_until(next_read.min(head.deadline)).await;
+                    Some(head)
+                } => {
+                    if tokio::time::Instant::now() >= head.deadline {
+                        self.subscriber_metrics.finalized_catch_up_expiries.increment(1);
+                        trailing = None;
+                        continue;
+                    }
                     self.subscriber_metrics.finalized_catch_up_reads.increment(1);
-                    let finalized = self.finalized_block_number(l1_provider).await?;
+                    let finalized = match self.finalized_block_number(l1_provider).await {
+                        Ok(finalized) => finalized,
+                        Err(error) => {
+                            warn!(%error, head = head.number, "L1 finalized catch-up read failed");
+                            trailing = None;
+                            continue;
+                        }
+                    };
                     if finalized >= next_block {
                         next_block = self
                             .sync_through_finalized(l1_provider, next_block, finalized)
                             .await?;
                     }
+                    trailing = if next_block > head.number {
+                        self.subscriber_metrics.finalized_catch_up_hits.increment(1);
+                        None
+                    } else {
+                        head.delay *= 2;
+                        Some(head)
+                    };
                 }
             }
-            trailing = trailing.filter(|head| {
-                next_block <= head.number && tokio::time::Instant::now() < head.deadline
-            });
         }
     }
 

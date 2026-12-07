@@ -36,7 +36,7 @@ pub(crate) struct L1SubscriberMetrics {
     /// Number of times L1 block was rejected because a  portal event failed to decode.
     pub decode_fence_failures: Counter,
 
-    /// Number of failed L1 block preparation fetches.
+    /// Number of failed finalized tag or L1 block preparation fetches.
     pub fetch_failures: Counter,
 
     /// Number of reconnect attempts after the subscriber exits or errors.
@@ -44,4 +44,10 @@ pub(crate) struct L1SubscriberMetrics {
 
     /// Number of finalized tag re-reads made while it trailed a notified L1 head.
     pub finalized_catch_up_reads: Counter,
+
+    /// Number of notified heads reached by re-reading the finalized tag.
+    pub finalized_catch_up_hits: Counter,
+
+    /// Number of catch-up windows that elapsed before reaching the notified head.
+    pub finalized_catch_up_expiries: Counter,
 }
