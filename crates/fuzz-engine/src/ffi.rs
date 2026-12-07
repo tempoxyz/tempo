@@ -1,7 +1,8 @@
 //! The C ABI every harness exports, minus the symbols: a harness's cdylib declares
 //! `tempo_fuzz_execute_with_result_v1`, `tempo_fuzz_capabilities_v1`,
 //! `tempo_fuzz_enable_mock_crypto_v1` and `tempo_fuzz_last_rejection_v1` and implements each
-//! with these.
+//! with these. The Tempo L1 harness also declares `tempo_fuzz_genesis_v1` and
+//! `tempo_fuzz_set_genesis_v1`, implemented with [`genesis`] and [`set_genesis`].
 
 use core::ffi::c_int;
 use std::cell::RefCell;
@@ -99,6 +100,29 @@ pub fn enable_mock_crypto() -> u32 {
         tempo_primitives::crypto::mock::VERSION
     } else {
         0
+    }
+}
+
+/// Writes the dev genesis this build ships as JSON, in the chain spec's genesis format, as
+/// `tempo_fuzz_genesis_v1` does. It is the same whether or not [`set_genesis`] replaced it.
+///
+/// # Safety
+///
+/// `out_ptr` must be writable for `out_len` bytes, and `out_written` writable.
+pub unsafe fn genesis(out_ptr: *mut u8, out_len: usize, out_written: *mut usize) -> c_int {
+    let Ok(json) = serde_json::to_vec(crate::dev_genesis()) else {
+        return FUZZ_REJECT;
+    };
+    unsafe { write_output(out_ptr, out_len, out_written, &json) }
+}
+
+/// Makes Tempo L1's genesis pre-states start from the JSON genesis in `input`, as
+/// `tempo_fuzz_set_genesis_v1` does. `FUZZ_REJECT` if it does not decode, or an input already
+/// ran or another genesis was set.
+pub fn set_genesis(input: &[u8]) -> c_int {
+    match serde_json::from_slice(input).map(crate::set_genesis) {
+        Ok(true) => FUZZ_ACCEPT,
+        _ => FUZZ_REJECT,
     }
 }
 

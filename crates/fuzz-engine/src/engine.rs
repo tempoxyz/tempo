@@ -2,9 +2,10 @@
 //! Tempo's EVM, such as a zone. [`run`](crate::run) takes any [`Engine`], so a harness for such a
 //! chain shares the input and outcome types, the execution loop and the invariants.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use alloy_consensus::transaction::Recovered;
+use alloy_genesis::Genesis;
 use alloy_primitives::Address;
 use evm2::evm::Cache;
 use reth_consensus::{Consensus, HeaderValidator};
@@ -17,9 +18,29 @@ use tempo_primitives::{Block, TempoHeader, TempoPrimitives, TempoReceipt, TempoT
 
 use crate::{Rejection, chain, state};
 
-/// The dev genesis allocation, seeded once per process.
-static GENESIS: LazyLock<Cache> =
-    LazyLock::new(|| state::genesis_cache(&tempo_chainspec::spec::DEV.inner.genesis));
+/// The genesis a [`tempo_fuzz_types::PreState::Genesis`] pre-state starts from on [`Tempo`]: the
+/// dev genesis unless [`set_genesis`] replaced it first. Fixed by the first input that runs.
+static GENESIS_SOURCE: OnceLock<Genesis> = OnceLock::new();
+
+/// [`GENESIS_SOURCE`]'s allocation, seeded once per process.
+static GENESIS: LazyLock<Cache> = LazyLock::new(|| {
+    state::genesis_cache(
+        GENESIS_SOURCE.get_or_init(|| tempo_chainspec::spec::DEV.inner.genesis.clone()),
+    )
+});
+
+/// The dev genesis this build ships, whether or not [`set_genesis`] replaced it.
+pub fn dev_genesis() -> &'static Genesis {
+    &tempo_chainspec::spec::DEV.inner.genesis
+}
+
+/// Makes [`Tempo`]'s genesis pre-states start from `genesis`'s allocation instead of the dev
+/// genesis, if no input ran yet. Returns whether it is the one in use. A differential run sets one
+/// genesis on every revision, so a change to the dev genesis on one side does not change every
+/// state root.
+pub fn set_genesis(genesis: Genesis) -> bool {
+    GENESIS_SOURCE.set(genesis).is_ok()
+}
 
 /// An EVM configuration whose blocks execute on Tempo's EVM, as Tempo L1's and a zone's do.
 pub trait EvmConfig:

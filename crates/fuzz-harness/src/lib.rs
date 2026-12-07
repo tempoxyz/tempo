@@ -9,7 +9,7 @@
 use core::ffi::c_int;
 
 use tempo_fuzz_engine::{Tempo, ffi};
-use tempo_fuzz_types::TempoHarnessInput;
+use tempo_fuzz_types::{FUZZ_REJECT, TempoHarnessInput};
 
 /// Executes a bincode-encoded [`TempoHarnessInput`] and writes the bincode-encoded
 /// [`tempo_fuzz_types::TempoHarnessOutcome`] to `out_ptr`.
@@ -64,6 +64,37 @@ pub unsafe extern "C" fn tempo_fuzz_capabilities_v1(
 #[unsafe(no_mangle)]
 pub extern "C" fn tempo_fuzz_enable_mock_crypto_v1() -> u32 {
     ffi::enable_mock_crypto()
+}
+
+/// Writes the dev genesis this build ships as JSON, in the chain spec's genesis format, with the
+/// same return values and safety contract as [`tempo_fuzz_capabilities_v1`]. It is the same
+/// whether or not [`tempo_fuzz_set_genesis_v1`] replaced it.
+///
+/// # Safety
+///
+/// `out_ptr` must be writable for `out_len` bytes, and `out_written` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tempo_fuzz_genesis_v1(
+    out_ptr: *mut u8,
+    out_len: usize,
+    out_written: *mut usize,
+) -> c_int {
+    unsafe { ffi::genesis(out_ptr, out_len, out_written) }
+}
+
+/// Makes genesis pre-states start from the JSON genesis in `in_ptr` instead of the dev genesis,
+/// as a differential run does to give every revision the same one. Returns `FUZZ_ACCEPT` once it
+/// is set, and `FUZZ_REJECT` if it does not decode, or an input already ran or a genesis was set.
+///
+/// # Safety
+///
+/// `in_ptr` must be readable for `in_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tempo_fuzz_set_genesis_v1(in_ptr: *const u8, in_len: usize) -> c_int {
+    if in_ptr.is_null() {
+        return FUZZ_REJECT;
+    }
+    ffi::set_genesis(unsafe { core::slice::from_raw_parts(in_ptr, in_len) })
 }
 
 /// Writes why the last input this thread executed stopped short, as UTF-8 (empty when every block
