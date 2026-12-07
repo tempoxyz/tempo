@@ -198,7 +198,7 @@ install_earn_deps() {
 contracts="$src/crates/zones/contracts"
 fixtures="$home/fixtures/$sha-$earn_sha"
 if [[ ! -s "$contracts/out/ZonePortal.sol/ZonePortal.json" || ! -d "$fixtures" ]]; then
-    forge build --root "$contracts" --no-lint
+    forge build --root "$contracts" --no-lint >&2
 fi
 if [[ ! -d "$fixtures" ]]; then
     log "building fixture contracts (Earn $earn_sha)"
@@ -212,7 +212,7 @@ if [[ ! -d "$fixtures" ]]; then
     [[ -x "$earn_root/solar-solc" ]] && earn_env=(FOUNDRY_SOLC="$earn_root/solar-solc")
     [[ -d "$earn_root/src/earn" ]] && earn_paths=("$earn_root/src/earn" "$earn_root/src/demo")
     env ${earn_env[@]+"${earn_env[@]}"} forge build --root "$earn_root" --skip test --skip script --no-lint \
-        --out "$fixtures.tmp" ${earn_paths[@]+"${earn_paths[@]}"}
+        --out "$fixtures.tmp" ${earn_paths[@]+"${earn_paths[@]}"} >&2
     test -s "$fixtures.tmp/SingleZoneEarnRouter.sol/SingleZoneEarnRouter.json"
     mv -T -- "$fixtures.tmp" "$fixtures"
 fi
