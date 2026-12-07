@@ -328,19 +328,22 @@ impl ZoneIdentity {
         &mut self,
         caller: Address,
         org: u64,
-        reader: Address,
+        readers: &[Address],
         allowed: bool,
     ) -> ZoneResult<()> {
         self.ensure_org_admin(caller, org)?;
-        if reader.is_zero() {
+        if readers.iter().any(|reader| reader.is_zero()) {
             return Err(ZoneIdentityError::invalid_address().into());
         }
-        self.orgs[org].readers[reader].write(allowed)?;
-        Ok(self.emit_event(IZoneIdentity::ReaderUpdated {
-            orgId: org,
-            reader,
-            allowed,
-        })?)
+        for &reader in readers {
+            self.orgs[org].readers[reader].write(allowed)?;
+            self.emit_event(IZoneIdentity::ReaderUpdated {
+                orgId: org,
+                reader,
+                allowed,
+            })?;
+        }
+        Ok(())
     }
 
     /// The org `account` is in, for a caller that may read it, or the registrar.
@@ -1005,7 +1008,7 @@ mod tests {
             identity
                 .create_org(registrar, registrar, other_admin)
                 .unwrap();
-            identity.set_reader(admin, org, auditor, true).unwrap();
+            identity.set_reader(admin, org, &[auditor], true).unwrap();
             for (reader, account, readable) in [
                 (ALICE, ALICE, true),
                 (stray, stray, true),
@@ -1041,11 +1044,11 @@ mod tests {
             );
             assert!(!identity.can_read(stray, ALICE).unwrap());
 
-            identity.set_reader(admin, org, auditor, false).unwrap();
+            identity.set_reader(admin, org, &[auditor], false).unwrap();
             assert!(!identity.can_read(auditor, ALICE).unwrap());
 
             // A new admin keeps the readers until it removes them; the old admin loses access.
-            identity.set_reader(admin, org, auditor, true).unwrap();
+            identity.set_reader(admin, org, &[auditor], true).unwrap();
             let new_admin = Address::repeat_byte(3);
             identity
                 .set_org_admin(registrar, registrar, org, new_admin)
@@ -1066,24 +1069,33 @@ mod tests {
                     "{reader} reads org {org_id}"
                 );
             }
-            identity.set_reader(new_admin, org, auditor, false).unwrap();
+            identity
+                .set_reader(new_admin, org, &[auditor], false)
+                .unwrap();
             assert!(!identity.can_read(auditor, ALICE).unwrap());
 
-            for (caller, org_id, reader, error) in [
-                (admin, org, auditor, ZoneIdentityError::unauthorized()),
-                (registrar, 0, auditor, ZoneIdentityError::unauthorized()),
+            // A zero reader fails the whole call, naming none of the others.
+            for (caller, org_id, readers, error) in [
+                (admin, org, vec![auditor], ZoneIdentityError::unauthorized()),
+                (
+                    registrar,
+                    0,
+                    vec![auditor],
+                    ZoneIdentityError::unauthorized(),
+                ),
                 (
                     new_admin,
                     org,
-                    Address::ZERO,
+                    vec![auditor, Address::ZERO],
                     ZoneIdentityError::invalid_address(),
                 ),
             ] {
                 assert_eq!(
-                    identity.set_reader(caller, org_id, reader, true),
+                    identity.set_reader(caller, org_id, &readers, true),
                     Err(identity_error(error))
                 );
             }
+            assert!(!identity.can_read(auditor, ALICE).unwrap());
         });
     }
 
@@ -1105,7 +1117,7 @@ mod tests {
             identity
                 .set_l1_target(admin_b, b, OFFRAMP, &[usd], rules)
                 .unwrap();
-            identity.set_reader(admin_b, b, auditor, true).unwrap();
+            identity.set_reader(admin_b, b, &[auditor], true).unwrap();
 
             // A reader of either end reads the edge, but only its own org's Tempo rules.
             for caller in [admin_a, admin_b, auditor, registrar] {
@@ -1164,7 +1176,7 @@ mod tests {
                 ])
             );
 
-            identity.set_reader(admin_b, b, auditor, false).unwrap();
+            identity.set_reader(admin_b, b, &[auditor], false).unwrap();
             assert_eq!(
                 identity.edge(auditor, registrar, a, b, usd),
                 Err(identity_error(ZoneIdentityError::unauthorized()))
