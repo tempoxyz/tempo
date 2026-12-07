@@ -42,7 +42,7 @@ jobs:
       dry_run: ${{ steps.mode.outputs.dry_run }}
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Require a prover tag unless dry running
         id: mode
@@ -63,7 +63,7 @@ jobs:
   images:
     name: Build prover images
     needs: resolve
-    uses: ./.github/workflows/zones-docker.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    uses: $/.github/workflows/zones-docker.yml
     permissions:
       contents: read
       packages: write
@@ -87,7 +87,7 @@ jobs:
       genesis_sha256: ${{ steps.read.outputs.genesis_sha256 }}
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Download prover PCR measurements
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -125,7 +125,7 @@ jobs:
   verify-eif:
     name: Rebuild the prover EIF on two hosts
     needs: measurements
-    uses: tempoxyz/gh-actions/.github/workflows/reproducible-eif-verify.yml@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+    uses: tempoxyz/gh-actions/.github/workflows/reproducible-eif-verify.yml@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
     permissions:
       contents: read
       packages: read
@@ -142,7 +142,7 @@ jobs:
       build-script: zones/scripts/reproducible-eif-build.sh
       eif-builder-image: ${{ needs.measurements.outputs.builder_image }}
       # Zones Docker Build's default genesis, which the images job embeds.
-      build-input-url: https://devnet-assets.tempoxyz.dev/tempo-devnet-nextfork.json
+      build-input-url: https://devnet-assets.tempoxyz.net/tempo-devnet-nextfork.json
       build-input-sha256: ${{ needs.measurements.outputs.genesis_sha256 }}
       depot-project: 0c6tg19qsp
       artifact-name: prover-release-eif-verification
@@ -155,7 +155,7 @@ jobs:
       id-token: write
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Compare the published and reproduced PCRs
         env:
@@ -177,7 +177,7 @@ jobs:
       id-token: write
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Summarize measurements
         env:
@@ -209,7 +209,7 @@ jobs:
       id-token: write
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Download prover PCR measurements
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -219,7 +219,7 @@ jobs:
           merge-multiple: true
 
       - name: Log in to Container Registry
-        uses: tempoxyz/gh-actions/vendor/docker/login-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/docker/login-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -286,7 +286,7 @@ jobs:
             prerelease="--prerelease"
           fi
 
-          # The entry has the shape of crates/precompiles/src/zone_verifier/pcrs.json.
+          # The entry has the shape of a `nitroV1` value in crates/chainspec/src/zone_verifier/pcrs.json.
           entry="$(jq -n \
             --arg commit "https://github.com/$GITHUB_REPOSITORY/commit/$COMMIT_SHA" \
             --arg image "$IMAGE" \

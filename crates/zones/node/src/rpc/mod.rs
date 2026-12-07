@@ -56,7 +56,9 @@ use reth_rpc_eth_types::{
     logs_utils,
 };
 use reth_rpc_server_types::constants::DEFAULT_MAX_PROOF_SLOTS;
-use reth_storage_api::{BlockReaderIdExt, StateProvider as _, StateProviderFactory};
+use reth_storage_api::{
+    BlockNumReader, BlockReaderIdExt, StateProvider as _, StateProviderFactory,
+};
 use reth_trie_common::{ExecutionWitnessMode, HashedPostState, HashedStorage};
 use tempo_alloy::{
     TempoNetwork,
@@ -74,7 +76,8 @@ use tempo_contracts::precompiles::{
     account_keychain::IAccountKeychain::{self, KeyInfo, getKeyCall},
 };
 use tempo_node::rpc::{
-    TempoForkScheduleApiServer as _, TempoForkScheduleRpc, strip_fee_payer_marker,
+    TempoForkScheduleApiServer as _, TempoForkScheduleRpc, error::TempoEthApiError,
+    strip_fee_payer_marker,
 };
 use tempo_primitives::{
     TempoHeader, TempoPrimitives, TempoTxEnvelope,
@@ -87,7 +90,7 @@ use tokio::{
     time::{MissedTickBehavior, interval},
 };
 use zone_l1::{
-    TempoStateExt as _,
+    L1BlockTracker, TempoStateExt as _,
     state::{EnabledTokenRegistry, L1StateCache, L1StateProvider, L1StateProviderConfig},
 };
 use zone_sequencer::DurableBlockReader;
@@ -110,14 +113,14 @@ use zone_rpc::{
     types::{
         ActiveLeaderInfo, AuthorizationTokenInfoResponse, BoundDecryptionKey, BoxEyreFut, BoxFut,
         DecryptionKeyCandidate, DecryptionKeyStatus, DeriveDepositAddressesRequest,
-        DeriveDepositAddressesResponse, JsonRpcError, LocalSequencerInfo,
+        DeriveDepositAddressesResponse, ForceRecoveryResponse, JsonRpcError, LocalSequencerInfo,
         MAX_DERIVE_DEPOSIT_ADDRESSES, PeerTipInfo, SequencerInfoResponse, SequencerPeerInfo,
         SequencerProgress, SequencerReadiness, SetLeaderResponse, ZoneExecutionWitness,
         ZoneInfoResponse, internal, raw_null, raw_zero, to_raw,
     },
 };
 
-use crate::{follower::PeerTipRegistry, role::SharedRoleStatus};
+use crate::{follower::PeerTipRegistry, forced_recovery, role::SharedRoleStatus};
 
 mod read_access;
 
@@ -160,8 +163,14 @@ pub struct SequencerRpcContext {
     pub local_ed25519_public_key: zone_p2p::P2pPeerId,
     /// Wallet-backed L1 provider signing with the individual key, when this node holds one.
     pub relayer: Option<DynProvider<TempoNetwork>>,
+    /// Read-only L1 provider, used to validate forced recovery against historical portal state.
+    pub(crate) l1_provider: DynProvider<TempoNetwork>,
+    /// Persisted forced recovery directive accepted through `zone_forceRecovery`.
+    pub(crate) forced_recovery: forced_recovery::Store,
     /// Publicly reportable view of locally loaded deposit-decryption keys.
     pub encryption_keys: zone_l1::EncryptionKeyRing,
+    /// Finalized L1 progress and Portal pause state, reported by `zone_getSequencerInfo`.
+    pub(crate) l1_block_tracker: L1BlockTracker,
 }
 
 impl SequencerRpcContext {
@@ -175,7 +184,10 @@ impl SequencerRpcContext {
         local_secp256k1_address: Option<Address>,
         local_ed25519_public_key: zone_p2p::P2pPeerId,
         relayer: Option<DynProvider<TempoNetwork>>,
+        l1_provider: DynProvider<TempoNetwork>,
+        forced_recovery: forced_recovery::Store,
         encryption_keys: zone_l1::EncryptionKeyRing,
+        l1_block_tracker: L1BlockTracker,
     ) -> Self {
         Self {
             schedule,
@@ -186,7 +198,10 @@ impl SequencerRpcContext {
             local_secp256k1_address,
             local_ed25519_public_key,
             relayer,
+            l1_provider,
+            forced_recovery,
             encryption_keys,
+            l1_block_tracker,
         }
     }
 }
@@ -239,9 +254,8 @@ where
         let tempo_block_number = self
             .zone_provider
             .latest()
-            .map_err(internal)
-            .and_then(|state| state.tempo_block_number().map_err(internal))
-            .map_err(operator_rpc_error)?;
+            .and_then(|state| state.tempo_block_number())
+            .map_err(EthApiError::from)?;
 
         zone_info(
             self.zone_id,
@@ -269,7 +283,8 @@ pub(crate) fn operator_zone_rpc_module<P>(
     provider: P,
 ) -> Result<RpcModule<()>, jsonrpsee::core::RegisterMethodError>
 where
-    P: HeaderProvider
+    P: HeaderProvider<Header = TempoHeader>
+        + BlockNumReader
         + DurableBlockReader
         + StateProviderFactory
         + ChainSpecProvider<ChainSpec: Hardforks + TempoHardforks>
@@ -284,6 +299,18 @@ where
         async move {
             let (target,) = params.parse::<(Address,)>()?;
             set_leader(portal_address, sequencer.as_ref(), target)
+                .await
+                .map_err(operator_rpc_error)
+        }
+    })?;
+    let force_recovery_sequencer = sequencer.clone();
+    let force_recovery_provider = provider.clone();
+    module.register_async_method("zone_forceRecovery", move |params, _| {
+        let sequencer = force_recovery_sequencer.clone();
+        let provider = force_recovery_provider.clone();
+        async move {
+            let (directive,) = params.parse::<(forced_recovery::Directive,)>()?;
+            force_recovery(portal_address, sequencer.as_ref(), &provider, directive)
                 .await
                 .map_err(operator_rpc_error)
         }
@@ -472,7 +499,7 @@ impl<E> NodeZoneDebugApi<E> {
 
 impl<E> ZoneDebugApi for NodeZoneDebugApi<E>
 where
-    E: FullEthApi<Evm = ZoneEvmConfig, Primitives = TempoPrimitives>,
+    E: FullEthApi<Evm = ZoneEvmConfig, Primitives = TempoPrimitives, Error = TempoEthApiError>,
 {
     fn zone_execution_witness(
         &self,
@@ -492,20 +519,16 @@ where
                 self.eth_api
                     .provider()
                     .pending_block()
-                    .map_err(|error| operator_rpc_error(internal(error)))?
+                    .map_err(EthApiError::from)?
                     .filter(|block| block.hash() == hash.block_hash)
             } else {
                 None
             };
             let block = match pending {
                 Some(block) => Some(block),
-                None => self
-                    .eth_api
-                    .recovered_block(block_id)
-                    .await
-                    .map_err(|error| operator_rpc_error(internal(error)))?,
+                None => self.eth_api.recovered_block(block_id).await?,
             }
-            .ok_or_else(|| operator_rpc_error(internal(format!("block {block_id} not found"))))?;
+            .ok_or(EthApiError::HeaderNotFound(block_id))?;
             let block_number = block.header().number();
             let block_hash = block.hash();
             let parent_hash = block.parent_hash();
@@ -543,8 +566,7 @@ where
                         .map_err(EthApiError::from)?;
                     Ok((witness, recorder.take_reads(), initial_tempo))
                 })
-                .await
-                .map_err(|error| operator_rpc_error(internal(error)))?;
+                .await?;
 
             let (initial_tempo_header, tempo_state) = collect_tempo_witness(
                 &self.l1_provider,
@@ -871,6 +893,7 @@ where
     let local_node = context
         .manifest
         .node_by_ed25519_public_key(&context.local_ed25519_public_key);
+    let portal_pause = context.l1_block_tracker.latest_portal_pause_state();
     Ok(SequencerInfoResponse {
         mode: "multi".to_owned(),
         portal: portal_address,
@@ -927,6 +950,8 @@ where
                 .locally_applied_epoch()
                 .map(U64::from),
             pending_transitions: U64::from(context.schedule.pending_transitions() as u64),
+            finalized_tempo_block_number: portal_pause.map(|(block, _)| U64::from(block.number)),
+            portal_paused: portal_pause.is_some_and(|(_, paused)| paused),
         }),
         readiness: Some(SequencerReadiness {
             ready_for_promotion: status.ready_for_promotion,
@@ -942,31 +967,67 @@ const FILTER_OWNER_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 /// waiting on an unresponsive Tempo RPC.
 const L1_COMMITMENT_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Reth's answer for an unknown filter, also given for another caller's filter so the two can't be
+/// told apart.
 fn filter_not_found_error() -> JsonRpcError {
-    JsonRpcError::invalid_params("filter not found")
+    EthFilterError::FilterNotFound(FilterId::Num(0)).into()
 }
 
 fn eyre_internal(error: eyre::Report) -> JsonRpcError {
     internal(format!("{error:#}"))
 }
 
-fn map_eth_filter_error(err: EthFilterError) -> JsonRpcError {
-    match err {
-        EthFilterError::FilterNotFound(_) => filter_not_found_error(),
-        other => internal(other),
-    }
-}
-
 /// Maps a transaction submission error, dropping the balance and cost from insufficient-funds
 /// rejections because they belong to the fee payer, which can be a sponsor other than the caller.
-fn map_send_raw_transaction_error(err: impl AsEthApiError + std::fmt::Display) -> JsonRpcError {
-    if let Some(EthApiError::PoolError(RpcPoolError::Invalid(
-        RpcInvalidTransactionError::InsufficientFunds { .. },
-    ))) = err.as_err()
-    {
-        return JsonRpcError::internal("insufficient funds for gas * price + value");
+fn map_send_raw_transaction_error(
+    err: impl AsEthApiError + Into<ErrorObjectOwned>,
+) -> JsonRpcError {
+    let redact = matches!(
+        err.as_err(),
+        Some(EthApiError::PoolError(RpcPoolError::Invalid(
+            RpcInvalidTransactionError::InsufficientFunds { .. },
+        )))
+    );
+    let mut error = JsonRpcError::from(err);
+    if redact {
+        error.message = "insufficient funds for gas * price + value".to_owned();
+        error.data = None;
     }
-    internal(err)
+    error
+}
+
+/// Maps an `eth_call`, `eth_estimateGas` or `eth_fillTransaction` failure, dropping the gas limit
+/// from allowance and out-of-gas errors. Without a requested gas limit the simulation caps gas at
+/// the fee payer's allowance, which is derived from the fee payer's balance, and the fee payer can
+/// be a sponsor other than the caller.
+fn map_simulation_error(err: impl AsEthApiError + Into<ErrorObjectOwned>) -> JsonRpcError {
+    let redacted = match err.as_err() {
+        Some(EthApiError::InvalidTransaction(error)) => match error {
+            RpcInvalidTransactionError::GasRequiredExceedsAllowance { .. } => {
+                Some("gas required exceeds allowance")
+            }
+            RpcInvalidTransactionError::BasicOutOfGas(_) => {
+                Some("out of gas: gas required exceeds")
+            }
+            RpcInvalidTransactionError::MemoryOutOfGas(_) => {
+                Some("out of gas: gas exhausted during memory expansion")
+            }
+            RpcInvalidTransactionError::PrecompileOutOfGas(_) => {
+                Some("out of gas: gas exhausted during precompiled contract execution")
+            }
+            RpcInvalidTransactionError::InvalidOperandOutOfGas(_) => {
+                Some("out of gas: invalid operand to an opcode")
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut error = JsonRpcError::from(err);
+    if let Some(message) = redacted {
+        error.message = message.to_owned();
+        error.data = None;
+    }
+    error
 }
 
 /// `block` if it names a block other than the latest or pending one, else `None`.
@@ -974,13 +1035,13 @@ fn filter_earlier_block(block: Option<BlockId>) -> Option<BlockId> {
     block.filter(|block| !block.is_latest() && !block.is_pending())
 }
 
-/// Fails with `E`'s `Unauthorized()` revert unless `ZoneIdentity.canRead` allows all `reads`.
+/// Fails with `E`'s `Unauthorized()` revert unless `ZoneIdentity` allows all `reads` at the latest block.
 fn ensure_can_read<E, P>(
     provider: &P,
     reads: alloy_map::HashSet<DelegatedRead>,
 ) -> Result<(), JsonRpcError>
 where
-    E: FromRevert + std::fmt::Display,
+    E: FromRevert + Into<ErrorObjectOwned>,
     P: BlockReaderIdExt + StateProviderFactory + ChainSpecProvider<ChainSpec: TempoHardforks>,
 {
     if reads.is_empty() {
@@ -988,7 +1049,7 @@ where
     }
     match read_access::identity_allows(provider, |identity| {
         for read in reads {
-            if !identity.can_read(read.reader, read.account)? {
+            if !identity.allows_read(&read)? {
                 return Ok(false);
             }
         }
@@ -996,7 +1057,7 @@ where
     })
     .map_err(eyre_internal)?
     {
-        None => Err(internal(E::from_revert(
+        None => Err(JsonRpcError::from(E::from_revert(
             Unauthorized {}.abi_encode().into(),
         ))),
         Some(_) => Ok(()),
@@ -1181,9 +1242,7 @@ where
 {
     fn block_by_id(&self, id: BlockId) -> BoxFut<'_> {
         Box::pin(async move {
-            let block = EthBlocks::rpc_block(&self.eth.api, id, false)
-                .await
-                .map_err(internal)?;
+            let block = EthBlocks::rpc_block(&self.eth.api, id, false).await?;
 
             let Some(mut block) = block else {
                 return Ok(raw_null());
@@ -1308,7 +1367,7 @@ where
 
     fn block_number(&self) -> BoxFut<'_> {
         Box::pin(async move {
-            let info = EthApiSpec::chain_info(&self.eth.api).map_err(internal)?;
+            let info = EthApiSpec::chain_info(&self.eth.api).map_err(EthApiError::from)?;
             to_raw(&U256::from(info.best_number))
         })
     }
@@ -1333,7 +1392,7 @@ where
 
     fn syncing(&self) -> BoxFut<'_> {
         Box::pin(async move {
-            let status = EthApiSpec::sync_status(&self.eth.api).map_err(internal)?;
+            let status = EthApiSpec::sync_status(&self.eth.api).map_err(EthApiError::from)?;
             to_raw(&status)
         })
     }
@@ -1341,8 +1400,7 @@ where
     fn coinbase(&self) -> BoxFut<'_> {
         Box::pin(async move {
             let header = EthBlocks::rpc_block_header(&self.eth.api, BlockId::latest())
-                .await
-                .map_err(internal)?
+                .await?
                 .ok_or_else(|| JsonRpcError::internal("latest block not found"))?;
             to_raw(&header.beneficiary())
         })
@@ -1365,8 +1423,7 @@ where
         Box::pin(async move {
             let mut history =
                 EthFees::fee_history(&self.eth.api, block_count, newest_block, reward_percentiles)
-                    .await
-                    .map_err(internal)?;
+                    .await?;
             // Redact gas fields (like `gas_used_ratio`) that can be used to guess tx counts
             redact_fee_history(&mut history);
             to_raw(&history)
@@ -1384,9 +1441,7 @@ where
             let Some(block) = self.readable_block(auth.caller, address, block)? else {
                 return Ok(raw_zero());
             };
-            let balance = EthState::balance(&self.eth.api, address, Some(block))
-                .await
-                .map_err(internal)?;
+            let balance = EthState::balance(&self.eth.api, address, Some(block)).await?;
             to_raw(&balance)
         })
     }
@@ -1402,9 +1457,7 @@ where
             let Some(block) = self.readable_block(auth.caller, address, block)? else {
                 return Ok(raw_zero());
             };
-            let count = EthState::transaction_count(&self.eth.api, address, Some(block))
-                .await
-                .map_err(internal)?;
+            let count = EthState::transaction_count(&self.eth.api, address, Some(block)).await?;
             to_raw(&count)
         })
     }
@@ -1425,11 +1478,9 @@ where
     fn transaction_by_hash(&self, hash: B256, auth: AuthContext) -> BoxFut<'_> {
         Box::pin(async move {
             let tx = EthTransactions::transaction_by_hash(&self.eth.api, hash)
-                .await
-                .map_err(internal)?
+                .await?
                 .map(|src| src.into_transaction(self.eth.api.converter()))
-                .transpose()
-                .map_err(internal)?;
+                .transpose()?;
 
             let Some(mut tx) = tx else {
                 return Ok(raw_null());
@@ -1448,9 +1499,7 @@ where
 
     fn transaction_receipt(&self, hash: B256, auth: AuthContext) -> BoxFut<'_> {
         Box::pin(async move {
-            let receipt = EthTransactions::transaction_receipt(&self.eth.api, hash)
-                .await
-                .map_err(internal)?;
+            let receipt = EthTransactions::transaction_receipt(&self.eth.api, hash).await?;
 
             let Some(mut receipt) = receipt else {
                 return Ok(raw_null());
@@ -1479,7 +1528,7 @@ where
             }
 
             self.enforce_authorized(&mut request, &auth)?;
-            zone_rpc::policy::enforce_registration_recipient(&request, auth.caller)?;
+            zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
 
             let Some(block) = filter_earlier_block(block) else {
                 let result = EthCall::call(
@@ -1489,7 +1538,7 @@ where
                     EvmOverrides::state(state_override),
                 )
                 .await
-                .map_err(internal)?;
+                .map_err(map_simulation_error)?;
                 return to_raw(&result);
             };
             let api = self.eth.api.clone();
@@ -1506,15 +1555,14 @@ where
                         // `block` is resolved by now, so reads are never checked at an older block.
                         let (result, reads) = audit_reads(|| api.transact(db, evm_env, tx_env));
                         Ok(ensure_can_read::<Api::Error, _>(api.provider(), reads)
-                            .and_then(|()| result.map_err(internal)))
+                            .and_then(|()| result.map_err(map_simulation_error)))
                     },
                 )
-                .await
-                .map_err(internal)??;
+                .await??;
             let output = <Api::Error as FromEvmError<Api::Evm>>::ensure_success::<
                 EvmTypesFor<Api::Evm>,
             >(result.result)
-            .map_err(internal)?;
+            .map_err(map_simulation_error)?;
             to_raw(&output)
         })
     }
@@ -1532,7 +1580,7 @@ where
             }
 
             self.enforce_authorized(&mut request, &auth)?;
-            zone_rpc::policy::enforce_registration_recipient(&request, auth.caller)?;
+            zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
 
             let Some(block) = filter_earlier_block(block) else {
                 let result = EthCall::estimate_gas_at(
@@ -1542,10 +1590,10 @@ where
                     EvmOverrides::state(state_override),
                 )
                 .await
-                .map_err(internal)?;
+                .map_err(map_simulation_error)?;
                 return to_raw(&result);
             };
-            let (evm_env, block) = self.eth.api.evm_env_at(block).await.map_err(internal)?;
+            let (evm_env, block) = self.eth.api.evm_env_at(block).await?;
             let fee_payer_access = strip_fee_payer_marker(&mut request, &evm_env);
             let result = self
                 .eth
@@ -1560,10 +1608,9 @@ where
                         )
                     });
                     Ok(ensure_can_read::<Api::Error, _>(api.provider(), reads)
-                        .and_then(|()| result.map_err(internal)))
+                        .and_then(|()| result.map_err(map_simulation_error)))
                 })
-                .await
-                .map_err(internal)??;
+                .await??;
             to_raw(&result.saturating_add(U256::from(fee_payer_access)))
         })
     }
@@ -1602,7 +1649,7 @@ where
             self.enforce_authorized(&mut request, &auth)?;
             // Filling without a gas limit estimates gas, which simulates the call.
             if request.inner.gas.is_none() {
-                zone_rpc::policy::enforce_registration_recipient(&request, auth.caller)?;
+                zone_rpc::policy::enforce_registration_party(&request, auth.caller)?;
             }
 
             // Prefill the users request so the `fill_transaction` doesnt leak dynamic fee estimates via
@@ -1611,7 +1658,7 @@ where
 
             let result = EthTransactions::fill_transaction(&self.eth.api, request)
                 .await
-                .map_err(internal)?;
+                .map_err(map_simulation_error)?;
             to_raw(&result)
         })
     }
@@ -1620,7 +1667,7 @@ where
         Box::pin(async move {
             let scope =
                 zone_rpc::filter::scope_log_filter(&mut filter, &auth.caller, &self.zone_tokens())?;
-            let query = EthFilterApiServer::logs(&self.eth.filter, filter).map_err(internal);
+            let query = EthFilterApiServer::logs(&self.eth.filter, filter).err_into();
             to_raw(&self.readable_logs(auth.caller, scope, query).await?)
         })
     }
@@ -1629,9 +1676,7 @@ where
         Box::pin(async move {
             let scope =
                 zone_rpc::filter::scope_log_filter(&mut filter, &auth.caller, &self.zone_tokens())?;
-            let id = EthFilterApiServer::new_filter(&self.eth.filter, filter)
-                .await
-                .map_err(internal)?;
+            let id = EthFilterApiServer::new_filter(&self.eth.filter, filter).await?;
             self.filter_owners.lock().await.insert(
                 id.clone(),
                 FilterOwner {
@@ -1649,7 +1694,7 @@ where
                 // reth reports a block filter's logs as an unknown filter.
                 return Err(filter_not_found_error());
             };
-            let query = self.filter().filter_logs(id).map_err(map_eth_filter_error);
+            let query = self.filter().filter_logs(id).err_into();
             to_raw(&self.readable_logs(auth.caller, scope, query).await?)
         })
     }
@@ -1657,10 +1702,7 @@ where
     fn get_filter_changes(&self, id: FilterId, auth: AuthContext) -> BoxFut<'_> {
         Box::pin(async move {
             let scope = self.ensure_filter_owner(&id, &auth).await?;
-            let changes = self
-                .filter()
-                .filter_changes(id)
-                .map_err(map_eth_filter_error);
+            let changes = self.filter().filter_changes(id).err_into::<JsonRpcError>();
             let Some(scope) = scope else {
                 // Block filters return public block hashes.
                 return to_raw(&changes.await?);
@@ -1675,9 +1717,7 @@ where
 
     fn new_block_filter(&self, auth: AuthContext) -> BoxFut<'_> {
         Box::pin(async move {
-            let id = EthFilterApiServer::new_block_filter(&self.eth.filter)
-                .await
-                .map_err(internal)?;
+            let id = EthFilterApiServer::new_block_filter(&self.eth.filter).await?;
             self.filter_owners.lock().await.insert(
                 id.clone(),
                 FilterOwner {
@@ -1693,9 +1733,7 @@ where
         Box::pin(async move {
             self.ensure_filter_owner(&id, &auth).await?;
 
-            let result = EthFilterApiServer::uninstall_filter(&self.eth.filter, id.clone())
-                .await
-                .map_err(internal)?;
+            let result = EthFilterApiServer::uninstall_filter(&self.eth.filter, id.clone()).await?;
 
             if result || !self.filter_is_active(&id).await {
                 self.filter_owners.lock().await.remove(&id);
@@ -1752,6 +1790,13 @@ where
 
             let scope =
                 zone_rpc::filter::scope_log_filter(&mut filter, &caller, &self.zone_tokens())?;
+            // Checked up front, like `eth_getLogs`, so a reader without access is refused rather
+            // than subscribed to logs it can never receive.
+            if !read_access::can_read_logs(&provider, caller, scope).map_err(eyre_internal)? {
+                return Err(JsonRpcError::invalid_params(
+                    "no read access to the filtered logs",
+                ));
+            }
 
             let stream = provider
                 .canonical_state_stream()
@@ -1787,21 +1832,20 @@ where
                             ),
                         }
                     }
-                    // Rechecked per update, so a revoked reader stops receiving logs.
-                    if !all_logs.is_empty()
-                        && !read_access::can_read_logs(api.provider(), caller, scope)
-                            .unwrap_or_else(|error| {
-                                tracing::error!(
-                                    target: "rpc",
-                                    %error,
-                                    "Failed to check subscription log read access"
-                                );
-                                false
-                            })
-                    {
-                        all_logs.clear();
+                    // Rechecked per update; a revoked reader's subscription fails, which closes
+                    // the session, at the first logs it may no longer read.
+                    if !all_logs.is_empty() {
+                        let denied = match read_access::can_read_logs(api.provider(), caller, scope)
+                        {
+                            Ok(true) => None,
+                            Ok(false) => Some(JsonRpcError::internal("log read access revoked")),
+                            Err(error) => Some(eyre_internal(error)),
+                        };
+                        if let Some(error) = denied {
+                            return futures::stream::iter(vec![Err(error)]);
+                        }
                     }
-                    futures::stream::iter(all_logs)
+                    futures::stream::iter(all_logs.into_iter().map(Ok).collect::<Vec<_>>())
                 });
 
             // Renumber `log_index` per-transaction so a log seen live over the
@@ -1810,11 +1854,12 @@ where
             // Logs arrive in block order grouped by tx, which is what `LogOrderingRedactor` needs.
             let mut log_redactor = zone_rpc::filter::LogOrderingRedactor::default();
             let stream = stream.filter_map(move |log| {
-                std::future::ready(
-                    scope
+                std::future::ready(match log {
+                    Ok(log) => scope
                         .includes(&log)
                         .then(|| to_raw(&log_redactor.redact(log))),
-                )
+                    Err(error) => Some(Err(error)),
+                })
             });
             let stream: zone_rpc::WsSubscriptionStream = Box::pin(stream);
             Ok(stream)
@@ -1837,9 +1882,8 @@ where
                 .api
                 .provider()
                 .latest()
-                .map_err(internal)?
-                .tempo_block_number()
-                .map_err(internal)?;
+                .and_then(|state| state.tempo_block_number())
+                .map_err(EthApiError::from)?;
             let info = zone_info(
                 self.config.zone_id,
                 self.config.chain_id,
@@ -1913,28 +1957,39 @@ where
             })?;
             to_raw(&DeriveDepositAddressesResponse {
                 zone_block_hash: settled,
-                version: derived.0,
-                addresses: derived.1,
+                version: derived.version,
+                recipient: derived.recipient,
+                creator: derived.creator,
+                addresses: derived.addresses,
             })
         })
     }
 }
 
+/// Deposit addresses derived for one master ID, with the bindings they were derived from.
+#[derive(Debug, PartialEq, Eq)]
+struct DerivedDepositAddresses {
+    version: u8,
+    recipient: Address,
+    creator: Address,
+    addresses: Vec<Address>,
+}
+
 /// Derives TIP-1094 deposit addresses for `request` from zone state in the current storage context.
 ///
-/// The master ID must be registered to `caller`; an unregistered ID and another recipient's ID
-/// fail alike, so the method does not reveal registrations. The version defaults to the highest
-/// initialized key version and must not be below the portal's minimum.
+/// The caller must be the master ID's recipient or its nonzero creator; an unregistered ID and
+/// anyone else's ID fail alike, so the method does not reveal registrations. The version defaults
+/// to the highest initialized key version and must not be below the portal's minimum.
 fn derive_deposit_addresses(
     zone_id: u32,
     minimum_version: u8,
     caller: Address,
     request: &DeriveDepositAddressesRequest,
-) -> Result<(u8, Vec<Address>), JsonRpcError> {
-    let recipient = zone_precompiles::address_registry::ZoneAddressRegistry::new()
-        .recipient_of(request.master_id)
-        .map_err(internal)?;
-    if recipient.is_zero() || recipient != caller {
+) -> Result<DerivedDepositAddresses, JsonRpcError> {
+    let registry = zone_precompiles::address_registry::ZoneAddressRegistry::new();
+    let recipient = registry.recipient_of(request.master_id).map_err(internal)?;
+    let creator = registry.creator_of(request.master_id).map_err(internal)?;
+    if !zone_rpc::policy::is_registration_party(caller, recipient, creator) {
         return Err(JsonRpcError::invalid_params(
             "masterId is not registered to the caller",
         ));
@@ -1974,7 +2029,12 @@ fn derive_deposit_addresses(
             .encode()
         })
         .collect();
-    Ok((version, addresses))
+    Ok(DerivedDepositAddresses {
+        version,
+        recipient,
+        creator,
+        addresses,
+    })
 }
 
 /// Who created a filter, and whose logs it returns.
@@ -1991,12 +2051,13 @@ where
     P: HeaderProvider + DurableBlockReader + StateProviderFactory,
 {
     // Both come from the database, so the tip is the block this node keeps after a restart.
-    let durable = provider.last_durable_block_num_hash().map_err(internal)?;
+    let durable = provider
+        .last_durable_block_num_hash()
+        .map_err(EthApiError::from)?;
     let tempo_tip = provider
         .state_by_block_hash(durable.hash)
-        .map_err(internal)?
-        .tempo_num_hash()
-        .map_err(internal)?;
+        .and_then(|state| state.tempo_num_hash())
+        .map_err(EthApiError::from)?;
     Ok(PeerTip {
         zone_height: durable.number,
         zone_hash: durable.hash,
@@ -2111,6 +2172,54 @@ async fn set_leader(
         tx_hash: Some(tx_hash),
         relayer: relayer_address,
         requested_leader: target,
+    })
+}
+
+/// Install a crashed-leader recovery directive on this node and persist it.
+///
+/// The operator sends the same directive to every zone node, RPC-only members included, since each
+/// node checks block producers against the schedule the directive overrides.
+async fn force_recovery<P>(
+    portal_address: Address,
+    sequencer: &std::sync::OnceLock<SequencerRpcContext>,
+    provider: &P,
+    directive: forced_recovery::Directive,
+) -> Result<ForceRecoveryResponse, JsonRpcError>
+where
+    P: HeaderProvider<Header = TempoHeader>
+        + BlockNumReader
+        + DurableBlockReader
+        + StateProviderFactory,
+{
+    let Some(context) = sequencer.get() else {
+        return Err(JsonRpcError::invalid_params(
+            "zone_forceRecovery requires multi-sequencer mode",
+        ));
+    };
+    if portal_address.is_zero() {
+        return Err(JsonRpcError::invalid_params(
+            "zone_forceRecovery requires a nonzero portal",
+        ));
+    }
+    let status = context
+        .forced_recovery
+        .accept(
+            provider,
+            &context.l1_provider,
+            portal_address,
+            &context.manifest,
+            &context.schedule,
+            directive,
+        )
+        .await
+        .map_err(|err| match err {
+            forced_recovery::Error::Rejected(_) => JsonRpcError::invalid_params(err.to_string()),
+            forced_recovery::Error::Unavailable(_) => internal(err),
+        })?;
+    Ok(ForceRecoveryResponse {
+        status,
+        leader: directive.leader,
+        recovery_block_hash: directive.recovery_block_hash,
     })
 }
 
@@ -2535,9 +2644,10 @@ mod tests {
         .expect("operator zone RPC module should register");
 
         let methods = module.method_names().collect::<HashSet<_>>();
-        assert_eq!(methods.len(), 3);
+        assert_eq!(methods.len(), 4);
         assert!(methods.contains("zone_getSequencerInfo"));
         assert!(methods.contains("zone_setLeader"));
+        assert!(methods.contains("zone_forceRecovery"));
         assert!(methods.contains("tempo_forkSchedule"));
 
         for (timestamp, active, next) in [(999, "T12", Some(("T13", 1_000))), (1_000, "T13", None)]
@@ -2602,6 +2712,22 @@ mod tests {
         .await
         .expect_err("zone_setLeader no longer accepts runtime recovery options");
         assert!(error.to_string().contains("Invalid params"));
+
+        let error = rpc_call::<ForceRecoveryResponse>(
+            &module,
+            "zone_forceRecovery",
+            serde_json::json!([{
+                "leader": Address::repeat_byte(0x22),
+                "recoveryBlockHash": B256::repeat_byte(0x33),
+            }]),
+        )
+        .await
+        .expect_err("an uninitialized sequencer context should reject the call");
+        assert!(
+            error
+                .to_string()
+                .contains("zone_forceRecovery requires multi-sequencer mode")
+        );
     }
 
     #[test]
@@ -2763,5 +2889,52 @@ mod tests {
         let stale_ids = stale_filter_owner_ids(Vec::new(), &HashSet::new());
 
         assert!(stale_ids.is_empty());
+    }
+
+    #[test]
+    fn derivation_is_served_to_the_recipient_and_creator_only() {
+        let recipient = Address::repeat_byte(0xb0);
+        let creator = Address::repeat_byte(0xc0);
+        let other = Address::repeat_byte(0xd0);
+        crate::test_utils::with_address_key(B256::repeat_byte(0x01), || {
+            let mut registry = zone_precompiles::address_registry::ZoneAddressRegistry::new();
+            let plain = registry
+                .register_master(7, recipient, Address::ZERO, B256::ZERO)
+                .unwrap();
+            let created = registry
+                .register_master(7, recipient, creator, B256::ZERO)
+                .unwrap();
+            const NOT_REGISTERED: &str = "masterId is not registered to the caller";
+            let derive = |caller, master_id| {
+                derive_deposit_addresses(
+                    7,
+                    1,
+                    caller,
+                    &DeriveDepositAddressesRequest {
+                        master_id,
+                        user_tags: vec![1, 2],
+                        version: None,
+                    },
+                )
+            };
+
+            let by_recipient = derive(recipient, created).unwrap();
+            let by_creator = derive(creator, created).unwrap();
+            assert_eq!(by_recipient, by_creator);
+            assert_eq!(by_creator.recipient, recipient);
+            assert_eq!(by_creator.creator, creator);
+            assert_eq!(by_creator.addresses.len(), 2);
+
+            // The creator can't derive the recipient's other master IDs, nor can anyone else.
+            assert_eq!(derive(creator, plain).unwrap_err().message, NOT_REGISTERED);
+            assert_eq!(derive(other, created).unwrap_err().message, NOT_REGISTERED);
+            assert_eq!(
+                derive(Address::ZERO, plain).unwrap_err().message,
+                NOT_REGISTERED
+            );
+            let own = derive(recipient, plain).unwrap();
+            assert_eq!(own.creator, Address::ZERO);
+            assert_ne!(own.addresses, by_creator.addresses);
+        });
     }
 }

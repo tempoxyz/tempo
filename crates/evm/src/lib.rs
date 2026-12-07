@@ -135,6 +135,12 @@ impl TempoEvmConfig {
         &self.chain_spec
     }
 
+    fn evm_ext(&self) -> TempoEvmExt {
+        let mut ext = self.evm_factory.evm_ext(TempoEvmExt::default());
+        ext.zone_verifier_pcrs = self.chain_spec.zone_verifier_pcrs.clone();
+        ext
+    }
+
     /// Starts recording `evm`'s storage actions, including its native precompiles'.
     pub fn record_storage_actions(&self, evm: &mut TempoEvm<'_>) {
         evm.ext_mut().actions.enable();
@@ -222,7 +228,7 @@ impl BlockExecutorFactory for TempoEvmConfig {
     where
         DB: DynDatabase + 'a,
     {
-        let ext = self.evm_factory.evm_ext(TempoEvmExt::default());
+        let ext = self.evm_ext();
         let precompiles = self.evm_factory.precompiles(&env, &ext);
         self.build_evm(db, env, ext, precompiles)
     }
@@ -259,7 +265,7 @@ impl ConfigureEvm for TempoEvmConfig {
     where
         DB: Database + 'a,
     {
-        let ext = self.evm_factory.evm_ext(TempoEvmExt::default());
+        let ext = self.evm_ext();
         let precompiles =
             self.evm_factory
                 .cached_precompiles(&evm_env, &ext, cache_map, metrics_enabled);

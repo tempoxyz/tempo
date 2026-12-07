@@ -175,7 +175,7 @@ fuzz-execution = [
 localnet = ["dep:nix"]
 
 # Historical execution corpus commands (`tempo corpus fill/replay`).
-corpus = ["dep:tempo-corpus"]
+corpus = ["dep:tempo-corpus", "tempo-corpus/cli"]
 
 asm-keccak = [
 	"alloy/asm-keccak",
@@ -266,7 +266,5 @@ min-trace-logs = [
 	"tempo-node/min-trace-logs",
 ]
 trie-debug = ["tempo-node/trie-debug"]
-# Devnet-only: accept zone verifier PCRs via `--zone-verifier.custom-pcrs`.
-custom-pcrs = ["tempo-precompiles/custom-pcrs"]
 # Native EVM2 JIT compilation; building requires LLVM.
 jit = ["tempo-evm/jit", "tempo-node/jit"]
