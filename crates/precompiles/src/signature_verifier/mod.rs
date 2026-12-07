@@ -42,7 +42,12 @@ impl SignatureVerifier {
             .map_err(|_| SignatureVerifierError::invalid_signature().into())
     }
 
-    fn recover_primitive(&self, hash: B256, sig: &PrimitiveSignature) -> Result<Address> {
+    /// Charges the verification gas of `sig` and recovers its signer over `hash`.
+    pub(crate) fn recover_primitive(
+        &self,
+        hash: B256,
+        sig: &PrimitiveSignature,
+    ) -> Result<Address> {
         // Charge verification gas before performing verification.
         self.storage.deduct_gas(sig.base_verification_gas())?;
 

@@ -119,14 +119,16 @@ pub struct SlhDsa128sSignature {
 }
 
 impl SlhDsa128sSignature {
+    /// Whether the signature verifies over the already formatted HashSLH-DSA message
+    /// `hash_slh_dsa_message` ([`crypto::SlhDsaPayload::hash_slh_dsa_message`]).
+    pub(crate) fn verify(&self, hash_slh_dsa_message: &[u8]) -> bool {
+        crypto::verify_slh_dsa_128s_message(&self.public_key, &self.signature, hash_slh_dsa_message)
+    }
+
     /// The address of the embedded public key, if the signature verifies over the already
     /// formatted HashSLH-DSA message `hash_slh_dsa_message`.
     fn recover(&self, hash_slh_dsa_message: &[u8]) -> Result<Address, RecoveryError> {
-        if crypto::verify_slh_dsa_128s_message(
-            &self.public_key,
-            &self.signature,
-            hash_slh_dsa_message,
-        ) {
+        if self.verify(hash_slh_dsa_message) {
             Ok(derive_slh_dsa_128s_address(&self.public_key))
         } else {
             Err(RecoveryError::new())
@@ -160,8 +162,8 @@ pub enum PrimitiveSignature {
     WebAuthn(WebAuthnSignature),
 
     /// HashSLH-DSA-SHAKE-128s signature with embedded public key (7,889 bytes). Decodes only as a
-    /// configurable account owner approval (see [`Self::from_owner_approval_bytes`]) or a
-    /// standalone signature (see [`Self::from_standalone_bytes`]), so it deserializes only as a
+    /// configurable account owner approval or a standalone signature (see
+    /// [`Self::from_standalone_bytes`]), so it deserializes only as a
     /// transaction's own [`TempoSignature::Primitive`]: owner approvals deserialize through their
     /// RLP encoding.
     #[cfg_attr(feature = "serde", serde(skip_deserializing))]
@@ -176,20 +178,16 @@ impl PrimitiveSignature {
     /// - Otherwise: first byte is the signature type identifier
     ///
     /// SLH-DSA (`0x06`) is rejected as an unknown type: it is valid only as a configurable
-    /// account owner approval, which [`Self::from_owner_approval_bytes`] decodes, or a standalone
-    /// signature, which [`Self::from_standalone_bytes`] decodes.
+    /// account owner approval or a standalone signature, which [`Self::from_standalone_bytes`]
+    /// decodes.
     pub fn from_bytes(data: &[u8]) -> Result<Self, &'static str> {
         Self::decode_typed(data, false)
     }
 
-    /// Parses a transaction's own signature or an `ISignatureVerifier.recover` signature:
+    /// Parses a signature that may be SLH-DSA: a transaction's own signature, an
+    /// `ISignatureVerifier.recover` signature or a configurable account owner approval.
     /// [`Self::from_bytes`], plus SLH-DSA.
     pub fn from_standalone_bytes(data: &[u8]) -> Result<Self, &'static str> {
-        Self::decode_typed(data, true)
-    }
-
-    /// Parses a configurable account owner approval: [`Self::from_bytes`], plus SLH-DSA.
-    pub fn from_owner_approval_bytes(data: &[u8]) -> Result<Self, &'static str> {
         Self::decode_typed(data, true)
     }
 
@@ -428,25 +426,11 @@ impl PrimitiveSignature {
 
     /// The owner of a configurable account owner approval: the signer recovered over `digest`
     /// for a classical approval, or the address derived from an SLH-DSA approval's embedded public
-    /// key, whose signature `verify_slh_dsa` still has to check.
+    /// key, whose signature [`SlhDsa128sSignature::verify`] still has to check.
     pub fn approval_owner(&self, digest: &B256) -> Result<Address, RecoveryError> {
         match self {
             Self::SlhDsa128s(sig) => Ok(derive_slh_dsa_128s_address(&sig.public_key)),
             _ => self.recover_signer(digest),
-        }
-    }
-
-    /// Whether an SLH-DSA approval verifies over a TIP-1190 role's HashSLH-DSA message
-    /// ([`crypto::SlhDsaPayload::hash_slh_dsa_message`]). Always `true` for classical approvals,
-    /// which [`Self::approval_owner`] already verified.
-    pub(crate) fn verify_slh_dsa(&self, hash_slh_dsa_message: &[u8]) -> bool {
-        match self {
-            Self::SlhDsa128s(sig) => crypto::verify_slh_dsa_128s_message(
-                &sig.public_key,
-                &sig.signature,
-                hash_slh_dsa_message,
-            ),
-            _ => true,
         }
     }
 
@@ -718,7 +702,8 @@ impl core::hash::Hash for KeychainSignature {
     }
 }
 
-// Standalone signatures never decode as SLH-DSA, so generation leaves it to owner approvals.
+// Generation excludes SLH-DSA, which `PrimitiveSignature::from_bytes` rejects and keychains and
+// 7702 authorizations never accept; configurable account owner approvals generate it.
 #[cfg(any(test, feature = "arbitrary"))]
 impl<'a> arbitrary::Arbitrary<'a> for PrimitiveSignature {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
@@ -2392,16 +2377,12 @@ mod slh_dsa_tests {
             SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH
         );
         assert_eq!(
-            PrimitiveSignature::from_owner_approval_bytes(&bytes).unwrap(),
+            PrimitiveSignature::from_standalone_bytes(&bytes).unwrap(),
             approval
         );
         assert_eq!(
             PrimitiveSignature::from_bytes(&bytes),
             Err("Unknown signature type identifier")
-        );
-        assert_eq!(
-            PrimitiveSignature::from_standalone_bytes(&bytes).unwrap(),
-            approval
         );
         assert_eq!(
             TempoSignature::from_bytes(&bytes).unwrap(),
@@ -2410,11 +2391,8 @@ mod slh_dsa_tests {
         // Never inside a keychain envelope.
         let keychain = [&[SIGNATURE_TYPE_KEYCHAIN_V2][..], &[0x11; 20], &bytes].concat();
         assert!(TempoSignature::from_bytes(&keychain).is_err());
-        assert!(PrimitiveSignature::from_owner_approval_bytes(&bytes[..7_888]).is_err());
         assert!(PrimitiveSignature::from_standalone_bytes(&bytes[..7_888]).is_err());
-        assert!(
-            PrimitiveSignature::from_owner_approval_bytes(&[&bytes[..], &[0]].concat()).is_err()
-        );
+        assert!(PrimitiveSignature::from_standalone_bytes(&[&bytes[..], &[0]].concat()).is_err());
         assert!(approval.recover_signer(&INNER_DIGEST).is_err());
         assert_eq!(
             approval.verification_gas(),

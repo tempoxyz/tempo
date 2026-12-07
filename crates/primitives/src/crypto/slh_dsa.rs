@@ -56,27 +56,28 @@ fn shake256<const N: usize>(parts: &[&[u8]]) -> [u8; N] {
     out
 }
 
-/// The HashSLH-DSA message `M' = 0x01 || len(ctx) || ctx || OID || SHAKE256(X, 512)` of
-/// FIPS 205 Algorithms 23 and 25 with TIP-1190's SHAKE256 prehash.
-fn hash_slh_dsa_message(context: &[u8], message: &[u8]) -> Vec<u8> {
+/// The HashSLH-DSA message `M' = 0x01 || len(ctx) || ctx || OID || PH(X)` of FIPS 205
+/// Algorithms 23 and 25, given TIP-1190's SHAKE256 prehash `PH(X) = SHAKE256(X, 512)`.
+fn hash_slh_dsa_message(context: &[u8], prehash: &[u8; PREHASH_LENGTH]) -> Vec<u8> {
     let context_len = u8::try_from(context.len()).expect("TIP-1190 contexts are at most 255 bytes");
     let mut m = Vec::with_capacity(2 + context.len() + OID_SHAKE256.len() + PREHASH_LENGTH);
     m.push(0x01);
     m.push(context_len);
     m.extend_from_slice(context);
     m.extend_from_slice(&OID_SHAKE256);
-    m.extend_from_slice(&shake256::<PREHASH_LENGTH>(&[message]));
+    m.extend_from_slice(prehash);
     m
 }
 
-/// What an SLH-DSA owner signs for one TIP-1190 §3 role: the role's FIPS 205 context and its
-/// message `X`, which HashSLH-DSA prehashes with SHAKE256.
+/// What an SLH-DSA owner signs for one TIP-1190 §3 role: the role's FIPS 205 context and the
+/// SHAKE256 prehash of its message `X`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlhDsaPayload {
     /// FIPS 205 context string of the role.
     pub context: &'static [u8],
-    /// Role message `X`.
-    pub message: Vec<u8>,
+    /// `PH(X) = SHAKE256(X, 512)` of the role message `X`, hashed from its parts without
+    /// concatenating them.
+    prehash: [u8; PREHASH_LENGTH],
 }
 
 impl SlhDsaPayload {
@@ -85,7 +86,7 @@ impl SlhDsaPayload {
     pub fn tx(signing_bytes: &[u8]) -> Self {
         Self {
             context: SLH_DSA_TX_CONTEXT,
-            message: signing_bytes.to_vec(),
+            prehash: shake256(&[signing_bytes]),
         }
     }
 
@@ -93,7 +94,7 @@ impl SlhDsaPayload {
     pub fn message(hash: B256) -> Self {
         Self {
             context: SLH_DSA_MESSAGE_CONTEXT,
-            message: hash.to_vec(),
+            prehash: shake256(&[hash.as_slice()]),
         }
     }
 
@@ -120,17 +121,16 @@ impl SlhDsaPayload {
     }
 
     fn configurable(context: &'static [u8], signed: &[u8], account: Address, version: u64) -> Self {
-        let mut message = Vec::with_capacity(signed.len() + 20 + 8);
-        message.extend_from_slice(signed);
-        message.extend_from_slice(account.as_slice());
-        message.extend_from_slice(&version.to_be_bytes());
-        Self { context, message }
+        Self {
+            context,
+            prehash: shake256(&[signed, account.as_slice(), &version.to_be_bytes()]),
+        }
     }
 
     /// The HashSLH-DSA message `M' = 0x01 || len(ctx) || ctx || OID || SHAKE256(X, 512)` that an
     /// owner signs with `slh_sign_internal` (FIPS 205 Algorithm 23).
     pub fn hash_slh_dsa_message(&self) -> Vec<u8> {
-        hash_slh_dsa_message(self.context, &self.message)
+        hash_slh_dsa_message(self.context, &self.prehash)
     }
 }
 
@@ -209,6 +209,12 @@ mod tests {
     fn hash_slh_dsa_round_trip() {
         let account = Address::repeat_byte(0x11);
         let payload = SlhDsaPayload::configurable_tx(&[0x76, 0x01, 0x02], account, 0);
+        let message = [
+            &[0x76, 0x01, 0x02][..],
+            account.as_slice(),
+            &0u64.to_be_bytes(),
+        ]
+        .concat();
         let key = signing_key(7);
         let pk = public_key(&key);
         let sig = sign(&key, &payload);
@@ -217,7 +223,7 @@ mod tests {
         // Another role, version, key or message does not verify, nor a truncated signature.
         let other_role = SlhDsaPayload {
             context: SLH_DSA_CONFIGURABLE_MESSAGE_CONTEXT,
-            message: payload.message.clone(),
+            prehash: payload.prehash,
         };
         assert!(!verify_slh_dsa_128s(&pk, &sig, &other_role));
         let other_version = SlhDsaPayload::configurable_tx(&[0x76, 0x01, 0x02], account, 1);
@@ -234,7 +240,7 @@ mod tests {
 
         // A pure-mode signature over the same message and context never verifies.
         let pure = key
-            .try_sign_with_context(&payload.message, payload.context, None)
+            .try_sign_with_context(&message, payload.context, None)
             .unwrap()
             .to_bytes()
             .to_vec();
@@ -247,14 +253,14 @@ mod tests {
         let tx = SlhDsaPayload::configurable_tx(&[0xaa; 5], account, 7);
         assert_eq!(tx.context, b"tempo:configurable-account:tx:v1");
         assert_eq!(
-            tx.message,
-            [&[0xaa; 5][..], account.as_slice(), &7u64.to_be_bytes()].concat()
+            tx.prehash,
+            shake256(&[&[&[0xaa; 5][..], account.as_slice(), &7u64.to_be_bytes()].concat()])
         );
         let message = SlhDsaPayload::configurable_message(B256::repeat_byte(0xbb), account, 0);
         assert_eq!(message.context, b"tempo:configurable-account:message:v1");
         assert_eq!(
-            message.message,
-            [&[0xbb; 32][..], account.as_slice(), &[0u8; 8][..]].concat()
+            message.prehash,
+            shake256(&[&[&[0xbb; 32][..], account.as_slice(), &[0u8; 8][..]].concat()])
         );
     }
 
@@ -270,7 +276,7 @@ mod tests {
         let [pk, sk, context, message, expected] = &fields[..] else {
             panic!("expected five fields")
         };
-        let m = hash_slh_dsa_message(context, message);
+        let m = hash_slh_dsa_message(context, &shake256(&[message]));
 
         // Signing reproduces NIST's signature, and it verifies.
         let key = slh_dsa::SigningKey::<Shake128s>::try_from(sk.as_slice()).unwrap();
@@ -285,7 +291,10 @@ mod tests {
         let mut wrong_oid = m;
         wrong_oid[2 + context.len() + 10] = 0x01;
         assert!(!verify_slh_dsa_128s_message(&pk, expected, &wrong_oid));
-        let double = hash_slh_dsa_message(context, &shake256::<PREHASH_LENGTH>(&[message]));
+        let double = hash_slh_dsa_message(
+            context,
+            &shake256(&[&shake256::<PREHASH_LENGTH>(&[message])]),
+        );
         assert!(!verify_slh_dsa_128s_message(&pk, expected, &double));
         let pure = [&[0x00, context.len() as u8][..], context, message].concat();
         assert!(!verify_slh_dsa_128s_message(&pk, expected, &pure));
@@ -308,7 +317,8 @@ mod tests {
         assert_eq!(&m[2 + context.len()..][..11], &OID_SHAKE256);
         assert_eq!(
             &m[2 + context.len() + 11..],
-            shake256::<PREHASH_LENGTH>(&[&payload.message]).as_slice()
+            shake256::<PREHASH_LENGTH>(&[&[0xab; 32], Address::ZERO.as_slice(), &[0u8; 8]])
+                .as_slice()
         );
     }
 }

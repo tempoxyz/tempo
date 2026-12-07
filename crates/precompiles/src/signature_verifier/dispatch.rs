@@ -3,7 +3,9 @@ use crate::{Precompile, charge_input_cost, dispatch, view};
 use alloy::{primitives::Address, sol_types::SolCall};
 use evm2::precompiles::PrecompileResult;
 use tempo_contracts::precompiles::{ISignatureVerifier, SignatureVerifierError};
-use tempo_primitives::MAX_WEBAUTHN_SIGNATURE_LENGTH;
+use tempo_primitives::{
+    MAX_WEBAUTHN_SIGNATURE_LENGTH, transaction::tt_signature::SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH,
+};
 
 /// Maximum valid calldata size: `verify(address,bytes32,bytes)` with a WebAuthn signature is the
 /// worst case. ABI encoding pads the dynamic `bytes` field independently, so only round the
@@ -15,6 +17,13 @@ const MAX_CALLDATA_LEN: usize =
 /// with an SLH-DSA signature (`8,036` bytes) fits (TIP-1190). Other selectors keep
 /// [`MAX_CALLDATA_LEN`].
 const MAX_VERIFIER_RECOVER_CALLDATA: usize = 8_192;
+
+// `verify(address,bytes32,bytes)`: selector, three head words, the length word and the padded
+// SLH-DSA encoding.
+const _: () = assert!(
+    MAX_VERIFIER_RECOVER_CALLDATA
+        >= 4 + 32 * 4 + SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH.next_multiple_of(32)
+);
 
 impl Precompile for SignatureVerifier {
     fn call(&mut self, calldata: &[u8], _msg_sender: Address) -> PrecompileResult {

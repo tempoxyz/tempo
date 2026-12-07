@@ -462,8 +462,11 @@ impl ConfigurableAccountSignature {
         // SLH-DSA verification is by far the costliest check, so it runs last: membership,
         // ordering and quorum of every approval already passed.
         if let Some(message) = &slh_dsa {
+            // Classical approvals were already verified by `approval_owner` above.
             for (approval_index, approval) in self.signatures.iter().enumerate() {
-                if !approval.verify_slh_dsa(message) {
+                if let PrimitiveSignature::SlhDsa128s(approval) = approval
+                    && !approval.verify(message)
+                {
                     return Err(
                         ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed {
                             approval_index,
@@ -618,13 +621,13 @@ impl Decodable for ConfigurableAccountSignature {
     }
 }
 
-/// One owner approval on the wire, decoded by [`PrimitiveSignature::from_owner_approval_bytes`].
+/// One owner approval on the wire, decoded by [`PrimitiveSignature::from_standalone_bytes`].
 struct OwnerApproval(PrimitiveSignature);
 
 impl Decodable for OwnerApproval {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let bytes = Header::decode_bytes(buf, false)?;
-        PrimitiveSignature::from_owner_approval_bytes(bytes)
+        PrimitiveSignature::from_standalone_bytes(bytes)
             .map(Self)
             .map_err(RlpError::Custom)
     }
