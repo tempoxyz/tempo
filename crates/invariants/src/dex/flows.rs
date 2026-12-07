@@ -1,6 +1,7 @@
 //! What a step changed of the DEX's books, from its storage diff and the storage around it.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fmt, io,
 };
@@ -61,7 +62,7 @@ impl Flows {
     /// What `diff` changed of the DEX's books, reading the storage around the changes through
     /// `reader`. Execution reads only part of the books, which is all an exact pre-state holds,
     /// so what the state lacks is left unread and the checks needing it unarmed.
-    pub fn read<R: Reader>(reader: &R, diff: &Diff) -> Self {
+    pub fn read<R: Reader>(reader: &mut R, diff: &Diff) -> Self {
         let dex = StablecoinDEX::new();
         let address = STABLECOIN_DEX_ADDRESS;
         let held = model::held(diff, address);
@@ -104,15 +105,19 @@ impl Flows {
                 Some((id.checked_sub(1)?, key))
             })
             .collect();
-        let load = |words: &Words<'_, R>, id| {
+        let load = |words: &Words<'_, '_, R>, id| {
             Order::load_stored(words, id, |index| indexes.get(&index).copied())
         };
 
+        let reader = RefCell::new(reader);
         let before = Words {
-            reader,
+            reader: &reader,
             undo: Some(diff),
         };
-        let after = Words { reader, undo: None };
+        let after = Words {
+            reader: &reader,
+            undo: None,
+        };
         let mut orders = BTreeMap::new();
         let mut undecodable = BTreeMap::new();
         let mut missing = BTreeSet::new();
@@ -138,6 +143,7 @@ impl Flows {
                             .filter(|(at, _)| *at == slot)
                             .fold(U256::ZERO, |held, (_, bits)| held | bits);
                         reader
+                            .borrow_mut()
                             .sload(address, slot)
                             .is_some_and(|after| ((before ^ after) & !held).is_zero())
                     })
@@ -205,8 +211,9 @@ impl Flows {
         for key in keys {
             let book = &dex.books[key];
             // Without its pair's tokens, no check can tell what its orders escrow.
-            let (Some(base), Some(quote)) = (reader.read(&book.base), reader.read(&book.quote))
-            else {
+            let base = reader.borrow_mut().read(&book.base);
+            let quote = reader.borrow_mut().read(&book.quote);
+            let (Some(base), Some(quote)) = (base, quote) else {
                 continue;
             };
             let bitmap = [true, false]
@@ -217,8 +224,10 @@ impl Flows {
                     } else {
                         &book.ask_bitmap
                     };
-                    (MIN_TICK >> 8..=MAX_TICK >> 8)
-                        .filter_map(move |word| Some(((is_bid, word), reader.read(&bitmap[word])?)))
+                    let reader = &reader;
+                    (MIN_TICK >> 8..=MAX_TICK >> 8).filter_map(move |word| {
+                        Some(((is_bid, word), reader.borrow_mut().read(&bitmap[word])?))
+                    })
                 })
                 .collect();
             let (mut ends, mut totals) = (BTreeMap::new(), BTreeMap::new());
@@ -226,25 +235,28 @@ impl Flows {
                 let handler = book.tick_level_handler(level.tick, level.is_bid);
                 let at = (level.is_bid, level.tick);
                 // From T12 the DEX reads and writes only a level's links, leaving its total stale.
-                let read = |words: &Words<'_, R>| {
+                let read = |words: &Words<'_, '_, R>| {
                     TickLevelLinks::load(words, handler.base_slot(), LayoutCtx::FULL).ok()
                 };
                 if let (Some(before), Some(after)) = (read(&before), read(&after)) {
                     ends.insert(at, Change { before, after });
                 }
                 let total = &handler.total_liquidity;
-                let read = |words: &Words<'_, R>| u128::load(words, total.slot(), total.ctx()).ok();
+                let read =
+                    |words: &Words<'_, '_, R>| u128::load(words, total.slot(), total.ctx()).ok();
                 if let (Some(before), Some(after)) = (read(&before), read(&after)) {
                     totals.insert(at, Change { before, after });
                 }
             }
+            let best_bid_tick = reader.borrow_mut().read(&book.best_bid_tick);
+            let best_ask_tick = reader.borrow_mut().read(&book.best_ask_tick);
             books.insert(
                 key,
                 Book {
                     base,
                     quote,
-                    best_bid_tick: reader.read(&book.best_bid_tick),
-                    best_ask_tick: reader.read(&book.best_ask_tick),
+                    best_bid_tick,
+                    best_ask_tick,
                     bitmap,
                     levels: ends,
                     totals,
@@ -472,12 +484,12 @@ impl fmt::Display for Level {
 /// The DEX's storage after a step, or before it when it undoes the step's writes, read through a
 /// [`Reader`] as the storage types load it. A slot the state lacks fails to load with a
 /// [`TempoPrecompileError::Database`] error. It stores nothing.
-struct Words<'a, R> {
-    reader: &'a R,
+struct Words<'a, 'b, R> {
+    reader: &'a RefCell<&'b mut R>,
     undo: Option<&'a Diff>,
 }
 
-impl<R: Reader> StorageOps for Words<'_, R> {
+impl<R: Reader> StorageOps for Words<'_, '_, R> {
     fn store(&mut self, _: U256, _: U256) -> StorageResult<()> {
         Err(TempoPrecompileError::StaticCallNotAllowed)
     }
@@ -486,7 +498,7 @@ impl<R: Reader> StorageOps for Words<'_, R> {
         let address = STABLECOIN_DEX_ADDRESS;
         self.undo
             .and_then(|diff| diff.word_before(address, slot))
-            .or_else(|| self.reader.sload(address, slot))
+            .or_else(|| self.reader.borrow_mut().sload(address, slot))
             .ok_or_else(|| {
                 let lacks = io::Error::other(format!("the state lacks slot {slot:#x}"));
                 DatabaseError::new(lacks, false).into()

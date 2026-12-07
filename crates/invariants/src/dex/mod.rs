@@ -295,13 +295,21 @@ mod tests {
             &mut self.views
         }
 
+        fn spec(&self) -> TempoHardfork {
+            TempoHardfork::latest()
+        }
+
+        fn is_precompile(&self, _: &Address) -> bool {
+            true
+        }
+
         fn check<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
         where
             M: Observe + Checked<TempoHardfork> + StepChecked<Ran, TempoHardfork>,
         {
         }
 
-        fn sload(&self, address: Address, slot: U256) -> Option<U256> {
+        fn sload(&mut self, address: Address, slot: U256) -> Option<U256> {
             (self.lacks != Some((address, slot))).then(|| {
                 self.state
                     .get(&(address, slot))
@@ -432,8 +440,8 @@ mod tests {
 
     #[test]
     fn flows_read_what_a_step_wrote_and_the_orders_it_links_to() {
-        let (after, diff) = step(|state| put_asks(state, 1), |state| put_asks(state, 2));
-        let flows = Flows::read(&after, &diff);
+        let (mut after, diff) = step(|state| put_asks(state, 1), |state| put_asks(state, 2));
+        let flows = Flows::read(&mut after, &diff);
         assert_eq!(
             flows.orders,
             BTreeMap::from([
@@ -500,7 +508,7 @@ mod tests {
         assert_eq!(fired(&flows), [] as [&str; 0]);
 
         // Filling order 2 alone leaves order 1, which links to it, unwritten.
-        let (after, diff) = step(
+        let (mut after, diff) = step(
             |state| put_asks(state, 2),
             |state| {
                 let mut filled = ask(2, 2);
@@ -511,7 +519,7 @@ mod tests {
                 put(state, &level.total_liquidity, 2 * AMOUNT - 1);
             },
         );
-        let flows = Flows::read(&after, &diff);
+        let flows = Flows::read(&mut after, &diff);
         assert_eq!(flows.linked, BTreeMap::from([(1, Some(ask(1, 2)))]));
         assert_eq!(fired(&flows), [] as [&str; 0]);
     }
@@ -521,37 +529,37 @@ mod tests {
         let (mut after, diff) = step(|state| put_asks(state, 1), |state| put_asks(state, 2));
         let bitmap = StablecoinDEX::new().books[key()].bid_bitmap[0].slot();
         after.lacks = Some((STABLECOIN_DEX_ADDRESS, bitmap));
-        let flows = Flows::read(&after, &diff);
+        let flows = Flows::read(&mut after, &diff);
         assert_eq!(flows.books[&key()].marks(true, 0), None);
         assert_eq!(fired(&flows), [] as [&str; 0]);
 
         // Version 3 in the byte V1 and V2 records keep their version in.
         let unknown = U256::from(3) << 248;
-        let (after, diff) = step(
+        let (mut after, diff) = step(
             |state| put_asks(state, 1),
             |state| put_third_order_word(state, unknown),
         );
-        let flows = Flows::read(&after, &diff);
+        let flows = Flows::read(&mut after, &diff);
         assert_eq!(flows.undecodable.keys().collect::<Vec<_>>(), [&3]);
         assert_eq!(fired(&flows), [ORDER_RECORD]);
 
         // An unknown record the step clears is undecodable before it.
-        let (after, diff) = step(
+        let (mut after, diff) = step(
             |state| {
                 put_asks(state, 1);
                 put_third_order_word(state, unknown);
             },
             |state| put_third_order_word(state, U256::ZERO),
         );
-        let flows = Flows::read(&after, &diff);
+        let flows = Flows::read(&mut after, &diff);
         assert_eq!(fired(&flows), [ORDER_RECORD]);
     }
 
     #[test]
     fn each_flow_check_breaks_on_the_books_it_guards() {
         let key = key();
-        let (after, diff) = step(|state| put_asks(state, 1), |state| put_asks(state, 2));
-        let flows = Flows::read(&after, &diff);
+        let (mut after, diff) = step(|state| put_asks(state, 1), |state| put_asks(state, 2));
+        let flows = Flows::read(&mut after, &diff);
         let broken = |edit: &dyn Fn(&mut Flows)| {
             let mut flows = flows.clone();
             edit(&mut flows);
