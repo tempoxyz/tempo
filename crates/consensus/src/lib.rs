@@ -29,6 +29,8 @@ pub(crate) mod validators;
 use std::sync::Arc;
 
 use commonware_consensus::types::FixedEpocher;
+use commonware_p2p::Provider as _;
+use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
 use commonware_runtime::Supervisor as _;
 use eyre::{OptionExt, WrapErr as _, eyre};
 use tempo_consensus_config::SigningShare;
@@ -68,6 +70,14 @@ pub async fn run_consensus_stack(
     estimator: tempo_payload_types::Estimator,
 ) -> eyre::Result<()> {
     config.validate_simplex_timing()?;
+    if config.bench_erasure_coded_broadcast {
+        use reth_ethereum::chainspec::EthChainSpec as _;
+        let chain_id = execution_node.chain_spec().chain_id();
+        eyre::ensure!(
+            matches!(chain_id, 1337 | 42429),
+            "coded broadcast is for benchmark chains only"
+        );
+    }
 
     let network_identity = config
         .network_identity()
@@ -104,7 +114,7 @@ pub async fn run_consensus_stack(
     let backfill_quota = commonware_runtime::Quota::per_second(config.backfill_frequency);
     let max_message_size = network::max_message_size(config.max_peers_per_set);
 
-    let (mut network, oracle) = network::instantiate(
+    let (mut network, mut oracle) = network::instantiate(
         &context,
         &config,
         signing_key.clone().into_inner(),
@@ -132,7 +142,7 @@ pub async fn run_consensus_stack(
 
         // TODO: Set this through config?
         partition_prefix: PARTITION_PREFIX.into(),
-        signer: signing_key.into_inner(),
+        signer: signing_key.clone().into_inner(),
         share,
 
         mailbox_size: config.mailbox_size,
@@ -157,10 +167,28 @@ pub async fn run_consensus_stack(
     .await
     .wrap_err("failed initializing consensus engine")?;
 
-    let (network, consensus_engine) = (
-        network.start(),
-        consensus_engine.start(votes, certificates, resolver, broadcaster, marshal, dkg),
-    );
+    let network = network.start();
+    let consensus_engine = if config.bench_erasure_coded_broadcast {
+        let membership =
+            tokio::time::timeout(std::time::Duration::from_secs(2), oracle.subscribe())
+                .await
+                .wrap_err("timed out subscribing to consensus benchmark peer sets")?;
+        let coding_workers = std::num::NonZeroUsize::new(config.worker_threads)
+            .ok_or_eyre("coded broadcast requires at least one consensus worker")?;
+        let strategy = Rayon::new(ThreadPoolBuilder::new(coding_workers))
+            .wrap_err("failed to start benchmark coding workers")?;
+        let broadcaster = consensus::erasure::wrap(
+            &context,
+            broadcaster,
+            signing_key.into_inner(),
+            membership,
+            strategy,
+        );
+        info!("benchmark: erasure-coded proposal broadcasts enabled");
+        consensus_engine.start(votes, certificates, resolver, broadcaster, marshal, dkg)
+    } else {
+        consensus_engine.start(votes, certificates, resolver, broadcaster, marshal, dkg)
+    };
 
     tokio::select! {
         ret = network => {

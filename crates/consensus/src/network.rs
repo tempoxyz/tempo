@@ -80,7 +80,14 @@ pub(crate) async fn instantiate(
 )> {
     // TODO: Find out why `union_unique` should be used. This is the only place
     // where `NAMESPACE` is used at all. We follow alto's example for now.
-    let namespace = commonware_utils::union_unique(crate::config::NAMESPACE, b"_P2P");
+    let namespace = commonware_utils::union_unique(
+        crate::config::NAMESPACE,
+        if config.bench_erasure_coded_broadcast {
+            b"_P2P_BENCH_ERASURE"
+        } else {
+            b"_P2P"
+        },
+    );
     let cfg = lookup::Config {
         namespace,
         handshake: p2p_upgrader(

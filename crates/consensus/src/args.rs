@@ -164,6 +164,10 @@ pub struct Args {
     )]
     pub verification_mode: VerificationMode,
 
+    /// Benchmark-only Reed–Solomon dispersal of proposal broadcasts.
+    #[arg(long = "consensus.bench-erasure-coded-broadcast", hide = true)]
+    pub bench_erasure_coded_broadcast: bool,
+
     /// Deprecated compatibility flag. P2P queue capacities are derived from
     /// peer-set limits and channel quotas, so this value is ignored.
     #[arg(
