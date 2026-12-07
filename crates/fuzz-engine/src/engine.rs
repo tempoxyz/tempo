@@ -39,7 +39,14 @@ pub fn dev_genesis() -> &'static Genesis {
 /// genesis on every revision, so a change to the dev genesis on one side does not change every
 /// state root.
 pub fn set_genesis(genesis: Genesis) -> bool {
-    GENESIS_SOURCE.set(genesis).is_ok()
+    GENESIS_SOURCE
+        .set(genesis)
+        .or_else(|genesis| {
+            (GENESIS_SOURCE.get() == Some(&genesis))
+                .then_some(())
+                .ok_or(())
+        })
+        .is_ok()
 }
 
 /// An EVM configuration whose blocks execute on Tempo's EVM, as Tempo L1's and a zone's do.
