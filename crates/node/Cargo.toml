@@ -146,11 +146,7 @@ js-tracer = [
 	"reth-rpc-eth-api/js-tracer",
 	"reth-rpc-eth-types/js-tracer",
 ]
-jemalloc = [
-	"reth-ethereum/jemalloc",
-	"reth-node-core/jemalloc",
-	"reth-node-metrics/jemalloc",
-]
+jemalloc = []
 jemalloc-prof = [
 	"reth-ethereum/jemalloc-prof",
 	"reth-node-metrics/jemalloc-prof",
