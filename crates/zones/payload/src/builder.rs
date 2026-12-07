@@ -262,6 +262,26 @@ where
         let total_deposits = tempo_import.total_deposits();
         let enabled_tokens = tempo_import.enabled_tokens();
 
+        // A rebuild of the open block with no pool transaction beyond those the previous rebuild
+        // executed would only repeat it, so skip it before re-executing anything. The previous
+        // rebuild stays the best payload. This keeps the job cheap on its short rebuild interval
+        // while the pool is idle.
+        if !tempo_import.is_checkpoint_only()
+            && let Some(best) = best_payload.as_ref()
+        {
+            let built = built_transaction_hashes(best);
+            if !self
+                .pool
+                .best_transactions()
+                .any(|tx| !built.contains(tx.hash()))
+            {
+                return Ok(BuildOutcome::Aborted {
+                    fees: U256::ZERO,
+                    cached_reads,
+                });
+            }
+        }
+
         if tempo_import.is_checkpoint_only() {
             info!(
                 target: "zone::payload",
@@ -764,6 +784,17 @@ where
     }
 
     Ok(PoolExecutionOutcome::Complete)
+}
+
+/// Hashes of every transaction in a previous rebuild of this block.
+fn built_transaction_hashes(payload: &TempoBuiltPayload) -> HashSet<TxHash> {
+    payload
+        .block()
+        .body()
+        .transactions
+        .iter()
+        .map(|tx| *tx.tx_hash())
+        .collect()
 }
 
 /// Pool transactions of a previous rebuild of this block, in block order.

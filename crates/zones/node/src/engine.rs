@@ -134,7 +134,12 @@ pub const DEFAULT_SEAL_AFTER_ANCHOR_MS: u64 = 800;
 
 /// Interval on which the sequencer's payload job rebuilds the open Zone block with newly arrived
 /// pool transactions, which bounds how long a transaction waits for its unsealed receipt.
-pub const OPEN_BLOCK_REBUILD_INTERVAL: Duration = Duration::from_millis(100);
+///
+/// Sealing takes the last completed rebuild, so a transaction that reaches the pool after the last
+/// rebuild before the seal deadline waits for the next Zone block. A short interval keeps that
+/// cutoff close to the deadline. A rebuild with no new pool transaction is skipped before it
+/// executes anything.
+pub const OPEN_BLOCK_REBUILD_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Local block production permit backed by the effective leadership schedule.
 ///
