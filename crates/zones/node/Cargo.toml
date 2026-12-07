@@ -37,7 +37,6 @@ zone-checker = { workspace = true, optional = true }
 # reth
 reth-chain-state.workspace = true
 reth-chainspec = { workspace = true, default-features = true }
-reth-consensus.workspace = true
 reth-eth-wire-types.workspace = true
 reth-ethereum = { workspace = true, features = ["cli", "node"], optional = true }
 reth-evm = { workspace = true, features = ["witness"] }
@@ -194,7 +193,6 @@ test-utils = [
   "reth-trie?/test-utils",
   "reth-trie-db?/test-utils",
   "reth-chainspec/test-utils",
-  "reth-consensus/test-utils",
   "reth-ethereum?/test-utils",
   "reth-node-builder/test-utils",
   "reth-payload-builder/test-utils",

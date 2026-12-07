@@ -10,7 +10,6 @@
 
 mod accounts;
 mod chain;
-mod consensus;
 mod engine;
 mod types;
 
@@ -24,7 +23,6 @@ use tempo_fuzz_types::{PreState, TempoHarnessInput, TempoHarnessOutcome};
 use tempo_primitives::TempoTxEnvelope;
 
 pub use accounts::Last;
-pub use consensus::ZoneConsensus;
 pub use engine::{L1, L1Chain, Zone};
 pub use types::{L1Input, L1RecordedInput, L1StateInput, ZoneHarnessInput};
 

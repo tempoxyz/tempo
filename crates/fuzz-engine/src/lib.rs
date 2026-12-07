@@ -27,7 +27,7 @@ pub use engine::{BlockConsensus, Chain, Engine, EvmConfig, Tempo, dev_genesis, s
 pub use execute::{execute_anchored, run};
 pub use invariants::{infos as invariant_infos, observed};
 pub use rejection::Rejection;
-pub use state::genesis_cache;
+pub use state::GenesisState;
 pub use step::StepState;
 pub use tempo_invariants::Area;
 

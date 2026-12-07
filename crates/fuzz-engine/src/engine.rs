@@ -7,7 +7,6 @@ use std::sync::{Arc, OnceLock};
 use alloy_consensus::transaction::Recovered;
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, U256};
-use evm2::evm::Cache;
 use invariants_core::Report;
 use reth_consensus::{Consensus, HeaderValidator};
 use reth_evm::{BlockExecutionError, BlockExecutorFactory, ConfigureEvm, Database};
@@ -17,12 +16,12 @@ use tempo_fuzz_types::{ChainSpecInput, HarnessInputKind, InvariantInfo};
 use tempo_invariants::Area;
 use tempo_primitives::{Block, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope};
 
-use crate::{Rejection, StepState, chain, state};
+use crate::{GenesisState, Rejection, StepState, chain};
 
 /// The genesis a [`tempo_fuzz_types::PreState::Genesis`] pre-state starts from on [`Tempo`], and
 /// its allocation: the dev genesis unless [`set_genesis`] replaced it first. Fixed by the first
 /// input that runs.
-static GENESIS: OnceLock<(Genesis, Cache)> = OnceLock::new();
+static GENESIS: OnceLock<(Genesis, GenesisState)> = OnceLock::new();
 
 /// The dev genesis this build ships, whether or not [`set_genesis`] replaced it.
 pub fn dev_genesis() -> &'static Genesis {
@@ -35,10 +34,10 @@ pub fn dev_genesis() -> &'static Genesis {
 /// state root.
 /// False, leaving the genesis as it is, if an account's code in `genesis` is not well-formed.
 pub fn set_genesis(genesis: Genesis) -> bool {
-    let Some(cache) = state::try_genesis_cache(&genesis) else {
+    let Some(state) = GenesisState::try_new(&genesis) else {
         return false;
     };
-    match GENESIS.set((genesis, cache)) {
+    match GENESIS.set((genesis, state)) {
         Ok(()) => true,
         Err((genesis, _)) => GENESIS.get().is_some_and(|(set, _)| *set == genesis),
     }
@@ -110,7 +109,7 @@ pub trait Engine {
     }
 
     /// The state a [`tempo_fuzz_types::PreState::Genesis`] pre-state starts from.
-    fn genesis(&self) -> &Cache;
+    fn genesis(&self) -> &GenesisState;
 
     /// The account the view call `input` to `target` runs as: on a chain that answers an
     /// account-scoped view only to the account it reads, that account. `Address::ZERO` by default.
@@ -204,12 +203,12 @@ impl Engine for Tempo {
         })
     }
 
-    fn genesis(&self) -> &Cache {
+    fn genesis(&self) -> &GenesisState {
         &GENESIS
             .get_or_init(|| {
                 let genesis = dev_genesis().clone();
-                let cache = state::genesis_cache(&genesis);
-                (genesis, cache)
+                let state = GenesisState::new(&genesis);
+                (genesis, state)
             })
             .1
     }
