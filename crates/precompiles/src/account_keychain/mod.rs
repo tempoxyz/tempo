@@ -1208,6 +1208,11 @@ impl AccountKeychain {
         Ok(())
     }
 
+    /// Returns true when `account` is the tx origin and signed with an access key.
+    pub fn is_access_key_call(&self, account: Address) -> Result<bool> {
+        Ok(!self.transaction_key.t_read()?.is_zero() && self.tx_origin.t_read()? == account)
+    }
+
     /// Internal predicate for root/admin status.
     ///
     /// Warning: this returns true when `key_id == account`, because the root key
