@@ -60,6 +60,10 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+alloy-genesis.workspace = true
+reth-provider = { workspace = true, features = ["test-utils"] }
+serde_json = { workspace = true, features = ["std"] }
 alloy-provider.workspace = true
 alloy-rpc-types-eth = { workspace = true, features = ["account-ext"] }
 tempo-alloy.workspace = true
+tempo-precompiles = { workspace = true, features = ["test-utils"] }

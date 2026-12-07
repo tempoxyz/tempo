@@ -624,6 +624,10 @@ where
             "no Zone chain advancement mechanism configured: enable a sequencer, configure P2P, or register an external deposit consumer"
         );
 
+        if self.sequencer_config.is_some() {
+            crate::engine::validate_open_block_deadline(ctx.config.builder.deadline)?;
+        }
+
         let tempo_block_number = ctx.node.provider().latest()?.tempo_block_number()?;
         let latest_import =
             LatestImport::find(ctx.node.provider(), &ctx.node.provider().chain_spec())?;
@@ -2027,7 +2031,7 @@ where
         validator.set_additional_stateful_validation(move |_origin, tx, _account_state| {
             // The in-memory allowlist check runs before the balance check, which reads state.
             if let Some(allowlist) = &transfer_allowlist {
-                validate_transfer_calls(allowlist.as_ref(), tx)?;
+                validate_transfer_calls(allowlist.as_ref(), *tx.sender_ref(), tx.inner().inner())?;
             }
             if require_enabled_token_balance {
                 validate_has_enabled_token_balance(&provider, &enabled_tokens, tx)?;

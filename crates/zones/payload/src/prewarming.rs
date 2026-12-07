@@ -116,11 +116,18 @@ where
     pub(crate) fn lookahead<I: BestTransactions<Item = BestTransaction>>(
         self: &Arc<Self>,
         inner: I,
+        skip: impl Fn(&BestTransaction) -> bool + Send + 'static,
     ) -> PoolLookahead<I> {
         let (context, prewarming) = (self.clone(), Prewarming::default());
         PoolLookahead::new(
             inner,
-            Box::new(move |tx| context.spawn(&prewarming.0, Simulation::Pool(tx.clone()))),
+            Box::new(move |tx| {
+                if skip(tx) {
+                    return false;
+                }
+                context.spawn(&prewarming.0, Simulation::Pool(tx.clone()));
+                true
+            }),
         )
     }
 
@@ -207,15 +214,18 @@ impl Drop for Prewarming {
 pub(crate) struct PoolLookahead<I> {
     inner: I,
     buffer: VecDeque<BestTransaction>,
-    simulate: Box<dyn FnMut(&BestTransaction) + Send>,
+    filter_and_simulate: Box<dyn FnMut(&BestTransaction) -> bool + Send>,
 }
 
 impl<I: BestTransactions<Item = BestTransaction>> PoolLookahead<I> {
-    pub(crate) fn new(inner: I, simulate: Box<dyn FnMut(&BestTransaction) + Send>) -> Self {
+    pub(crate) fn new(
+        inner: I,
+        filter_and_simulate: Box<dyn FnMut(&BestTransaction) -> bool + Send>,
+    ) -> Self {
         let mut lookahead = Self {
             inner,
             buffer: VecDeque::with_capacity(POOL_LOOKAHEAD),
-            simulate,
+            filter_and_simulate,
         };
         lookahead.fill();
         lookahead
@@ -226,8 +236,11 @@ impl<I: BestTransactions<Item = BestTransaction>> PoolLookahead<I> {
         while self.buffer.len() < POOL_LOOKAHEAD
             && let Some(tx) = self.inner.next()
         {
-            (self.simulate)(&tx);
-            self.buffer.push_back(tx);
+            // A skipped tx already occupies a slot in the canonical prefix, so do not
+            // mark it invalid or suppress its successors.
+            if (self.filter_and_simulate)(&tx) {
+                self.buffer.push_back(tx);
+            }
         }
     }
 }

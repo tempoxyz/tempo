@@ -8,9 +8,11 @@ use crate::{
     abi::{self, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS},
     validate_transfer_calls,
 };
-use alloy_consensus::{SignableTransaction, TxLegacy, transaction::TxHashRef as _};
+use alloy_consensus::{
+    SignableTransaction, Transaction as _, TxLegacy, transaction::TxHashRef as _,
+};
 use alloy_eips::{eip2718::Encodable2718 as _, eip4895::Withdrawals};
-use alloy_primitives::{B256, Bytes, TxHash, U256};
+use alloy_primitives::{Address, B256, Bytes, TxHash, U256};
 use alloy_sol_types::SolCall;
 use reth_basic_payload_builder::{
     BuildArguments, BuildOutcome, MissingPayloadBehaviour, PayloadBuilder, PayloadConfig,
@@ -24,7 +26,10 @@ use reth_evm::{
         BlockBuilder, BlockBuilderOutcome, BlockExecutionOutput, WithTxEnv, map_handler_error,
     },
 };
-use reth_metrics::{Metrics, metrics::Histogram};
+use reth_metrics::{
+    Metrics,
+    metrics::{Counter, Histogram},
+};
 use reth_node_api::{FullNodeTypes, NodeTypes};
 use reth_node_builder::{BuilderContext, components::PayloadBuilderBuilder};
 use reth_payload_builder::{EthBuiltPayload, PayloadBuilderError};
@@ -46,7 +51,7 @@ use tempo_primitives::{
 use tempo_transaction_pool::{
     StateAwareBestTransactions, TempoTransactionPool, transaction::TempoPooledTransaction,
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use zone_chainspec::ZoneChainSpec;
 use zone_evm::{ZoneEvm, ZoneEvmConfig};
 use zone_l1::{PreparedL1Block, TempoStateExt};
@@ -54,7 +59,8 @@ use zone_precompiles::L1StateError;
 use zone_primitives::constants::MAX_RLP_BLOCK_SIZE;
 
 use crate::{
-    TempoImport, ZonePayloadAttributes, ZonePayloadTypes, prewarming::PrewarmingExecutionContext,
+    TempoImport, ZonePayloadAttributes, ZonePayloadTypes, attrs::PreviousBuild,
+    prewarming::PrewarmingExecutionContext,
 };
 
 /// Default empty-batch cadence: every 120 zone blocks (~60 sec at Tempo's 500 ms block time).
@@ -238,8 +244,88 @@ where
 
         let start = Instant::now();
 
-        let state_provider = self.provider.state_by_block_hash(parent_header.hash())?;
+        let is_rebuild = best_payload.is_some();
+        if is_rebuild {
+            self.metrics.rebuilds_total.increment(1);
+        }
+        if cancel.is_cancelled() {
+            return Ok(BuildOutcome::Cancelled);
+        }
+
         let tempo_import = attributes.tempo_import();
+        let checkpoint_only = tempo_import.is_checkpoint_only();
+        let previous = attributes
+            .build_state
+            .previous
+            .lock()
+            .expect("build state lock");
+        let executed = best_payload.as_ref().and_then(|best| best.executed_block());
+        let pinned_txs = || {
+            executed.iter().flat_map(|block| {
+                block
+                    .recovered_block
+                    .transactions_with_sender()
+                    .filter(|(_, tx)| !tx.is_system_tx())
+            })
+        };
+
+        // Screen even idle rebuilds. If the policy changed, the old state and its nonce
+        // ordering no longer apply; pick transactions anew against the current allowlist.
+        let revoked = self.transfer_allowlist.as_ref().is_some_and(|allowlist| {
+            pinned_txs().any(|(sender, tx)| {
+                validate_transfer_calls(allowlist.as_ref(), *sender, tx).is_err()
+            })
+        });
+        let collect_pinned = || {
+            let mut pinned = PinnedPoolTransactions::default();
+            if !revoked {
+                for (sender, tx) in pinned_txs() {
+                    pinned.hashes.insert(*tx.tx_hash());
+                    if tx.nonce_key() != Some(U256::MAX) {
+                        pinned.nonces.insert((
+                            *sender,
+                            tx.nonce_key().unwrap_or_default(),
+                            tx.nonce(),
+                        ));
+                    }
+                }
+            }
+
+            pinned
+        };
+        let mut pinned = None;
+        let candidates = if checkpoint_only {
+            Vec::new()
+        } else {
+            self.pool.pending_transactions()
+        };
+        if !revoked
+            && let Some(best) = best_payload.as_ref()
+            && let Some(prior) = previous
+                .as_ref()
+                .filter(|prior| prior.best_hash == best.block().hash())
+            && !candidates.iter().any(|tx| {
+                tx.gas_limit() <= prior.remaining_gas
+                    && tx.encoded_length() <= prior.remaining_bytes
+                    && !prior.considered.contains(tx.hash())
+                    && !pinned.get_or_insert_with(collect_pinned).contains(tx)
+            })
+        {
+            self.metrics.aborted_rebuilds_total.increment(1);
+            return Ok(BuildOutcome::Aborted {
+                fees: U256::ZERO,
+                cached_reads,
+            });
+        }
+        drop(previous);
+        let pinned = pinned.unwrap_or_else(collect_pinned);
+        let mut considered = candidates
+            .iter()
+            .map(|tx| *tx.hash())
+            .collect::<HashSet<_>>();
+        drop(candidates);
+
+        let state_provider = self.provider.state_by_block_hash(parent_header.hash())?;
         let imported_headers = match tempo_import {
             TempoImport::Full(prepared) => core::slice::from_ref(&prepared.header),
             TempoImport::CheckpointOnly(headers) => headers.as_slice(),
@@ -248,44 +334,16 @@ where
         let final_imported = imported_headers.last().expect("validated nonempty import");
         let follows_checkpoint_blocks = tempo_import.follows_checkpoint_blocks();
         let total_deposits = tempo_import.total_deposits();
-        let enabled_tokens = tempo_import.enabled_tokens();
 
-        // A rebuild of the open block with no pool transaction beyond those the previous rebuild
-        // executed would only repeat it, so skip it before re-executing anything. The previous
-        // rebuild stays the best payload. This keeps the job cheap on its short rebuild interval
-        // while the pool is idle.
-        if !tempo_import.is_checkpoint_only()
-            && let Some(best) = best_payload.as_ref()
-        {
-            let built = built_transaction_hashes(best);
-            if !self
-                .pool
-                .best_transactions()
-                .any(|tx| !built.contains(tx.hash()))
-            {
-                return Ok(BuildOutcome::Aborted {
-                    fees: U256::ZERO,
-                    cached_reads,
-                });
-            }
-        }
-
-        if tempo_import.is_checkpoint_only() {
+        if !is_rebuild {
             info!(
                 target: "zone::payload",
                 zone_block = parent_header.number() + 1,
                 l1_block = final_imported.inner.number,
-                header_count = imported_headers.len(),
-                "Including advanceTempoHeaders system tx (chain continuity OK)"
-            );
-        } else {
-            info!(
-                target: "zone::payload",
-                zone_block = parent_header.number() + 1,
-                l1_block = final_imported.inner.number,
+                checkpoint_only,
                 deposits = total_deposits,
-                enabled_tokens,
-                "Including advanceTempo system tx (chain continuity OK)"
+                enabled_tokens = tempo_import.enabled_tokens(),
+                "Including Tempo import (chain continuity OK)"
             );
         }
 
@@ -346,11 +404,12 @@ where
                 );
                 (
                     context.start(prepared),
-                    Some(
-                        context.lookahead(self.pool.best_transactions_with_attributes(
+                    Some(context.lookahead(
+                        self.pool.best_transactions_with_attributes(
                             BestTransactionsAttributes::new(base_fee, None),
-                        )),
-                    ),
+                        ),
+                        move |tx| pinned.contains(tx),
+                    )),
                 )
             }
             TempoImport::CheckpointOnly(_) => Default::default(),
@@ -397,7 +456,7 @@ where
                 })
                 .copied();
             if let Some((version, key)) = next {
-                info!(target: "zone::payload", version, "Initializing TIP-1094 address key");
+                debug!(target: "zone::payload", version, "Initializing TIP-1094 address key");
                 builder
                     .execute_transaction(build_initialize_virtual_address_key_tx(
                         version,
@@ -409,57 +468,59 @@ where
             }
         }
 
+        let mut added = 0usize;
+        let mut remaining_bytes = MAX_RLP_BLOCK_SIZE - BLOCK_SIZE_SAFETY_MARGIN;
+        let mut remaining_gas = builder.executor().remaining_transaction_gas();
         if let Some(pool_txs) = pool_txs {
-            // A rebuild of the open block first re-executes the previous rebuild's pool
-            // transactions in order, so each rebuild only appends to the one before it and a
-            // transaction already included keeps its position and outcome. Execution is
-            // deterministic: the parent, the attributes and the preceding transactions are
-            // unchanged.
-            let pinned = best_payload
-                .as_ref()
-                .map(pinned_pool_transactions)
-                .unwrap_or_default();
-            let mut pinned_hashes = HashSet::with_capacity(pinned.len());
-            let mut pinned_bytes = 0usize;
-            for tx in pinned {
-                pinned_bytes += tx.encode_2718_len();
-                pinned_hashes.insert(*tx.tx_hash());
-                builder
-                    .execute_transaction(tx)
-                    .map_err(PayloadBuilderError::evm)?;
+            // The immutable parent and attributes make replay deterministic, preserving the
+            // previous build's user order and outcomes before we append new transactions.
+            let mut best_txs = StateAwareBestTransactions::new(pool_txs, &[]);
+            if !revoked {
+                for (sender, tx) in pinned_txs() {
+                    if cancel.is_cancelled() {
+                        return Ok(BuildOutcome::Cancelled);
+                    }
+                    remaining_bytes = remaining_bytes.saturating_sub(tx.encode_2718_len());
+                    considered.insert(*tx.tx_hash());
+                    builder
+                        .execute_transaction_with_result_closure(
+                            Recovered::new_unchecked(tx.clone(), *sender),
+                            |result| best_txs.on_new_result(result),
+                        )
+                        .map_err(PayloadBuilderError::evm)?;
+                }
             }
 
-            // Execute pool transactions until either all of them fit or their packed RLP bytes reach
-            // the size budget
-            // The block executor owns gas-capacity accounting.
-            // The previous rebuild packed the pinned transactions within this budget.
-            let pool_tx_size_budget =
-                (MAX_RLP_BLOCK_SIZE - BLOCK_SIZE_SAFETY_MARGIN).saturating_sub(pinned_bytes);
-            // Zones resolve fee tokens without a fallback list.
-            let mut best_txs = StateAwareBestTransactions::new(pool_txs, &[]);
             let mut unlisted = Vec::new();
-            let mut added = 0usize;
+            let mut added_bytes = 0usize;
             let outcome = execute_pool_transactions(
                 |tx, best_txs| {
+                    let hash = *tx.tx.tx_hash();
+                    let encoded_length = tx.tx.encode_2718_len();
                     builder
                         .execute_transaction_with_result_closure(tx, |result| {
                             best_txs.on_new_result(result);
                         })
-                        .map(|_| added += 1)
+                        .map(|_| {
+                            added += 1;
+                            added_bytes += encoded_length;
+                            considered.insert(hash);
+                        })
                 },
                 &mut best_txs,
                 &cancel,
-                pool_tx_size_budget,
+                remaining_bytes,
                 self.transfer_allowlist.as_deref(),
-                &pinned_hashes,
                 &mut unlisted,
             );
+            remaining_bytes = remaining_bytes.saturating_sub(added_bytes);
+            remaining_gas = builder.executor().remaining_transaction_gas();
             // Stop prewarming txs that can no longer make this block.
             drop(best_txs);
             if !unlisted.is_empty() {
                 // Otherwise every later build would check and skip them again. Removal locks the
                 // pool, so it runs off the build path; a build that starts first skips them again.
-                info!(
+                debug!(
                     target: "zone::payload",
                     count = unlisted.len(),
                     "Dropping pool transactions that move funds outside the transfer allowlist"
@@ -473,8 +534,21 @@ where
             if outcome? == PoolExecutionOutcome::Cancelled {
                 return Ok(BuildOutcome::Cancelled);
             }
-            if best_payload.is_some() && added == 0 {
-                // Nothing arrived since the previous rebuild, which stays the best payload.
+            if !revoked
+                && added == 0
+                && let Some(best) = best_payload.as_ref()
+            {
+                *attributes
+                    .build_state
+                    .previous
+                    .lock()
+                    .expect("build state lock") = Some(PreviousBuild {
+                    best_hash: best.block().hash(),
+                    considered,
+                    remaining_gas,
+                    remaining_bytes,
+                });
+                self.metrics.aborted_rebuilds_total.increment(1);
                 drop(builder);
                 return Ok(BuildOutcome::Aborted {
                     fees: U256::ZERO,
@@ -482,6 +556,9 @@ where
                 });
             }
 
+            if cancel.is_cancelled() {
+                return Ok(BuildOutcome::Cancelled);
+            }
             finalize_withdrawal_batch_if_needed(
                 &mut builder,
                 block_number,
@@ -491,6 +568,10 @@ where
                 self.withdrawal_reveal_encryptor.as_deref(),
                 chain_id,
             )?;
+        }
+
+        if cancel.is_cancelled() {
+            return Ok(BuildOutcome::Cancelled);
         }
 
         let BlockBuilderOutcome {
@@ -521,7 +602,7 @@ where
 
         let elapsed = start.elapsed();
         self.metrics.build_duration_seconds.record(elapsed);
-        info!(
+        debug!(
             number = sealed_block.number(),
             l1_block = final_imported.number(),
             l1_hash = ?final_imported.hash(),
@@ -558,9 +639,40 @@ where
             execution_block_encoded,
         );
 
-        // A checkpoint-only block takes no pool transactions, so rebuilding it cannot change it.
-        if tempo_import.is_checkpoint_only() {
+        // Checkpoint blocks take no pool transactions and cannot change.
+        if checkpoint_only {
             return Ok(BuildOutcome::Freeze(payload));
+        }
+        *attributes
+            .build_state
+            .previous
+            .lock()
+            .expect("build state lock") = Some(PreviousBuild {
+            best_hash: sealed_block.hash(),
+            considered,
+            remaining_gas,
+            remaining_bytes,
+        });
+        if is_rebuild {
+            let new_count = if revoked {
+                let old_hashes = pinned_txs()
+                    .map(|(_, tx)| *tx.tx_hash())
+                    .collect::<HashSet<_>>();
+                payload
+                    .block()
+                    .body()
+                    .transactions
+                    .iter()
+                    .filter(|tx| !tx.is_system_tx() && !old_hashes.contains(tx.tx_hash()))
+                    .count()
+            } else {
+                added
+            };
+            self.metrics
+                .txs_added_after_first_build_total
+                .increment(new_count as u64);
+        } else if added != 0 {
+            attributes.build_state.first_build_with_users.notify_one();
         }
         // Keep the job rebuilding on its interval: each rebuild adds the transactions that
         // arrived since, until the engine seals the block.
@@ -600,6 +712,12 @@ where
 struct ZonePayloadBuilderMetrics {
     /// Time to build one Zone block, from the parent state lookup to the sealed payload.
     build_duration_seconds: Histogram,
+    /// Attempts to rebuild a payload after the first build.
+    rebuilds_total: Counter,
+    /// Rebuilds that left the previous payload unchanged.
+    aborted_rebuilds_total: Counter,
+    /// New user transactions included after the first completed build.
+    txs_added_after_first_build_total: Counter,
 }
 
 /// Validate that the prepared L1 block is the next block expected by TempoState.
@@ -612,7 +730,7 @@ fn validate_l1_continuity(
         .map_err(|err| PayloadBuilderError::Internal(err.into()))?;
     let expected_block_number = stored_l1.number + 1;
 
-    info!(
+    debug!(
         target: "zone::payload",
         stored_l1_block_hash = %stored_l1.hash,
         expected_tempo_block_number = expected_block_number,
@@ -680,14 +798,13 @@ enum PoolExecutionOutcome {
 ///
 /// Transactions that `transfer_allowlist` rejects against its current list are skipped without
 /// executing them, and their hashes are pushed to `unlisted`. This catches list changes after
-/// pool admission. Transactions in `pinned` already executed earlier in the block and are skipped.
+/// pool admission. The caller filters out already executed transactions and their replacements.
 fn execute_pool_transactions<T, F>(
     mut execute_tx: F,
     best_txs: &mut T,
     cancel: &CancelOnDrop,
     pool_tx_size_budget: usize,
     transfer_allowlist: Option<&dyn TransferAllowlist>,
-    pinned: &HashSet<TxHash>,
     unlisted: &mut Vec<TxHash>,
 ) -> Result<PoolExecutionOutcome, PayloadBuilderError>
 where
@@ -702,12 +819,12 @@ where
         if cancel.is_cancelled() {
             return Ok(PoolExecutionOutcome::Cancelled);
         }
-        if pinned.contains(pool_tx.hash()) {
-            continue;
-        }
-
         if let Some(allowlist) = transfer_allowlist
-            && let Err(error) = validate_transfer_calls(allowlist, &pool_tx.transaction)
+            && let Err(error) = validate_transfer_calls(
+                allowlist,
+                pool_tx.sender(),
+                pool_tx.transaction.inner().inner(),
+            )
         {
             best_txs.mark_invalid(&pool_tx, error);
             unlisted.push(*pool_tx.hash());
@@ -774,30 +891,24 @@ where
     Ok(PoolExecutionOutcome::Complete)
 }
 
-/// Hashes of every transaction in a previous rebuild of this block.
-fn built_transaction_hashes(payload: &TempoBuiltPayload) -> HashSet<TxHash> {
-    payload
-        .block()
-        .body()
-        .transactions
-        .iter()
-        .map(|tx| *tx.tx_hash())
-        .collect()
+/// The already-executed prefix also occupies nonce slots in the pool's ordering.
+#[derive(Default)]
+struct PinnedPoolTransactions {
+    hashes: HashSet<TxHash>,
+    nonces: HashSet<(Address, U256, u64)>,
 }
 
-/// Pool transactions of a previous rebuild of this block, in block order.
-fn pinned_pool_transactions(payload: &TempoBuiltPayload) -> Vec<Recovered<TempoTxEnvelope>> {
-    payload
-        .executed_block()
-        .map(|executed| {
-            executed
-                .recovered_block
-                .transactions_with_sender()
-                .filter(|(_, tx)| !tx.is_system_tx())
-                .map(|(sender, tx)| Recovered::new_unchecked(tx.clone(), *sender))
-                .collect()
-        })
-        .unwrap_or_default()
+impl PinnedPoolTransactions {
+    /// Skip a replacement without invalidating its nonce lane. Expiring nonces have no lane.
+    fn contains(&self, tx: &ValidPoolTransaction<TempoPooledTransaction>) -> bool {
+        self.hashes.contains(tx.hash())
+            || (!tx.transaction.is_expiring_nonce()
+                && self.nonces.contains(&(
+                    tx.sender(),
+                    tx.transaction.nonce_key().unwrap_or_default(),
+                    tx.nonce(),
+                )))
+    }
 }
 
 fn is_l1_storage_unavailable(error: &(dyn Error + 'static)) -> bool {
@@ -1122,6 +1233,9 @@ pub fn build_advance_tempo_headers_tx(
 }
 
 #[cfg(test)]
+mod open_block_tests;
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
@@ -1295,7 +1409,10 @@ mod tests {
                 queue: txs.iter().cloned().collect(),
                 oversized_marked: 0,
             },
-            Box::new(move |tx| simulated.send(*tx.hash()).unwrap()),
+            Box::new(move |tx| {
+                simulated.send(*tx.hash()).unwrap();
+                true
+            }),
         );
         assert_eq!(
             simulations.try_iter().collect::<Vec<_>>(),
@@ -1348,7 +1465,10 @@ mod tests {
                 queue: [large.clone(), small.clone()].into(),
                 oversized_marked: 0,
             },
-            Box::new(move |tx| simulated.send(*tx.hash()).unwrap()),
+            Box::new(move |tx| {
+                simulated.send(*tx.hash()).unwrap();
+                true
+            }),
         );
         assert_eq!(
             simulations.try_iter().collect::<Vec<_>>(),
@@ -1403,7 +1523,6 @@ mod tests {
             &cancel,
             budget,
             None,
-            &HashSet::new(),
             &mut unlisted,
         )
         .expect("pool execution should not error");
@@ -1426,38 +1545,25 @@ mod tests {
         }
     }
 
-    /// Transactions an earlier rebuild already executed are skipped: not executed again and not
-    /// marked invalid, so the sender's later transactions still follow.
+    /// A replacement of an already-executed tx consumes no gas and leaves its lane eligible.
     #[test]
-    fn pinned_pool_transactions_are_skipped() {
-        let queue = (0..3)
-            .map(|nonce| pool_tx_with_calldata(1, nonce))
-            .collect::<VecDeque<_>>();
-        let pinned = HashSet::from([*queue[0].hash()]);
-        let mut best_txs = MockBestTransactions {
-            queue,
-            oversized_marked: 0,
+    fn pinned_replacement_does_not_invalidate_lane() {
+        let pinned = pool_tx_with_calldata(1, 0);
+        let replacement = pool_tx_with_calldata(2, 0);
+        let next = pool_tx_with_calldata(1, 1);
+        let prefix = super::PinnedPoolTransactions {
+            hashes: HashSet::from([*pinned.hash()]),
+            nonces: HashSet::from([(pinned.sender(), U256::ZERO, pinned.nonce())]),
         };
-        let mut executed = 0usize;
-        let mut unlisted = Vec::new();
-
-        let outcome = super::execute_pool_transactions(
-            |_tx, _best_txs| -> Result<(), reth_evm::BlockExecutionError> {
-                executed += 1;
-                Ok(())
+        let mut pool_txs = PoolLookahead::new(
+            MockBestTransactions {
+                queue: [replacement, next.clone()].into(),
+                oversized_marked: 0,
             },
-            &mut best_txs,
-            &CancelOnDrop::default(),
-            usize::MAX,
-            None,
-            &pinned,
-            &mut unlisted,
-        )
-        .expect("pool execution should not error");
-
-        assert_eq!(outcome, super::PoolExecutionOutcome::Complete);
-        assert_eq!(executed, 2);
-        assert!(unlisted.is_empty());
+            Box::new(move |tx| !prefix.contains(tx)),
+        );
+        assert_eq!(pool_txs.next().unwrap().hash(), next.hash());
+        assert!(pool_txs.next().is_none());
     }
 
     /// Transactions the current allowlist rejects are skipped without executing, marked invalid,
@@ -1511,7 +1617,6 @@ mod tests {
             &CancelOnDrop::default(),
             2 * per_tx,
             Some(&EmptyAllowlist),
-            &HashSet::new(),
             &mut unlisted,
         )
         .expect("pool execution should not error");

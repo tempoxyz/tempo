@@ -7,11 +7,11 @@ use alloy_provider::{Provider, ProviderBuilder};
 use alloy_rpc_client::RpcClient;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_transport::layers::RetryBackoffLayer;
-use clap::{Arg, ArgAction, Args, CommandFactory, FromArgMatches};
+use clap::{Arg, ArgAction, Args, CommandFactory, FromArgMatches, parser::ValueSource};
 use eyre::OptionExt as _;
 use reth_chainspec::EthChainSpec as _;
 use reth_cli_runner::CliRunner;
-use reth_ethereum::cli::{Cli, ExtendedCommand};
+use reth_ethereum::cli::{Cli, Commands, ExtendedCommand};
 use reth_rpc_server_types::DefaultRpcModuleValidator;
 use reth_tracing::tracing::{info, warn};
 use tempo_alloy::TempoNetwork;
@@ -28,6 +28,7 @@ use crate::{
     DepositAllowlist, ZoneConsensus, ZoneNode, ZoneRedactedRpcConfig, ZoneSequencerAddOnsConfig,
     deposit_allowlist::{DEPOSIT_ALLOWLIST_FILE_NAME, DepositAllowlistAdmin},
     dev::DevCommand,
+    engine::OPEN_BLOCK_REBUILD_INTERVAL,
     rpc::auth::DEFAULT_MAX_AUTH_TOKEN_VALIDITY_SECS,
     state_bloat::InitZoneFromBinaryDump,
 };
@@ -161,7 +162,17 @@ impl ZoneCli {
             }
             _ => CliL1Access::Unused,
         };
-        Cli::from_arg_matches(&matches).map(|cli| Self::Node {
+        let mut cli: ZoneNodeCli = Cli::from_arg_matches(&matches)?;
+        if let Commands::Node(node) = &mut cli.command
+            && (node.ext.sequencer_manifest.is_some() || node.ext.enable_sequencer)
+            && matches
+                .subcommand_matches("node")
+                .and_then(|args| args.value_source("interval"))
+                == Some(ValueSource::DefaultValue)
+        {
+            node.builder.interval = OPEN_BLOCK_REBUILD_INTERVAL;
+        }
+        Ok(Self::Node {
             cli: Box::new(cli),
             l1_access,
         })
@@ -222,9 +233,6 @@ fn run_node(mut cli: ZoneNodeCli, l1_access: CliL1Access) -> eyre::Result<()> {
             // immediately so they do not wait for Reth's in-memory buffer to fill.
             builder.config_mut().engine.persistence_threshold = 0;
             builder.config_mut().engine.memory_block_buffer_target = Some(0);
-            // The payload job rebuilds the open Zone block on this interval, so a pool transaction
-            // that arrives while the block is open still makes it.
-            builder.config_mut().builder.interval = crate::engine::OPEN_BLOCK_REBUILD_INTERVAL;
         }
         let additional_decryption_keys =
             load_decryption_keys(args.deposit_decryption_keys_file.as_deref()).await?;
@@ -938,6 +946,42 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn sequencer_builder_interval_defaults_to_10_ms_without_overriding_the_operator() {
+        let genesis = sequencer_cli_genesis();
+        let args = [
+            "tempo-zone",
+            "node",
+            "--chain",
+            &genesis,
+            "--l1.rpc-url",
+            "ws://localhost:8546",
+            "--sequencer",
+        ];
+        for (extra, expected) in [
+            (&[][..], OPEN_BLOCK_REBUILD_INTERVAL),
+            (&["--builder.interval", "1"][..], Duration::from_secs(1)),
+        ] {
+            let ZoneCli::Node { cli, .. } =
+                ZoneCli::try_parse_from(args.into_iter().chain(extra.iter().copied())).unwrap()
+            else {
+                panic!("expected node command");
+            };
+            let Commands::Node(node) = cli.command else {
+                panic!("expected node command");
+            };
+            assert_eq!(node.builder.interval, expected);
+        }
+    }
+
+    fn sequencer_cli_genesis() -> String {
+        let parent = tempo_chainspec::spec::MODERATO.clone();
+        let mut genesis = parent.genesis().clone();
+        genesis.config.chain_id =
+            zone_primitives::constants::zone_chain_id(parent.chain_id(), 11).unwrap();
+        serde_json::to_string(&genesis).unwrap()
     }
 
     fn parse_l1_access(args: &[&str]) -> Result<CliL1Access, clap::Error> {
