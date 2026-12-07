@@ -235,6 +235,8 @@ fn probe_at_snapshot<R: Reader>(reader: &mut R) -> probe::At {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
     use crate::Report;
 
@@ -248,185 +250,97 @@ mod tests {
             .collect()
     }
 
-    fn flow_with_lanes(lanes: Vec<LaneFlow>) -> Flows {
+    fn flow_with_lanes(spec: TempoHardfork, lanes: Vec<LaneFlow>) -> Flows {
         Flows {
             is_tx: true,
             tx_success: true,
             timestamp: 1_000,
-            spec: TempoHardfork::T14,
+            spec,
             lanes,
             expiring_seen: Vec::new(),
             ring_ptr: None,
         }
     }
 
-    #[test]
-    fn monotonic_accepts_sequential_increments_and_rejects_decreases_or_mismatches() {
-        let account = Address::repeat_byte(0x11);
-        let key = U256::from(7);
-
-        let ok = flow_with_lanes(vec![LaneFlow {
-            account,
-            nonce_key: key,
-            nonce: Some(Change {
-                before: 2,
-                after: 4,
-            }),
-            events: vec![3, 4],
-        }]);
-        assert!(fired(&ok, TempoHardfork::T14).is_empty());
-
-        let decreased = flow_with_lanes(vec![LaneFlow {
-            account,
-            nonce_key: key,
-            nonce: Some(Change {
-                before: 5,
-                after: 4,
-            }),
-            events: vec![4],
-        }]);
-        assert!(
-            fired(&decreased, TempoHardfork::T14)
-                .iter()
-                .any(|id| id == MONOTONIC)
+    #[test_case(2, 4, vec![3, 4], vec![] ; "sequential_increment_holds")]
+    #[test_case(5, 4, vec![4], vec![MONOTONIC] ; "decrease_breaks")]
+    #[test_case(u64::MAX, 0, vec![0], vec![MONOTONIC] ; "wrap_breaks")]
+    #[test_case(0, 1, vec![], vec![MONOTONIC] ; "missing_event_breaks")]
+    fn monotonic_enforces_sequential_increments(
+        before: u64,
+        after: u64,
+        events: Vec<u64>,
+        expected: Vec<&str>,
+    ) {
+        let flow = flow_with_lanes(
+            TempoHardfork::T14,
+            vec![LaneFlow {
+                account: Address::repeat_byte(0x11),
+                nonce_key: U256::from(7),
+                nonce: Some(Change { before, after }),
+                events,
+            }],
         );
-
-        let wrapped = flow_with_lanes(vec![LaneFlow {
-            account,
-            nonce_key: key,
-            nonce: Some(Change {
-                before: u64::MAX,
-                after: 0,
-            }),
-            events: vec![0],
-        }]);
-        assert!(
-            fired(&wrapped, TempoHardfork::T14)
-                .iter()
-                .any(|id| id == MONOTONIC)
-        );
-
-        let stray_write = flow_with_lanes(vec![LaneFlow {
-            account,
-            nonce_key: key,
-            nonce: Some(Change {
-                before: 0,
-                after: 1,
-            }),
-            events: Vec::new(),
-        }]);
-        assert!(
-            fired(&stray_write, TempoHardfork::T14)
-                .iter()
-                .any(|id| id == MONOTONIC)
-        );
+        assert_eq!(fired(&flow, TempoHardfork::T14), expected);
     }
 
-    #[test]
-    fn reserved_keys_rejects_protocol_and_expiring_keys() {
-        let account = Address::repeat_byte(0x22);
-        for key in [U256::ZERO, TEMPO_EXPIRING_NONCE_KEY] {
-            let bad = flow_with_lanes(vec![LaneFlow {
-                account,
+    #[test_case(TempoHardfork::Genesis, U256::ZERO, vec![RESERVED_KEYS] ; "genesis_protocol_key")]
+    #[test_case(TempoHardfork::Genesis, TEMPO_EXPIRING_NONCE_KEY, vec![] ; "genesis_max_key_is_regular_2d_lane")]
+    #[test_case(TempoHardfork::T0, TEMPO_EXPIRING_NONCE_KEY, vec![] ; "t0_max_key_is_regular_2d_lane")]
+    #[test_case(TempoHardfork::T1, TEMPO_EXPIRING_NONCE_KEY, vec![RESERVED_KEYS] ; "t1_expiring_key_reserved")]
+    #[test_case(TempoHardfork::T14, U256::ZERO, vec![RESERVED_KEYS] ; "t14_protocol_key")]
+    #[test_case(TempoHardfork::T14, TEMPO_EXPIRING_NONCE_KEY, vec![RESERVED_KEYS] ; "t14_expiring_key_reserved")]
+    fn reserved_keys_respects_fork_gate(spec: TempoHardfork, key: U256, expected: Vec<&str>) {
+        let flow = flow_with_lanes(
+            spec,
+            vec![LaneFlow {
+                account: Address::repeat_byte(0x22),
                 nonce_key: key,
                 nonce: Some(Change {
                     before: 0,
                     after: 1,
                 }),
                 events: vec![1],
-            }]);
-            assert!(
-                fired(&bad, TempoHardfork::T14)
-                    .iter()
-                    .any(|id| id == RESERVED_KEYS),
-                "expected {RESERVED_KEYS} to fail for key {key}"
-            );
-        }
+            }],
+        );
+        assert_eq!(fired(&flow, spec), expected);
     }
 
-    #[test]
-    fn expiring_window_and_ring_enforce_bounds() {
-        let hash = B256::repeat_byte(0xAA);
-        let good = Flows {
+    #[test_case(0, 1_300, vec![] ; "valid_window_holds")]
+    #[test_case(1_100, 1_200, vec![EXPIRING_WINDOW] ; "replay_unexpired_breaks")]
+    #[test_case(0, 1_301, vec![EXPIRING_WINDOW] ; "expiry_past_max_window_breaks")]
+    #[test_case(1_050, 0, vec![EXPIRING_WINDOW] ; "evict_unexpired_breaks")]
+    fn expiring_window_enforces_bounds(before: u64, after: u64, expected: Vec<&str>) {
+        let flow = Flows {
             is_tx: true,
             tx_success: true,
             timestamp: 1_000,
             spec: TempoHardfork::T14,
             lanes: Vec::new(),
             expiring_seen: vec![ExpiringSeenFlow {
-                hash,
-                expiry: Change {
-                    before: 0,
-                    after: 1_300,
-                },
+                hash: B256::repeat_byte(0xAA),
+                expiry: Change { before, after },
             }],
             ring_ptr: Some(Change {
                 before: 0,
                 after: 1,
             }),
         };
-        assert!(fired(&good, TempoHardfork::T14).is_empty());
+        assert_eq!(fired(&flow, TempoHardfork::T14), expected);
+    }
 
-        let replay = Flows {
-            expiring_seen: vec![ExpiringSeenFlow {
-                hash,
-                expiry: Change {
-                    before: 1_100,
-                    after: 1_200,
-                },
-            }],
-            ..good.clone()
-        };
-        assert!(
-            fired(&replay, TempoHardfork::T14)
-                .iter()
-                .any(|id| id == EXPIRING_WINDOW)
-        );
-
-        let too_far = Flows {
-            expiring_seen: vec![ExpiringSeenFlow {
-                hash,
-                expiry: Change {
-                    before: 0,
-                    after: 1_301,
-                },
-            }],
-            ..good.clone()
-        };
-        assert!(
-            fired(&too_far, TempoHardfork::T14)
-                .iter()
-                .any(|id| id == EXPIRING_WINDOW)
-        );
-
-        let bad_evict = Flows {
-            expiring_seen: vec![ExpiringSeenFlow {
-                hash,
-                expiry: Change {
-                    before: 1_050,
-                    after: 0,
-                },
-            }],
-            ..good.clone()
-        };
-        assert!(
-            fired(&bad_evict, TempoHardfork::T14)
-                .iter()
-                .any(|id| id == EXPIRING_WINDOW)
-        );
-
-        let bad_ptr = Flows {
+    #[test_case(1, vec![] ; "in_bounds_ring_ptr_holds")]
+    #[test_case(TempoHardfork::T14.expiring_nonce_set_capacity(), vec![EXPIRING_RING] ; "ring_ptr_at_capacity_breaks")]
+    fn expiring_ring_enforces_capacity(after: u32, expected: Vec<&str>) {
+        let flow = Flows {
+            is_tx: true,
+            tx_success: true,
+            timestamp: 1_000,
+            spec: TempoHardfork::T14,
+            lanes: Vec::new(),
             expiring_seen: Vec::new(),
-            ring_ptr: Some(Change {
-                before: 0,
-                after: TempoHardfork::T14.expiring_nonce_set_capacity(),
-            }),
-            ..good
+            ring_ptr: Some(Change { before: 0, after }),
         };
-        assert!(
-            fired(&bad_ptr, TempoHardfork::T14)
-                .iter()
-                .any(|id| id == EXPIRING_RING)
-        );
+        assert_eq!(fired(&flow, TempoHardfork::T14), expected);
     }
 }

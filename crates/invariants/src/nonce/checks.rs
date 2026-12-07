@@ -60,10 +60,10 @@ pub const CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: RESERVED_KEYS,
-        doc: "Protocol nonce key 0 and the expiring nonce key (`U256::MAX`) are never stored or incremented in `NonceManager.nonces`.",
+        doc: "Protocol nonce key 0 (and from T1, the expiring nonce key `U256::MAX`) are never stored or incremented in `NonceManager.nonces`.",
         covers: ["TEMPO-NON10", "TEMPO-NON11"],
         over: |f: &Flows| f.lanes.iter(),
-        judge: |_, lane| {
+        judge: |f, lane| {
             let touched =
                 lane.nonce.is_some_and(|c| c.before != c.after) || !lane.events.is_empty();
             if !touched {
@@ -74,7 +74,7 @@ pub const CHECKS: &[Check<Flows>] = &[
                     "protocol nonce key 0 was written or emitted in NonceManager".to_string(),
                 ));
             }
-            if lane.nonce_key == TEMPO_EXPIRING_NONCE_KEY {
+            if f.spec.is_t1() && lane.nonce_key == TEMPO_EXPIRING_NONCE_KEY {
                 return Some(Verdict::Broken(
                     "expiring nonce key (U256::MAX) was written or emitted in NonceManager.nonces"
                         .to_string(),

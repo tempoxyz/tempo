@@ -18,7 +18,10 @@ use tempo_contracts::precompiles::{
     PATH_USD_ADDRESS,
 };
 use tempo_precompiles::{
-    account_keychain::{AccountKeychain, AuthorizedKey, SpendingLimitState, StoredSignatureType},
+    account_keychain::{
+        AccountKeychain, AuthorizedKey, SpendingLimitState, StoredSignatureType,
+        ZERO_PERIODIC_REMAINING_SENTINEL,
+    },
     error::Result as PrecompileResult,
     storage::{LayoutCtx, Storable, StorageOps},
 };
@@ -41,9 +44,6 @@ pub use checks::{
 
 /// Counter of account keychain view or probe reads that failed unexpectedly.
 pub const VIEW: &str = "TEMPO-KEYCHAIN-VIEW";
-
-/// (T7+) Alias stored in `SpendingLimitState::remaining` for zero remaining periodic spend.
-pub(crate) const ZERO_PERIODIC_REMAINING_SENTINEL: U256 = U256::MAX;
 
 const MAX_PROBED_KEYS: usize = 16;
 const MAX_PROBED_LIMITS: usize = 16;
@@ -883,10 +883,9 @@ mod tests {
             }],
             ..base_flows()
         };
-        assert!(
-            fired(&zero_key, TempoHardfork::T14)
-                .iter()
-                .any(|id| id == KEY_LIFECYCLE)
+        assert_eq!(
+            fired(&zero_key, TempoHardfork::T14),
+            vec![KEY_LIFECYCLE, KEY_EVENTS]
         );
 
         // Revoked key can never be un-revoked.
@@ -911,10 +910,9 @@ mod tests {
             }],
             ..base_flows()
         };
-        assert!(
-            fired(&unrevoked, TempoHardfork::T14)
-                .iter()
-                .any(|id| id == KEY_LIFECYCLE)
+        assert_eq!(
+            fired(&unrevoked, TempoHardfork::T14),
+            vec![KEY_LIFECYCLE, KEY_EVENTS]
         );
 
         // Newly authorized key with expiry == timestamp is rejected on T0+.
@@ -936,11 +934,7 @@ mod tests {
             }],
             ..base_flows()
         };
-        assert!(
-            fired(&past_expiry, TempoHardfork::T14)
-                .iter()
-                .any(|id| id == KEY_LIFECYCLE)
-        );
+        assert_eq!(fired(&past_expiry, TempoHardfork::T14), vec![KEY_LIFECYCLE]);
 
         // ConfigurableAccount signature type is rejected before T14.
         let pre_t14_ca = Flows {
@@ -968,11 +962,7 @@ mod tests {
             }],
             ..base_flows()
         };
-        assert!(
-            fired(&pre_t14_ca, TempoHardfork::T13)
-                .iter()
-                .any(|id| id == KEY_LIFECYCLE)
-        );
+        assert_eq!(fired(&pre_t14_ca, TempoHardfork::T13), vec![KEY_LIFECYCLE]);
     }
 
     #[test]
@@ -1012,7 +1002,10 @@ mod tests {
             }],
             ..base_flows()
         };
-        assert!(fired(&auth_then_revoke, TempoHardfork::T14).is_empty());
+        assert_eq!(
+            fired(&auth_then_revoke, TempoHardfork::T14),
+            Vec::<String>::new()
+        );
 
         // Unburning a witness is broken.
         let unburned = Flows {
@@ -1027,10 +1020,6 @@ mod tests {
             }],
             ..base_flows()
         };
-        assert!(
-            fired(&unburned, TempoHardfork::T14)
-                .iter()
-                .any(|id| id == WITNESS)
-        );
+        assert_eq!(fired(&unburned, TempoHardfork::T14), vec![WITNESS]);
     }
 }
