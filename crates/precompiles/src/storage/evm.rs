@@ -51,6 +51,12 @@ pub struct EvmPrecompileStorageProvider<'evm, 'gas, 'db, T: EvmTypes> {
     frame: Option<Frame>,
     /// Checkpoints taken and not yet committed or reverted, during which nested calls are refused.
     open_checkpoints: u32,
+    /// Accounts this provider has already loaded and warmed, so repeated storage accesses to the
+    /// same precompile go straight to `State::storage` without another account lookup. Bounded;
+    /// cleared on `checkpoint_revert` and before a nested `call`, either of which could undo
+    /// the warming.
+    warmed_accounts: [Address; 4],
+    warmed_len: u8,
 }
 
 impl<'evm, 'gas, 'db, T> EvmPrecompileStorageProvider<'evm, 'gas, 'db, T>
@@ -102,6 +108,8 @@ where
             cold_pricing: false,
             frame: None,
             open_checkpoints: 0,
+            warmed_accounts: [Address::ZERO; 4],
+            warmed_len: 0,
         }
     }
 
@@ -160,6 +168,21 @@ where
         self.gas_tracker.deduct_state_gas(gas)
     }
 
+    #[inline]
+    fn is_account_warmed(&self, address: Address) -> bool {
+        let len = self.warmed_len as usize;
+        self.warmed_accounts[..len].contains(&address)
+    }
+
+    #[inline]
+    fn mark_account_warmed(&mut self, address: Address) {
+        let len = self.warmed_len as usize;
+        if len < self.warmed_accounts.len() {
+            self.warmed_accounts[len] = address;
+            self.warmed_len = (len + 1) as u8;
+        }
+    }
+
     /// Performs a raw journaled SLOAD without metering gas or recording a storage action.
     #[inline]
     fn sload_journal(
@@ -168,19 +191,34 @@ where
         key: U256,
         skip_cold_load: bool,
     ) -> Result<SLoad, TempoPrecompileError> {
-        let mut account = self
-            .evm
-            .state_mut()
-            .account_with_skip(&address, skip_cold_load && self.spec.is_t15())?;
-        account.warm();
-        let storage = account.storage();
-        let (slot, is_cold) = if self.version.feature(EvmFeatures::EIP2929) {
-            storage.into_slot_with_skip_and_warm(key, skip_cold_load)?
+        let eip2929 = self.version.feature(EvmFeatures::EIP2929);
+        let (value, is_cold) = if self.is_account_warmed(address) {
+            let storage = self.evm.state_mut().storage(&address)?;
+            let (slot, is_cold) = if eip2929 {
+                storage.into_slot_with_skip_and_warm(key, skip_cold_load)?
+            } else {
+                (storage.into_slot_with_skip(key, skip_cold_load)?, false)
+            };
+            (slot.current(), is_cold)
         } else {
-            (storage.into_slot_with_skip(key, skip_cold_load)?, false)
+            let mut account = self
+                .evm
+                .state_mut()
+                .account_with_skip(&address, skip_cold_load && self.spec.is_t15())?;
+            account.warm();
+            let storage = account.storage();
+            let (slot, is_cold) = if eip2929 {
+                storage.into_slot_with_skip_and_warm(key, skip_cold_load)?
+            } else {
+                (storage.into_slot_with_skip(key, skip_cold_load)?, false)
+            };
+            let value = slot.current();
+            drop(account);
+            self.mark_account_warmed(address);
+            (value, is_cold)
         };
         Ok(SLoad {
-            value: slot.current(),
+            value,
             is_cold,
             _non_exhaustive: (),
         })
@@ -196,18 +234,33 @@ where
         skip_cold_load: bool,
     ) -> Result<SStore, TempoPrecompileError> {
         self.ensure_not_static()?;
-        let mut account = self
-            .evm
-            .state_mut()
-            .account_with_skip(&address, skip_cold_load && self.spec.is_t15())?;
-        account.warm();
-        let storage = account.storage();
-        let (mut slot, is_cold) = if self.version.feature(EvmFeatures::EIP2929) {
-            storage.into_slot_with_skip_and_warm(key, skip_cold_load)?
+        let eip2929 = self.version.feature(EvmFeatures::EIP2929);
+        let (original_value, present_value, is_cold) = if self.is_account_warmed(address) {
+            let storage = self.evm.state_mut().storage(&address)?;
+            let (mut slot, is_cold) = if eip2929 {
+                storage.into_slot_with_skip_and_warm(key, skip_cold_load)?
+            } else {
+                (storage.into_slot_with_skip(key, skip_cold_load)?, false)
+            };
+            let (original_value, present_value) = slot.write(value);
+            (original_value, present_value, is_cold)
         } else {
-            (storage.into_slot_with_skip(key, skip_cold_load)?, false)
+            let mut account = self
+                .evm
+                .state_mut()
+                .account_with_skip(&address, skip_cold_load && self.spec.is_t15())?;
+            account.warm();
+            let storage = account.storage();
+            let (mut slot, is_cold) = if eip2929 {
+                storage.into_slot_with_skip_and_warm(key, skip_cold_load)?
+            } else {
+                (storage.into_slot_with_skip(key, skip_cold_load)?, false)
+            };
+            let (original_value, present_value) = slot.write(value);
+            drop(account);
+            self.mark_account_warmed(address);
+            (original_value, present_value, is_cold)
         };
-        let (original_value, present_value) = slot.write(value);
         Ok(SStore {
             original_value,
             present_value,
@@ -702,6 +755,7 @@ where
         };
         // The callee's storage accesses are not recorded as storage actions.
         self.actions.mark_unreplayable();
+        self.warmed_len = 0;
 
         let mut message = MessageExt {
             kind: if is_static {
@@ -760,6 +814,7 @@ where
     #[inline]
     fn checkpoint_revert(&mut self, checkpoint: StateCheckpoint) {
         self.close_checkpoint();
+        self.warmed_len = 0;
         self.evm
             .state_mut()
             .rollback(checkpoint, self.version.features);
