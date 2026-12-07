@@ -1627,14 +1627,17 @@ where
         self.delayed_pool.write().set_base_fee(info.pending_basefee);
     }
 
-    fn on_canonical_state_change(&self, update: CanonicalStateUpdate<'_, Self::Block>) {
+    fn on_canonical_state_change(&self, mut update: CanonicalStateUpdate<'_, Self::Block>) {
         // Keep the AA 2D and delayed pools' base fee in sync with the Reth pool's block info. Reth
         // only calls `set_block_info` at startup and after deep reorgs, so without this they
         // would keep ordering their eviction sets against a stale base fee once the fee starts
         // moving.
         let pending_basefee = update.pending_block_base_fee;
         // Reth refreshes the validator's head, which advances the admission epoch. The
-        // maintenance task moves the nonce lanes from the block's state changes.
+        // maintenance task moves the nonce lanes from the block's state changes. The Reth pool
+        // holds no transactions, so the changed accounts would only add entries to its sender
+        // bookkeeping that nothing removes.
+        update.changed_accounts.clear();
         self.reth_pool.on_canonical_state_change(update);
         self.aa_2d_pool.write().set_base_fee(pending_basefee);
         self.delayed_pool.write().set_base_fee(pending_basefee);

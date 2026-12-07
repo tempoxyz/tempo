@@ -23,6 +23,10 @@ const core = {
   setOutput: (key, value) => result.outputs[key] = value,
   exportVariable: (key, value) => result.exported[key] = value,
   setSecret: () => {},
+  getIDToken: async audience => {
+    if (audience !== 'slack-notifier.tempoxyz.net') throw new Error('unexpected OIDC audience');
+    return 'test-oidc';
+  },
   info: () => {},
   warning: message => result.warnings.push(message),
 };
@@ -200,8 +204,7 @@ class ReportingTests(unittest.TestCase):
     def test_slack_posts_only_significant_p95_improvements_between_distinct_commits(self):
         actor = next(key for key in json.loads((ROOT / ".github/scripts/bench-slack-users.json").read_text())
                      if not key.startswith("_"))
-        env = {"SLACK_BENCH_BOT_TOKEN": "token", "SLACK_BENCH_CHANNEL": "CHANNEL", "BENCH_ACTOR": actor,
-               "GITHUB_WORKSPACE": str(ROOT)}
+        env = {"SLACK_BENCH_CHANNEL": "CHANNEL", "BENCH_ACTOR": actor}
         rows = [{"key": key, "label": key, "end_to_end": key != "sub_leg"} for key in ("withdrawal", "deposit", "journey", "sub_leg")]
         latency = lambda ms: {"p50_ms": ms, "p95_ms": ms}
         spread = [d + i / 10 for i, d in enumerate(DEPOSIT_MS * 10)]

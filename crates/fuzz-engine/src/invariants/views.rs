@@ -13,7 +13,6 @@ use evm2::{
 };
 use invariants_core::{Call, Outcome, Simulate, Views};
 use reth_evm::Database;
-use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_evm::{TempoEvm, TempoEvmEnv, TempoEvmTypes};
 
 use crate::{
@@ -65,22 +64,9 @@ impl<'a, E: Engine> EvmViews<'a, E> {
         self.evm.precompiles().contains(address)
     }
 
-    /// The word at `address`'s `slot`, read through the EVM's database (including any L1 overlay),
-    /// or `None` when the pre-state lacks it.
-    pub(super) fn sload(
-        &mut self,
-        address: Address,
-        slot: U256,
-        spec: TempoHardfork,
-    ) -> Option<U256> {
-        self.clear_overlay();
-        self.pre_state.restore_missed(false);
-        let word = self
-            .engine
-            .sload(self.evm.overlay_db_mut(), spec, address, slot);
-        let missed = self.pre_state.missed();
-        self.reads.borrow_mut().clear();
-        word.filter(|_| !missed)
+    /// The engine whose chain these views read.
+    pub(super) fn engine(&self) -> &'a E {
+        self.engine
     }
 
     /// How `call` ended. `Ok(None)` when nothing answers: its target has no code, or the call read
@@ -128,16 +114,19 @@ impl<'a, E: Engine> EvmViews<'a, E> {
     }
 }
 
-/// How an executed call ended, with an empty return as no answer, since no view returns nothing.
+/// How an executed view ended, with an empty return as no answer, since no view returns nothing.
 fn outcome(result: &TxResult<TempoEvmTypes>) -> Option<Outcome> {
+    Some(ran(result)).filter(|o| !matches!(o, Outcome::Return(data) if data.is_empty()))
+}
+
+/// How an executed call ended.
+fn ran(result: &TxResult<TempoEvmTypes>) -> Outcome {
     if result.is_success() {
-        Some(result.output.clone())
-            .filter(|o| !o.is_empty())
-            .map(Outcome::Return)
+        Outcome::Return(result.output.clone())
     } else if result.is_revert() {
-        Some(Outcome::Revert(result.output.clone()))
+        Outcome::Revert(result.output.clone())
     } else {
-        Some(Outcome::Halt)
+        Outcome::Halt
     }
 }
 
@@ -159,7 +148,8 @@ impl<E: Engine> Views for EvmViews<'_, E> {
 }
 
 /// Runs the calls on the EVM's own overlay, cleared before and after, so nothing persists and
-/// nothing is cached: an answer depends on the calls before it.
+/// nothing is cached: an answer depends on the calls before it. A call that writes may return
+/// nothing, so an empty return is an answer.
 impl<E: Engine> Simulate for EvmViews<'_, E> {
     fn simulate(&mut self, calls: &[Call]) -> Result<Vec<Option<Outcome>>, ViewFailed> {
         self.clear_overlay();
@@ -175,7 +165,8 @@ impl<E: Engine> Simulate for EvmViews<'_, E> {
                 let tx = self.system_tx(call);
                 match self.evm.system_call(tx) {
                     Ok(executed) => {
-                        Ok(outcome(&executed.commit()).filter(|_| !self.pre_state.missed()))
+                        let outcome = ran(&executed.commit());
+                        Ok((!self.pre_state.missed()).then_some(outcome))
                     }
                     Err(_) if self.pre_state.missed() => Ok(None),
                     Err(err) => Err(ViewFailed::new(call, err)),

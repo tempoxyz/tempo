@@ -4,12 +4,13 @@
 use std::{collections::BTreeSet, fmt};
 
 use alloy_primitives::{Address, Log, LogData, U256, keccak256};
-use alloy_sol_types::SolEvent;
+use alloy_sol_types::{SolEvent, SolType};
 use invariants_core::Frame;
 use tempo_contracts::precompiles::{
+    IReceivePolicyGuard::{ClaimReceiptV1, TransferBlocked},
     ITIP20::{Burn, BurnAt, BurnBlocked, Mint},
     ITIP403Registry::PolicyType,
-    TIP403_REGISTRY_ADDRESS,
+    RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS,
 };
 use tempo_precompiles::{
     storage::{Slot, Storable, bytes_like::BytesLikeHandler},
@@ -503,6 +504,42 @@ fn read_logo_uri<R: Reader>(reader: &mut R, handler: &TIP20Token) -> Option<Resu
     }
 }
 
+/// What `from` sent `to` of `token` in `logs`, including what the receive policy guard holds for
+/// `to`. Each receipt of `from`'s, whatever its recipient, consumes the earlier transfer to the
+/// guard that funds it.
+pub(crate) fn received(logs: &[Log], from: Address, to: Address, token: Address) -> U256 {
+    let mut sum = U256::ZERO;
+    let mut funded = Vec::new();
+    // The guard numbers its receipts, so a repeated one holds nothing more.
+    let mut seen = Vec::new();
+    for log in logs {
+        if log.address == token
+            && let Some(t) = transfer(&log.data)
+            && t.from == from
+        {
+            if t.to == to {
+                sum = sum.saturating_add(t.amount);
+            } else if t.to == RECEIVE_POLICY_GUARD_ADDRESS {
+                funded.push(t.amount);
+            }
+        } else if log.address == RECEIVE_POLICY_GUARD_ADDRESS
+            && let Ok(b) = TransferBlocked::decode_log_data(&log.data)
+            && b.token == token
+            && let Ok(r) = ClaimReceiptV1::abi_decode(&b.receipt)
+            && r.originator == from
+            && !seen.contains(&b.receipt)
+            && let Some(i) = funded.iter().position(|&amount| amount == b.amount)
+        {
+            seen.push(b.receipt.clone());
+            let amount = funded.swap_remove(i);
+            if r.recipient == to {
+                sum = sum.saturating_add(amount);
+            }
+        }
+    }
+    sum
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -562,7 +599,7 @@ pub(crate) mod tests {
         {
             unreachable!()
         }
-        fn sload(&mut self, address: Address, slot: U256) -> Option<U256> {
+        fn sload(&self, address: Address, slot: U256) -> Option<U256> {
             Some(
                 self.storage
                     .get(&(address, slot))
@@ -734,7 +771,7 @@ pub(crate) mod tests {
             {
                 unreachable!()
             }
-            fn sload(&mut self, address: Address, slot: U256) -> Option<U256> {
+            fn sload(&self, address: Address, slot: U256) -> Option<U256> {
                 self.0.get(&(address, slot)).copied()
             }
             fn leaf(&mut self, _: Address) -> Option<LeafChange> {

@@ -1,7 +1,10 @@
 //! Which models a step could have changed, read and checked through a runner's [`Reader`].
 
+use std::collections::BTreeMap;
+
 use alloy_primitives::{Address, Log, U256};
 use invariants_core::Probe;
+use tempo_contracts::precompiles::TIP403_REGISTRY_ADDRESS;
 use tempo_precompiles::{
     storage::{Slot, Storable},
     tip20::TIP20Token,
@@ -11,8 +14,9 @@ use tempo_primitives::is_tip20_prefix;
 use crate::{
     Check, Checked, Observe, Ran, StepChecked, TempoHardfork, Views,
     configurable_account::LeafChange,
+    dex::STABLECOIN_DEX_ADDRESS,
     fee_amm::TIP_FEE_MANAGER_ADDRESS,
-    storage::{self, Changed, Diff},
+    storage::{self, Change, Changed, Diff},
 };
 
 /// What a runner checks: the accounts its state holds, and the step that led to it.
@@ -64,10 +68,10 @@ pub trait Reader {
         M: Observe + Checked<TempoHardfork> + StepChecked<Ran, TempoHardfork>;
 
     /// The word at `address`'s `slot` after the step, `None` when the state lacks it.
-    fn sload(&mut self, address: Address, slot: U256) -> Option<U256>;
+    fn sload(&self, address: Address, slot: U256) -> Option<U256>;
 
     /// The value `slot` holds after the step, `None` when the state lacks it.
-    fn read<T: Storable>(&mut self, slot: &Slot<T>) -> Option<T> {
+    fn read<T: Storable>(&self, slot: &Slot<T>) -> Option<T> {
         Some(storage::value(
             self.sload(slot.address(), slot.slot())?,
             slot.ctx(),
@@ -88,22 +92,45 @@ pub trait Reader {
         M: Probe + Checked<TempoHardfork>;
 }
 
-/// Whether `diff` wrote `contract`'s storage or moved its balance of a TIP-20, the only ways a step
-/// can break the invariants of a contract's model, or, for the fee manager, paused or unpaused a
-/// token, which decides whether its pools' LP can exit.
+/// Whether `diff` could break `contract`'s model: it wrote its storage, moved its balance of a
+/// TIP-20 or logged its events; for the fee manager, paused or unpaused a token, which gates its
+/// pools' LP exits; for the DEX, changed a transfer policy, which decides whether its orders are
+/// stale; for either, committed a call into it, which may wrongly leave its books unchanged.
 pub fn touched(diff: &Diff, contract: Address) -> bool {
-    diff.contracts().any(|written| {
-        written == contract
-            || is_tip20_prefix(written) && {
-                let token = TIP20Token::from_address_unchecked(written);
-                token
-                    .balances
-                    .changed(diff)
-                    .iter()
-                    .any(|(holder, _)| *holder == contract)
-                    || contract == TIP_FEE_MANAGER_ADDRESS && token.paused.changed(diff).is_some()
-            }
-    })
+    diff.logs_from(contract).next().is_some()
+        || [TIP_FEE_MANAGER_ADDRESS, STABLECOIN_DEX_ADDRESS].contains(&contract)
+            && diff.calls_to(contract).any(|f| f.committed)
+        || diff.contracts().any(|written| {
+            written == contract
+                || contract == STABLECOIN_DEX_ADDRESS && written == TIP403_REGISTRY_ADDRESS
+                || is_tip20_prefix(written) && {
+                    let token = TIP20Token::from_address_unchecked(written);
+                    token
+                        .balances
+                        .changed(diff)
+                        .iter()
+                        .any(|(holder, _)| *holder == contract)
+                        || contract == TIP_FEE_MANAGER_ADDRESS
+                            && token.paused.changed(diff).is_some()
+                        || contract == STABLECOIN_DEX_ADDRESS
+                            && token.transfer_policy_id.changed(diff).is_some()
+                }
+        })
+}
+
+/// `contract`'s balance of each TIP-20 whose balance of it `diff` changed.
+pub fn held(diff: &Diff, contract: Address) -> BTreeMap<Address, Change<U256>> {
+    diff.contracts()
+        .filter(|&token| is_tip20_prefix(token))
+        .filter_map(|token| {
+            let (_, balance) = TIP20Token::from_address_unchecked(token)
+                .balances
+                .changed(diff)
+                .into_iter()
+                .find(|(holder, _)| *holder == contract)?;
+            Some((token, balance.changed(diff)?))
+        })
+        .collect()
 }
 
 /// The addresses in the topics of `logs`, such as the holders a `Transfer` names.
@@ -114,4 +141,18 @@ pub fn logged_addresses<'a>(
         .flat_map(|log| log.topics())
         .filter(|topic| topic[..12] == [0; 12])
         .map(|topic| Address::from_word(*topic))
+}
+
+/// `slot`'s value before and after the step, `None` when the state lacks it.
+pub(crate) fn around<R: Reader, T: Storable + Copy>(
+    reader: &R,
+    diff: &Diff,
+    slot: &Slot<T>,
+) -> Option<Change<T>> {
+    slot.changed(diff).or_else(|| {
+        reader.read(slot).map(|value| Change {
+            before: value,
+            after: value,
+        })
+    })
 }
