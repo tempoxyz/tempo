@@ -30,7 +30,7 @@ pub(crate) static ENABLED: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("TEMPO_FUZZ_INVARIANTS").is_none_or(|value| value != "0"));
 
 use reader::EvmReader;
-pub(crate) use views::ViewCache;
+pub(crate) use views::{PreView, ViewCache};
 
 mod reader;
 mod views;

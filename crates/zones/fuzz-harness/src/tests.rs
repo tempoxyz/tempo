@@ -3,11 +3,16 @@ use std::collections::BTreeMap;
 use alloy_consensus::{SignableTransaction as _, TxLegacy};
 use alloy_eips::Encodable2718 as _;
 use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address, bytes};
+use alloy_signer::SignerSync as _;
+use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolCall as _;
 use bincode::Options as _;
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
-    precompiles::{ISignatureVerifier, ITIP20, PATH_USD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS},
+    precompiles::{
+        ACCOUNT_KEYCHAIN_ADDRESS, IAccountKeychain, ISignatureVerifier, ITIP20, PATH_USD_ADDRESS,
+        SIGNATURE_VERIFIER_ADDRESS,
+    },
     zones::{IZoneOutbox, ZONE_IDENTITY_ADDRESS, ZONE_OUTBOX_ADDRESS},
 };
 use tempo_fuzz_engine::{Area, Engine, ffi::bincode_options};
@@ -18,6 +23,7 @@ use tempo_fuzz_types::{
     TxIndex, TxOutcome, TxReceiptOutput,
 };
 use tempo_precompiles::{
+    account_keychain::AccountKeychain,
     storage::{Handler as _, StorageCtx, StorageKey as _, hashmap::HashMapStorageProvider},
     tip20::{
         TIP20Token,
@@ -26,7 +32,14 @@ use tempo_precompiles::{
     tip403_registry::{ALLOW_ALL_POLICY_ID, TIP403Registry},
     zone_factory::{ZonePortalStorage, portal::PortalTokenConfig, portal_address},
 };
-use tempo_primitives::TempoTxEnvelope;
+use tempo_primitives::{
+    TempoTxEnvelope,
+    transaction::{
+        Call, ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountSignature,
+        KeychainSignature, PrimitiveSignature, TempoSignature, TempoTransaction,
+        configurable_account_digest,
+    },
+};
 use test_case::test_case;
 use zone_precompiles::{
     tempo_state::TEMPO_BLOCK_NUMBER_SLOT,
@@ -461,6 +474,7 @@ fn the_c_abi_takes_a_zone_input_and_reports_zone_capabilities() {
         .collect();
     for id in [
         "TEMPO-ZONE-ACCOUNT-COMMITMENT-MIRROR",
+        "TEMPO-ZONE-ACCOUNT-ACCESS-KEY-TYPE",
         "TEMPO-ZONE-ACCOUNT-CODE-SERVED",
         "TEMPO-ZONE-ACCOUNT-VIEW",
         "TEMPO-TIP20-SUPPLY-BALANCES",
@@ -705,4 +719,105 @@ fn a_zone_create_onto_a_committed_address_is_rejected() {
         rejection.map(|rejection| rejection.reason().to_string()),
         Some("Rejected/CallsValidation: contract creation is not supported".into())
     );
+}
+
+#[test]
+fn a_migrated_access_key_signs_under_its_primitive_grant_on_the_zone() {
+    // A parent holds a primitive (Secp256k1) grant for an access key that later migrated on Tempo.
+    // On a zone, the migrated access key signs with a 0x05 configurable-account signature, which
+    // execution accepts via Tempo's mirrored commitment and TEMPO-ZONE-ACCOUNT-ACCESS-KEY-TYPE
+    // judges against that same commitment.
+    let key_id = address!("00000000000000000000000000000000000000c3");
+    let owner = PrivateKeySigner::from_slice(&[0x42; 32]).unwrap();
+    let config = ConfigurableAccountConfig {
+        salt: B256::repeat_byte(0x55),
+        version: 1,
+        threshold: 1,
+        owners: vec![ConfigurableAccountOwner {
+            owner: owner.address(),
+            weight: 1,
+        }],
+    };
+    let mut l1 = l1(true);
+    l1.commitments.insert(key_id, config.commitment().unwrap());
+
+    // Seed the primitive grant as it existed before the access key migrated on Tempo.
+    let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T13);
+    StorageCtx::enter(&mut storage, || {
+        let mut keychain = AccountKeychain::new();
+        keychain.set_tx_origin(SENDER)?;
+        keychain.authorize_key(
+            SENDER,
+            key_id,
+            IAccountKeychain::SignatureType::Secp256k1,
+            IAccountKeychain::KeyRestrictions {
+                expiry: u64::MAX,
+                enforceLimits: false,
+                limits: Vec::new(),
+                allowAnyCalls: true,
+                allowedCalls: Vec::new(),
+            },
+            None,
+        )
+    })
+    .unwrap();
+    let mut keychain = genesis_account(ACCOUNT_KEYCHAIN_ADDRESS);
+    for (address, slot, value) in storage.into_storage() {
+        assert_eq!(address, ACCOUNT_KEYCHAIN_ADDRESS);
+        keychain.storage.insert(slot, value);
+    }
+
+    let aa = TempoTransaction {
+        chain_id: chain_id(),
+        nonce: 0,
+        gas_limit: 10_000_000,
+        fee_token: Some(PATH_USD_ADDRESS),
+        calls: vec![Call {
+            to: TxKind::Call(PATH_USD_ADDRESS),
+            value: U256::ZERO,
+            input: ITIP20::transferCall {
+                to: RECIPIENT,
+                amount: U256::from(100),
+            }
+            .abi_encode()
+            .into(),
+        }],
+        ..Default::default()
+    };
+    let keychain_digest = KeychainSignature::signing_hash(aa.signature_hash(), SENDER);
+    let digest = configurable_account_digest(keychain_digest, key_id, config.version);
+    let approval = PrimitiveSignature::Secp256k1(owner.sign_hash_sync(&digest).unwrap());
+    let signature = TempoSignature::Keychain(KeychainSignature::new(
+        SENDER,
+        ConfigurableAccountSignature::try_new(key_id, config, vec![approval]).unwrap(),
+    ));
+    let delegated = TempoTxEnvelope::AA(aa.into_signed(signature))
+        .encoded_2718()
+        .into();
+
+    let mut input = blockchain(TempoHardfork::T15, vec![vec![delegated]]);
+    let PreState::Genesis(state) = &mut input.pre_state else {
+        panic!("blockchain builds a genesis pre-state");
+    };
+    state.accounts.insert(ACCOUNT_KEYCHAIN_ADDRESS, keychain);
+    let (TempoHarnessOutcome::Blockchain(outcome), rejection) = run(ZoneHarnessInput {
+        l1,
+        input: TempoHarnessInput::Blockchain(input),
+    }) else {
+        panic!("a blockchain input has a blockchain outcome");
+    };
+    assert_eq!(rejection, None);
+    assert!(
+        outcome.invariant_failures.is_empty(),
+        "{:#?}",
+        outcome.invariant_failures
+    );
+    assert_eq!(
+        receipts(&outcome),
+        vec![ADVANCED, (TxIndex::Input(0), TxOutcome::Success)]
+    );
+    let access_key_type = &outcome.invariant_counts["TEMPO-ZONE-ACCOUNT-ACCESS-KEY-TYPE"];
+    assert!(access_key_type.armed > 0, "{access_key_type:?}");
+    let quorum = &outcome.invariant_counts["TEMPO-ZONE-ACCOUNT-QUORUM-COMMITMENT"];
+    assert!(quorum.armed > 0, "{quorum:?}");
 }

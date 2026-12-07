@@ -392,11 +392,55 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
             })
         },
     },
+    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1111.md#L184>
+    check! {
+        id: "TEMPO-ACCOUNT-ACCESS-KEY-TYPE",
+        doc: "An access key signs as the key type its grant stores, except that a configurable signature may use an ordinary grant whose key ID already has a commitment.",
+        tip: "TIP-1111",
+        since: TempoHardfork::T14,
+        over: |step: &AccountStep| {
+            step.ran.tx().into_iter().map(|tx| tx.sender)
+        },
+        judge: |s, sender| {
+            let tx = s.ran.tx()?;
+            let inline = tx.authority.grant.map(|g| g.key_id);
+            let mut judged = false;
+            for (key, configurable) in tx.authority.access_keys() {
+                // A grant made in the same transaction is judged by TEMPO-ACCOUNT-GRANT-TYPE.
+                if inline == Some(key) {
+                    continue;
+                }
+                let Some(info) = s.pre.keys.get(&(*sender, key)) else {
+                    continue;
+                };
+                if info.keyId != key || info.isRevoked {
+                    continue;
+                }
+                let stored = info.signatureType as u8;
+                let ok = if configurable {
+                    let Some(commitment) = s.pre.of.get(&key) else {
+                        continue;
+                    };
+                    stored == CONFIGURABLE_KEY_TYPE || !commitment.is_zero()
+                } else {
+                    tx.authority.access_key_type == Some(stored)
+                };
+                if !ok {
+                    return Some(Verdict::Broken(format!(
+                        "access key {key} signs as key type {:?} under a grant of key type {stored}",
+                        tx.authority.access_key_type
+                    )));
+                }
+                judged = true;
+            }
+            judged.then_some(Verdict::Holds)
+        },
+    },
 ];
 
-/// Checks of a step's signatures against the grants and keys the keychain stored, and of the
-/// configurations they carry or the step announced. They read no commitment but an access key's,
-/// so they hold on a zone too, which mirrors Tempo's commitments rather than keeping its own.
+/// Checks of a step's signatures against the admin keys the keychain stored, and of the
+/// configurations they carry or the step announced. They read no commitments, so they hold on a
+/// zone too, which mirrors Tempo's commitments rather than keeping its own.
 pub const SIGNATURE_CHECKS: &[Check<SignatureStep>] = &[
     // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1107.md#L522>
     check! {
@@ -501,50 +545,6 @@ pub const SIGNATURE_CHECKS: &[Check<SignatureStep>] = &[
                 }
             }
             (!unknown).then_some(Verdict::Holds)
-        },
-    },
-    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1111.md#L184>
-    check! {
-        id: "TEMPO-ACCOUNT-ACCESS-KEY-TYPE",
-        doc: "An access key signs as the key type its grant stores, except that a configurable signature may use an ordinary grant whose key ID already has a commitment.",
-        tip: "TIP-1111",
-        since: TempoHardfork::T14,
-        over: |step: &SignatureStep| {
-            step.ran.tx().into_iter().map(|tx| tx.sender)
-        },
-        judge: |s, sender| {
-            let tx = s.ran.tx()?;
-            let inline = tx.authority.grant.map(|g| g.key_id);
-            let mut judged = false;
-            for (key, configurable) in tx.authority.access_keys() {
-                // A grant made in the same transaction is judged by TEMPO-ACCOUNT-GRANT-TYPE.
-                if inline == Some(key) {
-                    continue;
-                }
-                let Some(info) = s.pre.keys.get(&(*sender, key)) else {
-                    continue;
-                };
-                if info.keyId != key || info.isRevoked {
-                    continue;
-                }
-                let stored = info.signatureType as u8;
-                let ok = if configurable {
-                    let Some(commitment) = s.pre.of.get(&key) else {
-                        continue;
-                    };
-                    stored == CONFIGURABLE_KEY_TYPE || !commitment.is_zero()
-                } else {
-                    tx.authority.access_key_type == Some(stored)
-                };
-                if !ok {
-                    return Some(Verdict::Broken(format!(
-                        "access key {key} signs as key type {:?} under a grant of key type {stored}",
-                        tx.authority.access_key_type
-                    )));
-                }
-                judged = true;
-            }
-            judged.then_some(Verdict::Holds)
         },
     },
     // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1111.md#L175-L176>

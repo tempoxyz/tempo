@@ -352,6 +352,7 @@ fn broken_start_at<E: Engine>(
     // failure the pre-state caused counts against it.
     let state = StepState {
         db: &start,
+        net: None,
         evm_config,
         env,
         changed: listed.accounts.keys().copied().collect(),
@@ -618,6 +619,7 @@ fn execute_block<E: Engine>(
     // The chain's own checks see what `finish` wrote, such as a zone stripping its overlays.
     let state = StepState {
         db,
+        net: Some(&net),
         evm_config,
         env: &env,
         changed: net.addresses().copied().collect(),
@@ -815,6 +817,7 @@ impl<E: Engine> BlockRun<'_, E> {
         );
         let state = StepState {
             db: self.db,
+            net: Some(&net),
             evm_config: self.evm_config,
             env: &env,
             changed: net.addresses().copied().collect(),

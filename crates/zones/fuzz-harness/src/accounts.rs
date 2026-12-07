@@ -8,17 +8,21 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, Signature, TxKind, U256};
-use evm2::EvmFeatures;
+use alloy_sol_types::SolCall as _;
+use evm2::{EvmFeatures, evm::SystemTx};
 use invariants_core::{Call, Observe as _, ObserveError, Outcome, Report, Views};
 use reth_evm::ConfigureEvm as _;
 use reth_primitives_traits::Recovered;
 use tempo_chainspec::hardfork::TempoHardfork;
-use tempo_contracts::precompiles::{CONFIGURABLE_ACCOUNT_ADDRESS, PATH_USD_ADDRESS};
+use tempo_contracts::precompiles::{
+    ACCOUNT_KEYCHAIN_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, IAccountKeychain::getKeyCall,
+    PATH_USD_ADDRESS,
+};
 use tempo_evm::TempoEvm;
 use tempo_fuzz_engine::{StepState, invariant_infos, observed};
 use tempo_fuzz_types::InvariantInfo;
 use tempo_invariants::{
-    Checked as _, StepChecked as _,
+    Checked as _, StepChecked as _, Tx,
     configurable_account::Leaf,
     zone_account::{
         self, Mirror, Tempo, VIEW, VIEW_DOC, Zone as ZoneModel, ZoneAt, ZoneLeaf, ZoneLeaves,
@@ -158,13 +162,125 @@ impl AccountChecks {
         // A block's pre- and post-execution changes are judged too: nothing but a system
         // transaction may move the anchor, and no step may change what the zone reads at one.
         *last = Some(match pre {
-            Some(pre) => {
+            Some(mut pre) => {
+                if let Some(tx) = tx
+                    && pre.zone().anchor() == post.zone().anchor()
+                {
+                    self.read_access_keys(&mut pre, state, tx, report);
+                }
                 let step = ZoneStep::new(pre, post, Arc::clone(state.effects()));
                 report.run(Mirror::STEP_CHECKS, &step, fork);
                 step.post
             }
             None => post,
         });
+    }
+
+    /// Reads each non-inline access key's stored keychain grant before `tx`, its Tempo commitment
+    /// at `pre`'s anchor, and whether it was ineligible on the zone before `tx`.
+    fn read_access_keys(
+        &self,
+        pre: &mut Mirror,
+        state: &StepState<'_, ZoneEvmConfig<L1>>,
+        tx: &Tx,
+        report: &mut Report,
+    ) {
+        let inline = tx.authority.grant.map(|g| g.key_id);
+        let mut keys: Vec<Address> = tx
+            .authority
+            .access_keys()
+            .map(|(key, _)| key)
+            .filter(|&key| inline != Some(key))
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let Some(db_before) = state.database_before() else {
+            return;
+        };
+        let mut evm = state
+            .evm_config()
+            .evm_with_env(db_before, state.env().clone());
+        let l1 = state.evm_config().l1_reader();
+        let anchor = pre.zone().anchor().number;
+        let spec = state.env().spec;
+        for key in keys {
+            let input: Bytes = getKeyCall {
+                account: tx.sender,
+                keyId: key,
+            }
+            .abi_encode()
+            .into();
+            let cache = &mut evm.overlay_db_mut().cache;
+            cache.accounts.clear();
+            cache.storage.clear();
+            state.forget_missed();
+            let result = evm
+                .system_call(SystemTx::new(ACCOUNT_KEYCHAIN_ADDRESS, input).with_caller(tx.sender));
+            if state.missed() {
+                continue;
+            }
+            let output = match result {
+                Ok(executed) if executed.result().is_success() => executed.result().output.clone(),
+                Ok(executed) => {
+                    observed::<(), _>(
+                        report,
+                        VIEW,
+                        key,
+                        Err(ObserveError::Views(format!(
+                            "{} failed: {}",
+                            getKeyCall::SIGNATURE,
+                            executed.result().output
+                        ))),
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    observed::<(), _>(
+                        report,
+                        VIEW,
+                        key,
+                        Err(ObserveError::Views(format!(
+                            "{} failed: {err}",
+                            getKeyCall::SIGNATURE
+                        ))),
+                    );
+                    continue;
+                }
+            };
+            let Some(info) = observed(
+                report,
+                VIEW,
+                key,
+                getKeyCall::abi_decode_returns(&output).map_err(|err| {
+                    ObserveError::Views(format!("{} decode failed: {err}", getKeyCall::SIGNATURE))
+                }),
+            ) else {
+                continue;
+            };
+            let Some(account) = state.account_before(key) else {
+                continue;
+            };
+            let coded = account
+                .as_ref()
+                .is_some_and(|info| info.code_hash != KECCAK256_EMPTY);
+            let is_reserved = reserved(key, spec);
+            let tempo = pre
+                .tempo_side()
+                .and_then(|tempo| tempo.of(key))
+                .or_else(|| {
+                    observed(
+                        report,
+                        VIEW,
+                        key,
+                        l1.read_l1_commitment(key, anchor)
+                            .map_err(ObserveError::Views),
+                    )
+                });
+            pre.add_access_key(tx.sender, key, info, tempo, is_reserved, coded);
+        }
     }
 
     /// Tempo's commitment of each watched account at `anchor`, as the zone's L1 reader answers;

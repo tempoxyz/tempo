@@ -19,7 +19,7 @@ use crate::{
     Check, Checked, Ran, StepChecked, TempoHardfork, Tx, Verdict,
     configurable_account::{
         Quorum,
-        spec::{self, MARKER_CODE_HASH},
+        spec::{self, CONFIGURABLE_KEY_TYPE, MARKER_CODE_HASH},
     },
 };
 
@@ -290,6 +290,58 @@ pub const STEP_CHECKS: &[Check<ZoneStep>] = &[
             )
         },
     },
+    // An access key signs as the key type its grant stores, except that a configurable signature
+    // may use an ordinary grant whose key ID has a Tempo commitment at the anchor.
+    // <https://github.com/tempoxyz/tempo/blob/4008a2986ad18fa3bf55838d2d63bbb878ee7da7/tips/tip-1154.md#L179>
+    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1111.md#L184>
+    check! {
+        id: "TEMPO-ZONE-ACCOUNT-ACCESS-KEY-TYPE",
+        doc: "An access key signs as the key type its grant stores, except that a configurable signature may use an ordinary grant whose key ID has a Tempo commitment at the anchor.",
+        tip: "TIP-1154",
+        since: TempoHardfork::T14,
+        over: |step: &ZoneStep| user_tx(step).into_iter().map(|tx| tx.sender),
+        judge: |s, sender| {
+            let tx = user_tx(s)?;
+            let at = at_tx(s)?;
+            let inline = tx.authority.grant.map(|g| g.key_id);
+            let mut judged = false;
+            for (key, configurable) in tx.authority.access_keys() {
+                // A grant made in the same transaction is judged by TEMPO-ACCOUNT-GRANT-TYPE.
+                if inline == Some(key) {
+                    continue;
+                }
+                let Some(info) = at.zone.keys.get(&(*sender, key)) else {
+                    continue;
+                };
+                if info.keyId != key || info.isRevoked {
+                    continue;
+                }
+                let stored = info.signatureType as u8;
+                let ok = if configurable {
+                    if stored == CONFIGURABLE_KEY_TYPE {
+                        true
+                    } else if at.ineligible(key).is_some() {
+                        false
+                    } else {
+                        let Some(tempo) = at.tempo(key) else {
+                            continue;
+                        };
+                        !tempo.is_zero()
+                    }
+                } else {
+                    tx.authority.access_key_type == Some(stored)
+                };
+                if !ok {
+                    return Some(Verdict::Broken(format!(
+                        "access key {key} signs as key type {:?} under a grant of key type {stored}",
+                        tx.authority.access_key_type
+                    )));
+                }
+                judged = true;
+            }
+            judged.then_some(Verdict::Holds)
+        },
+    },
 ];
 
 /// The zone's stored leaves after a step, beside what it serves for them.
@@ -433,7 +485,10 @@ mod tests {
     use alloy_primitives::{Address, B256, Bytes, Log, LogData, U256, address};
     use invariants_core::{Effects, Outcome, Report};
     use tempo_contracts::{
-        precompiles::IConfigurableAccount::ConfigurableAccountOwner,
+        precompiles::{
+            IAccountKeychain::{KeyInfo, SignatureType},
+            IConfigurableAccount::ConfigurableAccountOwner,
+        },
         zones::TempoState::TempoBlockFinalized,
     };
     use tempo_primitives::transaction::envelope::TEMPO_SYSTEM_TX_SENDER as SYSTEM;
@@ -474,6 +529,7 @@ mod tests {
             marked: BTreeMap::new(),
             coded: Default::default(),
             reserved: Default::default(),
+            keys: BTreeMap::new(),
         }
     }
 
@@ -986,6 +1042,155 @@ mod tests {
                     "signed with an ordinary key, Tempo's commitment at {} is {}",
                     anchor(7),
                     word(1)
+                ),
+            )
+        );
+    }
+
+    fn key_info(key: Address, signature_type: SignatureType) -> KeyInfo {
+        KeyInfo {
+            signatureType: signature_type,
+            keyId: key,
+            expiry: u64::MAX,
+            enforceLimits: false,
+            isRevoked: false,
+        }
+    }
+
+    fn test_config() -> ConfigurableAccountConfig {
+        ConfigurableAccountConfig {
+            salt: word(3),
+            version: 1,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner {
+                owner: SENDER,
+                weight: 1,
+            }],
+        }
+    }
+
+    #[test]
+    fn migrated_access_key_under_primitive_grant_holds_access_key_type() {
+        let config = test_config();
+        let commitment = spec::commitment(&config).unwrap();
+        let mut pre = mirror(zone(7, &[]), &[]);
+        pre.add_access_key(
+            SENDER,
+            ALICE,
+            key_info(ALICE, SignatureType::Secp256k1),
+            Some(commitment),
+            false,
+            false,
+        );
+        let post = mirror(zone(7, &[]), &[]);
+        let authority = Authority {
+            quorums: vec![Quorum {
+                role: Role::AccessKey,
+                account: ALICE,
+                config,
+                approvals: Vec::new(),
+            }],
+            access_key_type: Some(CONFIGURABLE_KEY_TYPE),
+            ..Default::default()
+        };
+        assert_eq!(
+            broken(STEP_CHECKS, &step(pre, post, effects(tx(authority)))),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn unmigrated_or_ineligible_access_key_under_primitive_grant_breaks_access_key_type() {
+        let config = test_config();
+        let commitment = spec::commitment(&config).unwrap();
+        let authority = || Authority {
+            quorums: vec![Quorum {
+                role: Role::AccessKey,
+                account: ALICE,
+                config: config.clone(),
+                approvals: Vec::new(),
+            }],
+            access_key_type: Some(CONFIGURABLE_KEY_TYPE),
+            ..Default::default()
+        };
+        let access_key_check = STEP_CHECKS
+            .iter()
+            .find(|c| c.id == "TEMPO-ZONE-ACCOUNT-ACCESS-KEY-TYPE")
+            .unwrap();
+        let expected = one(
+            "TEMPO-ZONE-ACCOUNT-ACCESS-KEY-TYPE",
+            SENDER,
+            &format!("access key {ALICE} signs as key type Some(3) under a grant of key type 0"),
+        );
+
+        let mut unmigrated = mirror(zone(7, &[]), &[]);
+        unmigrated.add_access_key(
+            SENDER,
+            ALICE,
+            key_info(ALICE, SignatureType::Secp256k1),
+            Some(B256::ZERO),
+            false,
+            false,
+        );
+        assert_eq!(
+            broken(
+                std::slice::from_ref(access_key_check),
+                &step(
+                    unmigrated,
+                    mirror(zone(7, &[]), &[]),
+                    effects(tx(authority()))
+                )
+            ),
+            expected
+        );
+
+        let mut coded = mirror(zone(7, &[]), &[]);
+        coded.add_access_key(
+            SENDER,
+            ALICE,
+            key_info(ALICE, SignatureType::Secp256k1),
+            Some(commitment),
+            false,
+            true,
+        );
+        assert_eq!(
+            broken(
+                std::slice::from_ref(access_key_check),
+                &step(coded, mirror(zone(7, &[]), &[]), effects(tx(authority())))
+            ),
+            expected
+        );
+    }
+
+    #[test]
+    fn primitive_access_key_type_mismatch_breaks_access_key_type() {
+        let mut pre = mirror(zone(7, &[]), &[]);
+        pre.add_access_key(
+            SENDER,
+            ALICE,
+            key_info(ALICE, SignatureType::P256),
+            Some(B256::ZERO),
+            false,
+            false,
+        );
+        let authority = Authority {
+            keys: vec![Key {
+                role: Role::AccessKey,
+                account: ALICE,
+            }],
+            access_key_type: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            broken(
+                STEP_CHECKS,
+                &step(pre, mirror(zone(7, &[]), &[]), effects(tx(authority)))
+            ),
+            one(
+                "TEMPO-ZONE-ACCOUNT-ACCESS-KEY-TYPE",
+                SENDER,
+                &format!(
+                    "access key {ALICE} signs as key type Some(0) under a grant of key type 1"
                 ),
             )
         );
