@@ -154,11 +154,17 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
                 }
                 return Some(Verdict::Holds);
             }
-            // Existing active key remained unrevoked: only enforce_limits false -> true is valid.
+            // Existing active key remained unrevoked: only enforce_limits false -> true is valid
+            // (on T14+, updateSpendingLimit on a legacy admin key also clears is_admin).
             if before.expiry > 0 {
+                let t14_admin_demotion = f.spec.is_t14()
+                    && before.is_admin
+                    && !after.is_admin
+                    && !before.enforce_limits
+                    && after.enforce_limits;
                 if after.expiry != before.expiry
                     || after.signature_type != before.signature_type
-                    || after.is_admin != before.is_admin
+                    || (after.is_admin != before.is_admin && !t14_admin_demotion)
                 {
                     return Some(Verdict::Broken(format!(
                         "active key immutable fields changed: {before:?} -> {after:?}"
@@ -170,7 +176,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
                     ));
                 }
                 if !before.enforce_limits && after.enforce_limits {
-                    if !f.spec.is_t14() && before.is_admin {
+                    if after.is_admin || (!f.spec.is_t14() && before.is_admin) {
                         return Some(Verdict::Broken(
                             "admin key had enforce_limits enabled".to_string(),
                         ));

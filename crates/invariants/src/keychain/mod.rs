@@ -823,6 +823,8 @@ fn read_target_key<R: Reader>(
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
     use crate::Report;
 
@@ -1021,5 +1023,49 @@ mod tests {
             ..base_flows()
         };
         assert_eq!(fired(&unburned, TempoHardfork::T14), vec![WITNESS]);
+    }
+
+    #[test_case(TempoHardfork::T14, false, true, true, vec![] ; "t14_legacy_admin_demoted_on_limit_update")]
+    #[test_case(TempoHardfork::T13, false, true, true, vec![KEY_LIFECYCLE] ; "pre_t14_admin_demotion_broken")]
+    #[test_case(TempoHardfork::T14, true, true, true, vec![KEY_LIFECYCLE] ; "t14_admin_retained_with_limits_broken")]
+    #[test_case(TempoHardfork::T14, false, false, false, vec![KEY_LIFECYCLE] ; "t14_admin_cleared_without_limits_broken")]
+    fn legacy_admin_key_limit_update_transitions(
+        spec: TempoHardfork,
+        after_is_admin: bool,
+        after_enforce_limits: bool,
+        limit_updated: bool,
+        expected: Vec<&str>,
+    ) {
+        let account = Address::repeat_byte(0x11);
+        let key_id = Address::repeat_byte(0x22);
+        let flows = Flows {
+            spec,
+            keys: vec![KeyFlow {
+                account,
+                key_id,
+                written: true,
+                before: Some(StoredKey::Valid(AuthorizedKey {
+                    signature_type: StoredSignatureType::P256,
+                    expiry: u64::MAX,
+                    enforce_limits: false,
+                    is_revoked: false,
+                    is_admin: true,
+                })),
+                after: Some(StoredKey::Valid(AuthorizedKey {
+                    signature_type: StoredSignatureType::P256,
+                    expiry: u64::MAX,
+                    enforce_limits: after_enforce_limits,
+                    is_revoked: false,
+                    is_admin: after_is_admin,
+                })),
+                authorized: Vec::new(),
+                admin_authorized: 0,
+                revoked: Vec::new(),
+                limit_updated,
+            }],
+            ..base_flows()
+        };
+        let expected: Vec<String> = expected.into_iter().map(str::to_string).collect();
+        assert_eq!(fired(&flows, spec), expected);
     }
 }
