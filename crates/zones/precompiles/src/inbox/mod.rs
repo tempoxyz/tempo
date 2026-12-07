@@ -353,7 +353,9 @@ impl ZoneInbox {
             return self.fail_deposit(outbox, current_hash, deposit);
         }
 
-        if self.try_mint(deposit.token, to, deposit.amount)? {
+        // +T15: Credit a nonzero memo with `mintWithMemo`, as virtual deposits do.
+        let mint_memo = (self.storage.spec().is_t15() && !memo.is_zero()).then_some(memo);
+        if self.try_mint_with_memo(deposit.token, to, deposit.amount, mint_memo)? {
             self.emit_event(deposit.processed_event(current_hash, to, memo))?;
         } else {
             self.fail_deposit(outbox, current_hash, deposit)?;
