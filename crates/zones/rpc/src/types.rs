@@ -4,15 +4,18 @@ use std::{future::Future, pin::Pin};
 
 use alloy_primitives::{Address, B256, Bytes, FixedBytes, U64, U256};
 use alloy_rpc_types_debug::ExecutionWitness;
-use jsonrpsee::types::ErrorObjectOwned;
+use jsonrpsee::types::{ErrorObjectOwned, Id};
 use serde::{Deserialize, Deserializer, Serialize, de};
-use serde_json::{Value, value::RawValue};
+use serde_json::value::RawValue;
 use tempo_primitives::TempoHeader;
 
 /// Maximum byte length of a string request ID.
 ///
 /// The ID is echoed in every response, so it is bounded at parse time.
 const MAX_REQUEST_ID_LEN: usize = 128;
+
+/// A JSON-RPC request ID.
+pub type RequestId = Id<'static>;
 
 /// Shorthand for the boxed future returned by [`ZoneRpcApi`](crate::handlers::ZoneRpcApi) methods.
 ///
@@ -55,7 +58,7 @@ pub struct JsonRpcRequest {
     pub params: Option<Box<serde_json::value::RawValue>>,
     /// The request ID: a string of at most `MAX_REQUEST_ID_LEN` bytes, a number, or null.
     #[serde(deserialize_with = "deserialize_request_id")]
-    pub id: Value,
+    pub id: RequestId,
 }
 
 /// A JSON-RPC 2.0 response.
@@ -70,12 +73,12 @@ pub struct JsonRpcResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<JsonRpcError>,
     /// The request ID.
-    pub id: Value,
+    pub id: RequestId,
 }
 
 impl JsonRpcResponse {
     /// Create a successful response from a pre-serialized result.
-    pub fn success(id: Value, result: Box<RawValue>) -> Self {
+    pub fn success(id: RequestId, result: Box<RawValue>) -> Self {
         Self {
             jsonrpc: "2.0",
             result: Some(result),
@@ -85,7 +88,7 @@ impl JsonRpcResponse {
     }
 
     /// Create an error response.
-    pub fn error(id: Value, error: JsonRpcError) -> Self {
+    pub fn error(id: RequestId, error: JsonRpcError) -> Self {
         Self {
             jsonrpc: "2.0",
             result: None,
@@ -584,15 +587,16 @@ pub fn internal(e: impl std::fmt::Display) -> JsonRpcError {
 }
 
 /// Deserializes a request ID, accepting only a short string, a number, or null.
-fn deserialize_request_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
-    let id = Value::deserialize(deserializer)?;
-    match &id {
-        Value::Null | Value::Number(_) => Ok(id),
-        Value::String(value) if value.len() <= MAX_REQUEST_ID_LEN => Ok(id),
-        _ => Err(de::Error::custom(format_args!(
+fn deserialize_request_id<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<RequestId, D::Error> {
+    let id = Id::deserialize(deserializer)?;
+    if id.as_str().is_some_and(|id| id.len() > MAX_REQUEST_ID_LEN) {
+        return Err(de::Error::custom(format_args!(
             "request id must be null, a number, or a string of at most {MAX_REQUEST_ID_LEN} bytes"
-        ))),
+        )));
     }
+    Ok(id.into_owned())
 }
 
 #[cfg(test)]
@@ -622,5 +626,34 @@ mod tests {
 
         assert_eq!(error.code, -32000);
         assert!(error.data.is_none());
+    }
+
+    #[test]
+    fn request_id_accepts_only_null_numbers_and_short_strings() {
+        let parse = |id: &str| {
+            serde_json::from_str::<JsonRpcRequest>(&format!(
+                r#"{{"jsonrpc":"2.0","method":"eth_chainId","id":{id}}}"#
+            ))
+            .map(|req| req.id)
+        };
+
+        assert_eq!(parse("null").unwrap(), RequestId::Null);
+        assert_eq!(parse("7").unwrap(), RequestId::Number(7));
+        let max = "a".repeat(MAX_REQUEST_ID_LEN);
+        assert_eq!(
+            parse(&format!(r#""{max}""#)).unwrap(),
+            RequestId::Str(max.into())
+        );
+
+        let long = "a".repeat(MAX_REQUEST_ID_LEN + 1);
+        for id in [
+            format!(r#""{long}""#),
+            "{}".into(),
+            r#"{"a":1}"#.into(),
+            "[1]".into(),
+            "true".into(),
+        ] {
+            assert!(parse(&id).is_err(), "{id}");
+        }
     }
 }
