@@ -229,6 +229,8 @@ areas! {
         model: keychain::check => [keychain::CHECKS],
         view: keychain::VIEW => "The keychain's views the spend checks read answer.",
     }
+    // TODO: run once a model function reads claims and the key that set each receipt's recovery
+    // authority, which needs the signer of the account's last setReceivePolicy kept across steps.
     ReceivePolicy {
         unrun: [receive_policy::CHECKS],
     }
