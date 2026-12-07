@@ -23,6 +23,8 @@ mod replication;
 pub mod role;
 pub mod rpc;
 mod settlement_attestation;
+#[cfg(test)]
+mod test_utils;
 mod tx_forwarding;
 pub mod version;
 

@@ -20,6 +20,7 @@ alloy-rlp.workspace = true
 bincode.workspace = true
 evm2.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 invariants-core.workspace = true
 reth-primitives-traits.workspace = true
 reth-chainspec.workspace = true
