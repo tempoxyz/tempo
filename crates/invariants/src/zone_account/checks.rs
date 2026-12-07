@@ -163,6 +163,11 @@ pub const STEP_CHECKS: &[Check<ZoneStep>] = &[
             if s.pre.zone.anchor != s.post.zone.anchor {
                 return None;
             }
+            // An account that turns reserved (a hardfork) or gains zone code stops reading
+            // Tempo, so its commitment may change without the anchor moving.
+            if s.pre.ineligible(**account).is_some() != s.post.ineligible(**account).is_some() {
+                return None;
+            }
             let marker = (s.pre.zone.marked.get(*account), s.post.zone.marked.get(*account));
             let marker_kept = !matches!(marker, (Some(before), Some(after)) if before != after);
             ensure!(
@@ -794,6 +799,34 @@ mod tests {
                 ),
             )
         );
+    }
+
+    #[test]
+    fn an_account_turning_reserved_at_the_same_anchor_passes_commitment_anchored() {
+        // At T15 the zone identity and registry addresses become precompiles, so a T14 to T15
+        // step stops reading their commitment while the anchor stays.
+        let identity = address!("0x1c00000000000000000000000000000000000001");
+        let mut post = zone(7, &[(identity, B256::ZERO)]);
+        post.reserved.insert(identity);
+        let s = step(
+            mirror(zone(7, &[(identity, word(1))]), &[]),
+            mirror(post, &[]),
+            effects(Ran::PreBlock),
+        );
+        assert_eq!(broken(STEP_CHECKS, &s), vec![]);
+    }
+
+    #[test]
+    fn an_account_gaining_zone_code_at_the_same_anchor_passes_commitment_anchored() {
+        // A zone CREATE or delegation gives the account zone code, so it stops reading Tempo.
+        let mut post = zone(7, &[(ALICE, B256::ZERO)]);
+        post.coded.insert(ALICE);
+        let s = step(
+            mirror(zone(7, &[(ALICE, word(1))]), &[]),
+            mirror(post, &[]),
+            effects(Ran::PreBlock),
+        );
+        assert_eq!(broken(STEP_CHECKS, &s), vec![]);
     }
 
     #[test]

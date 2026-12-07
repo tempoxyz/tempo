@@ -640,3 +640,69 @@ fn an_l1_commitment_on_an_address_the_zone_does_not_reserve_is_mirrored() {
         assert!(counts.armed > 0, "{fork:?}: {counts:?}");
     }
 }
+
+#[test]
+fn an_address_reserved_from_t15_stops_reading_its_commitment_at_the_fork() {
+    // ZoneIdentity reads Tempo's commitment at T14 and becomes a precompile at T15, while the zone
+    // stays at the same Tempo block.
+    let mut l1 = l1(true);
+    l1.commitments
+        .insert(ZONE_IDENTITY_ADDRESS, B256::repeat_byte(0x33));
+    let mut input = blockchain(
+        TempoHardfork::T14,
+        vec![
+            vec![transfer(0, RECIPIENT, 100)],
+            vec![transfer(1, RECIPIENT, 100)],
+        ],
+    );
+    let t15 = context(TempoHardfork::T15, 1);
+    input
+        .chain_spec
+        .hardforks
+        .insert(TempoHardfork::T15, t15.timestamp);
+    input.blocks.as_mut_slice()[1].header = BlockHeaderInput::Context(t15);
+    let (TempoHarnessOutcome::Blockchain(outcome), rejection) = run(ZoneHarnessInput {
+        l1,
+        input: TempoHarnessInput::Blockchain(input),
+    }) else {
+        panic!("a blockchain input has a blockchain outcome");
+    };
+    assert_eq!(rejection, None);
+    assert!(
+        outcome.invariant_failures.is_empty(),
+        "{:#?}",
+        outcome.invariant_failures
+    );
+    let counts = &outcome.invariant_counts["TEMPO-ZONE-ACCOUNT-COMMITMENT-ANCHORED"];
+    assert!(counts.armed > 0, "{counts:?}");
+}
+
+#[test]
+fn a_zone_create_onto_a_committed_address_is_rejected() {
+    // The zone deploys no code, neither by CREATE nor by delegation, so an account Tempo holds a
+    // commitment for never gains zone code mid-run; the checks still skip one that does.
+    let deployed = SENDER.create(0);
+    let mut l1 = l1(true);
+    l1.commitments.insert(deployed, B256::repeat_byte(0x44));
+    // Init code returning the one-byte runtime code `STOP`.
+    let create = TempoTxEnvelope::Legacy(
+        TxLegacy {
+            chain_id: Some(chain_id()),
+            nonce: 0,
+            gas_price: 0,
+            gas_limit: 10_000_000,
+            to: TxKind::Create,
+            value: U256::ZERO,
+            input: bytes!("600060005360016000f3"),
+        }
+        .into_signed(Signature::test_signature()),
+    )
+    .encoded_2718()
+    .into();
+    let input = TempoHarnessInput::Blockchain(blockchain(TempoHardfork::T15, vec![vec![create]]));
+    let (_, rejection) = run(ZoneHarnessInput { l1, input });
+    assert_eq!(
+        rejection.map(|rejection| rejection.reason().to_string()),
+        Some("Rejected/CallsValidation: contract creation is not supported".into())
+    );
+}
