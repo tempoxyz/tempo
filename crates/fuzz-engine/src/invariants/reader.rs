@@ -15,7 +15,7 @@ use tempo_precompiles::storage::account_config_commitment;
 
 use super::{
     StepEffects,
-    views::{EvmViews, PreView, ViewCache, ViewFailed},
+    views::{EvmViews, PreView, ViewCache},
 };
 use crate::{
     engine::Engine,
@@ -164,11 +164,11 @@ impl<'a, E: Engine> model::Reader for EvmReader<'a, E> {
 
 /// `read`'s value, counting it under `view`: a read nothing answered is not armed, one that
 /// failed otherwise breaks `view`.
-fn observed<T>(
+pub fn observed<T, E: Display>(
     report: &mut Report,
     view: &'static str,
     subject: impl Display,
-    read: Result<T, ObserveError<ViewFailed>>,
+    read: Result<T, ObserveError<E>>,
 ) -> Option<T> {
     let counts = report.counts.entry(view).or_default();
     counts.evaluated += 1;
@@ -192,7 +192,11 @@ fn observed<T>(
 }
 
 /// The account at `address` after the step, or before it with `net`; `None` if the pre-state lacks it.
-fn account_at(db: &Db, net: Option<&Net>, address: Address) -> Option<Option<AccountInfo>> {
+pub(crate) fn account_at(
+    db: &Db,
+    net: Option<&Net>,
+    address: Address,
+) -> Option<Option<AccountInfo>> {
     if let Some(change) = net.and_then(|net| net.get(&address)) {
         return Some(change.original().cloned());
     }
@@ -202,7 +206,7 @@ fn account_at(db: &Db, net: Option<&Net>, address: Address) -> Option<Option<Acc
 }
 
 /// The commitment and code hash of `info`, an account at `spec`.
-fn leaf(info: Option<AccountInfo>, spec: TempoHardfork) -> Option<Leaf> {
+pub(crate) fn leaf(info: Option<AccountInfo>, spec: TempoHardfork) -> Option<Leaf> {
     let Some(info) = info else {
         return Some(Leaf::EMPTY);
     };

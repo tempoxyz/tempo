@@ -25,7 +25,9 @@ mod checks;
 pub mod spec;
 
 pub use authority::authority;
-pub use checks::{LEAF_CHECKS, STEP_CHECKS, VIEW};
+pub use checks::{
+    DELEGATE_CHECKS, LEAF_CHECKS, SIGNATURE_CHECKS, SIGNATURE_VIEW, STEP_CHECKS, TX_CHECKS, VIEW,
+};
 
 /// Checks the commitments and leaves of the accounts a transaction changed or its signatures name.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
@@ -43,18 +45,13 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         .collect();
     accounts.sort_unstable();
     accounts.dedup();
-    let admins = tx.authority.admin_queries(tx.sender);
-    let keys: Vec<_> = tx
-        .authority
-        .access_keys()
-        .map(|(key, _)| (tx.sender, key))
-        .collect();
+    // The keychain reads are the signature checks', in [check_signatures].
     let at = At {
         precompile: CONFIGURABLE_ACCOUNT_ADDRESS,
         accounts: &accounts,
         keychain: ACCOUNT_KEYCHAIN_ADDRESS,
-        admins: &admins,
-        keys: &keys,
+        admins: &[],
+        keys: &[],
     };
     reader.check::<Commitments>(at, CONFIGURABLE_ACCOUNT_ADDRESS, VIEW);
     let leaves = Leaves {
@@ -66,6 +63,41 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         delegates,
     };
     reader.run(Leaves::CHECKS, &leaves);
+}
+
+/// Checks a transaction's signatures against the keychain's grants and keys, the configurations
+/// they carry, and the delegates its grants name: what holds of configurable accounts on a chain
+/// that keeps no commitments of its own.
+pub(crate) fn check_signatures<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
+    let Some(tx) = scope.diff.and_then(|diff| diff.ran.tx()) else {
+        return;
+    };
+    let mut access_keys: Vec<Address> = tx.authority.access_keys().map(|(key, _)| key).collect();
+    access_keys.sort_unstable();
+    access_keys.dedup();
+    let admins = tx.authority.admin_queries(tx.sender);
+    let keys: Vec<_> = access_keys.iter().map(|&key| (tx.sender, key)).collect();
+    let at = At {
+        precompile: CONFIGURABLE_ACCOUNT_ADDRESS,
+        accounts: &access_keys,
+        keychain: ACCOUNT_KEYCHAIN_ADDRESS,
+        admins: &admins,
+        keys: &keys,
+    };
+    reader.check::<Signatures>(at, CONFIGURABLE_ACCOUNT_ADDRESS, SIGNATURE_VIEW);
+    let delegates = delegate_grants(ACCOUNT_KEYCHAIN_ADDRESS, scope.logs(), tx);
+    if delegates.is_empty() {
+        return;
+    }
+    let leaves = Leaves {
+        of: delegates
+            .iter()
+            .filter_map(|grant| Some((grant.delegate, reader.leaf(grant.delegate)?)))
+            .collect(),
+        tx: tx.clone(),
+        delegates,
+    };
+    reader.run(DELEGATE_CHECKS, &leaves);
 }
 
 /// The configuration commitments of the observed accounts.
@@ -94,26 +126,7 @@ impl Observe for Commitments {
             admins: queries,
             keys: key_queries,
         } = at;
-        let calls: Vec<_> = accounts
-            .iter()
-            .map(|&account| {
-                (
-                    precompile,
-                    IConfigurableAccount::getConfigCommitmentCall { account },
-                )
-            })
-            .collect();
-        let read = view_many(views, &calls)?;
-        let mut of = BTreeMap::new();
-        for (&account, commitment) in accounts.iter().zip(read) {
-            let commitment = commitment.ok_or(ObserveError::NotAnswered {
-                call: "getConfigCommitment(address)",
-                to: precompile,
-            });
-            if let Some(commitment) = optional(views, commitment)? {
-                of.insert(account, commitment);
-            }
-        }
+        let of = read_commitments(views, precompile, accounts)?;
         let calls: Vec<_> = queries
             .iter()
             .map(|&(account, key_id)| {
@@ -155,6 +168,56 @@ impl Observe for Commitments {
             keys,
         })
     }
+}
+
+/// The keychain's grants and admin keys a transaction's signatures name, and its access keys'
+/// commitments: [Commitments] read for [SIGNATURE_CHECKS].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signatures(Commitments);
+
+impl std::ops::Deref for Signatures {
+    type Target = Commitments;
+
+    fn deref(&self) -> &Commitments {
+        &self.0
+    }
+}
+
+impl Observe for Signatures {
+    type At<'a> = At<'a>;
+
+    fn observe<V: Views>(views: &mut V, at: At<'_>) -> Result<Self, ObserveError<V::Error>> {
+        Commitments::observe(views, at).map(Self)
+    }
+}
+
+/// Each of `accounts`' commitments as `precompile` reports them, leaving out unanswered ones.
+pub(crate) fn read_commitments<V: Views>(
+    views: &mut V,
+    precompile: Address,
+    accounts: &[Address],
+) -> Result<BTreeMap<Address, B256>, ObserveError<V::Error>> {
+    let calls: Vec<_> = accounts
+        .iter()
+        .map(|&account| {
+            (
+                precompile,
+                IConfigurableAccount::getConfigCommitmentCall { account },
+            )
+        })
+        .collect();
+    let read = view_many(views, &calls)?;
+    let mut of = BTreeMap::new();
+    for (&account, commitment) in accounts.iter().zip(read) {
+        let commitment = commitment.ok_or(ObserveError::NotAnswered {
+            call: "getConfigCommitment(address)",
+            to: precompile,
+        });
+        if let Some(commitment) = optional(views, commitment)? {
+            of.insert(account, commitment);
+        }
+    }
+    Ok(of)
 }
 
 /// The precompile and the accounts whose commitments to read, and the keychain and the

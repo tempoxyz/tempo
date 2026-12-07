@@ -31,6 +31,7 @@ pub mod receive_policy;
 pub mod storage;
 pub mod tip20;
 pub mod tx;
+pub mod zone_account;
 
 /// A Tempo check, applying from and until the hardforks its metadata names.
 pub type Check<C> = invariants_core::Check<C, TempoHardfork>;
@@ -44,6 +45,9 @@ pub struct Tx {
     pub gas_limit: u64,
     /// Who sent it.
     pub sender: Address,
+    /// Whether it carries the system signature: the chain's own transaction, which acts for no
+    /// account, whoever its sender.
+    pub system: bool,
     /// Whether execution succeeded (not reverted or halted).
     pub success: bool,
     /// The gas it spent before the refund, execution and state gas together.
@@ -186,6 +190,13 @@ areas! {
         ],
         view: configurable_account::VIEW => "The configurable account precompile's views answer.",
     }
+    AccountSignatures {
+        model: configurable_account::check_signatures => [
+            configurable_account::SIGNATURE_CHECKS,
+            configurable_account::DELEGATE_CHECKS,
+        ],
+        view: configurable_account::SIGNATURE_VIEW => "The keychain and configurable account views the signature checks read answer.",
+    }
     Keychain {
         unrun: [keychain::CHECKS],
     }
@@ -193,7 +204,7 @@ areas! {
         unrun: [receive_policy::CHECKS],
     }
     Tx {
-        tx: [tx::CHECKS],
+        tx: [tx::CHECKS, configurable_account::TX_CHECKS],
     }
     Block {
         block: [block::CHECKS],
@@ -203,9 +214,22 @@ areas! {
     }
 }
 
-/// Every Tempo check, whatever its context.
+/// Every Tempo check, whatever its context: each area's, then the zone account checks a zone's
+/// harness runs itself.
 pub fn all() -> impl Iterator<Item = &'static dyn AnyCheck<TempoHardfork>> {
-    Area::ALL.iter().flat_map(|area| area.checks())
+    fn erased<C>(
+        checks: &'static [Check<C>],
+    ) -> impl Iterator<Item = &'static dyn AnyCheck<TempoHardfork>> {
+        checks
+            .iter()
+            .map(|check| check as &dyn AnyCheck<TempoHardfork>)
+    }
+    Area::ALL
+        .iter()
+        .flat_map(|area| area.checks())
+        .chain(erased(zone_account::CHECKS))
+        .chain(erased(zone_account::STEP_CHECKS))
+        .chain(erased(zone_account::LEAF_CHECKS))
 }
 
 /// `value` as text, `missing` when there is none.

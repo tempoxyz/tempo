@@ -14,7 +14,7 @@ use alloy_consensus::{
 use alloy_eips::Decodable2718 as _;
 use alloy_primitives::{Address, Log};
 use evm2::{block::BlockTransactionResult as _, bytecode::Bytecode};
-use invariants_core::{Frame, Report};
+use invariants_core::{Effects, Frame, Report};
 use reth_consensus::{Consensus as _, HeaderValidator as _};
 use reth_evm::{
     BlockExecutionError, BlockExecutor, BlockExecutorFactory as _, BlockValidationError,
@@ -40,6 +40,7 @@ use crate::{
     invariants,
     rejection::{Check, Rejection},
     state::{self, Contracts, Db, Net},
+    step::{self, StepState},
     trace::Calls,
 };
 
@@ -189,7 +190,7 @@ fn execute<E: Engine>(
             engine,
             &chain.evm_config,
             pre_state,
-            &blocks[0],
+            &blocks,
             &db,
             &outcome,
             &failed_logs,
@@ -261,11 +262,14 @@ fn prepare<E: Engine>(
 /// it). A pre-state that breaks one is not a reachable state, so nothing executed on it is a
 /// finding: the outcome is `BrokenPreState`, with these failures at `Execution` scope. Only the
 /// accounts it lists can break one.
+///
+/// The start is judged at every hardfork among `blocks` up to the last one a failure names, as
+/// a failure at a later hardfork may be one the start breaks only there.
 fn broken_start<E: Engine>(
     engine: &E,
     evm_config: &E::EvmConfig,
     pre_state: &PreState,
-    block: &PreparedBlock,
+    blocks: &[PreparedBlock],
     db: &Db,
     outcome: &TempoExecutionOutcome,
     failed_logs: &[Log],
@@ -273,10 +277,49 @@ fn broken_start<E: Engine>(
     if !*invariants::ENABLED {
         return Vec::new();
     }
-    let (Ok(env), Ok(start)) = (
-        evm_config.evm_env(block.recovered.header()),
-        state::seed(pre_state, engine.genesis()),
-    ) else {
+    let reached = outcome
+        .invariant_failures
+        .iter()
+        .map(|failure| match failure.scope {
+            InvariantScope::Transaction { block_index, .. }
+            | InvariantScope::Block { block_index }
+            | InvariantScope::PostBlock { block_index } => block_index as usize,
+            InvariantScope::Execution => blocks.len(),
+        })
+        .max()
+        .unwrap_or_default();
+    let mut envs: Vec<_> = Vec::new();
+    for block in blocks.iter().take(reached.saturating_add(1)) {
+        let Ok(env) = evm_config.evm_env(block.recovered.header()) else {
+            continue;
+        };
+        if !envs.iter().any(|seen: &TempoEvmEnv| seen.spec == env.spec) {
+            envs.push(env);
+        }
+    }
+    let mut failures: Vec<InvariantFailure> = Vec::new();
+    for env in &envs {
+        for failure in broken_start_at(engine, evm_config, pre_state, env, db, outcome, failed_logs)
+        {
+            if !failures.contains(&failure) {
+                failures.push(failure);
+            }
+        }
+    }
+    failures
+}
+
+/// The invariants `pre_state` already breaks in `env`, as [`broken_start`] judges them.
+fn broken_start_at<E: Engine>(
+    engine: &E,
+    evm_config: &E::EvmConfig,
+    pre_state: &PreState,
+    env: &TempoEvmEnv,
+    db: &Db,
+    outcome: &TempoExecutionOutcome,
+    failed_logs: &[Log],
+) -> Vec<InvariantFailure> {
+    let Ok(start) = state::seed(pre_state, engine.genesis()) else {
         return Vec::new();
     };
     let (PreState::Genesis(listed) | PreState::Exact { state: listed, .. }) = pre_state;
@@ -291,6 +334,7 @@ fn broken_start<E: Engine>(
         .chain(tempo_invariants::model::logged_addresses(logged))
         .collect();
     let mut failures = Vec::new();
+    let mut report = Report::default();
     invariants::check(
         engine,
         &start,
@@ -302,7 +346,31 @@ fn broken_start<E: Engine>(
         None,
         &invariants::ViewCache::default(),
         &mut failures,
-        &mut Report::default(),
+        &mut report,
+    );
+    // The chain's own checks judge the start too, over every account the pre-state lists, so a
+    // failure the pre-state caused counts against it.
+    let state = StepState {
+        db: &start,
+        evm_config,
+        env,
+        changed: listed.accounts.keys().copied().collect(),
+        start: true,
+        effects: Arc::new(Effects {
+            changes: Vec::new(),
+            logs: Vec::new(),
+            calls: None,
+            ran: Ran::PreBlock,
+        }),
+    };
+    // Checked on its own, the start carries nothing from the run's steps.
+    step::check(
+        engine,
+        &mut E::Checks::default(),
+        &state,
+        &InvariantScope::Execution,
+        &mut failures,
+        &mut report,
     );
     failures
 }
@@ -369,8 +437,18 @@ pub(crate) fn execute_blocks<E: Engine>(
 ) -> (Net, Vec<Log>, Option<Rejection>) {
     let mut applied = Net::default();
     let mut failed_logs = Vec::new();
+    // What the chain's own checks carry between the run's steps, fresh for every run.
+    let mut checks = E::Checks::default();
     for (index, block) in blocks.iter().enumerate() {
-        let mut executed = execute_block(engine, evm_config, consensus, db, block, index as u64);
+        let mut executed = execute_block(
+            engine,
+            &mut checks,
+            evm_config,
+            consensus,
+            db,
+            block,
+            index as u64,
+        );
         // A read the pre-state could not answer makes the result meaningless,
         // even when the error was swallowed on its way up.
         if db.pre.missed() {
@@ -451,6 +529,7 @@ impl BlockFailure {
 /// Executes `block` on `db`, returning its state updates and outputs, or why it failed.
 fn execute_block<E: Engine>(
     engine: &E,
+    checks: &mut E::Checks,
     evm_config: &E::EvmConfig,
     consensus: &E::Consensus,
     db: &Db,
@@ -481,6 +560,7 @@ fn execute_block<E: Engine>(
 
     let mut run = BlockRun {
         engine,
+        checks,
         evm_config,
         db,
         hooked_updates: hooked,
@@ -512,21 +592,43 @@ fn execute_block<E: Engine>(
     run.outputs.changes.post_block = state::changes(&net, &contracts);
     drop(cache);
     db.commit(&net, |hash| output.state.contracts.get(hash).cloned());
+    let scope = InvariantScope::PostBlock { block_index };
+    invariants::check_bundle(
+        db,
+        &output.state,
+        &scope,
+        &mut run.outputs.invariant_failures,
+        &mut run.outputs.invariant_report,
+    );
+    let effects = invariants::StepEffects::new(&net, &[], None, Ran::PostBlock);
+    let shared = effects.shared();
     invariants::check(
         engine,
         db,
         evm_config,
-        env,
-        &InvariantScope::PostBlock { block_index },
+        &env,
+        &scope,
         |_| true,
         &[],
-        Some(invariants::StepEffects::new(
-            &net,
-            &[],
-            None,
-            Ran::PostBlock,
-        )),
+        Some(effects),
         &run.view_cache,
+        &mut run.outputs.invariant_failures,
+        &mut run.outputs.invariant_report,
+    );
+    // The chain's own checks see what `finish` wrote, such as a zone stripping its overlays.
+    let state = StepState {
+        db,
+        evm_config,
+        env: &env,
+        changed: net.addresses().copied().collect(),
+        start: false,
+        effects: shared,
+    };
+    step::check(
+        engine,
+        run.checks,
+        &state,
+        &scope,
         &mut run.outputs.invariant_failures,
         &mut run.outputs.invariant_report,
     );
@@ -537,6 +639,8 @@ fn execute_block<E: Engine>(
 /// One block's execution: what its steps share, and what they produced so far.
 struct BlockRun<'a, E: Engine> {
     engine: &'a E,
+    /// What the chain's own checks carry between the run's steps.
+    checks: &'a mut E::Checks,
     evm_config: &'a E::EvmConfig,
     db: &'a Db,
     block_index: u64,
@@ -605,6 +709,7 @@ impl<E: Engine> BlockRun<'_, E> {
         basefee: Option<u64>,
     ) -> Result<StateChanges, BlockExecutionError> {
         let sender = tx.signer();
+        let system = tx.inner().is_system_tx();
         // The executor hashes it too, and the envelope caches the hash.
         let hash = *tx.tx_hash();
         let gas_limit = tx.gas_limit();
@@ -650,6 +755,7 @@ impl<E: Engine> BlockRun<'_, E> {
             hash,
             gas_limit,
             sender,
+            system,
             success: receipt.outcome == TxOutcome::Success,
             gas_spent: receipt.gas.total_gas_spent,
             authority,
@@ -688,16 +794,34 @@ impl<E: Engine> BlockRun<'_, E> {
             state::changes(&net, &Contracts(&[&overlay.contracts, &cache.contracts]))
         };
         let env = env(executor.evm());
+        let effects = invariants::StepEffects::new(&net, logs, calls, ran);
+        let shared = effects.shared();
         invariants::check(
             self.engine,
             self.db,
             self.evm_config,
-            env,
+            &env,
             &scope,
             |_| true,
             &[],
-            Some(invariants::StepEffects::new(&net, logs, calls, ran)),
+            Some(effects),
             &self.view_cache,
+            &mut self.outputs.invariant_failures,
+            &mut self.outputs.invariant_report,
+        );
+        let state = StepState {
+            db: self.db,
+            evm_config: self.evm_config,
+            env: &env,
+            changed: net.addresses().copied().collect(),
+            start: false,
+            effects: shared,
+        };
+        step::check(
+            self.engine,
+            self.checks,
+            &state,
+            &scope,
             &mut self.outputs.invariant_failures,
             &mut self.outputs.invariant_report,
         );
