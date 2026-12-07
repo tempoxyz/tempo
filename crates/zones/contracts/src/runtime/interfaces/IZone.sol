@@ -317,7 +317,7 @@ address constant ZONE_OUTBOX = 0x1c00000000000000000000000000000000000002;
 //   slot 26: tokenEnablementHash (bytes32)
 //   slot 27: abdicationEffectiveAt (mapping(Capability => uint64))
 //   slot 28: lastProcessedEnabledTokenCount (uint64) + tokenEnablementCursorInitialized (bool)
-//            + transfersEnabled (bool) [packed]
+//            + _identityRegistrar (address) + _identityEnforced (bool) [packed]
 //   slot 29: depositBuckets (DepositBucket[])
 //   slot 30: depositWeight (uint64) + settledDepositWeight (uint64) + depositPriceBlock (uint64)
 //            + depositPriceTier (uint64) [packed]
@@ -602,9 +602,6 @@ interface IZonePortal {
     /// @notice Emitted when the independently mutable enforcement flags are initialized or updated.
     event EnforcementModesUpdated(bool accessMode, bool gatewayMode);
 
-    /// @notice Emitted when zone-internal TIP-20 transfers are enabled or disabled.
-    event TransfersEnabledUpdated(bool enabled);
-
     /// @notice Emitted when the ZoneIdentity registrar or enforcement flag changes.
     event IdentityConfigUpdated(address registrar, bool enforced);
 
@@ -729,11 +726,6 @@ interface IZonePortal {
     /// @notice Change callback gateway enforcement. Only callable by the admin.
     function setGatewayMode(bool enforced) external;
 
-    /// @notice Whether zone-internal TIP-20 transfers are enabled.
-    function transfersEnabled() external view returns (bool);
-
-    /// @notice Enable or disable zone-internal TIP-20 transfers. Only callable by the admin.
-    function setTransfersEnabled(bool enabled) external;
     /// @notice TIP-1094: queue a transfer a canonical TIP-20 already credited to this portal.
     /// @dev Called only by TIP-20 transfer routing; `msg.sender` identifies the token.
     function depositVirtual(
@@ -1234,7 +1226,10 @@ interface IZoneInbox {
     );
 
     event WithdrawalBounceBackProcessed(
-        address indexed zoneFallbackRecipient, address token, uint128 amount
+        address indexed zoneFallbackRecipient,
+        uint64 indexed fallbackNonce,
+        address token,
+        uint128 amount
     );
 
     event WithdrawalBounceBackPending(

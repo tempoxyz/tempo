@@ -26,7 +26,10 @@ pub async fn refresh_portal_pause(
         .ok_or_else(|| eyre::eyre!("L1 finalized block is not available"))?;
     let block = header.num_hash();
     tracker.observe_finalized_l1_timestamp(header.timestamp());
-    if tracker.portal_pause_block() == Some(block) {
+    if tracker
+        .latest_portal_pause_state()
+        .is_some_and(|(observed, _)| observed == block)
+    {
         return Ok(());
     }
     let paused = abi::ZonePortal::new(portal_address, l1_provider)
@@ -139,7 +142,10 @@ mod tests {
             .await
             .unwrap();
         assert!(tracker.portal_paused());
-        assert_eq!(tracker.portal_pause_block(), Some(block(10)));
+        assert_eq!(
+            tracker.latest_portal_pause_state().map(|(block, _)| block),
+            Some(block(10))
+        );
         assert_eq!(tracker.finalized_l1_timestamp(), Some(10));
 
         // An unchanged finalized block does not repeat the state read.
@@ -170,7 +176,10 @@ mod tests {
                 .is_err()
         );
         assert!(tracker.portal_paused());
-        assert_eq!(tracker.portal_pause_block(), Some(block(10)));
+        assert_eq!(
+            tracker.latest_portal_pause_state().map(|(block, _)| block),
+            Some(block(10))
+        );
         // Finalized hardfork readiness does not depend on the Portal state read succeeding.
         assert_eq!(tracker.finalized_l1_timestamp(), Some(11));
     }

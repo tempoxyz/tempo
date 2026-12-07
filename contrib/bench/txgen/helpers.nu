@@ -24,6 +24,7 @@ const TXGEN_HELPER_ALWAYS_FUND_PRESETS = [
     "neobank-swap"
     "neobank-withdraw"
     "public-mix"
+    "public-mix-gas"
     "tip20-policy"
     "institutional"
     "vault-deposit"
@@ -39,8 +40,11 @@ const TXGEN_HELPER_ALWAYS_FUND_PRESETS = [
     "state-read-dependent-lowmem"
     "state-read-cold-disk"
 ]
+# Presets whose mix weights are transaction shares: txgen runs them without --gas-weighted-mix,
+# as the multi-region runner does. Matched by spec file name, since rendered specs keep it.
+const TXGEN_HELPER_TX_WEIGHTED_SPECS = ["public-mix.yml"]
 # Presets composed by txgen-prepare-public-mix-preset from the public-mix fixtures.
-const TXGEN_HELPER_PUBLIC_MIX_PRESETS = ["public-mix" "vault-throughput" "zone-portal-throughput" "zone-earn-mix" "zone-earn-hot" "zone-earn-serial" "zone-portal-hot" "card-settlement" "neobank-generic" "neobank-multi" "projected-pipeline" "batch-payout"]
+const TXGEN_HELPER_PUBLIC_MIX_PRESETS = ["public-mix" "public-mix-gas" "vault-throughput" "zone-portal-throughput" "zone-earn-mix" "zone-earn-hot" "zone-earn-serial" "zone-portal-hot" "card-settlement" "neobank-generic" "neobank-multi" "projected-pipeline" "batch-payout"]
 # Presets that pin the zone portal count instead of sizing it by TPS (TXGEN_ZONE_COUNT still overrides).
 const TXGEN_HELPER_PRESET_ZONE_COUNTS = {"zone-earn-hot": 1, "zone-portal-hot": 1}
 # Zone -> zone presets (presets/zone-to-zone.yml); the hot variant pins one source and one target portal.
@@ -1082,6 +1086,10 @@ def txgen-prepare-vault-preset [spec_path: string, accounts: int, chain_id: int]
 }
 
 # Only public-mix-composed presets need category metadata; all presets use gas weighting.
+def txgen-mix-weighting [spec_path: string] {
+    if ($spec_path | path basename) in $TXGEN_HELPER_TX_WEIGHTED_SPECS { "tx" } else { "gas" }
+}
+
 def txgen-workload-metadata-args [preset_name: string, spec_path: string] {
     if $preset_name not-in $TXGEN_HELPER_PUBLIC_MIX_PRESETS { return ["-m" "workload_mix_weighting=gas"] }
 
@@ -1101,7 +1109,7 @@ def txgen-workload-metadata-args [preset_name: string, spec_path: string] {
     if $result.exit_code != 0 {
         error make {msg: $"Failed to extract public-mix metadata: ($result.stderr)"}
     }
-    ["-m" "workload_mix_version=1" "-m" "workload_mix_weighting=gas" "-m" $"workload_mix_weights=($result.stdout | str trim)"]
+    ["-m" "workload_mix_version=1" "-m" $"workload_mix_weighting=(txgen-mix-weighting $spec_path)" "-m" $"workload_mix_weights=($result.stdout | str trim)"]
 }
 
 # TXGEN_NEOBANK_MODULES: comma-separated neobank modules (empty: all), in module order.
@@ -1821,7 +1829,8 @@ def txgen-run-preset-pipeline [
     let bench_env_export = if $bench_env != "" { $"export ($bench_env) && " } else { "" }
     let txgen_extra_args = (txgen-parse-bench-args $bench_args)
     let setup_state_path = $"($report_path).setup.json"
-    let gas_mix_args = ["--gas-weighted-mix" "--setup-state-in" $setup_state_path]
+    let weighting_args = if (txgen-mix-weighting $spec_path) == "gas" { ["--gas-weighted-mix"] } else { [] }
+    let gas_mix_args = ($weighting_args | append ["--setup-state-in" $setup_state_path])
     let workload_extra_args = ($txgen_extra_args | where { |arg| $arg != "--gas-weighted-mix" })
     let txgen_cmd_str = (txgen-shell-join ($txgen_cmd | append $workload_extra_args | append $gas_mix_args))
     let bench_cmd = $bench_cmd | append "--skip-setup"

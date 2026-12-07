@@ -327,9 +327,7 @@ mod tests {
         let recovery = key(2);
         let portal_successor = key(3);
         let schedule = LeadershipSchedule::seeded(LeadershipState::new(1, outgoing, 0));
-        schedule
-            .install_forced_recovery(2, recovery.clone(), B256::repeat_byte(0x11), 51)
-            .unwrap();
+        assert!(schedule.install_forced_recovery(2, recovery.clone(), B256::repeat_byte(0x11), 51));
         schedule
             .publish(LeadershipState::new(2, portal_successor.clone(), 60))
             .unwrap();

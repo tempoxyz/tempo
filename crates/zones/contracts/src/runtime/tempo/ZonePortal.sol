@@ -255,20 +255,15 @@ contract ZonePortal is IZonePortal {
     /// @notice Whether the T13 token cursor has been authenticated by an operational batch.
     bool public tokenEnablementCursorInitialized;
 
-    /// @notice Whether zone-internal TIP-20 transfers are enabled.
-    /// @dev Packed after the token cursor flag in slot 28. Defaults to false, so existing zones
-    ///      opt in explicitly. Read from finalized Tempo state by the zone TIP-20 precompile.
-    bool public transfersEnabled;
-
     /// @notice Key that creates orgs, assigns their admins and administers org 0 on the zone's
     ///         ZoneIdentity predeploy.
-    /// @dev Packed after the transfer flag in slot 28, so the zone reads it with the flags it
+    /// @dev Packed after the token cursor flag in slot 28, so the zone reads it with the flags it
     ///      already reads. Read from finalized Tempo state by ZoneIdentity. Internal, without a
     ///      getter, to keep the runtime under the code size limit; read it from storage.
     address internal _identityRegistrar;
 
     /// @notice Whether the zone enforces ZoneIdentity org edges on transfers, deposits and
-    ///         withdrawals.
+    ///         withdrawals. Zone-internal TIP-20 transfers are admitted only while it is set.
     /// @dev Packed after the registrar in slot 28. Defaults to false.
     bool internal _identityEnforced;
 
@@ -601,13 +596,6 @@ contract ZonePortal is IZonePortal {
         _requireCapabilityActive(Capability.AccessPolicy);
         _isGatewayEnforced = enforced;
         emit EnforcementModesUpdated(_isAccessEnforced, enforced);
-    }
-
-    /// @notice Enable or disable zone-internal TIP-20 transfers.
-    function setTransfersEnabled(bool enabled) external onlyAdmin {
-        _requireCapabilityActive(Capability.AccessPolicy);
-        transfersEnabled = enabled;
-        emit TransfersEnabledUpdated(enabled);
     }
 
     /// @inheritdoc IZonePortal
@@ -1436,7 +1424,7 @@ contract ZonePortal is IZonePortal {
             // account or newly registered gateway bounces without blocking the FIFO.
             success = (!_isGatewayEnforced || !hasRole(withdrawal.to, Role.CallbackGateway))
                 && _isAllowed(withdrawal.to)
-                && _tryTransfer(_token, withdrawal.to, withdrawal.amount);
+                && _tryTransfer(_token, withdrawal.to, withdrawal.amount, withdrawal.memo);
         } else {
             // Isolate callback effects so failure can be caught without reverting the dequeue.
             try this.deliverWithdrawal(
@@ -1558,6 +1546,26 @@ contract ZonePortal is IZonePortal {
         internal
         returns (bool success)
     {
+        return _tryTransfer(token, to, amount, bytes32(0));
+    }
+
+    /// @notice Attempt a TIP-20 transfer carrying `memo`, without bubbling recipient/policy reverts.
+    /// @dev A nonzero `memo` pays out with `transferWithMemo`, so the recipient sees it in a
+    ///      `TransferWithMemo` event; a zero `memo` pays out with a plain `transfer`.
+    /// @param token The TIP-20 token to transfer.
+    /// @param to The recipient address.
+    /// @param amount The token amount to transfer.
+    /// @param memo The memo to attach, or zero for none.
+    /// @return success True if the transfer completed directly to `to`.
+    function _tryTransfer(
+        address token,
+        address to,
+        uint128 amount,
+        bytes32 memo
+    )
+        internal
+        returns (bool success)
+    {
         address effectiveRecipient;
         try StdPrecompiles.ADDRESS_REGISTRY.resolveRecipient(to) returns (address resolved) {
             effectiveRecipient = resolved;
@@ -1573,6 +1581,14 @@ contract ZonePortal is IZonePortal {
             if (!authorized) return false;
         } catch {
             return false;
+        }
+
+        if (memo != bytes32(0)) {
+            try ITIP20(token).transferWithMemo(to, amount, memo) {
+                return true;
+            } catch {
+                return false;
+            }
         }
 
         try ITIP20(token).transfer(to, amount) returns (bool ok) {

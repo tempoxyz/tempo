@@ -162,6 +162,7 @@ on:
           - mpp
           - mix
           - public-mix
+          - public-mix-gas
           - dex
           - neobank-generic
           - agentic
@@ -296,6 +297,12 @@ jobs:
       packages: read
     name: bench-e2e-multi-region
     runs-on: depot-ubuntu-latest-32
+    # One cluster at a time: two 10-validator clusters exceed the GCP CPU quota, so a second run
+    # waits here instead of failing at terraform apply. GitHub keeps one pending run per group; a
+    # third run dispatched while one waits replaces the waiting one.
+    concurrency:
+      group: bench-e2e-multi-region
+      cancel-in-progress: false
     timeout-minutes: 360
 
     env:

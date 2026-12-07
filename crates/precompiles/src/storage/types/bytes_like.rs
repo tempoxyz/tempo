@@ -13,7 +13,11 @@
 
 use crate::{
     error::{Result, TempoPrecompileError},
-    storage::{StorageCtx, StorageOps, types::*},
+    storage::{
+        StorageCtx, StorageOps,
+        slot_keys::{self, Derivation},
+        types::*,
+    },
 };
 use alloy::primitives::{Address, Bytes, U256, keccak256};
 use std::marker::PhantomData;
@@ -59,6 +63,18 @@ impl<T: Storable> BytesLikeHandler<T> {
             address,
             _ty: PhantomData,
         }
+    }
+
+    /// Returns the slot holding the value, or its length when it is long.
+    #[inline]
+    pub const fn base_slot(&self) -> U256 {
+        self.base_slot
+    }
+
+    /// Returns the address of the contract whose storage holds the value.
+    #[inline]
+    pub const fn address(&self) -> Address {
+        self.address
     }
 
     #[inline]
@@ -283,7 +299,9 @@ fn delete_bytes_like<S: StorageOps>(storage: &mut S, base_slot: U256) -> Result<
 /// For long strings (≥32 bytes), data is stored starting at `keccak256(base_slot)`.
 #[inline]
 fn calc_data_slot(base_slot: U256) -> U256 {
-    keccak256(base_slot.to_be_bytes::<32>()).into()
+    let data = keccak256(base_slot.to_be_bytes::<32>()).into();
+    slot_keys::track(data, Derivation::Dynamic { base: base_slot });
+    data
 }
 
 /// Check if a storage slot value represents a long string.
