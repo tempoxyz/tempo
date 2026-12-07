@@ -2,7 +2,10 @@
 
 use crate::{
     code,
-    exec::db::{View, change_from_update},
+    exec::{
+        chain::Evm,
+        db::{View, change_from_update},
+    },
     types::{Block as BlockInput, Case, Delta, Outcome, Phases, Transaction},
 };
 use alloy_consensus::{
@@ -17,12 +20,13 @@ use eyre::{OptionExt, WrapErr};
 use parking_lot::Mutex;
 use reth_consensus::FullConsensus;
 use reth_evm::{
-    ConfigureEvm,
+    BlockTransactionResult, ConfigureEvm,
     execute::{BlockExecutor, BlockExecutorFactory},
 };
 use reth_execution_types::StateUpdate;
 use reth_primitives_traits::{Account, RecoveredBlock};
 use reth_trie_common::bundle_state::{AccountInfoRevert, BundleState, RevertToSlot};
+use serde::de::DeserializeOwned;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -42,7 +46,7 @@ pub struct Executed {
 
 type Updates = Arc<Mutex<Vec<StateUpdate>>>;
 
-fn hooked(executor: &mut TempoBlockExecutor<'_>) -> eyre::Result<Updates> {
+fn hooked(executor: &mut impl BlockExecutor) -> eyre::Result<Updates> {
     let updates = Updates::default();
     let sink = updates.clone();
     eyre::ensure!(
@@ -92,7 +96,7 @@ fn contracts(bundle: &BundleState) -> HashMap<B256, Bytes> {
         .collect()
 }
 
-fn executor<'a, DB: Database + 'a>(
+pub(crate) fn executor<'a, DB: Database + 'a>(
     config: &'a TempoEvmConfig,
     db: DB,
     block: &'a RecoveredBlock<Block>,
@@ -109,8 +113,8 @@ fn executor<'a, DB: Database + 'a>(
 
 /// Executes and commits `tx`, recording it with `before` and an empty delta: the caller fills
 /// the delta from the state updates once created code is known.
-fn transact(
-    executor: &mut TempoBlockExecutor<'_>,
+fn transact<E: Evm>(
+    executor: &mut E::Executor<'_>,
     tx: Recovered<&TempoTxEnvelope>,
     ordinal: u64,
     index: usize,
@@ -118,7 +122,7 @@ fn transact(
 ) -> eyre::Result<Transaction> {
     let hash = tx.tx_hash().0;
     let output = executor.execute_transaction_without_commit(tx)?;
-    let r = output.result();
+    let r = &output.result().result;
     let outcome = Outcome {
         status: u8::from(!r.status),
         reason: format!("{:?}", r.stop),
@@ -139,7 +143,7 @@ fn transact(
         index: index as u64,
         hash,
         before,
-        after: boundary().serialize(&executor.executor_state())?,
+        after: boundary().serialize(&E::boundary(executor))?,
         outcome,
         receipt: alloy_rlp::encode(receipt),
         delta: Delta::default(),
@@ -149,8 +153,8 @@ fn transact(
 /// Executes a block once, recording each transaction's boundary, outcome, receipt and
 /// committed changes. With `expected`, every record is checked against its stored digests.
 /// Consensus post-execution rules (gas, receipts root, bloom, BAL hash) are always checked.
-pub fn execute_block<C, DB>(
-    config: &TempoEvmConfig,
+pub fn execute_block<E, C, DB>(
+    evm: &E,
     consensus: &C,
     db: DB,
     block: &RecoveredBlock<Block>,
@@ -158,10 +162,11 @@ pub fn execute_block<C, DB>(
     expected: Option<(&[Case], &Phases)>,
 ) -> eyre::Result<Executed>
 where
+    E: Evm,
     C: FullConsensus<TempoPrimitives> + ?Sized,
     DB: Database,
 {
-    let mut executor = executor(config, db, block, false)?;
+    let mut executor = evm.executor(db, block)?;
     if block.header().block_access_list_hash().is_some() {
         executor.enable_block_access_list_builder();
     }
@@ -170,8 +175,8 @@ where
     let pre = drain(&updates);
     let mut records = Vec::new();
     for (index, tx) in block.transactions_recovered().enumerate() {
-        let before = boundary().serialize(&executor.executor_state())?;
-        let record = transact(&mut executor, tx, first_tx + index as u64, index, before)?;
+        let before = boundary().serialize(&E::boundary(&executor))?;
+        let record = transact::<E>(&mut executor, tx, first_tx + index as u64, index, before)?;
         records.push((record, drain(&updates)));
     }
     let (output, bal) = executor.finish_with_block_access_list()?;
@@ -217,26 +222,50 @@ where
 }
 
 /// Executes one transaction alone: a fresh executor over `view` (the state before it),
-/// restored from its `before` boundary, without pre-execution changes. Returns its record and the
-/// storage actions it recorded, none without `record_actions`; the caller applies its delta to
-/// carry the state forward.
-pub fn run_standalone(
+/// restored from its `before` boundary, without pre-execution changes. Returns its record; the
+/// caller applies its delta to carry the state forward.
+pub fn run_standalone<E: Evm>(
+    evm: &E,
+    block: &RecoveredBlock<Block>,
+    view: &View<'_>,
+    ordinal: u64,
+    index: usize,
+    before: &[u8],
+) -> eyre::Result<Transaction> {
+    let executor = evm.executor(view, block)?;
+    Ok(standalone::<E>(executor, block, ordinal, index, before)?.0)
+}
+
+/// [`run_standalone`] on Tempo L1, also returning the storage actions the transaction's precompiles
+/// took.
+pub fn run_standalone_recording(
     config: &TempoEvmConfig,
     block: &RecoveredBlock<Block>,
     view: &View<'_>,
     ordinal: u64,
     index: usize,
     before: &[u8],
-    record_actions: bool,
 ) -> eyre::Result<(Transaction, Vec<StorageAction>)> {
-    let mut executor = executor(config, view, block, record_actions)?;
-    executor.with_executor_state(boundary_state(before)?);
+    let executor = executor(config, view, block, true)?;
+    standalone::<TempoEvmConfig>(executor, block, ordinal, index, before)
+}
+
+/// Executes `block`'s transaction `index` alone on `executor`, restored from its `before`
+/// boundary. Returns its record and the storage actions `executor` recorded, if it records them.
+fn standalone<E: Evm>(
+    mut executor: E::Executor<'_>,
+    block: &RecoveredBlock<Block>,
+    ordinal: u64,
+    index: usize,
+    before: &[u8],
+) -> eyre::Result<(Transaction, Vec<StorageAction>)> {
+    E::restore(&mut executor, boundary_state(before)?);
     let updates = hooked(&mut executor)?;
     let tx = block
         .transactions_recovered()
         .nth(index)
         .ok_or_eyre("transaction index out of range")?;
-    let mut record = transact(&mut executor, tx, ordinal, index, before.to_vec())?;
+    let mut record = transact::<E>(&mut executor, tx, ordinal, index, before.to_vec())?;
     let actions = executor.evm().ext().actions.take().unwrap_or_default();
     let state = executor.into_state();
     record.delta = delta(drain(&updates), &contracts(&state))?;
@@ -244,13 +273,21 @@ pub fn run_standalone(
 }
 
 /// Applies `block`'s pre-execution changes alone over `view`, the state before the block.
-/// Returns them and the executor state they leave.
+/// Without `check_header`, skips the checks of the header's consensus context against state.
+/// Returns the changes and the executor state they leave.
 pub fn run_pre_block(
     config: &TempoEvmConfig,
     block: &RecoveredBlock<Block>,
     view: &View<'_>,
+    check_header: bool,
 ) -> eyre::Result<(Delta, ExecutorState)> {
     let mut executor = executor(config, view, block, false)?;
+    if !check_header {
+        // The executor checks the header against state only for blocks with a proposer.
+        let mut env = *executor.evm().block();
+        env.ext.proposer_public_key = None;
+        executor.evm_mut().set_block(env);
+    }
     let updates = hooked(&mut executor)?;
     executor.apply_pre_execution_changes()?;
     let state = executor.executor_state();
@@ -274,7 +311,7 @@ pub fn run_post_block(
 }
 
 /// Decodes a stored transaction boundary.
-pub fn boundary_state(bytes: &[u8]) -> eyre::Result<ExecutorState> {
+pub fn boundary_state<T: DeserializeOwned>(bytes: &[u8]) -> eyre::Result<T> {
     boundary()
         .deserialize(bytes)
         .wrap_err("invalid transaction boundary")
@@ -284,8 +321,8 @@ pub fn boundary_state(bytes: &[u8]) -> eyre::Result<ExecutorState> {
 /// before each one is restored from the pre phase and the earlier stored deltas, without
 /// executing the block. `select` picks which transactions run; each one that runs is checked
 /// against its record.
-pub fn standalone_cases(
-    config: &TempoEvmConfig,
+pub fn standalone_cases<E: Evm>(
+    evm: &E,
     block: &RecoveredBlock<Block>,
     mut view: View<'_>,
     phases: &Phases,
@@ -295,15 +332,7 @@ pub fn standalone_cases(
     view.apply(&phases.pre)?;
     for (index, case) in cases.iter().enumerate() {
         if select(case) {
-            let (actual, _) = run_standalone(
-                config,
-                block,
-                &view,
-                case.ordinal,
-                index,
-                &case.before,
-                false,
-            )?;
+            let actual = run_standalone(evm, block, &view, case.ordinal, index, &case.before)?;
             case.check(&actual)?;
         }
         view.apply(&case.delta)?;
@@ -423,8 +452,11 @@ pub fn verify_changesets(
     Ok(())
 }
 
-/// Codec of a stored transaction boundary, an [`ExecutorState`]: the section id byte followed
-/// by six big-endian counters, 49 bytes. Trailing bytes are rejected.
+/// Codec of a stored transaction boundary, an [`Evm::Boundary`]. A Tempo L1 boundary, an
+/// [`ExecutorState`], is the section id byte followed by six big-endian counters, 49 bytes.
+/// Trailing bytes are rejected.
+///
+/// [`ExecutorState`]: tempo_evm::ExecutorState
 fn boundary() -> impl bincode::Options {
     bincode::DefaultOptions::new()
         .with_big_endian()
@@ -435,8 +467,50 @@ fn boundary() -> impl bincode::Options {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ChangeSet;
+    use crate::{exec::db::tests::input, types::ChangeSet};
+    use alloy_eips::eip2935::HISTORY_STORAGE_ADDRESS;
+    use reth_chainspec::ForkCondition;
     use reth_trie_common::bundle_state::{AccountRevert, Reverts};
+    use tempo_chainspec::{
+        TempoChainSpec,
+        hardfork::{TempoHardfork, TempoHardforks as _},
+    };
+    use tempo_primitives::{TempoConsensusContext, ed25519::PublicKey};
+
+    #[test]
+    fn pre_block_skips_header_checks_on_request() {
+        let spec = TempoChainSpec::moderato();
+        let ForkCondition::Timestamp(t14) = spec.tempo_fork_activation(TempoHardfork::T14) else {
+            panic!("T14 activates at a timestamp");
+        };
+        let mut block = Block::default();
+        block.header.inner.number = 1;
+        block.header.inner.timestamp = t14;
+        block.header.inner.parent_beacon_block_root = Some(B256::ZERO);
+        block.header.inner.base_fee_per_gas = Some(0);
+        block.header.consensus_context = Some(TempoConsensusContext {
+            epoch: 0,
+            view: 0,
+            parent_view: 0,
+            proposer: PublicKey::from_seed(1),
+        });
+        let block = RecoveredBlock::new_unhashed(block, vec![]);
+        let config = TempoEvmConfig::new(Arc::new(spec));
+        let view = View::new(input(&[], &[]));
+        let error = |check_header| {
+            run_pre_block(&config, &block, &view, check_header)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            error(true),
+            "uncaptured account 0xCcCCCCcC00000000000000000000000000000001"
+        );
+        assert_eq!(
+            error(false),
+            format!("uncaptured account {HISTORY_STORAGE_ADDRESS}")
+        );
+    }
 
     fn bundle(reverts: Vec<(Address, AccountRevert)>) -> BundleState {
         BundleState {

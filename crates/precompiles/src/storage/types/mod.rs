@@ -23,7 +23,10 @@ pub(crate) use cache::HandlerCache;
 
 use crate::{
     error::Result,
-    storage::{StorageOps, packing},
+    storage::{
+        StorageOps, packing,
+        slot_keys::{self, Derivation},
+    },
 };
 use alloy::primitives::{Address, U256, keccak256};
 
@@ -77,6 +80,19 @@ impl Layout {
             }
         }
     }
+}
+
+/// Where a field of a contract's storage layout lives. Fields packed into one slot share it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldLayout {
+    /// The slot the field starts at.
+    pub slot: U256,
+    /// Its byte offset in that slot.
+    pub offset: usize,
+    /// How the field is laid out from there.
+    pub layout: Layout,
+    /// How a mapping lays out its values, `None` for any other field.
+    pub values: Option<Layout>,
 }
 
 /// Describes the context in which a storable value is being loaded or stored.
@@ -358,15 +374,23 @@ pub trait StorageKey: sealed::OnlyPrimitives {
     /// Compute storage slot for a mapping with this key.
     ///
     /// Left-pads the key to 32 bytes, concatenates with the slot, and hashes.
-    fn mapping_slot(&self, slot: U256) -> U256 {
+    fn mapping_slot(&self, base_slot: U256) -> U256 {
         let key_bytes = self.as_storage_bytes();
         let key_bytes = key_bytes.as_ref();
         debug_assert!(key_bytes.len() <= 32);
 
         let mut buf = [0u8; 64];
         buf[32 - key_bytes.len()..32].copy_from_slice(key_bytes);
-        buf[32..].copy_from_slice(&slot.to_be_bytes::<32>());
+        buf[32..].copy_from_slice(&base_slot.to_be_bytes::<32>());
 
-        keccak256(buf).into()
+        let derived = keccak256(buf).into();
+        slot_keys::track(
+            derived,
+            Derivation::Mapping {
+                base: base_slot,
+                key: U256::from_be_slice(&buf[..32]),
+            },
+        );
+        derived
     }
 }

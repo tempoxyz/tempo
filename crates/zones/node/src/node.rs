@@ -10,11 +10,12 @@ use crate::{
         mirror_leader,
     },
     follower::PeerTipRegistry,
+    forced_recovery::{self, FORCED_RECOVERY_FILE_NAME},
     replication::{BACKFILL_SERVE_QUEUE_CAPACITY, serve_backfill_requests},
     role::{
         EventSinks, LeaderSequencerDeps, RoleControllerContext, SharedRoleStatus,
-        canonical_recovery_height, route_backfill_requests, route_backfill_responses,
-        route_events_to_generations, run_role_controller,
+        route_backfill_requests, route_backfill_responses, route_events_to_generations,
+        run_role_controller,
     },
     rpc::{
         NodeZoneDebugApi, OperatorWeb3Api, OperatorZoneApi, SequencerRpcContext,
@@ -65,6 +66,7 @@ use reth_transaction_pool::{
 };
 use std::{
     num::NonZeroU32,
+    path::PathBuf,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -734,15 +736,14 @@ where
                 // Seed the applied anchor from the persisted checkpoint so it targets the leader
                 // of the next anchor from the very start (and not after the first post-restart block)
                 schedule.record_applied_anchor(snapshot_anchor);
-                install_manifest_forced_recovery(
-                    ctx.node.provider(),
-                    &l1_provider,
-                    self.portal_address,
-                    snapshot_anchor,
+                forced_recovery::restore(
+                    &ctx.config
+                        .datadir()
+                        .data_dir()
+                        .join(FORCED_RECOVERY_FILE_NAME),
                     p2p.manifest(),
                     &schedule,
-                )
-                .await?;
+                )?;
                 Some(Arc::new(ScheduleLeadershipSink {
                     schedule,
                     manifest: p2p.manifest().clone(),
@@ -801,6 +802,11 @@ where
                     self.encryption_keys.clone().unwrap_or_default(),
                     &task_executor,
                     &sequencer_rpc_slot,
+                    ctx.config
+                        .datadir()
+                        .data_dir()
+                        .join(FORCED_RECOVERY_FILE_NAME),
+                    self.l1_block_tracker.clone(),
                 )
                 .await?,
             )
@@ -1132,95 +1138,6 @@ impl LeadershipSink for ScheduleLeadershipSink {
     }
 }
 
-/// Install the manifest's temporary runtime authority before any role-dependent task starts.
-///
-/// The selected block must remain in the persisted canonical chain. Its historical state restores
-/// the original Tempo anchor and portal epoch, while the current portal snapshot distinguishes an
-/// in-progress recovery from a completed directive left in the manifest after restart.
-///
-/// Canonical ancestry is intentionally a local restart check. Cross-node convergence still relies
-/// on the operational invariant that every descendant was produced on the same chain by the
-/// selected, non-equivocating recovery leader.
-async fn install_manifest_forced_recovery<P>(
-    provider: &P,
-    l1_provider: &alloy_provider::DynProvider<TempoNetwork>,
-    portal_address: Address,
-    snapshot_anchor: u64,
-    manifest: &ZoneManifest,
-    schedule: &LeadershipSchedule,
-) -> eyre::Result<()>
-where
-    P: HeaderProvider<Header = TempoHeader> + StateProviderFactory,
-{
-    let Some(recovery) = manifest.forced_recovery() else {
-        return Ok(());
-    };
-    let portal_leadership = schedule.latest().ok_or_else(|| {
-        eyre::eyre!(
-            "forced recovery requires a portal leadership snapshot at the local Tempo checkpoint"
-        )
-    })?;
-    let recovery_zone_height = canonical_recovery_height(provider, recovery.recovery_block_hash())?;
-    let recovery_anchor = provider
-        .history_by_block_number(recovery_zone_height)?
-        .tempo_block_number()?;
-    let recovery_start_tempo_block = recovery_anchor
-        .checked_add(1)
-        .ok_or_else(|| eyre::eyre!("forced recovery Tempo anchor overflow"))?;
-
-    let recovery_portal_epoch = if recovery_anchor == snapshot_anchor {
-        portal_leadership.epoch
-    } else {
-        ZonePortal::new(portal_address, l1_provider)
-            .leaderEpoch()
-            .block(alloy_rpc_types_eth::BlockId::number(recovery_anchor))
-            .call()
-            .await
-            .map_err(|err| {
-                eyre::eyre!(
-                    "failed to read portal epoch at recovery Tempo block {recovery_anchor}: {err}"
-                )
-            })?
-    };
-    let recovery_epoch = recovery_portal_epoch
-        .checked_add(1)
-        .ok_or_else(|| eyre::eyre!("forced recovery epoch overflow"))?;
-
-    if portal_leadership.epoch >= recovery_epoch {
-        warn!(
-            target: "reth::cli",
-            leader = %recovery.leader(),
-            recovery_epoch,
-            recovery_zone_height,
-            recovery_zone_hash = %recovery.recovery_block_hash(),
-            snapshot_anchor,
-            portal_epoch = portal_leadership.epoch,
-            portal_activation_tempo_block = portal_leadership.activation_tempo_block,
-            "Skipping completed manifest forced recovery; remove the stale directive"
-        );
-        metrics::counter!("zone_forced_recovery_directives_total", "result" => "completed")
-            .increment(1);
-        return Ok(());
-    }
-    schedule.install_forced_recovery(
-        recovery_epoch,
-        recovery.leader().clone(),
-        recovery.recovery_block_hash(),
-        recovery_start_tempo_block,
-    )?;
-    info!(
-        target: "reth::cli",
-        leader = %recovery.leader(),
-        recovery_portal_epoch,
-        recovery_zone_height,
-        recovery_zone_hash = %recovery.recovery_block_hash(),
-        recovery_start_tempo_block,
-        resumed = snapshot_anchor >= recovery_start_tempo_block,
-        "Installed manifest forced recovery"
-    );
-    Ok(())
-}
-
 /// Seed the leadership schedule from the portal snapshot at the local Tempo anchor.
 ///
 /// `snapshot_anchor` is the zone's persisted checkpoint (or the genesis anchor for a fresh zone).
@@ -1310,6 +1227,8 @@ where
         encryption_keys: EncryptionKeyRing,
         task_executor: &TaskExecutor,
         sequencer_rpc_slot: &Arc<OnceLock<SequencerRpcContext>>,
+        forced_recovery_path: PathBuf,
+        l1_block_tracker: L1BlockTracker,
     ) -> eyre::Result<P2PRuntime> {
         let network_id = P2pNetworkId::new(l1_chain_id, portal_address);
         let attestation_domain = AttestationDomain {
@@ -1392,7 +1311,10 @@ where
                 local_secp256k1_address,
                 local_ed25519_public_key.clone(),
                 relayer,
+                l1_provider.clone(),
+                forced_recovery::Store::new(forced_recovery_path),
                 encryption_keys,
+                l1_block_tracker,
             ))
             .expect("the sequencer RPC context is installed exactly once");
 
@@ -2349,14 +2271,12 @@ mod tests {
                 portal.activation_tempo_block,
             ));
             schedule.record_applied_anchor(snapshot_anchor);
-            schedule
-                .install_forced_recovery(
-                    recovery_epoch,
-                    recovery_leader.clone(),
-                    recovery_hash,
-                    recovery_start,
-                )
-                .unwrap();
+            assert!(schedule.install_forced_recovery(
+                recovery_epoch,
+                recovery_leader.clone(),
+                recovery_hash,
+                recovery_start,
+            ));
             schedule
         };
 

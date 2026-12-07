@@ -5,13 +5,42 @@
 use crate::store::WINCODE;
 use alloy_primitives::{B256, U256};
 use reth_primitives_traits::Account;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::{Deref, DerefMut},
+};
 use wincode::{SchemaRead, SchemaWrite};
 
-/// One block's input: its canonical block, the pre-state it reads and the historical
-/// changesets used to check its state changes. All values originate in the archive DB.
-#[derive(Debug, SchemaRead, SchemaWrite)]
+/// One block's input: what [`StoredInput`] holds, and the Tempo L1 state a zone block reads.
+///
+/// It is stored as two wincode values, the [`StoredInput`] then the [`L1Reads`] when there are
+/// any, so Tempo L1 payloads keep their encoding. Only [`crate::store::encode`] writes it, and
+/// it has no wincode encoding of its own, so no encoding can leave out its L1 reads.
+#[derive(Debug)]
 pub struct Input {
+    pub stored: StoredInput,
+    /// Tempo L1 state a zone block reads; empty for a Tempo L1 block.
+    pub l1: L1Reads,
+}
+
+impl Deref for Input {
+    type Target = StoredInput;
+
+    fn deref(&self) -> &StoredInput {
+        &self.stored
+    }
+}
+
+impl DerefMut for Input {
+    fn deref_mut(&mut self) -> &mut StoredInput {
+        &mut self.stored
+    }
+}
+
+/// The stored part of a block's input: its canonical block, the pre-state it reads and the
+/// historical changesets used to check its state changes. All values originate in the archive DB.
+#[derive(Debug, SchemaRead, SchemaWrite)]
+pub struct StoredInput {
     pub number: u64,
     pub parent: [u8; 32],
     pub block: Block,
@@ -24,6 +53,21 @@ pub struct Input {
     pub code: BTreeSet<[u8; 32]>,
     pub hashes: BTreeMap<u64, [u8; 32]>,
     pub phases: Option<Phases>,
+}
+
+/// The Tempo L1 storage a zone block reads, with the value each read returned. Replay serves L1
+/// reads only from here, so a read the block did not record fails it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SchemaRead, SchemaWrite)]
+pub struct L1Reads(pub BTreeMap<L1Read, [u8; 32]>);
+
+/// One read of Tempo L1 state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, SchemaRead, SchemaWrite)]
+pub struct L1Read {
+    /// The L1 block the read is anchored at.
+    pub block: u64,
+    pub account: [u8; 20],
+    /// The storage slot read, or `None` for the account's TIP-1108 configuration commitment.
+    pub slot: Option<[u8; 32]>,
 }
 
 /// Canonical block and historical pre-change expectations, not replay-derived outputs.
@@ -108,7 +152,7 @@ impl Info {
     }
 }
 
-impl Input {
+impl StoredInput {
     /// Bitmaps marking `changeset` within this input's witness. Every changed key must be in
     /// the witness with the same pre-value.
     pub fn mark(&self, changeset: &ChangeSet) -> eyre::Result<(Vec<u8>, Vec<u8>)> {

@@ -228,12 +228,34 @@ pub(crate) fn gen_slots_module(allocated_fields: &[LayoutField<'_>]) -> proc_mac
     // Generate constants and collision check functions
     let constants = packing::gen_constants_from_ir(allocated_fields, false);
     let collision_checks = gen_collision_checks(allocated_fields);
+    let fields = allocated_fields.iter().map(|field| {
+        let consts = PackingConstants::new(field.name);
+        let (ty, slot_const, offset_const) = (field.ty, consts.slot(), consts.offset());
+        let values = match field.kind {
+            FieldKind::Mapping { value, .. } => {
+                quote! { Some(<#value as crate::storage::StorableType>::LAYOUT) }
+            }
+            FieldKind::Direct(_) => quote! { None },
+        };
+        quote! {
+            crate::storage::FieldLayout {
+                slot: #slot_const,
+                offset: #offset_const,
+                layout: <#ty as crate::storage::StorableType>::LAYOUT,
+                values: #values,
+            }
+        }
+    });
 
     quote! {
         pub mod slots {
             use super::*;
 
             #constants
+
+            /// Where each field of the layout lives, in declaration order.
+            pub const FIELDS: &[crate::storage::FieldLayout] = &[#(#fields),*];
+
             #collision_checks
         }
     }
