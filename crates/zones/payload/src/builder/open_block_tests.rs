@@ -71,12 +71,16 @@ impl Fixture {
             .unwrap()
             .extend([
                 (
-                    TIP20Token::from_address_unchecked(PATH_USD_ADDRESS).balances[SENDER]
-                        .slot()
-                        .into(),
-                    U256::from(1_000_000_000u64).into(),
+                    B256::from(
+                        TIP20Token::from_address_unchecked(PATH_USD_ADDRESS).balances[SENDER]
+                            .slot(),
+                    ),
+                    B256::from(U256::from(1_000_000_000u64)),
                 ),
-                (TOTAL_SUPPLY.into(), U256::from(1_000_000_000u64).into()),
+                (
+                    B256::from(TOTAL_SUPPLY),
+                    B256::from(U256::from(1_000_000_000u64)),
+                ),
             ]);
         genesis.alloc.entry(SENDER).or_default();
         let chain_spec = ZoneChainSpec::from_genesis(genesis).unwrap();
@@ -226,7 +230,7 @@ impl Fixture {
             chain_id: Some(self.builder.provider.chain_spec().chain_id()),
             nonce,
             gas_price,
-            gas_limit: 500_000,
+            gas_limit: 5_000_000,
             to: to.into(),
             value: U256::ZERO,
             input: input.into(),
