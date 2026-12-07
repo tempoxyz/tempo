@@ -226,7 +226,8 @@ areas! {
         view: virtual_addresses::VIEW => "The address registry's views answer.",
     }
     Keychain {
-        unrun: [keychain::CHECKS],
+        model: keychain::check => [keychain::CHECKS],
+        view: keychain::VIEW => "The keychain's views the spend checks read answer.",
     }
     ReceivePolicy {
         unrun: [receive_policy::CHECKS],
