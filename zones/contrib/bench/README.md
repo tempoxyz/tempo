@@ -26,7 +26,7 @@ nine latency runs, 12 for the sweep); building a new ref first adds 10 to 15
 minutes on a 96-core host.
 
 Each latency preset runs `--runs` times, each on a fresh topology restored from
-one virgin L1 snapshot per ref and fork:
+one virgin L1 snapshot per ref, fork and harness:
 
 - `full-journey`: the nightly's private journey (encrypted deposit, Earn deposit
   and redemption by withdrawal callback, withdrawal to L1). Reports withdrawal
@@ -43,19 +43,23 @@ Then the throughput sweep runs `zone-transfer` and `zone-withdrawal` on one
 topology each, at in-flight levels 1, 4, 16, 64, 128, 256, 512 and 1024
 (`--sweep`) with an open start rate. It stops at the first level that fails or
 whose p50 exceeds the lowest level's by more than two L1 blocks (1000 ms);
-`max_sustained_per_second` is the best rate within that bound.
+`max_sustained_per_second` is the best rate within that bound. The summary
+records the stop reason even when a level failed before writing a report. If
+the first level fails, the sweep has no sustained rate and the command fails.
 
 Every latency is one txgen dependency edge between client observations, as in
 the nightly, so it includes the client's observation delay (50 ms polling or a
 websocket head). The summary gives each run's p50/p95 and the median across
 runs; it never adds percentiles. Results land in
 `$ZONES_LATENCY_BENCH_HOME/results/<sha>-<time>/` (`summary.json` plus raw txgen
-reports and node logs); the work directory defaults to `~/zones-latency-bench` and
-caches builds, the Earn fixtures, txgen and the L1 snapshot per commit, so a
-second run of the same ref skips straight to the measurements.
+reports and node logs), or in a new directory specified by `--out`. The work
+directory defaults to `~/zones-latency-bench` and caches builds, txgen and
+snapshots. Fixture artifacts are keyed by both the Tempo and Earn commit SHAs.
 
 The harness scripts in this directory come from the checkout that runs the
-script and overwrite the ref's copy, so older refs run the same scenarios;
-`--ref-scripts` keeps the ref's own. Binaries, contracts and the Zone xtask always
-come from the ref. Earn fixtures and txgen are pinned in the script
+script and are copied to a separate worktree, so older refs run the same
+scenarios; `--ref-scripts` uses the ref's own scripts in a clean worktree. The
+summary records the harness mode, script-tree digest and resolved Earn SHA.
+Binaries, local contracts and the Zone xtask always come from the ref. Earn
+fixtures and txgen are pinned in the script
 (`ZONES_LATENCY_BENCH_EARN_REF`, `ZONES_LATENCY_BENCH_TXGEN_REF` override them).

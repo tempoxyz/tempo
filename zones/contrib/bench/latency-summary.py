@@ -63,6 +63,53 @@ def check(report: dict, path: pathlib.Path) -> None:
         raise SystemExit(f"{path}: failed={report.get('failed')} timed_out={report.get('timed_out')}")
 
 
+def summarize_sweeps(root: pathlib.Path) -> dict:
+    attempts = {}
+    with (root / "sweep-attempts.jsonl").open() as manifest:
+        for line in manifest:
+            attempt = json.loads(line)
+            attempts.setdefault(attempt["preset"], []).append(attempt)
+
+    throughput = {}
+    for preset, preset_attempts in attempts.items():
+        levels, sustained = [], []
+        baseline_p50 = None
+        stop_reason = None
+        for attempt in preset_attempts:
+            level, status = attempt["in_flight"], attempt["status"]
+            level_dir = pathlib.Path("throughput") / preset / f"in-flight-{level}"
+            row = {"in_flight": level, "status": status, "ok": status == "completed"}
+            levels.append(row)
+            if status != "completed":
+                log = level_dir.parent / "provision.log" if status == "topology_failed" else level_dir / "run.log"
+                row["log"] = str(log)
+                stop_reason = status
+                break
+
+            report_path = root / level_dir / "report.json"
+            report = json.loads(report_path.read_text())
+            check(report, report_path)
+            e2e = report["client_observed_e2e_latency"]
+            p50 = e2e["p50_ms"]
+            rate = report["completed_scenarios_per_second"]
+            row.update(completed=report["completed"], per_second=round(rate, 2),
+                       p50_ms=round(p50, 1), p95_ms=round(e2e["p95_ms"], 1))
+            if baseline_p50 is None:
+                baseline_p50 = p50
+            if p50 > baseline_p50 + 1000:
+                row["status"] = stop_reason = "latency_degraded"
+                break
+            sustained.append(rate)
+
+        throughput[preset] = {
+            "levels": levels,
+            "max_sustained_per_second": round(max(sustained), 2) if sustained else None,
+            "stop_reason": stop_reason,
+            "rule": "highest rate whose p50 stays within 1000 ms (two L1 blocks) of the lowest in-flight level's",
+        }
+    return throughput
+
+
 def main(root: pathlib.Path) -> None:
     metadata = json.loads((root / "metadata.json").read_text())
     runs, failed_runs = [], []
@@ -87,34 +134,7 @@ def main(root: pathlib.Path) -> None:
             entry["p50_ms"] = round(statistics.median(entry["p50_ms_runs"]), 1)
             entry["p95_ms"] = round(statistics.median(entry["p95_ms_runs"]), 1)
 
-    throughput = {}
-    for preset_dir in sorted(root.glob("throughput/*")):
-        levels = []
-        for report_path in preset_dir.glob("in-flight-*/report.json"):
-            report = json.loads(report_path.read_text())
-            level = int(report_path.parent.name.removeprefix("in-flight-"))
-            ok = not report.get("failed") and not report.get("timed_out")
-            e2e = report.get("client_observed_e2e_latency") or {}
-            levels.append({
-                "in_flight": level,
-                "completed": report["completed"],
-                "ok": ok,
-                "per_second": round(report["completed_scenarios_per_second"], 2),
-                "p50_ms": round(e2e.get("p50_ms", float("nan")), 1),
-                "p95_ms": round(e2e.get("p95_ms", float("nan")), 1),
-            })
-        levels.sort(key=lambda level: level["in_flight"])
-        if not levels:
-            continue
-        base = levels[0]["p50_ms"]
-        sustained = [level for level in levels if level["ok"] and level["p50_ms"] <= base + 1000]
-        throughput[preset_dir.name] = {
-            "levels": levels,
-            "max_sustained_per_second": max((level["per_second"] for level in sustained), default=None),
-            "rule": "highest rate whose p50 stays within 1000 ms (two L1 blocks) of the lowest in-flight level's",
-        }
-
-    json.dump({"metadata": metadata, "latency": latency, "throughput": throughput,
+    json.dump({"metadata": metadata, "latency": latency, "throughput": summarize_sweeps(root),
                "runs": runs, "failed_runs": failed_runs}, sys.stdout, indent=2)
     print()
 
