@@ -53,7 +53,7 @@ asm-keccak = [
 	"reth-node-core/asm-keccak",
 	"zone-node/asm-keccak",
 ]
-jemalloc = ["reth-cli-util/jemalloc", "reth-node-core/jemalloc", "zone-node/jemalloc"]
+jemalloc = []
 # Historical execution corpus commands (`tempo-zone corpus fill/replay/gc`).
 corpus = ["zone-node/corpus"]
 keccak-cache-global = [
