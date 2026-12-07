@@ -14827,7 +14827,9 @@ dependencies = [
 name = "tempo-invariants"
 version = "1.19.2"
 dependencies = [
+ "alloy-consensus",
  "alloy-primitives",
+ "alloy-rlp",
  "alloy-sol-types",
  "evm2",
  "invariants-core",
@@ -17583,6 +17585,7 @@ dependencies = [
  "alloy-sol-types",
  "bincode",
  "evm2",
+ "invariants-core",
  "reth-chainspec",
  "reth-consensus",
  "reth-evm",
@@ -17594,6 +17597,7 @@ dependencies = [
  "tempo-evm",
  "tempo-fuzz-engine",
  "tempo-fuzz-types",
+ "tempo-invariants",
  "tempo-precompiles",
  "tempo-primitives",
  "test-case",

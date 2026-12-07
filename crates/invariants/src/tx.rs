@@ -26,6 +26,7 @@ pub(crate) mod tests {
             hash: Default::default(),
             gas_limit,
             sender: Default::default(),
+            system: false,
             success: true,
             gas_spent,
             fee_limit: Default::default(),
