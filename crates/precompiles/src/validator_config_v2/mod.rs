@@ -233,8 +233,6 @@ impl ValidatorConfigV2 {
     }
 
     fn read_validator_at(&self, index: u64) -> Result<IValidatorConfigV2::Validator> {
-        debug_assert!(index < self.validator_count()?, "OOB index");
-
         let v = self.validators[index as usize].read()?;
         Ok(IValidatorConfigV2::Validator {
             publicKey: v.public_key,
