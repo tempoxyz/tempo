@@ -723,10 +723,8 @@ mod tests {
         assert!(
             matches!(
                 err.0,
-                ConsensusError::BlockTooLarge {
-                    max_rlp_length: max_rlp_block_size(),
-                    ..
-                }
+                ConsensusError::BlockTooLarge { max_rlp_length, .. }
+                    if max_rlp_length == max_rlp_block_size()
             ),
             "unexpected error: {err:?}"
         );
