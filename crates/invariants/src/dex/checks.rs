@@ -58,6 +58,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: CUSTODY_STEP,
         doc: "The DEX's holdings of each token never fall by more than what it owes in it.",
+        since: TempoHardfork::T1A,
         over: |flows: &Flows| flows.tokens(),
         judge: |f, token| {
             let owed = f.owed(*token)?;
@@ -78,6 +79,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         id: DUST,
         doc: "A step raises what the DEX holds beyond what it owes, over all its tokens, by at most one unit per order it fills plus one per book each call fills them in, plus what transfers outside its calls paid it.",
         covers: ["TEMPO-DEX8"],
+        since: TempoHardfork::T1A,
         judge: |f: &Flows| {
             let direct_transfers = f.direct_transfers?;
             // A fill's book is its order's base token, from the order's record or, for one placed and
@@ -127,6 +129,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         id: ORDER_ID,
         doc: "The next order ID only grows, and each order a step creates or places takes a distinct ID the step moved it past.",
         covers: ["TEMPO-DEX1"],
+        since: TempoHardfork::T1A,
         judge: |f: &Flows| {
             // An order placed and cancelled within the step leaves no record, only its event.
             let placed: Vec<u128> =
@@ -169,6 +172,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: ORDER_RECORD,
         doc: "Every order record a step writes or links to decodes as a legacy, V1 or V2 order, or as none.",
+        since: TempoHardfork::T1A,
         over: |flows: &Flows| flows.orders.keys().chain(flows.undecodable.keys()),
         judge: |f, id| {
             Some(f.undecodable.get(*id).map_or(Verdict::Holds, |why| Verdict::Broken(why.clone())))
@@ -178,6 +182,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         id: LEVEL_LIQUIDITY,
         doc: "Before T12, a level's total liquidity moves by exactly the remaining amounts of the orders entering, leaving or filling at it.",
         covers: ["TEMPO-DEX11"],
+        since: TempoHardfork::T1A,
         until: TempoHardfork::T12,
         over: |flows: &Flows| flows.totals(),
         judge: |f, level| {
@@ -208,6 +213,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         id: ORDER_LINKS,
         doc: "A live order rests at a level with orders, links to live orders of its level that link back to it, and has no previous order exactly when it heads its level and no next one exactly when it ends it.",
         covers: ["TEMPO-DEX14"],
+        since: TempoHardfork::T1A,
         over: |flows: &Flows| flows.orders.keys().chain(flows.linked.keys()),
         judge: |f, id| {
             let (id, order) = (**id, f.after(**id)?);
@@ -249,6 +255,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         id: LEVEL_ENDS,
         doc: "A level has a head exactly when it has a tail, and they are live orders of the level with no previous and no next order.",
         covers: ["TEMPO-DEX11", "TEMPO-DEX14", "TEMPO-DEX16"],
+        since: TempoHardfork::T1A,
         over: |flows: &Flows| flows.levels(),
         judge: |f, level| {
             let ends = f.level(level)?.after;
@@ -271,6 +278,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         id: BITMAP,
         doc: "A level's bit in its side's bitmap is set exactly when the level has orders.",
         covers: ["TEMPO-DEX15"],
+        since: TempoHardfork::T1A,
         over: |flows: &Flows| flows.levels(),
         judge: |f, level| {
             let (book, ends) = (f.books.get(&level.book)?, f.level(level)?.after);
@@ -288,6 +296,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         id: BEST_TICK,
         doc: "A pair's best bid is the highest tick its bid bitmap marks, `i16::MIN` if none, and its best ask the lowest its ask bitmap marks, `i16::MAX` if none.",
         covers: ["TEMPO-DEX12", "TEMPO-DEX13"],
+        since: TempoHardfork::T1A,
         over: |flows: &Flows| flows.books.keys(),
         judge: |f, key| {
             let book = &f.books[*key];
@@ -313,6 +322,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         id: FLIP_TICK,
         doc: "A flip order flips at or beyond its tick: a bid at or above it, an ask at or below it.",
         covers: ["TEMPO-DEX17"],
+        since: TempoHardfork::T1A,
         over: |flows: &Flows| flows.orders.keys(),
         judge: |f, id| {
             let order = f.orders[*id].after.filter(|order| order.is_flip)?;
@@ -328,6 +338,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         id: FLIP_TICK_STRICT,
         doc: "Before T5, a flip order never flips at its own tick.",
         covers: ["TEMPO-DEX17"],
+        since: TempoHardfork::T1A,
         until: TempoHardfork::T5,
         over: |flows: &Flows| flows.orders.keys(),
         judge: |f, id| {
@@ -339,6 +350,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
         id: CALL,
         doc: "Each committed `place` and `placeFlip` emits its `OrderPlaced` and stores the order it asked for, escrowing exactly its escrow; each `cancel` and `cancelStaleOrder` emits its `OrderCancelled`, deletes the order, the caller's own for `cancel`, and refunds its escrow to its maker; each swap stays within its `minAmountOut` or `maxAmountIn`, takes exactly its amount in and pays exactly its amount out; and each `withdraw` pays exactly its amount to the caller out of its internal balance. The order a call wrote and what it moved through internal balances are judged only when it is the step's only non-static call into the DEX.",
         covers: ["TEMPO-DEX2", "TEMPO-DEX3", "TEMPO-DEX4", "TEMPO-DEX5", "TEMPO-DEX6", "TEMPO-DEX19"],
+        since: TempoHardfork::T1A,
         over: |flows: &Flows| flows.calls.iter().flatten(),
         judge: |f, call| Some(calls::judge(f, call)),
     },

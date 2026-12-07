@@ -797,6 +797,7 @@ where
                         .datadir()
                         .data_dir()
                         .join(FORCED_RECOVERY_FILE_NAME),
+                    self.l1_block_tracker.clone(),
                 )
                 .await?,
             )
@@ -1218,6 +1219,7 @@ where
         task_executor: &TaskExecutor,
         sequencer_rpc_slot: &Arc<OnceLock<SequencerRpcContext>>,
         forced_recovery_path: PathBuf,
+        l1_block_tracker: L1BlockTracker,
     ) -> eyre::Result<P2PRuntime> {
         let network_id = P2pNetworkId::new(l1_chain_id, portal_address);
         let attestation_domain = AttestationDomain {
@@ -1303,6 +1305,7 @@ where
                 l1_provider.clone(),
                 forced_recovery::Store::new(forced_recovery_path),
                 encryption_keys,
+                l1_block_tracker,
             ))
             .expect("the sequencer RPC context is installed exactly once");
 

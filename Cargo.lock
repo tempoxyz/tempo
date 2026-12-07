@@ -14409,6 +14409,7 @@ dependencies = [
  "tempo-hardfork",
  "tempo-primitives",
  "test-case",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -14443,7 +14444,7 @@ dependencies = [
  "commonware-storage",
  "commonware-stream",
  "commonware-utils",
- "const_format",
+ "const-str",
  "derive_more",
  "eyre",
  "futures",
@@ -14769,6 +14770,7 @@ dependencies = [
  "reth-primitives-traits",
  "reth-trie-common",
  "serde",
+ "serde_json",
  "tempo-chainspec",
  "tempo-contracts",
  "tempo-dkg-onchain-artifacts",

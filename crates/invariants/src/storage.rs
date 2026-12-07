@@ -139,12 +139,16 @@ pub trait Changed {
     fn changed(&self, diff: &Diff) -> Self::Change;
 }
 
-/// The value's change, `None` if the step left its bits as they were. The value fits in one slot.
+/// The value's change, `None` if the step left the bits its contract loads it from as they were:
+/// the whole word for a full-slot value, its own bytes for a packed one. The value fits in one
+/// slot.
 impl<T: Storable> Changed for Slot<T> {
     type Change = Option<Change<T>>;
 
     fn changed(&self, diff: &Diff) -> Self::Change {
-        let held = create_packed_element_mask(self.offset().unwrap_or(0), T::BYTES);
+        let held = self.offset().map_or(U256::MAX, |offset| {
+            create_packed_element_mask(offset, T::BYTES)
+        });
         diff.write(self.address(), self.slot())
             .filter(|write| !((write.change.before ^ write.change.after) & held).is_zero())
             .map(|write| Change {
@@ -232,12 +236,17 @@ impl Write {
     ) -> Self {
         // Whether the hop last taken was a mapping's, and how many words it stepped down.
         let (mut at, mut mapped, mut offset) = (change.slot, false, U256::ZERO);
+        // The word of the value the last mapping hop left, past its value slot.
+        let mut value_word = U256::ZERO;
         for hops in 0..=MAX_HOPS {
             if let Some(derivation) = keys.get(&at) {
                 let (base, key, by_key) = match derivation {
                     Derivation::Mapping { base, key } => (base, key, true),
                     Derivation::Dynamic { base } => (base, offset, false),
                 };
+                if by_key {
+                    value_word = offset;
+                }
                 entries.insert(Entry {
                     address: change.address,
                     base_slot: base,
@@ -251,6 +260,18 @@ impl Write {
                 at.checked_sub(field.slot)
                     .is_some_and(|offset| offset < U256::from(field.layout.slots()))
             }) {
+                // A field's mapping holds only the words its values span. Values of nested
+                // mappings are judged only as the outer value they lie in.
+                if mapped
+                    && fields.iter().any(|field| {
+                        field.slot == at
+                            && field
+                                .values
+                                .is_some_and(|values| value_word >= U256::from(values.slots()))
+                    })
+                {
+                    break;
+                }
                 // `None` when every bit is held, as by a later word of a multi-slot field.
                 let held = match (hops, mapped) {
                     // A field's own slot.
@@ -337,6 +358,8 @@ mod tests {
 
     use std::cell::RefCell;
 
+    use alloy_primitives::B256;
+
     use tempo_precompiles::{
         stablecoin_dex::StablecoinDEX, storage::slot_keys, tip_fee_manager::TipFeeManager,
         tip20::TIP20Token, validator_config_v2::ValidatorConfigV2,
@@ -379,6 +402,45 @@ mod tests {
     }
 
     #[test]
+    fn a_full_slot_value_changes_with_any_bit_and_a_packed_one_with_its_own() {
+        let ([token_address], [holder], [book_key]) = (tokens(), actors(), salts());
+        let (token, dex) = (
+            TIP20Token::from_address_unchecked(token_address),
+            StablecoinDEX::new(),
+        );
+        let keys = RefCell::default();
+        let (role, best_bid) = slot_keys::record(&keys, || {
+            (
+                token.roles[holder][B256::ZERO].slot(),
+                dex.books[book_key].best_bid_tick.clone(),
+            )
+        });
+        let role = Slot::<bool>::new(role, token_address);
+        let beside = best_bid.offset().expect("a packed field") + 2;
+        let diff = Diff::new(
+            post_block(vec![
+                // A role the contract loads as held, then cleared.
+                change(token_address, role.slot(), 0x100, 0),
+                // The best ask's bits beside the best bid's.
+                SlotChange {
+                    after: U256::ONE << (8 * beside),
+                    ..change(dex.address(), best_bid.slot(), 0, 0)
+                },
+            ]),
+            &keys.into_inner(),
+            |_| true,
+        );
+        assert_eq!(
+            role.changed(&diff),
+            Some(Change {
+                before: true,
+                after: false
+            })
+        );
+        assert_eq!(best_bid.changed(&diff), None);
+    }
+
+    #[test]
     fn writes_are_traced_to_their_fields_and_stray_ones_or_bits_break_the_layout() {
         let ([token_address], [holder, spender, outsider], [book_key]) =
             (tokens(), actors(), salts());
@@ -418,6 +480,8 @@ mod tests {
         // beside them breaks the layout, keeping or clearing one doesn't.
         let paused = change(token_address, token.paused.slot(), 0, 0x101);
         let seed = change(token_address, token.balances.slot(), 0, 1);
+        // A balance is one word, while a tick level's liquidity is its second.
+        let past_balance = change(token_address, balance + U256::from(2), 0, 1);
         let validator = SlotChange {
             before: U256::from(3) << 160,
             after: U256::ONE << 160 | U256::from_be_bytes(holder.into_word().0),
@@ -431,7 +495,7 @@ mod tests {
                     ..change(token_address, balance, 1, 0)
                 },
                 change(token_address, allowance, 0, 3),
-                change(token_address, balance + U256::from(2), 0, 1),
+                past_balance,
                 paused,
                 seed,
                 stray,
@@ -487,7 +551,7 @@ mod tests {
             .collect();
         assert_eq!(
             violations,
-            [seed, paused, stray, beyond]
+            [seed, paused, stray, past_balance, beyond]
                 .map(|c| (LAYOUT.into(), format!("{} slot {:#x}", c.address, c.slot)))
         );
 
