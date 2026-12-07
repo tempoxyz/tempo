@@ -388,7 +388,10 @@ pub(crate) fn fallback_bin_dir() -> Option<PathBuf> {
 /// Downloads an extension binary, verifies its checksum and signature, and
 /// returns the path to the verified file in `download_dir`. `file://` URLs are
 /// rejected unless `allow_local` is set.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is distinct install context"
+)]
 fn download_extension(
     binary: &str,
     platform_key: &str,
@@ -399,6 +402,10 @@ fn download_extension(
     allow_local: bool,
     dry_run: bool,
 ) -> Result<Option<PathBuf>, InstallerError> {
+    if !allow_local && !metadata.url.starts_with("https://") {
+        return Err(InstallerError::InsecureDownloadUrl(metadata.url.clone()));
+    }
+
     if dry_run {
         if metadata.signature.is_none() {
             return Err(InstallerError::SignatureMissing(binary.to_string()));
@@ -421,7 +428,7 @@ fn download_extension(
             .error_for_status()?;
         let mut file = fs::File::create(&dst)?;
         copy_limited(response, &mut file, MAX_BINARY_BYTES, "extension binary")?;
-    } else if let Some(path) = file_url_to_path(&metadata.url).filter(|_| allow_local) {
+    } else if let Some(path) = file_url_to_path(&metadata.url) {
         let mut file = fs::File::create(&dst)?;
         copy_limited(
             fs::File::open(path)?,
@@ -497,11 +504,7 @@ fn is_newer(manifest_version: &str, installed_version: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        InstallerError, MAX_BINARY_BYTES, ReleaseBinary, copy_limited, decode_public_key,
-        download_extension, file_url_to_path,
-    };
-    use std::path::Path;
+    use super::*;
 
     #[test]
     fn copy_limited_allows_exact_limit() {
@@ -534,59 +537,58 @@ mod tests {
         }
     }
 
-    fn test_public_key() -> minisign_verify::PublicKey {
+    fn file_binary_manifest(path: &Path) -> ReleaseManifest {
+        ReleaseManifest {
+            version: "1.0.0".to_string(),
+            description: None,
+            binaries: [(platform_binary_name("test"), file_binary(path))].into(),
+            skill: None,
+            skill_sha256: None,
+            skill_signature: None,
+        }
+    }
+
+    /// Resolves an install of a `file://` binary from a manifest said to live at `manifest_loc`.
+    fn resolve_file_binary(manifest_loc: &str, dry_run: bool) -> Result<(), InstallerError> {
+        let src = tempfile::NamedTempFile::new().unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
         let minisign::KeyPair { pk, .. } =
             minisign::KeyPair::generate_unencrypted_keypair().unwrap();
-        decode_public_key(&pk.to_base64()).unwrap()
+        let installer = Installer {
+            bin_dir: bin_dir.path().to_path_buf(),
+        };
+        let source = InstallSource {
+            manifest: Some(manifest_loc.to_string()),
+            public_key: Some(pk.to_base64()),
+        };
+
+        installer
+            .resolve_install(
+                "test",
+                &source,
+                Some(file_binary_manifest(src.path())),
+                dry_run,
+                true,
+            )
+            .map(|_| ())
     }
 
     #[test]
-    fn download_extension_rejects_file_url_when_local_disallowed() {
-        let src = tempfile::NamedTempFile::new().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let metadata = file_binary(src.path());
-
-        let result = download_extension(
-            "tempo-test",
-            "tempo-test-linux-amd64",
-            "1.0.0",
-            &metadata,
-            &test_public_key(),
-            dir.path(),
-            false,
-            false,
-        );
-        assert!(
-            matches!(&result, Err(InstallerError::InsecureDownloadUrl(url)) if *url == metadata.url),
-            "expected InsecureDownloadUrl, got: {result:?}"
-        );
+    fn https_manifest_rejects_file_binary() {
+        for dry_run in [false, true] {
+            let result = resolve_file_binary("https://example.com/manifest.json", dry_run);
+            assert!(
+                matches!(&result, Err(InstallerError::InsecureDownloadUrl(url)) if url.starts_with("file://")),
+                "dry_run={dry_run}: expected InsecureDownloadUrl, got: {result:?}"
+            );
+        }
     }
 
     #[test]
-    fn download_extension_rejects_oversized_binary() {
-        let src = tempfile::NamedTempFile::new().unwrap();
-        src.as_file().set_len(MAX_BINARY_BYTES + 1).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-
-        let result = download_extension(
-            "tempo-test",
-            "tempo-test-linux-amd64",
-            "1.0.0",
-            &file_binary(src.path()),
-            &test_public_key(),
-            dir.path(),
-            true,
-            false,
-        );
+    fn local_manifest_allows_file_binary_in_dry_run() {
         assert!(
-            matches!(
-                result,
-                Err(InstallerError::TooLarge {
-                    what: "extension binary",
-                    limit: MAX_BINARY_BYTES
-                })
-            ),
-            "expected TooLarge, got: {result:?}"
+            resolve_file_binary("/tmp/manifest.json", true)
+                .is_err_and(|err| matches!(err, InstallerError::SignatureMissing(_)))
         );
     }
 
