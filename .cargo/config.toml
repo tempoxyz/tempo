@@ -14,5 +14,4 @@ docs = "doc --workspace --all-features --no-deps"
 VERGEN_IDEMPOTENT = "1"
 
 # Keep C allocations on mimalloc in the allocator benchmark.
-[env]
 CFLAGS = { value = "-DMI_MALLOC_OVERRIDE=1", force = true }
