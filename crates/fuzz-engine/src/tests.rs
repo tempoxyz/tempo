@@ -20,6 +20,7 @@ use reth_evm::{BlockExecutionError, ConfigureEvm as _};
 use reth_execution_types::{AccountUpdate, StateUpdate};
 use reth_trie_common::{
     TrieAccount,
+    bundle_state::PlainAccount,
     root::{state_root_unhashed, storage_root_unhashed},
 };
 use tempo_chainspec::{
@@ -73,7 +74,7 @@ use tempo_primitives::{
 use test_case::test_case;
 
 use crate::{
-    Chain, Engine, Rejection, Tempo, chain, execute,
+    Chain, Engine, GenesisState, Rejection, Tempo, chain, execute,
     ffi::bincode_options,
     invariants,
     state::{self, Contracts, Net},
@@ -398,6 +399,56 @@ fn a_transfer_reports_its_receipt_changes_and_state_root() {
 
     assert_eq!(outcome.state_root, Some(trie_root(&outcome.final_state)));
     assert_ne!(outcome.final_state, genesis_state());
+}
+
+#[test]
+fn the_state_root_commits_to_account_extensions() {
+    let extension = [0xab; 32];
+    let account = |extension: &[u8]| PlainAccount {
+        info: AccountInfo {
+            balance: U256::from(1),
+            extension: extension.to_vec().into(),
+            ..Default::default()
+        },
+        storage: Default::default(),
+    };
+    let expected = state_root_unhashed([(
+        RECIPIENT,
+        TrieAccount {
+            balance: U256::from(1),
+            storage_root: storage_root_unhashed([]),
+            code_hash: alloy_primitives::KECCAK256_EMPTY,
+            extension: extension.to_vec().into(),
+            ..Default::default()
+        },
+    )]);
+
+    let root = state::state_root(
+        &BTreeMap::from([(RECIPIENT, account(&extension))]),
+        Tempo.genesis(),
+    );
+
+    assert_eq!(root, expected);
+    assert_ne!(
+        root,
+        state::state_root(
+            &BTreeMap::from([(RECIPIENT, account(&[]))]),
+            Tempo.genesis()
+        )
+    );
+}
+
+#[test]
+fn the_state_root_follows_storage_set_on_the_genesis() {
+    let mut genesis = Tempo.genesis().clone();
+    genesis.set_storage(PATH_USD_ADDRESS, [(U256::from(1), U256::from(2))]);
+    let accounts = state::after(&genesis.cache, &Default::default());
+    let contracts = Contracts(&[&genesis.cache.contracts]);
+
+    assert_eq!(
+        state::state_root(&accounts, &genesis),
+        trie_root(&state::encode(&accounts, &contracts))
+    );
 }
 
 #[test]
@@ -1028,7 +1079,7 @@ impl Engine for Opening {
         })
     }
 
-    fn genesis(&self) -> &Cache {
+    fn genesis(&self) -> &GenesisState {
         Tempo.genesis()
     }
 
@@ -2495,7 +2546,7 @@ impl Engine for Watching {
         area != tempo_invariants::Area::ConfigurableAccount
     }
 
-    fn genesis(&self) -> &Cache {
+    fn genesis(&self) -> &GenesisState {
         Tempo.genesis()
     }
 

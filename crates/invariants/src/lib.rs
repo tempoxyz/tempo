@@ -278,8 +278,19 @@ mod tests {
     /// `INVARIANTS.md` is the catalog [`all`] renders, rewritten when `UPDATE_CATALOG` is set.
     #[test]
     fn the_catalog_lists_every_check() {
+        let unrun: Vec<String> = Area::ALL
+            .iter()
+            .filter(|area| !area.is_run())
+            .flat_map(|area| area.checks())
+            .map(|check| format!("`{}`", check.id()))
+            .collect();
+        let unrun = if unrun.is_empty() {
+            String::new()
+        } else {
+            format!(" No harness runs {} yet.", unrun.join(", "))
+        };
         let catalog = format!(
-            "# Tempo invariants\n\nGenerated from each check's metadata by `the_catalog_lists_every_check`.\n\n{}",
+            "# Tempo invariants\n\nGenerated from each check's metadata by `the_catalog_lists_every_check`.{unrun}\n\n{}",
             invariants_core::markdown(all())
         );
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/INVARIANTS.md");

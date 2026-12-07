@@ -143,17 +143,18 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
             let mismatches: Vec<String> = replays
                 .iter()
                 .filter_map(|(account, replay)| {
-                    let account = account.map_or("totalSupply".to_string(), |a| a.to_string());
+                    // Named only on a mismatch: formatting each costs more than checking it.
+                    let account = || account.map_or("totalSupply".to_string(), |a| a.to_string());
                     let (before, after) = replay.change.map_or((U512::ZERO, U512::ZERO), |c| {
                         (U512::from(c.before), U512::from(c.after))
                     });
                     let (lhs, rhs) = (before + replay.added, after + replay.taken);
                     if lhs != rhs {
-                        Some(format!("{account} and its events disagree: {lhs} != {rhs}"))
+                        Some(format!("{} and its events disagree: {lhs} != {rhs}", account()))
                     } else {
                         replay
                             .left_u256_at
-                            .map(|index| format!("{account} leaves U256 at transfer {index}"))
+                            .map(|index| format!("{} leaves U256 at transfer {index}", account()))
                     }
                 })
                 .collect();
