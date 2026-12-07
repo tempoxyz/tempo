@@ -15,7 +15,7 @@ on:
         required: false
         default: ""
       feature:
-        description: Git ref for the feature run. Empty = current branch HEAD.
+        description: Git ref for the feature run. Run from main for Slack notifications.
         type: string
         required: false
         default: ""
@@ -343,8 +343,6 @@ on:
         required: false
       VICTORIALOGS_URL:
         required: false
-      SLACK_BENCH_BOT_TOKEN:
-        required: false
       SLACK_BENCH_CHANNEL:
         required: false
 
@@ -417,10 +415,10 @@ jobs:
       VICTORIAMETRICS_URL: ${{ secrets.VICTORIAMETRICS_URL }}
       VICTORIALOGS_URL: ${{ secrets.VICTORIALOGS_URL }}
       VALSCOPE_REPORTS_BASE_URL: ${{ vars.VALSCOPE_REPORTS_BASE_URL }}
-      SLACK_BENCH_BOT_TOKEN: ${{ secrets.SLACK_BENCH_BOT_TOKEN }}
       SLACK_BENCH_CHANNEL: ${{ secrets.SLACK_BENCH_CHANNEL }}
     steps:
       - name: Secure runner
+        id: secure-runner
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Reset workspace directory
@@ -1256,8 +1254,24 @@ jobs:
 
             await core.summary.addRaw(body).write();
 
+      # The benchmark checkout can be an older PR commit. Use the scripts
+      # from this run's workflow revision, not the commit being benchmarked.
+      - name: Check out Slack notification scripts
+        id: slack-scripts
+        if: >-
+          github.repository == 'tempoxyz/tempo' && github.ref == 'refs/heads/main' &&
+          steps.secure-runner.outcome == 'success' &&
+          (env.BENCH_NO_SLACK != 'true' && ((success() && steps.results-dir.outputs.path) || failure()))
+        continue-on-error: true
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          path: .bench-notifier
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
       - name: Send Slack notification (success)
-        if: success() && steps.results-dir.outputs.path && env.BENCH_NO_SLACK != 'true'
+        if: steps.slack-scripts.outcome == 'success' && success() && steps.results-dir.outputs.path && env.BENCH_NO_SLACK != 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           BENCH_WORK_DIR: ${{ steps.results-dir.outputs.path }}
@@ -1265,15 +1279,15 @@ jobs:
           BENCH_FEATURE_NAME: ${{ steps.refs.outputs.feature-name }}
         with:
           script: |
-            const notify = require('./.github/scripts/bench-slack-notify.js');
+            const notify = require('./.bench-notifier/.github/scripts/bench-slack-notify.js');
             await notify.e2e.success({ core, context });
 
       - name: Send Slack notification (failure)
-        if: failure() && env.BENCH_NO_SLACK != 'true'
+        if: steps.slack-scripts.outcome == 'success' && failure() && env.BENCH_NO_SLACK != 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const notify = require('./.github/scripts/bench-slack-notify.js');
+            const notify = require('./.bench-notifier/.github/scripts/bench-slack-notify.js');
             await notify.e2e.failure({ core, context, failedStep: 'running benchmark' });
 
       - name: Update status (failed)
