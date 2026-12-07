@@ -664,16 +664,61 @@ async fn test_many_concurrent_withdrawals_are_batched() -> eyre::Result<()> {
             .await?
             .ok_or_else(|| eyre::eyre!("finalizeWithdrawalBatch tx {tx_hash} not found"))?;
         let call = IZoneOutbox::finalizeWithdrawalBatchCall::abi_decode(tx.input().as_ref())?;
-        slot_sizes.push(call.count.to::<usize>());
+        let count = call.count.to::<usize>();
+        if count > 0 {
+            slot_sizes.push(count);
+        }
     }
     assert_eq!(
         slot_sizes.iter().sum::<usize>(),
         WITHDRAWAL_COUNT,
         "finalized slots should contain every requested withdrawal"
     );
-    let largest_slot = slot_sizes.iter().copied().max().unwrap_or_default();
+    // A batch submitted against an empty portal queue also processes a budget-bounded prefix of
+    // the slot it enqueued. Any rest of that slot spills to the standalone processor.
+    let mut settlement_txs = HashSet::new();
+    let mut atomic_per_slot = HashMap::new();
+    for (event, log) in portal
+        .BatchSubmitted_1_filter()
+        .from_block(withdrawal_start_block)
+        .query()
+        .await?
+    {
+        let Some(tx_hash) = log.transaction_hash else {
+            continue;
+        };
+        settlement_txs.insert(tx_hash);
+        // Batches without withdrawals report the out-of-range NO_QUEUE_INDEX.
+        if let (Ok(slot), Some(count)) = (
+            usize::try_from(event.withdrawalQueueIndex),
+            withdrawals_per_transaction.get(&tx_hash),
+        ) {
+            atomic_per_slot.insert(slot, *count);
+        }
+    }
+    let head_call = portal.withdrawalQueueHead();
+    let tail_call = portal.withdrawalQueueTail();
+    let (head, tail) = tokio::try_join!(head_call.call(), tail_call.call())?;
+    assert_eq!(head, tail, "withdrawal queue should be fully drained");
+    assert_eq!(
+        tail.to::<usize>(),
+        slot_sizes.len(),
+        "each non-empty finalized slot should take the next portal queue index"
+    );
+
+    // Only standalone transactions occupy the in-flight window, so leave out what the settlement
+    // transaction processed.
+    let most_standalone_txs_in_a_slot = slot_sizes
+        .iter()
+        .enumerate()
+        .map(|(slot, size)| {
+            let atomic = atomic_per_slot.get(&slot).copied().unwrap_or_default();
+            (size - atomic).div_ceil(MAX_WITHDRAWALS_PER_BATCH)
+        })
+        .max()
+        .unwrap_or_default();
     assert!(
-        largest_slot.div_ceil(MAX_WITHDRAWALS_PER_BATCH) > TEST_MAX_IN_FLIGHT_BATCHES,
+        most_standalone_txs_in_a_slot > TEST_MAX_IN_FLIGHT_BATCHES,
         "at least one queue slot must require refilling the in-flight window"
     );
 
@@ -696,26 +741,14 @@ async fn test_many_concurrent_withdrawals_are_batched() -> eyre::Result<()> {
         expected_transaction_count,
         "every finalized slot should be split into gas-bounded transactions"
     );
-    // The first slot lands on an empty portal queue, so its batch submission also processes the
-    // slot's budget-bounded prefix. Any rest of that slot spills to the standalone processor.
-    let settlement_txs = portal
-        .BatchSubmitted_1_filter()
-        .from_block(withdrawal_start_block)
-        .query()
-        .await?
-        .into_iter()
-        .filter_map(|(_, log)| log.transaction_hash)
-        .collect::<HashSet<_>>();
+    // The first slot lands on an empty portal queue, so its batch submission processes a prefix.
     assert!(
-        withdrawals_per_transaction
-            .keys()
-            .any(|tx_hash| settlement_txs.contains(tx_hash)),
+        !atomic_per_slot.is_empty()
+            && withdrawals_per_transaction
+                .keys()
+                .any(|tx_hash| settlement_txs.contains(tx_hash)),
         "a withdrawal should be processed in the transaction that settled its batch"
     );
-    let head_call = portal.withdrawalQueueHead();
-    let tail_call = portal.withdrawalQueueTail();
-    let (head, tail) = tokio::try_join!(head_call.call(), tail_call.call())?;
-    assert_eq!(head, tail, "withdrawal queue should be fully drained");
 
     Ok(())
 }
