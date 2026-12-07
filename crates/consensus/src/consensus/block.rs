@@ -15,7 +15,6 @@ use commonware_cryptography::{
     Committable, Digested, Digestible, Signer as _,
     ed25519::{PrivateKey, PublicKey},
 };
-use const_format::concatcp;
 use reth_consensus::ConsensusError;
 use reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
 use reth_primitives_traits::{SealedBlock, SealedOrRecoveredBlock};
@@ -31,7 +30,7 @@ use tempo_evm::consensus::{
 
 /// Error message for a block with more than [`MAX_BLOCK_TRANSACTIONS`] transactions.
 const TOO_MANY_TRANSACTIONS: &str =
-    concatcp!("more than ", MAX_BLOCK_TRANSACTIONS, " transactions");
+    const_str::concat!("more than ", MAX_BLOCK_TRANSACTIONS, " transactions");
 
 /// Consensus block shared through commonware.
 ///

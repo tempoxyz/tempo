@@ -1047,7 +1047,7 @@ The RPC uses a default-deny model. Any method not explicitly listed returns `-32
 
 **Allowed.** `eth_chainId`, `eth_blockNumber`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_getBlockByNumber` and `eth_getBlockByHash` (without full transactions), `eth_syncing`, `eth_coinbase`, `net_version`, `net_listening`, `web3_clientVersion`, `web3_sha3`, `zone_getAuthorizationTokenInfo`, `zone_getZoneInfo`, and `zone_getEncryptionKey`.
 
-**Recipient-scoped.** `zone_deriveDepositAddresses` derives TIP-1094 deposit addresses only for a master ID registered to the authenticated account, from the last settled zone block.
+**Recipient- or creator-scoped.** `zone_deriveDepositAddresses` derives TIP-1094 deposit addresses only for a master ID whose recipient or registration-named creator is the authenticated account, from the last settled zone block. The response names the master ID's recipient and creator.
 
 Fee quotes are caller-independent: `eth_gasPrice` returns the fixed T1 gas price and `eth_maxPriorityFeePerGas` returns `0`.
 
@@ -1087,7 +1087,7 @@ Sequencers and operators retrieve full block data from the unrestricted RPC on p
 
 ### Event Filtering
 
-Every log query names one account in its indexed address topics: the authenticated caller when it names the caller, and otherwise the only address its first, or else its second, indexed topic names. Queries naming no account this way are rejected. Results are restricted to TIP-20 events where that account is a relevant party:
+Every log query names one account in its indexed address topics: the authenticated caller when it names the caller, and otherwise the only address its first, or else its second, indexed topic names. A query for `MasterRegistered` alone may instead name the account in its third indexed topic, the creator; a query whose only address is the address registry and that omits topic0 asks for `MasterRegistered` alone. Queries naming no account this way are rejected. Results are restricted to events where that account is a relevant party:
 
 | Event | Relevant if |
 |-------|-------------|
@@ -1099,8 +1099,9 @@ Every log query names one account in its indexed address topics: the authenticat
 | `VirtualDepositProcessed(to, originator, depositHash, ...)` (zone inbox) | `to == account` |
 | `VirtualDepositFailed(to, originator, depositHash, ...)` (zone inbox) | `to == account` |
 | `WithdrawalRequested(withdrawalIndex, sender, ...)` (zone outbox) | `sender == account` |
+| `MasterRegistered(recipient, masterId, creator, requestHash)` (address registry) | `recipient == account` OR `creator == account` (a zero creator matches no account) |
 
-All other events (system events, configuration events) are filtered out, except `ZoneIdentity` events in org queries. The two TIP-1094 virtual deposit result events count only when the zone inbox emitted them, and `WithdrawalRequested` only when the zone outbox emitted it. The `address` filter parameter must be a zone token address, the receive-policy guard, the zone inbox, the zone outbox, the address registry, or omitted, or be only `ZoneIdentity` for an org query. The RPC server injects topic filters to restrict indexed address parameters to the account, then post-filters results as a final pass. When the account is not the caller, a caller that may not read it gets no logs, without the logs being queried (see [Method Access Control](#method-access-control)).
+All other events (system events, configuration events) are filtered out, except `ZoneIdentity` events in org queries. The two TIP-1094 virtual deposit result events count only when the zone inbox emitted them, `WithdrawalRequested` only when the zone outbox emitted it, and `MasterRegistered` only when the address registry emitted it. A creator never sees the virtual deposit result events of a master ID it created unless it is also the recipient. The `address` filter parameter must be a zone token address, the receive-policy guard, the zone inbox, the zone outbox, the address registry, or omitted, or be only `ZoneIdentity` for an org query. The RPC server injects topic filters to restrict indexed address parameters to the account, then post-filters results as a final pass. When the account is not the caller, a caller that may not read it gets no logs, without the logs being queried (see [Method Access Control](#method-access-control)).
 
 From T15, an org query has `ZoneIdentity` as its only address and names one org ID in its first, or else its second, indexed topic. It returns that org's `ZoneIdentity` events: `OrgCreated`, `OrgAdminUpdated`, `L1TargetUpdated`, `L1PolicyUpdated` and `ReaderUpdated` naming the org first, `MemberAdded` and `MemberRemoved` naming it second, and `EdgeUpdated` naming it either way. `MemberRemoved` names the org the account left. Only the org's admin and its readers at the latest block may read them, and others get no logs, without the logs being queried. They then read all of the org's history.
 
@@ -1130,7 +1131,7 @@ operator RPC transports and the authenticated redacted RPC.
 | `zone_getAuthorizationTokenInfo` | Authenticated redacted RPC only | Returns the authenticated account address and token expiry |
 | `zone_getZoneInfo` | Operator RPC and authenticated redacted RPC | Returns `zoneId`, `isAccessEnforced`, `isGatewayOpen`, `zoneTokens`, `sequencers`, `chainId`, and `tempoBlockNumber` |
 | `zone_getEncryptionKey` | Operator RPC and authenticated redacted RPC | Returns the active sequencer encryption key at the current Tempo L1 head |
-| `zone_deriveDepositAddresses` | Authenticated redacted RPC only | Returns TIP-1094 deposit addresses for the caller's master ID and up to 1024 user tags, using the registry and key versions at the zone block the portal last settled |
+| `zone_deriveDepositAddresses` | Authenticated redacted RPC only | Returns TIP-1094 deposit addresses, with the master ID's recipient and creator, for a master ID whose recipient or creator is the caller and up to 1024 user tags, using the registry and key versions at the zone block the portal last settled |
 
 `zone_getEncryptionKey` reads the active key directly from the portal at the current Tempo L1 head.
 Its response is:
