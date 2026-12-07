@@ -260,8 +260,8 @@ fn execute_with<E: Engine>(
     let contracts = Contracts(&[&cache.contracts]);
     let after = state::after(&pre, &applied);
     outcome.state_diff.total = state::changes(&applied, &contracts);
-    outcome.state_root =
-        matches!(pre_state, PreState::Genesis(_)).then(|| state::state_root(&after));
+    outcome.state_root = matches!(pre_state, PreState::Genesis(_))
+        .then(|| state::state_root(&after, engine.genesis()));
     outcome.final_state = state::encode(&after, &contracts);
     (outcome, rejection)
 }

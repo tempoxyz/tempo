@@ -13,7 +13,7 @@ use alloy_consensus::{
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_sol_types::SolCall;
-use evm2::evm::{Cache, SystemTx};
+use evm2::evm::SystemTx;
 use invariants_core::Report;
 use reth_evm::{BlockExecutionError, BlockValidationError};
 use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork};
@@ -23,7 +23,7 @@ use tempo_contracts::{
 };
 use tempo_evm::TempoEvm;
 use tempo_fuzz_engine::{
-    Anchor, Area, Chain, Engine, Rejection, StepState, chain_spec_on, genesis_cache,
+    Anchor, Area, Chain, Engine, GenesisState, Rejection, StepState, chain_spec_on,
 };
 use tempo_fuzz_types::{ChainSpecInput, ErrorClass, HarnessInputKind, InvariantInfo};
 use tempo_invariants::zone_account::Mirror;
@@ -36,7 +36,7 @@ use tempo_primitives::{
     transaction::envelope::{TEMPO_SYSTEM_TX_SENDER, TEMPO_SYSTEM_TX_SIGNATURE},
 };
 use zone_chainspec::ZoneChainSpec;
-use zone_evm::{ZoneEvmConfig, build_advance_tempo_tx_from_parts};
+use zone_evm::{ZoneConsensus, ZoneEvmConfig, build_advance_tempo_tx_from_parts};
 use zone_precompiles::{
     L1StateError, L1StorageReader,
     ecies::AUTHENTICATED_WITHDRAWAL_ENCRYPTED_SIZE,
@@ -46,7 +46,6 @@ use zone_primitives::constants::{TEMPO_STATE_ADDRESS, ZONE_OUTBOX_ADDRESS, decod
 
 use crate::{
     accounts::{self, AccountChecks},
-    consensus::ZoneConsensus,
     types::{L1RecordedInput, L1StateInput},
 };
 
@@ -57,7 +56,7 @@ pub(crate) static GENESIS: LazyLock<Genesis> =
     LazyLock::new(|| serde_json::from_str(GENESIS_JSON).expect("the zone genesis parses"));
 
 /// The zone genesis allocation, seeded once per process, as the Tempo harness seeds its own.
-static GENESIS_STATE: LazyLock<Cache> = LazyLock::new(|| genesis_cache(&GENESIS));
+static GENESIS_STATE: LazyLock<GenesisState> = LazyLock::new(|| GenesisState::new(&GENESIS));
 
 /// The zone genesis's chain spec.
 static GENESIS_SPEC: LazyLock<TempoChainSpec> =
@@ -68,7 +67,7 @@ static GENESIS_SPEC: LazyLock<TempoChainSpec> =
 pub struct Zone {
     l1: L1,
     /// The zone genesis, anchored to the Tempo genesis on a Tempo chain.
-    genesis: Cow<'static, Cache>,
+    genesis: Cow<'static, GenesisState>,
     /// The TIP-1154 account checks, over the zone's system contracts, `watched` and the accounts
     /// `l1` commits to.
     accounts: AccountChecks,
@@ -87,15 +86,13 @@ impl Zone {
             L1::Chain(chain) => {
                 let mut genesis = GENESIS_STATE.clone();
                 let hash = chain.anchors[0].header().hash_slow();
-                genesis
-                    .storage
-                    .entry(TEMPO_STATE_ADDRESS)
-                    .or_default()
-                    .slots
-                    .extend([
+                genesis.set_storage(
+                    TEMPO_STATE_ADDRESS,
+                    [
                         (TEMPO_BLOCK_HASH, hash.into()),
                         (TEMPO_BLOCK_NUMBER_SLOT, U256::ZERO),
-                    ]);
+                    ],
+                );
                 Cow::Owned(genesis)
             }
         };
@@ -147,7 +144,7 @@ impl Engine for Zone {
         !matches!(area, Area::FeeAmm | Area::Dex | Area::ConfigurableAccount)
     }
 
-    fn genesis(&self) -> &Cache {
+    fn genesis(&self) -> &GenesisState {
         &self.genesis
     }
 

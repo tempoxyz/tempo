@@ -6,7 +6,6 @@ use std::sync::{Arc, LazyLock};
 
 use alloy_consensus::transaction::Recovered;
 use alloy_primitives::Address;
-use evm2::evm::Cache;
 use invariants_core::Report;
 use reth_consensus::{Consensus, HeaderValidator};
 use reth_evm::{BlockExecutionError, BlockExecutorFactory, ConfigureEvm};
@@ -16,11 +15,11 @@ use tempo_fuzz_types::{ChainSpecInput, HarnessInputKind, InvariantInfo};
 use tempo_invariants::Area;
 use tempo_primitives::{Block, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope};
 
-use crate::{Rejection, StepState, chain, state};
+use crate::{GenesisState, Rejection, StepState, chain};
 
 /// The dev genesis allocation, seeded once per process.
-static GENESIS: LazyLock<Cache> =
-    LazyLock::new(|| state::genesis_cache(&tempo_chainspec::spec::DEV.inner.genesis));
+static GENESIS: LazyLock<GenesisState> =
+    LazyLock::new(|| GenesisState::new(&tempo_chainspec::spec::DEV.inner.genesis));
 
 /// An EVM configuration whose blocks execute on Tempo's EVM, as Tempo L1's and a zone's do.
 pub trait EvmConfig:
@@ -88,7 +87,7 @@ pub trait Engine {
     }
 
     /// The state a [`tempo_fuzz_types::PreState::Genesis`] pre-state starts from.
-    fn genesis(&self) -> &Cache;
+    fn genesis(&self) -> &GenesisState;
 
     /// The account the view call `input` to `target` runs as: on a chain that answers an
     /// account-scoped view only to the account it reads, that account. `Address::ZERO` by default.
@@ -171,7 +170,7 @@ impl Engine for Tempo {
         })
     }
 
-    fn genesis(&self) -> &Cache {
+    fn genesis(&self) -> &GenesisState {
         &GENESIS
     }
 }

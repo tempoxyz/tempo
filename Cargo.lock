@@ -14826,7 +14826,9 @@ dependencies = [
 name = "tempo-invariants"
 version = "1.19.2"
 dependencies = [
+ "alloy-consensus",
  "alloy-primitives",
+ "alloy-rlp",
  "alloy-sol-types",
  "invariants-core",
  "tempo-contracts",
@@ -17546,6 +17548,7 @@ dependencies = [
  "evm2",
  "eyre",
  "reth-chainspec",
+ "reth-consensus",
  "reth-evm",
  "reth-evm-ethereum",
  "reth-execution-types",
@@ -17582,8 +17585,6 @@ dependencies = [
  "bincode",
  "evm2",
  "invariants-core",
- "reth-chainspec",
- "reth-consensus",
  "reth-evm",
  "reth-primitives-traits",
  "serde",
@@ -17597,7 +17598,6 @@ dependencies = [
  "tempo-precompiles",
  "tempo-primitives",
  "test-case",
- "thiserror 2.0.21",
  "zone-chainspec",
  "zone-evm",
  "zone-precompiles",
@@ -17692,7 +17692,6 @@ dependencies = [
  "reth-cli-commands",
  "reth-cli-runner",
  "reth-cli-util",
- "reth-consensus",
  "reth-db-api",
  "reth-eth-wire-types",
  "reth-ethereum",
