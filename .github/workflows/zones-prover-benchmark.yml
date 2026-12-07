@@ -140,8 +140,6 @@ on:
         required: false
         default: never
     secrets:
-      SLACK_BENCH_BOT_TOKEN:
-        required: false
       SLACK_BENCH_CHANNEL:
         required: false
       BENCH_VICTORIAMETRICS_URL:
@@ -385,7 +383,6 @@ jobs:
         if: success() && (env.BENCH_SLACK == 'always' || env.BENCH_SLACK == 'on-win')
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          SLACK_BENCH_BOT_TOKEN: ${{ secrets.SLACK_BENCH_BOT_TOKEN }}
           SLACK_BENCH_CHANNEL: ${{ secrets.SLACK_BENCH_CHANNEL }}
         with:
           script: |
@@ -395,7 +392,6 @@ jobs:
         if: failure() && env.BENCH_SLACK != 'never' && env.BENCH_SLACK != 'on-win'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          SLACK_BENCH_BOT_TOKEN: ${{ secrets.SLACK_BENCH_BOT_TOKEN }}
           SLACK_BENCH_CHANNEL: ${{ secrets.SLACK_BENCH_CHANNEL }}
           STEP_BENCH_OUTCOME: ${{ steps.bench.outcome }}
         with:
