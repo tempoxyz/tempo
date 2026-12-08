@@ -7,7 +7,7 @@
 //! capacity now covers, without waiting for someone else to do so. Every decision is made from the
 //! portal's current state, so a restart loses nothing.
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::atomic::Ordering, time::Duration};
 
 use alloy_network::ReceiptResponse as _;
 use alloy_primitives::{Address, U256};
@@ -141,10 +141,10 @@ impl WithdrawalProcessor {
         let pending = backlogs.iter().fold(0u64, |total, (_, head, tail)| {
             total.saturating_add(tail - head)
         });
-        // A failed chunk's tokens are missing from the sum, so keep the last full count.
-        if complete {
-            self.drain_metrics.pending_entries.set(pending as f64);
-        }
+        let last = self.pending_entries.load(Ordering::Relaxed);
+        let reported = reported_pending_entries(last, pending, complete);
+        self.pending_entries.store(reported, Ordering::Relaxed);
+        self.drain_metrics.pending_entries.set(reported as f64);
         if paused {
             debug!(pending, "Portal is paused; token queues are not drained");
             return Ok(false);
@@ -477,6 +477,13 @@ fn plan_drain(queue: &TokenQueue, max_batch_gas: u64) -> (u64, u64) {
     )
 }
 
+/// The `pending_entries` value to report after a scan that summed `pending` entries. A scan where
+/// some chunk's read failed misses that chunk's tokens, so its sum is only a lower bound and never
+/// lowers the `last` value reported.
+fn reported_pending_entries(last: u64, pending: u64, complete: bool) -> u64 {
+    if complete { pending } else { last.max(pending) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,6 +718,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A complete scan reports its sum; an incomplete one never lowers the last value, but raises
+    /// it, including from the initial zero.
+    #[test]
+    fn reports_pending_entries_as_lower_bound_after_failed_read() {
+        assert_eq!(reported_pending_entries(10, 3, true), 3);
+        assert_eq!(reported_pending_entries(10, 3, false), 10);
+        assert_eq!(reported_pending_entries(0, 3, false), 3);
+        assert_eq!(reported_pending_entries(3, 10, false), 10);
     }
 
     /// The drain rescans only when its receipt shows `maxEntries` records completed.
