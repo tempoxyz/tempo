@@ -20,10 +20,12 @@ use alloy_eips::eip2718::Encodable2718;
 use alloy_provider::{Provider, ProviderBuilder};
 use alloy_signer::SignerSync;
 use alloy_sol_types::{SolCall, SolError};
+use eyre::OptionExt as _;
 use futures::{SinkExt, StreamExt};
 use p256::{ecdsa::SigningKey as P256SigningKey, elliptic_curve::rand_core::OsRng};
 use serde_json::{Value, json};
 use std::{collections::HashSet, time::Duration};
+use tempo_alloy::test_utils::CallBuilderExt as _;
 use tempo_chainspec::spec::{TEMPO_T0_BASE_FEE, TEMPO_T1_BASE_FEE};
 use tempo_contracts::{
     precompiles::{
@@ -48,6 +50,7 @@ use tokio_tungstenite::{
     connect_async,
     tungstenite::{Message, client::IntoClientRequest},
 };
+use zone_rpc::types::EstimateWithdrawalFeeResponse;
 
 fn corrupt_token_hex(token: &str) -> String {
     let mut bytes = hex::decode(token).expect("token hex should decode");
@@ -1717,12 +1720,7 @@ async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
         .connect_http(ctx.l1().http_url().clone());
     let admin_portal = ZonePortal::new(ctx.portal_address(), &admin);
     let zone_gas_rate = 7;
-    admin_portal
-        .setZoneGasRate(zone_gas_rate)
-        .send()
-        .await?
-        .get_receipt()
-        .await?;
+    admin_portal.setZoneGasRate(zone_gas_rate).mined().await?;
 
     let zone_provider = ctx.zone.provider();
     let outbox = IZoneOutbox::new(ZONE_OUTBOX_ADDRESS, &zone_provider);
@@ -1789,7 +1787,7 @@ async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
     let response = ctx
         .call_as_user("zone_estimateWithdrawalFee", params, &caller)
         .await?;
-    let estimate: zone_rpc::types::EstimateWithdrawalFeeResponse =
+    let estimate: EstimateWithdrawalFeeResponse =
         serde_json::from_value(response["result"].clone())
             .map_err(|err| eyre::eyre!("{err}: {response}"))?;
     let gas_limit = estimate.gas_limit.to::<u64>();
@@ -1835,11 +1833,11 @@ async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
     let fee = u128::from(portal.FIXED_DEPOSIT_GAS().block(at).call().await?) * zone_gas_rate;
     assert_eq!(deposit.fee.to::<u128>(), fee);
     let block = l1_provider
-        .get_block_by_number(deposit.tempo_block_number.to::<u64>().into())
+        .get_block_by_number(deposit.tempo_block_number.into())
         .await?
-        .ok_or_else(|| eyre::eyre!("missing Tempo block"))?;
+        .ok_or_eyre("missing Tempo block")?;
     let base_fee = alloy_consensus::BlockHeader::base_fee_per_gas(&block.header)
-        .ok_or_else(|| eyre::eyre!("Tempo block has no base fee"))?;
+        .ok_or_eyre("Tempo block has no base fee")?;
     let bounceback_fee = calc_gas_balance_spending(
         portal.bouncebackGas().block(at).call().await?,
         base_fee.into(),
