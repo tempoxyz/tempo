@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use alloy_consensus::transaction::Recovered;
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, U256};
-use invariants_core::Report;
+use invariants_core::{Report, Violation};
 use reth_consensus::{Consensus, HeaderValidator};
 use reth_evm::{BlockExecutionError, BlockExecutorFactory, ConfigureEvm, Database};
 use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork, spec::TempoConsensusSpec};
@@ -106,6 +106,12 @@ pub trait Engine {
     /// Whether `area`'s checks apply to the chain, which runs its contracts. Every area by default.
     fn runs(_area: Area) -> bool {
         true
+    }
+
+    /// Whether `violation`, from one of the areas the chain runs, is how the chain works by design
+    /// rather than a break, so the harness leaves it out of the step's failures. None by default.
+    fn waives(_violation: &Violation) -> bool {
+        false
     }
 
     /// The state a [`tempo_fuzz_types::PreState::Genesis`] pre-state starts from.

@@ -18,7 +18,7 @@ use alloy_primitives::{Address, B256, Bytes, Log, U256, b256};
 use alloy_sol_types::SolCall;
 use evm2::evm::{Db, DynDatabase, SystemTx};
 use eyre::OptionExt as _;
-use invariants_core::Report;
+use invariants_core::{Report, Violation};
 use reth_evm::{BlockExecutionError, BlockValidationError, Database};
 use reth_primitives_traits::SealedHeader;
 use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork};
@@ -180,6 +180,15 @@ impl Engine for Zone {
                 | Area::VirtualAddresses
                 | Area::ConfigurableAccount
         )
+    }
+
+    /// A zone enables each token, pathUSD included, with pathUSD as its quote token, so pathUSD
+    /// quotes itself; quote token updates are disabled on zones, so its chain never changes.
+    fn waives(violation: &Violation) -> bool {
+        violation.id == tempo_invariants::tip20::QUOTE_GRAPH
+            && violation.subject
+                == format!("token={}", tempo_contracts::precompiles::PATH_USD_ADDRESS)
+            && violation.detail == "quote token chain cycles"
     }
 
     fn genesis(&self) -> &GenesisState {
@@ -648,5 +657,22 @@ mod tests {
     #[test_case(ACCOUNT_KEYCHAIN_ADDRESS, IAccountKeychain::getKeyCall { account: OWNER, keyId: OTHER }.abi_encode() => OWNER)]
     fn views_run_as_the_account_a_scoped_getter_reads(target: Address, data: Vec<u8>) -> Address {
         Zone::new(L1::state(L1StateInput::default()), [], []).view_caller(target, &data)
+    }
+
+    #[test]
+    fn waives_only_path_usd_quoting_itself() {
+        let cycle = |token: Address| Violation {
+            id: tempo_invariants::tip20::QUOTE_GRAPH.into(),
+            subject: format!("token={token}"),
+            detail: "quote token chain cycles".to_string(),
+        };
+        assert!(Zone::waives(&cycle(PATH_USD_ADDRESS)));
+        assert!(!Zone::waives(&cycle(address!(
+            "20C0000000000000000000000000000000000001"
+        ))));
+        assert!(!Zone::waives(&Violation {
+            detail: "USD token has non-USD quote currency EUR".to_string(),
+            ..cycle(PATH_USD_ADDRESS)
+        }));
     }
 }
