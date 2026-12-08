@@ -48,3 +48,11 @@ contracts, the input's accounts and those L1 commits to, against L1's commitment
 anchor. On L1 state given as storage, the same at every block, they cannot see a commitment change
 from one anchor to the next, and they compare the zone with the same commitments its overlay reads;
 on a Tempo chain the harness executes, commitments change as its transactions configure accounts.
+
+Every step after the pre-state is also judged against the zone's own protocol rules
+(`TEMPO-ZONE-TRANSFER-ADMISSION`, `TEMPO-ZONE-MINT-BURN-AUTHORITY`, `TEMPO-ZONE-IDENTITY-*`,
+`TEMPO-ZONE-WITHDRAWAL-REQUEST`, `TEMPO-ZONE-RESERVED-NO-CREDIT` and `TEMPO-ZONE-T15-PREDEPLOYS`,
+in [`tempo-invariants`](../../invariants/src/zone_protocol)): the TIP-20 transfers, mints and burns
+its logs show, its ZoneIdentity calls and events, and its withdrawal requests, beside the
+ZoneIdentity registry before the step and the portal's enforcement flag and registrar at the zone's
+anchor. A transfer's org route is read only when the step left the registry unchanged.

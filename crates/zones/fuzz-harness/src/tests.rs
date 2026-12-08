@@ -13,7 +13,7 @@ use tempo_contracts::{
         ACCOUNT_KEYCHAIN_ADDRESS, IAccountKeychain, ISignatureVerifier, ITIP20, PATH_USD_ADDRESS,
         SIGNATURE_VERIFIER_ADDRESS,
     },
-    zones::{IZoneOutbox, ZONE_IDENTITY_ADDRESS, ZONE_OUTBOX_ADDRESS},
+    zones::{IZoneIdentity, IZoneOutbox, ZONE_IDENTITY_ADDRESS, ZONE_OUTBOX_ADDRESS},
 };
 use tempo_fuzz_engine::{Area, Engine, Rejection, ffi::bincode_options};
 use tempo_fuzz_types::{
@@ -142,10 +142,16 @@ fn zone_identity() -> AccountInput {
 
 /// Tempo state with the portal enforcing ZoneIdentity when `enforced`, which zone transfers need.
 fn l1(enforced: bool) -> L1StateInput {
+    l1_registered(enforced, Address::ZERO)
+}
+
+/// [`l1`], with `registrar` as the portal's ZoneIdentity registrar.
+fn l1_registered(enforced: bool, registrar: Address) -> L1StateInput {
     let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
     StorageCtx::enter(&mut storage, || {
         let mut portal = ZonePortalStorage::new(portal_address(ZONE_ID));
         portal.identity_enforced.write(enforced)?;
+        portal.identity_registrar.write(registrar)?;
         portal.token_configs[PATH_USD_ADDRESS].write(PortalTokenConfig {
             enabled: true,
             deposits_active: true,
@@ -293,8 +299,15 @@ fn t15_transfers_follow_identity_enforcement() {
         receipts(&outcome),
         [ADVANCED, (TxIndex::Input(0), TxOutcome::Success)]
     );
-    // The Tempo protocol invariants judge zone steps, not only Tempo L1's.
-    for id in ["TEMPO-TIP20-TRANSFER-EVENTS", "TEMPO-TIP20-SUPPLY-BALANCES"] {
+    // The Tempo protocol invariants judge zone steps, not only Tempo L1's, and the zone's own
+    // protocol checks judge the transfer and the T15 predeploy removal.
+    for id in [
+        "TEMPO-TIP20-TRANSFER-EVENTS",
+        "TEMPO-TIP20-SUPPLY-BALANCES",
+        "TEMPO-ZONE-TRANSFER-ADMISSION",
+        "TEMPO-ZONE-RESERVED-NO-CREDIT",
+        "TEMPO-ZONE-T15-PREDEPLOYS",
+    ] {
         let counts = &outcome.invariant_counts[id];
         assert!(counts.armed > 0, "{id} never armed: {counts:?}");
     }
@@ -408,6 +421,48 @@ fn a_withdrawal_is_finalized_with_its_sender_revealed_at_the_end_of_its_block() 
     );
     let steps = &outcome.state_diff.blocks[0];
     assert_eq!((steps.synthesized.len(), steps.txs.len()), (2, 2));
+    for id in [
+        "TEMPO-ZONE-WITHDRAWAL-REQUEST",
+        "TEMPO-ZONE-MINT-BURN-AUTHORITY",
+    ] {
+        let counts = &outcome.invariant_counts[id];
+        assert!(counts.armed > 0, "{id} never armed: {counts:?}");
+    }
+}
+
+#[test]
+fn registry_changes_are_judged_against_the_registrar_and_org_admins() {
+    let member = address!("00000000000000000000000000000000000000d4");
+    let create = IZoneIdentity::createOrgCall { admin: SENDER };
+    let add = IZoneIdentity::addMembersCall {
+        orgId: 2,
+        accounts: vec![member],
+    };
+    let hand_over = IZoneIdentity::setOrgAdminCall {
+        orgId: 2,
+        admin: RECIPIENT,
+    };
+    let outcome = execute(
+        TempoHardfork::T15,
+        l1_registered(true, SENDER),
+        vec![vec![
+            call(0, ZONE_IDENTITY_ADDRESS, create.abi_encode()),
+            call(1, ZONE_IDENTITY_ADDRESS, add.abi_encode()),
+            call(2, ZONE_IDENTITY_ADDRESS, hand_over.abi_encode()),
+        ]],
+    );
+    let succeeded = |index| (TxIndex::Input(index), TxOutcome::Success);
+    assert_eq!(
+        receipts(&outcome),
+        [ADVANCED, succeeded(0), succeeded(1), succeeded(2)]
+    );
+    for id in [
+        "TEMPO-ZONE-IDENTITY-AUTHORITY",
+        "TEMPO-ZONE-IDENTITY-WELLFORMED",
+    ] {
+        let counts = &outcome.invariant_counts[id];
+        assert!(counts.armed >= 3, "{id} armed too rarely: {counts:?}");
+    }
 }
 
 /// An empty block on `fork`, its input edited by `edit`.

@@ -11,6 +11,7 @@
 mod accounts;
 mod chain;
 mod engine;
+mod protocol;
 mod types;
 
 use core::ffi::c_int;

@@ -48,6 +48,7 @@ use zone_primitives::constants::{TEMPO_STATE_ADDRESS, ZONE_OUTBOX_ADDRESS, decod
 
 use crate::{
     accounts::{self, AccountChecks, Last},
+    protocol,
     types::{L1RecordedInput, L1StateInput},
 };
 
@@ -166,6 +167,7 @@ impl Engine for Zone {
         report: &mut Report,
     ) {
         self.accounts.check(last, state, report);
+        protocol::check(state, report);
     }
 
     /// The sequencer leaves out the transactions the zone rejects.
@@ -175,6 +177,9 @@ impl Engine for Zone {
 
     fn own_invariants() -> Vec<InvariantInfo> {
         accounts::catalog()
+            .into_iter()
+            .chain(protocol::catalog())
+            .collect()
     }
 
     /// First argument of an account-scoped getter, which every one takes as the account it reads.
