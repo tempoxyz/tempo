@@ -283,6 +283,9 @@ impl Channels {
         };
         // The settled amount of each channel as the step's calls left it.
         let mut settled: Vec<(B256, u128)> = Vec::new();
+        // The commitment flag of each channel the step's calls opened, which a channel the same
+        // step closes leaves in no state word.
+        let mut opened_flags: Vec<(B256, bool)> = Vec::new();
 
         let frames = diff
             .calls_to(TIP20_CHANNEL_RESERVE_ADDRESS)
@@ -306,15 +309,17 @@ impl Channels {
                         .map(|(_, after)| after)
                         .filter(|after| after.exists())
                         .map(State::committed);
+                    let recorded: Vec<(Address, B256)> = events::<OpeningCommitmentRecorded>(logs)
+                        .filter(|recorded| recorded.channelId == opened.channelId)
+                        .map(|recorded| (recorded.signer, recorded.commitment))
+                        .collect();
+                    set_flag(&mut opened_flags, opened.channelId, !recorded.is_empty());
                     channels.opened.push(Opened {
                         id: opened.channelId,
                         salt: opened.salt,
                         signer,
                         committed,
-                        recorded: events::<OpeningCommitmentRecorded>(logs)
-                            .filter(|recorded| recorded.channelId == opened.channelId)
-                            .map(|recorded| (recorded.signer, recorded.commitment))
-                            .collect(),
+                        recorded,
                         commitment: if t15 {
                             commitment(reader, signer)
                         } else {
@@ -330,7 +335,7 @@ impl Channels {
                         continue;
                     }
                     let id = call.descriptor.id(chain_id);
-                    let Some(flag) = state(reader, diff, id).and_then(committed) else {
+                    let Some(flag) = flag(reader, diff, &opened_flags, id) else {
                         continue;
                     };
                     let signer = signer_of(&call.descriptor);
@@ -353,7 +358,7 @@ impl Channels {
                     if let Some(new) = events::<Settled>(logs).find(|s| s.channelId == id) {
                         set_settled(&mut settled, id, new.newSettled.to());
                     }
-                    if state(reader, diff, id).and_then(committed) == Some(true) {
+                    if flag(reader, diff, &opened_flags, id) == Some(true) {
                         channels.vouchers.push(Voucher {
                             id,
                             method: "settle",
@@ -369,13 +374,21 @@ impl Channels {
                     let Some(words) = state(reader, diff, id) else {
                         continue;
                     };
+                    // A channel this step opened starts with nothing settled.
                     let before = settled
                         .iter()
                         .find(|(channel, _)| *channel == id)
-                        .map_or_else(|| words.0.settled(), |&(_, amount)| amount);
+                        .map(|&(_, amount)| amount)
+                        .or_else(|| {
+                            opened_flags
+                                .iter()
+                                .any(|(channel, _)| *channel == id)
+                                .then_some(0)
+                        })
+                        .unwrap_or_else(|| words.0.settled());
                     let capture: u128 = call.captureAmount.to();
                     // A close checks a voucher only when it captures more than was settled.
-                    if capture > before && committed(words) == Some(true) {
+                    if capture > before && flag(reader, diff, &opened_flags, id) == Some(true) {
                         channels.vouchers.push(Voucher {
                             id,
                             method: "close",
@@ -399,6 +412,22 @@ fn state<R: Reader>(reader: &mut R, diff: &Diff, id: B256) -> Option<(State, Sta
         .word_before(TIP20_CHANNEL_RESERVE_ADDRESS, slot)
         .unwrap_or(after);
     Some((State(before), State(after)))
+}
+
+/// The commitment flag of channel `id`: as the step's own open recorded it, else as its state
+/// word shows.
+fn flag<R: Reader>(reader: &mut R, diff: &Diff, opened: &[(B256, bool)], id: B256) -> Option<bool> {
+    match opened.iter().rev().find(|(channel, _)| *channel == id) {
+        Some(&(_, flag)) => Some(flag),
+        None => state(reader, diff, id).and_then(committed),
+    }
+}
+
+fn set_flag(opened: &mut Vec<(B256, bool)>, id: B256, flag: bool) {
+    match opened.iter_mut().find(|(channel, _)| *channel == id) {
+        Some((_, current)) => *current = flag,
+        None => opened.push((id, flag)),
+    }
 }
 
 /// The commitment flag of a channel that exists after or before the step.
@@ -600,5 +629,102 @@ mod tests {
             ["TEMPO-CR-COMMITTED-VOUCHERS"]
         );
         assert_eq!(broken(&m, TempoHardfork::T14), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_channel_opened_and_closed_in_one_step_keeps_its_commitment() {
+        use std::collections::BTreeMap;
+
+        use invariants_core::{CallKind, Effects, Frame, Outcome};
+
+        use tempo_precompiles::storage::slot_keys::SlotKeys;
+
+        use crate::{Ran, tip20::tests::MemReader};
+
+        const CHAIN: u64 = 4217;
+        let descriptor = ChannelDescriptor {
+            payer: SIGNER,
+            payee: Address::repeat_byte(0x44),
+            operator: Address::ZERO,
+            token: Address::repeat_byte(0x55),
+            salt: SALT,
+            authorizedSigner: Address::ZERO,
+            expiringNonceHash: B256::ZERO,
+        };
+        let id = descriptor.id(CHAIN);
+        let log = |data| Log {
+            address: TIP20_CHANNEL_RESERVE_ADDRESS,
+            data,
+        };
+        let opened = ChannelOpened {
+            channelId: id,
+            payer: SIGNER,
+            payee: descriptor.payee,
+            operator: Address::ZERO,
+            token: descriptor.token,
+            authorizedSigner: Address::ZERO,
+            salt: SALT,
+            expiringNonceHash: B256::ZERO,
+            deposit: alloy_primitives::aliases::U96::from(10),
+        };
+        let recorded = OpeningCommitmentRecorded {
+            channelId: id,
+            signer: SIGNER,
+            commitment: SALT,
+        };
+        let mut signature = vec![0u8; 65];
+        signature[64] = 27;
+        let frame = |input: Vec<u8>, logs| Frame {
+            parent: None,
+            kind: CallKind::Call,
+            caller: SIGNER,
+            target: TIP20_CHANNEL_RESERVE_ADDRESS,
+            input: input.into(),
+            value: U256::ZERO,
+            committed: true,
+            outcome: Outcome::Return(Bytes::new()),
+            logs,
+        };
+        let open = openCall {
+            payee: descriptor.payee,
+            operator: Address::ZERO,
+            token: descriptor.token,
+            deposit: alloy_primitives::aliases::U96::from(10),
+            salt: SALT,
+            authorizedSigner: Address::ZERO,
+        };
+        let close = closeCall {
+            descriptor,
+            cumulativeAmount: alloy_primitives::aliases::U96::from(5),
+            captureAmount: alloy_primitives::aliases::U96::from(5),
+            signature: signature.into(),
+        };
+        let effects = Effects {
+            changes: Vec::new(),
+            logs: vec![
+                log(opened.encode_log_data()),
+                log(recorded.encode_log_data()),
+            ],
+            calls: Some(vec![
+                frame(open.abi_encode(), 0..2),
+                frame(close.abi_encode(), 2..2),
+            ]),
+            ran: Ran::PreBlock,
+        };
+        let diff = Diff::new(effects, &SlotKeys::default(), |_| true);
+        let mut reader = MemReader {
+            storage: BTreeMap::new(),
+            report: Report::default(),
+            spec: TempoHardfork::T15,
+            is_zone: false,
+        };
+        let channels = Channels::read(&mut reader, &diff, CHAIN);
+        assert_eq!(channels.opened.len(), 1);
+        assert_eq!(channels.opened[0].committed, None);
+        assert_eq!(channels.vouchers.len(), 1, "the close's voucher is judged");
+        assert_eq!(
+            broken(&channels, TempoHardfork::T15),
+            ["TEMPO-CR-COMMITTED-VOUCHERS"]
+        );
     }
 }

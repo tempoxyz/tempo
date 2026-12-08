@@ -156,7 +156,8 @@ pub struct Movement {
     pub to: Address,
     pub amount: U256,
     /// The ZoneIdentity route from `from` to `to` for `token` before the step; `None` when
-    /// unread, when the step changed the registry, or for a movement no edge governs.
+    /// unread, when the step changed the registry, or for a mint, a burn, or a movement in a
+    /// system transaction.
     pub route: Option<Route>,
 }
 
@@ -307,6 +308,9 @@ pub struct QueueEntry {
     pub amount: u128,
     /// The Tempo account a refund of the entry pays; `None` for a bounce-back, which has none.
     pub refund_to: Option<Address>,
+    /// The zone account a bounce-back pays, the fallback recipient its withdrawal stored; `None`
+    /// for any other entry, or when unread.
+    pub to: Option<Address>,
     /// The inbox events naming the entry, in order.
     pub settled: Vec<Settled>,
 }
