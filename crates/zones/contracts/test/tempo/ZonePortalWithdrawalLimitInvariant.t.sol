@@ -63,7 +63,7 @@ contract WithdrawalLimitHandler {
 /// @notice Stateful fuzzing of TIP-1150 limits on two tokens: main-queue payouts, queued partial
 ///         payouts, failed deliveries, deposit bounce-back fees, refund claims, pauses, time and
 ///         limit changes by the factory owner. Checks the outflow bound over every window with an
-///         unchanged limit (WL1), that refund claims pay nothing during a backlog (WL5), the
+///         unchanged limit (WL1), that refund claims pay nothing during a backlog (WL30), the
 ///         installment pattern (WL7), capacity against maxAmount, and that every withdrawn unit
 ///         is paid, bounced back, parked or still queued (WL6).
 contract ZonePortalWithdrawalLimitInvariantTest is BaseTest {
@@ -359,7 +359,7 @@ contract ZonePortalWithdrawalLimitInvariantTest is BaseTest {
         }
     }
 
-    /// @dev WL5: a refund claim pays nothing while its token has a backlog.
+    /// @dev WL30: a refund claim pays nothing while its token has a backlog.
     function invariant_noRefundPaidDuringBacklog() public view {
         for (uint256 t; t < tokens.length; ++t) {
             assertEq(ledgers[tokens[t]].claimsPaidDuringBacklog, 0, "claim during backlog");
