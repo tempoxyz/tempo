@@ -1150,11 +1150,10 @@ uses JSON-RPC quantity encoding. Key rotation is visible immediately on L1 and d
 Zone to process the corresponding Tempo block.
 
 `zone_estimateWithdrawalFee({ token, to, amount, data?, revealOrg? })` takes the fields of a
-`requestWithdrawal` that its callback depends on. Without `data` it estimates a plain withdrawal;
-`revealOrg` without `data` is invalid, as is `data` longer than the outbox's 1024-byte limit. With
-`data` it simulates the portal's `deliverWithdrawal` call on the latest Tempo block, with a sender tag
-that does not depend on the caller and the caller's org only when `revealOrg` is set and ZoneIdentity
-is enforced, as the outbox does. If `eth_estimateGas` of that call fails, it returns Tempo's error,
+`requestWithdrawal` that its callback depends on, and doesn't check what the outbox checks. Without
+`data` it estimates a plain withdrawal. With `data` it simulates the portal's `deliverWithdrawal`
+call on the latest Tempo block, with a zero sender tag and the caller's org only when `revealOrg` is
+set and ZoneIdentity is enforced, as the outbox does. If `eth_estimateGas` of that call fails, it returns Tempo's error,
 such as code 3 with the revert data. Otherwise it searches below that estimate for the least callback
 gas limit that succeeds, stopping within 1.5% above it. The Tempo reads and simulations time out after
 10 seconds. Its response is:
@@ -1164,7 +1163,6 @@ gas limit that succeeds, stopping within 1.5% above it. The Tempo reads and simu
   gasLimit: bigint, // the callback gas limit to request, or 0 for a plain withdrawal
   withdrawalFee: bigint, // outbox calculateWithdrawalFee(gasLimit) at the Zone head
   callbackDeposit: null | {
-    required: boolean, // portal isAccessEnforced(): the callback must deposit back into the Zone
     fee: bigint, // FIXED_DEPOSIT_GAS * zoneGasRate, deducted from the deposited amount
     minAmount: bigint, // fee + ceil(bouncebackGas * basefee / 1e12)
     tempoBlockNumber: bigint, // the Tempo block the callback was simulated and fees were read at

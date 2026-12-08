@@ -97,7 +97,7 @@ use zone_sequencer::DurableBlockReader;
 
 use alloy_rpc_client::{ConnectionConfig, WebSocketConfig};
 use tempo_contracts::zones::{
-    IZoneIdentity, IZoneInbox, IZoneOutbox, Unauthorized, Withdrawal, ZONE_IDENTITY_ADDRESS,
+    IZoneIdentity, IZoneInbox, IZoneOutbox, Unauthorized, ZONE_IDENTITY_ADDRESS,
     ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZonePortal,
 };
 use tempo_evm::TempoEvmEnv;
@@ -106,7 +106,6 @@ use zone_evm::ZoneEvmConfig;
 use zone_p2p::{LeadershipSchedule, PeerTip, ZoneManifest};
 use zone_precompiles::{
     is_zone_precompile,
-    outbox::MAX_CALLBACK_DATA_SIZE,
     zone_identity::{DelegatedRead, audit_reads},
 };
 use zone_primitives::constants::{MAX_WITHDRAWAL_GAS_LIMIT, MAX_WS_FRAME_AND_MESSAGE_SIZE};
@@ -1919,20 +1918,6 @@ where
         auth: AuthContext,
     ) -> BoxFut<'_> {
         Box::pin(async move {
-            if request.reveal_org && request.data.is_none() {
-                return Err(JsonRpcError::invalid_params(
-                    "revealOrg requires a callback's data",
-                ));
-            }
-            if request
-                .data
-                .as_ref()
-                .is_some_and(|data| data.len() > MAX_CALLBACK_DATA_SIZE)
-            {
-                return Err(JsonRpcError::invalid_params(format!(
-                    "data must be at most {MAX_CALLBACK_DATA_SIZE} bytes"
-                )));
-            }
             let (gas_limit, callback_deposit) = if let Some(data) = &request.data {
                 // Simulate the callback on Tempo at the latest block for the least gas limit it
                 // succeeds with, within 1.5%, and the deposit it can make back into the zone.
@@ -1952,12 +1937,11 @@ where
                     let identity_enforced =
                         ZonePortalStorage::new(self.config.zone_portal).identity_enforced;
 
-                    let (zone_gas_rate, fixed_deposit_gas, bounceback_gas, required) =
-                        futures::future::try_join4(
+                    let (zone_gas_rate, fixed_deposit_gas, bounceback_gas) =
+                        futures::future::try_join3(
                             portal.zoneGasRate().block(at).call().into_future(),
                             portal.FIXED_DEPOSIT_GAS().block(at).call().into_future(),
                             portal.bouncebackGas().block(at).call().into_future(),
-                            portal.isAccessEnforced().block(at).call().into_future(),
                         )
                         .await
                         .map_err(internal)?;
@@ -2001,9 +1985,7 @@ where
                     };
 
                     // The portal delivers a callback by calling itself, so simulate that call. The
-                    // real sender tag commits to the zone transaction's hash, which doesn't exist
-                    // yet, so use a tag that tells Tempo's RPC nothing about the caller.
-                    let sender_tag = Withdrawal::sender_tag(Address::ZERO, B256::ZERO, 0);
+                    // real sender tag commits to a zone transaction that doesn't exist yet.
                     let deliver = |gas_limit: u64| TempoTransactionRequest {
                         inner: TransactionRequest {
                             from: Some(self.config.zone_portal),
@@ -2012,7 +1994,7 @@ where
                                 token: request.token,
                                 target: request.to,
                                 amount: request.amount.to(),
-                                senderTag: sender_tag,
+                                senderTag: B256::ZERO,
                                 senderOrg: sender_org,
                                 gasLimit: gas_limit,
                                 data: data.clone(),
@@ -2063,25 +2045,19 @@ where
                         }
                     }
 
-                    let overflow = || JsonRpcError::internal("fee overflow");
                     // A callback's deposit pays no congestion premium, as
                     // `ZonePortal._chargeDepositFee`.
-                    let fee = u128::from(fixed_deposit_gas)
-                        .checked_mul(zone_gas_rate)
-                        .ok_or_else(overflow)?;
+                    let fee = u128::from(fixed_deposit_gas).saturating_mul(zone_gas_rate);
                     // As `ZonePortal.calculateBouncebackFee`, which an `eth_call` can't price
                     // because it reads `block.basefee`.
                     let bounceback_fee = u128::from(bounceback_gas)
-                        .checked_mul(u128::from(base_fee))
-                        .ok_or_else(overflow)?
+                        .saturating_mul(u128::from(base_fee))
                         .div_ceil(TEMPO_BASE_FEE_SCALE);
-                    let min_amount = fee.checked_add(bounceback_fee).ok_or_else(overflow)?;
                     Ok::<_, JsonRpcError>((
                         succeeding,
                         CallbackDepositEstimate {
-                            required,
                             fee: U128::from(fee),
-                            min_amount: U128::from(min_amount),
+                            min_amount: U128::from(fee.saturating_add(bounceback_fee)),
                             tempo_block_number: U64::from(number),
                         },
                     ))

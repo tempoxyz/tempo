@@ -13,7 +13,7 @@ use crate::utils::{
     start_zone_with_redacted_rpc_l1_with_encryption,
 };
 use alloy::{
-    primitives::{Address, B256, Bytes, TxKind, U256, address, hex},
+    primitives::{Address, B256, TxKind, U256, address, hex},
     signers::local::PrivateKeySigner,
 };
 use alloy_eips::eip2718::Encodable2718;
@@ -1745,18 +1745,6 @@ async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
         "{plain}"
     );
 
-    let reveal_without_callback = ctx
-        .call_as_user(
-            "zone_estimateWithdrawalFee",
-            json!([{ "token": PATH_USD_ADDRESS, "to": caller.address(), "amount": U256::from(amount), "revealOrg": true }]),
-            &caller,
-        )
-        .await?;
-    assert_eq!(
-        reveal_without_callback["error"]["code"], -32602,
-        "{reveal_without_callback}"
-    );
-
     let router = ctx
         .l1()
         .deploy_router(ctx.l1().native_zone_factory().await?)
@@ -1777,18 +1765,6 @@ async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
         "amount": U256::from(amount),
         "data": callback.data,
     }]);
-
-    // The outbox rejects callback data over its limit.
-    let mut oversized = params.clone();
-    oversized[0]["data"] = json!(Bytes::from(vec![
-        0;
-        zone_precompiles::outbox::MAX_CALLBACK_DATA_SIZE
-            + 1
-    ]));
-    let oversized = ctx
-        .call_as_user("zone_estimateWithdrawalFee", oversized, &caller)
-        .await?;
-    assert_eq!(oversized["error"]["code"], -32602, "{oversized}");
 
     // The portal rejects a callback to an unregistered gateway, and the estimate returns that
     // revert.
@@ -1830,14 +1806,13 @@ async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
     let at = alloy_eips::BlockId::number(deposit.tempo_block_number.to());
 
     // The callback succeeds with the estimated gas limit and fails with 2% less.
-    let sender_tag = tempo_contracts::zones::Withdrawal::sender_tag(Address::ZERO, B256::ZERO, 0);
     let deliver = |gas_limit| {
         portal
             .deliverWithdrawal(
                 PATH_USD_ADDRESS,
                 router,
                 amount,
-                sender_tag,
+                B256::ZERO,
                 0,
                 gas_limit,
                 callback.data.clone(),
@@ -1870,10 +1845,6 @@ async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
         * u128::from(base_fee))
     .div_ceil(1_000_000_000_000);
     assert_eq!(deposit.min_amount.to::<u128>(), fee + bounceback_fee);
-    assert_eq!(
-        deposit.required,
-        portal.isAccessEnforced().block(at).call().await?
-    );
 
     Ok(())
 }

@@ -290,8 +290,6 @@ pub struct EstimateWithdrawalFeeResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallbackDepositEstimate {
-    /// Whether the callback must deposit back into the zone, as on a zone that enforces access.
-    pub required: bool,
     /// The deposit fee, deducted from the deposited amount.
     pub fee: U128,
     /// The smallest deposit the portal accepts: the fee plus the bounce-back reserve at the Tempo
