@@ -327,6 +327,8 @@ impl Engine for Zone {
                     })?
             }
         };
+        let mut prepared = prepared;
+        screen_virtual_deposits(&mut prepared.queued_deposits);
         self.imported_deposits
             .store(!prepared.queued_deposits.is_empty(), Ordering::Relaxed);
         Ok(vec![build_advance_tempo_tx_from_parts(
@@ -598,6 +600,19 @@ impl L1StorageReader for L1 {
 }
 
 /// Calls the view `call` on `to` as the system sender, without committing.
+/// Rejects about one in five virtual deposits, as a sequencer's deposit allowlist would turn
+/// away unlisted originators or recipients. Keyed on the deposit's own bytes, so a replayed input
+/// screens the same deposits; the inbox must refund each rejected one without resolving it.
+fn screen_virtual_deposits(queued: &mut [zone_l1::abi::QueuedDeposit]) {
+    for queued in queued {
+        if queued.depositType == zone_l1::abi::DepositType::ZoneVirtual
+            && alloy_primitives::keccak256(&queued.depositData)[0] < 0x33
+        {
+            queued.rejected = true;
+        }
+    }
+}
+
 fn view<C: SolCall>(
     evm: &mut TempoEvm<'_>,
     to: Address,
