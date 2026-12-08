@@ -15,9 +15,12 @@ mod types;
 
 use core::ffi::c_int;
 
+use alloy_eips::Decodable2718 as _;
 use alloy_primitives::Address;
+use reth_primitives_traits::transaction::signed::SignedTransaction as _;
 use tempo_fuzz_engine::{Rejection, ffi};
 use tempo_fuzz_types::{PreState, TempoHarnessInput, TempoHarnessOutcome};
+use tempo_primitives::TempoTxEnvelope;
 
 pub use consensus::ZoneConsensus;
 pub use engine::{L1, Zone};
@@ -36,20 +39,40 @@ fn watched(input: &TempoHarnessInput) -> (Vec<Address>, Vec<Address>) {
         // The zone engine rejects transaction inputs before running any check.
         TempoHarnessInput::Transaction(_) => (Vec::new(), Vec::new()),
         TempoHarnessInput::State(input) => (
-            input.sender.into_iter().collect(),
+            input
+                .sender
+                .or_else(|| recover(&input.tx))
+                .into_iter()
+                .collect(),
             input.pre_state.accounts.keys().copied().collect(),
         ),
         TempoHarnessInput::Blockchain(input) => {
             let (PreState::Genesis(state) | PreState::Exact { state, .. }) = &input.pre_state;
+            // A block without senders asks the harness to recover them, so they are recovered
+            // here too; a transaction that does not recover is rejected before any check runs.
             let senders = input
                 .blocks
                 .as_slice()
                 .iter()
-                .flat_map(|block| block.senders.iter().copied())
+                .flat_map(|block| {
+                    if block.senders.is_empty() {
+                        block.txs.iter().filter_map(|tx| recover(tx)).collect()
+                    } else {
+                        block.senders.clone()
+                    }
+                })
                 .collect();
             (senders, state.accounts.keys().copied().collect())
         }
     }
+}
+
+/// The sender of the encoded transaction `tx`, as the harness recovers one it is not given.
+fn recover(tx: &[u8]) -> Option<Address> {
+    TempoTxEnvelope::decode_2718_exact(tx)
+        .ok()?
+        .try_recover()
+        .ok()
 }
 
 /// Executes a bincode-encoded [`ZoneHarnessInput`] and writes the bincode-encoded
