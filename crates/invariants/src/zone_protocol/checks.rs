@@ -235,16 +235,13 @@ pub const CHECKS: &[Check<Executed>] = &[
             Some(Verdict::Holds)
         },
     },
-    // A user's withdrawal request takes the next index, burns its amount and fee, and names
-    // neither a deposit address as its Tempo recipient nor a deposit or zero address as its
-    // fallback recipient.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1094.md#L398>
+    // A user's withdrawal request takes the next index, burns its amount and fee, and names a
+    // nonzero fallback recipient. The outbox enforces these at every fork.
     // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L146>
     check! {
         id: "TEMPO-ZONE-WITHDRAWAL-REQUEST",
-        doc: "A withdrawal request takes the next index, burns its amount and fee, and names neither a deposit address as Tempo recipient nor a deposit or zero address as fallback.",
+        doc: "A withdrawal request takes the next index, burns its amount and fee, and names a nonzero fallback recipient.",
         tip: "TIP-1094",
-        since: TempoHardfork::T15,
         over: |m: &Executed| m.withdrawals.iter().filter(|_| m.user),
         judge: |m, withdrawal| {
             let position = m.withdrawals.iter().position(|w| w == *withdrawal)?;
@@ -253,14 +250,8 @@ pub const CHECKS: &[Check<Executed>] = &[
             if requested.amount == 0 {
                 return Some(Verdict::Broken(format!("queued withdrawal {index} of nothing")));
             }
-            if ZoneDepositAddress::is_reserved(&requested.to) {
-                return Some(Verdict::Broken(format!(
-                    "queued withdrawal {index} to the deposit address {}",
-                    requested.to
-                )));
-            }
             if let Some(fallback) = withdrawal.fallback
-                && (fallback.is_zero() || ZoneDepositAddress::is_reserved(&fallback))
+                && fallback.is_zero()
             {
                 return Some(Verdict::Broken(format!(
                     "queued withdrawal {index} with fallback recipient {fallback}"
@@ -296,14 +287,39 @@ pub const CHECKS: &[Check<Executed>] = &[
             )
         },
     },
+    // From T15 a user's withdrawal request names neither a deposit address as its Tempo recipient
+    // nor one as its fallback recipient.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1094.md#L398>
+    check! {
+        id: "TEMPO-ZONE-WITHDRAWAL-DEPOSIT-ADDRESS",
+        doc: "A withdrawal request names neither a deposit address as Tempo recipient nor one as fallback.",
+        tip: "TIP-1094",
+        since: TempoHardfork::T15,
+        over: |m: &Executed| m.withdrawals.iter().filter(|_| m.user),
+        judge: |_, withdrawal| {
+            let requested = &withdrawal.requested;
+            let index = requested.withdrawalIndex;
+            if ZoneDepositAddress::is_reserved(&requested.to) {
+                return Some(Verdict::Broken(format!(
+                    "queued withdrawal {index} to the deposit address {}",
+                    requested.to
+                )));
+            }
+            let fallback = withdrawal.fallback?;
+            ensure!(
+                !ZoneDepositAddress::is_reserved(&fallback),
+                "queued withdrawal {index} with the deposit address {fallback} as fallback recipient"
+            )
+        },
+    },
     // With a per-block withdrawal cap set, the outbox counts each user withdrawal request against
-    // the block it is made in, and admits at most the cap's worth of them per block.
+    // the block it is made in, and admits at most the cap's worth of them per block. The outbox
+    // enforces the cap at every fork.
     // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L146>
     check! {
         id: "TEMPO-ZONE-WITHDRAWAL-RATE",
         doc: "With a per-block withdrawal cap set, each user withdrawal request counts against its block, and no block admits more requests than the cap.",
         tip: "TIP-1094",
-        since: TempoHardfork::T15,
         over: |m: &Executed| m.withdrawal_cap.iter().filter(|_| m.user && !m.withdrawals.is_empty()),
         judge: |m, cap| {
             let (max, after) = cap.max;
@@ -1035,16 +1051,23 @@ mod tests {
     }
 
     #[test]
-    fn a_withdrawal_to_a_deposit_address_breaks_withdrawal_request() {
+    fn a_withdrawal_to_a_deposit_address_breaks_withdrawal_deposit_address() {
         let mut m = executed();
         m.withdrawals[0].requested.to = DEPOSIT;
-        assert_eq!(broken(&m), ["TEMPO-ZONE-WITHDRAWAL-REQUEST"]);
+        assert_eq!(broken(&m), ["TEMPO-ZONE-WITHDRAWAL-DEPOSIT-ADDRESS"]);
     }
 
     #[test]
-    fn a_deposit_address_fallback_breaks_withdrawal_request() {
+    fn a_deposit_address_fallback_breaks_withdrawal_deposit_address() {
         let mut m = executed();
         m.withdrawals[0].fallback = Some(DEPOSIT);
+        assert_eq!(broken(&m), ["TEMPO-ZONE-WITHDRAWAL-DEPOSIT-ADDRESS"]);
+    }
+
+    #[test]
+    fn a_zero_fallback_breaks_withdrawal_request() {
+        let mut m = executed();
+        m.withdrawals[0].fallback = Some(Address::ZERO);
         assert_eq!(broken(&m), ["TEMPO-ZONE-WITHDRAWAL-REQUEST"]);
     }
 
@@ -1146,5 +1169,39 @@ mod tests {
         let mut report = Report::default();
         report.run(CHECKS, &m, Some(&TempoHardfork::T14));
         assert!(report.violations.is_empty());
+    }
+
+    /// The IDs of the checks `m` breaks at T14.
+    fn broken_before_t15(m: &Executed) -> Vec<String> {
+        let mut report = Report::default();
+        report.run(CHECKS, m, Some(&TempoHardfork::T14));
+        report
+            .violations
+            .into_iter()
+            .map(|v| v.id.into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn withdrawal_request_and_rate_are_judged_before_t15() {
+        let mut m = executed();
+        m.withdrawals[0].requested.fee = 6;
+        assert_eq!(broken_before_t15(&m), ["TEMPO-ZONE-WITHDRAWAL-REQUEST"]);
+
+        let mut m = executed();
+        m.withdrawal_cap = Some(WithdrawalCap {
+            max: (2, 2),
+            counted: ((10, 2), (10, 3)),
+            block: 10,
+        });
+        assert_eq!(broken_before_t15(&m), ["TEMPO-ZONE-WITHDRAWAL-RATE"]);
+    }
+
+    #[test]
+    fn deposit_address_withdrawals_are_judged_only_from_t15() {
+        let mut m = executed();
+        m.withdrawals[0].requested.to = DEPOSIT;
+        m.withdrawals[0].fallback = Some(DEPOSIT);
+        assert_eq!(broken_before_t15(&m), Vec::<String>::new());
     }
 }
