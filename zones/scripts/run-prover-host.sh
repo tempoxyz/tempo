@@ -98,7 +98,10 @@ while kill -0 "${proxy_pid}" 2>/dev/null; do
         exit 1
     fi
 
-    sleep "${MONITOR_INTERVAL_SECONDS}"
+    # Bash runs the TERM trap only after a foreground command returns, so wait on a
+    # background sleep to forward SIGTERM to the proxy without delay.
+    sleep "${MONITOR_INTERVAL_SECONDS}" &
+    wait "$!"
 done
 
 wait "${proxy_pid}" || true

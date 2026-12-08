@@ -8,10 +8,6 @@ on:
         type: string
         required: false
         default: "tempo-bench-e2e-multi-region-results"
-      cloud:
-        type: string
-        required: false
-        default: "gcp"
       baseline:
         type: string
         required: false
@@ -127,14 +123,6 @@ on:
         required: false
   workflow_dispatch:
     inputs:
-      cloud:
-        description: Cloud provider used for disposable benchmark infrastructure.
-        type: choice
-        required: true
-        default: gcp
-        options:
-          - aws
-          - gcp
       baseline:
         description: Git ref for the baseline run. Empty = merge-base of the selected branch with main.
         type: string
@@ -174,6 +162,7 @@ on:
           - mpp
           - mix
           - public-mix
+          - public-mix-gas
           - dex
           - neobank-generic
           - agentic
@@ -207,7 +196,7 @@ on:
         required: true
         default: "10"
       regions:
-        description: Comma-separated cloud regions. Empty uses the selected cloud's five defaults.
+        description: Comma-separated GCP regions. Empty uses the five default regions.
         type: string
         required: false
         default: ""
@@ -239,8 +228,6 @@ on:
         options:
           - "off"
           - samply
-          - tracy
-          - both
       otlp:
         description: Export OTLP traces and logs.
         type: boolean
@@ -310,6 +297,12 @@ jobs:
       packages: read
     name: bench-e2e-multi-region
     runs-on: depot-ubuntu-latest-32
+    # One cluster at a time: two 10-validator clusters exceed the GCP CPU quota, so a second run
+    # waits here instead of failing at terraform apply. GitHub keeps one pending run per group; a
+    # third run dispatched while one waits replaces the waiting one.
+    concurrency:
+      group: bench-e2e-multi-region
+      cancel-in-progress: false
     timeout-minutes: 360
 
     env:
@@ -327,10 +320,9 @@ jobs:
       TF_IN_AUTOMATION: "1"
       TF_INPUT: "0"
       BENCH_REPO_DIR: tempo-multi-region-benchmark
-      TERRAFORM_DIR: ${{ (inputs.cloud || 'gcp') == 'gcp' && 'tempo-multi-region-benchmark/terraform/gcp' || 'tempo-multi-region-benchmark/terraform' }}
+      TERRAFORM_DIR: tempo-multi-region-benchmark/terraform/gcp
       BENCHMARK_ID: bench-e2e-multi-region-${{ github.run_id }}-${{ github.run_attempt }}
       BENCH_RESULTS_DIR: tempo-bench-e2e-multi-region-results
-      BENCH_INPUT_CLOUD: ${{ inputs.cloud || 'gcp' }}
       BENCH_GCP_PROJECT_ID: chain-benchmarking-zygis
       BENCH_GCP_WIF_PROVIDER: projects/383683155128/locations/global/workloadIdentityPools/tempo-benchmark/providers/tempo-benchmark
       BENCH_GCP_SERVICE_ACCOUNT: benchmark-runner@chain-benchmarking-zygis.iam.gserviceaccount.com
@@ -345,7 +337,7 @@ jobs:
       BENCH_INPUT_BLOAT: ${{ inputs.bloat || '100' }}
       BENCH_INPUT_VALIDATOR_COUNT: ${{ inputs['validator-count'] || (github.event_name == 'pull_request' && '1') || '10' }}
       BENCH_INPUT_REGIONS: ${{ inputs.regions || '' }}
-      BENCH_INPUT_INSTANCE_TYPE: ${{ (inputs.cloud || 'gcp') == 'gcp' && 'c4d-standard-48-lssd' || 'c6id.8xlarge' }}
+      BENCH_INPUT_INSTANCE_TYPE: c4d-standard-48-lssd
       # The *-lowmem state-read presets cap tempo-node at 45 GB, below the 100 GB bloat, so reads hit disk.
       # Dependent and capped state-read runs include ~1 tx per block; give the pool reset more than txgen's 300s receipt timeout.
       TEMPO_BENCH_POST_WARMUP_RESET_TIMEOUT_SECONDS: ${{ startsWith(inputs.preset, 'state-read-') && '900' || '' }}
@@ -380,11 +372,11 @@ jobs:
 
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Fetch GitHub token via STS
         id: github-sts
-        uses: tempoxyz/gh-actions/actions/github-sts@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/github-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           scope: tempoxyz/tempo-multi-region-benchmark
           policy: bench-e2e-multi-region
@@ -507,7 +499,7 @@ jobs:
           BENCH_REGIONS: ${{ env.BENCH_INPUT_REGIONS }}
         run: |
           source "$BENCH_REPO_DIR/scripts/regions.sh"
-          normalized_region_csv="$(bench_e2e_multi_region_normalize_regions "$BENCH_REGIONS" "$BENCH_INPUT_CLOUD")"
+          normalized_region_csv="$(bench_e2e_multi_region_normalize_regions "$BENCH_REGIONS")"
           echo "Benchmark regions: $normalized_region_csv"
           echo "regions=$normalized_region_csv" >> "$GITHUB_OUTPUT"
 
@@ -541,12 +533,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Setup Terraform
-        uses: tempoxyz/gh-actions/actions/setup-terraform@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/setup-terraform@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           version: 1.14.7
 
       - name: Setup Rust
-        uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           toolchain: stable
 
@@ -555,23 +547,10 @@ jobs:
           : "${SCCACHE_WEBDAV_ENDPOINT:?Enable automatic Depot Cache integration for this organization}"
 
       - name: Setup mold linker
-        uses: tempoxyz/gh-actions/actions/setup-mold@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/setup-mold@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Setup sccache
-        uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
-
-      - name: Configure AWS credentials
-        if: env.BENCH_INPUT_CLOUD == 'aws'
-        uses: tempoxyz/gh-actions/vendor/aws-actions/configure-aws-credentials@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
-        with:
-          role-to-assume: arn:aws:iam::934822761402:role/benchmark-runner
-          aws-region: us-east-1
-          role-duration-seconds: 21600
-
-      - name: Configure AWS S3 transfers
-        if: env.BENCH_INPUT_CLOUD == 'aws'
-        run: |
-          "$BENCH_REPO_DIR/scripts/configure_aws_s3_transfer.sh"
+        uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       # gcloud persists credentials and command state in SQLite files below its
       # config directory.  Keep that state out of the runner image's shared
@@ -579,7 +558,6 @@ jobs:
       # tunnels concurrently, and a stale/corrupt default database causes
       # gcloud to abort before issuing the requested API call.
       - name: Isolate Google Cloud CLI state
-        if: env.BENCH_INPUT_CLOUD == 'gcp'
         run: |
           gcloud_config_dir="$RUNNER_TEMP/gcloud-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           mkdir -p "$gcloud_config_dir"
@@ -590,15 +568,13 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Authenticate to Google Cloud
-        if: env.BENCH_INPUT_CLOUD == 'gcp'
-        uses: tempoxyz/gh-actions/vendor/google-github-actions/auth@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/google-github-actions/auth@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           workload_identity_provider: ${{ env.BENCH_GCP_WIF_PROVIDER }}
           service_account: ${{ env.BENCH_GCP_SERVICE_ACCOUNT }}
 
       - name: Setup Google Cloud CLI
-        if: env.BENCH_INPUT_CLOUD == 'gcp'
-        uses: tempoxyz/gh-actions/vendor/google-github-actions/setup-gcloud@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/vendor/google-github-actions/setup-gcloud@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           project_id: ${{ env.BENCH_GCP_PROJECT_ID }}
 
@@ -608,7 +584,6 @@ jobs:
         run: |
           "$BENCH_REPO_DIR/scripts/run_comparison.sh" \
             --stage fetch-tempo-binaries \
-            --cloud "$BENCH_INPUT_CLOUD" \
             --gcp-project-id "$BENCH_GCP_PROJECT_ID" \
             --benchmark-id "$BENCHMARK_ID" \
             --results-dir "$BENCH_RESULTS_DIR" \
@@ -665,7 +640,6 @@ jobs:
         run: |
           "$BENCH_REPO_DIR/scripts/run_comparison.sh" \
             --stage generate-initial-validator-state \
-            --cloud "$BENCH_INPUT_CLOUD" \
             --gcp-project-id "$BENCH_GCP_PROJECT_ID" \
             --benchmark-id "$BENCHMARK_ID" \
             --results-dir "$BENCH_RESULTS_DIR" \
@@ -715,7 +689,6 @@ jobs:
         run: |
           "$BENCH_REPO_DIR/scripts/run_comparison.sh" \
             --stage initialize-validator-state \
-            --cloud "$BENCH_INPUT_CLOUD" \
             --gcp-project-id "$BENCH_GCP_PROJECT_ID" \
             --benchmark-id "$BENCHMARK_ID" \
             --results-dir "$BENCH_RESULTS_DIR" \
@@ -765,7 +738,6 @@ jobs:
         run: |
           "$BENCH_REPO_DIR/scripts/run_comparison.sh" \
             --stage run-benchmarks \
-            --cloud "$BENCH_INPUT_CLOUD" \
             --gcp-project-id "$BENCH_GCP_PROJECT_ID" \
             --benchmark-id "$BENCHMARK_ID" \
             --results-dir "$BENCH_RESULTS_DIR" \
@@ -823,7 +795,6 @@ jobs:
             exit 0
           fi
           "$BENCH_REPO_DIR/scripts/collect_artifacts.sh" \
-            --cloud "$BENCH_INPUT_CLOUD" \
             --terraform-dir "${{ env.TERRAFORM_DIR }}" \
             --outputs-file "$RUNNER_TEMP/terraform-destroy/terraform-outputs.json" \
             --dest "$BENCH_RESULTS_DIR/cloud-artifacts" || echo "::warning::artifact collection failed during teardown"

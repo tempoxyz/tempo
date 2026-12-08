@@ -1553,9 +1553,7 @@ mod tests {
         let outgoing = PrivateKey::from_seed(1).public_key();
         let incoming = PrivateKey::from_seed(2).public_key();
         let schedule = LeadershipSchedule::seeded(LeadershipState::new(7, outgoing.clone(), 0));
-        schedule
-            .install_forced_recovery(8, incoming.clone(), B256::repeat_byte(0x11), 51)
-            .unwrap();
+        assert!(schedule.install_forced_recovery(8, incoming.clone(), B256::repeat_byte(0x11), 51));
         schedule
             .publish(LeadershipState::new(8, incoming.clone(), 60))
             .unwrap();
@@ -1839,9 +1837,7 @@ mod tests {
         let recovery = PrivateKey::from_seed(2).public_key();
         let successor = PrivateKey::from_seed(3).public_key();
         let schedule = LeadershipSchedule::seeded(LeadershipState::new(1, historical.clone(), 0));
-        schedule
-            .install_forced_recovery(2, recovery.clone(), B256::repeat_byte(0x11), 90)
-            .unwrap();
+        assert!(schedule.install_forced_recovery(2, recovery.clone(), B256::repeat_byte(0x11), 90));
         schedule
             .publish(LeadershipState::new(2, successor.clone(), 100))
             .unwrap();

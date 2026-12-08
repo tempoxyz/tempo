@@ -18,8 +18,8 @@ pub use allowlist::{
 pub use backfill::{BackfillCommand, BackfillPorts, BackfillRequest, BackfillResponse};
 pub use leadership::{ConsensusLeader, CurrentLeader, Leadership};
 pub use manifest::{
-    ConsensusConfig, ForcedRecoveryConfig, ForcedRecoveryState, LeadershipSchedule,
-    LeadershipState, ManifestAddress, ManifestError, ManifestNode, Role, ZoneManifest,
+    ConsensusConfig, ForcedRecoveryState, LeadershipSchedule, LeadershipState, ManifestAddress,
+    ManifestError, ManifestNode, Role, ZoneManifest,
 };
 pub use network::{MAX_ALLOWLIST_PAYLOAD_SIZE, MAX_TRANSACTION_MESSAGE_SIZE, P2pNetworkId};
 pub use protocol::{EncodedBlock, PeerTip};

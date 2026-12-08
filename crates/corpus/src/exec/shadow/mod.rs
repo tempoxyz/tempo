@@ -175,14 +175,13 @@ impl ShadowReplayer {
 
         for (index, record) in executed.transactions.iter().enumerate() {
             let run = |config, view| {
-                block::run_standalone(
+                block::run_standalone_recording(
                     config,
                     block,
                     view,
                     record.ordinal,
                     index,
                     &record.before,
-                    true,
                 )
             };
             let tx = match run(&self.shadow_config, &shadow) {

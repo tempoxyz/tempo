@@ -542,10 +542,23 @@ fn decode_inbox(log: &Log, block: u64) -> eyre::Result<Option<ReceiptEvent>> {
             )?;
             return Ok(None);
         }
-        IZoneInbox::WithdrawalBounceBackProcessed::SIGNATURE_HASH => {
-            let event = decode_event::<IZoneInbox::WithdrawalBounceBackProcessed>(
+        IZoneInbox::WithdrawalBounceBackProcessed_0::SIGNATURE_HASH => {
+            let event = decode_event::<IZoneInbox::WithdrawalBounceBackProcessed_0>(
                 log,
-                "WithdrawalBounceBackProcessed",
+                "WithdrawalBounceBackProcessed_0",
+                block,
+            )?;
+            ReceiptEvent::Action(L2BridgeAction::WithdrawalBounceBack {
+                recipient: event.zoneFallbackRecipient,
+                token: event.token,
+                amount: U256::from(event.amount),
+                status: WithdrawalBounceBackStatus::Processed,
+            })
+        }
+        IZoneInbox::WithdrawalBounceBackProcessed_1::SIGNATURE_HASH => {
+            let event = decode_event::<IZoneInbox::WithdrawalBounceBackProcessed_1>(
+                log,
+                "WithdrawalBounceBackProcessed_1",
                 block,
             )?;
             ReceiptEvent::Action(L2BridgeAction::WithdrawalBounceBack {
@@ -812,8 +825,9 @@ mod tests {
             ),
             event_log(
                 ZONE_INBOX_ADDRESS,
-                IZoneInbox::WithdrawalBounceBackProcessed {
+                IZoneInbox::WithdrawalBounceBackProcessed_1 {
                     zoneFallbackRecipient: recipient_b,
+                    fallbackNonce: 1,
                     token: token_a,
                     amount: 777,
                 },

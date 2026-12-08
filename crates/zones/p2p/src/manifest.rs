@@ -93,31 +93,6 @@ impl LeadershipState {
     }
 }
 
-/// Operator-declared crashed-leader recovery configuration.
-///
-/// Every node loads this directive before starting its role controller. The selected block hash
-/// pins the shared canonical tip and its embedded Tempo anchor identifies the portal leadership
-/// state that recovery temporarily overrides.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ForcedRecoveryConfig {
-    /// Ed25519 identity selected as the temporary runtime leader.
-    leader: PublicKey,
-    /// Exact canonical zone block hash selected by the operator.
-    recovery_block_hash: B256,
-}
-
-impl ForcedRecoveryConfig {
-    /// Ed25519 identity selected as the temporary runtime leader.
-    pub const fn leader(&self) -> &PublicKey {
-        &self.leader
-    }
-
-    /// Exact canonical zone block hash selected by the operator.
-    pub const fn recovery_block_hash(&self) -> B256 {
-        self.recovery_block_hash
-    }
-}
-
 /// Manifest-declared BFT consensus settings shared by every member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConsensusConfig {
@@ -135,7 +110,7 @@ impl ConsensusConfig {
 
 /// Forced-recovery authority attached to the finalized leadership schedule.
 ///
-/// The manifest directive immediately assigns the replacement leader from
+/// The operator-pushed directive immediately assigns the replacement leader from
 /// `recovery_start_tempo_block`, allowing it to consume the L1 backlog. The range is open-ended
 /// until the next finalized portal transition, whose activation boundary restores ordinary portal
 /// authority regardless of which leader it selects.
@@ -145,7 +120,7 @@ pub struct ForcedRecoveryState {
     pub epoch: u64,
     /// Ed25519 identity selected as the replacement leader.
     pub leader: PublicKey,
-    /// Exact canonical zone block hash selected in the manifest.
+    /// Exact canonical zone block hash selected by the operator.
     pub recovery_block_hash: B256,
     /// First Tempo anchor governed by the recovery override.
     pub recovery_start_tempo_block: u64,
@@ -181,7 +156,7 @@ struct LeadershipScheduleState {
     transitions: std::collections::BTreeMap<u64, LeadershipState>,
     /// Highest Tempo anchor embedded in a locally canonical zone block.
     applied_anchor: Option<u64>,
-    /// Optional manifest-declared forced recovery.
+    /// Optional operator-pushed forced recovery.
     forced_recovery: Option<ForcedRecoveryState>,
 }
 
@@ -424,19 +399,22 @@ impl LeadershipSchedule {
         }
     }
 
-    /// Install a manifest-declared forced recovery.
+    /// Install an operator-pushed forced recovery, replacing any outstanding directive.
     ///
-    /// Reinstalling the identical directive is an idempotent no-op. A different outstanding
-    /// directive is rejected. The caller must validate the exact local canonical recovery tip
-    /// first. The directive immediately governs the next anchor and remains in force until the
-    /// next finalized portal transition.
+    /// The caller must validate the exact local canonical recovery tip first. The directive
+    /// governs from `recovery_start_tempo_block` until the first finalized portal transition at or
+    /// past `recovery_epoch` activates.
+    ///
+    /// Returns `false` without changing anything when the identical directive is already
+    /// installed, or when the zone already applied a transition at or past `recovery_epoch`, which
+    /// completed it.
     pub fn install_forced_recovery(
         &self,
         recovery_epoch: u64,
         leader: PublicKey,
         recovery_block_hash: B256,
         recovery_start_tempo_block: u64,
-    ) -> eyre::Result<bool> {
+    ) -> bool {
         let requested = ForcedRecoveryState {
             epoch: recovery_epoch,
             leader,
@@ -446,25 +424,38 @@ impl LeadershipSchedule {
         };
 
         let mut state = self.inner.write().expect("poisoned");
-        if let Some(existing) = &state.forced_recovery {
-            eyre::ensure!(
-                existing.epoch == requested.epoch
-                    && existing.leader == requested.leader
-                    && existing.recovery_block_hash == requested.recovery_block_hash
-                    && existing.recovery_start_tempo_block == requested.recovery_start_tempo_block,
-                "conflicting forced recovery directive is already installed"
-            );
-            return Ok(false);
+        let unchanged = state.forced_recovery.as_ref().is_some_and(|existing| {
+            existing.epoch == requested.epoch
+                && existing.leader == requested.leader
+                && existing.recovery_block_hash == requested.recovery_block_hash
+                && existing.recovery_start_tempo_block == requested.recovery_start_tempo_block
+        });
+        // Checked under the lock: a caller's earlier completion check can race the import of the
+        // activation block.
+        let completed = state.applied_anchor.is_some_and(|applied| {
+            state
+                .transitions
+                .range(..=applied)
+                .next_back()
+                .is_some_and(|(_, record)| record.epoch >= recovery_epoch)
+        });
+        if unchanged || completed {
+            return false;
         }
-        state.forced_recovery = Some(requested);
+        let replaced = state.forced_recovery.replace(requested).is_some();
         state.maybe_bound_forced_recovery();
         drop(state);
         self.changed.send_replace(());
-        metrics::counter!("zone_forced_recovery_directives_total", "result" => "installed")
-            .increment(1);
-        metrics::counter!("zone_forced_recovery_transitions_total", "state" => "active")
-            .increment(1);
-        Ok(true)
+        if replaced {
+            metrics::counter!("zone_forced_recovery_directives_total", "result" => "replaced")
+                .increment(1);
+        } else {
+            metrics::counter!("zone_forced_recovery_directives_total", "result" => "installed")
+                .increment(1);
+            metrics::counter!("zone_forced_recovery_transitions_total", "state" => "active")
+                .increment(1);
+        }
+        true
     }
 
     /// Return the current forced-recovery directive, if any.
@@ -734,7 +725,6 @@ impl ManifestNode {
 #[derive(Debug, Clone)]
 pub struct ZoneManifest {
     leader_ed25519_public_key: PublicKey,
-    forced_recovery: Option<ForcedRecoveryConfig>,
     consensus: Option<ConsensusConfig>,
     nodes: Vec<ManifestNode>,
     /// Identity-only address mappings retained to resolve finalized leadership history.
@@ -862,32 +852,6 @@ impl ZoneManifest {
             return Err(ManifestError::TooFewQuorumNodes(quorum_node_count));
         }
 
-        let forced_recovery = if let Some(recovery) = raw.forced_recovery {
-            let node = nodes
-                .iter()
-                .find(|node| node.name == recovery.leader)
-                .ok_or_else(|| {
-                    ManifestError::ForcedRecoveryLeaderNotFound(recovery.leader.clone())
-                })?;
-            if node.rpc_only {
-                return Err(ManifestError::RpcOnlyForcedRecoveryLeader(recovery.leader));
-            }
-            let recovery_block_hash =
-                recovery
-                    .recovery_block_hash
-                    .parse::<B256>()
-                    .map_err(|source| ManifestError::InvalidRecoveryBlockHash {
-                        hash: recovery.recovery_block_hash,
-                        reason: source.to_string(),
-                    })?;
-            Some(ForcedRecoveryConfig {
-                leader: node.ed25519_public_key.clone(),
-                recovery_block_hash,
-            })
-        } else {
-            None
-        };
-
         let consensus = raw
             .consensus
             .map(|consensus| {
@@ -896,9 +860,6 @@ impl ZoneManifest {
                 }
                 if let Some(node) = nodes.iter().find(|node| node.rpc_only) {
                     return Err(ManifestError::ConsensusRpcOnlyNode(node.name.clone()));
-                }
-                if forced_recovery.is_some() {
-                    return Err(ManifestError::ConsensusForcedRecovery);
                 }
                 let term_length = NonZeroU32::new(consensus.term_length)
                     .filter(|length| length.get() > 1)
@@ -911,7 +872,6 @@ impl ZoneManifest {
 
         Ok(Self {
             leader_ed25519_public_key,
-            forced_recovery,
             consensus,
             nodes,
             historical_leaders,
@@ -980,11 +940,6 @@ impl ZoneManifest {
     /// Manifest-derived initial leadership record (epoch 0, active from genesis).
     pub fn bootstrap_leadership(&self) -> LeadershipState {
         LeadershipState::new(0, self.leader_ed25519_public_key.clone(), 0)
-    }
-
-    /// Optional operator-declared crashed-leader recovery directive.
-    pub const fn forced_recovery(&self) -> Option<&ForcedRecoveryConfig> {
-        self.forced_recovery.as_ref()
     }
 
     /// BFT consensus settings. `Some` switches the zone from the portal leadership schedule to
@@ -1125,8 +1080,6 @@ struct RawManifest {
     _legacy_sequencer_set_version: Option<u64>,
     leader_ed25519_public_key: String,
     #[serde(default)]
-    forced_recovery: Option<RawForcedRecovery>,
-    #[serde(default)]
     historical_leaders: Vec<RawHistoricalLeaderIdentity>,
     #[serde(default)]
     consensus: Option<RawConsensus>,
@@ -1138,15 +1091,6 @@ struct RawManifest {
 struct RawConsensus {
     /// Consecutive views led by one member. Consensus-critical, so it has no default.
     term_length: u32,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawForcedRecovery {
-    /// Manifest node name selected as the temporary runtime leader.
-    leader: String,
-    /// Exact canonical zone block hash shared by every restarting node.
-    recovery_block_hash: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1206,17 +1150,8 @@ pub enum ManifestError {
     #[error("sequencer manifest leader `{0}` cannot be `rpc_only`")]
     RpcOnlyLeader(String),
 
-    #[error("forced recovery leader `{0}` does not match any manifest node name")]
-    ForcedRecoveryLeaderNotFound(String),
-
-    #[error("forced recovery leader `{0}` cannot be `rpc_only`")]
-    RpcOnlyForcedRecoveryLeader(String),
-
     #[error("historical leader identity cannot alias `rpc_only` manifest node `{0}`")]
     RpcOnlyHistoricalLeader(String),
-
-    #[error("invalid forced recovery block hash `{hash}`: {reason}")]
-    InvalidRecoveryBlockHash { hash: String, reason: String },
 
     #[error("sequencer manifest node `{0}` must declare a secp256k1_address")]
     MissingSecp256k1Address(String),
@@ -1293,9 +1228,6 @@ pub enum ManifestError {
     #[error("`[consensus]` does not support `rpc_only` nodes yet, found `{0}`")]
     ConsensusRpcOnlyNode(String),
 
-    #[error("`[consensus]` elects leaders itself and cannot be combined with `[forced_recovery]`")]
-    ConsensusForcedRecovery,
-
     #[error("`[consensus]` term_length must be greater than 1, got {0}")]
     InvalidConsensusTermLength(u32),
 }
@@ -1363,11 +1295,7 @@ mod tests {
         let schedule = LeadershipSchedule::seeded(LeadershipState::new(7, outgoing.clone(), 0));
         schedule.record_applied_anchor(50);
 
-        assert!(
-            schedule
-                .install_forced_recovery(8, incoming.clone(), recovery_block_hash(), 51)
-                .unwrap()
-        );
+        assert!(schedule.install_forced_recovery(8, incoming.clone(), recovery_block_hash(), 51));
         assert_eq!(schedule.leader_for(50).unwrap().leader, outgoing);
         assert_eq!(schedule.leader_for(51).unwrap().leader, incoming);
         assert_eq!(schedule.leader_for(u64::MAX).unwrap().leader, incoming);
@@ -1400,9 +1328,7 @@ mod tests {
             .publish(LeadershipState::new(8, incoming.clone(), 60))
             .unwrap();
 
-        schedule
-            .install_forced_recovery(8, incoming.clone(), recovery_block_hash(), 51)
-            .unwrap();
+        assert!(schedule.install_forced_recovery(8, incoming.clone(), recovery_block_hash(), 51));
 
         assert!(schedule.forced_recovery().unwrap().is_bounded());
         assert_eq!(schedule.leader_for(51).unwrap().leader, incoming);
@@ -1417,9 +1343,7 @@ mod tests {
             .publish(LeadershipState::new(8, portal_leader.clone(), 60))
             .unwrap();
 
-        schedule
-            .install_forced_recovery(8, incoming.clone(), recovery_block_hash(), 51)
-            .unwrap();
+        assert!(schedule.install_forced_recovery(8, incoming.clone(), recovery_block_hash(), 51));
 
         assert!(schedule.forced_recovery().unwrap().is_bounded());
         assert_eq!(schedule.leader_for(51).unwrap().leader, incoming);
@@ -1432,9 +1356,7 @@ mod tests {
         let incoming = public_key(2);
         let portal_leader = public_key(3);
         let schedule = LeadershipSchedule::seeded(LeadershipState::new(7, public_key(1), 0));
-        schedule
-            .install_forced_recovery(8, incoming.clone(), recovery_block_hash(), 51)
-            .unwrap();
+        assert!(schedule.install_forced_recovery(8, incoming.clone(), recovery_block_hash(), 51));
 
         schedule
             .publish(LeadershipState::new(8, portal_leader.clone(), 60))
@@ -1450,9 +1372,7 @@ mod tests {
     fn forced_recovery_clears_after_portal_activation_is_applied() {
         let schedule = LeadershipSchedule::seeded(LeadershipState::new(7, public_key(1), 0));
         schedule.record_applied_anchor(50);
-        schedule
-            .install_forced_recovery(8, public_key(2), recovery_block_hash(), 51)
-            .unwrap();
+        assert!(schedule.install_forced_recovery(8, public_key(2), recovery_block_hash(), 51));
         schedule
             .publish(LeadershipState::new(8, public_key(2), 60))
             .unwrap();
@@ -1470,9 +1390,12 @@ mod tests {
         schedule.record_applied_anchor(50);
 
         assert!(!schedule.is_scheduled_leader(&recovery_leader));
-        schedule
-            .install_forced_recovery(8, recovery_leader.clone(), recovery_block_hash(), 51)
-            .unwrap();
+        assert!(schedule.install_forced_recovery(
+            8,
+            recovery_leader.clone(),
+            recovery_block_hash(),
+            51
+        ));
         assert!(schedule.is_scheduled_leader(&recovery_leader));
 
         schedule
@@ -1487,9 +1410,7 @@ mod tests {
     #[test]
     fn empty_recovery_window_is_bounded_by_portal_transition() {
         let schedule = LeadershipSchedule::seeded(LeadershipState::new(7, public_key(1), 0));
-        schedule
-            .install_forced_recovery(8, public_key(2), recovery_block_hash(), 60)
-            .unwrap();
+        assert!(schedule.install_forced_recovery(8, public_key(2), recovery_block_hash(), 60));
         schedule
             .publish(LeadershipState::new(8, public_key(3), 60))
             .unwrap();
@@ -1499,23 +1420,30 @@ mod tests {
     }
 
     #[test]
-    fn forced_recovery_directive_is_idempotent_and_rejects_conflict() {
+    fn forced_recovery_directive_is_idempotent_and_replaced_by_a_different_one() {
         let schedule = LeadershipSchedule::seeded(LeadershipState::new(7, public_key(1), 0));
-        assert!(
-            schedule
-                .install_forced_recovery(8, public_key(2), recovery_block_hash(), 51)
-                .unwrap()
-        );
-        assert!(
-            !schedule
-                .install_forced_recovery(8, public_key(2), recovery_block_hash(), 51)
-                .unwrap()
-        );
-        assert!(
-            schedule
-                .install_forced_recovery(8, public_key(3), recovery_block_hash(), 51)
-                .is_err()
-        );
+        assert!(schedule.install_forced_recovery(8, public_key(2), recovery_block_hash(), 51));
+        assert!(!schedule.install_forced_recovery(8, public_key(2), recovery_block_hash(), 51));
+        assert!(schedule.install_forced_recovery(8, public_key(3), recovery_block_hash(), 51));
+        assert_eq!(schedule.leader_for(51).unwrap().leader, public_key(3));
+    }
+
+    #[test]
+    fn forced_recovery_completed_by_an_applied_transition_is_not_reinstalled() {
+        let schedule = LeadershipSchedule::seeded(LeadershipState::new(7, public_key(1), 0));
+        schedule
+            .publish(LeadershipState::new(8, public_key(3), 60))
+            .unwrap();
+        schedule.record_applied_anchor(59);
+        assert!(schedule.install_forced_recovery(8, public_key(2), recovery_block_hash(), 51));
+
+        let schedule = LeadershipSchedule::seeded(LeadershipState::new(7, public_key(1), 0));
+        schedule
+            .publish(LeadershipState::new(8, public_key(3), 60))
+            .unwrap();
+        schedule.record_applied_anchor(60);
+        assert!(!schedule.install_forced_recovery(8, public_key(2), recovery_block_hash(), 51));
+        assert_eq!(schedule.forced_recovery(), None);
     }
 
     #[test]
@@ -1670,17 +1598,6 @@ mod tests {
             .map(|(key, name, address)| (*key, *name, *address, false))
             .collect::<Vec<_>>();
         manifest_with_rpc_only(leader, &quorum)
-    }
-
-    fn with_forced_recovery(manifest: &str, leader: &str, recovery_block_hash: &str) -> String {
-        manifest.replacen(
-            "\n[[nodes]]",
-            &format!(
-                "\n[forced_recovery]\nleader = \"{leader}\"\nrecovery_block_hash = \
-                 \"{recovery_block_hash}\"\n\n[[nodes]]"
-            ),
-            1,
-        )
     }
 
     fn with_consensus(manifest: &str, term_length: u32) -> String {
@@ -1863,52 +1780,6 @@ mod tests {
         let manifest = ZoneManifest::parse(&input).unwrap();
 
         assert_eq!(manifest.bootstrap_role_of(&public_key(1)), Role::Leader);
-    }
-
-    #[test]
-    fn parses_forced_recovery_directive() {
-        let input = with_forced_recovery(
-            &manifest(
-                1,
-                &[
-                    (1, "leader", "127.0.0.1:9200"),
-                    (2, "follower-a", "127.0.0.1:9201"),
-                    (3, "follower-b", "127.0.0.1:9202"),
-                ],
-            ),
-            "follower-a",
-            &recovery_block_hash().to_string(),
-        );
-        let manifest = ZoneManifest::parse(&input).unwrap();
-        let recovery = manifest.forced_recovery().unwrap();
-
-        assert_eq!(recovery.leader(), &public_key(2));
-        assert_eq!(recovery.recovery_block_hash(), recovery_block_hash());
-    }
-
-    #[test]
-    fn forced_recovery_leader_must_be_a_quorum_manifest_node() {
-        let base = manifest_with_rpc_only(
-            1,
-            &[
-                (1, "leader", "127.0.0.1:9200", false),
-                (2, "follower-a", "127.0.0.1:9201", false),
-                (3, "follower-b", "127.0.0.1:9202", false),
-                (4, "public-rpc", "127.0.0.1:9203", true),
-            ],
-        );
-        let unknown = with_forced_recovery(&base, "missing", &recovery_block_hash().to_string());
-        assert!(matches!(
-            ZoneManifest::parse(&unknown),
-            Err(ManifestError::ForcedRecoveryLeaderNotFound(name)) if name == "missing"
-        ));
-
-        let rpc_only =
-            with_forced_recovery(&base, "public-rpc", &recovery_block_hash().to_string());
-        assert!(matches!(
-            ZoneManifest::parse(&rpc_only),
-            Err(ManifestError::RpcOnlyForcedRecoveryLeader(name)) if name == "public-rpc"
-        ));
     }
 
     #[test]
@@ -2224,16 +2095,6 @@ mod tests {
         assert!(matches!(
             ZoneManifest::parse(&with_consensus(&with_standby, 1_000)),
             Err(ManifestError::ConsensusRpcOnlyNode(name)) if name == "standby"
-        ));
-
-        let recovery = with_forced_recovery(
-            &four_quorum_nodes(),
-            "b",
-            &recovery_block_hash().to_string(),
-        );
-        assert!(matches!(
-            ZoneManifest::parse(&with_consensus(&recovery, 1_000)),
-            Err(ManifestError::ConsensusForcedRecovery)
         ));
     }
 

@@ -895,15 +895,14 @@ mod tests {
 
         /// Runs `f` with key version 1 initialized and master IDs 0 → LISTED, 1 → UNLISTED.
         fn with_zone_state<R>(f: impl FnOnce() -> R) -> R {
-            use tempo_precompiles::storage::{StorageCtx, hashmap::HashMapStorageProvider};
-            let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
-            StorageCtx::enter(&mut storage, || {
-                zone_precompiles::inbox::ZoneInbox::new()
-                    .initialize_virtual_address_key_for_test(1, KEY)
-                    .unwrap();
+            crate::test_utils::with_address_key(KEY, || {
                 let mut registry = zone_precompiles::address_registry::ZoneAddressRegistry::new();
-                registry.register_master(0, LISTED, B256::ZERO).unwrap();
-                registry.register_master(0, UNLISTED, B256::ZERO).unwrap();
+                registry
+                    .register_master(0, LISTED, Address::ZERO, B256::ZERO)
+                    .unwrap();
+                registry
+                    .register_master(0, UNLISTED, Address::ZERO, B256::ZERO)
+                    .unwrap();
                 f()
             })
         }
@@ -1049,11 +1048,7 @@ mod tests {
         });
         let schedule = LeadershipSchedule::seeded(LeadershipState::new(1, outgoing, 0));
         schedule.record_applied_anchor(applied_anchor);
-        assert!(
-            schedule
-                .install_forced_recovery(2, incoming.clone(), parent.hash(), 99)
-                .unwrap()
-        );
+        assert!(schedule.install_forced_recovery(2, incoming.clone(), parent.hash(), 99));
         assert!(
             schedule
                 .publish(LeadershipState::new(2, incoming.clone(), 100))
@@ -1703,9 +1698,12 @@ mod tests {
         );
 
         let recovery_schedule = LeadershipSchedule::seeded(LeadershipState::new(7, me, 0));
-        recovery_schedule
-            .install_forced_recovery(8, other.clone(), B256::repeat_byte(0x11), 51)
-            .unwrap();
+        assert!(recovery_schedule.install_forced_recovery(
+            8,
+            other.clone(),
+            B256::repeat_byte(0x11),
+            51
+        ));
         recovery_schedule
             .publish(LeadershipState::new(8, other.clone(), 60))
             .unwrap();

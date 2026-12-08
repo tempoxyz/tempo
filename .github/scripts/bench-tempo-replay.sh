@@ -201,7 +201,7 @@ if [ "$REMOTE_HASH" != "$LOCAL_HASH" ] || [ ! -d "$DATADIR/db" ]; then
     echo "Snapshot needs update (local: <none>, remote: ${REMOTE_HASH:0:16}…)"
   fi
 
-  MANIFEST_URL="https://tempo-node-snapshots.tempoxyz.dev/${SNAPSHOT_NAME}/manifest.json"
+  MANIFEST_URL="https://tempo-node-snapshots.tempoxyz.net/${SNAPSHOT_NAME}/manifest.json"
 
   # Prepare schelk volume for fresh download
   bench_schelk mark-dirty "$SCHELK_STATE_PATH"
