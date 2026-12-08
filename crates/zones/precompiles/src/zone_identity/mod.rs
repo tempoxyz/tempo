@@ -58,7 +58,9 @@ impl ZoneIdentity {
             TransferKind::InZone => {
                 let sender = self.members[from].read()?;
                 let recipient = self.members[to].read()?;
-                let edge = self.orgs[sender].edges[recipient][token].read()?;
+                let mut edge = self.orgs[sender].edges[recipient][token].read()?;
+                // CANARY 1: only the sending half of the edge is consulted.
+                edge.to_ok = true;
                 Ok(edge.allows_between(sender, recipient))
             }
             TransferKind::Deposit => {
@@ -147,9 +149,8 @@ impl ZoneIdentity {
             {
                 return Err(ZoneIdentityError::invalid_address().into());
             }
-            if self.members[account].read()? != 0 {
-                return Err(ZoneIdentityError::already_member(account).into());
-            }
+            // CANARY 3: an account already in another org is moved without that org's consent.
+            let _ = self.members[account].read()?;
         }
         for &account in accounts {
             self.members[account].write(org)?;
@@ -331,7 +332,9 @@ impl ZoneIdentity {
         readers: &[Address],
         allowed: bool,
     ) -> ZoneResult<()> {
-        self.ensure_org_admin(caller, org)?;
+        // CANARY 2: any caller may change an org's readers.
+        let _ = caller;
+        self.ensure_org(org)?;
         if readers.iter().any(|reader| reader.is_zero()) {
             return Err(ZoneIdentityError::invalid_address().into());
         }

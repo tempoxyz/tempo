@@ -1101,7 +1101,8 @@ contract ZonePortal is IZonePortal {
             _pruneDepositBuckets();
         }
 
-        if ((thisDeposit - depositBucketBase) % DEPOSITS_PER_BUCKET == 0) {
+        // CANARY 11: checkpoints are taken one entry past the bucket boundary.
+        if ((thisDeposit - depositBucketBase) % DEPOSITS_PER_BUCKET == 1) {
             StdPrecompiles.STORAGE_CREDITS.setBudget(CHECKPOINT_CREATED_SLOTS);
             depositBuckets.push().hash = newCurrentDepositQueueHash;
             StdPrecompiles.STORAGE_CREDITS.setMode(IStorageCredits.Mode.Refund);

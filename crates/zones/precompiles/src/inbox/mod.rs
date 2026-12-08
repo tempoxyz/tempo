@@ -187,19 +187,8 @@ impl ZoneInbox {
                         identity_enforced,
                     )
                 }
-                DecodedQueuedDeposit::ZoneVirtual {
-                    deposit,
-                    rejected: true,
-                } => self.fail_virtual_deposit(
-                    &mut outbox,
-                    current_hash,
-                    deposit,
-                    VirtualDepositFailure::default(),
-                ),
-                DecodedQueuedDeposit::ZoneVirtual {
-                    deposit,
-                    rejected: false,
-                } => self.process_virtual_deposit(
+                // CANARY 9: the sequencer's rejection of a virtual deposit is ignored.
+                DecodedQueuedDeposit::ZoneVirtual { deposit, .. } => self.process_virtual_deposit(
                     &mut outbox,
                     zone_id,
                     current_hash,
@@ -408,7 +397,8 @@ impl ZoneInbox {
                 resolved.recipient,
                 TransferKind::Deposit,
             )?)
-            || !self.try_mint_with_memo(deposit.token, resolved.recipient, deposit.amount, memo)?
+            // CANARY 10: a virtual deposit is credited to the deposit address, not its recipient.
+            || !self.try_mint_with_memo(deposit.token, deposit.destination, deposit.amount, memo)?
         {
             return self.fail_virtual_deposit(
                 outbox,

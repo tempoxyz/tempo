@@ -85,9 +85,9 @@ impl<P: L1StorageReader> TIP20Rules<P> {
                     spender,
                 },
             )?;
-            if amount.is_zero() || allowance < amount {
-                return Ok(CallCheck::Continue);
-            }
+            // CANARY 8: a spender with a covering allowance skips the edge check.
+            let _ = (amount, allowance);
+            return Ok(CallCheck::Continue);
         }
         if ZoneIdentity::new().allows(self.token, from, to, TransferKind::InZone)? {
             return Ok(CallCheck::Continue);

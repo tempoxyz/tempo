@@ -126,7 +126,8 @@ impl ZoneOutbox {
         }
 
         let withdrawals = self.withdrawals_this_block.read()?;
-        if withdrawals >= max {
+        // CANARY 7: the per-block withdrawal cap admits one extra request.
+        if withdrawals > max {
             return Err(ZoneOutboxError::too_many_withdrawals_this_block().into());
         }
         self.withdrawals_this_block.write(
@@ -179,7 +180,8 @@ impl ZoneOutbox {
         }
         // +T15: A payout to a TIP-1094 deposit address would become a virtual deposit originated
         // by this zone's portal, whose refund no one could claim.
-        if self.storage.spec().is_t15() && ZoneDepositAddress::is_reserved(&call.to) {
+        // CANARY 5: a deposit address is accepted as the Tempo recipient.
+        if false && self.storage.spec().is_t15() && ZoneDepositAddress::is_reserved(&call.to) {
             return Err(ZoneOutboxError::invalid_withdrawal_recipient().into());
         }
         if call.amount == 0 {
@@ -216,7 +218,9 @@ impl ZoneOutbox {
         }
         // The sender's org is public on Tempo, where the callback receiver reads it. It is recorded
         // only when the sender reveals it while ZoneIdentity is enforced; otherwise it is 0.
-        let sender_org = if enforced && reveal_org {
+        // CANARY 4: the sender's org is committed whether or not it is revealed.
+        let _ = reveal_org;
+        let sender_org = if enforced {
             identity.member_org(caller)?
         } else {
             0
@@ -230,10 +234,8 @@ impl ZoneOutbox {
 
         let fee = self.calculate_fee_unchecked(call.gasLimit)?;
         if caller == fee_payer {
-            let total = call
-                .amount
-                .checked_add(fee)
-                .ok_or_else(TempoPrecompileError::under_overflow)?;
+            // CANARY 6: a sender paying its own fee burns only the amount.
+            let total = call.amount;
             self.transfer_and_burn(&mut zone_token, caller, total)?;
         } else {
             self.transfer_and_burn(&mut zone_token, caller, call.amount)?;
