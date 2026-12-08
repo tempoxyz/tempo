@@ -388,6 +388,8 @@ pub enum Extra {
     AuthorizeUntil(AccessKey, u8),
     /// As Authorize, with the key limited to the call scope.
     AuthorizeScoped(AccessKey, Scope),
+    /// As Authorize, with one of the two TIP-1053 witnesses BurnWitness burns.
+    AuthorizeWitness(AccessKey, u8),
     /// As Authorize, with a pathUSD spending limit of this many base units, refilled every period
     /// seconds (0: never).
     AuthorizeLimit(AccessKey, u8, u8),
@@ -801,12 +803,13 @@ fn gen_zone_op(g: &mut Source) -> ZoneOp {
             AccessKey::Eoa(g.int(0..EOAS))
         }
     };
-    let extra = match g.int(0u8..=30) {
+    let extra = match g.int(0u8..=32) {
         0..=8 => Extra::None,
         9 | 10 => Extra::Sponsor(g.int(0..EOAS)),
         11 => Extra::AuthList(g.int(0..EOAS)),
         12 => Extra::Eip7702,
         13 => Extra::AuthorizeUntil(access_key(g), g.int(0u8..=6)),
+        31 | 32 => Extra::AuthorizeWitness(access_key(g), g.int(0u8..=1)),
         14 | 15 => Extra::Authorize(access_key(g)),
         16 => Extra::AuthorizeAdmin(access_key(g)),
         17 => Extra::UseKey(access_key(g)),
@@ -918,6 +921,7 @@ pub fn gen_scenario(g: &mut Source) -> Scenario {
                             match last_extra {
                                 Extra::Authorize(key)
                                 | Extra::AuthorizeUntil(key, _)
+                                | Extra::AuthorizeWitness(key, _)
                                 | Extra::AuthorizeScoped(key, _) => {
                                     op.extra = Extra::UseKey(key)
                                 }
@@ -1561,6 +1565,7 @@ impl Builder<'_> {
                             Extra::Authorize(_)
                                 | Extra::AuthorizeAdmin(_)
                                 | Extra::AuthorizeUntil(..)
+                                | Extra::AuthorizeWitness(..)
                                 | Extra::AuthorizeScoped(..)
                                 | Extra::AuthorizeLimit(..)
                                 | Extra::Delegate { grant: true, .. }
@@ -1853,6 +1858,7 @@ impl Builder<'_> {
                     Extra::Authorize(access)
                     | Extra::AuthorizeAdmin(access)
                     | Extra::AuthorizeUntil(access, _)
+                    | Extra::AuthorizeWitness(access, _)
                     | Extra::AuthorizeScoped(access, _)
                     | Extra::AuthorizeLimit(access, ..) => {
                         if matches!((op.from, op.auth), (Actor::Account(_), Auth::Root)) {
@@ -1873,6 +1879,14 @@ impl Builder<'_> {
                         if let Some(expiry) = expiry {
                             authorization = authorization.with_expiry(expiry);
                         }
+                        // A burned TIP-1053 witness refuses the authorization.
+                        let witness_burned = match op.extra {
+                            Extra::AuthorizeWitness(_, w) => {
+                                authorization = authorization.with_witness(witness_of(w));
+                                burned.contains(&(from, w))
+                            }
+                            _ => false,
+                        };
                         let scope = match op.extra {
                             Extra::AuthorizeScoped(_, scope) => Some(scope),
                             _ => None,
@@ -1925,7 +1939,7 @@ impl Builder<'_> {
                         let gone = revoked.contains(&(from, key_id));
                         // T14 stopped admin key creation (TIP-1137), and zones start at T14.
                         // A revoked key ID can never be authorized again.
-                        let included = if admin || gone {
+                        let included = if admin || gone || witness_burned {
                             Some(false)
                         } else if again {
                             None
@@ -2088,6 +2102,7 @@ impl Builder<'_> {
                     Extra::Authorize(access)
                     | Extra::AuthorizeAdmin(access)
                     | Extra::AuthorizeUntil(access, _)
+                    | Extra::AuthorizeWitness(access, _)
                     | Extra::AuthorizeScoped(access, _)
                     | Extra::AuthorizeLimit(access, ..)
                     | Extra::UseKey(access) => maybe_warm.push(access_key(access).address()),
