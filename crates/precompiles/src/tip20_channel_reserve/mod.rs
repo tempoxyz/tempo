@@ -3381,7 +3381,7 @@ mod tests {
     #[test]
     fn test_t15_slh_dsa_voucher_rejected() -> eyre::Result<()> {
         use tempo_primitives::{
-            crypto::{SlhDsaPayload, derive_slh_dsa_128s_address, slh_dsa_test_utils},
+            crypto::{derive_slh_dsa_128s_address, slh_dsa_test_utils},
             transaction::tt_signature::{PrimitiveSignature, SlhDsa128sSignature},
         };
         let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
@@ -3421,7 +3421,7 @@ mod tests {
             // A valid SLH-DSA signature by the voucher signer, as `recover` accepts it from T15.
             let signature = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
                 public_key,
-                signature: slh_dsa_test_utils::sign(&key, &SlhDsaPayload::message(digest)).into(),
+                signature: slh_dsa_test_utils::sign(&key, &digest).into(),
             })
             .to_bytes();
             assert_eq!(
