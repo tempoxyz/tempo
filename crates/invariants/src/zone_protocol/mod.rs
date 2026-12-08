@@ -48,6 +48,104 @@ pub struct Executed {
     /// The predeploys T15 removes, each with whether it holds code after the step; empty before
     /// T15, and unread ones are left out.
     pub removed: BTreeMap<Address, bool>,
+    /// Each transfer-family call (`transfer`, `transferFrom` and their memo forms) a user
+    /// transaction made on a zone TIP-20 from outside the inbox and outbox; `None` when calls
+    /// were not traced or for any other step.
+    pub transfer_calls: Option<Vec<TransferCall>>,
+    /// Each `paused()` a zone TIP-20 answered in the step, beside Tempo's flag at the anchor.
+    pub paused: Vec<PausedRead>,
+    /// The slots the step wrote that the zone mirrors from Tempo: a TIP-20's `paused` flag or
+    /// any of the TIP-403 registry's.
+    pub mirrored_writes: Vec<MirroredWrite>,
+    /// The inbox's deposit-address keys around the step; `None` when unread.
+    pub address_keys: Option<AddressKeys>,
+    /// Each account-scoped getter a user transaction called, with whether its caller may read
+    /// the accounts it names; `None` when calls were not traced or for any other step.
+    pub reads: Option<Vec<ScopedRead>>,
+}
+
+/// How a call ended, as far as a zone's access rules tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallEnd {
+    /// It returned.
+    Returned,
+    /// It reverted with the zone's `Unauthorized()`.
+    Unauthorized,
+    /// It reverted with any other error, or halted.
+    Failed,
+}
+
+/// A transfer-family call on a zone TIP-20.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferCall {
+    pub token: Address,
+    /// `msg.sender` of the call.
+    pub caller: Address,
+    pub end: CallEnd,
+}
+
+impl fmt::Display for TransferCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a transfer call on {} from {}", self.token, self.caller)
+    }
+}
+
+/// A zone TIP-20's answer to `paused()`, beside Tempo's flag for the token at the anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PausedRead {
+    pub token: Address,
+    /// What the zone answered.
+    pub zone: bool,
+    /// Tempo's `paused` flag at the anchor; `None` when unread.
+    pub tempo: Option<bool>,
+}
+
+impl fmt::Display for PausedRead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "paused() of {}", self.token)
+    }
+}
+
+/// The inbox's TIP-1094 deposit-address keys around one step.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AddressKeys {
+    /// The key of each version the step wrote or an event named, before and after the step,
+    /// zero when uninitialized, beside the version before each newly initialized one; unread
+    /// ones are left out.
+    pub keys: BTreeMap<u8, (B256, B256)>,
+    /// The versions `VirtualAddressKeyInitialized` events named, in order.
+    pub initialized: Vec<u8>,
+}
+
+impl fmt::Display for AddressKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the inbox's deposit-address keys")
+    }
+}
+
+/// A call to a getter that reads accounts a zone keeps private, such as `balanceOf`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedRead {
+    /// The contract called.
+    pub target: Address,
+    /// `msg.sender` of the call.
+    pub caller: Address,
+    /// The accounts the getter reads.
+    pub accounts: Vec<Address>,
+    pub end: CallEnd,
+    /// Whether ZoneIdentity lets the caller read any of the accounts, as it stood before the
+    /// step: always false before T15; `None` when unread or when the step changed the registry.
+    pub delegated: Option<bool>,
+}
+
+impl fmt::Display for ScopedRead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "a read of {:?} on {} by {}",
+            self.accounts, self.target, self.caller
+        )
+    }
 }
 
 /// One TIP-20 `Transfer`: a mint from the zero address, a burn to it, or a transfer.
@@ -137,6 +235,9 @@ pub struct Identity {
     /// The org of each account a membership event names, before and after the step; unread ones
     /// are left out.
     pub members: BTreeMap<Address, (u64, u64)>,
+    /// The sending and receiving halves of each `(from org, to org, token)` edge an
+    /// `EdgeUpdated` event names, before the step; unread ones are left out.
+    pub edges: BTreeMap<(u64, u64, Address), (bool, bool)>,
 }
 
 impl fmt::Display for Identity {
@@ -170,6 +271,19 @@ pub struct Settlement {
     pub entries: Vec<QueueEntry>,
     /// The inbox settlement events that name no imported entry.
     pub unmatched: Vec<String>,
+    /// The queue positions around the import; `None` when unread.
+    pub positions: Option<QueuePositions>,
+}
+
+/// The TIP-1171 deposit-queue positions one `advanceTempo` ran against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueuePositions {
+    /// The inbox's processed deposit number `P` before and after the step.
+    pub processed: (u64, u64),
+    /// The portal's settled deposit number `S` at the anchor the step advanced to.
+    pub settled: u64,
+    /// The portal's deposit count `N` at that anchor.
+    pub count: u64,
 }
 
 /// The kind of a deposit-queue entry.
@@ -242,5 +356,20 @@ pub struct IdentityCall {
 impl fmt::Display for IdentityCall {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "a ZoneIdentity call from {}", self.caller)
+    }
+}
+
+/// A write to state the zone mirrors from Tempo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirroredWrite {
+    /// The written account.
+    pub address: Address,
+    /// The written slot.
+    pub slot: U256,
+}
+
+impl fmt::Display for MirroredWrite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "slot {:#x} of {}", self.slot, self.address)
     }
 }

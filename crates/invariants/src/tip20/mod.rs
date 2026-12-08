@@ -38,6 +38,7 @@ pub mod roles;
 pub use checks::{
     CHECKS, DIFF_CHECKS, LOGO_URI, LOGO_URI_PRE_T5, OPTED_IN_FROZEN, OPTED_IN_SUPPLY,
     PERMIT_NONCE_MONOTONIC, QUOTE_GRAPH, SUPPLY_BALANCES, SUPPLY_CAP, TRANSFER_EVENTS,
+    ZONE_DEPOSIT_CREDIT, ZONE_DEPOSIT_INTERCEPT,
 };
 pub use roles::{ROLE_AUTHZ, Roles};
 
@@ -546,7 +547,8 @@ pub(crate) mod tests {
 
     use std::{cell::RefCell, collections::BTreeMap, iter};
 
-    use alloy_primitives::address;
+    use alloy_primitives::{B256, address};
+    use alloy_sol_types::SolCall;
     use invariants_core::{Effects, Outcome, SlotChange};
     use tempo_contracts::{precompiles::TIP20_FACTORY_ADDRESS, zones::ZONE_OUTBOX_ADDRESS};
     use tempo_precompiles::{storage::slot_keys, tip20::TIP20Token};
@@ -669,6 +671,17 @@ pub(crate) mod tests {
     /// A step that emitted `logs` and moved `TOKEN`'s supply and the `balances` from 10 by the
     /// amounts given, in a transaction when `tx`.
     fn diff(tx: bool, logs: Vec<Log>, supply: i64, balances: &[(Address, i64)]) -> Diff {
+        diff_with(tx, logs, supply, balances, None)
+    }
+
+    /// Like [`diff`], with the step's `calls`.
+    fn diff_with(
+        tx: bool,
+        logs: Vec<Log>,
+        supply: i64,
+        balances: &[(Address, i64)],
+        calls: Option<Vec<Frame>>,
+    ) -> Diff {
         let token = TIP20Token::from_address_unchecked(TOKEN);
         let keys = RefCell::default();
         let changes = slot_keys::record(&keys, || {
@@ -695,7 +708,7 @@ pub(crate) mod tests {
         let effects = Effects {
             changes,
             logs,
-            calls: None,
+            calls,
             ran,
         };
         Diff::new(effects, &keys.into_inner(), |_| true)
@@ -749,6 +762,186 @@ pub(crate) mod tests {
             SUPPLY_BALANCES,
             &diff(false, Vec::new(), supply, &[(HOLDER, balance)]),
         )
+    }
+
+    /// A zone 1 deposit address.
+    const DEPOSIT: Address = address!("0x00000001fcfcfcfcfcfcfcfcfc01aabbccddeeff");
+
+    fn frame(parent: Option<usize>, caller: Address, target: Address, call: impl SolCall) -> Frame {
+        Frame {
+            parent,
+            kind: invariants_core::CallKind::Call,
+            caller,
+            target,
+            input: call.abi_encode().into(),
+            value: U256::ZERO,
+            outcome: Outcome::Return(Default::default()),
+            committed: true,
+            logs: 0..0,
+        }
+    }
+
+    /// Fired count of the diff check `id` at `spec`.
+    fn fired_at(id: &str, diff: &Diff, spec: TempoHardfork) -> u64 {
+        let mut report = Report::default();
+        report.run(DIFF_CHECKS, diff, Some(&spec));
+        report.counts[id].fired
+    }
+
+    #[test]
+    fn zone_deposit_addresses_are_credited_only_by_channel_payouts() {
+        assert_eq!(
+            tempo_contracts::zones::ZoneDepositAddress::decode(&DEPOSIT).map(|d| d.zone_id),
+            Some(1)
+        );
+        let pay = |caller| {
+            Some(vec![frame(
+                None,
+                caller,
+                TOKEN,
+                ITIP20::transferCall {
+                    to: DEPOSIT,
+                    amount: U256::from(3),
+                },
+            )])
+        };
+        let credited = |calls| diff_with(true, Vec::new(), 0, &[(HOLDER, -3), (DEPOSIT, 3)], calls);
+        let (t15, t14) = (TempoHardfork::T15, TempoHardfork::T14);
+        assert_eq!(
+            fired_at(ZONE_DEPOSIT_CREDIT, &credited(pay(HOLDER)), t15),
+            1
+        );
+        assert_eq!(
+            fired_at(ZONE_DEPOSIT_CREDIT, &credited(pay(HOLDER)), t14),
+            0
+        );
+        assert_eq!(
+            fired_at(
+                ZONE_DEPOSIT_CREDIT,
+                &credited(pay(
+                    tempo_contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS
+                )),
+                t15
+            ),
+            0
+        );
+        let debited = diff_with(
+            true,
+            Vec::new(),
+            0,
+            &[(DEPOSIT, -3), (HOLDER, 3)],
+            pay(HOLDER),
+        );
+        assert_eq!(fired_at(ZONE_DEPOSIT_CREDIT, &debited, t15), 0);
+    }
+
+    #[test]
+    fn zone_deposit_transfers_queue_one_matching_deposit() {
+        use tempo_contracts::zones::ZonePortal::depositVirtualCall;
+        let portal = tempo_precompiles::zone_factory::portal_address(1);
+        let deposit = |amount: u128, memo: Option<B256>| depositVirtualCall {
+            originator: HOLDER,
+            grossAmount: amount,
+            destination: DEPOSIT,
+            hasMemo: memo.is_some(),
+            memo: memo.unwrap_or_default(),
+        };
+        let transfer = frame(
+            None,
+            HOLDER,
+            TOKEN,
+            ITIP20::transferCall {
+                to: DEPOSIT,
+                amount: U256::from(3),
+            },
+        );
+        let fired = |calls: Vec<Frame>| {
+            fired_at(
+                ZONE_DEPOSIT_INTERCEPT,
+                &diff_with(true, Vec::new(), 0, &[], Some(calls)),
+                TempoHardfork::T15,
+            )
+        };
+        assert_eq!(
+            fired(vec![
+                transfer.clone(),
+                frame(Some(0), TOKEN, portal, deposit(3, None))
+            ]),
+            0
+        );
+        assert_eq!(fired(vec![transfer.clone()]), 1);
+        assert_eq!(
+            fired(vec![
+                transfer.clone(),
+                frame(Some(0), TOKEN, portal, deposit(2, None))
+            ]),
+            1
+        );
+        assert_eq!(
+            fired(vec![
+                transfer.clone(),
+                frame(Some(0), TOKEN, portal, deposit(3, Some(B256::ZERO)))
+            ]),
+            1
+        );
+        assert_eq!(
+            fired(vec![
+                transfer.clone(),
+                frame(Some(0), TOKEN, OTHER, deposit(3, None))
+            ]),
+            1
+        );
+        assert_eq!(
+            fired(vec![
+                transfer,
+                frame(Some(0), TOKEN, portal, deposit(3, None)),
+                frame(Some(0), TOKEN, portal, deposit(3, None))
+            ]),
+            1
+        );
+        let from = frame(
+            None,
+            OTHER,
+            TOKEN,
+            ITIP20::transferFromWithMemoCall {
+                from: HOLDER,
+                to: DEPOSIT,
+                amount: U256::from(3),
+                memo: B256::repeat_byte(7),
+            },
+        );
+        assert_eq!(
+            fired(vec![
+                from,
+                frame(
+                    Some(0),
+                    TOKEN,
+                    portal,
+                    deposit(3, Some(B256::repeat_byte(7)))
+                )
+            ]),
+            0
+        );
+        let mint = frame(
+            None,
+            OTHER,
+            TOKEN,
+            ITIP20::mintCall {
+                to: DEPOSIT,
+                amount: U256::from(3),
+            },
+        );
+        assert_eq!(fired(vec![mint]), 1);
+        let plain = frame(
+            None,
+            HOLDER,
+            TOKEN,
+            ITIP20::transferCall {
+                to: OTHER,
+                amount: U256::from(3),
+            },
+        );
+        assert_eq!(fired(vec![plain]), 0);
     }
 
     #[test]

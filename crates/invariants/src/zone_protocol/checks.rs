@@ -11,7 +11,7 @@ use tempo_contracts::{
 };
 use tempo_primitives::TempoAddressExt as _;
 
-use super::{EntryKind, Executed, Identity, Movement, Settled};
+use super::{CallEnd, EntryKind, Executed, Identity, Movement, QueuePositions, Settled};
 use crate::{Check, TempoHardfork, Verdict};
 
 /// A zone step against the protocol rules its transfers, supply changes, registry changes and
@@ -100,7 +100,7 @@ pub const CHECKS: &[Check<Executed>] = &[
     // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/crates/contracts/src/zones/zone_identity.rs#L31-L41>
     check! {
         id: "TEMPO-ZONE-IDENTITY-AUTHORITY",
-        doc: "Only the registrar creates orgs and sets their admins, and only an org's admin changes its members, edges, Tempo rules and readers.",
+        doc: "Only the registrar creates orgs and sets their admins, only an org's admin changes its members, Tempo rules and readers, and each org's admin only its own half of an edge.",
         tip: "TIP-1180",
         since: TempoHardfork::T15,
         over: |m: &Executed| m.identity.calls.iter().flatten(),
@@ -108,6 +108,16 @@ pub const CHECKS: &[Check<Executed>] = &[
             let identity = &m.identity;
             let caller = call.caller;
             let administers = |org: u64| admins(identity, org).map(|admins| admins.contains(&caller));
+            // The edges as the calls before this one left them.
+            let mut edges = identity.edges.clone();
+            let earlier = identity.calls.iter().flatten().take_while(|other| !std::ptr::eq(*other, *call));
+            for event in earlier.flat_map(|other| &other.events) {
+                if let Event::EdgeUpdated(edge) = event
+                    && let Some(halves) = edges.get_mut(&(edge.fromOrg, edge.toOrg, edge.token))
+                {
+                    *halves = (edge.fromOk, edge.toOk);
+                }
+            }
             let mut verdict = None;
             for event in &call.events {
                 let (authorized, done) = match event {
@@ -115,10 +125,26 @@ pub const CHECKS: &[Check<Executed>] = &[
                         let registrar = identity.registrar?;
                         (!registrar.is_zero() && caller == registrar, "without being the registrar")
                     }
-                    Event::EdgeUpdated(edge) => (
-                        administers(edge.fromOrg)? || administers(edge.toOrg)?,
-                        "administering neither org",
-                    ),
+                    Event::EdgeUpdated(edge) => {
+                        let sending = administers(edge.fromOrg)?;
+                        let receiving = administers(edge.toOrg)?;
+                        // Each org's admin sets only its own half of the edge.
+                        let key = (edge.fromOrg, edge.toOrg, edge.token);
+                        let halves = match edges.get(&key) {
+                            Some(&(from_ok, to_ok)) => {
+                                (edge.fromOk == from_ok || sending)
+                                    && (edge.toOk == to_ok || receiving)
+                            }
+                            None => true,
+                        };
+                        if identity.edges.contains_key(&key) {
+                            edges.insert(key, (edge.fromOk, edge.toOk));
+                        }
+                        (
+                            (sending || receiving) && halves,
+                            "changing a half of the edge of an org it does not administer",
+                        )
+                    }
                     _ => (
                         administers(named_orgs(event).next()?)?,
                         "without administering the org",
@@ -534,6 +560,154 @@ pub const CHECKS: &[Check<Executed>] = &[
         over: |m: &Executed| m.removed.keys(),
         judge: |m, address| ensure!(!m.removed[*address], "left code at {address}"),
     },
+    // Before T15 a zone admits no transfer-family call on its tokens: each reverts with
+    // `Unauthorized`.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L251>
+    check! {
+        id: "TEMPO-ZONE-TRANSFER-LOCKED",
+        doc: "Before T15 every transfer-family call on a zone token reverts with Unauthorized.",
+        tip: "TIP-1160",
+        until: TempoHardfork::T15,
+        over: |m: &Executed| m.transfer_calls.iter().flatten().filter(|_| m.user),
+        judge: |_, call| ensure!(
+            call.end == CallEnd::Unauthorized,
+            "{call} ended {:?} before T15",
+            call.end
+        ),
+    },
+    // From T15 a transfer-family call succeeds only while the portal enforces ZoneIdentity at the
+    // anchor, whatever it moves.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L252>
+    check! {
+        id: "TEMPO-ZONE-TRANSFER-CALLS",
+        doc: "From T15 no transfer-family call on a zone token returns unless ZoneIdentity is enforced at the anchor.",
+        tip: "TIP-1160",
+        since: TempoHardfork::T15,
+        over: |m: &Executed| {
+            m.transfer_calls
+                .iter()
+                .flatten()
+                .filter(|call| m.user && call.end == CallEnd::Returned)
+        },
+        judge: |m, call| ensure!(m.enforced?, "{call} returned while ZoneIdentity is not enforced"),
+    },
+    // From T15 a zone token's `paused` flag is Tempo's at the anchor: the zone reads it through
+    // its mirror of Tempo state.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L259>
+    check! {
+        id: "TEMPO-ZONE-PAUSE-MIRROR",
+        doc: "From T15 a zone token answers paused() with Tempo's flag for the token at the anchor.",
+        tip: "TIP-1160",
+        since: TempoHardfork::T15,
+        over: |m: &Executed| m.paused.iter(),
+        judge: |_, read| {
+            let tempo = read.tempo?;
+            ensure!(read.zone == tempo, "{read} answered {}, Tempo's flag is {tempo}", read.zone)
+        },
+    },
+    // A zone never persists a write to state it mirrors from Tempo: a TIP-20 `paused` slot or the
+    // TIP-403 registry.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L259-L261>
+    check! {
+        id: "TEMPO-ZONE-MIRRORED-NO-WRITE",
+        doc: "A zone step never writes a TIP-20 paused slot or the TIP-403 registry, which the zone mirrors from Tempo.",
+        tip: "TIP-1160",
+        over: |m: &Executed| m.mirrored_writes.iter(),
+        judge: |_, write| Some(Verdict::Broken(format!(
+            "wrote {write}, which the zone mirrors from Tempo"
+        ))),
+    },
+    // Deposit-address keys are initialized in version order, one per step, each announced by its
+    // event, and an initialized key never changes.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1094.md>
+    check! {
+        id: "TEMPO-ZONE-DEPOSIT-KEYS",
+        doc: "An initialized deposit-address key never changes, and keys are initialized in version order, at most one per step, each with its VirtualAddressKeyInitialized event.",
+        tip: "TIP-1094",
+        over: |m: &Executed| m.address_keys.iter(),
+        judge: |_, keys| {
+            let mut new = Vec::new();
+            for (&version, &(before, after)) in &keys.keys {
+                if before == after {
+                    continue;
+                }
+                if !before.is_zero() {
+                    return Some(Verdict::Broken(format!(
+                        "changed the initialized key of version {version}"
+                    )));
+                }
+                new.push(version);
+            }
+            if new.len() > 1 {
+                return Some(Verdict::Broken(format!("initialized versions {new:?} in one step")));
+            }
+            if let Some(&version) = new.first() {
+                let in_order = match version {
+                    0 => Some(false),
+                    1 => Some(true),
+                    _ => keys.keys.get(&(version - 1)).map(|(before, _)| !before.is_zero()),
+                };
+                if in_order == Some(false) {
+                    return Some(Verdict::Broken(format!(
+                        "initialized version {version} before the version under it"
+                    )));
+                }
+            }
+            ensure!(
+                keys.initialized == new,
+                "announced versions {:?}, initialized {new:?}",
+                keys.initialized
+            )
+        },
+    },
+    // From T15 an `advanceTempo` executes queue entries in order, each once: the processed
+    // position moves by exactly the entries imported, and stays between the settled position
+    // and the queue head at the anchor.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1171.md>
+    check! {
+        id: "TEMPO-ZONE-DEPOSIT-QUEUE",
+        doc: "From T15 an advanceTempo moves the processed deposit number by exactly the entries it imports, and leaves it between the portal's settled number and its deposit count at the anchor.",
+        tip: "TIP-1171",
+        since: TempoHardfork::T15,
+        over: |m: &Executed| m.settlement.iter().filter(|s| s.positions.is_some()),
+        judge: |_, settlement| {
+            let QueuePositions { processed: (before, after), settled, count } = settlement.positions?;
+            let imported = settlement.entries.len() as u64;
+            if before.checked_add(imported) != Some(after) {
+                return Some(Verdict::Broken(format!(
+                    "imported {imported} entries while the processed number moved {before} -> {after}"
+                )));
+            }
+            ensure!(
+                settled <= after && after <= count,
+                "left the processed number at {after}, outside settled {settled} and count {count}"
+            )
+        },
+    },
+    // A getter that reads accounts the zone keeps private returns only to one of them or, from
+    // T15, to a reader ZoneIdentity lets read them, and refuses no such caller.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/crates/zones/precompiles/src/privacy.rs#L10-L23>
+    check! {
+        id: "TEMPO-ZONE-READ-SCOPE",
+        doc: "An account-scoped getter returns to a caller exactly when it is one of the accounts it reads or, from T15, ZoneIdentity lets it read one of them.",
+        tip: "TIP-1180",
+        over: |m: &Executed| {
+            m.reads
+                .iter()
+                .flatten()
+                .filter(|read| m.user && read.end != CallEnd::Failed)
+        },
+        judge: |_, read| {
+            let named = read.accounts.contains(&read.caller);
+            let allowed = named || read.delegated?;
+            ensure!(
+                allowed == (read.end == CallEnd::Returned),
+                "{read} ended {:?}, the caller {} read them",
+                read.end,
+                if allowed { "may" } else { "may not" }
+            )
+        },
+    },
 ];
 
 /// Whether `t` moves funds between zone accounts, as a transfer-family call does, rather than
@@ -584,7 +758,8 @@ mod tests {
 
     use super::*;
     use crate::zone_protocol::{
-        IdentityCall, QueueEntry, Route, Settlement, Withdrawal, WithdrawalCap, WithdrawalIdentity,
+        AddressKeys, IdentityCall, MirroredWrite, PausedRead, QueueEntry, Route, ScopedRead,
+        Settlement, TransferCall, Withdrawal, WithdrawalCap, WithdrawalIdentity,
     };
     use tempo_contracts::zones::IZoneOutbox::WithdrawalRequested;
 
@@ -697,8 +872,40 @@ mod tests {
                 org_count: Some((2, 3)),
                 admins: [(3, (Address::ZERO, ALICE))].into(),
                 members: [(BOB, (0, 3))].into(),
+                edges: BTreeMap::new(),
             },
             removed: [(Address::repeat_byte(0xca), false)].into(),
+            transfer_calls: None,
+            paused: vec![PausedRead {
+                token: TOKEN,
+                zone: false,
+                tempo: Some(false),
+            }],
+            mirrored_writes: vec![],
+            address_keys: Some(AddressKeys {
+                keys: [
+                    (1, (B256::repeat_byte(1), B256::repeat_byte(1))),
+                    (2, (B256::ZERO, B256::repeat_byte(2))),
+                ]
+                .into(),
+                initialized: vec![2],
+            }),
+            reads: Some(vec![
+                ScopedRead {
+                    target: TOKEN,
+                    caller: ALICE,
+                    accounts: vec![ALICE],
+                    end: CallEnd::Returned,
+                    delegated: Some(false),
+                },
+                ScopedRead {
+                    target: TOKEN,
+                    caller: ALICE,
+                    accounts: vec![BOB],
+                    end: CallEnd::Unauthorized,
+                    delegated: Some(false),
+                },
+            ]),
             withdrawal_cap: Some(WithdrawalCap {
                 max: (2, 2),
                 counted: ((9, 1), (10, 1)),
@@ -755,7 +962,13 @@ mod tests {
                     entry(EntryKind::BounceBack, 3, 20, Settled::Parked { to: BOB }),
                 ],
                 unmatched: vec![],
+                positions: Some(QueuePositions {
+                    processed: (7, 10),
+                    settled: 5,
+                    count: 12,
+                }),
             }),
+            reads: None,
             ..executed()
         }
     }
@@ -1203,5 +1416,166 @@ mod tests {
         m.withdrawals[0].requested.to = DEPOSIT;
         m.withdrawals[0].fallback = Some(DEPOSIT);
         assert_eq!(broken_before_t15(&m), Vec::<String>::new());
+    }
+    #[test]
+    fn a_transfer_call_while_identity_is_not_enforced_breaks_transfer_calls() {
+        let mut m = executed();
+        m.transfers.remove(0);
+        m.enforced = Some(false);
+        m.transfer_calls = Some(vec![TransferCall {
+            token: TOKEN,
+            caller: ALICE,
+            end: CallEnd::Returned,
+        }]);
+        assert_eq!(broken(&m), ["TEMPO-ZONE-TRANSFER-CALLS"]);
+        m.transfer_calls.as_mut().unwrap()[0].end = CallEnd::Unauthorized;
+        assert_eq!(broken(&m), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_transfer_call_that_returns_before_t15_breaks_transfer_locked() {
+        let mut m = executed();
+        m.transfer_calls = Some(vec![TransferCall {
+            token: TOKEN,
+            caller: ALICE,
+            end: CallEnd::Returned,
+        }]);
+        assert_eq!(broken_before_t15(&m), ["TEMPO-ZONE-TRANSFER-LOCKED"]);
+        m.transfer_calls.as_mut().unwrap()[0].end = CallEnd::Failed;
+        assert_eq!(broken_before_t15(&m), ["TEMPO-ZONE-TRANSFER-LOCKED"]);
+        m.transfer_calls.as_mut().unwrap()[0].end = CallEnd::Unauthorized;
+        assert_eq!(broken_before_t15(&m), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_pause_flag_off_tempo_breaks_pause_mirror() {
+        let mut m = executed();
+        m.paused[0].tempo = Some(true);
+        assert_eq!(broken(&m), ["TEMPO-ZONE-PAUSE-MIRROR"]);
+        m.paused[0].tempo = None;
+        assert_eq!(broken(&m), Vec::<String>::new());
+        m.paused[0].tempo = Some(true);
+        assert_eq!(broken_before_t15(&m), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_mirrored_write_breaks_mirrored_no_write_at_every_fork() {
+        let mut m = executed();
+        m.mirrored_writes.push(MirroredWrite {
+            address: TOKEN,
+            slot: U256::from(9),
+        });
+        assert_eq!(broken(&m), ["TEMPO-ZONE-MIRRORED-NO-WRITE"]);
+        assert_eq!(broken_before_t15(&m), ["TEMPO-ZONE-MIRRORED-NO-WRITE"]);
+    }
+
+    #[test]
+    fn deposit_keys_change_only_by_ordered_announced_initialization() {
+        let keys = |m: &mut Executed| m.address_keys.as_mut().unwrap().clone();
+        let judged = |k: AddressKeys| {
+            broken(&Executed {
+                address_keys: Some(k),
+                ..executed()
+            })
+        };
+        let mut m = executed();
+
+        let mut k = keys(&mut m);
+        k.keys
+            .insert(1, (B256::repeat_byte(1), B256::repeat_byte(3)));
+        assert_eq!(judged(k), ["TEMPO-ZONE-DEPOSIT-KEYS"], "rotated key");
+
+        let mut k = keys(&mut m);
+        k.keys.insert(1, (B256::ZERO, B256::ZERO));
+        assert_eq!(judged(k), ["TEMPO-ZONE-DEPOSIT-KEYS"], "out of order");
+
+        let mut k = keys(&mut m);
+        k.keys.insert(3, (B256::ZERO, B256::repeat_byte(4)));
+        k.initialized.push(3);
+        assert_eq!(judged(k), ["TEMPO-ZONE-DEPOSIT-KEYS"], "two in one step");
+
+        let mut k = keys(&mut m);
+        k.initialized.clear();
+        assert_eq!(judged(k), ["TEMPO-ZONE-DEPOSIT-KEYS"], "unannounced");
+
+        let mut k = keys(&mut m);
+        k.keys.insert(0, (B256::ZERO, B256::repeat_byte(5)));
+        k.keys.remove(&2);
+        k.initialized = vec![0];
+        assert_eq!(judged(k), ["TEMPO-ZONE-DEPOSIT-KEYS"], "version 0");
+
+        let mut k = keys(&mut m);
+        k.keys.remove(&1);
+        assert_eq!(judged(k), Vec::<String>::new(), "unread predecessor");
+    }
+
+    #[test]
+    fn queue_positions_follow_the_imported_entries() {
+        let positions = |processed, settled, count| {
+            let mut m = advanced();
+            m.settlement.as_mut().unwrap().positions = Some(QueuePositions {
+                processed,
+                settled,
+                count,
+            });
+            broken(&m)
+        };
+        assert_eq!(positions((7, 10), 5, 12), Vec::<String>::new());
+        assert_eq!(positions((7, 10), 10, 10), Vec::<String>::new());
+        assert_eq!(positions((7, 11), 5, 12), ["TEMPO-ZONE-DEPOSIT-QUEUE"]);
+        assert_eq!(positions((7, 10), 5, 9), ["TEMPO-ZONE-DEPOSIT-QUEUE"]);
+        assert_eq!(positions((7, 10), 11, 12), ["TEMPO-ZONE-DEPOSIT-QUEUE"]);
+    }
+
+    #[test]
+    fn scoped_reads_return_exactly_to_allowed_callers() {
+        let mut m = executed();
+        m.reads.as_mut().unwrap()[1].end = CallEnd::Returned;
+        assert_eq!(broken(&m), ["TEMPO-ZONE-READ-SCOPE"]);
+        m.reads.as_mut().unwrap()[1].delegated = Some(true);
+        assert_eq!(broken(&m), Vec::<String>::new());
+        m.reads.as_mut().unwrap()[1].end = CallEnd::Unauthorized;
+        assert_eq!(broken(&m), ["TEMPO-ZONE-READ-SCOPE"]);
+        m.reads.as_mut().unwrap()[1].delegated = None;
+        assert_eq!(broken(&m), Vec::<String>::new());
+        m.reads.as_mut().unwrap()[0].end = CallEnd::Unauthorized;
+        assert_eq!(broken(&m), ["TEMPO-ZONE-READ-SCOPE"]);
+    }
+
+    #[test]
+    fn each_admin_sets_only_its_own_half_of_an_edge() {
+        let mut m = executed();
+        let edge = |from_ok, to_ok| {
+            Event::EdgeUpdated(EdgeUpdated {
+                fromOrg: 2,
+                toOrg: 3,
+                token: TOKEN,
+                fromOk: from_ok,
+                toOk: to_ok,
+            })
+        };
+        m.identity.admins.insert(2, (BOB, BOB));
+        m.identity.edges.insert((2, 3, TOKEN), (false, false));
+        // Alice administers org 3, the receiving side.
+        m.identity.events.push(edge(false, true));
+        m.identity.calls.as_mut().unwrap()[1]
+            .events
+            .push(edge(false, true));
+        assert_eq!(broken(&m), Vec::<String>::new());
+
+        let mut sends = m.clone();
+        sends.identity.events.push(edge(true, true));
+        sends.identity.calls.as_mut().unwrap()[1]
+            .events
+            .push(edge(true, true));
+        assert_eq!(broken(&sends), ["TEMPO-ZONE-IDENTITY-AUTHORITY"]);
+
+        // Bob, the sending admin, opens his half in a later call.
+        m.identity.events.push(edge(true, true));
+        m.identity.calls.as_mut().unwrap().push(IdentityCall {
+            caller: BOB,
+            events: vec![edge(true, true)],
+        });
+        assert_eq!(broken(&m), Vec::<String>::new());
     }
 }
