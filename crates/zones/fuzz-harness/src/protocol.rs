@@ -2,32 +2,42 @@
 //! balances, the ZoneIdentity registry and the withdrawal queue, beside the ZoneIdentity state and
 //! portal settings it ran against.
 
-use std::{collections::BTreeMap, io};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
 
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, Log, U256, keccak256};
-use alloy_sol_types::{SolEvent as _, SolEventInterface as _, SolValue as _};
+use alloy_sol_types::{
+    SolError as _, SolEvent as _, SolEventInterface as _, SolInterface as _, SolValue as _,
+};
 use evm2::{
     DatabaseError,
     evm::{AccountInfo, Database as _},
 };
-use invariants_core::{Effects, Outcome, Report};
+use invariants_core::{Effects, Frame, Outcome, Report};
 use tempo_contracts::{
     MULTICALL3_ADDRESS, PERMIT2_ADDRESS,
-    precompiles::{ITIP20, TIP403_REGISTRY_ADDRESS, ZonePortalCapability},
+    precompiles::{
+        IAccountKeychain, INonce, ISignatureVerifier, IStorageCredits, ITIP20,
+        TIP403_REGISTRY_ADDRESS, ZonePortalCapability,
+    },
     zones::{
         Deposit, DepositType,
         IZoneIdentity::{IZoneIdentityEvents as Event, MemberAdded, MemberRemoved},
         IZoneInbox,
         IZoneInbox::{
-            DepositFailed, DepositProcessed, RefundClaimed, TokenEnabled, VirtualDepositFailed,
-            VirtualDepositProcessed, WithdrawalBounceBackPending,
+            DepositFailed, DepositProcessed, RefundClaimed, TokenEnabled,
+            VirtualAddressKeyInitialized, VirtualDepositFailed, VirtualDepositProcessed,
+            WithdrawalBounceBackPending,
         },
         IZoneOutbox::{
             WithdrawalRequested, WithdrawalSenderOrg, requestWithdrawal_0Call,
             requestWithdrawal_1Call,
         },
-        LegacyWithdrawalBounceBackProcessed, VirtualDeposit, WithdrawalBounceBackDeposit,
-        WithdrawalBounceBackProcessed, ZONE_IDENTITY_ADDRESS, ZoneDepositAddress,
+        LegacyWithdrawalBounceBackProcessed, Unauthorized, VirtualDeposit,
+        WithdrawalBounceBackDeposit, WithdrawalBounceBackProcessed, ZONE_IDENTITY_ADDRESS,
+        ZoneDepositAddress,
     },
 };
 use tempo_evm::TempoStateAccess;
@@ -36,11 +46,15 @@ use tempo_fuzz_types::InvariantInfo;
 use tempo_invariants::{
     Ran,
     zone_protocol::{
-        self, EntryKind, Executed, Identity, IdentityCall, Movement, QueueEntry, Route, Settled,
-        Settlement, Withdrawal, WithdrawalCap, WithdrawalIdentity,
+        self, AddressKeys, CallEnd, EntryKind, Executed, Identity, IdentityCall, MirroredWrite,
+        Movement, PausedRead, QueueEntry, QueuePositions, Route, ScopedRead, Settled, Settlement,
+        TransferCall, Withdrawal, WithdrawalCap, WithdrawalIdentity,
     },
 };
 use tempo_precompiles::{
+    ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, SIGNATURE_VERIFIER_ADDRESS,
+    STORAGE_CREDITS_ADDRESS,
+    dispatch::abi_decoder_config_for_spec,
     error::TempoPrecompileError,
     storage::{LayoutCtx, Slot, Storable, StorageActions, StorageOps},
     tip20::{ISSUER_ROLE, TIP20Token, is_tip20_prefix, tip20_slots},
@@ -196,7 +210,163 @@ impl Reads<'_, '_> {
             withdrawal_index,
             identity: self.identity(anchor, &portal),
             removed,
+            transfer_calls: user.then(|| self.transfer_calls()).flatten(),
+            paused: if user {
+                self.paused(anchor)
+            } else {
+                Vec::new()
+            },
+            mirrored_writes: self.mirrored_writes(),
+            address_keys: self.address_keys(),
+            reads: user.then(|| self.reads(identity_changed)).flatten(),
         }
+    }
+
+    /// Each transfer-family call on a zone TIP-20 from outside the inbox and outbox, decoded as
+    /// the zone's rules decode it; `None` when calls were not traced.
+    fn transfer_calls(&self) -> Option<Vec<TransferCall>> {
+        let calls = self.effects().calls.as_ref()?;
+        let config = abi_decoder_config_for_spec(self.state.env().spec);
+        let transfers = calls
+            .iter()
+            .filter(|frame| {
+                is_tip20_prefix(frame.target)
+                    && frame.enters(frame.target)
+                    && frame.caller != ZONE_INBOX_ADDRESS
+                    && frame.caller != ZONE_OUTBOX_ADDRESS
+            })
+            .filter(|frame| {
+                matches!(
+                    ITIP20::ITIP20Calls::abi_decode_with_config(&frame.input, config),
+                    Ok(ITIP20::ITIP20Calls::transfer(_)
+                        | ITIP20::ITIP20Calls::transferWithMemo(_)
+                        | ITIP20::ITIP20Calls::transferFrom(_)
+                        | ITIP20::ITIP20Calls::transferFromWithMemo(_))
+                )
+            })
+            .filter_map(|frame| {
+                Some(TransferCall {
+                    token: frame.target,
+                    caller: frame.caller,
+                    end: call_end(frame)?,
+                })
+            })
+            .collect();
+        Some(transfers)
+    }
+
+    /// Each `paused()` a zone TIP-20 answered, beside Tempo's flag at `anchor`.
+    fn paused(&self, anchor: Option<u64>) -> Vec<PausedRead> {
+        let l1 = self.state.evm_config().l1_reader();
+        self.effects()
+            .calls
+            .iter()
+            .flatten()
+            .filter(|frame| is_tip20_prefix(frame.target) && frame.enters(frame.target))
+            .filter(|frame| frame.decode::<ITIP20::pausedCall>().is_some())
+            .filter_map(|frame| {
+                let zone = frame.outcome.returns::<ITIP20::pausedCall>()?;
+                let tempo = anchor.and_then(|anchor| {
+                    let key = B256::from(tip20_slots::PAUSED);
+                    let word: U256 = l1.read_l1_storage(frame.target, key, anchor).ok()?.into();
+                    Some(!word.is_zero())
+                });
+                Some(PausedRead {
+                    token: frame.target,
+                    zone,
+                    tempo,
+                })
+            })
+            .collect()
+    }
+
+    /// The step's net writes to state the zone mirrors from Tempo.
+    fn mirrored_writes(&self) -> Vec<MirroredWrite> {
+        self.effects()
+            .changes
+            .iter()
+            .filter(|change| change.before != change.after)
+            .filter(|change| {
+                change.address == TIP403_REGISTRY_ADDRESS
+                    || (is_tip20_prefix(change.address) && change.slot == tip20_slots::PAUSED)
+            })
+            .map(|change| MirroredWrite {
+                address: change.address,
+                slot: change.slot,
+            })
+            .collect()
+    }
+
+    /// The inbox's deposit-address keys the step wrote or announced, and the version under each;
+    /// `None` when it did neither.
+    fn address_keys(&self) -> Option<AddressKeys> {
+        let effects = self.effects();
+        let initialized: Vec<u8> = effects
+            .events::<VirtualAddressKeyInitialized>(ZONE_INBOX_ADDRESS)
+            .into_iter()
+            .map(|event| event.version)
+            .collect();
+        let written: BTreeSet<U256> = effects
+            .changes_at(ZONE_INBOX_ADDRESS)
+            .filter(|change| change.before != change.after)
+            .map(|change| change.slot)
+            .collect();
+        let inbox = ZoneInbox::new();
+        let mut versions: BTreeSet<u8> = (0..=u8::MAX)
+            .filter(|&version| written.contains(&inbox.address_keys[version].slot()))
+            .chain(initialized.iter().copied())
+            .collect();
+        if versions.is_empty() {
+            return None;
+        }
+        let under: Vec<u8> = versions.iter().filter(|&&v| v > 1).map(|v| v - 1).collect();
+        versions.extend(under);
+        let keys = versions
+            .into_iter()
+            .filter_map(|version| {
+                let slot = &inbox.address_keys[version];
+                Some((version, self.before(slot).zip(self.after(slot))?))
+            })
+            .collect();
+        Some(AddressKeys { keys, initialized })
+    }
+
+    /// Each account-scoped getter a zone precompile answered, with whether ZoneIdentity lets its
+    /// caller read the accounts as the registry stood before the step; `None` when calls were
+    /// not traced.
+    fn reads(&self, identity_changed: bool) -> Option<Vec<ScopedRead>> {
+        let calls = self.effects().calls.as_ref()?;
+        let spec = self.state.env().spec;
+        let reads = calls
+            .iter()
+            .filter(|frame| frame.enters(frame.target))
+            .filter_map(|frame| {
+                let accounts = scoped_accounts(frame.target, &frame.input, spec)?;
+                let end = call_end(frame)?;
+                let caller = frame.caller;
+                let delegated = if !spec.is_t15() {
+                    Some(false)
+                } else if accounts.contains(&caller) {
+                    Some(true)
+                } else if identity_changed {
+                    None
+                } else {
+                    PreStep(self)
+                        .with_read_only_storage_ctx(spec, StorageActions::disabled(), || {
+                            ZoneIdentity::new().can_read_any(caller, &accounts)
+                        })
+                        .ok()
+                };
+                Some(ScopedRead {
+                    target: frame.target,
+                    caller,
+                    accounts,
+                    end,
+                    delegated,
+                })
+            })
+            .collect();
+        Some(reads)
     }
 
     /// The ZoneIdentity route `movement` took, as the registry stood before the step.
@@ -314,7 +484,14 @@ impl Reads<'_, '_> {
         let org_count = self.before(count).zip(self.after(count));
         let mut admins = BTreeMap::new();
         let mut members = BTreeMap::new();
+        let mut edges = BTreeMap::new();
         for event in &events {
+            if let Event::EdgeUpdated(e) = event {
+                let edge = &identity.orgs[e.fromOrg].edges[e.toOrg][e.token];
+                if let Some(halves) = self.before(&edge.from_ok).zip(self.before(&edge.to_ok)) {
+                    edges.insert((e.fromOrg, e.toOrg, e.token), halves);
+                }
+            }
             let (orgs, account) = match event {
                 Event::OrgCreated(e) => ([Some(e.orgId), None], None),
                 Event::OrgAdminUpdated(e) => ([Some(e.orgId), None], None),
@@ -348,6 +525,7 @@ impl Reads<'_, '_> {
             org_count,
             admins,
             members,
+            edges,
         }
     }
 
@@ -423,6 +601,17 @@ impl Reads<'_, '_> {
 
         // Deposits are judged against the anchor `advanceTempo` advanced to.
         let anchor = self.after(&anchor_slot());
+        let processed = &ZoneInbox::new().processed_deposit_number;
+        let positions = match anchor {
+            Some(anchor) if !self.state.evm_config().portal_address().is_zero() => (|| {
+                Some(QueuePositions {
+                    processed: (self.before(processed)?, self.after(processed)?),
+                    settled: self.l1(&portal.last_processed_deposit_number, anchor)?,
+                    count: self.l1(&portal.deposit_count, anchor)?,
+                })
+            })(),
+            _ => None,
+        };
         let enforced = match spec.is_t15() {
             true => anchor.and_then(|anchor| self.l1(&portal.identity_enforced, anchor)),
             false => Some(false),
@@ -528,7 +717,11 @@ impl Reads<'_, '_> {
                 None => unmatched.push(format!("{settled:?}")),
             }
         }
-        Some(Settlement { entries, unmatched })
+        Some(Settlement {
+            entries,
+            unmatched,
+            positions,
+        })
     }
 
     /// Whether ZoneIdentity, at `enforced`, or `token` refuses `to` a deposit of `amount` from
@@ -663,6 +856,78 @@ impl TempoStateAccess<PreStepAccess> for Mirrored<'_, '_, '_> {
             .map(Into::into)
             .map_err(|_| unread())
     }
+}
+
+/// How `frame` ended, as the zone's access rules tell; `None` when it halted, as out of gas
+/// before the rules ran, or returned nothing, as a call to an account without code does.
+fn call_end(frame: &Frame) -> Option<CallEnd> {
+    Some(match &frame.outcome {
+        Outcome::Return(data) if data.is_empty() => return None,
+        Outcome::Return(_) => CallEnd::Returned,
+        Outcome::Revert(data) if data[..] == Unauthorized {}.abi_encode()[..] => {
+            CallEnd::Unauthorized
+        }
+        Outcome::Revert(_) => CallEnd::Failed,
+        Outcome::Halt => return None,
+    })
+}
+
+/// The accounts a call to a zone precompile's account-scoped getter reads, decoded as the zone's
+/// rules decode it; `None` for any other call.
+fn scoped_accounts(
+    target: Address,
+    input: &[u8],
+    spec: tempo_chainspec::hardfork::TempoHardfork,
+) -> Option<Vec<Address>> {
+    let config = abi_decoder_config_for_spec(spec);
+    if is_tip20_prefix(target) {
+        use ITIP20::ITIP20Calls as C;
+        return match C::abi_decode_with_config(input, config).ok()? {
+            C::balanceOf(c) => Some(vec![c.account]),
+            C::allowance(c) => Some(vec![c.owner, c.spender]),
+            C::nonces(c) => Some(vec![c.owner]),
+            _ => None,
+        };
+    }
+    if target == NONCE_PRECOMPILE_ADDRESS {
+        use INonce::INonceCalls as C;
+        return match C::abi_decode_with_config(input, config).ok()? {
+            C::getNonce(c) => Some(vec![c.account]),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        };
+    }
+    if target == STORAGE_CREDITS_ADDRESS {
+        use IStorageCredits::IStorageCreditsCalls as C;
+        return match C::abi_decode_with_config(input, config).ok()? {
+            C::balanceOf(c) => Some(vec![c.account]),
+            C::modeOf(c) => Some(vec![c.account]),
+            C::budgetOf(c) => Some(vec![c.account]),
+            _ => None,
+        };
+    }
+    // Before T15 the zone forwards every signature verifier call unchanged.
+    if target == SIGNATURE_VERIFIER_ADDRESS && spec.is_t15() {
+        use ISignatureVerifier::ISignatureVerifierCalls as C;
+        return match C::abi_decode_with_config(input, config).ok()? {
+            C::verifyKeychain(c) => Some(vec![c.account]),
+            C::verifyKeychainAdmin(c) => Some(vec![c.account]),
+            _ => None,
+        };
+    }
+    if target == ACCOUNT_KEYCHAIN_ADDRESS {
+        use IAccountKeychain::IAccountKeychainCalls as C;
+        return match C::abi_decode_with_config(input, config).ok()? {
+            C::getKey(c) => Some(vec![c.account]),
+            C::getRemainingLimit(c) => Some(vec![c.account]),
+            C::getRemainingLimitWithPeriod(c) => Some(vec![c.account]),
+            C::getAllowedCalls(c) => Some(vec![c.account]),
+            C::isKeyAuthorizationWitnessBurned(c) => Some(vec![c.account]),
+            C::isAdminKey(c) => Some(vec![c.account]),
+            _ => None,
+        };
+    }
+    None
 }
 
 /// The Tempo block number the zone is anchored to.
