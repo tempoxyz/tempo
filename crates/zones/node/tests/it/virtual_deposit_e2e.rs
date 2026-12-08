@@ -622,10 +622,11 @@ async fn test_creator_derives_addresses_without_seeing_results() -> eyre::Result
         )
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
-    let by_creator = loop {
-        let response = derive(&creator, created).await?;
-        if let Some(result) = response.get("result") {
-            break result.clone();
+    // The self-registration was submitted last. Once it settles, both are visible to derivation.
+    let own_derived = loop {
+        let response = derive(&recipient, own).await?;
+        if response.get("result").is_some() {
+            break response;
         }
         eyre::ensure!(
             tokio::time::Instant::now() < deadline,
@@ -633,6 +634,8 @@ async fn test_creator_derives_addresses_without_seeing_results() -> eyre::Result
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
+    let by_creator = derive(&creator, created).await?;
+    let by_creator = &by_creator["result"];
     assert_eq!(
         serde_json::from_value::<Address>(by_creator["recipient"].clone())?,
         recipient.address()
@@ -642,11 +645,10 @@ async fn test_creator_derives_addresses_without_seeing_results() -> eyre::Result
         creator.address()
     );
     let by_recipient = derive(&recipient, created).await?;
-    assert_eq!(by_recipient["result"], by_creator);
+    assert_eq!(&by_recipient["result"], by_creator);
     assert!(derive(&creator, own).await?.get("result").is_none());
 
     // A self-named creator binds no creator.
-    let own_derived = derive(&recipient, own).await?;
     assert_eq!(
         serde_json::from_value::<Address>(own_derived["result"]["creator"].clone())?,
         Address::ZERO
