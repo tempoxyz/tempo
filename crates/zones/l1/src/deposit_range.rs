@@ -56,6 +56,7 @@ impl DepositQueuePosition {
                     DepositMade::SIGNATURE_HASH,
                     WithdrawalBounceBack::SIGNATURE_HASH,
                     VirtualDepositMade::SIGNATURE_HASH,
+                    WithdrawalReturned::SIGNATURE_HASH,
                 ])
                 .select(from..=to)
                 .chunked()
@@ -68,6 +69,7 @@ impl DepositQueuePosition {
                     ZonePortalEvents::DepositMade(event) => event.depositNumber,
                     ZonePortalEvents::WithdrawalBounceBack(event) => event.depositNumber,
                     ZonePortalEvents::VirtualDepositMade(event) => event.depositNumber,
+                    ZonePortalEvents::WithdrawalReturned(event) => event.depositNumber,
                     // TODO: match against forced exits when added
                     _ => continue,
                 };
@@ -226,6 +228,45 @@ mod tests {
             DepositQueuePosition {
                 block_number: 3,
                 entries_in_block: 2
+            }
+        );
+    }
+
+    /// The first owed entry is a withdrawal return.
+    #[tokio::test]
+    async fn find_counts_withdrawal_returns() {
+        let asserter = Asserter::new();
+        asserter.push_success(&Bytes::from(
+            ZonePortal::depositCountCall::abi_encode_returns(&8),
+        ));
+        let returned = Log {
+            inner: alloy_primitives::Log {
+                address: Address::ZERO,
+                data: WithdrawalReturned {
+                    newCurrentDepositQueueHash: B256::ZERO,
+                    fallbackNonce: 0,
+                    receiver: Address::ZERO,
+                    token: Address::ZERO,
+                    netAmount: 1,
+                    fee: 0,
+                    depositNumber: 8,
+                }
+                .encode_log_data(),
+            },
+            block_number: Some(3),
+            ..Default::default()
+        };
+        asserter.push_success(&vec![returned]);
+        let provider =
+            ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter);
+
+        assert_eq!(
+            DepositQueuePosition::find(&provider, Address::ZERO, 5, Some(7))
+                .await
+                .unwrap(),
+            DepositQueuePosition {
+                block_number: 3,
+                entries_in_block: 0
             }
         );
     }

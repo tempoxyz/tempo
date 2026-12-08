@@ -4971,7 +4971,8 @@ impl L1Fixture {
                         .expect("event recipient fixture seed must be admitted");
                 }
                 // The recipient is only known after zone-side decryption.
-                L1Deposit::ZoneVirtual(_) => {}
+                // A return's recipient is stored on the zone under its fallback nonce.
+                L1Deposit::ZoneVirtual(_) | L1Deposit::WithdrawalReturn(_) => {}
                 L1Deposit::Deposit(deposit) => {
                     if let Some(decrypted) = zone_precompiles::ecies::decrypt_deposit(
                         &Self::encryption_key(),

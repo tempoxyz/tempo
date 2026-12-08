@@ -31,6 +31,7 @@ import {
     VirtualDeposit,
     Withdrawal,
     WithdrawalBounceBackDeposit,
+    WithdrawalReturnDeposit,
     ZONE_FACTORY_ADDRESS,
     ZONE_MESSENGER_ADDRESS,
     ZONE_PORTAL_IMPL_ADDRESS,
@@ -183,6 +184,59 @@ contract OrgReadingReceiver is IWithdrawalReceiver {
         seenSenderOrg = IZonePortal(sourcePortal).callbackSenderOrg();
         callCount++;
         return IWithdrawalReceiver.onWithdrawalReceived.selector;
+    }
+
+}
+
+/// @notice Receiver that returns funds to the zone with returnToZone. Callback data encodes the
+///         returns to make, a contract to attempt one more return through and whether to revert
+///         afterwards.
+contract ReturningReceiver is IWithdrawalReceiver {
+
+    struct Return {
+        address token;
+        uint128 amount;
+    }
+
+    /// @notice Selector the portal reverted with when the other contract tried to return.
+    bytes4 public outsiderRevert;
+
+    function onWithdrawalReceived(
+        uint32,
+        address sourcePortal,
+        bytes32,
+        address token,
+        uint128,
+        bytes calldata callbackData
+    )
+        external
+        returns (bytes4)
+    {
+        (Return[] memory returns_, ReturnOutsider outsider, bool revertAfter) =
+            abi.decode(callbackData, (Return[], ReturnOutsider, bool));
+        for (uint256 i; i < returns_.length; ++i) {
+            ITIP20(returns_[i].token).approve(sourcePortal, returns_[i].amount);
+            IZonePortal(sourcePortal).returnToZone(returns_[i].token, returns_[i].amount);
+        }
+        if (address(outsider) != address(0)) {
+            outsiderRevert = outsider.tryReturn(sourcePortal, token);
+        }
+        if (revertAfter) {
+            revert("ReturningReceiver: intentional revert");
+        }
+        return IWithdrawalReceiver.onWithdrawalReceived.selector;
+    }
+
+}
+
+/// @notice Contract that is not a callback's receiver and tries to return funds during it.
+contract ReturnOutsider {
+
+    function tryReturn(address portal, address token) external returns (bytes4 selector) {
+        try IZonePortal(portal).returnToZone(token, 1) { }
+        catch (bytes memory reason) {
+            selector = bytes4(reason);
+        }
     }
 
 }
@@ -5236,6 +5290,207 @@ contract ZonePortalTest is BaseTest {
         forged.senderOrg = 8;
         vm.expectRevert();
         portal.processWithdrawals(_singleWithdrawal(forged), bytes32(0));
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                       WITHDRAWAL RETURN TESTS
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev Queues alice's callback withdrawal of `amount` pathUSD to `receiver`, a gateway.
+    function _enqueueReturningWithdrawal(
+        ReturningReceiver receiver,
+        uint128 amount,
+        ReturningReceiver.Return[] memory returns_,
+        address outsider,
+        bool revertAfter
+    )
+        internal
+        returns (Withdrawal memory withdrawal)
+    {
+        _fundCallbackWithdrawal(amount);
+        vm.prank(admin);
+        portal.setGateway(address(receiver), true);
+        withdrawal = _withdrawal(
+            address(pathUSD),
+            alice,
+            address(receiver),
+            amount,
+            bytes32(0),
+            2_000_000,
+            alice,
+            abi.encode(returns_, outsider, revertAfter)
+        );
+        _enqueueWithdrawal(withdrawal);
+    }
+
+    function _singleReturn(
+        address token,
+        uint128 amount
+    )
+        internal
+        pure
+        returns (ReturningReceiver.Return[] memory returns_)
+    {
+        returns_ = new ReturningReceiver.Return[](1);
+        returns_[0] = ReturningReceiver.Return({ token: token, amount: amount });
+    }
+
+    function test_returnToZone_queuesReturnByFallbackNonce() public {
+        uint128 amount = 500e6;
+        ReturningReceiver receiver = new ReturningReceiver();
+        Withdrawal memory withdrawal = _enqueueReturningWithdrawal(
+            receiver, amount, _singleReturn(address(pathUSD), amount), address(0), false
+        );
+        uint64 depositsBefore = portal.depositCount();
+        bytes32 expectedHash = DepositQueueLib.enqueueWithdrawalReturn(
+            portal.currentDepositQueueHash(),
+            WithdrawalReturnDeposit({
+                token: address(pathUSD), fallbackNonce: withdrawal.fallbackNonce, amount: amount
+            })
+        );
+
+        vm.expectEmit(true, true, true, true, address(portal));
+        emit IZonePortal.WithdrawalReturned(
+            expectedHash,
+            withdrawal.fallbackNonce,
+            address(receiver),
+            address(pathUSD),
+            amount,
+            0,
+            depositsBefore + 1
+        );
+        vm.expectEmit(true, true, false, true, address(portal));
+        emit IZonePortal.WithdrawalProcessed(
+            address(receiver), withdrawal.senderTag, address(pathUSD), amount, true
+        );
+        portal.processWithdrawals(_singleWithdrawal(withdrawal), bytes32(0));
+
+        // The return is the only entry the callback appended, which closed access requires.
+        assertTrue(portal.isAccessEnforced());
+        assertEq(portal.currentDepositQueueHash(), expectedHash);
+        assertEq(portal.depositCount(), depositsBefore + 1);
+        assertEq(pathUSD.balanceOf(address(receiver)), 0);
+        assertEq(pathUSD.balanceOf(address(portal)), amount);
+    }
+
+    function test_returnToZone_chargesReturnsAfterTheFirstInFull() public {
+        uint128 amount = 500e6;
+        uint128 token1Amount = 100e6;
+        ReturningReceiver receiver = new ReturningReceiver();
+        _setZoneGasRate(1);
+
+        ReturningReceiver.Return[] memory returns_ = new ReturningReceiver.Return[](2);
+        returns_[0] = ReturningReceiver.Return({ token: address(pathUSD), amount: amount });
+        returns_[1] = ReturningReceiver.Return({ token: address(token1), amount: token1Amount });
+        Withdrawal memory withdrawal =
+            _enqueueReturningWithdrawal(receiver, amount, returns_, address(0), false);
+
+        _initializeTokenCursor();
+        _mockTokenPolicyMigration(address(token1), true);
+        vm.prank(admin);
+        portal.enableToken(address(token1));
+        vm.startPrank(sequencer);
+        token1.grantRole(_ISSUER_ROLE, sequencer);
+        token1.mint(address(receiver), token1Amount);
+        vm.stopPrank();
+
+        _depositMany(portal.DEPOSITS_PER_CONGESTION_TIER(), 1e6);
+        vm.roll(block.number + 1);
+        uint128 operationalFee = uint128(portal.FIXED_DEPOSIT_GAS()) * portal.zoneGasRate();
+        uint128 fullFee = portal.calculateDepositFee();
+        assertGt(operationalFee, 0);
+        assertGt(fullFee, operationalFee);
+
+        bytes32 expectedHash = DepositQueueLib.enqueueWithdrawalReturn(
+            portal.currentDepositQueueHash(),
+            WithdrawalReturnDeposit({
+                token: address(pathUSD),
+                fallbackNonce: withdrawal.fallbackNonce,
+                amount: amount - operationalFee
+            })
+        );
+        expectedHash = DepositQueueLib.enqueueWithdrawalReturn(
+            expectedHash,
+            WithdrawalReturnDeposit({
+                token: address(token1),
+                fallbackNonce: withdrawal.fallbackNonce,
+                amount: token1Amount - fullFee
+            })
+        );
+        uint256 adminPathUSD = pathUSD.balanceOf(admin);
+
+        portal.processWithdrawals(_singleWithdrawal(withdrawal), bytes32(0));
+
+        // Only the callback's first entry is exempt from the congestion premium.
+        assertEq(portal.currentDepositQueueHash(), expectedHash);
+        assertEq(pathUSD.balanceOf(admin), adminPathUSD + operationalFee);
+        assertEq(token1.balanceOf(admin), fullFee);
+        assertEq(token1.balanceOf(address(portal)), token1Amount - fullFee);
+    }
+
+    function test_returnToZone_revertsForNonReceiverDuringCallback() public {
+        uint128 amount = 500e6;
+        ReturningReceiver receiver = new ReturningReceiver();
+        ReturnOutsider outsider = new ReturnOutsider();
+        Withdrawal memory withdrawal = _enqueueReturningWithdrawal(
+            receiver, amount, _singleReturn(address(pathUSD), amount), address(outsider), false
+        );
+        uint64 depositsBefore = portal.depositCount();
+
+        portal.processWithdrawals(_singleWithdrawal(withdrawal), bytes32(0));
+
+        assertEq(receiver.outsiderRevert(), IZonePortal.NoActiveCallback.selector);
+        assertEq(portal.depositCount(), depositsBefore + 1);
+    }
+
+    function test_returnToZone_revertsOutsideCallback() public {
+        vm.startPrank(alice);
+        pathUSD.approve(address(portal), 1e6);
+        vm.expectRevert(IZonePortal.NoActiveCallback.selector);
+        portal.returnToZone(address(pathUSD), 1e6);
+
+        // The same error for a token that is not enabled and an amount below any fee.
+        vm.expectRevert(IZonePortal.NoActiveCallback.selector);
+        portal.returnToZone(address(token1), 0);
+        vm.stopPrank();
+    }
+
+    function test_returnToZone_revertsForReceiverAfterCallbackEnds() public {
+        uint128 amount = 500e6;
+        ReturningReceiver receiver = new ReturningReceiver();
+        Withdrawal memory withdrawal = _enqueueReturningWithdrawal(
+            receiver, amount, _singleReturn(address(pathUSD), amount), address(0), false
+        );
+        portal.processWithdrawals(_singleWithdrawal(withdrawal), bytes32(0));
+
+        vm.prank(address(receiver));
+        vm.expectRevert(IZonePortal.NoActiveCallback.selector);
+        portal.returnToZone(address(pathUSD), 1e6);
+    }
+
+    function test_returnToZone_revertedCallbackQueuesOnlyBounceBack() public {
+        uint128 amount = 500e6;
+        ReturningReceiver receiver = new ReturningReceiver();
+        Withdrawal memory withdrawal = _enqueueReturningWithdrawal(
+            receiver, amount, _singleReturn(address(pathUSD), amount), address(0), true
+        );
+        uint64 depositsBefore = portal.depositCount();
+        bytes32 expectedHash = DepositQueueLib.enqueue(
+            portal.currentDepositQueueHash(),
+            WithdrawalBounceBackDeposit({
+                token: address(pathUSD),
+                to: address(uint160(withdrawal.fallbackNonce)),
+                amount: amount
+            })
+        );
+
+        portal.processWithdrawals(_singleWithdrawal(withdrawal), bytes32(0));
+
+        // The return reverted with the callback, leaving the bounce-back as the only entry.
+        assertEq(portal.currentDepositQueueHash(), expectedHash);
+        assertEq(portal.depositCount(), depositsBefore + 1);
+        assertEq(pathUSD.balanceOf(address(receiver)), 0);
+        assertEq(pathUSD.balanceOf(address(portal)), amount);
     }
 
     /*//////////////////////////////////////////////////////////////

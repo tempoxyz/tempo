@@ -581,6 +581,33 @@ fn decode_inbox(log: &Log, block: u64) -> eyre::Result<Option<ReceiptEvent>> {
                 status: WithdrawalBounceBackStatus::Pending,
             })
         }
+        // TIP-1167: a return settles the same zone refund liability as a bounce-back.
+        IZoneInbox::WithdrawalReturnProcessed::SIGNATURE_HASH => {
+            let event = decode_event::<IZoneInbox::WithdrawalReturnProcessed>(
+                log,
+                "WithdrawalReturnProcessed",
+                block,
+            )?;
+            ReceiptEvent::Action(L2BridgeAction::WithdrawalBounceBack {
+                recipient: event.zoneFallbackRecipient,
+                token: event.token,
+                amount: U256::from(event.amount),
+                status: WithdrawalBounceBackStatus::Processed,
+            })
+        }
+        IZoneInbox::WithdrawalReturnPending::SIGNATURE_HASH => {
+            let event = decode_event::<IZoneInbox::WithdrawalReturnPending>(
+                log,
+                "WithdrawalReturnPending",
+                block,
+            )?;
+            ReceiptEvent::Action(L2BridgeAction::WithdrawalBounceBack {
+                recipient: event.zoneFallbackRecipient,
+                token: event.token,
+                amount: U256::from(event.amount),
+                status: WithdrawalBounceBackStatus::Pending,
+            })
+        }
         IZoneInbox::RefundClaimed::SIGNATURE_HASH => {
             let event = decode_event::<IZoneInbox::RefundClaimed>(log, "RefundClaimed", block)?;
             ReceiptEvent::Action(L2BridgeAction::RefundClaimed {
@@ -968,6 +995,65 @@ mod tests {
         } if sender == Address::repeat_byte(0x44) && token == token_b
             && principal == U256::from(2000) && fee == U256::from(75)
             && sender_tag == ZonePortal::Withdrawal::sender_tag(sender, *transaction().tx_hash(), 9))
+        );
+    }
+
+    #[test]
+    fn withdrawal_returns_decode_as_bounce_backs() {
+        let token = address!("20c0000000000000000000000000000000000000");
+        let recipient = Address::repeat_byte(0xaa);
+        let logs = vec![
+            anchor_log(100),
+            event_log(
+                token,
+                ITIP20::Transfer {
+                    from: Address::ZERO,
+                    to: recipient,
+                    amount: U256::from(777),
+                },
+            ),
+            event_log(
+                ZONE_INBOX_ADDRESS,
+                IZoneInbox::WithdrawalReturnProcessed {
+                    zoneFallbackRecipient: recipient,
+                    fallbackNonce: 1,
+                    token,
+                    amount: 777,
+                },
+            ),
+            event_log(
+                ZONE_INBOX_ADDRESS,
+                IZoneInbox::WithdrawalReturnPending {
+                    zoneFallbackRecipient: recipient,
+                    fallbackNonce: 2,
+                    token,
+                    amount: 888,
+                },
+            ),
+        ];
+        let events = collect(
+            &[transaction()],
+            &[receipt(logs)],
+            BlockNumHash::new(4, B256::repeat_byte(4)),
+        )
+        .unwrap();
+
+        assert_eq!(
+            events.actions,
+            vec![
+                L2BridgeAction::WithdrawalBounceBack {
+                    recipient,
+                    token,
+                    amount: U256::from(777),
+                    status: WithdrawalBounceBackStatus::Processed,
+                },
+                L2BridgeAction::WithdrawalBounceBack {
+                    recipient,
+                    token,
+                    amount: U256::from(888),
+                    status: WithdrawalBounceBackStatus::Pending,
+                },
+            ]
         );
     }
 

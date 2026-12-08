@@ -1002,6 +1002,52 @@ fn test_push_log_decodes_withdrawal_bounce_back() {
 }
 
 #[test]
+fn push_log_decodes_withdrawal_return() {
+    let token = address!("0x0000000000000000000000000000000000002000");
+    let event = WithdrawalReturned {
+        newCurrentDepositQueueHash: B256::with_last_byte(0x42),
+        fallbackNonce: 0xF1,
+        receiver: address!("0x0000000000000000000000000000000000000DEF"),
+        token,
+        netAmount: 123_000,
+        fee: 456,
+        depositNumber: 1,
+    };
+    let log = Log {
+        inner: alloy_primitives::Log {
+            address: address!("0x0000000000000000000000000000000000000ABC"),
+            data: event.encode_log_data(),
+        },
+        ..Default::default()
+    };
+
+    let mut events = L1PortalEvents::default();
+    events.push_log(&log, 123).expect("return should decode");
+
+    let [L1Deposit::WithdrawalReturn(deposit)] = events.deposits.as_slice() else {
+        panic!("return should be mapped to one withdrawal return entry");
+    };
+    assert_eq!(deposit.token, token);
+    assert_eq!(deposit.fallback_nonce, 0xF1);
+    assert_eq!(deposit.amount, 123_000);
+    assert_eq!(deposit.fee, 456);
+    assert_eq!(
+        events.deposits[0].to_abi_queued_deposit(),
+        abi::QueuedDeposit {
+            depositType: DepositType::WithdrawalReturn,
+            rejected: false,
+            depositData: abi::WithdrawalReturnDeposit {
+                token,
+                fallbackNonce: 0xF1,
+                amount: 123_000,
+            }
+            .abi_encode()
+            .into(),
+        }
+    );
+}
+
+#[test]
 fn confirmed_token_enabled_event_updates_registry() {
     let subscriber = test_subscriber(0);
     let token = address!("0x20c0000000000000000000000000000000000001");
@@ -1524,6 +1570,7 @@ fn amounts<'a>(deposits: impl IntoIterator<Item = &'a L1Deposit>) -> Vec<u128> {
             L1Deposit::WithdrawalBounceBack(deposit) => deposit.amount,
             L1Deposit::Deposit(deposit) => deposit.amount,
             L1Deposit::ZoneVirtual(deposit) => deposit.amount,
+            L1Deposit::WithdrawalReturn(deposit) => deposit.amount,
         })
         .collect()
 }

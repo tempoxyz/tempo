@@ -508,6 +508,10 @@ fn non_canonical_deposits_are_rejected() {
     for (deposit_type, canonical) in [
         (DepositType::Deposit, deposit.abi_encode()),
         (DepositType::WithdrawalBounceBack, bounce_back.abi_encode()),
+        (
+            DepositType::WithdrawalReturn,
+            withdrawal_return(Address::ZERO, 0).abi_encode(),
+        ),
     ] {
         let mut non_canonical = canonical.clone();
         non_canonical.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
@@ -959,6 +963,126 @@ fn withdrawal_bounce_back_processed_carries_fallback_nonce_from_t15(
         assert!(current.is_empty());
         assert_eq!(legacy, 1);
     }
+    Ok(())
+}
+
+const RETURN_NONCE: u64 = 9;
+
+fn withdrawal_return(token: Address, amount: u128) -> WithdrawalReturnDeposit {
+    WithdrawalReturnDeposit {
+        token,
+        fallbackNonce: RETURN_NONCE,
+        amount,
+    }
+}
+
+/// A T15 zone with BOB stored as the fallback recipient of the withdrawal `RETURN_NONCE`.
+fn return_env() -> eyre::Result<ZoneEnv> {
+    let mut env = ZoneSpec {
+        hardfork: TempoHardfork::T15,
+        ..spec()
+    }
+    .apply()?;
+    env.with_storage(|| ZoneOutbox::new().seed_fallback_recipient(RETURN_NONCE, BOB))?;
+    Ok(env)
+}
+
+#[test]
+fn withdrawal_returns_credit_the_fallback_recipient_and_keep_it_stored() -> eyre::Result<()> {
+    let mut env = return_env()?;
+    let queued = [100, 50].map(|amount| {
+        env.queue_deposit(
+            DepositType::WithdrawalReturn,
+            withdrawal_return(PATH_USD_ADDRESS, amount),
+        )
+    });
+
+    let output = env.advance_tempo(queued.to_vec(), Vec::new(), Vec::new())?;
+    assert!(output.is_success(), "{output:?}");
+
+    assert_eq!(env.balance(PATH_USD_ADDRESS, BOB), U256::from(150));
+    assert_eq!(
+        env.with_storage(|| ZoneOutbox::new().fallback_recipient(RETURN_NONCE))?,
+        BOB
+    );
+    let processed = env
+        .ctx
+        .logs()
+        .iter()
+        .filter_map(|log| IZoneInbox::WithdrawalReturnProcessed::decode_log(log).ok())
+        .map(|log| log.data)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        processed,
+        [100, 50].map(|amount| IZoneInbox::WithdrawalReturnProcessed {
+            zoneFallbackRecipient: BOB,
+            fallbackNonce: RETURN_NONCE,
+            token: PATH_USD_ADDRESS,
+            amount,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_withdrawal_return_parks_refund() -> eyre::Result<()> {
+    let mut env = return_env()?;
+    let token = address!("0x20c00000000000000000000000000000000000cc");
+    let queued = env.queue_deposit(DepositType::WithdrawalReturn, withdrawal_return(token, 555));
+
+    let output = env.advance_tempo(vec![queued], Vec::new(), Vec::new())?;
+    assert!(output.is_success(), "{output:?}");
+
+    assert_eq!(
+        env.with_storage(|| ZoneInbox::new().withdrawal_bounce_backs[token][BOB].read())?,
+        555
+    );
+    assert_eq!(
+        env.with_storage(|| ZoneOutbox::new().fallback_recipient(RETURN_NONCE))?,
+        BOB
+    );
+    let pending = env
+        .ctx
+        .logs()
+        .iter()
+        .filter_map(|log| IZoneInbox::WithdrawalReturnPending::decode_log(log).ok())
+        .map(|log| log.data)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        pending,
+        [IZoneInbox::WithdrawalReturnPending {
+            zoneFallbackRecipient: BOB,
+            fallbackNonce: RETURN_NONCE,
+            token,
+            amount: 555,
+        }]
+    );
+    Ok(())
+}
+
+#[test_case(TempoHardfork::T14, true, Vec::new() ; "before t15")]
+#[test_case(
+    TempoHardfork::T15, false, IZoneOutbox::InvalidFallbackRecipient {}.abi_encode() ;
+    "unknown fallback nonce"
+)]
+fn withdrawal_return_reverts(
+    hardfork: TempoHardfork,
+    seeded: bool,
+    expected: Vec<u8>,
+) -> eyre::Result<()> {
+    let mut env = ZoneSpec { hardfork, ..spec() }.apply()?;
+    if seeded {
+        env.with_storage(|| ZoneOutbox::new().seed_fallback_recipient(RETURN_NONCE, BOB))?;
+    }
+    let queued = env.queue_deposit(
+        DepositType::WithdrawalReturn,
+        withdrawal_return(PATH_USD_ADDRESS, 100),
+    );
+
+    let output = env.advance_tempo(vec![queued], Vec::new(), Vec::new())?;
+    assert!(output.is_revert());
+    assert_eq!(output.bytes, expected);
+    assert_eq!(env.balance(PATH_USD_ADDRESS, BOB), U256::ZERO);
     Ok(())
 }
 

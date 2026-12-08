@@ -25,6 +25,7 @@ import {
     Withdrawal,
     WithdrawalBounceBackDeposit,
     WithdrawalLimit,
+    WithdrawalReturnDeposit,
     ZONE_FACTORY_ADDRESS,
     ZONE_PORTAL_IMPL_ADDRESS,
     ZONE_PORTAL_PREFIX
@@ -273,6 +274,15 @@ contract ZonePortal is IZonePortal {
     /// @notice Sender org of the withdrawal whose callback is running.
     /// @dev Set before the callback's relay and cleared after it; 0 at any other time.
     uint64 internal transient _callbackSenderOrg;
+
+    /// @notice Receiver of the withdrawal whose callback is running.
+    /// @dev Set and cleared with `_callbackSenderOrg`; `address(0)` at any other time.
+    address internal transient _callbackReceiver;
+
+    /// @notice Fallback nonce of the withdrawal whose callback is running.
+    /// @dev Set and cleared with `_callbackSenderOrg`.
+    uint64 internal transient _callbackFallbackNonce;
+
     /// @notice Deposit-queue checkpoints (slot 29). Pruning zeroes entries, keeping indices stable.
     DepositBucket[] public depositBuckets;
 
@@ -1401,6 +1411,42 @@ contract ZonePortal is IZonePortal {
         );
     }
 
+    /// @inheritdoc IZonePortal
+    /// @dev Needs no pause check: callbacks are relayed only while the portal is unpaused.
+    function returnToZone(
+        address _token,
+        uint128 amount
+    )
+        external
+        returns (bytes32 newCurrentDepositQueueHash)
+    {
+        // First, so a call outside a callback reverts the same way whatever its arguments.
+        if (msg.sender != _callbackReceiver) revert NoActiveCallback();
+        _requireAllowedDepositor(msg.sender);
+        _validateDepositsActive(_token);
+
+        // The fee comes out of `amount`, so there is no cap to exceed.
+        (uint128 fee, uint128 netAmount) = _collectDepositFunds(_token, amount, type(uint128).max);
+
+        uint64 fallbackNonce = _callbackFallbackNonce;
+        WithdrawalReturnDeposit memory depositData = WithdrawalReturnDeposit({
+            token: _token, fallbackNonce: fallbackNonce, amount: netAmount
+        });
+        newCurrentDepositQueueHash =
+            DepositQueueLib.enqueueWithdrawalReturn(currentDepositQueueHash, depositData);
+        uint64 thisDeposit = _recordDeposit(newCurrentDepositQueueHash);
+
+        emit WithdrawalReturned(
+            newCurrentDepositQueueHash,
+            fallbackNonce,
+            msg.sender,
+            _token,
+            netAmount,
+            fee,
+            thisDeposit
+        );
+    }
+
     function _deposit(
         address _token,
         uint128 amount,
@@ -1807,6 +1853,7 @@ contract ZonePortal is IZonePortal {
             withdrawal.amount,
             withdrawal.senderTag,
             withdrawal.senderOrg,
+            withdrawal.fallbackNonce,
             withdrawal.gasLimit,
             withdrawal.callbackData
         ) {
@@ -1874,6 +1921,7 @@ contract ZonePortal is IZonePortal {
         uint128 amount,
         bytes32 senderTag,
         uint64 senderOrg,
+        uint64 fallbackNonce,
         uint64 gasLimit,
         bytes calldata data
     )
@@ -1891,6 +1939,8 @@ contract ZonePortal is IZonePortal {
 
         _withdrawalReentrancyStatus = CALLBACK_DEPOSIT_AVAILABLE;
         _callbackSenderOrg = senderOrg;
+        _callbackReceiver = target;
+        _callbackFallbackNonce = fallbackNonce;
 
         // We copy whatever the messenger reverts with, so keep its errors small.
         IZoneMessenger(messenger)
@@ -1900,6 +1950,8 @@ contract ZonePortal is IZonePortal {
         // and any callback deposit are reverted together.
         _withdrawalReentrancyStatus = WITHDRAWAL_PROCESSING;
         _callbackSenderOrg = 0;
+        _callbackReceiver = address(0);
+        _callbackFallbackNonce = 0;
 
         // In closed access, this proves only that some deposit was appended to this portal; it does
         // not bind that deposit to the callback's token, amount, or recipient. Callback data is
