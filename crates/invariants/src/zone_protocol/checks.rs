@@ -39,9 +39,11 @@ pub const CHECKS: &[Check<Executed>] = &[
                     "moved {amount} of {token} from {from} to the deposit address {to}"
                 )));
             }
-            let Some(route) = route.filter(|_| !amount.is_zero()) else {
+            if amount.is_zero() {
                 return Some(Verdict::Holds);
-            };
+            }
+            // Unread, or the step changed the registry it would be judged against.
+            let route = route?;
             ensure!(
                 route.from_org != 0 && route.to_org != 0 && route.from_ok && route.to_ok,
                 "moved {amount} of {token} from {from} (org {}) to {to} (org {}), the edge allows \
@@ -107,11 +109,17 @@ pub const CHECKS: &[Check<Executed>] = &[
         judge: |m, call| {
             let identity = &m.identity;
             let caller = call.caller;
-            let administers = |org: u64| admins(identity, org).map(|admins| admins.contains(&caller));
+            // The events of the calls before this one, then this call's own as it emits them.
+            let mut prior: Vec<&Event> = identity
+                .calls
+                .iter()
+                .flatten()
+                .take_while(|other| !std::ptr::eq(*other, *call))
+                .flat_map(|other| &other.events)
+                .collect();
             // The edges as the calls before this one left them.
             let mut edges = identity.edges.clone();
-            let earlier = identity.calls.iter().flatten().take_while(|other| !std::ptr::eq(*other, *call));
-            for event in earlier.flat_map(|other| &other.events) {
+            for event in &prior {
                 if let Event::EdgeUpdated(edge) = event
                     && let Some(halves) = edges.get_mut(&(edge.fromOrg, edge.toOrg, edge.token))
                 {
@@ -120,6 +128,8 @@ pub const CHECKS: &[Check<Executed>] = &[
             }
             let mut verdict = None;
             for event in &call.events {
+                let administers =
+                    |org: u64| admin_at(identity, &prior, org).map(|admin| !admin.is_zero() && admin == caller);
                 let (authorized, done) = match event {
                     Event::OrgCreated(_) | Event::OrgAdminUpdated(_) => {
                         let registrar = identity.registrar?;
@@ -154,6 +164,7 @@ pub const CHECKS: &[Check<Executed>] = &[
                     return Some(Verdict::Broken(format!("{caller} emitted {event:?} {done}")));
                 }
                 verdict = Some(Verdict::Holds);
+                prior.push(event);
             }
             verdict
         },
@@ -270,7 +281,7 @@ pub const CHECKS: &[Check<Executed>] = &[
         tip: "TIP-1094",
         over: |m: &Executed| m.withdrawals.iter().filter(|_| m.user),
         judge: |m, withdrawal| {
-            let position = m.withdrawals.iter().position(|w| w == *withdrawal)?;
+            let position = m.withdrawals.iter().position(|w| std::ptr::eq(w, *withdrawal))?;
             let requested = &withdrawal.requested;
             let index = requested.withdrawalIndex;
             if requested.amount == 0 {
@@ -384,15 +395,18 @@ pub const CHECKS: &[Check<Executed>] = &[
         judge: |_, entry| {
             let settled = entry.settled.as_slice();
             let fits = settled.iter().all(|s| match (entry.kind, s) {
-                (_, Settled::Credited { token, amount, .. }) => {
+                (_, Settled::Credited { token, to, amount }) => {
                     !matches!(entry.kind, EntryKind::Virtual { rejected: true })
                         && (*token, *amount) == (entry.token, entry.amount)
+                        && entry.to.is_none_or(|expected| expected == *to)
                 }
                 (EntryKind::Deposit, Settled::Refused { to, .. }) => to.is_none(),
                 (EntryKind::Virtual { rejected }, Settled::Refused { to, .. }) => {
                     !rejected && to.is_some()
                 }
-                (EntryKind::BounceBack, Settled::Parked { .. }) => true,
+                (EntryKind::BounceBack, Settled::Parked { to }) => {
+                    entry.to.is_none_or(|expected| expected == *to)
+                }
                 _ => false,
             });
             let once = match entry.kind {
@@ -653,6 +667,10 @@ pub const CHECKS: &[Check<Executed>] = &[
                     )));
                 }
             }
+            // A version announced but unread can't be told initialized or not.
+            if keys.initialized.iter().any(|version| !keys.keys.contains_key(version)) {
+                return None;
+            }
             ensure!(
                 keys.initialized == new,
                 "announced versions {:?}, initialized {new:?}",
@@ -710,29 +728,37 @@ pub const CHECKS: &[Check<Executed>] = &[
     },
 ];
 
-/// Whether `t` moves funds between zone accounts, as a transfer-family call does, rather than
-/// minting, burning, or paying into or out of the inbox or outbox, which move funds internally.
+/// Whether `t` moves an account's funds as a transfer-family call does, rather than minting,
+/// burning, paying out of the inbox or outbox, or the outbox pulling what it then burns for a
+/// withdrawal, which move funds internally. A transfer into the inbox or outbox counts.
 fn between_accounts(m: &Executed, t: &Movement) -> bool {
-    [t.from, t.to]
+    if t.from.is_zero() || t.to.is_zero() || t.from == m.inbox || t.from == m.outbox {
+        return false;
+    }
+    if t.to != m.outbox {
+        return true;
+    }
+    // The outbox burns each pull right after it.
+    let mut after = m
+        .transfers
         .iter()
-        .all(|end| !end.is_zero() && *end != m.inbox && *end != m.outbox)
+        .skip_while(|other| !std::ptr::eq(*other, t))
+        .skip(1);
+    !after.next().is_some_and(|burn| {
+        (burn.token, burn.from, burn.amount) == (t.token, m.outbox, t.amount) && burn.to.is_zero()
+    })
 }
 
-/// The admins of `org` during the step: its admin before, and any the step's events made it;
-/// `None` when neither is known.
-fn admins(identity: &Identity, org: u64) -> Option<Vec<Address>> {
-    let before = identity.admins.get(&org).map(|(before, _)| *before);
-    let made = identity.events.iter().filter_map(|event| match event {
+/// The admin of `org` after `prior`: the last one those events made it, else its admin before
+/// the step, zero for none; `None` for org 0 or when neither is known.
+fn admin_at(identity: &Identity, prior: &[&Event], org: u64) -> Option<Address> {
+    let made = prior.iter().rev().find_map(|event| match event {
         Event::OrgCreated(created) if created.orgId == org => Some(created.admin),
         Event::OrgAdminUpdated(updated) if updated.orgId == org => Some(updated.admin),
         _ => None,
     });
-    let admins: Vec<Address> = before
-        .into_iter()
-        .chain(made)
-        .filter(|admin| !admin.is_zero())
-        .collect();
-    (org != 0 && (before.is_some() || !admins.is_empty())).then_some(admins)
+    let admin = made.or_else(|| identity.admins.get(&org).map(|(before, _)| *before))?;
+    (org != 0).then_some(admin)
 }
 
 /// The orgs a registry event names.
@@ -922,6 +948,7 @@ mod tests {
             token: TOKEN,
             amount,
             refund_to: (kind != EntryKind::BounceBack).then_some(ALICE),
+            to: (kind == EntryKind::BounceBack).then_some(BOB),
             settled: vec![settled],
         }
     }
@@ -1507,6 +1534,124 @@ mod tests {
         let mut k = keys(&mut m);
         k.keys.remove(&1);
         assert_eq!(judged(k), Vec::<String>::new(), "unread predecessor");
+
+        let mut k = keys(&mut m);
+        k.keys.remove(&2);
+        assert_eq!(judged(k), Vec::<String>::new(), "unread announced key");
+    }
+
+    fn broke(m: &Executed, id: &str) -> bool {
+        broken(m).iter().any(|broken| broken == id)
+    }
+
+    #[test]
+    fn a_transfer_with_an_unread_route_is_not_judged_by_its_edge() {
+        let mut m = executed();
+        m.transfers[0].route = None;
+        let mut report = Report::default();
+        report.run(CHECKS, &m, Some(&TempoHardfork::T15));
+        assert!(report.violations.is_empty());
+        assert_eq!(report.counts["TEMPO-ZONE-TRANSFER-ADMISSION"].fired, 0);
+    }
+
+    #[test]
+    fn a_user_transfer_into_the_outbox_or_inbox_is_judged() {
+        let off_edge = Route {
+            from_org: 1,
+            to_org: 0,
+            from_ok: true,
+            to_ok: false,
+        };
+        for to in [OUTBOX, INBOX] {
+            let mut m = executed();
+            m.transfers.push(Movement {
+                route: Some(off_edge),
+                ..moved(ALICE, to, 3)
+            });
+            assert!(broke(&m, "TEMPO-ZONE-TRANSFER-ADMISSION"), "{to}");
+        }
+        // The outbox's pull for a withdrawal, burned right after, is not a transfer.
+        let mut m = executed();
+        m.transfers[2].route = Some(off_edge);
+        assert!(!broke(&m, "TEMPO-ZONE-TRANSFER-ADMISSION"));
+        // A pull not burned is.
+        m.transfers.swap(2, 1);
+        assert!(broke(&m, "TEMPO-ZONE-TRANSFER-ADMISSION"));
+    }
+
+    #[test]
+    fn identical_withdrawals_sharing_an_index_break_withdrawal_request() {
+        let mut m = executed();
+        m.withdrawals.push(m.withdrawals[0].clone());
+        m.withdrawal_index = Some((4, 6));
+        m.transfers[2] = moved(ALICE, OUTBOX, 210);
+        m.transfers[3] = moved(OUTBOX, Address::ZERO, 210);
+        assert!(broke(&m, "TEMPO-ZONE-WITHDRAWAL-REQUEST"));
+        m.withdrawals[1].requested.withdrawalIndex = 5;
+        assert!(!broke(&m, "TEMPO-ZONE-WITHDRAWAL-REQUEST"));
+    }
+
+    #[test]
+    fn an_admin_appointed_later_in_the_step_breaks_identity_authority() {
+        use tempo_contracts::zones::IZoneIdentity::OrgAdminUpdated;
+
+        let added = Event::MemberAdded(MemberAdded {
+            account: ALICE,
+            orgId: 3,
+        });
+        let appointed = Event::OrgAdminUpdated(OrgAdminUpdated {
+            orgId: 3,
+            admin: BOB,
+        });
+        let calls = |first: (Address, &Event), second: (Address, &Event)| {
+            [first, second]
+                .map(|(caller, event)| IdentityCall {
+                    caller,
+                    events: vec![event.clone()],
+                })
+                .to_vec()
+        };
+        let mut m = executed();
+        m.identity.admins = [(3, (ALICE, BOB))].into();
+        m.identity.members = [(ALICE, (0, 3))].into();
+        m.identity.org_count = Some((3, 3));
+        m.identity.events = vec![added.clone(), appointed.clone()];
+        m.identity.calls = Some(calls((BOB, &added), (REGISTRAR, &appointed)));
+        assert!(
+            broke(&m, "TEMPO-ZONE-IDENTITY-AUTHORITY"),
+            "before appointment"
+        );
+
+        m.identity.events = vec![appointed.clone(), added.clone()];
+        m.identity.calls = Some(calls((REGISTRAR, &appointed), (BOB, &added)));
+        assert!(
+            !broke(&m, "TEMPO-ZONE-IDENTITY-AUTHORITY"),
+            "after appointment"
+        );
+
+        // The replaced admin no longer administers the org.
+        m.identity.calls = Some(calls((REGISTRAR, &appointed), (ALICE, &added)));
+        assert!(broke(&m, "TEMPO-ZONE-IDENTITY-AUTHORITY"), "replaced admin");
+    }
+
+    #[test]
+    fn a_bounce_back_paid_to_another_breaks_settlement() {
+        let mut m = advanced();
+        let entries = &mut m.settlement.as_mut().unwrap().entries;
+        let bounce = entries
+            .iter_mut()
+            .find(|entry| entry.kind == EntryKind::BounceBack)
+            .unwrap();
+        bounce.to = Some(ALICE);
+        assert_eq!(broken(&m), ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]);
+        bounce_unread(&mut m);
+        assert_eq!(broken(&m), Vec::<String>::new());
+    }
+
+    fn bounce_unread(m: &mut Executed) {
+        for entry in &mut m.settlement.as_mut().unwrap().entries {
+            entry.to = None;
+        }
     }
 
     #[test]
