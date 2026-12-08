@@ -552,37 +552,20 @@ pub const SIGNATURE_CHECKS: &[Check<SignatureStep>] = &[
         id: "TEMPO-ACCOUNT-GRANT-AUTHORITY",
         doc: "Grants change only in the parent's own transactions, by its key or quorum, and never as an admin key.",
         tip: "TIP-1111",
-        since: TempoHardfork::T14,
+        since: TempoHardfork::T15,
         over: |step: &SignatureStep| grant_changes(step),
-        judge: |s, change| {
-            let tx = s.ran.tx()?;
-            if change.account != tx.sender {
-                return Some(Verdict::Broken(format!(
-                    "changed in a transaction from {}",
-                    tx.sender
-                )));
-            }
-            if change.kind == GrantKind::Admin {
-                return Some(Verdict::Broken("authorized an admin key".to_string()));
-            }
-            let by_access_key = tx.authority.keys.iter().any(|k| k.role == Role::AccessKey)
-                || tx.authority.quorums.iter().any(|q| q.role == Role::AccessKey);
-            // Only the one event recording the inline grant itself is exempt.
-            let events = grant_changes(s)
-                .into_iter()
-                .filter(|c| c.kind == GrantKind::Authorized && c.key == change.key)
-                .count();
-            let inline = change.kind == GrantKind::Authorized
-                && events == 1
-                && tx
-                    .authority
-                    .grant
-                    .is_some_and(|g| g.key_id == change.key && change.key_type == Some(g.key_type));
-            ensure!(
-                !by_access_key || inline,
-                "changed in a transaction an access key signed"
-            )
-        },
+        judge: |s, change| grant_authority(s, change, false),
+    },
+    // Before T15 the keychain took an access key registered under the account's own address
+    // for the implicit root key when deciding who may administer keys.
+    check! {
+        id: "TEMPO-ACCOUNT-GRANT-AUTHORITY-T14",
+        doc: "Before T15, grants change only in the parent's own transactions, by its key, quorum or an access key with its own address, and never as an admin key.",
+        tip: "TIP-1111",
+        since: TempoHardfork::T14,
+        until: TempoHardfork::T15,
+        over: |step: &SignatureStep| grant_changes(step),
+        judge: |s, change| grant_authority(s, change, true),
     },
 ];
 
@@ -774,6 +757,53 @@ fn own_writes(s: &AccountStep, account: Address) -> Vec<u64> {
 }
 
 /// The grants the step's keychain events changed.
+/// Judges TEMPO-ACCOUNT-GRANT-AUTHORITY. With `self_key_is_root`, an access key whose ID is the
+/// sender's own address counts as the root key, as the keychain treated it before T15.
+fn grant_authority(
+    s: &SignatureStep,
+    change: &GrantChange,
+    self_key_is_root: bool,
+) -> Option<Verdict> {
+    let tx = s.ran.tx()?;
+    if change.account != tx.sender {
+        return Some(Verdict::Broken(format!(
+            "changed in a transaction from {}",
+            tx.sender
+        )));
+    }
+    if change.kind == GrantKind::Admin {
+        return Some(Verdict::Broken("authorized an admin key".to_string()));
+    }
+    let access_key = |role: Role, key: Address| {
+        role == Role::AccessKey && !(self_key_is_root && key == tx.sender)
+    };
+    let by_access_key = tx
+        .authority
+        .keys
+        .iter()
+        .any(|k| access_key(k.role, k.account))
+        || tx
+            .authority
+            .quorums
+            .iter()
+            .any(|q| access_key(q.role, q.account));
+    // Only the one event recording the inline grant itself is exempt.
+    let events = grant_changes(s)
+        .into_iter()
+        .filter(|c| c.kind == GrantKind::Authorized && c.key == change.key)
+        .count();
+    let inline = change.kind == GrantKind::Authorized
+        && events == 1
+        && tx
+            .authority
+            .grant
+            .is_some_and(|g| g.key_id == change.key && change.key_type == Some(g.key_type));
+    ensure!(
+        !by_access_key || inline,
+        "changed in a transaction an access key signed"
+    )
+}
+
 fn grant_changes<M>(step: &Step<M, Ran>) -> Vec<GrantChange> {
     let keychain = ACCOUNT_KEYCHAIN_ADDRESS;
     let change = |kind, account, key| GrantChange {
