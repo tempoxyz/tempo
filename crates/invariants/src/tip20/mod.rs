@@ -10,7 +10,7 @@ use tempo_contracts::precompiles::{
     IReceivePolicyGuard::{ClaimReceiptV1, TransferBlocked},
     ITIP20::{Burn, BurnAt, BurnBlocked, Mint},
     ITIP403Registry::PolicyType,
-    RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS,
+    RECEIVE_POLICY_GUARD_ADDRESS, TIP20_FACTORY_ADDRESS, TIP403_REGISTRY_ADDRESS,
 };
 use tempo_precompiles::{
     storage::{Slot, Storable, bytes_like::BytesLikeHandler},
@@ -66,11 +66,15 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         let opted_in_supply = (!spec.is_t8())
             .then(|| reader.read(&handler.opted_in_supply))
             .flatten();
-        let quote = scope
-            .diff
-            .is_none_or(|diff| handler.quote_token.changed(diff).is_some())
-            .then(|| read_quote_chain(reader, token))
-            .flatten();
+        // Zones disable TIP20Factory, StablecoinDEX, and quote-token updates, and
+        // ZoneInbox::enable_tokens hardcodes PATH_USD_ADDRESS as quote_token for every enabled
+        // token (including pathUSD itself).
+        let quote = (reader.is_precompile(&TIP20_FACTORY_ADDRESS)
+            && scope
+                .diff
+                .is_none_or(|diff| handler.quote_token.changed(diff).is_some()))
+        .then(|| read_quote_chain(reader, token))
+        .flatten();
         let logo = (spec.is_t5() && scope.diff.is_none_or(|diff| handler.logo_uri.changed(diff)))
             .then(|| read_logo_uri(reader, &handler))
             .flatten();
@@ -1003,5 +1007,43 @@ pub(crate) mod tests {
         assert_eq!(read_quote_chain(&mut long, tok(1)), Some(Ok(())));
         set_quote(&mut long.0, tok(70), tok(1));
         assert!(matches!(read_quote_chain(&mut long, tok(1)), Some(Err(_))));
+    }
+
+    #[test]
+    fn quote_graph_is_skipped_when_tip20_factory_is_absent() {
+        let quote_slot = TIP20Token::from_address_unchecked(TOKEN).quote_token.slot();
+        let run_as = |is_zone: bool| {
+            let mut reader = MemReader {
+                storage: BTreeMap::from([((TOKEN, quote_slot), TOKEN.into_word().into())]),
+                report: Report::default(),
+                spec: TempoHardfork::latest(),
+                is_zone,
+            };
+            let tokens = [TOKEN];
+            let scope = Scope {
+                diff: None,
+                changed: &[],
+                tokens: &tokens,
+                holders: &[],
+                beneficiary: Address::ZERO,
+                selected: &|_| true,
+                timestamp: U256::ZERO,
+                chain_id: 1,
+                block_number: 1,
+            };
+            check(&mut reader, &scope);
+            reader.report
+        };
+
+        let l1 = run_as(false);
+        assert_eq!(l1.violations.len(), 1);
+        assert_eq!(l1.violations[0].id, QUOTE_GRAPH);
+
+        let zone = run_as(true);
+        assert!(zone.violations.is_empty(), "{:?}", zone.violations);
+        assert_eq!(
+            zone.counts.get(QUOTE_GRAPH).map(|c| c.armed).unwrap_or(0),
+            0
+        );
     }
 }

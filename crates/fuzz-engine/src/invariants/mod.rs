@@ -383,12 +383,6 @@ pub(crate) fn check<E: Engine>(
         traced.armed += u64::from(effects.calls.is_some());
     }
 
-    let kept: Vec<_> = report
-        .violations
-        .drain(start..)
-        .filter(|violation| !E::waives(violation))
-        .collect();
-    report.violations.extend(kept);
     take_failures(report, start, scope, failures);
     db.pre.restore_missed(missed);
 }
