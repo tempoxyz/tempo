@@ -137,9 +137,11 @@ impl Reads<'_, '_> {
                     route: None,
                 };
                 let ends = [movement.from, movement.to];
-                let governed = ends.iter().all(|end| {
-                    !end.is_zero() && *end != ZONE_INBOX_ADDRESS && *end != ZONE_OUTBOX_ADDRESS
-                });
+                // A transfer into the inbox or outbox needs an edge like any other; what they pay
+                // out moves internally.
+                let governed = ends.iter().all(|end| !end.is_zero())
+                    && movement.from != ZONE_INBOX_ADDRESS
+                    && movement.from != ZONE_OUTBOX_ADDRESS;
                 if user && governed && !movement.amount.is_zero() && !identity_changed {
                     movement.route = self.route(&movement);
                 }
@@ -557,6 +559,8 @@ impl Reads<'_, '_> {
         let mut entries = Vec::with_capacity(call.deposits.len());
         for queued in &call.deposits {
             let data = &queued.depositData;
+            // The zone account a bounce-back pays.
+            let mut to = None;
             let (entry, encoded) = match queued.depositType {
                 DepositType::Deposit => {
                     let deposit = Deposit::abi_decode(data).ok()?;
@@ -581,6 +585,10 @@ impl Reads<'_, '_> {
                 }
                 DepositType::WithdrawalBounceBack => {
                     let deposit = WithdrawalBounceBackDeposit::abi_decode(data).ok()?;
+                    let fallback = &ZoneOutbox::new().fallback_recipients[deposit.fallback_nonce()];
+                    to = self
+                        .before(fallback)
+                        .filter(|recipient| !recipient.is_zero());
                     let entry = (EntryKind::BounceBack, deposit.token, deposit.amount);
                     let encoded = (DepositType::WithdrawalBounceBack, deposit, tail);
                     ((entry, None), encoded.abi_encode_params())
@@ -595,6 +603,7 @@ impl Reads<'_, '_> {
                 token,
                 amount,
                 refund_to,
+                to,
                 settled: Vec::new(),
             });
         }
