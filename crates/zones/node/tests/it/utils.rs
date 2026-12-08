@@ -1220,7 +1220,11 @@ impl ZoneTestNode {
         if let Some(p2p_config) = p2p_config {
             // The finalized L1 subscriber never observes a portal in this harness, so seed
             // the manifest's initial record unless the test pre-published a schedule.
-            let schedule = p2p_config.leadership();
+            let schedule = p2p_config
+                .leadership()
+                .schedule()
+                .cloned()
+                .expect("the harness runs portal-scheduled zones");
             if !schedule.is_initialized() {
                 schedule.publish(p2p_config.manifest().bootstrap_leadership())?;
             }

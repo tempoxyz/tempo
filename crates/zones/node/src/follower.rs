@@ -1076,7 +1076,7 @@ impl DecodedTempoImport {
     /// Tempo anchor whose leader must produce this Zone block.
     ///
     /// The first imported header selects the leader even if later headers cross a handoff.
-    pub(crate) fn leader_anchor(&self) -> eyre::Result<u64> {
+    fn leader_anchor(&self) -> eyre::Result<u64> {
         self.headers()
             .first()
             .map(|header| header.number())

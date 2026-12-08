@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use commonware_cryptography::ed25519::PublicKey;
 
-use crate::{LeadershipSchedule, ZoneManifest, manifest::AuthoritySnapshot};
+use crate::{Leadership, ZoneManifest, manifest::AuthoritySnapshot};
 
 /// Authenticated Commonware identity used to address one manifest peer.
 pub type P2pPeerId = PublicKey;
@@ -64,7 +64,7 @@ impl<'a> RoutingPolicy<'a> {
     pub(crate) fn new(
         local: &'a PublicKey,
         membership: &'a RoutingMembership,
-        leadership: &LeadershipSchedule,
+        leadership: &Leadership,
     ) -> Self {
         Self {
             local,
@@ -125,7 +125,7 @@ impl<'a> RoutingPolicy<'a> {
     }
 
     pub(crate) fn preferred_backfill_leader(&self) -> Option<PublicKey> {
-        let leader = self.authority.next_anchor_record.as_ref()?.leader.clone();
+        let leader = self.authority.next_leader.clone()?;
         (self.membership.is_quorum_member(&leader) && leader != *self.local).then_some(leader)
     }
 
@@ -144,9 +144,9 @@ impl<'a> RoutingPolicy<'a> {
     /// `None` while leadership is uninitialized; otherwise whether this node may forward.
     pub(crate) fn transaction_forwarding_status(&self) -> Option<bool> {
         self.authority
-            .next_anchor_record
+            .next_leader
             .as_ref()
-            .map(|record| record.leader != *self.local)
+            .map(|leader| leader != self.local)
     }
 
     pub(crate) fn transaction_recipients(&self) -> Vec<PublicKey> {
@@ -202,7 +202,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{RoutingMembership, RoutingPolicy};
-    use crate::{LeadershipSchedule, LeadershipState, ZoneManifest};
+    use crate::{Leadership, LeadershipSchedule, LeadershipState, ZoneManifest};
 
     fn key(seed: u64) -> crate::P2pPeerId {
         PrivateKey::from_seed(seed).public_key()
@@ -250,7 +250,8 @@ mod tests {
             .unwrap();
 
         let leader_key = key(1);
-        let leader = RoutingPolicy::new(&leader_key, &membership, &schedule);
+        let leadership = Leadership::Schedule(schedule);
+        let leader = RoutingPolicy::new(&leader_key, &membership, &leadership);
         assert!(leader.may_broadcast_block());
         assert_eq!(
             leader
@@ -262,7 +263,7 @@ mod tests {
         assert_eq!(leader.transaction_forwarding_status(), Some(true));
 
         let follower_key = key(3);
-        let follower = RoutingPolicy::new(&follower_key, &membership, &schedule);
+        let follower = RoutingPolicy::new(&follower_key, &membership, &leadership);
         assert!(!follower.may_broadcast_block());
         assert_eq!(follower.preferred_backfill_leader(), Some(key(2)));
         assert_eq!(
@@ -274,7 +275,7 @@ mod tests {
         );
 
         let rpc_key = key(4);
-        let rpc = RoutingPolicy::new(&rpc_key, &membership, &schedule);
+        let rpc = RoutingPolicy::new(&rpc_key, &membership, &leadership);
         assert!(!rpc.may_accept_settlement_proposal(&key(1)));
         assert!(!rpc.may_accept_transaction(&key(3)));
     }
@@ -286,7 +287,8 @@ mod tests {
         let schedule = manifest.leadership_schedule();
 
         let rpc_key = key(4);
-        let rpc = RoutingPolicy::new(&rpc_key, &membership, &schedule);
+        let leadership = Leadership::Schedule(schedule);
+        let rpc = RoutingPolicy::new(&rpc_key, &membership, &leadership);
         assert!(rpc.may_relay_allowlist_update());
         assert_eq!(
             rpc.allowlist_update_recipients()
@@ -298,7 +300,7 @@ mod tests {
         assert!(!rpc.may_accept_allowlist_update(&key(2)));
 
         let sequencer_key = key(2);
-        let sequencer = RoutingPolicy::new(&sequencer_key, &membership, &schedule);
+        let sequencer = RoutingPolicy::new(&sequencer_key, &membership, &leadership);
         assert!(!sequencer.may_relay_allowlist_update());
         assert!(sequencer.may_accept_allowlist_update(&key(4)));
         // Sequencers never take updates from each other or from peers outside the manifest.
@@ -313,7 +315,8 @@ mod tests {
         let membership = RoutingMembership::from_manifest(&manifest);
         let schedule = manifest.leadership_schedule();
         let local = key(2);
-        let policy = RoutingPolicy::new(&local, &membership, &schedule);
+        let leadership = Leadership::Schedule(schedule);
+        let policy = RoutingPolicy::new(&local, &membership, &leadership);
         assert!(!policy.may_broadcast_block());
         assert_eq!(policy.transaction_forwarding_status(), None);
         assert_eq!(policy.preferred_backfill_leader(), None);
@@ -334,22 +337,23 @@ mod tests {
             .publish(LeadershipState::new(2, portal_successor.clone(), 60))
             .unwrap();
 
-        let recovery_policy = RoutingPolicy::new(&recovery, &membership, &schedule);
+        let leadership = Leadership::Schedule(schedule.clone());
+        let recovery_policy = RoutingPolicy::new(&recovery, &membership, &leadership);
         assert!(recovery_policy.may_broadcast_block());
         assert!(recovery_policy.may_broadcast_settlement_proposal());
         assert!(
             recovery_policy.may_accept_settlement_signature(&portal_successor),
             "the recovery leader must accept quorum signatures"
         );
-        let follower = RoutingPolicy::new(&portal_successor, &membership, &schedule);
+        let follower = RoutingPolicy::new(&portal_successor, &membership, &leadership);
         assert!(follower.may_accept_block(&recovery));
         assert!(follower.may_accept_settlement_proposal(&recovery));
         assert!(follower.may_send_settlement_signature(&recovery));
 
         schedule.record_applied_anchor(60);
-        let completed_recovery = RoutingPolicy::new(&recovery, &membership, &schedule);
+        let completed_recovery = RoutingPolicy::new(&recovery, &membership, &leadership);
         assert!(!completed_recovery.may_broadcast_block());
-        let follower = RoutingPolicy::new(&portal_successor, &membership, &schedule);
+        let follower = RoutingPolicy::new(&portal_successor, &membership, &leadership);
         assert!(!follower.may_send_settlement_signature(&recovery));
     }
 
@@ -372,6 +376,7 @@ mod tests {
             .unwrap();
 
         let local = key(local);
-        RoutingPolicy::new(&local, &membership, &schedule).may_accept_block(&key(sender))
+        let leadership = Leadership::Schedule(schedule);
+        RoutingPolicy::new(&local, &membership, &leadership).may_accept_block(&key(sender))
     }
 }

@@ -2,7 +2,8 @@
 //!
 //! The role controller switches complete role generations — block production or import,
 //! broadcast, transaction flow, settlement, and sequencer background tasks — as one fenced
-//! unit, driven by the effective [`LeadershipSchedule`].
+//! unit, driven by the effective [`Leadership`]: the portal schedule, or the current consensus
+//! leader when the manifest enables `[consensus]`.
 //!
 //! The control rule is about the **next anchor**, never the last applied one: for the next
 //! Tempo anchor `N` to be consumed, if `schedule.leader_for(N)` is this node and the zone
@@ -11,11 +12,15 @@
 //! per-anchor [`ProductionPermit`] inside the engine and the
 //! anchor-aware sender fence inside follower import are the protocol fences; generation
 //! switching is lifecycle management.
+//!
+//! Under consensus the controller runs the leader generation exactly while this node leads the
+//! term its voter is in, and simplex fences block production itself.
 
 use std::{sync::Arc, time::Duration};
 
 use alloy_primitives::Address;
 use eyre::{OptionExt as _, WrapErr as _};
+use futures::future::Either;
 use reth_chain_state::PersistedBlockSubscriptions;
 use reth_node_api::ConsensusEngineHandle;
 use reth_payload_builder::PayloadBuilderHandle;
@@ -35,8 +40,8 @@ use zone_l1::{
     DepositQueue, EncryptionKeyRing, L1BlockTracker, TempoStateExt as _, state::L1StateProvider,
 };
 use zone_p2p::{
-    BackfillCommand, BackfillRequest, BackfillResponse, LeadershipSchedule, P2pCommand, P2pEvent,
-    P2pPeerId,
+    BackfillCommand, BackfillRequest, BackfillResponse, Leadership, LeadershipSchedule, P2pCommand,
+    P2pEvent, P2pPeerId,
 };
 use zone_payload::ZonePayloadTypes;
 use zone_sequencer::{
@@ -77,7 +82,7 @@ const GENERATION_EVENT_BACKLOG: usize = 128;
 /// Everything a role generation needs to start its tasks.
 pub(crate) struct RoleControllerContext<P, Pool> {
     pub local_ed25519_public_key: P2pPeerId,
-    pub schedule: LeadershipSchedule,
+    pub leadership: Leadership,
     pub provider: P,
     pub pool: Pool,
     pub engine_handle: ConsensusEngineHandle<ZonePayloadTypes>,
@@ -100,9 +105,6 @@ pub(crate) struct RoleControllerContext<P, Pool> {
     pub peer_tips: PeerTipRegistry,
     /// Live role/readiness snapshot shared with the status RPC.
     pub status: SharedRoleStatus,
-    /// Whether simplex consensus produces and imports blocks, so generations only run the
-    /// settlement and transaction tasks of their role.
-    pub consensus: bool,
 }
 
 /// Live role and promotion-readiness snapshot for observability and the status RPC.
@@ -112,7 +114,7 @@ pub struct RoleStatus {
     pub role: &'static str,
     /// Monotonic generation counter.
     pub generation: u64,
-    /// Epoch of the record governing the next anchor, when known.
+    /// Epoch of the record governing the next anchor, or the current consensus term, when known.
     pub epoch: Option<u64>,
     /// Whether the promotion barrier is currently satisfied.
     pub ready_for_promotion: bool,
@@ -509,13 +511,15 @@ async fn stop_current_generation(
     true
 }
 
-/// Derive the desired role for the next anchor from local canonical state and the schedule.
+/// Derive the desired role for the next anchor from local canonical state and leadership: the
+/// schedule's leader of the next anchor, or the current consensus leader, whose term stands in
+/// for the epoch.
 ///
 /// `DesiredRole::Leader` carries the next anchor it was derived from, so the promotion
 /// barrier never re-reads the checkpoint under a second, possibly divergent, error policy.
 fn desired_role<P>(
     provider: &P,
-    schedule: &LeadershipSchedule,
+    leadership: &Leadership,
     local: &P2pPeerId,
     can_lead: bool,
 ) -> eyre::Result<DesiredRole>
@@ -527,27 +531,30 @@ where
         .map_err(eyre::Report::from)
         .and_then(|state| state.tempo_block_number().map_err(eyre::Report::from))?;
     let next_anchor = checkpoint.saturating_add(1);
-    Ok(match schedule.leader_for(next_anchor) {
+    let governing = match leadership {
+        Leadership::Schedule(schedule) => schedule
+            .leader_for(next_anchor)
+            .map(|record| (record.leader, record.epoch)),
+        Leadership::Consensus(current) => {
+            current.get().map(|current| (current.leader, current.term))
+        }
+    };
+    Ok(match governing {
         None => DesiredRole::Fenced,
-        Some(record) if &record.leader == local => {
+        Some((leader, epoch)) if &leader == local => {
             if can_lead {
-                DesiredRole::Leader {
-                    epoch: record.epoch,
-                    next_anchor,
-                }
+                DesiredRole::Leader { epoch, next_anchor }
             } else {
                 error!(
                     target: "zone::role",
-                    epoch = record.epoch,
+                    epoch,
                     next_anchor,
                     "This node is the scheduled leader but has no sequencer resources; fencing"
                 );
                 DesiredRole::Fenced
             }
         }
-        Some(record) => DesiredRole::Follower {
-            epoch: record.epoch,
-        },
+        Some((_, epoch)) => DesiredRole::Follower { epoch },
     })
 }
 
@@ -636,7 +643,10 @@ pub(crate) async fn run_role_controller<P, Pool>(
     P: ZoneSequencerProvider + PersistedBlockSubscriptions,
     Pool: TransactionPool<Transaction = TempoPooledTransaction> + 'static,
 {
-    let mut schedule_changes = context.schedule.subscribe();
+    let mut leadership_changes = match &context.leadership {
+        Leadership::Schedule(schedule) => Either::Left(schedule.subscribe()),
+        Leadership::Consensus(current) => Either::Right(current.subscribe()),
+    };
 
     let mut generation_id: u64 = 0;
     let mut current: Option<RunningGeneration> = None;
@@ -646,13 +656,17 @@ pub(crate) async fn run_role_controller<P, Pool>(
         // leader by a finalized transition. Fencing it explicitly means a corrupt or wrongly
         // provisioned record cannot start a producer whose blocks nobody could settle.
         let can_lead = context.sequencer.is_some()
-            && context
-                .schedule
-                .is_quorum_member(&context.local_ed25519_public_key);
+            && match &context.leadership {
+                Leadership::Schedule(schedule) => {
+                    schedule.is_quorum_member(&context.local_ed25519_public_key)
+                }
+                // The manifest rejects `rpc_only` nodes under `[consensus]`.
+                Leadership::Consensus(_) => true,
+            };
         let mut retry_decision = false;
         let mut desired = match desired_role(
             &context.provider,
-            &context.schedule,
+            &context.leadership,
             &context.local_ed25519_public_key,
             can_lead,
         ) {
@@ -672,13 +686,14 @@ pub(crate) async fn run_role_controller<P, Pool>(
             vec!["rpc-only nodes cannot get promoted".to_owned()]
         };
         if let DesiredRole::Leader { epoch, next_anchor } = desired
+            && let Some(schedule) = context.leadership.schedule()
             && !current
                 .as_ref()
                 .is_some_and(|generation| generation.role.same_variant(desired))
         {
             match promotion_readiness(
                 &context.provider,
-                &context.schedule,
+                schedule,
                 &context.local_ed25519_public_key,
                 next_anchor,
             ) {
@@ -783,9 +798,14 @@ pub(crate) async fn run_role_controller<P, Pool>(
         };
         tokio::select! {
             biased;
-            changed = schedule_changes.changed() => {
+            changed = async {
+                match &mut leadership_changes {
+                    Either::Left(changes) => changes.changed().await,
+                    Either::Right(changes) => changes.changed().await,
+                }
+            } => {
                 if changed.is_err() {
-                    error!(target: "zone::role", "Leadership schedule notifier closed");
+                    error!(target: "zone::role", "Leadership notifier closed");
                     return;
                 }
             }
@@ -880,48 +900,51 @@ where
             sinks.install(sync_tx, Some(transactions_tx), Some(backfill_tx));
 
             let follower_token = token.clone();
-            if context.consensus {
-                let provider = context.provider.clone();
-                let attestation = context.attestation.clone();
-                let commands = context.commands.clone();
-                tasks.spawn(async move {
-                    tokio::select! {
-                        () = follower_token.cancelled() => TaskEnd::Ended("settlement-signing (cancelled)"),
-                        () = sign_settlement_proposals(provider, attestation, commands, sync_rx) => {
-                            TaskEnd::Ended("settlement-signing")
+            match &context.leadership {
+                Leadership::Consensus(_) => {
+                    let provider = context.provider.clone();
+                    let attestation = context.attestation.clone();
+                    let commands = context.commands.clone();
+                    tasks.spawn(async move {
+                        tokio::select! {
+                            () = follower_token.cancelled() => TaskEnd::Ended("settlement-signing (cancelled)"),
+                            () = sign_settlement_proposals(provider, attestation, commands, sync_rx) => {
+                                TaskEnd::Ended("settlement-signing")
+                            }
                         }
-                    }
-                });
-            } else {
-                let sync_context = FollowerBlockSyncContext {
-                    provider: context.provider.clone(),
-                    engine: context.engine_handle.clone(),
-                    l1_block_tracker: context.l1_block_tracker.clone(),
-                    deposit_queue: context.deposit_queue.clone(),
-                    attestation: context.attestation.clone(),
-                    schedule: context.schedule.clone(),
-                    peer_tips: context.peer_tips.clone(),
-                    proof_collector: context
-                        .sequencer
-                        .as_ref()
-                        .and_then(|sequencer| sequencer.proof_collector.clone()),
-                };
-                let sync_p2p = BlockSyncP2p {
-                    events: sync_rx,
-                    commands: context.commands.clone(),
-                    backfill_responses: backfill_rx,
-                    backfill_commands: context.backfill_commands.clone(),
-                };
-                tasks.spawn(async move {
-                    FollowerBlockSync::new(sync_context, sync_p2p, follower_token.clone())
-                        .run()
-                        .await;
-                    if follower_token.is_cancelled() {
-                        TaskEnd::Ended("follower-block-sync (cancelled)")
-                    } else {
-                        TaskEnd::Ended("follower-block-sync")
-                    }
-                });
+                    });
+                }
+                Leadership::Schedule(schedule) => {
+                    let sync_context = FollowerBlockSyncContext {
+                        provider: context.provider.clone(),
+                        engine: context.engine_handle.clone(),
+                        l1_block_tracker: context.l1_block_tracker.clone(),
+                        deposit_queue: context.deposit_queue.clone(),
+                        attestation: context.attestation.clone(),
+                        schedule: schedule.clone(),
+                        peer_tips: context.peer_tips.clone(),
+                        proof_collector: context
+                            .sequencer
+                            .as_ref()
+                            .and_then(|sequencer| sequencer.proof_collector.clone()),
+                    };
+                    let sync_p2p = BlockSyncP2p {
+                        events: sync_rx,
+                        commands: context.commands.clone(),
+                        backfill_responses: backfill_rx,
+                        backfill_commands: context.backfill_commands.clone(),
+                    };
+                    tasks.spawn(async move {
+                        FollowerBlockSync::new(sync_context, sync_p2p, follower_token.clone())
+                            .run()
+                            .await;
+                        if follower_token.is_cancelled() {
+                            TaskEnd::Ended("follower-block-sync (cancelled)")
+                        } else {
+                            TaskEnd::Ended("follower-block-sync")
+                        }
+                    });
+                }
             }
 
             // Restarting this task performs a full txpool reconciliation on its first tick,
@@ -963,9 +986,12 @@ where
             // Acquire every fallible prerequisite before installing sinks or spawning any
             // leader task. Otherwise a transient head-read failure could leave a partial
             // generation classified as Leader without its canonical head writer.
-            let last_header = (!context.consensus)
-                .then(|| latest_sealed_header(&context.provider))
-                .transpose()?;
+            let engine_start = match &context.leadership {
+                Leadership::Schedule(schedule) => {
+                    Some((schedule.clone(), latest_sealed_header(&context.provider)?))
+                }
+                Leadership::Consensus(_) => None,
+            };
             let portal_anchor = resolve_portal_zone_anchor(
                 &context.provider,
                 context.portal_address,
@@ -997,8 +1023,8 @@ where
 
             // Canonical head writer: the engine with the per-anchor production permit. Under
             // consensus the finalized blocks write the head and marshal disseminates them.
-            if let Some(last_header) = last_header {
-                let engine = build_engine(context, sequencer, last_header);
+            if let Some((schedule, last_header)) = engine_start {
+                let engine = build_engine(context, sequencer, schedule, last_header);
                 let engine_token = token.clone();
                 let (engine_done_tx, engine_done_rx) = oneshot::channel();
                 tasks.spawn(async move {
@@ -1106,6 +1132,7 @@ where
 fn build_engine<P, Pool>(
     context: &RoleControllerContext<P, Pool>,
     sequencer: &LeaderSequencerDeps,
+    schedule: LeadershipSchedule,
     last_header: SealedHeader<TempoHeader>,
 ) -> ZoneEngine
 where
@@ -1125,7 +1152,7 @@ where
         sequencer.proof_collector.clone(),
     )
     .with_production_permit(ProductionPermit::new(
-        context.schedule.clone(),
+        schedule,
         context.local_ed25519_public_key.clone(),
     ))
     .with_deposit_allowlist(sequencer.config.deposit_allowlist.clone())

@@ -63,8 +63,8 @@ pub struct LeadershipState {
 pub(crate) struct AuthoritySnapshot {
     /// Leaders retained by the observed portal schedule or forced recovery directive.
     pub(crate) retained_leaders: BTreeSet<PublicKey>,
-    /// Authority governing the next anchor this node will consume.
-    pub(crate) next_anchor_record: Option<LeadershipState>,
+    /// Leader that produces the next block (see [`crate::Leadership::next_leader`]).
+    pub(crate) next_leader: Option<PublicKey>,
 }
 
 impl LeadershipState {
@@ -420,7 +420,7 @@ impl LeadershipSchedule {
         }
         AuthoritySnapshot {
             retained_leaders,
-            next_anchor_record: state.next_anchor_record(),
+            next_leader: state.next_anchor_record().map(|record| record.leader),
         }
     }
 

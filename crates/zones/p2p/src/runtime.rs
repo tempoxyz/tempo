@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    LeadershipSchedule, P2pNetworkId, Role, ZoneManifest,
+    CurrentLeader, Leadership, ManifestNode, P2pNetworkId, Role, ZoneManifest,
     allowlist::{AllowlistCoordinator, AllowlistNodeChannels, AllowlistPorts, allowlist_ports},
     backfill::{
         BackfillCommand, BackfillCoordinator, BackfillPorts, BackfillRequest, BackfillResponse,
@@ -111,7 +111,7 @@ pub struct P2pConfig {
     secp256k1_identity: Option<Secp256k1Identity>,
     listen: SocketAddr,
     bypass_ip_check: bool,
-    leadership: LeadershipSchedule,
+    leadership: Leadership,
     storage_directory: Option<PathBuf>,
 }
 
@@ -141,10 +141,15 @@ impl P2pConfig {
             secp256k1_identity.as_ref().map(Secp256k1Identity::address),
             asserted_role,
         )?;
-        // The schedule starts uninitialized but already carries the manifest's static quorum
-        // membership. The node seeds the transitions from the finalized portal snapshot at the
-        // local Tempo checkpoint before any role-dependent task starts.
-        let leadership = manifest.leadership_schedule();
+        // Consensus publishes the leader of each term it enters. Otherwise the schedule starts
+        // uninitialized but already carries the manifest's static quorum membership, and the
+        // node seeds the transitions from the finalized portal snapshot at the local Tempo
+        // checkpoint before any role-dependent task starts.
+        let leadership = if manifest.consensus().is_some() {
+            Leadership::Consensus(CurrentLeader::default())
+        } else {
+            Leadership::Schedule(manifest.leadership_schedule())
+        };
         Ok(Self {
             zone_id,
             manifest: Arc::new(manifest),
@@ -157,8 +162,9 @@ impl P2pConfig {
         })
     }
 
-    /// The shared leadership schedule for this node.
-    pub fn leadership(&self) -> LeadershipSchedule {
+    /// Who leads this node's zone: the portal schedule, or the current consensus leader when the
+    /// manifest enables `[consensus]`.
+    pub fn leadership(&self) -> Leadership {
         self.leadership.clone()
     }
 
@@ -174,7 +180,9 @@ impl P2pConfig {
 
     /// Whether this node replicates without joining the on-chain settlement quorum.
     pub fn is_rpc_only(&self) -> bool {
-        self.leadership.is_rpc_only(&self.ed25519_public_key())
+        self.manifest
+            .node_by_ed25519_public_key(&self.ed25519_public_key())
+            .is_some_and(ManifestNode::is_rpc_only)
     }
 
     /// This node's address derived from its individual secp256k1 key, when it holds one.
@@ -228,7 +236,7 @@ impl std::fmt::Debug for P2pConfig {
             .field("secp256k1_address", &self.secp256k1_address())
             .field("listen", &self.listen)
             .field("bypass_ip_check", &self.bypass_ip_check)
-            .field("leadership", &self.leadership.latest())
+            .field("next_leader", &self.leadership.next_leader())
             .finish_non_exhaustive()
     }
 }
@@ -627,7 +635,7 @@ fn run(
 async fn run_commands(
     local_ed25519_public_key: PublicKey,
     membership: RoutingMembership,
-    leadership: LeadershipSchedule,
+    leadership: Leadership,
     capabilities: PeerCapabilities,
     mut senders: P2pSenders,
     mut commands: mpsc::Receiver<P2pCommand>,
@@ -795,7 +803,7 @@ async fn run_commands(
 async fn run_receivers<R, B>(
     local_ed25519_public_key: PublicKey,
     membership: RoutingMembership,
-    leadership: LeadershipSchedule,
+    leadership: Leadership,
     mut blocker: B,
     receivers: P2pReceivers<R>,
     events: mpsc::Sender<P2pEvent>,
@@ -946,7 +954,7 @@ mod tests {
         spawn_p2p, validate_ip_check_configuration,
     };
     use crate::{
-        EncodedBlock, P2pNetworkId, ZoneManifest,
+        EncodedBlock, Leadership, P2pNetworkId, ZoneManifest,
         capabilities::{ANNOUNCEMENT_INTERVAL, ANNOUNCEMENT_TTL, LOCAL_CAPABILITIES_VERSION},
         identity::{Ed25519Identity, Secp256k1Identity},
         network::{self, MAX_TRANSACTION_MESSAGE_SIZE},
@@ -1120,7 +1128,7 @@ mod tests {
             listen: available_address(),
             bypass_ip_check: false,
             storage_directory: None,
-            leadership: manifest.leadership_schedule(),
+            leadership: Leadership::Schedule(manifest.leadership_schedule()),
         };
 
         // The standby has no registered address, so a signature claiming to be its has nothing
@@ -1167,7 +1175,9 @@ mod tests {
         let input = manifest_with_standby(&identities, &addresses, 91, usize::MAX);
         let manifest = Arc::new(ZoneManifest::parse(&input).unwrap());
         let membership = RoutingMembership::from_manifest(&manifest);
-        let leadership = crate::LeadershipSchedule::seeded(manifest.bootstrap_leadership());
+        let leadership = Leadership::Schedule(crate::LeadershipSchedule::seeded(
+            manifest.bootstrap_leadership(),
+        ));
         let local_peer = identities[0].ed25519_public_key();
         let malicious_peer = identities[1].ed25519_public_key();
 
@@ -1257,7 +1267,9 @@ mod tests {
             listen: addresses[index],
             bypass_ip_check: false,
             storage_directory: None,
-            leadership: crate::LeadershipSchedule::seeded(manifest.bootstrap_leadership()),
+            leadership: Leadership::Schedule(crate::LeadershipSchedule::seeded(
+                manifest.bootstrap_leadership(),
+            )),
         };
         let mut leader = spawn_p2p(config(0), network_id).unwrap();
         let mut upgraded = spawn_p2p(config(2), network_id).unwrap();
@@ -1510,9 +1522,9 @@ mod tests {
                         listen,
                         bypass_ip_check: false,
                         storage_directory: None,
-                        leadership: crate::LeadershipSchedule::seeded(
+                        leadership: Leadership::Schedule(crate::LeadershipSchedule::seeded(
                             manifest.bootstrap_leadership(),
-                        ),
+                        )),
                     },
                     P2pNetworkId::new(1, Address::repeat_byte(0x11)),
                 )
@@ -1857,7 +1869,7 @@ mod tests {
                         listen,
                         bypass_ip_check: false,
                         storage_directory: None,
-                        leadership,
+                        leadership: Leadership::Schedule(leadership),
                     },
                     P2pNetworkId::new(1, Address::repeat_byte(0x11)),
                 )
@@ -2072,7 +2084,7 @@ mod tests {
                         listen,
                         bypass_ip_check: false,
                         storage_directory: None,
-                        leadership,
+                        leadership: Leadership::Schedule(leadership),
                     },
                     P2pNetworkId::new(1, Address::repeat_byte(0x11)),
                 )
@@ -2362,9 +2374,9 @@ mod tests {
                         listen: addresses[index],
                         bypass_ip_check: false,
                         storage_directory: None,
-                        leadership: crate::LeadershipSchedule::seeded(
+                        leadership: Leadership::Schedule(crate::LeadershipSchedule::seeded(
                             manifest.bootstrap_leadership(),
-                        ),
+                        )),
                     },
                     P2pNetworkId::new(1, Address::repeat_byte(0x11)),
                 )
@@ -2493,9 +2505,9 @@ mod tests {
                         listen: addresses[index],
                         bypass_ip_check: false,
                         storage_directory: None,
-                        leadership: crate::LeadershipSchedule::seeded(
+                        leadership: Leadership::Schedule(crate::LeadershipSchedule::seeded(
                             manifest.bootstrap_leadership(),
-                        ),
+                        )),
                     },
                     P2pNetworkId::new(1, Address::repeat_byte(0x11)),
                 )
@@ -2593,9 +2605,9 @@ mod tests {
                         listen,
                         bypass_ip_check: false,
                         storage_directory: None,
-                        leadership: crate::LeadershipSchedule::seeded(
+                        leadership: Leadership::Schedule(crate::LeadershipSchedule::seeded(
                             manifest.bootstrap_leadership(),
-                        ),
+                        )),
                     },
                     P2pNetworkId::new(1, Address::repeat_byte(0x11)),
                 )
@@ -2684,7 +2696,9 @@ mod tests {
                     listen: addresses[index],
                     bypass_ip_check: false,
                     storage_directory: None,
-                    leadership: crate::LeadershipSchedule::seeded(manifest.bootstrap_leadership()),
+                    leadership: Leadership::Schedule(crate::LeadershipSchedule::seeded(
+                        manifest.bootstrap_leadership(),
+                    )),
                 },
                 network_id,
             )
@@ -2769,7 +2783,9 @@ mod tests {
                     listen: addresses[2],
                     bypass_ip_check: false,
                     storage_directory: None,
-                    leadership: crate::LeadershipSchedule::seeded(manifest.bootstrap_leadership()),
+                    leadership: Leadership::Schedule(crate::LeadershipSchedule::seeded(
+                        manifest.bootstrap_leadership(),
+                    )),
                 },
                 network_id,
             ) {
@@ -2864,9 +2880,9 @@ mod tests {
                         listen: addresses[index],
                         bypass_ip_check: false,
                         storage_directory: None,
-                        leadership: crate::LeadershipSchedule::seeded(
+                        leadership: Leadership::Schedule(crate::LeadershipSchedule::seeded(
                             manifest.bootstrap_leadership(),
-                        ),
+                        )),
                     },
                     network_id,
                 )
@@ -2920,7 +2936,9 @@ mod tests {
                 listen: addresses[0],
                 bypass_ip_check: false,
                 storage_directory: None,
-                leadership: crate::LeadershipSchedule::seeded(manifest.bootstrap_leadership()),
+                leadership: Leadership::Schedule(crate::LeadershipSchedule::seeded(
+                    manifest.bootstrap_leadership(),
+                )),
             },
             network_id,
         )

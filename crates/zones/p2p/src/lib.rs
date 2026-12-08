@@ -5,6 +5,7 @@ mod allowlist;
 mod backfill;
 mod capabilities;
 mod identity;
+mod leadership;
 mod manifest;
 mod network;
 mod protocol;
@@ -15,6 +16,7 @@ pub use allowlist::{
     AllowlistClient, AllowlistPorts, AllowlistRequest, AllowlistRequestError, AllowlistResponses,
 };
 pub use backfill::{BackfillCommand, BackfillPorts, BackfillRequest, BackfillResponse};
+pub use leadership::{ConsensusLeader, CurrentLeader, Leadership};
 pub use manifest::{
     ConsensusConfig, ForcedRecoveryConfig, ForcedRecoveryState, LeadershipSchedule,
     LeadershipState, ManifestAddress, ManifestError, ManifestNode, Role, ZoneManifest,

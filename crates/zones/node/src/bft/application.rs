@@ -37,13 +37,12 @@ use zone_chainspec::ZoneChainSpec;
 use zone_l1::{
     DepositQueue, EncryptionKeyRing, L1BlockTracker, TempoStateExt as _, state::L1StateProvider,
 };
-use zone_p2p::{LeadershipSchedule, LeadershipState};
 use zone_payload::ZonePayloadTypes;
 use zone_sequencer::{ProofCollectorHandle, ZoneSequencerProvider};
 
 use super::{
     block::{Block, Digest},
-    engine::{Leaders, Mailbox, Scheme},
+    engine::{Mailbox, Scheme},
 };
 use crate::{
     deposit_allowlist::DepositAllowlist,
@@ -75,9 +74,6 @@ pub(crate) struct Config<P> {
     pub(crate) zone_state: ZoneStateReader,
     /// Persists each finalized block's witness before it becomes canonical.
     pub(crate) proof_collector: Option<ProofCollectorHandle>,
-    /// Published with the proposer of each finalized block, which makes it the leader for
-    /// settlement, transaction forwarding, and role status.
-    pub(crate) schedule: LeadershipSchedule,
 }
 
 /// The marshal-standard application of one zone member.
@@ -87,7 +83,6 @@ pub(crate) struct ZoneApplication<P> {
 
 struct Inner<P> {
     config: Config<P>,
-    leaders: Leaders,
     marshal: Mailbox,
     /// Last finalized block whose import the live deposit queue reflects.
     finalized: Mutex<NumHash>,
@@ -120,7 +115,6 @@ where
     /// canonicalized. `max_pending_acks` must match marshal's.
     pub(crate) fn new(
         config: Config<P>,
-        leaders: Leaders,
         max_pending_acks: NonZeroUsize,
         marshal: Mailbox,
     ) -> eyre::Result<(
@@ -137,7 +131,6 @@ where
         let application = Self {
             inner: Arc::new(Inner {
                 config,
-                leaders,
                 marshal,
                 finalized: Mutex::new(head),
                 finalized_blocks,
@@ -238,14 +231,6 @@ where
             *finalized = NumHash::new(number, hash);
         }
         config.l1_block_tracker.prune_through(anchor.number);
-
-        // Blocks finalized only as ancestors of a later finalization carry no certificate, so
-        // their proposer is unknown. Leadership then changes at the next certified block.
-        if let Some(finalization) = self.inner.marshal.get_finalization(block.height()).await {
-            let leader = self.inner.leaders.leader(finalization.proposal.round);
-            publish_leader(&config.schedule, leader, import.leader_anchor()?)?;
-        }
-        config.schedule.record_applied_anchor(anchor.number);
         info!(target: "zone::consensus", number, ?hash, "Applied finalized zone block");
         Ok(())
     }
@@ -520,56 +505,4 @@ fn last_anchor(import: &DecodedTempoImport) -> NumHash {
         .last()
         .expect("decoded Tempo imports are nonempty")
         .num_hash()
-}
-
-/// Publishes `leader` from `activation` unless it already leads.
-///
-/// Records count leadership changes on this node, so their epochs are local.
-fn publish_leader(
-    schedule: &LeadershipSchedule,
-    leader: PublicKey,
-    activation: u64,
-) -> eyre::Result<()> {
-    let latest = schedule.latest();
-    if latest
-        .as_ref()
-        .is_some_and(|record| record.leader == leader)
-    {
-        return Ok(());
-    }
-    let epoch = latest.map_or(0, |record| record.epoch + 1);
-    info!(target: "zone::consensus", %leader, epoch, activation, "Consensus leader changed");
-    schedule.publish(LeadershipState::new(epoch, leader, activation))?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
-
-    fn key(seed: u64) -> PublicKey {
-        PrivateKey::from_seed(seed).public_key()
-    }
-
-    #[test]
-    fn publishes_only_leader_changes_at_their_first_anchor() {
-        let schedule = LeadershipSchedule::seeded(LeadershipState::new(0, key(1), 0));
-
-        publish_leader(&schedule, key(1), 10).unwrap();
-        assert_eq!(schedule.latest(), Some(LeadershipState::new(0, key(1), 0)));
-
-        publish_leader(&schedule, key(2), 20).unwrap();
-        assert_eq!(schedule.leader_for(19).unwrap().leader, key(1));
-        assert_eq!(
-            schedule.leader_for(20),
-            Some(LeadershipState::new(1, key(2), 20))
-        );
-
-        publish_leader(&schedule, key(1), 30).unwrap();
-        assert_eq!(
-            schedule.leader_for(30),
-            Some(LeadershipState::new(2, key(1), 30))
-        );
-    }
 }

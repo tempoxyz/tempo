@@ -15,7 +15,7 @@ use tokio::{
 use tracing::{debug, warn};
 
 use crate::{
-    LeadershipSchedule, P2pPeerId,
+    Leadership, P2pPeerId,
     network::{
         ALLOWLIST_FRAME_BURST, ALLOWLIST_FRAMES_PER_SECOND, MAX_ALLOWLIST_MESSAGE_SIZE,
         MAX_ALLOWLIST_PAYLOAD_SIZE,
@@ -281,7 +281,7 @@ impl Pacer {
 pub(crate) struct AllowlistCoordinator<B, R = CommonwareReceiver> {
     local: PublicKey,
     membership: RoutingMembership,
-    leadership: LeadershipSchedule,
+    leadership: Leadership,
     blocker: B,
     sender: CommonwareSender,
     receiver: R,
@@ -304,7 +304,7 @@ where
     pub(crate) fn new(
         local: PublicKey,
         membership: RoutingMembership,
-        leadership: LeadershipSchedule,
+        leadership: Leadership,
         blocker: B,
         (sender, receiver): (CommonwareSender, R),
         node: AllowlistNodeChannels,
@@ -576,7 +576,7 @@ mod tests {
             let channel = network.register(network::ALLOWLIST_CHANNEL, network::allowlist_quota());
             let (ports, node) = allowlist_ports();
             let mut coordinator = AllowlistCoordinator::new(
-                keys[3].public_key(), RoutingMembership::from_manifest(&manifest), leadership,
+                keys[3].public_key(), RoutingMembership::from_manifest(&manifest), Leadership::Schedule(leadership),
                 blocker, channel, node,
             );
             let now = Instant::now();

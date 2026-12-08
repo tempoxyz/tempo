@@ -98,7 +98,7 @@ use tempo_contracts::zones::{
 };
 use tempo_evm::TempoEvmEnv;
 use zone_evm::ZoneEvmConfig;
-use zone_p2p::{LeadershipSchedule, PeerTip, ZoneManifest};
+use zone_p2p::{Leadership, LeadershipSchedule, PeerTip, ZoneManifest};
 use zone_precompiles::{
     is_zone_precompile,
     zone_identity::{DelegatedRead, audit_reads},
@@ -142,8 +142,8 @@ const MULTI_PROOF_MAX_PARALLEL: usize = 8;
 /// through an [`std::sync::OnceLock`] indirection once the leadership machinery exists.
 #[derive(Debug)]
 pub struct SequencerRpcContext {
-    /// Shared finalized leadership schedule.
-    pub schedule: LeadershipSchedule,
+    /// Shared leadership: the finalized portal schedule, or the current consensus leader.
+    pub leadership: Leadership,
     /// Live role and promotion-readiness snapshot from the role controller.
     pub status: SharedRoleStatus,
     /// Hash-carrying peer tip evidence.
@@ -167,7 +167,7 @@ pub struct SequencerRpcContext {
 impl SequencerRpcContext {
     /// Create the RPC context for a multi-sequencer node.
     pub(crate) fn new(
-        schedule: LeadershipSchedule,
+        leadership: Leadership,
         status: SharedRoleStatus,
         peer_tips: PeerTipRegistry,
         manifest: Arc<ZoneManifest>,
@@ -178,7 +178,7 @@ impl SequencerRpcContext {
         encryption_keys: zone_l1::EncryptionKeyRing,
     ) -> Self {
         Self {
-            schedule,
+            leadership,
             status,
             peer_tips,
             manifest,
@@ -830,15 +830,28 @@ where
     };
 
     let status = context.status.lock().expect("poisoned").clone();
-    let latest = context.schedule.latest();
-    let active_leader = latest.as_ref().map(|record| {
-        let node = context.manifest.node_by_ed25519_public_key(&record.leader);
+    let schedule = context.leadership.schedule();
+    // A consensus term stands in for the epoch and activates at no Tempo block.
+    let active_leader = match &context.leadership {
+        Leadership::Schedule(schedule) => schedule.latest().map(|record| {
+            (
+                record.leader,
+                record.epoch,
+                Some(record.activation_tempo_block),
+            )
+        }),
+        Leadership::Consensus(current) => current
+            .get()
+            .map(|current| (current.leader, current.term, None)),
+    }
+    .map(|(leader, epoch, activation_tempo_block)| {
+        let node = context.manifest.node_by_ed25519_public_key(&leader);
         ActiveLeaderInfo {
             name: node.map(|node| node.name().to_owned()),
             sequencer_address: node.and_then(|node| node.secp256k1_address()),
-            p2p_public_key: record.leader.to_string(),
-            epoch: U64::from(record.epoch),
-            activation_tempo_block: U64::from(record.activation_tempo_block),
+            p2p_public_key: leader.to_string(),
+            epoch: U64::from(epoch),
+            activation_tempo_block: activation_tempo_block.map(U64::from),
         }
     });
 
@@ -918,15 +931,15 @@ where
         progress: Some(SequencerProgress {
             zone_height: U64::from(local_tip.zone_height),
             tempo_block_number: U64::from(local_tip.tempo_block_number),
-            latest_observed_leadership_epoch: context
-                .schedule
-                .latest_observed_epoch()
+            latest_observed_leadership_epoch: schedule
+                .and_then(LeadershipSchedule::latest_observed_epoch)
                 .map(U64::from),
-            locally_applied_leadership_epoch: context
-                .schedule
-                .locally_applied_epoch()
+            locally_applied_leadership_epoch: schedule
+                .and_then(LeadershipSchedule::locally_applied_epoch)
                 .map(U64::from),
-            pending_transitions: U64::from(context.schedule.pending_transitions() as u64),
+            pending_transitions: U64::from(
+                schedule.map_or(0, LeadershipSchedule::pending_transitions) as u64,
+            ),
         }),
         readiness: Some(SequencerReadiness {
             ready_for_promotion: status.ready_for_promotion,

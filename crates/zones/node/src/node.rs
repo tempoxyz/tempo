@@ -103,8 +103,9 @@ use zone_l1::{
     watch_portal_pause,
 };
 use zone_p2p::{
-    AllowlistPorts, BackfillCommand, BackfillRequest, ConsensusNetwork, LeadershipSchedule,
-    LeadershipState, P2pCommand, P2pConfig, P2pNetworkId, P2pPeerId, ZoneManifest, spawn_p2p,
+    AllowlistPorts, BackfillCommand, BackfillRequest, ConsensusNetwork, Leadership,
+    LeadershipSchedule, LeadershipState, P2pCommand, P2pConfig, P2pNetworkId, P2pPeerId,
+    ZoneManifest, spawn_p2p,
 };
 use zone_payload::{
     DEFAULT_WITHDRAWAL_BATCH_INTERVAL_BLOCKS, TransferAllowlist, WithdrawalRevealEncryptor,
@@ -602,7 +603,7 @@ struct P2PRuntime {
     backfill_commands: Sender<BackfillCommand>,
     attestation: AttestationContext,
     settlements: Option<SettlementManager>,
-    schedule: LeadershipSchedule,
+    leadership: Leadership,
     local_ed25519_public_key: P2pPeerId,
     role_status: SharedRoleStatus,
     peer_tips: PeerTipRegistry,
@@ -718,23 +719,11 @@ where
         // Multi-sequencer mode: bootstrap the leadership schedule from the portal
         // snapshot at the local Tempo anchor, and install the transition sink before
         // the subscriber starts so no block is ever consumed ahead of its
-        // leadership transition.
-        let leadership_sink: Option<Arc<dyn LeadershipSink>> = if let Some((p2p, consensus)) = self
-            .p2p_config
-            .as_ref()
-            .and_then(|p2p| Some((p2p, p2p.manifest().consensus()?)))
+        // leadership transition. Under `[consensus]` the voter publishes leaders instead.
+        let leadership_sink: Option<Arc<dyn LeadershipSink>> = if let Some(p2p) =
+            self.p2p_config.as_ref()
+            && let Leadership::Schedule(schedule) = p2p.leadership()
         {
-            // Consensus elects leaders itself. Finalized blocks publish their proposers.
-            let schedule = p2p.leadership();
-            schedule.publish(LeadershipState::new(
-                0,
-                bft::initial_leader(p2p.manifest(), consensus),
-                0,
-            ))?;
-            schedule.record_applied_anchor(tempo_block_number);
-            None
-        } else if let Some(p2p) = self.p2p_config.as_ref() {
-            let schedule = p2p.leadership();
             let snapshot_anchor = tempo_block_number;
             // Freeze the replay/live boundary before the subscriber starts. Historical identities
             // may authenticate transitions that were already finalized when this process began,
@@ -888,7 +877,7 @@ where
             } else {
                 task_executor.spawn_task(mirror_leader(
                     ports.client.clone(),
-                    runtime.schedule.clone(),
+                    runtime.leadership.clone(),
                     self.allowlist_mirror.clone(),
                     pool.clone(),
                 ));
@@ -998,7 +987,7 @@ where
             backfill_commands,
             attestation,
             settlements,
-            schedule,
+            leadership,
             local_ed25519_public_key,
             role_status,
             peer_tips,
@@ -1031,7 +1020,6 @@ where
                 )?),
                 None => None,
             };
-            let consensus_mode = consensus.is_some();
             if let Some(pending) = consensus {
                 let sequencer = sequencer
                     .as_ref()
@@ -1053,7 +1041,6 @@ where
                     deposit_allowlist: sequencer.config.deposit_allowlist.clone(),
                     zone_state: crate::engine::zone_state_reader(provider.clone()),
                     proof_collector: proof_collector.clone(),
-                    schedule: schedule.clone(),
                 };
                 let timeouts = self.consensus_timeouts;
                 task_executor.spawn_critical_task("zone-consensus", async move {
@@ -1064,7 +1051,7 @@ where
             }
             let context = RoleControllerContext {
                 local_ed25519_public_key,
-                schedule,
+                leadership,
                 provider: provider.clone(),
                 pool,
                 engine_handle,
@@ -1083,7 +1070,6 @@ where
                 sequencer,
                 peer_tips,
                 status: role_status,
-                consensus: consensus_mode,
             };
             task_executor
                 .spawn_critical_task("zone-role-controller", run_role_controller(context, sinks));
@@ -1394,7 +1380,7 @@ where
             chain_spec,
             anchor_config,
         );
-        let schedule = config.leadership();
+        let leadership = config.leadership();
         let local_ed25519_public_key = config.ed25519_public_key();
         let manifest = config.manifest().clone();
         let is_rpc_only = config.is_rpc_only();
@@ -1404,7 +1390,7 @@ where
             tokio::sync::mpsc::channel(BACKFILL_SERVE_QUEUE_CAPACITY);
         let (sinks, commands, backfill_commands, allowlist, consensus) =
             Self::launch_p2p_network(config, network_id, task_executor, backfill_requests_tx)?;
-        let consensus = bft::Pending::new(consensus, &manifest);
+        let consensus = bft::Pending::new(consensus, &manifest, &leadership);
 
         let settlements = attestation.signer.clone().map(|signer| {
             SettlementManager::new(
@@ -1446,7 +1432,7 @@ where
         };
         sequencer_rpc_slot
             .set(SequencerRpcContext::new(
-                schedule.clone(),
+                leadership.clone(),
                 role_status.clone(),
                 peer_tips.clone(),
                 manifest,
@@ -1464,7 +1450,7 @@ where
             backfill_commands,
             attestation,
             settlements,
-            schedule,
+            leadership,
             local_ed25519_public_key,
             role_status,
             peer_tips,

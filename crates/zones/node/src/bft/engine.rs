@@ -2,6 +2,7 @@
 
 use std::{future::Future, num::NonZeroUsize, time::Duration};
 
+use commonware_actor::Feedback;
 use commonware_broadcast::buffered;
 use commonware_consensus::{
     Reporter,
@@ -14,9 +15,9 @@ use commonware_consensus::{
         config::{Floor, ForwardPolicy, SkipPolicy},
         elector::{Config as _, Elector as _, RoundRobin, RoundRobinElector},
         scheme::ed25519,
-        types::Context,
+        types::{Activity, Context},
     },
-    types::{Epoch, FixedEpocher, Round, TermLength, ViewDelta},
+    types::{Epoch, FixedEpocher, Round, TermLength, View, ViewDelta},
 };
 use commonware_cryptography::{
     Digested, Signer as _,
@@ -30,6 +31,8 @@ use commonware_storage::archive::immutable;
 use commonware_utils::{NZDuration, NZU16, NZU64, NZUsize, acknowledgement::Exact, ordered::Set};
 use eyre::{OptionExt as _, WrapErr as _};
 use rand_core::CryptoRng;
+use tracing::info;
+use zone_p2p::{ConsensusLeader, CurrentLeader};
 
 use super::block::{Block, Digest};
 
@@ -80,14 +83,14 @@ impl Config {
 
 /// Resolves the leader of a consensus round.
 #[derive(Clone)]
-pub(crate) struct Leaders {
+struct Leaders {
     participants: Set<PublicKey>,
     elector: RoundRobinElector<Scheme>,
 }
 
 impl Leaders {
     /// Builds the elector every member runs for `participants`.
-    pub(crate) fn new(config: &Config, participants: Set<PublicKey>) -> Self {
+    fn new(config: &Config, participants: Set<PublicKey>) -> Self {
         let elector = config.elector().build(&participants);
         Self {
             participants,
@@ -96,8 +99,79 @@ impl Leaders {
     }
 
     /// The member that leads `round`.
-    pub(crate) fn leader(&self, round: Round) -> PublicKey {
+    fn leader(&self, round: Round) -> PublicKey {
         self.participants[usize::from(self.elector.elect(round, ()))].clone()
+    }
+
+    /// The leader of the term containing `view`.
+    fn of_view(&self, view: View) -> ConsensusLeader {
+        ConsensusLeader {
+            term: view.term_index(self.elector.terms().length()),
+            leader: self.leader(Round::new(Epoch::zero(), view)),
+        }
+    }
+
+    /// The leader of the view the local voter enters once simplex reports `activity`, or
+    /// `None` when the activity enters no view.
+    ///
+    /// Mirrors the simplex voter, which reports every certificate it advances on: a certified
+    /// notarization or a finalization enters the next view, and a nullification skips the rest
+    /// of its term to the next term's first view.
+    fn entered(&self, activity: &Activity<Scheme, Digest>) -> Option<ConsensusLeader> {
+        let view = match activity {
+            Activity::Certification(notarization) => notarization.proposal.round.view().next(),
+            Activity::Finalization(finalization) => finalization.proposal.round.view().next(),
+            Activity::Nullification(nullification) => nullification
+                .round
+                .view()
+                .next_term_start(self.elector.terms().length()),
+            _ => return None,
+        };
+        Some(self.of_view(view))
+    }
+}
+
+/// Simplex reporter that publishes the leader of every term the local voter enters, then
+/// forwards the activity.
+#[derive(Clone)]
+struct LeaderReporter<R> {
+    inner: R,
+    leaders: Leaders,
+    current: CurrentLeader,
+}
+
+impl<R> LeaderReporter<R> {
+    /// Wraps `inner` and publishes the leader of view 1, which simplex enters on start before
+    /// replaying the certificates it journaled.
+    fn new(inner: R, leaders: Leaders, current: CurrentLeader) -> Self {
+        let reporter = Self {
+            inner,
+            leaders,
+            current,
+        };
+        reporter.publish(reporter.leaders.of_view(View::new(1)));
+        reporter
+    }
+
+    fn publish(&self, entered: ConsensusLeader) {
+        let (term, leader) = (entered.term, entered.leader.clone());
+        if self.current.advance(entered) {
+            info!(target: "zone::consensus", term, %leader, "Entered consensus term");
+        }
+    }
+}
+
+impl<R> Reporter for LeaderReporter<R>
+where
+    R: Reporter<Activity = Activity<Scheme, Digest>>,
+{
+    type Activity = Activity<Scheme, Digest>;
+
+    fn report(&mut self, activity: Self::Activity) -> Feedback {
+        if let Some(entered) = self.leaders.entered(&activity) {
+            self.publish(entered);
+        }
+        self.inner.report(activity)
     }
 }
 
@@ -129,6 +203,8 @@ pub(crate) struct Engine<TPeers, TBlocker> {
     pub(crate) genesis: Block,
     /// Finalized blocks marshal hands out before the application acknowledges them.
     pub(crate) max_pending_acks: NonZeroUsize,
+    /// Receives the leader of every term this member's voter enters.
+    pub(crate) leader: CurrentLeader,
 }
 
 impl<TPeers, TBlocker> Engine<TPeers, TBlocker>
@@ -169,8 +245,10 @@ where
             partition_prefix,
             genesis,
             max_pending_acks,
+            leader,
         } = self;
         let public_key = signer.public_key();
+        let leaders = Leaders::new(&config, participants.clone());
         let scheme = Scheme::signer(&namespace, participants, signer)
             .ok_or_eyre("this node's Ed25519 key is not a consensus participant")?;
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_CAPACITY);
@@ -267,7 +345,7 @@ where
                 blocker,
                 automaton: inline.clone(),
                 relay: inline.clone(),
-                reporter: inline,
+                reporter: LeaderReporter::new(inline, leaders, leader),
                 track_historical_votes: false,
                 strategy: Sequential,
                 partition: format!("{partition_prefix}-simplex"),
@@ -333,20 +411,25 @@ fn archive_config<C>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bft::block::tests::block;
+    use crate::bft::block::{digest, tests::block};
     use alloy_consensus::BlockHeader as _;
     use alloy_primitives::B256;
     use commonware_consensus::{
         marshal::ancestry::Ancestry,
-        types::{Height, View},
+        simplex::types::{
+            Finalization, Finalize, Notarization, Notarize, Nullification, Nullify, Proposal,
+        },
+        types::Height,
     };
     use commonware_p2p::simulated::{self, Link};
     use commonware_runtime::{Quota, Runner as _, Supervisor as _, deterministic};
-    use commonware_utils::{Acknowledgement as _, NZU32, probability};
+    use commonware_utils::{Acknowledgement as _, NZU32, non_empty, probability};
     use futures::StreamExt as _;
     use std::sync::{Arc, Mutex};
+    use test_case::test_case;
 
     const MEMBERS: u64 = 4;
+    const NAMESPACE: &[u8] = b"zone-consensus-test";
 
     /// Each finalized tip with the leader of its round, in report order.
     type FinalizedLog = Arc<Mutex<Vec<(Height, PublicKey)>>>;
@@ -381,6 +464,66 @@ mod tests {
             .map(|term| leader(term * 4 + 1))
             .collect::<Vec<_>>();
         assert_eq!(Set::from_iter_dedup(rotation).len(), MEMBERS as usize);
+    }
+
+    fn signers() -> Vec<Scheme> {
+        let (keys, participants) = members();
+        keys.into_iter()
+            .map(|key| Scheme::signer(NAMESPACE, participants.clone(), key).unwrap())
+            .collect()
+    }
+
+    fn proposal(view: u64) -> Proposal<Digest> {
+        Proposal::new(
+            Round::new(Epoch::zero(), View::new(view)),
+            View::new(view - 1),
+            digest(B256::ZERO),
+        )
+    }
+
+    fn notarization(view: u64) -> Notarization<Scheme, Digest> {
+        let signers = signers();
+        let votes = signers
+            .iter()
+            .map(|signer| Notarize::sign(signer, proposal(view)).unwrap());
+        Notarization::from_owned_notarizes(&signers[0], non_empty![@votes], &Sequential).unwrap()
+    }
+
+    fn finalization(view: u64) -> Finalization<Scheme, Digest> {
+        let signers = signers();
+        let votes = signers
+            .iter()
+            .map(|signer| Finalize::sign(signer, proposal(view)).unwrap());
+        Finalization::from_owned_finalizes(&signers[0], non_empty![@votes], &Sequential).unwrap()
+    }
+
+    fn nullification(view: u64) -> Nullification<Scheme> {
+        let signers = signers();
+        let round = Round::new(Epoch::zero(), View::new(view));
+        let votes = signers
+            .iter()
+            .map(|signer| Nullify::sign::<Digest>(signer, round).unwrap());
+        Nullification::from_owned_nullifies(&signers[0], non_empty![@votes], &Sequential).unwrap()
+    }
+
+    #[test_case(Activity::Certification(notarization(1)) => Some(1); "certification within a term")]
+    #[test_case(Activity::Certification(notarization(4)) => Some(2); "certification of the last view of a term")]
+    #[test_case(Activity::Finalization(finalization(3)) => Some(1); "finalization within a term")]
+    #[test_case(Activity::Finalization(finalization(4)) => Some(2); "finalization of the last view of a term")]
+    #[test_case(Activity::Nullification(nullification(2)) => Some(2); "nullification skips to the next term start")]
+    #[test_case(Activity::Nullification(nullification(5)) => Some(3); "nullification of the first view of a term")]
+    #[test_case(Activity::Nullification(nullification(8)) => Some(3); "nullification of the last view of a term")]
+    #[test_case(Activity::Notarization(notarization(4)) => None; "notarization enters no view")]
+    fn activity_enters_the_term_its_view_belongs_to(
+        activity: Activity<Scheme, Digest>,
+    ) -> Option<u64> {
+        let (_, participants) = members();
+        let leaders = Leaders::new(&config(4), participants);
+        let entered = leaders.entered(&activity)?;
+        // Every view of a term shares its leader, so the last view's names it too.
+        let last_view = Round::new(Epoch::zero(), View::new(entered.term * 4));
+        assert_eq!(entered.leader, leaders.leader(last_view));
+        Some(entered.term)
     }
 
     /// Proposes empty child blocks, accepts every proposal, and records the leader of every
@@ -489,6 +632,7 @@ mod tests {
             let leaders = Leaders::new(&config, participants.clone());
             let genesis = block(0, B256::ZERO, 0);
             let mut finalized = Vec::new();
+            let mut current_leaders = Vec::new();
             for (index, key) in keys.into_iter().enumerate() {
                 let control = oracle.control(key.public_key());
                 let channels = Channels {
@@ -500,6 +644,8 @@ mod tests {
                 };
                 let log = Arc::new(Mutex::new(Vec::new()));
                 finalized.push((key.public_key(), log.clone()));
+                let current = CurrentLeader::default();
+                current_leaders.push((key.public_key(), current.clone()));
                 let application = TestApplication {
                     leaders: leaders.clone(),
                     finalized: log,
@@ -508,12 +654,13 @@ mod tests {
                     config,
                     signer: key,
                     participants: participants.clone(),
-                    namespace: b"zone-consensus-test".to_vec(),
+                    namespace: NAMESPACE.to_vec(),
                     peers: oracle.manager(),
                     blocker: control,
                     partition_prefix: format!("member-{index}"),
                     genesis: genesis.clone(),
                     max_pending_acks: NZUsize!(16),
+                    leader: current,
                 };
                 context
                     .child("member")
@@ -526,7 +673,8 @@ mod tests {
             }
 
             wait_for_tip(&context, &finalized, 10).await;
-            let first_leader = leaders.leader(Round::new(Epoch::zero(), View::new(1)));
+            let first_term = leaders.of_view(View::new(1));
+            let first_leader = first_term.leader.clone();
             for (_, log) in &finalized {
                 assert!(
                     log.lock()
@@ -534,6 +682,9 @@ mod tests {
                         .iter()
                         .all(|(_, leader)| *leader == first_leader)
                 );
+            }
+            for (_, current) in &current_leaders {
+                assert_eq!(current.get(), Some(first_term.clone()));
             }
 
             // Partition the leader away. The others nullify its term and the next member takes
@@ -554,6 +705,17 @@ mod tests {
             for (_, log) in &finalized {
                 let (_, leader) = log.lock().unwrap().last().unwrap().clone();
                 assert_ne!(leader, first_leader);
+            }
+            // The nullification skips the rest of the first term, so the survivors enter the
+            // second term at its first view and follow its leader.
+            let second_term = leaders.of_view(View::new(1_001));
+            assert_eq!(second_term.term, 2);
+            assert_ne!(second_term.leader, first_leader);
+            for (_, current) in current_leaders
+                .iter()
+                .filter(|(member, _)| *member != first_leader)
+            {
+                assert_eq!(current.get(), Some(second_term.clone()));
             }
         });
     }

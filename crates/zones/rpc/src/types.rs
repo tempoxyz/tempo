@@ -290,10 +290,12 @@ pub struct ActiveLeaderInfo {
     pub sequencer_address: Option<Address>,
     /// Hex-encoded Ed25519 Commonware public key.
     pub p2p_public_key: String,
-    /// Leadership epoch.
+    /// Leadership epoch, or the consensus term when the zone runs `[consensus]`.
     pub epoch: U64,
-    /// Tempo block at which this leader's authorization begins.
-    pub activation_tempo_block: U64,
+    /// Tempo block at which this leader's authorization begins. Absent under `[consensus]`,
+    /// where leadership follows consensus views rather than Tempo blocks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activation_tempo_block: Option<U64>,
 }
 
 /// A configured peer with its most recently advertised tip evidence.

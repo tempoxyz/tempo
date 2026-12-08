@@ -4,9 +4,10 @@
 //! Every quorum member votes with its Ed25519 P2P identity. Leaders are stable: one member
 //! proposes every block of a term until the term ends or is nullified because the leader
 //! stalled. Proposed blocks spread through marshal's buffered broadcast, and marshal backfills
-//! the finalized blocks a member missed. The proposer of each finalized block is published to
-//! the [`LeadershipSchedule`](zone_p2p::LeadershipSchedule), so it settles batches, receives
-//! forwarded transactions, and reports the leader role.
+//! the finalized blocks a member missed. Each time the local voter enters a term, its leader is
+//! published to the [`CurrentLeader`](zone_p2p::CurrentLeader) handle, so that member runs the
+//! leader role: it settles batches, receives forwarded transactions, and collects settlement
+//! signatures.
 
 mod application;
 mod block;
@@ -14,14 +15,14 @@ mod engine;
 
 use std::{num::NonZeroUsize, time::Duration};
 
-use commonware_consensus::types::{Epoch, Round, TermLength, View};
+use commonware_consensus::types::TermLength;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_runtime::{Spawner as _, Supervisor as _};
 use commonware_utils::{NZUsize, ordered::Set};
 use eyre::{OptionExt as _, WrapErr as _};
 use reth_primitives_traits::SealedBlock;
 use tokio::sync::oneshot;
-use zone_p2p::{ConsensusConfig, ConsensusNetwork, ZoneManifest};
+use zone_p2p::{ConsensusConfig, ConsensusNetwork, CurrentLeader, Leadership, ZoneManifest};
 use zone_sequencer::ZoneSequencerProvider;
 
 pub(crate) use application::Config as ApplicationConfig;
@@ -102,19 +103,26 @@ pub(crate) struct Pending {
     network: oneshot::Receiver<ConsensusNetwork>,
     consensus: ConsensusConfig,
     participants: Set<PublicKey>,
+    leader: CurrentLeader,
 }
 
 impl Pending {
-    /// Pairs the channels the P2P network will hand over with the manifest's voters. `None`
-    /// when the manifest does not enable `[consensus]`.
+    /// Pairs the channels the P2P network will hand over with the manifest's voters and the
+    /// handle consensus publishes its leaders to. `None` when the manifest does not enable
+    /// `[consensus]`.
     pub(crate) fn new(
         network: Option<oneshot::Receiver<ConsensusNetwork>>,
         manifest: &ZoneManifest,
+        leadership: &Leadership,
     ) -> Option<Self> {
+        let Leadership::Consensus(leader) = leadership else {
+            return None;
+        };
         Some(Self {
             network: network?,
             consensus: *manifest.consensus()?,
             participants: participants(manifest),
+            leader: leader.clone(),
         })
     }
 }
@@ -126,15 +134,6 @@ fn participants(manifest: &ZoneManifest) -> Set<PublicKey> {
             .quorum_nodes()
             .map(|(node, _)| node.ed25519_public_key().clone()),
     )
-}
-
-/// The leader of the first view, which governs until the first block finalizes.
-pub(crate) fn initial_leader(manifest: &ZoneManifest, consensus: &ConsensusConfig) -> PublicKey {
-    engine::Leaders::new(
-        &engine_config(consensus, &ConsensusTimeouts::default()),
-        participants(manifest),
-    )
-    .leader(Round::new(Epoch::zero(), View::new(1)))
 }
 
 /// Runs consensus on the P2P runtime until it fails.
@@ -150,6 +149,7 @@ where
         network,
         consensus,
         participants,
+        leader,
     } = pending;
     let ConsensusNetwork {
         context,
@@ -165,7 +165,6 @@ where
         .await
         .wrap_err("the P2P runtime stopped before handing over the consensus channels")?;
     let config = engine_config(&consensus, &timeouts);
-    let leaders = engine::Leaders::new(&config, participants.clone());
     // TODO: start an existing zone from an activation block instead of genesis.
     let genesis = application
         .provider
@@ -182,6 +181,7 @@ where
         partition_prefix: PARTITION_PREFIX.to_owned(),
         genesis,
         max_pending_acks: MAX_PENDING_ACKS,
+        leader,
     };
     let channels = engine::Channels {
         votes,
@@ -194,7 +194,7 @@ where
         .child("engine")
         .spawn(move |context| {
             engine.run(context, channels, move |mailbox| {
-                application::ZoneApplication::new(application, leaders, MAX_PENDING_ACKS, mailbox)
+                application::ZoneApplication::new(application, MAX_PENDING_ACKS, mailbox)
             })
         })
         .await
