@@ -33,7 +33,8 @@ env:
 jobs:
   changes:
     name: Check Rust changes
-    runs-on: ubuntu-latest
+    # Restore from the same Depot cache the Zones builder writes to.
+    runs-on: depot-ubuntu-latest
     timeout-minutes: 10
     permissions:
       id-token: write
@@ -42,6 +43,10 @@ jobs:
     outputs:
       rust: ${{ contains(fromJSON(steps.filter.outputs.changes), 'rust') }}
       node: ${{ contains(fromJSON(steps.filter.outputs.changes), 'node') }}
+      jit: ${{ github.event_name != 'pull_request' || contains(fromJSON(steps.filter.outputs.changes), 'jit') }}
+      zones-cache-hit: ${{ steps.zones-cache.outputs.cache-hit }}
+      zones-cache-key: ${{ steps.zones-inputs.outputs.key }}
+      earn-sha: ${{ steps.zones-inputs.outputs.earn-sha }}
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
@@ -53,6 +58,8 @@ jobs:
           filters: |
             rust:
               - '{bin,crates,examples,scripts,xtask,tips/verify}/**'
+              - '.github/scripts/prepare-earn-checkout.sh'
+              - '.gitmodules'
               - 'Cargo.lock'
               - '*-network-identity.json'
               - '*.toml'
@@ -75,11 +82,48 @@ jobs:
               - '!crates/fuzz-types/**'
               - '!crates/invariants/**'
               - '!crates/nitro-attestation/fuzz/**'
+            # Only skip JIT on PRs confined to documentation outside the Rust crates.
+            jit:
+              - '**'
+              - '!{tips,docs,.changelog}/*.md'
+
+      # On a hit, publish the finished artifacts here so both shards can start immediately.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        if: contains(fromJSON(steps.filter.outputs.changes), 'rust')
+        with:
+          persist-credentials: false
+      - name: Resolve Zones artifact inputs
+        id: zones-inputs
+        if: contains(fromJSON(steps.filter.outputs.changes), 'rust')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Includes the pinned Foundry version and both projects' build instructions.
+          RECIPE: ${{ hashFiles('.github/workflows/test.yml', '.github/scripts/prepare-earn-checkout.sh', 'scripts/build-zones-test-artifacts.sh', '.gitmodules') }}
+        run: |
+          earn_sha=$(gh api repos/tempoxyz/contracts/git/ref/heads/main --jq .object.sha)
+          contracts_tree=$(git rev-parse HEAD:crates/zones/contracts)
+          echo "earn-sha=$earn_sha" >> "$GITHUB_OUTPUT"
+          echo "key=zones-test-artifacts-$contracts_tree-$earn_sha-$RECIPE" >> "$GITHUB_OUTPUT"
+      - name: Restore Zones test artifacts
+        id: zones-cache
+        if: steps.zones-inputs.outputs.key != ''
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: crates/zones/contracts/out
+          key: ${{ steps.zones-inputs.outputs.key }}
+      - name: Upload Zones test artifacts
+        if: steps.zones-cache.outputs.cache-hit == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zones-test-artifacts
+          path: crates/zones/contracts/out
+          if-no-files-found: error
+          retention-days: 1
 
   zones-artifacts:
     name: Build Zones test artifacts
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.zones-cache-hit != 'true'
     runs-on: depot-ubuntu-latest-16
     timeout-minutes: 30
     permissions:
@@ -97,7 +141,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: tempoxyz/contracts
-          ref: main
+          ref: ${{ needs.changes.outputs.earn-sha }}
           path: earn
           persist-credentials: false
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
@@ -119,25 +163,6 @@ jobs:
         with:
           version: nightly-fc14f674bd853bc817c308a5202faa5be8df05e7
 
-      - name: Resolve Solidity cache key
-        id: solidity-key
-        run: |
-          {
-            echo "forge-sha=$(forge --version | sed -n 's/^Commit SHA: //p')"
-            echo "contracts-tree=$(git rev-parse HEAD:crates/zones/contracts)"
-            echo "earn-sha=$(git -C earn rev-parse HEAD)"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Restore Solidity artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            earn/cache
-            earn/earn/cache
-            crates/zones/contracts/cache
-            crates/zones/contracts/out
-          key: zones-forge-v3-${{ runner.os }}-${{ steps.solidity-key.outputs.forge-sha }}-${{ steps.solidity-key.outputs.contracts-tree }}-${{ steps.solidity-key.outputs.earn-sha }}
-
       - name: Build Solidity artifacts
         run: bash scripts/build-zones-test-artifacts.sh
       - name: Upload Zones test artifacts
@@ -147,6 +172,11 @@ jobs:
           path: crates/zones/contracts/out
           if-no-files-found: error
           retention-days: 1
+      - name: Cache Zones test artifacts
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: crates/zones/contracts/out
+          key: ${{ needs.changes.outputs.zones-cache-key }}
 
   genesis:
     name: Genesis generation
@@ -192,7 +222,8 @@ jobs:
 
   test:
     name: test (${{ matrix.partition }}/2)
-    if: needs.changes.outputs.rust == 'true'
+    # A cache hit skips the builder. A failed or cancelled prerequisite must still stop the shards.
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.rust == 'true' }}
     needs: [changes, zones-artifacts]
     runs-on: depot-ubuntu-latest-32
     timeout-minutes: 30
@@ -292,6 +323,8 @@ jobs:
 
   jit:
     name: JIT equivalence
+    needs: changes
+    if: needs.changes.outputs.jit == 'true'
     runs-on: depot-ubuntu-latest-16
     timeout-minutes: 30
     permissions:
@@ -436,5 +469,7 @@ jobs:
       - name: Decide whether the needed jobs succeeded or failed
         uses: tempoxyz/gh-actions/actions/check-needs@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
-          allowed-skips: ${{ needs.changes.outputs.rust != 'true' && 'genesis,test,e2e,cli,msrv' || needs.changes.outputs.node != 'true' && 'genesis,e2e,cli' || '' }}
+          allowed-skips: >-
+            ${{ needs.changes.outputs.rust != 'true' && 'genesis,test,e2e,cli,msrv' || needs.changes.outputs.node != 'true' && 'genesis,e2e,cli' || '' }}
+            ${{ needs.changes.outputs.jit == 'false' && 'jit' || '' }}
           jobs: ${{ toJSON(needs) }}
