@@ -1195,7 +1195,13 @@ impl AccountKeychain {
         let transaction_key = self.transaction_key.t_read()?;
         if !transaction_key.is_zero()
             && (!self.storage.spec().is_t6()
-                || !self.is_admin_access_key(msg_sender, transaction_key)?)
+                // The transaction key is an access key (the root key signs with `Address::ZERO`),
+                // so from T15 its own stored row decides, even when its ID is the account address.
+                || !(if self.storage.spec().is_t15() {
+                    self.is_stored_admin_key(msg_sender, transaction_key)?
+                } else {
+                    self.is_admin_key(msg_sender, transaction_key)?
+                }))
         {
             return Err(AccountKeychainError::unauthorized_caller().into());
         }
@@ -1223,18 +1229,6 @@ impl AccountKeychain {
         }
 
         self.is_stored_admin_key(account, key_id)
-    }
-
-    /// Whether the access key that signed the transaction may act as an admin for `account`.
-    ///
-    /// The transaction key is an access key (the root key signs with `Address::ZERO`), so from
-    /// T15 its own stored row decides, even when its ID is the account address.
-    fn is_admin_access_key(&self, account: Address, key_id: Address) -> Result<bool> {
-        if self.storage.spec().is_t15() {
-            self.is_stored_admin_key(account, key_id)
-        } else {
-            self.is_admin_key(account, key_id)
-        }
     }
 
     /// Whether `key_id` is an active access key of `account` stored as an admin key.
@@ -2161,8 +2155,8 @@ mod tests {
         })
     }
 
-    #[test_case(TempoHardfork::T14, true ; "t14 treats it as the root key")]
-    #[test_case(TempoHardfork::T15, false ; "t15 judges its stored row")]
+    #[test_case(TempoHardfork::T14, true)]
+    #[test_case(TempoHardfork::T15, false)]
     fn test_access_key_with_account_id_admin_status(
         spec: TempoHardfork,
         administers: bool,
