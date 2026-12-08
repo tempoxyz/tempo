@@ -6,7 +6,7 @@ use alloy_primitives::{Address, B256, U256, address, keccak256};
 use alloy_provider::{DynProvider, Provider, ProviderBuilder, bindings::IMulticall3};
 use alloy_rpc_types_eth::{BlockId, BlockNumberOrTag, Filter, TransactionRequest};
 use alloy_signer::SignerSync;
-use alloy_signer_local::{MnemonicBuilder, PrivateKeySigner, coins_bip39::English};
+use alloy_signer_local::{MnemonicBuilder, MnemonicKey, PrivateKeySigner};
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use commonware_codec::Encode as _;
 use commonware_cryptography::{Signer as _, ed25519::PrivateKey as Ed25519PrivateKey};
@@ -30,7 +30,7 @@ use std::{
     ops::Deref,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -105,19 +105,24 @@ pub(crate) use network::{P2pChaosNetwork, TcpChaosProxy};
 /// Atomic counter for unique zone IDs across concurrent tests.
 static NEXT_ZONE_ID: AtomicU64 = AtomicU64::new(71_000);
 
+/// Shared BIP-44 parent for the fixture's signers and dev org addresses.
+static TEST_MNEMONIC_PARENT: LazyLock<MnemonicKey> = LazyLock::new(|| {
+    MnemonicBuilder::from_phrase(TEST_MNEMONIC)
+        .build_parent_key()
+        .expect("valid test mnemonic")
+});
+
 pub(crate) fn next_unique_chain_id() -> u64 {
     zone_chain_id(1_337, NEXT_ZONE_ID.fetch_add(1, Ordering::Relaxed) as u32)
         .expect("test zone ID fits in u32")
 }
 
 /// Returns the [`TEST_MNEMONIC`] signer at a BIP-44 index. Only for fixed roles and owners.
-pub(crate) fn signer_at(index: u32) -> alloy_signer_local::PrivateKeySigner {
-    MnemonicBuilder::<English>::default()
-        .phrase(TEST_MNEMONIC)
-        .index(index)
+pub(crate) fn signer_at(index: u32) -> PrivateKeySigner {
+    TEST_MNEMONIC_PARENT
+        .child(index)
         .expect("valid derivation index")
-        .build()
-        .expect("valid test mnemonic")
+        .signer()
 }
 
 pub(crate) fn l1_dev_signer() -> alloy_signer_local::PrivateKeySigner {
@@ -136,11 +141,8 @@ const DEV_ORG_EXTRA_TOKENS: [Address; 3] = [
 
 /// The first [`DEV_ORG_ACCOUNTS`] [`TEST_MNEMONIC`] accounts, derived once.
 fn dev_org_accounts() -> &'static [Address] {
-    static ACCOUNTS: std::sync::LazyLock<Vec<Address>> = std::sync::LazyLock::new(|| {
-        MnemonicBuilder::<English>::default()
-            .phrase(TEST_MNEMONIC)
-            .build_parent_key()
-            .expect("valid test mnemonic")
+    static ACCOUNTS: LazyLock<Vec<Address>> = LazyLock::new(|| {
+        TEST_MNEMONIC_PARENT
             .children()
             .take(DEV_ORG_ACCOUNTS as usize)
             .map(|signer| signer.expect("valid derivation index").address())
