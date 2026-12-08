@@ -84,6 +84,7 @@ use tempo_primitives::{
     account::{
         CONFIGURABLE_ACCOUNT_CODE, CONFIGURABLE_ACCOUNT_CODE_HASH, encode_config_commitment,
     },
+    transaction::calc_gas_balance_spending,
 };
 use tokio::{
     sync::Mutex,
@@ -142,8 +143,6 @@ const MULTI_PROOF_MIN_CHUNK: usize = 128;
 /// Most `eth_getMultiProof` requests in flight per witness. Each holds one of the L1 node's shared
 /// tracing permits.
 const MULTI_PROOF_MAX_PARALLEL: usize = 8;
-/// Scales a Tempo gas cost to token units, as `ZonePortal.TEMPO_BASE_FEE_SCALE`.
-const TEMPO_BASE_FEE_SCALE: u128 = 1_000_000_000_000;
 
 /// Multi-sequencer handles for the sequencer RPC methods.
 ///
@@ -2050,9 +2049,8 @@ where
                     let fee = u128::from(fixed_deposit_gas).saturating_mul(zone_gas_rate);
                     // As `ZonePortal.calculateBouncebackFee`, which an `eth_call` can't price
                     // because it reads `block.basefee`.
-                    let bounceback_fee = u128::from(bounceback_gas)
-                        .saturating_mul(u128::from(base_fee))
-                        .div_ceil(TEMPO_BASE_FEE_SCALE);
+                    let bounceback_fee = calc_gas_balance_spending(bounceback_gas, base_fee.into())
+                        .saturating_to::<u128>();
                     Ok::<_, JsonRpcError>((
                         succeeding,
                         CallbackDepositEstimate {

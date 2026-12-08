@@ -42,7 +42,7 @@ use tempo_precompiles::{
 };
 use tempo_primitives::{
     TempoTxEnvelope,
-    transaction::{Call, TempoTransaction},
+    transaction::{Call, TempoTransaction, calc_gas_balance_spending},
 };
 use tokio_tungstenite::{
     connect_async,
@@ -1840,11 +1840,14 @@ async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
         .ok_or_else(|| eyre::eyre!("missing Tempo block"))?;
     let base_fee = alloy_consensus::BlockHeader::base_fee_per_gas(&block.header)
         .ok_or_else(|| eyre::eyre!("Tempo block has no base fee"))?;
-    // `ZonePortal.TEMPO_BASE_FEE_SCALE` is internal, so the test restates it.
-    let bounceback_fee = (u128::from(portal.bouncebackGas().block(at).call().await?)
-        * u128::from(base_fee))
-    .div_ceil(1_000_000_000_000);
-    assert_eq!(deposit.min_amount.to::<u128>(), fee + bounceback_fee);
+    let bounceback_fee = calc_gas_balance_spending(
+        portal.bouncebackGas().block(at).call().await?,
+        base_fee.into(),
+    );
+    assert_eq!(
+        U256::from(deposit.min_amount),
+        U256::from(fee) + bounceback_fee
+    );
 
     Ok(())
 }
