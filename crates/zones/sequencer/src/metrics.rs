@@ -177,6 +177,9 @@ pub(crate) struct QueuedWithdrawalDrainMetrics {
 
     /// Number of token drains that failed to send, confirm, or reverted.
     pub(crate) drains_failed_total: Counter,
+
+    /// Number of chunked token queue reads (bounds or heads) that failed or timed out.
+    pub(crate) queue_reads_failed_total: Counter,
 }
 
 /// Metrics emitted by the zone monitor and batch submitter.

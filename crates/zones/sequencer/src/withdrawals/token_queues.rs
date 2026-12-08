@@ -40,7 +40,8 @@ use crate::{
 /// whose token balance was zero. `test_gas_drainsFitQueuedEntryReservation` in
 /// `crates/zones/contracts` checks drains against this allowance. Records are created in TIP-1060
 /// `Refund` mode, so storage the drain creates is charged upfront whatever credits the portal
-/// holds.
+/// holds. A token's first drain also pays the one-off 250,000 `NewAccountCost` for nonce 0 of its
+/// nonce key, which the traces above exclude and which the planned limit still covers.
 const QUEUED_ENTRY_GAS: u64 = 400_000;
 
 /// Deadline for each of a drain pass's reads: the hardfork check, pause flag and enabled tokens
@@ -126,11 +127,13 @@ impl WithdrawalProcessor {
             return Ok(false);
         };
         let mut backlogs = Vec::new();
+        let mut complete = true;
         for chunk in tokens.chunks(QUEUE_READ_CHUNK) {
             match within(QUEUE_READ_TIMEOUT, self.read_token_queue_backlogs(chunk)).await {
                 Ok(found) => backlogs.extend(found),
                 Err(error) => {
-                    self.drain_metrics.drains_failed_total.increment(1);
+                    complete = false;
+                    self.drain_metrics.queue_reads_failed_total.increment(1);
                     warn!(%error, tokens = ?chunk, "Failed to read token queue bounds");
                 }
             }
@@ -138,7 +141,10 @@ impl WithdrawalProcessor {
         let pending = backlogs.iter().fold(0u64, |total, (_, head, tail)| {
             total.saturating_add(tail - head)
         });
-        self.drain_metrics.pending_entries.set(pending as f64);
+        // A failed chunk's tokens are missing from the sum, so keep the last full count.
+        if complete {
+            self.drain_metrics.pending_entries.set(pending as f64);
+        }
         if paused {
             debug!(pending, "Portal is paused; token queues are not drained");
             return Ok(false);
@@ -150,7 +156,7 @@ impl WithdrawalProcessor {
             {
                 Ok(queues) => queues,
                 Err(error) => {
-                    self.drain_metrics.drains_failed_total.increment(1);
+                    self.drain_metrics.queue_reads_failed_total.increment(1);
                     let tokens: Vec<_> = chunk.iter().map(|(token, ..)| *token).collect();
                     warn!(%error, ?tokens, "Failed to read token queue heads");
                     continue;
@@ -686,8 +692,10 @@ mod tests {
         const ONE_RECORD: u64 = 1_114_430;
         const TWO_RECORDS: u64 = 1_667_482;
         const NEXT_RECORD: u64 = 284_162;
-        // Intrinsic gas, calldata, and the first use of the token's nonce key (cold load and set).
-        const INTRINSIC_AND_CALLDATA: u64 = 21_000 + 400 + 2_100 + 20_000 + 2 * 100;
+        // Intrinsic gas, calldata, and the first use of the token's nonce key: since T1 a nonce-0
+        // transaction pays `NewAccountCost`, 250,000 on T15 (`crates/hardfork/src/gas_params.rs`).
+        const NEW_ACCOUNT_COST: u64 = 250_000;
+        const INTRINSIC_AND_CALLDATA: u64 = 21_000 + 400 + NEW_ACCOUNT_COST;
 
         for max_batch_gas in [DEFAULT_MAX_WITHDRAWAL_BATCH_GAS, MAX_WITHDRAWAL_BATCH_GAS] {
             for unpaid in 1..=200 {
