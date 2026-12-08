@@ -1270,176 +1270,6 @@ where
     Api: FullEthApi + EthApiTypes<NetworkTypes = TempoNetwork>,
     Api::Provider: ChainSpecProvider<ChainSpec: TempoHardforks>,
 {
-    /// Simulates a withdrawal's callback on Tempo at the latest block. Returns the least callback
-    /// gas limit it succeeds with, within 1.5%, and the deposit it can make back into the zone.
-    async fn estimate_callback(
-        &self,
-        request: &EstimateWithdrawalFeeRequest,
-        data: Bytes,
-        caller: Address,
-    ) -> Result<(u64, CallbackDepositEstimate), JsonRpcError> {
-        let block = self
-            .l1_provider
-            .get_block_by_number(BlockNumberOrTag::Latest)
-            .await
-            .map_err(internal)?
-            .ok_or_else(|| JsonRpcError::internal("no latest Tempo block"))?;
-        let base_fee = block
-            .header
-            .base_fee_per_gas()
-            .ok_or_else(|| JsonRpcError::internal("latest Tempo block has no base fee"))?;
-        let number = block.header.number();
-        let at = BlockId::number(number);
-        let portal = ZonePortal::new(self.config.zone_portal, &self.l1_provider);
-        let identity_enforced = ZonePortalStorage::new(self.config.zone_portal).identity_enforced;
-
-        let (identity_word, zone_gas_rate, fixed_deposit_gas, bounceback_gas, required) = tokio::try_join!(
-            async {
-                self.l1_provider
-                    .get_storage_at(self.config.zone_portal, identity_enforced.slot())
-                    .block_id(at)
-                    .await
-                    .map_err(internal)
-            },
-            async {
-                portal
-                    .zoneGasRate()
-                    .block(at)
-                    .call()
-                    .await
-                    .map_err(internal)
-            },
-            async {
-                portal
-                    .FIXED_DEPOSIT_GAS()
-                    .block(at)
-                    .call()
-                    .await
-                    .map_err(internal)
-            },
-            async {
-                portal
-                    .bouncebackGas()
-                    .block(at)
-                    .call()
-                    .await
-                    .map_err(internal)
-            },
-            async {
-                portal
-                    .isAccessEnforced()
-                    .block(at)
-                    .call()
-                    .await
-                    .map_err(internal)
-            },
-        )?;
-
-        // As the outbox, the callback sees the caller's org only while ZoneIdentity is enforced.
-        let sender_org = if request.reveal_org
-            && identity_word.byte(identity_enforced.offset().unwrap_or(0)) != 0
-        {
-            let org_request = TempoTransactionRequest {
-                inner: TransactionRequest {
-                    from: Some(caller),
-                    to: Some(ZONE_IDENTITY_ADDRESS.into()),
-                    input: IZoneIdentity::orgOfCall { account: caller }
-                        .abi_encode()
-                        .into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let output =
-                EthCall::call(&self.eth.api, org_request, None, EvmOverrides::default()).await?;
-            IZoneIdentity::orgOfCall::abi_decode_returns(output.as_ref()).map_err(internal)?
-        } else {
-            0
-        };
-
-        // The portal delivers a callback by calling itself, so simulate that call. The real sender
-        // tag commits to the zone transaction's hash, which doesn't exist yet, so the simulation
-        // uses a tag that doesn't depend on the caller and tells Tempo's RPC nothing about them.
-        let sender_tag = Withdrawal::sender_tag(Address::ZERO, B256::ZERO, 0);
-        let deliver = |gas_limit: u64| TempoTransactionRequest {
-            inner: TransactionRequest {
-                from: Some(self.config.zone_portal),
-                to: Some(self.config.zone_portal.into()),
-                input: ZonePortal::deliverWithdrawalCall {
-                    token: request.token,
-                    target: request.to,
-                    amount: request.amount.to(),
-                    senderTag: sender_tag,
-                    senderOrg: sender_org,
-                    gasLimit: gas_limit,
-                    data: data.clone(),
-                }
-                .abi_encode()
-                .into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        // Keep Tempo's error, such as code 3 with the callback's revert data.
-        let tempo_error = |error: alloy_transport::TransportError| {
-            error.as_error_resp().map_or_else(
-                || internal(&error),
-                |response| JsonRpcError {
-                    code: response.code,
-                    message: response.message.to_string(),
-                    data: response.data.clone(),
-                },
-            )
-        };
-
-        // `eth_estimateGas` bounds the search, and returns the callback's revert if it always fails.
-        let estimate = self
-            .l1_provider
-            .estimate_gas(deliver(MAX_WITHDRAWAL_GAS_LIMIT))
-            .block(at)
-            .await
-            .map_err(tempo_error)?;
-        // As reth's `eth_estimateGas`, stop within 1.5% of the least gas limit that succeeds.
-        let (mut failing, mut succeeding) = (0, estimate.min(MAX_WITHDRAWAL_GAS_LIMIT));
-        while succeeding - failing > 1 && (succeeding - failing) * 1000 > succeeding * 15 {
-            let mid = failing + (succeeding - failing) / 2;
-            match self.l1_provider.call(deliver(mid)).block(at).await {
-                Ok(_) => succeeding = mid,
-                Err(error)
-                    if error
-                        .as_error_resp()
-                        .and_then(|response| response.as_revert_data())
-                        .is_some() =>
-                {
-                    failing = mid
-                }
-                Err(error) => return Err(tempo_error(error)),
-            }
-        }
-
-        let overflow = || JsonRpcError::internal("fee overflow");
-        // A callback's deposit pays no congestion premium, as `ZonePortal._chargeDepositFee`.
-        let fee = u128::from(fixed_deposit_gas)
-            .checked_mul(zone_gas_rate)
-            .ok_or_else(overflow)?;
-        // As `ZonePortal.calculateBouncebackFee`, which an `eth_call` can't price because it reads
-        // `block.basefee`.
-        let bounceback_fee = u128::from(bounceback_gas)
-            .checked_mul(u128::from(base_fee))
-            .ok_or_else(overflow)?
-            .div_ceil(TEMPO_BASE_FEE_SCALE);
-        let min_amount = fee.checked_add(bounceback_fee).ok_or_else(overflow)?;
-        Ok((
-            succeeding,
-            CallbackDepositEstimate {
-                required,
-                fee: U128::from(fee),
-                min_amount: U128::from(min_amount),
-                tempo_block_number: U64::from(number),
-            },
-        ))
-    }
-
     /// Where `reader` reads `account`'s state, with delegated `latest` pinned; `None` if denied.
     fn readable_block(
         &self,
@@ -2085,33 +1915,186 @@ where
 
     fn zone_estimate_withdrawal_fee(
         &self,
-        mut request: EstimateWithdrawalFeeRequest,
+        request: EstimateWithdrawalFeeRequest,
         auth: AuthContext,
     ) -> BoxFut<'_> {
         Box::pin(async move {
-            let (gas_limit, callback_deposit) = match request.data.take() {
-                None if request.reveal_org => {
-                    return Err(JsonRpcError::invalid_params(
-                        "revealOrg requires a callback's data",
-                    ));
-                }
-                None => (0, None),
-                Some(data) if data.len() > MAX_CALLBACK_DATA_SIZE => {
-                    return Err(JsonRpcError::invalid_params(format!(
-                        "data must be at most {MAX_CALLBACK_DATA_SIZE} bytes"
-                    )));
-                }
-                Some(data) => {
-                    let (gas_limit, deposit) = tokio::time::timeout(
-                        ESTIMATE_CALLBACK_TIMEOUT,
-                        self.estimate_callback(&request, data, auth.caller),
-                    )
-                    .await
-                    .map_err(|_| {
-                        JsonRpcError::internal("timed out simulating the callback on Tempo")
-                    })??;
-                    (gas_limit, Some(deposit))
-                }
+            if request.reveal_org && request.data.is_none() {
+                return Err(JsonRpcError::invalid_params(
+                    "revealOrg requires a callback's data",
+                ));
+            }
+            if request
+                .data
+                .as_ref()
+                .is_some_and(|data| data.len() > MAX_CALLBACK_DATA_SIZE)
+            {
+                return Err(JsonRpcError::invalid_params(format!(
+                    "data must be at most {MAX_CALLBACK_DATA_SIZE} bytes"
+                )));
+            }
+            let (gas_limit, callback_deposit) = if let Some(data) = &request.data {
+                // Simulate the callback on Tempo at the latest block for the least gas limit it
+                // succeeds with, within 1.5%, and the deposit it can make back into the zone.
+                let estimate = async {
+                    let block = self
+                        .l1_provider
+                        .get_block_by_number(BlockNumberOrTag::Latest)
+                        .await
+                        .map_err(internal)?
+                        .ok_or_else(|| JsonRpcError::internal("no latest Tempo block"))?;
+                    let base_fee = block.header.base_fee_per_gas().ok_or_else(|| {
+                        JsonRpcError::internal("latest Tempo block has no base fee")
+                    })?;
+                    let number = block.header.number();
+                    let at = BlockId::number(number);
+                    let portal = ZonePortal::new(self.config.zone_portal, &self.l1_provider);
+                    let identity_enforced =
+                        ZonePortalStorage::new(self.config.zone_portal).identity_enforced;
+
+                    let (zone_gas_rate, fixed_deposit_gas, bounceback_gas, required) =
+                        futures::future::try_join4(
+                            portal.zoneGasRate().block(at).call().into_future(),
+                            portal.FIXED_DEPOSIT_GAS().block(at).call().into_future(),
+                            portal.bouncebackGas().block(at).call().into_future(),
+                            portal.isAccessEnforced().block(at).call().into_future(),
+                        )
+                        .await
+                        .map_err(internal)?;
+
+                    // As the outbox, the callback sees the caller's org only while ZoneIdentity is
+                    // enforced.
+                    let sender_org = if request.reveal_org
+                        && self
+                            .l1_provider
+                            .get_storage_at(self.config.zone_portal, identity_enforced.slot())
+                            .block_id(at)
+                            .await
+                            .map_err(internal)?
+                            .byte(identity_enforced.offset().unwrap_or(0))
+                            != 0
+                    {
+                        let org_request = TempoTransactionRequest {
+                            inner: TransactionRequest {
+                                from: Some(auth.caller),
+                                to: Some(ZONE_IDENTITY_ADDRESS.into()),
+                                input: IZoneIdentity::orgOfCall {
+                                    account: auth.caller,
+                                }
+                                .abi_encode()
+                                .into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+                        let output = EthCall::call(
+                            &self.eth.api,
+                            org_request,
+                            None,
+                            EvmOverrides::default(),
+                        )
+                        .await?;
+                        IZoneIdentity::orgOfCall::abi_decode_returns(output.as_ref())
+                            .map_err(internal)?
+                    } else {
+                        0
+                    };
+
+                    // The portal delivers a callback by calling itself, so simulate that call. The
+                    // real sender tag commits to the zone transaction's hash, which doesn't exist
+                    // yet, so use a tag that tells Tempo's RPC nothing about the caller.
+                    let sender_tag = Withdrawal::sender_tag(Address::ZERO, B256::ZERO, 0);
+                    let deliver = |gas_limit: u64| TempoTransactionRequest {
+                        inner: TransactionRequest {
+                            from: Some(self.config.zone_portal),
+                            to: Some(self.config.zone_portal.into()),
+                            input: ZonePortal::deliverWithdrawalCall {
+                                token: request.token,
+                                target: request.to,
+                                amount: request.amount.to(),
+                                senderTag: sender_tag,
+                                senderOrg: sender_org,
+                                gasLimit: gas_limit,
+                                data: data.clone(),
+                            }
+                            .abi_encode()
+                            .into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    // Keep Tempo's error, such as code 3 with the callback's revert data.
+                    let tempo_error = |error: alloy_transport::TransportError| {
+                        error.as_error_resp().map_or_else(
+                            || internal(&error),
+                            |response| JsonRpcError {
+                                code: response.code,
+                                message: response.message.to_string(),
+                                data: response.data.clone(),
+                            },
+                        )
+                    };
+
+                    // `eth_estimateGas` bounds the search and returns the callback's revert if it
+                    // always fails.
+                    let bound = self
+                        .l1_provider
+                        .estimate_gas(deliver(MAX_WITHDRAWAL_GAS_LIMIT))
+                        .block(at)
+                        .await
+                        .map_err(tempo_error)?;
+                    // As reth's `eth_estimateGas`, stop within 1.5% of the least that succeeds.
+                    let (mut failing, mut succeeding) = (0, bound.min(MAX_WITHDRAWAL_GAS_LIMIT));
+                    while succeeding - failing > 1
+                        && (succeeding - failing) * 1000 > succeeding * 15
+                    {
+                        let mid = failing + (succeeding - failing) / 2;
+                        match self.l1_provider.call(deliver(mid)).block(at).await {
+                            Ok(_) => succeeding = mid,
+                            Err(error)
+                                if error
+                                    .as_error_resp()
+                                    .and_then(|response| response.as_revert_data())
+                                    .is_some() =>
+                            {
+                                failing = mid
+                            }
+                            Err(error) => return Err(tempo_error(error)),
+                        }
+                    }
+
+                    let overflow = || JsonRpcError::internal("fee overflow");
+                    // A callback's deposit pays no congestion premium, as
+                    // `ZonePortal._chargeDepositFee`.
+                    let fee = u128::from(fixed_deposit_gas)
+                        .checked_mul(zone_gas_rate)
+                        .ok_or_else(overflow)?;
+                    // As `ZonePortal.calculateBouncebackFee`, which an `eth_call` can't price
+                    // because it reads `block.basefee`.
+                    let bounceback_fee = u128::from(bounceback_gas)
+                        .checked_mul(u128::from(base_fee))
+                        .ok_or_else(overflow)?
+                        .div_ceil(TEMPO_BASE_FEE_SCALE);
+                    let min_amount = fee.checked_add(bounceback_fee).ok_or_else(overflow)?;
+                    Ok::<_, JsonRpcError>((
+                        succeeding,
+                        CallbackDepositEstimate {
+                            required,
+                            fee: U128::from(fee),
+                            min_amount: U128::from(min_amount),
+                            tempo_block_number: U64::from(number),
+                        },
+                    ))
+                };
+                let (gas_limit, deposit) =
+                    tokio::time::timeout(ESTIMATE_CALLBACK_TIMEOUT, estimate)
+                        .await
+                        .map_err(|_| {
+                            JsonRpcError::internal("timed out simulating the callback on Tempo")
+                        })??;
+                (gas_limit, Some(deposit))
+            } else {
+                (0, None)
             };
 
             let fee_request = TempoTransactionRequest {
