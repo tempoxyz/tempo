@@ -38,7 +38,7 @@ crate::sol! {
         function setEdge(uint64 fromOrg, uint64 toOrg, address[] calldata tokens, bool allowed) external;
         function setL1Target(uint64 orgId, address target, address[] calldata tokens, bool depositFrom, bool withdrawTo) external;
         function setL1Policy(uint64 orgId, address[] calldata tokens, L1Policy policy) external;
-        function setReader(uint64 orgId, address reader, bool allowed) external;
+        function setReader(uint64 orgId, address[] calldata readers, bool allowed) external;
 
         // Views. Membership is visible to whoever may read the account and to the registrar; an org's
         // edges, targets and policy to its admin, its readers and the registrar.

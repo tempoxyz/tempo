@@ -513,7 +513,7 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     let before_reader = format!("{:#x}", zone.provider().get_block_number().await?);
     let add_reader = IZoneIdentity::setReaderCall {
         orgId: org_a,
-        reader: auditor.address,
+        readers: vec![auditor.address],
         allowed: true,
     };
     let pending = admin_a.send(ZONE_IDENTITY_ADDRESS, add_reader).await?;
@@ -818,7 +818,7 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     // Removing the reader revokes its reads of every block.
     let remove_reader = IZoneIdentity::setReaderCall {
         orgId: org_a,
-        reader: auditor.address,
+        readers: vec![auditor.address],
         allowed: false,
     };
     let pending = admin_a.send(ZONE_IDENTITY_ADDRESS, remove_reader).await?;
