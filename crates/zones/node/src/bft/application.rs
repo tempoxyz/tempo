@@ -30,7 +30,6 @@ use reth_payload_builder::PayloadBuilderHandle;
 use reth_payload_primitives::BuiltPayload as _;
 use reth_primitives_traits::SealedBlock;
 use std::time::SystemTime;
-use tempo_evm::consensus::validate_body_against_header;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use zone_chainspec::ZoneChainSpec;
@@ -48,8 +47,8 @@ use crate::{
     deposit_allowlist::DepositAllowlist,
     engine::{AvailableBlockDrain as _, ZoneEngine, ZoneStateReader},
     follower::{
-        DecodedTempoImport, decode_advance_tempo, reconcile_canonical_import,
-        validate_block_timestamp, validate_full_portal_inputs, validate_l1_checkpoint_range,
+        DecodedTempoImport, decode_advance_tempo, decode_import_on, reconcile_canonical_import,
+        validate_block_timestamp, validate_import_inputs,
     },
 };
 
@@ -196,7 +195,7 @@ where
             finalized.hash
         );
         let import = decode_advance_tempo(sealed)?;
-        let anchor = last_anchor(&import);
+        let anchor = import.anchor();
         config.l1_block_tracker.wait_for(anchor).await?;
 
         let status = config
@@ -302,12 +301,9 @@ where
     ) -> Result<(), Rejection> {
         let config = &self.inner.config;
         let sealed = block.inner().sealed_block();
-        let number = sealed.number();
-        let import = decode_advance_tempo(sealed).map_err(Rejection::Invalid)?;
         let checkpoint = self.tempo_checkpoint(parent).map_err(Rejection::Retry)?;
-        validate_l1_checkpoint_range(import.headers(), checkpoint.number, checkpoint.hash, number)
-            .map_err(Rejection::Invalid)?;
-        let anchor = last_anchor(&import);
+        let import = decode_import_on(sealed, checkpoint).map_err(Rejection::Invalid)?;
+        let anchor = import.anchor();
         config
             .l1_block_tracker
             .wait_for(anchor)
@@ -319,17 +315,7 @@ where
             .await
             .map_err(Rejection::Retry)?;
         let queue = self.queue_after(&unfinalized).map_err(Rejection::Invalid)?;
-        if let DecodedTempoImport::Full {
-            deposits,
-            enabled_tokens,
-            ..
-        } = &import
-        {
-            validate_full_portal_inputs(&queue, anchor, deposits, enabled_tokens)
-                .map_err(Rejection::Invalid)?;
-        }
-        validate_body_against_header(sealed.body(), sealed.header())
-            .map_err(|err| Rejection::Invalid(err.into()))?;
+        validate_import_inputs(&queue, &import, sealed).map_err(Rejection::Invalid)?;
         // A block from a fast clock becomes valid once the local clock catches up.
         validate_block_timestamp(sealed.header().timestamp_millis(), SystemTime::now())
             .map_err(Rejection::Retry)?;
@@ -370,7 +356,7 @@ where
                 .state_by_block_hash(sealed.hash())?
                 .tempo_num_hash()?);
         }
-        Ok(last_anchor(&decode_advance_tempo(sealed)?))
+        Ok(decode_advance_tempo(sealed)?.anchor())
     }
 
     /// Decodes the Tempo imports of `tip` and its ancestors above the finalized tip, oldest
@@ -404,7 +390,7 @@ where
             self.inner
                 .config
                 .l1_block_tracker
-                .wait_for(last_anchor(import))
+                .wait_for(import.anchor())
                 .await?;
         }
         Ok(imports)
@@ -497,12 +483,4 @@ where
             Err(mpsc::error::TrySendError::Closed(_)) => Feedback::Closed,
         }
     }
-}
-
-fn last_anchor(import: &DecodedTempoImport) -> NumHash {
-    import
-        .headers()
-        .last()
-        .expect("decoded Tempo imports are nonempty")
-        .num_hash()
 }

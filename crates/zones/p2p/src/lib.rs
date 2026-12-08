@@ -16,7 +16,7 @@ pub use allowlist::{
     AllowlistClient, AllowlistPorts, AllowlistRequest, AllowlistRequestError, AllowlistResponses,
 };
 pub use backfill::{BackfillCommand, BackfillPorts, BackfillRequest, BackfillResponse};
-pub use leadership::{ConsensusLeader, CurrentLeader, Leadership};
+pub use leadership::{ConsensusLeader, CurrentLeader, Leadership, LeadershipChanges};
 pub use manifest::{
     ConsensusConfig, ForcedRecoveryState, LeadershipSchedule, LeadershipState, ManifestAddress,
     ManifestError, ManifestNode, Role, ZoneManifest,

@@ -22,6 +22,35 @@ impl Leadership {
         }
     }
 
+    /// The leader governing `next_anchor` with its epoch: the schedule's leader of that anchor,
+    /// or the current consensus leader, whose term stands in for the epoch. `None` while
+    /// nothing governs it.
+    pub fn governing(&self, next_anchor: u64) -> Option<(PublicKey, u64)> {
+        match self {
+            Self::Schedule(schedule) => schedule
+                .leader_for(next_anchor)
+                .map(|record| (record.leader, record.epoch)),
+            Self::Consensus(current) => current.get().map(|current| (current.leader, current.term)),
+        }
+    }
+
+    /// Whether `member` belongs to the quorum that may lead. The manifest rejects `rpc_only`
+    /// nodes under `[consensus]`, so every consensus participant may.
+    pub fn is_quorum_member(&self, member: &PublicKey) -> bool {
+        match self {
+            Self::Schedule(schedule) => schedule.is_quorum_member(member),
+            Self::Consensus(_) => true,
+        }
+    }
+
+    /// Subscribes to leadership changes.
+    pub fn subscribe(&self) -> LeadershipChanges {
+        match self {
+            Self::Schedule(schedule) => LeadershipChanges::Schedule(schedule.subscribe()),
+            Self::Consensus(current) => LeadershipChanges::Consensus(current.subscribe()),
+        }
+    }
+
     /// The leader that produces the next block, which receives anchor-bound traffic such as
     /// forwarded transactions: the schedule's leader of the next anchor this node consumes, or
     /// the current consensus leader. `None` while leadership is uninitialized.
@@ -43,6 +72,25 @@ impl Leadership {
                     next_leader: leader,
                 }
             }
+        }
+    }
+}
+
+/// Notifies of [`Leadership`] changes.
+#[derive(Debug)]
+pub enum LeadershipChanges {
+    /// A schedule change.
+    Schedule(watch::Receiver<()>),
+    /// A consensus term change.
+    Consensus(watch::Receiver<Option<ConsensusLeader>>),
+}
+
+impl LeadershipChanges {
+    /// Waits for the next change. Errors once the notifier closes.
+    pub async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        match self {
+            Self::Schedule(changes) => changes.changed().await,
+            Self::Consensus(changes) => changes.changed().await,
         }
     }
 }

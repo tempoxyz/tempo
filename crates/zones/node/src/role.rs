@@ -20,7 +20,6 @@ use std::{sync::Arc, time::Duration};
 
 use alloy_primitives::Address;
 use eyre::{OptionExt as _, WrapErr as _};
-use futures::future::Either;
 use reth_chain_state::PersistedBlockSubscriptions;
 use reth_node_api::ConsensusEngineHandle;
 use reth_payload_builder::PayloadBuilderHandle;
@@ -526,15 +525,7 @@ where
         .map_err(eyre::Report::from)
         .and_then(|state| state.tempo_block_number().map_err(eyre::Report::from))?;
     let next_anchor = checkpoint.saturating_add(1);
-    let governing = match leadership {
-        Leadership::Schedule(schedule) => schedule
-            .leader_for(next_anchor)
-            .map(|record| (record.leader, record.epoch)),
-        Leadership::Consensus(current) => {
-            current.get().map(|current| (current.leader, current.term))
-        }
-    };
-    Ok(match governing {
+    Ok(match leadership.governing(next_anchor) {
         None => DesiredRole::Fenced,
         Some((leader, epoch)) if &leader == local => {
             if can_lead {
@@ -638,10 +629,7 @@ pub(crate) async fn run_role_controller<P, Pool>(
     P: ZoneSequencerProvider + PersistedBlockSubscriptions,
     Pool: TransactionPool<Transaction = TempoPooledTransaction> + 'static,
 {
-    let mut leadership_changes = match &context.leadership {
-        Leadership::Schedule(schedule) => Either::Left(schedule.subscribe()),
-        Leadership::Consensus(current) => Either::Right(current.subscribe()),
-    };
+    let mut leadership_changes = context.leadership.subscribe();
 
     let mut generation_id: u64 = 0;
     let mut current: Option<RunningGeneration> = None;
@@ -651,13 +639,9 @@ pub(crate) async fn run_role_controller<P, Pool>(
         // leader by a finalized transition. Fencing it explicitly means a corrupt or wrongly
         // provisioned record cannot start a producer whose blocks nobody could settle.
         let can_lead = context.sequencer.is_some()
-            && match &context.leadership {
-                Leadership::Schedule(schedule) => {
-                    schedule.is_quorum_member(&context.local_ed25519_public_key)
-                }
-                // The manifest rejects `rpc_only` nodes under `[consensus]`.
-                Leadership::Consensus(_) => true,
-            };
+            && context
+                .leadership
+                .is_quorum_member(&context.local_ed25519_public_key);
         let mut retry_decision = false;
         let mut desired = match desired_role(
             &context.provider,
@@ -791,12 +775,7 @@ pub(crate) async fn run_role_controller<P, Pool>(
         };
         tokio::select! {
             biased;
-            changed = async {
-                match &mut leadership_changes {
-                    Either::Left(changes) => changes.changed().await,
-                    Either::Right(changes) => changes.changed().await,
-                }
-            } => {
+            changed = leadership_changes.changed() => {
                 if changed.is_err() {
                     error!(target: "zone::role", "Leadership notifier closed");
                     return;
