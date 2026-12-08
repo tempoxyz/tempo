@@ -26,6 +26,12 @@ The proxy limits resource usage with two optional settings:
 Clients above the connection limit are rejected. Transient TCP accept failures
 are retried after a short delay.
 
+On `SIGTERM` the proxy closes its TCP listener, waits for active sessions to
+finish, and exits. Kubernetes removes a terminating pod from Service endpoints
+concurrently with sending `SIGTERM`, so give the pod a `preStop` delay long
+enough for endpoint removal to propagate, and a termination grace period that
+also covers the longest session.
+
 ## Metrics
 
 Prometheus metrics are served at `http://127.0.0.1:9100/metrics`. Set

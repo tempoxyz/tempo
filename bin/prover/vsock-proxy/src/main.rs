@@ -16,9 +16,11 @@ use reth_metrics::Metrics;
 use tokio::{
     io::copy_bidirectional,
     net::{TcpListener, TcpStream},
+    signal::unix::{SignalKind, signal},
     sync::{OwnedSemaphorePermit, Semaphore},
     time::{sleep, timeout},
 };
+use tokio_util::task::TaskTracker;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -81,6 +83,7 @@ impl Cli {
     async fn run(self) -> io::Result<()> {
         let listen_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, self.listen_port);
         let listener = TcpListener::bind(listen_addr).await?;
+        let mut terminate = signal(SignalKind::terminate())?;
         PrometheusBuilder::new()
             .with_http_listener(self.metrics_addr)
             .set_buckets(&[0.001, 0.01, 0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 300.0])
@@ -94,6 +97,7 @@ impl Cli {
             .set(self.max_connections.get() as f64);
         let connections = Arc::new(Semaphore::new(self.max_connections.get()));
         let connect_timeout = Duration::from_secs(self.connect_timeout_secs.get());
+        let sessions = TaskTracker::new();
 
         info!(
             %listen_addr,
@@ -106,14 +110,17 @@ impl Cli {
         );
 
         loop {
-            let (tcp, peer) = match listener.accept().await {
-                Ok(connection) => connection,
-                Err(error) => {
-                    metrics.accept_errors_total.increment(1);
-                    error!(%error, "Failed to accept TCP connection; retrying");
-                    sleep(ACCEPT_RETRY_DELAY).await;
-                    continue;
-                }
+            let (tcp, peer) = tokio::select! {
+                _ = terminate.recv() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        metrics.accept_errors_total.increment(1);
+                        error!(%error, "Failed to accept TCP connection; retrying");
+                        sleep(ACCEPT_RETRY_DELAY).await;
+                        continue;
+                    }
+                },
             };
 
             metrics.accepted_connections_total.increment(1);
@@ -135,13 +142,25 @@ impl Cli {
             let cid = self.vsock_cid;
             let port = self.vsock_port;
 
-            tokio::spawn(async move {
+            sessions.spawn(async move {
                 if let Err(error) = proxy_connection(tcp, cid, port, session, connect_timeout).await
                 {
                     error!(%peer, %error, "Connection failed");
                 }
             });
         }
+
+        // Kubernetes stops routing to the pod concurrently with SIGTERM, so the pod's preStop
+        // delay must cover endpoint propagation before the listener closes here.
+        drop(listener);
+        sessions.close();
+        info!(
+            active_sessions = sessions.len(),
+            "Received SIGTERM; stopped accepting and draining active sessions"
+        );
+        sessions.wait().await;
+        info!("Drained all sessions");
+        Ok(())
     }
 }
 
