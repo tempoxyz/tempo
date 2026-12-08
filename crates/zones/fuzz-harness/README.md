@@ -51,8 +51,10 @@ on a Tempo chain the harness executes, commitments change as its transactions co
 
 Every step after the pre-state is also judged against the zone's own protocol rules
 (`TEMPO-ZONE-TRANSFER-ADMISSION`, `TEMPO-ZONE-MINT-BURN-AUTHORITY`, `TEMPO-ZONE-IDENTITY-*`,
-`TEMPO-ZONE-WITHDRAWAL-REQUEST`, `TEMPO-ZONE-RESERVED-NO-CREDIT` and `TEMPO-ZONE-T15-PREDEPLOYS`,
+`TEMPO-ZONE-WITHDRAWAL-*`, `TEMPO-ZONE-RESERVED-NO-CREDIT` and `TEMPO-ZONE-T15-PREDEPLOYS`,
 in [`tempo-invariants`](../../invariants/src/zone_protocol)): the TIP-20 transfers, mints and burns
 its logs show, its ZoneIdentity calls and events, and its withdrawal requests, beside the
 ZoneIdentity registry before the step and the portal's enforcement flag and registrar at the zone's
-anchor. A transfer's org route is read only when the step left the registry unchanged.
+anchor. A transfer's org route, and what the registry allowed a withdrawal's sender (its own rules
+run read-only on the state before the step), are read only when the step left the registry
+unchanged.
