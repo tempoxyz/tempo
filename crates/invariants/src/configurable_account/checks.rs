@@ -13,10 +13,10 @@ use tempo_primitives::is_tip20_prefix;
 
 use super::{
     AccountUpgraded, Commitments, ConfigurableAccountConfig, ConfigurableAccountConfigUpdated, Key,
-    LeafChange, Leaves, Quorum, Role,
+    Leaves, Quorum, Role,
     spec::{self, CONFIGURABLE_KEY_TYPE, MARKER_CODE_HASH, MAX_APPROVAL_BYTES, MAX_APPROVALS},
 };
-use crate::{Check, Checked, Ran, Step, StepChecked, TempoHardfork, Verdict};
+use crate::{Change, Check, Checked, Ran, Step, StepChecked, TempoHardfork, Verdict};
 
 /// The configurable account precompile's views answer. Counted by runners, not judged here.
 pub const VIEW: &str = "TEMPO-ACCOUNT-VIEW";
@@ -54,11 +54,11 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
                     .authority
                     .quorums_of(**account)
                     .any(|q| q.config.version == 0);
-            let own = tx.sender == **account && !own_writes(s, **account).is_empty();
+            let own = tx.signer() == **account && !own_writes(s, **account).is_empty();
             ensure!(
                 registered || own,
                 "commitment {pre} -> {post} in a transaction from {} that neither registers,                  updates nor migrates it",
-                tx.sender
+                tx.signer()
             )
         },
     },
@@ -188,7 +188,7 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
         tip: "TIP-1107",
         over: |step: &AccountStep| quorums(step).filter(|q| q.role == Role::Sender),
         judge: |s, q| {
-            let sender = s.ran.tx()?.sender;
+            let sender = s.ran.tx()?.signer();
             ensure!(q.account == sender, "authorizes a transaction from {sender}")
         },
     },
@@ -232,10 +232,10 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
                 .quorums_of(**account)
                 .any(|q| q.role == Role::Sender);
             ensure!(
-                direct && tx.sender == **account,
+                direct && tx.signer() == **account,
                 "updated {} times in a transaction from {} its quorum did not sign directly",
                 updates.len(),
-                tx.sender
+                tx.signer()
             )
         },
     },
@@ -282,11 +282,11 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
                 account: e.account,
             };
             ensure!(
-                tx.sender == e.account
+                tx.signer() == e.account
                     && tx.authority.keys.contains(&root)
                     && !tx.authority.authorization_list,
                 "in a transaction from {} signed by {:?}, {:?}{}",
-                tx.sender,
+                tx.signer(),
                 tx.authority.keys,
                 tx.authority.quorums.iter().map(ToString::to_string).collect::<Vec<_>>(),
                 if tx.authority.authorization_list { ", with an authorization list" } else { "" }
@@ -354,7 +354,7 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
         tip: "TIP-1111",
         until: TempoHardfork::T14,
         over: |step: &AccountStep| {
-            step.ran.tx().into_iter().map(|tx| tx.sender)
+            step.ran.tx().into_iter().map(|tx| tx.signer())
         },
         judge: |s, _| {
             let authority = &s.ran.tx()?.authority;
@@ -381,7 +381,7 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
         over: |step: &AccountStep| step.post.of.keys(),
         judge: |s, account| {
             let tx = s.ran.tx()?;
-            if tx.success {
+            if tx.success() {
                 return None;
             }
             let (pre, post) = commitments(s, account)?;
@@ -425,7 +425,7 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
                 .tx()
                 .into_iter()
                 .filter(|tx| tx.authority.grant.is_some())
-                .map(|tx| tx.sender)
+                .map(|tx| tx.signer())
         },
         judge: |s, sender| {
             let tx = s.ran.tx()?;
@@ -503,7 +503,7 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
         tip: "TIP-1111",
         since: TempoHardfork::T14,
         over: |step: &AccountStep| {
-            step.ran.tx().into_iter().map(|tx| tx.sender)
+            step.ran.tx().into_iter().map(|tx| tx.signer())
         },
         judge: |s, sender| {
             let tx = s.ran.tx()?;
@@ -549,10 +549,10 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
         over: |step: &AccountStep| grant_changes(step),
         judge: |s, change| {
             let tx = s.ran.tx()?;
-            if change.account != tx.sender {
+            if change.account != tx.signer() {
                 return Some(Verdict::Broken(format!(
                     "changed in a transaction from {}",
-                    tx.sender
+                    tx.signer()
                 )));
             }
             if change.kind == GrantKind::Admin {
@@ -607,7 +607,7 @@ pub const LEAF_CHECKS: &[Check<Leaves>] = &[
         tip: "TIP-1107",
         over: |l: &Leaves| l.of.keys(),
         judge: |l, account| {
-            let LeafChange {
+            let Change {
                 before: pre,
                 after: post,
             } = *l.of.get(*account)?;
@@ -634,7 +634,7 @@ pub const LEAF_CHECKS: &[Check<Leaves>] = &[
         over: |l: &Leaves| l.delegates.iter(),
         judge: |l, grant| {
             let delegate = &grant.delegate;
-            let LeafChange { before, after } = *l.of.get(delegate)?;
+            let Change { before, after } = *l.of.get(delegate)?;
             let eligible = |hash| hash == KECCAK256_EMPTY || hash == MARKER_CODE_HASH;
             // An authorization list runs before the calls and may clear the delegate's code first.
             let cleared = l.tx.authority.authorization_list && eligible(after.code_hash);
@@ -657,7 +657,7 @@ pub const LEAF_CHECKS: &[Check<Leaves>] = &[
         tip: "TIP-1107",
         over: |l: &Leaves| l.of.keys(),
         judge: |l, account| {
-            let LeafChange { before, after } = *l.of.get(*account)?;
+            let Change { before, after } = *l.of.get(*account)?;
             if before.code_hash != MARKER_CODE_HASH {
                 return None;
             }

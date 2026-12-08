@@ -11,10 +11,9 @@ use std::{
     ops::Deref,
     sync::{Arc, LazyLock},
 };
-use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_evm::TempoEvmEnv;
-use tempo_fuzz_types::{InvariantFailure, InvariantInfo, InvariantScope, TxReceiptOutput};
-use tempo_invariants::{Area, Ran, block, model, storage::Diff};
+use tempo_fuzz_types::{InvariantFailure, InvariantInfo, InvariantScope};
+use tempo_invariants::{Area, BlockEnv, Ran, block, model, storage::Diff};
 use tempo_primitives::is_tip20_prefix;
 
 use crate::{
@@ -94,11 +93,10 @@ impl Deref for StepEffects<'_> {
     }
 }
 
-/// Appends to `failures`, at `scope`, each invariant of `E`'s harness the block's `receipts` break
-/// at `spec`, and adds the counts to `report`.
+/// Appends to `failures`, at `scope`, each invariant of `E`'s harness `block` breaks, and adds
+/// the counts to `report`.
 pub(crate) fn check_block<E: Engine>(
-    receipts: &[TxReceiptOutput],
-    spec: TempoHardfork,
+    block: &block::Block,
     scope: &InvariantScope,
     failures: &mut Vec<InvariantFailure>,
     report: &mut Report,
@@ -107,11 +105,8 @@ pub(crate) fn check_block<E: Engine>(
         return;
     }
     let start = report.violations.len();
-    let receipts = block::Receipts {
-        cumulative_gas_used: receipts.iter().map(|r| r.cumulative_gas_used).collect(),
-    };
     for &checks in areas::<E>().flat_map(Area::block_checks) {
-        report.run(checks, &receipts, Some(&spec));
+        report.run(checks, block, Some(&block.env.spec));
     }
     take_failures(report, start, scope, failures);
 }
@@ -171,6 +166,7 @@ pub(crate) fn check<E: Engine>(
     engine: &E,
     db: &Db,
     evm_config: &E::EvmConfig,
+    block_env: BlockEnv,
     env: TempoEvmEnv,
     scope: &InvariantScope,
     selected: impl Fn(&Address) -> bool,
@@ -249,11 +245,8 @@ pub(crate) fn check<E: Engine>(
     let model_scope = model::Scope {
         tokens: &tokens,
         holders: &all_holders,
+        block: block_env,
         changed: &changed,
-        beneficiary: env.block.beneficiary,
-        timestamp: env.block.timestamp,
-        chain_id: env.version.chain_id,
-        block_number: env.block.number.saturating_to(),
         diff: diff.as_ref(),
         selected: &selected,
     };

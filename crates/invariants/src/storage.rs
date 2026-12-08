@@ -7,16 +7,21 @@
 
 use std::{collections::BTreeSet, fmt, ops::Deref, sync::Arc};
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, U256};
 use invariants_core::{Effects, SlotChange, check, ensure};
-use tempo_precompiles::storage::{
-    FieldLayout, FromWord, Layout, LayoutCtx, Mapping, Slot, Storable, StorableType, StorageKey,
-    bytes_like::BytesLikeHandler,
-    packing::{PackedSlot, create_element_mask, create_packed_element_mask},
-    slot_keys::{Derivation, SlotKeys},
-    vec::VecHandler,
+use tempo_precompiles::{
+    StorageLayout,
+    storage::{
+        FieldLayout, FromWord, Layout, LayoutCtx, Mapping, Slot, Storable, StorableType,
+        StorageKey,
+        bytes_like::BytesLikeHandler,
+        packing::{PackedSlot, create_element_mask, create_packed_element_mask},
+        slot_keys::{Derivation, SlotKeys},
+        vec::VecHandler,
+    },
 };
 
+pub use crate::Change;
 use crate::{Check, Checked, Ran, TempoHardfork, Verdict};
 
 pub const LAYOUT: &str = "TEMPO-STORAGE-LAYOUT";
@@ -73,8 +78,15 @@ impl Diff {
             .iter()
             .filter(|change| runs(&change.address))
             .filter_map(|change| {
-                let fields = tempo_precompiles::storage_layout(change.address)?;
-                Some(Write::new(*change, keys, fields, &mut entries))
+                let layout = tempo_precompiles::storage_layout(change.address)?;
+                Some(match layout {
+                    StorageLayout::Fields(fields) => {
+                        Write::from_fields(*change, keys, fields, &mut entries)
+                    }
+                    StorageLayout::AddressKeyed { value_bytes } => {
+                        Write::from_address_keyed(*change, value_bytes)
+                    }
+                })
             })
             .collect();
         writes.sort_unstable_by_key(Write::key);
@@ -90,6 +102,30 @@ impl Diff {
         self.writes
             .chunk_by(|a, b| a.change.address == b.change.address)
             .map(|writes| writes[0].change.address)
+    }
+
+    /// Changed entries of an address-keyed precompile such as `STORAGE_CREDITS_ADDRESS`, in
+    /// account order. Stray slots with non-zero upper 12 bytes are omitted.
+    pub fn address_keyed<V: Storable>(
+        &self,
+        contract: Address,
+    ) -> impl Iterator<Item = (Address, Change<V>)> + '_ {
+        let start = self
+            .writes
+            .partition_point(|write| write.change.address < contract);
+        self.writes[start..]
+            .iter()
+            .take_while(move |write| write.change.address == contract)
+            .filter(|write| is_address_slot(write.change.slot))
+            .map(|write| {
+                (
+                    Address::from_word(B256::from(write.change.slot)),
+                    Change {
+                        before: value(write.change.before, LayoutCtx::FULL),
+                        after: value(write.change.after, LayoutCtx::FULL),
+                    },
+                )
+            })
     }
 
     /// The write to `address`'s `slot`, `None` if the step left it as it was.
@@ -205,13 +241,6 @@ impl<T: Storable> Changed for BytesLikeHandler<T> {
     }
 }
 
-/// A value before and after a step.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Change<V> {
-    pub before: V,
-    pub after: V,
-}
-
 /// A changed slot of a protocol contract, and where its layout holds it.
 #[derive(Debug)]
 struct Write {
@@ -228,7 +257,7 @@ impl Write {
     }
 
     /// `change` traced through `keys` to its field, recording the entries it lies under.
-    fn new(
+    fn from_fields(
         change: SlotChange,
         keys: &SlotKeys,
         fields: &[FieldLayout],
@@ -312,12 +341,25 @@ impl Write {
             unheld: None,
         }
     }
+
+    /// `change` in an address-keyed precompile whose slots are left-padded addresses holding
+    /// low-order `value_bytes` values.
+    fn from_address_keyed(change: SlotChange, value_bytes: usize) -> Self {
+        let unheld =
+            is_address_slot(change.slot).then(|| !create_packed_element_mask(0, value_bytes));
+        Self { change, unheld }
+    }
 }
 
 impl fmt::Display for Write {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} slot {:#x}", self.change.address, self.change.slot)
     }
+}
+
+/// Whether `slot` is a left-padded 20-byte address (zero in its upper 12 bytes).
+fn is_address_slot(slot: U256) -> bool {
+    (slot >> (Address::len_bytes() * 8)).is_zero()
 }
 
 /// What a step wrote through a slot hashed from `base_slot`, a field or a value within one:
@@ -361,8 +403,9 @@ mod tests {
     use alloy_primitives::B256;
 
     use tempo_precompiles::{
-        stablecoin_dex::StablecoinDEX, storage::slot_keys, tip_fee_manager::TipFeeManager,
-        tip20::TIP20Token, validator_config_v2::ValidatorConfigV2,
+        STORAGE_CREDITS_ADDRESS, stablecoin_dex::StablecoinDEX, storage::slot_keys,
+        storage_credits::StorageCredits, tip_fee_manager::TipFeeManager, tip20::TIP20Token,
+        validator_config_v2::ValidatorConfigV2,
     };
     use tempo_primitives::test_utils::{actors, salts, tokens};
 
@@ -487,6 +530,12 @@ mod tests {
             after: U256::ONE << 160 | U256::from_be_bytes(holder.into_word().0),
             ..change(manager.validator_tokens.address(), validator, 0, 0)
         };
+        let credit_valid = change(STORAGE_CREDITS_ADDRESS, StorageCredits::slot(holder), 1, 3);
+        let credit_stray_slot = change(STORAGE_CREDITS_ADDRESS, U256::ONE << 160, 0, 1);
+        let credit_stray_bits = SlotChange {
+            after: (U256::ONE << 64) | U256::from(2),
+            ..change(STORAGE_CREDITS_ADDRESS, StorageCredits::slot(spender), 0, 0)
+        };
         let diff = Diff::new(
             post_block(vec![
                 change(token_address, token.total_supply.slot(), 10, 15),
@@ -531,6 +580,9 @@ mod tests {
                 ),
                 change(token_address, token.name.base_slot(), 0, 6),
                 change(token_address, logo_data + U256::ONE, 0, 1),
+                credit_valid,
+                credit_stray_slot,
+                credit_stray_bits,
             ]),
             &keys,
             |_| true,
@@ -538,6 +590,7 @@ mod tests {
         assert_eq!(
             diff.contracts().collect::<Vec<_>>(),
             [
+                STORAGE_CREDITS_ADDRESS,
                 token_address,
                 active_indices.address(),
                 dex.address(),
@@ -551,8 +604,38 @@ mod tests {
             .collect();
         assert_eq!(
             violations,
-            [seed, paused, stray, past_balance, beyond]
-                .map(|c| (LAYOUT.into(), format!("{} slot {:#x}", c.address, c.slot)))
+            [
+                credit_stray_bits,
+                credit_stray_slot,
+                seed,
+                paused,
+                stray,
+                past_balance,
+                beyond
+            ]
+            .map(|c| (LAYOUT.into(), format!("{} slot {:#x}", c.address, c.slot)))
+        );
+        let mut expected_credits = [
+            (
+                holder,
+                Change {
+                    before: 1,
+                    after: 3,
+                },
+            ),
+            (
+                spender,
+                Change {
+                    before: 0,
+                    after: 2,
+                },
+            ),
+        ];
+        expected_credits.sort_by_key(|(account, _)| *account);
+        assert_eq!(
+            diff.address_keyed::<u64>(STORAGE_CREDITS_ADDRESS)
+                .collect::<Vec<_>>(),
+            expected_credits
         );
 
         assert_eq!(
