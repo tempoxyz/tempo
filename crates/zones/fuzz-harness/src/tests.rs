@@ -1128,3 +1128,31 @@ fn the_first_step_of_a_run_is_judged_against_the_pre_state() {
         assert_eq!((counts.evaluated, counts.armed), (4, 4), "{id}");
     }
 }
+
+/// Prints each receipt of the bincode `ZoneHarnessInput` at `ZONE_INPUT`, with halt reasons:
+/// `ZONE_INPUT=input.bin cargo test -p zone-fuzz-harness replay_zone_input -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs ZONE_INPUT"]
+fn replay_zone_input() {
+    let bytes = std::fs::read(std::env::var("ZONE_INPUT").expect("ZONE_INPUT")).unwrap();
+    let input: ZoneHarnessInput = bincode::deserialize(&bytes).unwrap();
+    if std::env::var_os("ZONE_INPUT_DEBUG").is_some() {
+        println!("{:#?}", input.input);
+    }
+    let (outcome, rejection) = run(input);
+    println!("rejection: {rejection:?}");
+    let TempoHarnessOutcome::Blockchain(outcome) = outcome else {
+        panic!("not a blockchain outcome");
+    };
+    for receipt in &outcome.receipts {
+        println!(
+            "block {} tx {:?}: {:?} gas {:?} output 0x{}",
+            receipt.block_index,
+            receipt.tx,
+            receipt.outcome,
+            receipt.gas,
+            alloy_primitives::hex::encode(&receipt.output)
+        );
+    }
+    println!("invariant failures: {:#?}", outcome.invariant_failures);
+}
