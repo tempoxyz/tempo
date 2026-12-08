@@ -18,14 +18,7 @@ fn run(s: &Scenario) -> Result<(), String> {
     let TempoHarnessOutcome::Blockchain(outcome) = outcome else {
         return Err("not a blockchain outcome".into());
     };
-    // Known harness false positive: the signature checks read commitments through views that skip
-    // the zone's Tempo commitment overlay, so a migrated delegate's quorum on its primitive grant
-    // reads as a key type mismatch (see delegate_explore).
-    let known = |f: &&tempo_fuzz_types::InvariantFailure| {
-        f.violation.id == "TEMPO-ACCOUNT-ACCESS-KEY-TYPE"
-            && f.violation.detail.ends_with("signs as key type Some(3) under a grant of key type 0")
-    };
-    if let Some(failure) = outcome.invariant_failures.iter().find(|f| !known(f)) {
+    if let Some(failure) = outcome.invariant_failures.first() {
         ephyra::signature(format!("invariant {}", failure.violation.id));
         return Err(format!("{:#?}", outcome.invariant_failures));
     }
