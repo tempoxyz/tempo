@@ -308,13 +308,20 @@ impl ZoneInbox {
             let mut policy_registry = TIP403Registry::new();
             let l1_policy = policy_registry.token_transfer_policies[enabled.token].read()?;
 
+            // From T15, pathUSD quotes against address(0) as on Tempo, so walking the
+            // quote-token chain terminates.
+            let quote_token = if enabled.token == PATH_USD_ADDRESS && self.storage.spec().is_t15() {
+                Address::ZERO
+            } else {
+                PATH_USD_ADDRESS
+            };
             let mut token = TIP20Token::from_address(enabled.token)?;
             token.initialize(
                 ZONE_INBOX_ADDRESS,
                 &enabled.name,
                 &enabled.symbol,
                 &enabled.currency,
-                PATH_USD_ADDRESS,
+                quote_token,
                 ZONE_INBOX_ADDRESS,
             )?;
             token.grant_role_internal(ZONE_INBOX_ADDRESS, ISSUER_ROLE)?;

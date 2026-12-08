@@ -447,6 +447,38 @@ fn enabled_token_is_initialized_before_deposit_processing() -> eyre::Result<()> 
     Ok(())
 }
 
+#[test_case(TempoHardfork::T13, PATH_USD_ADDRESS ; "before t15")]
+#[test_case(TempoHardfork::T15, Address::ZERO ; "from t15")]
+fn enabled_path_usd_quote_token(
+    hardfork: TempoHardfork,
+    expected_quote_token: Address,
+) -> eyre::Result<()> {
+    let mut env = ZoneSpec {
+        hardfork,
+        tokens: Vec::new(),
+        ..spec()
+    }
+    .apply()?;
+    let enabled = EnabledToken {
+        token: PATH_USD_ADDRESS,
+        name: "pathUSD".into(),
+        symbol: "pathUSD".into(),
+        currency: "USD".into(),
+    };
+    env.queue_token_enablement(&enabled);
+
+    let output = env.advance_tempo(Vec::new(), Vec::new(), vec![enabled])?;
+    assert!(output.is_success(), "{output:?}");
+
+    env.with_storage(|| -> eyre::Result<()> {
+        let token = TIP20Token::from_address(PATH_USD_ADDRESS)?;
+        assert_eq!(token.quote_token()?, expected_quote_token);
+        assert_eq!(token.next_quote_token()?, expected_quote_token);
+        Ok(())
+    })?;
+    Ok(())
+}
+
 #[test]
 fn omitted_token_enablement_reverts() -> eyre::Result<()> {
     let mut env = spec().apply()?;
