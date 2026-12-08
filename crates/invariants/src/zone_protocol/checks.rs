@@ -17,15 +17,20 @@ use crate::{Check, TempoHardfork, Verdict};
 /// A zone step against the protocol rules its transfers, supply changes, registry changes and
 /// withdrawal requests follow.
 pub const CHECKS: &[Check<Executed>] = &[
-    // A user transaction moves a TIP-20 between zone accounts only while the portal enforces
-    // ZoneIdentity at the anchor (never before T15), never to a deposit address, and a nonzero
-    // amount only along an edge both orgs allow.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L251-L255>
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L128-L145>
+    // A TIP-20 `Transfer` between zone accounts in a user transaction, being neither a mint, a
+    // burn, a payout from the inbox or outbox, nor the outbox's pull of a withdrawal's amount and
+    // fee that it burns next, happens only while the portal enforces ZoneIdentity at the anchor
+    // (never before T15) and never credits a deposit address. A nonzero one also needs both
+    // accounts in orgs other than 0 whose edge for the token has both halves set; a route that is
+    // unread, or that the step's own registry changes make stale, leaves that part unjudged.
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1160.md#L254-L255>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1160.md#L128-L142>
+    // <https://github.com/tempoxyz/tempo/blob/7b0522ee19692f6b14a1d32274d97fc7e446bbf0/tips/tip-1180.md#L91>
     check! {
         id: "TEMPO-ZONE-TRANSFER-ADMISSION",
-        doc: "A user transaction moves a TIP-20 between zone accounts only while ZoneIdentity is enforced at the anchor, never to a deposit address, and a nonzero amount only along an edge both orgs allow.",
+        doc: "In a user transaction, a TIP-20 transfer between zone accounts, other than an inbox or outbox payout and the outbox's pull of a withdrawal it burns, happens only while the portal enforces ZoneIdentity at the anchor and never to a deposit address, and a nonzero one only between accounts in orgs other than 0 whose edge for the token has both halves set.",
         tip: "TIP-1160",
+        covers: ["TIP-1160-3", "TIP-1180-1"],
         over: |m: &Executed| m.transfers.iter().filter(|t| m.user && between_accounts(m, t)),
         judge: |m, t| {
             let Movement { token, from, to, amount, route } = **t;
@@ -55,13 +60,16 @@ pub const CHECKS: &[Check<Executed>] = &[
             )
         },
     },
-    // The outbox is the zone's sole burn authority, and a user transaction mints only the refunds
-    // the inbox, the sole mint authority, pays out.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L339-L351>
+    // The outbox is the zone's sole burn authority: every nonzero burn, in any step, is from the
+    // outbox. In a user transaction the only mints are the refunds the inbox, the sole mint
+    // authority, pays out, so each nonzero mint of an amount of a token to an account needs its own
+    // `RefundClaimed` from the inbox for that recipient, token and amount. Mints in system
+    // transactions are not judged here.
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/zones/specs/spec.md#L339-L351>
     check! {
         id: "TEMPO-ZONE-MINT-BURN-AUTHORITY",
-        doc: "Only the outbox burns, and a user transaction mints only the refunds the inbox pays out.",
-        tip: "TIP-1160",
+        doc: "Every nonzero burn is from the outbox, and a user transaction mints an amount of a token to an account no more times than the inbox emits RefundClaimed for that recipient, token and amount.",
+        tip: "Zones spec",
         over: |m: &Executed| {
             m.transfers
                 .iter()
@@ -97,13 +105,19 @@ pub const CHECKS: &[Check<Executed>] = &[
             )
         },
     },
-    // Only the registrar creates orgs and replaces their admins, and only an org's admin changes
-    // its members, edges, Tempo rules and readers.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/crates/contracts/src/zones/zone_identity.rs#L31-L41>
+    // Judged per event of each ZoneIdentity call that returned, against the registry as the calls
+    // before it in the step left it: `OrgCreated` and `OrgAdminUpdated` only from the registrar,
+    // which abdication zeroes; `EdgeUpdated` only from an admin of its sending or receiving org,
+    // changing only the halves of the orgs it administers (an edge whose halves were unread is
+    // judged only by its caller); every other event only from the admin of the org it names. An
+    // unread registrar or admin, or an event naming org 0, leaves the call unjudged.
+    // <https://github.com/tempoxyz/tempo/blob/7b0522ee19692f6b14a1d32274d97fc7e446bbf0/tips/tip-1180.md#L296-L297>
+    // <https://github.com/tempoxyz/tempo/blob/7b0522ee19692f6b14a1d32274d97fc7e446bbf0/tips/tip-1180.md#L75-L83>
     check! {
         id: "TEMPO-ZONE-IDENTITY-AUTHORITY",
-        doc: "Only the registrar creates orgs and sets their admins, only an org's admin changes its members, Tempo rules and readers, and each org's admin only its own half of an edge.",
+        doc: "In each ZoneIdentity call that returns, only the registrar, none after abdication, creates orgs or sets an org's admin, only an admin of an org on an edge updates it and only the halves of orgs it administers, and only an org's admin changes its members, L1 rules or readers.",
         tip: "TIP-1180",
+        covers: ["TIP-1180-3", "TIP-1180-4"],
         since: TempoHardfork::T15,
         over: |m: &Executed| m.identity.calls.iter().flatten(),
         judge: |m, call| {
@@ -169,14 +183,20 @@ pub const CHECKS: &[Check<Executed>] = &[
             verdict
         },
     },
-    // The registry changes only with its events: orgs are numbered in order, every org has a
-    // nonzero admin, an event names only orgs that exist, and each membership event leaves its
-    // account in the org it names.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/crates/zones/precompiles/src/zone_identity/mod.rs#L1-L3>
+    // A step that changes ZoneIdentity storage emits at least one registry event. Its `OrgCreated`
+    // events number the new orgs consecutively, from the org count before the step to the count
+    // after it; every event names only orgs from 1 to that count and only nonzero admins; and every
+    // org the events name ends the step with a nonzero admin. Membership events name only nonzero,
+    // non-virtual accounts, add an account only when it is in no other org, remove it only from the
+    // org it is in, and leave its stored org where the last of them put it. Without the org counts
+    // only the first rule is judged; unread admins and memberships leave those parts unjudged.
+    // <https://github.com/tempoxyz/tempo/blob/7b0522ee19692f6b14a1d32274d97fc7e446bbf0/tips/tip-1180.md#L295-L296>
+    // <https://github.com/tempoxyz/tempo/blob/7b0522ee19692f6b14a1d32274d97fc7e446bbf0/tips/tip-1180.md#L75-L78>
     check! {
         id: "TEMPO-ZONE-IDENTITY-WELLFORMED",
-        doc: "The ZoneIdentity registry changes only with its events, numbers orgs in order with a nonzero admin, and each membership event leaves its account in the org it names.",
+        doc: "A step that changes ZoneIdentity storage emits a registry event, OrgCreated numbers new orgs consecutively up to the org count, events name only existing orgs other than 0 and only nonzero admins, every org they name keeps a nonzero admin, and membership events name only nonzero non-virtual accounts, add one only when it is in no other org, remove it only from its own org and leave it where the last of them put it.",
         tip: "TIP-1180",
+        covers: ["TIP-1180-2", "TIP-1180-3"],
         since: TempoHardfork::T15,
         over: |m: &Executed| {
             iter::once(&m.identity).filter(|identity| identity.writes > 0 || !identity.events.is_empty())
@@ -272,13 +292,17 @@ pub const CHECKS: &[Check<Executed>] = &[
             Some(Verdict::Holds)
         },
     },
-    // A user's withdrawal request takes the next index, burns its amount and fee, and names a
-    // nonzero fallback recipient. The outbox enforces these at every fork.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L146>
+    // Each withdrawal a user transaction queues has a nonzero amount and a nonzero stored fallback
+    // recipient; the step's requests take consecutive indexes from the outbox's next withdrawal
+    // index, which ends just past them; and for each token the outbox burns exactly the requests'
+    // amounts plus fees. The outbox enforces these at every fork. An unread fallback recipient or
+    // index leaves that part unjudged.
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/zones/specs/spec.md#L736>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/zones/specs/spec.md#L744>
     check! {
         id: "TEMPO-ZONE-WITHDRAWAL-REQUEST",
-        doc: "A withdrawal request takes the next index, burns its amount and fee, and names a nonzero fallback recipient.",
-        tip: "TIP-1094",
+        doc: "In a user transaction, every queued withdrawal has a nonzero amount and fallback recipient, the requests take consecutive indexes from the outbox's next withdrawal index, which moves past them, and for each token the outbox burns exactly their amounts plus fees.",
+        tip: "Zones spec",
         over: |m: &Executed| m.withdrawals.iter().filter(|_| m.user),
         judge: |m, withdrawal| {
             let position = m.withdrawals.iter().position(|w| std::ptr::eq(w, *withdrawal))?;
@@ -326,7 +350,7 @@ pub const CHECKS: &[Check<Executed>] = &[
     },
     // From T15 a user's withdrawal request names neither a deposit address as its Tempo recipient
     // nor one as its fallback recipient.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1094.md#L398>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1094.md#L398>
     check! {
         id: "TEMPO-ZONE-WITHDRAWAL-DEPOSIT-ADDRESS",
         doc: "A withdrawal request names neither a deposit address as Tempo recipient nor one as fallback.",
@@ -349,14 +373,17 @@ pub const CHECKS: &[Check<Executed>] = &[
             )
         },
     },
-    // With a per-block withdrawal cap set, the outbox counts each user withdrawal request against
-    // the block it is made in, and admits at most the cap's worth of them per block. The outbox
-    // enforces the cap at every fork.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L146>
+    // With a nonzero `maxWithdrawalsPerBlock` that the step leaves unchanged, the outbox counts a
+    // user transaction's withdrawal requests against the zone block it runs in: the count rises by
+    // exactly the requests, restarting from 0 when it was for an earlier block, and ends at most at
+    // the cap. A step that changes the cap is not judged. The outbox enforces the cap at every
+    // fork.
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/zones/specs/spec.md#L742>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/zones/specs/spec.md#L239>
     check! {
         id: "TEMPO-ZONE-WITHDRAWAL-RATE",
-        doc: "With a per-block withdrawal cap set, each user withdrawal request counts against its block, and no block admits more requests than the cap.",
-        tip: "TIP-1094",
+        doc: "With a nonzero per-block withdrawal cap the step leaves unchanged, a user transaction's withdrawal requests raise their block's count by exactly their number, from 0 in a new block, and leave it at most at the cap.",
+        tip: "Zones spec",
         over: |m: &Executed| m.withdrawal_cap.iter().filter(|_| m.user && !m.withdrawals.is_empty()),
         judge: |m, cap| {
             let (max, after) = cap.max;
@@ -380,17 +407,23 @@ pub const CHECKS: &[Check<Executed>] = &[
             )
         },
     },
-    // Each deposit-queue entry an `advanceTempo` imports settles once, as the queue holds it: an
-    // encrypted deposit is credited or refunded, a bounce-back credited or parked, a virtual
-    // deposit credited, refunded or (unresolved) refunded silently, and one the sequencer rejected
-    // only refunded, never resolved. A credit pays the entry's token and amount, and a refund names
-    // a recipient only when the registry or the token refuses it the deposit.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1094.md#L398>
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L339-L351>
+    // Each deposit-queue entry an `advanceTempo` imports settles with exactly one inbox event, a
+    // virtual deposit with at most one, since TIP-1094 refunds one silently when it fails before
+    // its recipient resolves. The event fits the entry: a credit pays the entry's token and amount,
+    // a bounce-back's to its stored fallback recipient, and is never for a virtual deposit the
+    // sequencer rejected; an encrypted deposit's refund is `DepositFailed`; a virtual deposit's
+    // refund is `VirtualDepositFailed` naming its resolved recipient, never for one the sequencer
+    // rejected, and never when the step finds that neither ZoneIdentity nor the token refuses that
+    // recipient; and only a bounce-back is parked, for its fallback recipient.
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1094.md#L639-L640>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1094.md#L354>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1171.md#L441>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/zones/specs/spec.md#L831-L833>
     check! {
         id: "TEMPO-ZONE-DEPOSIT-SETTLEMENT",
-        doc: "Each imported deposit-queue entry settles once: credited with its own token and amount, refunded only when refused, parked only as a bounce-back, and never resolved once the sequencer rejected it.",
+        doc: "Each deposit-queue entry an advanceTempo imports settles with exactly one inbox event, a virtual deposit with at most one: a credit of the entry's token and amount, a bounce-back's to its stored fallback recipient, never of a virtual deposit the sequencer rejected; DepositFailed for an encrypted deposit; VirtualDepositFailed for a virtual deposit the sequencer did not reject, naming a recipient ZoneIdentity or the token refuses; or parking, only of a bounce-back, for its fallback recipient.",
         tip: "TIP-1094",
+        covers: ["TIP-1094-3", "TIP-1094-4", "TIP-1171-1"],
         over: |m: &Executed| m.settlement.iter().flat_map(|s| &s.entries),
         judge: |_, entry| {
             let settled = entry.settled.as_slice();
@@ -429,14 +462,16 @@ pub const CHECKS: &[Check<Executed>] = &[
             Some(Verdict::Holds)
         },
     },
-    // An `advanceTempo` mints exactly what its settlement events credit, and queues exactly one
-    // Tempo refund, free of fees, for each imported deposit it did not credit; no settlement event
-    // names an entry it did not import.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L339-L351>
+    // An `advanceTempo` emits settlement events only for entries it imported, its nonzero mints are
+    // exactly the nonzero credits those events make, and the withdrawals it queues are exactly one
+    // Tempo refund, free of fees, of each imported entry it did not credit other than a
+    // bounce-back, paying the entry's token and amount to its refund recipient.
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1094.md#L640-L641>
     check! {
         id: "TEMPO-ZONE-DEPOSIT-ACCOUNTING",
-        doc: "An advanceTempo mints exactly what its settlement events credit and queues one fee-free Tempo refund for each imported deposit it did not credit.",
+        doc: "An advanceTempo's settlement events name only entries it imported, its nonzero mints are exactly its nonzero credits, and the only withdrawals it queues are one fee-free Tempo refund of each uncredited entry other than a bounce-back, paying the entry's token and amount to its refund recipient.",
         tip: "TIP-1094",
+        covers: ["TIP-1094-4", "TIP-1094-5"],
         over: |m: &Executed| m.settlement.iter(),
         judge: |m, settlement| {
             if let Some(event) = settlement.unmatched.first() {
@@ -487,16 +522,22 @@ pub const CHECKS: &[Check<Executed>] = &[
             )
         },
     },
-    // While ZoneIdentity is enforced, a user's withdrawal request goes only to a Tempo recipient
-    // the sender's org may withdraw the token to, names a fallback recipient other than the sender
-    // only along an edge the sender may pay in the zone, and commits the sender's org exactly when
-    // it reveals it with a callback; every other request commits org 0.
-    // <https://github.com/tempoxyz/tempo/blob/bca09c12ee8e12bbde175596eab51019736cf5c8/crates/zones/precompiles/src/outbox/mod.rs#L202-L223>
-    // <https://github.com/tempoxyz/tempo/blob/7b6b6c89648a3320ec973efcb72f79c72527bcef/zones/specs/spec.md#L738>
+    // While the portal enforces ZoneIdentity, a user's withdrawal request goes only to a Tempo
+    // recipient ZoneIdentity lets its sender withdraw the token to, names a fallback recipient
+    // other than the sender only if ZoneIdentity lets the sender pay it the token in the zone, and
+    // commits the sender's org exactly when it asks to reveal it with a callback; every other
+    // request, including each one while enforcement is off, commits org 0. An unread enforcement
+    // flag leaves the request unjudged; with the sender's ZoneIdentity state unread, only that a
+    // nonzero committed org was revealed with a callback is judged.
+    // <https://github.com/tempoxyz/tempo/blob/7b0522ee19692f6b14a1d32274d97fc7e446bbf0/tips/tip-1180.md#L93>
+    // <https://github.com/tempoxyz/tempo/blob/7b0522ee19692f6b14a1d32274d97fc7e446bbf0/tips/tip-1180.md#L104>
+    // <https://github.com/tempoxyz/tempo/blob/7b0522ee19692f6b14a1d32274d97fc7e446bbf0/tips/tip-1180.md#L300>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/zones/specs/spec.md#L738>
     check! {
         id: "TEMPO-ZONE-WITHDRAWAL-IDENTITY",
-        doc: "While ZoneIdentity is enforced a withdrawal request goes only where the sender's org may withdraw, bounces back only along an edge the sender may pay, and commits the sender's org exactly when it reveals it with a callback; every other request commits org 0.",
+        doc: "While ZoneIdentity is enforced, a user's withdrawal request goes only to a Tempo recipient its sender may withdraw the token to, names a fallback recipient other than the sender only if the sender may pay it the token in the zone, and commits the sender's org exactly when it asks to reveal it with a callback; every other request commits org 0.",
         tip: "TIP-1180",
+        covers: ["TIP-1180-1", "TIP-1180-7"],
         since: TempoHardfork::T15,
         over: |m: &Executed| m.withdrawals.iter().filter(|_| m.user),
         judge: |m, withdrawal| {
@@ -545,12 +586,13 @@ pub const CHECKS: &[Check<Executed>] = &[
     },
     // No zone transfer or mint credits ReceivePolicyGuard, a TIP-1022 virtual address or a
     // TIP-1094 deposit address.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L257-L258>
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1094.md#L398>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1160.md#L257-L258>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1094.md#L638>
     check! {
         id: "TEMPO-ZONE-RESERVED-NO-CREDIT",
         doc: "No zone transfer or mint credits ReceivePolicyGuard, a virtual address or a deposit address.",
         tip: "TIP-1160",
+        covers: ["TIP-1160-5", "TIP-1160-6", "TIP-1094-2"],
         since: TempoHardfork::T15,
         over: |m: &Executed| m.transfers.iter().filter(|t| !t.to.is_zero()),
         judge: |_, t| {
@@ -564,23 +606,25 @@ pub const CHECKS: &[Check<Executed>] = &[
         },
     },
     // From T15 no zone step ends with code at the Permit2 or Multicall3 predeploys.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L155-L160>
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L256>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1160.md#L155-L160>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1160.md#L256>
     check! {
         id: "TEMPO-ZONE-T15-PREDEPLOYS",
         doc: "From T15 no zone step ends with code at the Permit2 or Multicall3 predeploys.",
         tip: "TIP-1160",
+        covers: ["TIP-1160-4"],
         since: TempoHardfork::T15,
         over: |m: &Executed| m.removed.keys(),
         judge: |m, address| ensure!(!m.removed[*address], "left code at {address}"),
     },
     // Before T15 a zone admits no transfer-family call on its tokens: each reverts with
     // `Unauthorized`.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L251>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1160.md#L251>
     check! {
         id: "TEMPO-ZONE-TRANSFER-LOCKED",
         doc: "Before T15 every transfer-family call on a zone token reverts with Unauthorized.",
         tip: "TIP-1160",
+        covers: ["TIP-1160-1"],
         until: TempoHardfork::T15,
         over: |m: &Executed| m.transfer_calls.iter().flatten().filter(|_| m.user),
         judge: |_, call| ensure!(
@@ -591,11 +635,12 @@ pub const CHECKS: &[Check<Executed>] = &[
     },
     // From T15 a transfer-family call succeeds only while the portal enforces ZoneIdentity at the
     // anchor, whatever it moves.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L252>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1160.md#L252-L253>
     check! {
         id: "TEMPO-ZONE-TRANSFER-CALLS",
         doc: "From T15 no transfer-family call on a zone token returns unless ZoneIdentity is enforced at the anchor.",
         tip: "TIP-1160",
+        covers: ["TIP-1160-2"],
         since: TempoHardfork::T15,
         over: |m: &Executed| {
             m.transfer_calls
@@ -607,11 +652,12 @@ pub const CHECKS: &[Check<Executed>] = &[
     },
     // From T15 a zone token's `paused` flag is Tempo's at the anchor: the zone reads it through
     // its mirror of Tempo state.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L259>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1160.md#L259>
     check! {
         id: "TEMPO-ZONE-PAUSE-MIRROR",
         doc: "From T15 a zone token answers paused() with Tempo's flag for the token at the anchor.",
         tip: "TIP-1160",
+        covers: ["TIP-1160-7"],
         since: TempoHardfork::T15,
         over: |m: &Executed| m.paused.iter(),
         judge: |_, read| {
@@ -621,23 +667,28 @@ pub const CHECKS: &[Check<Executed>] = &[
     },
     // A zone never persists a write to state it mirrors from Tempo: a TIP-20 `paused` slot or the
     // TIP-403 registry.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L259-L261>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1160.md#L259-L261>
     check! {
         id: "TEMPO-ZONE-MIRRORED-NO-WRITE",
         doc: "A zone step never writes a TIP-20 paused slot or the TIP-403 registry, which the zone mirrors from Tempo.",
         tip: "TIP-1160",
+        covers: ["TIP-1160-7"],
         over: |m: &Executed| m.mirrored_writes.iter(),
         judge: |_, write| Some(Verdict::Broken(format!(
             "wrote {write}, which the zone mirrors from Tempo"
         ))),
     },
-    // Deposit-address keys are initialized in version order, one per step, each announced by its
-    // event, and an initialized key never changes.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1094.md>
+    // An initialized deposit-address key never changes. Keys are initialized in version order,
+    // starting at version 1, at most one per step, and a step emits `VirtualAddressKeyInitialized`
+    // exactly for the version it initializes. An event naming a version the step did not read
+    // leaves that match unjudged.
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1094.md#L637>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1094.md#L165-L171>
     check! {
         id: "TEMPO-ZONE-DEPOSIT-KEYS",
-        doc: "An initialized deposit-address key never changes, and keys are initialized in version order, at most one per step, each with its VirtualAddressKeyInitialized event.",
+        doc: "An initialized deposit-address key never changes, keys are initialized in version order from version 1, at most one per step, and a step emits VirtualAddressKeyInitialized exactly for the version it initializes.",
         tip: "TIP-1094",
+        covers: ["TIP-1094-1"],
         over: |m: &Executed| m.address_keys.iter(),
         judge: |_, keys| {
             let mut new = Vec::new();
@@ -678,14 +729,16 @@ pub const CHECKS: &[Check<Executed>] = &[
             )
         },
     },
-    // From T15 an `advanceTempo` executes queue entries in order, each once: the processed
-    // position moves by exactly the entries imported, and stays between the settled position
-    // and the queue head at the anchor.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1171.md>
+    // From T15 an `advanceTempo` moves the inbox's processed deposit number by exactly the entries
+    // it imports, and leaves it between the portal's settled deposit number and its deposit count
+    // at the anchor.
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1171.md#L441>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/tips/tip-1171.md#L445>
     check! {
         id: "TEMPO-ZONE-DEPOSIT-QUEUE",
         doc: "From T15 an advanceTempo moves the processed deposit number by exactly the entries it imports, and leaves it between the portal's settled number and its deposit count at the anchor.",
         tip: "TIP-1171",
+        covers: ["TIP-1171-1", "TIP-1171-5"],
         since: TempoHardfork::T15,
         over: |m: &Executed| m.settlement.iter().filter(|s| s.positions.is_some()),
         judge: |_, settlement| {
@@ -702,13 +755,17 @@ pub const CHECKS: &[Check<Executed>] = &[
             )
         },
     },
-    // A getter that reads accounts the zone keeps private returns only to one of them or, from
-    // T15, to a reader ZoneIdentity lets read them, and refuses no such caller.
-    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/crates/zones/precompiles/src/privacy.rs#L10-L23>
+    // A getter that reads accounts the zone keeps private, called in a user transaction, returns to
+    // a caller that is one of those accounts or, from T15, one ZoneIdentity lets read one of them,
+    // and refuses every other caller with `Unauthorized`. A call that fails for another reason is
+    // not judged, nor is one from another caller whose ZoneIdentity access is unread.
+    // <https://github.com/tempoxyz/tempo/blob/7b0522ee19692f6b14a1d32274d97fc7e446bbf0/tips/tip-1180.md#L298>
+    // <https://github.com/tempoxyz/tempo/blob/6239eb73649ff3388fe0e1b920c9e693a207190b/zones/specs/spec.md#L142>
     check! {
         id: "TEMPO-ZONE-READ-SCOPE",
-        doc: "An account-scoped getter returns to a caller exactly when it is one of the accounts it reads or, from T15, ZoneIdentity lets it read one of them.",
+        doc: "An account-scoped getter a user transaction calls, unless it fails for another reason, returns to a caller that is one of the accounts it reads or, from T15, that ZoneIdentity lets read one of them, and refuses every other caller with Unauthorized.",
         tip: "TIP-1180",
+        covers: ["TIP-1180-5"],
         over: |m: &Executed| {
             m.reads
                 .iter()
