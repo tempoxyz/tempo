@@ -617,3 +617,195 @@ async fn standalone_slh_dsa_eoa_upgrades() -> eyre::Result<()> {
     account.submit(&mut env, tx, signature, true).await?;
     Ok(())
 }
+
+/// Benchmarks cold import of SLH-DSA-heavy blocks into a node with a production-sized CPU pool.
+///
+/// Run with BENCH_CPUS and BENCH_ROUNDS, e.g.
+/// BENCH_CPUS=16 cargo test -p tempo-node --release -- --ignored --nocapture slh_dsa_import_bench
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn slh_dsa_import_bench() -> eyre::Result<()> {
+    use alloy::consensus::BlockHeader;
+    use alloy_rpc_types_engine::{ForkchoiceState, PayloadStatusEnum};
+    use reth_node_api::BuiltPayload;
+    use reth_primitives_traits::SealedBlock;
+    use reth_provider::{BlockNumReader, BlockReader};
+    use reth_tasks::{RuntimeBuilder, RuntimeConfig, TokioConfig};
+    use std::{num::NonZeroUsize, sync::Arc, time::Instant};
+    use tempo_payload_types::TempoExecutionData;
+
+    struct SlhAccount {
+        address: Address,
+        config: ConfigurableAccountConfig,
+        owners: Vec<SlhDsaOwner>,
+        nonce: u64,
+    }
+
+    impl SlhAccount {
+        fn new(index: u8) -> Self {
+            let mut owners = (0..8)
+                .map(|owner| SlhDsaOwner::new(0x80 + index * 8 + owner))
+                .collect::<Vec<_>>();
+            owners.sort_by_key(SlhDsaOwner::address);
+            let addresses = owners.iter().map(SlhDsaOwner::address).collect::<Vec<_>>();
+            let config = ConfigurableAccountConfig {
+                threshold: 8,
+                ..config(B256::repeat_byte(0x40 + index), 0, &addresses)
+            };
+            Self {
+                address: config.derive_account().unwrap(),
+                config,
+                owners,
+                nonce: 0,
+            }
+        }
+
+        fn next(&mut self, chain_id: u64) -> TempoTxEnvelope {
+            let transfer = Call::new(
+                DEFAULT_FEE_TOKEN,
+                ITIP20::transferCall {
+                    to: Address::repeat_byte(0x74),
+                    amount: U256::from(1),
+                }
+                .abi_encode(),
+            );
+            let tx = create_basic_aa_tx(chain_id, self.nonce, vec![transfer], 8_000_000);
+            self.nonce += 1;
+            let digest = Target::tx(&tx, self.address, 0).digest;
+            let approvals = std::thread::scope(|scope| {
+                let handles = self
+                    .owners
+                    .iter()
+                    .map(|owner| scope.spawn(move || owner.sign(&digest)))
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            let signature = TempoSignature::ConfigurableAccount(
+                ConfigurableAccountSignature::try_new(self.address, self.config.clone(), approvals)
+                    .expect("bounded owner approvals"),
+            );
+            tx.into_signed(signature).into()
+        }
+    }
+
+    let cpus = std::env::var("BENCH_CPUS").map_or(16, |cpus| cpus.parse().unwrap());
+    let rounds = std::env::var("BENCH_ROUNDS").map_or(5, |rounds| rounds.parse().unwrap());
+
+    let mut env = t15_environment().await?;
+    let chain_id = env.chain_id();
+    let mut accounts = (0..8).map(SlhAccount::new).collect::<Vec<_>>();
+    let provider = tempo_provider(&env);
+    for account in &accounts {
+        env.fund_account(account.address).await?;
+        env.fund_account(account.address).await?;
+    }
+    // Registers every account.
+    for account in &mut accounts {
+        let tx = account.next(chain_id);
+        provider.send_raw_transaction(&tx.encoded_2718()).await?;
+    }
+    env.setup.node.advance_block().await?;
+
+    // Each scenario sends txs_per_account transfers from every 8-of-8 SLH-DSA account.
+    let mut scenarios = Vec::new();
+    for (label, txs_per_account) in [
+        ("8 txs x 8 SLH-DSA", 1),
+        ("24 txs x 8 SLH-DSA", 3),
+        ("32 txs x 8 SLH-DSA", 4),
+    ] {
+        let mut sent = 0;
+        for _ in 0..txs_per_account {
+            for account in &mut accounts {
+                let tx = account.next(chain_id);
+                provider.send_raw_transaction(&tx.encoded_2718()).await?;
+                sent += 1;
+            }
+        }
+        let block = env.setup.node.advance_block().await?;
+        let included = block.block().body().transactions.len();
+        assert_eq!(
+            included, sent,
+            "{label}: {included} of {sent} transactions in one block"
+        );
+        scenarios.push((block.block().number(), label));
+    }
+
+    // Decoding the blocks drops the verification caches of their signatures.
+    let head = env.setup.node.inner.provider.best_block_number()?;
+    let blocks = (1..=head)
+        .map(|number| {
+            let block = env
+                .setup
+                .node
+                .inner
+                .provider
+                .block_by_number(number)?
+                .unwrap();
+            let encoded = alloy_rlp::encode(&block);
+            let decoded: tempo_primitives::Block = alloy_rlp::Decodable::decode(&mut &encoded[..])?;
+            Ok(SealedBlock::seal_slow(decoded))
+        })
+        .collect::<eyre::Result<Vec<_>>>()?;
+    let spec = env.setup.node.inner.chain_spec();
+
+    let mut timings = vec![Vec::new(); scenarios.len()];
+    for _ in 0..rounds {
+        let runtime = RuntimeBuilder::new(
+            RuntimeConfig::default()
+                .with_cpu_cores(NonZeroUsize::new(cpus).unwrap())
+                .with_tokio(TokioConfig::existing_handle(
+                    tokio::runtime::Handle::current(),
+                )),
+        )
+        .build()?;
+        let (receiver, _) = crate::utils::tempo_test_setup(1, Arc::clone(&spec))
+            .with_dev_mode(true)
+            .with_runtime(runtime)
+            .build_single()
+            .await?;
+        let engine = receiver.inner.add_ons_handle.beacon_engine_handle.clone();
+        for block in &blocks {
+            let hash = block.hash();
+            let number = block.number();
+            let start = Instant::now();
+            let status = engine
+                .new_payload(TempoExecutionData {
+                    block: block.clone().into(),
+                })
+                .await?;
+            let elapsed = start.elapsed();
+            assert_eq!(status.status, PayloadStatusEnum::Valid, "block {number}");
+            if let Some(index) = scenarios.iter().position(|(n, _)| *n == number) {
+                timings[index].push(elapsed);
+            }
+            engine
+                .fork_choice_updated(
+                    ForkchoiceState {
+                        head_block_hash: hash,
+                        safe_block_hash: hash,
+                        finalized_block_hash: hash,
+                    },
+                    None,
+                )
+                .await?;
+        }
+        drop(receiver);
+    }
+
+    println!("BENCH cpus={cpus} rounds={rounds}");
+    for ((_, label), mut times) in scenarios.into_iter().zip(timings) {
+        times.sort();
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        println!(
+            "BENCH {label}: median {:.1} ms, min {:.1} ms, max {:.1} ms, all {:?}",
+            ms(times[times.len() / 2]),
+            ms(times[0]),
+            ms(times[times.len() - 1]),
+            times.iter().map(|t| ms(*t).round()).collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}

@@ -14942,6 +14942,7 @@ dependencies = [
  "reth-stages-types",
  "reth-storage-api",
  "reth-storage-overlay",
+ "reth-tasks",
  "reth-tracing",
  "reth-transaction-pool",
  "reth-trie-common",
