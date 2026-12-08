@@ -72,6 +72,9 @@ struct TokenQueue {
     /// Whether the token is paused or its transfer policy does not authorize the portal as
     /// sender. The portal then returns its records without capacity.
     blocked: bool,
+    /// Whether the head is a plain withdrawal whose recipient now fails the portal's recipient
+    /// role checks. The portal then returns it to the zone without capacity.
+    head_undeliverable: bool,
 }
 
 impl WithdrawalProcessor {
@@ -232,11 +235,13 @@ impl WithdrawalProcessor {
             paused = paused.add_dynamic(tip20.paused());
             policies = policies.add_dynamic(tip20.transferPolicyId());
         }
-        let (limits, heads, paused, policies) = tokio::try_join!(
-            limits.aggregate(),
-            heads.aggregate(),
-            paused.aggregate(),
-            policies.aggregate()
+        let (limits, heads, paused, policies, access_enforced, gateway_open) = tokio::try_join!(
+            async { eyre::Ok(limits.aggregate().await?) },
+            async { eyre::Ok(heads.aggregate().await?) },
+            async { eyre::Ok(paused.aggregate().await?) },
+            async { eyre::Ok(policies.aggregate().await?) },
+            async { eyre::Ok(self.portal.isAccessEnforced().call().await?) },
+            async { eyre::Ok(self.portal.isGatewayOpen().call().await?) },
         )?;
         let registry = ITIP403Registry::new(TIP403_REGISTRY_ADDRESS, &self.provider);
         let mut senders = self
@@ -247,20 +252,43 @@ impl WithdrawalProcessor {
             senders =
                 senders.add_dynamic(registry.isAuthorizedSender(policy, *self.portal.address()));
         }
+        // Each head recipient's roles, for the portal's recipient role checks on plain withdrawals.
+        let mut accounts = self
+            .provider
+            .multicall()
+            .dynamic::<ZonePortal::hasRoleCall>();
+        let mut gateways = self
+            .provider
+            .multicall()
+            .dynamic::<ZonePortal::hasRoleCall>();
+        for record in &heads {
+            accounts =
+                accounts.add_dynamic(self.portal.hasRole(record.to, ZonePortal::Role::Account));
+            gateways = gateways.add_dynamic(
+                self.portal
+                    .hasRole(record.to, ZonePortal::Role::CallbackGateway),
+            );
+        }
+        let (authorized, accounts, gateways) = tokio::try_join!(
+            async { eyre::Ok(senders.try_aggregate(false).await?) },
+            async { eyre::Ok(accounts.aggregate().await?) },
+            async { eyre::Ok(gateways.aggregate().await?) },
+        )?;
         // A lookup that reverts, such as for a policy type the registry no longer decodes, counts
         // as unauthorized, as it does in the portal, so it never fails the whole chunk's read.
-        let authorized: Vec<bool> = senders
-            .try_aggregate(false)
-            .await?
+        let authorized = authorized
             .into_iter()
-            .map(|authorized| authorized.unwrap_or(false))
-            .collect();
+            .map(|authorized| authorized.unwrap_or(false));
         Ok(backlogs
             .iter()
             .zip(limits.into_iter().zip(heads))
             .zip(paused.into_iter().zip(authorized))
+            .zip(accounts.into_iter().zip(gateways))
             .map(
-                |((&(token, head, tail), (limit, record)), (paused, authorized))| TokenQueue {
+                |(
+                    ((&(token, head, tail), (limit, record)), (paused, authorized)),
+                    (is_account, is_gateway),
+                )| TokenQueue {
                     token,
                     head,
                     tail,
@@ -269,6 +297,13 @@ impl WithdrawalProcessor {
                     head_remaining: record.remaining,
                     head_exists: record.to != Address::ZERO || record.remaining != 0,
                     blocked: paused || !authorized,
+                    head_undeliverable: record.fallbackNonce != 0
+                        && !can_receive_plain_withdrawal(
+                            access_enforced,
+                            gateway_open,
+                            is_account,
+                            is_gateway,
+                        ),
                 },
             )
             .collect())
@@ -390,27 +425,44 @@ fn completed_records(logs: &[alloy_rpc_types_eth::Log], portal: Address, token: 
 /// token pays its head record once capacity covers the record's remainder or `max_amount`,
 /// whichever is smaller. A deposit bounce-back's fee is capped at that payment. A token that is
 /// paused, or whose transfer policy does not authorize the portal as sender, is drained at once,
-/// since the portal then returns its records to the zone or to refunds without capacity. A head
-/// deleted since the bounds were read is skipped.
+/// since the portal then returns its records to the zone or to refunds without capacity. So is a
+/// plain withdrawal head whose recipient fails the recipient role checks, which the portal returns
+/// to the zone without capacity. A head deleted since the bounds were read is skipped.
 fn should_drain(queue: &TokenQueue) -> bool {
     queue.head < queue.tail
         && queue.head_exists
         && (queue.blocked
+            || queue.head_undeliverable
             || queue.max_amount == 0
             || queue.available >= queue.head_remaining.min(queue.max_amount))
+}
+
+/// Mirrors `ZonePortal._canReceivePlainWithdrawal`: under gateway enforcement the recipient must
+/// not be a callback gateway, and under access enforcement it must hold `Role.Account`.
+fn can_receive_plain_withdrawal(
+    access_enforced: bool,
+    gateway_open: bool,
+    is_account: bool,
+    is_gateway: bool,
+) -> bool {
+    (gateway_open || !is_gateway) && (!access_enforced || is_account)
 }
 
 /// Returns the `maxEntries` to pass for `queue`, and the transaction's gas limit. At least one
 /// record is always sent, so a small `max_batch_gas` still makes progress. A head larger than
 /// `max_amount` of a limited, unblocked token completes no record in this call: the portal pays
-/// one installment and stops, so only that one record is planned.
+/// one installment and stops, so only that one record is planned. An undeliverable head is
+/// returned whole, so the records behind it are planned too.
 fn plan_drain(queue: &TokenQueue, max_batch_gas: u64) -> (u64, u64) {
-    let unpaid =
-        if !queue.blocked && queue.max_amount != 0 && queue.head_remaining > queue.max_amount {
-            1
-        } else {
-            queue.tail - queue.head
-        };
+    let unpaid = if !queue.blocked
+        && !queue.head_undeliverable
+        && queue.max_amount != 0
+        && queue.head_remaining > queue.max_amount
+    {
+        1
+    } else {
+        queue.tail - queue.head
+    };
     let fit = max_batch_gas.saturating_sub(PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS) / QUEUED_ENTRY_GAS;
     let entries = unpaid.min(fit).max(1);
     (
@@ -484,6 +536,14 @@ mod tests {
             ..oversized
         };
         assert_eq!(plan_drain(&blocked, DEFAULT_MAX_WITHDRAWAL_BATCH_GAS).0, 21);
+        let undeliverable = TokenQueue {
+            head_undeliverable: true,
+            ..oversized
+        };
+        assert_eq!(
+            plan_drain(&undeliverable, DEFAULT_MAX_WITHDRAWAL_BATCH_GAS).0,
+            21
+        );
     }
 
     #[test]
@@ -506,7 +566,33 @@ mod tests {
             head_remaining,
             head_exists: true,
             blocked: false,
+            head_undeliverable: false,
         }
+    }
+
+    #[test]
+    fn undeliverable_heads_drain_at_once() {
+        assert!(should_drain(&TokenQueue {
+            head_undeliverable: true,
+            ..queue(1_000, 0, 1_500)
+        }));
+        assert!(!should_drain(&TokenQueue {
+            head_undeliverable: true,
+            head_exists: false,
+            ..queue(1_000, 0, 1_500)
+        }));
+    }
+
+    #[test]
+    fn recipient_role_checks_match_the_portal() {
+        // Open portal: anyone receives.
+        assert!(can_receive_plain_withdrawal(false, true, false, false));
+        // Access enforcement needs Role.Account.
+        assert!(!can_receive_plain_withdrawal(true, true, false, false));
+        assert!(can_receive_plain_withdrawal(true, true, true, false));
+        // Gateway enforcement rejects callback gateways.
+        assert!(!can_receive_plain_withdrawal(false, false, false, true));
+        assert!(can_receive_plain_withdrawal(false, true, false, true));
     }
 
     #[test]
