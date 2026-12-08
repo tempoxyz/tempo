@@ -448,6 +448,8 @@ impl<'a, 's> ZoneViews<'a, 's> {
             EvmFeatures::NONCE_CHECK,
             EvmFeatures::BLOCK_GAS_LIMIT_CHECK,
             EvmFeatures::BASE_FEE_CHECK,
+            // Views default to the zero address as sender, which a pre-state may give code.
+            EvmFeatures::EIP3607,
         ] {
             env.version.features.remove(feature);
         }

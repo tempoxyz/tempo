@@ -20,7 +20,7 @@ use tempo_fuzz_types::{
     AccountInput, BlockContextInput, BlockHeaderInput, ChainSpecInput, ErrorClass, FUZZ_ACCEPT,
     PreState, StateInput, TYPED_HARNESS_SCHEMA_VERSION, TempoBlock, TempoBlockchainInput,
     TempoExecutionOutcome, TempoHarnessCapabilities, TempoHarnessInput, TempoHarnessOutcome,
-    TxIndex, TxOutcome, TxReceiptOutput,
+    TempoStateInput, TxIndex, TxOutcome, TxReceiptOutput,
 };
 use tempo_precompiles::{
     account_keychain::AccountKeychain,
@@ -820,4 +820,31 @@ fn a_migrated_access_key_signs_under_its_primitive_grant_on_the_zone() {
     assert!(access_key_type.armed > 0, "{access_key_type:?}");
     let quorum = &outcome.invariant_counts["TEMPO-ZONE-ACCOUNT-QUORUM-COMMITMENT"];
     assert!(quorum.armed > 0, "{quorum:?}");
+}
+
+#[test]
+fn the_account_checks_watch_senders_the_harness_recovers() {
+    let signer = PrivateKeySigner::from_slice(&[0x42; 32]).unwrap();
+    let tx = TxLegacy {
+        chain_id: Some(chain_id()),
+        gas_limit: 10_000_000,
+        to: TxKind::Call(PATH_USD_ADDRESS),
+        ..Default::default()
+    };
+    let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+    let tx: Bytes = TempoTxEnvelope::Legacy(tx.into_signed(signature))
+        .encoded_2718()
+        .into();
+    let mut input = blockchain(TempoHardfork::T15, vec![vec![tx.clone()]]);
+    input.blocks.as_mut_slice()[0].senders.clear();
+    let (senders, _) = crate::watched(&TempoHarnessInput::Blockchain(input.clone()));
+    assert_eq!(senders, vec![signer.address()]);
+    let state = TempoHarnessInput::State(TempoStateInput {
+        chain_spec: input.chain_spec,
+        pre_state: pre_state(),
+        block_context: context(TempoHardfork::T15, 0),
+        tx,
+        sender: None,
+    });
+    assert_eq!(crate::watched(&state).0, vec![signer.address()]);
 }
