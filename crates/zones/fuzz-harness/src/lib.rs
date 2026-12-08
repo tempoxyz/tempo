@@ -24,7 +24,7 @@ use tempo_fuzz_types::{PreState, TempoHarnessInput, TempoHarnessOutcome};
 use tempo_primitives::TempoTxEnvelope;
 
 pub use accounts::Last;
-pub use engine::{L1, L1Chain, Zone};
+pub use engine::{L1, L1Chain, SEQUENCER_ENCRYPTION_KEY, Zone};
 pub use types::{L1Input, L1RecordedInput, L1StateInput, ZoneHarnessInput};
 
 /// Executes `input` on a zone that reads its L1 state. Returns the outcome and, unless its error
