@@ -1209,6 +1209,8 @@ mod tests {
     #[test]
     fn org_checks_cost_the_same_whatever_the_state() {
         use crate::test_utils::{MockL1Reader, test_context_with_hardfork, test_storage_provider};
+        use alloy_primitives::Bytes;
+        use alloy_sol_types::SolInterface;
 
         let mut ctx = test_context_with_hardfork(TempoHardfork::T15);
         let registrar = Address::repeat_byte(0xbb);
@@ -1351,10 +1353,14 @@ mod tests {
                 identity.org_of(outsider, registrar, ALICE),
                 Err(identity_error(ZoneIdentityError::unauthorized()))
             );
+            let unauthorized = Bytes::from(ZoneIdentityError::unauthorized().abi_encode());
             let mut cost = |org_id| {
                 let before = identity.storage.gas_used();
                 let call = IZoneIdentity::orgAdminCall { orgId: org_id }.abi_encode();
-                let _ = identity.call(&l1, &call, outsider);
+                assert!(matches!(
+                    identity.call(&l1, &call, outsider),
+                    Err(evm2::precompiles::PrecompileError::Revert(output)) if output == unauthorized
+                ));
                 identity.storage.gas_used() - before
             };
             // Warms the registrar's Tempo slot, which every orgAdmin call reads.
