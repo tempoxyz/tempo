@@ -4,6 +4,10 @@
 [advisories]
 yanked = "warn"
 ignore = [
+  # https://rustsec.org/advisories/RUSTSEC-2026-0620 curve25519-dalek AVX-512 backend bug.
+  # Ignored on this release branch to avoid a dependency change in a patch release; main
+  # moved to 5.1.0. The AVX-512 backend is nightly-only and not enabled here.
+  "RUSTSEC-2026-0620",
   # https://rustsec.org/advisories/RUSTSEC-2024-0436 paste! is unmaintained
   "RUSTSEC-2024-0436",
   # https://rustsec.org/advisories/RUSTSEC-2025-0141 bincode is unmaintained
