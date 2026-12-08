@@ -5,7 +5,7 @@
 //! proposes every block of a term until the term ends or is nullified because the leader
 //! stalled. Proposed blocks spread through marshal's buffered broadcast, and marshal backfills
 //! the finalized blocks a member missed. Each time the local voter enters a term, its leader is
-//! published to the [`CurrentLeader`](zone_p2p::CurrentLeader) handle, so that member runs the
+//! published to the [`CurrentLeader`] handle, so that member runs the
 //! leader role: it settles batches, receives forwarded transactions, and collects settlement
 //! signatures.
 
