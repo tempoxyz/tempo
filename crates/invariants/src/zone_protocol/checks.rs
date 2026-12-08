@@ -1,0 +1,1150 @@
+//! Zone protocol invariants: transfer admission (TIP-1160), deposit addresses (TIP-1094), the
+//! ZoneIdentity registry (TIP-1180), and the zone's mint and burn authorities.
+
+use std::{collections::BTreeMap, iter};
+
+use alloy_primitives::{Address, U256};
+use invariants_core::{check, ensure};
+use tempo_contracts::{
+    precompiles::RECEIVE_POLICY_GUARD_ADDRESS,
+    zones::{IZoneIdentity::IZoneIdentityEvents as Event, ZoneDepositAddress},
+};
+use tempo_primitives::TempoAddressExt as _;
+
+use super::{EntryKind, Executed, Identity, Movement, Settled};
+use crate::{Check, TempoHardfork, Verdict};
+
+/// A zone step against the protocol rules its transfers, supply changes, registry changes and
+/// withdrawal requests follow.
+pub const CHECKS: &[Check<Executed>] = &[
+    // A user transaction moves a TIP-20 between zone accounts only while the portal enforces
+    // ZoneIdentity at the anchor (never before T15), never to a deposit address, and a nonzero
+    // amount only along an edge both orgs allow.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L251-L255>
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L128-L145>
+    check! {
+        id: "TEMPO-ZONE-TRANSFER-ADMISSION",
+        doc: "A user transaction moves a TIP-20 between zone accounts only while ZoneIdentity is enforced at the anchor, never to a deposit address, and a nonzero amount only along an edge both orgs allow.",
+        tip: "TIP-1160",
+        over: |m: &Executed| m.transfers.iter().filter(|t| m.user && between_accounts(m, t)),
+        judge: |m, t| {
+            let Movement { token, from, to, amount, route } = **t;
+            if !m.enforced? {
+                return Some(Verdict::Broken(format!(
+                    "moved {amount} of {token} from {from} to {to} while the zone admits no transfers"
+                )));
+            }
+            if ZoneDepositAddress::is_reserved(&to) {
+                return Some(Verdict::Broken(format!(
+                    "moved {amount} of {token} from {from} to the deposit address {to}"
+                )));
+            }
+            let Some(route) = route.filter(|_| !amount.is_zero()) else {
+                return Some(Verdict::Holds);
+            };
+            ensure!(
+                route.from_org != 0 && route.to_org != 0 && route.from_ok && route.to_ok,
+                "moved {amount} of {token} from {from} (org {}) to {to} (org {}), the edge allows \
+                 sending {} and receiving {}",
+                route.from_org,
+                route.to_org,
+                route.from_ok,
+                route.to_ok
+            )
+        },
+    },
+    // The outbox is the zone's sole burn authority, and a user transaction mints only the refunds
+    // the inbox, the sole mint authority, pays out.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L339-L351>
+    check! {
+        id: "TEMPO-ZONE-MINT-BURN-AUTHORITY",
+        doc: "Only the outbox burns, and a user transaction mints only the refunds the inbox pays out.",
+        tip: "TIP-1160",
+        over: |m: &Executed| {
+            m.transfers
+                .iter()
+                // TIP-20 `transferFrom` accepts `from == 0` for a zero amount, which emits a
+                // zero-value `Transfer` from the zero address without minting anything.
+                .filter(|t| t.from.is_zero() != t.to.is_zero() && !t.amount.is_zero())
+        },
+        judge: |m, t| {
+            let Movement { token, from, to, amount, .. } = **t;
+            if to.is_zero() {
+                return ensure!(
+                    from == m.outbox,
+                    "burned {amount} of {token} from {from}, not the outbox"
+                );
+            }
+            if !m.user {
+                return None;
+            }
+            let minted = m
+                .transfers
+                .iter()
+                .filter(|other| other.from.is_zero() && (other.token, other.to, other.amount) == (token, to, amount))
+                .count();
+            let refunded = m
+                .refunds
+                .iter()
+                .filter(|&&(recipient, refunded, paid)| (refunded, recipient, U256::from(paid)) == (token, to, amount))
+                .count();
+            ensure!(
+                minted <= refunded,
+                "minted {amount} of {token} to {to} {minted} times in a user transaction, the inbox \
+                 paid {refunded} such refunds"
+            )
+        },
+    },
+    // Only the registrar creates orgs and replaces their admins, and only an org's admin changes
+    // its members, edges, Tempo rules and readers.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/crates/contracts/src/zones/zone_identity.rs#L31-L41>
+    check! {
+        id: "TEMPO-ZONE-IDENTITY-AUTHORITY",
+        doc: "Only the registrar creates orgs and sets their admins, and only an org's admin changes its members, edges, Tempo rules and readers.",
+        tip: "TIP-1180",
+        since: TempoHardfork::T15,
+        over: |m: &Executed| m.identity.calls.iter().flatten(),
+        judge: |m, call| {
+            let identity = &m.identity;
+            let caller = call.caller;
+            let administers = |org: u64| admins(identity, org).map(|admins| admins.contains(&caller));
+            let mut verdict = None;
+            for event in &call.events {
+                let (authorized, done) = match event {
+                    Event::OrgCreated(_) | Event::OrgAdminUpdated(_) => {
+                        let registrar = identity.registrar?;
+                        (!registrar.is_zero() && caller == registrar, "without being the registrar")
+                    }
+                    Event::EdgeUpdated(edge) => (
+                        administers(edge.fromOrg)? || administers(edge.toOrg)?,
+                        "administering neither org",
+                    ),
+                    _ => (
+                        administers(named_orgs(event).next()?)?,
+                        "without administering the org",
+                    ),
+                };
+                if !authorized {
+                    return Some(Verdict::Broken(format!("{caller} emitted {event:?} {done}")));
+                }
+                verdict = Some(Verdict::Holds);
+            }
+            verdict
+        },
+    },
+    // The registry changes only with its events: orgs are numbered in order, every org has a
+    // nonzero admin, an event names only orgs that exist, and each membership event leaves its
+    // account in the org it names.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/crates/zones/precompiles/src/zone_identity/mod.rs#L1-L3>
+    check! {
+        id: "TEMPO-ZONE-IDENTITY-WELLFORMED",
+        doc: "The ZoneIdentity registry changes only with its events, numbers orgs in order with a nonzero admin, and each membership event leaves its account in the org it names.",
+        tip: "TIP-1180",
+        since: TempoHardfork::T15,
+        over: |m: &Executed| {
+            iter::once(&m.identity).filter(|identity| identity.writes > 0 || !identity.events.is_empty())
+        },
+        judge: |_, identity| {
+            if identity.events.is_empty() {
+                return Some(Verdict::Broken(format!(
+                    "changed {} ZoneIdentity slots without an event",
+                    identity.writes
+                )));
+            }
+            let (before, after) = identity.org_count?;
+            let created: Vec<u64> = identity
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::OrgCreated(created) => Some(created.orgId),
+                    _ => None,
+                })
+                .collect();
+            if after < before || created.iter().copied().ne(before.saturating_add(1)..=after) {
+                return Some(Verdict::Broken(format!(
+                    "created orgs {created:?} while the org count moved {before} -> {after}"
+                )));
+            }
+            for event in &identity.events {
+                if let Some(org) = named_orgs(event).find(|&org| org == 0 || org > after) {
+                    return Some(Verdict::Broken(format!(
+                        "emitted {event:?}, naming org {org} of {after}"
+                    )));
+                }
+                let admin = match event {
+                    Event::OrgCreated(created) => created.admin,
+                    Event::OrgAdminUpdated(updated) => updated.admin,
+                    _ => continue,
+                };
+                if admin.is_zero() {
+                    return Some(Verdict::Broken(format!("emitted {event:?}, naming no admin")));
+                }
+            }
+            if let Some((org, _)) = identity.admins.iter().find(|(_, (_, admin))| admin.is_zero()) {
+                return Some(Verdict::Broken(format!("left org {org} without an admin")));
+            }
+            // Membership is exclusive: an account joins an org only from none (or the org itself),
+            // leaves only the org it is in, and its last membership event decides its org.
+            let mut joined: BTreeMap<Address, Option<u64>> = BTreeMap::new();
+            for event in &identity.events {
+                let (account, org) = match event {
+                    Event::MemberAdded(added) => (added.account, added.orgId),
+                    Event::MemberRemoved(removed) => (removed.account, removed.orgId),
+                    _ => continue,
+                };
+                if account.is_zero() || account.is_virtual() {
+                    return Some(Verdict::Broken(format!("made {account} a member")));
+                }
+                let current = joined
+                    .entry(account)
+                    .or_insert_with(|| identity.members.get(&account).map(|&(before, _)| before));
+                match event {
+                    Event::MemberAdded(_) => {
+                        if let Some(was) = *current
+                            && was != 0
+                            && was != org
+                        {
+                            return Some(Verdict::Broken(format!(
+                                "added {account} to org {org} while it was in org {was}"
+                            )));
+                        }
+                        *current = Some(org);
+                    }
+                    _ => {
+                        if let Some(was) = *current
+                            && was != org
+                        {
+                            return Some(Verdict::Broken(format!(
+                                "removed {account} from org {org} while it was in org {was}"
+                            )));
+                        }
+                        *current = Some(0);
+                    }
+                }
+            }
+            for (account, org) in joined {
+                let (Some(org), Some(&(_, stored))) = (org, identity.members.get(&account)) else {
+                    continue;
+                };
+                if stored != org {
+                    return Some(Verdict::Broken(format!(
+                        "left {account} in org {stored}, its last membership event names org {org}"
+                    )));
+                }
+            }
+            Some(Verdict::Holds)
+        },
+    },
+    // A user's withdrawal request takes the next index, burns its amount and fee, and names
+    // neither a deposit address as its Tempo recipient nor a deposit or zero address as its
+    // fallback recipient.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1094.md#L398>
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L146>
+    check! {
+        id: "TEMPO-ZONE-WITHDRAWAL-REQUEST",
+        doc: "A withdrawal request takes the next index, burns its amount and fee, and names neither a deposit address as Tempo recipient nor a deposit or zero address as fallback.",
+        tip: "TIP-1094",
+        since: TempoHardfork::T15,
+        over: |m: &Executed| m.withdrawals.iter().filter(|_| m.user),
+        judge: |m, withdrawal| {
+            let position = m.withdrawals.iter().position(|w| w == *withdrawal)?;
+            let requested = &withdrawal.requested;
+            let index = requested.withdrawalIndex;
+            if requested.amount == 0 {
+                return Some(Verdict::Broken(format!("queued withdrawal {index} of nothing")));
+            }
+            if ZoneDepositAddress::is_reserved(&requested.to) {
+                return Some(Verdict::Broken(format!(
+                    "queued withdrawal {index} to the deposit address {}",
+                    requested.to
+                )));
+            }
+            if let Some(fallback) = withdrawal.fallback
+                && (fallback.is_zero() || ZoneDepositAddress::is_reserved(&fallback))
+            {
+                return Some(Verdict::Broken(format!(
+                    "queued withdrawal {index} with fallback recipient {fallback}"
+                )));
+            }
+            if let Some((before, after)) = m.withdrawal_index {
+                let count = m.withdrawals.len() as u64;
+                if before.checked_add(position as u64) != Some(index)
+                    || before.checked_add(count) != Some(after)
+                {
+                    return Some(Verdict::Broken(format!(
+                        "queued withdrawal {index} as request {position} of {count}, the next index \
+                         moved {before} -> {after}"
+                    )));
+                }
+            }
+            let token = requested.token;
+            let burned: U256 = m
+                .transfers
+                .iter()
+                .filter(|t| t.token == token && t.from == m.outbox && t.to.is_zero())
+                .map(|t| t.amount)
+                .sum();
+            let charged: U256 = m
+                .withdrawals
+                .iter()
+                .filter(|w| w.requested.token == token)
+                .map(|w| U256::from(w.requested.amount) + U256::from(w.requested.fee))
+                .sum();
+            ensure!(
+                burned == charged,
+                "burned {burned} of {token} for withdrawals charging {charged}"
+            )
+        },
+    },
+    // With a per-block withdrawal cap set, the outbox counts each user withdrawal request against
+    // the block it is made in, and admits at most the cap's worth of them per block.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L146>
+    check! {
+        id: "TEMPO-ZONE-WITHDRAWAL-RATE",
+        doc: "With a per-block withdrawal cap set, each user withdrawal request counts against its block, and no block admits more requests than the cap.",
+        tip: "TIP-1094",
+        since: TempoHardfork::T15,
+        over: |m: &Executed| m.withdrawal_cap.iter().filter(|_| m.user && !m.withdrawals.is_empty()),
+        judge: |m, cap| {
+            let (max, after) = cap.max;
+            if max != after || max == 0 {
+                return None;
+            }
+            let ((block_before, before), (block_after, counted)) = cap.counted;
+            let requested = m.withdrawals.len() as u64;
+            let carried = if block_before == cap.block { u64::from(before) } else { 0 };
+            if block_after != cap.block || u64::from(counted) != carried + requested {
+                return Some(Verdict::Broken(format!(
+                    "counted {counted} withdrawals for block {block_after} after {requested} requests \
+                     in block {}, {before} counted for block {block_before} before",
+                    cap.block
+                )));
+            }
+            ensure!(
+                counted <= max,
+                "admitted {counted} withdrawal requests in block {} under a cap of {max}",
+                cap.block
+            )
+        },
+    },
+    // Each deposit-queue entry an `advanceTempo` imports settles once, as the queue holds it: an
+    // encrypted deposit is credited or refunded, a bounce-back credited or parked, a virtual
+    // deposit credited, refunded or (unresolved) refunded silently, and one the sequencer rejected
+    // only refunded, never resolved. A credit pays the entry's token and amount, and a refund names
+    // a recipient only when the registry or the token refuses it the deposit.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1094.md#L398>
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L339-L351>
+    check! {
+        id: "TEMPO-ZONE-DEPOSIT-SETTLEMENT",
+        doc: "Each imported deposit-queue entry settles once: credited with its own token and amount, refunded only when refused, parked only as a bounce-back, and never resolved once the sequencer rejected it.",
+        tip: "TIP-1094",
+        over: |m: &Executed| m.settlement.iter().flat_map(|s| &s.entries),
+        judge: |_, entry| {
+            let settled = entry.settled.as_slice();
+            let fits = settled.iter().all(|s| match (entry.kind, s) {
+                (_, Settled::Credited { token, amount, .. }) => {
+                    !matches!(entry.kind, EntryKind::Virtual { rejected: true })
+                        && (*token, *amount) == (entry.token, entry.amount)
+                }
+                (EntryKind::Deposit, Settled::Refused { to, .. }) => to.is_none(),
+                (EntryKind::Virtual { rejected }, Settled::Refused { to, .. }) => {
+                    !rejected && to.is_some()
+                }
+                (EntryKind::BounceBack, Settled::Parked { .. }) => true,
+                _ => false,
+            });
+            let once = match entry.kind {
+                EntryKind::Deposit | EntryKind::BounceBack => settled.len() == 1,
+                EntryKind::Virtual { .. } => settled.len() <= 1,
+            };
+            if !fits || !once {
+                return Some(Verdict::Broken(format!(
+                    "settled {entry} of {} {} as {settled:?}",
+                    entry.amount, entry.token
+                )));
+            }
+            if let [Settled::Refused { to: Some(to), refusable: Some(false) }] = settled {
+                return Some(Verdict::Broken(format!(
+                    "refunded {entry} of {} {}, though neither ZoneIdentity nor the token refuses \
+                     its recipient {to}",
+                    entry.amount, entry.token
+                )));
+            }
+            Some(Verdict::Holds)
+        },
+    },
+    // An `advanceTempo` mints exactly what its settlement events credit, and queues exactly one
+    // Tempo refund, free of fees, for each imported deposit it did not credit; no settlement event
+    // names an entry it did not import.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L339-L351>
+    check! {
+        id: "TEMPO-ZONE-DEPOSIT-ACCOUNTING",
+        doc: "An advanceTempo mints exactly what its settlement events credit and queues one fee-free Tempo refund for each imported deposit it did not credit.",
+        tip: "TIP-1094",
+        over: |m: &Executed| m.settlement.iter(),
+        judge: |m, settlement| {
+            if let Some(event) = settlement.unmatched.first() {
+                return Some(Verdict::Broken(format!("emitted {event}, naming no imported entry")));
+            }
+            let mut minted: Vec<(Address, Address, U256)> = m
+                .transfers
+                .iter()
+                .filter(|t| t.from.is_zero() && !t.to.is_zero() && !t.amount.is_zero())
+                .map(|t| (t.token, t.to, t.amount))
+                .collect();
+            let mut credited: Vec<(Address, Address, U256)> = settlement
+                .entries
+                .iter()
+                .flat_map(|entry| &entry.settled)
+                .filter_map(|s| match *s {
+                    Settled::Credited { token, to, amount } if amount != 0 => {
+                        Some((token, to, U256::from(amount)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            minted.sort();
+            credited.sort();
+            if minted != credited {
+                return Some(Verdict::Broken(format!(
+                    "minted {minted:?} while crediting {credited:?}"
+                )));
+            }
+            let mut refunded: Vec<(Address, Address, u128, u128)> = m
+                .withdrawals
+                .iter()
+                .map(|w| (w.requested.token, w.requested.to, w.requested.amount, w.requested.fee))
+                .collect();
+            let mut owed: Vec<(Address, Address, u128, u128)> = settlement
+                .entries
+                .iter()
+                .filter(|entry| {
+                    !entry.settled.iter().any(|s| matches!(s, Settled::Credited { .. }))
+                })
+                .filter_map(|entry| Some((entry.token, entry.refund_to?, entry.amount, 0)))
+                .collect();
+            refunded.sort();
+            owed.sort();
+            ensure!(
+                refunded == owed,
+                "queued Tempo refunds {refunded:?} for uncredited deposits owing {owed:?}"
+            )
+        },
+    },
+    // While ZoneIdentity is enforced, a user's withdrawal request goes only to a Tempo recipient
+    // the sender's org may withdraw the token to, names a fallback recipient other than the sender
+    // only along an edge the sender may pay in the zone, and commits the sender's org exactly when
+    // it reveals it with a callback; every other request commits org 0.
+    // <https://github.com/tempoxyz/tempo/blob/bca09c12ee8e12bbde175596eab51019736cf5c8/crates/zones/precompiles/src/outbox/mod.rs#L202-L223>
+    // <https://github.com/tempoxyz/tempo/blob/7b6b6c89648a3320ec973efcb72f79c72527bcef/zones/specs/spec.md#L738>
+    check! {
+        id: "TEMPO-ZONE-WITHDRAWAL-IDENTITY",
+        doc: "While ZoneIdentity is enforced a withdrawal request goes only where the sender's org may withdraw, bounces back only along an edge the sender may pay, and commits the sender's org exactly when it reveals it with a callback; every other request commits org 0.",
+        tip: "TIP-1180",
+        since: TempoHardfork::T15,
+        over: |m: &Executed| m.withdrawals.iter().filter(|_| m.user),
+        judge: |m, withdrawal| {
+            let requested = &withdrawal.requested;
+            let (index, sender, token) = (requested.withdrawalIndex, requested.sender, requested.token);
+            let org = withdrawal.sender_org;
+            if !m.enforced? {
+                return ensure!(
+                    org == 0,
+                    "queued withdrawal {index} committing org {org} while ZoneIdentity is not enforced"
+                );
+            }
+            if org != 0 && (requested.gasLimit == 0 || withdrawal.reveal == Some(false)) {
+                return Some(Verdict::Broken(format!(
+                    "queued withdrawal {index} committing org {org} without revealing it to a callback"
+                )));
+            }
+            let Some(identity) = withdrawal.identity else {
+                return Some(Verdict::Holds);
+            };
+            if !identity.withdraw_ok {
+                return Some(Verdict::Broken(format!(
+                    "queued withdrawal {index} of {token} from {sender} (org {}) to {}, which its org \
+                     may not withdraw to",
+                    identity.org, requested.to
+                )));
+            }
+            if identity.fallback_ok == Some(false) {
+                return Some(Verdict::Broken(format!(
+                    "queued withdrawal {index} of {token} from {sender} (org {}) with fallback \
+                     recipient {}, which it may not pay in the zone",
+                    identity.org,
+                    withdrawal.fallback.unwrap_or_default()
+                )));
+            }
+            // An untraced request committing an org revealed it.
+            let expected = if withdrawal.reveal.unwrap_or(org != 0) { identity.org } else { 0 };
+            ensure!(
+                org == expected,
+                "queued withdrawal {index} committing org {org}, its sender {sender} in org {} \
+                 revealing {:?}",
+                identity.org,
+                withdrawal.reveal
+            )
+        },
+    },
+    // No zone transfer or mint credits ReceivePolicyGuard, a TIP-1022 virtual address or a
+    // TIP-1094 deposit address.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L257-L258>
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1094.md#L398>
+    check! {
+        id: "TEMPO-ZONE-RESERVED-NO-CREDIT",
+        doc: "No zone transfer or mint credits ReceivePolicyGuard, a virtual address or a deposit address.",
+        tip: "TIP-1160",
+        since: TempoHardfork::T15,
+        over: |m: &Executed| m.transfers.iter().filter(|t| !t.to.is_zero()),
+        judge: |_, t| {
+            let Movement { token, from, to, amount, .. } = **t;
+            ensure!(
+                to != RECEIVE_POLICY_GUARD_ADDRESS
+                    && !to.is_virtual()
+                    && !ZoneDepositAddress::is_reserved(&to),
+                "moved {amount} of {token} from {from} to {to}"
+            )
+        },
+    },
+    // From T15 no zone step ends with code at the Permit2 or Multicall3 predeploys.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L155-L160>
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L256>
+    check! {
+        id: "TEMPO-ZONE-T15-PREDEPLOYS",
+        doc: "From T15 no zone step ends with code at the Permit2 or Multicall3 predeploys.",
+        tip: "TIP-1160",
+        since: TempoHardfork::T15,
+        over: |m: &Executed| m.removed.keys(),
+        judge: |m, address| ensure!(!m.removed[*address], "left code at {address}"),
+    },
+];
+
+/// Whether `t` moves funds between zone accounts, as a transfer-family call does, rather than
+/// minting, burning, or paying into or out of the inbox or outbox, which move funds internally.
+fn between_accounts(m: &Executed, t: &Movement) -> bool {
+    [t.from, t.to]
+        .iter()
+        .all(|end| !end.is_zero() && *end != m.inbox && *end != m.outbox)
+}
+
+/// The admins of `org` during the step: its admin before, and any the step's events made it;
+/// `None` when neither is known.
+fn admins(identity: &Identity, org: u64) -> Option<Vec<Address>> {
+    let before = identity.admins.get(&org).map(|(before, _)| *before);
+    let made = identity.events.iter().filter_map(|event| match event {
+        Event::OrgCreated(created) if created.orgId == org => Some(created.admin),
+        Event::OrgAdminUpdated(updated) if updated.orgId == org => Some(updated.admin),
+        _ => None,
+    });
+    let admins: Vec<Address> = before
+        .into_iter()
+        .chain(made)
+        .filter(|admin| !admin.is_zero())
+        .collect();
+    (org != 0 && (before.is_some() || !admins.is_empty())).then_some(admins)
+}
+
+/// The orgs a registry event names.
+fn named_orgs(event: &Event) -> impl Iterator<Item = u64> {
+    let (first, second) = match event {
+        Event::OrgCreated(e) => (e.orgId, None),
+        Event::OrgAdminUpdated(e) => (e.orgId, None),
+        Event::MemberAdded(e) => (e.orgId, None),
+        Event::MemberRemoved(e) => (e.orgId, None),
+        Event::EdgeUpdated(e) => (e.fromOrg, Some(e.toOrg)),
+        Event::L1TargetUpdated(e) => (e.orgId, None),
+        Event::L1PolicyUpdated(e) => (e.orgId, None),
+        Event::ReaderUpdated(e) => (e.orgId, None),
+    };
+    iter::once(first).chain(second)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{Address, B256, U256, address};
+    use invariants_core::Report;
+    use tempo_contracts::zones::IZoneIdentity::{EdgeUpdated, MemberAdded, OrgCreated};
+
+    use super::*;
+    use crate::zone_protocol::{
+        IdentityCall, QueueEntry, Route, Settlement, Withdrawal, WithdrawalCap, WithdrawalIdentity,
+    };
+    use tempo_contracts::zones::IZoneOutbox::WithdrawalRequested;
+
+    const INBOX: Address = address!("0x1c00000000000000000000000000000000000001");
+    const OUTBOX: Address = address!("0x1c00000000000000000000000000000000000002");
+    const TOKEN: Address = address!("0x20c0000000000000000000000000000000000000");
+    const ALICE: Address = address!("0x00000000000000000000000000000000000a11ce");
+    const BOB: Address = address!("0x0000000000000000000000000000000000000b0b");
+    const REGISTRAR: Address = address!("0x00000000000000000000000000000000000000c3");
+    /// A TIP-1094 deposit address of zone 1.
+    const DEPOSIT: Address = address!("0x00000001fcfcfcfcfcfcfcfcfc01aabbccddeeff");
+
+    fn moved(from: Address, to: Address, amount: u64) -> Movement {
+        Movement {
+            token: TOKEN,
+            from,
+            to,
+            amount: U256::from(amount),
+            route: None,
+        }
+    }
+
+    /// A transfer from org 1 to org 2 along an edge both allow.
+    fn transfer(from: Address, to: Address, amount: u64) -> Movement {
+        Movement {
+            route: Some(Route {
+                from_org: 1,
+                to_org: 2,
+                from_ok: true,
+                to_ok: true,
+            }),
+            ..moved(from, to, amount)
+        }
+    }
+
+    fn withdrawal(index: u64, amount: u128, fee: u128) -> Withdrawal {
+        Withdrawal {
+            requested: WithdrawalRequested {
+                withdrawalIndex: index,
+                sender: ALICE,
+                token: TOKEN,
+                to: BOB,
+                amount,
+                fee,
+                memo: B256::ZERO,
+                gasLimit: 0,
+                fallbackNonce: 1,
+                data: Default::default(),
+                revealTo: Default::default(),
+            },
+            fallback: Some(ALICE),
+            sender_org: 0,
+            reveal: Some(false),
+            identity: Some(WithdrawalIdentity {
+                org: 1,
+                withdraw_ok: true,
+                fallback_ok: None,
+            }),
+        }
+    }
+
+    /// The first withdrawal of `m` revealing its sender's org 1 to a callback.
+    fn revealed(m: &mut Executed) -> &mut Withdrawal {
+        let withdrawal = &mut m.withdrawals[0];
+        withdrawal.requested.gasLimit = 100_000;
+        withdrawal.reveal = Some(true);
+        withdrawal.sender_org = 1;
+        withdrawal
+    }
+
+    /// A user transaction that transfers along an edge, claims a refund, requests a withdrawal
+    /// of 100 with a fee of 5, and has the registrar create org 3 whose admin adds Bob to it.
+    fn executed() -> Executed {
+        let created = Event::OrgCreated(OrgCreated {
+            orgId: 3,
+            admin: ALICE,
+        });
+        let added = Event::MemberAdded(MemberAdded {
+            account: BOB,
+            orgId: 3,
+        });
+        Executed {
+            user: true,
+            inbox: INBOX,
+            outbox: OUTBOX,
+            enforced: Some(true),
+            transfers: vec![
+                transfer(ALICE, BOB, 10),
+                moved(Address::ZERO, BOB, 7),
+                moved(ALICE, OUTBOX, 105),
+                moved(OUTBOX, Address::ZERO, 105),
+            ],
+            refunds: vec![(BOB, TOKEN, 7)],
+            withdrawals: vec![withdrawal(4, 100, 5)],
+            withdrawal_index: Some((4, 5)),
+            identity: Identity {
+                calls: Some(vec![
+                    IdentityCall {
+                        caller: REGISTRAR,
+                        events: vec![created.clone()],
+                    },
+                    IdentityCall {
+                        caller: ALICE,
+                        events: vec![added.clone()],
+                    },
+                ]),
+                events: vec![created, added],
+                writes: 3,
+                registrar: Some(REGISTRAR),
+                org_count: Some((2, 3)),
+                admins: [(3, (Address::ZERO, ALICE))].into(),
+                members: [(BOB, (0, 3))].into(),
+            },
+            removed: [(Address::repeat_byte(0xca), false)].into(),
+            withdrawal_cap: Some(WithdrawalCap {
+                max: (2, 2),
+                counted: ((9, 1), (10, 1)),
+                block: 10,
+            }),
+            settlement: None,
+        }
+    }
+
+    fn entry(kind: EntryKind, byte: u8, amount: u128, settled: Settled) -> QueueEntry {
+        QueueEntry {
+            kind,
+            hash: B256::repeat_byte(byte),
+            token: TOKEN,
+            amount,
+            refund_to: (kind != EntryKind::BounceBack).then_some(ALICE),
+            settled: vec![settled],
+        }
+    }
+
+    /// An `advanceTempo` importing a deposit of 50 credited to Bob, a virtual deposit of 30
+    /// refused (refunded to Alice) and a bounce-back of 20 parked for Bob.
+    fn advanced() -> Executed {
+        let mut refund = withdrawal(4, 30, 0);
+        refund.requested.to = ALICE;
+        Executed {
+            user: false,
+            transfers: vec![moved(Address::ZERO, BOB, 50)],
+            refunds: vec![],
+            withdrawals: vec![refund],
+            withdrawal_cap: None,
+            identity: Identity::default(),
+            settlement: Some(Settlement {
+                entries: vec![
+                    entry(
+                        EntryKind::Deposit,
+                        1,
+                        50,
+                        Settled::Credited {
+                            token: TOKEN,
+                            to: BOB,
+                            amount: 50,
+                        },
+                    ),
+                    entry(
+                        EntryKind::Virtual { rejected: false },
+                        2,
+                        30,
+                        Settled::Refused {
+                            to: Some(BOB),
+                            refusable: Some(true),
+                        },
+                    ),
+                    entry(EntryKind::BounceBack, 3, 20, Settled::Parked { to: BOB }),
+                ],
+                unmatched: vec![],
+            }),
+            ..executed()
+        }
+    }
+
+    /// The IDs of the checks `m` breaks at T15.
+    fn broken(m: &Executed) -> Vec<String> {
+        let mut report = Report::default();
+        report.run(CHECKS, m, Some(&TempoHardfork::T15));
+        report
+            .violations
+            .into_iter()
+            .map(|v| v.id.into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_step_that_follows_the_rules_breaks_nothing() {
+        assert_eq!(broken(&executed()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_transfer_while_identity_is_not_enforced_breaks_admission() {
+        let m = Executed {
+            enforced: Some(false),
+            ..executed()
+        };
+        assert_eq!(broken(&m), ["TEMPO-ZONE-TRANSFER-ADMISSION"]);
+    }
+
+    #[test]
+    fn a_transfer_without_both_edge_halves_breaks_admission() {
+        let mut m = executed();
+        m.transfers[0].route = Some(Route {
+            from_org: 1,
+            to_org: 2,
+            from_ok: true,
+            to_ok: false,
+        });
+        assert_eq!(broken(&m), ["TEMPO-ZONE-TRANSFER-ADMISSION"]);
+    }
+
+    #[test]
+    fn a_transfer_from_an_account_in_no_org_breaks_admission() {
+        let mut m = executed();
+        m.transfers[0].route = Some(Route {
+            from_org: 0,
+            to_org: 0,
+            from_ok: true,
+            to_ok: true,
+        });
+        assert_eq!(broken(&m), ["TEMPO-ZONE-TRANSFER-ADMISSION"]);
+    }
+
+    #[test]
+    fn a_zero_transfer_needs_no_edge() {
+        let mut m = executed();
+        m.transfers[0] = Movement {
+            route: Some(Route {
+                from_org: 0,
+                to_org: 0,
+                from_ok: false,
+                to_ok: false,
+            }),
+            ..moved(ALICE, BOB, 0)
+        };
+        assert_eq!(broken(&m), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_transfer_to_a_deposit_address_breaks_admission_and_no_credit() {
+        let mut m = executed();
+        m.transfers[0].to = DEPOSIT;
+        assert_eq!(
+            broken(&m),
+            [
+                "TEMPO-ZONE-TRANSFER-ADMISSION",
+                "TEMPO-ZONE-RESERVED-NO-CREDIT"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_system_mint_to_the_receive_policy_guard_breaks_no_credit() {
+        let mut m = executed();
+        m.user = false;
+        m.transfers = vec![moved(Address::ZERO, RECEIVE_POLICY_GUARD_ADDRESS, 1)];
+        m.identity = Identity::default();
+        assert_eq!(broken(&m), ["TEMPO-ZONE-RESERVED-NO-CREDIT"]);
+    }
+
+    #[test]
+    fn a_mint_without_a_refund_breaks_mint_burn_authority() {
+        let m = Executed {
+            refunds: Vec::new(),
+            ..executed()
+        };
+        assert_eq!(broken(&m), ["TEMPO-ZONE-MINT-BURN-AUTHORITY"]);
+    }
+
+    #[test]
+    fn a_zero_amount_transfer_from_the_zero_address_is_not_a_mint() {
+        let mut m = executed();
+        m.refunds = Vec::new();
+        m.transfers = vec![moved(Address::ZERO, BOB, 0)];
+        assert!(
+            !broken(&m)
+                .iter()
+                .any(|id| id == "TEMPO-ZONE-MINT-BURN-AUTHORITY")
+        );
+    }
+
+    #[test]
+    fn a_burn_outside_the_outbox_breaks_mint_burn_authority() {
+        let mut m = executed();
+        m.user = false;
+        m.transfers.push(moved(ALICE, Address::ZERO, 1));
+        assert_eq!(broken(&m), ["TEMPO-ZONE-MINT-BURN-AUTHORITY"]);
+    }
+
+    #[test]
+    fn an_org_created_by_another_than_the_registrar_breaks_identity_authority() {
+        let mut m = executed();
+        m.identity.registrar = Some(BOB);
+        assert_eq!(broken(&m), ["TEMPO-ZONE-IDENTITY-AUTHORITY"]);
+    }
+
+    #[test]
+    fn an_abdicated_registrar_breaks_identity_authority() {
+        let mut m = executed();
+        m.identity.registrar = Some(Address::ZERO);
+        assert_eq!(broken(&m), ["TEMPO-ZONE-IDENTITY-AUTHORITY"]);
+    }
+
+    #[test]
+    fn a_member_added_by_another_than_the_admin_breaks_identity_authority() {
+        let mut m = executed();
+        m.identity.calls.as_mut().unwrap()[1].caller = BOB;
+        assert_eq!(broken(&m), ["TEMPO-ZONE-IDENTITY-AUTHORITY"]);
+    }
+
+    #[test]
+    fn an_edge_set_by_either_admin_holds() {
+        let mut m = executed();
+        let edge = Event::EdgeUpdated(EdgeUpdated {
+            fromOrg: 2,
+            toOrg: 3,
+            token: TOKEN,
+            fromOk: false,
+            toOk: true,
+        });
+        m.identity.admins.insert(2, (BOB, BOB));
+        m.identity.events.push(edge.clone());
+        m.identity.calls.as_mut().unwrap()[1].events.push(edge);
+        assert_eq!(broken(&m), Vec::<String>::new());
+        m.identity.calls.as_mut().unwrap()[1].caller = REGISTRAR;
+        assert_eq!(broken(&m), ["TEMPO-ZONE-IDENTITY-AUTHORITY"]);
+    }
+
+    #[test]
+    fn registry_writes_without_events_break_wellformed() {
+        let mut m = executed();
+        m.identity.events.clear();
+        m.identity.calls = None;
+        assert_eq!(broken(&m), ["TEMPO-ZONE-IDENTITY-WELLFORMED"]);
+    }
+
+    #[test]
+    fn an_org_count_that_skips_breaks_wellformed() {
+        let mut m = executed();
+        m.identity.org_count = Some((2, 4));
+        assert_eq!(broken(&m), ["TEMPO-ZONE-IDENTITY-WELLFORMED"]);
+    }
+
+    #[test]
+    fn a_member_left_outside_its_org_breaks_wellformed() {
+        let mut m = executed();
+        m.identity.members.insert(BOB, (0, 0));
+        assert_eq!(broken(&m), ["TEMPO-ZONE-IDENTITY-WELLFORMED"]);
+    }
+
+    #[test]
+    fn a_member_moved_between_orgs_breaks_wellformed() {
+        let mut m = executed();
+        m.identity.members.insert(BOB, (2, 3));
+        assert_eq!(broken(&m), ["TEMPO-ZONE-IDENTITY-WELLFORMED"]);
+    }
+
+    #[test]
+    fn a_withdrawal_over_the_block_cap_breaks_withdrawal_rate() {
+        let mut m = executed();
+        m.withdrawal_cap = Some(WithdrawalCap {
+            max: (2, 2),
+            counted: ((10, 2), (10, 3)),
+            block: 10,
+        });
+        assert_eq!(broken(&m), ["TEMPO-ZONE-WITHDRAWAL-RATE"]);
+    }
+
+    #[test]
+    fn an_uncounted_withdrawal_breaks_withdrawal_rate() {
+        let mut m = executed();
+        m.withdrawal_cap = Some(WithdrawalCap {
+            max: (2, 2),
+            counted: ((10, 1), (10, 1)),
+            block: 10,
+        });
+        assert_eq!(broken(&m), ["TEMPO-ZONE-WITHDRAWAL-RATE"]);
+        m.withdrawal_cap = Some(WithdrawalCap {
+            max: (0, 0),
+            counted: ((10, 1), (10, 1)),
+            block: 10,
+        });
+        assert_eq!(broken(&m), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_settled_advance_breaks_nothing() {
+        assert_eq!(broken(&advanced()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_rejected_virtual_deposit_credited_breaks_settlement() {
+        let mut m = advanced();
+        let settlement = m.settlement.as_mut().unwrap();
+        settlement.entries[1].kind = EntryKind::Virtual { rejected: true };
+        settlement.entries[1].settled = vec![Settled::Credited {
+            token: TOKEN,
+            to: BOB,
+            amount: 30,
+        }];
+        m.transfers.push(moved(Address::ZERO, BOB, 30));
+        m.withdrawals.clear();
+        assert_eq!(broken(&m), ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]);
+    }
+
+    #[test]
+    fn an_unrefusable_refund_breaks_settlement() {
+        let mut m = advanced();
+        m.settlement.as_mut().unwrap().entries[1].settled = vec![Settled::Refused {
+            to: Some(BOB),
+            refusable: Some(false),
+        }];
+        assert_eq!(broken(&m), ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]);
+    }
+
+    #[test]
+    fn a_deposit_settled_twice_or_parked_breaks_settlement() {
+        let mut m = advanced();
+        let entries = &mut m.settlement.as_mut().unwrap().entries;
+        entries[0].settled.push(Settled::Refused {
+            to: None,
+            refusable: None,
+        });
+        assert_eq!(broken(&m), ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]);
+        let mut m = advanced();
+        m.settlement.as_mut().unwrap().entries[0].settled = vec![Settled::Parked { to: BOB }];
+        assert!(broken(&m).contains(&"TEMPO-ZONE-DEPOSIT-SETTLEMENT".to_owned()));
+    }
+
+    #[test]
+    fn a_mint_off_the_credits_breaks_accounting() {
+        let mut m = advanced();
+        m.transfers[0] = moved(Address::ZERO, BOB, 49);
+        assert!(broken(&m).contains(&"TEMPO-ZONE-DEPOSIT-ACCOUNTING".to_owned()));
+    }
+
+    #[test]
+    fn a_missing_or_charged_refund_breaks_accounting() {
+        let mut m = advanced();
+        m.withdrawals.clear();
+        assert_eq!(broken(&m), ["TEMPO-ZONE-DEPOSIT-ACCOUNTING"]);
+        let mut m = advanced();
+        m.withdrawals[0].requested.fee = 1;
+        assert!(broken(&m).contains(&"TEMPO-ZONE-DEPOSIT-ACCOUNTING".to_owned()));
+    }
+
+    #[test]
+    fn an_event_naming_no_entry_breaks_accounting() {
+        let mut m = advanced();
+        m.settlement
+            .as_mut()
+            .unwrap()
+            .unmatched
+            .push("DepositProcessed".into());
+        assert_eq!(broken(&m), ["TEMPO-ZONE-DEPOSIT-ACCOUNTING"]);
+    }
+
+    #[test]
+    fn an_org_left_without_an_admin_breaks_wellformed() {
+        let mut m = executed();
+        m.identity.admins.insert(3, (ALICE, Address::ZERO));
+        assert_eq!(broken(&m), ["TEMPO-ZONE-IDENTITY-WELLFORMED"]);
+    }
+
+    #[test]
+    fn a_withdrawal_to_a_deposit_address_breaks_withdrawal_request() {
+        let mut m = executed();
+        m.withdrawals[0].requested.to = DEPOSIT;
+        assert_eq!(broken(&m), ["TEMPO-ZONE-WITHDRAWAL-REQUEST"]);
+    }
+
+    #[test]
+    fn a_deposit_address_fallback_breaks_withdrawal_request() {
+        let mut m = executed();
+        m.withdrawals[0].fallback = Some(DEPOSIT);
+        assert_eq!(broken(&m), ["TEMPO-ZONE-WITHDRAWAL-REQUEST"]);
+    }
+
+    #[test]
+    fn a_withdrawal_burning_less_than_it_charges_breaks_withdrawal_request() {
+        let mut m = executed();
+        m.withdrawals[0].requested.fee = 6;
+        assert_eq!(broken(&m), ["TEMPO-ZONE-WITHDRAWAL-REQUEST"]);
+    }
+
+    #[test]
+    fn a_withdrawal_off_the_next_index_breaks_withdrawal_request() {
+        let m = Executed {
+            withdrawal_index: Some((4, 6)),
+            ..executed()
+        };
+        assert_eq!(broken(&m), ["TEMPO-ZONE-WITHDRAWAL-REQUEST"]);
+    }
+
+    #[test]
+    fn a_withdrawal_its_org_may_not_make_breaks_withdrawal_identity() {
+        let mut m = executed();
+        m.withdrawals[0].identity.as_mut().unwrap().withdraw_ok = false;
+        assert_eq!(broken(&m), ["TEMPO-ZONE-WITHDRAWAL-IDENTITY"]);
+    }
+
+    #[test]
+    fn a_fallback_off_an_edge_breaks_withdrawal_identity() {
+        let mut m = executed();
+        m.withdrawals[0].fallback = Some(BOB);
+        m.withdrawals[0].identity.as_mut().unwrap().fallback_ok = Some(false);
+        assert_eq!(broken(&m), ["TEMPO-ZONE-WITHDRAWAL-IDENTITY"]);
+        m.withdrawals[0].identity.as_mut().unwrap().fallback_ok = Some(true);
+        assert_eq!(broken(&m), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_withdrawal_is_judged_only_while_identity_is_enforced() {
+        let mut m = executed();
+        m.transfers.remove(0);
+        m.withdrawals[0].identity.as_mut().unwrap().withdraw_ok = false;
+        m.enforced = Some(false);
+        assert_eq!(broken(&m), Vec::<String>::new());
+        m.enforced = None;
+        assert_eq!(broken(&m), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_revealed_org_is_the_senders() {
+        let mut m = executed();
+        revealed(&mut m);
+        assert_eq!(broken(&m), Vec::<String>::new());
+        revealed(&mut m).sender_org = 2;
+        assert_eq!(broken(&m), ["TEMPO-ZONE-WITHDRAWAL-IDENTITY"]);
+        // An org-0 sender that reveals commits 0, emitting no event.
+        revealed(&mut m).sender_org = 0;
+        assert_eq!(broken(&m), ["TEMPO-ZONE-WITHDRAWAL-IDENTITY"]);
+        m.withdrawals[0].identity.as_mut().unwrap().org = 0;
+        assert_eq!(broken(&m), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_org_committed_without_a_reveal_breaks_withdrawal_identity() {
+        let mut m = executed();
+        m.withdrawals[0].sender_org = 1;
+        assert_eq!(broken(&m), ["TEMPO-ZONE-WITHDRAWAL-IDENTITY"]);
+        // Nor without a callback to reveal it to, though calls were not traced.
+        m.withdrawals[0].reveal = None;
+        assert_eq!(broken(&m), ["TEMPO-ZONE-WITHDRAWAL-IDENTITY"]);
+        m.withdrawals[0].requested.gasLimit = 100_000;
+        assert_eq!(broken(&m), Vec::<String>::new());
+        // Nor while ZoneIdentity is not enforced.
+        m.transfers.remove(0);
+        m.enforced = Some(false);
+        assert_eq!(broken(&m), ["TEMPO-ZONE-WITHDRAWAL-IDENTITY"]);
+    }
+
+    #[test]
+    fn an_unread_identity_judges_only_the_org_reveal() {
+        let mut m = executed();
+        revealed(&mut m).identity = None;
+        m.withdrawals[0].sender_org = 7;
+        assert_eq!(broken(&m), Vec::<String>::new());
+        m.withdrawals[0].reveal = Some(false);
+        assert_eq!(broken(&m), ["TEMPO-ZONE-WITHDRAWAL-IDENTITY"]);
+    }
+
+    #[test]
+    fn a_removed_predeploy_with_code_breaks_t15_predeploys() {
+        let mut m = executed();
+        m.removed.insert(Address::repeat_byte(0xca), true);
+        assert_eq!(broken(&m), ["TEMPO-ZONE-T15-PREDEPLOYS"]);
+    }
+
+    #[test]
+    fn identity_checks_start_at_t15() {
+        let mut m = executed();
+        m.identity.registrar = Some(BOB);
+        let mut report = Report::default();
+        report.run(CHECKS, &m, Some(&TempoHardfork::T14));
+        assert!(report.violations.is_empty());
+    }
+}
