@@ -6,11 +6,14 @@ use alloy_consensus::{
 use alloy_primitives::Address;
 use reth_evm::{
     ConfigureEngineEvm, ConfigureEvm, EvmEnvFor, ExecutableTxIterator, ExecutableTxParts,
-    ExecutionCtxFor, RecoveredTx, SenderRecoveryCache,
+    ExecutionCtxFor, RecoveredTx, SenderRecoveryCache, WithConversionCost,
 };
 use reth_primitives_traits::{SealedOrRecoveredBlock, SignedTransaction};
 use tempo_payload_types::TempoExecutionData;
-use tempo_primitives::{Block, TempoTxEnvelope};
+use tempo_primitives::{
+    Block, TempoTxEnvelope, gas::SECP256K1_VERIFY_GAS,
+    transaction::with_parallel_slh_dsa_verification,
+};
 
 impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
     fn evm_env_for_payload(
@@ -36,8 +39,10 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
         let sender_recovery_cache = self.sender_recovery_cache.clone();
         let mut transactions = Vec::with_capacity(block.body().transactions.len());
         let mut expiring_nonce_idx = 0;
+        let mut conversion_cost = 0;
 
         for (idx, tx) in block.body().transactions.iter().enumerate() {
+            conversion_cost += recovery_cost(tx);
             if tx.is_expiring_nonce() {
                 transactions.push((idx, Some(expiring_nonce_idx)));
                 expiring_nonce_idx += 1;
@@ -46,15 +51,32 @@ impl ConfigureEngineEvm<TempoExecutionData> for TempoEvmConfig {
             }
         }
 
-        Ok((transactions, move |(index, expiring_nonce_idx)| {
-            RecoveredInBlock::new(
-                block.clone(),
-                index,
-                expiring_nonce_idx,
-                sender_recovery_cache.as_ref(),
-            )
-        }))
+        let convert = move |(index, expiring_nonce_idx)| {
+            with_parallel_slh_dsa_verification(|| {
+                RecoveredInBlock::new(
+                    block.clone(),
+                    index,
+                    expiring_nonce_idx,
+                    sender_recovery_cache.as_ref(),
+                )
+            })
+        };
+        Ok(WithConversionCost::new(
+            (transactions, convert),
+            conversion_cost,
+        ))
     }
+}
+
+/// Signature recovery cost of `tx`, in secp256k1 recoveries.
+fn recovery_cost(tx: &TempoTxEnvelope) -> usize {
+    tx.as_aa().map_or(1, |aa| {
+        aa.signature()
+            .primitive_signatures()
+            .iter()
+            .map(|signature| (signature.base_verification_gas() / SECP256K1_VERIFY_GAS) as usize)
+            .sum()
+    })
 }
 
 /// A [`reth_evm::execute::ExecutableTxFor`] implementation that contains a pointer to the

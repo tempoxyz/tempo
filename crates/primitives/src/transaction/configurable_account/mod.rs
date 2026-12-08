@@ -9,10 +9,29 @@ use alloy_eips::eip7623::{STANDARD_TOKEN_COST, tokens_in_calldata};
 use alloy_primitives::{Address, B256, Keccak256, keccak256};
 use alloy_rlp::{BufMut, Decodable, Encodable, Error as RlpError, Header};
 
+#[cfg(feature = "rayon")]
+use core::cell::Cell;
 #[cfg(not(feature = "std"))]
 use once_cell::race::OnceBox as OnceLock;
 #[cfg(feature = "std")]
 use std::sync::OnceLock;
+
+#[cfg(feature = "rayon")]
+std::thread_local! {
+    static PARALLEL_SLH_DSA_VERIFICATION: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with SLH-DSA owner approvals verified in parallel on the current rayon pool.
+///
+/// Only for work that is already paid for, such as block import: unpaid callers like the pool
+/// would let one request occupy every core.
+#[cfg(feature = "rayon")]
+pub fn with_parallel_slh_dsa_verification<R>(f: impl FnOnce() -> R) -> R {
+    let previous = PARALLEL_SLH_DSA_VERIFICATION.replace(true);
+    let result = f();
+    PARALLEL_SLH_DSA_VERIFICATION.set(previous);
+    result
+}
 
 /// Tempo signature type byte for configurable account signatures.
 pub const SIGNATURE_TYPE_CONFIGURABLE_ACCOUNT: u8 = 0x05;
@@ -401,14 +420,23 @@ impl ConfigurableAccountSignature {
         }
         weight.finish()?;
         // SLH-DSA verification is by far the costliest check, so it runs last.
-        for (approval_index, approval) in self.signatures.iter().enumerate() {
-            if let PrimitiveSignature::SlhDsa128s(approval) = approval
-                && !approval.verify(&digest)
-            {
-                return Err(
-                    ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed { approval_index },
-                );
-            }
+        let is_invalid = |approval: &PrimitiveSignature| match approval {
+            PrimitiveSignature::SlhDsa128s(approval) => !approval.verify(&digest),
+            _ => false,
+        };
+        #[cfg(feature = "rayon")]
+        let invalid_approval = if PARALLEL_SLH_DSA_VERIFICATION.get() {
+            use rayon::prelude::*;
+            self.signatures.par_iter().position_first(is_invalid)
+        } else {
+            self.signatures.iter().position(is_invalid)
+        };
+        #[cfg(not(feature = "rayon"))]
+        let invalid_approval = self.signatures.iter().position(is_invalid);
+        if let Some(approval_index) = invalid_approval {
+            return Err(
+                ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed { approval_index },
+            );
         }
         #[allow(clippy::useless_conversion)]
         self.verified_digest.get_or_init(|| inner_digest.into());

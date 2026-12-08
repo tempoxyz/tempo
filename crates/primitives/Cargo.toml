@@ -47,6 +47,7 @@ modular-bitfield = { version = "0.13.1", optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 once_cell = { version = "1.21", default-features = false }
+rayon = { workspace = true, optional = true }
 # `test-utils` RNG; rand 0.9 to match the dev-dependency below.
 rand = { version = "0.9", optional = true }
 alloy-signer-local = { workspace = true, optional = true }
@@ -95,6 +96,8 @@ test-utils = [
 	"reth-primitives-traits?/test-utils",
 	"reth-evm?/test-utils",
 ]
+# Verifies SLH-DSA owner approvals in parallel inside `with_parallel_slh_dsa_verification`.
+rayon = ["std", "dep:rayon"]
 std = [
 	"evm2?/std",
 	"alloy-consensus/secp256k1",
