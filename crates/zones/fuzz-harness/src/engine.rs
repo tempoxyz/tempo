@@ -283,7 +283,7 @@ impl Engine for Zone {
 
     /// `advanceTempo` to the direct child of the Tempo block the zone last imported. On a Tempo
     /// chain it imports that block's header with the portal work the sequencer would, as
-    /// [`L1Chain::portal_work`] prepares it; otherwise a header made up at the zone block's
+    /// `L1Chain::portal_work` prepares it; otherwise a header made up at the zone block's
     /// timestamp, with no deposits, decryptions or newly enabled tokens.
     fn open_block(
         &self,
