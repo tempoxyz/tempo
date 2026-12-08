@@ -15239,6 +15239,7 @@ dependencies = [
  "metrics-exporter-prometheus",
  "reth-metrics",
  "tokio",
+ "tokio-util",
  "tokio-vsock",
  "tracing",
  "tracing-subscriber",
