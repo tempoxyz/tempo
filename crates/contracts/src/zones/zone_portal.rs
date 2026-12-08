@@ -75,6 +75,7 @@ crate::sol! {
             bool partlyPaid;
             bytes32 senderTag;
             uint128 remaining;
+            bytes32 memo;
         }
 
         /// Deposit payload (ECIES-encrypted recipient and memo).

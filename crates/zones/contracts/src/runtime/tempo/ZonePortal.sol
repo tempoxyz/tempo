@@ -1567,10 +1567,13 @@ contract ZonePortal is IZonePortal {
             // larger than maxAmount.
             _bounceWithdrawal(withdrawal);
         } else if (
-            (isUserWithdrawal && _isUnpayableRecipient(withdrawal.to)) || !_canPayOut(_token)
+            (isUserWithdrawal
+                    && (_isUnpayableRecipient(withdrawal.to)
+                        || !_canReceivePlainWithdrawal(withdrawal.to))) || !_canPayOut(_token)
         ) {
-            // No transfer to address(0) or a TIP-20 address can succeed, so such a withdrawal
-            // bounces back at once rather than holding the token queue.
+            // No transfer to address(0) or a TIP-20 address can succeed, and a recipient that
+            // fails its role checks would bounce once paid, so such a withdrawal bounces back at
+            // once rather than holding the token queue.
             // Every transfer fails while the token is blocked, so the entry fails as it would with
             // no limit: a plain withdrawal bounces back and a deposit bounce-back is parked.
             _payWithdrawal(withdrawal);
@@ -1604,14 +1607,17 @@ contract ZonePortal is IZonePortal {
         address _token = withdrawal.token;
         QueuedWithdrawals storage tokenQueue = _queuedWithdrawals[_token];
         uint64 queueIndex = tokenQueue.tail;
-        // A deposit bounce-back's payout emits no senderTag, so its record leaves that slot empty.
-        bytes32 senderTag = withdrawal.fallbackNonce != 0 ? withdrawal.senderTag : bytes32(0);
+        // A deposit bounce-back's payout emits no senderTag and carries no memo, so its record
+        // leaves those slots empty.
+        bool isUserWithdrawal = withdrawal.fallbackNonce != 0;
+        bytes32 senderTag = isUserWithdrawal ? withdrawal.senderTag : bytes32(0);
         tokenQueue.entries[queueIndex] = QueuedWithdrawal({
             to: withdrawal.to,
             fallbackNonce: withdrawal.fallbackNonce,
             partlyPaid: false,
             senderTag: senderTag,
-            remaining: withdrawal.amount
+            remaining: withdrawal.amount,
+            memo: isUserWithdrawal ? withdrawal.memo : bytes32(0)
         });
         tokenQueue.tail = queueIndex + 1;
         emit WithdrawalQueued(
@@ -1686,9 +1692,17 @@ contract ZonePortal is IZonePortal {
         newAvailable = available;
         uint128 remaining = entry.remaining;
         uint128 pay = maxAmount == 0 || remaining <= maxAmount ? remaining : maxAmount;
-        if (maxAmount != 0 && available < pay) return (false, available);
         address to = entry.to;
         uint64 fallbackNonce = entry.fallbackNonce;
+
+        // A plain withdrawal whose recipient now fails its role checks would bounce once paid, so
+        // its remainder returns to the zone now instead of holding the queue until capacity refills.
+        if (fallbackNonce != 0 && !_canReceivePlainWithdrawal(to)) {
+            _bounceWithdrawal(token, to, entry.senderTag, remaining, fallbackNonce);
+            emit QueuedWithdrawalPaid(token, queueIndex, 0, 0);
+            return (true, available);
+        }
+        if (maxAmount != 0 && available < pay) return (false, available);
 
         if (fallbackNonce == 0) {
             // The fee is attempted once, on the first payment, and capped at that payment.
@@ -1707,7 +1721,7 @@ contract ZonePortal is IZonePortal {
             }
         } else {
             bytes32 senderTag = entry.senderTag;
-            if (!_deliverPlainWithdrawal(token, to, senderTag, pay)) {
+            if (!_deliverPlainWithdrawal(token, to, senderTag, pay, entry.memo)) {
                 // The whole remainder returns to the zone, which consumes no capacity.
                 _bounceWithdrawal(token, to, senderTag, remaining, fallbackNonce);
                 emit QueuedWithdrawalPaid(token, queueIndex, 0, 0);
@@ -1771,7 +1785,11 @@ contract ZonePortal is IZonePortal {
     function _deliverWithdrawal(Withdrawal calldata withdrawal) internal returns (bool success) {
         if (withdrawal.gasLimit == 0) {
             return _deliverPlainWithdrawal(
-                withdrawal.token, withdrawal.to, withdrawal.senderTag, withdrawal.amount
+                withdrawal.token,
+                withdrawal.to,
+                withdrawal.senderTag,
+                withdrawal.amount,
+                withdrawal.memo
             );
         }
         // Isolate callback effects so failure can be caught without reverting the dequeue.
@@ -1793,22 +1811,26 @@ contract ZonePortal is IZonePortal {
         }
     }
 
-    /// @dev Attempts to transfer amount of a plain withdrawal to its recipient and emits
-    ///      WithdrawalProcessed on success.
+    /// @dev Attempts to transfer amount of a plain withdrawal to its recipient, with its memo if
+    ///      nonzero, and emits WithdrawalProcessed on success.
     function _deliverPlainWithdrawal(
         address token,
         address to,
         bytes32 senderTag,
-        uint128 amount
+        uint128 amount,
+        bytes32 memo
     )
         internal
         returns (bool success)
     {
-        // Re-check current roles without reverting so an in-flight withdrawal to a revoked
-        // account or newly registered gateway bounces without blocking the FIFO.
-        success = (!_isGatewayEnforced || !hasRole(to, Role.CallbackGateway)) && _isAllowed(to)
-            && _tryTransfer(token, to, amount);
+        success = _canReceivePlainWithdrawal(to) && _tryTransfer(token, to, amount, memo);
         if (success) emit WithdrawalProcessed(to, senderTag, token, amount, true);
+    }
+
+    /// @dev Re-checks current roles without reverting, so an in-flight plain withdrawal to a
+    ///      revoked account or newly registered gateway bounces without blocking the FIFO.
+    function _canReceivePlainWithdrawal(address to) internal view returns (bool) {
+        return (!_isGatewayEnforced || !hasRole(to, Role.CallbackGateway)) && _isAllowed(to);
     }
 
     /// @dev Returns a whole main-queue user withdrawal to its zone fallback recipient.
@@ -1956,6 +1978,26 @@ contract ZonePortal is IZonePortal {
         internal
         returns (bool success)
     {
+        return _tryTransfer(token, to, amount, bytes32(0));
+    }
+
+    /// @notice Attempt a TIP-20 transfer carrying `memo`, without bubbling recipient/policy reverts.
+    /// @dev A nonzero `memo` pays out with `transferWithMemo`, so the recipient sees it in a
+    ///      `TransferWithMemo` event; a zero `memo` pays out with a plain `transfer`.
+    /// @param token The TIP-20 token to transfer.
+    /// @param to The recipient address.
+    /// @param amount The token amount to transfer.
+    /// @param memo The memo to attach, or zero for none.
+    /// @return success True if the transfer completed directly to `to`.
+    function _tryTransfer(
+        address token,
+        address to,
+        uint128 amount,
+        bytes32 memo
+    )
+        internal
+        returns (bool success)
+    {
         address effectiveRecipient;
         try StdPrecompiles.ADDRESS_REGISTRY.resolveRecipient(to) returns (address resolved) {
             effectiveRecipient = resolved;
@@ -1971,6 +2013,14 @@ contract ZonePortal is IZonePortal {
             if (!authorized) return false;
         } catch {
             return false;
+        }
+
+        if (memo != bytes32(0)) {
+            try ITIP20(token).transferWithMemo(to, amount, memo) {
+                return true;
+            } catch {
+                return false;
+            }
         }
 
         try ITIP20(token).transfer(to, amount) returns (bool ok) {

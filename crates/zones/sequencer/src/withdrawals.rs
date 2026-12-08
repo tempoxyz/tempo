@@ -89,15 +89,15 @@ const PROCESS_SIMPLE_WITHDRAWAL_ITEM_OVERHEAD_GAS: u64 = 1_000_000;
 /// token queue.
 ///
 /// Foundry traces of the T15 portal, with cold accounts and no TIP-1060 storage credits, used
-/// 1,026,244 gas for a queued plain withdrawal that also creates its token queue's bounds slot
-/// (four slots created in `Refund` mode, charged upfront whatever credits the portal holds), plus
-/// about 2,750 calldata gas. A queued deposit bounce-back used at most 775,905, within
+/// 1,292,178 gas for a queued plain withdrawal with a memo that also creates its token queue's
+/// bounds slot (five slots created in `Refund` mode, charged upfront whatever credits the portal
+/// holds), plus about 2,800 calldata gas. A queued deposit bounce-back used at most 788,147, within
 /// [`PROCESS_DEPOSIT_BOUNCEBACK_ITEM_OVERHEAD_GAS`]. A one-record batch, in a portal that had
-/// processed no withdrawal before, used 1,578,723 in all, within
+/// processed no withdrawal before, used 1,846,808 in all, within
 /// [`PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS`] plus this allowance.
 /// `test_gas_queuedEntriesFitProcessWithdrawalsReservations` in `crates/zones/contracts` checks
 /// these allowances.
-const T15_PROCESS_SIMPLE_WITHDRAWAL_ITEM_OVERHEAD_GAS: u64 = 1_100_000;
+const T15_PROCESS_SIMPLE_WITHDRAWAL_ITEM_OVERHEAD_GAS: u64 = 1_400_000;
 
 /// Planner-only fixed allowance for a callback withdrawal, excluding its forwarded callback gas.
 const PROCESS_CALLBACK_WITHDRAWAL_ITEM_OVERHEAD_GAS: u64 = 1_750_000;
@@ -1366,10 +1366,10 @@ mod tests {
     #[test]
     fn t15_batches_fit_worst_case_queued_records() {
         // A one-record batch, and each later record that also creates its token's queue slot.
-        const FIRST_PLAIN: u64 = 1_578_723;
-        const NEXT_PLAIN: u64 = 1_026_244;
-        const FIRST_BOUNCEBACK: u64 = 1_328_477;
-        const NEXT_BOUNCEBACK: u64 = 775_905;
+        const FIRST_PLAIN: u64 = 1_846_808;
+        const NEXT_PLAIN: u64 = 1_292_178;
+        const FIRST_BOUNCEBACK: u64 = 1_343_371;
+        const NEXT_BOUNCEBACK: u64 = 788_147;
         const INTRINSIC: u64 = 21_000;
         const CALLDATA_PER_ITEM: u64 = 2_800;
 

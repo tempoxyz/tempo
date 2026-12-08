@@ -477,13 +477,14 @@ struct WithdrawalLimit {
 }
 
 /// @notice A plain withdrawal or deposit bounce-back waiting in its token queue: what its payout
-///         reads. Three slots.
+///         reads. Four slots; zero ones are never written.
 struct QueuedWithdrawal {
     address to; // Tempo recipient
     uint64 fallbackNonce; // 0 for a deposit bounce-back
     bool partlyPaid; // a deposit bounce-back's first payment was made and its fee attempted
     bytes32 senderTag; // 0 for a deposit bounce-back
     uint128 remaining; // amount not yet paid
+    bytes32 memo; // the plain withdrawal's memo, paid with each installment; 0 for a bounce-back
 }
 
 /// @notice Per-token queue of withdrawals waiting for withdrawal-limit capacity.
@@ -1127,8 +1128,8 @@ interface IZonePortal {
     /// @notice Set, change or remove the outflow limit for `token`.
     /// @dev Only the admin. (0, 0) removes the limit; otherwise period is nonzero and divides
     ///      maxAmount. Once abdication of PausePortal is scheduled, reverts with
-    ///      WithdrawalLimitTightened unless
-    ///      the call removes the limit or raises both maxAmount and the refill rate.
+    ///      WithdrawalLimitTightened unless the call removes the limit or, for a limited token,
+    ///      neither lowers maxAmount nor lengthens period.
     /// @param token Token to limit, enabled or not.
     /// @param maxAmount Capacity in raw token units, refilled over `period`.
     /// @param period Seconds to refill from empty to `maxAmount`.
@@ -1330,7 +1331,10 @@ interface IZoneInbox {
     );
 
     event WithdrawalBounceBackProcessed(
-        address indexed zoneFallbackRecipient, address token, uint128 amount
+        address indexed zoneFallbackRecipient,
+        uint64 indexed fallbackNonce,
+        address token,
+        uint128 amount
     );
 
     event WithdrawalBounceBackPending(

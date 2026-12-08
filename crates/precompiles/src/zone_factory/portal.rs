@@ -63,7 +63,7 @@ pub struct PortalWithdrawalLimit {
     updated_at: u64,
 }
 
-/// TIP-1150 queued withdrawal record, three slots per entry.
+/// TIP-1150 queued withdrawal record, four slots per entry.
 #[derive(Debug, Clone, Copy, Storable)]
 pub struct PortalQueuedWithdrawal {
     to: Address,
@@ -71,6 +71,7 @@ pub struct PortalQueuedWithdrawal {
     partly_paid: bool,
     sender_tag: B256,
     remaining: u128,
+    memo: B256,
 }
 
 /// TIP-1150 token queue stored per token by ZonePortal.

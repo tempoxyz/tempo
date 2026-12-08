@@ -248,6 +248,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         assertEq(record.fallbackNonce, w.fallbackNonce, "record.fallbackNonce");
         assertEq(record.senderTag, w.fallbackNonce == 0 ? bytes32(0) : w.senderTag, "senderTag");
         assertEq(record.remaining, remaining, "record.remaining");
+        assertEq(record.memo, w.fallbackNonce == 0 ? bytes32(0) : w.memo, "record.memo");
     }
 
     /// @dev Asserts every storage slot of the record at index is zero.
@@ -255,7 +256,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         bytes32 queue = keccak256(abi.encode(token, QUEUED_WITHDRAWALS_SLOT));
         bytes32 entries = bytes32(uint256(queue) + 1);
         uint256 slot = uint256(keccak256(abi.encode(index, entries)));
-        for (uint256 i; i < 3; ++i) {
+        for (uint256 i; i < 4; ++i) {
             assertEq(vm.load(address(portal), bytes32(slot + i)), bytes32(0), "record slot");
         }
     }
@@ -736,6 +737,72 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         _assertRecordDeleted(address(pathUSD), 0);
     }
 
+    /// A queued plain withdrawal pays every installment with its memo, so the recipient sees it in
+    /// each TransferWithMemo event.
+    function test_queuedWithdrawal_paysEachInstallmentWithMemo() public {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        Withdrawal memory w = _plain(address(pathUSD), bob, 1500e6);
+        w.memo = keccak256("invoice 42");
+        _withdraw(_one(w));
+        _assertRecord(address(pathUSD), 0, w, 1500e6);
+
+        vm.expectEmit(true, true, true, true, address(pathUSD));
+        emit ITIP20.TransferWithMemo(address(portal), bob, MAX, w.memo);
+        vm.expectEmit(address(portal));
+        emit IZonePortal.QueuedWithdrawalPaid(address(pathUSD), 0, MAX, 500e6);
+        assertEq(_processQueued(address(pathUSD)), 0);
+
+        _skip(PERIOD);
+        vm.expectEmit(true, true, true, true, address(pathUSD));
+        emit ITIP20.TransferWithMemo(address(portal), bob, 500e6, w.memo);
+        assertEq(_processQueued(address(pathUSD)), 1);
+        assertEq(pathUSD.balanceOf(bob), 1500e6);
+        _assertRecordDeleted(address(pathUSD), 0);
+    }
+
+    /// A queued plain withdrawal whose recipient loses its role bounces its remainder back as soon
+    /// as it reaches the head, without first waiting for capacity it would not use.
+    function test_queuedWithdrawal_revokedRecipientBouncesWithoutWaitingForCapacity() public {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        Withdrawal memory w = _plain(address(pathUSD), bob, 1500e6);
+        Withdrawal memory next = _plain(address(pathUSD), charlie, 100e6);
+        _withdraw(_two(w, next));
+        _processQueued(address(pathUSD));
+        assertEq(_available(address(pathUSD)), 0);
+
+        vm.prank(admin);
+        portal.setAllowedAccount(bob, false);
+        uint64 depositsBefore = portal.depositCount();
+
+        // No capacity has refilled, yet the head completes.
+        vm.expectEmit(address(portal));
+        emit IZonePortal.WithdrawalProcessed(bob, w.senderTag, address(pathUSD), 500e6, false);
+        vm.expectEmit(address(portal));
+        emit IZonePortal.QueuedWithdrawalPaid(address(pathUSD), 0, 0, 0);
+        assertEq(_processQueued(address(pathUSD)), 1);
+        assertEq(portal.depositCount(), depositsBefore + 1);
+        assertEq(_available(address(pathUSD)), 0, "no capacity spent");
+        (uint64 head,) = _queue(address(pathUSD));
+        assertEq(head, 1, "the next record waits for capacity");
+
+        _skip(100);
+        assertEq(_processQueued(address(pathUSD)), 1);
+        assertEq(pathUSD.balanceOf(charlie), 100e6);
+    }
+
+    /// A plain withdrawal that would queue but whose recipient fails its role checks bounces back
+    /// at once instead of holding the token queue.
+    function test_disallowedRecipient_bouncesInsteadOfQueuing() public {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        address outsider = address(0xD00D);
+        uint64 depositsBefore = portal.depositCount();
+        _withdraw(_one(_plain(address(pathUSD), outsider, MAX + 1)));
+        assertEq(portal.depositCount(), depositsBefore + 1, "bounced");
+        (, uint64 tail) = _queue(address(pathUSD));
+        assertEq(tail, 0, "nothing queued");
+        assertEq(_available(address(pathUSD)), MAX, "no capacity spent");
+    }
+
     function test_paused_blocksQueuedProcessing() public {
         _setLimit(address(pathUSD), MAX, PERIOD);
         _withdraw(_one(_plain(address(pathUSD), bob, 1500e6)));
@@ -834,7 +901,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
     // PROCESS_DEPOSIT_BOUNCEBACK_ITEM_OVERHEAD_GAS) and withdrawals/token_queues.rs
     // (QUEUED_ENTRY_GAS). Change them together.
     uint256 internal constant TX_OVERHEAD_GAS = 1_250_000;
-    uint256 internal constant SIMPLE_ITEM_GAS = 1_100_000;
+    uint256 internal constant SIMPLE_ITEM_GAS = 1_400_000;
     uint256 internal constant BOUNCEBACK_ITEM_GAS = 1_250_000;
     uint256 internal constant QUEUED_ENTRY_GAS = 400_000;
     /// @dev Intrinsic gas, and calldata per withdrawal or per drain, as the planner tests count it.
@@ -907,11 +974,18 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         Withdrawal[] memory ws = new Withdrawal[](kinds.length);
         for (uint256 i; i < kinds.length; ++i) {
             ws[i] = _plain(address(token1), address(uint160(0x6000 + i)), MAX / 10);
+            ws[i].memo = keccak256(abi.encode("memo", i));
             if (kinds[i] == DrainedRecord.RefundPaid || kinds[i] == DrainedRecord.RefundParked) {
                 ws[i].fallbackNonce = 0;
             }
         }
+        // Every record queues with access open; enforcing it again fails the recipients left
+        // unallowed, without freeing a role slot that would earn the portal storage credits.
+        vm.prank(admin);
+        portal.setAccessMode(false);
         _withdraw(ws);
+        vm.prank(admin);
+        portal.setAccessMode(true);
         for (uint256 i; i < kinds.length; ++i) {
             if (kinds[i] == DrainedRecord.Paid || kinds[i] == DrainedRecord.RefundPaid) {
                 _allow(ws[i].to);
@@ -969,8 +1043,11 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         assertEq(StdPrecompiles.STORAGE_CREDITS.balanceOf(address(portal)), 0);
         _setLimit(address(pathUSD), MAX, PERIOD);
         _setLimit(address(token1), MAX, PERIOD);
+        // Plain withdrawals carry a memo, whose record slot is written only when nonzero.
         Withdrawal memory first = _plain(address(pathUSD), bob, 2 * MAX);
+        first.memo = keccak256("memo");
         Withdrawal memory plain = _plain(address(token1), charlie, 2 * MAX);
+        plain.memo = keccak256("memo");
         Withdrawal memory bounceBack = _plain(address(token1), charlie, 2 * MAX);
         bounceBack.fallbackNonce = 0;
 
@@ -1243,7 +1320,10 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         Withdrawal memory c = _plain(address(pathUSD), outsider, 100e6);
         _withdraw(_one(_plain(address(pathUSD), charlie, MAX)));
         _withdraw(_two(_plain(address(pathUSD), bob, 1500e6), _depositBounceBack(200e6)));
+        // Queued while its recipient is allowed, so it fails only once revoked.
+        _allow(outsider);
         _withdraw(_one(c));
+        _disallow(outsider);
         // Far more unsettled entries than one Zone block processes.
         _setUnprocessedDeposits(1000);
         uint64 depositsBefore = portal.depositCount();
@@ -1273,7 +1353,10 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         _setLimit(address(pathUSD), MAX, PERIOD);
         address outsider = address(0xD00D);
         Withdrawal memory w = _plain(address(pathUSD), outsider, 1500e6);
+        // Queued while its recipient is allowed, so it fails only once revoked.
+        _allow(outsider);
         _withdraw(_two(_plain(address(pathUSD), bob, MAX), w));
+        _disallow(outsider);
 
         // Failed transfers of the unlimited token bounce from the main queue, one entry each,
         // until the next append is a checkpoint entry.

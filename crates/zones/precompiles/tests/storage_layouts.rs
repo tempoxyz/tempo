@@ -122,7 +122,8 @@ fn zone_portal_withdrawal_limit_structs_match_solidity() {
             fallback_nonce,
             partly_paid,
             sender_tag,
-            remaining
+            remaining,
+            memo
         )
     };
     if let Err(errors) = compare_nested_struct_type(&solidity, "struct QueuedWithdrawal", &record) {
