@@ -10,10 +10,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+axum.workspace = true
 clap.workspace = true
 libc.workspace = true
 metrics.workspace = true
-metrics-exporter-prometheus = { workspace = true, features = ["http-listener"] }
+metrics-exporter-prometheus.workspace = true
 reth-metrics.workspace = true
 tokio.workspace = true
 tokio-vsock.workspace = true
