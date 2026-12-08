@@ -117,8 +117,9 @@ pub(crate) fn next_unique_chain_id() -> u64 {
         .expect("test zone ID fits in u32")
 }
 
-/// Returns the [`TEST_MNEMONIC`] signer at a BIP-44 index. Only for fixed roles and owners.
+/// Returns the [`TEST_MNEMONIC`] signer at an unhardened BIP-44 index. Only for fixed roles and owners.
 pub(crate) fn signer_at(index: u32) -> PrivateKeySigner {
+    assert!(index < 1 << 31, "BIP-44 address index must be unhardened");
     TEST_MNEMONIC_PARENT
         .child(index)
         .expect("valid derivation index")
@@ -5178,5 +5179,16 @@ impl L1Fixture {
             nonce,
             tag,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "BIP-44 address index must be unhardened")]
+    fn signer_at_rejects_first_hardened_index() {
+        signer_at(1 << 31);
     }
 }

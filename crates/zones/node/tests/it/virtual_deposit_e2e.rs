@@ -3,6 +3,7 @@
 //! sender on L1.
 
 use alloy::primitives::{Address, B256, FixedBytes, U256, keccak256};
+use serde::Deserialize as _;
 use std::time::Duration;
 use tempo_contracts::{
     precompiles::ITIP20,
@@ -23,6 +24,7 @@ use crate::utils::{
     spawn_sequencer,
 };
 use zone_node::{DepositAllowlist, DepositAllowlistAdmin};
+use zone_rpc::types::DeriveDepositAddressesResponse;
 
 const L1_TIMEOUT: Duration = Duration::from_secs(30);
 const KEY: B256 = B256::repeat_byte(0x5a);
@@ -625,8 +627,8 @@ async fn test_creator_derives_addresses_without_seeing_results() -> eyre::Result
     // The self-registration was submitted last. Once it settles, both are visible to derivation.
     let own_derived = loop {
         let response = derive(&recipient, own).await?;
-        if response.get("result").is_some() {
-            break response;
+        if let Some(result) = response.get("result") {
+            break DeriveDepositAddressesResponse::deserialize(result)?;
         }
         eyre::ensure!(
             tokio::time::Instant::now() < deadline,
@@ -634,41 +636,29 @@ async fn test_creator_derives_addresses_without_seeing_results() -> eyre::Result
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
-    let by_creator = derive(&creator, created).await?;
-    let by_creator = &by_creator["result"];
-    assert_eq!(
-        serde_json::from_value::<Address>(by_creator["recipient"].clone())?,
-        recipient.address()
-    );
-    assert_eq!(
-        serde_json::from_value::<Address>(by_creator["creator"].clone())?,
-        creator.address()
-    );
-    let by_recipient = derive(&recipient, created).await?;
-    assert_eq!(&by_recipient["result"], by_creator);
+    let created_address = deposit_address(zone_id, created.0, 1);
+    for signer in [&creator, &recipient] {
+        let response = derive(signer, created).await?;
+        let derived = DeriveDepositAddressesResponse::deserialize(&response["result"])?;
+        assert_eq!(derived.version, 1);
+        assert_eq!(derived.recipient, recipient.address());
+        assert_eq!(derived.creator, creator.address());
+        assert_eq!(derived.addresses, [created_address]);
+    }
     assert!(derive(&creator, own).await?.get("result").is_none());
 
     // A self-named creator binds no creator.
-    assert_eq!(
-        serde_json::from_value::<Address>(own_derived["result"]["creator"].clone())?,
-        Address::ZERO
-    );
+    assert_eq!(own_derived.creator, Address::ZERO);
+    let own_address = deposit_address(zone_id, own.0, 1);
+    assert_eq!(own_derived.addresses, [own_address]);
 
     // Pay one address under each master ID.
-    let created_address: Vec<Address> = serde_json::from_value(by_creator["addresses"].clone())?;
-    let own_address: Vec<Address> =
-        serde_json::from_value(own_derived["result"]["addresses"].clone())?;
-    assert_eq!(
-        created_address,
-        vec![deposit_address(zone_id, created.0, 1)]
-    );
-    assert_eq!(own_address, vec![deposit_address(zone_id, own.0, 1)]);
     let amount = 2_000_000u128;
     let fee = ZonePortal::new(portal_address, l1.provider())
         .calculateDepositFee()
         .call()
         .await?;
-    for to in [created_address[0], own_address[0]] {
+    for to in [created_address, own_address] {
         let receipt = ITIP20::new(PATH_USD_ADDRESS, relayer.l1_provider())
             .transfer(to, U256::from(amount))
             .send()
