@@ -4841,6 +4841,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ephyra"
+version = "0.0.1"
+source = "git+https://github.com/datadog-labs/ephyra?rev=d39a4cfd46596fa921cd5526084b44ca78187368#d39a4cfd46596fa921cd5526084b44ca78187368"
+dependencies = [
+ "ephyra-macros",
+ "rand_chacha 0.9.0",
+ "rand_core 0.9.5",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ephyra-macros"
+version = "0.0.1"
+source = "git+https://github.com/datadog-labs/ephyra?rev=d39a4cfd46596fa921cd5526084b44ca78187368#d39a4cfd46596fa921cd5526084b44ca78187368"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
+]
+
+[[package]]
 name = "equator"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -17602,6 +17624,30 @@ dependencies = [
  "test-case",
  "zone-chainspec",
  "zone-evm",
+ "zone-precompiles",
+ "zone-primitives",
+]
+
+[[package]]
+name = "zone-fuzz-pbt"
+version = "1.19.2"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-genesis",
+ "alloy-primitives",
+ "alloy-signer",
+ "alloy-signer-local",
+ "alloy-sol-types",
+ "ephyra",
+ "serde_json",
+ "tempo-chainspec",
+ "tempo-contracts",
+ "tempo-fuzz-types",
+ "tempo-precompiles",
+ "tempo-primitives",
+ "tracing-subscriber",
+ "zone-fuzz-harness",
  "zone-precompiles",
  "zone-primitives",
 ]

@@ -1,0 +1,34 @@
+[package]
+name = "zone-fuzz-pbt"
+description = "Property-based tests of the zone fuzz harness's TIP-1154 account invariants, with ephyra"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+tempo-chainspec.workspace = true
+tempo-contracts = { workspace = true, features = ["std"] }
+tempo-fuzz-types.workspace = true
+tempo-precompiles = { workspace = true, features = ["test-utils"] }
+tempo-primitives = { workspace = true, features = ["reth"] }
+zone-fuzz-harness = { path = ".." }
+zone-precompiles = { workspace = true, features = ["std"] }
+zone-primitives = { workspace = true, features = ["std"] }
+
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
+alloy-genesis.workspace = true
+alloy-primitives.workspace = true
+alloy-signer.workspace = true
+alloy-signer-local.workspace = true
+alloy-sol-types.workspace = true
+serde_json = { workspace = true, default-features = true }
+ephyra = { git = "https://github.com/datadog-labs/ephyra", rev = "d39a4cfd46596fa921cd5526084b44ca78187368" }
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }

@@ -56,6 +56,7 @@ members = [
   "crates/zones/evm",
   "crates/zones/exithatch",
   "crates/zones/fuzz-harness",
+  "crates/zones/fuzz-harness/pbt",
   "crates/zones/l1",
   "crates/zones/node",
   "crates/zones/p2p",
