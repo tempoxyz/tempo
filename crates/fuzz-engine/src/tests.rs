@@ -44,7 +44,7 @@ use tempo_fuzz_types::{
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TxIndex, TxOutcome,
 };
 use tempo_invariants::{
-    Area, MIN_INV_HARDFORK, block, dex, fee_amm, signature_verifier, storage, tip20, tx,
+    Area, BlockEnv, MIN_INV_HARDFORK, block, dex, fee_amm, signature_verifier, storage, tip20, tx,
     validator_config, virtual_addresses,
 };
 use tempo_precompiles::{
@@ -412,15 +412,15 @@ fn the_dev_genesis_holds_every_invariant_at_every_judged_hardfork() {
         .filter(|hardfork| **hardfork >= MIN_INV_HARDFORK)
     {
         let context = BlockHeaderInput::Context(context(hardfork, 0));
-        let env = evm_config
-            .evm_env(&chain::header(spec.as_ref(), &context).unwrap())
-            .unwrap();
+        let header = chain::header(spec.as_ref(), &context).unwrap();
+        let env = evm_config.evm_env(&header).unwrap();
         assert_eq!(env.spec, hardfork);
         let (mut failures, mut report) = (Vec::new(), Report::default());
         invariants::check(
             &Tempo,
             &db,
             &evm_config,
+            BlockEnv::from_header(&header, env.spec, env.version.chain_id),
             env,
             &InvariantScope::Execution,
             |_| true,
