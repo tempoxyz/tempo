@@ -756,3 +756,63 @@ fn scope_order_case() {
     for r in outcome.receipts.iter().filter(|r| matches!(r.tx, TxIndex::Input(_))) { println!("engine block {} {:?} {:?}", r.block_index, r.outcome, r.output); }
     println!("check: {:?}", run(&s));
 }
+
+/// Replaying a scenario's zone blocks against the Tempo state recorded at each block, as a zone
+/// corpus records it, runs as against the Tempo chain itself.
+#[test]
+fn recorded_l1_replays_chain() {
+    use zone_fuzz_harness::{L1Input, ZoneHarnessInput};
+    let config = Config::default().tests(200).name("recorded_l1_replays_chain");
+    let generator = gen_scenario.with_shrink(shrink_scenario);
+    check(&config, generator, |s: Scenario| {
+        let built = s.build();
+        let zone = built.input.input.clone();
+        let blocks = zone_fuzz_pbt::recorded_l1(&built);
+        let (chain, chain_rejection) = zone_fuzz_harness::run(built.input);
+        let (recorded, recorded_rejection) = zone_fuzz_harness::run(ZoneHarnessInput {
+            l1: L1Input::Recorded(blocks),
+            input: zone,
+        });
+        if chain_rejection.is_some() || recorded_rejection.is_some() {
+            if format!("{chain_rejection:?}") != format!("{recorded_rejection:?}") {
+                ephyra::signature("rejection differs");
+                return Err(format!("rejections differ: chain {chain_rejection:?}, recorded {recorded_rejection:?}"));
+            }
+            return Ok(());
+        }
+        let (TempoHarnessOutcome::Blockchain(chain), TempoHarnessOutcome::Blockchain(recorded)) = (chain, recorded) else {
+            return Err("not blockchain outcomes".into());
+        };
+        let ran = chain.receipts.iter().map(|r| r.block_index).max();
+        let pick = |o: &tempo_fuzz_types::TempoExecutionOutcome| -> Vec<String> {
+            o.receipts
+                .iter()
+                .filter(|r| ran.is_some_and(|ran| r.block_index <= ran))
+                // advanceTempo carries the imported header, which a replay makes up.
+                .filter(|r| matches!(r.tx, TxIndex::Input(_)))
+                .map(|r| format!("{r:?}"))
+                .collect()
+        };
+        let (a, b) = (pick(&chain), pick(&recorded));
+        if a != b {
+            ephyra::signature("receipts differ");
+            let at = a.iter().zip(&b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
+            return Err(format!(
+                "receipts differ at {at} ({} vs {}):\nchain    {:?}\nrecorded {:?}",
+                a.len(),
+                b.len(),
+                a.get(at),
+                b.get(at)
+            ));
+        }
+        let ids = |o: &tempo_fuzz_types::TempoExecutionOutcome| -> Vec<String> {
+            o.invariant_failures.iter().map(|f| format!("{} {}", f.violation.id, f.violation.detail)).collect()
+        };
+        if ids(&chain) != ids(&recorded) {
+            ephyra::signature("invariant failures differ");
+            return Err(format!("invariant failures differ: chain {:?} recorded {:?}", ids(&chain), ids(&recorded)));
+        }
+        Ok(())
+    })
+    .assert_passed();
+}

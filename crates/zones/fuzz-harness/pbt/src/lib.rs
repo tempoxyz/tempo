@@ -55,7 +55,7 @@ use tempo_primitives::{
         configurable_account_digest,
     },
 };
-use zone_fuzz_harness::{L1Input, ZoneHarnessInput};
+use zone_fuzz_harness::{L1Input, L1RecordedInput, L1StateInput, ZoneHarnessInput};
 use zone_precompiles::zone_identity::{L1Policy, ZoneIdentity};
 use zone_primitives::constants::zone_chain_id;
 
@@ -3016,6 +3016,39 @@ fn genesis_account(address: Address) -> AccountInput {
             .map(|(slot, value)| ((*slot).into(), (*value).into()))
             .collect(),
     }
+}
+
+/// The Tempo state a zone reads at each of the scenario's Tempo blocks, as a zone corpus records
+/// it: the genesis storage with the portal's, and each block's commitments by the model.
+pub fn recorded_l1(built: &Built) -> L1RecordedInput {
+    let mut storage: BTreeMap<Address, BTreeMap<U256, U256>> = BTreeMap::new();
+    for (address, account) in GENESIS.alloc.iter() {
+        let slots: BTreeMap<U256, U256> = account
+            .storage
+            .iter()
+            .flatten()
+            .map(|(slot, value)| ((*slot).into(), (*value).into()))
+            .collect();
+        if !slots.is_empty() {
+            storage.insert(*address, slots);
+        }
+    }
+    for (address, account) in tempo_pre_state().accounts {
+        storage.entry(address).or_default().extend(account.storage);
+    }
+    let block = |committed: Option<&Committed>| L1StateInput {
+        storage: storage.clone(),
+        commitments: committed
+            .into_iter()
+            .flatten()
+            .map(|(address, config)| (*address, config.commitment().expect("a valid configuration")))
+            .collect(),
+    };
+    let mut blocks = BTreeMap::from([(0, block(None))]);
+    for (i, committed) in built.committed.iter().enumerate() {
+        blocks.insert(i as u64 + 1, block(Some(committed)));
+    }
+    L1RecordedInput { blocks, ..Default::default() }
 }
 
 /// Tempo's genesis with the zone's portal enforcing ZoneIdentity and pathUSD enabled.
