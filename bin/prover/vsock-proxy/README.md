@@ -66,6 +66,13 @@ the active gauge and session duration reflect that lifetime. All metrics are
 registered at startup, with descriptions derived from the `ProxyMetrics` struct.
 No client addresses or error strings are used as labels.
 
+## Readiness
+
+The metrics listener also serves `/ready`. It returns 200 once the proxy has
+connected to the enclave's VSOCK port and 503 until then. The enclave listens
+only after it has initialized, and the result is latched after the first
+success, so a busy enclave stays ready.
+
 ## Why not `socat`?
 
 Nitro Enclave connections must use the guest-to-host VSOCK transport. When a
