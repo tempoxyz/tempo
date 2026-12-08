@@ -1409,6 +1409,12 @@ fn a_zone_stops_at_a_tempo_block_registering_a_key_its_sequencer_does_not_hold()
 #[test]
 #[ignore = "needs ZONE_INPUT"]
 fn replay_zone_input() {
+    // Fuzzers sign with mocks, so accept them as the fuzzer's harness did.
+    assert_ne!(
+        crate::tempo_fuzz_enable_mock_crypto_v1(),
+        0,
+        "mocks are enabled"
+    );
     let bytes = std::fs::read(std::env::var("ZONE_INPUT").expect("ZONE_INPUT")).unwrap();
     let input: ZoneHarnessInput = bincode::deserialize(&bytes).unwrap();
     if std::env::var_os("ZONE_INPUT_DEBUG").is_some() {
