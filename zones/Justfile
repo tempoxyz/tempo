@@ -351,9 +351,12 @@ send-withdrawal amount="1000000" to="" token="0x20C00000000000000000000000000000
         exit 1
     fi
     SENDER="0x${REQUESTED:26:40}"
-    mapfile -t FIELDS < <(cast abi-decode \
+    # Prints line $1 (1-based) of DECODED, one decoded field per line. Avoids mapfile and other
+    # bash-4 features, since /bin/bash on stock macOS is bash 3.2.
+    field() { echo "$DECODED" | sed -n "${1}p"; }
+    DECODED=$(cast abi-decode \
         --input "f(address,address,uint128,uint128,bytes32,uint64,uint64,bytes,bytes)" "${REQUESTED#*,}")
-    FALLBACK_NONCE=$(printf '0x%016x' "${FIELDS[6]%% *}")
+    FALLBACK_NONCE=$(printf '0x%016x' "$(field 7 | cut -d' ' -f1)")
     SENDER_TAG=$(cast keccak "$(cast concat-hex "$SENDER" "$L2_TX" "$FALLBACK_NONCE")" | tr '[:upper:]' '[:lower:]')
     QUEUE_INDEX=""
     while true; do
@@ -362,15 +365,23 @@ send-withdrawal amount="1000000" to="" token="0x20C00000000000000000000000000000
         if [[ -z "$QUEUE_INDEX" ]]; then
             # Read WithdrawalProcessed before WithdrawalQueued: an installment is always emitted
             # after its record was queued, so a queued record is never mistaken for a payout.
-            LOGS=$(cast logs --address "$PORTAL" --from-block "$FROM_BLOCK" --rpc-url "$HTTP_RPC" \
+            # Retry the poll if either lookup fails: without the queue log, an installment's
+            # WithdrawalProcessed would be taken for the whole withdrawal.
+            if ! LOGS=$(cast logs --address "$PORTAL" --from-block "$FROM_BLOCK" --rpc-url "$HTTP_RPC" \
                 "WithdrawalProcessed(address indexed to, bytes32 indexed senderTag, address token, uint128 amount, bool callbackSuccess)" \
-                "$TO" "$SENDER_TAG" --json 2>/dev/null || echo "[]")
-            QUEUED=$(cast logs --address "$PORTAL" --from-block "$FROM_BLOCK" --rpc-url "$HTTP_RPC" \
+                "$TO" "$SENDER_TAG" --json 2>/dev/null); then
+                sleep 0.25
+                continue
+            fi
+            if ! QUEUED=$(cast logs --address "$PORTAL" --from-block "$FROM_BLOCK" --rpc-url "$HTTP_RPC" \
                 "WithdrawalQueued(address indexed token, uint256 indexed queueIndex, address to, uint128 amount, bytes32 senderTag, uint64 fallbackNonce)" \
-                "{{token}}" --json 2>/dev/null || echo "[]")
+                "{{token}}" --json 2>/dev/null); then
+                sleep 0.25
+                continue
+            fi
             for row in $(echo "$QUEUED" | jq -r '.[]? | "\(.topics[2]),\(.data)"'); do
-                mapfile -t FIELDS < <(cast abi-decode --input "f(address,uint128,bytes32,uint64)" "${row#*,}")
-                if [[ "${FIELDS[2],,}" == "$SENDER_TAG" ]]; then
+                DECODED=$(cast abi-decode --input "f(address,uint128,bytes32,uint64)" "${row#*,}")
+                if [[ "$(field 3 | tr '[:upper:]' '[:lower:]')" == "$SENDER_TAG" ]]; then
                     QUEUE_INDEX="${row%%,*}"
                     echo "Withdrawal queued by the token's outflow limit (queue index $(printf '%d' "$QUEUE_INDEX")); waiting for its last installment..."
                     break
@@ -379,8 +390,8 @@ send-withdrawal amount="1000000" to="" token="0x20C00000000000000000000000000000
             if [[ -z "$QUEUE_INDEX" && "$LOGS" != "[]" && "$LOGS" != "" && "$LOGS" != "null" ]]; then
                 L1_TX=$(echo "$LOGS" | jq -r '.[-1].transactionHash')
                 L1_BLOCK_DEC=$(printf '%d' "$(echo "$LOGS" | jq -r '.[-1].blockNumber')")
-                mapfile -t FIELDS < <(cast abi-decode --input "f(address,uint128,bool)" "$(echo "$LOGS" | jq -r '.[-1].data')")
-                if [[ "${FIELDS[2]}" != "true" ]]; then
+                DECODED=$(cast abi-decode --input "f(address,uint128,bool)" "$(echo "$LOGS" | jq -r '.[-1].data')")
+                if [[ "$(field 3)" != "true" ]]; then
                     echo "Withdrawal failed on L1 and was returned to the zone (block $L1_BLOCK_DEC)."
                     echo "Explorer: https://explore.moderato.tempo.xyz/tx/$L1_TX"
                     exit 1
@@ -396,12 +407,12 @@ send-withdrawal amount="1000000" to="" token="0x20C00000000000000000000000000000
                 "{{token}}" "$QUEUE_INDEX" --json 2>/dev/null || echo "[]")
             LAST=$(echo "$LOGS" | jq -r '.[-1]? // empty | "\(.transactionHash),\(.blockNumber),\(.data)"')
             if [[ -n "$LAST" ]]; then
-                mapfile -t FIELDS < <(cast abi-decode --input "f(uint128,uint128)" "${LAST##*,}")
-                if [[ "${FIELDS[1]%% *}" == "0" ]]; then
+                DECODED=$(cast abi-decode --input "f(uint128,uint128)" "${LAST##*,}")
+                if [[ "$(field 2 | cut -d' ' -f1)" == "0" ]]; then
                     L1_TX="${LAST%%,*}"
                     L1_BLOCK=$(echo "$LAST" | cut -d, -f2)
                     # A completion that released nothing returned the unpaid remainder to the zone.
-                    if [[ "${FIELDS[0]%% *}" == "0" ]]; then
+                    if [[ "$(field 1 | cut -d' ' -f1)" == "0" ]]; then
                         echo "Withdrawal failed on L1 and its unpaid remainder was returned to the zone (block $(printf '%d' "$L1_BLOCK"))."
                         echo "Explorer: https://explore.moderato.tempo.xyz/tx/$L1_TX"
                         exit 1

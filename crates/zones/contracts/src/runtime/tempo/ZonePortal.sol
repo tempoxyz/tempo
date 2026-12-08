@@ -1653,8 +1653,13 @@ contract ZonePortal is IZonePortal {
 
         uint64 head = tokenQueue.head;
         uint64 tail = tokenQueue.tail;
+        // An unlimited token uses type(uint128).max as both cap and capacity, so payments need no
+        // limit checks and capacity is written back only for a limited token.
         uint128 maxAmount = limit.maxAmount;
-        uint128 available = maxAmount == 0 ? 0 : _refilledCapacity(limit, maxAmount);
+        bool limited = maxAmount != 0;
+        uint128 available = type(uint128).max;
+        if (limited) available = _refilledCapacity(limit, maxAmount);
+        else maxAmount = type(uint128).max;
 
         for (; completed < maxEntries && head < tail; ++completed) {
             bool complete = true;
@@ -1671,14 +1676,17 @@ contract ZonePortal is IZonePortal {
         }
 
         tokenQueue.head = head;
-        if (maxAmount != 0) _setAvailable(limit, available);
+        if (limited) _setAvailable(limit, available);
     }
 
     /// @dev Makes one payment on a token-queue record: its remainder, or maxAmount if smaller,
     ///      once available covers it. Token queues hold only plain withdrawals and deposit
     ///      bounce-backs.
     /// @return complete True if the record was fully paid, bounced back to the zone or parked.
-    /// @return newAvailable Capacity left after this payment; unchanged for a token with no limit.
+    /// @param maxAmount The token's cap, or type(uint128).max for a token with no limit.
+    /// @param available Refilled capacity, or type(uint128).max for a token with no limit, which
+    ///        payments cannot exhaust since they are bounded by the portal's uint128 balance.
+    /// @return newAvailable Capacity left after this payment.
     function _payQueuedWithdrawal(
         address token,
         QueuedWithdrawal storage entry,
@@ -1691,7 +1699,7 @@ contract ZonePortal is IZonePortal {
     {
         newAvailable = available;
         uint128 remaining = entry.remaining;
-        uint128 pay = maxAmount == 0 || remaining <= maxAmount ? remaining : maxAmount;
+        uint128 pay = remaining <= maxAmount ? remaining : maxAmount;
         address to = entry.to;
         uint64 fallbackNonce = entry.fallbackNonce;
 
@@ -1702,7 +1710,7 @@ contract ZonePortal is IZonePortal {
             emit QueuedWithdrawalPaid(token, queueIndex, 0, 0);
             return (true, available);
         }
-        if (maxAmount != 0 && available < pay) return (false, available);
+        if (available < pay) return (false, available);
 
         if (fallbackNonce == 0) {
             // The fee is attempted once, on the first payment, and capped at that payment.
@@ -1715,7 +1723,7 @@ contract ZonePortal is IZonePortal {
                 _processDepositBounceBack(token, to, pay, remaining, bouncebackFee);
             if (!refunded) {
                 // The whole remainder is parked, which consumes no capacity. Only the fee left.
-                if (maxAmount != 0) newAvailable = available - collectedFee;
+                newAvailable = available - collectedFee;
                 emit QueuedWithdrawalPaid(token, queueIndex, collectedFee, 0);
                 return (true, newAvailable);
             }
@@ -1729,7 +1737,7 @@ contract ZonePortal is IZonePortal {
             }
         }
 
-        if (maxAmount != 0) newAvailable = available - pay;
+        newAvailable = available - pay;
         remaining -= pay;
         emit QueuedWithdrawalPaid(token, queueIndex, pay, remaining);
         if (remaining == 0) return (true, newAvailable);
