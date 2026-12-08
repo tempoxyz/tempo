@@ -272,7 +272,7 @@ impl Database for Reader<'_> {
 }
 
 /// A genesis allocation as a genesis pre-state starts from it, with the storage root of each
-/// account's storage, which [`state_root`] reuses for an account whose storage is still the
+/// account's storage, which `state_root` reuses for an account whose storage is still the
 /// genesis one: most of a run's state root is otherwise rehashing genesis storage.
 #[derive(Debug, Clone)]
 pub struct GenesisState {
