@@ -660,7 +660,7 @@ async fn slh_dsa_import_bench() -> eyre::Result<()> {
             }
         }
 
-        fn next(&mut self, chain_id: u64) -> TempoTxEnvelope {
+        fn next(&mut self, chain_id: u64, gas_limit: u64) -> TempoTxEnvelope {
             let transfer = Call::new(
                 DEFAULT_FEE_TOKEN,
                 ITIP20::transferCall {
@@ -669,7 +669,7 @@ async fn slh_dsa_import_bench() -> eyre::Result<()> {
                 }
                 .abi_encode(),
             );
-            let tx = create_basic_aa_tx(chain_id, self.nonce, vec![transfer], 8_000_000);
+            let tx = create_basic_aa_tx(chain_id, self.nonce, vec![transfer], gas_limit);
             self.nonce += 1;
             let digest = Target::tx(&tx, self.address, 0).digest;
             let approvals = std::thread::scope(|scope| {
@@ -704,22 +704,25 @@ async fn slh_dsa_import_bench() -> eyre::Result<()> {
     }
     // Registers every account.
     for account in &mut accounts {
-        let tx = account.next(chain_id);
+        let tx = account.next(chain_id, 8_000_000);
         provider.send_raw_transaction(&tx.encoded_2718()).await?;
     }
     env.setup.node.advance_block().await?;
 
     // Each scenario sends txs_per_account transfers from every 8-of-8 SLH-DSA account.
+    // After the first scenario, gas limits are tight so a full payment lane fits ~106 transfers.
     let mut scenarios = Vec::new();
+    let mut gas_limit = 8_000_000;
     for (label, txs_per_account) in [
         ("8 txs x 8 SLH-DSA", 1),
         ("24 txs x 8 SLH-DSA", 3),
         ("32 txs x 8 SLH-DSA", 4),
+        ("104 txs x 8 SLH-DSA", 13),
     ] {
         let mut sent = 0;
         for _ in 0..txs_per_account {
             for account in &mut accounts {
-                let tx = account.next(chain_id);
+                let tx = account.next(chain_id, gas_limit);
                 provider.send_raw_transaction(&tx.encoded_2718()).await?;
                 sent += 1;
             }
@@ -731,6 +734,8 @@ async fn slh_dsa_import_bench() -> eyre::Result<()> {
             "{label}: {included} of {sent} transactions in one block"
         );
         scenarios.push((block.block().number(), label));
+        gas_limit = block.block().gas_used() / included as u64 + 20_000;
+        println!("BENCH {label}: block gas used {}", block.block().gas_used());
     }
 
     // Decoding the blocks drops the verification caches of their signatures.
