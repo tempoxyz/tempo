@@ -1757,15 +1757,6 @@ async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
         "{reveal_without_callback}"
     );
 
-    let zero_amount = ctx
-        .call_as_user(
-            "zone_estimateWithdrawalFee",
-            json!([{ "token": PATH_USD_ADDRESS, "to": caller.address(), "amount": U256::ZERO }]),
-            &caller,
-        )
-        .await?;
-    assert_eq!(zero_amount["error"]["code"], -32602, "{zero_amount}");
-
     let router = ctx
         .l1()
         .deploy_router(ctx.l1().native_zone_factory().await?)
@@ -1787,7 +1778,7 @@ async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
         "data": callback.data,
     }]);
 
-    // The outbox rejects callback data over its limit, and a disabled token never runs.
+    // The outbox rejects callback data over its limit.
     let mut oversized = params.clone();
     oversized[0]["data"] = json!(Bytes::from(vec![
         0;
@@ -1798,12 +1789,6 @@ async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
         .call_as_user("zone_estimateWithdrawalFee", oversized, &caller)
         .await?;
     assert_eq!(oversized["error"]["code"], -32602, "{oversized}");
-    let mut disabled = params.clone();
-    disabled[0]["token"] = json!(Address::repeat_byte(0xaa));
-    let disabled = ctx
-        .call_as_user("zone_estimateWithdrawalFee", disabled, &caller)
-        .await?;
-    assert_eq!(disabled["error"]["code"], -32602, "{disabled}");
 
     // The portal rejects a callback to an unregistered gateway, and the estimate returns that
     // revert.

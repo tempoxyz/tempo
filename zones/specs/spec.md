@@ -1150,16 +1150,14 @@ uses JSON-RPC quantity encoding. Key rotation is visible immediately on L1 and d
 Zone to process the corresponding Tempo block.
 
 `zone_estimateWithdrawalFee({ token, to, amount, data?, revealOrg? })` takes the fields of a
-`requestWithdrawal` that its callback depends on. Without `data` it estimates a plain withdrawal, and
-`revealOrg` without `data` is invalid, as are a zero `amount`, `data` longer than the outbox's
-1024-byte limit and, with `data`, a token the portal has not enabled. With `data` it needs T15 active
-on Tempo and simulates the portal's `deliverWithdrawal` call that processing the withdrawal makes, on
-the latest Tempo block's state as the next block. The simulation uses a sender tag that does not
-depend on the caller, since the real one commits to a transaction that does not exist yet, and passes
-the caller's org only when `revealOrg` is set and ZoneIdentity is enforced, as the outbox does. If the
-callback fails with the most callback gas, `MAX_WITHDRAWAL_GAS_LIMIT`, it returns Tempo's error, such
-as code 3 with the revert data. Otherwise it searches for the least callback gas limit that succeeds,
-stopping within 1.5% above it. The Tempo reads and simulations time out after 10 seconds. Its response is:
+`requestWithdrawal` that its callback depends on. Without `data` it estimates a plain withdrawal;
+`revealOrg` without `data` is invalid, as is `data` longer than the outbox's 1024-byte limit. With
+`data` it simulates the portal's `deliverWithdrawal` call on the latest Tempo block, with a sender tag
+that does not depend on the caller and the caller's org only when `revealOrg` is set and ZoneIdentity
+is enforced, as the outbox does. If `eth_estimateGas` of that call fails, it returns Tempo's error,
+such as code 3 with the revert data. Otherwise it searches below that estimate for the least callback
+gas limit that succeeds, stopping within 1.5% above it. The Tempo reads and simulations time out after
+10 seconds. Its response is:
 
 ```ts
 {
