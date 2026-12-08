@@ -313,47 +313,53 @@ pub const STEP_CHECKS: &[Check<ZoneStep>] = &[
         doc: "An access key signs as the key type its grant stores, except that a configurable signature may use an ordinary grant whose key ID has a Tempo commitment at the anchor.",
         tip: "TIP-1154",
         since: TempoHardfork::T14,
-        over: |step: &ZoneStep| user_tx(step).into_iter().map(|tx| tx.sender),
-        judge: |s, sender| {
-            let tx = user_tx(s)?;
-            let at = at_tx(s)?;
-            let inline = tx.authority.grant.map(|g| g.key_id);
-            let mut judged = false;
-            for (key, configurable) in tx.authority.access_keys() {
+        // Each key is its own subject, so one whose grant or commitment went unread counts as
+        // judged nothing rather than hiding behind another key of the transaction.
+        over: |step: &ZoneStep| {
+            user_tx(step).into_iter().flat_map(|tx| {
                 // A grant made in the same transaction is judged by TEMPO-ACCOUNT-GRANT-TYPE.
-                if inline == Some(key) {
-                    continue;
-                }
-                let Some(info) = at.zone.keys.get(&(*sender, key)) else {
-                    continue;
-                };
-                if info.keyId != key || info.isRevoked {
-                    continue;
-                }
-                let stored = info.signatureType as u8;
-                let ok = if configurable {
-                    if stored == CONFIGURABLE_KEY_TYPE {
-                        true
-                    } else if at.ineligible(key).is_some() {
-                        false
-                    } else {
-                        let Some(tempo) = at.tempo(key) else {
-                            continue;
-                        };
-                        !tempo.is_zero()
-                    }
-                } else {
-                    tx.authority.access_key_type == Some(stored)
-                };
-                if !ok {
-                    return Some(Verdict::Broken(format!(
-                        "access key {key} signs as key type {:?} under a grant of key type {stored}",
-                        tx.authority.access_key_type
-                    )));
-                }
-                judged = true;
+                let inline = tx.authority.grant.map(|g| g.key_id);
+                let mut keys: Vec<Address> = tx
+                    .authority
+                    .access_keys()
+                    .map(|(key, _)| key)
+                    .filter(|&key| inline != Some(key))
+                    .collect();
+                keys.sort_unstable();
+                keys.dedup();
+                keys
+            })
+        },
+        judge: |s, key| {
+            let key = *key;
+            let tx = user_tx(s)?;
+            // A key signing both ways is judged as a configurable one, the looser rule, first.
+            let configurable = tx
+                .authority
+                .access_keys()
+                .any(|(signer, configurable)| signer == key && configurable);
+            let at = at_tx(s)?;
+            let info = at.zone.keys.get(&(tx.sender, key))?;
+            if info.keyId != key || info.isRevoked {
+                return None;
             }
-            judged.then_some(Verdict::Holds)
+            let stored = info.signatureType as u8;
+            let ok = if configurable {
+                if stored == CONFIGURABLE_KEY_TYPE {
+                    true
+                } else if at.ineligible(key).is_some() {
+                    false
+                } else {
+                    !at.tempo(key)?.is_zero()
+                }
+            } else {
+                tx.authority.access_key_type == Some(stored)
+            };
+            ensure!(
+                ok,
+                "access key {key} signs as key type {:?} under a grant of key type {stored}",
+                tx.authority.access_key_type
+            )
         },
     },
 ];
@@ -1196,7 +1202,7 @@ mod tests {
             .unwrap();
         let expected = one(
             "TEMPO-ZONE-ACCOUNT-ACCESS-KEY-TYPE",
-            SENDER,
+            ALICE,
             &format!("access key {ALICE} signs as key type Some(3) under a grant of key type 0"),
         );
 
@@ -1265,12 +1271,46 @@ mod tests {
             ),
             one(
                 "TEMPO-ZONE-ACCOUNT-ACCESS-KEY-TYPE",
-                SENDER,
+                ALICE,
                 &format!(
                     "access key {ALICE} signs as key type Some(0) under a grant of key type 1"
                 ),
             )
         );
+    }
+
+    #[test]
+    fn an_unread_access_key_counts_as_unjudged() {
+        let unread = Address::repeat_byte(0xb0);
+        let mut pre = mirror(zone(7, &[]), &[]);
+        pre.add_access_key(
+            SENDER,
+            ALICE,
+            key_info(ALICE, SignatureType::P256),
+            Some(B256::ZERO),
+            false,
+            false,
+        );
+        let authority = Authority {
+            keys: [ALICE, unread]
+                .into_iter()
+                .map(|account| Key {
+                    role: Role::AccessKey,
+                    account,
+                })
+                .collect(),
+            access_key_type: Some(SignatureType::P256 as u8),
+            ..Default::default()
+        };
+        let s = step(pre, mirror(zone(7, &[]), &[]), effects(tx(authority)));
+        let check = STEP_CHECKS
+            .iter()
+            .find(|c| c.id == "TEMPO-ZONE-ACCOUNT-ACCESS-KEY-TYPE")
+            .unwrap();
+        let mut report = Report::default();
+        report.run(std::slice::from_ref(check), &s, None);
+        let counts = &report.counts["TEMPO-ZONE-ACCOUNT-ACCESS-KEY-TYPE"];
+        assert_eq!((counts.evaluated, counts.armed, counts.fired), (2, 1, 0));
     }
 
     fn leaves(leaf: ZoneLeaf) -> ZoneLeaves {
