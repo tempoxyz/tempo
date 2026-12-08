@@ -9,7 +9,10 @@ use std::{
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, Signature, TxKind, U256};
 use alloy_sol_types::SolCall as _;
-use evm2::{EvmFeatures, evm::SystemTx};
+use evm2::{
+    EvmFeatures,
+    evm::{AccountInfo, SystemTx},
+};
 use invariants_core::{Call, Observe as _, ObserveError, Outcome, Report, Views};
 use reth_evm::ConfigureEvm as _;
 use reth_primitives_traits::Recovered;
@@ -63,6 +66,22 @@ pub(crate) fn catalog() -> Vec<InvariantInfo> {
         .collect()
 }
 
+/// What the zone account checks carry between a run's steps, as [`crate::Zone`]'s engine checks.
+#[derive(Debug, Default)]
+pub struct Last {
+    /// What the zone showed after the last step, unless it could not be read.
+    mirror: Option<Mirror>,
+    /// Whether a step ran before.
+    stepped: bool,
+}
+
+/// Which side of a step a read sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Before,
+    After,
+}
+
 /// The zone's configurable account checks over the accounts they watch.
 #[derive(Debug, Clone)]
 pub(crate) struct AccountChecks {
@@ -99,11 +118,12 @@ impl AccountChecks {
         Self { watched: accounts }
     }
 
-    /// Checks what the zone shows after the step `state` ends against what it showed after the
-    /// run's last step, `last`, which it then replaces.
+    /// Checks what the zone shows after the step `state` ends against what it showed before it:
+    /// after the run's last step, `last`, which it then replaces, or, for the run's first step and
+    /// one after a step whose zone could not be read, as read before the step.
     pub(crate) fn check(
         &self,
-        last: &mut Option<Mirror>,
+        last: &mut Last,
         state: &StepState<'_, ZoneEvmConfig<L1>>,
         report: &mut Report,
     ) {
@@ -118,8 +138,9 @@ impl AccountChecks {
             }
             return;
         }
-        let pre = last.take();
-        let Some(zone) = self.zone(state, report) else {
+        let stepped = std::mem::replace(&mut last.stepped, true);
+        let pre = last.mirror.take();
+        let Some(zone) = self.zone(state, Side::After, report) else {
             return;
         };
         let anchor = zone.anchor();
@@ -159,9 +180,26 @@ impl AccountChecks {
         accounts.dedup();
         let leaves = self.leaves(state, &accounts, Some(&post), report);
         report.run(ZoneLeaves::CHECKS, &leaves, fork);
+        // Without the last step's mirror, the zone is read before this step. A read that fails
+        // there on the run's first step breaks [`VIEW`]; on a later one the last step's own read
+        // already did.
+        let pre = match pre {
+            Some(pre) => Some(pre),
+            None => {
+                let mut unjudged = Report::default();
+                let report = if stepped { &mut unjudged } else { &mut *report };
+                self.zone(state, Side::Before, report).map(|zone| {
+                    let tempo = match post.tempo_side() {
+                        Some(tempo) if post.zone().anchor() == zone.anchor() => tempo.clone(),
+                        _ => Tempo::new(self.commitments(state, zone.anchor().number, report)),
+                    };
+                    Mirror::new(zone, Some(tempo))
+                })
+            }
+        };
         // A block's pre- and post-execution changes are judged too: nothing but a system
         // transaction may move the anchor, and no step may change what the zone reads at one.
-        *last = Some(match pre {
+        last.mirror = Some(match pre {
             Some(mut pre) => {
                 if let Some(tx) = tx
                     && pre.zone().anchor() == post.zone().anchor()
@@ -172,7 +210,15 @@ impl AccountChecks {
                 report.run(Mirror::STEP_CHECKS, &step, fork);
                 step.post
             }
-            None => post,
+            // The step's checks applied but judged nothing.
+            None => {
+                for check in Mirror::STEP_CHECKS {
+                    if check.meta.applies(&state.env().spec) {
+                        report.counts.entry(check.id).or_default().evaluated += 1;
+                    }
+                }
+                post
+            }
         });
     }
 
@@ -302,23 +348,25 @@ impl AccountChecks {
             .collect()
     }
 
-    /// What the zone shows of the watched accounts after the step, from T14, when TIP-1154
+    /// What the zone shows of the watched accounts on `side` of the step, from T14, when TIP-1154
     /// activates.
     fn zone(
         &self,
         state: &StepState<'_, ZoneEvmConfig<L1>>,
+        side: Side,
         report: &mut Report,
     ) -> Option<ZoneModel> {
         if !state.env().spec.is_t14() {
             return None;
         }
+        let mut views = ZoneViews::new(state, side)?;
         let coded: Vec<Address> = self
             .watched
             .iter()
             .copied()
             .filter(|address| {
                 matches!(
-                    state.account(*address),
+                    views.account(*address),
                     Some(Some(info)) if info.code_hash != KECCAK256_EMPTY
                 )
             })
@@ -330,7 +378,6 @@ impl AccountChecks {
             .copied()
             .filter(|address| reserved(*address, spec))
             .collect();
-        let mut views = ZoneViews::new(state);
         let at = ZoneAt {
             tempo_state: TEMPO_STATE_ADDRESS,
             inbox: ZONE_INBOX_ADDRESS,
@@ -432,13 +479,15 @@ fn reserved(address: Address, spec: TempoHardfork) -> bool {
 /// it: the pre-state holds only what execution touched.
 struct ZoneViews<'a, 's> {
     state: &'a StepState<'s, ZoneEvmConfig<L1>>,
+    side: Side,
     evm: TempoEvm<'a>,
     chain_id: u64,
 }
 
 impl<'a, 's> ZoneViews<'a, 's> {
-    /// Views of the state after `state`'s step, in its zone block environment.
-    fn new(state: &'a StepState<'s, ZoneEvmConfig<L1>>) -> Self {
+    /// Views of the state on `side` of `state`'s step, in its zone block environment; `None`
+    /// before a pre-state checked on its own.
+    fn new(state: &'a StepState<'s, ZoneEvmConfig<L1>>, side: Side) -> Option<Self> {
         let mut env = state.env().clone();
         // A view pays no fee, so neither the sender's balance nor the block's base fee applies.
         for feature in [
@@ -454,10 +503,26 @@ impl<'a, 's> ZoneViews<'a, 's> {
             env.version.features.remove(feature);
         }
         let chain_id = env.version.chain_id;
-        Self {
+        let evm = match side {
+            Side::After => state.evm_config().evm_with_env(state.database(), env),
+            Side::Before => state
+                .evm_config()
+                .evm_with_env(state.database_before()?, env),
+        };
+        Some(Self {
             state,
-            evm: state.evm_config().evm_with_env(state.database(), env),
+            side,
+            evm,
             chain_id,
+        })
+    }
+
+    /// The account at `address` on the views' side of the step, `None` if the pre-state cannot
+    /// say.
+    fn account(&self, address: Address) -> Option<Option<AccountInfo>> {
+        match self.side {
+            Side::After => self.state.account(address),
+            Side::Before => self.state.account_before(address),
         }
     }
 }
@@ -487,7 +552,7 @@ impl Views for ZoneViews<'_, '_> {
                 // An exact pre-state that lacks the zero address would leave every view from it
                 // unanswered, yet only fees and nonces read the sender, and views charge neither:
                 // the sender is taken as empty.
-                let absent = call.from.is_none() && self.state.account(sender).is_none();
+                let absent = call.from.is_none() && self.account(sender).is_none();
                 // The EVM caches what it loads, so a call reaches the database for every key it
                 // reads only on an empty cache.
                 let cache = &mut self.evm.overlay_db_mut().cache;

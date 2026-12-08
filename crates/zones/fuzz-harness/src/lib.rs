@@ -22,6 +22,7 @@ use tempo_fuzz_engine::{Rejection, ffi};
 use tempo_fuzz_types::{PreState, TempoHarnessInput, TempoHarnessOutcome};
 use tempo_primitives::TempoTxEnvelope;
 
+pub use accounts::Last;
 pub use consensus::ZoneConsensus;
 pub use engine::{L1, Zone};
 pub use types::{L1StateInput, ZoneHarnessInput};

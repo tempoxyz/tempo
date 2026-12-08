@@ -848,3 +848,21 @@ fn the_account_checks_watch_senders_the_harness_recovers() {
     });
     assert_eq!(crate::watched(&state).0, vec![signer.address()]);
 }
+
+#[test]
+fn the_first_step_of_a_run_is_judged_against_the_pre_state() {
+    let outcome = execute(
+        TempoHardfork::T15,
+        l1(true),
+        vec![vec![transfer(0, RECIPIENT, 100)]],
+    );
+    // The block's pre-execution changes, advanceTempo, the transfer and the post-execution
+    // changes, the first judged against the zone the pre-state shows.
+    for id in [
+        "TEMPO-ZONE-ACCOUNT-ANCHOR-ADVANCE",
+        "TEMPO-ZONE-ACCOUNT-NO-WRITE",
+    ] {
+        let counts = &outcome.invariant_counts[id];
+        assert_eq!((counts.evaluated, counts.armed), (4, 4), "{id}");
+    }
+}

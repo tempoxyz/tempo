@@ -18,7 +18,7 @@ use tempo_contracts::{
 use tempo_evm::TempoEvm;
 use tempo_fuzz_engine::{Area, Chain, Engine, Rejection, StepState, chain_spec_on, genesis_cache};
 use tempo_fuzz_types::{ChainSpecInput, ErrorClass, HarnessInputKind, InvariantInfo};
-use tempo_invariants::zone_account::Mirror;
+
 use tempo_precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, STORAGE_CREDITS_ADDRESS,
     tip20::is_tip20_prefix,
@@ -38,7 +38,7 @@ use zone_primitives::constants::{
 };
 
 use crate::{
-    accounts::{self, AccountChecks},
+    accounts::{self, AccountChecks, Last},
     consensus::ZoneConsensus,
     types::L1StateInput,
 };
@@ -85,7 +85,7 @@ impl Engine for Zone {
     type Consensus = ZoneConsensus;
     /// What the zone showed after the run's last step, which the account checks judge the next
     /// against.
-    type Checks = Option<Mirror>;
+    type Checks = Last;
 
     const IMPLEMENTATION: &'static str = "tempo-zone";
     const HARDFORKS: &'static [TempoHardfork] = TempoHardfork::VARIANTS
@@ -133,7 +133,7 @@ impl Engine for Zone {
 
     fn check_step(
         &self,
-        last: &mut Option<Mirror>,
+        last: &mut Last,
         state: &StepState<'_, Self::EvmConfig>,
         report: &mut Report,
     ) {
