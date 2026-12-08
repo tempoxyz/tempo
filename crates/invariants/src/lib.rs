@@ -36,6 +36,7 @@ pub mod tx;
 pub mod validator_config;
 pub mod virtual_addresses;
 pub mod zone_account;
+pub mod zone_protocol;
 
 /// A Tempo check, applying from and until the hardforks its metadata names.
 pub type Check<C> = invariants_core::Check<C, TempoHardfork>;
@@ -243,8 +244,8 @@ areas! {
     }
 }
 
-/// Every Tempo check, whatever its context: each area's, then the zone account checks a zone's
-/// harness runs itself.
+/// Every Tempo check, whatever its context: each area's, then the zone account and protocol checks a
+/// zone's harness runs itself.
 pub fn all() -> impl Iterator<Item = &'static dyn AnyCheck<TempoHardfork>> {
     fn erased<C>(
         checks: &'static [Check<C>],
@@ -259,6 +260,7 @@ pub fn all() -> impl Iterator<Item = &'static dyn AnyCheck<TempoHardfork>> {
         .chain(erased(zone_account::CHECKS))
         .chain(erased(zone_account::STEP_CHECKS))
         .chain(erased(zone_account::LEAF_CHECKS))
+        .chain(erased(zone_protocol::CHECKS))
 }
 
 #[cfg(test)]
