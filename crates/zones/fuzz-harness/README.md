@@ -22,7 +22,9 @@ zone chain ID, with the Tempo L1 the zone reads, one of:
   next Tempo block, so the zone sees what Tempo transactions did. The zone
   takes the chain's hardfork schedule and its blocks' timestamps, and may have
   no more blocks than the chain; what the chain breaks is reported with its
-  subjects prefixed `on Tempo:`.
+  subjects prefixed `on Tempo:`. Its `advanceTempo` carries the portal work
+  the sequencer would import with that block, as [Deposits](#deposits-from-a-tempo-chain)
+  describes.
 - `Recorded`: the state a zone read at each L1 block, as a zone corpus records
   it, a read at L1 block `n` served from block `n`'s state. A recorded zone
   block given as its RLP header imports the real Tempo headers it imported, so
@@ -35,7 +37,8 @@ its consensus checks, from the zone dev genesis, on hardforks T13 and later;
 
 A block whose header the harness builds opens with the `advanceTempo` system
 transaction the sequencer adds, and closes with `finalizeWithdrawalBatch` when
-it left withdrawals pending; their receipts are `TxIndex::Synthesized`. A block
+it left withdrawals pending or imported deposits; their receipts are
+`TxIndex::Synthesized`. A block
 given as an RLP header executes exactly its own transactions, as the node
 imports it, so a zone block replays with its own `advanceTempo`.
 
@@ -58,3 +61,48 @@ ZoneIdentity registry before the step and the portal's enforcement flag and regi
 anchor. A transfer's org route, and what the registry allowed a withdrawal's sender (its own rules
 run read-only on the state before the step), are read only when the step left the registry
 unchanged.
+
+## Deposits from a Tempo chain
+
+On a `Chain`, the zone's portal is `portal_address(zone_id)`, its zone ID taken from the zone
+chain ID, and the sequencer holds one encryption key, `SEQUENCER_ENCRYPTION_KEY` (account 0 of the
+`test test ... junk` mnemonic, the zone dev node's key). Each `advanceTempo` imports what the
+node's `zone-l1` would prepare for its Tempo block, built by the same code
+(`L1PortalEvents`, `EncryptionKeyRing`, `L1BlockDeposits::prepare_many`):
+
+- the portal's queue entries the zone's inbox has not processed, in queue order: encrypted
+  deposits, each decrypted to the key it names or with the proof that it cannot be, TIP-1094
+  deposits to zone deposit addresses, and withdrawal bounce-backs. Entries an earlier import
+  deferred come first, under the header of the block before. From T15 an import takes only the
+  range up to the portal's next deposit checkpoint (every 230 entries), as `zone_l1::range_len`
+  reads it at the anchor, and the next import takes the rest;
+- the tokens the block enabled on the portal.
+
+A Tempo block whose portal registers an encryption key other than `SEQUENCER_ENCRYPTION_KEY`
+stops the zone at that block, as an unknown key stops the node. A block that imports deposits
+closes with `finalizeWithdrawalBatch`, as the sequencer finalizes one, empty or not, whenever it
+imports deposits.
+
+For a deposit to reach the zone, the Tempo chain (chain ID 1337, a genesis pre-state on the dev
+genesis) creates the zone and registers the key before depositing, for example in its first block:
+
+1. `TIP403Registry.migrateTransferPolicyIds([pathUSD])`: `createZone` needs the initial token's
+   transfer policy in the registry, which the dev genesis leaves on pathUSD.
+2. From the ZoneFactory owner `0xf39f…2266`, `ZoneFactory.createZone` with pathUSD as the initial
+   token and itself as admin and sole sequencer (threshold 1), with at least 15M gas. The first
+   zone is zone 1, the zone chain ID `zone_chain_id(1337, 1)`.
+3. From the sequencer, `ZonePortal.setSequencerEncryptionKey(x, yParity, v, r, s)`: the key's
+   compressed public key and its proof of possession, a signature by the key over
+   `keccak256(abi.encode(portal, x, uint256(yParity)))` with `v` 27 or 28.
+4. From a funded depositor, `pathUSD.approve(portal, amount)`, then
+   `ZonePortal.depositEncrypted(token, amount, 0, payload, refundRecipient)`, the payload
+   `zone_precompiles::ecies::encrypt_deposit` of the recipient and memo to the registered key.
+
+The fresh portal charges no deposit fee, so the recipient is minted the whole amount on the zone.
+The tests in `src/tests.rs` build such chains.
+
+Not yet delivered: checkpoint-only imports (`advanceTempoHeaders`), which the node uses to catch
+up; the empty batches the sequencer finalizes every `--zone.batch-interval-blocks` blocks; the
+TIP-1094 address key a sequencer configured with one initializes after `advanceTempo`, without
+which a deposit to a zone deposit address resolves to no account; and keys the sequencer rotates
+to, as the harness holds only one.

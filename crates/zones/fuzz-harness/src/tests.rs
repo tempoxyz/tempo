@@ -2,18 +2,24 @@ use std::collections::BTreeMap;
 
 use alloy_consensus::{SignableTransaction as _, TxLegacy};
 use alloy_eips::Encodable2718 as _;
-use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address, bytes};
+use alloy_primitives::{
+    Address, B256, Bytes, Signature, TxKind, U256, address, b256, bytes, keccak256,
+};
 use alloy_signer::SignerSync as _;
 use alloy_signer_local::PrivateKeySigner;
-use alloy_sol_types::SolCall as _;
+use alloy_sol_types::{SolCall as _, SolEvent as _, SolValue as _};
 use bincode::Options as _;
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
     precompiles::{
-        ACCOUNT_KEYCHAIN_ADDRESS, IAccountKeychain, ISignatureVerifier, ITIP20, PATH_USD_ADDRESS,
-        SIGNATURE_VERIFIER_ADDRESS,
+        ACCOUNT_KEYCHAIN_ADDRESS, IAccountKeychain, ISignatureVerifier, ITIP20, ITIP403Registry,
+        IZoneFactory, PATH_USD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS, TIP403_REGISTRY_ADDRESS,
+        ZONE_FACTORY_ADDRESS,
     },
-    zones::{IZoneIdentity, IZoneOutbox, ZONE_IDENTITY_ADDRESS, ZONE_OUTBOX_ADDRESS},
+    zones::{
+        DepositPayload, IZoneIdentity, IZoneOutbox, TempoAdvanced, ZONE_IDENTITY_ADDRESS,
+        ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, ZonePortal,
+    },
 };
 use tempo_fuzz_engine::{Area, Engine, Rejection, ffi::bincode_options};
 use tempo_fuzz_types::{
@@ -42,12 +48,16 @@ use tempo_primitives::{
 };
 use test_case::test_case;
 use zone_precompiles::{
+    ecies::encrypt_deposit,
     tempo_state::TEMPO_BLOCK_NUMBER_SLOT,
     zone_identity::{L1Policy, ZoneIdentity},
 };
 use zone_primitives::constants::{TEMPO_STATE_ADDRESS, zone_chain_id};
 
-use crate::{L1Input, L1RecordedInput, L1StateInput, Zone, ZoneHarnessInput, engine::GENESIS, run};
+use crate::{
+    L1Input, L1RecordedInput, L1StateInput, SEQUENCER_ENCRYPTION_KEY, Zone, ZoneHarnessInput,
+    engine::GENESIS, run,
+};
 
 const ZONE_ID: u32 = 1;
 const SENDER: Address = address!("00000000000000000000000000000000000000a1");
@@ -56,6 +66,8 @@ const FUNDS: u64 = 1_000_000;
 
 /// The receipt of the `advanceTempo` that opens a block whose header the harness built.
 const ADVANCED: (TxIndex, TxOutcome) = (TxIndex::Synthesized(0), TxOutcome::Success);
+/// The receipt of the `finalizeWithdrawalBatch` that closes a block opened by [`ADVANCED`].
+const FINALIZED: (TxIndex, TxOutcome) = (TxIndex::Synthesized(1), TxOutcome::Success);
 /// The compressed secp256k1 generator, a key a withdrawal's sender can be revealed to.
 const REVEAL_TO: Bytes =
     bytes!("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798");
@@ -1169,6 +1181,229 @@ fn the_first_step_of_a_run_is_judged_against_the_pre_state() {
     }
 }
 
+/// The zone's sequencer on the Tempo dev chain: the ZoneFactory's owner, which creates the zone.
+const SEQUENCER: Address = address!("f39fd6e51aad88f6f4ce6ab8827279cfffb92266");
+/// What a deposit escrows on Tempo. The fresh portal charges no deposit fee.
+const DEPOSIT: u64 = 100_000;
+
+/// A transaction to `to` on the Tempo chain [`tempo_chain`] builds, with up to `gas_limit` gas.
+fn tempo_call(nonce: u64, to: Address, input: Vec<u8>, gas_limit: u64) -> Bytes {
+    TempoTxEnvelope::Legacy(
+        TxLegacy {
+            chain_id: Some(1_337),
+            nonce,
+            gas_price: 0,
+            gas_limit,
+            to: TxKind::Call(to),
+            value: U256::ZERO,
+            input: input.into(),
+        }
+        .into_signed(Signature::test_signature()),
+    )
+    .encoded_2718()
+    .into()
+}
+
+/// The compressed public key of the secp256k1 private key `secret`: its x coordinate and the
+/// parity byte, 0x02 or 0x03.
+fn public_key(secret: B256) -> (B256, u8) {
+    let key = k256::ecdsa::SigningKey::from_slice(secret.as_slice()).unwrap();
+    let point = key.verifying_key().to_encoded_point(true);
+    let bytes = point.as_bytes();
+    (B256::from_slice(&bytes[1..]), bytes[0])
+}
+
+/// `setSequencerEncryptionKey` registering `secret` on the zone's portal, with the proof of
+/// possession the portal checks: a signature over `keccak256(abi.encode(portal, x, yParity))`.
+fn register_encryption_key(nonce: u64, secret: B256) -> Bytes {
+    let portal = portal_address(ZONE_ID);
+    let (x, y_parity) = public_key(secret);
+    let message = keccak256((portal, x, U256::from(y_parity)).abi_encode());
+    let key = k256::ecdsa::SigningKey::from_slice(secret.as_slice()).unwrap();
+    let (signature, recovery) = key.sign_prehash_recoverable(message.as_slice()).unwrap();
+    let (r, s) = signature.split_bytes();
+    let register = ZonePortal::setSequencerEncryptionKeyCall {
+        x,
+        yParity: y_parity,
+        popV: 27 + recovery.to_byte(),
+        popR: B256::from_slice(&r),
+        popS: B256::from_slice(&s),
+    };
+    tempo_call(nonce, portal, register.abi_encode(), 2_000_000)
+}
+
+/// The Tempo dev chain's genesis account at `address`.
+fn tempo_genesis_account(address: Address) -> AccountInput {
+    let account = &tempo_chainspec::spec::DEV.inner.genesis.alloc[&address];
+    AccountInput {
+        balance: account.balance,
+        nonce: account.nonce.unwrap_or_default(),
+        code: account.code.clone().unwrap_or_default(),
+        storage: account
+            .storage
+            .iter()
+            .flatten()
+            .map(|(slot, value)| ((*slot).into(), (*value).into()))
+            .collect(),
+    }
+}
+
+/// `ZonePortal.depositEncrypted` from [`SENDER`] at `nonce`: [`DEPOSIT`] pathUSD for [`RECIPIENT`],
+/// encrypted to the public key of `key` under the portal's first key index.
+fn tempo_deposit(nonce: u64, key: B256) -> Bytes {
+    let portal = portal_address(ZONE_ID);
+    let (x, y_parity) = public_key(key);
+    let encrypted = encrypt_deposit(
+        &x,
+        y_parity,
+        RECIPIENT,
+        B256::ZERO,
+        SENDER,
+        portal,
+        U256::ZERO,
+    )
+    .expect("the deposit encrypts");
+    let deposit = ZonePortal::depositEncrypted_0Call {
+        token: PATH_USD_ADDRESS,
+        amount: DEPOSIT.into(),
+        keyIndex: U256::ZERO,
+        encrypted: DepositPayload {
+            ephemeralPubkeyX: encrypted.eph_pub_x,
+            ephemeralPubkeyYParity: encrypted.eph_pub_y_parity,
+            ciphertext: encrypted.ciphertext.into(),
+            nonce: encrypted.nonce.into(),
+            tag: encrypted.tag.into(),
+        },
+        tempoRefundRecipient: SENDER,
+    };
+    tempo_call(nonce, portal, deposit.abi_encode(), 2_000_000)
+}
+
+/// A Tempo chain of `blocks` blocks at T15 whose first creates zone 1 with [`SEQUENCER`],
+/// registers `encryption_key` on its portal, and deposits [`DEPOSIT`] pathUSD from [`SENDER`],
+/// funded on Tempo, encrypted to `deposit_key` for [`RECIPIENT`]. The rest are empty.
+fn tempo_deposit_chain(
+    encryption_key: B256,
+    deposit_key: B256,
+    blocks: usize,
+) -> TempoBlockchainInput {
+    let migrate = ITIP403Registry::migrateTransferPolicyIdsCall {
+        tokens: vec![PATH_USD_ADDRESS],
+    };
+    let create = IZoneFactory::createZoneCall {
+        params: IZoneFactory::CreateZoneParams {
+            initialToken: PATH_USD_ADDRESS,
+            accessMode: false,
+            gatewayMode: false,
+            allowedAccounts: Vec::new(),
+            zoneGateways: Vec::new(),
+            admin: SEQUENCER,
+            sequencers: vec![SEQUENCER],
+            threshold: 1,
+            rpcUrl: String::new(),
+        },
+    };
+    let approve = ITIP20::approveCall {
+        spender: portal_address(ZONE_ID),
+        amount: U256::MAX,
+    };
+
+    let mut tempo = tempo_chain(TempoHardfork::T15, blocks);
+    let funds = U256::from(FUNDS) * U256::from(FUNDS);
+    let mut path_usd = tempo_genesis_account(PATH_USD_ADDRESS);
+    path_usd
+        .storage
+        .insert(SENDER.mapping_slot(BALANCES), funds);
+    *path_usd.storage.entry(TOTAL_SUPPLY).or_default() += funds;
+    tempo.pre_state = PreState::Genesis(StateInput {
+        accounts: BTreeMap::from([(PATH_USD_ADDRESS, path_usd)]),
+    });
+    let mut chain = tempo.blocks.as_slice().to_vec();
+    chain[0].txs = vec![
+        // A zone's initial token needs its transfer policy in the registry, which the dev genesis
+        // leaves on pathUSD.
+        tempo_call(0, TIP403_REGISTRY_ADDRESS, migrate.abi_encode(), 2_000_000),
+        // Creating a zone costs 15M gas; the block's 30M fits the rest.
+        tempo_call(1, ZONE_FACTORY_ADDRESS, create.abi_encode(), 20_000_000),
+        register_encryption_key(2, encryption_key),
+        tempo_call(0, PATH_USD_ADDRESS, approve.abi_encode(), 2_000_000),
+        tempo_deposit(1, deposit_key),
+    ];
+    chain[0].senders = vec![SEQUENCER, SEQUENCER, SEQUENCER, SENDER, SENDER];
+    tempo.blocks = chain.try_into().expect("Tempo keeps its blocks");
+    tempo
+}
+
+/// `account`'s pathUSD balance in `outcome`'s final state, zero when it holds none.
+fn path_usd_balance(outcome: &TempoExecutionOutcome, account: Address) -> U256 {
+    outcome
+        .final_state
+        .accounts
+        .get(&PATH_USD_ADDRESS)
+        .and_then(|token| token.storage.get(&account.mapping_slot(BALANCES)))
+        .copied()
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_deposit_on_tempo_reaches_the_zone_as_its_sequencer_decrypts_it() {
+    let tempo = tempo_deposit_chain(SEQUENCER_ENCRYPTION_KEY, SEQUENCER_ENCRYPTION_KEY, 2);
+    let zone = blockchain(TempoHardfork::T15, vec![vec![], vec![]]);
+    let (outcome, rejection) = on_chain(tempo, zone);
+    assert_eq!(rejection, None);
+    assert!(
+        outcome.invariant_failures.is_empty(),
+        "{:#?}",
+        outcome.invariant_failures
+    );
+    // The first zone block imports Tempo block 1, minting the deposit to the decrypted recipient,
+    // and closes with the batch the sequencer finalizes in each block that imports deposits.
+    assert_eq!(receipts(&outcome), [ADVANCED, FINALIZED, ADVANCED]);
+    assert_eq!(path_usd_balance(&outcome, RECIPIENT), U256::from(DEPOSIT));
+}
+
+#[test]
+fn a_deposit_the_sequencer_cannot_decrypt_is_returned_to_tempo() {
+    // Encrypted to another key than the one the portal names, so the sequencer proves the failure.
+    let other = b256!("59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d");
+    let tempo = tempo_deposit_chain(SEQUENCER_ENCRYPTION_KEY, other, 2);
+    let zone = blockchain(TempoHardfork::T15, vec![vec![], vec![]]);
+    let (outcome, rejection) = on_chain(tempo, zone);
+    assert_eq!(rejection, None);
+    assert!(
+        outcome.invariant_failures.is_empty(),
+        "{:#?}",
+        outcome.invariant_failures
+    );
+    assert_eq!(receipts(&outcome), [ADVANCED, FINALIZED, ADVANCED]);
+    assert_eq!(path_usd_balance(&outcome, RECIPIENT), U256::ZERO);
+    // The zone queues the whole deposit back to its Tempo refund recipient.
+    let refunds = outcome
+        .receipts
+        .iter()
+        .flat_map(|receipt| &receipt.logs)
+        .filter(|log| log.address == ZONE_OUTBOX_ADDRESS)
+        .filter_map(|log| IZoneOutbox::WithdrawalRequested::decode_log(log).ok())
+        .map(|event| (event.to, event.amount))
+        .collect::<Vec<_>>();
+    assert_eq!(refunds, [(SENDER, u128::from(DEPOSIT))]);
+}
+
+#[test]
+fn a_zone_stops_at_a_tempo_block_registering_a_key_its_sequencer_does_not_hold() {
+    let other = b256!("59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d");
+    let tempo = tempo_deposit_chain(other, other, 2);
+    let zone = blockchain(TempoHardfork::T15, vec![vec![], vec![]]);
+    let (outcome, rejection) = on_chain(tempo, zone);
+    let reason = rejection.expect("the zone cannot import the block");
+    assert!(
+        reason.reason().contains("cannot import Tempo block 1"),
+        "{}",
+        reason.reason()
+    );
+    assert!(outcome.receipts.is_empty());
+}
+
 /// Prints each receipt of the bincode `ZoneHarnessInput` at `ZONE_INPUT`, with halt reasons:
 /// `ZONE_INPUT=input.bin cargo test -p zone-fuzz-harness replay_zone_input -- --ignored --nocapture`.
 #[test]
@@ -1195,4 +1430,51 @@ fn replay_zone_input() {
         );
     }
     println!("invariant failures: {:#?}", outcome.invariant_failures);
+}
+
+#[test]
+fn deposits_past_a_t15_import_range_reach_the_zone_with_the_next_import() {
+    // Tempo block 2 appends 231 entries to the one block 1 did: more than a T15 import takes.
+    let deposits = 231;
+    let mut tempo = tempo_deposit_chain(SEQUENCER_ENCRYPTION_KEY, SEQUENCER_ENCRYPTION_KEY, 3);
+    let mut chain = tempo.blocks.as_slice().to_vec();
+    chain[1].txs = (0..deposits)
+        .map(|index| tempo_deposit(2 + index, SEQUENCER_ENCRYPTION_KEY))
+        .collect();
+    chain[1].senders = vec![SENDER; deposits as usize];
+    chain[1].header = BlockHeaderInput::Context(BlockContextInput {
+        gas_limit: 2_000_000 * deposits,
+        ..context(TempoHardfork::T15, 1)
+    });
+    tempo.blocks = chain.try_into().expect("Tempo keeps its blocks");
+    let zone = blockchain(TempoHardfork::T15, vec![vec![], vec![], vec![]]);
+    let (outcome, rejection) = on_chain(tempo, zone);
+    assert_eq!(rejection, None);
+    assert!(
+        outcome.invariant_failures.is_empty(),
+        "{:#?}",
+        outcome.invariant_failures
+    );
+    assert_eq!(
+        receipts(&outcome),
+        [
+            ADVANCED, FINALIZED, ADVANCED, FINALIZED, ADVANCED, FINALIZED
+        ]
+    );
+    // Block 2's import takes the entries up to the first checkpoint, at entry 230; block 3's takes
+    // the two it deferred.
+    let imports = outcome
+        .receipts
+        .iter()
+        .flat_map(|receipt| &receipt.logs)
+        .filter(|log| log.address == ZONE_INBOX_ADDRESS)
+        .filter_map(|log| TempoAdvanced::decode_log(log).ok())
+        .map(|event| (event.tempoBlockNumber, event.depositsProcessed.to::<u64>()))
+        .collect::<Vec<_>>();
+    assert_eq!(imports, [(1, 1), (2, 229), (3, 2)]);
+    // Every deposit reaches the recipient.
+    assert_eq!(
+        path_usd_balance(&outcome, RECIPIENT),
+        U256::from(DEPOSIT * (deposits + 1))
+    );
 }

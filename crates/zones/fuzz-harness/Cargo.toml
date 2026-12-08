@@ -25,6 +25,7 @@ tempo-precompiles.workspace = true
 tempo-primitives = { workspace = true, features = ["reth"] }
 zone-chainspec.workspace = true
 zone-evm.workspace = true
+zone-l1.workspace = true
 zone-precompiles = { workspace = true, features = ["std"] }
 zone-primitives = { workspace = true, features = ["std"] }
 
@@ -33,17 +34,22 @@ alloy-eips.workspace = true
 alloy-genesis.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
+alloy-rpc-types-eth.workspace = true
 alloy-sol-types.workspace = true
 evm2.workspace = true
+eyre.workspace = true
 invariants-core.workspace = true
+k256.workspace = true
 reth-evm.workspace = true
 reth-primitives-traits.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, default-features = true }
+tokio.workspace = true
 
 [dev-dependencies]
 alloy-signer.workspace = true
 alloy-signer-local.workspace = true
 bincode.workspace = true
+k256 = { workspace = true, features = ["ecdsa"] }
 tempo-precompiles = { workspace = true, features = ["test-utils"] }
 test-case.workspace = true

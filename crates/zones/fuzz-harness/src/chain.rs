@@ -42,8 +42,15 @@ pub(crate) fn run(
         let rejection = Rejection::new(ErrorClass::InvalidInput, why);
         return (failed(&input, stopped(&rejection)), Some(rejection));
     }
+    // What each block that applied emitted, which the sequencer reads the portal's events from.
+    let mut logs = vec![Vec::new(); anchors.len()];
+    for receipt in &l1.receipts {
+        if let Some(block) = logs.get_mut(receipt.block_index as usize + 1) {
+            block.extend(receipt.logs.iter().cloned());
+        }
+    }
     let (senders, named) = watched(&input);
-    let zone = Zone::new(L1::chain(anchors), senders, named);
+    let zone = Zone::new(L1::chain(anchors, logs), senders, named);
     let (mut outcome, mut rejection) = tempo_fuzz_engine::run(&zone, input);
     if let TempoHarnessOutcome::State(zone) | TempoHarnessOutcome::Blockchain(zone) = &mut outcome
         && let Some(l1_rejection) = add(zone, l1, l1_rejection)
