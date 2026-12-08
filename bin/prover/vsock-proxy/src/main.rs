@@ -16,9 +16,11 @@ use reth_metrics::Metrics;
 use tokio::{
     io::copy_bidirectional,
     net::{TcpListener, TcpStream},
+    signal::unix::{SignalKind, signal},
     sync::{OwnedSemaphorePermit, Semaphore},
     time::{sleep, timeout},
 };
+use tokio_util::task::TaskTracker;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -26,8 +28,7 @@ mod metrics_io;
 
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::builder()
@@ -37,7 +38,22 @@ async fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
-    match Cli::parse().run().await {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            error!(%error, "Failed to start the Tokio runtime");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(Cli::parse().run());
+    // A timed-out VSOCK connect keeps its blocking thread until the kernel call returns, and
+    // dropping the runtime would wait for it.
+    runtime.shutdown_background();
+
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             error!(%error, "VSOCK proxy failed");
@@ -72,6 +88,10 @@ struct Cli {
     #[arg(long, default_value = "10", value_name = "SECONDS")]
     connect_timeout_secs: NonZeroU64,
 
+    /// Maximum time to wait for active sessions after SIGTERM before exiting, in seconds.
+    #[arg(long, default_value = "40", value_name = "SECONDS")]
+    shutdown_timeout_secs: NonZeroU64,
+
     /// Address for the Prometheus HTTP metrics listener.
     #[arg(long, default_value = "127.0.0.1:9100")]
     metrics_addr: SocketAddr,
@@ -81,6 +101,7 @@ impl Cli {
     async fn run(self) -> io::Result<()> {
         let listen_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, self.listen_port);
         let listener = TcpListener::bind(listen_addr).await?;
+        let mut terminate = signal(SignalKind::terminate())?;
         PrometheusBuilder::new()
             .with_http_listener(self.metrics_addr)
             .set_buckets(&[0.001, 0.01, 0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 300.0])
@@ -94,6 +115,7 @@ impl Cli {
             .set(self.max_connections.get() as f64);
         let connections = Arc::new(Semaphore::new(self.max_connections.get()));
         let connect_timeout = Duration::from_secs(self.connect_timeout_secs.get());
+        let sessions = TaskTracker::new();
 
         info!(
             %listen_addr,
@@ -106,14 +128,17 @@ impl Cli {
         );
 
         loop {
-            let (tcp, peer) = match listener.accept().await {
-                Ok(connection) => connection,
-                Err(error) => {
-                    metrics.accept_errors_total.increment(1);
-                    error!(%error, "Failed to accept TCP connection; retrying");
-                    sleep(ACCEPT_RETRY_DELAY).await;
-                    continue;
-                }
+            let (tcp, peer) = tokio::select! {
+                _ = terminate.recv() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        metrics.accept_errors_total.increment(1);
+                        error!(%error, "Failed to accept TCP connection; retrying");
+                        sleep(ACCEPT_RETRY_DELAY).await;
+                        continue;
+                    }
+                },
             };
 
             metrics.accepted_connections_total.increment(1);
@@ -135,13 +160,32 @@ impl Cli {
             let cid = self.vsock_cid;
             let port = self.vsock_port;
 
-            tokio::spawn(async move {
+            sessions.spawn(async move {
                 if let Err(error) = proxy_connection(tcp, cid, port, session, connect_timeout).await
                 {
                     error!(%peer, %error, "Connection failed");
                 }
             });
         }
+
+        // Kubernetes stops routing to the pod concurrently with SIGTERM, so the pod's preStop
+        // delay must cover endpoint propagation before the listener closes here.
+        drop(listener);
+        sessions.close();
+        info!(
+            active_sessions = sessions.len(),
+            "Received SIGTERM; stopped accepting and draining active sessions"
+        );
+        let shutdown_timeout = Duration::from_secs(self.shutdown_timeout_secs.get());
+        if drain_sessions(&sessions, shutdown_timeout).await {
+            info!("Drained all sessions");
+        } else {
+            warn!(
+                active_sessions = sessions.len(),
+                "Shutdown timeout elapsed; dropping remaining sessions"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -239,6 +283,12 @@ async fn proxy_connection(
         })?;
     metrics.completed_connections_total.increment(1);
     Ok(())
+}
+
+/// Waits for every session in the closed `sessions` tracker to finish. Returns `false` if
+/// `limit` elapses first.
+async fn drain_sessions(sessions: &TaskTracker, limit: Duration) -> bool {
+    timeout(limit, sessions.wait()).await.is_ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -340,6 +390,20 @@ mod tests {
         let rendered = handle.render();
         assert!(rendered.contains("vsock_proxy_active_connections 0"));
         assert!(rendered.contains("vsock_proxy_session_duration_seconds_count 1"));
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_sessions_until_the_shutdown_timeout() {
+        let sessions = TaskTracker::new();
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        sessions.spawn(async move {
+            finished.await.unwrap();
+        });
+        sessions.close();
+        assert!(!drain_sessions(&sessions, Duration::from_millis(50)).await);
+
+        finish.send(()).unwrap();
+        assert!(drain_sessions(&sessions, Duration::from_secs(1)).await);
     }
 
     #[test]
