@@ -4,8 +4,8 @@
 
 use std::{collections::BTreeMap, io};
 
-use alloy_primitives::{Address, B256, KECCAK256_EMPTY, Log, U256};
-use alloy_sol_types::{SolEvent as _, SolEventInterface as _};
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY, Log, U256, keccak256};
+use alloy_sol_types::{SolEvent as _, SolEventInterface as _, SolValue as _};
 use evm2::{
     DatabaseError,
     evm::{AccountInfo, Database as _},
@@ -13,15 +13,21 @@ use evm2::{
 use invariants_core::{Effects, Outcome, Report};
 use tempo_contracts::{
     MULTICALL3_ADDRESS, PERMIT2_ADDRESS,
-    precompiles::{ITIP20, ZonePortalCapability},
+    precompiles::{ITIP20, TIP403_REGISTRY_ADDRESS, ZonePortalCapability},
     zones::{
+        Deposit, DepositType,
         IZoneIdentity::{IZoneIdentityEvents as Event, MemberAdded, MemberRemoved},
-        IZoneInbox::RefundClaimed,
+        IZoneInbox,
+        IZoneInbox::{
+            DepositFailed, DepositProcessed, RefundClaimed, TokenEnabled, VirtualDepositFailed,
+            VirtualDepositProcessed, WithdrawalBounceBackPending,
+        },
         IZoneOutbox::{
             WithdrawalRequested, WithdrawalSenderOrg, requestWithdrawal_0Call,
             requestWithdrawal_1Call,
         },
-        ZONE_IDENTITY_ADDRESS,
+        LegacyWithdrawalBounceBackProcessed, VirtualDeposit, WithdrawalBounceBackDeposit,
+        WithdrawalBounceBackProcessed, ZONE_IDENTITY_ADDRESS, ZoneDepositAddress,
     },
 };
 use tempo_evm::TempoStateAccess;
@@ -30,18 +36,22 @@ use tempo_fuzz_types::InvariantInfo;
 use tempo_invariants::{
     Ran,
     zone_protocol::{
-        self, Executed, Identity, IdentityCall, Movement, Route, Withdrawal, WithdrawalIdentity,
+        self, EntryKind, Executed, Identity, IdentityCall, Movement, QueueEntry, Route, Settled,
+        Settlement, Withdrawal, WithdrawalCap, WithdrawalIdentity,
     },
 };
 use tempo_precompiles::{
     error::TempoPrecompileError,
     storage::{LayoutCtx, Slot, Storable, StorageActions, StorageOps},
-    tip20::is_tip20_prefix,
+    tip20::{ISSUER_ROLE, TIP20Token, is_tip20_prefix, tip20_slots},
+    tip403_registry::{AuthRole, TIP403Registry},
     zone_factory::ZonePortalStorage,
 };
+use tempo_primitives::TempoAddressExt as _;
 use zone_evm::ZoneEvmConfig;
 use zone_precompiles::{
     L1StorageReader as _, ZoneOutbox,
+    inbox::ZoneInbox,
     tempo_state::{TEMPO_BLOCK_NUMBER_SLOT, slots::TEMPO_BLOCK_NUMBER_OFFSET},
     zone_identity::{TransferKind, ZoneIdentity},
 };
@@ -135,7 +145,7 @@ impl Reads<'_, '_> {
             .map(|event| (event.withdrawalIndex, event.senderOrg))
             .collect();
         let reveals = self.reveals();
-        let withdrawals = effects
+        let withdrawals: Vec<Withdrawal> = effects
             .events::<WithdrawalRequested>(ZONE_OUTBOX_ADDRESS)
             .into_iter()
             .map(|requested| {
@@ -156,6 +166,9 @@ impl Reads<'_, '_> {
             .collect();
         let index = &outbox.next_withdrawal_index;
         let withdrawal_index = self.before(index).zip(self.after(index));
+        let withdrawal_cap = (user && !withdrawals.is_empty())
+            .then(|| self.withdrawal_cap(&outbox))
+            .flatten();
 
         let removed = if spec.is_t15() {
             [PERMIT2_ADDRESS, MULTICALL3_ADDRESS]
@@ -177,6 +190,8 @@ impl Reads<'_, '_> {
             enforced,
             transfers,
             refunds,
+            withdrawal_cap,
+            settlement: if user { None } else { self.settlement(&portal) },
             withdrawals,
             withdrawal_index,
             identity: self.identity(anchor, &portal),
@@ -318,8 +333,9 @@ impl Reads<'_, '_> {
                     admins.insert(org, read);
                 }
             }
-            if let Some(account) = account
-                && let Some(org) = self.after(&identity.members[account])
+            let member = account.map(|account| (account, &identity.members[account]));
+            if let Some((account, slot)) = member
+                && let Some(org) = self.before(slot).zip(self.after(slot))
             {
                 members.insert(account, org);
             }
@@ -333,6 +349,235 @@ impl Reads<'_, '_> {
             admins,
             members,
         }
+    }
+
+    /// The outbox's per-block withdrawal cap and count around the step.
+    fn withdrawal_cap(&self, outbox: &ZoneOutbox) -> Option<WithdrawalCap> {
+        let max = &outbox.max_withdrawals_per_block;
+        let block = &outbox.current_block_number;
+        let counted = &outbox.withdrawals_this_block;
+        Some(WithdrawalCap {
+            max: (self.before(max)?, self.after(max)?),
+            counted: (
+                (self.before(block)?, self.before(counted)?),
+                (self.after(block)?, self.after(counted)?),
+            ),
+            block: self.state.env().block.number.try_into().ok()?,
+        })
+    }
+
+    /// What the step's `advanceTempo` did with each deposit-queue entry it imported, matched to
+    /// the inbox events naming it; `None` for any other step or when calls were not traced.
+    fn settlement(&self, portal: &ZonePortalStorage) -> Option<Settlement> {
+        let effects = self.effects();
+        let call = effects
+            .calls_of::<IZoneInbox::advanceTempoCall>(ZONE_INBOX_ADDRESS)
+            .find(|(frame, _)| frame.committed && matches!(frame.outcome, Outcome::Return(_)))
+            .map(|(_, call)| call)?;
+        let spec = self.state.env().spec;
+        let mut tail = self.before(&ZoneInbox::new().processed_deposit_queue_hash)?;
+        let mut entries = Vec::with_capacity(call.deposits.len());
+        for queued in &call.deposits {
+            let data = &queued.depositData;
+            let (entry, encoded) = match queued.depositType {
+                DepositType::Deposit => {
+                    let deposit = Deposit::abi_decode(data).ok()?;
+                    let entry = (EntryKind::Deposit, deposit.token, deposit.amount);
+                    let refund = Some(deposit.tempoRefundRecipient);
+                    (
+                        (entry, refund),
+                        (DepositType::Deposit, deposit, tail).abi_encode_params(),
+                    )
+                }
+                DepositType::ZoneVirtual => {
+                    let deposit = VirtualDeposit::abi_decode(data).ok()?;
+                    let kind = EntryKind::Virtual {
+                        rejected: queued.rejected,
+                    };
+                    let entry = (kind, deposit.token, deposit.amount);
+                    let refund = Some(deposit.originator);
+                    (
+                        (entry, refund),
+                        (DepositType::ZoneVirtual, deposit, tail).abi_encode_params(),
+                    )
+                }
+                DepositType::WithdrawalBounceBack => {
+                    let deposit = WithdrawalBounceBackDeposit::abi_decode(data).ok()?;
+                    let entry = (EntryKind::BounceBack, deposit.token, deposit.amount);
+                    let encoded = (DepositType::WithdrawalBounceBack, deposit, tail);
+                    ((entry, None), encoded.abi_encode_params())
+                }
+                _ => return None,
+            };
+            tail = keccak256(encoded);
+            let ((kind, token, amount), refund_to) = entry;
+            entries.push(QueueEntry {
+                kind,
+                hash: tail,
+                token,
+                amount,
+                refund_to,
+                settled: Vec::new(),
+            });
+        }
+
+        // Deposits are judged against the anchor `advanceTempo` advanced to.
+        let anchor = self.after(&anchor_slot());
+        let enforced = match spec.is_t15() {
+            true => anchor.and_then(|anchor| self.l1(&portal.identity_enforced, anchor)),
+            false => Some(false),
+        };
+        let enabled: Vec<Address> = effects
+            .events::<TokenEnabled>(ZONE_INBOX_ADDRESS)
+            .into_iter()
+            .map(|enabled| enabled.token)
+            .collect();
+        let minted = |token: Address| -> U256 {
+            effects
+                .events::<ITIP20::Transfer>(token)
+                .into_iter()
+                .filter(|transfer| transfer.from.is_zero())
+                .map(|transfer| transfer.amount)
+                .sum()
+        };
+
+        fn by_hash(entries: &mut [QueueEntry], hash: B256) -> Option<&mut QueueEntry> {
+            entries.iter_mut().find(|entry| entry.hash == hash)
+        }
+        let mut bounce_backs = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.kind == EntryKind::BounceBack)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>()
+            .into_iter();
+        let mut unmatched = Vec::new();
+        for log in effects.logs_from(ZONE_INBOX_ADDRESS) {
+            let data = &log.data;
+            let (entry, settled) = if let Ok(e) = DepositProcessed::decode_log_data(data) {
+                let settled = Settled::Credited {
+                    token: e.token,
+                    to: e.to,
+                    amount: e.amount,
+                };
+                (by_hash(&mut entries, e.depositHash), settled)
+            } else if let Ok(e) = DepositFailed::decode_log_data(data) {
+                let settled = Settled::Refused {
+                    to: None,
+                    refusable: None,
+                };
+                (by_hash(&mut entries, e.depositHash), settled)
+            } else if let Ok(e) = VirtualDepositProcessed::decode_log_data(data) {
+                let settled = Settled::Credited {
+                    token: e.token,
+                    to: e.to,
+                    amount: e.amount,
+                };
+                (by_hash(&mut entries, e.depositHash), settled)
+            } else if let Ok(e) = VirtualDepositFailed::decode_log_data(data) {
+                let refusable = match (anchor, enforced) {
+                    (Some(anchor), Some(enforced)) if !enabled.contains(&e.token) => self
+                        .refuses_deposit(
+                            anchor,
+                            enforced,
+                            e.token,
+                            e.originator,
+                            e.to,
+                            U256::from(e.amount) + minted(e.token),
+                        ),
+                    _ => None,
+                };
+                let settled = Settled::Refused {
+                    to: Some(e.to),
+                    refusable,
+                };
+                (by_hash(&mut entries, e.depositHash), settled)
+            } else if let Ok(e) = WithdrawalBounceBackProcessed::decode_log_data(data) {
+                let settled = Settled::Credited {
+                    token: e.token,
+                    to: e.zoneFallbackRecipient,
+                    amount: e.amount,
+                };
+                (
+                    bounce_backs.next().map(|index| &mut entries[index]),
+                    settled,
+                )
+            } else if let Ok(e) = LegacyWithdrawalBounceBackProcessed::decode_log_data(data) {
+                let settled = Settled::Credited {
+                    token: e.token,
+                    to: e.zoneFallbackRecipient,
+                    amount: e.amount,
+                };
+                (
+                    bounce_backs.next().map(|index| &mut entries[index]),
+                    settled,
+                )
+            } else if let Ok(e) = WithdrawalBounceBackPending::decode_log_data(data) {
+                let settled = Settled::Parked {
+                    to: e.zoneFallbackRecipient,
+                };
+                (
+                    bounce_backs.next().map(|index| &mut entries[index]),
+                    settled,
+                )
+            } else {
+                continue;
+            };
+            match entry {
+                Some(entry) => entry.settled.push(settled),
+                None => unmatched.push(format!("{settled:?}")),
+            }
+        }
+        Some(Settlement { entries, unmatched })
+    }
+
+    /// Whether ZoneIdentity, at `enforced`, or `token` refuses `to` a deposit of `amount` from
+    /// the Tempo account `originator`, before the step and at `anchor` for the state Tempo
+    /// mirrors: the same rules the inbox's mint runs. `None` when unread.
+    fn refuses_deposit(
+        &self,
+        anchor: u64,
+        enforced: bool,
+        token: Address,
+        originator: Address,
+        to: Address,
+        amount: U256,
+    ) -> Option<bool> {
+        let spec = self.state.env().spec;
+        Mirrored(self, anchor)
+            .with_read_only_storage_ctx(spec, StorageActions::disabled(), || {
+                if enforced
+                    && !ZoneIdentity::new().allows(token, originator, to, TransferKind::Deposit)?
+                {
+                    return Ok(true);
+                }
+                if to.is_zero()
+                    || to.is_virtual()
+                    || is_tip20_prefix(to)
+                    || ZoneDepositAddress::is_reserved(&to)
+                {
+                    return Ok(true);
+                }
+                let registry = TIP403Registry::new();
+                if registry
+                    .validate_receive_policy(token, ZONE_INBOX_ADDRESS, to)?
+                    .is_some()
+                {
+                    return Ok(true);
+                }
+                let tip20 = TIP20Token::from_address(token)?;
+                let role = match spec.is_t13() {
+                    true => AuthRole::recipient(),
+                    false => AuthRole::mint_recipient(),
+                };
+                Ok::<_, TempoPrecompileError>(
+                    tip20.paused()?
+                        || !tip20.has_role_internal(ZONE_INBOX_ADDRESS, ISSUER_ROLE)?
+                        || !registry.is_authorized_as(tip20.transfer_policy_id()?, to, role)?
+                        || tip20.total_supply()?.saturating_add(amount) > tip20.supply_cap()?,
+                )
+            })
+            .ok()
     }
 
     /// The word at `slot` of `address` after the step; `None` when the pre-state cannot say.
@@ -392,6 +637,31 @@ impl TempoStateAccess<PreStepAccess> for PreStep<'_, '_, '_> {
         self.0.word_before(address, key).ok_or_else(|| {
             DatabaseError::new(io::Error::other("a slot the pre-state cannot say"), false)
         })
+    }
+}
+
+/// The zone's storage as a step found it, with the TIP-403 registry and TIP-20 pause flags the zone
+/// mirrors from Tempo read at an anchor, for a precompile's own read-only logic.
+struct Mirrored<'r, 'a, 's>(&'r Reads<'a, 's>, u64);
+
+impl TempoStateAccess<PreStepAccess> for Mirrored<'_, '_, '_> {
+    fn basic(&mut self, _: Address) -> Result<AccountInfo, DatabaseError> {
+        Ok(AccountInfo::default())
+    }
+
+    fn sload(&mut self, address: Address, key: U256) -> Result<U256, DatabaseError> {
+        let unread =
+            || DatabaseError::new(io::Error::other("a slot the pre-state cannot say"), false);
+        let spec = self.0.state.env().spec;
+        let mirrored = address == TIP403_REGISTRY_ADDRESS
+            || (spec.is_t15() && is_tip20_prefix(address) && key == tip20_slots::PAUSED);
+        if !mirrored {
+            return self.0.word_before(address, key).ok_or_else(unread);
+        }
+        let l1 = self.0.state.evm_config().l1_reader();
+        l1.read_l1_storage(address, B256::from(key), self.1)
+            .map(Into::into)
+            .map_err(|_| unread())
     }
 }
 
