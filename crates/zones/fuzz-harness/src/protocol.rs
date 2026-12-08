@@ -2,11 +2,14 @@
 //! balances, the ZoneIdentity registry and the withdrawal queue, beside the ZoneIdentity state and
 //! portal settings it ran against.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, io};
 
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, Log, U256};
 use alloy_sol_types::{SolEvent as _, SolEventInterface as _};
-use evm2::evm::Database as _;
+use evm2::{
+    DatabaseError,
+    evm::{AccountInfo, Database as _},
+};
 use invariants_core::{Effects, Outcome, Report};
 use tempo_contracts::{
     MULTICALL3_ADDRESS, PERMIT2_ADDRESS,
@@ -14,19 +17,25 @@ use tempo_contracts::{
     zones::{
         IZoneIdentity::{IZoneIdentityEvents as Event, MemberAdded, MemberRemoved},
         IZoneInbox::RefundClaimed,
-        IZoneOutbox::WithdrawalRequested,
+        IZoneOutbox::{
+            WithdrawalRequested, WithdrawalSenderOrg, requestWithdrawal_0Call,
+            requestWithdrawal_1Call,
+        },
         ZONE_IDENTITY_ADDRESS,
     },
 };
+use tempo_evm::TempoStateAccess;
 use tempo_fuzz_engine::{StepState, invariant_infos};
 use tempo_fuzz_types::InvariantInfo;
 use tempo_invariants::{
     Ran,
-    zone_protocol::{self, Executed, Identity, IdentityCall, Movement, Route, Withdrawal},
+    zone_protocol::{
+        self, Executed, Identity, IdentityCall, Movement, Route, Withdrawal, WithdrawalIdentity,
+    },
 };
 use tempo_precompiles::{
     error::TempoPrecompileError,
-    storage::{LayoutCtx, Slot, Storable, StorageOps},
+    storage::{LayoutCtx, Slot, Storable, StorageActions, StorageOps},
     tip20::is_tip20_prefix,
     zone_factory::ZonePortalStorage,
 };
@@ -34,7 +43,7 @@ use zone_evm::ZoneEvmConfig;
 use zone_precompiles::{
     L1StorageReader as _, ZoneOutbox,
     tempo_state::{TEMPO_BLOCK_NUMBER_SLOT, slots::TEMPO_BLOCK_NUMBER_OFFSET},
-    zone_identity::ZoneIdentity,
+    zone_identity::{TransferKind, ZoneIdentity},
 };
 use zone_primitives::constants::{TEMPO_STATE_ADDRESS, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS};
 
@@ -120,12 +129,29 @@ impl Reads<'_, '_> {
             .collect();
 
         let outbox = ZoneOutbox::new();
+        let sender_orgs: BTreeMap<u64, u64> = effects
+            .events::<WithdrawalSenderOrg>(ZONE_OUTBOX_ADDRESS)
+            .into_iter()
+            .map(|event| (event.withdrawalIndex, event.senderOrg))
+            .collect();
+        let reveals = self.reveals();
         let withdrawals = effects
             .events::<WithdrawalRequested>(ZONE_OUTBOX_ADDRESS)
             .into_iter()
-            .map(|requested| Withdrawal {
-                fallback: self.after(&outbox.fallback_recipients[requested.fallbackNonce]),
-                requested,
+            .map(|requested| {
+                let index = requested.withdrawalIndex;
+                let fallback = self.after(&outbox.fallback_recipients[requested.fallbackNonce]);
+                Withdrawal {
+                    sender_org: sender_orgs.get(&index).copied().unwrap_or_default(),
+                    reveal: reveals
+                        .as_ref()
+                        .and_then(|reveals| reveals.get(&index).copied()),
+                    identity: (user && !identity_changed)
+                        .then(|| self.withdrawal_identity(&requested, fallback))
+                        .flatten(),
+                    fallback,
+                    requested,
+                }
             })
             .collect();
         let index = &outbox.next_withdrawal_index;
@@ -170,6 +196,63 @@ impl Reads<'_, '_> {
             from_ok: self.before(&edge.from_ok)?,
             to_ok: self.before(&edge.to_ok)?,
         })
+    }
+
+    /// Whether each withdrawal request the step committed, by index, asked to reveal its sender's
+    /// org; `None` when calls were not traced.
+    fn reveals(&self) -> Option<BTreeMap<u64, bool>> {
+        let effects = self.effects();
+        effects.calls.as_ref()?;
+        let mut reveals = BTreeMap::new();
+        let frames = effects
+            .calls_to(ZONE_OUTBOX_ADDRESS)
+            .filter(|frame| frame.committed && matches!(frame.outcome, Outcome::Return(_)));
+        for frame in frames {
+            let reveal = match frame.decode::<requestWithdrawal_1Call>() {
+                Some(call) => call.revealOrg,
+                None if frame.decode::<requestWithdrawal_0Call>().is_some() => false,
+                None => continue,
+            };
+            let requested = effects
+                .logs_of(frame)
+                .iter()
+                .filter(|log| log.address == ZONE_OUTBOX_ADDRESS)
+                .filter_map(|log| WithdrawalRequested::decode_log_data(&log.data).ok());
+            for requested in requested {
+                reveals.insert(requested.withdrawalIndex, reveal);
+            }
+        }
+        Some(reveals)
+    }
+
+    /// What ZoneIdentity allowed `requested`'s sender, with `fallback` as its fallback
+    /// recipient, as the registry stood before the step: its own rules, run read-only on the
+    /// pre-step state.
+    fn withdrawal_identity(
+        &self,
+        requested: &WithdrawalRequested,
+        fallback: Option<Address>,
+    ) -> Option<WithdrawalIdentity> {
+        let WithdrawalRequested {
+            sender, token, to, ..
+        } = *requested;
+        let spec = self.state.env().spec;
+        PreStep(self)
+            .with_read_only_storage_ctx(spec, StorageActions::disabled(), || {
+                let identity = ZoneIdentity::new();
+                let fallback_ok = match fallback {
+                    Some(fallback) if fallback != sender => {
+                        Some(identity.allows(token, sender, fallback, TransferKind::InZone)?)
+                    }
+                    _ => None,
+                };
+                Ok::<_, TempoPrecompileError>(WithdrawalIdentity {
+                    org: identity.member_org(sender)?,
+                    withdraw_ok: identity.allows(token, sender, to, TransferKind::Withdrawal)?,
+                    fallback_ok,
+                })
+            })
+            .ok()
     }
 
     /// What the step did to the ZoneIdentity registry, beside its registrar at `anchor`.
@@ -269,13 +352,18 @@ impl Reads<'_, '_> {
 
     /// `slot` before the step: as the step found it if it changed it, as it is otherwise.
     fn before<T: Storable>(&self, slot: &Slot<T>) -> Option<T> {
+        decode(slot, self.word_before(slot.address(), slot.slot())?)
+    }
+
+    /// The word at `slot` of `address` before the step; `None` when the pre-state cannot say.
+    fn word_before(&self, address: Address, slot: U256) -> Option<U256> {
         let changed = self
             .effects()
-            .changes_at(slot.address())
-            .find(|change| change.slot == slot.slot());
+            .changes_at(address)
+            .find(|change| change.slot == slot);
         match changed {
-            Some(change) => decode(slot, change.before),
-            None => self.after(slot),
+            Some(change) => Some(change.before),
+            None => self.word(address, slot),
         }
     }
 
@@ -286,6 +374,24 @@ impl Reads<'_, '_> {
             .read_l1_storage(slot.address(), B256::from(slot.slot()), anchor)
             .ok()?;
         decode(slot, word.into())
+    }
+}
+
+/// The zone's storage as a step found it, for a precompile's own read-only logic.
+struct PreStep<'r, 'a, 's>(&'r Reads<'a, 's>);
+
+/// Selects [`PreStep`]'s [`TempoStateAccess`] implementation.
+struct PreStepAccess;
+
+impl TempoStateAccess<PreStepAccess> for PreStep<'_, '_, '_> {
+    fn basic(&mut self, _: Address) -> Result<AccountInfo, DatabaseError> {
+        Ok(AccountInfo::default())
+    }
+
+    fn sload(&mut self, address: Address, key: U256) -> Result<U256, DatabaseError> {
+        self.0.word_before(address, key).ok_or_else(|| {
+            DatabaseError::new(io::Error::other("a slot the pre-state cannot say"), false)
+        })
     }
 }
 

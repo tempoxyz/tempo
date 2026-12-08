@@ -423,11 +423,51 @@ fn a_withdrawal_is_finalized_with_its_sender_revealed_at_the_end_of_its_block() 
     assert_eq!((steps.synthesized.len(), steps.txs.len()), (2, 2));
     for id in [
         "TEMPO-ZONE-WITHDRAWAL-REQUEST",
+        "TEMPO-ZONE-WITHDRAWAL-IDENTITY",
         "TEMPO-ZONE-MINT-BURN-AUTHORITY",
     ] {
         let counts = &outcome.invariant_counts[id];
         assert!(counts.armed > 0, "{id} never armed: {counts:?}");
     }
+}
+
+#[test]
+fn a_withdrawal_revealing_its_org_commits_the_senders_org() {
+    let approve = ITIP20::approveCall {
+        spender: ZONE_OUTBOX_ADDRESS,
+        amount: U256::MAX,
+    };
+    // The sender's org opens withdrawals to any Tempo address and its edge to itself, so the
+    // recipient, in the same org, may take a bounce-back.
+    let withdraw = IZoneOutbox::requestWithdrawal_1Call {
+        token: PATH_USD_ADDRESS,
+        to: SENDER,
+        amount: 100,
+        memo: B256::ZERO,
+        gasLimit: 100_000,
+        zoneFallbackRecipient: RECIPIENT,
+        data: Bytes::new(),
+        revealTo: Bytes::new(),
+        revealOrg: true,
+    };
+    let outcome = execute(
+        TempoHardfork::T15,
+        l1(true),
+        vec![vec![
+            call(0, PATH_USD_ADDRESS, approve.abi_encode()),
+            call(1, ZONE_OUTBOX_ADDRESS, withdraw.abi_encode()),
+        ]],
+    );
+    assert_eq!(
+        receipts(&outcome)[..3],
+        [
+            ADVANCED,
+            (TxIndex::Input(0), TxOutcome::Success),
+            (TxIndex::Input(1), TxOutcome::Success),
+        ]
+    );
+    let counts = &outcome.invariant_counts["TEMPO-ZONE-WITHDRAWAL-IDENTITY"];
+    assert!(counts.armed > 0, "never armed: {counts:?}");
 }
 
 #[test]
