@@ -327,6 +327,10 @@ pub enum ZoneCall {
     TxKey,
     /// AccountKeychain updateSpendingLimit of an access key's pathUSD limit to the amount.
     UpdateLimit(AccessKey, u8),
+    /// AccountKeychain setAllowedCalls of an access key, with the one target scope.
+    SetScope(AccessKey, Scope),
+    /// AccountKeychain removeAllowedCalls of an access key's target: the sender itself, or pathUSD.
+    RemoveScope(AccessKey, bool),
 }
 
 impl ZoneCall {
@@ -479,6 +483,37 @@ impl Scenario {
         }
     }
 
+    /// A scope's entries as the keychain's ABI spells them.
+    fn sol_scopes(&self, scope: Scope, from: Address) -> Vec<IAccountKeychain::CallScope> {
+        self.call_scopes(scope, from)
+            .into_iter()
+            .map(|scope| IAccountKeychain::CallScope {
+                target: scope.target,
+                selectorRules: scope
+                    .selector_rules
+                    .into_iter()
+                    .map(|rule| IAccountKeychain::SelectorRule {
+                        selector: rule.selector.into(),
+                        recipients: rule.recipients,
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// The target a scope's one entry names.
+    fn scope_target(scope: Scope, from: Address) -> Address {
+        match scope {
+            Scope::Own | Scope::OwnSelector => from,
+            _ => PATH_USD_ADDRESS,
+        }
+    }
+
+    /// Whether any of a key's target scopes lets it make the call.
+    fn scopes_allow(&self, scopes: &[Scope], from: Address, made: &Call) -> bool {
+        scopes.iter().any(|scope| self.scope_allows(*scope, from, made))
+    }
+
     /// Whether the scope lets the sender's access key make the call, by the model of the
     /// keychain's scope tree.
     fn scope_allows(&self, scope: Scope, from: Address, made: &Call) -> bool {
@@ -532,6 +567,8 @@ pub enum KeychainMethod {
     RemainingLimit,
     /// AccountKeychain getKey(account, keyId).
     GetKey,
+    /// AccountKeychain getAllowedCalls(account, keyId).
+    AllowedCalls,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -638,7 +675,15 @@ fn gen_zone_op(g: &mut Source) -> ZoneOp {
         ]);
         Auth::Quorum(pick, approvals)
     };
-    let call = match g.int(0u8..=31) {
+    let call = match g.int(0u8..=33) {
+        32 => ZoneCall::SetScope(
+            AccessKey::Fresh(g.int(0..FRESH_KEYS)),
+            match gen_scope(g) {
+                Scope::NoCalls => Scope::Token,
+                scope => scope,
+            },
+        ),
+        33 => ZoneCall::RemoveScope(AccessKey::Fresh(g.int(0..FRESH_KEYS)), g.bool()),
         30 | 31 => ZoneCall::UpdateLimit(
             if g.bool_with(0.8) {
                 AccessKey::Fresh(g.int(0..FRESH_KEYS))
@@ -684,6 +729,7 @@ fn gen_zone_op(g: &mut Source) -> ZoneOp {
                 (1, KeychainMethod::VerifyAdmin),
                 (2, KeychainMethod::RemainingLimit),
                 (2, KeychainMethod::GetKey),
+                (2, KeychainMethod::AllowedCalls),
             ]),
         },
         18..=20 => {
@@ -726,6 +772,8 @@ fn gen_zone_op(g: &mut Source) -> ZoneOp {
             | ZoneCall::Revoke(_)
             | ZoneCall::TxKey
             | ZoneCall::UpdateLimit(..)
+            | ZoneCall::SetScope(..)
+            | ZoneCall::RemoveScope(..)
     );
     let call = if forwardable && g.bool_with(0.2) {
         ZoneCall::Forward(Box::new(call))
@@ -788,6 +836,8 @@ pub fn gen_scenario(g: &mut Source) -> Scenario {
     let mut last_extra = Extra::None;
     // The limited key the last operation authorized, spent, or reset the limit of.
     let mut last_limited: Option<AccessKey> = None;
+    // Likewise the scoped key the last operation authorized, used, or rescoped.
+    let mut last_scoped: Option<AccessKey> = None;
     let zone = (0..zone_blocks)
         .map(|_| {
             let n = g.int(0usize..=6);
@@ -796,7 +846,7 @@ pub fn gen_scenario(g: &mut Source) -> Scenario {
                     let mut op = gen_zone_op(g);
                     // Senders often come back, so keys they authorized get used.
                     if let Some(previous) = last
-                        && g.bool_with(if matches!(last_extra, Extra::Delegate { grant: true, .. }) || last_limited.is_some() {
+                        && g.bool_with(if matches!(last_extra, Extra::Delegate { grant: true, .. }) || last_limited.is_some() || last_scoped.is_some() {
                             0.7
                         } else {
                             0.4
@@ -825,6 +875,30 @@ pub fn gen_scenario(g: &mut Source) -> Scenario {
                                         KeychainMethod::GetKey
                                     },
                                 };
+                            }
+                        } else if let Some(key) = last_scoped.filter(|_| g.bool_with(0.8)) {
+                            // Rescope a scoped key, or use it in and out of its scope.
+                            if g.bool_with(0.35) {
+                                op.call = ZoneCall::SetScope(
+                                    key,
+                                    match gen_scope(g) {
+                                        Scope::NoCalls => Scope::Own,
+                                        scope => scope,
+                                    },
+                                );
+                                op.extra = Extra::None;
+                            } else if g.bool_with(0.2) {
+                                op.call = ZoneCall::RemoveScope(key, g.bool());
+                                op.extra = Extra::None;
+                            } else {
+                                op.extra = Extra::UseKey(key);
+                                if g.bool_with(0.6) {
+                                    op.call = match g.int(0u8..=2) {
+                                        0 => ZoneCall::Transfer(gen_target(g)),
+                                        1 => ZoneCall::Approve(gen_target(g)),
+                                        _ => ZoneCall::SelfCall,
+                                    };
+                                }
                             }
                         } else if g.bool_with(0.5) {
                             match last_extra {
@@ -872,6 +946,12 @@ pub fn gen_scenario(g: &mut Source) -> Scenario {
                         (Extra::AuthorizeLimit(key, ..), _) => Some(key),
                         (_, ZoneCall::UpdateLimit(key, _)) => Some(*key),
                         (Extra::UseKey(key), _) if last_limited == Some(key) => Some(key),
+                        _ => None,
+                    };
+                    last_scoped = match (op.extra, &op.call) {
+                        (Extra::AuthorizeScoped(key, _), _) => Some(key),
+                        (_, ZoneCall::SetScope(key, _) | ZoneCall::RemoveScope(key, _)) => Some(*key),
+                        (Extra::UseKey(key), _) if last_scoped == Some(key) => Some(key),
                         _ => None,
                     };
                     op
@@ -1359,7 +1439,7 @@ impl Builder<'_> {
         // Expiries of the access keys authorized with one.
         let mut expiries: BTreeMap<(Address, Address), u64> = BTreeMap::new();
         // Call scopes of the access keys authorized with one.
-        let mut scopes: BTreeMap<(Address, Address), Scope> = BTreeMap::new();
+        let mut scopes: BTreeMap<(Address, Address), Vec<Scope>> = BTreeMap::new();
         // pathUSD spending limits of the access keys authorized with one, and the keys whose
         // remaining limit the model lost track of.
         let mut limits: BTreeMap<(Address, Address), Limit> = BTreeMap::new();
@@ -1423,7 +1503,11 @@ impl Builder<'_> {
                     }
                     _ => None,
                 };
-                if let ZoneCall::Revoke(access) | ZoneCall::UpdateLimit(access, _) = *op.call.direct() {
+                if let ZoneCall::Revoke(access)
+                | ZoneCall::UpdateLimit(access, _)
+                | ZoneCall::SetScope(access, _)
+                | ZoneCall::RemoveScope(access, _) = *op.call.direct()
+                {
                     let key = resolve_key(&authorized, from, access).address();
                     if key == from {
                         continue;
@@ -1463,6 +1547,7 @@ impl Builder<'_> {
                                 | Extra::AuthorizeUntil(..)
                                 | Extra::AuthorizeScoped(..)
                                 | Extra::AuthorizeLimit(..)
+                                | Extra::Delegate { grant: true, .. }
                         );
                         let (call, expected): (Call, Option<Bytes>) = match method {
                             KeychainMethod::RemainingLimit => {
@@ -1488,6 +1573,37 @@ impl Builder<'_> {
                                             token: PATH_USD_ADDRESS,
                                         }
                                         .abi_encode(),
+                                    ),
+                                    answer,
+                                )
+                            }
+                            KeychainMethod::AllowedCalls => {
+                                let pair = (account, key_id);
+                                let encode = |scoped: bool, entries: Vec<IAccountKeychain::CallScope>| {
+                                    Bytes::from((scoped, entries).abi_encode_params())
+                                };
+                                let answer = if is_root {
+                                    None
+                                } else if !live(&authorized, &expiries, account, key_id) {
+                                    // Missing, revoked and expired keys read as scoped deny-all.
+                                    Some(encode(true, Vec::new()))
+                                } else {
+                                    match scopes.get(&pair) {
+                                        None => Some(encode(false, Vec::new())),
+                                        Some(entries) => {
+                                            let targets: Vec<IAccountKeychain::CallScope> = entries
+                                                .iter()
+                                                .flat_map(|entry| s.sol_scopes(*entry, account))
+                                                .collect();
+                                            // Storage order across several targets is the set's, not ours.
+                                            (targets.len() <= 1).then(|| encode(true, targets))
+                                        }
+                                    }
+                                };
+                                (
+                                    call(
+                                        ACCOUNT_KEYCHAIN_ADDRESS,
+                                        IAccountKeychain::getAllowedCallsCall { account, keyId: key_id }.abi_encode(),
                                     ),
                                     answer,
                                 )
@@ -1587,7 +1703,10 @@ impl Builder<'_> {
                             from != account
                                 && (matches!(
                                     method,
-                                    KeychainMethod::IsAdmin | KeychainMethod::RemainingLimit | KeychainMethod::GetKey
+                                    KeychainMethod::IsAdmin
+                                        | KeychainMethod::RemainingLimit
+                                        | KeychainMethod::GetKey
+                                        | KeychainMethod::AllowedCalls
                                 ) || t15);
                         Some(KeychainCase {
                             call,
@@ -1613,7 +1732,7 @@ impl Builder<'_> {
                 };
                 let mut tx = self.aa(zone_chain(), calls);
                 // A limit written for a key without one adds storage TIP-1016 charges as state gas.
-                if matches!(op.call.direct(), ZoneCall::UpdateLimit(..)) {
+                if matches!(op.call.direct(), ZoneCall::UpdateLimit(..) | ZoneCall::SetScope(..) | ZoneCall::RemoveScope(..)) {
                     tx.gas_limit = SCOPED_GAS_LIMIT;
                 }
                 if let ZoneCall::Batch { listed, .. } = &op.call {
@@ -1789,7 +1908,8 @@ impl Builder<'_> {
                                 expiries.insert((from, key_id), expiry);
                             }
                             if let Some(scope) = scope {
-                                scopes.insert((from, key_id), scope);
+                                let entries = if scope == Scope::NoCalls { Vec::new() } else { vec![scope] };
+                                scopes.insert((from, key_id), entries);
                             }
                             if let Some(limit) = limit {
                                 limits.insert((from, key_id), limit);
@@ -1829,12 +1949,12 @@ impl Builder<'_> {
                         if key_id == from {
                             continue;
                         }
-                        let scope = scopes.get(&(from, key_id)).copied();
-                        if let Some(scope) = scope {
+                        let scope = scopes.get(&(from, key_id)).cloned();
+                        if let Some(scope) = &scope {
                             if matches!(op.call, ZoneCall::Batch { .. }) {
                                 continue;
                             }
-                            scope_blocked = !tx.calls.iter().all(|made| s.scope_allows(scope, from, made));
+                            scope_blocked = !tx.calls.iter().all(|made| s.scopes_allow(scope, from, made));
                         }
                         signing_key = Some(key_id);
                         let signature = keychain(&tx, from, key);
@@ -1886,11 +2006,11 @@ impl Builder<'_> {
                         }
                         signing_key = Some(delegate);
                         // A key ID authorized earlier keeps its call scope, whatever signs for it.
-                        if let Some(scope) = scopes.get(&(from, delegate)).copied() {
+                        if let Some(scope) = scopes.get(&(from, delegate)) {
                             if matches!(op.call, ZoneCall::Batch { .. }) {
                                 continue;
                             }
-                            scope_blocked = !tx.calls.iter().all(|made| s.scope_allows(scope, from, made));
+                            scope_blocked = !tx.calls.iter().all(|made| s.scopes_allow(scope, from, made));
                         }
                         let digest = KeychainSignature::signing_hash(tx.signature_hash(), from);
                         let Some(inner) = role.approve(digest) else {
@@ -1962,7 +2082,7 @@ impl Builder<'_> {
                         OutcomeCheck::Reverts(IAccountKeychain::KeyNotFound {}.abi_encode().into())
                     });
                 }
-                if let ZoneCall::UpdateLimit(..) = op.call.direct() {
+                if let ZoneCall::UpdateLimit(..) | ZoneCall::SetScope(..) | ZoneCall::RemoveScope(..) = op.call.direct() {
                     let key = self.revoke;
                     let reverts = |error: Vec<u8>| OutcomeCheck::Reverts(error.into());
                     self.revoke_expect = Some(if matches!(op.call, ZoneCall::Forward(_)) || signing_key.is_some() {
@@ -2063,6 +2183,26 @@ impl Builder<'_> {
                     }
                     _ => outcome,
                 };
+                // setAllowedCalls replaces the target's entry and scopes the key; removeAllowedCalls
+                // drops the target's entry of a scoped key.
+                if included == Some(true) && outcome == Some(OutcomeCheck::Succeeds) {
+                    let pair = (from, self.revoke);
+                    match op.call {
+                        ZoneCall::SetScope(_, scope) => {
+                            let target = Scenario::scope_target(scope, from);
+                            let entries = scopes.entry(pair).or_default();
+                            entries.retain(|entry| Scenario::scope_target(*entry, from) != target);
+                            entries.push(scope);
+                        }
+                        ZoneCall::RemoveScope(_, own) => {
+                            let target = if own { from } else { PATH_USD_ADDRESS };
+                            if let Some(entries) = scopes.get_mut(&pair) {
+                                entries.retain(|entry| Scenario::scope_target(*entry, from) != target);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 // The new limit is both the cap and what remains; the period carries on.
                 if let ZoneCall::UpdateLimit(_, amount) = op.call
                     && included == Some(true)
@@ -2219,6 +2359,36 @@ impl Builder<'_> {
             ZoneCall::Revoke(_) => call(
                 ACCOUNT_KEYCHAIN_ADDRESS,
                 IAccountKeychain::revokeKeyCall { keyId: self.revoke }.abi_encode(),
+            ),
+            ZoneCall::SetScope(_, scope) => call(
+                ACCOUNT_KEYCHAIN_ADDRESS,
+                IAccountKeychain::setAllowedCallsCall {
+                    keyId: self.revoke,
+                    scopes: s
+                        .call_scopes(*scope, from)
+                        .into_iter()
+                        .map(|scope| IAccountKeychain::CallScope {
+                            target: scope.target,
+                            selectorRules: scope
+                                .selector_rules
+                                .into_iter()
+                                .map(|rule| IAccountKeychain::SelectorRule {
+                                    selector: rule.selector.into(),
+                                    recipients: rule.recipients,
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                }
+                .abi_encode(),
+            ),
+            ZoneCall::RemoveScope(_, own) => call(
+                ACCOUNT_KEYCHAIN_ADDRESS,
+                IAccountKeychain::removeAllowedCallsCall {
+                    keyId: self.revoke,
+                    target: if *own { from } else { PATH_USD_ADDRESS },
+                }
+                .abi_encode(),
             ),
             ZoneCall::UpdateLimit(_, amount) => call(
                 ACCOUNT_KEYCHAIN_ADDRESS,
@@ -2639,7 +2809,9 @@ impl Builder<'_> {
             ZoneCall::GetCommitment(target) => {
                 OutcomeCheck::Returns(word(commitment(*target).unwrap_or_default()))
             }
-            ZoneCall::Revoke(_) | ZoneCall::UpdateLimit(..) => return self.revoke_expect.clone(),
+            ZoneCall::Revoke(_) | ZoneCall::UpdateLimit(..) | ZoneCall::SetScope(..) | ZoneCall::RemoveScope(..) => {
+                return self.revoke_expect.clone();
+            }
             ZoneCall::TxKey => OutcomeCheck::Returns(word(self.tx_key.into_word())),
             ZoneCall::Marker(target @ Target::Actor(_)) => match commitment(*target) {
                 Some(_) => OutcomeCheck::Returns(word(B256::right_padding_from(

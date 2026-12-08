@@ -670,3 +670,49 @@ fn update_explore() {
     let TempoHarnessOutcome::Blockchain(outcome) = outcome else { panic!() };
     for r in outcome.receipts.iter().filter(|r| matches!(r.tx, TxIndex::Input(_))) { println!("{:?} {:?}", r.outcome, r.output); }
 }
+
+#[test]
+#[ignore]
+fn scope_manage_case() {
+    use zone_fuzz_pbt::{AccessKey, Actor, Auth, Extra, Fork, OwnerSet, Scope, Target, ZoneCall, ZoneOp};
+    let me = Actor::Eoa(0);
+    let k0 = AccessKey::Fresh(0);
+    let k1 = AccessKey::Fresh(1);
+    let op = |call: ZoneCall, extra: Extra| ZoneOp { from: me, auth: Auth::Root, call, extra };
+    let to = Target::Actor(Actor::Eoa(1));
+    let ops = vec![
+        op(ZoneCall::SelfCall, Extra::AuthorizeScoped(k0, Scope::Token)),
+        op(ZoneCall::Approve(to), Extra::UseKey(k0)),
+        op(ZoneCall::SetScope(k0, Scope::TokenTransfer), Extra::None),
+        op(ZoneCall::Approve(to), Extra::UseKey(k0)),
+        op(ZoneCall::Transfer(to), Extra::UseKey(k0)),
+        op(ZoneCall::SetScope(k0, Scope::Own), Extra::None),
+        op(ZoneCall::SelfCall, Extra::UseKey(k0)),
+        op(ZoneCall::Transfer(to), Extra::UseKey(k0)),
+        op(ZoneCall::RemoveScope(k0, false), Extra::None),
+        op(ZoneCall::Transfer(to), Extra::UseKey(k0)),
+        op(ZoneCall::SelfCall, Extra::UseKey(k0)),
+        op(ZoneCall::RemoveScope(k0, true), Extra::None),
+        op(ZoneCall::SelfCall, Extra::UseKey(k0)),
+        op(ZoneCall::SelfCall, Extra::Authorize(k1)),
+        op(ZoneCall::RemoveScope(k1, false), Extra::None),
+        op(ZoneCall::Transfer(to), Extra::UseKey(k1)),
+        op(ZoneCall::SetScope(k1, Scope::TokenTo(to)), Extra::None),
+        op(ZoneCall::Transfer(to), Extra::UseKey(k1)),
+        op(ZoneCall::Transfer(Target::Actor(Actor::Eoa(2))), Extra::UseKey(k1)),
+        op(ZoneCall::SelfCall, Extra::UseKey(k1)),
+    ];
+    let s = Scenario {
+        fork: Fork::T15,
+        recover: false,
+        initial: vec![OwnerSet { owners: vec![(1, 1)], threshold: 1 }; 3],
+        l1: vec![vec![]; 20],
+        zone: ops.into_iter().map(|o| vec![o]).collect(),
+    };
+    let built = s.build();
+    for e in &built.expect { println!("block {} included {:?} outcome {:?}", e.block, e.included, e.outcome); }
+    let (outcome, _r) = zone_fuzz_harness::run(built.input);
+    let TempoHarnessOutcome::Blockchain(outcome) = outcome else { panic!() };
+    for r in outcome.receipts.iter().filter(|r| matches!(r.tx, TxIndex::Input(_))) { println!("engine block {} {:?} {:?}", r.block_index, r.outcome, r.output); }
+    println!("check: {:?}", run(&s));
+}
