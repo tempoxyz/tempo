@@ -200,7 +200,8 @@ jobs:
           find . -name 'Cargo.toml' -exec sed -i "s|paradigmxyz/reth\", rev = \"[0-9a-f]*\"|paradigmxyz/reth\", rev = \"${NEW_REV}\"|g" {} +
           echo "Updated reth rev: $CURRENT_REV -> $NEW_REV"
 
-          # Match the reth-core and evm2 pins to the ones the new reth rev uses.
+          # Match any reth-core and evm2 git pins to the ones the new reth rev uses. Tempo
+          # takes them from crates.io when reth does, so a missing pin is not an error.
           RETH_TOML=$(gh api "repos/paradigmxyz/reth/contents/Cargo.toml?ref=${NEW_REV}" -H 'Accept: application/vnd.github.raw' | grep -v '^[[:space:]]*#')
           reth_pin() {
             echo "$RETH_TOML" | grep -m1 "github.com/$1\", rev = " | sed 's/.*rev = "\([^"]*\)".*/\1/' || true
@@ -210,16 +211,9 @@ jobs:
             echo "Set $1 rev: $2"
           }
           RETH_CORE_REV=$(reth_pin paradigmxyz/reth-core)
-          # Tempo patches alloy-rs/evm2 with DaniPopes/evm2; keep both at the evm2 rev reth builds with.
-          EVM2_REV=$(reth_pin DaniPopes/evm2)
-          [ -n "$EVM2_REV" ] || EVM2_REV=$(reth_pin alloy-rs/evm2)
-          if [ -z "$RETH_CORE_REV" ] || [ -z "$EVM2_REV" ]; then
-            echo "::error::Could not read reth-core or evm2 rev from reth ${NEW_REV}"
-            exit 1
-          fi
-          set_pin paradigmxyz/reth-core "$RETH_CORE_REV"
-          set_pin alloy-rs/evm2 "$EVM2_REV"
-          set_pin DaniPopes/evm2 "$EVM2_REV"
+          [ -z "$RETH_CORE_REV" ] || set_pin paradigmxyz/reth-core "$RETH_CORE_REV"
+          EVM2_REV=$(reth_pin alloy-rs/evm2)
+          [ -z "$EVM2_REV" ] || set_pin alloy-rs/evm2 "$EVM2_REV"
 
       # ── commit rev bump if changed ──────────────────────────────
       - name: Commit reth rev bump
