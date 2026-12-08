@@ -22,6 +22,7 @@ pub use tempo_hardfork::TempoHardfork;
 use crate::storage::Diff;
 
 pub mod block;
+pub mod channel_reserve;
 pub mod configurable_account;
 pub mod dex;
 pub mod fee_amm;
@@ -232,6 +233,9 @@ areas! {
     }
     SignatureVerifier {
         model: signature_verifier::check => [signature_verifier::CHECKS],
+    }
+    ChannelReserve {
+        model: channel_reserve::check => [channel_reserve::CHECKS],
     }
     Tx {
         tx: [tx::CHECKS, configurable_account::TX_CHECKS],

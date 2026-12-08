@@ -9,6 +9,8 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-TIP20-PERMIT-NONCE-MONOTONIC` |  |  |  |  | TEMPO-TIP31 | A token's permit nonce for an account only ever increases. |
 | `TEMPO-TIP20-LOGO-URI-PRE-T5` |  |  | T5 | TIP-1026 |  | Before T5, a step never writes a token's logo URI slot. |
 | `TEMPO-TIP20-OPTED-IN-FROZEN` |  | T8 |  |  |  | From T8, a token's opted-in supply never changes. |
+| `TEMPO-TIP20-ZONE-DEPOSIT-CREDIT` |  | T15 |  | TIP-1094 | TIP-1094-2 | From T15, no step raises a token balance of a zone deposit address, except a TIP-20 channel reserve payout. |
+| `TEMPO-TIP20-ZONE-DEPOSIT-INTERCEPT` |  | T15 |  | TIP-1094 | TIP-1094-2 | From T15, each committed TIP-20 transfer to a zone deposit address makes exactly one committed `depositVirtual` call on that zone's portal, carrying its originator, amount, deposit address and memo, and no mint to a deposit address commits. |
 | `TEMPO-TIP20-SUPPLY-CAP` |  |  |  |  | TEMPO-TIP7, TEMPO-TIP22 | A token's total supply never exceeds its supply cap. |
 | `TEMPO-TIP20-OPTED-IN-SUPPLY` |  |  | T8 |  | TEMPO-TIP19 | Before T8, a token's opted-in supply never exceeds its total supply. |
 | `TEMPO-TIP20-QUOTE-GRAPH` |  |  |  |  | TEMPO-FAC7, TEMPO-FAC12 | A token's quote token chain is acyclic, and a USD token's quote token is also USD. |
@@ -144,6 +146,11 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-SV-REVERT` |  | T3 |  | TIP-1020 | SV4 | Invalid signatures revert with `InvalidFormat` or `InvalidSignature`, never returning a signer or an unknown error. |
 | `TEMPO-SV-TYPE` |  | T3 |  | TIP-1020 | SV6 | Non-65-byte signatures with an unknown type prefix revert with `InvalidFormat`. |
 | `TEMPO-SV-KEYCHAIN-REJECT` |  | T3 |  | TIP-1020 | SV7 | Non-65-byte signatures with a keychain prefix (`0x03` or `0x04`) revert with `InvalidFormat` on `recover` and `verify`. |
+| `TEMPO-CR-COMMITMENT-FIXED` |  |  |  | TIP-1166 | TIP-1166-1 | A channel's opening-commitment flag never changes while the channel exists. |
+| `TEMPO-CR-STATE-BITS` |  |  |  | TIP-1166 | TIP-1166-7 | A packed channel state's two flags are each 0 or 1 and its bits 240..255 are zero. |
+| `TEMPO-CR-OPEN-COMMITMENT` |  |  |  | TIP-1166 | TIP-1166-3 | From T15 an open records the signer's nonzero configuration commitment, which its salt equals, in the channel's flag and an OpeningCommitmentRecorded event; before T15 it records none. |
+| `TEMPO-CR-TOPUP-COMMITMENT` |  | T15 |  | TIP-1166 | TIP-1166-4 | From T15 a nonzero topUp succeeds only while the signer's configuration commitment equals the channel's opening commitment, or both are zero. |
+| `TEMPO-CR-COMMITTED-VOUCHERS` |  | T15 |  | TIP-1166 | TIP-1166-5 | From T15 a channel opened with a configuration commitment accepts only configurable account (0x05) vouchers. |
 | `TEMPO-TX-GAS-LIMIT` |  |  |  |  |  | A transaction never spends more gas than its gas limit. |
 | `TEMPO-ACCOUNT-SENDER-QUORUM` |  |  |  | TIP-1107 |  | The transaction's own configurable signature names its sender. |
 | `TEMPO-ACCOUNT-GRANT-TYPE` |  | T14 |  | TIP-1111 |  | An access key using a grant made in the same transaction signs as the grant's key type. |
@@ -166,7 +173,7 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-ZONE-ACCOUNT-CODE-SERVED` |  | T14 |  | TIP-1154 |  | The zone serves the marker for an eligible account without code that has a Tempo commitment, its stored code otherwise. |
 | `TEMPO-ZONE-TRANSFER-ADMISSION` |  |  |  | TIP-1160 |  | A user transaction moves a TIP-20 between zone accounts only while ZoneIdentity is enforced at the anchor, never to a deposit address, and a nonzero amount only along an edge both orgs allow. |
 | `TEMPO-ZONE-MINT-BURN-AUTHORITY` |  |  |  | TIP-1160 |  | Only the outbox burns, and a user transaction mints only the refunds the inbox pays out. |
-| `TEMPO-ZONE-IDENTITY-AUTHORITY` |  | T15 |  | TIP-1180 |  | Only the registrar creates orgs and sets their admins, and only an org's admin changes its members, edges, Tempo rules and readers. |
+| `TEMPO-ZONE-IDENTITY-AUTHORITY` |  | T15 |  | TIP-1180 |  | Only the registrar creates orgs and sets their admins, only an org's admin changes its members, Tempo rules and readers, and each org's admin only its own half of an edge. |
 | `TEMPO-ZONE-IDENTITY-WELLFORMED` |  | T15 |  | TIP-1180 |  | The ZoneIdentity registry changes only with its events, numbers orgs in order with a nonzero admin, and each membership event leaves its account in the org it names. |
 | `TEMPO-ZONE-WITHDRAWAL-REQUEST` |  |  |  | TIP-1094 |  | A withdrawal request takes the next index, burns its amount and fee, and names a nonzero fallback recipient. |
 | `TEMPO-ZONE-WITHDRAWAL-DEPOSIT-ADDRESS` |  | T15 |  | TIP-1094 |  | A withdrawal request names neither a deposit address as Tempo recipient nor one as fallback. |
@@ -176,3 +183,10 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-ZONE-WITHDRAWAL-IDENTITY` |  | T15 |  | TIP-1180 |  | While ZoneIdentity is enforced a withdrawal request goes only where the sender's org may withdraw, bounces back only along an edge the sender may pay, and commits the sender's org exactly when it reveals it with a callback; every other request commits org 0. |
 | `TEMPO-ZONE-RESERVED-NO-CREDIT` |  | T15 |  | TIP-1160 |  | No zone transfer or mint credits ReceivePolicyGuard, a virtual address or a deposit address. |
 | `TEMPO-ZONE-T15-PREDEPLOYS` |  | T15 |  | TIP-1160 |  | From T15 no zone step ends with code at the Permit2 or Multicall3 predeploys. |
+| `TEMPO-ZONE-TRANSFER-LOCKED` |  |  | T15 | TIP-1160 |  | Before T15 every transfer-family call on a zone token reverts with Unauthorized. |
+| `TEMPO-ZONE-TRANSFER-CALLS` |  | T15 |  | TIP-1160 |  | From T15 no transfer-family call on a zone token returns unless ZoneIdentity is enforced at the anchor. |
+| `TEMPO-ZONE-PAUSE-MIRROR` |  | T15 |  | TIP-1160 |  | From T15 a zone token answers paused() with Tempo's flag for the token at the anchor. |
+| `TEMPO-ZONE-MIRRORED-NO-WRITE` |  |  |  | TIP-1160 |  | A zone step never writes a TIP-20 paused slot or the TIP-403 registry, which the zone mirrors from Tempo. |
+| `TEMPO-ZONE-DEPOSIT-KEYS` |  |  |  | TIP-1094 |  | An initialized deposit-address key never changes, and keys are initialized in version order, at most one per step, each with its VirtualAddressKeyInitialized event. |
+| `TEMPO-ZONE-DEPOSIT-QUEUE` |  | T15 |  | TIP-1171 |  | From T15 an advanceTempo moves the processed deposit number by exactly the entries it imports, and leaves it between the portal's settled number and its deposit count at the anchor. |
+| `TEMPO-ZONE-READ-SCOPE` |  |  |  | TIP-1180 |  | An account-scoped getter returns to a caller exactly when it is one of the accounts it reads or, from T15, ZoneIdentity lets it read one of them. |
