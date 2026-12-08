@@ -332,6 +332,8 @@ pub enum ZoneCall {
     SetScope(AccessKey, Scope),
     /// AccountKeychain removeAllowedCalls of an access key's target: the sender itself, or pathUSD.
     RemoveScope(AccessKey, bool),
+    /// AccountKeychain burnKeyAuthorizationWitness of one of two witnesses.
+    BurnWitness(u8),
 }
 
 impl ZoneCall {
@@ -454,6 +456,11 @@ fn gen_scope(g: &mut Source) -> Scope {
 
 const ODD_SELECTOR: [u8; 4] = [0x01, 0x02, 0x03, 0x04];
 
+/// One of the key-authorization witnesses scenarios burn.
+fn witness_of(w: u8) -> B256 {
+    keccak256([b'w', w])
+}
+
 impl Scenario {
     /// The scope's entries for the sender's key authorization.
     fn call_scopes(&self, scope: Scope, from: Address) -> Vec<CallScope> {
@@ -570,6 +577,8 @@ pub enum KeychainMethod {
     GetKey,
     /// AccountKeychain getAllowedCalls(account, keyId).
     AllowedCalls,
+    /// AccountKeychain isKeyAuthorizationWitnessBurned(account, the first witness).
+    WitnessBurned,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -676,7 +685,7 @@ fn gen_zone_op(g: &mut Source) -> ZoneOp {
         ]);
         Auth::Quorum(pick, approvals)
     };
-    let call = match g.int(0u8..=33) {
+    let call = match g.int(0u8..=35) {
         32 => ZoneCall::SetScope(
             AccessKey::Fresh(g.int(0..FRESH_KEYS)),
             match gen_scope(g) {
@@ -685,6 +694,7 @@ fn gen_zone_op(g: &mut Source) -> ZoneOp {
             },
         ),
         33 => ZoneCall::RemoveScope(AccessKey::Fresh(g.int(0..FRESH_KEYS)), g.bool()),
+        34 | 35 => ZoneCall::BurnWitness(g.int(0u8..=1)),
         30 | 31 => ZoneCall::UpdateLimit(
             if g.bool_with(0.8) {
                 AccessKey::Fresh(g.int(0..FRESH_KEYS))
@@ -732,6 +742,7 @@ fn gen_zone_op(g: &mut Source) -> ZoneOp {
                 (2, KeychainMethod::RemainingLimit),
                 (2, KeychainMethod::GetKey),
                 (2, KeychainMethod::AllowedCalls),
+                (2, KeychainMethod::WitnessBurned),
             ]),
         },
         18..=20 => {
@@ -776,6 +787,7 @@ fn gen_zone_op(g: &mut Source) -> ZoneOp {
             | ZoneCall::UpdateLimit(..)
             | ZoneCall::SetScope(..)
             | ZoneCall::RemoveScope(..)
+            | ZoneCall::BurnWitness(_)
     );
     let call = if forwardable && g.bool_with(0.2) {
         ZoneCall::Forward(Box::new(call))
@@ -1442,6 +1454,8 @@ impl Builder<'_> {
         let mut expiries: BTreeMap<(Address, Address), u64> = BTreeMap::new();
         // Call scopes of the access keys authorized with one.
         let mut scopes: BTreeMap<(Address, Address), Vec<Scope>> = BTreeMap::new();
+        // The TIP-1053 witnesses each account burned.
+        let mut burned: BTreeSet<(Address, u8)> = BTreeSet::new();
         // pathUSD spending limits of the access keys authorized with one, and the keys whose
         // remaining limit the model lost track of.
         let mut limits: BTreeMap<(Address, Address), Limit> = BTreeMap::new();
@@ -1579,6 +1593,17 @@ impl Builder<'_> {
                                     answer,
                                 )
                             }
+                            KeychainMethod::WitnessBurned => (
+                                call(
+                                    ACCOUNT_KEYCHAIN_ADDRESS,
+                                    IAccountKeychain::isKeyAuthorizationWitnessBurnedCall {
+                                        account,
+                                        witness: witness_of(0),
+                                    }
+                                    .abi_encode(),
+                                ),
+                                Some(word(B256::with_last_byte(u8::from(burned.contains(&(account, 0)))))),
+                            ),
                             KeychainMethod::AllowedCalls => {
                                 let pair = (account, key_id);
                                 let encode = |scoped: bool, entries: Vec<IAccountKeychain::CallScope>| {
@@ -1709,6 +1734,7 @@ impl Builder<'_> {
                                         | KeychainMethod::RemainingLimit
                                         | KeychainMethod::GetKey
                                         | KeychainMethod::AllowedCalls
+                                        | KeychainMethod::WitnessBurned
                                 ) || t15);
                         Some(KeychainCase {
                             call,
@@ -1734,7 +1760,10 @@ impl Builder<'_> {
                 };
                 let mut tx = self.aa(zone_chain(), calls);
                 // A limit written for a key without one adds storage TIP-1016 charges as state gas.
-                if matches!(op.call.direct(), ZoneCall::UpdateLimit(..) | ZoneCall::SetScope(..) | ZoneCall::RemoveScope(..)) {
+                if matches!(
+                    op.call.direct(),
+                    ZoneCall::UpdateLimit(..) | ZoneCall::SetScope(..) | ZoneCall::RemoveScope(..) | ZoneCall::BurnWitness(_)
+                ) {
                     tx.gas_limit = SCOPED_GAS_LIMIT;
                 }
                 if let ZoneCall::Batch { listed, keys, .. } = &op.call {
@@ -2084,6 +2113,17 @@ impl Builder<'_> {
                         OutcomeCheck::Reverts(IAccountKeychain::KeyNotFound {}.abi_encode().into())
                     });
                 }
+                if let ZoneCall::BurnWitness(w) = *op.call.direct() {
+                    let reverts = |error: Vec<u8>| OutcomeCheck::Reverts(error.into());
+                    self.revoke_expect = Some(if matches!(op.call, ZoneCall::Forward(_)) || signing_key.is_some() {
+                        // Only the origin's root key (or quorum) may burn its witnesses.
+                        reverts(IAccountKeychain::UnauthorizedCaller {}.abi_encode())
+                    } else if burned.contains(&(from, w)) {
+                        reverts(IAccountKeychain::KeyAuthorizationWitnessAlreadyBurned {}.abi_encode())
+                    } else {
+                        OutcomeCheck::Succeeds
+                    });
+                }
                 if let ZoneCall::UpdateLimit(..) | ZoneCall::SetScope(..) | ZoneCall::RemoveScope(..) = op.call.direct() {
                     let key = self.revoke;
                     let reverts = |error: Vec<u8>| OutcomeCheck::Reverts(error.into());
@@ -2205,6 +2245,12 @@ impl Builder<'_> {
                         }
                         _ => {}
                     }
+                }
+                if let ZoneCall::BurnWitness(w) = op.call
+                    && included == Some(true)
+                    && outcome == Some(OutcomeCheck::Succeeds)
+                {
+                    burned.insert((from, w));
                 }
                 // The new limit is both the cap and what remains; the period carries on.
                 if let ZoneCall::UpdateLimit(_, amount) = op.call
@@ -2401,6 +2447,10 @@ impl Builder<'_> {
                     newLimit: U256::from(*amount),
                 }
                 .abi_encode(),
+            ),
+            ZoneCall::BurnWitness(w) => call(
+                ACCOUNT_KEYCHAIN_ADDRESS,
+                IAccountKeychain::burnKeyAuthorizationWitnessCall { witness: witness_of(*w) }.abi_encode(),
             ),
             ZoneCall::TxKey => call(
                 ACCOUNT_KEYCHAIN_ADDRESS,
@@ -2815,7 +2865,11 @@ impl Builder<'_> {
             ZoneCall::GetCommitment(target) => {
                 OutcomeCheck::Returns(word(commitment(*target).unwrap_or_default()))
             }
-            ZoneCall::Revoke(_) | ZoneCall::UpdateLimit(..) | ZoneCall::SetScope(..) | ZoneCall::RemoveScope(..) => {
+            ZoneCall::Revoke(_)
+            | ZoneCall::UpdateLimit(..)
+            | ZoneCall::SetScope(..)
+            | ZoneCall::RemoveScope(..)
+            | ZoneCall::BurnWitness(_) => {
                 return self.revoke_expect.clone();
             }
             ZoneCall::TxKey => OutcomeCheck::Returns(word(self.tx_key.into_word())),
