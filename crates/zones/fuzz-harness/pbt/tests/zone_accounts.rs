@@ -304,7 +304,7 @@ fn keyauth_explore() {
                         zone: vec![vec![ZoneOp {
                             from: Actor::Eoa(from),
                             auth: Auth::Root,
-                            call: ZoneCall::Batch { calls: callee.clone(), listed: vec![] },
+                            call: ZoneCall::Batch { calls: callee.clone(), listed: vec![], keys: 0 },
                             extra: Extra::Authorize(key),
                         }]],
                     };
@@ -605,13 +605,13 @@ fn limit_case_explore() {
 fn org_explore() {
     use zone_fuzz_pbt::{AccessKey, Actor, Auth, Approvals, Extra, Fork, OwnerSet, Pick, Target, ZoneCall, ZoneOp, Callee};
     let variants: Vec<(&str, Fork, Vec<ZoneOp>, Target)> = vec![
-        ("cex", Fork::T15At(1), vec![ZoneOp { from: Actor::Eoa(1), auth: Auth::Root, call: ZoneCall::Batch { calls: vec![Callee::Target(Target::Identity), Callee::Zero, Callee::Virtual], listed: vec![] }, extra: Extra::None }], Target::Actor(Actor::Account(0))),
+        ("cex", Fork::T15At(1), vec![ZoneOp { from: Actor::Eoa(1), auth: Auth::Root, call: ZoneCall::Batch { calls: vec![Callee::Target(Target::Identity), Callee::Zero, Callee::Virtual], listed: vec![], keys: 0 }, extra: Extra::None }], Target::Actor(Actor::Account(0))),
         ("noblock0", Fork::T15At(1), vec![], Target::Actor(Actor::Account(0))),
-        ("identity-only", Fork::T15At(1), vec![ZoneOp { from: Actor::Eoa(1), auth: Auth::Root, call: ZoneCall::Batch { calls: vec![Callee::Target(Target::Identity)], listed: vec![] }, extra: Extra::None }], Target::Actor(Actor::Account(0))),
-        ("zero-virtual", Fork::T15At(1), vec![ZoneOp { from: Actor::Eoa(1), auth: Auth::Root, call: ZoneCall::Batch { calls: vec![Callee::Zero, Callee::Virtual], listed: vec![] }, extra: Extra::None }], Target::Actor(Actor::Account(0))),
+        ("identity-only", Fork::T15At(1), vec![ZoneOp { from: Actor::Eoa(1), auth: Auth::Root, call: ZoneCall::Batch { calls: vec![Callee::Target(Target::Identity)], listed: vec![], keys: 0 }, extra: Extra::None }], Target::Actor(Actor::Account(0))),
+        ("zero-virtual", Fork::T15At(1), vec![ZoneOp { from: Actor::Eoa(1), auth: Auth::Root, call: ZoneCall::Batch { calls: vec![Callee::Zero, Callee::Virtual], listed: vec![], keys: 0 }, extra: Extra::None }], Target::Actor(Actor::Account(0))),
         ("selfcall", Fork::T15At(1), vec![ZoneOp { from: Actor::Eoa(1), auth: Auth::Root, call: ZoneCall::SelfCall, extra: Extra::None }], Target::Actor(Actor::Account(0))),
-        ("cex-T15", Fork::T15, vec![ZoneOp { from: Actor::Eoa(1), auth: Auth::Root, call: ZoneCall::Batch { calls: vec![Callee::Target(Target::Identity), Callee::Zero, Callee::Virtual], listed: vec![] }, extra: Extra::None }], Target::Actor(Actor::Account(0))),
-        ("cex-to-eoa2", Fork::T15At(1), vec![ZoneOp { from: Actor::Eoa(1), auth: Auth::Root, call: ZoneCall::Batch { calls: vec![Callee::Target(Target::Identity), Callee::Zero, Callee::Virtual], listed: vec![] }, extra: Extra::None }], Target::Actor(Actor::Eoa(2))),
+        ("cex-T15", Fork::T15, vec![ZoneOp { from: Actor::Eoa(1), auth: Auth::Root, call: ZoneCall::Batch { calls: vec![Callee::Target(Target::Identity), Callee::Zero, Callee::Virtual], listed: vec![], keys: 0 }, extra: Extra::None }], Target::Actor(Actor::Account(0))),
+        ("cex-to-eoa2", Fork::T15At(1), vec![ZoneOp { from: Actor::Eoa(1), auth: Auth::Root, call: ZoneCall::Batch { calls: vec![Callee::Target(Target::Identity), Callee::Zero, Callee::Virtual], listed: vec![], keys: 0 }, extra: Extra::None }], Target::Actor(Actor::Eoa(2))),
     ];
     for (name, fork, block0, to) in variants {
         for limit in [true, false] {

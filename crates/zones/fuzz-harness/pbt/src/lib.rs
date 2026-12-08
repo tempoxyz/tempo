@@ -122,6 +122,7 @@ const FORWARDER_CODE: [u8; 43] = [
 const ZONE_COLD_ACCESS: u64 = 12_600;
 /// A zone's access-list address cost from T14, with L1_COMMITMENT_READ_GAS.
 const ZONE_ACCESS_LIST_ADDRESS: u64 = 12_400;
+const ACCESS_LIST_STORAGE_KEY: u64 = 1_900;
 /// TIP-1154's L1_COMMITMENT_READ_GAS.
 const L1_READ: u64 = 10_000;
 /// The gas a batch from an EOA's root key uses besides its call targets' reads.
@@ -316,7 +317,7 @@ pub enum ZoneCall {
     Permit { owner: u8, spender: Target },
     /// A batch of empty calls, one per callee, with an access list of the listed callees, whose
     /// intrinsic gas follows TIP-1154's batch rule.
-    Batch { calls: Vec<Callee>, listed: Vec<Callee> },
+    Batch { calls: Vec<Callee>, listed: Vec<Callee>, keys: u8 },
     /// The call made by the forwarder contract instead of by the transaction, so it runs as a
     /// nested CALL.
     Forward(Box<ZoneCall>),
@@ -711,6 +712,7 @@ fn gen_zone_op(g: &mut Source) -> ZoneOp {
             ZoneCall::Batch {
                 calls: (0..n).map(|_| callee(g)).collect(),
                 listed: (0..listed).map(|_| callee(g)).collect(),
+                keys: if listed > 0 && g.bool_with(0.5) { g.int(1u8..=3) } else { 0 },
             }
         }
         21..=23 => ZoneCall::Keychain {
@@ -1735,13 +1737,13 @@ impl Builder<'_> {
                 if matches!(op.call.direct(), ZoneCall::UpdateLimit(..) | ZoneCall::SetScope(..) | ZoneCall::RemoveScope(..)) {
                     tx.gas_limit = SCOPED_GAS_LIMIT;
                 }
-                if let ZoneCall::Batch { listed, .. } = &op.call {
+                if let ZoneCall::Batch { listed, keys, .. } = &op.call {
                     tx.access_list = AccessList(
                         listed
                             .iter()
                             .map(|callee| AccessListItem {
                                 address: s.callee(*callee),
-                                storage_keys: Vec::new(),
+                                storage_keys: (0..*keys).map(B256::with_last_byte).collect(),
                             })
                             .collect(),
                     );
@@ -2105,10 +2107,11 @@ impl Builder<'_> {
                             None => OutcomeCheck::Fails,
                         }),
                         None => match &op.call {
-                            ZoneCall::Batch { calls, listed } => self.batch_outcome(
+                            ZoneCall::Batch { calls, listed, keys } => self.batch_outcome(
                                 op,
                                 calls,
                                 listed,
+                                *keys,
                                 signing_key,
                                 from,
                                 &maybe_warm,
@@ -2711,6 +2714,7 @@ impl Builder<'_> {
         op: &ZoneOp,
         callees: &[Callee],
         listed: &[Callee],
+        keys: u8,
         signing_key: Option<Address>,
         from: Address,
         maybe_warm: &[Address],
@@ -2756,7 +2760,9 @@ impl Builder<'_> {
         let mut totals = vec![
             base + fee_payer + key
                 + signing_key.map_or(0, |_| KEYCHAIN_PER_CALL * (targets.len() as u64 - 1))
-                + ZONE_ACCESS_LIST_ADDRESS * listed.len() as u64 + if first != from && tempo_chainspec::is_valid_native_account(first, fork) {
+                + ZONE_ACCESS_LIST_ADDRESS * listed.len() as u64
+                // Storage keys keep Tempo's EIP-2930 price: zones add the Tempo read only to addresses.
+                + ACCESS_LIST_STORAGE_KEY * listed.len() as u64 * u64::from(keys) + if first != from && tempo_chainspec::is_valid_native_account(first, fork) {
                 L1_READ
             } else {
                 0
