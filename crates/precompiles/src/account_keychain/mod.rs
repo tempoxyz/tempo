@@ -1177,7 +1177,8 @@ impl AccountKeychain {
     ///
     /// Rules:
     /// - transaction must be signed by the root key (`transaction_key == Address::ZERO`) or,
-    ///   on T6+, an active admin access key
+    ///   on T6+, an active admin access key. From T15 an access key whose ID is the account itself
+    ///   is judged by its stored row like any other access key, not as the implicit root key.
     /// - T2+: caller must match tx.origin
     ///
     /// # Errors
@@ -1193,7 +1194,8 @@ impl AccountKeychain {
     fn ensure_admin_caller(&self, msg_sender: Address) -> Result<()> {
         let transaction_key = self.transaction_key.t_read()?;
         if !transaction_key.is_zero()
-            && (!self.storage.spec().is_t6() || !self.is_admin_key(msg_sender, transaction_key)?)
+            && (!self.storage.spec().is_t6()
+                || !self.is_admin_access_key(msg_sender, transaction_key)?)
         {
             return Err(AccountKeychainError::unauthorized_caller().into());
         }
@@ -1220,6 +1222,23 @@ impl AccountKeychain {
             return Ok(true);
         }
 
+        self.is_stored_admin_key(account, key_id)
+    }
+
+    /// Whether the access key that signed the transaction may act as an admin for `account`.
+    ///
+    /// The transaction key is an access key (the root key signs with `Address::ZERO`), so from
+    /// T15 its own stored row decides, even when its ID is the account address.
+    fn is_admin_access_key(&self, account: Address, key_id: Address) -> Result<bool> {
+        if self.storage.spec().is_t15() {
+            self.is_stored_admin_key(account, key_id)
+        } else {
+            self.is_admin_key(account, key_id)
+        }
+    }
+
+    /// Whether `key_id` is an active access key of `account` stored as an admin key.
+    fn is_stored_admin_key(&self, account: Address, key_id: Address) -> Result<bool> {
         let current_timestamp = self.storage.timestamp().saturating_to::<u64>();
         let key = match self.load_active_key(account, key_id, current_timestamp) {
             Ok(key) => key,
@@ -2138,6 +2157,52 @@ mod tests {
             );
 
             assert_unauthorized_error(result.expect_err("non-admin key must not authorize keys"));
+            Ok(())
+        })
+    }
+
+    #[test_case(TempoHardfork::T14, true ; "t14 treats it as the root key")]
+    #[test_case(TempoHardfork::T15, false ; "t15 judges its stored row")]
+    fn test_access_key_with_account_id_admin_status(
+        spec: TempoHardfork,
+        administers: bool,
+    ) -> eyre::Result<()> {
+        let mut storage = HashMapStorageProvider::new_with_spec(1, spec);
+        let account = Address::random();
+        let child_key = Address::random();
+
+        StorageCtx::enter(&mut storage, || {
+            let mut keychain = AccountKeychain::initialized()?;
+            keychain.set_tx_origin(account)?;
+            authorize_key(
+                &mut keychain,
+                account,
+                authorizeKeyCall {
+                    keyId: account,
+                    signatureType: SignatureType::Secp256k1,
+                    config: KeyRestrictions::unrestricted(),
+                },
+            )?;
+            // The view keeps reporting the root key as admin.
+            assert!(keychain.is_admin_key(account, account)?);
+
+            keychain.set_transaction_key(account)?;
+            let result = authorize_key(
+                &mut keychain,
+                account,
+                authorizeKeyCall {
+                    keyId: child_key,
+                    signatureType: SignatureType::Secp256k1,
+                    config: KeyRestrictions::unrestricted(),
+                },
+            );
+            if administers {
+                result?;
+            } else {
+                assert_unauthorized_error(
+                    result.expect_err("a non-admin access key must not authorize keys"),
+                );
+            }
             Ok(())
         })
     }
