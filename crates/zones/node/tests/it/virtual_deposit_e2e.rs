@@ -643,8 +643,13 @@ async fn test_creator_derives_addresses_without_seeing_results() -> eyre::Result
         serde_json::from_value::<Address>(by_creator["creator"].clone())?,
         creator.address()
     );
-    let by_recipient = derive(&recipient, created).await?;
-    assert_eq!(by_recipient["result"], by_creator);
+    // A later settlement can change zoneBlockHash, so compare everything else.
+    let mut by_recipient = derive(&recipient, created).await?["result"].take();
+    let mut expected = by_creator.clone();
+    for result in [&mut by_recipient, &mut expected] {
+        result.as_object_mut().unwrap().remove("zoneBlockHash");
+    }
+    assert_eq!(by_recipient, expected);
     assert!(derive(&creator, own).await?.get("result").is_none());
 
     // A self-named creator binds no creator.
