@@ -102,7 +102,15 @@ pub const STEP_CHECKS: &[Check<ZoneStep>] = &[
         judge: |s, post| {
             let pre = s.pre.zone.anchor;
             let finalized = s.events::<TempoBlockFinalized>(s.post.zone.tempo_state);
+            // The headers the step imported, unknown without the call trace.
+            let headers = imported(s);
             let Some(last) = finalized.last() else {
+                if let Some(headers) = headers.as_ref().filter(|headers| !headers.is_empty()) {
+                    return Some(Verdict::Broken(format!(
+                        "imported {} Tempo headers from {pre} without a TempoBlockFinalized event",
+                        headers.len()
+                    )));
+                }
                 return ensure!(pre == *post, "moved from {pre} without a TempoBlockFinalized event");
             };
             let ascending = finalized[0].blockNumber > pre.number
@@ -120,8 +128,14 @@ pub const STEP_CHECKS: &[Check<ZoneStep>] = &[
                 )));
             }
             // An event names only the last header of its batch, so only the headers the step
-            // imported show a skipped Tempo block; without the call trace they are unknown.
-            let headers = imported(s).filter(|headers| !headers.is_empty())?;
+            // imported show a skipped Tempo block.
+            let headers = headers?;
+            if headers.is_empty() {
+                return Some(Verdict::Broken(format!(
+                    "finalized Tempo block {} from {pre} without importing a header",
+                    last.blockNumber
+                )));
+            }
             let mut at = pre;
             for (index, header) in headers.iter().enumerate() {
                 let Ok(decoded) = alloy_rlp::decode_exact::<TempoHeader>(header) else {
@@ -813,6 +827,69 @@ mod tests {
                 ),
             )
         );
+    }
+
+    /// The sequencer's system transaction.
+    fn system_tx() -> Ran {
+        Ran::Tx(Tx {
+            system: true,
+            ..match sent(SYSTEM, Authority::default()) {
+                Ran::Tx(tx) => tx,
+                _ => unreachable!(),
+            }
+        })
+    }
+
+    #[test]
+    fn importing_without_finalizing_breaks_anchor_advance() {
+        let headers = vec![header(8, anchor(7).hash)];
+        let e = effects(system_tx()).call(
+            SYSTEM,
+            INBOX,
+            &advanceTempoHeadersCall { headers },
+            Outcome::Return(Bytes::new()),
+        );
+        let s = step(mirror(zone(7, &[]), &[]), mirror(zone(7, &[]), &[]), e);
+        assert_eq!(
+            broken(STEP_CHECKS, &s),
+            one(
+                "TEMPO-ZONE-ACCOUNT-ANCHOR-ADVANCE",
+                anchor(7),
+                &format!(
+                    "imported 1 Tempo headers from {} without a TempoBlockFinalized event",
+                    anchor(7)
+                ),
+            )
+        );
+    }
+
+    #[test]
+    fn finalizing_without_importing_breaks_anchor_advance() {
+        let finalized = TempoBlockFinalized {
+            blockHash: anchor(8).hash,
+            blockNumber: 8,
+            stateRoot: B256::ZERO,
+        };
+        let mut e = effects(system_tx()).event(TEMPO_STATE, &finalized);
+        // A traced step whose trace holds no import.
+        e.calls = Some(Default::default());
+        let s = step(mirror(zone(7, &[]), &[]), mirror(zone(8, &[]), &[]), e);
+        assert_eq!(
+            broken(STEP_CHECKS, &s),
+            one(
+                "TEMPO-ZONE-ACCOUNT-ANCHOR-ADVANCE",
+                anchor(8),
+                &format!(
+                    "finalized Tempo block 8 from {} without importing a header",
+                    anchor(7)
+                ),
+            )
+        );
+        // Without the trace, what the step imported is unknown.
+        let mut e = effects(system_tx()).event(TEMPO_STATE, &finalized);
+        e.calls = None;
+        let s = step(mirror(zone(7, &[]), &[]), mirror(zone(8, &[]), &[]), e);
+        assert_eq!(broken(STEP_CHECKS, &s), vec![]);
     }
 
     #[test]
