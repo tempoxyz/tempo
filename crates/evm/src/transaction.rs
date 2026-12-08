@@ -14,7 +14,7 @@ use std::{borrow::Borrow, ops::Deref, sync::Arc};
 use tempo_chainspec::{
     constants::gas::TEMPO_T1_TX_GAS_LIMIT_CAP, gas_params::EIP7702_PER_EMPTY_ACCOUNT_COST_T1,
 };
-use tempo_primitives::{AASigned, TempoTxEnvelope};
+use tempo_primitives::{AASigned, TempoTxEnvelope, transaction::envelope::is_payment_v3};
 
 /// Identifies the kind of execution represented by a transaction environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,6 +350,11 @@ impl TempoTxEnv {
         Some(env)
     }
 
+    /// Returns whether the transaction qualifies for T17 payment-lane pricing.
+    pub(crate) fn is_payment_v3(&self) -> bool {
+        is_payment_v3(self, self.as_aa().map(|tx| tx.inner().tx()))
+    }
+
     /// Returns the transaction consumed by EVM2.
     pub const fn evm_tx(&self) -> &TempoEvmTx {
         &self.evm_tx
@@ -631,6 +636,7 @@ impl TransactionEnvMut for TempoTxEnv {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::test_tx_envelope;
     use alloy_consensus::{TxEip7702, transaction::TxHashRef};
     use alloy_eips::{
         eip2930::AccessListItem,
@@ -639,17 +645,20 @@ mod tests {
     use alloy_primitives::{B256, Signature, U256, keccak256};
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
+    use alloy_sol_types::SolCall;
     use core::num::NonZeroU64;
     use evm2::ethereum::LazyAuthorization;
     use proptest::prelude::*;
     use tempo_chainspec::TempoHardfork;
+    use tempo_contracts::precompiles::{ITIP20, PATH_USD_ADDRESS};
     use tempo_primitives::{
-        TempoSignature, TempoTransaction,
+        TempoSignature, TempoTransaction, TempoTxType,
         transaction::{
             Call, envelope::TEMPO_SYSTEM_TX_SIGNATURE, tempo_transaction::TEMPO_EXPIRING_NONCE_KEY,
             tt_signature::PrimitiveSignature,
         },
     };
+    use test_case::test_matrix;
 
     const SIGNER: Address = Address::new([0x11; 20]);
 
@@ -1218,6 +1227,122 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test_matrix([TempoTxType::Legacy, TempoTxType::Eip2930, TempoTxType::Eip1559, TempoTxType::Eip7702, TempoTxType::AA], [false, true])]
+    fn payment_classification_tracks_access_list(tx_type: TempoTxType, payment: bool) {
+        let input = if payment {
+            ITIP20::transferCall {
+                to: SIGNER,
+                amount: U256::ONE,
+            }
+            .abi_encode()
+            .into()
+        } else {
+            Bytes::new()
+        };
+        let access_list = AccessList(vec![AccessListItem {
+            address: SIGNER,
+            storage_keys: vec![B256::ZERO],
+        }]);
+        let envelope = test_tx_envelope(tx_type, PATH_USD_ADDRESS, input, access_list.clone());
+        assert_eq!(
+            envelope.is_payment_v3(),
+            payment && tx_type == TempoTxType::Legacy
+        );
+        let mut env = TempoTxEnv::from(Recovered::new_unchecked(envelope, SIGNER));
+        assert_eq!(
+            env.is_payment_v3(),
+            payment && tx_type == TempoTxType::Legacy
+        );
+
+        env.set_access_list(AccessList::default());
+        assert_eq!(env.is_payment_v3(), payment);
+        env.set_gas_limit(100_000);
+        assert_eq!(env.is_payment_v3(), payment);
+        env.set_access_list(access_list);
+        assert!(!env.is_payment_v3());
+        env.set_access_list(AccessList::default());
+        assert_eq!(env.is_payment_v3(), payment);
+        env.set_access_list(AccessList::default());
+        assert_eq!(env.is_payment_v3(), payment);
+    }
+
+    #[test_matrix([false, true])]
+    fn payment_classification_rejects_eip7702_authorizations(recovered: bool) {
+        let envelope = TempoTxEnvelope::Eip7702(
+            TxEip7702 {
+                to: PATH_USD_ADDRESS,
+                input: ITIP20::transferCall {
+                    to: SIGNER,
+                    amount: U256::ONE,
+                }
+                .abi_encode()
+                .into(),
+                gas_limit: if recovered {
+                    u64::from(EIP7702_PER_EMPTY_ACCOUNT_COST_T1)
+                } else {
+                    0
+                },
+                authorization_list: vec![SignedAuthorization::new_unchecked(
+                    Authorization {
+                        chain_id: U256::ZERO,
+                        address: SIGNER,
+                        nonce: 0,
+                    },
+                    0,
+                    U256::ONE,
+                    U256::ONE,
+                )],
+                ..Default::default()
+            }
+            .into_signed(Signature::test_signature()),
+        );
+        assert!(!envelope.is_payment_v3());
+        let env = TempoTxEnv::from(Recovered::new_unchecked(envelope, SIGNER));
+        assert_eq!(
+            env.as_eip7702()
+                .unwrap()
+                .authorizations()
+                .all(|authorization| matches!(authorization, LazyAuthorization::Recovered { .. })),
+            recovered
+        );
+        assert!(!env.is_payment_v3());
+    }
+
+    #[test_matrix([false, true])]
+    fn simulated_eip7702_payment_classification_tracks_access_list(initially_nonempty: bool) {
+        let access_list = AccessList(vec![AccessListItem {
+            address: SIGNER,
+            storage_keys: vec![B256::ZERO],
+        }]);
+        let tx = TxEip7702 {
+            to: PATH_USD_ADDRESS,
+            input: ITIP20::transferCall {
+                to: SIGNER,
+                amount: U256::ONE,
+            }
+            .abi_encode()
+            .into(),
+            access_list: if initially_nonempty {
+                access_list.clone()
+            } else {
+                AccessList::default()
+            },
+            ..Default::default()
+        };
+        let mut env = TempoTxEnv::from_recovered_eth(Recovered::new_unchecked(
+            EthTxEnvelope::Eip7702(LazyTxEip7702::from_signed_authorizations(tx)),
+            SIGNER,
+        ))
+        .unwrap();
+        assert_eq!(env.is_payment_v3(), !initially_nonempty);
+        env.set_access_list(AccessList::default());
+        assert!(env.is_payment_v3());
+        env.set_access_list(access_list);
+        assert!(!env.is_payment_v3());
+        env.set_access_list(AccessList::default());
+        assert!(env.is_payment_v3());
     }
 
     #[test]
