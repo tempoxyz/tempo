@@ -28,8 +28,7 @@ mod metrics_io;
 
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::builder()
@@ -39,7 +38,22 @@ async fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
-    match Cli::parse().run().await {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            error!(%error, "Failed to start the Tokio runtime");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(Cli::parse().run());
+    // A timed-out VSOCK connect keeps its blocking thread until the kernel call returns, and
+    // dropping the runtime would wait for it.
+    runtime.shutdown_background();
+
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             error!(%error, "VSOCK proxy failed");
@@ -73,6 +87,10 @@ struct Cli {
     /// Maximum time to wait for a VSOCK connection, in seconds.
     #[arg(long, default_value = "10", value_name = "SECONDS")]
     connect_timeout_secs: NonZeroU64,
+
+    /// Maximum time to wait for active sessions after SIGTERM before exiting, in seconds.
+    #[arg(long, default_value = "40", value_name = "SECONDS")]
+    shutdown_timeout_secs: NonZeroU64,
 
     /// Address for the Prometheus HTTP metrics listener.
     #[arg(long, default_value = "127.0.0.1:9100")]
@@ -158,8 +176,15 @@ impl Cli {
             active_sessions = sessions.len(),
             "Received SIGTERM; stopped accepting and draining active sessions"
         );
-        sessions.wait().await;
-        info!("Drained all sessions");
+        let shutdown_timeout = Duration::from_secs(self.shutdown_timeout_secs.get());
+        if drain_sessions(&sessions, shutdown_timeout).await {
+            info!("Drained all sessions");
+        } else {
+            warn!(
+                active_sessions = sessions.len(),
+                "Shutdown timeout elapsed; dropping remaining sessions"
+            );
+        }
         Ok(())
     }
 }
@@ -258,6 +283,12 @@ async fn proxy_connection(
         })?;
     metrics.completed_connections_total.increment(1);
     Ok(())
+}
+
+/// Waits for every session in the closed `sessions` tracker to finish. Returns `false` if
+/// `limit` elapses first.
+async fn drain_sessions(sessions: &TaskTracker, limit: Duration) -> bool {
+    timeout(limit, sessions.wait()).await.is_ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -359,6 +390,20 @@ mod tests {
         let rendered = handle.render();
         assert!(rendered.contains("vsock_proxy_active_connections 0"));
         assert!(rendered.contains("vsock_proxy_session_duration_seconds_count 1"));
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_sessions_until_the_shutdown_timeout() {
+        let sessions = TaskTracker::new();
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        sessions.spawn(async move {
+            finished.await.unwrap();
+        });
+        sessions.close();
+        assert!(!drain_sessions(&sessions, Duration::from_millis(50)).await);
+
+        finish.send(()).unwrap();
+        assert!(drain_sessions(&sessions, Duration::from_secs(1)).await);
     }
 
     #[test]

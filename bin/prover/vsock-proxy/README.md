@@ -22,12 +22,14 @@ The proxy limits resource usage with two optional settings:
 
 - `--max-connections` limits concurrent TCP/VSOCK sessions (default: `256`).
 - `--connect-timeout-secs` limits VSOCK connection setup (default: `10`).
+- `--shutdown-timeout-secs` limits how long the proxy waits for active sessions
+  after `SIGTERM` (default: `40`).
 
 Clients above the connection limit are rejected. Transient TCP accept failures
 are retried after a short delay.
 
 On `SIGTERM` the proxy closes its TCP listener, waits for active sessions to
-finish, and exits. Kubernetes removes a terminating pod from Service endpoints
+finish (up to `--shutdown-timeout-secs`, then drops the rest), and exits. Kubernetes removes a terminating pod from Service endpoints
 concurrently with sending `SIGTERM`, so give the pod a `preStop` delay long
 enough for endpoint removal to propagate, and a termination grace period that
 also covers the longest session.
