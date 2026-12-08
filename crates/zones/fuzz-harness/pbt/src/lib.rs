@@ -1627,8 +1627,7 @@ impl Builder<'_> {
                                                 .iter()
                                                 .flat_map(|entry| s.sol_scopes(*entry, account))
                                                 .collect();
-                                            // Storage order across several targets is the set's, not ours.
-                                            (targets.len() <= 1).then(|| encode(true, targets))
+                                            Some(encode(true, targets))
                                         }
                                     }
                                 };
@@ -2249,8 +2248,11 @@ impl Builder<'_> {
                         ZoneCall::SetScope(_, scope) => {
                             let target = Scenario::scope_target(scope, from);
                             let entries = scopes.entry(pair).or_default();
-                            entries.retain(|entry| Scenario::scope_target(*entry, from) != target);
-                            entries.push(scope);
+                            // The keychain's target set keeps a rescoped target where it was.
+                            match entries.iter_mut().find(|entry| Scenario::scope_target(**entry, from) == target) {
+                                Some(entry) => *entry = scope,
+                                None => entries.push(scope),
+                            }
                         }
                         ZoneCall::RemoveScope(_, own) => {
                             let target = if own { from } else { PATH_USD_ADDRESS };

@@ -716,3 +716,43 @@ fn scope_manage_case() {
     for r in outcome.receipts.iter().filter(|r| matches!(r.tx, TxIndex::Input(_))) { println!("engine block {} {:?} {:?}", r.block_index, r.outcome, r.output); }
     println!("check: {:?}", run(&s));
 }
+
+#[test]
+#[ignore]
+fn scope_order_case() {
+    use zone_fuzz_pbt::{AccessKey, Actor, Auth, Extra, Fork, KeychainMethod, KeyRef, OwnerSet, Scope, Target, ZoneCall, ZoneOp};
+    let me = Actor::Eoa(0);
+    let k0 = AccessKey::Fresh(0);
+    let op = |call: ZoneCall, extra: Extra| ZoneOp { from: me, auth: Auth::Root, call, extra };
+    let view = || op(ZoneCall::Keychain { account: me, own: true, key: KeyRef::Access(k0), method: KeychainMethod::AllowedCalls }, Extra::None);
+    let to = Target::Actor(Actor::Eoa(1));
+    let ops = vec![
+        op(ZoneCall::SelfCall, Extra::AuthorizeScoped(k0, Scope::Own)),
+        view(),
+        op(ZoneCall::SetScope(k0, Scope::TokenTo(to)), Extra::None),
+        view(),
+        op(ZoneCall::SetScope(k0, Scope::OwnSelector), Extra::None),
+        view(),
+        op(ZoneCall::SetScope(k0, Scope::TokenTransfer), Extra::None),
+        view(),
+        op(ZoneCall::RemoveScope(k0, true), Extra::None),
+        view(),
+        op(ZoneCall::SetScope(k0, Scope::Own), Extra::None),
+        view(),
+        op(ZoneCall::RemoveScope(k0, false), Extra::None),
+        view(),
+    ];
+    let s = Scenario {
+        fork: Fork::T15,
+        recover: false,
+        initial: vec![OwnerSet { owners: vec![(1, 1)], threshold: 1 }; 3],
+        l1: vec![vec![]; 20],
+        zone: ops.into_iter().map(|o| vec![o]).collect(),
+    };
+    let built = s.build();
+    for e in &built.expect { println!("block {} included {:?} outcome {:?}", e.block, e.included, e.outcome); }
+    let (outcome, _r) = zone_fuzz_harness::run(built.input);
+    let TempoHarnessOutcome::Blockchain(outcome) = outcome else { panic!() };
+    for r in outcome.receipts.iter().filter(|r| matches!(r.tx, TxIndex::Input(_))) { println!("engine block {} {:?} {:?}", r.block_index, r.outcome, r.output); }
+    println!("check: {:?}", run(&s));
+}
