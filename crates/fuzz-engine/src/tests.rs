@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, HashSet},
+    num::NonZeroU64,
     sync::Arc,
 };
 
@@ -44,8 +45,8 @@ use tempo_fuzz_types::{
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TxIndex, TxOutcome,
 };
 use tempo_invariants::{
-    Area, BlockEnv, MIN_INV_HARDFORK, block, dex, fee_amm, signature_verifier, storage, tip20, tx,
-    validator_config, virtual_addresses,
+    Area, BlockEnv, MIN_INV_HARDFORK, block as block_invariants, dex, fee_amm, signature_verifier,
+    storage, storage_credits, tip20, tx, validator_config, virtual_addresses,
 };
 use tempo_precompiles::{
     storage::StorageKey as _,
@@ -64,7 +65,7 @@ use tempo_primitives::{
     ed25519::PublicKey,
     is_tip20_prefix,
     transaction::{
-        Call, TempoTransaction,
+        Call, TEMPO_EXPIRING_NONCE_KEY, TempoTransaction,
         tt_signature::{
             P256N_HALF, PrimitiveSignature, SIGNATURE_TYPE_KEYCHAIN, SIGNATURE_TYPE_P256,
             TempoSignature, p256_keypair,
@@ -697,7 +698,7 @@ fn blocks_before_the_judged_hardfork_run_unchecked() {
     let outcome = run(genesis(), blocks.clone());
     assert_eq!(outcome.error, ErrorClass::None);
     assert_eq!(counts(&outcome, tx::GAS_LIMIT), (2, 2, 0));
-    assert_eq!(counts(&outcome, block::GAS_MONOTONIC), (1, 1, 0));
+    assert_eq!(counts(&outcome, block_invariants::GAS_MONOTONIC), (1, 1, 0));
 
     // The catalog reports each check as applying from MIN_INV_HARDFORK at the earliest.
     let catalog = invariants::catalog::<Tempo>();
@@ -2312,5 +2313,288 @@ fn virtual_address_operations_hold_every_check_they_arm(hardfork: TempoHardfork)
                 check.0
             );
         }
+    }
+}
+
+#[test]
+fn block_gas_limits_and_lane_separation_hold_and_reject_overflow() {
+    let mut env = context(TempoHardfork::T4, 1);
+    env.gas_limit = 500_000_000;
+    // Bytecode: JUMPDEST (0x5b) PUSH1 0 (0x60 0x00) JUMP (0x56) burns all gas and halts.
+    let burner = address!("000000000000000000000000000000000000b001");
+    let edits = StateInput {
+        accounts: [(
+            burner,
+            AccountInput {
+                code: Bytes::from_static(&[0x5b, 0x60, 0x00, 0x56]),
+                ..Default::default()
+            },
+        )]
+        .into(),
+    };
+    let gen0 = call(0, burner, Bytes::new(), 20_000_000);
+    let gen1 = call(1, burner, Bytes::new(), 20_000_000);
+    let pay1 = tip20_transfer(1, RECIPIENT, U256::from(1), 20_000_000);
+    let pay2 = tip20_transfer(2, RECIPIENT, U256::from(1), 20_000_000);
+
+    // One halted general tx (20M) plus two payment txs fits under 30M general / 500M block.
+    let ok_blocks = vec![block(
+        BlockHeaderInput::Context(env.clone()),
+        vec![gen0.clone(), pay1, pay2],
+    )];
+    let state = exact_genesis(edits, &ok_blocks);
+    let (ok, rejection) = run_on(&Tempo, input(exact(state.clone()), ok_blocks));
+    assert_eq!(ok.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(ok.invariant_failures, []);
+    assert!(matches!(ok.receipts[0].outcome, TxOutcome::Halt(_)));
+    assert_eq!(ok.receipts[1].outcome, TxOutcome::Success);
+    for id in [
+        block_invariants::GAS_MONOTONIC,
+        block_invariants::CUMULATIVE_GAS,
+        block_invariants::NON_SHARED_GAS,
+        block_invariants::GENERAL_GAS,
+        block_invariants::SYSTEM_TX_ORDER,
+        tx::GAS_BOUNDS,
+        tx::GAS_PRICE,
+    ] {
+        assert!(counts(&ok, id).1 > 0, "{id} did not arm");
+    }
+
+    // Two 20M general txs (40M > 30M general_gas_limit) are rejected by block execution.
+    let over_general = vec![block(
+        BlockHeaderInput::Context(env.clone()),
+        vec![gen0, gen1],
+    )];
+    let (rejected, _) = run_on(&Tempo, input(exact(state), over_general));
+    assert_eq!(rejected.error, ErrorClass::Rejected);
+
+    // A single tx above the 30M T1A+ per-tx gas cap is rejected.
+    let over_cap = vec![block(
+        BlockHeaderInput::Context(env),
+        vec![tip20_transfer(0, RECIPIENT, U256::from(1), 30_000_001)],
+    )];
+    let (cap_rejected, _) = run_on(&Tempo, input(genesis(), over_cap));
+    assert_eq!(cap_rejected.error, ErrorClass::Rejected);
+}
+
+#[test]
+fn storage_credits_checks_arm_and_hold_across_pre_t7_and_t7() {
+    // Contract A: SSTORE(slot=0, calldata[0..32]).
+    let writer = address!("000000000000000000000000000000000000c001");
+    // Contract B: SSTORE(slot=0, 0) then REVERT(0, 0).
+    let reverter = address!("000000000000000000000000000000000000c002");
+    let edits = StateInput {
+        accounts: [
+            (
+                writer,
+                AccountInput {
+                    code: Bytes::from_static(&[0x60, 0x00, 0x35, 0x60, 0x00, 0x55]),
+                    storage: [(U256::ZERO, U256::from(1))].into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                reverter,
+                AccountInput {
+                    code: Bytes::from_static(&[
+                        0x60, 0x00, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xfd,
+                    ]),
+                    storage: [(U256::ZERO, U256::from(1))].into(),
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into(),
+    };
+    let zero_word = Bytes::from(B256::ZERO.to_vec());
+    let one_word = Bytes::from(B256::with_last_byte(1).to_vec());
+
+    // Pre-T7 (T6): clearing a slot does not touch STORAGE_CREDITS and PRE_T7 arms.
+    let t6_blocks = vec![block(
+        BlockHeaderInput::Context(context(TempoHardfork::T6, 1)),
+        vec![call(0, writer, zero_word.clone(), 500_000)],
+    )];
+    let (t6, rej) = run_on(
+        &Tempo,
+        input(exact(exact_genesis(edits.clone(), &t6_blocks)), t6_blocks),
+    );
+    assert_eq!(t6.error, ErrorClass::None, "{rej:?}");
+    assert_eq!(t6.invariant_failures, []);
+    assert!(counts(&t6, storage_credits::PRE_T7).1 > 0);
+
+    // T7: tx 0 clears slot 0 (mints 1 credit), tx 1 recreates slot 0 (consumes 1 credit),
+    // tx 2 clears slot 0 and reverts (no credit change).
+    let t7_blocks = vec![block(
+        BlockHeaderInput::Context(context(TempoHardfork::T7, 1)),
+        vec![
+            call(0, writer, zero_word, 500_000),
+            call(1, writer, one_word, 500_000),
+            call(2, reverter, Bytes::new(), 500_000),
+        ],
+    )];
+    let (t7, rej) = run_on(
+        &Tempo,
+        input(exact(exact_genesis(edits, &t7_blocks)), t7_blocks),
+    );
+    assert_eq!(t7.error, ErrorClass::None, "{rej:?}");
+    assert_eq!(t7.invariant_failures, []);
+    assert_eq!(t7.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(t7.receipts[1].outcome, TxOutcome::Success);
+    assert_eq!(t7.receipts[2].outcome, TxOutcome::Revert);
+    for id in [
+        storage_credits::RESERVED_BITS,
+        storage_credits::REVERT_ATOMICITY,
+        storage_credits::CONSERVATION,
+    ] {
+        assert!(counts(&t7, id).1 > 0, "{id} did not arm on T7");
+    }
+}
+
+#[test]
+fn tempo_aa_tx_invariants_arm_and_invalid_txs_are_rejected() {
+    let sig = TempoSignature::Primitive(PrimitiveSignature::Secp256k1(Signature::test_signature()));
+    let encode_aa = |inner: TempoTransaction| -> Bytes {
+        TempoTxEnvelope::AA(inner.into_signed(sig.clone()))
+            .encoded_2718()
+            .into()
+    };
+
+    // Sponsored AA tx with 2D nonce, time window, and batch calls plus an expiring-nonce AA tx.
+    let mut sponsored = TempoTransaction {
+        chain_id: CHAIN_ID,
+        nonce_key: U256::from(1),
+        nonce: 0,
+        gas_limit: 1_000_000,
+        fee_token: Some(PATH_USD_ADDRESS),
+        calls: vec![
+            Call::new(RECIPIENT, Bytes::new()),
+            Call::new(RECIPIENT, Bytes::new()),
+        ],
+        valid_after: NonZeroU64::new(1_778_767_220 - 10),
+        valid_before: NonZeroU64::new(1_778_767_220 + 100),
+        ..Default::default()
+    };
+    let sponsor_sig = Signature::test_signature();
+    let sponsor = sponsor_sig
+        .recover_address_from_prehash(&sponsored.fee_payer_signature_hash(SENDER))
+        .expect("valid test signature");
+    assert_ne!(sponsor, SENDER);
+    sponsored.fee_payer_signature = Some(sponsor_sig);
+
+    let now = 1_778_767_220u64;
+    let expiring = TempoTransaction {
+        chain_id: CHAIN_ID,
+        nonce_key: TEMPO_EXPIRING_NONCE_KEY,
+        nonce: 0,
+        gas_limit: 1_000_000,
+        fee_token: Some(PATH_USD_ADDRESS),
+        calls: vec![Call::new(RECIPIENT, Bytes::new())],
+        valid_before: NonZeroU64::new(now + 15),
+        ..Default::default()
+    };
+
+    let ok_blocks = vec![block(
+        BlockHeaderInput::Context(context(TempoHardfork::T4, now)),
+        vec![transfer(0, 1), encode_aa(sponsored), encode_aa(expiring)],
+    )];
+    let (ok, rej) = run_on(&Tempo, input(genesis(), ok_blocks));
+    assert_eq!(ok.error, ErrorClass::None, "{rej:?}");
+    assert_eq!(ok.invariant_failures, []);
+    for id in [
+        tx::GAS_LIMIT,
+        tx::GAS_BOUNDS,
+        tx::GAS_PRICE,
+        tx::ZERO_VALUE,
+        tx::CHAIN_ID,
+        tx::AA_CALLS,
+        tx::TIME_WINDOW,
+        tx::FEE_PAYER,
+        tx::PROTOCOL_NONCE,
+    ] {
+        assert!(counts(&ok, id).1 > 0, "{id} did not arm");
+    }
+
+    // Focused rejection cases that post-state checks cannot observe:
+    let bad_txs = [
+        // Empty calls list is rejected at RLP decoding.
+        (
+            encode_aa(TempoTransaction {
+                chain_id: CHAIN_ID,
+                gas_limit: 1_000_000,
+                calls: vec![],
+                ..Default::default()
+            }),
+            ErrorClass::RlpDecode,
+        ),
+        // Non-zero native value in an AA call.
+        (
+            encode_aa(TempoTransaction {
+                chain_id: CHAIN_ID,
+                gas_limit: 1_000_000,
+                calls: vec![Call {
+                    to: TxKind::Call(RECIPIENT),
+                    value: U256::from(1),
+                    input: Bytes::new(),
+                }],
+                ..Default::default()
+            }),
+            ErrorClass::Rejected,
+        ),
+        // CREATE at call index 1 is rejected at RLP decoding.
+        (
+            encode_aa(TempoTransaction {
+                chain_id: CHAIN_ID,
+                gas_limit: 1_000_000,
+                calls: vec![
+                    Call::new(RECIPIENT, Bytes::new()),
+                    Call::new(TxKind::Create, Bytes::from_static(&[0x60, 0x00])),
+                ],
+                ..Default::default()
+            }),
+            ErrorClass::RlpDecode,
+        ),
+        // Expired valid_before == timestamp.
+        (
+            encode_aa(TempoTransaction {
+                chain_id: CHAIN_ID,
+                gas_limit: 1_000_000,
+                calls: vec![Call::new(RECIPIENT, Bytes::new())],
+                valid_before: NonZeroU64::new(now),
+                ..Default::default()
+            }),
+            ErrorClass::Rejected,
+        ),
+        // Future valid_after > timestamp.
+        (
+            encode_aa(TempoTransaction {
+                chain_id: CHAIN_ID,
+                gas_limit: 1_000_000,
+                calls: vec![Call::new(RECIPIENT, Bytes::new())],
+                valid_after: NonZeroU64::new(now + 1),
+                ..Default::default()
+            }),
+            ErrorClass::Rejected,
+        ),
+        // Expiring nonce with non-zero nonce.
+        (
+            encode_aa(TempoTransaction {
+                chain_id: CHAIN_ID,
+                nonce_key: TEMPO_EXPIRING_NONCE_KEY,
+                nonce: 1,
+                gas_limit: 1_000_000,
+                calls: vec![Call::new(RECIPIENT, Bytes::new())],
+                valid_before: NonZeroU64::new(now + 15),
+                ..Default::default()
+            }),
+            ErrorClass::Rejected,
+        ),
+    ];
+    for (bad_tx, expected) in bad_txs {
+        let b = vec![block(
+            BlockHeaderInput::Context(context(TempoHardfork::T4, now)),
+            vec![bad_tx],
+        )];
+        let (out, _) = run_on(&Tempo, input(genesis(), b));
+        assert_eq!(out.error, expected);
     }
 }

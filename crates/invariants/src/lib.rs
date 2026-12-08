@@ -36,6 +36,7 @@ pub mod model;
 pub mod receive_policy;
 pub mod signature_verifier;
 pub mod storage;
+pub mod storage_credits;
 pub mod tip20;
 pub mod tip403;
 pub mod tx;
@@ -386,8 +387,13 @@ areas! {
     SignatureVerifier {
         model: signature_verifier::check => [signature_verifier::CHECKS],
     }
+    StorageCredits {
+        diff: [storage_credits::DIFF_CHECKS],
+        model: storage_credits::check => [storage_credits::CHECKS],
+    }
     Tx {
         tx: [tx::CHECKS],
+        model: tx::check => [tx::STATE_CHECKS],
     }
     Block {
         block: [block::CHECKS],
