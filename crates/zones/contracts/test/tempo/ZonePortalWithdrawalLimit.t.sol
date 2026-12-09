@@ -790,6 +790,54 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         assertEq(pathUSD.balanceOf(charlie), 100e6);
     }
 
+    /// A queued plain withdrawal whose recipient the token's receive policy now blocks bounces its
+    /// remainder back as soon as it reaches the head, without first waiting for capacity.
+    function test_queuedWithdrawal_policyBlockedRecipientBouncesWithoutWaitingForCapacity() public {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        Withdrawal memory w = _plain(address(pathUSD), bob, 1500e6);
+        Withdrawal memory next = _plain(address(pathUSD), charlie, 100e6);
+        _withdraw(_two(w, next));
+        _processQueued(address(pathUSD));
+        assertEq(_available(address(pathUSD)), 0);
+
+        _blockReceiver(bob);
+        uint64 depositsBefore = portal.depositCount();
+
+        // No capacity has refilled, yet the head completes.
+        vm.expectEmit(address(portal));
+        emit IZonePortal.WithdrawalProcessed(bob, w.senderTag, address(pathUSD), 500e6, false);
+        vm.expectEmit(address(portal));
+        emit IZonePortal.QueuedWithdrawalPaid(address(pathUSD), 0, 0, 0);
+        assertEq(_processQueued(address(pathUSD)), 1);
+        assertEq(portal.depositCount(), depositsBefore + 1);
+        assertEq(_available(address(pathUSD)), 0, "no capacity spent");
+        (uint64 head,) = _queue(address(pathUSD));
+        assertEq(head, 1, "the next record waits for capacity");
+    }
+
+    /// A plain withdrawal that would queue but whose recipient the token's receive policy blocks
+    /// bounces back at once instead of holding the token queue.
+    function test_policyBlockedRecipient_bouncesInsteadOfQueuing() public {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        _blockReceiver(bob);
+        uint64 depositsBefore = portal.depositCount();
+        _withdraw(_one(_plain(address(pathUSD), bob, MAX + 1)));
+        assertEq(portal.depositCount(), depositsBefore + 1, "bounced");
+        (, uint64 tail) = _queue(address(pathUSD));
+        assertEq(tail, 0, "nothing queued");
+        assertEq(_available(address(pathUSD)), MAX, "no capacity spent");
+    }
+
+    function _blockReceiver(address receiver) internal {
+        vm.mockCall(
+            StdPrecompiles.TIP403_REGISTRY_ADDRESS,
+            abi.encodeCall(
+                ITIP403Registry.validateReceivePolicy, (address(pathUSD), address(portal), receiver)
+            ),
+            abi.encode(false, ITIP403Registry.BlockedReason.RECEIVE_POLICY)
+        );
+    }
+
     /// A plain withdrawal that would queue but whose recipient fails its role checks bounces back
     /// at once instead of holding the token queue.
     function test_disallowedRecipient_bouncesInsteadOfQueuing() public {

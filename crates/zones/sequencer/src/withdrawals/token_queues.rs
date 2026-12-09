@@ -22,7 +22,9 @@ use super::{
     PROCESS_WITHDRAWAL_CONFIRM_TIMEOUT, PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS, WithdrawalProcessor,
     bound_l1_fees,
 };
-use tempo_contracts::precompiles::{ITIP20, ITIP403Registry, TIP403_REGISTRY_ADDRESS};
+use tempo_contracts::precompiles::{
+    ADDRESS_REGISTRY_ADDRESS, IAddressRegistry, ITIP20, ITIP403Registry, TIP403_REGISTRY_ADDRESS,
+};
 
 use crate::{
     abi::ZonePortal, metrics::QueuedWithdrawalDrainMetrics,
@@ -74,7 +76,8 @@ struct TokenQueue {
     /// sender. The portal then returns its records without capacity.
     blocked: bool,
     /// Whether the head is a plain withdrawal whose recipient now fails the portal's recipient
-    /// role checks. The portal then returns it to the zone without capacity.
+    /// role checks or the token's receive policy. The portal then returns it to the zone without
+    /// capacity.
     head_undeliverable: bool,
 }
 
@@ -215,8 +218,8 @@ impl WithdrawalProcessor {
             .collect())
     }
 
-    /// Reads the limit, head record, pause flag and sender authorization of each queue in
-    /// `backlogs`.
+    /// Reads the limit, head record, pause flag, sender authorization and head recipient checks
+    /// of each queue in `backlogs`.
     async fn read_token_queue_heads(
         &self,
         backlogs: &[(Address, u64, u64)],
@@ -267,6 +270,12 @@ impl WithdrawalProcessor {
             .provider
             .multicall()
             .dynamic::<ZonePortal::hasRoleCall>();
+        // Each head recipient resolved from a virtual address, for the token's receive policy.
+        let address_registry = IAddressRegistry::new(ADDRESS_REGISTRY_ADDRESS, &self.provider);
+        let mut resolved = self
+            .provider
+            .multicall()
+            .dynamic::<IAddressRegistry::resolveRecipientCall>();
         for record in &heads {
             accounts =
                 accounts.add_dynamic(self.portal.hasRole(record.to, ZonePortal::Role::Account));
@@ -274,26 +283,47 @@ impl WithdrawalProcessor {
                 self.portal
                     .hasRole(record.to, ZonePortal::Role::CallbackGateway),
             );
+            resolved = resolved.add_dynamic(address_registry.resolveRecipient(record.to));
         }
-        let (authorized, accounts, gateways) = tokio::try_join!(
+        let (authorized, accounts, gateways, resolved) = tokio::try_join!(
             async { eyre::Ok(senders.try_aggregate(false).await?) },
             async { eyre::Ok(accounts.aggregate().await?) },
             async { eyre::Ok(gateways.aggregate().await?) },
+            async { eyre::Ok(resolved.try_aggregate(false).await?) },
         )?;
+        let mut receivers = self
+            .provider
+            .multicall()
+            .dynamic::<ITIP403Registry::validateReceivePolicyCall>();
+        for (&(token, ..), resolved) in backlogs.iter().zip(&resolved) {
+            let receiver = resolved.as_ref().copied().unwrap_or_default();
+            receivers = receivers.add_dynamic(registry.validateReceivePolicy(
+                token,
+                *self.portal.address(),
+                receiver,
+            ));
+        }
+        let receivable = receivers.try_aggregate(false).await?;
         // A lookup that reverts, such as for a policy type the registry no longer decodes, counts
         // as unauthorized, as it does in the portal, so it never fails the whole chunk's read.
         let authorized = authorized
             .into_iter()
             .map(|authorized| authorized.unwrap_or(false));
+        let receivable = resolved
+            .iter()
+            .zip(receivable)
+            .map(|(resolved, receivable)| {
+                resolved.is_ok() && receivable.is_ok_and(|receivable| receivable.authorized)
+            });
         Ok(backlogs
             .iter()
             .zip(limits.into_iter().zip(heads))
             .zip(paused.into_iter().zip(authorized))
-            .zip(accounts.into_iter().zip(gateways))
+            .zip(accounts.into_iter().zip(gateways).zip(receivable))
             .map(
                 |(
                     ((&(token, head, tail), (limit, record)), (paused, authorized)),
-                    (is_account, is_gateway),
+                    ((is_account, is_gateway), receivable),
                 )| TokenQueue {
                     token,
                     head,
@@ -304,12 +334,13 @@ impl WithdrawalProcessor {
                     head_exists: record.to != Address::ZERO || record.remaining != 0,
                     blocked: paused || !authorized,
                     head_undeliverable: record.fallbackNonce != 0
-                        && !can_receive_plain_withdrawal(
-                            access_enforced,
-                            gateway_open,
-                            is_account,
-                            is_gateway,
-                        ),
+                        && !(receivable
+                            && can_receive_plain_withdrawal(
+                                access_enforced,
+                                gateway_open,
+                                is_account,
+                                is_gateway,
+                            )),
                 },
             )
             .collect())
@@ -432,8 +463,9 @@ fn completed_records(logs: &[alloy_rpc_types_eth::Log], portal: Address, token: 
 /// whichever is smaller. A deposit bounce-back's fee is capped at that payment. A token that is
 /// paused, or whose transfer policy does not authorize the portal as sender, is drained at once,
 /// since the portal then returns its records to the zone or to refunds without capacity. So is a
-/// plain withdrawal head whose recipient fails the recipient role checks, which the portal returns
-/// to the zone without capacity. A head deleted since the bounds were read is skipped.
+/// plain withdrawal head whose recipient fails the recipient role checks or the token's receive
+/// policy, which the portal returns to the zone without capacity. A head deleted since the bounds
+/// were read is skipped.
 fn should_drain(queue: &TokenQueue) -> bool {
     queue.head < queue.tail
         && queue.head_exists
