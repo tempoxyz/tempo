@@ -2766,6 +2766,9 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
         address!("000000000000000000000000000000000000c201"),
         address!("000000000000000000000000000000000000c202"),
     );
+    fn require_nonzero(code: &mut Vec<u8>) {
+        code.extend_from_slice(&[opcode::ISZERO, opcode::PUSH2, 0xff, 0xff, opcode::JUMPI]);
+    }
     let push_call = |code: &mut Vec<u8>, data: &[u8], ret_off: Option<u8>| {
         for (i, chunk) in data.chunks(32).enumerate() {
             let mut word = [0u8; 32];
@@ -2793,25 +2796,70 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
         }
         code.push(opcode::PUSH20);
         code.extend_from_slice(STORAGE_CREDITS_ADDRESS.as_slice());
-        code.extend_from_slice(&[opcode::GAS, op, opcode::POP]);
+        code.extend_from_slice(&[opcode::GAS, op]);
+        require_nonzero(code);
     };
 
+    let sentinel = [0xde, 0xad, 0xbe, 0xef];
     let mut inner_code = Vec::new();
+    push_call(
+        &mut inner_code,
+        &IStorageCredits::setModeCall {
+            newMode: IStorageCredits::Mode::Direct,
+        }
+        .abi_encode(),
+        None,
+    );
     push_call(
         &mut inner_code,
         &IStorageCredits::setBudgetCall { credits: 7 }.abi_encode(),
         None,
     );
+    push_call(
+        &mut inner_code,
+        &IStorageCredits::modeOfCall { account: outer }.abi_encode(),
+        Some(0x80),
+    );
+    inner_code.extend_from_slice(&[
+        opcode::PUSH1,
+        0x80,
+        opcode::MLOAD,
+        opcode::PUSH1,
+        IStorageCredits::Mode::Direct as u8,
+        opcode::EQ,
+    ]);
+    require_nonzero(&mut inner_code);
+    push_call(
+        &mut inner_code,
+        &IStorageCredits::budgetOfCall { account: outer }.abi_encode(),
+        Some(0xa0),
+    );
+    inner_code.extend_from_slice(&[
+        opcode::PUSH1,
+        0xa0,
+        opcode::MLOAD,
+        opcode::PUSH1,
+        0x07,
+        opcode::EQ,
+    ]);
+    require_nonzero(&mut inner_code);
     inner_code.extend_from_slice(&[
         opcode::PUSH1,
         0x01,
         opcode::PUSH1,
         0x00,
         opcode::SSTORE,
+        opcode::PUSH4,
+    ]);
+    inner_code.extend_from_slice(&sentinel);
+    inner_code.extend_from_slice(&[
         opcode::PUSH1,
         0x00,
+        opcode::MSTORE,
         opcode::PUSH1,
-        0x00,
+        0x04,
+        opcode::PUSH1,
+        0x1c,
         opcode::REVERT,
     ]);
 
@@ -2824,7 +2872,7 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
         .abi_encode(),
         None,
     );
-    // DELEGATECALL inner so inner mutates outer's transient state before reverting.
+    // DELEGATECALL inner so inner mutates outer's transient state and storage before reverting with sentinel.
     outer_code.extend_from_slice(&[
         opcode::PUSH1,
         0x00,
@@ -2837,7 +2885,31 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
         opcode::PUSH20,
     ]);
     outer_code.extend_from_slice(inner.as_slice());
-    outer_code.extend_from_slice(&[opcode::GAS, opcode::DELEGATECALL, opcode::POP]);
+    outer_code.extend_from_slice(&[opcode::GAS, opcode::DELEGATECALL, opcode::ISZERO]);
+    require_nonzero(&mut outer_code);
+    outer_code.extend_from_slice(&[opcode::RETURNDATASIZE, opcode::PUSH1, 0x04, opcode::EQ]);
+    require_nonzero(&mut outer_code);
+    outer_code.extend_from_slice(&[
+        opcode::PUSH1,
+        0x00,
+        opcode::PUSH1,
+        0x00,
+        opcode::MSTORE,
+        opcode::PUSH1,
+        0x04,
+        opcode::PUSH1,
+        0x00,
+        opcode::PUSH1,
+        0x1c,
+        opcode::RETURNDATACOPY,
+        opcode::PUSH1,
+        0x00,
+        opcode::MLOAD,
+        opcode::PUSH4,
+    ]);
+    outer_code.extend_from_slice(&sentinel);
+    outer_code.push(opcode::EQ);
+    require_nonzero(&mut outer_code);
     push_call(
         &mut outer_code,
         &IStorageCredits::modeOfCall { account: outer }.abi_encode(),
@@ -2848,7 +2920,19 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
         &IStorageCredits::budgetOfCall { account: outer }.abi_encode(),
         Some(0x60),
     );
-    outer_code.extend_from_slice(&[opcode::PUSH1, 0x40, opcode::PUSH1, 0x40, opcode::RETURN]);
+    outer_code.extend_from_slice(&[
+        opcode::PUSH1,
+        0x00,
+        opcode::SLOAD,
+        opcode::PUSH1,
+        0x80,
+        opcode::MSTORE,
+        opcode::PUSH1,
+        0x60,
+        opcode::PUSH1,
+        0x40,
+        opcode::RETURN,
+    ]);
 
     let edits = StateInput {
         accounts: [
@@ -2871,7 +2955,7 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
     };
     let rollback_blocks = vec![block(
         BlockHeaderInput::Context(context(TempoHardfork::T7, 1)),
-        vec![call(0, outer, Bytes::new(), 500_000)],
+        vec![call(0, outer, Bytes::new(), 2_000_000)],
     )];
     let (outcome, rejection) = run_on(
         &Tempo,
@@ -2883,14 +2967,197 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
     assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
     assert_eq!(outcome.invariant_failures, []);
     assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
-    assert_eq!(outcome.receipts[0].output.len(), 64);
+    assert_eq!(outcome.receipts[0].output.len(), 96);
     assert_eq!(
         IStorageCredits::modeOfCall::abi_decode_returns(&outcome.receipts[0].output[..32]).unwrap(),
         IStorageCredits::Mode::Preserve
     );
     assert_eq!(
-        IStorageCredits::budgetOfCall::abi_decode_returns(&outcome.receipts[0].output[32..])
+        IStorageCredits::budgetOfCall::abi_decode_returns(&outcome.receipts[0].output[32..64])
             .unwrap(),
         0
     );
+    assert_eq!(
+        U256::from_be_slice(&outcome.receipts[0].output[64..]),
+        U256::ZERO
+    );
+}
+
+#[test]
+fn expiring_nonce_cross_sponsor_replay_rejected_on_t1b_plus() {
+    let amount = U256::from(1_000_000u64);
+    let base = TempoTransaction {
+        nonce_key: TEMPO_EXPIRING_NONCE_KEY,
+        max_fee_per_gas: 1_000_000_000,
+        fee_token: Some(PATH_USD_ADDRESS),
+        valid_before: NonZeroU64::new(T4_NOW + 15),
+        calls: vec![Call::new(
+            PATH_USD_ADDRESS,
+            ITIP20::transferCall {
+                to: RECIPIENT,
+                amount,
+            }
+            .abi_encode(),
+        )],
+        ..aa_base()
+    };
+    let sponsor_a_sig = Signature::test_signature();
+    let sponsor_b_sig = Signature::new(U256::from(2), U256::from(2), false);
+    let fee_hash = base.fee_payer_signature_hash(SENDER);
+    let sponsor_a = sponsor_a_sig
+        .recover_address_from_prehash(&fee_hash)
+        .expect("valid sponsor A signature");
+    let sponsor_b = sponsor_b_sig
+        .recover_address_from_prehash(&fee_hash)
+        .expect("valid sponsor B signature");
+    assert_ne!(sponsor_a, sponsor_b);
+    assert_ne!(sponsor_a, SENDER);
+    assert_ne!(sponsor_b, SENDER);
+
+    let tx_a = encode_aa(TempoTransaction {
+        fee_payer_signature: Some(sponsor_a_sig),
+        ..base.clone()
+    });
+    let tx_b = encode_aa(TempoTransaction {
+        fee_payer_signature: Some(sponsor_b_sig),
+        ..base
+    });
+
+    let sponsor_fund = U256::from(10_000_000_000_000_000u64);
+    let mut path_usd = path_usd(&mut genesis_state()).clone();
+    for sponsor in [sponsor_a, sponsor_b] {
+        *path_usd
+            .storage
+            .entry(sponsor.mapping_slot(tip20_slots::BALANCES))
+            .or_default() += sponsor_fund;
+        *path_usd.storage.entry(TOTAL_SUPPLY).or_default() += sponsor_fund;
+    }
+    let edits = StateInput {
+        accounts: [(PATH_USD_ADDRESS, path_usd)].into(),
+    };
+
+    let mut pre_state = exact_genesis(
+        edits.clone(),
+        &[block(
+            BlockHeaderInput::Context(context(TempoHardfork::T4, T4_NOW)),
+            vec![tx_a.clone()],
+        )],
+    );
+    for (address, account) in exact_genesis(
+        edits,
+        &[block(
+            BlockHeaderInput::Context(context(TempoHardfork::T4, T4_NOW)),
+            vec![tx_b.clone()],
+        )],
+    )
+    .accounts
+    {
+        let entry = pre_state
+            .accounts
+            .entry(address)
+            .or_insert_with(|| account.clone());
+        for (slot, value) in account.storage {
+            entry.storage.entry(slot).or_insert(value);
+        }
+    }
+
+    let same_block = vec![block(
+        BlockHeaderInput::Context(context(TempoHardfork::T4, T4_NOW)),
+        vec![tx_a.clone(), tx_b.clone()],
+    )];
+    let (same_outcome, same_rejection) =
+        run_on(&Tempo, input(exact(pre_state.clone()), same_block));
+    assert_eq!(same_outcome.error, ErrorClass::Rejected);
+    assert!(
+        same_rejection
+            .expect("expected replay rejection")
+            .reason()
+            .contains("ExpiringNonceReplay")
+    );
+
+    let two_blocks = vec![
+        block(
+            BlockHeaderInput::Context(context(TempoHardfork::T4, T4_NOW)),
+            vec![tx_a],
+        ),
+        block(
+            BlockHeaderInput::Context(context(TempoHardfork::T4, T4_NOW + 1)),
+            vec![tx_b],
+        ),
+    ];
+    let (outcome, rejection) = run_on(&Tempo, input(exact(pre_state), two_blocks));
+    assert_eq!(outcome.error, ErrorClass::Rejected);
+    assert!(
+        rejection
+            .expect("expected replay rejection")
+            .reason()
+            .contains("ExpiringNonceReplay")
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    assert_eq!(outcome.receipts.len(), 1);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    let recipient_balance = storage_at(&outcome.state_diff.total, PATH_USD_ADDRESS)
+        .find(|change| change.slot == RECIPIENT.mapping_slot(tip20_slots::BALANCES))
+        .expect("recipient balance changed");
+    assert_eq!(recipient_balance.after - recipient_balance.before, amount);
+}
+
+#[test]
+fn failed_aa_batch_rolls_back_prior_calls() {
+    let mut path_usd = path_usd(&mut genesis_state()).clone();
+    let sender_slot = SENDER.mapping_slot(tip20_slots::BALANCES);
+    let recipient_slot = RECIPIENT.mapping_slot(tip20_slots::BALANCES);
+    let old_sender = path_usd
+        .storage
+        .insert(sender_slot, U256::from(5_000_000u64))
+        .unwrap_or_default();
+    let supply = path_usd.storage.entry(TOTAL_SUPPLY).or_default();
+    *supply = *supply - old_sender + U256::from(5_000_000u64);
+    let edits = StateInput {
+        accounts: [(PATH_USD_ADDRESS, path_usd)].into(),
+    };
+
+    let batch = encode_aa(TempoTransaction {
+        fee_token: Some(PATH_USD_ADDRESS),
+        calls: vec![
+            Call::new(
+                PATH_USD_ADDRESS,
+                ITIP20::transferCall {
+                    to: RECIPIENT,
+                    amount: U256::from(1_000_000u64),
+                }
+                .abi_encode(),
+            ),
+            Call::new(
+                PATH_USD_ADDRESS,
+                ITIP20::transferCall {
+                    to: RECIPIENT,
+                    amount: U256::from(6_000_000u64),
+                }
+                .abi_encode(),
+            ),
+        ],
+        ..aa_base()
+    });
+    let blocks = vec![block(
+        BlockHeaderInput::Context(context(TempoHardfork::T4, T4_NOW)),
+        vec![batch],
+    )];
+    let (outcome, rejection) = run_on(&Tempo, input(exact(exact_genesis(edits, &blocks)), blocks));
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.invariant_failures, []);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Revert);
+    assert!(outcome.receipts[0].logs.is_empty());
+    assert!(
+        storage_at(&outcome.state_diff.total, PATH_USD_ADDRESS)
+            .all(|change| change.slot != sender_slot && change.slot != recipient_slot)
+    );
+    let sender_account = outcome
+        .state_diff
+        .total
+        .accounts
+        .iter()
+        .find(|account| account.address == SENDER)
+        .expect("sender nonce changed");
+    assert_eq!(sender_account.nonce, Some(1));
 }
