@@ -459,7 +459,7 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
     ))]
     /// Returns `Ok(())` only when `shutdown` fires; the token is observed at the poll
     /// boundary so an in-flight batch submission resolves before teardown. The in-order
-    /// fallback in [`Self::submit_in_order`] also observes it, because it can submit up to
+    /// fallback in `submit_in_order` also observes it, because it can submit up to
     /// `max_in_flight_batches + 1` batches one receipt at a time.
     pub async fn run(mut self, shutdown: &sync::CancellationToken) -> Result<()>
     where
