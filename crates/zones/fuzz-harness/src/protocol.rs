@@ -892,8 +892,9 @@ impl Reads<'_, '_> {
     /// The zone account an encrypted deposit pays, recovered independently of the inbox and of the
     /// decryption the sequencer supplied: its ciphertext opened with the private key the sequencer
     /// holds, [`SEQUENCER_ENCRYPTION_KEY`], when the key the deposit names on Tempo at `anchor` is
-    /// that key. `Some(None)` when the key it names is another or its ciphertext does not open,
-    /// so the inbox can only refund it, `None` when the state cannot say.
+    /// that key. `Some(None)` when its ciphertext does not open with that key, so the inbox can
+    /// only refund it; `None` when the state cannot say or the deposit names a key the harness
+    /// does not hold, such as a recorded zone's own sequencer key.
     fn deposit_recipient(
         &self,
         portal: &ZonePortalStorage,
@@ -908,7 +909,7 @@ impl Reads<'_, '_> {
         );
         let secret = k256::SecretKey::from_slice(SEQUENCER_ENCRYPTION_KEY.as_slice()).ok()?;
         if named != ecies::compressed_x_and_parity(secret.public_key().as_affine()) {
-            return Some(None);
+            return None;
         }
         let payload = &deposit.encrypted;
         let decrypted = ecies::decrypt_deposit(
