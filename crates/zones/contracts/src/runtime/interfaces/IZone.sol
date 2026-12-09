@@ -836,6 +836,9 @@ interface IZonePortal {
     /// @notice TIP-1094: raise the minimum accepted address key version. Only the admin.
     function retireAddressVersionsBelow(uint8 minimumVersion) external;
 
+    /// @notice Whether the zone enforces ZoneIdentity org edges.
+    function isIdentityEnforced() external view returns (bool);
+
     /// @notice Set the ZoneIdentity registrar and enforcement flag. Only callable by the admin.
     function setIdentityConfig(address registrar, bool enforced) external;
 
