@@ -332,15 +332,42 @@ impl fmt::Display for QueueEntry {
     }
 }
 
+/// The event family a credit was announced with, which must match its queue entry's kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreditEvent {
+    /// `DepositProcessed`.
+    Deposit,
+    /// `VirtualDepositProcessed`.
+    Virtual,
+    /// `WithdrawalBounceBackProcessed`, at either signature.
+    BounceBack,
+}
+
+impl CreditEvent {
+    /// Whether this event credits an entry of `kind`.
+    pub fn credits(self, kind: EntryKind) -> bool {
+        matches!(
+            (self, kind),
+            (Self::Deposit, EntryKind::Deposit)
+                | (Self::Virtual, EntryKind::Virtual { .. })
+                | (Self::BounceBack, EntryKind::BounceBack)
+        )
+    }
+}
+
 /// How the inbox settled a deposit-queue entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Settled {
     /// Minted `amount` of `token` to `to`: `DepositProcessed`, `VirtualDepositProcessed` or
-    /// `WithdrawalBounceBackProcessed`.
+    /// `WithdrawalBounceBackProcessed`, as `event` tells, with whether ZoneIdentity or the
+    /// token refuses a virtual deposit's recipient the deposit, as the step found them (`None`
+    /// for other credits, or when unread or unsure).
     Credited {
         token: Address,
         to: Address,
         amount: u128,
+        event: CreditEvent,
+        refusable: Option<bool>,
     },
     /// Refunded on Tempo instead: `DepositFailed`, or `VirtualDepositFailed` naming the resolved
     /// recipient `to`, with whether the registry or the token refuses that recipient the

@@ -395,8 +395,10 @@ pub const CHECKS: &[Check<Executed>] = &[
         judge: |_, entry| {
             let settled = entry.settled.as_slice();
             let fits = settled.iter().all(|s| match (entry.kind, s) {
-                (_, Settled::Credited { token, to, amount }) => {
+                (_, Settled::Credited { token, to, amount, event, refusable }) => {
                     !matches!(entry.kind, EntryKind::Virtual { rejected: true })
+                        && event.credits(entry.kind)
+                        && *refusable != Some(true)
                         && (*token, *amount) == (entry.token, entry.amount)
                         && entry.to.is_none_or(|expected| expected == *to)
                 }
@@ -464,7 +466,7 @@ pub const CHECKS: &[Check<Executed>] = &[
                 .iter()
                 .flat_map(|entry| &entry.settled)
                 .filter_map(|s| match *s {
-                    Settled::Credited { token, to, amount } if amount != 0 => {
+                    Settled::Credited { token, to, amount, .. } if amount != 0 => {
                         Some((token, to, U256::from(amount)))
                     }
                     _ => None,
@@ -795,8 +797,8 @@ mod tests {
 
     use super::*;
     use crate::zone_protocol::{
-        AddressKeys, IdentityCall, MirroredWrite, PausedRead, QueueEntry, Route, ScopedRead,
-        Settlement, TransferCall, Withdrawal, WithdrawalCap, WithdrawalIdentity,
+        AddressKeys, CreditEvent, IdentityCall, MirroredWrite, PausedRead, QueueEntry, Route,
+        ScopedRead, Settlement, TransferCall, Withdrawal, WithdrawalCap, WithdrawalIdentity,
     };
     use tempo_contracts::zones::IZoneOutbox::WithdrawalRequested;
 
@@ -987,6 +989,8 @@ mod tests {
                             token: TOKEN,
                             to: BOB,
                             amount: 50,
+                            event: CreditEvent::Deposit,
+                            refusable: None,
                         },
                     ),
                     entry(
@@ -1238,10 +1242,47 @@ mod tests {
             token: TOKEN,
             to: BOB,
             amount: 30,
+            event: CreditEvent::Virtual,
+            refusable: Some(false),
         }];
         m.transfers.push(moved(Address::ZERO, BOB, 30));
         m.withdrawals.clear();
         assert_eq!(broken(&m), ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]);
+    }
+
+    /// `advanced` with its virtual deposit credited to Bob, as `event` announced, `refusable`.
+    fn virtual_credited(event: CreditEvent, refusable: Option<bool>) -> Executed {
+        let mut m = advanced();
+        m.settlement.as_mut().unwrap().entries[1].settled = vec![Settled::Credited {
+            token: TOKEN,
+            to: BOB,
+            amount: 30,
+            event,
+            refusable,
+        }];
+        m.transfers.push(moved(Address::ZERO, BOB, 30));
+        m.withdrawals.clear();
+        m
+    }
+
+    #[test]
+    fn a_virtual_credit_breaks_settlement_only_when_refusable_or_misannounced() {
+        assert_eq!(
+            broken(&virtual_credited(CreditEvent::Virtual, Some(false))),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            broken(&virtual_credited(CreditEvent::Virtual, None)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            broken(&virtual_credited(CreditEvent::Virtual, Some(true))),
+            ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]
+        );
+        assert_eq!(
+            broken(&virtual_credited(CreditEvent::Deposit, Some(false))),
+            ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]
+        );
     }
 
     #[test]

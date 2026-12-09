@@ -113,6 +113,9 @@ pub struct Opened {
     pub commitment: Option<B256>,
     /// Whether the open emitted `ChannelOpened` for the channel.
     pub announced: bool,
+    /// Whether the open returned the channel's ID; when it did not, `id` is the one its
+    /// `ChannelOpened` named.
+    pub returned: bool,
 }
 
 impl fmt::Display for Opened {
@@ -187,6 +190,9 @@ pub const CHECKS: &[Check<Channels>] = &[
         covers: ["TIP-1166-3"],
         over: |m: &Channels| m.opened.iter(),
         judge: |m, open| {
+            if !open.returned {
+                return Some(Verdict::Broken(format!("{open} returned no channel ID")));
+            }
             if !open.announced {
                 return Some(Verdict::Broken(format!("{open} emitted no ChannelOpened")));
             }
@@ -303,13 +309,21 @@ impl Channels {
             match selector {
                 openCall::SELECTOR => {
                     // The salt, signer and channel come from the call and its return value, so an
-                    // event misreporting or missing them breaks the check instead of feeding it.
-                    let (Some(call), Some(id)) = (
-                        frame.decode::<openCall>(),
-                        frame.outcome.returns::<openCall>(),
-                    ) else {
+                    // event misreporting or missing them breaks the check instead of feeding it. A
+                    // committed open whose return data does not decode is judged on the channel
+                    // its `ChannelOpened` names, and breaks the check for returning none.
+                    let Some(call) = frame.decode::<openCall>() else {
                         continue;
                     };
+                    let returned = frame.outcome.returns::<openCall>();
+                    let Some(id) = returned.or_else(|| {
+                        events::<ChannelOpened>(logs)
+                            .next()
+                            .map(|opened| opened.channelId)
+                    }) else {
+                        continue;
+                    };
+                    let returned = returned.is_some();
                     let announced =
                         events::<ChannelOpened>(logs).any(|opened| opened.channelId == id);
                     let signer = if call.authorizedSigner.is_zero() {
@@ -338,6 +352,7 @@ impl Channels {
                             None
                         },
                         announced,
+                        returned,
                     });
                 }
                 topUpCall::SELECTOR if t15 => {
@@ -529,6 +544,7 @@ mod tests {
                 },
                 commitment: Some(if committed { SALT } else { B256::ZERO }),
                 announced: true,
+                returned: true,
             }],
             ..Default::default()
         }
@@ -558,6 +574,13 @@ mod tests {
     fn an_open_without_channel_opened_breaks_open_commitment() {
         let mut m = opened(true);
         m.opened[0].announced = false;
+        assert_eq!(broken(&m, TempoHardfork::T15), ["TEMPO-CR-OPEN-COMMITMENT"]);
+    }
+
+    #[test]
+    fn an_open_without_return_data_breaks_open_commitment() {
+        let mut m = opened(true);
+        m.opened[0].returned = false;
         assert_eq!(broken(&m, TempoHardfork::T15), ["TEMPO-CR-OPEN-COMMITMENT"]);
     }
 

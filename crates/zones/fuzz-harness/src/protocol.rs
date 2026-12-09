@@ -46,9 +46,9 @@ use tempo_fuzz_types::InvariantInfo;
 use tempo_invariants::{
     Ran,
     zone_protocol::{
-        self, AddressKeys, CallEnd, EntryKind, Executed, Identity, IdentityCall, MirroredWrite,
-        Movement, PausedRead, QueueEntry, QueuePositions, Route, ScopedRead, Settled, Settlement,
-        TransferCall, Withdrawal, WithdrawalCap, WithdrawalIdentity,
+        self, AddressKeys, CallEnd, CreditEvent, EntryKind, Executed, Identity, IdentityCall,
+        MirroredWrite, Movement, PausedRead, QueueEntry, QueuePositions, Route, ScopedRead,
+        Settled, Settlement, TransferCall, Withdrawal, WithdrawalCap, WithdrawalIdentity,
     },
 };
 use tempo_precompiles::{
@@ -665,6 +665,36 @@ impl Reads<'_, '_> {
                 .sum()
         };
 
+        // Whether ZoneIdentity or the token refuses the queued virtual deposit `hash` to `to`,
+        // with the supply the earlier entries minted, judged on the deposit the queue holds, not
+        // on what the event names. A token the same step enabled is judged as its enablement
+        // initialized it, before any deposit.
+        let queued: Vec<(B256, Address, Address, u128)> = entries
+            .iter()
+            .filter(|entry| matches!(entry.kind, EntryKind::Virtual { .. }))
+            .filter_map(|entry| Some((entry.hash, entry.token, entry.refund_to?, entry.amount)))
+            .collect();
+        let refusable = |hash: B256, to: Address, index: usize, credited: bool| -> Option<bool> {
+            let (anchor, enforced) = (anchor?, enforced?);
+            let &(_, token, originator, amount) = queued.iter().find(|q| q.0 == hash)?;
+            let earlier = minted(token, index).checked_sub(match credited {
+                true => U256::from(amount),
+                false => U256::ZERO,
+            })?;
+            let enabled = enabled
+                .contains(&token)
+                .then(|| minted(token, effects.logs.len()));
+            self.refuses_deposit(
+                anchor,
+                enforced,
+                token,
+                originator,
+                to,
+                U256::from(amount) + earlier,
+                enabled,
+            )
+        };
+
         fn by_hash(entries: &mut [QueueEntry], hash: B256) -> Option<&mut QueueEntry> {
             entries.iter_mut().find(|entry| entry.hash == hash)
         }
@@ -688,6 +718,8 @@ impl Reads<'_, '_> {
                     token: e.token,
                     to: e.to,
                     amount: e.amount,
+                    event: CreditEvent::Deposit,
+                    refusable: None,
                 };
                 (by_hash(&mut entries, e.depositHash), settled)
             } else if let Ok(e) = DepositFailed::decode_log_data(data) {
@@ -698,33 +730,18 @@ impl Reads<'_, '_> {
                 };
                 (by_hash(&mut entries, e.depositHash), settled)
             } else if let Ok(e) = VirtualDepositProcessed::decode_log_data(data) {
+                // The credit's own mint, logged before its event, is no earlier entry's.
+                let refusable = refusable(e.depositHash, e.to, index, true);
                 let settled = Settled::Credited {
                     token: e.token,
                     to: e.to,
                     amount: e.amount,
+                    event: CreditEvent::Virtual,
+                    refusable,
                 };
                 (by_hash(&mut entries, e.depositHash), settled)
             } else if let Ok(e) = VirtualDepositFailed::decode_log_data(data) {
-                // Judged on the deposit the queue holds, not on what the event names.
-                let queued = entries
-                    .iter()
-                    .find(|entry| entry.hash == e.depositHash)
-                    .and_then(|entry| Some((entry.token, entry.refund_to?, entry.amount)));
-                let refusable = match (anchor, enforced, queued) {
-                    (Some(anchor), Some(enforced), Some((token, originator, amount)))
-                        if !enabled.contains(&token) =>
-                    {
-                        self.refuses_deposit(
-                            anchor,
-                            enforced,
-                            token,
-                            originator,
-                            e.to,
-                            U256::from(amount) + minted(token, index),
-                        )
-                    }
-                    _ => None,
-                };
+                let refusable = refusable(e.depositHash, e.to, index, false);
                 let settled = Settled::Refused {
                     to: Some(e.to),
                     refusable,
@@ -736,6 +753,8 @@ impl Reads<'_, '_> {
                     token: e.token,
                     to: e.zoneFallbackRecipient,
                     amount: e.amount,
+                    event: CreditEvent::BounceBack,
+                    refusable: None,
                 };
                 (
                     bounce_backs.next().map(|index| &mut entries[index]),
@@ -746,6 +765,8 @@ impl Reads<'_, '_> {
                     token: e.token,
                     to: e.zoneFallbackRecipient,
                     amount: e.amount,
+                    event: CreditEvent::BounceBack,
+                    refusable: None,
                 };
                 (
                     bounce_backs.next().map(|index| &mut entries[index]),
@@ -777,6 +798,11 @@ impl Reads<'_, '_> {
     /// Whether ZoneIdentity, at `enforced`, or `token` refuses `to` a deposit of `amount` from
     /// the Tempo account `originator`, before the step and at `anchor` for the state Tempo
     /// mirrors: the same rules the inbox's mint runs. `None` when unread.
+    ///
+    /// `enabled` holds what the step minted of a token it enabled: such a token is read after
+    /// the step, which nothing but its deposits' mints changed after enablement, so its supply
+    /// is taken without them.
+    #[allow(clippy::too_many_arguments)]
     fn refuses_deposit(
         &self,
         anchor: u64,
@@ -785,9 +811,10 @@ impl Reads<'_, '_> {
         originator: Address,
         to: Address,
         amount: U256,
+        enabled: Option<U256>,
     ) -> Option<bool> {
         let spec = self.state.env().spec;
-        Mirrored(self, anchor)
+        Mirrored(self, anchor, enabled.map(|_| token))
             .with_read_only_storage_ctx(spec, StorageActions::disabled(), || {
                 if enforced
                     && !ZoneIdentity::new().allows(token, originator, to, TransferKind::Deposit)?
@@ -817,7 +844,11 @@ impl Reads<'_, '_> {
                     tip20.paused()?
                         || !tip20.has_role_internal(ZONE_INBOX_ADDRESS, ISSUER_ROLE)?
                         || !registry.is_authorized_as(tip20.transfer_policy_id()?, to, role)?
-                        || tip20.total_supply()?.saturating_add(amount) > tip20.supply_cap()?,
+                        || tip20
+                            .total_supply()?
+                            .saturating_sub(enabled.unwrap_or_default())
+                            .saturating_add(amount)
+                            > tip20.supply_cap()?,
                 )
             })
             .ok()
@@ -906,7 +937,8 @@ impl TempoStateAccess<PreStepAccess> for PreStep<'_, '_, '_> {
 
 /// The zone's storage as a step found it, with the TIP-403 registry and TIP-20 pause flags the zone
 /// mirrors from Tempo read at an anchor, for a precompile's own read-only logic.
-struct Mirrored<'r, 'a, 's>(&'r Reads<'a, 's>, u64);
+/// With a token the step enabled, whose storage it reads after the step.
+struct Mirrored<'r, 'a, 's>(&'r Reads<'a, 's>, u64, Option<Address>);
 
 impl TempoStateAccess<PreStepAccess> for Mirrored<'_, '_, '_> {
     fn basic(&mut self, _: Address) -> Result<AccountInfo, DatabaseError> {
@@ -919,6 +951,9 @@ impl TempoStateAccess<PreStepAccess> for Mirrored<'_, '_, '_> {
         let spec = self.0.state.env().spec;
         let mirrored = address == TIP403_REGISTRY_ADDRESS
             || (spec.is_t15() && is_tip20_prefix(address) && key == tip20_slots::PAUSED);
+        if !mirrored && self.2 == Some(address) {
+            return self.0.word(address, key).ok_or_else(unread);
+        }
         if !mirrored {
             return self.0.word_before(address, key).ok_or_else(unread);
         }
