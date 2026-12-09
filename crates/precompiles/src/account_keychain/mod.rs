@@ -116,6 +116,19 @@ impl From<StoredSignatureType> for SignatureType {
     }
 }
 
+impl From<StoredSignatureType> for PrimitiveSignatureType {
+    fn from(value: StoredSignatureType) -> Self {
+        match value {
+            StoredSignatureType::Secp256k1 => Self::Secp256k1,
+            StoredSignatureType::P256 => Self::P256,
+            StoredSignatureType::WebAuthn => Self::WebAuthn,
+            StoredSignatureType::ConfigurableAccount => Self::ConfigurableAccount,
+            StoredSignatureType::SlhDsa128 => Self::SlhDsa128s,
+            StoredSignatureType::MlDsa65 => Self::MlDsa65,
+        }
+    }
+}
+
 /// Account Keychain contract for managing authorized keys (session keys, spending limits).
 ///
 /// The struct fields define the on-chain storage layout; the `#[contract]` macro generates the
@@ -1674,11 +1687,9 @@ impl AccountKeychain {
         self.verify_and_update_spending(account, transaction_key, token, approval_increase)
     }
 
-    /// Rejects the ConfigurableAccount signature type before T14 and SlhDsa128 before T15.
+    /// Rejects a signature type not active at this fork ([`PrimitiveSignatureType::is_active_at`]).
     fn ensure_signature_type_active(&self, signature_type: StoredSignatureType) -> Result<()> {
-        let signature_type = PrimitiveSignatureType::try_from(SignatureType::from(signature_type))
-            .expect("every stored signature type is a primitive signature type");
-        if !signature_type.is_active_at(self.storage.spec()) {
+        if !PrimitiveSignatureType::from(signature_type).is_active_at(self.storage.spec()) {
             return Err(AccountKeychainError::invalid_signature_type().into());
         }
         Ok(())
