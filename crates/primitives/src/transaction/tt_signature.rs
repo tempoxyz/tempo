@@ -2408,10 +2408,10 @@ mod slh_dsa_tests {
     }
 
     #[test]
-    fn slh_dsa_verification_runs_after_quorum_checks() {
+    fn slh_dsa_approvals_fail_in_place() {
         let ecdsa = ecdsa();
         let config = config(&ecdsa, 4);
-        // A non-owner key is rejected before its signature is checked.
+        // A validly signed non-owner key is rejected.
         let outsider = two_of_two(&config, &ecdsa, 5, INNER_DIGEST, false);
         assert!(matches!(
             outsider.verify_approvals(INNER_DIGEST),

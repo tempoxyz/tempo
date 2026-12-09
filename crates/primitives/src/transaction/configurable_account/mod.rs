@@ -368,8 +368,6 @@ impl ConfigurableAccountSignature {
     /// Verifies the owner approvals against this configuration, without checking account state.
     ///
     /// Every approval, classical or SLH-DSA (TIP-1190), signs [`Self::digest`] of `inner_digest`.
-    /// SLH-DSA signatures are verified last, once owner membership, ordering and quorum of every
-    /// approval passed.
     ///
     /// Caches a successful digest, so repeated checks of the same role are free.
     pub fn verify_approvals(
@@ -382,14 +380,9 @@ impl ConfigurableAccountSignature {
         let digest = self.digest(inner_digest);
         let mut weight = ConfigurableAccountWeightAccumulator::new(self.config.threshold)?;
         for (approval_index, approval) in self.signatures.iter().enumerate() {
-            // An SLH-DSA approval's owner comes from its embedded public key; its signature is
-            // checked below, once the whole quorum is otherwise valid.
-            let owner = match approval {
-                PrimitiveSignature::SlhDsa128s(approval) => approval.address(),
-                approval => approval.recover_signer(&digest).map_err(|_| {
-                    ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed { approval_index }
-                })?,
-            };
+            let owner = approval.recover_signer(&digest).map_err(|_| {
+                ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed { approval_index }
+            })?;
             let owner_weight = self
                 .config
                 .owner_weight(owner)
@@ -400,16 +393,6 @@ impl ConfigurableAccountSignature {
             }
         }
         weight.finish()?;
-        // SLH-DSA verification is by far the costliest check, so it runs last.
-        for (approval_index, approval) in self.signatures.iter().enumerate() {
-            if let PrimitiveSignature::SlhDsa128s(approval) = approval
-                && !approval.verify(&digest)
-            {
-                return Err(
-                    ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed { approval_index },
-                );
-            }
-        }
         #[allow(clippy::useless_conversion)]
         self.verified_digest.get_or_init(|| inner_digest.into());
         Ok(())
