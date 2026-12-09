@@ -387,9 +387,17 @@ impl Reads<'_, '_> {
 
     /// Each account-scoped getter a zone precompile answered, with whether ZoneIdentity lets its
     /// caller read the accounts as the registry stood before the step; `None` when calls were
-    /// not traced.
+    /// not traced. A returned registry call makes delegated permissions unknown, even if rolled
+    /// back.
     fn reads(&self, identity_changed: bool) -> Option<Vec<ScopedRead>> {
         let calls = self.effects().calls.as_ref()?;
+        // A returned registry call can change permissions until a later revert undoes the batch.
+        // Its writes then disappear from the step's effects, but its getters still ran.
+        let identity_changed = identity_changed
+            || self
+                .effects()
+                .calls_to(ZONE_IDENTITY_ADDRESS)
+                .any(|frame| matches!(frame.outcome, Outcome::Return(_)));
         let spec = self.state.env().spec;
         let reads = calls
             .iter()
