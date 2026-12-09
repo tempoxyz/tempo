@@ -65,6 +65,8 @@ use tempo_primitives::TempoAddressExt as _;
 use zone_evm::ZoneEvmConfig;
 use zone_precompiles::{
     L1StorageReader as _, ZoneOutbox,
+    address_registry::{self, ZoneAddressRegistry},
+    ff1,
     inbox::ZoneInbox,
     tempo_state::{TEMPO_BLOCK_NUMBER_SLOT, slots::TEMPO_BLOCK_NUMBER_OFFSET},
     zone_identity::{TransferKind, ZoneIdentity},
@@ -112,11 +114,20 @@ impl Reads<'_, '_> {
             Some(false)
         };
 
-        // The fee settlement is the transaction's last log, paid to the block's beneficiary.
+        // The fee settlement is the transaction's last log, paid to the block's beneficiary after
+        // execution, so outside every call frame. A zone that charges no fee emits none, and a
+        // transfer the transaction itself made to the beneficiary stays.
         let beneficiary = self.state.env().block.beneficiary;
         let mut logs = effects.logs.as_slice();
+        let after_execution = |index: usize| {
+            effects
+                .calls
+                .as_ref()
+                .is_none_or(|calls| !calls.iter().any(|frame| frame.logs.contains(&index)))
+        };
         if let Some((last, rest)) = logs.split_last()
             && user
+            && after_execution(rest.len())
             && is_tip20_prefix(last.address)
             && ITIP20::Transfer::decode_log_data(&last.data).is_ok_and(|t| t.to == beneficiary)
         {
@@ -237,20 +248,24 @@ impl Reads<'_, '_> {
                     && frame.caller != ZONE_INBOX_ADDRESS
                     && frame.caller != ZONE_OUTBOX_ADDRESS
             })
-            .filter(|frame| {
-                matches!(
-                    ITIP20::ITIP20Calls::abi_decode_with_config(&frame.input, config),
-                    Ok(ITIP20::ITIP20Calls::transfer(_)
-                        | ITIP20::ITIP20Calls::transferWithMemo(_)
-                        | ITIP20::ITIP20Calls::transferFrom(_)
-                        | ITIP20::ITIP20Calls::transferFromWithMemo(_))
-                )
-            })
             .filter_map(|frame| {
+                use ITIP20::ITIP20Calls as C;
+                let call = C::abi_decode_with_config(&frame.input, config).ok()?;
+                let end = match call {
+                    C::transfer(_) | C::transferFrom(_) | C::transferFromWithMemo(_) => {
+                        call_end(frame)?
+                    }
+                    // It returns nothing, so an empty return is its success.
+                    C::transferWithMemo(_) if matches!(frame.outcome, Outcome::Return(_)) => {
+                        CallEnd::Returned
+                    }
+                    C::transferWithMemo(_) => call_end(frame)?,
+                    _ => return None,
+                };
                 Some(TransferCall {
                     token: frame.target,
                     caller: frame.caller,
-                    end: call_end(frame)?,
+                    end,
                 })
             })
             .collect();
@@ -576,6 +591,7 @@ impl Reads<'_, '_> {
                     let kind = EntryKind::Virtual {
                         rejected: queued.rejected,
                     };
+                    to = self.virtual_recipient(deposit.destination);
                     let entry = (kind, deposit.token, deposit.amount);
                     let refund = Some(deposit.originator);
                     (
@@ -790,6 +806,23 @@ impl Reads<'_, '_> {
             return None;
         }
         read.ok()
+    }
+
+    /// The zone account a virtual deposit to `destination` resolves to, read independently of the
+    /// inbox: the registry's recipient for the master ID the zone's address key decrypts, `None`
+    /// when it resolves to none or the state cannot say.
+    fn virtual_recipient(&self, destination: Address) -> Option<Address> {
+        let zone_id = address_registry::zone_id(self.state.evm_config().portal_address());
+        let address = ZoneDepositAddress::decode(&destination)
+            .filter(|address| address.version != 0 && address.zone_id == zone_id)?;
+        // Keys are written once, possibly by the same `advanceTempo` before its deposits.
+        let key = self
+            .after(&ZoneInbox::new().address_keys[address.version])
+            .filter(|key| !key.is_zero())?;
+        let plaintext = ff1::decrypt(&key.0, address.version, zone_id, address.ciphertext.0);
+        let master_id = u32::from_be_bytes(plaintext[..4].try_into().ok()?);
+        self.before(&ZoneAddressRegistry::new().recipients[master_id])
+            .filter(|recipient| !recipient.is_zero())
     }
 
     /// `slot` after the step.

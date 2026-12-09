@@ -402,7 +402,9 @@ pub const CHECKS: &[Check<Executed>] = &[
                 }
                 (EntryKind::Deposit, Settled::Refused { to, .. }) => to.is_none(),
                 (EntryKind::Virtual { rejected }, Settled::Refused { to, .. }) => {
-                    !rejected && to.is_some()
+                    !rejected
+                        && to.is_some()
+                        && entry.to.is_none_or(|expected| Some(expected) == *to)
                 }
                 (EntryKind::BounceBack, Settled::Parked { to }) => {
                     entry.to.is_none_or(|expected| expected == *to)

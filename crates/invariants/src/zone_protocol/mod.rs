@@ -308,8 +308,9 @@ pub struct QueueEntry {
     pub amount: u128,
     /// The Tempo account a refund of the entry pays; `None` for a bounce-back, which has none.
     pub refund_to: Option<Address>,
-    /// The zone account a bounce-back pays, the fallback recipient its withdrawal stored; `None`
-    /// for any other entry, or when unread.
+    /// The zone account the entry pays: for a bounce-back the fallback recipient its withdrawal
+    /// stored, for a virtual deposit the registry's recipient its address resolves to; `None` for
+    /// an encrypted deposit, or when unread or unresolved.
     pub to: Option<Address>,
     /// The inbox events naming the entry, in order.
     pub settled: Vec<Settled>,
