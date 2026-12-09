@@ -4,9 +4,15 @@ use std::{fmt, sync::Arc};
 
 use alloy_consensus::{Transaction as _, transaction::TxHashRef as _};
 use alloy_primitives::{KECCAK256_EMPTY, U256, keccak256};
-use evm2::{EvmFeatures, SpecId, constants::MAX_INITCODE_SIZE, version::GasId};
+use evm2::{
+    EvmFeatures, SpecId,
+    constants::MAX_INITCODE_SIZE,
+    ethereum::{access_list_counts, eip7702::eip7702_authorization_gas, intrinsic_and_floor_gas},
+    version::GasId,
+};
 use invariants_core::{CallKind, Frame, Outcome, check, ensure, ensure_le};
 use tempo_contracts::precompiles::NONCE_PRECOMPILE_ADDRESS;
+use tempo_hardfork::constants::gas::EXPIRING_NONCE_GAS;
 use tempo_precompiles::{
     nonce,
     storage::{Mapping, Slot, StorageKey as _},
@@ -22,6 +28,7 @@ use crate::{
 
 pub const GAS_LIMIT: &str = "TEMPO-TX-GAS-LIMIT";
 pub const GAS_BOUNDS: &str = "TEMPO-TX-GAS-BOUNDS";
+pub const INTRINSIC_GAS: &str = "TEMPO-TX-INTRINSIC-GAS";
 pub const GAS_PRICE: &str = "TEMPO-TX-GAS-PRICE";
 pub const ZERO_VALUE: &str = "TEMPO-TX-ZERO-VALUE";
 pub const CHAIN_ID: &str = "TEMPO-TX-CHAIN-ID";
@@ -66,6 +73,19 @@ pub const CHECKS: &[Check<Tx>] = &[
             }
             let max_refund = if tx.block.spec.is_t7() { tx.gas.spent } else { tx.gas.spent / PRE_T7_REFUND_QUOTIENT };
             ensure!(tx.gas.refunded <= max_refund, "refunded {} exceeds {} cap {max_refund} (spent {})", tx.gas.refunded, tx.block.spec, tx.gas.spent)
+        },
+    },
+    check! {
+        id: INTRINSIC_GAS,
+        doc: "Every non-system transaction spends at least the intrinsic gas its envelope implies under the hardfork: the base cost, calldata and access list, CREATE cost and initcode words, EIP-7702 authorizations, and TIP-1000 new-account costs; for Tempo AA transactions also the per-call account access after the first call, each signature's verification gas (secp256k1, P256, WebAuthn, keychain) on the transaction, its authorizations and its key authorization, and the nonce-key cost from T0 (Genesis charges it after validation and may settle below it). Charges that depend on pre-state (cold call targets from T14, configurable-account checks, a 2D-nonce CREATE sender's new account) or on key-authorization storage, and EIP-8037 state gas, are excluded, so this is a lower bound.",
+        tip: "TIP-1000",
+        covers: ["G1", "G2", "G4", "G6", "G7", "G8"],
+        judge: |tx: &Tx| {
+            if tx.is_system_tx() {
+                return None;
+            }
+            let intrinsic = min_intrinsic_gas(tx);
+            ensure!(tx.gas.spent >= intrinsic, "spent {} below intrinsic gas {intrinsic}", tx.gas.spent)
         },
     },
     check! {
@@ -486,6 +506,97 @@ fn expected_floor(tx: &Tx) -> Option<u64> {
     Some(params.tx_floor_cost_with_tokens(floor_tokens, accounts, storage_keys))
 }
 
+/// The intrinsic gas `tx`'s envelope implies under its hardfork, mirroring the handler's
+/// intrinsic charges minus those that depend on pre-state (see [`INTRINSIC_GAS`]).
+fn min_intrinsic_gas(tx: &Tx) -> u64 {
+    let spec = tx.block.spec;
+    let version = tempo_hardfork::gas_params::version(SpecId::from(spec), spec, false);
+    let params = &version.gas_params;
+    let (accounts, storage_keys) = tx.access_list().map_or((0, 0), access_list_counts);
+    let TempoTxEnvelope::AA(aa) = tx.inner() else {
+        let (mut gas, _) = intrinsic_and_floor_gas(
+            &version,
+            tx.signer(),
+            tx.kind(),
+            tx.input(),
+            accounts,
+            storage_keys,
+            tx.value(),
+        );
+        let authorizations = tx.authorization_list().unwrap_or_default();
+        gas = gas.saturating_add(eip7702_authorization_gas(&version, authorizations.len()));
+        if spec.is_t1() {
+            let new_accounts = authorizations.iter().filter(|auth| auth.nonce == 0).count()
+                + usize::from(tx.nonce() == 0);
+            gas = gas.saturating_add(
+                (new_accounts as u64).saturating_mul(params.get(GasId::NewAccountCost)),
+            );
+        }
+        return gas;
+    };
+    let aa_tx = aa.tx();
+    let warm_account = params.get(GasId::WarmStorageReadCost);
+    let account_access = if spec.is_t14() {
+        // From T14 a CREATE pays no account access, and a call to a warm target pays only the warm
+        // access.
+        let calls = aa_tx
+            .calls
+            .iter()
+            .skip(1)
+            .filter(|call| !call.to.is_create())
+            .count();
+        warm_account.saturating_mul(calls as u64)
+    } else {
+        let cold_account = warm_account + params.get(GasId::ColdAccountAdditionalCost);
+        cold_account.saturating_mul(aa_tx.calls.len().saturating_sub(1) as u64)
+    };
+    let mut gas = params
+        .get(GasId::TxBaseStipend)
+        .saturating_add(aa.signature().intrinsic_verification_gas())
+        .saturating_add(account_access)
+        .saturating_add(accounts.saturating_mul(params.get(GasId::TxAccessListAddressCost)))
+        .saturating_add(storage_keys.saturating_mul(params.get(GasId::TxAccessListStorageKeyCost)));
+    for call in &aa_tx.calls {
+        gas = gas.saturating_add(
+            params
+                .tx_calldata_tokens(&call.input)
+                .0
+                .saturating_mul(params.get(GasId::TxTokenCost)),
+        );
+        if call.to.is_create() {
+            gas = gas
+                .saturating_add(params.get(GasId::Create))
+                .saturating_add(params.initcode_cost(call.input.len()));
+        }
+    }
+    for auth in &aa_tx.tempo_authorization_list {
+        gas = gas
+            .saturating_add(params.get(GasId::TxEip7702PerEmptyAccountCost))
+            .saturating_add(auth.signature().intrinsic_verification_gas());
+        if spec.is_t1() && auth.nonce == 0 {
+            gas = gas.saturating_add(params.get(GasId::NewAccountCost));
+        }
+    }
+    if let Some(key_auth) = &aa_tx.key_authorization {
+        // Only a `u64` overflow fails, which no gas limit affords.
+        gas = gas.saturating_add(key_auth.signature().verification_gas().unwrap_or(u64::MAX));
+    }
+    let nonce_gas = if !spec.is_t0() {
+        0
+    } else if aa_tx.nonce_key == TEMPO_EXPIRING_NONCE_KEY && spec.is_t1() {
+        EXPIRING_NONCE_GAS
+    } else if spec.is_t1() && aa_tx.nonce == 0 {
+        params.get(GasId::NewAccountCost)
+    } else if aa_tx.nonce_key.is_zero() {
+        0
+    } else if aa_tx.nonce == 0 {
+        spec.gas_new_nonce_key()
+    } else {
+        spec.gas_existing_nonce_key()
+    };
+    gas.saturating_add(nonce_gas)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::num::NonZeroU64;
@@ -497,6 +608,8 @@ pub(crate) mod tests {
         AASigned, TempoSignature, TempoTransaction,
         transaction::{
             Call, KeyAuthorization, KeychainSignature, PrimitiveSignature, SignatureType,
+            envelope::{TEMPO_SYSTEM_TX_SENDER, TEMPO_SYSTEM_TX_SIGNATURE},
+            tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
         },
     };
 
@@ -570,6 +683,8 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             TxLegacy {
+                // A zero nonce would also pay TIP-1000's new-account cost.
+                nonce: 1,
                 gas_limit,
                 to: TxKind::Call(Address::ZERO),
                 ..Default::default()
@@ -592,7 +707,7 @@ pub(crate) mod tests {
             authority: Default::default(),
         };
         tx.gas.floor = expected_floor(&tx).unwrap_or(0);
-        tx.gas.spent = tx.gas.floor.min(gas_limit);
+        tx.gas.spent = tx.gas.floor.max(min_intrinsic_gas(&tx)).min(gas_limit);
         tx
     }
 
@@ -626,6 +741,186 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn intrinsic_gas_check_prices_envelope_costs_per_hardfork() {
+        let call = || Call::new(SPONSOR, Bytes::new());
+        let aa = |spec, aa: TempoTransaction, sig| {
+            aa_tx(
+                block_env(spec),
+                TempoTransaction {
+                    chain_id: 1,
+                    gas_limit: 2_000_000,
+                    ..aa
+                },
+                sig,
+                SENDER,
+            )
+        };
+        let p256 = TempoSignature::Primitive(PrimitiveSignature::P256(P256SignatureWithPreHash {
+            r: B256::ZERO,
+            s: B256::ZERO,
+            pub_key_x: B256::ZERO,
+            pub_key_y: B256::ZERO,
+            pre_hash: false,
+        }));
+        let webauthn = TempoSignature::Primitive(PrimitiveSignature::WebAuthn(WebAuthnSignature {
+            r: B256::ZERO,
+            s: B256::ZERO,
+            pub_key_x: B256::ZERO,
+            pub_key_y: B256::ZERO,
+            webauthn_data: Bytes::from_static(&[1, 0]),
+        }));
+        let keychain = TempoSignature::Keychain(KeychainSignature::new(
+            SENDER,
+            PrimitiveSignature::Secp256k1(Signature::test_signature()),
+        ));
+        let existing = |calls| TempoTransaction {
+            nonce: 1,
+            calls,
+            ..Default::default()
+        };
+        let first_call = || TxLegacy {
+            to: TxKind::Call(SPONSOR),
+            ..Default::default()
+        };
+        let cases = [
+            // Legacy: 21k base; a zero nonce adds TIP-1000's new-account cost from T1.
+            (tx(50_000, 21_000), 21_000),
+            (
+                Arc::new(legacy_tx(block_env(TempoHardfork::T0), first_call(), 0)),
+                21_000,
+            ),
+            (
+                Arc::new(legacy_tx(block_env(TempoHardfork::T4), first_call(), 0)),
+                271_000,
+            ),
+            // Legacy CREATE: 500k CREATE from T1, 2 gas per initcode word and 16 per non-zero byte.
+            (
+                Arc::new(legacy_tx(
+                    block_env(TempoHardfork::T4),
+                    TxLegacy {
+                        nonce: 1,
+                        to: TxKind::Create,
+                        input: Bytes::from_static(&[1]),
+                        ..Default::default()
+                    },
+                    0,
+                )),
+                21_000 + 500_000 + 2 + 16,
+            ),
+            // AA calls after the first pay a cold account access, warm only from T14.
+            (
+                Arc::new(aa(
+                    TempoHardfork::T4,
+                    existing(vec![call(), call(), call()]),
+                    secp_sig(),
+                )),
+                21_000 + 2 * 2_600,
+            ),
+            (
+                Arc::new(aa(
+                    TempoHardfork::T14,
+                    existing(vec![call(), call(), call()]),
+                    secp_sig(),
+                )),
+                21_000 + 2 * 100,
+            ),
+            // AA CREATE pays CREATE and initcode.
+            (
+                Arc::new(aa(
+                    TempoHardfork::T4,
+                    existing(vec![Call::new(TxKind::Create, Bytes::from_static(&[0]))]),
+                    secp_sig(),
+                )),
+                21_000 + 500_000 + 2 + 4,
+            ),
+            // Signature verification beyond the base secp256k1.
+            (
+                Arc::new(aa(TempoHardfork::T4, existing(vec![call()]), p256)),
+                21_000 + 5_000,
+            ),
+            (
+                Arc::new(aa(TempoHardfork::T4, existing(vec![call()]), webauthn)),
+                21_000 + 5_000 + 16 + 4,
+            ),
+            (
+                Arc::new(aa(TempoHardfork::T4, existing(vec![call()]), keychain)),
+                21_000 + 3_000,
+            ),
+            // Nonce costs: a zero nonce from T1, an existing 2D key, an expiring nonce, and none
+            // at Genesis, which charges 2D nonce gas after validation.
+            (
+                Arc::new(aa(
+                    TempoHardfork::T4,
+                    TempoTransaction {
+                        calls: vec![call()],
+                        ..Default::default()
+                    },
+                    secp_sig(),
+                )),
+                271_000,
+            ),
+            (
+                Arc::new(aa(
+                    TempoHardfork::T4,
+                    TempoTransaction {
+                        nonce_key: U256::ONE,
+                        ..existing(vec![call()])
+                    },
+                    secp_sig(),
+                )),
+                21_000 + TempoHardfork::T4.gas_existing_nonce_key(),
+            ),
+            (
+                Arc::new(aa(
+                    TempoHardfork::T4,
+                    TempoTransaction {
+                        nonce_key: TEMPO_EXPIRING_NONCE_KEY,
+                        calls: vec![call()],
+                        valid_before: NonZeroU64::new(120),
+                        ..Default::default()
+                    },
+                    secp_sig(),
+                )),
+                21_000 + EXPIRING_NONCE_GAS,
+            ),
+            (
+                Arc::new(aa(
+                    TempoHardfork::Genesis,
+                    TempoTransaction {
+                        nonce_key: U256::ONE,
+                        ..existing(vec![call()])
+                    },
+                    secp_sig(),
+                )),
+                21_000,
+            ),
+        ];
+        for (tx, intrinsic) in cases {
+            assert_eq!(min_intrinsic_gas(&tx), intrinsic, "{:?}", tx.inner());
+            let mut short = (*tx).clone();
+            short.gas.spent = intrinsic;
+            assert!(
+                !fired_tx(&short).contains(&INTRINSIC_GAS.to_string()),
+                "{:?}",
+                tx.inner()
+            );
+            short.gas.spent = intrinsic - 1;
+            assert!(
+                fired_tx(&short).contains(&INTRINSIC_GAS.to_string()),
+                "{:?}",
+                tx.inner()
+            );
+        }
+
+        let system =
+            Signed::new_unchecked(TxLegacy::default(), TEMPO_SYSTEM_TX_SIGNATURE, B256::ZERO);
+        let mut system_tx = (*tx(0, 0)).clone();
+        system_tx.tx =
+            Recovered::new_unchecked(TempoTxEnvelope::Legacy(system), TEMPO_SYSTEM_TX_SENDER);
+        assert!(!fired_tx(&system_tx).contains(&INTRINSIC_GAS.to_string()));
+    }
+
+    #[test]
     fn gas_price_value_and_chain_id_checks() {
         let mut underpriced = (*tx(50_000, 21_000)).clone();
         underpriced.block.basefee = TEMPO_T1_BASE_FEE;
@@ -635,6 +930,7 @@ pub(crate) mod tests {
             block_env(TempoHardfork::T4),
             TxLegacy {
                 chain_id: Some(99),
+                nonce: 1,
                 gas_limit: 50_000,
                 to: TxKind::Call(Address::ZERO),
                 value: U256::ONE,
@@ -652,7 +948,7 @@ pub(crate) mod tests {
             block,
             TempoTransaction {
                 chain_id: 1,
-                gas_limit: 100_000,
+                gas_limit: 300_000,
                 calls: vec![Call::new(SPONSOR, Bytes::new())],
                 valid_after: NonZeroU64::new(50),
                 valid_before: NonZeroU64::new(150),
@@ -668,7 +964,7 @@ pub(crate) mod tests {
             block,
             TempoTransaction {
                 chain_id: 1,
-                gas_limit: 100_000,
+                gas_limit: 1_000_000,
                 calls: vec![
                     Call::new(SPONSOR, Bytes::new()),
                     Call::new(TxKind::Create, Bytes::from_static(&[0x60, 0x00])),
@@ -690,7 +986,7 @@ pub(crate) mod tests {
             block,
             TempoTransaction {
                 chain_id: 1,
-                gas_limit: 600_000,
+                gas_limit: 1_000_000,
                 calls: vec![Call::new(TxKind::Create, Bytes::from_static(&[0x60, 0x00]))],
                 ..Default::default()
             },
@@ -735,14 +1031,14 @@ pub(crate) mod tests {
         let expect = |broken| if broken { &[PROTOCOL_NONCE][..] } else { &[] };
 
         let base_tx = tx(21_000, 21_000);
-        for (after, broken) in [(1, false), (0, true), (2, true)] {
+        for (after, broken) in [(2, false), (1, true), (3, true)] {
             assert_eq!(
-                fired_state(&nonce_state(Arc::clone(&base_tx), 0, after)),
+                fired_state(&nonce_state(Arc::clone(&base_tx), 1, after)),
                 expect(broken)
             );
         }
 
-        let mut delegated = nonce_state(base_tx, 0, 2);
+        let mut delegated = nonce_state(base_tx, 1, 3);
         let code = B256::repeat_byte(0x11);
         delegated.sender.as_mut().unwrap().before.code_hash = code;
         delegated.sender.as_mut().unwrap().after.code_hash = code;

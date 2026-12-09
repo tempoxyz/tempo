@@ -72,10 +72,11 @@ use tempo_primitives::{
     ed25519::PublicKey,
     is_tip20_prefix,
     transaction::{
-        Call, TEMPO_EXPIRING_NONCE_KEY, TempoTransaction, calc_gas_balance_spending,
+        Call, KeyAuthorization, KeychainSignature, SignatureType, TEMPO_EXPIRING_NONCE_KEY,
+        TempoTransaction, calc_gas_balance_spending,
         tt_signature::{
-            P256N_HALF, PrimitiveSignature, SIGNATURE_TYPE_KEYCHAIN, SIGNATURE_TYPE_P256,
-            TempoSignature, p256_keypair,
+            P256N_HALF, P256SignatureWithPreHash, PrimitiveSignature, SIGNATURE_TYPE_KEYCHAIN,
+            SIGNATURE_TYPE_P256, TempoSignature, p256_keypair,
         },
     },
 };
@@ -2667,6 +2668,145 @@ fn encode_aa(tx: TempoTransaction) -> Bytes {
     TempoTxEnvelope::AA(tx.into_signed(sig))
         .encoded_2718()
         .into()
+}
+
+/// Minimal transactions of every intrinsic shape spend at least the intrinsic gas their hardfork
+/// prices: empty calls cost exactly it, so an overpriced component would fire.
+#[test]
+fn minimal_transactions_spend_their_intrinsic_gas_at_every_hardfork() {
+    assert!(crate::crypto::enable(), "mock signatures are enabled");
+    let spec = chain::chain_spec(&ChainSpecInput::default()).unwrap();
+    let secp = |signer, hash: &B256| {
+        TempoSignature::Primitive(PrimitiveSignature::Secp256k1(mock::secp256k1(signer, hash)))
+    };
+    let encode = |tx: TempoTransaction, signature| -> Bytes {
+        TempoTxEnvelope::AA(tx.into_signed(signature))
+            .encoded_2718()
+            .into()
+    };
+    let stop_initcode = || Bytes::from_static(&[opcode::STOP]);
+    for &hardfork in Tempo::HARDFORKS {
+        let header = BlockHeaderInput::Context(context(hardfork, 0));
+        let now = chain::header(&spec, &header).unwrap().inner.timestamp;
+        let aa = |nonce, calls| TempoTransaction {
+            nonce,
+            calls,
+            fee_token: Some(PATH_USD_ADDRESS),
+            ..aa_base()
+        };
+        let signed = |tx: TempoTransaction| {
+            let hash = tx.signature_hash();
+            encode(tx, secp(SENDER, &hash))
+        };
+        let empty_call = || Call::new(RECIPIENT, Bytes::new());
+        let create = TxLegacy {
+            chain_id: Some(CHAIN_ID),
+            nonce: 1,
+            gas_limit: 1_000_000,
+            to: TxKind::Create,
+            input: stop_initcode(),
+            ..Default::default()
+        };
+        let create_signature = mock::secp256k1(SENDER, &create.signature_hash());
+        let legacy_create: Bytes = TempoTxEnvelope::Legacy(create.into_signed(create_signature))
+            .encoded_2718()
+            .into();
+        let mut txs = vec![
+            mock_legacy(SENDER, 0, RECIPIENT, Bytes::new()),
+            legacy_create,
+            signed(aa(2, vec![empty_call(), empty_call(), empty_call()])),
+            signed(aa(3, vec![Call::new(TxKind::Create, stop_initcode())])),
+            signed(TempoTransaction {
+                nonce_key: U256::ONE,
+                ..aa(0, vec![empty_call()])
+            }),
+        ];
+        if hardfork.is_t1() {
+            txs.push(signed(TempoTransaction {
+                nonce_key: TEMPO_EXPIRING_NONCE_KEY,
+                valid_before: NonZeroU64::new(now + 15),
+                ..aa(0, vec![empty_call()])
+            }));
+        }
+        // P256 and WebAuthn senders, sponsored by SENDER.
+        let mut p256_senders = [Address::ZERO; 2];
+        for (webauthn, p256_sender) in [false, true].into_iter().zip(&mut p256_senders) {
+            let (_, x, y, sender) = p256_keypair();
+            *p256_sender = sender;
+            let mut tx = aa(0, vec![empty_call()]);
+            tx.fee_payer_signature = Some(mock::secp256k1(
+                SENDER,
+                &tx.fee_payer_signature_hash(sender),
+            ));
+            let hash = tx.signature_hash();
+            let signature = if webauthn {
+                PrimitiveSignature::WebAuthn(
+                    mock::webauthn(x, y, mock::webauthn_data(&hash), &hash).unwrap(),
+                )
+            } else {
+                let (r, s) = mock::p256(&x, &y, &hash);
+                PrimitiveSignature::P256(P256SignatureWithPreHash {
+                    r,
+                    s,
+                    pub_key_x: x,
+                    pub_key_y: y,
+                    pre_hash: false,
+                })
+            };
+            txs.push(encode(tx, TempoSignature::Primitive(signature)));
+        }
+        // An access key SENDER authorizes in the same transaction signs it.
+        let access_key = address!("00000000000000000000000000000000000ac0e5");
+        let key_auth =
+            KeyAuthorization::unrestricted(CHAIN_ID, SignatureType::Secp256k1, access_key);
+        let key_auth_hash = key_auth.signature_hash();
+        let mut tx = aa(4, vec![empty_call()]);
+        tx.key_authorization = Some(key_auth.into_signed(PrimitiveSignature::Secp256k1(
+            mock::secp256k1(SENDER, &key_auth_hash),
+        )));
+        let hash = tx.signature_hash();
+        let access_key_signature =
+            |hash| PrimitiveSignature::Secp256k1(mock::secp256k1(access_key, &hash));
+        let keychain = if hardfork.is_t1c() {
+            KeychainSignature::new(
+                SENDER,
+                access_key_signature(KeychainSignature::signing_hash(hash, SENDER)),
+            )
+        } else {
+            KeychainSignature::new_v1(SENDER, access_key_signature(hash))
+        };
+        txs.push(encode(tx, TempoSignature::Keychain(keychain)));
+
+        let mut senders = vec![SENDER; txs.len()];
+        senders[txs.len() - 3..txs.len() - 1].copy_from_slice(&p256_senders);
+        if !hardfork.is_t4() {
+            txs.push(subblocks_system_tx(1));
+            senders.push(Address::ZERO);
+        }
+        let block = TempoBlock {
+            header,
+            txs,
+            senders,
+        };
+        let (outcome, rejection) = run_on(&Tempo, input(genesis(), vec![block]));
+        assert_eq!(
+            outcome.error,
+            ErrorClass::None,
+            "{hardfork:?}: {rejection:?}"
+        );
+        assert_eq!(outcome.invariant_failures, [], "{hardfork:?}");
+        let user_txs = outcome.receipts.len() - usize::from(!hardfork.is_t4());
+        for receipt in &outcome.receipts[..user_txs] {
+            assert_eq!(
+                receipt.outcome,
+                TxOutcome::Success,
+                "{hardfork:?}: {:?}",
+                receipt.tx
+            );
+        }
+        let (_, armed, fired) = counts(&outcome, tx::INTRINSIC_GAS);
+        assert_eq!((armed, fired), (user_txs as u64, 0), "{hardfork:?}");
+    }
 }
 
 #[test]
