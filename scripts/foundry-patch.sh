@@ -83,20 +83,6 @@ if [[ -n "$COMMONWARE_VERSION" ]]; then
   fi
 fi
 
-# Likewise move Foundry's locked alloy-* crates up to Tempo's releases before
-# patching. Otherwise the re-resolution forced by a newer Tempo alloy moves
-# mpp's crates.io tempo-* releases onto the patched local crates too.
-locked_registry_alloy() {
-  awk '/^\[\[package\]\]/ { n = ""; v = "" } /^name = / { n = $3; gsub(/"/, "", n) } /^version = / { v = $3; gsub(/"/, "", v) } /^source = "registry\+/ && n ~ /^alloy-?/ { print n, v }' "$1" | sort -u
-}
-while read -r name tempo_version foundry_version; do
-  [[ "$tempo_version" != "$foundry_version" ]] || continue
-  [[ "$(printf '%s\n%s\n' "$tempo_version" "$foundry_version" | sort -V | tail -n1)" == "$tempo_version" ]] || continue
-  # Updating one alloy crate can move others along with it.
-  grep -A1 -xF "name = \"$name\"" "$FOUNDRY_LOCK" | grep -qxF "version = \"$foundry_version\"" || continue
-  (cd "$FOUNDRY_ROOT" && cargo update --quiet -p "$name@$foundry_version" --precise "$tempo_version" 2>/dev/null) || true
-done < <(join <(locked_registry_alloy "$TEMPO_LOCK") <(locked_registry_alloy "$FOUNDRY_LOCK"))
-
 # ── 1. Discover tempo-* workspace crates that have local paths ──────────────
 PATCHES="$({
   awk '
