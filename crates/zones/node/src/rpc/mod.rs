@@ -42,6 +42,7 @@ use reth_evm::{
     witness::ExecutionWitnessRecord,
 };
 use reth_execution_types::BundleSource;
+use reth_primitives_traits::RecoveredBlock;
 use reth_provider::{BlockReader, CanonStateSubscriptions, ChainSpecProvider, HeaderProvider};
 use reth_rpc::{EthFilter, eth::filter::EthFilterError};
 use reth_rpc_api::Web3ApiServer;
@@ -969,19 +970,50 @@ async fn caller_block<Api>(
     caller: Address,
 ) -> Result<Option<zone_rpc::block_view::RpcBlock>, JsonRpcError>
 where
-    Api: FullEthApi + EthApiTypes<NetworkTypes = TempoNetwork>,
+    Api: FullEthApi<Primitives = TempoPrimitives> + EthApiTypes<NetworkTypes = TempoNetwork>,
     Api::Provider: ChainSpecProvider<ChainSpec: TempoHardforks>,
 {
-    let Some(block) = EthBlocks::rpc_block(api, id, true).await? else {
+    let Some(block) = api.recovered_block(id).await? else {
         return Ok(None);
     };
-    let readable = read_access::readable_accounts(
-        api.provider(),
-        caller,
-        block.transactions.txns().map(TransactionResponse::from),
-    )
-    .map_err(eyre_internal)?;
-    filter_block(block, |sender| readable.contains(&sender), full).map(Some)
+    caller_view(api, block.as_ref(), full, caller).map(Some)
+}
+
+/// `block` as `caller` sees it (see [`filter_block`]). Only the transactions `caller` may read
+/// are cloned and converted.
+fn caller_view<Api>(
+    api: &Api,
+    block: &RecoveredBlock<tempo_primitives::Block>,
+    full: bool,
+    caller: Address,
+) -> Result<zone_rpc::block_view::RpcBlock, JsonRpcError>
+where
+    Api: FullEthApi<Primitives = TempoPrimitives> + EthApiTypes<NetworkTypes = TempoNetwork>,
+    Api::Provider: ChainSpecProvider<ChainSpec: TempoHardforks>,
+{
+    let readable =
+        read_access::readable_accounts(api.provider(), caller, block.senders().iter().copied())
+            .map_err(eyre_internal)?;
+    let (transactions, senders): (Vec<_>, Vec<_>) = block
+        .transactions_with_sender()
+        .filter(|(sender, _)| readable.contains(*sender))
+        .map(|(sender, transaction)| (transaction.clone(), *sender))
+        .unzip();
+    let body = block.body();
+    let readable_block = RecoveredBlock::new(
+        tempo_primitives::Block::new(
+            block.clone_header(),
+            tempo_primitives::BlockBody {
+                transactions,
+                ommers: body.ommers.clone(),
+                withdrawals: body.withdrawals.clone(),
+            },
+        ),
+        senders,
+        block.hash(),
+    );
+    let rpc_block = api.convert_block(&readable_block, true)?;
+    filter_block(rpc_block, |sender| readable.contains(&sender), full)
 }
 
 const FILTER_OWNER_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
@@ -1261,7 +1293,7 @@ impl<Api: EthApiTypes + 'static> ZoneRpc<Api> {
 
 impl<Api> ZoneRpc<Api>
 where
-    Api: FullEthApi + EthApiTypes<NetworkTypes = TempoNetwork>,
+    Api: FullEthApi<Primitives = TempoPrimitives> + EthApiTypes<NetworkTypes = TempoNetwork>,
     Api::Provider: ChainSpecProvider<ChainSpec: TempoHardforks>,
 {
     /// Block `id` as `caller` sees it, with full transactions if `full`: see [`caller_block`].
@@ -1317,7 +1349,7 @@ where
 
 impl<Api> zone_rpc::ZoneRpcApi for ZoneRpc<Api>
 where
-    Api: FullEthApi + EthApiTypes<NetworkTypes = TempoNetwork>,
+    Api: FullEthApi<Primitives = TempoPrimitives> + EthApiTypes<NetworkTypes = TempoNetwork>,
     Api::Provider: ChainSpecProvider<ChainSpec: TempoHardforks>,
     Api::Evm: ConfigureEvm<BlockExecutorFactory: BlockExecutorFactory<EvmEnv = TempoEvmEnv>>,
 {
@@ -1769,34 +1801,27 @@ where
                 .api
                 .provider()
                 .canonical_state_stream()
-                .flat_map(|new_chain| {
-                    let hashes = new_chain
+                .flat_map(move |new_chain| {
+                    // Built from the committed blocks themselves. A block whose view can't be
+                    // built is skipped rather than ending the stream, which would close the whole
+                    // WebSocket session.
+                    let views = new_chain
                         .committed()
                         .blocks_iter()
-                        .map(|block| block.hash())
-                        .collect::<Vec<_>>();
-                    futures::stream::iter(hashes)
-                })
-                .filter_map(move |hash| {
-                    let api = api.clone();
-                    async move {
-                        // Skip a block whose view can't be built rather than ending the stream,
-                        // which would close the whole WebSocket session.
-                        let view = async {
-                            let block = caller_block(&api, hash.into(), false, caller)
-                                .await?
-                                .ok_or_else(|| JsonRpcError::internal("new block not found"))?;
-                            to_raw(&block)
-                        }
-                        .await;
-                        match view {
-                            Ok(raw) => Some(Ok(raw)),
-                            Err(err) => {
-                                tracing::error!(%hash, ?err, "failed to build newHeads block view");
-                                None
+                        .filter_map(|block| {
+                            match caller_view(&api, block.as_ref(), false, caller)
+                                .and_then(|view| to_raw(&view))
+                            {
+                                Ok(raw) => Some(Ok(raw)),
+                                Err(err) => {
+                                    let hash = block.hash();
+                                    tracing::error!(%hash, ?err, "failed to build newHeads block view");
+                                    None
+                                }
                             }
-                        }
-                    }
+                        })
+                        .collect::<Vec<_>>();
+                    futures::stream::iter(views)
                 });
             let stream: zone_rpc::WsSubscriptionStream = Box::pin(stream);
             Ok(stream)
