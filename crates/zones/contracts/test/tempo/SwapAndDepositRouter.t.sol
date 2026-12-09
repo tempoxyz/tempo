@@ -245,6 +245,20 @@ contract SwapAndDepositRouterTest is BaseTest {
         assertEq(mockPortal.lastDepositBouncebackRecipient(), refundBurner);
     }
 
+    function test_revertRemovedMaxFeeLayout() public {
+        // The removed layout's trailing `maxFee` gives a seven-word head.
+        bytes memory data = abi.encode(
+            address(pathUSD), address(mockPortal), 0, _defaultDepositPayload(), refundBurner, 0, 0
+        );
+
+        vm.prank(ZONE_MESSENGER_ADDRESS);
+        vm.expectRevert(SwapAndDepositRouter.InvalidCallbackLayout.selector);
+        router.onWithdrawalReceived(
+            SOURCE_ZONE_ID, sourcePortal, senderTag, address(pathUSD), AMOUNT, data
+        );
+        assertFalse(mockPortal.encryptedDepositCalled());
+    }
+
     function test_deposit_withSwap() public {
         uint128 swapOut = 950e6;
         mockDEX.setNextAmountOut(swapOut);
