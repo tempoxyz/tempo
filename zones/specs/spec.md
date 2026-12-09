@@ -1116,7 +1116,7 @@ To avoid leaking how much activity occurred in a block, some fields of returned 
 
 WebSocket connections follow the same authorization model. The authorization token is provided during the handshake and scopes all subscriptions for that connection.
 
-- `eth_subscribe("newHeads")`: allowed, pushes block headers with the same header redaction as HTTP block responses.
+- `eth_subscribe("newHeads")`: allowed, pushes each new block as the subscriber sees it, the same as `eth_getBlockByHash` without full transactions (see [Block Responses](#block-responses)): the redacted header with `transactions` listing the hashes of the transactions the subscriber may read.
 - `eth_subscribe("logs")`: scoped to one account or org using the same event filtering rules, with read access rechecked for every new block.
 - `eth_subscribe("newPendingTransactions")`: disabled.
 

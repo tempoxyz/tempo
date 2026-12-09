@@ -47,7 +47,7 @@ use reth_rpc::{EthFilter, eth::filter::EthFilterError};
 use reth_rpc_api::Web3ApiServer;
 use reth_rpc_builder::EthHandlers;
 use reth_rpc_eth_api::{
-    AsEthApiError, EthApiTypes, EthFilterApiServer, FromEvmError, RpcConvert,
+    AsEthApiError, EthApiTypes, EthFilterApiServer, FromEvmError,
     helpers::{EthApiSpec, EthBlocks, EthCall, EthFees, EthState, EthTransactions, FullEthApi},
 };
 use reth_rpc_eth_types::{
@@ -109,7 +109,7 @@ use zone_precompiles::{
 use zone_primitives::constants::MAX_WS_FRAME_AND_MESSAGE_SIZE;
 use zone_rpc::{
     auth::AuthContext,
-    block_view::{filter_block, redact_header},
+    block_view::filter_block,
     filter::LogScope,
     types::{
         ActiveLeaderInfo, AuthorizationTokenInfoResponse, BoundDecryptionKey, BoxEyreFut, BoxFut,
@@ -961,6 +961,29 @@ where
     })
 }
 
+/// Block `id` as `caller` sees it, with full transactions if `full`: see [`filter_block`].
+async fn caller_block<Api>(
+    api: &Api,
+    id: BlockId,
+    full: bool,
+    caller: Address,
+) -> Result<Option<zone_rpc::block_view::RpcBlock>, JsonRpcError>
+where
+    Api: FullEthApi + EthApiTypes<NetworkTypes = TempoNetwork>,
+    Api::Provider: ChainSpecProvider<ChainSpec: TempoHardforks>,
+{
+    let Some(block) = EthBlocks::rpc_block(api, id, true).await? else {
+        return Ok(None);
+    };
+    let readable = read_access::readable_accounts(
+        api.provider(),
+        caller,
+        block.transactions.txns().map(TransactionResponse::from),
+    )
+    .map_err(eyre_internal)?;
+    filter_block(block, |sender| readable.contains(&sender), full).map(Some)
+}
+
 const FILTER_OWNER_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Bounds the Tempo reads of token authentication and session rechecks, so they fail instead of
@@ -1241,23 +1264,13 @@ where
     Api: FullEthApi + EthApiTypes<NetworkTypes = TempoNetwork>,
     Api::Provider: ChainSpecProvider<ChainSpec: TempoHardforks>,
 {
-    /// Block `id` as `caller` sees it, with full transactions if `full`: see [`filter_block`].
+    /// Block `id` as `caller` sees it, with full transactions if `full`: see [`caller_block`].
     fn block_by_id(&self, id: BlockId, full: bool, caller: Address) -> BoxFut<'_> {
         Box::pin(async move {
-            let Some(block) = EthBlocks::rpc_block(&self.eth.api, id, true).await? else {
-                return Ok(raw_null());
-            };
-            let readable = read_access::readable_accounts(
-                self.eth.api.provider(),
-                caller,
-                block.transactions.txns().map(TransactionResponse::from),
-            )
-            .map_err(eyre_internal)?;
-            to_raw(&filter_block(
-                block,
-                |sender| readable.contains(&sender),
-                full,
-            )?)
+            match caller_block(&self.eth.api, id, full, caller).await? {
+                Some(block) => to_raw(&block),
+                None => Ok(raw_null()),
+            }
         })
     }
 
@@ -1744,39 +1757,34 @@ where
         })
     }
 
-    fn ws_subscribe_new_heads(&self, _auth: AuthContext) -> BoxWsSubscriptionFut<'_> {
+    /// Each new block as the subscriber sees it, with the hashes of the transactions it may read:
+    /// the header fields a `newHeads` client expects, plus `transactions` as `eth_getBlockByHash`
+    /// returns them with `full` unset.
+    fn ws_subscribe_new_heads(&self, auth: AuthContext) -> BoxWsSubscriptionFut<'_> {
         Box::pin(async move {
             let api = self.eth.api.clone();
-            let provider = self.eth.api.provider().clone();
-            let stream = provider
+            let caller = auth.caller;
+            let stream = self
+                .eth
+                .api
+                .provider()
                 .canonical_state_stream()
-                .flat_map(move |new_chain| {
-                    let api = api.clone();
-                    let headers = new_chain
+                .flat_map(|new_chain| {
+                    let hashes = new_chain
                         .committed()
                         .blocks_iter()
-                        .filter_map(move |block| {
-                            match api.converter().convert_header(
-                                block.clone_sealed_header(),
-                                Some(block.rlp_length()),
-                            ) {
-                                Ok(header) => Some(header),
-                                Err(err) => {
-                                    tracing::error!(
-                                        target: "rpc",
-                                        %err,
-                                        "Failed to convert header"
-                                    );
-                                    None
-                                }
-                            }
-                        })
+                        .map(|block| block.hash())
                         .collect::<Vec<_>>();
-                    futures::stream::iter(headers)
+                    futures::stream::iter(hashes)
                 })
-                .map(move |mut header| {
-                    redact_header(&mut header);
-                    to_raw(&header)
+                .then(move |hash| {
+                    let api = api.clone();
+                    async move {
+                        let block = caller_block(&api, hash.into(), false, caller)
+                            .await?
+                            .ok_or_else(|| JsonRpcError::internal("new block not found"))?;
+                        to_raw(&block)
+                    }
                 });
             let stream: zone_rpc::WsSubscriptionStream = Box::pin(stream);
             Ok(stream)

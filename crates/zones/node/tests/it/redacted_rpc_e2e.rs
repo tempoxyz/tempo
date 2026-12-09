@@ -1429,8 +1429,8 @@ async fn test_block_access_control() -> eyre::Result<()> {
     Ok(())
 }
 
-/// `eth_getBlockByHash` returns exactly the caller's view of the full block: only the
-/// transactions it sent, in either transaction form.
+/// `eth_getBlockByHash` and `eth_subscribe("newHeads")` return exactly the caller's view of the
+/// full block: only the transactions it sent, in either transaction form.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_block_lists_only_the_callers_transactions() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -1450,6 +1450,10 @@ async fn test_block_lists_only_the_callers_transactions() -> eyre::Result<()> {
         )
         .await?;
     }
+
+    let mut owner_ws =
+        connect_redacted_rpc_ws(&ctx.redacted_rpc_url, &ctx.user_token(&owner_signer)).await?;
+    let subscription = ws_subscribe(&mut owner_ws, json!(["newHeads"])).await?;
 
     let mut pending = Vec::new();
     for (signer, amount) in [(&owner_signer, 111u64), (&outsider_signer, 222u64)] {
@@ -1498,6 +1502,18 @@ async fn test_block_lists_only_the_callers_transactions() -> eyre::Result<()> {
         let hashes = view.transactions.hashes().collect::<Vec<_>>();
         assert_eq!(hashes, [owner_hash], "full={full}");
     }
+
+    let notification = loop {
+        let notification = ws_next_json(&mut owner_ws).await?;
+        assert_eq!(notification["params"]["subscription"], subscription);
+        if notification["params"]["result"]["hash"] == block_hash.to_string() {
+            break notification;
+        }
+    };
+    let view: zone_rpc::block_view::RpcBlock =
+        serde_json::from_value(notification["params"]["result"].clone())?;
+    zone_rpc::block_view::verify(&source, |sender| sender == owner, false, &view)?;
+    assert_eq!(view.transactions.hashes().collect::<Vec<_>>(), [owner_hash]);
 
     Ok(())
 }
