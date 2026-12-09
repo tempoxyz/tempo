@@ -84,7 +84,14 @@ pub const CHECKS: &[Check<Block>] = &[
                 };
                 total = next;
             }
-            let cap = b.env.gas_limit.saturating_sub(b.env.shared_gas_limit);
+            let Some(cap) = b.env.gas_limit.checked_sub(b.env.shared_gas_limit) else {
+                return ensure!(
+                    false,
+                    "shared gas limit {} exceeds block gas limit {}",
+                    b.env.shared_gas_limit,
+                    b.env.gas_limit
+                );
+            };
             ensure!(
                 total <= cap,
                 "non-system gas used {total} exceeds non-shared limit {cap} (gas_limit {}, shared {})",
@@ -311,6 +318,12 @@ mod tests {
                     (pay_over_non_shared, 56_000_000),
                 ],
             ),
+            [NON_SHARED_GAS]
+        );
+
+        let invalid_shared = block_env(TempoHardfork::T4, 10_000_000, 0, 20_000_000);
+        assert_eq!(
+            fired(invalid_shared, [(tx(21_000, 21_000), 21_000)]),
             [NON_SHARED_GAS]
         );
     }

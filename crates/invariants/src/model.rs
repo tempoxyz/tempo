@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, Log, U256};
 use invariants_core::Probe;
-use tempo_contracts::precompiles::TIP403_REGISTRY_ADDRESS;
+use tempo_contracts::precompiles::{STORAGE_CREDITS_ADDRESS, TIP403_REGISTRY_ADDRESS};
 use tempo_precompiles::{
     storage::{Slot, Storable},
     tip20::TIP20Token,
@@ -91,11 +91,17 @@ pub trait Reader {
 /// Whether `diff` could break `contract`'s model: it wrote its storage, moved its balance of a
 /// TIP-20 or logged its events; for the fee manager, paused or unpaused a token, which gates its
 /// pools' LP exits; for the DEX, changed a transfer policy, which decides whether its orders are
-/// stale; for either, committed a call into it, which may wrongly leave its books unchanged.
+/// stale; for either, committed a call into it, which may wrongly leave its books unchanged. For
+/// storage credits, it wrote its address directly or created or cleared any storage slot.
 pub fn touched(diff: &Diff, contract: Address) -> bool {
     diff.logs_from(contract).next().is_some()
         || [TIP_FEE_MANAGER_ADDRESS, STABLECOIN_DEX_ADDRESS].contains(&contract)
             && diff.calls_to(contract).any(|f| f.committed)
+        || contract == STORAGE_CREDITS_ADDRESS
+            && diff.changes.iter().any(|change| {
+                change.address == STORAGE_CREDITS_ADDRESS
+                    || change.before.is_zero() != change.after.is_zero()
+            })
         || diff.contracts().any(|written| {
             written == contract
                 || contract == STABLECOIN_DEX_ADDRESS && written == TIP403_REGISTRY_ADDRESS

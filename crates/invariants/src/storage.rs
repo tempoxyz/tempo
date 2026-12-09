@@ -141,6 +141,25 @@ impl Diff {
         self.write(address, slot).map(|write| write.change.before)
     }
 
+    /// Storage writes on `contract` when it is running as a precompile.
+    pub(crate) fn contract_writes(
+        &self,
+        contract: Address,
+    ) -> impl Iterator<Item = &SlotChange> + '_ {
+        let start = self
+            .writes
+            .partition_point(|write| write.change.address < contract);
+        self.writes[start..]
+            .iter()
+            .take_while(move |write| write.change.address == contract)
+            .map(|write| &write.change)
+    }
+
+    /// Storage write on `contract` at `slot` when `contract` is running as a precompile.
+    pub(crate) fn contract_write(&self, contract: Address, slot: U256) -> Option<&SlotChange> {
+        self.write(contract, slot).map(|write| &write.change)
+    }
+
     /// The entries the step wrote under `address`'s mapping or data at `base_slot`, in order.
     fn entries(&self, address: Address, base_slot: U256) -> impl Iterator<Item = &Entry> {
         let bound = |key| Entry {
