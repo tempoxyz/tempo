@@ -199,7 +199,7 @@ fn verify_header(source: &TempoHeaderResponse, view: &TempoHeaderResponse) -> Re
             if source.get(field) != Some(value) {
                 return Err(Error::HeaderFieldChanged(field.clone()));
             }
-        } else if !is_cleared(value) {
+        } else if !is_cleared(field, value) {
             return Err(Error::HeaderFieldNotCleared(field.clone()));
         }
     }
@@ -227,10 +227,12 @@ fn to_value(value: &impl Serialize) -> Value {
 }
 
 /// Whether a serialized header value carries no information: a zero quantity, a zero hash, empty
-/// bytes or `null`.
-fn is_cleared(value: &Value) -> bool {
+/// bytes or `null`. `extraData`, the one variable-length field, must be empty, since zero-filled
+/// bytes would still reveal its length.
+fn is_cleared(field: &str, value: &Value) -> bool {
     match value {
         Value::Null => true,
+        Value::String(hex) if field == "extraData" => hex == "0x",
         Value::String(hex) => hex
             .strip_prefix("0x")
             .is_some_and(|digits| digits.bytes().all(|digit| digit == b'0')),
@@ -470,6 +472,10 @@ mod tests {
         view.header.inner.inner.inner.block_access_list_hash = Some(B256::repeat_byte(1));
     }
 
+    fn zero_fill_extra_data(view: &mut RpcBlock) {
+        view.header.inner.inner.inner.extra_data = Bytes::from(vec![0]);
+    }
+
     fn leave_size(view: &mut RpcBlock) {
         view.header.inner.size = Some(U256::from(1));
     }
@@ -514,6 +520,7 @@ mod tests {
     #[test_case(unchanged => Ok(()))]
     #[test_case(leave_gas_used => Err(Error::HeaderFieldNotCleared("gasUsed".to_owned())))]
     #[test_case(leave_block_access_list_hash => Err(Error::HeaderFieldNotCleared("blockAccessListHash".to_owned())))]
+    #[test_case(zero_fill_extra_data => Err(Error::HeaderFieldNotCleared("extraData".to_owned())))]
     #[test_case(leave_size => Err(Error::HeaderFieldNotCleared("size".to_owned())))]
     #[test_case(change_number => Err(Error::HeaderFieldChanged("number".to_owned())))]
     #[test_case(drop_header_field => Err(Error::HeaderShape))]
