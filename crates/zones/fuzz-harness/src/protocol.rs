@@ -52,8 +52,8 @@ use tempo_invariants::{
     },
 };
 use tempo_precompiles::{
-    ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, SIGNATURE_VERIFIER_ADDRESS,
-    STORAGE_CREDITS_ADDRESS,
+    ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS,
+    SIGNATURE_VERIFIER_ADDRESS, STORAGE_CREDITS_ADDRESS,
     dispatch::abi_decoder_config_for_spec,
     error::TempoPrecompileError,
     storage::{LayoutCtx, Slot, Storable, StorageActions, StorageOps},
@@ -677,10 +677,22 @@ impl Reads<'_, '_> {
         let refusable = |hash: B256, to: Address, index: usize, credited: bool| -> Option<bool> {
             let (anchor, enforced) = (anchor?, enforced?);
             let &(_, token, originator, amount) = queued.iter().find(|q| q.0 == hash)?;
-            let earlier = minted(token, index).checked_sub(match credited {
-                true => U256::from(amount),
-                false => U256::ZERO,
-            })?;
+            // A credit's own mint counts only when it is logged before the credit: a credit
+            // without one is judged on the supply the earlier entries minted, not skipped.
+            let own = credited
+                && effects.logs[..index]
+                    .iter()
+                    .filter(|log| log.address == token)
+                    .filter_map(|log| ITIP20::Transfer::decode_log_data(&log.data).ok())
+                    .any(|transfer| {
+                        transfer.from.is_zero()
+                            && transfer.to == to
+                            && transfer.amount == U256::from(amount)
+                    });
+            let earlier = match own {
+                true => minted(token, index).checked_sub(U256::from(amount))?,
+                false => minted(token, index),
+            };
             let enabled = enabled
                 .contains(&token)
                 .then(|| minted(token, effects.logs.len()));
@@ -825,6 +837,8 @@ impl Reads<'_, '_> {
                     || to.is_virtual()
                     || is_tip20_prefix(to)
                     || ZoneDepositAddress::is_reserved(&to)
+                    // +T6: TIP-20 reserves the receive-policy guard as a mint destination.
+                    || (spec.is_t6() && to == RECEIVE_POLICY_GUARD_ADDRESS)
                 {
                     return Ok(true);
                 }
