@@ -1409,21 +1409,12 @@ fn prepare_aa(
     }) {
         return Err(ConfigurableAccountError::InvalidSignatureContext.into());
     }
-    // Standalone SLH-DSA senders and SLH-DSA access keys (TIP-1190) activate at T15. Configurable
-    // roles with SLH-DSA owner approvals are gated in `validate_configurable_roles`.
+    // SLH-DSA signatures, owner approvals and access keys (TIP-1190) activate at T15.
     if !spec.is_t15()
-        && (signed.signature().is_slh_dsa()
-            || signed
-                .signature()
-                .as_keychain()
-                .is_some_and(|keychain| keychain.carries_slh_dsa())
+        && (signed.signature().carries_slh_dsa()
             || tx.key_authorization.as_ref().is_some_and(|auth| {
                 auth.key_type == tempo_primitives::transaction::SignatureType::SlhDsa128s
-                    || auth
-                        .signature()
-                        .primitive_signatures()
-                        .iter()
-                        .any(|signature| signature.is_slh_dsa())
+                    || auth.signature().carries_slh_dsa()
             }))
     {
         return Err(ConfigurableAccountError::SlhDsaInactive.into());

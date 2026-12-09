@@ -597,10 +597,7 @@ impl KeychainSignature {
 
     /// Whether the access key's approval is or includes an SLH-DSA signature (TIP-1190).
     pub fn carries_slh_dsa(&self) -> bool {
-        self.signature
-            .primitive_signatures()
-            .iter()
-            .any(PrimitiveSignature::is_slh_dsa)
+        self.signature.carries_slh_dsa()
     }
 
     /// Returns true if this is a legacy V1 keychain signature.
@@ -750,6 +747,13 @@ impl AccountSignature {
             Self::Primitive(signature) => core::slice::from_ref(signature),
             Self::ConfigurableAccount(signature) => signature.signatures(),
         }
+    }
+
+    /// Whether the approval is or includes an SLH-DSA signature (TIP-1190).
+    pub fn carries_slh_dsa(&self) -> bool {
+        self.primitive_signatures()
+            .iter()
+            .any(PrimitiveSignature::is_slh_dsa)
     }
 
     /// Returns the signature's access-key type, including configurable account.
