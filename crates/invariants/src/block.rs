@@ -106,6 +106,7 @@ pub const CHECKS: &[Check<Block>] = &[
         tip: "TIP-1010",
         covers: ["BGL1", "BGL2", "BGL5", "BGL6", "BGL8"],
         judge: |b: &Block| {
+            let limit = b.env.general_gas_limit?;
             if b.txs.iter().all(|committed| committed.tx.is_system_tx()) {
                 return None;
             }
@@ -121,9 +122,8 @@ pub const CHECKS: &[Check<Block>] = &[
                 general = next;
             }
             ensure!(
-                general <= b.env.general_gas_limit,
-                "general-lane gas used {general} exceeds general gas limit {}",
-                b.env.general_gas_limit
+                general <= limit,
+                "general-lane gas used {general} exceeds general gas limit {limit}"
             )
         },
     },
@@ -206,7 +206,12 @@ mod tests {
         tx::tests::{legacy_tx, tx},
     };
 
-    fn block_env(spec: TempoHardfork, gas_limit: u64, general: u64, shared: u64) -> BlockEnv {
+    fn block_env(
+        spec: TempoHardfork,
+        gas_limit: u64,
+        general: Option<u64>,
+        shared: u64,
+    ) -> BlockEnv {
         BlockEnv {
             spec,
             gas_limit,
@@ -240,7 +245,7 @@ mod tests {
         Arc::new(Tx {
             tx: Recovered::new_unchecked(TempoTxEnvelope::Legacy(signed), TEMPO_SYSTEM_TX_SENDER),
             fee_payer: TEMPO_SYSTEM_TX_SENDER,
-            block: block_env(spec, 60_000_000, 30_000_000, 0),
+            block: block_env(spec, 60_000_000, Some(30_000_000), 0),
             gas: TxGas {
                 spent,
                 ..Default::default()
@@ -269,7 +274,7 @@ mod tests {
 
     #[test]
     fn cumulative_gas_never_falls_and_matches_billed_sum() {
-        let env = block_env(TempoHardfork::T4, 60_000_000, 30_000_000, 0);
+        let env = block_env(TempoHardfork::T4, 60_000_000, Some(30_000_000), 0);
         assert!(
             fired(
                 env,
@@ -288,7 +293,7 @@ mod tests {
 
     #[test]
     fn lane_and_non_shared_gas_limits() {
-        let env = block_env(TempoHardfork::T4, 60_000_000, 30_000_000, 6_000_000);
+        let env = block_env(TempoHardfork::T4, 60_000_000, Some(30_000_000), 6_000_000);
         let pay = payment_tx(env, PATH_USD_ADDRESS, 25_000_000, 25_000_000);
         assert!(fired(env, [(Arc::clone(&pay), 25_000_000), (pay, 50_000_000)]).is_empty());
 
@@ -318,13 +323,13 @@ mod tests {
             [NON_SHARED_GAS]
         );
 
-        let invalid_shared = block_env(TempoHardfork::T4, 10_000_000, 10_000_000, 20_000_000);
+        let invalid_shared = block_env(TempoHardfork::T4, 10_000_000, Some(10_000_000), 20_000_000);
         assert_eq!(
             fired(invalid_shared, [(tx(21_000, 21_000), 21_000)]),
             [NON_SHARED_GAS]
         );
 
-        let zero_general = block_env(TempoHardfork::T4, 60_000_000, 0, 0);
+        let zero_general = block_env(TempoHardfork::T4, 60_000_000, Some(0), 0);
         assert_eq!(
             fired(zero_general, [(tx(21_000, 21_000), 21_000)]),
             [GENERAL_GAS]
@@ -332,11 +337,14 @@ mod tests {
         let payment_under_zero_general =
             payment_tx(zero_general, PATH_USD_ADDRESS, 25_000_000, 25_000_000);
         assert!(fired(zero_general, [(payment_under_zero_general, 25_000_000)]).is_empty());
+
+        let no_gas_lanes = block_env(TempoHardfork::T4, 60_000_000, None, 0);
+        assert!(fired(no_gas_lanes, [(tx(21_000, 21_000), 21_000)]).is_empty());
     }
 
     #[test]
     fn subblocks_system_tx_order_and_fork_gate() {
-        let t3 = block_env(TempoHardfork::T3, 60_000_000, 30_000_000, 6_000_000);
+        let t3 = block_env(TempoHardfork::T3, 60_000_000, Some(30_000_000), 6_000_000);
         assert!(
             fired(
                 t3,
@@ -358,7 +366,7 @@ mod tests {
             [SYSTEM_TX_ORDER]
         );
 
-        let t4 = block_env(TempoHardfork::T4, 60_000_000, 30_000_000, 0);
+        let t4 = block_env(TempoHardfork::T4, 60_000_000, Some(30_000_000), 0);
         assert_eq!(
             fired(t4, [(system_tx(TempoHardfork::T4, Address::ZERO, 0), 0)]),
             [SYSTEM_TX_ORDER]

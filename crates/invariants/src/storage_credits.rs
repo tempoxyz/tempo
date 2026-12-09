@@ -8,9 +8,13 @@ use std::{
 
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 use invariants_core::{CallKind, SlotChange, check, ensure};
-use tempo_contracts::precompiles::{
-    ACCOUNT_KEYCHAIN_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, CURRENT_COMMITTEE_ADDRESS,
-    NONCE_PRECOMPILE_ADDRESS, STORAGE_CREDITS_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+use tempo_contracts::{
+    precompiles::{
+        ACCOUNT_KEYCHAIN_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, CURRENT_COMMITTEE_ADDRESS,
+        NONCE_PRECOMPILE_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, STORAGE_CREDITS_ADDRESS,
+        TIP_FEE_MANAGER_ADDRESS,
+    },
+    zones::ZONE_OUTBOX_ADDRESS,
 };
 use tempo_hardfork::constants::gas::STORAGE_CREDIT_VALUE;
 use tempo_precompiles::storage_credits::StorageCredits;
@@ -266,10 +270,11 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let Some(tx) = diff.ran.tx() else {
         return;
     };
+    let is_zone = reader.is_precompile(&ZONE_OUTBOX_ADDRESS);
 
     let mut slot_counts: BTreeMap<Address, SlotCounts> = BTreeMap::new();
     for change in &diff.changes {
-        if is_tip1060_exempt(change.address) {
+        if is_exempt(change.address, is_zone) {
             continue;
         }
         if change.before.is_zero() && !change.after.is_zero() {
@@ -281,7 +286,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
 
     let mut credit_changes: BTreeMap<Address, Option<Change<u64>>> = diff
         .address_keyed::<u64>(STORAGE_CREDITS_ADDRESS)
-        .filter(|(owner, change)| !is_tip1060_exempt(*owner) && change.before != change.after)
+        .filter(|(owner, change)| !is_exempt(*owner, is_zone) && change.before != change.after)
         .map(|(owner, change)| (owner, Some(change)))
         .collect();
 
@@ -364,6 +369,10 @@ pub(crate) fn is_tip1060_exempt(address: Address) -> bool {
         )
 }
 
+fn is_exempt(address: Address, is_zone: bool) -> bool {
+    is_tip1060_exempt(address) || (is_zone && address == RECEIVE_POLICY_GUARD_ADDRESS)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -400,6 +409,7 @@ mod tests {
     struct MemReader {
         spec: TempoHardfork,
         precompile_active: bool,
+        is_zone: bool,
         sparse_storage: bool,
         storage: BTreeMap<(Address, U256), U256>,
         accounts: BTreeMap<Address, Change<AccountState>>,
@@ -411,6 +421,7 @@ mod tests {
             Self {
                 spec,
                 precompile_active: true,
+                is_zone: false,
                 sparse_storage: false,
                 storage: BTreeMap::new(),
                 accounts: BTreeMap::new(),
@@ -439,7 +450,8 @@ mod tests {
         }
 
         fn is_precompile(&self, address: &Address) -> bool {
-            self.precompile_active && *address == STORAGE_CREDITS_ADDRESS
+            (self.precompile_active && *address == STORAGE_CREDITS_ADDRESS)
+                || (self.is_zone && *address == ZONE_OUTBOX_ADDRESS)
         }
 
         fn check<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
@@ -760,5 +772,25 @@ mod tests {
             account_credits(u64::MAX - 1, u64::MAX - 2, 0, 0, false),
         );
         assert!(fired_step(&saturate_then_spend, TempoHardfork::T7).is_empty());
+    }
+
+    #[test]
+    fn zone_exempts_receive_policy_guard_from_conservation() {
+        let clear = SlotChange {
+            address: RECEIVE_POLICY_GUARD_ADDRESS,
+            slot: U256::ZERO,
+            before: U256::from(1),
+            after: U256::ZERO,
+        };
+        let diff = diff_with(Ran::Tx(tx(100_000, 30_000)), vec![clear], None, |_| true);
+
+        let mut l1_reader = MemReader::new(TempoHardfork::T7);
+        run_check(&mut l1_reader, &diff);
+        assert_eq!(l1_reader.fired(), [CONSERVATION]);
+
+        let mut zone_reader = MemReader::new(TempoHardfork::T13);
+        zone_reader.is_zone = true;
+        run_check(&mut zone_reader, &diff);
+        assert!(zone_reader.fired().is_empty());
     }
 }

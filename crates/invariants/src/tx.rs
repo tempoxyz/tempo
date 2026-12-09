@@ -14,7 +14,7 @@ use tempo_primitives::{
 };
 
 use crate::{
-    AccountState, Change, Check, Checked, TempoHardfork, Tx,
+    AccountState, Change, Check, Checked, TempoHardfork, Tx, TxOutcome,
     model::{Reader, Scope},
     storage::Changed,
     storage_credits,
@@ -305,7 +305,7 @@ pub const CHECKS: &[Check<Tx>] = &[
 pub const STATE_CHECKS: &[Check<TxState>] = &[
     check! {
         id: PROTOCOL_NONCE,
-        doc: "A protocol-nonce transaction matches the sender's pre-transaction nonce and advances it by at least one, a 2D-nonce or expiring-nonce transaction without CREATE, code, or an authorization list leaves the sender's protocol nonce unchanged, and an expiring-nonce transaction leaves the sender's 2D nonces unchanged.",
+        doc: "A protocol-nonce transaction matches the sender's pre-transaction nonce and advances it by at least one (except on T1/T1A when a CREATE transaction with a key authorization halts during key authorization), a 2D-nonce or expiring-nonce transaction without CREATE, code, or an authorization list leaves the sender's protocol nonce unchanged, and an expiring-nonce transaction leaves the sender's 2D nonces unchanged.",
         covers: ["TEMPO-NONCE1", "TEMPO-NONCE2", "TEMPO-TX3", "TEMPO-TX4", "E6"],
         judge: |state: &TxState| {
             let is_expiring = matches!(
@@ -350,6 +350,24 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
                     state.tx.signer(),
                     sender.before.nonce,
                     state.tx.nonce()
+                );
+            }
+            let t1_key_auth_create_halt = state.tx.block.spec.is_t1()
+                && !state.tx.block.spec.is_t1b()
+                && matches!(state.tx.outcome, TxOutcome::Halt)
+                && matches!(
+                    state.tx.inner(),
+                    TempoTxEnvelope::AA(aa)
+                        if aa.tx().key_authorization.is_some()
+                            && aa.tx().calls.first().is_some_and(|c| c.to.is_create())
+                );
+            if t1_key_auth_create_halt {
+                return ensure!(
+                    sender.after.nonce >= sender.before.nonce,
+                    "sender {} protocol nonce regressed {} -> {}",
+                    state.tx.signer(),
+                    sender.before.nonce,
+                    sender.after.nonce
                 );
             }
             ensure!(
@@ -513,11 +531,13 @@ pub(crate) mod tests {
     use tempo_hardfork::constants::gas::{TEMPO_T1_BASE_FEE, TEMPO_T1_TX_GAS_LIMIT_CAP};
     use tempo_primitives::{
         AASigned, TempoSignature, TempoTransaction,
-        transaction::{Call, KeychainSignature, PrimitiveSignature},
+        transaction::{
+            Call, KeyAuthorization, KeychainSignature, PrimitiveSignature, SignatureType,
+        },
     };
 
     use super::*;
-    use crate::{BlockEnv, TxGas, TxOutcome};
+    use crate::{BlockEnv, TxGas};
 
     const SENDER: Address = address!("1111111111111111111111111111111111111111");
     const SPONSOR: Address = address!("2222222222222222222222222222222222222222");
@@ -867,6 +887,91 @@ pub(crate) mod tests {
         };
         assert_eq!(
             fired_state(&expiring_touched_2d, TempoHardfork::T4),
+            [PROTOCOL_NONCE]
+        );
+
+        let key_auth = KeyAuthorization::unrestricted(1, SignatureType::Secp256k1, SPONSOR)
+            .into_signed(PrimitiveSignature::Secp256k1(Signature::test_signature()));
+        let make_state = |spec, with_key_auth: bool, create: bool, outcome, after_nonce| {
+            let mut inner = aa_tx(
+                BlockEnv {
+                    spec,
+                    chain_id: 1,
+                    gas_limit: 60_000_000,
+                    ..Default::default()
+                },
+                TempoTransaction {
+                    chain_id: 1,
+                    nonce: 5,
+                    gas_limit: 100_000,
+                    key_authorization: with_key_auth.then(|| key_auth.clone()),
+                    calls: vec![Call {
+                        to: if create {
+                            TxKind::Create
+                        } else {
+                            TxKind::Call(SPONSOR)
+                        },
+                        value: U256::ZERO,
+                        input: Bytes::new(),
+                    }],
+                    ..Default::default()
+                },
+                TempoSignature::Primitive(PrimitiveSignature::Secp256k1(
+                    Signature::test_signature(),
+                )),
+                SENDER,
+            );
+            inner.outcome = outcome;
+            TxState {
+                tx: Arc::new(inner),
+                sender: Some(Change {
+                    before: AccountState {
+                        nonce: 5,
+                        ..AccountState::EMPTY
+                    },
+                    after: AccountState {
+                        nonce: after_nonce,
+                        ..AccountState::EMPTY
+                    },
+                }),
+                touched_2d_nonce: false,
+                created_slots: 0,
+                created_contracts: 0,
+            }
+        };
+
+        for spec in [TempoHardfork::T1, TempoHardfork::T1A] {
+            let halt_unchanged = make_state(spec, true, true, TxOutcome::Halt, 5);
+            assert!(fired_state(&halt_unchanged, spec).is_empty());
+            let halt_regressed = make_state(spec, true, true, TxOutcome::Halt, 4);
+            assert_eq!(fired_state(&halt_regressed, spec), [PROTOCOL_NONCE]);
+        }
+        assert_eq!(
+            fired_state(
+                &make_state(TempoHardfork::T1B, true, true, TxOutcome::Halt, 5),
+                TempoHardfork::T1B,
+            ),
+            [PROTOCOL_NONCE]
+        );
+        assert_eq!(
+            fired_state(
+                &make_state(TempoHardfork::T1, true, true, TxOutcome::Revert, 5),
+                TempoHardfork::T1,
+            ),
+            [PROTOCOL_NONCE]
+        );
+        assert_eq!(
+            fired_state(
+                &make_state(TempoHardfork::T1, false, true, TxOutcome::Halt, 5),
+                TempoHardfork::T1,
+            ),
+            [PROTOCOL_NONCE]
+        );
+        assert_eq!(
+            fired_state(
+                &make_state(TempoHardfork::T1, true, false, TxOutcome::Halt, 5),
+                TempoHardfork::T1,
+            ),
             [PROTOCOL_NONCE]
         );
     }

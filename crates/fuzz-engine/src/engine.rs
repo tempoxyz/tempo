@@ -96,6 +96,8 @@ pub trait Engine {
     const HARDFORKS: &'static [TempoHardfork];
     /// The input modes the harness executes.
     const INPUTS: &'static [HarnessInputKind];
+    /// Whether the chain enforces separate payment and general gas lanes in each block.
+    const HAS_GAS_LANES: bool = true;
 
     /// The chain `input` describes, or why it is not executable.
     fn chain(&self, input: &ChainSpecInput) -> Result<Chain<Self>, Rejection>;

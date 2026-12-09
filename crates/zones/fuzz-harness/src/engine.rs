@@ -76,6 +76,7 @@ impl Engine for Zone {
         .1;
     const INPUTS: &'static [HarnessInputKind] =
         &[HarnessInputKind::State, HarnessInputKind::Blockchain];
+    const HAS_GAS_LANES: bool = false;
 
     fn chain(&self, input: &ChainSpecInput) -> Result<Chain<Self>, Rejection> {
         let (_, zone_id) = decode_zone_chain_id(input.chain_id)
