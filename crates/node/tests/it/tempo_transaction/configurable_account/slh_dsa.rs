@@ -1,12 +1,12 @@
 //! SLH-DSA-SHAKE-128s configurable account owner approvals (TIP-1190, signature type `0x06`)
 //! from T15, and their rejection before it.
 use super::*;
-use alloy::{consensus::SignableTransaction, sol_types::SolError};
+use alloy::sol_types::SolError;
 use jsonrpsee::types::error::INVALID_PARAMS_CODE;
 use tempo_contracts::precompiles::{ISignatureVerifier, SIGNATURE_VERIFIER_ADDRESS};
 use tempo_evm::transaction_error::ConfigurableAccountError;
 use tempo_primitives::{
-    crypto::{SlhDsaPayload, slh_dsa_test_utils},
+    crypto::slh_dsa_test_utils,
     gas::SECP256K1_VERIFY_GAS,
     transaction::{SlhDsa128sSignature, derive_slh_dsa_128s_address},
 };
@@ -30,12 +30,12 @@ impl SlhDsaOwner {
         derive_slh_dsa_128s_address(&self.public_key)
     }
 
-    /// Deterministic HashSLH-DSA signature over a TIP-1190 role `payload`.
-    fn sign(&self, payload: &SlhDsaPayload) -> PrimitiveSignature {
+    /// Deterministic pure-mode SLH-DSA signature over a TIP-1190 role `digest`.
+    fn sign(&self, digest: &B256) -> PrimitiveSignature {
         let key = slh_dsa_test_utils::signing_key(self.seed);
         PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
             public_key: self.public_key,
-            signature: slh_dsa_test_utils::sign(&key, payload).into(),
+            signature: slh_dsa_test_utils::sign(&key, digest).into(),
         })
     }
 }
@@ -97,28 +97,23 @@ fn two_of_two(salt: B256, owners: [Address; 2]) -> ConfigurableAccountConfig {
     }
 }
 
-/// What an owner approval of a configurable account's own transaction signs: classical owners
-/// sign the configurable account `digest`, SLH-DSA owners the TIP-1190 `configurableTx` payload.
+/// What an owner approval signs: every owner, classical or SLH-DSA, signs the configurable
+/// account `digest` (TIP-1190).
 struct Target {
     digest: B256,
-    payload: SlhDsaPayload,
 }
 
 impl Target {
     fn tx(tx: &TempoTransaction, account: Address, version: u64) -> Self {
-        let mut signing_bytes = Vec::new();
-        tx.encode_for_signing(&mut signing_bytes);
         Self {
             digest: configurable_account_digest(tx.signature_hash(), account, version),
-            payload: SlhDsaPayload::configurable_tx(&signing_bytes, account, version),
         }
     }
 
-    /// `verifyConfigurableAccount` of `hash`: the TIP-1190 `configurableMessage` payload.
+    /// `verifyConfigurableAccount` of `hash`.
     fn message(hash: B256, account: Address, version: u64) -> Self {
         Self {
             digest: configurable_account_digest(hash, account, version),
-            payload: SlhDsaPayload::configurable_message(hash, account, version),
         }
     }
 }
@@ -163,7 +158,7 @@ async fn verify(
     slh: &SlhDsaOwner,
 ) -> Result<bool, alloy::contract::Error> {
     let hash = B256::repeat_byte(0x5a);
-    let approval = slh.sign(&Target::message(hash, account, config.version).payload);
+    let approval = slh.sign(&Target::message(hash, account, config.version).digest);
     let signature = TempoSignature::ConfigurableAccount(
         ConfigurableAccountSignature::try_new(account, config.clone(), vec![approval])
             .expect("one bounded owner approval"),
@@ -219,9 +214,12 @@ async fn slh_dsa_owner_signs_and_removes_the_passkey() -> eyre::Result<()> {
 
     // The first send, signed by the SLH-DSA owner, registers the account.
     let tx = create_basic_aa_tx(chain_id, 0, vec![noop()], GAS_LIMIT);
-    let signature = signed_by(account, &initial, &tx, |target| {
-        Ok(slh.sign(&target.payload))
-    })?;
+    let signature = signed_by(
+        account,
+        &initial,
+        &tx,
+        |target| Ok(slh.sign(&target.digest)),
+    )?;
     let registration = submit(&mut env, tx, signature, true).await?;
     assert_eq!(
         commitment(&env, account).await?,
@@ -253,9 +251,12 @@ async fn slh_dsa_owner_signs_and_removes_the_passkey() -> eyre::Result<()> {
         "SLH-DSA {slh_estimate} vs P256 {p256_estimate}"
     );
     let tx = create_basic_aa_tx(chain_id, 1, vec![noop()], slh_estimate);
-    let signature = signed_by(account, &initial, &tx, |target| {
-        Ok(slh.sign(&target.payload))
-    })?;
+    let signature = signed_by(
+        account,
+        &initial,
+        &tx,
+        |target| Ok(slh.sign(&target.digest)),
+    )?;
     let send = submit(&mut env, tx, signature, true).await?;
     assert!(
         send.gas_used() <= slh_estimate,
@@ -281,9 +282,12 @@ async fn slh_dsa_owner_signs_and_removes_the_passkey() -> eyre::Result<()> {
         .abi_encode(),
     );
     let tx = create_basic_aa_tx(chain_id, 2, vec![update], GAS_LIMIT);
-    let signature = signed_by(account, &initial, &tx, |target| {
-        Ok(slh.sign(&target.payload))
-    })?;
+    let signature = signed_by(
+        account,
+        &initial,
+        &tx,
+        |target| Ok(slh.sign(&target.digest)),
+    )?;
     submit(&mut env, tx, signature, true).await?;
     assert_eq!(
         commitment(&env, account).await?,
@@ -319,7 +323,7 @@ async fn slh_dsa_owner_signs_and_removes_the_passkey() -> eyre::Result<()> {
     .await?;
     // The SLH-DSA owner still signs.
     let signature = signed_by(account, &quantum_only, &tx, |target| {
-        Ok(slh.sign(&target.payload))
+        Ok(slh.sign(&target.digest))
     })?;
     submit(&mut env, tx, signature, true).await?;
     Ok(())
@@ -352,9 +356,12 @@ async fn slh_dsa_owner_rejected_when_inactive() -> eyre::Result<()> {
     reject_with(
         &env,
         tx.clone(),
-        signed_by(account, &initial, &tx, |target| {
-            Ok(slh.sign(&target.payload))
-        })?,
+        signed_by(
+            account,
+            &initial,
+            &tx,
+            |target| Ok(slh.sign(&target.digest)),
+        )?,
         TempoInvalidTransaction::ConfigurableAccount(ConfigurableAccountError::SlhDsaInactive),
     )
     .await?;
@@ -378,7 +385,7 @@ async fn ecdsa_and_slh_dsa_128s_sign_two_of_two() -> eyre::Result<()> {
     let ecdsa_sign = |target: &Target| {
         PrimitiveSignature::Secp256k1(ecdsa.sign_hash_sync(&target.digest).unwrap())
     };
-    let slh_sign = |target: &Target| slh.sign(&target.payload);
+    let slh_sign = |target: &Target| slh.sign(&target.digest);
     // Approvals go in ascending owner order.
     let both: [&dyn Fn(&Target) -> PrimitiveSignature; 2] = if ecdsa.address() < slh.address() {
         [&ecdsa_sign, &slh_sign]
@@ -446,16 +453,14 @@ async fn ecdsa_and_slh_dsa_128s_sign_two_of_two() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A standalone SLH-DSA-SHAKE-128s sender signs over TIP-1190 `tx`.
+/// A standalone SLH-DSA-SHAKE-128s sender signs the transaction's signing hash.
 fn standalone(slh: &SlhDsaOwner, tx: &TempoTransaction) -> TempoSignature {
-    let mut signing_bytes = Vec::new();
-    tx.encode_for_signing(&mut signing_bytes);
-    TempoSignature::Primitive(slh.sign(&SlhDsaPayload::tx(&signing_bytes)))
+    TempoSignature::Primitive(slh.sign(&tx.signature_hash()))
 }
 
 /// A standalone SLH-DSA EOA (`0x06`) sends from T15 for exactly its intrinsic verification gas
-/// over an ECDSA EOA, its estimate covers the send, and a signature in the message context or
-/// over other transaction bytes does not recover the sender.
+/// over an ECDSA EOA, its estimate covers the send, and a signature over another digest does not
+/// recover the sender.
 #[tokio::test(flavor = "multi_thread")]
 async fn standalone_slh_dsa_eoa_sends() -> eyre::Result<()> {
     let mut env = t15_environment().await?;
@@ -479,10 +484,11 @@ async fn standalone_slh_dsa_eoa_sends() -> eyre::Result<()> {
         .latest()
         .await?;
 
-    // Signed in the message context, or over other transaction bytes, the sender does not recover.
+    // Signed over the hash of the signing hash, or over another transaction, the sender does not
+    // recover.
     let tx = create_basic_aa_tx(chain_id, 0, vec![noop()], estimate);
     for wrong in [
-        TempoSignature::Primitive(slh.sign(&SlhDsaPayload::message(tx.signature_hash()))),
+        TempoSignature::Primitive(slh.sign(&keccak256(tx.signature_hash()))),
         standalone(
             &slh,
             &create_basic_aa_tx(chain_id, 1, vec![noop()], estimate),
@@ -531,7 +537,7 @@ async fn standalone_slh_dsa_rejected_when_inactive() -> eyre::Result<()> {
 
     let hash = B256::repeat_byte(0x5b);
     let error = ISignatureVerifier::new(SIGNATURE_VERIFIER_ADDRESS, env.provider())
-        .recover(hash, slh.sign(&SlhDsaPayload::message(hash)).to_bytes())
+        .recover(hash, slh.sign(&hash).to_bytes())
         .call()
         .await
         .expect_err("an inactive SLH-DSA signature is malformed");
@@ -579,15 +585,14 @@ async fn oversized_tempo_transaction_rejected_before_recovery() -> eyre::Result<
     )
 }
 
-/// From T15, `recover` and `verify` accept an SLH-DSA signature in the `tempo:message:v1`
-/// context only.
+/// From T15, `recover` and `verify` accept an SLH-DSA signature over `hash`.
 #[tokio::test(flavor = "multi_thread")]
 async fn signature_verifier_recovers_slh_dsa() -> eyre::Result<()> {
     let env = t15_environment().await?;
     let slh = SlhDsaOwner::new(0x94);
     let verifier = ISignatureVerifier::new(SIGNATURE_VERIFIER_ADDRESS, env.provider());
     let hash = B256::repeat_byte(0x5c);
-    let signature = slh.sign(&SlhDsaPayload::message(hash)).to_bytes();
+    let signature = slh.sign(&hash).to_bytes();
     assert_eq!(
         verifier.recover(hash, signature.clone()).call().await?,
         slh.address()
@@ -605,15 +610,12 @@ async fn signature_verifier_recovers_slh_dsa() -> eyre::Result<()> {
             .await?
     );
 
-    // A transaction-context signature over the same bytes is not a message signature.
+    // A signature over another digest recovers no signer.
     let error = verifier
-        .recover(
-            hash,
-            slh.sign(&SlhDsaPayload::tx(hash.as_slice())).to_bytes(),
-        )
+        .recover(hash, slh.sign(&keccak256(hash)).to_bytes())
         .call()
         .await
-        .expect_err("a transaction-context signature recovers no message signer");
+        .expect_err("a signature over another digest recovers no signer");
     assert_eq!(
         error.as_revert_data(),
         Some(ISignatureVerifier::InvalidSignature {}.abi_encode().into())

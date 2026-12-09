@@ -3,7 +3,9 @@ use crate::{Precompile, charge_input_cost, dispatch, view};
 use alloy::{primitives::Address, sol_types::SolCall};
 use evm2::precompiles::PrecompileResult;
 use tempo_contracts::precompiles::{ISignatureVerifier, SignatureVerifierError};
-use tempo_primitives::MAX_WEBAUTHN_SIGNATURE_LENGTH;
+use tempo_primitives::{
+    MAX_WEBAUTHN_SIGNATURE_LENGTH, transaction::tt_signature::SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH,
+};
 
 /// Maximum valid calldata size: `verify(address,bytes32,bytes)` with a WebAuthn signature is the
 /// worst case. ABI encoding pads the dynamic `bytes` field independently, so only round the
@@ -15,6 +17,13 @@ const MAX_CALLDATA_LEN: usize =
 /// with an SLH-DSA signature (`8,036` bytes) fits (TIP-1190). Other selectors keep
 /// [`MAX_CALLDATA_LEN`].
 const MAX_VERIFIER_RECOVER_CALLDATA: usize = 8_192;
+
+// `verify(address,bytes32,bytes)`: selector, three head words, the length word and the padded
+// SLH-DSA encoding.
+const _: () = assert!(
+    MAX_VERIFIER_RECOVER_CALLDATA
+        >= 4 + 32 * 4 + SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH.next_multiple_of(32)
+);
 
 impl Precompile for SignatureVerifier {
     fn call(&mut self, calldata: &[u8], _msg_sender: Address) -> PrecompileResult {
@@ -477,10 +486,7 @@ mod tests {
             Ok(())
         })
     }
-    fn slh_signature(
-        seed: u8,
-        payload: &tempo_primitives::crypto::SlhDsaPayload,
-    ) -> (Address, alloy::primitives::Bytes) {
+    fn slh_signature(seed: u8, digest: &B256) -> (Address, alloy::primitives::Bytes) {
         use tempo_primitives::{
             crypto::{derive_slh_dsa_128s_address, slh_dsa_test_utils},
             transaction::tt_signature::SlhDsa128sSignature,
@@ -489,7 +495,7 @@ mod tests {
         let public_key = slh_dsa_test_utils::public_key(&key);
         let signature = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
             public_key,
-            signature: slh_dsa_test_utils::sign(&key, payload).into(),
+            signature: slh_dsa_test_utils::sign(&key, digest).into(),
         });
         (
             derive_slh_dsa_128s_address(&public_key),
@@ -499,10 +505,9 @@ mod tests {
 
     #[test]
     fn test_slh_dsa_recover_and_verify_from_t15() -> eyre::Result<()> {
-        use tempo_primitives::crypto::SlhDsaPayload;
         with_storage(TempoHardfork::T15, || {
             let hash = B256::repeat_byte(0xA5);
-            let (owner, signature) = slh_signature(7, &SlhDsaPayload::message(hash));
+            let (owner, signature) = slh_signature(7, &hash);
 
             let calldata = ISignatureVerifier::recoverCall {
                 hash,
@@ -530,12 +535,12 @@ mod tests {
                 );
             }
 
-            // A different hash, or a transaction-context signature, does not recover.
+            // A different hash, or a signature over the hash's hash, does not recover.
             for (hash, signature) in [
                 (B256::ZERO, signature),
                 (
                     hash,
-                    slh_signature(7, &SlhDsaPayload::tx(hash.as_slice())).1,
+                    slh_signature(7, &alloy::primitives::keccak256(hash)).1,
                 ),
             ] {
                 let calldata = ISignatureVerifier::recoverCall { hash, signature }.abi_encode();
@@ -548,16 +553,18 @@ mod tests {
 
     #[test]
     fn test_slh_dsa_recover_rejected_before_t15() -> eyre::Result<()> {
-        use tempo_primitives::crypto::SlhDsaPayload;
         with_storage(TempoHardfork::T14, || {
             let hash = B256::repeat_byte(0xA5);
-            let (_, signature) = slh_signature(7, &SlhDsaPayload::message(hash));
-            let calldata = ISignatureVerifier::recoverCall { hash, signature }.abi_encode();
+            let (_, signature) = slh_signature(7, &hash);
+            let calldata = ISignatureVerifier::recoverCall {
+                hash,
+                signature: signature.clone(),
+            }
+            .abi_encode();
             let result = SignatureVerifier::new().call(&calldata, Address::ZERO);
             expect_precompile_revert(&result, SignatureVerifierError::invalid_format());
 
             // Decoding alone also rejects it before T15.
-            let (_, signature) = slh_signature(7, &SlhDsaPayload::message(hash));
             assert!(SignatureVerifier::new().recover(hash, &signature).is_err());
             Ok(())
         })

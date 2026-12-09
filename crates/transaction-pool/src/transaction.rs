@@ -1416,7 +1416,7 @@ mod tests {
     use tempo_contracts::precompiles::ITIP20;
     use tempo_precompiles::{PATH_USD_ADDRESS, nonce::NonceManager};
     use tempo_primitives::{
-        crypto::{SLH_DSA_128S_SIGNATURE_LENGTH, SlhDsaPayload, slh_dsa_test_utils},
+        crypto::{SLH_DSA_128S_SIGNATURE_LENGTH, slh_dsa_test_utils},
         transaction::{
             ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountSignature,
             KeyAuthorization, KeychainSignature, PrimitiveSignature, SlhDsa128sSignature,
@@ -2362,11 +2362,10 @@ mod tests {
         let key = slh_dsa_test_utils::signing_key(0x42);
         let public_key = slh_dsa_test_utils::public_key(&key);
         let unsigned = aa_envelope(TempoSignature::default(), 0);
-        let signing_bytes = unsigned.as_aa().unwrap().signing_bytes();
         let tx = unsigned.as_aa().unwrap().tx().clone();
         let signature = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
             public_key,
-            signature: slh_dsa_test_utils::sign(&key, &SlhDsaPayload::tx(&signing_bytes)).into(),
+            signature: slh_dsa_test_utils::sign(&key, &tx.signature_hash()).into(),
         });
         let envelope = TempoTxEnvelope::from(tx.into_signed(TempoSignature::Primitive(signature)));
 

@@ -24,7 +24,7 @@ impl SignatureVerifier {
         self.__initialize()
     }
 
-    /// `recover`: from T15 also accepts SLH-DSA (TIP-1190), signed under `tempo:message:v1`.
+    /// `recover`: from T15 also accepts SLH-DSA (TIP-1190) signatures over `hash`.
     pub fn recover(&self, hash: B256, signature: &[u8]) -> Result<Address> {
         // Parse and validate signature (handles size checks + type disambiguation).
         let sig = if self.storage.spec().is_t15() {
@@ -33,16 +33,15 @@ impl SignatureVerifier {
             PrimitiveSignature::from_bytes(signature)
         }
         .map_err(|_| SignatureVerifierError::invalid_format())?;
-        if !sig.is_slh_dsa() {
-            return self.recover_primitive(hash, &sig);
-        }
-        // Charge verification gas before performing verification.
-        self.storage.deduct_gas(sig.base_verification_gas())?;
-        sig.recover_message_signer(&hash)
-            .map_err(|_| SignatureVerifierError::invalid_signature().into())
+        self.recover_primitive(hash, &sig)
     }
 
-    fn recover_primitive(&self, hash: B256, sig: &PrimitiveSignature) -> Result<Address> {
+    /// Charges the verification gas of `sig` and recovers its signer over `hash`.
+    pub(crate) fn recover_primitive(
+        &self,
+        hash: B256,
+        sig: &PrimitiveSignature,
+    ) -> Result<Address> {
         // Charge verification gas before performing verification.
         self.storage.deduct_gas(sig.base_verification_gas())?;
 
@@ -253,7 +252,7 @@ impl SignatureVerifier {
             return Ok(false);
         }
 
-        signature.verify_message_approvals(hash).map_err(|error| {
+        signature.verify_approvals(hash).map_err(|error| {
             trace!(%error, "invalid configurable account approvals");
             SignatureVerifierError::invalid_signature()
         })?;
