@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use alloy_consensus::transaction::Recovered;
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, U256};
-use invariants_core::Report;
+use invariants_core::{Frame, Report};
 use reth_consensus::{Consensus, HeaderValidator};
 use reth_evm::{BlockExecutionError, BlockExecutorFactory, ConfigureEvm, Database};
 use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork, spec::TempoConsensusSpec};
@@ -16,7 +16,7 @@ use tempo_fuzz_types::{ChainSpecInput, HarnessInputKind, InvariantInfo};
 use tempo_invariants::Area;
 use tempo_primitives::{Block, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope};
 
-use crate::{GenesisState, Rejection, StepState, chain};
+use crate::{CallState, GenesisState, Rejection, StepState, chain};
 
 /// The genesis a [`tempo_fuzz_types::PreState::Genesis`] pre-state starts from on [`Tempo`], and
 /// its allocation: the dev genesis unless [`set_genesis`] replaced it first. Fixed by the first
@@ -115,6 +115,14 @@ pub trait Engine {
     /// account-scoped view only to the account it reads, that account. `Address::ZERO` by default.
     fn view_caller(&self, _target: Address, _input: &[u8]) -> Address {
         Address::ZERO
+    }
+
+    /// Observes each traced call before execution, against its live state. The index identifies
+    /// its frame in the transaction's trace and starts at zero for each transaction. The observer
+    /// must clear any earlier transaction's observations at index zero, including ones from a
+    /// transaction later left out as invalid. Does nothing by default.
+    fn call_observer(&self) -> impl FnMut(usize, &Frame, &mut CallState<'_, '_>) + 'static {
+        |_, _, _| {}
     }
 
     /// Reads `address`'s `slot` from `db` at `spec`, applying any chain-specific storage overlay.

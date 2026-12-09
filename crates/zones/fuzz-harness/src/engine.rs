@@ -23,7 +23,7 @@ use evm2::{
     evm::{Db, DynDatabase, SystemTx},
 };
 use eyre::OptionExt as _;
-use invariants_core::Report;
+use invariants_core::{Frame, Report};
 use reth_evm::{BlockExecutionError, BlockValidationError, Database};
 use reth_primitives_traits::SealedHeader;
 use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork};
@@ -36,7 +36,7 @@ use tempo_contracts::{
 };
 use tempo_evm::{TempoEvm, TempoTxEnv};
 use tempo_fuzz_engine::{
-    Anchor, Area, Chain, Engine, GenesisState, Rejection, StepState, chain_spec_on,
+    Anchor, Area, CallState, Chain, Engine, GenesisState, Rejection, StepState, chain_spec_on,
 };
 use tempo_fuzz_types::{ChainSpecInput, ErrorClass, HarnessInputKind, InvariantInfo};
 use tempo_invariants::zone_protocol::{CallEnd, Forged};
@@ -113,6 +113,8 @@ pub struct Zone {
     /// How each forged `advanceTempo` simulated since the last step ended, which that step's
     /// checks judge.
     probed: Arc<Mutex<Vec<Forged>>>,
+    /// Read permissions observed at call entry, keyed by the transaction's trace frame index.
+    read_permissions: Arc<Mutex<BTreeMap<usize, bool>>>,
     /// The Tempo headers each checkpoint-only zone block imports, by the block's number.
     checkpoints: Arc<BTreeMap<u64, u64>>,
 }
@@ -148,6 +150,7 @@ impl Zone {
             imported_deposits: Default::default(),
             forged: Arc::new([]),
             probed: Default::default(),
+            read_permissions: Default::default(),
             checkpoints: Default::default(),
         }
     }
@@ -433,6 +436,21 @@ impl Engine for Zone {
         &self.genesis
     }
 
+    fn call_observer(&self) -> impl FnMut(usize, &Frame, &mut CallState<'_, '_>) + 'static {
+        let permissions = Arc::clone(&self.read_permissions);
+        move |index, frame, state| {
+            let mut permissions = permissions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if index == 0 {
+                permissions.clear();
+            }
+            if let Some(allowed) = protocol::read_permission(frame, state) {
+                permissions.insert(index, allowed);
+            }
+        }
+    }
+
     fn check_step(
         &self,
         last: &mut Last,
@@ -446,7 +464,13 @@ impl Engine for Zone {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
-        protocol::check(state, forged, report);
+        let read_permissions = mem::take(
+            &mut *self
+                .read_permissions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        protocol::check(state, forged, &read_permissions, report);
     }
 
     /// The sequencer leaves out the transactions the zone rejects.

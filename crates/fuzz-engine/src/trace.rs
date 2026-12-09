@@ -2,23 +2,61 @@
 
 use std::{cell::RefCell, mem, rc::Rc};
 
-use alloy_primitives::{Bytes, Log};
+use alloy_primitives::{Address, Bytes, Log, U256};
 use evm2::{
-    EvmTypesHost, Inspector, InspectorConfig,
+    DatabaseError, EvmTypesHost, Inspector, InspectorConfig,
+    evm::AccountInfo,
     interpreter::{Interpreter, Message, MessageKind, MessageResult},
 };
 use invariants_core::{CallKind, Frame, Outcome};
-use tempo_evm::{TempoEvm, TempoEvmTypes};
+use tempo_chainspec::hardfork::TempoHardfork;
+use tempo_evm::{TempoEvm, TempoEvmTypes, TempoStateAccess};
 use tempo_fuzz_types::TxOutcome;
+
+use crate::state::Db;
+
+/// The live state at call entry, read without warming accounts or storage, charging gas, or
+/// journaling reads. Observations remain valid even if the call or an ancestor later reverts.
+pub struct CallState<'a, 'db> {
+    evm: &'a mut TempoEvm<'db>,
+}
+
+impl CallState<'_, '_> {
+    /// The hardfork this call executes at.
+    pub fn spec(&self) -> TempoHardfork {
+        self.evm.config_spec_id()
+    }
+}
+
+impl TempoStateAccess for CallState<'_, '_> {
+    fn basic(&mut self, address: Address) -> Result<AccountInfo, DatabaseError> {
+        self.evm
+            .state_mut()
+            .account_info_untracked(&address)
+            .map(Option::unwrap_or_default)
+    }
+
+    fn sload(&mut self, address: Address, key: U256) -> Result<U256, DatabaseError> {
+        self.evm.state_mut().storage_slot_untracked(&address, &key)
+    }
+}
 
 /// The frames of the transactions an EVM executes, read one transaction at a time.
 pub(crate) struct Calls(Rc<RefCell<Trace>>);
 
 impl Calls {
     /// Records the calls `evm` makes from now on, except its system calls.
-    pub(crate) fn install(evm: &mut TempoEvm<'_>) -> Self {
+    pub(crate) fn install<'a>(
+        evm: &mut TempoEvm<'a>,
+        db: &'a Db,
+        observe: impl FnMut(usize, &Frame, &mut CallState<'_, '_>) + 'static,
+    ) -> Self {
         let trace = Rc::default();
-        evm.set_inspector(Tracer(Rc::clone(&trace)));
+        evm.set_inspector(Tracer {
+            trace: Rc::clone(&trace),
+            db,
+            observe,
+        });
         Self(trace)
     }
 
@@ -104,15 +142,22 @@ impl Trace {
     }
 }
 
-struct Tracer(Rc<RefCell<Trace>>);
+struct Tracer<'a, F> {
+    trace: Rc<RefCell<Trace>>,
+    db: &'a Db,
+    observe: F,
+}
 
-impl Inspector<TempoEvmTypes> for Tracer {
+impl<F> Inspector<TempoEvmTypes> for Tracer<'_, F>
+where
+    F: FnMut(usize, &Frame, &mut CallState<'_, '_>) + 'static,
+{
     fn inspector_config(&self) -> InspectorConfig {
         InspectorConfig::without_steps()
     }
 
     fn log(&mut self, _log: &Log, _host: &mut <TempoEvmTypes as EvmTypesHost>::Host<'_>) {
-        self.0.borrow_mut().logs += 1;
+        self.trace.borrow_mut().logs += 1;
     }
 
     fn call(
@@ -121,7 +166,17 @@ impl Inspector<TempoEvmTypes> for Tracer {
         message: &mut Message<TempoEvmTypes>,
     ) -> Option<MessageResult<TempoEvmTypes>> {
         let input = message.input.to_bytes(interp.memory());
-        self.0.borrow_mut().enter(message, input);
+        let mut trace = self.trace.borrow_mut();
+        trace.enter(message, input);
+        let index = trace.frames.len() - 1;
+        // A snapshot missing an exact pre-state key must not mark execution incomplete.
+        let missed = self.db.pre.missed();
+        (self.observe)(
+            index,
+            &trace.frames[index],
+            &mut CallState { evm: interp.host() },
+        );
+        self.db.pre.restore_missed(missed);
         None
     }
 
@@ -131,7 +186,7 @@ impl Inspector<TempoEvmTypes> for Tracer {
         _message: &Message<TempoEvmTypes>,
         result: &mut MessageResult<TempoEvmTypes>,
     ) {
-        self.0.borrow_mut().exit(result);
+        self.trace.borrow_mut().exit(result);
     }
 
     fn create(
