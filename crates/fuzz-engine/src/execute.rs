@@ -217,7 +217,9 @@ fn execute_with<E: Engine>(
             // and only the last 256 of them, so each anchor's copy stays bounded.
             let number = header.inner.number;
             let mut cache = db.cache.borrow_mut();
-            cache.block_hashes.insert(U256::from(number), header.hash_slow());
+            cache
+                .block_hashes
+                .insert(U256::from(number), header.hash_slow());
             if let Some(stale) = number.checked_sub(256) {
                 cache.block_hashes.remove(&U256::from(stale));
             }
