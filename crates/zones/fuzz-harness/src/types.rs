@@ -18,6 +18,22 @@ pub struct ZoneHarnessInput {
     /// `advanceTempo`, and judges how the zone answered.
     #[serde(default)]
     pub forged: Vec<ForgedAdvance>,
+    /// Zone blocks the sequencer opens with `advanceTempoHeaders`, importing Tempo headers and
+    /// nothing else, as a node catching up does. The portal work of the Tempo blocks they import
+    /// waits for the next full block. A directive on a chain's first block, on a block with
+    /// transactions or before T13 is ignored, and on a Tempo chain one never imports the Tempo
+    /// blocks the zone blocks after it need.
+    #[serde(default)]
+    pub checkpoints: Vec<CheckpointOnly>,
+}
+
+/// A checkpoint-only zone block: `block`, opened with `advanceTempoHeaders` over the next
+/// `headers` Tempo headers, taken between one and the most one zone block imports.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CheckpointOnly {
+    /// The zone block's number.
+    pub block: u64,
+    pub headers: u16,
 }
 
 /// The `advanceTempo` the harness opens zone block `block` with, changed by `fault`.

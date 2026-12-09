@@ -101,8 +101,13 @@ genesis) creates the zone and registers the key before depositing, for example i
 The fresh portal charges no deposit fee, so the recipient is minted the whole amount on the zone.
 The tests in `src/tests.rs` build such chains.
 
-Not yet delivered: checkpoint-only imports (`advanceTempoHeaders`), which the node uses to catch
-up; the empty batches the sequencer finalizes every `--zone.batch-interval-blocks` blocks; the
+A `ZoneHarnessInput::checkpoints` directive makes a zone block after the first checkpoint-only,
+as a node catching up builds it: its sole transaction is `advanceTempoHeaders` over the next
+Tempo headers (made up on a fixed or recorded L1), and the next full block imports the deposits
+and token enablements of the Tempo blocks it crossed, then finalizes a batch. On a Tempo chain a
+directive never takes the Tempo blocks the zone blocks after it need.
+
+Not yet delivered: the empty batches the sequencer finalizes every `--zone.batch-interval-blocks` blocks; the
 TIP-1094 address key a sequencer configured with one initializes after `advanceTempo`, without
 which a deposit to a zone deposit address resolves to no account; and keys the sequencer rotates
 to, as the harness holds only one.

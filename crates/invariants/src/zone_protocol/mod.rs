@@ -65,6 +65,28 @@ pub struct Executed {
     /// The forged `advanceTempo` calls a producer simulated, without committing them, before
     /// the block the step opens imported its own; empty for any other step.
     pub forged: Vec<Forged>,
+    /// What a checkpoint-only block's `advanceTempoHeaders` moved; `None` for any other step, or
+    /// when calls were not traced or the cursors were unread.
+    pub checkpoint: Option<Checkpoint>,
+}
+
+/// The inbox's cursors around an `advanceTempoHeaders` that returned, each before and after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checkpoint {
+    /// The Tempo headers the call imported.
+    pub headers: u64,
+    /// The Tempo block number the zone is anchored to.
+    pub anchor: (u64, u64),
+    /// The processed deposit number and queue hash.
+    pub deposits: ((u64, B256), (u64, B256)),
+    /// The processed token-enablement count and hash.
+    pub tokens: ((u64, B256), (u64, B256)),
+}
+
+impl fmt::Display for Checkpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "an advanceTempoHeaders over {} headers", self.headers)
+    }
 }
 
 /// A forged `advanceTempo`: the call a block opens with, changed as a dishonest sequencer would.

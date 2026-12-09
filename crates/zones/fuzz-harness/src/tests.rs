@@ -55,8 +55,8 @@ use zone_precompiles::{
 use zone_primitives::constants::{TEMPO_STATE_ADDRESS, zone_chain_id};
 
 use crate::{
-    L1Input, L1RecordedInput, L1StateInput, SEQUENCER_ENCRYPTION_KEY, Zone, ZoneHarnessInput,
-    engine::GENESIS, run,
+    CheckpointOnly, L1Input, L1RecordedInput, L1StateInput, SEQUENCER_ENCRYPTION_KEY, Zone,
+    ZoneHarnessInput, engine::GENESIS, run,
 };
 
 const ZONE_ID: u32 = 1;
@@ -268,6 +268,7 @@ fn execute_on(fork: TempoHardfork, l1: L1Input, blocks: Vec<Vec<Bytes>>) -> Temp
         l1,
         input,
         forged: Vec::new(),
+        checkpoints: Vec::new(),
     }) else {
         panic!("a blockchain input has a blockchain outcome");
     };
@@ -551,6 +552,7 @@ fn inputs_the_zone_node_would_not_execute_are_stopped(
         l1: L1Input::State(l1(true)),
         input,
         forged: Vec::new(),
+        checkpoints: Vec::new(),
     });
     let error = match outcome {
         TempoHarnessOutcome::Transaction(outcome) => outcome.error,
@@ -611,6 +613,7 @@ fn the_c_abi_takes_a_zone_input_and_reports_zone_capabilities() {
             vec![vec![transfer(0, RECIPIENT, 100)]],
         )),
         forged: Vec::new(),
+        checkpoints: Vec::new(),
     };
     let bytes = bincode_options().serialize(&input).unwrap();
     let mut out = vec![0; 1 << 20];
@@ -731,6 +734,7 @@ fn on_chain(
         l1: L1Input::Chain(tempo),
         input: TempoHarnessInput::Blockchain(zone),
         forged: Vec::new(),
+        checkpoints: Vec::new(),
     };
     let (TempoHarnessOutcome::Blockchain(outcome), rejection) = run(input) else {
         panic!("a blockchain input has a blockchain outcome");
@@ -930,6 +934,7 @@ fn l1_mirrored_policy_and_finite_outbox_allowance_hold_on_zones() {
         l1: L1Input::State(l1_state),
         input: TempoHarnessInput::Blockchain(input),
         forged: Vec::new(),
+        checkpoints: Vec::new(),
     }) else {
         panic!("a blockchain input has a blockchain outcome");
     };
@@ -991,6 +996,7 @@ fn an_address_reserved_from_t15_stops_reading_its_commitment_at_the_fork() {
         l1: L1Input::State(l1),
         input: TempoHarnessInput::Blockchain(input),
         forged: Vec::new(),
+        checkpoints: Vec::new(),
     }) else {
         panic!("a blockchain input has a blockchain outcome");
     };
@@ -1031,6 +1037,7 @@ fn a_zone_create_onto_a_committed_address_deploys_nothing() {
         l1: L1Input::State(l1),
         input,
         forged: Vec::new(),
+        checkpoints: Vec::new(),
     }) else {
         panic!("a blockchain input has a blockchain outcome");
     };
@@ -1127,6 +1134,7 @@ fn a_migrated_access_key_signs_under_its_primitive_grant_on_the_zone() {
         l1: L1Input::State(l1),
         input: TempoHarnessInput::Blockchain(input),
         forged: Vec::new(),
+        checkpoints: Vec::new(),
     }) else {
         panic!("a blockchain input has a blockchain outcome");
     };
@@ -1493,4 +1501,105 @@ fn deposits_past_a_t15_import_range_reach_the_zone_with_the_next_import() {
         path_usd_balance(&outcome, RECIPIENT),
         U256::from(DEPOSIT * (deposits + 1))
     );
+}
+
+/// The Tempo block number the zone in `outcome` last imported.
+fn tempo_number(outcome: &TempoExecutionOutcome) -> Option<U256> {
+    outcome
+        .final_state
+        .accounts
+        .get(&TEMPO_STATE_ADDRESS)
+        .and_then(|account| account.storage.get(&TEMPO_BLOCK_NUMBER_SLOT))
+        .copied()
+}
+
+/// Each Tempo block a full zone block imported, with the deposits it processed.
+fn imports(outcome: &TempoExecutionOutcome) -> Vec<(u64, u64)> {
+    outcome
+        .receipts
+        .iter()
+        .flat_map(|receipt| &receipt.logs)
+        .filter(|log| log.address == ZONE_INBOX_ADDRESS)
+        .filter_map(|log| TempoAdvanced::decode_log(log).ok())
+        .map(|event| (event.tempoBlockNumber, event.depositsProcessed.to::<u64>()))
+        .collect()
+}
+
+#[test]
+fn a_checkpoint_only_block_imports_made_up_headers_and_nothing_else() {
+    let input =
+        TempoHarnessInput::Blockchain(blockchain(TempoHardfork::T15, vec![vec![], vec![], vec![]]));
+    let (TempoHarnessOutcome::Blockchain(outcome), rejection) = run(ZoneHarnessInput {
+        l1: L1Input::State(l1(true)),
+        input,
+        forged: Vec::new(),
+        // The first block is always full, so its directive is ignored.
+        checkpoints: vec![
+            CheckpointOnly {
+                block: 1,
+                headers: 2,
+            },
+            CheckpointOnly {
+                block: 2,
+                headers: 3,
+            },
+        ],
+    }) else {
+        panic!("a blockchain input has a blockchain outcome");
+    };
+    assert_eq!(rejection, None);
+    assert!(
+        outcome.invariant_failures.is_empty(),
+        "{:#?}",
+        outcome.invariant_failures
+    );
+    // The checkpoint-only block holds only its advanceTempoHeaders; the full block after it
+    // finalizes a batch, as the sequencer's first full block after checkpoints does.
+    assert_eq!(
+        receipts(&outcome),
+        [ADVANCED, ADVANCED, ADVANCED, FINALIZED]
+    );
+    assert_eq!(imports(&outcome), [(1, 0), (5, 0)]);
+    assert_eq!(tempo_number(&outcome), Some(U256::from(5)));
+    assert!(outcome.invariant_counts["TEMPO-ZONE-CHECKPOINT-ONLY"].evaluated > 0);
+}
+
+#[test]
+fn a_deposit_a_checkpoint_only_block_skips_reaches_the_zone_with_the_next_full_import() {
+    let mut tempo = tempo_deposit_chain(SEQUENCER_ENCRYPTION_KEY, SEQUENCER_ENCRYPTION_KEY, 5);
+    // Tempo block 2 deposits, after block 1 set the zone up.
+    let mut chain = tempo.blocks.as_slice().to_vec();
+    let deposit = chain[0].txs.pop().expect("block 1 deposits");
+    chain[0].senders.pop();
+    chain[1].txs = vec![deposit];
+    chain[1].senders = vec![SENDER];
+    tempo.blocks = chain.try_into().expect("Tempo keeps its blocks");
+    let zone = blockchain(TempoHardfork::T15, vec![vec![], vec![], vec![]]);
+    let input = ZoneHarnessInput {
+        l1: L1Input::Chain(tempo),
+        input: TempoHarnessInput::Blockchain(zone),
+        forged: Vec::new(),
+        // Asks for more headers than the chain can spare and still anchor zone block 3.
+        checkpoints: vec![CheckpointOnly {
+            block: 2,
+            headers: 9,
+        }],
+    };
+    let (TempoHarnessOutcome::Blockchain(outcome), rejection) = run(input) else {
+        panic!("a blockchain input has a blockchain outcome");
+    };
+    assert_eq!(rejection, None);
+    assert!(
+        outcome.invariant_failures.is_empty(),
+        "{:#?}",
+        outcome.invariant_failures
+    );
+    // Zone block 2 checkpoints Tempo blocks 2 to 4, leaving block 5 for zone block 3, whose import
+    // takes the deposit block 2 made.
+    assert_eq!(
+        receipts(&outcome),
+        [ADVANCED, ADVANCED, ADVANCED, FINALIZED]
+    );
+    assert_eq!(imports(&outcome), [(1, 0), (5, 1)]);
+    assert_eq!(path_usd_balance(&outcome, RECIPIENT), U256::from(DEPOSIT));
 }

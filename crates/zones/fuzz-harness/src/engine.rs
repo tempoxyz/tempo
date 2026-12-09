@@ -3,7 +3,7 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     mem,
     sync::{
         Arc, LazyLock, Mutex,
@@ -113,6 +113,8 @@ pub struct Zone {
     /// How each forged `advanceTempo` simulated since the last step ended, which that step's
     /// checks judge.
     probed: Arc<Mutex<Vec<Forged>>>,
+    /// The Tempo headers each checkpoint-only zone block imports, by the block's number.
+    checkpoints: Arc<BTreeMap<u64, u64>>,
 }
 
 impl Zone {
@@ -146,7 +148,77 @@ impl Zone {
             imported_deposits: Default::default(),
             forged: Arc::new([]),
             probed: Default::default(),
+            checkpoints: Default::default(),
         }
+    }
+
+    /// The zone, opening each block `checkpoints` names with `advanceTempoHeaders` over as many
+    /// Tempo headers as it gives.
+    pub fn checkpointing(mut self, checkpoints: BTreeMap<u64, u64>) -> Self {
+        self.checkpoints = Arc::new(checkpoints);
+        self
+    }
+
+    /// How many Tempo headers the checkpoint-only zone blocks directly before zone block `block`
+    /// imported, whose portal work it owes.
+    fn skipped_before(&self, block: u64) -> u64 {
+        (0..block)
+            .rev()
+            .map_while(|number| self.checkpoints.get(&number))
+            .sum()
+    }
+
+    /// `advanceTempoHeaders` over the `count` Tempo headers from `number`, the child of the one
+    /// whose hash the zone holds, `parent_hash`: on a Tempo chain the blocks that applied,
+    /// otherwise headers made up at zone block `header`'s timestamp.
+    fn checkpoint(
+        &self,
+        header: &TempoHeader,
+        number: u64,
+        parent_hash: B256,
+        count: u64,
+        chain_id: u64,
+    ) -> Result<Recovered<TempoTxEnvelope>, BlockExecutionError> {
+        let headers = match &self.l1 {
+            L1::Chain(chain) => (number..number.saturating_add(count))
+                .map(|number| {
+                    chain
+                        .anchor(number)
+                        .map(|anchor| anchor.header().clone())
+                        .ok_or_else(|| {
+                            BlockValidationError::msg(format!(
+                                "no Tempo block {number} to checkpoint"
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            L1::State(_) | L1::Recorded(_) => {
+                let mut parent_hash = parent_hash;
+                (number..number.saturating_add(count))
+                    .map(|number| {
+                        let made_up = TempoHeader {
+                            inner: Header {
+                                number,
+                                parent_hash,
+                                timestamp: header.inner.timestamp,
+                                ..Default::default()
+                            },
+                            timestamp_millis_part: header.timestamp_millis_part,
+                            ..Default::default()
+                        };
+                        parent_hash = made_up.hash_slow();
+                        made_up
+                    })
+                    .collect()
+            }
+        };
+        let call = IZoneInbox::advanceTempoHeadersCall {
+            headers: headers
+                .iter()
+                .map(|header| Bytes::from(alloy_rlp::encode(header)))
+                .collect(),
+        };
+        Ok(system_tx(chain_id, ZONE_INBOX_ADDRESS, call.abi_encode()))
     }
 
     /// The zone, simulating `forged` before the blocks they name open.
@@ -464,8 +536,10 @@ impl Engine for Zone {
 
     /// `advanceTempo` to the direct child of the Tempo block the zone last imported. On a Tempo
     /// chain it imports that block's header with the portal work the sequencer would, as
-    /// `L1Chain::portal_work` prepares it; otherwise a header made up at the zone block's
-    /// timestamp, with no deposits, decryptions or newly enabled tokens.
+    /// `L1Chain::portal_work` prepares it, including what the checkpoint-only blocks before it
+    /// deferred; otherwise a header made up at the zone block's timestamp, with no deposits,
+    /// decryptions or newly enabled tokens. A checkpoint-only block opens with
+    /// `advanceTempoHeaders` instead, as [`Zone::checkpoint`] builds it.
     fn open_block(
         &self,
         evm: &mut TempoEvm<'_>,
@@ -480,6 +554,17 @@ impl Engine for Zone {
         )?
         .checked_add(1)
         .ok_or_else(|| BlockValidationError::msg("the next Tempo block number overflows"))?;
+        if let Some(&count) = self.checkpoints.get(&header.inner.number) {
+            self.imported_deposits.store(false, Ordering::Relaxed);
+            return Ok(vec![self.checkpoint(
+                header,
+                number,
+                parent_hash,
+                count,
+                chain_id,
+            )?]);
+        }
+        let skipped = self.skipped_before(header.inner.number);
         let advance = match &self.l1 {
             L1::State(_) | L1::Recorded(_) => Advance {
                 header: TempoHeader {
@@ -505,7 +590,7 @@ impl Engine for Zone {
                     IZoneInbox::processedDepositNumberCall {},
                 )?;
                 let mut prepared = chain
-                    .portal_work(number, portal_address(zone_id), processed)
+                    .portal_work(number, portal_address(zone_id), processed, skipped)
                     .map_err(|err| {
                         BlockValidationError::msg(format!(
                             "the sequencer cannot import Tempo block {number}: {err:#}"
@@ -520,19 +605,26 @@ impl Engine for Zone {
                 }
             }
         };
-        self.imported_deposits
-            .store(!advance.deposits.is_empty(), Ordering::Relaxed);
+        // The sequencer also finalizes a batch in the first full block after checkpoint-only ones.
+        self.imported_deposits.store(
+            !advance.deposits.is_empty() || skipped != 0,
+            Ordering::Relaxed,
+        );
         self.probe_forged(evm, header.inner.number, &advance, chain_id);
         Ok(vec![advance.tx(chain_id)])
     }
 
     /// `finalizeWithdrawalBatch` over the withdrawals the block left pending, as the sequencer
-    /// closes a block that requested any or imported deposits. Any other block needs no batch.
+    /// closes a block that requested any, imported deposits or follows checkpoint-only blocks.
+    /// Any other block, and a checkpoint-only one, needs no batch.
     fn close_block(
         &self,
         evm: &mut TempoEvm<'_>,
         header: &TempoHeader,
     ) -> Result<Vec<Recovered<TempoTxEnvelope>>, BlockExecutionError> {
+        if self.checkpoints.contains_key(&header.inner.number) {
+            return Ok(Vec::new());
+        }
         let pending = view(
             evm,
             ZONE_OUTBOX_ADDRESS,
@@ -593,19 +685,24 @@ impl L1Chain {
 
     /// The portal work a sequencer imports with Tempo block `number`, a full import, into a zone
     /// whose inbox processed the first `processed` entries of `portal`'s deposit queue, prepared
-    /// as its node prepares it ([`L1BlockDeposits::prepare_many`]).
+    /// as its node prepares it ([`L1BlockDeposits::prepare_many`]). The `skipped` Tempo blocks
+    /// before `number` were imported by checkpoint-only zone blocks, which left their portal work
+    /// to this import.
     ///
     /// The node reads the portal's events from each block's logs and binds each encryption key the
     /// portal registers to the private key it holds, [`SEQUENCER_ENCRYPTION_KEY`]; one it does not
     /// hold stops it. It owes the queue entries Tempo appended up to `number` that the zone has not
     /// processed: those an earlier import deferred, then the block's own, up to the end of the
     /// range the portal lets one import take from T15 (all of them before). It imports the tokens
-    /// the block enables, and decrypts each deposit to the key it names, or proves the failure.
+    /// the skipped blocks and this one enable, and decrypts each deposit to the key it names, or
+    /// proves the failure. Deferred work goes first, as one block at the Tempo block before
+    /// `number`, present whenever deposits or skipped blocks are owed.
     fn portal_work(
         &self,
         number: u64,
         portal: Address,
         processed: u64,
+        skipped: u64,
     ) -> eyre::Result<PreparedL1Block> {
         let anchor = self
             .anchor(number)
@@ -615,6 +712,7 @@ impl L1Chain {
         )?]);
         let mut entries = 0;
         let mut deferred = Vec::new();
+        let mut deferred_tokens = Vec::new();
         let mut current = L1PortalEvents::default();
         for (block, logs) in (0..=number).zip(&self.logs).skip(1) {
             let mut events = L1PortalEvents::default();
@@ -641,6 +739,8 @@ impl L1Chain {
             }
             if block == number {
                 current.enabled_tokens = events.enabled_tokens;
+            } else if block + skipped >= number {
+                deferred_tokens.extend(events.enabled_tokens);
             }
         }
 
@@ -659,7 +759,7 @@ impl L1Chain {
         };
         // Deferred entries first, as one block at the import that deferred them, then the block's.
         let mut work = Vec::with_capacity(2);
-        if !deferred.is_empty() {
+        if !deferred.is_empty() || skipped != 0 {
             let previous = self
                 .anchor(number - 1)
                 .ok_or_eyre("an earlier Tempo block deferred deposits")?;
@@ -667,7 +767,10 @@ impl L1Chain {
             current.deposits.truncate(range - deferred.len());
             work.push(L1BlockDeposits {
                 header: SealedHeader::seal_slow(previous.header().clone()),
-                events: L1PortalEvents::from_deposits(deferred),
+                events: L1PortalEvents {
+                    enabled_tokens: deferred_tokens,
+                    ..L1PortalEvents::from_deposits(deferred)
+                },
             });
         } else {
             current.deposits.truncate(range);

@@ -1,6 +1,6 @@
 //! Zones on a Tempo chain the harness executes: each zone block anchors to the next Tempo block.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use tempo_fuzz_engine::{Anchor, Rejection, execute_anchored};
 use tempo_fuzz_types::{
@@ -24,6 +24,7 @@ pub(crate) fn run(
     tempo: &TempoBlockchainInput,
     mut input: TempoHarnessInput,
     forged: Vec<ForgedAdvance>,
+    checkpoints: BTreeMap<u64, u64>,
 ) -> (TempoHarnessOutcome, Option<Rejection>) {
     if let Some(why) = invalid(tempo, &input) {
         let rejection = Rejection::new(ErrorClass::InvalidInput, why);
@@ -40,10 +41,13 @@ pub(crate) fn run(
     {
         return (failed(&input, l1), l1_rejection);
     }
-    if let Err(why) = anchor(&mut input, tempo, &anchors[1..]) {
-        let rejection = Rejection::new(ErrorClass::InvalidInput, why);
-        return (failed(&input, stopped(&rejection)), Some(rejection));
-    }
+    let checkpoints = match anchor(&mut input, tempo, &anchors[1..], &checkpoints) {
+        Ok(checkpoints) => checkpoints,
+        Err(why) => {
+            let rejection = Rejection::new(ErrorClass::InvalidInput, why);
+            return (failed(&input, stopped(&rejection)), Some(rejection));
+        }
+    };
     // What each block that applied emitted, which the sequencer reads the portal's events from.
     let mut logs = vec![Vec::new(); anchors.len()];
     for receipt in &l1.receipts {
@@ -52,7 +56,9 @@ pub(crate) fn run(
         }
     }
     let (senders, named) = watched(&input);
-    let zone = Zone::new(L1::chain(anchors, logs), senders, named).forging(forged);
+    let zone = Zone::new(L1::chain(anchors, logs), senders, named)
+        .forging(forged)
+        .checkpointing(checkpoints);
     let (mut outcome, mut rejection) = tempo_fuzz_engine::run(&zone, input);
     if let TempoHarnessOutcome::State(zone) | TempoHarnessOutcome::Blockchain(zone) = &mut outcome
         && let Some(l1_rejection) = add(zone, l1, l1_rejection)
@@ -80,19 +86,24 @@ fn invalid(tempo: &TempoBlockchainInput, input: &TempoHarnessInput) -> Option<&'
     (blocks > tempo.blocks.as_slice().len()).then_some("more zone blocks than Tempo blocks")
 }
 
-/// Anchors `input`'s zone blocks to `anchors`, the Tempo blocks that applied: each takes its
-/// anchor's timestamp and hardfork, the zone takes the chain's schedule, and blocks past the last
-/// anchor are dropped. Fails on a header that is not a context.
+/// Anchors `input`'s zone blocks to `anchors`, the Tempo blocks that applied, in order: a full
+/// block imports the next one, a checkpoint-only block as many of the next as `checkpoints` gives
+/// it, never so many that a later block has none left. Each takes the timestamp and hardfork of
+/// the last it imports, the zone takes the chain's schedule, and blocks past the last anchor are
+/// dropped. Returns the headers each checkpoint-only block that runs imports. Fails on a header
+/// that is not a context.
 fn anchor(
     input: &mut TempoHarnessInput,
     tempo: &TempoBlockchainInput,
     anchors: &[Anchor],
-) -> Result<(), &'static str> {
+    checkpoints: &BTreeMap<u64, u64>,
+) -> Result<BTreeMap<u64, u64>, &'static str> {
     let at = |context: &mut BlockContextInput, anchor: &Anchor| {
         context.timestamp = anchor.header().inner.timestamp;
         context.timestamp_millis_part = anchor.header().timestamp_millis_part;
         context.hardfork = anchor.spec();
     };
+    let mut effective = BTreeMap::new();
     match input {
         TempoHarnessInput::Transaction(_) => {}
         TempoHarnessInput::State(state) => {
@@ -102,17 +113,32 @@ fn anchor(
         TempoHarnessInput::Blockchain(chain) => {
             chain.chain_spec.hardforks = tempo.chain_spec.hardforks.clone();
             let mut blocks = chain.blocks.as_slice().to_vec();
-            blocks.truncate(anchors.len());
-            for (block, anchor) in blocks.iter_mut().zip(anchors) {
+            let (count, mut next, mut kept) = (blocks.len(), 0, 0);
+            for block in &mut blocks {
+                if next == anchors.len() {
+                    break;
+                }
                 let BlockHeaderInput::Context(context) = &mut block.header else {
                     return Err("a zone on a Tempo chain needs context headers");
                 };
-                at(context, anchor);
+                kept += 1;
+                let spare = (anchors.len() - next).saturating_sub(count - kept).max(1);
+                let headers = match checkpoints.get(&context.block_number) {
+                    Some(&headers) => {
+                        let headers = usize::try_from(headers).unwrap_or(usize::MAX).min(spare);
+                        effective.insert(context.block_number, headers as u64);
+                        headers
+                    }
+                    None => 1,
+                };
+                next += headers;
+                at(context, &anchors[next - 1]);
             }
+            blocks.truncate(kept);
             chain.blocks = blocks.try_into().expect("a chain keeps its first block");
         }
     }
-    Ok(())
+    Ok(effective)
 }
 
 /// An outcome with only `rejection`'s error.

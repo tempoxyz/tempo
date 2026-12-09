@@ -737,6 +737,7 @@ mod tests {
                 l1: L1Input::Recorded(l1),
                 input,
                 forged: Vec::new(),
+                checkpoints: Vec::new(),
             });
             let TempoHarnessOutcome::Blockchain(outcome) = outcome else {
                 panic!("a corpus block is a blockchain input");

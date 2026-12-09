@@ -11,7 +11,9 @@ use tempo_contracts::{
 };
 use tempo_primitives::TempoAddressExt as _;
 
-use super::{CallEnd, EntryKind, Executed, Identity, Movement, QueuePositions, Settled};
+use super::{
+    CallEnd, Checkpoint, EntryKind, Executed, Identity, Movement, QueuePositions, Settled,
+};
 use crate::{Check, TempoHardfork, Verdict};
 
 /// A zone step against the protocol rules its transfers, supply changes, registry changes and
@@ -799,6 +801,35 @@ pub const CHECKS: &[Check<Executed>] = &[
             }
         },
     },
+    // A checkpoint-only block authenticates Tempo headers and nothing else: the portal work of the
+    // Tempo blocks it crosses waits, in order, for the next full block.
+    // <https://github.com/tempoxyz/tempo/blob/c7dd852dba8e9384d272a11594f81ce1a1d122f8/zones/specs/spec.md#L894-L896>
+    check! {
+        id: "TEMPO-ZONE-CHECKPOINT-ONLY",
+        doc: "An advanceTempoHeaders advances the imported Tempo block number by exactly the headers it imports and leaves the processed deposit and token-enablement cursors unchanged.",
+        tip: "TIP-1096",
+        over: |m: &Executed| m.checkpoint.iter(),
+        judge: |_, checkpoint| {
+            let Checkpoint { headers, anchor: (before, after), deposits, tokens } = **checkpoint;
+            if before.checked_add(headers) != Some(after) {
+                return Some(Verdict::Broken(format!(
+                    "imported {headers} headers while the anchor moved {before} -> {after}"
+                )));
+            }
+            if deposits.0 != deposits.1 {
+                return Some(Verdict::Broken(format!(
+                    "moved the processed deposits {:?} -> {:?}",
+                    deposits.0, deposits.1
+                )));
+            }
+            ensure!(
+                tokens.0 == tokens.1,
+                "moved the processed token enablements {:?} -> {:?}",
+                tokens.0,
+                tokens.1
+            )
+        },
+    },
 ];
 
 /// Whether `t` moves an account's funds as a transfer-family call does, rather than minting,
@@ -1012,6 +1043,7 @@ mod tests {
             }),
             settlement: None,
             forged: Vec::new(),
+            checkpoint: None,
         }
     }
 
@@ -1894,6 +1926,24 @@ mod tests {
         for entry in &mut m.settlement.as_mut().unwrap().entries {
             entry.to = None;
         }
+    }
+
+    #[test]
+    fn a_checkpoint_moves_only_the_anchor_by_its_headers() {
+        let judge = |anchor, deposits: u64, tokens: u64| {
+            let mut m = executed();
+            m.checkpoint = Some(Checkpoint {
+                headers: 3,
+                anchor,
+                deposits: ((4, B256::ZERO), (deposits, B256::ZERO)),
+                tokens: ((1, B256::ZERO), (tokens, B256::ZERO)),
+            });
+            broken(&m)
+        };
+        assert_eq!(judge((7, 10), 4, 1), Vec::<String>::new());
+        assert_eq!(judge((7, 9), 4, 1), ["TEMPO-ZONE-CHECKPOINT-ONLY"]);
+        assert_eq!(judge((7, 10), 5, 1), ["TEMPO-ZONE-CHECKPOINT-ONLY"]);
+        assert_eq!(judge((7, 10), 4, 2), ["TEMPO-ZONE-CHECKPOINT-ONLY"]);
     }
 
     #[test]

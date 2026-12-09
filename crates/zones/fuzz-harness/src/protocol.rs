@@ -46,7 +46,7 @@ use tempo_fuzz_types::InvariantInfo;
 use tempo_invariants::{
     Ran,
     zone_protocol::{
-        self, AddressKeys, CallEnd, CreditEvent, EntryKind, Executed, Forged, Identity,
+        self, AddressKeys, CallEnd, Checkpoint, CreditEvent, EntryKind, Executed, Forged, Identity,
         IdentityCall, MirroredWrite, Movement, PausedRead, QueueEntry, QueuePositions, Route,
         ScopedRead, Settled, Settlement, TransferCall, Withdrawal, WithdrawalCap,
         WithdrawalIdentity,
@@ -239,7 +239,37 @@ impl Reads<'_, '_> {
             address_keys: self.address_keys(),
             reads: user.then(|| self.reads(identity_changed)).flatten(),
             forged: Vec::new(),
+            checkpoint: if user { None } else { self.checkpoint() },
         }
+    }
+
+    /// The inbox's cursors around the step's `advanceTempoHeaders`, when one returned.
+    fn checkpoint(&self) -> Option<Checkpoint> {
+        let call = self
+            .effects()
+            .calls_of::<IZoneInbox::advanceTempoHeadersCall>(ZONE_INBOX_ADDRESS)
+            .find(|(frame, _)| frame.committed && matches!(frame.outcome, Outcome::Return(_)))
+            .map(|(_, call)| call)?;
+        let inbox = ZoneInbox::new();
+        let around = |number: &Slot<u64>, hash: &Slot<B256>| {
+            Some((
+                (self.before(number)?, self.before(hash)?),
+                (self.after(number)?, self.after(hash)?),
+            ))
+        };
+        let anchor = anchor_slot();
+        Some(Checkpoint {
+            headers: call.headers.len() as u64,
+            anchor: (self.before(&anchor)?, self.after(&anchor)?),
+            deposits: around(
+                &inbox.processed_deposit_number,
+                &inbox.processed_deposit_queue_hash,
+            )?,
+            tokens: around(
+                &inbox.processed_enabled_token_count,
+                &inbox.processed_token_enablement_hash,
+            )?,
+        })
     }
 
     /// Each transfer-family call on a zone TIP-20 from outside the inbox and outbox, decoded as

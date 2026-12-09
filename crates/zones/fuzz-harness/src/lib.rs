@@ -15,36 +15,71 @@ mod protocol;
 mod types;
 
 use core::ffi::c_int;
+use std::collections::BTreeMap;
 
 use alloy_eips::Decodable2718 as _;
 use alloy_primitives::Address;
 use reth_primitives_traits::transaction::signed::SignedTransaction as _;
 use tempo_fuzz_engine::{Rejection, ffi};
-use tempo_fuzz_types::{PreState, TempoHarnessInput, TempoHarnessOutcome};
+use tempo_fuzz_types::{BlockHeaderInput, PreState, TempoHarnessInput, TempoHarnessOutcome};
 use tempo_primitives::TempoTxEnvelope;
+use zone_primitives::constants::MAX_TEMPO_HEADERS_PER_ZONE_BLOCK;
 
 pub use accounts::Last;
 pub use engine::{L1, L1Chain, SEQUENCER_ENCRYPTION_KEY, Zone};
 pub use types::{
-    AdvanceFault, ForgedAdvance, L1Input, L1RecordedInput, L1StateInput, ZoneHarnessInput,
+    AdvanceFault, CheckpointOnly, ForgedAdvance, L1Input, L1RecordedInput, L1StateInput,
+    ZoneHarnessInput,
 };
 
 /// Executes `input` on a zone that reads its L1 state. Returns the outcome and, unless its error
 /// is `None`, why it stopped short.
 pub fn run(input: ZoneHarnessInput) -> (TempoHarnessOutcome, Option<Rejection>) {
+    let checkpoints = checkpoints(&input.input, &input.checkpoints);
     match input.l1 {
         L1Input::State(l1) => {
             let (senders, named) = watched(&input.input);
-            let zone = Zone::new(L1::state(l1), senders, named).forging(input.forged);
+            let zone = Zone::new(L1::state(l1), senders, named)
+                .forging(input.forged)
+                .checkpointing(checkpoints);
             tempo_fuzz_engine::run(&zone, input.input)
         }
-        L1Input::Chain(tempo) => chain::run(&tempo, input.input, input.forged),
+        L1Input::Chain(tempo) => chain::run(&tempo, input.input, input.forged, checkpoints),
         L1Input::Recorded(l1) => {
             let (senders, named) = watched(&input.input);
-            let zone = Zone::new(L1::recorded(l1), senders, named).forging(input.forged);
+            let zone = Zone::new(L1::recorded(l1), senders, named)
+                .forging(input.forged)
+                .checkpointing(checkpoints);
             tempo_fuzz_engine::run(&zone, input.input)
         }
     }
+}
+
+/// The headers each checkpoint-only zone block of `input` imports, by the block's number: the
+/// `directives` on a chain's blocks after its first whose header the harness builds and that hold
+/// no transaction, each clamped to the most one block imports, the last for a block winning.
+pub(crate) fn checkpoints(
+    input: &TempoHarnessInput,
+    directives: &[CheckpointOnly],
+) -> BTreeMap<u64, u64> {
+    let TempoHarnessInput::Blockchain(chain) = input else {
+        return BTreeMap::new();
+    };
+    let blocks = chain.blocks.as_slice();
+    let BlockHeaderInput::Context(first) = &blocks[0].header else {
+        return BTreeMap::new();
+    };
+    let first = first.block_number;
+    directives
+        .iter()
+        .filter_map(|directive| {
+            let index = usize::try_from(directive.block.checked_sub(first)?).ok()?;
+            let block = blocks.get(index).filter(|_| index != 0)?;
+            let built = matches!(block.header, BlockHeaderInput::Context(_));
+            let headers = u64::from(directive.headers).min(MAX_TEMPO_HEADERS_PER_ZONE_BLOCK as u64);
+            (built && block.txs.is_empty() && headers != 0).then_some((directive.block, headers))
+        })
+        .collect()
 }
 
 /// The accounts `input` names, which the account checks watch: its senders, and its pre-state's.
