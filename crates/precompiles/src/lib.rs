@@ -367,13 +367,7 @@ where
             )));
         }
 
-        // GasBurn charges no input cost for canonical `burnGas` calldata, so such a call with less
-        // gas than the input cost can still burn a smaller amount. Any other length keeps the
-        // check, so copying the input below stays bounded by gas.
-        let input_len = evm.message_input(message).len();
-        let free_input =
-            message.call_target == GAS_BURN_ADDRESS && input_len == gas_burn::BURN_GAS_CALLDATA_LEN;
-        if !free_input && !has_input_gas(self.spec, input_len, gas.remaining()) {
+        if !has_input_gas(self.spec, evm.message_input(message).len(), gas.remaining()) {
             return Some(Err(PrecompileHalt::OutOfGas.into()));
         }
         Some(self.execute_in_frame(evm, message, gas, |input| {
@@ -1327,16 +1321,16 @@ mod tests {
     }
 
     /// Returns the gas spent by a successful `burnGas(amount)` call given `gas_limit`, or `None`
-    /// when it runs out of gas.
-    #[test_case(MessageKind::Call, 1_000_000, U256::ZERO => Some(0))]
-    #[test_case(MessageKind::Call, 1_000_000, U256::from(1_000_000) => Some(1_000_000))]
-    #[test_case(MessageKind::Call, 1_000_000, U256::from(1_000_001) => None)]
+    /// when it runs out of gas. The 36 bytes of calldata pay a 60 gas input cost on top of `amount`.
+    #[test_case(MessageKind::Call, 1_000_000, U256::ZERO => Some(60))]
+    #[test_case(MessageKind::Call, 1_000_000, U256::from(999_940) => Some(1_000_000))]
+    #[test_case(MessageKind::Call, 1_000_000, U256::from(999_941) => None)]
     #[test_case(MessageKind::Call, 1_000_000, U256::from(u64::MAX) + U256::ONE => None)]
-    #[test_case(MessageKind::Call, 10, U256::from(10) => Some(10))]
-    #[test_case(MessageKind::Call, 10, U256::from(11) => None)]
-    #[test_case(MessageKind::StaticCall, 1_000_000, U256::ZERO => Some(0))]
-    #[test_case(MessageKind::StaticCall, 1_000_000, U256::from(1_000_000) => Some(1_000_000))]
-    #[test_case(MessageKind::StaticCall, 1_000_000, U256::from(1_000_001) => None)]
+    #[test_case(MessageKind::Call, 60, U256::ZERO => Some(60))]
+    #[test_case(MessageKind::Call, 59, U256::ZERO => None)]
+    #[test_case(MessageKind::StaticCall, 1_000_000, U256::ZERO => Some(60))]
+    #[test_case(MessageKind::StaticCall, 1_000_000, U256::from(999_940) => Some(1_000_000))]
+    #[test_case(MessageKind::StaticCall, 1_000_000, U256::from(999_941) => None)]
     fn test_gas_burn_consumes_requested_gas(
         kind: MessageKind,
         gas_limit: u64,
@@ -1346,8 +1340,8 @@ mod tests {
         gas_burn_spent(kind, gas_limit, input)
     }
 
-    /// Calldata longer than canonical `burnGas` calldata pays the input cost of 30 gas per word,
-    /// so the copy of long input stays bounded by gas.
+    /// Calldata pays the input cost of 30 gas per word, so trailing bytes past the `burnGas`
+    /// arguments pay for their copy.
     #[test_case(1_000_000, 32 => Some(90))]
     #[test_case(1_000_000, 1 => Some(60))]
     #[test_case(89, 32 => None)]

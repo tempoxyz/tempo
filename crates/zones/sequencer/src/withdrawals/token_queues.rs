@@ -7,7 +7,7 @@
 //! capacity now covers, without waiting for someone else to do so. Every decision is made from the
 //! portal's current state, so a restart loses nothing.
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::atomic::Ordering, time::Duration};
 
 use alloy_network::ReceiptResponse as _;
 use alloy_primitives::{Address, U256};
@@ -40,7 +40,8 @@ use crate::{
 /// whose token balance was zero. `test_gas_drainsFitQueuedEntryReservation` in
 /// `crates/zones/contracts` checks drains against this allowance. Records are created in TIP-1060
 /// `Refund` mode, so storage the drain creates is charged upfront whatever credits the portal
-/// holds.
+/// holds. A token's first drain also pays the one-off 250,000 `NewAccountCost` for nonce 0 of its
+/// nonce key, which the traces above exclude and which the planned limit still covers.
 const QUEUED_ENTRY_GAS: u64 = 400_000;
 
 /// Deadline for each of a drain pass's reads: the hardfork check, pause flag and enabled tokens
@@ -126,11 +127,13 @@ impl WithdrawalProcessor {
             return Ok(false);
         };
         let mut backlogs = Vec::new();
+        let mut complete = true;
         for chunk in tokens.chunks(QUEUE_READ_CHUNK) {
             match within(QUEUE_READ_TIMEOUT, self.read_token_queue_backlogs(chunk)).await {
                 Ok(found) => backlogs.extend(found),
                 Err(error) => {
-                    self.drain_metrics.drains_failed_total.increment(1);
+                    complete = false;
+                    self.drain_metrics.queue_reads_failed_total.increment(1);
                     warn!(%error, tokens = ?chunk, "Failed to read token queue bounds");
                 }
             }
@@ -138,7 +141,10 @@ impl WithdrawalProcessor {
         let pending = backlogs.iter().fold(0u64, |total, (_, head, tail)| {
             total.saturating_add(tail - head)
         });
-        self.drain_metrics.pending_entries.set(pending as f64);
+        let last = self.pending_entries.load(Ordering::Relaxed);
+        let reported = reported_pending_entries(last, pending, complete);
+        self.pending_entries.store(reported, Ordering::Relaxed);
+        self.drain_metrics.pending_entries.set(reported as f64);
         if paused {
             debug!(pending, "Portal is paused; token queues are not drained");
             return Ok(false);
@@ -150,7 +156,7 @@ impl WithdrawalProcessor {
             {
                 Ok(queues) => queues,
                 Err(error) => {
-                    self.drain_metrics.drains_failed_total.increment(1);
+                    self.drain_metrics.queue_reads_failed_total.increment(1);
                     let tokens: Vec<_> = chunk.iter().map(|(token, ..)| *token).collect();
                     warn!(%error, ?tokens, "Failed to read token queue heads");
                     continue;
@@ -471,6 +477,13 @@ fn plan_drain(queue: &TokenQueue, max_batch_gas: u64) -> (u64, u64) {
     )
 }
 
+/// The `pending_entries` value to report after a scan that summed `pending` entries. A scan where
+/// some chunk's read failed misses that chunk's tokens, so its sum is only a lower bound and never
+/// lowers the `last` value reported.
+fn reported_pending_entries(last: u64, pending: u64, complete: bool) -> u64 {
+    if complete { pending } else { last.max(pending) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -686,8 +699,10 @@ mod tests {
         const ONE_RECORD: u64 = 1_114_430;
         const TWO_RECORDS: u64 = 1_667_482;
         const NEXT_RECORD: u64 = 284_162;
-        // Intrinsic gas, calldata, and the first use of the token's nonce key (cold load and set).
-        const INTRINSIC_AND_CALLDATA: u64 = 21_000 + 400 + 2_100 + 20_000 + 2 * 100;
+        // Intrinsic gas, calldata, and the first use of the token's nonce key: since T1 a nonce-0
+        // transaction pays `NewAccountCost`, 250,000 on T15 (`crates/hardfork/src/gas_params.rs`).
+        const NEW_ACCOUNT_COST: u64 = 250_000;
+        const INTRINSIC_AND_CALLDATA: u64 = 21_000 + 400 + NEW_ACCOUNT_COST;
 
         for max_batch_gas in [DEFAULT_MAX_WITHDRAWAL_BATCH_GAS, MAX_WITHDRAWAL_BATCH_GAS] {
             for unpaid in 1..=200 {
@@ -703,6 +718,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A complete scan reports its sum; an incomplete one never lowers the last value, but raises
+    /// it, including from the initial zero.
+    #[test]
+    fn reports_pending_entries_as_lower_bound_after_failed_read() {
+        assert_eq!(reported_pending_entries(10, 3, true), 3);
+        assert_eq!(reported_pending_entries(10, 3, false), 10);
+        assert_eq!(reported_pending_entries(0, 3, false), 3);
+        assert_eq!(reported_pending_entries(3, 10, false), 10);
     }
 
     /// The drain rescans only when its receipt shows `maxEntries` records completed.

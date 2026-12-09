@@ -257,8 +257,7 @@ contract ZonePortal is IZonePortal {
     /// @notice Key that creates orgs, assigns their admins and administers org 0 on the zone's
     ///         ZoneIdentity predeploy.
     /// @dev Packed after the token cursor flag in slot 28, so the zone reads it with the flags it
-    ///      already reads. Read from finalized Tempo state by ZoneIdentity. Internal, without a
-    ///      getter, to keep the runtime under the code size limit; read it from storage.
+    ///      already reads. Read from finalized Tempo state by ZoneIdentity.
     address internal _identityRegistrar;
 
     /// @notice Whether the zone enforces ZoneIdentity org edges on transfers, deposits and
@@ -740,6 +739,11 @@ contract ZonePortal is IZonePortal {
     /// @notice Return whether account allowlist enforcement is enabled.
     function isAccessEnforced() public view returns (bool) {
         return _isAccessEnforced;
+    }
+
+    /// @inheritdoc IZonePortal
+    function isIdentityEnforced() external view returns (bool) {
+        return _identityEnforced;
     }
 
     /// @notice Return whether callback gateway registration enforcement is disabled.

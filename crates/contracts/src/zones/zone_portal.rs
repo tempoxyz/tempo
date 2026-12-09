@@ -339,6 +339,7 @@ crate::sol! {
         function setAccessMode(bool enforced) external;
         function isGatewayOpen() external view returns (bool);
         function setGatewayMode(bool enforced) external;
+        function isIdentityEnforced() external view returns (bool);
         function setIdentityConfig(address registrar, bool enforced) external;
         /// TIP-1094: called by native TIP-20 routing after crediting the portal. Active from T15.
         function depositVirtual(
