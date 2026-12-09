@@ -4346,3 +4346,71 @@ fn the_transaction_gas_cap_rises_at_t1a() {
     assert_eq!(outcome.invariant_failures, []);
     assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
 }
+
+/// A Tempo AA batch whose first call CREATEs a contract and whose later call reverts leaves no
+/// code at the derived address and consumes the protocol nonce once, while a later call that
+/// self-destructs the contract it just created leaves the batch successful with no code there,
+/// which TEMPO-TX-CREATE-ADDRESS accepts.
+#[test]
+fn an_aa_batch_create_leaves_no_code_when_a_later_call_reverts_or_self_destructs() {
+    // Initcode returning `runtime` (at most 32 bytes) as the contract's code.
+    let deploy = |runtime: &[u8]| {
+        let len = u8::try_from(runtime.len()).unwrap();
+        let mut initcode = vec![opcode::PUSH1 + len - 1];
+        initcode.extend_from_slice(runtime);
+        initcode.extend_from_slice(&[
+            opcode::PUSH1,
+            0,
+            opcode::MSTORE,
+            opcode::PUSH1,
+            len,
+            opcode::PUSH1,
+            32 - len,
+            opcode::RETURN,
+        ]);
+        Bytes::from(initcode)
+    };
+    let batch = |nonce: u64, runtime: &[u8]| {
+        encode_aa(TempoTransaction {
+            nonce,
+            gas_limit: 2_000_000,
+            calls: vec![
+                Call::new(TxKind::Create, deploy(runtime)),
+                Call::new(TxKind::Call(SENDER.create(nonce)), Bytes::new()),
+            ],
+            ..aa_base()
+        })
+    };
+    let blocks = vec![block(
+        BlockHeaderInput::Context(context(TempoHardfork::T4, T4_NOW)),
+        vec![
+            batch(0, &[opcode::PUSH1, 0, opcode::PUSH1, 0, opcode::REVERT]),
+            batch(1, &[opcode::CALLER, opcode::SELFDESTRUCT]),
+        ],
+    )];
+    let (outcome, rejection) = run_on(&Tempo, input(genesis(), blocks));
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.invariant_failures, []);
+    assert_eq!(
+        outcome
+            .receipts
+            .iter()
+            .map(|receipt| receipt.outcome.clone())
+            .collect::<Vec<_>>(),
+        [TxOutcome::Revert, TxOutcome::Success]
+    );
+    // The second batch executing at nonce 1 shows the first consumed exactly one nonce.
+    assert_eq!(outcome.final_state.accounts[&SENDER].nonce, 2);
+    for nonce in [0, 1] {
+        let created = SENDER.create(nonce);
+        assert!(
+            outcome
+                .final_state
+                .accounts
+                .get(&created)
+                .is_none_or(|account| account.code.is_empty()),
+            "code left at {created}"
+        );
+    }
+    assert_eq!(counts(&outcome, tx::CREATE_ADDRESS), (2, 2, 0));
+}
