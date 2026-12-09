@@ -612,7 +612,7 @@ async fn collect_tempo_witness(
         return Ok((initial_header, Vec::new()));
     }
 
-    let advance = IZoneInbox::advanceTempoCall::abi_decode(
+    let advance = IZoneInbox::advanceTempo_0Call::abi_decode(
         first_tx_input.ok_or_eyre("Zone block has no advanceTempo transaction")?,
     )
     .wrap_err("decode opening advanceTempo transaction")?;
@@ -2399,7 +2399,7 @@ mod tests {
         }]);
         let mut checkpoint = TempoHeader::default();
         checkpoint.inner.number = 10;
-        let first_tx_input = IZoneInbox::advanceTempoCall {
+        let first_tx_input = IZoneInbox::advanceTempo_0Call {
             header: alloy_rlp::encode(&checkpoint).into(),
             deposits: Vec::new(),
             decryptions: Vec::new(),
@@ -2580,7 +2580,7 @@ mod tests {
         }]);
         let mut checkpoint = TempoHeader::default();
         checkpoint.inner.number = 10;
-        let first_tx_input = IZoneInbox::advanceTempoCall {
+        let first_tx_input = IZoneInbox::advanceTempo_0Call {
             header: alloy_rlp::encode(&checkpoint).into(),
             deposits: Vec::new(),
             decryptions: Vec::new(),

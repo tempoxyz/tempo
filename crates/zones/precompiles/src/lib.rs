@@ -77,6 +77,7 @@ pub mod receive_policy_guard;
 mod signature_verifier;
 pub mod storage;
 mod storage_credits;
+pub mod symmetric_deposit;
 pub mod tempo_state;
 pub mod tip403_proxy;
 #[cfg(feature = "std")]
@@ -86,7 +87,9 @@ pub mod zone_identity;
 pub mod zone_state;
 pub mod ztip20;
 
-pub use inbox::{ADVANCE_TEMPO_HEADERS_SELECTOR, ADVANCE_TEMPO_SELECTOR, ZoneInbox};
+pub use inbox::{
+    ADVANCE_TEMPO_HEADERS_SELECTOR, ADVANCE_TEMPO_SELECTOR, ADVANCE_TEMPO_T16_SELECTOR, ZoneInbox,
+};
 pub use outbox::ZoneOutbox;
 pub use storage::{L1State, L1StateError, L1StorageReader};
 pub use tempo_contracts::precompiles::TIP403_REGISTRY_ADDRESS;

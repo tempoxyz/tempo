@@ -1085,7 +1085,7 @@ fn decode_advance_tempo(block: &SealedBlock<Block>) -> eyre::Result<DecodedTempo
         }
         return Ok(DecodedTempoImport::CheckpointOnly { headers });
     }
-    let call = IZoneInbox::advanceTempoCall::abi_decode_with_config(
+    let call = IZoneInbox::advanceTempo_0Call::abi_decode_with_config(
         signed.tx().input.as_ref(),
         abi_decoder_config_for_spec(TempoHardfork::latest()),
     )
@@ -1168,7 +1168,7 @@ mod tests {
 
     #[test]
     fn rejects_advance_tempo_sent_to_wrong_contract() {
-        let calldata = zone_payload::abi::IZoneInbox::advanceTempoCall {
+        let calldata = zone_payload::abi::IZoneInbox::advanceTempo_0Call {
             header: alloy_rlp::encode(TempoHeader::default()).into(),
             deposits: vec![],
             decryptions: vec![],
@@ -1332,7 +1332,7 @@ mod tests {
     #[test]
     fn rejects_malformed_or_trailing_advance_tempo_header_rlp() {
         let make_block = |header: Vec<u8>| {
-            let calldata = zone_payload::abi::IZoneInbox::advanceTempoCall {
+            let calldata = zone_payload::abi::IZoneInbox::advanceTempo_0Call {
                 header: Bytes::from(header),
                 deposits: vec![],
                 decryptions: vec![],

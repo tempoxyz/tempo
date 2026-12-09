@@ -940,7 +940,7 @@ fn build_advance_tempo_tx_from_parts(
     enabled_tokens: Vec<abi::EnabledToken>,
     chain_id: u64,
 ) -> Recovered<TempoTxEnvelope> {
-    let calldata = abi::IZoneInbox::advanceTempoCall {
+    let calldata = abi::IZoneInbox::advanceTempo_0Call {
         header: alloy_rlp::encode(header).into(),
         deposits,
         decryptions,
@@ -1471,7 +1471,7 @@ mod tests {
             }
             _ => panic!("expected Legacy tx"),
         };
-        let decoded = IZoneInbox::advanceTempoCall::abi_decode(input)
+        let decoded = IZoneInbox::advanceTempo_0Call::abi_decode(input)
             .expect("calldata should decode as advanceTempo");
 
         // Should have 2 queued deposits

@@ -815,7 +815,22 @@ fn extract_zone_block(block: &RecoveredBlock<Block>) -> Result<ZoneBlock> {
                         format!("decode ZoneInbox call in Zone block {}", header.number())
                     })?;
                 match call {
-                    ZoneInbox::IZoneInboxCalls::advanceTempo(call) => {
+                    ZoneInbox::IZoneInboxCalls::advanceTempo_0(call) => {
+                        decode_tempo_header(&call.header)?;
+                        tempo_import = Some(TempoImport::Full {
+                            header_rlp: call.header,
+                            deposits: call.deposits,
+                            decryptions: call.decryptions,
+                            enabled_tokens: call.enabledTokens,
+                        });
+                    }
+                    ZoneInbox::IZoneInboxCalls::advanceTempo_1(call) => {
+                        // TODO(TIP-1196): carry symmetric openings into the prover witness.
+                        ensure!(
+                            call.symmetricOpenings.is_empty(),
+                            "Zone block {} carries TIP-1196 openings, which the prover does not support yet",
+                            header.number()
+                        );
                         decode_tempo_header(&call.header)?;
                         tempo_import = Some(TempoImport::Full {
                             header_rlp: call.header,

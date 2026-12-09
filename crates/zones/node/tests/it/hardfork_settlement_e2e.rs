@@ -529,7 +529,7 @@ pub(crate) async fn batch_witness(
                 transactions.push(Bytes::from(envelope.encoded_2718()));
             } else if tx.to() == Some(ZONE_INBOX_ADDRESS) {
                 import = Some(match IZoneInbox::IZoneInboxCalls::abi_decode(tx.input())? {
-                    IZoneInbox::IZoneInboxCalls::advanceTempo(call) => TempoImport::Full {
+                    IZoneInbox::IZoneInboxCalls::advanceTempo_0(call) => TempoImport::Full {
                         header_rlp: call.header,
                         deposits: call.deposits,
                         decryptions: call.decryptions,

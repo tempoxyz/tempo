@@ -463,7 +463,7 @@ mod tests {
                 },
                 ..Default::default()
             };
-            let advance = IZoneInbox::advanceTempoCall {
+            let advance = IZoneInbox::advanceTempo_0Call {
                 header: alloy_rlp::encode(&tempo).into(),
                 deposits: Vec::new(),
                 decryptions: Vec::new(),
