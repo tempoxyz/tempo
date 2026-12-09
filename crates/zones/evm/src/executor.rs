@@ -396,7 +396,8 @@ impl<'a> BlockExecutor for ZoneBlockExecutor<'a> {
         let next_phase = self.phase.validate_transaction(recovered.tx())?;
 
         let inner = if self.evm().version().feature(evm2::EvmFeatures::EIP8037) {
-            // Ethereum bounds state gas too; zones only bound execution gas after refunds.
+            // Reth also caps state gas. Use the zone's execution-only admission check instead.
+            self.validate_transaction_gas_limit(recovered.tx().gas_limit())?;
             if self.evm().state().bal_builder().is_some() {
                 let index = u64::try_from(self.inner.receipts().len())
                     .map_err(|_| BlockValidationError::msg("zone block access index overflow"))?
@@ -553,8 +554,8 @@ impl<'a> BlockExecutor for ZoneBlockExecutor<'a> {
         transaction_gas_limit: u64,
     ) -> Result<(), BlockExecutionError> {
         if self.evm().version().feature(evm2::EvmFeatures::EIP8037) {
-            // Execution gas is only known after execution; state gas does not consume capacity.
-            Ok(())
+            let execution_limit = transaction_gas_limit.min(self.evm().version().tx_gas_limit_cap);
+            self.validate_execution_gas(execution_limit).map(|_| ())
         } else {
             self.inner
                 .validate_transaction_gas_limit(transaction_gas_limit)
@@ -844,10 +845,12 @@ mod tests {
     }
 
     #[test]
-    fn tip1016_execution_rejects_over_capacity_before_conditional_callback() {
+    fn tip1016_transaction_gas_limit_rejects_over_capacity_before_conditional_callback() {
         let config = crate::zone_evm::tests::config(MockL1Reader::default());
         let db = crate::zone_evm::tests::sender_db(Address::repeat_byte(0x77));
-        let mut executor = gas_executor(&config, db, true, 0);
+        let mut executor = gas_executor(&config, db, true, 30_000_000);
+        executor.execution_gas_used = 20_000_000;
+        let cap = executor.evm().version().tx_gas_limit_cap;
         let tx = gas_tx(
             1,
             Address::repeat_byte(0x33),
@@ -861,10 +864,10 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, BlockExecutionError::Validation(
             BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
-                transaction_gas_limit, block_available_gas: 0,
+                transaction_gas_limit, block_available_gas: 10_000_000,
             }
-        ) if transaction_gas_limit > 0));
-        assert_eq!(executor.execution_gas_used, 0);
+        ) if transaction_gas_limit == cap));
+        assert_eq!(executor.execution_gas_used, 20_000_000);
         assert!(executor.receipts().is_empty());
     }
 

@@ -986,8 +986,8 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         let tx_type = original.tx_type();
         let is_payment = self.is_payment(original);
         let inner = if self.evm().version().feature(evm2::EvmFeatures::EIP8037) {
-            // Reth's admission check bounds state gas by the block limit. Tempo bounds only
-            // execution gas, so let the EVM execute and validate the block section below.
+            // Reth also caps state gas. Use Tempo's execution-only admission check instead.
+            self.validate_transaction_gas_limit(original.gas_limit())?;
             if self.evm().state().bal_builder().is_some() {
                 self.inner.set_block_access_index(BlockAccessIndex::new(
                     self.inner.receipts().len() as u64 + 1,
@@ -1185,7 +1185,17 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         gas_limit: u64,
     ) -> Result<(), BlockExecutionError> {
         if self.evm().version().feature(evm2::EvmFeatures::EIP8037) {
-            // The execution and state dimensions are known only after execution.
+            // This hook only sees the gas limit, so lane-specific checks use the transaction.
+            let execution_limit = gas_limit.min(self.evm().version().tx_gas_limit_cap);
+            if execution_limit > self.non_shared_gas_left {
+                return Err(
+                    BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                        transaction_gas_limit: execution_limit,
+                        block_available_gas: self.non_shared_gas_left,
+                    }
+                    .into(),
+                );
+            }
             Ok(())
         } else {
             self.inner.validate_transaction_gas_limit(gas_limit)
@@ -1303,6 +1313,7 @@ mod tests {
         eip4788::BEACON_ROOTS_ADDRESS,
         eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
         eip7251::CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
+        eip7825::MAX_TX_GAS_LIMIT_OSAKA,
     };
     use alloy_primitives::{
         Bytes, Keccak256, Log, Signature, TxKind, address, bytes::BytesMut, keccak256,
@@ -1352,6 +1363,56 @@ mod tests {
     };
     use test_case::{test_case, test_matrix};
 
+    #[test_case(20_000_000, true)]
+    #[test_case(MAX_TX_GAS_LIMIT_OSAKA, true)]
+    #[test_case(10_000_000, false)]
+    fn tip1016_transaction_gas_limit_checks_execution_budget(remaining: u64, fits: bool) {
+        let chainspec = test_chainspec();
+        let caller = Address::repeat_byte(0x77);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(&caller, evm2::evm::AccountInfo::default().with_nonce(1));
+        let mut executor = TestExecutorBuilder::default()
+            .with_spec(TempoHardfork::T17)
+            .build(db, &chainspec);
+        executor.non_shared_gas_left = remaining;
+        let mut block = *executor.evm().block();
+        block.basefee = U256::ZERO;
+        executor.evm_mut().set_block(block);
+
+        // A transaction declaring no more than the remaining gas fits even below the cap.
+        executor.validate_transaction_gas_limit(remaining).unwrap();
+
+        let tx = TempoTxEnvelope::Legacy(Signed::new_unhashed(
+            TxLegacy {
+                chain_id: Some(chainspec.chain().id()),
+                nonce: 1,
+                gas_limit: 100_000_000,
+                to: TxKind::Call(Address::repeat_byte(0x78)),
+                ..Default::default()
+            },
+            Signature::test_signature(),
+        ));
+        let admission = executor.validate_transaction_gas_limit(tx.gas_limit());
+        let result =
+            executor.execute_transaction_without_commit(Recovered::new_unchecked(tx, caller));
+        if fits {
+            admission.unwrap();
+            assert!(result.unwrap().result().status);
+        } else {
+            for error in [admission.unwrap_err(), result.unwrap_err()] {
+                assert!(matches!(
+                    error,
+                    BlockExecutionError::Validation(
+                        BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                            transaction_gas_limit: MAX_TX_GAS_LIMIT_OSAKA,
+                            block_available_gas,
+                        }
+                    ) if block_available_gas == remaining
+                ));
+            }
+        }
+    }
+
     #[test]
     fn tip1016_stale_nonce_is_an_invalid_transaction() {
         let chainspec = test_chainspec();
@@ -1398,6 +1459,7 @@ mod tests {
         db.insert_account_info(&caller, evm2::evm::AccountInfo::default().with_nonce(1));
         let mut executor = TestExecutorBuilder {
             general_gas_limit: 30_000_000,
+            shared_gas_limit: 0,
             ..Default::default()
         }
         .with_spec(TempoHardfork::T17)
