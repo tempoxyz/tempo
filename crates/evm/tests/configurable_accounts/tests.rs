@@ -5643,6 +5643,50 @@ fn granted_configurable_account_access_ignores_beneficiary_warmth() {
     assert_eq!(gas(delegate), gas(Address::repeat_byte(0x77)));
 }
 
+/// SLH-DSA (TIP-1190) never signs an EIP-7702 authorization, standalone or inside a keychain
+/// approval, at any fork. The handler rejects it before verifying any signature.
+#[test]
+fn slh_dsa_authorization_list_entries_rejected() {
+    use tempo_primitives::{
+        crypto::SLH_DSA_128S_SIGNATURE_LENGTH, transaction::SlhDsa128sSignature,
+    };
+    let slh = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+        public_key: B256::repeat_byte(0x06),
+        signature: vec![1; SLH_DSA_128S_SIGNATURE_LENGTH].into(),
+    });
+    let signatures = [
+        ("standalone", TempoSignature::Primitive(slh.clone())),
+        (
+            "keychain",
+            TempoSignature::Keychain(KeychainSignature::new(Address::repeat_byte(0x55), slh)),
+        ),
+    ];
+    for spec in [TempoHardfork::T14, TempoHardfork::T15] {
+        for (label, signature) in &signatures {
+            let mut f = Fixture::with_spec(false, spec);
+            let account = f.account;
+            let tx = f.sign_primitive(TempoTransaction {
+                tempo_authorization_list: vec![TempoSignedAuthorization::new_unchecked(
+                    Authorization {
+                        chain_id: U256::ONE,
+                        address: Address::ZERO,
+                        nonce: 0,
+                    },
+                    signature.clone(),
+                )],
+                ..aa_tx(3, vec![f.getter()])
+            });
+            assert_eq!(
+                rejection(&mut f, &tx, account),
+                TempoInvalidTransaction::ConfigurableAccount(
+                    ConfigurableAccountError::InvalidSignatureContext
+                ),
+                "{spec:?}: {label}"
+            );
+        }
+    }
+}
+
 /// SLH-DSA owner approvals (TIP-1190) sign only their account's own transaction. Recovery accepts
 /// them in any role, so the handler rejects one as a keychain delegate or as an inline key
 /// authorization's root.

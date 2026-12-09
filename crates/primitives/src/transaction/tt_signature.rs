@@ -1085,6 +1085,14 @@ impl TempoSignature {
         matches!(self, Self::Primitive(signature) if signature.is_slh_dsa())
     }
 
+    /// Whether this signature is or includes an SLH-DSA signature (TIP-1190): standalone, as a
+    /// configurable account owner approval, or inside a keychain approval.
+    pub fn carries_slh_dsa(&self) -> bool {
+        self.primitive_signatures()
+            .iter()
+            .any(PrimitiveSignature::is_slh_dsa)
+    }
+
     /// Check if this is a Keychain signature
     pub fn is_keychain(&self) -> bool {
         matches!(self, Self::Keychain(_))

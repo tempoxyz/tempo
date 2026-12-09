@@ -327,13 +327,9 @@ pub(crate) async fn authenticate_token(
 
     let signature =
         TempoSignature::from_bytes(&token.signature).map_err(|_| AuthError::InvalidSignature)?;
-    // The legacy keychain signature does not cover `user_address`, and SLH-DSA (TIP-1190) never
-    // signs as an access key.
-    if signature.is_legacy_keychain()
-        || signature
-            .as_keychain()
-            .is_some_and(|keychain| keychain.carries_slh_dsa())
-    {
+    // The legacy keychain signature does not cover `user_address`, and zones reject SLH-DSA
+    // (TIP-1190) in every position: standalone, as an owner approval, or inside a keychain.
+    if signature.is_legacy_keychain() || signature.carries_slh_dsa() {
         return Err(AuthError::InvalidSignature.into());
     }
     let caller = signature
@@ -780,6 +776,72 @@ mod tests {
             err,
             AuthenticateError::Invalid(crate::auth::AuthError::RetiredRootKey)
         ));
+    }
+
+    #[tokio::test]
+    async fn slh_dsa_tokens_are_rejected() {
+        // Validly signed SLH-DSA tokens (TIP-1190), so only the zone's SLH-DSA ban rejects them.
+        use tempo_primitives::{
+            crypto::slh_dsa_test_utils as slh,
+            transaction::{
+                ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountSignature,
+                PrimitiveSignature, SlhDsa128sSignature, configurable_account_digest,
+                derive_slh_dsa_128s_address,
+            },
+        };
+        let key = slh::signing_key(7);
+        let public_key = slh::public_key(&key);
+        let sign = |digest: B256| {
+            PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+                public_key,
+                signature: slh::sign(&key, &digest).into(),
+            })
+        };
+        let config = ConfigurableAccountConfig {
+            salt: B256::repeat_byte(0x51),
+            version: 0,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner {
+                owner: derive_slh_dsa_128s_address(&public_key),
+                weight: 1,
+            }],
+        };
+        let account = config.derive_account().unwrap();
+        let root = Address::repeat_byte(0x55);
+        let now = now_secs();
+        let (fields, digest) = build_token_fields(ZONE_ID, CHAIN_ID, now, now + 600);
+        let owner_approval = ConfigurableAccountSignature::try_new(
+            account,
+            config.clone(),
+            vec![sign(configurable_account_digest(
+                digest,
+                account,
+                config.version,
+            ))],
+        )
+        .unwrap();
+        let keychain =
+            KeychainSignature::new(root, sign(KeychainSignature::signing_hash(digest, root)));
+        for (label, signature) in [
+            ("standalone", TempoSignature::Primitive(sign(digest))),
+            (
+                "owner approval",
+                TempoSignature::ConfigurableAccount(owner_approval),
+            ),
+            ("keychain", TempoSignature::Keychain(keychain)),
+        ] {
+            let err = authenticate_token(
+                &build_token_with_signature(signature, &fields),
+                &test_config(),
+                &TestApi::default(),
+            )
+            .await
+            .expect_err(label);
+            assert!(
+                matches!(err, AuthenticateError::Invalid(AuthError::InvalidSignature)),
+                "{label}: {err:?}"
+            );
+        }
     }
 
     #[tokio::test]
