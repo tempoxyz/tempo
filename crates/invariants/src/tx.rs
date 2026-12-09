@@ -3,9 +3,11 @@
 use std::{fmt, sync::Arc};
 
 use alloy_consensus::Transaction as _;
-use alloy_primitives::KECCAK256_EMPTY;
+use alloy_primitives::{Address, KECCAK256_EMPTY, U256};
 use evm2::{EvmFeatures, SpecId, constants::MAX_INITCODE_SIZE, version::GasId};
 use invariants_core::{CallKind, check, ensure, ensure_le};
+use tempo_contracts::precompiles::NONCE_PRECOMPILE_ADDRESS;
+use tempo_precompiles::{nonce, storage::Mapping};
 use tempo_primitives::{
     TempoTxEnvelope,
     transaction::{TEMPO_EXPIRING_NONCE_KEY, calc_gas_balance_spending},
@@ -14,6 +16,7 @@ use tempo_primitives::{
 use crate::{
     AccountState, Change, Check, Checked, TempoHardfork, Tx,
     model::{Reader, Scope},
+    storage::Changed,
     storage_credits,
 };
 
@@ -302,10 +305,25 @@ pub const CHECKS: &[Check<Tx>] = &[
 pub const STATE_CHECKS: &[Check<TxState>] = &[
     check! {
         id: PROTOCOL_NONCE,
-        doc: "A protocol-nonce transaction matches the sender's pre-transaction nonce and advances it by at least one, while a 2D-nonce or expiring-nonce transaction without CREATE, code, or an authorization list leaves the sender's protocol nonce unchanged.",
-        covers: ["TEMPO-NONCE1", "TEMPO-NONCE2", "TEMPO-TX3", "TEMPO-TX4"],
+        doc: "A protocol-nonce transaction matches the sender's pre-transaction nonce and advances it by at least one, a 2D-nonce or expiring-nonce transaction without CREATE, code, or an authorization list leaves the sender's protocol nonce unchanged, and an expiring-nonce transaction leaves the sender's 2D nonces unchanged.",
+        covers: ["TEMPO-NONCE1", "TEMPO-NONCE2", "TEMPO-TX3", "TEMPO-TX4", "E6"],
         judge: |state: &TxState| {
-            let sender = state.sender?;
+            let is_expiring = matches!(
+                state.tx.inner(),
+                TempoTxEnvelope::AA(aa)
+                    if state.tx.block.spec.is_t1()
+                        && aa.tx().nonce_key == TEMPO_EXPIRING_NONCE_KEY
+            );
+            if is_expiring && state.touched_2d_nonce {
+                return ensure!(
+                    false,
+                    "expiring-nonce tx modified sender {} 2D nonce",
+                    state.tx.signer()
+                );
+            }
+            let Some(sender) = state.sender else {
+                return is_expiring.then(|| ensure!(true, "")).flatten();
+            };
             if let TempoTxEnvelope::AA(aa) = state.tx.inner()
                 && !aa.tx().nonce_key.is_zero()
             {
@@ -314,7 +332,7 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
                     || !aa.tx().tempo_authorization_list.is_empty()
                     || sender.before.code_hash != KECCAK256_EMPTY
                 {
-                    return None;
+                    return is_expiring.then(|| ensure!(true, "")).flatten();
                 }
                 return ensure!(
                     sender.after.nonce == sender.before.nonce,
@@ -391,6 +409,8 @@ pub struct TxState {
     pub tx: Arc<Tx>,
     /// Sender account state before and after execution, when available.
     pub sender: Option<Change<AccountState>>,
+    /// Whether the transaction changed any of the sender's 2D nonces.
+    pub touched_2d_nonce: bool,
     /// Non-exempt, non-precompile storage slots transitioned from zero to non-zero.
     pub created_slots: u64,
     /// Committed contract creations executed by the transaction.
@@ -415,6 +435,15 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         return;
     }
     let sender = reader.account(tx.signer());
+    let nonces =
+        Mapping::<Address, Mapping<U256, u64>>::new(nonce::slots::NONCES, NONCE_PRECOMPILE_ADDRESS);
+    let touched_2d_nonce = nonces.changed(diff).into_iter().any(|(account, keys)| {
+        account == tx.signer()
+            && keys
+                .changed(diff)
+                .into_iter()
+                .any(|(_, slot)| slot.changed(diff).is_some())
+    });
     let created_slots = u64::try_from(
         diff.changes
             .iter()
@@ -443,6 +472,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let state = TxState {
         tx: Arc::clone(tx),
         sender,
+        touched_2d_nonce,
         created_slots,
         created_contracts,
     };
@@ -735,6 +765,7 @@ pub(crate) mod tests {
                     ..AccountState::EMPTY
                 },
             }),
+            touched_2d_nonce: false,
             created_slots: 0,
             created_contracts: 0,
         };
@@ -766,7 +797,7 @@ pub(crate) mod tests {
                 calls: vec![Call::new(SPONSOR, Bytes::new())],
                 ..Default::default()
             },
-            sig,
+            sig.clone(),
             SENDER,
         ));
         let unchanged = TxState {
@@ -781,6 +812,7 @@ pub(crate) mod tests {
                     ..AccountState::EMPTY
                 },
             }),
+            touched_2d_nonce: true,
             created_slots: 0,
             created_contracts: 0,
         };
@@ -798,10 +830,45 @@ pub(crate) mod tests {
                     ..AccountState::EMPTY
                 },
             }),
+            touched_2d_nonce: true,
             created_slots: 0,
             created_contracts: 0,
         };
         assert_eq!(fired_state(&mutated, TempoHardfork::T4), [PROTOCOL_NONCE]);
+
+        let expiring = Arc::new(aa_tx(
+            block,
+            TempoTransaction {
+                chain_id: 1,
+                nonce_key: TEMPO_EXPIRING_NONCE_KEY,
+                gas_limit: 100_000,
+                valid_before: NonZeroU64::new(10),
+                calls: vec![Call::new(SPONSOR, Bytes::new())],
+                ..Default::default()
+            },
+            sig,
+            SENDER,
+        ));
+        let expiring_touched_2d = TxState {
+            tx: expiring,
+            sender: Some(Change {
+                before: AccountState {
+                    nonce: 7,
+                    ..AccountState::EMPTY
+                },
+                after: AccountState {
+                    nonce: 7,
+                    ..AccountState::EMPTY
+                },
+            }),
+            touched_2d_nonce: true,
+            created_slots: 0,
+            created_contracts: 0,
+        };
+        assert_eq!(
+            fired_state(&expiring_touched_2d, TempoHardfork::T4),
+            [PROTOCOL_NONCE]
+        );
     }
 
     #[test]
@@ -812,6 +879,7 @@ pub(crate) mod tests {
             TxState {
                 tx: Arc::new(inner),
                 sender: None,
+                touched_2d_nonce: false,
                 created_slots,
                 created_contracts,
             }
