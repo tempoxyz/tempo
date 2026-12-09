@@ -4,9 +4,10 @@
 
 use alloy::primitives::{Address, B256, FixedBytes, U256, keccak256};
 use eyre::WrapErr as _;
+use futures::future::try_join_all;
 use std::time::Duration;
 use tempo_contracts::{
-    precompiles::ITIP20,
+    precompiles::{IStorageCredits, ITIP20, STORAGE_CREDITS_ADDRESS},
     zones::{
         IZoneAddressRegistry, IZoneInbox, ZONE_ADDRESS_REGISTRY_ADDRESS, ZONE_TOKEN_ADDRESS,
         ZVDA_MASTER_REQUEST_DOMAIN, ZoneDepositAddress, ZonePortal,
@@ -152,12 +153,13 @@ async fn test_transfer_to_zone_deposit_address() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A transfer to a zone deposit address pays the TIP-1171 deposit gas floor and still fits the
-/// 1,000,000 gas limit TIP-1094 gives wallets and exchanges. The L1 cost doesn't depend on the
-/// zone, so no zone node runs.
+/// A transfer to a zone deposit address pays the TIP-1171 deposit gas floor and fits the
+/// 1,500,000 gas limit TIP-1094 recommends, including when it completes a bucket. A fresh portal
+/// has cleared no slots, so it holds no TIP-1060 storage credits and pays for that checkpoint in
+/// full, which the floor absorbs. The L1 cost doesn't depend on the zone, so no zone node runs.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_transfer_to_zone_deposit_address_fits_one_million_gas() -> eyre::Result<()> {
-    const GAS_LIMIT: u64 = 1_000_000;
+async fn test_transfer_to_zone_deposit_address_fits_recommended_gas_limit() -> eyre::Result<()> {
+    const GAS_LIMIT: u64 = 1_500_000;
     reth_tracing::init_test_tracing();
 
     let l1 = L1TestNode::start_at_t15().await?;
@@ -165,14 +167,16 @@ async fn test_transfer_to_zone_deposit_address_fits_one_million_gas() -> eyre::R
     let portal = ZonePortal::new(portal_address, l1.provider());
     let zone_id = portal.zoneId().call().await?;
     let floor = portal.DEPOSIT_GAS_FLOOR().call().await?;
+    let per_bucket = portal.DEPOSITS_PER_BUCKET().call().await?;
     let to = deposit_address(zone_id, [0xab; 4], 1);
     let amount = U256::from(2_000_000u64);
 
     // The dev account is the sequencer, so a separate allowed account sends the transfers.
     let sender = l1.user_signer();
-    l1.fund_user(sender.address(), 100_000_000).await?;
+    let sender_address = sender.address();
+    l1.fund_user(sender_address, 1_000_000_000).await?;
     let allowed = ZonePortal::new(portal_address, l1.admin_provider())
-        .setAllowedAccount(sender.address(), true)
+        .setAllowedAccount(sender_address, true)
         .send()
         .await
         .wrap_err("setAllowedAccount")?
@@ -196,13 +200,71 @@ async fn test_transfer_to_zone_deposit_address_fits_one_million_gas() -> eyre::R
         "bootstrap transfer to deposit address failed"
     );
 
+    let (mid_bucket_min_gas_limit, mid_bucket_gas_used) =
+        send_measured_transfer(&l1_token, sender_address, to, amount, floor, GAS_LIMIT).await?;
+    assert!(
+        portal.depositBuckets(U256::from(1)).call().await.is_err(),
+        "a mid-bucket transfer wrote a checkpoint"
+    );
+
+    // Fill the bucket up to the entry before its last.
+    let last_in_bucket = portal.depositBucketBase().call().await? + per_bucket;
+    let fillers = last_in_bucket - portal.depositCount().call().await? - 1;
+    let nonce = provider
+        .get_transaction_count(sender_address)
+        .pending()
+        .await?;
+    try_join_all((nonce..nonce + fillers).map(|nonce| {
+        let transfer = l1_token.transfer(to, amount).gas(GAS_LIMIT).nonce(nonce);
+        async move {
+            let receipt = transfer.send().await?.get_receipt().await?;
+            eyre::ensure!(receipt.status(), "filler transfer failed");
+            Ok(())
+        }
+    }))
+    .await?;
+    assert_eq!(portal.depositCount().call().await?, last_in_bucket - 1);
+    let credits = IStorageCredits::new(STORAGE_CREDITS_ADDRESS, l1.provider());
+    assert_eq!(credits.balanceOf(portal_address).call().await?, 0);
+
+    let (boundary_min_gas_limit, boundary_gas_used) =
+        send_measured_transfer(&l1_token, sender_address, to, amount, floor, GAS_LIMIT).await?;
+    assert_eq!(
+        portal.depositBuckets(U256::from(1)).call().await?.hash,
+        portal.currentDepositQueueHash().call().await?,
+        "the transfer completing the bucket wrote no checkpoint"
+    );
+    assert_eq!(
+        boundary_gas_used, mid_bucket_gas_used,
+        "the floor didn't absorb the checkpoint write"
+    );
+    assert!(
+        boundary_min_gas_limit <= mid_bucket_min_gas_limit,
+        "the checkpoint write raised the gas limit needed from {mid_bucket_min_gas_limit} to \
+         {boundary_min_gas_limit}"
+    );
+
+    Ok(())
+}
+
+/// Finds the smallest gas limit a transfer of `amount` to `to` succeeds with, then sends it from
+/// `sender` with `gas_limit`. Returns that smallest limit and the gas the sent transfer used,
+/// after checking that it succeeded, used at least `floor` and needed no more than `gas_limit`.
+async fn send_measured_transfer(
+    l1_token: &ITIP20::ITIP20Instance<&DynProvider>,
+    sender: Address,
+    to: Address,
+    amount: U256,
+    floor: U256,
+    gas_limit: u64,
+) -> eyre::Result<(u64, u64)> {
     let estimate = l1_token
         .transfer(to, amount)
         .estimate_gas()
         .await
         .wrap_err("estimate transfer gas")?;
     // `eth_estimateGas` stops within a tolerance, so search for the exact minimum gas limit.
-    let (mut low, mut high) = (u64::try_from(floor)?, 2 * GAS_LIMIT);
+    let (mut low, mut high) = (u64::try_from(floor)?, 2 * gas_limit);
     while high - low > 1 {
         let mid = low + (high - low) / 2;
         if l1_token.transfer(to, amount).gas(mid).call().await.is_ok() {
@@ -212,9 +274,16 @@ async fn test_transfer_to_zone_deposit_address_fits_one_million_gas() -> eyre::R
         }
     }
     let min_gas_limit = high;
+    // The provider's cached nonce misses transfers sent with an explicit nonce.
+    let nonce = l1_token
+        .provider()
+        .get_transaction_count(sender)
+        .pending()
+        .await?;
     let receipt = l1_token
         .transfer(to, amount)
-        .gas(GAS_LIMIT)
+        .gas(gas_limit)
+        .nonce(nonce)
         .send()
         .await
         .wrap_err("transfer at the gas limit")?
@@ -224,12 +293,12 @@ async fn test_transfer_to_zone_deposit_address_fits_one_million_gas() -> eyre::R
         estimate,
         min_gas_limit,
         gas_used = receipt.gas_used,
-        headroom = GAS_LIMIT.saturating_sub(min_gas_limit),
+        headroom = gas_limit.saturating_sub(min_gas_limit),
         "transfer to a zone deposit address"
     );
     eyre::ensure!(
         receipt.status(),
-        "transfer with a {GAS_LIMIT} gas limit failed: estimate {estimate}, used {}",
+        "transfer with a {gas_limit} gas limit failed: estimate {estimate}, used {}",
         receipt.gas_used
     );
     assert!(
@@ -238,11 +307,10 @@ async fn test_transfer_to_zone_deposit_address_fits_one_million_gas() -> eyre::R
         receipt.gas_used
     );
     assert!(
-        min_gas_limit <= GAS_LIMIT,
-        "needs a {min_gas_limit} gas limit, above {GAS_LIMIT}"
+        min_gas_limit <= gas_limit,
+        "needs a {min_gas_limit} gas limit, above {gas_limit}"
     );
-
-    Ok(())
+    Ok((min_gas_limit, receipt.gas_used))
 }
 
 /// With the sequencer deposit allowlist written, a virtual deposit to a registered but unlisted
