@@ -1,34 +1,40 @@
 //! A transaction, checked once it has run.
 
-use std::{fmt, sync::Arc};
+use std::{collections::BTreeSet, fmt, sync::Arc};
 
 use alloy_consensus::{Transaction as _, transaction::TxHashRef as _};
-use alloy_primitives::{KECCAK256_EMPTY, U256, keccak256};
+use alloy_primitives::{Address, KECCAK256_EMPTY, U256, keccak256};
 use evm2::{
     EvmFeatures, SpecId,
     constants::MAX_INITCODE_SIZE,
     ethereum::{access_list_counts, eip7702::eip7702_authorization_gas, intrinsic_and_floor_gas},
     version::GasId,
 };
-use invariants_core::{CallKind, Frame, Outcome, check, ensure, ensure_le};
-use tempo_contracts::precompiles::NONCE_PRECOMPILE_ADDRESS;
+use invariants_core::{CallKind, Frame, Outcome, SlotChange, check, ensure, ensure_le};
+use tempo_contracts::precompiles::{
+    ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+};
 use tempo_hardfork::constants::gas::EXPIRING_NONCE_GAS;
 use tempo_precompiles::{
+    account_keychain::AccountKeychain,
     nonce,
     storage::{Mapping, Slot, StorageKey as _},
+    tip_fee_manager::TipFeeManager,
+    tip20::TIP20Token,
 };
-use tempo_primitives::{TempoTxEnvelope, transaction::TEMPO_EXPIRING_NONCE_KEY};
+use tempo_primitives::{TempoTxEnvelope, is_tip20_prefix, transaction::TEMPO_EXPIRING_NONCE_KEY};
 
 use crate::{
     AccountState, Change, Check, Checked, TempoHardfork, Tx, TxOutcome,
     model::{self, Reader, Scope},
-    storage::Changed,
+    storage::{Changed, Diff},
     storage_credits,
 };
 
 pub const GAS_LIMIT: &str = "TEMPO-TX-GAS-LIMIT";
 pub const GAS_BOUNDS: &str = "TEMPO-TX-GAS-BOUNDS";
 pub const INTRINSIC_GAS: &str = "TEMPO-TX-INTRINSIC-GAS";
+pub const ROLLBACK: &str = "TEMPO-TX-ROLLBACK";
 pub const GAS_PRICE: &str = "TEMPO-TX-GAS-PRICE";
 pub const ZERO_VALUE: &str = "TEMPO-TX-ZERO-VALUE";
 pub const CHAIN_ID: &str = "TEMPO-TX-CHAIN-ID";
@@ -341,6 +347,17 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
             ensure!(target.after.code_hash == keccak256(code) || destroyed_later, "created account {address} has code hash {}, expected the hash {} of the code its CREATE returned", target.after.code_hash, keccak256(code))
         },
     },
+    check! {
+        id: ROLLBACK,
+        doc: "A reverted or halted transaction leaves no storage its calls wrote, including the calls a Tempo AA batch ran before the one that failed. Only the bookkeeping outside its execution checkpoint changes: nonce-precompile 2D and expiring nonces; on the fee token (the first TIP-20 it changes) the fee payer's and fee manager's balances, the opted-in supply, and the reward accrual of the fee payer and its reward recipient; the fee manager's pool reserves and the beneficiary's collected fees; access-key spending limits; and, with an inline key authorization, any keychain slot.",
+        covers: ["M1", "M2"],
+        judge: |state: &TxState| {
+            if state.tx.success() {
+                return None;
+            }
+            ensure!(state.rollback_writes.is_empty(), "failed transaction changed storage beyond its protocol bookkeeping: {:?}", state.rollback_writes)
+        },
+    },
 ];
 
 impl Checked<TempoHardfork> for Tx {
@@ -363,6 +380,9 @@ pub struct TxState {
     /// A CREATE transaction's first call frame and the account that frame targets, `None` for
     /// other transactions, one that ran no frame, or a state that lacks the account.
     pub create: Option<(Frame, Change<AccountState>)>,
+    /// The slots a failed transaction changed beyond its protocol bookkeeping (see [`ROLLBACK`]),
+    /// empty for a successful one.
+    pub rollback_writes: Vec<SlotChange>,
 }
 
 impl fmt::Display for TxState {
@@ -457,6 +477,11 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     } else {
         (0, 0, 0)
     };
+    let rollback_writes = if tx.success() {
+        Vec::new()
+    } else {
+        rollback_writes(reader, diff, tx)
+    };
     reader.run(
         STATE_CHECKS,
         &TxState {
@@ -469,8 +494,78 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             created_code_bytes,
             expiring_nonce_seen,
             create,
+            rollback_writes,
         },
     );
+}
+
+/// The slots failed `tx` changed beyond the protocol bookkeeping [`ROLLBACK`] allows.
+fn rollback_writes<R: Reader>(reader: &mut R, diff: &Diff, tx: &Tx) -> Vec<SlotChange> {
+    let manager = TipFeeManager::new();
+    let mut bookkeeping: BTreeSet<(Address, U256)> = manager
+        .pools
+        .changed(diff)
+        .into_iter()
+        .map(|(_, pool)| pool.reserve_user_token.slot())
+        .chain(
+            manager.collected_fees[tx.block.beneficiary]
+                .changed(diff)
+                .into_iter()
+                .map(|(_, fee)| fee.slot()),
+        )
+        .map(|slot| (TIP_FEE_MANAGER_ADDRESS, slot))
+        .collect();
+    for (_, limits) in AccountKeychain::new().spending_limits.changed(diff) {
+        for (_, limit) in limits.changed(diff) {
+            // Spending only lowers the remaining amount, and a period rollover also moves its end.
+            bookkeeping.extend(
+                [limit.remaining.slot(), limit.period_end.slot()]
+                    .map(|slot| (ACCOUNT_KEYCHAIN_ADDRESS, slot)),
+            );
+        }
+    }
+    let key_authorized = matches!(
+        tx.inner(),
+        TempoTxEnvelope::AA(aa) if aa.tx().key_authorization.is_some()
+    );
+    // The first TIP-20 changed is taken as the fee token, so a change to any other is unexpected.
+    let mut fee_token: Option<(Address, [U256; 6])> = None;
+    let mut unexpected = Vec::new();
+    for change in diff
+        .changes
+        .iter()
+        .filter(|change| change.before != change.after)
+    {
+        let expected = match change.address {
+            NONCE_PRECOMPILE_ADDRESS => true,
+            ACCOUNT_KEYCHAIN_ADDRESS if key_authorized => true,
+            token if is_tip20_prefix(token) => {
+                let (fee_token, slots) = fee_token.get_or_insert_with(|| {
+                    let handler = TIP20Token::from_address_unchecked(token);
+                    let payer = &handler.user_reward_info[tx.fee_payer];
+                    // A recipient the state lacks reads as unset, which accrues to no one.
+                    let delegate = reader.read(&payer.reward_recipient).unwrap_or_default();
+                    (
+                        token,
+                        [
+                            handler.balances[tx.fee_payer].slot(),
+                            handler.balances[TIP_FEE_MANAGER_ADDRESS].slot(),
+                            handler.opted_in_supply.slot(),
+                            payer.reward_per_token.slot(),
+                            payer.reward_balance.slot(),
+                            handler.user_reward_info[delegate].reward_balance.slot(),
+                        ],
+                    )
+                });
+                *fee_token == token && slots.contains(&change.slot)
+            }
+            address => bookkeeping.contains(&(address, change.slot)),
+        };
+        if !expected {
+            unexpected.push(*change);
+        }
+    }
+    unexpected
 }
 
 fn is_expiring_nonce(tx: &Tx) -> bool {
@@ -599,11 +694,14 @@ fn min_intrinsic_gas(tx: &Tx) -> u64 {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::num::NonZeroU64;
+    use std::{cell::RefCell, collections::BTreeMap, num::NonZeroU64};
 
     use alloy_consensus::{Signed, TxLegacy, transaction::Recovered};
     use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address};
+    use invariants_core::{Effects, Report};
+    use tempo_contracts::precompiles::PATH_USD_ADDRESS;
     use tempo_hardfork::constants::gas::{TEMPO_T1_BASE_FEE, TEMPO_T1_TX_GAS_LIMIT_CAP};
+    use tempo_precompiles::storage::slot_keys;
     use tempo_primitives::{
         AASigned, TempoSignature, TempoTransaction,
         transaction::{
@@ -614,7 +712,7 @@ pub(crate) mod tests {
     };
 
     use super::*;
-    use crate::{BlockEnv, TxGas, tests::fired};
+    use crate::{BlockEnv, Ran, TxGas, tests::fired, tip20::tests::MemReader};
 
     const SENDER: Address = address!("1111111111111111111111111111111111111111");
     const SPONSOR: Address = address!("2222222222222222222222222222222222222222");
@@ -654,6 +752,7 @@ pub(crate) mod tests {
             created_code_bytes: 0,
             expiring_nonce_seen: None,
             create: None,
+            rollback_writes: Vec::new(),
         }
     }
 
@@ -918,6 +1017,185 @@ pub(crate) mod tests {
         system_tx.tx =
             Recovered::new_unchecked(TempoTxEnvelope::Legacy(system), TEMPO_SYSTEM_TX_SENDER);
         assert!(!fired_tx(&system_tx).contains(&INTRINSIC_GAS.to_string()));
+    }
+
+    #[test]
+    fn rollback_allows_only_protocol_bookkeeping_after_a_failed_tx() {
+        const VALIDATOR: Address = address!("3333333333333333333333333333333333333333");
+        const DELEGATE: Address = address!("4444444444444444444444444444444444444444");
+        const OTHER: Address = address!("5555555555555555555555555555555555555555");
+        const ACCESS_KEY: Address = address!("6666666666666666666666666666666666666666");
+        const OTHER_TOKEN: Address = address!("20c0000000000000000000000000000000000001");
+        let token = TIP20Token::from_address_unchecked(PATH_USD_ADDRESS);
+        let manager = TipFeeManager::new();
+        let keychain = AccountKeychain::new();
+        let limit_key = B256::repeat_byte(7);
+        let pool_id = B256::repeat_byte(9);
+        let keys = RefCell::default();
+        let [
+            payer_balance,
+            manager_balance,
+            opted_in_supply,
+            payer_reward_per_token,
+            payer_reward_balance,
+            delegate_reward_balance,
+            pool,
+            collected_fees,
+            spending_limit,
+            other_balance,
+            other_token_balance,
+            other_validator_fees,
+            user_token,
+            authorized_key,
+        ] = slot_keys::record(&keys, || {
+            [
+                (PATH_USD_ADDRESS, token.balances[SENDER].slot()),
+                (
+                    PATH_USD_ADDRESS,
+                    token.balances[TIP_FEE_MANAGER_ADDRESS].slot(),
+                ),
+                (PATH_USD_ADDRESS, token.opted_in_supply.slot()),
+                (
+                    PATH_USD_ADDRESS,
+                    token.user_reward_info[SENDER].reward_per_token.slot(),
+                ),
+                (
+                    PATH_USD_ADDRESS,
+                    token.user_reward_info[SENDER].reward_balance.slot(),
+                ),
+                (
+                    PATH_USD_ADDRESS,
+                    token.user_reward_info[DELEGATE].reward_balance.slot(),
+                ),
+                (
+                    TIP_FEE_MANAGER_ADDRESS,
+                    manager.pools[pool_id].reserve_user_token.slot(),
+                ),
+                (
+                    TIP_FEE_MANAGER_ADDRESS,
+                    manager.collected_fees[VALIDATOR][PATH_USD_ADDRESS].slot(),
+                ),
+                (
+                    ACCOUNT_KEYCHAIN_ADDRESS,
+                    keychain.spending_limits[limit_key][PATH_USD_ADDRESS]
+                        .remaining
+                        .slot(),
+                ),
+                (PATH_USD_ADDRESS, token.balances[OTHER].slot()),
+                (
+                    OTHER_TOKEN,
+                    TIP20Token::from_address_unchecked(OTHER_TOKEN).balances[SENDER].slot(),
+                ),
+                (
+                    TIP_FEE_MANAGER_ADDRESS,
+                    manager.collected_fees[OTHER][PATH_USD_ADDRESS].slot(),
+                ),
+                (TIP_FEE_MANAGER_ADDRESS, manager.user_tokens[SENDER].slot()),
+                (
+                    ACCOUNT_KEYCHAIN_ADDRESS,
+                    keychain.keys[SENDER][ACCESS_KEY].expiry.slot(),
+                ),
+            ]
+        });
+        let keys = keys.into_inner();
+        let bookkeeping = [
+            payer_balance,
+            manager_balance,
+            opted_in_supply,
+            payer_reward_per_token,
+            payer_reward_balance,
+            delegate_reward_balance,
+            pool,
+            collected_fees,
+            spending_limit,
+            (NONCE_PRECOMPILE_ADDRESS, U256::from(3)),
+        ];
+        let rollback_writes = |outcome, key_authorized: bool, written: &[(Address, U256)]| {
+            let mut aa = TempoTransaction {
+                gas_limit: 1_000_000,
+                calls: vec![Call::new(SPONSOR, Bytes::new())],
+                ..Default::default()
+            };
+            if key_authorized {
+                aa.key_authorization = Some(
+                    KeyAuthorization::unrestricted(1, SignatureType::Secp256k1, ACCESS_KEY)
+                        .into_signed(PrimitiveSignature::Secp256k1(Signature::test_signature())),
+                );
+            }
+            let block = BlockEnv {
+                beneficiary: VALIDATOR,
+                ..block_env(TempoHardfork::T4)
+            };
+            let tx = Tx {
+                outcome,
+                ..aa_tx(block, aa, secp_sig(), SENDER)
+            };
+            let changes = bookkeeping
+                .iter()
+                .chain(written)
+                .map(|&(address, slot)| SlotChange {
+                    address,
+                    slot,
+                    before: U256::ONE,
+                    after: U256::from(2),
+                })
+                .collect();
+            let effects = Effects {
+                changes,
+                logs: Vec::new(),
+                calls: None,
+                ran: Ran::Tx(Arc::new(tx)),
+            };
+            let diff = Diff::new(effects, &keys, |_| true);
+            let mut reader = MemReader {
+                storage: BTreeMap::from([(
+                    (
+                        PATH_USD_ADDRESS,
+                        token.user_reward_info[SENDER].reward_recipient.slot(),
+                    ),
+                    DELEGATE.into_word().into(),
+                )]),
+                report: Report::default(),
+                spec: TempoHardfork::T4,
+                is_zone: false,
+            };
+            let scope = Scope {
+                tokens: &[],
+                holders: &[],
+                block: BlockEnv::default(),
+                changed: &[],
+                diff: Some(&diff),
+                selected: &|_| true,
+            };
+            check(&mut reader, &scope);
+            let counts = &reader.report.counts[ROLLBACK];
+            (counts.armed, counts.fired)
+        };
+
+        assert_eq!(rollback_writes(TxOutcome::Revert, false, &[]), (1, 0));
+        assert_eq!(rollback_writes(TxOutcome::Halt, false, &[]), (1, 0));
+        for written in [
+            other_balance,
+            other_token_balance,
+            other_validator_fees,
+            user_token,
+            authorized_key,
+            (OTHER, U256::ZERO),
+        ] {
+            assert_eq!(
+                rollback_writes(TxOutcome::Revert, false, &[written]),
+                (1, 1),
+                "{written:?}"
+            );
+        }
+        assert_eq!(
+            rollback_writes(TxOutcome::Revert, true, &[authorized_key]),
+            (1, 0)
+        );
+        assert_eq!(
+            rollback_writes(TxOutcome::Success, false, &[other_balance]),
+            (0, 0)
+        );
     }
 
     #[test]
@@ -1427,6 +1705,7 @@ pub(crate) mod tests {
                 created_code_bytes,
                 expiring_nonce_seen: None,
                 create: None,
+                rollback_writes: Vec::new(),
             };
             assert_eq!(
                 fired_state(&state),
