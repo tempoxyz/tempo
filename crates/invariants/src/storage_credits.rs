@@ -1,10 +1,6 @@
 //! Storage credits invariants (TIP-1060).
 
-use std::{
-    collections::{BTreeMap, btree_map::Entry},
-    fmt,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 use invariants_core::{CallKind, SlotChange, check, ensure};
@@ -38,11 +34,11 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
         since: TempoHardfork::T7,
         over: |diff: &Diff| {
             diff.contract_writes(STORAGE_CREDITS_ADDRESS)
-                .filter(|change| change.before != change.after)
-                .map(|change| change.slot)
+                .iter()
+                .filter(|write| write.change.before != write.change.after)
         },
-        judge: |diff, slot| {
-            let change = diff.contract_write(STORAGE_CREDITS_ADDRESS, *slot)?;
+        judge: |_, write| {
+            let change = write.change;
             if !storage::is_address_slot(change.slot) {
                 return ensure!(
                     false,
@@ -79,15 +75,19 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
                 .then_some(STORAGE_CREDITS_ADDRESS)
         },
         judge: |diff, _| {
-            let Some(change) = first_credit_write(diff) else {
+            let Some(write) = diff
+                .contract_writes(STORAGE_CREDITS_ADDRESS)
+                .iter()
+                .find(|write| write.change.before != write.change.after)
+            else {
                 return ensure!(true, "");
             };
             ensure!(
                 false,
                 "failed transaction changed storage credit slot {:#x}: {} -> {}",
-                change.slot,
-                change.before,
-                change.after
+                write.change.slot,
+                write.change.before,
+                write.change.after
             )
         },
     },
@@ -142,8 +142,7 @@ pub const CHECKS: &[Check<CreditStep>] = &[check! {
             let delta = account
                 .credits
                 .map_or(0, |credits| i128::from(credits.after) - i128::from(credits.before));
-            let net_slots = i128::from(account.created) - i128::from(account.cleared);
-            let paid = delta + net_slots;
+            let paid = delta + i128::from(account.created) - i128::from(account.cleared);
             let may_saturate = account.credits.is_none_or(|credits| {
                 credits.before == u64::MAX
                     || credits.after == u64::MAX
@@ -173,30 +172,18 @@ pub const CHECKS: &[Check<CreditStep>] = &[check! {
                 }
             }
             if paid > 0 {
-                let Ok(paid_u128) = u128::try_from(paid) else {
-                    return ensure!(false, "net paid creations {paid} overflowed u128");
-                };
-                let Some(next) = total_paid.checked_add(paid_u128) else {
-                    return ensure!(false, "net paid creations overflowed u128");
-                };
-                total_paid = next;
+                total_paid = total_paid.saturating_add(paid.unsigned_abs());
             }
         }
-        if !step.tx.is_system_tx() {
-            let Some(required_gas) = total_paid.checked_mul(u128::from(STORAGE_CREDIT_VALUE))
-            else {
-                return ensure!(
-                    false,
-                    "required gas for {total_paid} paid creations overflowed u128"
-                );
-            };
-            let net_gas = u128::from(step.tx.gas.used());
-            return ensure!(
-                required_gas <= net_gas,
-                "net paid creations {total_paid} require {required_gas} gas, tx used only {net_gas}"
-            );
+        if step.tx.is_system_tx() {
+            return ensure!(true, "");
         }
-        ensure!(true, "")
+        let required_gas = total_paid.saturating_mul(u128::from(STORAGE_CREDIT_VALUE));
+        let net_gas = u128::from(step.tx.gas.used());
+        ensure!(
+            required_gas <= net_gas,
+            "net paid creations {total_paid} require {required_gas} gas, tx used only {net_gas}"
+        )
     },
 }];
 
@@ -228,12 +215,6 @@ pub struct AccountCredits {
     pub cleared: u64,
     /// Whether the account was created and destroyed in this transaction (EIP-6780).
     pub destroyed: bool,
-}
-
-#[derive(Default, Clone, Copy)]
-struct SlotCounts {
-    created: u64,
-    cleared: u64,
 }
 
 /// Checks TIP-1060 storage-credit invariants across a step.
@@ -269,84 +250,76 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     };
     let kind = scope.block.kind;
 
-    let mut slot_counts: BTreeMap<Address, SlotCounts> = BTreeMap::new();
-    for change in &diff.changes {
-        if is_exempt(change.address, kind) {
-            continue;
-        }
-        if change.before.is_zero() && !change.after.is_zero() {
-            slot_counts.entry(change.address).or_default().created += 1;
-        } else if !change.before.is_zero() && change.after.is_zero() {
-            slot_counts.entry(change.address).or_default().cleared += 1;
-        }
-    }
-
-    let mut credit_changes: BTreeMap<Address, Option<Change<u64>>> = diff
+    let mut accounts: BTreeMap<Address, AccountCredits> = diff
         .address_keyed::<u64>(STORAGE_CREDITS_ADDRESS)
         .filter(|(owner, change)| !is_exempt(*owner, kind) && change.before != change.after)
-        .map(|(owner, change)| (owner, Some(change)))
+        .map(|(owner, change)| {
+            (
+                owner,
+                AccountCredits {
+                    owner,
+                    credits: Some(change),
+                    created: 0,
+                    cleared: 0,
+                    destroyed: false,
+                },
+            )
+        })
         .collect();
 
     // Include non-exempt accounts that created or cleared slots without a credit write so
     // missed mints and underpriced creations still trigger conservation.
-    for (&owner, counts) in &slot_counts {
-        if counts.cleared == 0 && counts.created == 0 {
+    for change in &diff.changes {
+        let created = change.before.is_zero() && !change.after.is_zero();
+        let cleared = !change.before.is_zero() && change.after.is_zero();
+        if (!created && !cleared) || is_exempt(change.address, kind) {
             continue;
         }
-        if let Entry::Vacant(vacant) = credit_changes.entry(owner) {
-            let credits = reader
-                .sload(STORAGE_CREDITS_ADDRESS, StorageCredits::slot(owner))
-                .and_then(|word| u64::try_from(word).ok())
-                .map(|balance| Change {
-                    before: balance,
-                    after: balance,
-                });
-            vacant.insert(credits);
-        }
+        let account = accounts
+            .entry(change.address)
+            .or_insert_with(|| AccountCredits {
+                owner: change.address,
+                credits: reader
+                    .sload(
+                        STORAGE_CREDITS_ADDRESS,
+                        StorageCredits::slot(change.address),
+                    )
+                    .and_then(|word| u64::try_from(word).ok())
+                    .map(|balance| Change {
+                        before: balance,
+                        after: balance,
+                    }),
+                created: 0,
+                cleared: 0,
+                destroyed: false,
+            });
+        account.created += u64::from(created);
+        account.cleared += u64::from(cleared);
     }
 
-    if credit_changes.is_empty() {
+    if accounts.is_empty() {
         return;
     }
 
-    let accounts = credit_changes
-        .into_iter()
-        .map(|(owner, credits)| {
-            let counts = slot_counts.get(&owner).copied().unwrap_or_default();
-            AccountCredits {
-                owner,
-                credits,
-                created: counts.created,
-                cleared: counts.cleared,
-                destroyed: destroyed_in_tx(reader, diff, owner),
-            }
-        })
-        .collect();
+    for frame in diff.calls.iter().flatten() {
+        if frame.committed
+            && matches!(frame.kind, CallKind::Create | CallKind::Create2)
+            && let Some(account) = accounts.get_mut(&frame.target)
+            && !account.destroyed
+        {
+            account.destroyed = reader.account(frame.target).is_some_and(|a| {
+                a.before.code_hash == KECCAK256_EMPTY && a.after == AccountState::EMPTY
+            });
+        }
+    }
 
-    let step = CreditStep {
-        tx: Arc::clone(tx),
-        accounts,
-    };
-    reader.run(CHECKS, &step);
-}
-
-fn destroyed_in_tx<R: Reader>(reader: &mut R, diff: &Diff, owner: Address) -> bool {
-    let created_in_tx = diff.calls.as_deref().is_some_and(|frames| {
-        frames.iter().any(|frame| {
-            frame.committed
-                && matches!(frame.kind, CallKind::Create | CallKind::Create2)
-                && frame.target == owner
-        })
-    });
-    created_in_tx
-        && reader.account(owner).is_some_and(|account| {
-            account.before.code_hash == KECCAK256_EMPTY && account.after == AccountState::EMPTY
-        })
-}
-
-fn first_credit_write(diff: &Diff) -> Option<&SlotChange> {
-    diff.contract_writes(STORAGE_CREDITS_ADDRESS)
-        .find(|change| change.before != change.after)
+    reader.run(
+        CHECKS,
+        &CreditStep {
+            tx: Arc::clone(tx),
+            accounts: accounts.into_values().collect(),
+        },
+    );
 }
 
 /// Whether `address` can have storage mutated by protocol hooks that bypass TIP-1060 accounting
@@ -375,41 +348,23 @@ fn is_exempt(address: Address, kind: TempoEvmKind) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use alloy_primitives::{Bytes, address};
     use invariants_core::{Effects, Frame, Outcome, SlotChange};
     use tempo_precompiles::storage::slot_keys::SlotKeys;
 
     use super::*;
-    use crate::{BlockEnv, Checked, Observe, Ran, StepChecked, TxOutcome, Views, tx::tests::tx};
+    use crate::{
+        BlockEnv, Checked, Observe, Ran, StepChecked, TxOutcome, tests::fired,
+        tip20::tests::NoViews, tx::tests::tx,
+    };
 
     const CONTRACT: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     const EOA: Address = address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
 
-    struct NoViews;
-
-    impl Views for NoViews {
-        type Error = std::convert::Infallible;
-
-        fn call(
-            &mut self,
-            _: &[invariants_core::Call],
-        ) -> Result<Vec<Option<Outcome>>, Self::Error> {
-            unreachable!()
-        }
-
-        fn partial(&self) -> bool {
-            false
-        }
-    }
-
     struct MemReader {
         kind: TempoEvmKind,
         spec: TempoHardfork,
-        precompile_active: bool,
         sparse_storage: bool,
-        storage: BTreeMap<(Address, U256), U256>,
         accounts: BTreeMap<Address, Change<AccountState>>,
         report: crate::Report,
     }
@@ -419,20 +374,10 @@ mod tests {
             Self {
                 kind: TempoEvmKind::L1,
                 spec,
-                precompile_active: true,
                 sparse_storage: false,
-                storage: BTreeMap::new(),
                 accounts: BTreeMap::new(),
                 report: crate::Report::default(),
             }
-        }
-
-        fn fired(&self) -> Vec<String> {
-            self.report
-                .violations
-                .iter()
-                .map(|v| v.id.clone().into_owned())
-                .collect()
         }
     }
 
@@ -448,7 +393,7 @@ mod tests {
         }
 
         fn is_precompile(&self, address: &Address) -> bool {
-            self.precompile_active && *address == STORAGE_CREDITS_ADDRESS
+            *address == STORAGE_CREDITS_ADDRESS
         }
 
         fn check<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
@@ -458,12 +403,8 @@ mod tests {
             unreachable!()
         }
 
-        fn sload(&mut self, address: Address, slot: U256) -> Option<U256> {
-            match self.storage.get(&(address, slot)).copied() {
-                Some(word) => Some(word),
-                None if self.sparse_storage => None,
-                None => Some(U256::ZERO),
-            }
+        fn sload(&mut self, _: Address, _: U256) -> Option<U256> {
+            (!self.sparse_storage).then_some(U256::ZERO)
         }
 
         fn account(&mut self, address: Address) -> Option<Change<AccountState>> {
@@ -482,238 +423,216 @@ mod tests {
         }
     }
 
+    fn slot_change(address: Address, slot: U256, before: U256, after: U256) -> SlotChange {
+        SlotChange {
+            address,
+            slot,
+            before,
+            after,
+        }
+    }
+
     fn diff_with(
         ran: Ran,
         changes: Vec<SlotChange>,
         calls: Option<Vec<Frame>>,
         is_precompile: impl Fn(&Address) -> bool,
     ) -> Diff {
-        let effects = Effects {
-            ran,
-            changes,
-            logs: Vec::new(),
-            calls,
-        };
-        Diff::new(effects, &SlotKeys::default(), is_precompile)
-    }
-
-    fn fired_diff(diff: &Diff, spec: TempoHardfork) -> Vec<String> {
-        let mut report = crate::Report::default();
-        report.run(DIFF_CHECKS, diff, Some(&spec));
-        report
-            .violations
-            .into_iter()
-            .map(|v| v.id.into_owned())
-            .collect()
-    }
-
-    fn fired_step(step: &CreditStep, spec: TempoHardfork) -> Vec<String> {
-        let mut report = crate::Report::default();
-        report.run(CHECKS, step, Some(&spec));
-        report
-            .violations
-            .into_iter()
-            .map(|v| v.id.into_owned())
-            .collect()
-    }
-
-    fn run_check(reader: &mut MemReader, diff: &Diff) {
-        let scope = Scope {
-            tokens: &[],
-            holders: &[],
-            block: BlockEnv {
-                kind: reader.kind,
-                spec: reader.spec,
-                ..Default::default()
+        Diff::new(
+            Effects {
+                ran,
+                changes,
+                logs: Vec::new(),
+                calls,
             },
-            changed: &[],
-            diff: Some(diff),
-            selected: &|_| true,
-        };
-        check(reader, &scope);
+            &SlotKeys::default(),
+            is_precompile,
+        )
     }
 
-    fn credit_step(gas_limit: u64, gas_spent: u64, account: AccountCredits) -> CreditStep {
-        CreditStep {
-            tx: tx(gas_limit, gas_spent),
-            accounts: vec![account],
-        }
-    }
-
-    fn account_credits(
-        before: u64,
-        after: u64,
-        created: u64,
-        cleared: u64,
-        destroyed: bool,
-    ) -> AccountCredits {
-        AccountCredits {
-            owner: CONTRACT,
-            credits: Some(Change { before, after }),
-            created,
-            cleared,
-            destroyed,
-        }
+    fn check_with(
+        spec: TempoHardfork,
+        diff: &Diff,
+        setup: impl FnOnce(&mut MemReader),
+    ) -> Vec<String> {
+        let mut reader = MemReader::new(spec);
+        setup(&mut reader);
+        let kind = reader.kind;
+        check(
+            &mut reader,
+            &Scope {
+                tokens: &[],
+                holders: &[],
+                block: BlockEnv {
+                    kind,
+                    spec,
+                    ..Default::default()
+                },
+                changed: &[],
+                diff: Some(diff),
+                selected: &|_| true,
+            },
+        );
+        reader
+            .report
+            .violations
+            .into_iter()
+            .map(|v| v.id.into_owned())
+            .collect()
     }
 
     #[test]
     fn reserved_bits_revert_atomicity_and_precompile_gate() {
         let slot = StorageCredits::slot(CONTRACT);
-        let write = SlotChange {
-            address: STORAGE_CREDITS_ADDRESS,
+        let dirty = slot_change(
+            STORAGE_CREDITS_ADDRESS,
             slot,
-            before: U256::ZERO,
-            after: U256::from(1),
-        };
-
-        let dirty_word = diff_with(
-            Ran::Tx(tx(300_000, 21_000)),
-            vec![SlotChange {
-                address: STORAGE_CREDITS_ADDRESS,
-                slot,
-                before: U256::ZERO,
-                after: (U256::ONE << 64) | U256::ONE,
-            }],
-            None,
-            |_| true,
-        );
-        assert_eq!(fired_diff(&dirty_word, TempoHardfork::T7), [RESERVED_BITS]);
-
-        let custom_code_dirty_word = diff_with(
-            Ran::Tx(tx(300_000, 21_000)),
-            vec![SlotChange {
-                address: STORAGE_CREDITS_ADDRESS,
-                slot,
-                before: U256::ZERO,
-                after: (U256::ONE << 64) | U256::ONE,
-            }],
-            None,
-            |_| false,
-        );
-        assert!(fired_diff(&custom_code_dirty_word, TempoHardfork::T7).is_empty());
-
-        let self_balance = diff_with(
-            Ran::Tx(tx(300_000, 21_000)),
-            vec![SlotChange {
-                address: STORAGE_CREDITS_ADDRESS,
-                slot: StorageCredits::slot(STORAGE_CREDITS_ADDRESS),
-                before: U256::ZERO,
-                after: U256::from(1),
-            }],
-            None,
-            |_| true,
+            U256::ZERO,
+            (U256::ONE << 64) | U256::ONE,
         );
         assert_eq!(
-            fired_diff(&self_balance, TempoHardfork::T7),
+            fired(
+                DIFF_CHECKS,
+                &diff_with(Ran::Tx(tx(300_000, 21_000)), vec![dirty], None, |_| true),
+                TempoHardfork::T7
+            ),
+            [RESERVED_BITS]
+        );
+        assert!(
+            fired(
+                DIFF_CHECKS,
+                &diff_with(Ran::Tx(tx(300_000, 21_000)), vec![dirty], None, |_| false),
+                TempoHardfork::T7
+            )
+            .is_empty()
+        );
+
+        let self_write = slot_change(
+            STORAGE_CREDITS_ADDRESS,
+            StorageCredits::slot(STORAGE_CREDITS_ADDRESS),
+            U256::ZERO,
+            U256::ONE,
+        );
+        assert_eq!(
+            fired(
+                DIFF_CHECKS,
+                &diff_with(Ran::Tx(tx(300_000, 21_000)), vec![self_write], None, |_| {
+                    true
+                }),
+                TempoHardfork::T7
+            ),
             [RESERVED_BITS]
         );
 
+        let write = slot_change(STORAGE_CREDITS_ADDRESS, slot, U256::ZERO, U256::ONE);
         let mut reverted = (*tx(300_000, 21_000)).clone();
         reverted.outcome = TxOutcome::Revert;
-        let reverted_diff = diff_with(Ran::Tx(Arc::new(reverted)), vec![write], None, |_| true);
         assert_eq!(
-            fired_diff(&reverted_diff, TempoHardfork::T7),
+            fired(
+                DIFF_CHECKS,
+                &diff_with(Ran::Tx(Arc::new(reverted)), vec![write], None, |_| true),
+                TempoHardfork::T7
+            ),
             [REVERT_ATOMICITY]
         );
-
-        let pre_block = diff_with(Ran::PreBlock, vec![write], None, |_| true);
-        assert!(fired_diff(&pre_block, TempoHardfork::T7).is_empty());
+        assert!(
+            fired(
+                DIFF_CHECKS,
+                &diff_with(Ran::PreBlock, vec![write], None, |_| true),
+                TempoHardfork::T7
+            )
+            .is_empty()
+        );
     }
 
     #[test]
     fn pre_t7_checks_empty_code_and_skips_custom_bytecode() {
-        let write = SlotChange {
-            address: STORAGE_CREDITS_ADDRESS,
-            slot: StorageCredits::slot(CONTRACT),
-            before: U256::ZERO,
-            after: U256::from(1),
-        };
+        let write = slot_change(
+            STORAGE_CREDITS_ADDRESS,
+            StorageCredits::slot(CONTRACT),
+            U256::ZERO,
+            U256::ONE,
+        );
         let diff = diff_with(Ran::Tx(tx(300_000, 21_000)), vec![write], None, |_| false);
 
-        let mut empty_code = MemReader::new(TempoHardfork::T6);
-        empty_code.accounts.insert(
-            STORAGE_CREDITS_ADDRESS,
-            Change {
-                before: AccountState::EMPTY,
-                after: AccountState::EMPTY,
-            },
+        assert_eq!(
+            check_with(TempoHardfork::T6, &diff, |r| {
+                r.accounts.insert(
+                    STORAGE_CREDITS_ADDRESS,
+                    Change {
+                        before: AccountState::EMPTY,
+                        after: AccountState::EMPTY,
+                    },
+                );
+            }),
+            [PRE_T7]
         );
-        run_check(&mut empty_code, &diff);
-        assert_eq!(empty_code.fired(), [PRE_T7]);
 
-        let mut custom_code = MemReader::new(TempoHardfork::T6);
         let with_code = AccountState {
             code_hash: B256::repeat_byte(0x11),
             ..AccountState::EMPTY
         };
-        custom_code.accounts.insert(
-            STORAGE_CREDITS_ADDRESS,
-            Change {
-                before: with_code,
-                after: with_code,
-            },
+        assert!(
+            check_with(TempoHardfork::T6, &diff, |r| {
+                r.accounts.insert(
+                    STORAGE_CREDITS_ADDRESS,
+                    Change {
+                        before: with_code,
+                        after: with_code,
+                    },
+                );
+            })
+            .is_empty()
         );
-        run_check(&mut custom_code, &diff);
-        assert!(custom_code.fired().is_empty());
     }
 
     #[test]
     fn check_catches_untouched_credit_slot_violations_and_unchanged_eoa_debit() {
-        let clear = SlotChange {
-            address: CONTRACT,
-            slot: U256::ZERO,
-            before: U256::from(1),
-            after: U256::ZERO,
-        };
-        let missed_mint_diff = diff_with(Ran::Tx(tx(100_000, 30_000)), vec![clear], None, |_| true);
-        assert!(crate::model::touched(
-            &missed_mint_diff,
-            STORAGE_CREDITS_ADDRESS
-        ));
-        let mut reader = MemReader::new(TempoHardfork::T7);
-        run_check(&mut reader, &missed_mint_diff);
-        assert_eq!(reader.fired(), [CONSERVATION]);
-
-        let create = SlotChange {
-            address: CONTRACT,
-            slot: U256::ZERO,
-            before: U256::ZERO,
-            after: U256::from(1),
-        };
-        let underpriced_diff =
-            diff_with(Ran::Tx(tx(100_000, 30_000)), vec![create], None, |_| true);
-        assert!(crate::model::touched(
-            &underpriced_diff,
-            STORAGE_CREDITS_ADDRESS
-        ));
-        let mut reader = MemReader::new(TempoHardfork::T7);
-        run_check(&mut reader, &underpriced_diff);
-        assert_eq!(reader.fired(), [CONSERVATION]);
-
-        let mut sparse_reader = MemReader::new(TempoHardfork::T7);
-        sparse_reader.sparse_storage = true;
-        run_check(&mut sparse_reader, &underpriced_diff);
-        assert_eq!(sparse_reader.fired(), [CONSERVATION]);
-
-        let eoa_debit = SlotChange {
-            address: STORAGE_CREDITS_ADDRESS,
-            slot: StorageCredits::slot(EOA),
-            before: U256::from(1),
-            after: U256::ZERO,
-        };
-        let eoa_diff = diff_with(Ran::Tx(tx(100_000, 30_000)), vec![eoa_debit], None, |_| {
-            true
-        });
-        let mut reader = MemReader::new(TempoHardfork::T7);
-        reader.accounts.insert(
-            EOA,
-            Change {
-                before: AccountState::EMPTY,
-                after: AccountState::EMPTY,
-            },
+        let clear = slot_change(CONTRACT, U256::ZERO, U256::ONE, U256::ZERO);
+        let missed_mint = diff_with(Ran::Tx(tx(100_000, 30_000)), vec![clear], None, |_| true);
+        assert!(crate::model::touched(&missed_mint, STORAGE_CREDITS_ADDRESS));
+        assert_eq!(
+            check_with(TempoHardfork::T7, &missed_mint, |_| {}),
+            [CONSERVATION]
         );
-        run_check(&mut reader, &eoa_diff);
-        assert_eq!(reader.fired(), [CONSERVATION]);
+
+        let create = slot_change(CONTRACT, U256::ZERO, U256::ZERO, U256::ONE);
+        let underpriced = diff_with(Ran::Tx(tx(100_000, 30_000)), vec![create], None, |_| true);
+        assert!(crate::model::touched(&underpriced, STORAGE_CREDITS_ADDRESS));
+        assert_eq!(
+            check_with(TempoHardfork::T7, &underpriced, |_| {}),
+            [CONSERVATION]
+        );
+        assert_eq!(
+            check_with(TempoHardfork::T7, &underpriced, |r| r.sparse_storage = true),
+            [CONSERVATION]
+        );
+
+        let eoa_debit = slot_change(
+            STORAGE_CREDITS_ADDRESS,
+            StorageCredits::slot(EOA),
+            U256::ONE,
+            U256::ZERO,
+        );
+        let empty_eoa = |r: &mut MemReader| {
+            r.accounts.insert(
+                EOA,
+                Change {
+                    before: AccountState::EMPTY,
+                    after: AccountState::EMPTY,
+                },
+            );
+        };
+        assert_eq!(
+            check_with(
+                TempoHardfork::T7,
+                &diff_with(Ran::Tx(tx(100_000, 30_000)), vec![eoa_debit], None, |_| {
+                    true
+                }),
+                empty_eoa,
+            ),
+            [CONSERVATION]
+        );
 
         let create_frame = Frame {
             parent: None,
@@ -726,102 +645,101 @@ mod tests {
             committed: true,
             logs: 0..0,
         };
-        let selfdestruct_diff = diff_with(
-            Ran::Tx(tx(100_000, 30_000)),
-            vec![eoa_debit],
-            Some(vec![create_frame.clone()]),
-            |_| true,
+        assert!(
+            check_with(
+                TempoHardfork::T7,
+                &diff_with(
+                    Ran::Tx(tx(100_000, 30_000)),
+                    vec![eoa_debit],
+                    Some(vec![create_frame.clone()]),
+                    |_| true,
+                ),
+                empty_eoa,
+            )
+            .is_empty()
         );
-        let mut reader = MemReader::new(TempoHardfork::T7);
-        reader.accounts.insert(
-            EOA,
-            Change {
-                before: AccountState::EMPTY,
-                after: AccountState::EMPTY,
-            },
-        );
-        run_check(&mut reader, &selfdestruct_diff);
-        assert!(reader.fired().is_empty());
 
-        let empty_runtime_create_diff = diff_with(
+        let empty_runtime_create = diff_with(
             Ran::Tx(tx(100_000, 30_000)),
             vec![
-                SlotChange {
-                    address: EOA,
-                    slot: U256::ZERO,
-                    before: U256::ZERO,
-                    after: U256::from(1),
-                },
-                SlotChange {
-                    address: STORAGE_CREDITS_ADDRESS,
-                    slot: StorageCredits::slot(EOA),
-                    before: U256::from(2),
-                    after: U256::ZERO,
-                },
+                slot_change(EOA, U256::ZERO, U256::ZERO, U256::ONE),
+                slot_change(
+                    STORAGE_CREDITS_ADDRESS,
+                    StorageCredits::slot(EOA),
+                    U256::from(2),
+                    U256::ZERO,
+                ),
             ],
             Some(vec![create_frame]),
             |_| true,
         );
-        let mut reader = MemReader::new(TempoHardfork::T7);
-        reader.accounts.insert(
-            EOA,
-            Change {
-                before: AccountState::EMPTY,
-                after: AccountState {
-                    nonce: 1,
-                    ..AccountState::EMPTY
-                },
-            },
+        assert_eq!(
+            check_with(TempoHardfork::T7, &empty_runtime_create, |r| {
+                r.accounts.insert(
+                    EOA,
+                    Change {
+                        before: AccountState::EMPTY,
+                        after: AccountState {
+                            nonce: 1,
+                            ..AccountState::EMPTY
+                        },
+                    },
+                );
+            }),
+            [CONSERVATION]
         );
-        run_check(&mut reader, &empty_runtime_create_diff);
-        assert_eq!(reader.fired(), [CONSERVATION]);
     }
 
     #[test]
     fn conservation_checks_mint_consume_churn_and_free_credits() {
-        let mint = credit_step(100_000, 30_000, account_credits(0, 2, 0, 2, false));
-        assert!(fired_step(&mint, TempoHardfork::T7).is_empty());
-
-        let preserve_churn = credit_step(500_000, 271_000, account_credits(0, 1, 0, 0, false));
-        assert!(fired_step(&preserve_churn, TempoHardfork::T7).is_empty());
-
-        let free_credit = credit_step(100_000, 30_000, account_credits(0, 1, 0, 0, false));
-        assert_eq!(fired_step(&free_credit, TempoHardfork::T7), [CONSERVATION]);
-
-        let missed_mint = credit_step(100_000, 30_000, account_credits(0, 0, 0, 1, false));
-        assert_eq!(fired_step(&missed_mint, TempoHardfork::T7), [CONSERVATION]);
-
-        let over_consume = credit_step(100_000, 30_000, account_credits(5, 3, 1, 0, false));
-        assert_eq!(fired_step(&over_consume, TempoHardfork::T7), [CONSERVATION]);
-
-        let same_tx_selfdestruct = credit_step(100_000, 30_000, account_credits(1, 0, 0, 0, true));
-        assert!(fired_step(&same_tx_selfdestruct, TempoHardfork::T7).is_empty());
-
-        let saturate_then_spend = credit_step(
-            100_000,
-            30_000,
-            account_credits(u64::MAX - 1, u64::MAX - 2, 0, 0, false),
-        );
-        assert!(fired_step(&saturate_then_spend, TempoHardfork::T7).is_empty());
+        let cases = [
+            (100_000, 30_000, 0, 2, 0, 2, false, false),
+            (500_000, 271_000, 0, 1, 0, 0, false, false),
+            (100_000, 30_000, 0, 1, 0, 0, false, true),
+            (100_000, 30_000, 0, 0, 0, 1, false, true),
+            (100_000, 30_000, 5, 3, 1, 0, false, true),
+            (100_000, 30_000, 1, 0, 0, 0, true, false),
+            (
+                100_000,
+                30_000,
+                u64::MAX - 1,
+                u64::MAX - 2,
+                0,
+                0,
+                false,
+                false,
+            ),
+        ];
+        for (limit, spent, before, after, created, cleared, destroyed, broken) in cases {
+            let step = CreditStep {
+                tx: tx(limit, spent),
+                accounts: vec![AccountCredits {
+                    owner: CONTRACT,
+                    credits: Some(Change { before, after }),
+                    created,
+                    cleared,
+                    destroyed,
+                }],
+            };
+            let expected: &[&str] = if broken { &[CONSERVATION] } else { &[] };
+            assert_eq!(fired(CHECKS, &step, TempoHardfork::T7), expected);
+        }
     }
 
     #[test]
     fn zone_exempts_receive_policy_guard_from_conservation() {
-        let clear = SlotChange {
-            address: RECEIVE_POLICY_GUARD_ADDRESS,
-            slot: U256::ZERO,
-            before: U256::from(1),
-            after: U256::ZERO,
-        };
-        let diff = diff_with(Ran::Tx(tx(100_000, 30_000)), vec![clear], None, |_| true);
-
-        let mut l1_reader = MemReader::new(TempoHardfork::T7);
-        run_check(&mut l1_reader, &diff);
-        assert_eq!(l1_reader.fired(), [CONSERVATION]);
-
-        let mut zone_reader = MemReader::new(TempoHardfork::T13);
-        zone_reader.kind = TempoEvmKind::Zone;
-        run_check(&mut zone_reader, &diff);
-        assert!(zone_reader.fired().is_empty());
+        let diff = diff_with(
+            Ran::Tx(tx(100_000, 30_000)),
+            vec![slot_change(
+                RECEIVE_POLICY_GUARD_ADDRESS,
+                U256::ZERO,
+                U256::ONE,
+                U256::ZERO,
+            )],
+            None,
+            |_| true,
+        );
+        assert_eq!(check_with(TempoHardfork::T7, &diff, |_| {}), [CONSERVATION]);
+        assert!(check_with(TempoHardfork::T13, &diff, |r| r.kind = TempoEvmKind::Zone).is_empty());
     }
 }
