@@ -200,6 +200,16 @@ struct ReadyBatch {
     withdrawals: Vec<abi::Withdrawal>,
 }
 
+/// How [`ZoneMonitor::submit_ready_batch`] ended without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+enum InOrderSubmission {
+    /// The batch landed on L1 and was recorded.
+    Recorded,
+    /// Shutdown fired before the batch was sent; it was not recorded.
+    Stopped,
+}
+
 /// Outcome of one pipelined `submitBatch` transaction: the batch, when it was sent, and its
 /// receipt's result.
 type SubmissionOutcome = (
@@ -1012,13 +1022,12 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
 
     /// Submit batches one at a time, each after the portal reached its predecessor.
     ///
-    /// Stops with `Ok(())` once `shutdown` fires, between batches or inside one, so a stopping
-    /// generation does not wait for up to `max_in_flight_batches + 1` serial receipts. Callers
-    /// drain the pipeline first, so nothing is in flight when this returns and the shutdown
-    /// branch of [`Self::run`] returns next. Batches left unrecorded are prepared again from the
-    /// portal by the next run. Dropping a submission mid-way is safe: [`Self::submit_ready_batch`]
-    /// only records a batch after its receipt, and a dropped [`NonceLease`] that did not land
-    /// makes the next lease read the nonce from L1 again.
+    /// Stops with `Ok(())` once `shutdown` fires, before a batch or during its portal reads and
+    /// retry backoff, so a stopping generation does not wait for up to
+    /// `max_in_flight_batches + 1` serial receipts. A `submitBatch` that was sent still waits
+    /// for its receipt (see [`Self::submit_ready_batch`]). Callers drain the pipeline first, so
+    /// nothing is in flight when this returns and the shutdown branch of [`Self::run`] returns
+    /// next. Batches left unrecorded are prepared again from the portal by the next run.
     async fn submit_in_order(
         &mut self,
         batches: Vec<ReadyBatch>,
@@ -1027,16 +1036,9 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
         let total = batches.len();
         for (submitted, ready) in batches.into_iter().enumerate() {
             let zone_block = ready.prepared.batch.zone_height;
-            let cancelled = if shutdown.is_cancelled() {
-                true
-            } else {
-                shutdown
-                    .run_until_cancelled(self.submit_ready_batch(ready))
-                    .await
-                    .transpose()?
-                    .is_none()
-            };
-            if cancelled {
+            let stopped = shutdown.is_cancelled()
+                || self.submit_ready_batch(ready, shutdown).await? == InOrderSubmission::Stopped;
+            if stopped {
                 info!(
                     zone_block,
                     unrecorded = total - submitted,
@@ -1132,7 +1134,17 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
     /// A portal mismatch or exhausted retries invalidates the pipeline so the monitor can restart
     /// from portal-confirmed state. The verifier mode, proof, and certificate stay fixed across
     /// retries.
-    async fn submit_ready_batch(&mut self, ready: ReadyBatch) -> Result<()> {
+    ///
+    /// `shutdown` interrupts the portal reads and the retry backoff, never `submit_batch`: once
+    /// its transaction is sent, the [`NonceLease`] it holds must last until the receipt or the
+    /// 30s timeout. The lane is shared by every L1 sender of this process, and a lease dropped
+    /// early makes the next one re-read the `latest` nonce, which does not count the pending
+    /// transaction, so another sender could reuse its nonce.
+    async fn submit_ready_batch(
+        &mut self,
+        ready: ReadyBatch,
+        shutdown: &sync::CancellationToken,
+    ) -> Result<InOrderSubmission> {
         let batch_data = &ready.prepared.batch;
         let last_zone_block = batch_data.zone_height;
         let mut delay = INITIAL_RETRY_DELAY;
@@ -1140,7 +1152,13 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
         for attempt in 1..=MAX_RETRIES {
             // A prior transaction may have landed even if its receipt timed out. Check the portal
             // before each attempt and rebuild the whole pipeline if its predecessor has changed.
-            let portal_hash = match self.batch_submitter.read_portal_block_hash().await {
+            let Some(portal_read) = shutdown
+                .run_until_cancelled(self.batch_submitter.read_portal_block_hash())
+                .await
+            else {
+                return Ok(InOrderSubmission::Stopped);
+            };
+            let portal_hash = match portal_read {
                 Ok(portal_hash) => portal_hash,
                 Err(error) => {
                     if attempt < MAX_RETRIES {
@@ -1152,7 +1170,13 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
                             %error,
                             "Failed reading portal state before batch submission, retrying"
                         );
-                        tokio::time::sleep(delay).await;
+                        if shutdown
+                            .run_until_cancelled(tokio::time::sleep(delay))
+                            .await
+                            .is_none()
+                        {
+                            return Ok(InOrderSubmission::Stopped);
+                        }
                         delay *= 2;
                         continue;
                     }
@@ -1186,7 +1210,7 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
             {
                 Ok(event) => {
                     self.record_submitted_batch(ready, submit_started, &event)?;
-                    return Ok(());
+                    return Ok(InOrderSubmission::Recorded);
                 }
                 Err(BatchSubmitError::PortalAdvanced) => {
                     self.metrics
@@ -1244,7 +1268,13 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
                             %error,
                             "Batch submission failed, retrying"
                         );
-                        tokio::time::sleep(delay).await;
+                        if shutdown
+                            .run_until_cancelled(tokio::time::sleep(delay))
+                            .await
+                            .is_none()
+                        {
+                            return Ok(InOrderSubmission::Stopped);
+                        }
                         delay *= 2;
                     } else {
                         self.metrics.batch_submit_failure_total.increment(1);
@@ -1909,7 +1939,10 @@ mod tests {
         assert_eq!(ready.verifier_mode, VerifierMode::NoProof);
         assert!(ready.proof.is_none());
 
-        let error = monitor.submit_ready_batch(ready).await.unwrap_err();
+        let error = monitor
+            .submit_ready_batch(ready, &sync::CancellationToken::new())
+            .await
+            .unwrap_err();
 
         assert!(
             error
@@ -2056,7 +2089,10 @@ mod tests {
         assert_eq!(ready.verifier_mode, VerifierMode::NoProof);
         assert!(ready.proof.is_none());
 
-        let error = monitor.submit_ready_batch(ready).await.unwrap_err();
+        let error = monitor
+            .submit_ready_batch(ready, &sync::CancellationToken::new())
+            .await
+            .unwrap_err();
 
         assert!(
             error
@@ -2104,7 +2140,10 @@ mod tests {
             withdrawals: Vec::new(),
         };
 
-        let error = monitor.submit_ready_batch(ready).await.unwrap_err();
+        let error = monitor
+            .submit_ready_batch(ready, &sync::CancellationToken::new())
+            .await
+            .unwrap_err();
 
         assert!(matches!(
             error.downcast_ref::<BatchSubmitError>(),
@@ -2227,7 +2266,10 @@ mod tests {
         };
 
         let error = monitor
-            .submit_ready_batch(ready_batch(batch_data.clone()))
+            .submit_ready_batch(
+                ready_batch(batch_data.clone()),
+                &sync::CancellationToken::new(),
+            )
             .await
             .unwrap_err();
 
