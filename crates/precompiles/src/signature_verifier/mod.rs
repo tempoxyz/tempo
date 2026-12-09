@@ -250,8 +250,13 @@ impl SignatureVerifier {
         } else {
             0
         };
-        let verification_gas = signature
-            .precompile_verification_gas()
+        // From T15 the input cost covers the approval bytes (TIP-1190).
+        let verification_gas = if self.storage.spec().is_t15() {
+            signature.precompile_verification_gas()
+        } else {
+            signature.verification_gas()
+        };
+        let verification_gas = verification_gas
             .and_then(|gas| gas.checked_add(initial_proof_gas))
             .ok_or(TempoPrecompileError::OutOfGas)?;
         self.storage.deduct_gas(verification_gas)?;

@@ -492,17 +492,18 @@ impl ConfigurableAccountSignature {
             .try_fold(0u64, u64::checked_add)
     }
 
-    /// [`Self::verification_gas`] as charged by precompile helpers, whose input cost already
-    /// covers the approval bytes: each SLH-DSA approval costs only its base verification gas
-    /// (TIP-1190). Returns `None` if the cost overflows `u64`.
+    /// [`Self::verification_gas`] as charged by precompile helpers from T15, whose input cost
+    /// already covers the approval bytes: each approval costs only its
+    /// [`PrimitiveSignature::base_verification_gas`], as in `recover`, so neither WebAuthn data nor
+    /// SLH-DSA encodings pay calldata gas twice (TIP-1190). Returns `None` if the cost overflows
+    /// `u64`.
     pub fn precompile_verification_gas(&self) -> Option<u64> {
-        let slh_dsa_calldata_gas = self
+        let approval_calldata_gas = self
             .signatures
             .iter()
-            .filter(|signature| signature.is_slh_dsa())
             .map(|signature| signature.verification_gas() - signature.base_verification_gas())
             .try_fold(0u64, u64::checked_add)?;
-        self.verification_gas()?.checked_sub(slh_dsa_calldata_gas)
+        self.verification_gas()?.checked_sub(approval_calldata_gas)
     }
 
     /// Verification gas this signature adds on top of the base 21k, which already covers one
