@@ -24,8 +24,8 @@ use tempo_contracts::precompiles::{
     OUSD_ADDRESS,
 };
 use tempo_precompiles::{
-    AuthorizedKey, DelegateCallNotAllowed, NONCE_PRECOMPILE_ADDRESS, PATH_USD_ADDRESS,
-    STORAGE_CREDITS_ADDRESS,
+    ACCOUNT_KEYCHAIN_ADDRESS, AuthorizedKey, DelegateCallNotAllowed, NONCE_PRECOMPILE_ADDRESS,
+    PATH_USD_ADDRESS, STORAGE_CREDITS_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
     account_keychain::AccountKeychain,
     error::TempoPrecompileError,
     nonce::NonceManager,
@@ -3265,6 +3265,83 @@ fn test_2d_nonce_preexecution_does_not_settle_nonce_storage_credits() -> eyre::R
         1,
         "2D nonce bookkeeping must not consume pre-existing nonce storage credits"
     );
+
+    Ok(())
+}
+
+/// Key authorization writes run without TIP-1060 accounting: creating the keychain slots neither
+/// consumes the keychain's storage credits nor changes the tx gas.
+#[test]
+fn test_key_authorization_does_not_settle_keychain_storage_credits() -> eyre::Result<()> {
+    let key_pair = P256KeyPair::random();
+    let caller = key_pair.address;
+    let access_key = P256KeyPair::random();
+    let key_auth = KeyAuthorization::unrestricted(1, SignatureType::Secp256k1, access_key.address);
+    let key_auth_sig = key_pair.sign_webauthn(key_auth.signature_hash().as_slice())?;
+    let signed_key_auth = key_auth.into_signed(PrimitiveSignature::WebAuthn(key_auth_sig));
+
+    let tx = TxBuilder::new()
+        .call_identity(&[])
+        .key_authorization(signed_key_auth)
+        .gas_limit(2_000_000)
+        .build();
+    let tx_env: TempoTxEnv =
+        Recovered::new_unchecked(TempoTxEnvelope::AA(key_pair.sign_tx(tx)?), caller).into();
+
+    let run = |seeded_credits: u64| -> eyre::Result<(u64, u64)> {
+        let mut evm = funded_evm(TempoHardfork::T7, 0, caller);
+        seed_storage_credit_balance(&mut evm, ACCOUNT_KEYCHAIN_ADDRESS, seeded_credits);
+        let result = evm.transact_commit(tx_env.clone())?;
+        assert!(result.status, "key authorization tx should succeed");
+        Ok((
+            result.tx_gas_used(),
+            storage_credit_balance(&mut evm, ACCOUNT_KEYCHAIN_ADDRESS),
+        ))
+    };
+
+    let baseline = run(0)?;
+    assert_eq!(baseline, (548_427, 0));
+    assert_eq!(run(1)?, (baseline.0, 1));
+
+    Ok(())
+}
+
+/// Fee collection runs without TIP-1060 accounting: precharging the payer's entire fee-token
+/// balance, refunding the unused fee, and crediting the FeeManager neither mint nor consume
+/// storage credits for the fee token, the FeeManager, or the payer, and leave the tx gas
+/// unchanged.
+#[test]
+fn test_fee_collection_does_not_settle_fee_storage_credits() -> eyre::Result<()> {
+    let run = |seeded_credits: u64| -> eyre::Result<(u64, u64, u64, u64)> {
+        let (mut evm, payer, tokens) =
+            create_fee_fallback_evm(TempoHardfork::T13, [1_000_000, 2_000_000], 0)?;
+        seed_storage_credit_balance(&mut evm, tokens[0], seeded_credits);
+        seed_storage_credit_balance(&mut evm, TIP_FEE_MANAGER_ADDRESS, seeded_credits);
+        seed_storage_credit_balance(&mut evm, payer, seeded_credits);
+        let result = evm.transact_commit(fee_fallback_tx(
+            payer,
+            IDENTITY_PRECOMPILE,
+            Bytes::new(),
+            FEE_FALLBACK_GAS_PRICE,
+        ))?;
+        assert!(result.status, "fee-paying tx should succeed");
+        assert_fee_fallback_balances(
+            &mut evm,
+            payer,
+            tokens,
+            [1_000_000 - result.tx_gas_used(), 2_000_000],
+        )?;
+        Ok((
+            result.tx_gas_used(),
+            storage_credit_balance(&mut evm, tokens[0]),
+            storage_credit_balance(&mut evm, TIP_FEE_MANAGER_ADDRESS),
+            storage_credit_balance(&mut evm, payer),
+        ))
+    };
+
+    let baseline = run(0)?;
+    assert_eq!(baseline, (271_015, 0, 0, 0));
+    assert_eq!(run(1)?, (baseline.0, 1, 1, 1));
 
     Ok(())
 }
