@@ -21,7 +21,7 @@ use tempo_precompiles::storage_credits::StorageCredits;
 use tempo_primitives::is_tip20_prefix;
 
 use crate::{
-    Change, Check, TempoHardfork, Tx,
+    AccountState, Change, Check, TempoHardfork, Tx,
     model::{Reader, Scope},
     storage::{self, Diff},
 };
@@ -343,8 +343,7 @@ fn destroyed_in_tx<R: Reader>(reader: &mut R, diff: &Diff, owner: Address) -> bo
     });
     created_in_tx
         && reader.account(owner).is_some_and(|account| {
-            account.before.code_hash == KECCAK256_EMPTY
-                && account.after.code_hash == KECCAK256_EMPTY
+            account.before.code_hash == KECCAK256_EMPTY && account.after == AccountState::EMPTY
         })
 }
 
@@ -382,9 +381,7 @@ mod tests {
     use tempo_precompiles::storage::slot_keys::SlotKeys;
 
     use super::*;
-    use crate::{
-        AccountState, BlockEnv, Checked, Observe, Ran, StepChecked, TxOutcome, Views, tx::tests::tx,
-    };
+    use crate::{BlockEnv, Checked, Observe, Ran, StepChecked, TxOutcome, Views, tx::tests::tx};
 
     const CONTRACT: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     const EOA: Address = address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
@@ -731,7 +728,7 @@ mod tests {
         let selfdestruct_diff = diff_with(
             Ran::Tx(tx(100_000, 30_000)),
             vec![eoa_debit],
-            Some(vec![create_frame]),
+            Some(vec![create_frame.clone()]),
             |_| true,
         );
         let mut reader = MemReader::new(TempoHardfork::T7);
@@ -744,6 +741,39 @@ mod tests {
         );
         run_check(&mut reader, &selfdestruct_diff);
         assert!(reader.fired().is_empty());
+
+        let empty_runtime_create_diff = diff_with(
+            Ran::Tx(tx(100_000, 30_000)),
+            vec![
+                SlotChange {
+                    address: EOA,
+                    slot: U256::ZERO,
+                    before: U256::ZERO,
+                    after: U256::from(1),
+                },
+                SlotChange {
+                    address: STORAGE_CREDITS_ADDRESS,
+                    slot: StorageCredits::slot(EOA),
+                    before: U256::from(2),
+                    after: U256::ZERO,
+                },
+            ],
+            Some(vec![create_frame]),
+            |_| true,
+        );
+        let mut reader = MemReader::new(TempoHardfork::T7);
+        reader.accounts.insert(
+            EOA,
+            Change {
+                before: AccountState::EMPTY,
+                after: AccountState {
+                    nonce: 1,
+                    ..AccountState::EMPTY
+                },
+            },
+        );
+        run_check(&mut reader, &empty_runtime_create_diff);
+        assert_eq!(reader.fired(), [CONSERVATION]);
     }
 
     #[test]

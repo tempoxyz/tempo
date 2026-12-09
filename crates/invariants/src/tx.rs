@@ -305,7 +305,7 @@ pub const CHECKS: &[Check<Tx>] = &[
 pub const STATE_CHECKS: &[Check<TxState>] = &[
     check! {
         id: PROTOCOL_NONCE,
-        doc: "A protocol-nonce transaction matches the sender's pre-transaction nonce and advances it by at least one (except on T1/T1A when a CREATE transaction with a key authorization halts during key authorization), a 2D-nonce or expiring-nonce transaction without CREATE, code, or an authorization list leaves the sender's protocol nonce unchanged, and an expiring-nonce transaction leaves the sender's 2D nonces unchanged.",
+        doc: "A protocol-nonce transaction matches the sender's pre-transaction nonce and advances it by one on plain calls without CREATE, code, or an authorization list (or by at least one otherwise, except on T1/T1A when a CREATE transaction with a key authorization halts during key authorization), a 2D-nonce or expiring-nonce transaction without CREATE, code, or an authorization list leaves the sender's protocol nonce unchanged, and an expiring-nonce transaction leaves the sender's 2D nonces unchanged.",
         covers: ["TEMPO-NONCE1", "TEMPO-NONCE2", "TEMPO-TX3", "TEMPO-TX4", "E6"],
         judge: |state: &TxState| {
             let is_expiring = matches!(
@@ -324,14 +324,26 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
             let Some(sender) = state.sender else {
                 return is_expiring.then(|| ensure!(true, "")).flatten();
             };
+            let has_create = match state.tx.inner() {
+                TempoTxEnvelope::AA(aa) => aa.tx().calls.iter().any(|call| call.to.is_create()),
+                _ => state.tx.kind().is_create(),
+            };
+            let has_auth_list = state
+                .tx
+                .inner()
+                .authorization_list()
+                .is_some_and(|list| !list.is_empty())
+                || state
+                    .tx
+                    .inner()
+                    .tempo_authorization_list()
+                    .is_some_and(|list| !list.is_empty());
+            let may_bump_extra =
+                has_create || has_auth_list || sender.before.code_hash != KECCAK256_EMPTY;
             if let TempoTxEnvelope::AA(aa) = state.tx.inner()
                 && !aa.tx().nonce_key.is_zero()
             {
-                let has_create = aa.tx().calls.first().is_some_and(|c| c.to.is_create());
-                if has_create
-                    || !aa.tx().tempo_authorization_list.is_empty()
-                    || sender.before.code_hash != KECCAK256_EMPTY
-                {
+                if may_bump_extra {
                     return is_expiring.then(|| ensure!(true, "")).flatten();
                 }
                 return ensure!(
@@ -370,11 +382,26 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
                     sender.after.nonce
                 );
             }
+            if may_bump_extra {
+                return ensure!(
+                    sender.after.nonce > sender.before.nonce,
+                    "sender {} protocol nonce did not advance from {}",
+                    state.tx.signer(),
+                    sender.before.nonce
+                );
+            }
+            let Some(expected) = sender.before.nonce.checked_add(1) else {
+                return ensure!(
+                    false,
+                    "sender {} protocol nonce overflowed u64",
+                    state.tx.signer()
+                );
+            };
             ensure!(
-                sender.after.nonce > sender.before.nonce,
-                "sender {} protocol nonce did not advance from {}",
+                sender.after.nonce == expected,
+                "sender {} protocol nonce became {}, expected {expected}",
                 state.tx.signer(),
-                sender.before.nonce
+                sender.after.nonce
             )
         },
     },
@@ -796,9 +823,44 @@ pub(crate) mod tests {
                 before: AccountState::EMPTY,
                 after: AccountState::EMPTY,
             }),
-            ..advanced
+            ..advanced.clone()
         };
         assert_eq!(fired_state(&stuck, TempoHardfork::T4), [PROTOCOL_NONCE]);
+
+        let double_bumped = TxState {
+            sender: Some(Change {
+                before: AccountState {
+                    nonce: 0,
+                    ..AccountState::EMPTY
+                },
+                after: AccountState {
+                    nonce: 2,
+                    ..AccountState::EMPTY
+                },
+            }),
+            ..advanced.clone()
+        };
+        assert_eq!(
+            fired_state(&double_bumped, TempoHardfork::T4),
+            [PROTOCOL_NONCE]
+        );
+
+        let delegated_extra_bump = TxState {
+            sender: Some(Change {
+                before: AccountState {
+                    nonce: 0,
+                    code_hash: B256::repeat_byte(0x11),
+                    ..AccountState::EMPTY
+                },
+                after: AccountState {
+                    nonce: 2,
+                    code_hash: B256::repeat_byte(0x11),
+                    ..AccountState::EMPTY
+                },
+            }),
+            ..advanced
+        };
+        assert!(fired_state(&delegated_extra_bump, TempoHardfork::T4).is_empty());
 
         let block = BlockEnv {
             spec: TempoHardfork::T4,
