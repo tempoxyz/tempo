@@ -1524,6 +1524,7 @@ fn amounts<'a>(deposits: impl IntoIterator<Item = &'a L1Deposit>) -> Vec<u128> {
             L1Deposit::WithdrawalBounceBack(deposit) => deposit.amount,
             L1Deposit::Deposit(deposit) => deposit.amount,
             L1Deposit::ZoneVirtual(deposit) => deposit.amount,
+            L1Deposit::Symmetric(deposit) => deposit.amount,
         })
         .collect()
 }

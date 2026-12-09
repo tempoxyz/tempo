@@ -69,9 +69,11 @@ pub(crate) mod rpc {
 
 use crate::abi::{
     Deposit as AbiDeposit, DepositPayload as AbiDepositPayload,
+    SymmetricDeposit as AbiSymmetricDeposit, SymmetricPayload as AbiSymmetricPayload,
     ZonePortal::{
         DepositMade, LeaderUpdated, PortalPaused, PortalResumed, SequencerEncryptionKeyUpdated,
-        TokenEnabled, VirtualDepositMade, WithdrawalBounceBack, ZonePortalEvents,
+        SymmetricDepositMade, TokenEnabled, VirtualDepositMade, WithdrawalBounceBack,
+        ZonePortalEvents,
     },
 };
 
@@ -93,8 +95,10 @@ pub use alloy_rpc_types_eth;
 pub use k256;
 
 pub use block::{FAILED_DECRYPTION, L1BlockDeposits, PreparedL1Block};
-pub use deposit::{Deposit, L1Deposit, VirtualDeposit, WithdrawalBounceBackDeposit};
-pub use deposit_range::{DepositQueuePosition, fetch_range_len, range_len};
+pub use deposit::{
+    Deposit, L1Deposit, SymmetricDeposit, VirtualDeposit, WithdrawalBounceBackDeposit,
+};
+pub use deposit_range::{DepositQueuePosition, fetch_range_len};
 pub use encryption_keys::{
     BoundPublicKeyFingerprint, EncryptionKeyPublicStatus, EncryptionKeyRing, PublicKeyFingerprint,
 };
