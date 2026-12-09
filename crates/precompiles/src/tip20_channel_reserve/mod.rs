@@ -28,8 +28,8 @@ pub use tempo_contracts::precompiles::{
 use tempo_contracts::zones::ZoneDepositAddress;
 use tempo_precompiles_macros::{Storable, contract};
 use tempo_primitives::{
-    SECP256K1_SIGNATURE_LENGTH, TempoAddressExt,
-    transaction::tt_signature::{SIGNATURE_TYPE_SLH_DSA_128S, TempoSignature},
+    TempoAddressExt,
+    transaction::tt_signature::{PrimitiveSignature, TempoSignature},
 };
 
 /// 15 minute grace period between `requestClose` and `withdraw`.
@@ -940,16 +940,13 @@ impl TIP20ChannelReserve {
                 return Err(TIP20ChannelReserveError::invalid_signature().into());
             }
         }
-        // SLH-DSA never signs payment channel vouchers (TIP-1190). Every encoding other than a bare
-        // 65-byte secp256k1 signature starts with its type byte.
-        if signature.len() != SECP256K1_SIGNATURE_LENGTH
-            && signature.first() == Some(&SIGNATURE_TYPE_SLH_DSA_128S)
-        {
-            return Err(TIP20ChannelReserveError::invalid_signature().into());
-        }
+        // SLH-DSA never signs payment channel vouchers (TIP-1190): `from_bytes` rejects it, so
+        // it is decoded here rather than by `SignatureVerifier::recover`, which accepts it from T15.
+        let signature = PrimitiveSignature::from_bytes(signature)
+            .map_err(|_| TIP20ChannelReserveError::invalid_signature())?;
         let is_t15 = self.storage.spec().is_t15();
         let signer = SignatureVerifier::new()
-            .recover(digest, signature)
+            .recover_primitive(digest, &signature)
             .map_err(|error| {
                 // From T15, out-of-gas and other system errors propagate so that `verifyVoucher`
                 // never reports an unperformed check as an invalid signature.
@@ -3384,7 +3381,7 @@ mod tests {
     #[test]
     fn test_t15_slh_dsa_voucher_rejected() -> eyre::Result<()> {
         use tempo_primitives::{
-            crypto::{SlhDsaPayload, derive_slh_dsa_128s_address, slh_dsa_test_utils},
+            crypto::{derive_slh_dsa_128s_address, slh_dsa_test_utils},
             transaction::tt_signature::{PrimitiveSignature, SlhDsa128sSignature},
         };
         let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
@@ -3424,7 +3421,7 @@ mod tests {
             // A valid SLH-DSA signature by the voucher signer, as `recover` accepts it from T15.
             let signature = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
                 public_key,
-                signature: slh_dsa_test_utils::sign(&key, &SlhDsaPayload::message(digest)).into(),
+                signature: slh_dsa_test_utils::sign(&key, &digest).into(),
             })
             .to_bytes();
             assert_eq!(

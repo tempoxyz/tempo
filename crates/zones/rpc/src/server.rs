@@ -331,6 +331,10 @@ pub(crate) async fn authenticate_token(
     if signature.is_legacy_keychain() {
         return Err(AuthError::InvalidSignature.into());
     }
+    // Zones reject SLH-DSA (TIP-1190) until they are upgraded with its verifier.
+    if signature.carries_slh_dsa() {
+        return Err(AuthError::InvalidSignature.into());
+    }
     let caller = signature
         .recover_signer(&token.digest)
         .map_err(|_| AuthError::InvalidSignature)?;
@@ -821,21 +825,21 @@ mod tests {
     }
 
     /// Zone tokens do not accept SLH-DSA (TIP-1190) yet: neither an SLH-DSA root nor an SLH-DSA
-    /// access key registered on the zone authenticates, whichever message role it signs.
+    /// access key registered on the zone authenticates, whichever digest it signs.
     #[tokio::test]
     async fn slh_dsa_tokens_are_rejected() {
         use tempo_primitives::{
-            crypto::{SlhDsaPayload, slh_dsa_test_utils},
+            crypto::slh_dsa_test_utils,
             transaction::{SlhDsa128sSignature, derive_slh_dsa_128s_address},
         };
 
         let key = slh_dsa_test_utils::signing_key(7);
         let public_key = slh_dsa_test_utils::public_key(&key);
         let key_id = derive_slh_dsa_128s_address(&public_key);
-        let sign = |payload: SlhDsaPayload| {
+        let sign = |digest: B256| {
             PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
                 public_key,
-                signature: slh_dsa_test_utils::sign(&key, &payload).into(),
+                signature: slh_dsa_test_utils::sign(&key, &digest).into(),
             })
         };
         let root = Address::repeat_byte(0x55);
@@ -854,13 +858,11 @@ mod tests {
         );
 
         let keychain =
-            |payload| TempoSignature::Keychain(KeychainSignature::new(root, sign(payload)));
+            |digest| TempoSignature::Keychain(KeychainSignature::new(root, sign(digest)));
         for signature in [
-            TempoSignature::Primitive(sign(SlhDsaPayload::message(digest))),
-            keychain(SlhDsaPayload::keychain_message(digest, root)),
-            keychain(SlhDsaPayload::message(KeychainSignature::signing_hash(
-                digest, root,
-            ))),
+            TempoSignature::Primitive(sign(digest)),
+            keychain(KeychainSignature::signing_hash(digest, root)),
+            keychain(digest),
         ] {
             let token = build_token_with_signature(signature, &fields);
             let err = authenticate_token(&token, &test_config(), &api)

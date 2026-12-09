@@ -3,7 +3,9 @@ use crate::{Precompile, charge_input_cost, dispatch, view};
 use alloy::{primitives::Address, sol_types::SolCall};
 use evm2::precompiles::PrecompileResult;
 use tempo_contracts::precompiles::{ISignatureVerifier, SignatureVerifierError};
-use tempo_primitives::MAX_WEBAUTHN_SIGNATURE_LENGTH;
+use tempo_primitives::{
+    MAX_WEBAUTHN_SIGNATURE_LENGTH, transaction::tt_signature::SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH,
+};
 
 /// Maximum valid calldata size: `verify(address,bytes32,bytes)` with a WebAuthn signature is the
 /// worst case. ABI encoding pads the dynamic `bytes` field independently, so only round the
@@ -16,6 +18,13 @@ const MAX_CALLDATA_LEN: usize =
 /// `verifyKeychainAdmin` with an SLH-DSA keychain signature fit (TIP-1190). Other selectors keep
 /// [`MAX_CALLDATA_LEN`].
 const MAX_VERIFIER_RECOVER_CALLDATA: usize = 8_192;
+
+// `verify(address,bytes32,bytes)`: selector, three head words, the length word and the padded
+// SLH-DSA encoding.
+const _: () = assert!(
+    MAX_VERIFIER_RECOVER_CALLDATA
+        >= 4 + 32 * 4 + SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH.next_multiple_of(32)
+);
 
 impl Precompile for SignatureVerifier {
     fn call(&mut self, calldata: &[u8], _msg_sender: Address) -> PrecompileResult {
@@ -492,10 +501,7 @@ mod tests {
             Ok(())
         })
     }
-    fn slh_signature(
-        seed: u8,
-        payload: &tempo_primitives::crypto::SlhDsaPayload,
-    ) -> (Address, alloy::primitives::Bytes) {
+    fn slh_signature(seed: u8, digest: &B256) -> (Address, alloy::primitives::Bytes) {
         use tempo_primitives::{
             crypto::{derive_slh_dsa_128s_address, slh_dsa_test_utils},
             transaction::tt_signature::SlhDsa128sSignature,
@@ -504,7 +510,7 @@ mod tests {
         let public_key = slh_dsa_test_utils::public_key(&key);
         let signature = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
             public_key,
-            signature: slh_dsa_test_utils::sign(&key, payload).into(),
+            signature: slh_dsa_test_utils::sign(&key, digest).into(),
         });
         (
             derive_slh_dsa_128s_address(&public_key),
@@ -514,10 +520,9 @@ mod tests {
 
     #[test]
     fn test_slh_dsa_recover_and_verify_from_t15() -> eyre::Result<()> {
-        use tempo_primitives::crypto::SlhDsaPayload;
         with_storage(TempoHardfork::T15, || {
             let hash = B256::repeat_byte(0xA5);
-            let (owner, signature) = slh_signature(7, &SlhDsaPayload::message(hash));
+            let (owner, signature) = slh_signature(7, &hash);
 
             let calldata = ISignatureVerifier::recoverCall {
                 hash,
@@ -545,12 +550,12 @@ mod tests {
                 );
             }
 
-            // A different hash, or a transaction-context signature, does not recover.
+            // A different hash, or a signature over the hash's hash, does not recover.
             for (hash, signature) in [
                 (B256::ZERO, signature),
                 (
                     hash,
-                    slh_signature(7, &SlhDsaPayload::tx(hash.as_slice())).1,
+                    slh_signature(7, &alloy::primitives::keccak256(hash)).1,
                 ),
             ] {
                 let calldata = ISignatureVerifier::recoverCall { hash, signature }.abi_encode();
@@ -561,14 +566,10 @@ mod tests {
         })
     }
 
-    /// An SLH-DSA access key's `verifyKeychain` signature for `account` over `hash`, signed
-    /// under `payload` (normally `SlhDsaPayload::keychain_message(hash, account)`).
-    fn slh_keychain_signature(
-        seed: u8,
-        account: Address,
-        payload: &tempo_primitives::crypto::SlhDsaPayload,
-    ) -> (Address, Vec<u8>) {
-        let (key_id, inner) = slh_signature(seed, payload);
+    /// An SLH-DSA access key's `verifyKeychain` signature for `account`, signing `digest`
+    /// (normally `KeychainSignature::signing_hash(hash, account)`).
+    fn slh_keychain_signature(seed: u8, account: Address, digest: &B256) -> (Address, Vec<u8>) {
+        let (key_id, inner) = slh_signature(seed, digest);
         let inner = PrimitiveSignature::from_standalone_bytes(&inner).expect("valid SLH-DSA");
         (
             key_id,
@@ -581,14 +582,13 @@ mod tests {
     #[test]
     fn test_slh_dsa_access_key_verifies_keychain_from_t15() -> eyre::Result<()> {
         use tempo_contracts::precompiles::IAccountKeychain::SignatureType;
-        use tempo_primitives::crypto::SlhDsaPayload;
         with_storage(TempoHardfork::T15, || {
             let account = Address::random();
             let hash = B256::repeat_byte(0x5A);
             let (key_id, signature) = slh_keychain_signature(
                 11,
                 account,
-                &SlhDsaPayload::keychain_message(hash, account),
+                &KeychainSignature::signing_hash(hash, account),
             );
 
             let mut keychain = AccountKeychain::initialized()?;
@@ -622,13 +622,13 @@ mod tests {
             let result = SignatureVerifier::new().call(&calldata, Address::ZERO);
             expect_precompile_revert(&result, SignatureVerifierError::invalid_format());
 
-            // The same key signing in another role's context does not verify.
-            for payload in [
-                SlhDsaPayload::message(KeychainSignature::signing_hash(hash, account)),
-                SlhDsaPayload::message(hash),
-                SlhDsaPayload::keychain_tx(hash.as_slice(), account),
+            // The same key signing another digest, such as the bare hash or another account's
+            // keychain signing hash, does not verify.
+            for digest in [
+                hash,
+                KeychainSignature::signing_hash(hash, Address::random()),
             ] {
-                let (_, wrong) = slh_keychain_signature(11, account, &payload);
+                let (_, wrong) = slh_keychain_signature(11, account, &digest);
                 assert!(call_verify_keychain(account, hash, wrong).is_err());
             }
             Ok(())
@@ -638,14 +638,13 @@ mod tests {
     #[test]
     fn test_slh_dsa_keychain_rejected_before_t15() -> eyre::Result<()> {
         use tempo_contracts::precompiles::{AccountKeychainError, IAccountKeychain::SignatureType};
-        use tempo_primitives::crypto::SlhDsaPayload;
         with_storage(TempoHardfork::T14, || {
             let account = Address::random();
             let hash = B256::repeat_byte(0x7C);
             let (key_id, signature) = slh_keychain_signature(
                 13,
                 account,
-                &SlhDsaPayload::keychain_message(hash, account),
+                &KeychainSignature::signing_hash(hash, account),
             );
 
             let mut keychain = AccountKeychain::initialized()?;
@@ -676,16 +675,18 @@ mod tests {
 
     #[test]
     fn test_slh_dsa_recover_rejected_before_t15() -> eyre::Result<()> {
-        use tempo_primitives::crypto::SlhDsaPayload;
         with_storage(TempoHardfork::T14, || {
             let hash = B256::repeat_byte(0xA5);
-            let (_, signature) = slh_signature(7, &SlhDsaPayload::message(hash));
-            let calldata = ISignatureVerifier::recoverCall { hash, signature }.abi_encode();
+            let (_, signature) = slh_signature(7, &hash);
+            let calldata = ISignatureVerifier::recoverCall {
+                hash,
+                signature: signature.clone(),
+            }
+            .abi_encode();
             let result = SignatureVerifier::new().call(&calldata, Address::ZERO);
             expect_precompile_revert(&result, SignatureVerifierError::invalid_format());
 
             // Decoding alone also rejects it before T15.
-            let (_, signature) = slh_signature(7, &SlhDsaPayload::message(hash));
             assert!(SignatureVerifier::new().recover(hash, &signature).is_err());
             Ok(())
         })

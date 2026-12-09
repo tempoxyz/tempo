@@ -103,11 +103,11 @@ fn split_p256_signature_fields(
     (r, s, pub_key_x, pub_key_y, pre_hash[0] != 0)
 }
 
-/// HashSLH-DSA-SHAKE-128s signature (FIPS 205, SHAKE256 prehash) with its public key (TIP-1190).
+/// SLH-DSA-SHAKE-128s signature (FIPS 205, pure mode, empty context) with its public key
+/// (TIP-1190).
 ///
-/// Encoded as `0x06 || public_key || signature`. Valid as a configurable account owner approval
-/// and as a standalone transaction or `ISignatureVerifier` signature, each over its own FIPS 205
-/// context; [`PrimitiveSignature::recover_signer`] rejects it because a bare digest names none.
+/// Encoded as `0x06 || public_key || signature`. Signs the same 32-byte digest as every other
+/// signature type in the same role.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
@@ -119,18 +119,14 @@ pub struct SlhDsa128sSignature {
 }
 
 impl SlhDsa128sSignature {
-    /// The address of the embedded public key, if the signature verifies over the already
-    /// formatted HashSLH-DSA message `hash_slh_dsa_message`.
-    fn recover(&self, hash_slh_dsa_message: &[u8]) -> Result<Address, RecoveryError> {
-        if crypto::verify_slh_dsa_128s_message(
-            &self.public_key,
-            &self.signature,
-            hash_slh_dsa_message,
-        ) {
-            Ok(derive_slh_dsa_128s_address(&self.public_key))
-        } else {
-            Err(RecoveryError::new())
-        }
+    /// Whether the signature verifies over `digest`.
+    pub fn verify(&self, digest: &B256) -> bool {
+        crypto::verify_slh_dsa_128s(&self.public_key, &self.signature, digest)
+    }
+
+    /// The address derived from the embedded public key.
+    pub fn address(&self) -> Address {
+        derive_slh_dsa_128s_address(&self.public_key)
     }
 }
 
@@ -159,9 +155,9 @@ pub enum PrimitiveSignature {
     /// WebAuthn signature with variable-length authenticator data
     WebAuthn(WebAuthnSignature),
 
-    /// HashSLH-DSA-SHAKE-128s signature with embedded public key (7,889 bytes). Decodes only as a
-    /// configurable account owner approval (see [`Self::from_owner_approval_bytes`]) or a
-    /// standalone signature (see [`Self::from_standalone_bytes`]), so it deserializes only as a
+    /// SLH-DSA-SHAKE-128s signature with embedded public key (7,889 bytes). Decodes only as a
+    /// configurable account owner approval or a standalone signature (see
+    /// [`Self::from_standalone_bytes`]), so it deserializes only as a
     /// transaction's own [`TempoSignature::Primitive`]: owner approvals deserialize through their
     /// RLP encoding.
     #[cfg_attr(feature = "serde", serde(skip_deserializing))]
@@ -176,20 +172,16 @@ impl PrimitiveSignature {
     /// - Otherwise: first byte is the signature type identifier
     ///
     /// SLH-DSA (`0x06`) is rejected as an unknown type: it is valid only as a configurable
-    /// account owner approval, which [`Self::from_owner_approval_bytes`] decodes, or a standalone
-    /// signature, which [`Self::from_standalone_bytes`] decodes.
+    /// account owner approval or a standalone signature, which [`Self::from_standalone_bytes`]
+    /// decodes.
     pub fn from_bytes(data: &[u8]) -> Result<Self, &'static str> {
         Self::decode_typed(data, false)
     }
 
-    /// Parses a transaction's own signature or an `ISignatureVerifier.recover` signature:
+    /// Parses a signature that may be SLH-DSA: a transaction's own signature, an
+    /// `ISignatureVerifier.recover` signature or a configurable account owner approval.
     /// [`Self::from_bytes`], plus SLH-DSA.
     pub fn from_standalone_bytes(data: &[u8]) -> Result<Self, &'static str> {
-        Self::decode_typed(data, true)
-    }
-
-    /// Parses a configurable account owner approval: [`Self::from_bytes`], plus SLH-DSA.
-    pub fn from_owner_approval_bytes(data: &[u8]) -> Result<Self, &'static str> {
         Self::decode_typed(data, true)
     }
 
@@ -351,8 +343,7 @@ impl PrimitiveSignature {
     /// - secp256k1: Uses standard ecrecover (signature verification + address recovery)
     /// - P256: Verifies P256 signature then derives address from public key
     /// - WebAuthn: Parses WebAuthn data, verifies P256 signature, derives address
-    /// - SLH-DSA: always rejected; it signs a role's FIPS 205 context, not a bare digest (see
-    ///   [`Self::recover_tx_signer`] and [`Self::recover_message_signer`])
+    /// - SLH-DSA: Verifies the SLH-DSA signature over `sig_hash`, derives address from public key
     pub fn recover_signer(
         &self,
         sig_hash: &B256,
@@ -395,109 +386,12 @@ impl PrimitiveSignature {
                     &webauthn_sig.pub_key_y,
                 ))
             }
-            Self::SlhDsa128s(_) => Err(RecoveryError::new()),
-        }
-    }
-
-    /// Recovers the sender of a transaction signed by this standalone signature: SLH-DSA verifies
-    /// over the transaction's signing bytes under `tempo:tx:v1` (TIP-1190), every other type over
-    /// `sig_hash`.
-    pub fn recover_tx_signer(
-        &self,
-        sig_hash: &B256,
-        signing_bytes: &[u8],
-    ) -> Result<Address, RecoveryError> {
-        match self {
             Self::SlhDsa128s(sig) => {
-                sig.recover(&crypto::SlhDsaPayload::tx(signing_bytes).hash_slh_dsa_message())
+                if !sig.verify(sig_hash) {
+                    return Err(RecoveryError::new());
+                }
+                Ok(sig.address())
             }
-            _ => self.recover_signer(sig_hash),
-        }
-    }
-
-    /// Recovers the signer of `hash` for `ISignatureVerifier.recover` and `verify`: SLH-DSA
-    /// verifies under `tempo:message:v1` (TIP-1190), every other type over `hash` itself.
-    pub fn recover_message_signer(&self, hash: &B256) -> Result<Address, RecoveryError> {
-        match self {
-            Self::SlhDsa128s(sig) => {
-                sig.recover(&crypto::SlhDsaPayload::message(*hash).hash_slh_dsa_message())
-            }
-            _ => self.recover_signer(hash),
-        }
-    }
-
-    /// Recovers a direct access key that signed a Keychain V2 transaction for `user_address`:
-    /// SLH-DSA verifies [`crypto::SlhDsaPayload::keychain_tx`] (TIP-1190), every other type
-    /// `inner_digest`, the keychain signing hash.
-    pub fn recover_keychain_tx_signer(
-        &self,
-        inner_digest: &B256,
-        signing_bytes: &[u8],
-        user_address: Address,
-    ) -> Result<Address, RecoveryError> {
-        match self {
-            Self::SlhDsa128s(sig) => sig.recover(
-                &crypto::SlhDsaPayload::keychain_tx(signing_bytes, user_address)
-                    .hash_slh_dsa_message(),
-            ),
-            _ => self.recover_signer(inner_digest),
-        }
-    }
-
-    /// Recovers the root that signed an inline key authorization whose unsigned RLP is
-    /// `authorization_rlp`: SLH-DSA verifies [`crypto::SlhDsaPayload::key_auth`] (TIP-1190), every
-    /// other type `sig_hash`, the authorization's signature hash.
-    pub fn recover_key_auth_signer(
-        &self,
-        sig_hash: &B256,
-        authorization_rlp: &[u8],
-    ) -> Result<Address, RecoveryError> {
-        match self {
-            Self::SlhDsa128s(sig) => sig.recover(
-                &crypto::SlhDsaPayload::key_auth(authorization_rlp).hash_slh_dsa_message(),
-            ),
-            _ => self.recover_signer(sig_hash),
-        }
-    }
-
-    /// Recovers a direct access key for `verifyKeychain` / `verifyKeychainAdmin` of `hash` on
-    /// behalf of `account`: SLH-DSA verifies [`crypto::SlhDsaPayload::keychain_message`]
-    /// (TIP-1190), every other type `inner_digest`, the keychain signing hash.
-    pub fn recover_keychain_message_signer(
-        &self,
-        inner_digest: &B256,
-        hash: &B256,
-        account: Address,
-    ) -> Result<Address, RecoveryError> {
-        match self {
-            Self::SlhDsa128s(sig) => sig.recover(
-                &crypto::SlhDsaPayload::keychain_message(*hash, account).hash_slh_dsa_message(),
-            ),
-            _ => self.recover_signer(inner_digest),
-        }
-    }
-
-    /// The owner of a configurable account owner approval: the signer recovered over `digest`
-    /// for a classical approval, or the address derived from an SLH-DSA approval's embedded public
-    /// key, whose signature `verify_slh_dsa` still has to check.
-    pub fn approval_owner(&self, digest: &B256) -> Result<Address, RecoveryError> {
-        match self {
-            Self::SlhDsa128s(sig) => Ok(derive_slh_dsa_128s_address(&sig.public_key)),
-            _ => self.recover_signer(digest),
-        }
-    }
-
-    /// Whether an SLH-DSA approval verifies over a TIP-1190 role's HashSLH-DSA message
-    /// ([`crypto::SlhDsaPayload::hash_slh_dsa_message`]). Always `true` for classical approvals,
-    /// which [`Self::approval_owner`] already verified.
-    pub(crate) fn verify_slh_dsa(&self, hash_slh_dsa_message: &[u8]) -> bool {
-        match self {
-            Self::SlhDsa128s(sig) => crypto::verify_slh_dsa_128s_message(
-                &sig.public_key,
-                &sig.signature,
-                hash_slh_dsa_message,
-            ),
-            _ => true,
         }
     }
 
@@ -713,51 +607,9 @@ impl KeychainSignature {
         if let Some(cached) = self.cached_key_id.get() {
             return Ok(*cached);
         }
-        // SLH-DSA signs the transaction's signing bytes, not its hash: see `key_id_for_tx`.
-        if self.carries_slh_dsa() {
-            return Err(RecoveryError::new());
-        }
-
         // Not cached - recover and cache
         let effective_hash = self.effective_sig_hash(sig_hash);
         let key_id = self.signature.recover_account(&effective_hash)?;
-        #[allow(clippy::useless_conversion)]
-        let _ = self.cached_key_id.set(key_id.into());
-        Ok(key_id)
-    }
-
-    /// Gets the access key ID of a keychain transaction signature whose signing hash is `sig_hash`
-    /// and signing bytes (`encode_for_signing`) are `signing_bytes`, caching it.
-    ///
-    /// Unlike [`Self::key_id`], this verifies SLH-DSA approvals, which sign the role payloads of
-    /// TIP-1190 rather than the keychain signing hash.
-    pub fn key_id_for_tx(
-        &self,
-        sig_hash: &B256,
-        signing_bytes: &[u8],
-    ) -> Result<Address, RecoveryError> {
-        if self.is_legacy() && (self.signature.is_configurable_account() || self.carries_slh_dsa())
-        {
-            return Err(RecoveryError::new());
-        }
-        if let Some(cached) = self.cached_key_id.get() {
-            return Ok(*cached);
-        }
-
-        let effective_hash = self.effective_sig_hash(sig_hash);
-        let key_id = match &self.signature {
-            AccountSignature::Primitive(signature) => signature.recover_keychain_tx_signer(
-                &effective_hash,
-                signing_bytes,
-                self.user_address,
-            )?,
-            AccountSignature::ConfigurableAccount(signature) => {
-                signature
-                    .verify_keychain_tx_approvals(effective_hash, signing_bytes, self.user_address)
-                    .map_err(|_| RecoveryError::new())?;
-                signature.account()
-            }
-        };
         #[allow(clippy::useless_conversion)]
         let _ = self.cached_key_id.set(key_id.into());
         Ok(key_id)
@@ -811,7 +663,8 @@ impl core::hash::Hash for KeychainSignature {
     }
 }
 
-// Standalone signatures never decode as SLH-DSA, so generation leaves it to owner approvals.
+// Generation excludes SLH-DSA, which `PrimitiveSignature::from_bytes` rejects and keychains and
+// 7702 authorizations never accept; configurable account owner approvals generate it.
 #[cfg(any(test, feature = "arbitrary"))]
 impl<'a> arbitrary::Arbitrary<'a> for PrimitiveSignature {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
@@ -2399,7 +2252,7 @@ mod compact_tests {
 mod slh_dsa_tests {
     use super::*;
     use crate::{
-        crypto::{SlhDsaPayload, slh_dsa_test_utils},
+        crypto::slh_dsa_test_utils,
         transaction::{
             ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountQuorumError,
             ConfigurableAccountSignatureError, configurable_account_digest,
@@ -2410,18 +2263,15 @@ mod slh_dsa_tests {
 
     const INNER_DIGEST: B256 = B256::repeat_byte(0x11);
 
-    /// Stand-in transaction signing bytes `S`; verification does not recompute `INNER_DIGEST`.
-    const SIGNING_BYTES: &[u8] = b"\x76tempo transaction signing bytes";
-
     fn ecdsa() -> PrivateKeySigner {
         PrivateKeySigner::from_bytes(&B256::repeat_byte(3)).unwrap()
     }
 
-    fn sign(seed: u8, payload: &SlhDsaPayload) -> PrimitiveSignature {
+    fn sign(seed: u8, digest: &B256) -> PrimitiveSignature {
         let key = slh_dsa_test_utils::signing_key(seed);
         PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
             public_key: slh_dsa_test_utils::public_key(&key),
-            signature: slh_dsa_test_utils::sign(&key, payload).into(),
+            signature: slh_dsa_test_utils::sign(&key, digest).into(),
         })
     }
 
@@ -2452,13 +2302,14 @@ mod slh_dsa_tests {
         }
     }
 
-    /// Signs a transaction approval of `config` by `ecdsa` and the SLH-DSA key `slh_seed`,
-    /// whose payload `payload` picks, approvals in ascending owner order unless `reverse`.
+    /// Approvals of `INNER_DIGEST` for `config` by `ecdsa` and the SLH-DSA key `slh_seed`, which
+    /// signs the owner-approval digest of `slh_inner` instead, in ascending owner order unless
+    /// `reverse`.
     fn two_of_two(
         config: &ConfigurableAccountConfig,
         ecdsa: &PrivateKeySigner,
         slh_seed: u8,
-        payload: impl Fn(Address) -> SlhDsaPayload,
+        slh_inner: B256,
         reverse: bool,
     ) -> ConfigurableAccountSignature {
         let account = config.derive_account().unwrap();
@@ -2468,7 +2319,13 @@ mod slh_dsa_tests {
                 ecdsa.address(),
                 PrimitiveSignature::Secp256k1(ecdsa.sign_hash_sync(&digest).unwrap()),
             ),
-            (slh_owner(slh_seed), sign(slh_seed, &payload(account))),
+            (
+                slh_owner(slh_seed),
+                sign(
+                    slh_seed,
+                    &configurable_account_digest(slh_inner, account, 0),
+                ),
+            ),
         ];
         approvals.sort_by_key(|(owner, _)| *owner);
         if reverse {
@@ -2485,13 +2342,9 @@ mod slh_dsa_tests {
         .unwrap()
     }
 
-    fn tx_payload(account: Address) -> SlhDsaPayload {
-        SlhDsaPayload::configurable_tx(SIGNING_BYTES, account, 0)
-    }
-
     #[test]
     fn encoding_has_tip_1190_length_and_decodes_only_where_allowed() {
-        let approval = sign(1, &tx_payload(Address::ZERO));
+        let approval = sign(1, &INNER_DIGEST);
         let bytes = approval.to_bytes();
         assert_eq!(bytes.len(), 7_889);
         assert_eq!(
@@ -2499,16 +2352,12 @@ mod slh_dsa_tests {
             SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH
         );
         assert_eq!(
-            PrimitiveSignature::from_owner_approval_bytes(&bytes).unwrap(),
+            PrimitiveSignature::from_standalone_bytes(&bytes).unwrap(),
             approval
         );
         assert_eq!(
             PrimitiveSignature::from_bytes(&bytes),
             Err("Unknown signature type identifier")
-        );
-        assert_eq!(
-            PrimitiveSignature::from_standalone_bytes(&bytes).unwrap(),
-            approval
         );
         assert_eq!(
             TempoSignature::from_bytes(&bytes).unwrap(),
@@ -2525,12 +2374,8 @@ mod slh_dsa_tests {
         );
         let keychain_v1 = [&[SIGNATURE_TYPE_KEYCHAIN][..], &[0x11; 20], &bytes].concat();
         assert!(TempoSignature::from_bytes(&keychain_v1).is_err());
-        assert!(PrimitiveSignature::from_owner_approval_bytes(&bytes[..7_888]).is_err());
         assert!(PrimitiveSignature::from_standalone_bytes(&bytes[..7_888]).is_err());
-        assert!(
-            PrimitiveSignature::from_owner_approval_bytes(&[&bytes[..], &[0]].concat()).is_err()
-        );
-        assert!(approval.recover_signer(&INNER_DIGEST).is_err());
+        assert!(PrimitiveSignature::from_standalone_bytes(&[&bytes[..], &[0]].concat()).is_err());
         assert_eq!(
             approval.verification_gas(),
             SLH_DSA_128S_VERIFY_GAS + tokens_in_calldata(&bytes) * STANDARD_TOKEN_COST
@@ -2540,7 +2385,7 @@ mod slh_dsa_tests {
     #[cfg(feature = "serde")]
     #[test]
     fn slh_dsa_deserializes_only_as_transaction_or_access_key_signature() {
-        let approval = sign(1, &tx_payload(Address::ZERO));
+        let approval = sign(1, &INNER_DIGEST);
         let json = serde_json::to_string(&approval).unwrap();
         assert!(serde_json::from_str::<PrimitiveSignature>(&json).is_err());
         assert_eq!(
@@ -2569,7 +2414,7 @@ mod slh_dsa_tests {
         // Owner approvals still round-trip, through their RLP encoding.
         let ecdsa = ecdsa();
         let config = config(&ecdsa, 1);
-        let signature = two_of_two(&config, &ecdsa, 1, tx_payload, false);
+        let signature = two_of_two(&config, &ecdsa, 1, INNER_DIGEST, false);
         let json = serde_json::to_string(&signature).unwrap();
         assert_eq!(
             serde_json::from_str::<ConfigurableAccountSignature>(&json).unwrap(),
@@ -2578,204 +2423,95 @@ mod slh_dsa_tests {
     }
 
     #[test]
-    fn standalone_signature_recovers_only_in_its_own_context() {
+    fn standalone_signature_recovers_over_its_digest() {
         let owner = slh_owner(1);
-        let tx = sign(1, &SlhDsaPayload::tx(SIGNING_BYTES));
-        assert_eq!(
-            tx.recover_tx_signer(&INNER_DIGEST, SIGNING_BYTES).unwrap(),
-            owner
-        );
-        assert!(tx.recover_tx_signer(&INNER_DIGEST, b"other").is_err());
-        assert!(tx.recover_signer(&INNER_DIGEST).is_err());
-        assert!(
-            tx.recover_message_signer(&keccak256(SIGNING_BYTES))
-                .is_err()
-        );
+        let signature = sign(1, &INNER_DIGEST);
+        assert_eq!(signature.recover_signer(&INNER_DIGEST).unwrap(), owner);
+        assert!(signature.recover_signer(&B256::ZERO).is_err());
+        // Signing the digest's hash instead of the digest itself does not verify.
+        assert!(signature.recover_signer(&keccak256(INNER_DIGEST)).is_err());
 
-        let message = sign(1, &SlhDsaPayload::message(INNER_DIGEST));
-        assert_eq!(
-            message.recover_message_signer(&INNER_DIGEST).unwrap(),
-            owner
-        );
-        assert!(message.recover_message_signer(&B256::ZERO).is_err());
-        assert!(
-            message
-                .recover_tx_signer(&INNER_DIGEST, INNER_DIGEST.as_slice())
-                .is_err()
-        );
+        // A configurable owner approval signs the owner-approval digest, not the inner digest.
+        let approval = sign(1, &configurable_account_digest(INNER_DIGEST, owner, 0));
+        assert!(approval.recover_signer(&INNER_DIGEST).is_err());
 
-        // A configurable owner approval does not recover as a standalone signature.
-        let approval = sign(1, &SlhDsaPayload::configurable_tx(SIGNING_BYTES, owner, 0));
+        // A tampered signature does not verify.
+        let PrimitiveSignature::SlhDsa128s(mut tampered) = signature else {
+            unreachable!()
+        };
+        let mut bytes = tampered.signature.to_vec();
+        bytes[100] ^= 1;
+        tampered.signature = bytes.into();
         assert!(
-            approval
-                .recover_tx_signer(&INNER_DIGEST, SIGNING_BYTES)
+            PrimitiveSignature::SlhDsa128s(tampered)
+                .recover_signer(&INNER_DIGEST)
                 .is_err()
-        );
-
-        // Classical signatures recover over the digest in both contexts.
-        let ecdsa = ecdsa();
-        let classical = PrimitiveSignature::Secp256k1(ecdsa.sign_hash_sync(&INNER_DIGEST).unwrap());
-        assert_eq!(
-            classical
-                .recover_tx_signer(&INNER_DIGEST, SIGNING_BYTES)
-                .unwrap(),
-            ecdsa.address()
-        );
-        assert_eq!(
-            classical.recover_message_signer(&INNER_DIGEST).unwrap(),
-            ecdsa.address()
         );
     }
 
     #[test]
-    fn access_key_roles_recover_only_in_their_own_context() {
+    fn slh_dsa_access_key_signs_the_keychain_signing_hash() {
         let owner = slh_owner(1);
         let user = Address::repeat_byte(0x22);
-        let hash = keccak256(SIGNING_BYTES);
+        let signing_hash = KeychainSignature::signing_hash(INNER_DIGEST, user);
 
-        let keychain = sign(1, &SlhDsaPayload::keychain_tx(SIGNING_BYTES, user));
-        assert_eq!(
-            keychain
-                .recover_keychain_tx_signer(&INNER_DIGEST, SIGNING_BYTES, user)
+        // A Keychain V2 SLH-DSA access key round-trips and recovers over the V2 signing hash.
+        let keychain =
+            TempoSignature::Keychain(KeychainSignature::new(user, sign(1, &signing_hash)));
+        let decoded = TempoSignature::from_bytes(&keychain.to_bytes()).unwrap();
+        assert_eq!(decoded, keychain);
+        let decoded = decoded.as_keychain().unwrap();
+        assert!(decoded.carries_slh_dsa());
+        assert_eq!(decoded.key_id(&INNER_DIGEST).unwrap(), owner);
+
+        // Signing the bare transaction hash, or another user's signing hash, recovers no key.
+        for digest in [
+            INNER_DIGEST,
+            KeychainSignature::signing_hash(INNER_DIGEST, Address::ZERO),
+        ] {
+            let wrong = KeychainSignature::new(user, sign(1, &digest));
+            assert!(wrong.key_id(&INNER_DIGEST).is_err());
+        }
+
+        // A legacy V1 keychain signature never carries SLH-DSA.
+        let v1 = TempoSignature::Keychain(KeychainSignature::new_v1(user, sign(1, &INNER_DIGEST)));
+        assert!(TempoSignature::from_bytes(&v1.to_bytes()).is_err());
+        assert!(v1.as_keychain().unwrap().key_id(&INNER_DIGEST).is_err());
+
+        // A configurable delegate's SLH-DSA owner signs the owner-approval digest of the V2
+        // signing hash, bound to the delegate account.
+        let config = ConfigurableAccountConfig {
+            salt: B256::repeat_byte(0x44),
+            version: 0,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner { owner, weight: 1 }],
+        };
+        let delegate = config.derive_account().unwrap();
+        let delegate_signed = |digest: B256| {
+            KeychainSignature::new(
+                user,
+                ConfigurableAccountSignature::try_new(
+                    delegate,
+                    config.clone(),
+                    vec![sign(1, &digest)],
+                )
                 .unwrap(),
-            owner
-        );
-        assert!(
-            keychain
-                .recover_keychain_tx_signer(&INNER_DIGEST, SIGNING_BYTES, Address::ZERO)
-                .is_err()
-        );
-        assert!(
-            keychain
-                .recover_tx_signer(&INNER_DIGEST, SIGNING_BYTES)
-                .is_err()
-        );
-
-        let key_auth = sign(1, &SlhDsaPayload::key_auth(SIGNING_BYTES));
+            )
+        };
         assert_eq!(
-            key_auth
-                .recover_key_auth_signer(&INNER_DIGEST, SIGNING_BYTES)
+            delegate_signed(configurable_account_digest(signing_hash, delegate, 0))
+                .key_id(&INNER_DIGEST)
                 .unwrap(),
-            owner
-        );
-        assert!(
-            key_auth
-                .recover_tx_signer(&INNER_DIGEST, SIGNING_BYTES)
-                .is_err()
-        );
-
-        let message = sign(1, &SlhDsaPayload::keychain_message(hash, user));
-        assert_eq!(
-            message
-                .recover_keychain_message_signer(&INNER_DIGEST, &hash, user)
-                .unwrap(),
-            owner
-        );
-        assert!(
-            message
-                .recover_keychain_message_signer(&INNER_DIGEST, &hash, Address::ZERO)
-                .is_err()
-        );
-        assert!(message.recover_message_signer(&hash).is_err());
-
-        // A keychain signature recovers its SLH-DSA key only with the signing bytes.
-        let signature = KeychainSignature::new(user, keychain);
-        assert!(signature.key_id(&INNER_DIGEST).is_err());
-        assert_eq!(
-            signature
-                .key_id_for_tx(&INNER_DIGEST, SIGNING_BYTES)
-                .unwrap(),
-            owner
-        );
-        assert_eq!(signature.key_id(&INNER_DIGEST).unwrap(), owner);
-        assert!(
-            KeychainSignature::new(user, message)
-                .key_id_for_tx(&INNER_DIGEST, SIGNING_BYTES)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn configurable_delegate_approvals_bind_their_keychain_role() {
-        let ecdsa = ecdsa();
-        let config = config(&ecdsa, 1);
-        let user = Address::repeat_byte(0x22);
-        // The classical approval signs the configurable digest of INNER_DIGEST.
-        let effective = INNER_DIGEST;
-        let delegate = two_of_two(
-            &config,
-            &ecdsa,
-            1,
-            |account| SlhDsaPayload::configurable_keychain_tx(SIGNING_BYTES, user, account, 0),
-            false,
-        );
-        delegate
-            .verify_keychain_tx_approvals(effective, SIGNING_BYTES, user)
-            .unwrap();
-        assert!(
             delegate
-                .verify_tx_approvals(effective, SIGNING_BYTES)
-                .is_err()
         );
-        assert!(
-            delegate
-                .verify_keychain_tx_approvals(effective, SIGNING_BYTES, Address::ZERO)
-                .is_err()
-        );
-
-        let hash = keccak256(SIGNING_BYTES);
-        let message = two_of_two(
-            &config,
-            &ecdsa,
-            1,
-            |account| SlhDsaPayload::configurable_keychain_message(hash, user, account, 0),
-            false,
-        );
-        message
-            .verify_keychain_message_approvals(effective, hash, user)
-            .unwrap();
-        assert!(
-            message
-                .verify_keychain_tx_approvals(effective, SIGNING_BYTES, user)
-                .is_err()
-        );
-
-        let key_auth = two_of_two(
-            &config,
-            &ecdsa,
-            1,
-            |account| SlhDsaPayload::configurable_key_auth(SIGNING_BYTES, account, 0),
-            false,
-        );
-        key_auth
-            .verify_key_auth_approvals(INNER_DIGEST, SIGNING_BYTES)
-            .unwrap();
-        assert!(
-            key_auth
-                .verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn verified_role_does_not_verify_untyped_digest() {
-        let ecdsa = ecdsa();
-        let config = config(&ecdsa, 1);
-        let signature = two_of_two(&config, &ecdsa, 1, tx_payload, false);
-        signature
-            .verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES)
-            .unwrap();
-        let message = tx_payload(signature.account()).hash_slh_dsa_message();
-        let role_key = keccak256([INNER_DIGEST.as_slice(), &message].concat());
-        assert!(signature.verify_approvals(role_key).is_err());
-        assert!(signature.verify_approvals(INNER_DIGEST).is_err());
+        assert!(delegate_signed(signing_hash).key_id(&INNER_DIGEST).is_err());
     }
 
     #[test]
     fn precompile_gas_excludes_slh_dsa_calldata() {
         let ecdsa = ecdsa();
         let config = config(&ecdsa, 1);
-        let signature = two_of_two(&config, &ecdsa, 1, tx_payload, false);
+        let signature = two_of_two(&config, &ecdsa, 1, INNER_DIGEST, false);
         let slh = signature
             .signatures()
             .iter()
@@ -2792,44 +2528,15 @@ mod slh_dsa_tests {
     fn ecdsa_and_slh_dsa_two_of_two() {
         let ecdsa = ecdsa();
         let config = config(&ecdsa, 4);
-        let signature = two_of_two(&config, &ecdsa, 4, tx_payload, false);
+        let signature = two_of_two(&config, &ecdsa, 4, INNER_DIGEST, false);
         assert!(signature.has_slh_dsa_approval());
+        assert_eq!(signature.verify_approvals(INNER_DIGEST), Ok(()));
+        // Cached, so it verifies again for free; another digest does not reuse the cache.
+        assert_eq!(signature.verify_approvals(INNER_DIGEST), Ok(()));
+        assert!(signature.verify_approvals(B256::ZERO).is_err());
         assert_eq!(
-            signature.verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES),
-            Ok(())
-        );
-        // Cached, so it verifies again for free; no other role or payload reuses the cache.
-        assert_eq!(
-            signature.verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES),
-            Ok(())
-        );
-        for result in [
-            signature.verify_approvals(INNER_DIGEST),
-            signature.verify_message_approvals(INNER_DIGEST),
-            signature.verify_tx_approvals(INNER_DIGEST, b"other signing bytes"),
-        ] {
-            assert!(
-                matches!(
-                    result,
-                    Err(ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed { .. })
-                ),
-                "{result:?}"
-            );
-        }
-
-        // The message role verifies an approval of its own payload only.
-        let message = two_of_two(
-            &config,
-            &ecdsa,
-            4,
-            |account| SlhDsaPayload::configurable_message(INNER_DIGEST, account, 0),
-            false,
-        );
-        assert_eq!(message.verify_message_approvals(INNER_DIGEST), Ok(()));
-        assert!(
-            message
-                .verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES)
-                .is_err()
+            signature.recover_account(INNER_DIGEST).unwrap(),
+            signature.account()
         );
 
         // A keychain never accepts an SLH-DSA delegate quorum.
@@ -2842,27 +2549,27 @@ mod slh_dsa_tests {
         let ecdsa = ecdsa();
         let config = config(&ecdsa, 4);
         // A non-owner key is rejected before its signature is checked.
-        let outsider = two_of_two(&config, &ecdsa, 5, tx_payload, false);
+        let outsider = two_of_two(&config, &ecdsa, 5, INNER_DIGEST, false);
         assert!(matches!(
-            outsider.verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES),
+            outsider.verify_approvals(INNER_DIGEST),
             Err(ConfigurableAccountQuorumError::SignerNotOwner
                 | ConfigurableAccountQuorumError::SignersNotAscending)
         ));
         // Misordered approvals fail on ordering even though both signatures are valid.
-        let reversed = two_of_two(&config, &ecdsa, 4, tx_payload, true);
+        let reversed = two_of_two(&config, &ecdsa, 4, INNER_DIGEST, true);
         assert_eq!(
-            reversed.verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES),
+            reversed.verify_approvals(INNER_DIGEST),
             Err(ConfigurableAccountQuorumError::SignersNotAscending)
         );
         // A valid quorum shape over a bad SLH-DSA signature fails at that approval.
-        let bad = two_of_two(&config, &ecdsa, 4, |_| tx_payload(Address::ZERO), false);
+        let bad = two_of_two(&config, &ecdsa, 4, B256::ZERO, false);
         let index = bad
             .signatures()
             .iter()
             .position(PrimitiveSignature::is_slh_dsa)
             .unwrap();
         assert_eq!(
-            bad.verify_tx_approvals(INNER_DIGEST, SIGNING_BYTES),
+            bad.verify_approvals(INNER_DIGEST),
             Err(
                 ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed {
                     approval_index: index

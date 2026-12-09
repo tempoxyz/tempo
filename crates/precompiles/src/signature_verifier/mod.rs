@@ -11,7 +11,7 @@ use alloy::primitives::{Address, B256};
 use tempo_contracts::precompiles::SignatureVerifierError;
 use tempo_precompiles_macros::contract;
 use tempo_primitives::transaction::{
-    ConfigurableAccountQuorumError, ConfigurableAccountSignature, SignatureType,
+    ConfigurableAccountSignature, SignatureType,
     tt_signature::{AccountSignature, KeychainSignature, PrimitiveSignature, TempoSignature},
 };
 use tracing::trace;
@@ -28,7 +28,7 @@ impl SignatureVerifier {
         self.__initialize()
     }
 
-    /// `recover`: from T15 also accepts SLH-DSA (TIP-1190), signed under `tempo:message:v1`.
+    /// `recover`: from T15 also accepts SLH-DSA (TIP-1190) signatures over `hash`.
     pub fn recover(&self, hash: B256, signature: &[u8]) -> Result<Address> {
         // Parse and validate signature (handles size checks + type disambiguation).
         let sig = if self.storage.spec().is_t15() {
@@ -37,16 +37,15 @@ impl SignatureVerifier {
             PrimitiveSignature::from_bytes(signature)
         }
         .map_err(|_| SignatureVerifierError::invalid_format())?;
-        if !sig.is_slh_dsa() {
-            return self.recover_primitive(hash, &sig);
-        }
-        // Charge verification gas before performing verification.
-        self.storage.deduct_gas(sig.base_verification_gas())?;
-        sig.recover_message_signer(&hash)
-            .map_err(|_| SignatureVerifierError::invalid_signature().into())
+        self.recover_primitive(hash, &sig)
     }
 
-    fn recover_primitive(&self, hash: B256, sig: &PrimitiveSignature) -> Result<Address> {
+    /// Charges the verification gas of `sig` and recovers its signer over `hash`.
+    pub(crate) fn recover_primitive(
+        &self,
+        hash: B256,
+        sig: &PrimitiveSignature,
+    ) -> Result<Address> {
         // Charge verification gas before performing verification.
         self.storage.deduct_gas(sig.base_verification_gas())?;
 
@@ -62,8 +61,7 @@ impl SignatureVerifier {
     /// from the stored key type.
     ///
     /// From T15 the access key, or a configurable delegate's owner approvals, may be SLH-DSA
-    /// (TIP-1190), signed under `tempo:keychain:message:v1` or
-    /// `tempo:configurable-account:keychain-message:v1`.
+    /// (TIP-1190), signing the same keychain signing hash as classical signatures.
     pub fn verify_keychain(&self, account: Address, hash: B256, signature: &[u8]) -> Result<bool> {
         let sig = self.decode_keychain_signature(signature)?;
         if self.storage.spec().is_t14()
@@ -75,9 +73,7 @@ impl SignatureVerifier {
             }
             let signing_hash = KeychainSignature::signing_hash(hash, account);
             let Some(commitment) =
-                self.verify_configurable_signature(delegate.account(), delegate, |delegate| {
-                    delegate.verify_keychain_message_approvals(signing_hash, hash, account)
-                })?
+                self.verify_configurable_signature(delegate.account(), signing_hash, delegate)?
             else {
                 return Ok(false);
             };
@@ -154,7 +150,7 @@ impl SignatureVerifier {
     }
 
     /// Decodes a `verifyKeychain` or `verifyKeychainAdmin` signature. SLH-DSA (TIP-1190) is
-    /// malformed before T15, and from T15 within at most `MAX_VERIFIER_CONFIG_SIG_BYTES`.
+    /// malformed before T15, and from T15 beyond `MAX_VERIFIER_CONFIG_SIG_BYTES`.
     fn decode_keychain_signature(&self, signature: &[u8]) -> Result<TempoSignature> {
         let sig = TempoSignature::from_bytes(signature)
             .map_err(|_| SignatureVerifierError::invalid_format())?;
@@ -183,11 +179,7 @@ impl SignatureVerifier {
         };
 
         let signing_hash = KeychainSignature::signing_hash(hash, keychain_sig.user_address);
-        // Charge verification gas before performing verification.
-        self.storage.deduct_gas(signature.base_verification_gas())?;
-        let key_id = signature
-            .recover_keychain_message_signer(&signing_hash, &hash, keychain_sig.user_address)
-            .map_err(|_| SignatureVerifierError::invalid_signature())?;
+        let key_id = self.recover_primitive(signing_hash, signature)?;
         Ok(RecoveredKeychainKey {
             account: keychain_sig.user_address,
             key_id,
@@ -216,33 +208,26 @@ impl SignatureVerifier {
             return Err(SignatureVerifierError::invalid_format().into());
         }
         Ok(self
-            .verify_configurable_signature(account, signature, |signature| {
-                signature.verify_message_approvals(hash)
-            })?
+            .verify_configurable_signature(account, hash, signature)?
             .is_some())
     }
 
-    /// Verifies a configurable account signature for `account` against its stored commitment,
-    /// checking its owner approvals with `verify_approvals`, and returns the commitment.
     fn verify_configurable_signature(
         &self,
         account: Address,
+        hash: B256,
         signature: &ConfigurableAccountSignature,
-        verify_approvals: impl FnOnce(
-            &ConfigurableAccountSignature,
-        )
-            -> core::result::Result<(), ConfigurableAccountQuorumError>,
     ) -> Result<Option<B256>> {
         let spec = self.storage.spec();
         let (commitment, code_hash) = self.storage.with_account_info(account, |info| {
             Ok((account_config_commitment(info, spec)?, info.code_hash))
         })?;
-        let verified = self.verify_configurable_signature_against_with(
+        let verified = self.verify_configurable_signature_against(
             account,
+            hash,
             signature,
             commitment,
             valid_account_code(code_hash, commitment),
-            verify_approvals,
         )?;
         Ok(verified.then_some(commitment))
     }
@@ -262,28 +247,6 @@ impl SignatureVerifier {
         signature: &ConfigurableAccountSignature,
         commitment: B256,
         code_valid: bool,
-    ) -> Result<bool> {
-        self.verify_configurable_signature_against_with(
-            account,
-            signature,
-            commitment,
-            code_valid,
-            |signature| signature.verify_message_approvals(hash),
-        )
-    }
-
-    /// [`Self::verify_configurable_signature_against`], checking the owner approvals with
-    /// `verify_approvals`, which binds them to their TIP-1190 role.
-    fn verify_configurable_signature_against_with(
-        &self,
-        account: Address,
-        signature: &ConfigurableAccountSignature,
-        commitment: B256,
-        code_valid: bool,
-        verify_approvals: impl FnOnce(
-            &ConfigurableAccountSignature,
-        )
-            -> core::result::Result<(), ConfigurableAccountQuorumError>,
     ) -> Result<bool> {
         let initial_proof_gas = if commitment.is_zero() {
             signature
@@ -306,7 +269,7 @@ impl SignatureVerifier {
             return Ok(false);
         }
 
-        verify_approvals(signature).map_err(|error| {
+        signature.verify_approvals(hash).map_err(|error| {
             trace!(%error, "invalid configurable account approvals");
             SignatureVerifierError::invalid_signature()
         })?;

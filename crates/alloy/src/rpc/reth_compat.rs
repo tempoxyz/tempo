@@ -183,10 +183,8 @@ impl TempoTransactionRequest {
         } else if let Some(grant) = &self.key_authorization
             && let Some(signature) = grant.signature().as_configurable_account()
         {
-            // SLH-DSA approvals sign the authorization's unsigned RLP (TIP-1190).
-            let authorization_rlp = grant.authorization().signing_bytes();
             signature
-                .verify_key_auth_approvals(grant.signature_hash(), &authorization_rlp)
+                .verify_approvals(grant.signature_hash())
                 .map_err(|error| EthApiError::InvalidParams(error.to_string()))?;
         }
         let Some(spec) = self.configurable_account_simulation.as_ref() else {

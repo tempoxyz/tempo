@@ -425,7 +425,7 @@ serde = { version = "1.0.228", features = ["derive"], default-features = false }
 serde_json = { version = "1.0.149", features = ["alloc", "raw_value"], default-features = false }
 schnellru = "0.2"
 sha2 = { version = "0.10", default-features = false }
-# SHAKE256 for the TIP-1190 SLH-DSA prehash and address derivation; matches slh-dsa's.
+# SHAKE256 for the TIP-1190 SLH-DSA address derivation; matches slh-dsa's.
 sha3 = { version = "0.11", default-features = false }
 # SLH-DSA (FIPS 205). Pinned to 0.2.0-rc.5, whose SHAKE parameter sets match 0.2.0 (which only
 # moves its SHAKE256 from the sha3 crate to shake).

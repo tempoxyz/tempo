@@ -207,28 +207,9 @@ pub(crate) fn verify(
     match context {
         ExecutionContext::Transaction { .. } => {
             for role in aa.configurable_roles().into_iter().flatten() {
-                let inner_digest = role.signed.inner_digest(aa);
-                // SLH-DSA approvals sign each role's TIP-1190 payload rather than its digest.
-                if !role.signature.has_slh_dsa_approval() {
-                    role.signature.verify_approvals(inner_digest)
-                } else {
-                    match role.signed {
-                        ConfigurableRoleSigned::Transaction => role
-                            .signature
-                            .verify_tx_approvals(inner_digest, &aa.signing_bytes()),
-                        ConfigurableRoleSigned::Keychain(user_address) => {
-                            role.signature.verify_keychain_tx_approvals(
-                                inner_digest,
-                                &aa.signing_bytes(),
-                                user_address,
-                            )
-                        }
-                        ConfigurableRoleSigned::Grant(auth) => role
-                            .signature
-                            .verify_key_auth_approvals(inner_digest, &auth.signing_bytes()),
-                    }
-                }
-                .map_err(ConfigurableAccountError::Quorum)?;
+                role.signature
+                    .verify_approvals(role.signed.inner_digest(aa))
+                    .map_err(ConfigurableAccountError::Quorum)?;
             }
         }
         ExecutionContext::Simulation => {}

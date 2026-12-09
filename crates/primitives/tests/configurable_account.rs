@@ -268,7 +268,7 @@ fn decode_owner_approval(approval: &[u8]) -> Result<PrimitiveSignature, RlpError
     let encoded = alloy_rlp::encode(approval);
     let mut buf = encoded.as_slice();
     let bytes = Header::decode_bytes(&mut buf, false)?;
-    PrimitiveSignature::from_owner_approval_bytes(bytes).map_err(RlpError::Custom)
+    PrimitiveSignature::from_standalone_bytes(bytes).map_err(RlpError::Custom)
 }
 
 #[cfg(feature = "arbitrary")]
