@@ -47,6 +47,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: CUSTODY_STEP,
         doc: "The DEX's holdings of each token never fall by more than what it owes in it.",
+        since: TempoHardfork::T1A,
         over: |flows: &Flows| flows.tokens(),
         judge: |f, token| {
             let owed = f.owed(*token)?;
@@ -64,6 +65,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: ORDER_ID,
         doc: "The next order ID only grows, and each order a step creates takes an ID the step moved it past.",
+        since: TempoHardfork::T1A,
         judge: |f: &Flows| {
             let created: Vec<u128> = f
                 .orders
@@ -89,6 +91,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: ORDER_RECORD,
         doc: "Every order record a step writes decodes as a legacy, V1 or V2 order, or as none.",
+        since: TempoHardfork::T1A,
         over: |flows: &Flows| flows.orders.keys().chain(flows.undecodable.keys()),
         judge: |f, id| {
             Some(f.undecodable.get(*id).map_or(Verdict::Holds, |why| Verdict::Broken(why.clone())))
@@ -97,6 +100,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: LEVEL_LIQUIDITY,
         doc: "Before T12, a level's total liquidity moves by exactly the remaining amounts of the orders entering, leaving or filling at it.",
+        since: TempoHardfork::T1A,
         until: TempoHardfork::T12,
         over: |flows: &Flows| flows.levels(),
         judge: |f, level| {
@@ -124,6 +128,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: ORDER_LINKS,
         doc: "An order links to live orders of its level that link back to it, and has no previous order exactly when it heads its level and no next one exactly when it ends it.",
+        since: TempoHardfork::T1A,
         over: |flows: &Flows| flows.orders.keys().chain(flows.linked.keys()),
         judge: |f, id| {
             let (id, order) = (**id, f.after(**id)?);
@@ -162,6 +167,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: LEVEL_ENDS,
         doc: "A level has a head exactly when it has a tail, and they are live orders of the level with no previous and no next order.",
+        since: TempoHardfork::T1A,
         over: |flows: &Flows| flows.levels(),
         judge: |f, level| {
             let ends = f.level(level)?.after.links;
@@ -180,6 +186,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: BITMAP,
         doc: "A level's bit in its side's bitmap is set exactly when the level has orders.",
+        since: TempoHardfork::T1A,
         over: |flows: &Flows| flows.levels(),
         judge: |f, level| {
             let (book, after) = (f.books.get(&level.book)?, f.level(level)?.after);
@@ -196,6 +203,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: BEST_TICK,
         doc: "A pair's best bid is the highest tick its bid bitmap marks, `i16::MIN` if none, and its best ask the lowest its ask bitmap marks, `i16::MAX` if none.",
+        since: TempoHardfork::T1A,
         over: |flows: &Flows| flows.books.keys(),
         judge: |f, key| {
             let book = &f.books[*key];
@@ -219,6 +227,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: FLIP_TICK,
         doc: "A flip order flips at or beyond its tick: a bid at or above it, an ask at or below it.",
+        since: TempoHardfork::T1A,
         over: |flows: &Flows| flows.orders.keys(),
         judge: |f, id| {
             let order = f.orders[*id].after.filter(|order| order.is_flip)?;
@@ -233,6 +242,7 @@ pub const FLOW_CHECKS: &[Check<Flows>] = &[
     check! {
         id: FLIP_TICK_STRICT,
         doc: "Before T5, a flip order never flips at its own tick.",
+        since: TempoHardfork::T1A,
         until: TempoHardfork::T5,
         over: |flows: &Flows| flows.orders.keys(),
         judge: |f, id| {

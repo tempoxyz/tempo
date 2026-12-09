@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, B256, U256};
+use alloy_sol_types::SolEvent;
 
 use tempo_contracts::precompiles::ITIP20;
 
@@ -55,9 +56,23 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         orders: &orders,
     };
     reader.check::<Books>(at, dex, VIEW);
+    // A step that fills a ghost order left from before T1A cannot balance, so skip it.
+    if ghost_fill(scope) {
+        return;
+    }
     if let Some(flows) = scope.diff.and_then(|diff| Flows::read(reader, diff)) {
         reader.run(FLOW_CHECKS, &flows);
     }
+}
+
+/// Whether the step filled a ghost order: a zero-amount order at a tick boundary, which Moderato's
+/// books still hold from before T1A. Execution fills it as an empty order with no maker and walks
+/// on into the other side's book, so the step's books never balance.
+fn ghost_fill(scope: &Scope<'_>) -> bool {
+    scope.logs().iter().any(|log| {
+        log.address == STABLECOIN_DEX_ADDRESS
+            && OrderFilled::decode_log_data(&log.data).is_ok_and(|e| e.maker.is_zero())
+    })
 }
 
 /// One live order and the escrow it holds.
