@@ -2830,7 +2830,7 @@ mod keychain {
 
     #[test]
     fn test_key_authorization_chain_id_wildcard() {
-        for spec in [TempoHardfork::T1B, TempoHardfork::T2] {
+        for spec in [TempoHardfork::T1B, TempoHardfork::T1C, TempoHardfork::T2] {
             let (signer, user) = generate_keypair();
             let key = Address::random();
             let signed = sign_key_auth(
@@ -2846,8 +2846,12 @@ mod keychain {
                     "{spec:?}: chain_id=0 wildcard should be accepted pre-T1C, got: {result:?}"
                 );
             } else {
-                assert!(
-                    result.is_err(),
+                assert_eq!(
+                    result.as_ref().err().and_then(invalid_transaction),
+                    Some(&TempoInvalidTransaction::KeyAuthorizationChainIdMismatch {
+                        expected: 1,
+                        got: 0
+                    }),
                     "{spec:?}: chain_id=0 wildcard should be rejected post-T1C, got: {result:?}"
                 );
             }
