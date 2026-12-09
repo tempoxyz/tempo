@@ -13,7 +13,7 @@ use alloy_consensus::{
 };
 use alloy_eips::Decodable2718 as _;
 use alloy_primitives::{Address, Log, U256};
-use evm2::{block::BlockTransactionResult as _, bytecode::Bytecode};
+use evm2::{NoopInspector, block::BlockTransactionResult as _, bytecode::Bytecode};
 use invariants_core::{Effects, Frame, Report};
 use reth_chainspec::EthChainSpec as _;
 use reth_consensus::{Consensus as _, HeaderValidator as _};
@@ -24,7 +24,7 @@ use reth_evm::{
 use reth_execution_types::StateUpdate;
 use reth_primitives_traits::{RecoveredBlock, transaction::signed::SignedTransaction as _};
 use tempo_chainspec::{hardfork::TempoHardforks as _, spec::TempoConsensusSpec};
-use tempo_evm::{TempoEvm, TempoEvmEnv, TempoInvalidTransaction};
+use tempo_evm::{TempoEvm, TempoEvmEnv, TempoInvalidTransaction, TempoTxEnv};
 use tempo_fuzz_types::{
     BlockChanges, BlockHeaderInput, ChainSpecInput, ErrorClass, HarnessInputKind, InvariantFailure,
     InvariantScope, PreState, ResultGas, StateChanges, TempoBlock, TempoExecutionOutcome,
@@ -751,6 +751,11 @@ impl<E: Engine> BlockRun<'_, E> {
         let basefee = header.base_fee_per_gas();
         if block.built_header {
             let opening = self.engine.open_block(executor.evm_mut(), header)?;
+            let probes = self.engine.probes();
+            if !probes.is_empty() {
+                let ends = probes.iter().map(|tx| self.probe(executor, tx)).collect();
+                self.engine.probed(ends);
+            }
             self.execute_synthesized(executor, opening, basefee)?;
         }
         let skips = block.built_header && self.engine.skips_invalid_txs();
@@ -798,6 +803,34 @@ impl<E: Engine> BlockRun<'_, E> {
             self.outputs.changes.synthesized.push(changes);
         }
         Ok(())
+    }
+
+    /// Simulates `tx` on the block's state, then puts back what it loaded and whether a read
+    /// missed the pre-state, so it neither commits nor counts against the block. Its status and
+    /// logs, or `None` when it read a key an exact pre-state lacks.
+    fn probe<'e>(
+        &self,
+        executor: &mut impl TempoExecutor<'e>,
+        tx: &Recovered<TempoTxEnvelope>,
+    ) -> Option<(bool, Vec<Log>)> {
+        let missed = self.db.pre.missed();
+        self.db.pre.restore_missed(false);
+        let cache = executor.evm().overlay_db().cache.clone();
+        let tx = Recovered::new_unchecked(TempoTxEnv::from(tx.clone()), tx.signer());
+        let end = match executor
+            .evm_mut()
+            .transact_with_inspector(&tx, &mut NoopInspector::default())
+        {
+            Ok(executed) => {
+                let result = executed.discard();
+                (result.status, result.logs)
+            }
+            Err(_) => (false, Vec::new()),
+        };
+        executor.evm_mut().overlay_db_mut().cache = cache;
+        let unknown = self.db.pre.missed();
+        self.db.pre.restore_missed(missed);
+        (!unknown).then_some(end)
     }
 
     /// Executes and commits `tx`. Records its receipt as `index` and checks invariants after it.
