@@ -485,7 +485,7 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
                     () = shutdown.cancelled() => {
                         info!(pending = in_flight.len(), "Zone monitor observed shutdown");
                         // Let sent transactions resolve so their batches are recorded.
-                        self.drain_in_flight(&mut in_flight).await?;
+                        self.drain_in_flight(&mut in_flight, Vec::new()).await?;
                         return Ok(());
                     }
                     joined = &mut preparation_task => {
@@ -862,7 +862,7 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
                     %error,
                     "Cannot pipeline batch submission; submitting in order"
                 );
-                let mut batches = self.drain_in_flight(in_flight).await?;
+                let mut batches = self.drain_in_flight(in_flight, Vec::new()).await?;
                 batches.push(ready);
                 self.submit_in_order(batches).await
             }
@@ -936,8 +936,7 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
                     %error,
                     "Pipelined batch submission failed; submitting in order"
                 );
-                let mut batches = vec![ready];
-                batches.extend(self.drain_in_flight(in_flight).await?);
+                let batches = self.drain_in_flight(in_flight, vec![ready]).await?;
                 self.submit_in_order(batches).await
             }
         }
@@ -945,15 +944,17 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
 
     /// Wait for every pending receipt, which each time out after 30 seconds.
     ///
-    /// Records confirmed batches up to the first failure and returns the failed batch and every
+    /// `unconfirmed` holds batches older than every pending one that are already known not to be
+    /// recorded, such as a failed batch the caller popped, oldest first. Records confirmed batches
+    /// up to the first failure, counting `unconfirmed`, and returns the failed batch and every
     /// later one, oldest first. A later batch is returned even if it was confirmed, because it
     /// cannot be recorded before its predecessor; [`Self::submit_ready_batch`] then finds the
     /// portal moved and rebuilds the pipeline.
     async fn drain_in_flight(
         &mut self,
         in_flight: &mut InFlightBatches,
+        mut unconfirmed: Vec<ReadyBatch>,
     ) -> Result<Vec<ReadyBatch>> {
-        let mut unconfirmed = Vec::new();
         while let Some((ready, started, result)) = in_flight.next().await {
             match result {
                 Ok(event) if unconfirmed.is_empty() => {
@@ -1702,6 +1703,52 @@ mod tests {
             "the failed batch is retried before later ones: {error}"
         );
         assert_eq!(monitor.submitted_zone_block(), 10);
+        assert!(l1.read_q().is_empty());
+    }
+
+    fn confirmed_receipt(batch: BatchData) -> BoxFuture<'static, SubmissionOutcome> {
+        let event = BatchSubmitted {
+            withdrawalBatchIndex: batch.withdrawal_batch_index,
+            withdrawalQueueIndex: NO_QUEUE_INDEX,
+            nextProcessedDepositQueueHash: B256::ZERO,
+            nextBlockHash: batch.next_block_hash,
+            withdrawalQueueHash: batch.withdrawal_queue_hash,
+            lastProcessedDepositNumber: 0,
+            lastProcessedEnabledTokenCount: 0,
+        };
+        futures::future::ready((ready_batch(batch), std::time::Instant::now(), Ok(event))).boxed()
+    }
+
+    #[tokio::test]
+    async fn confirmed_batch_is_not_recorded_ahead_of_failed_predecessor() {
+        let l1 = Asserter::new();
+        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new());
+        let mut in_flight = InFlightBatches::default();
+        // The later batch confirmed, but its predecessor's receipt failed.
+        in_flight.push(&next_batch_data(), confirmed_receipt(next_batch_data()));
+        // The portal moved elsewhere, so the in-order retry of the failed batch rebuilds.
+        l1.push_success(&abi_encode_b256(B256::repeat_byte(0x99)));
+
+        let failed = (
+            ready_batch(test_batch_data()),
+            std::time::Instant::now(),
+            Err(BatchSubmitError::Other(eyre::eyre!("receipt timed out"))),
+        );
+        let error = monitor
+            .settle_in_flight(failed, &mut in_flight)
+            .await
+            .unwrap_err();
+
+        assert!(in_flight.is_empty(), "pending batches are drained first");
+        assert!(
+            error.to_string().contains("for zone batch 20"),
+            "the failed batch is retried before later ones: {error}"
+        );
+        assert_eq!(
+            monitor.submitted_zone_block(),
+            10,
+            "the confirmed later batch is not recorded ahead of its failed predecessor"
+        );
         assert!(l1.read_q().is_empty());
     }
 

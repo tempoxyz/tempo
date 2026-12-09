@@ -421,7 +421,7 @@ impl BatchSubmitter {
     /// proof must match the mode's shape; without one, an empty proof is left to the verifier.
     ///
     /// The portal must already be at this batch's predecessor. To send a batch while earlier
-    /// ones are still pending, use [`Self::build_submission`] and [`Self::send_submission`].
+    /// ones are still pending, the monitor builds and sends its transaction in two steps instead.
     ///
     /// Returns the `BatchSubmitted` event decoded from the confirmed receipt.
     pub async fn submit_batch(
