@@ -24,7 +24,9 @@ use tempo_contracts::{
     },
     zones::{
         DecryptionData, Deposit, DepositType,
-        IZoneIdentity::{IZoneIdentityEvents as Event, MemberAdded, MemberRemoved},
+        IZoneIdentity::{
+            IZoneIdentityCalls, IZoneIdentityEvents as Event, MemberAdded, MemberRemoved,
+        },
         IZoneInbox,
         IZoneInbox::{
             DepositFailed, DepositProcessed, RefundClaimed, TokenEnabled,
@@ -237,7 +239,7 @@ impl Reads<'_, '_> {
             },
             mirrored_writes: self.mirrored_writes(),
             address_keys: self.address_keys(),
-            reads: user.then(|| self.reads(identity_changed)).flatten(),
+            reads: user.then(|| self.reads()).flatten(),
             forged: Vec::new(),
             checkpoint: if user { None } else { self.checkpoint() },
         }
@@ -387,22 +389,32 @@ impl Reads<'_, '_> {
 
     /// Each account-scoped getter a zone precompile answered, with whether ZoneIdentity lets its
     /// caller read the accounts as the registry stood before the step; `None` when calls were
-    /// not traced. A returned registry call makes delegated permissions unknown, even if rolled
-    /// back.
-    fn reads(&self, identity_changed: bool) -> Option<Vec<ScopedRead>> {
+    /// not traced. A preceding returned permission-changing call makes delegated permissions
+    /// unknown, even if later rolled back.
+    fn reads(&self) -> Option<Vec<ScopedRead>> {
         let calls = self.effects().calls.as_ref()?;
-        // A returned registry call can change permissions until a later revert undoes the batch.
-        // Its writes then disappear from the step's effects, but its getters still ran.
-        let identity_changed = identity_changed
-            || self
-                .effects()
-                .calls_to(ZONE_IDENTITY_ADDRESS)
-                .any(|frame| matches!(frame.outcome, Outcome::Return(_)));
         let spec = self.state.env().spec;
+        let mut identity_changed = false;
         let reads = calls
             .iter()
             .filter(|frame| frame.enters(frame.target))
             .filter_map(|frame| {
+                // A later revert removes writes, not the permissions earlier calls observed.
+                if frame.enters(ZONE_IDENTITY_ADDRESS)
+                    && matches!(frame.outcome, Outcome::Return(_))
+                {
+                    identity_changed |= matches!(
+                        IZoneIdentityCalls::abi_decode_with_config(
+                            &frame.input,
+                            abi_decoder_config_for_spec(spec),
+                        ),
+                        Ok(IZoneIdentityCalls::createOrg(_)
+                            | IZoneIdentityCalls::setOrgAdmin(_)
+                            | IZoneIdentityCalls::addMembers(_)
+                            | IZoneIdentityCalls::removeMember(_)
+                            | IZoneIdentityCalls::setReader(_))
+                    );
+                }
                 let accounts = scoped_accounts(frame.target, &frame.input, spec)?;
                 let end = call_end(frame)?;
                 let caller = frame.caller;
