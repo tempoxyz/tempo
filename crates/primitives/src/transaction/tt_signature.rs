@@ -131,9 +131,9 @@ impl SlhDsa128sSignature {
 }
 
 /// Primitive signature types that can be used standalone or within a Keychain signature.
-/// This enum contains only the base signature types: Secp256k1, P256, WebAuthn, and SLH-DSA,
-/// which is valid only as a configurable account owner approval or a standalone signature (see
-/// [`Self::from_standalone_bytes`]).
+/// This enum contains only the base signature types: Secp256k1, P256, WebAuthn, and SLH-DSA
+/// (TIP-1190). Decoding accepts every type; the handler and precompiles decide where SLH-DSA may
+/// sign.
 /// It does NOT support Keychain signatures to prevent recursion.
 ///
 /// Custom RLP and Compact encoding writes signature bytes directly through
@@ -155,12 +155,7 @@ pub enum PrimitiveSignature {
     /// WebAuthn signature with variable-length authenticator data
     WebAuthn(WebAuthnSignature),
 
-    /// SLH-DSA-SHAKE-128s signature with embedded public key (7,889 bytes). Decodes only as a
-    /// configurable account owner approval or a standalone signature (see
-    /// [`Self::from_standalone_bytes`]), so it deserializes only as a
-    /// transaction's own [`TempoSignature::Primitive`]: owner approvals deserialize through their
-    /// RLP encoding.
-    #[cfg_attr(feature = "serde", serde(skip_deserializing))]
+    /// SLH-DSA-SHAKE-128s signature with embedded public key (7,889 bytes, TIP-1190).
     SlhDsa128s(SlhDsa128sSignature),
 }
 
@@ -170,22 +165,7 @@ impl PrimitiveSignature {
     /// For backward compatibility with existing secp256k1 signatures:
     /// - If length is 65 bytes: treat as secp256k1 signature (no type identifier)
     /// - Otherwise: first byte is the signature type identifier
-    ///
-    /// SLH-DSA (`0x06`) is rejected as an unknown type: it is valid only as a configurable
-    /// account owner approval or a standalone signature, which [`Self::from_standalone_bytes`]
-    /// decodes.
     pub fn from_bytes(data: &[u8]) -> Result<Self, &'static str> {
-        Self::decode_typed(data, false)
-    }
-
-    /// Parses a signature that may be SLH-DSA: a transaction's own signature, an
-    /// `ISignatureVerifier.recover` signature or a configurable account owner approval.
-    /// [`Self::from_bytes`], plus SLH-DSA.
-    pub fn from_standalone_bytes(data: &[u8]) -> Result<Self, &'static str> {
-        Self::decode_typed(data, true)
-    }
-
-    fn decode_typed(data: &[u8], allow_slh_dsa: bool) -> Result<Self, &'static str> {
         if data.is_empty() {
             return Err("Signature data is empty");
         }
@@ -241,7 +221,7 @@ impl PrimitiveSignature {
                     webauthn_data: Bytes::copy_from_slice(webauthn_data),
                 }))
             }
-            SIGNATURE_TYPE_SLH_DSA_128S if allow_slh_dsa => {
+            SIGNATURE_TYPE_SLH_DSA_128S => {
                 if sig_data.len() != SLH_DSA_128S_PUBLIC_KEY_LENGTH + SLH_DSA_128S_SIGNATURE_LENGTH
                 {
                     return Err("Invalid SLH-DSA-SHAKE-128s signature length");
@@ -602,14 +582,6 @@ impl KeychainSignature {
         if self.is_legacy() && self.signature.is_configurable_account() {
             return Err(RecoveryError::new());
         }
-        // SLH-DSA approvals authorize only an account's own transactions, not an access key.
-        if self
-            .signature
-            .as_configurable_account()
-            .is_some_and(ConfigurableAccountSignature::has_slh_dsa_approval)
-        {
-            return Err(RecoveryError::new());
-        }
         // Check if already cached
         if let Some(cached) = self.cached_key_id.get() {
             return Ok(*cached);
@@ -621,6 +593,14 @@ impl KeychainSignature {
         #[allow(clippy::useless_conversion)]
         let _ = self.cached_key_id.set(key_id.into());
         Ok(key_id)
+    }
+
+    /// Whether the access key's approval is or includes an SLH-DSA signature (TIP-1190).
+    pub fn carries_slh_dsa(&self) -> bool {
+        self.signature
+            .primitive_signatures()
+            .iter()
+            .any(PrimitiveSignature::is_slh_dsa)
     }
 
     /// Returns true if this is a legacy V1 keychain signature.
@@ -663,8 +643,8 @@ impl core::hash::Hash for KeychainSignature {
     }
 }
 
-// Generation excludes SLH-DSA, which `PrimitiveSignature::from_bytes` rejects and keychains and
-// 7702 authorizations never accept; configurable account owner approvals generate it.
+// Generation excludes SLH-DSA, which access keys, inline key authorizations and 7702
+// authorizations never accept; configurable account owner approvals generate it.
 #[cfg(any(test, feature = "arbitrary"))]
 impl<'a> arbitrary::Arbitrary<'a> for PrimitiveSignature {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
@@ -730,9 +710,8 @@ pub enum AccountSignature {
 }
 
 impl AccountSignature {
-    /// Decodes a direct approval, rejecting recursive keychain envelopes, and SLH-DSA unless
-    /// `allow_slh_dsa`.
-    fn from_bytes(data: &[u8], allow_slh_dsa: bool) -> Result<Self, AccountSignatureError> {
+    /// Decodes a direct approval, rejecting recursive keychain envelopes.
+    fn from_bytes(data: &[u8]) -> Result<Self, AccountSignatureError> {
         match type_identifier(data) {
             Some(SIGNATURE_TYPE_KEYCHAIN | SIGNATURE_TYPE_KEYCHAIN_V2) => {
                 Err(AccountSignatureError::Keychain)
@@ -742,7 +721,7 @@ impl AccountSignature {
                     .map(Self::ConfigurableAccount)
                     .map_err(|_| AccountSignatureError::InvalidConfigurableAccount)
             }
-            _ => PrimitiveSignature::decode_typed(data, allow_slh_dsa)
+            _ => PrimitiveSignature::from_bytes(data)
                 .map(Self::Primitive)
                 .map_err(AccountSignatureError::Primitive),
         }
@@ -820,6 +799,11 @@ impl AccountSignature {
         matches!(self, Self::ConfigurableAccount(_))
     }
 
+    /// Whether this is a direct SLH-DSA approval (TIP-1190).
+    pub const fn is_slh_dsa(&self) -> bool {
+        matches!(self, Self::Primitive(signature) if signature.is_slh_dsa())
+    }
+
     /// Full gas to verify the approval: [`PrimitiveSignature::verification_gas`] or
     /// [`ConfigurableAccountSignature::verification_gas`].
     ///
@@ -873,7 +857,7 @@ impl Encodable for AccountSignature {
 impl Decodable for AccountSignature {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let bytes = Header::decode_bytes(buf, false)?;
-        Self::from_bytes(bytes, false).map_err(|error| RlpError::Custom(error.as_str()))
+        Self::from_bytes(bytes).map_err(|error| RlpError::Custom(error.as_str()))
     }
 }
 
@@ -921,10 +905,6 @@ impl From<AccountSignatureError> for &'static str {
 #[cfg_attr(test, reth_codecs::add_arbitrary_tests(compact, rlp))]
 pub enum TempoSignature {
     /// Primitive signature types: Secp256k1, P256, WebAuthn, or SLH-DSA (TIP-1190)
-    #[cfg_attr(
-        feature = "serde",
-        serde(deserialize_with = "deserialize_standalone_primitive")
-    )]
     Primitive(PrimitiveSignature),
 
     /// Parent address plus a direct primitive or configurable account approval.
@@ -951,8 +931,6 @@ impl TempoSignature {
     /// For backward compatibility with existing secp256k1 signatures:
     /// - If length is 65 bytes: treat as secp256k1 signature (no type identifier)
     /// - Otherwise: first byte is the signature type identifier
-    ///
-    /// A direct SLH-DSA signature decodes; one inside a keychain envelope does not.
     pub fn from_bytes(data: &[u8]) -> Result<Self, &'static str> {
         if data.is_empty() {
             return Err("Signature data is empty");
@@ -976,7 +954,7 @@ impl TempoSignature {
             let inner_sig_bytes = &sig_data[20..];
 
             // A bounded direct approval cannot contain another keychain.
-            let inner_signature = AccountSignature::from_bytes(inner_sig_bytes, false)?;
+            let inner_signature = AccountSignature::from_bytes(inner_sig_bytes)?;
             if version == KeychainVersion::V1 && inner_signature.is_configurable_account() {
                 return Err(AccountSignatureError::ConfigurableAccountInKeychainV1.into());
             }
@@ -989,8 +967,7 @@ impl TempoSignature {
             }));
         }
 
-        // A standalone SLH-DSA transaction signature (TIP-1190).
-        Ok(AccountSignature::from_bytes(data, true)?.into())
+        Ok(AccountSignature::from_bytes(data)?.into())
     }
 
     /// Encode signature to bytes
@@ -1108,6 +1085,14 @@ impl TempoSignature {
         matches!(self, Self::Primitive(signature) if signature.is_slh_dsa())
     }
 
+    /// Whether this signature is or includes an SLH-DSA signature (TIP-1190): standalone, as a
+    /// configurable account owner approval, or inside a keychain approval.
+    pub fn carries_slh_dsa(&self) -> bool {
+        self.primitive_signatures()
+            .iter()
+            .any(PrimitiveSignature::is_slh_dsa)
+    }
+
     /// Check if this is a Keychain signature
     pub fn is_keychain(&self) -> bool {
         matches!(self, Self::Keychain(_))
@@ -1217,33 +1202,6 @@ impl From<AccountSignature> for TempoSignature {
             }
         }
     }
-}
-
-/// Deserializes a transaction's own primitive signature, which, unlike a nested
-/// [`PrimitiveSignature`], may be SLH-DSA (TIP-1190).
-#[cfg(feature = "serde")]
-fn deserialize_standalone_primitive<'de, D>(deserializer: D) -> Result<PrimitiveSignature, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    /// [`PrimitiveSignature`]'s serde format, with SLH-DSA deserializable.
-    #[derive(serde::Deserialize)]
-    #[serde(tag = "type", rename_all = "camelCase")]
-    enum Standalone {
-        Secp256k1(Signature),
-        P256(P256SignatureWithPreHash),
-        WebAuthn(WebAuthnSignature),
-        SlhDsa128s(SlhDsa128sSignature),
-    }
-
-    Ok(
-        match <Standalone as serde::Deserialize>::deserialize(deserializer)? {
-            Standalone::Secp256k1(signature) => PrimitiveSignature::Secp256k1(signature),
-            Standalone::P256(signature) => PrimitiveSignature::P256(signature),
-            Standalone::WebAuthn(signature) => PrimitiveSignature::WebAuthn(signature),
-            Standalone::SlhDsa128s(signature) => PrimitiveSignature::SlhDsa128s(signature),
-        },
-    )
 }
 
 // ============================================================================
@@ -2329,7 +2287,7 @@ mod slh_dsa_tests {
     }
 
     #[test]
-    fn encoding_has_tip_1190_length_and_decodes_only_where_allowed() {
+    fn encoding_has_tip_1190_length_and_decodes() {
         let approval = sign(1, &INNER_DIGEST);
         let bytes = approval.to_bytes();
         assert_eq!(bytes.len(), 7_889);
@@ -2337,23 +2295,17 @@ mod slh_dsa_tests {
             approval.encoded_length(),
             SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH
         );
-        assert_eq!(
-            PrimitiveSignature::from_standalone_bytes(&bytes).unwrap(),
-            approval
-        );
-        assert_eq!(
-            PrimitiveSignature::from_bytes(&bytes),
-            Err("Unknown signature type identifier")
-        );
+        assert_eq!(PrimitiveSignature::from_bytes(&bytes).unwrap(), approval);
         assert_eq!(
             TempoSignature::from_bytes(&bytes).unwrap(),
             TempoSignature::Primitive(approval.clone())
         );
-        // Never inside a keychain envelope.
+        // Decoding accepts it in a keychain envelope too; the handler rejects it there.
         let keychain = [&[SIGNATURE_TYPE_KEYCHAIN_V2][..], &[0x11; 20], &bytes].concat();
-        assert!(TempoSignature::from_bytes(&keychain).is_err());
-        assert!(PrimitiveSignature::from_standalone_bytes(&bytes[..7_888]).is_err());
-        assert!(PrimitiveSignature::from_standalone_bytes(&[&bytes[..], &[0]].concat()).is_err());
+        let keychain = TempoSignature::from_bytes(&keychain).unwrap();
+        assert!(keychain.as_keychain().unwrap().carries_slh_dsa());
+        assert!(PrimitiveSignature::from_bytes(&bytes[..7_888]).is_err());
+        assert!(PrimitiveSignature::from_bytes(&[&bytes[..], &[0]].concat()).is_err());
         assert_eq!(
             approval.verification_gas(),
             SLH_DSA_128S_VERIFY_GAS + tokens_in_calldata(&bytes) * STANDARD_TOKEN_COST
@@ -2362,18 +2314,27 @@ mod slh_dsa_tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn slh_dsa_deserializes_only_as_transaction_signature() {
+    fn slh_dsa_round_trips_through_serde() {
         let approval = sign(1, &INNER_DIGEST);
         let json = serde_json::to_string(&approval).unwrap();
-        assert!(serde_json::from_str::<PrimitiveSignature>(&json).is_err());
-        assert!(serde_json::from_str::<AccountSignature>(&json).is_err());
+        assert_eq!(
+            serde_json::from_str::<PrimitiveSignature>(&json).unwrap(),
+            approval
+        );
+        assert_eq!(
+            serde_json::from_str::<AccountSignature>(&json).unwrap(),
+            AccountSignature::Primitive(approval.clone())
+        );
         assert_eq!(
             serde_json::from_str::<TempoSignature>(&json).unwrap(),
             TempoSignature::Primitive(approval.clone())
         );
         let keychain = TempoSignature::Keychain(KeychainSignature::new(Address::ZERO, approval));
         let json = serde_json::to_string(&keychain).unwrap();
-        assert!(serde_json::from_str::<TempoSignature>(&json).is_err());
+        assert_eq!(
+            serde_json::from_str::<TempoSignature>(&json).unwrap(),
+            keychain
+        );
 
         // Classical signatures keep their format.
         let classical = TempoSignature::from(ecdsa().sign_hash_sync(&INNER_DIGEST).unwrap());
@@ -2452,17 +2413,13 @@ mod slh_dsa_tests {
             signature.recover_account(INNER_DIGEST).unwrap(),
             signature.account()
         );
-
-        // A keychain never accepts an SLH-DSA delegate quorum.
-        let keychain = KeychainSignature::new(Address::repeat_byte(9), signature);
-        assert!(keychain.key_id(&INNER_DIGEST).is_err());
     }
 
     #[test]
-    fn slh_dsa_verification_runs_after_quorum_checks() {
+    fn slh_dsa_approvals_fail_in_place() {
         let ecdsa = ecdsa();
         let config = config(&ecdsa, 4);
-        // A non-owner key is rejected before its signature is checked.
+        // A validly signed non-owner key is rejected.
         let outsider = two_of_two(&config, &ecdsa, 5, INNER_DIGEST, false);
         assert!(matches!(
             outsider.verify_approvals(INNER_DIGEST),

@@ -368,8 +368,6 @@ impl ConfigurableAccountSignature {
     /// Verifies the owner approvals against this configuration, without checking account state.
     ///
     /// Every approval, classical or SLH-DSA (TIP-1190), signs [`Self::digest`] of `inner_digest`.
-    /// SLH-DSA signatures are verified last, once owner membership, ordering and quorum of every
-    /// approval passed.
     ///
     /// Caches a successful digest, so repeated checks of the same role are free.
     pub fn verify_approvals(
@@ -382,14 +380,9 @@ impl ConfigurableAccountSignature {
         let digest = self.digest(inner_digest);
         let mut weight = ConfigurableAccountWeightAccumulator::new(self.config.threshold)?;
         for (approval_index, approval) in self.signatures.iter().enumerate() {
-            // An SLH-DSA approval's owner comes from its embedded public key; its signature is
-            // checked below, once the whole quorum is otherwise valid.
-            let owner = match approval {
-                PrimitiveSignature::SlhDsa128s(approval) => approval.address(),
-                approval => approval.recover_signer(&digest).map_err(|_| {
-                    ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed { approval_index }
-                })?,
-            };
+            let owner = approval.recover_signer(&digest).map_err(|_| {
+                ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed { approval_index }
+            })?;
             let owner_weight = self
                 .config
                 .owner_weight(owner)
@@ -400,16 +393,6 @@ impl ConfigurableAccountSignature {
             }
         }
         weight.finish()?;
-        // SLH-DSA verification is by far the costliest check, so it runs last.
-        for (approval_index, approval) in self.signatures.iter().enumerate() {
-            if let PrimitiveSignature::SlhDsa128s(approval) = approval
-                && !approval.verify(&digest)
-            {
-                return Err(
-                    ConfigurableAccountQuorumError::OwnerSignatureRecoveryFailed { approval_index },
-                );
-            }
-        }
         #[allow(clippy::useless_conversion)]
         self.verified_digest.get_or_init(|| inner_digest.into());
         Ok(())
@@ -492,17 +475,18 @@ impl ConfigurableAccountSignature {
             .try_fold(0u64, u64::checked_add)
     }
 
-    /// [`Self::verification_gas`] as charged by precompile helpers, whose input cost already
-    /// covers the approval bytes: each SLH-DSA approval costs only its base verification gas
-    /// (TIP-1190). Returns `None` if the cost overflows `u64`.
+    /// [`Self::verification_gas`] as charged by precompile helpers from T15, whose input cost
+    /// already covers the approval bytes: each approval costs only its
+    /// [`PrimitiveSignature::base_verification_gas`], as in `recover`, so neither WebAuthn data nor
+    /// SLH-DSA encodings pay calldata gas twice (TIP-1190). Returns `None` if the cost overflows
+    /// `u64`.
     pub fn precompile_verification_gas(&self) -> Option<u64> {
-        let slh_dsa_calldata_gas = self
+        let approval_calldata_gas = self
             .signatures
             .iter()
-            .filter(|signature| signature.is_slh_dsa())
             .map(|signature| signature.verification_gas() - signature.base_verification_gas())
             .try_fold(0u64, u64::checked_add)?;
-        self.verification_gas()?.checked_sub(slh_dsa_calldata_gas)
+        self.verification_gas()?.checked_sub(approval_calldata_gas)
     }
 
     /// Verification gas this signature adds on top of the base 21k, which already covers one
@@ -544,13 +528,13 @@ impl Decodable for ConfigurableAccountSignature {
     }
 }
 
-/// One owner approval on the wire, decoded by [`PrimitiveSignature::from_standalone_bytes`].
+/// One owner approval on the wire, decoded by [`PrimitiveSignature::from_bytes`].
 struct OwnerApproval(PrimitiveSignature);
 
 impl Decodable for OwnerApproval {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let bytes = Header::decode_bytes(buf, false)?;
-        PrimitiveSignature::from_standalone_bytes(bytes)
+        PrimitiveSignature::from_bytes(bytes)
             .map(Self)
             .map_err(RlpError::Custom)
     }

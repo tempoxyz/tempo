@@ -157,10 +157,6 @@ impl AASigned {
         if let Some(auth) = &self.tx.key_authorization
             && let Some(signature) = auth.signature().as_configurable_account()
         {
-            // SLH-DSA approvals do not yet authorize an access key.
-            if signature.has_slh_dsa_approval() {
-                return Err(alloy_consensus::crypto::RecoveryError::new());
-            }
             signature
                 .verify_approvals(auth.signature_hash())
                 .map_err(|_| alloy_consensus::crypto::RecoveryError::new())?;
