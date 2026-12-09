@@ -4144,3 +4144,100 @@ fn root_signed_txs_leave_access_key_limits_untouched(hardfork: TempoHardfork) {
         [Some(spent_down), Some(authorized)]
     );
 }
+
+/// A batch's calls to a plain contract see each earlier call's storage writes, in order: each call
+/// to `checked_set` reverts unless slot 0 holds its first word, then stores its second, and each
+/// call to `append` stores slot 0 times ten plus its word.
+#[test]
+fn successful_aa_batch_calls_see_earlier_calls_storage_in_order() {
+    let checked_set = address!("000000000000000000000000000000000000c0a1");
+    let append = address!("000000000000000000000000000000000000c0a2");
+    let edits = StateInput {
+        accounts: [
+            (
+                checked_set,
+                AccountInput {
+                    code: Bytes::from_static(&[
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::SLOAD,
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::CALLDATALOAD,
+                        opcode::EQ,
+                        opcode::PUSH1,
+                        0x0e,
+                        opcode::JUMPI,
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::DUP1,
+                        opcode::REVERT,
+                        opcode::JUMPDEST,
+                        opcode::PUSH1,
+                        0x20,
+                        opcode::CALLDATALOAD,
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::SSTORE,
+                    ]),
+                    ..Default::default()
+                },
+            ),
+            (
+                append,
+                AccountInput {
+                    code: Bytes::from_static(&[
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::CALLDATALOAD,
+                        opcode::PUSH1,
+                        0x0a,
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::SLOAD,
+                        opcode::MUL,
+                        opcode::ADD,
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::SSTORE,
+                    ]),
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into(),
+    };
+    let checked_set_call = |expected: u64, new: u64| {
+        Call::new(
+            checked_set,
+            (U256::from(expected), U256::from(new)).abi_encode(),
+        )
+    };
+    let append_call = |digit: u64| Call::new(append, U256::from(digit).abi_encode());
+    let batch = encode_aa(TempoTransaction {
+        fee_token: Some(PATH_USD_ADDRESS),
+        calls: vec![
+            checked_set_call(0, 42),
+            append_call(1),
+            checked_set_call(42, 43),
+            append_call(2),
+            append_call(3),
+        ],
+        ..aa_base()
+    });
+    let (outcome, rejection) = run_on(
+        &Tempo,
+        input(PreState::Genesis(edits), vec![t4_block(vec![batch])]),
+    );
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.invariant_failures, []);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    let slot_zero = |address| {
+        let change = storage_at(&outcome.state_diff.total, address)
+            .find(|change| change.slot == U256::ZERO)
+            .expect("slot 0 changed");
+        (change.before, change.after)
+    };
+    assert_eq!(slot_zero(checked_set), (U256::ZERO, U256::from(43)));
+    assert_eq!(slot_zero(append), (U256::ZERO, U256::from(123)));
+}
