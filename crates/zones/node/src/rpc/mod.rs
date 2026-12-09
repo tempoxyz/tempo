@@ -102,7 +102,6 @@ use tempo_contracts::zones::{
     ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, ZONE_TOKEN_ADDRESS, ZonePortal,
 };
 use tempo_evm::TempoEvmEnv;
-use tempo_precompiles::zone_factory::ZonePortalStorage;
 use zone_evm::ZoneEvmConfig;
 use zone_p2p::{LeadershipSchedule, PeerTip, ZoneManifest};
 use zone_precompiles::{
@@ -1930,15 +1929,13 @@ where
                 let number = block.header.number();
                 let at = BlockId::number(number);
                 let portal = ZonePortal::new(self.config.zone_portal, &self.l1_provider);
-                let identity_enforced =
-                    ZonePortalStorage::new(self.config.zone_portal).identity_enforced;
-
-                let (zone_gas_rate, fixed_deposit_gas, bounceback_gas) = self
+                let (zone_gas_rate, fixed_deposit_gas, bounceback_gas, identity_enforced) = self
                     .l1_provider
                     .multicall()
                     .add(portal.zoneGasRate())
                     .add(portal.FIXED_DEPOSIT_GAS())
                     .add(portal.bouncebackGas())
+                    .add(portal.isIdentityEnforced())
                     .block(at)
                     .aggregate()
                     .await
@@ -1946,16 +1943,7 @@ where
 
                 // As the outbox, the callback sees the caller's org only while ZoneIdentity is
                 // enforced.
-                let sender_org = if request.reveal_org
-                    && self
-                        .l1_provider
-                        .get_storage_at(self.config.zone_portal, identity_enforced.slot())
-                        .block_id(at)
-                        .await
-                        .map_err(internal)?
-                        .byte(identity_enforced.offset().unwrap_or(0))
-                        != 0
-                {
+                let sender_org = if request.reveal_org && identity_enforced {
                     let org_request = TempoTransactionRequest::default()
                         .with_from(auth.caller)
                         .with_to(ZONE_IDENTITY_ADDRESS)
@@ -2462,7 +2450,7 @@ mod tests {
     use alloy_provider::ProviderBuilder;
     use jsonrpsee::{
         Methods,
-        types::{Response, response::Success},
+        types::{ErrorCode, Response, response::Success},
     };
     use reth_provider::test_utils::MockEthProvider;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2872,7 +2860,7 @@ mod tests {
         )
         .await
         .expect_err("zone_setLeader no longer accepts runtime recovery options");
-        assert!(error.to_string().contains("Invalid params"));
+        assert_eq!(error.code(), ErrorCode::InvalidParams.code());
 
         let error = rpc_call::<ForceRecoveryResponse>(
             &module,
