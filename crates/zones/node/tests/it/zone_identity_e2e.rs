@@ -238,12 +238,20 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         block_timestamp(1).await? < activation,
         "block 1 must run T14"
     );
-    let org_admin_request = TransactionRequest::default()
+    let can_read_request = TransactionRequest::default()
         .to(ZONE_IDENTITY_ADDRESS)
-        .input(Bytes::from(IZoneIdentity::orgAdminCall { orgId: 0 }.abi_encode()).into());
+        .input(
+            Bytes::from(
+                IZoneIdentity::canReadCall {
+                    account: alice.address,
+                }
+                .abi_encode(),
+            )
+            .into(),
+        );
     let before = zone
         .provider()
-        .call(org_admin_request.clone().into())
+        .call(can_read_request.clone().into())
         .await?;
     assert!(before.is_empty(), "ZoneIdentity must not exist before T15");
 
@@ -269,7 +277,7 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         )
         .await?;
 
-    // T15: the predeploy answers. No registrar is set yet, so org 0's admin is zero.
+    // T15: the predeploy answers; Alice is in no org, so nobody else reads her.
     let t15 = fixture.next_block_at(activation);
     fixture.enqueue(&t15, zone.deposit_queue(), vec![]);
     zone.wait_for_block_number(2, DEFAULT_TIMEOUT).await?;
@@ -279,11 +287,8 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
         block_timestamp(2).await? >= activation,
         "block 2 must run T15"
     );
-    let after = zone.provider().call(org_admin_request.into()).await?;
-    assert_eq!(
-        IZoneIdentity::orgAdminCall::abi_decode_returns(&after)?,
-        Address::ZERO
-    );
+    let after = zone.provider().call(can_read_request.into()).await?;
+    assert!(!IZoneIdentity::canReadCall::abi_decode_returns(&after)?);
 
     // The portal admin sets the registrar on Tempo; enforcement stays off for now.
     fixture.seed_identity_config(registrar.address, false);

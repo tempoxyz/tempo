@@ -2301,7 +2301,7 @@ mod tests {
     use alloy_provider::ProviderBuilder;
     use jsonrpsee::{
         Methods,
-        types::{Response, response::Success},
+        types::{ErrorCode, Response, response::Success},
     };
     use reth_provider::test_utils::MockEthProvider;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2711,7 +2711,7 @@ mod tests {
         )
         .await
         .expect_err("zone_setLeader no longer accepts runtime recovery options");
-        assert!(error.to_string().contains("Invalid params"));
+        assert_eq!(error.code(), ErrorCode::InvalidParams.code());
 
         let error = rpc_call::<ForceRecoveryResponse>(
             &module,
