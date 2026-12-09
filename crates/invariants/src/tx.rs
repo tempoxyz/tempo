@@ -349,7 +349,7 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
     },
     check! {
         id: ROLLBACK,
-        doc: "A reverted or halted transaction leaves no storage its calls wrote, including the calls a Tempo AA batch ran before the one that failed. Only the bookkeeping outside its execution checkpoint changes: nonce-precompile 2D and expiring nonces; on the fee token (the first TIP-20 it changes) the fee payer's and fee manager's balances, the opted-in supply, and the reward accrual of the fee payer and its reward recipient; the fee manager's pool reserves and the beneficiary's collected fees; access-key spending limits; and, with an inline key authorization, any keychain slot.",
+        doc: "A reverted or halted transaction leaves no storage its calls wrote, including the calls a Tempo AA batch ran before the one that failed. Only the bookkeeping outside its execution checkpoint changes: nonce-precompile 2D and expiring nonces; on the fee token (the first TIP-20 it changes) the fee payer's and fee manager's balances, the opted-in supply, and the reward accrual of the fee payer and its reward recipient; the reserves of any fee manager pool, on the transaction's fee route or not, and the beneficiary's collected fees; access-key spending limits; and, with an inline key authorization, any keychain slot.",
         covers: ["M1", "M2"],
         judge: |state: &TxState| {
             if state.tx.success() {

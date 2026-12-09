@@ -60,6 +60,10 @@ use tempo_precompiles::{
     storage::StorageKey as _,
     storage_credits::StorageCredits,
     storage_layout,
+    tip_fee_manager::{
+        amm::{Pool, PoolKey},
+        slots as fee_manager_slots,
+    },
     tip20::{
         BURN_BLOCKED_ROLE, ISSUER_ROLE, PAUSE_ROLE, UNPAUSE_ROLE,
         slots::{SUPPLY_CAP, TOTAL_SUPPLY},
@@ -4240,4 +4244,76 @@ fn successful_aa_batch_calls_see_earlier_calls_storage_in_order() {
     };
     assert_eq!(slot_zero(checked_set), (U256::ZERO, U256::from(43)));
     assert_eq!(slot_zero(append), (U256::ZERO, U256::from(123)));
+}
+
+/// A failed transaction paying fees in a token other than the validator's swaps them through the
+/// FeeAMM at 0.3%, and [`tx::ROLLBACK`] holds for the pool's reserves moving.
+#[test_case(TempoHardfork::T4)]
+#[test_case(TempoHardfork::latest())]
+fn failed_tx_swaps_its_fee_into_the_validator_token(hardfork: TempoHardfork) {
+    // High enough that a fee rate one basis point off moves the swap output.
+    let basefee = 1_000_000_000_000;
+    let user_token = Address::with_last_byte(1) | PATH_USD_ADDRESS;
+    let failing = encode_aa(TempoTransaction {
+        nonce: 1,
+        max_fee_per_gas: 2 * u128::from(basefee),
+        fee_token: Some(user_token),
+        calls: vec![Call::new(
+            PATH_USD_ADDRESS,
+            ITIP20::transferCall {
+                to: RECIPIENT,
+                amount: U256::MAX,
+            }
+            .abi_encode(),
+        )],
+        ..aa_base()
+    });
+    // The validator, `Address::ZERO`, takes the default fee token, pathUSD.
+    let blocks = vec![
+        block(
+            BlockHeaderInput::Context(context(hardfork, 0)),
+            vec![mint_lp(0)],
+        ),
+        block(
+            BlockHeaderInput::Context(BlockContextInput {
+                basefee,
+                ..context(hardfork, 1)
+            }),
+            vec![failing],
+        ),
+    ];
+    let (outcome, rejection) = run_on(&Tempo, input(genesis(), blocks));
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.invariant_failures, []);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(outcome.receipts[1].outcome, TxOutcome::Revert);
+    let (_, armed, fired) = counts(&outcome, tx::ROLLBACK);
+    assert_eq!((armed, fired), (1, 0));
+
+    let fee = calc_gas_balance_spending(
+        outcome.receipts[1].gas.tx_gas_used(),
+        outcome.receipts[1].effective_gas_price,
+    );
+    assert!(!fee.is_zero());
+    let pool_slot = PoolKey::new(user_token, PATH_USD_ADDRESS)
+        .get_id()
+        .mapping_slot(fee_manager_slots::POOLS);
+    let pool = storage_at(
+        &outcome.state_diff.blocks[1].txs[0],
+        TIP_FEE_MANAGER_ADDRESS,
+    )
+    .find(|change| change.slot == pool_slot)
+    .expect("the fee swap moved the pool");
+    let (before, after) = (
+        Pool::decode_from_slot(pool.before),
+        Pool::decode_from_slot(pool.after),
+    );
+    assert_eq!(
+        U256::from(after.reserve_user_token - before.reserve_user_token),
+        fee
+    );
+    assert_eq!(
+        U256::from(before.reserve_validator_token - after.reserve_validator_token),
+        fee * U256::from(9970) / U256::from(10000)
+    );
 }
