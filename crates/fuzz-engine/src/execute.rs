@@ -755,8 +755,10 @@ impl<E: Engine> BlockRun<'_, E> {
         }
         let skips = block.built_header && self.engine.skips_invalid_txs();
         for (index, tx) in block.recovered.transactions_recovered().enumerate() {
-            // The builder's pool admits no system transaction and no subblock transaction.
-            if skips && (tx.is_system_tx() || tx.has_sub_block_nonce_key_prefix()) {
+            // The builder's pool admits no system transaction and no subblock transaction; the
+            // sequencer adds the system transactions the engine keeps itself.
+            let pooled = !tx.is_system_tx() || self.engine.keeps_system_tx(tx.inner());
+            if skips && (!pooled || tx.has_sub_block_nonce_key_prefix()) {
                 self.outputs.changes.txs.push(StateChanges::default());
                 continue;
             }

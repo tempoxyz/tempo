@@ -11,7 +11,8 @@ use std::{
 };
 
 use alloy_consensus::{
-    Header, Sealable as _, SignableTransaction as _, TxLegacy, transaction::Recovered,
+    Header, Sealable as _, SignableTransaction as _, Transaction as _, TxLegacy,
+    transaction::Recovered,
 };
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, B256, Bytes, Log, U256, b256};
@@ -199,6 +200,15 @@ impl Engine for Zone {
     /// The sequencer leaves out the transactions the zone rejects.
     fn skips_invalid_txs(&self) -> bool {
         true
+    }
+
+    /// The sequencer adds TIP-1094 key initialization itself, which the zone executor admits only
+    /// directly after advanceTempo, once per block and in canonical encoding.
+    fn keeps_system_tx(&self, tx: &TempoTxEnvelope) -> bool {
+        tx.to() == Some(ZONE_INBOX_ADDRESS)
+            && tx
+                .input()
+                .starts_with(&IZoneInbox::initializeVirtualAddressKeyCall::SELECTOR)
     }
 
     fn own_invariants() -> Vec<InvariantInfo> {

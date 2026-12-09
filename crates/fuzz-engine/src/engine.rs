@@ -170,6 +170,13 @@ pub trait Engine {
         false
     }
 
+    /// Whether the input's system transaction `tx` is one the chain's sequencer adds to the blocks
+    /// it builds, which a block the harness builds keeps where the input places it rather than
+    /// leaving it out with the other system transactions. None by default.
+    fn keeps_system_tx(&self, _tx: &TempoTxEnvelope) -> bool {
+        false
+    }
+
     /// The invariants [`Self::check_step`] checks, for the harness's catalog.
     fn own_invariants() -> Vec<InvariantInfo> {
         Vec::new()
