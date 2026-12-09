@@ -997,7 +997,14 @@ where
     let (transactions, senders): (Vec<_>, Vec<_>) = block
         .transactions_with_sender()
         .filter(|(sender, _)| readable.contains(*sender))
-        .map(|(sender, transaction)| (transaction.clone(), *sender))
+        .map(|(sender, transaction)| {
+            // Recover the keychain key ID on the shared block before cloning, so its cache keeps
+            // it for the next request (see `TempoEthApi::convert_block`).
+            if full && let Some(aa) = transaction.as_aa() {
+                aa.populate_key_id();
+            }
+            (transaction.clone(), *sender)
+        })
         .unzip();
     let body = block.body();
     let readable_block = RecoveredBlock::new(
@@ -1012,8 +1019,14 @@ where
         senders,
         block.hash(),
     );
+    if !full {
+        // Hashes only: no transaction is converted.
+        let mut view = api.convert_block(&readable_block, false)?;
+        zone_rpc::block_view::redact_body(&mut view);
+        return Ok(view);
+    }
     let rpc_block = api.convert_block(&readable_block, true)?;
-    filter_block(rpc_block, |sender| readable.contains(&sender), full)
+    filter_block(rpc_block, |sender| readable.contains(&sender), true)
 }
 
 const FILTER_OWNER_PRUNE_INTERVAL: Duration = Duration::from_secs(60);

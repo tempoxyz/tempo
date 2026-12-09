@@ -106,9 +106,15 @@ pub fn filter_block(
                 .collect(),
         )
     };
+    redact_body(&mut block);
+    Ok(block)
+}
+
+/// Redacts what a filtered block reveals besides its transactions: the header by
+/// [`redact_header`] and the withdrawals, emptied.
+pub fn redact_body(block: &mut RpcBlock) {
     redact_header(&mut block.header);
     block.withdrawals = block.withdrawals.take().map(|_| Default::default());
-    Ok(block)
 }
 
 /// Clears the header fields that reveal private execution state, keeping their JSON shape.
