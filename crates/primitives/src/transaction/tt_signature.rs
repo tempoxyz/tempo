@@ -34,8 +34,7 @@ pub const SIGNATURE_TYPE_P256: u8 = 0x01;
 pub const SIGNATURE_TYPE_WEBAUTHN: u8 = 0x02;
 pub const SIGNATURE_TYPE_KEYCHAIN: u8 = 0x03;
 pub const SIGNATURE_TYPE_KEYCHAIN_V2: u8 = 0x04;
-/// SLH-DSA-SHAKE-128s signature type identifier (TIP-1190). Decodes only as a configurable account
-/// owner approval.
+/// SLH-DSA-SHAKE-128s signature type identifier (TIP-1190).
 pub const SIGNATURE_TYPE_SLH_DSA_128S: u8 = 0x06;
 
 /// Encoded length of an SLH-DSA-SHAKE-128s signature: `0x06 || public_key (32) || signature

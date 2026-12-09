@@ -27,10 +27,7 @@ pub use tempo_contracts::precompiles::{
 };
 use tempo_contracts::zones::ZoneDepositAddress;
 use tempo_precompiles_macros::{Storable, contract};
-use tempo_primitives::{
-    TempoAddressExt,
-    transaction::tt_signature::{PrimitiveSignature, TempoSignature},
-};
+use tempo_primitives::{TempoAddressExt, transaction::tt_signature::TempoSignature};
 
 /// 15 minute grace period between `requestClose` and `withdraw`.
 pub const CLOSE_GRACE_PERIOD: u64 = 15 * 60;
@@ -939,13 +936,8 @@ impl TIP20ChannelReserve {
             }
         }
         let is_t15 = self.storage.spec().is_t15();
-        // SLH-DSA vouchers (TIP-1190) activate at T15.
-        let signature = PrimitiveSignature::from_bytes(signature)
-            .ok()
-            .filter(|signature| is_t15 || !signature.is_slh_dsa())
-            .ok_or_else(TIP20ChannelReserveError::invalid_signature)?;
         let signer = SignatureVerifier::new()
-            .recover_primitive(digest, &signature)
+            .recover(digest, signature)
             .map_err(|error| {
                 // From T15, out-of-gas and other system errors propagate so that `verifyVoucher`
                 // never reports an unperformed check as an invalid signature.

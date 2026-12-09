@@ -481,18 +481,6 @@ impl SignedKeyAuthorization {
         }
     }
 
-    /// Verifies the owner quorum of a configurable account signature over the authorization's
-    /// signature hash. `Ok` for a primitive signature, which
-    /// [`Self::recover_signer`] verifies.
-    pub fn verify_approvals(&self) -> Result<(), RecoveryError> {
-        let AccountSignature::ConfigurableAccount(signature) = &self.signature else {
-            return Ok(());
-        };
-        signature
-            .verify_approvals(self.authorization.signature_hash())
-            .map_err(|_| RecoveryError::new())
-    }
-
     #[cfg(feature = "std")]
     fn cache_signer(&self, signer: Address) {
         let _ = self.signer.set(signer);
