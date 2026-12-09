@@ -14567,6 +14567,7 @@ name = "tempo-fuzz-engine"
 version = "1.19.2"
 dependencies = [
  "alloy-consensus",
+ "alloy-eip7928",
  "alloy-eips",
  "alloy-genesis",
  "alloy-primitives",
