@@ -4,7 +4,7 @@ use std::{fmt, sync::Arc};
 
 use alloy_consensus::Transaction as _;
 use alloy_primitives::Address;
-use invariants_core::{check, ensure};
+use invariants_core::{check, ensure, ensure_eq};
 
 use crate::{BlockEnv, Check, Checked, TempoEvmKind, TempoHardfork, Tx, TxLane};
 
@@ -12,6 +12,7 @@ pub const GAS_MONOTONIC: &str = "TEMPO-BLOCK-GAS-MONOTONIC";
 pub const CUMULATIVE_GAS: &str = "TEMPO-BLOCK-CUMULATIVE-GAS";
 pub const NON_SHARED_GAS: &str = "TEMPO-BLOCK-NON-SHARED-GAS";
 pub const GENERAL_GAS: &str = "TEMPO-BLOCK-GENERAL-GAS";
+pub const LANE_LIMITS: &str = "TEMPO-BLOCK-LANE-LIMITS";
 pub const SYSTEM_TX_ORDER: &str = "TEMPO-BLOCK-SYSTEM-TX-ORDER";
 
 pub const CHECKS: &[Check<Block>] = &[
@@ -94,6 +95,23 @@ pub const CHECKS: &[Check<Block>] = &[
         },
     },
     check! {
+        id: LANE_LIMITS,
+        doc: "A block's shared and general gas limits are the ones its hardfork derives from its block gas limit. On Tempo L1 the shared limit is a tenth of the block gas limit before T4 and zero from T4, and the general limit is half the non-shared gas before T1 and fixed from T1; a zone has no lanes, so both are zero. A chain whose genesis overrides the general gas limit is not modelled. The block gas limit and base fee are block inputs and are not pinned.",
+        tip: "TIP-1010",
+        covers: ["TEMPO-BLOCK2", "TEMPO-BLOCK10"],
+        judge: |block: &Block| {
+            let env = &block.env;
+            let expected = match env.kind {
+                TempoEvmKind::L1 => {
+                    let shared = env.spec.shared_gas_limit(env.gas_limit);
+                    (shared, env.spec.general_gas_limit().unwrap_or((env.gas_limit - shared) / 2))
+                }
+                TempoEvmKind::Zone => (0, 0),
+            };
+            ensure_eq!((env.shared_gas_limit, env.general_gas_limit), expected, "(shared, general) gas limits for block gas limit {} on {}", env.gas_limit, env.spec)
+        },
+    },
+    check! {
         id: SYSTEM_TX_ORDER,
         doc: "No non-system transaction follows an end-of-block subblocks system transaction, at most one appears per block, and none appears from T4.",
         covers: ["BGL7"],
@@ -149,6 +167,7 @@ mod tests {
     use alloy_consensus::{Signed, TxLegacy, transaction::Recovered};
     use alloy_primitives::{B256, TxKind};
     use tempo_contracts::precompiles::PATH_USD_ADDRESS;
+    use tempo_hardfork::constants::gas::TEMPO_T1_GENERAL_GAS_LIMIT;
     use tempo_primitives::{
         TempoTxEnvelope,
         transaction::envelope::{TEMPO_SYSTEM_TX_SENDER, TEMPO_SYSTEM_TX_SIGNATURE},
@@ -235,7 +254,7 @@ mod tests {
 
     #[test]
     fn lane_and_non_shared_gas_limits() {
-        let env = block_env(TempoHardfork::T4, 60_000_000, 30_000_000, 6_000_000);
+        let env = block_env(TempoHardfork::T3, 60_000_000, 30_000_000, 6_000_000);
         let pay = payment_tx(env, 25_000_000);
         assert!(fired(env, [(Arc::clone(&pay), 25_000_000), (pay, 50_000_000)]).is_empty());
 
@@ -259,21 +278,73 @@ mod tests {
         let bad_shared = block_env(TempoHardfork::T4, 10_000_000, 10_000_000, 20_000_000);
         assert_eq!(
             fired(bad_shared, [(tx(21_000, 21_000), 21_000)]),
-            [NON_SHARED_GAS]
+            [NON_SHARED_GAS, LANE_LIMITS]
         );
 
         let zero_gen = block_env(TempoHardfork::T4, 60_000_000, 0, 0);
         assert_eq!(
             fired(zero_gen, [(tx(21_000, 21_000), 21_000)]),
-            [GENERAL_GAS]
+            [GENERAL_GAS, LANE_LIMITS]
         );
-        assert!(fired(zero_gen, [(payment_tx(zero_gen, 25_000_000), 25_000_000)]).is_empty());
+        assert_eq!(
+            fired(zero_gen, [(payment_tx(zero_gen, 25_000_000), 25_000_000)]),
+            [LANE_LIMITS]
+        );
 
         let zone = BlockEnv {
             kind: TempoEvmKind::Zone,
             ..zero_gen
         };
         assert!(fired(zone, [(tx(21_000, 21_000), 21_000)]).is_empty());
+    }
+
+    #[test]
+    fn lane_limits_follow_the_hardfork() {
+        let gas_limit = 500_000_000;
+        for (spec, shared, general) in [
+            (
+                TempoHardfork::T0,
+                gas_limit / 10,
+                (gas_limit - gas_limit / 10) / 2,
+            ),
+            (
+                TempoHardfork::T1,
+                gas_limit / 10,
+                TEMPO_T1_GENERAL_GAS_LIMIT,
+            ),
+            (TempoHardfork::T4, 0, TEMPO_T1_GENERAL_GAS_LIMIT),
+        ] {
+            let env = block_env(spec, gas_limit, general, shared);
+            assert!(fired(env, []).is_empty(), "{spec}");
+            for wrong in [
+                BlockEnv {
+                    shared_gas_limit: shared + 1,
+                    ..env
+                },
+                BlockEnv {
+                    general_gas_limit: general + 1,
+                    ..env
+                },
+            ] {
+                assert_eq!(fired(wrong, []), [LANE_LIMITS], "{spec}");
+            }
+        }
+
+        let zone = BlockEnv {
+            kind: TempoEvmKind::Zone,
+            ..block_env(TempoHardfork::T4, gas_limit, 0, 0)
+        };
+        assert!(fired(zone, []).is_empty());
+        assert_eq!(
+            fired(
+                BlockEnv {
+                    general_gas_limit: TEMPO_T1_GENERAL_GAS_LIMIT,
+                    ..zone
+                },
+                []
+            ),
+            [LANE_LIMITS]
+        );
     }
 
     #[test]

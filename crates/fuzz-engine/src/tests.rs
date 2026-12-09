@@ -156,6 +156,28 @@ fn block(header: BlockHeaderInput, txs: Vec<Bytes>) -> TempoBlock {
     }
 }
 
+/// The end-of-block subblocks system transaction a pre-T4 block at `block_number` must end with,
+/// sent from `Address::ZERO`.
+fn subblocks_system_tx(block_number: u64) -> Bytes {
+    let input: Bytes = [&[0xc0u8][..], &U256::from(block_number).to_be_bytes::<32>()]
+        .concat()
+        .into();
+    TempoTxEnvelope::Legacy(
+        TxLegacy {
+            chain_id: Some(CHAIN_ID),
+            nonce: 0,
+            gas_price: 0,
+            gas_limit: 0,
+            to: TxKind::Call(Address::ZERO),
+            value: U256::ZERO,
+            input,
+        }
+        .into_signed(Signature::new(U256::ZERO, U256::ZERO, false)),
+    )
+    .encoded_2718()
+    .into()
+}
+
 /// A block at T4 holding `txs` from [`SENDER`].
 fn t4_block(txs: Vec<Bytes>) -> TempoBlock {
     block(
@@ -2208,29 +2230,9 @@ fn tip403_compound_policies_are_gated_to_t2() {
 
     let make_t1_block = |tx: Bytes| {
         let header = context(TempoHardfork::T1, 0);
-        let system_input: Bytes = [
-            &[0xc0u8][..],
-            &U256::from(header.block_number).to_be_bytes::<32>(),
-        ]
-        .concat()
-        .into();
-        let system_tx: Bytes = TempoTxEnvelope::Legacy(
-            TxLegacy {
-                chain_id: Some(CHAIN_ID),
-                nonce: 0,
-                gas_price: 0,
-                gas_limit: 0,
-                to: TxKind::Call(Address::ZERO),
-                value: U256::ZERO,
-                input: system_input,
-            }
-            .into_signed(Signature::new(U256::ZERO, U256::ZERO, false)),
-        )
-        .encoded_2718()
-        .into();
         TempoBlock {
+            txs: vec![tx, subblocks_system_tx(header.block_number)],
             header: BlockHeaderInput::Context(header),
-            txs: vec![tx, system_tx],
             senders: vec![SENDER, Address::ZERO],
         }
     };
@@ -2528,6 +2530,36 @@ fn block_gas_limits_and_lane_separation_hold() {
     assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
     assert_eq!(outcome.invariant_failures, []);
     assert!(counts(&outcome, tx::STATE_CREATION_GAS).1 > 0);
+}
+
+#[test]
+fn lane_limits_hold_at_every_hardfork() {
+    for &hardfork in Tempo::HARDFORKS {
+        let mut header = context(hardfork, 0);
+        header.gas_limit = 500_000_000;
+        let (txs, senders) = if hardfork.is_t4() {
+            (vec![], vec![])
+        } else {
+            (
+                vec![subblocks_system_tx(header.block_number)],
+                vec![Address::ZERO],
+            )
+        };
+        let header = BlockHeaderInput::Context(header);
+        let blocks = vec![TempoBlock {
+            header,
+            txs,
+            senders,
+        }];
+        let (outcome, rejection) = run_on(&Tempo, input(genesis(), blocks));
+        assert_eq!(outcome.error, ErrorClass::None, "{hardfork}: {rejection:?}");
+        assert_eq!(outcome.invariant_failures, [], "{hardfork}");
+        assert_eq!(
+            counts(&outcome, tempo_invariants::block::LANE_LIMITS),
+            (1, 1, 0),
+            "{hardfork}"
+        );
+    }
 }
 
 #[test]

@@ -239,6 +239,8 @@ fn empty_blocks_execute_on_every_zone_hardfork() {
             (vec![ADVANCED; 2], vec![0, 1]),
             "{fork:?}"
         );
+        let lane_limits = &outcome.invariant_counts["TEMPO-BLOCK-LANE-LIMITS"];
+        assert_eq!(lane_limits.armed, 2, "{fork:?}");
     }
 }
 
