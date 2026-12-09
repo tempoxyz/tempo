@@ -83,7 +83,6 @@ pub enum StoredSignatureType {
     P256,
     WebAuthn,
     ConfigurableAccount,
-    /// An SLH-DSA-SHAKE-128s access key (TIP-1190), from T15.
     SlhDsa128,
 }
 
