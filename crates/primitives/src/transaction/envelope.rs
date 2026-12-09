@@ -608,9 +608,10 @@ impl PaymentRules {
     }
 
     /// Returns `true` if `signature` is an allowed voucher signature encoding. Only the encoding
-    /// is checked. SLH-DSA owner approvals never sign vouchers.
+    /// is checked. SLH-DSA never signs vouchers (TIP-1190).
     fn is_valid_voucher_signature(self, signature: &[u8]) -> bool {
-        super::tt_signature::PrimitiveSignature::from_bytes(signature).is_ok()
+        super::tt_signature::PrimitiveSignature::from_bytes(signature)
+            .is_ok_and(|signature| !signature.is_slh_dsa())
             || (self == Self::V3
                 && super::tt_signature::TempoSignature::from_bytes(signature).is_ok_and(
                     |signature| {

@@ -544,13 +544,13 @@ impl Decodable for ConfigurableAccountSignature {
     }
 }
 
-/// One owner approval on the wire, decoded by [`PrimitiveSignature::from_standalone_bytes`].
+/// One owner approval on the wire, decoded by [`PrimitiveSignature::from_bytes`].
 struct OwnerApproval(PrimitiveSignature);
 
 impl Decodable for OwnerApproval {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let bytes = Header::decode_bytes(buf, false)?;
-        PrimitiveSignature::from_standalone_bytes(bytes)
+        PrimitiveSignature::from_bytes(bytes)
             .map(Self)
             .map_err(RlpError::Custom)
     }

@@ -940,10 +940,12 @@ impl TIP20ChannelReserve {
                 return Err(TIP20ChannelReserveError::invalid_signature().into());
             }
         }
-        // SLH-DSA never signs payment channel vouchers (TIP-1190): `from_bytes` rejects it, so
-        // it is decoded here rather than by `SignatureVerifier::recover`, which accepts it from T15.
+        // SLH-DSA never signs payment channel vouchers (TIP-1190), so it is decoded here rather
+        // than by `SignatureVerifier::recover`, which accepts it from T15.
         let signature = PrimitiveSignature::from_bytes(signature)
-            .map_err(|_| TIP20ChannelReserveError::invalid_signature())?;
+            .ok()
+            .filter(|signature| !signature.is_slh_dsa())
+            .ok_or_else(TIP20ChannelReserveError::invalid_signature)?;
         let is_t15 = self.storage.spec().is_t15();
         let signer = SignatureVerifier::new()
             .recover_primitive(digest, &signature)

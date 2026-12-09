@@ -327,8 +327,13 @@ pub(crate) async fn authenticate_token(
 
     let signature =
         TempoSignature::from_bytes(&token.signature).map_err(|_| AuthError::InvalidSignature)?;
-    // The legacy keychain signature does not cover `user_address`.
-    if signature.is_legacy_keychain() {
+    // The legacy keychain signature does not cover `user_address`, and SLH-DSA (TIP-1190) never
+    // signs as an access key.
+    if signature.is_legacy_keychain()
+        || signature
+            .as_keychain()
+            .is_some_and(|keychain| keychain.carries_slh_dsa())
+    {
         return Err(AuthError::InvalidSignature.into());
     }
     let caller = signature

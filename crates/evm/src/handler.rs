@@ -1412,6 +1412,18 @@ fn prepare_aa(
     if signed.signature().is_slh_dsa() && !spec.is_t15() {
         return Err(ConfigurableAccountError::SlhDsaInactive.into());
     }
+    // An SLH-DSA key cannot sign as an access key or as an inline key authorization's root.
+    if signed
+        .signature()
+        .as_keychain()
+        .is_some_and(|keychain| keychain.signature.is_slh_dsa())
+        || tx
+            .key_authorization
+            .as_ref()
+            .is_some_and(|auth| auth.signature().is_slh_dsa())
+    {
+        return Err(ConfigurableAccountError::InvalidSignatureContext.into());
+    }
     // Validate AA transaction structure (calls list, CREATE rules)
     validate_calls(&tx.calls, !tx.tempo_authorization_list.is_empty())
         .map_err(TempoInvalidTransaction::from)?;
