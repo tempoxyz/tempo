@@ -375,7 +375,7 @@ areas! {
         view: virtual_addresses::VIEW => "The address registry's views answer.",
     }
     Keychain {
-        unrun: [keychain::CHECKS],
+        model: keychain::check => [keychain::CHECKS],
     }
     ReceivePolicy {
         unrun: [receive_policy::CHECKS],

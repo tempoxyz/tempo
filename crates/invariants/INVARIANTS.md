@@ -139,9 +139,9 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-VA-BLOCKED-MASTER` |  | T3 |  | TIP-1022 | TEMPO-VA14 | A transfer to a virtual address whose resolved master is forbidden by the token's transfer policy reverts with `PolicyForbids`. |
 | `TEMPO-VA-REWARD-REJECT-PROBE` |  | T3 | T7 | TIP-1022 | TEMPO-VA16 | Before T7, `setRewardRecipient` reverts with `InvalidRecipient` when passed a virtual address. |
 | `TEMPO-VA-REWARD-NOOP-PROBE` |  | T7 |  | TIP-1022 | TEMPO-VA16 | From T7, `setRewardRecipient` with a virtual address leaves `rewardRecipient` and `optedInSupply` unchanged. |
-| `TEMPO-KEYCHAIN-REVOKED-KEY-SPENDS` |  |  |  |  |  | A revoked access key never spends. |
-| `TEMPO-KEYCHAIN-EXPIRED-KEY-SPENDS` |  |  |  |  |  | An access key never spends at or past its expiry. |
-| `TEMPO-KEYCHAIN-SPEND-LIMIT` |  |  |  |  |  | An access key with enforced limits never spends more than its remaining limit. |
+| `TEMPO-KEYCHAIN-REVOKED-KEY-SPENDS` |  |  |  |  | K7 | No committed transaction is signed by an access key revoked before it. |
+| `TEMPO-KEYCHAIN-EXPIRED-KEY-SPENDS` |  |  |  |  | K8 | No committed transaction is signed by an access key that is unregistered or at or past its expiry at the block's timestamp. A key the transaction's own authorization registers is judged by the expiry it registered; at T1 and T1A that registration's gas can run out and roll it back, leaving nothing to judge. |
+| `TEMPO-KEYCHAIN-SPEND-LIMIT` |  | T3 |  |  | K9, K12 | An access key with enforced limits spends, in each token, only what its limit has left, and each spend the keychain logs leaves exactly the limit's previous remainder less its amount. What is left starts at the limit the transaction's own authorization set, else at the full limit once a periodic limit's period has ended, else at the remainder before the transaction; a key with no limit in a token can spend none of it. Limits the transaction also sets are not judged. Before T3 the keychain logs no spends. |
 | `TEMPO-RECEIVE-POLICY-CLAIM-AUTHORITY` |  |  |  |  |  | Blocked value claimed to a third party is claimed under a recovery authority the receiver's root or an admin key set. |
 | `TEMPO-SV-VERIFY` |  | T3 |  | TIP-1020 | SV1 | A valid Tempo signature recovers to the same signer as transaction validation, and `verify` returns whether that signer matches. |
 | `TEMPO-SV-LOW-S` |  | T3 |  | TIP-1020 | SV2 | Signatures with high `s` (`s > n/2`) for secp256k1, P256 or WebAuthn revert on both `recover` and `verify`. |

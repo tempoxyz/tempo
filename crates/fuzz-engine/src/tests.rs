@@ -52,8 +52,8 @@ use tempo_fuzz_types::{
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TxIndex, TxOutcome,
 };
 use tempo_invariants::{
-    Area, BlockEnv, dex, fee_amm, signature_verifier, storage, storage_credits, tip20, tx,
-    validator_config, virtual_addresses,
+    Area, BlockEnv, dex, fee_amm, keychain, signature_verifier, storage, storage_credits, tip20,
+    tx, validator_config, virtual_addresses,
 };
 use tempo_precompiles::{
     storage::StorageKey as _,
@@ -83,7 +83,7 @@ use tempo_primitives::{
 use test_case::test_case;
 
 use crate::{
-    Chain, Engine, Rejection, Tempo, chain, execute,
+    Chain, Engine, Rejection, Tempo, chain, crypto, execute,
     ffi::bincode_options,
     invariants,
     state::{self, Contracts, Net},
@@ -3734,4 +3734,75 @@ fn successful_aa_batch_applies_every_call_in_order() {
         .find(|change| change.slot == recipient_slot)
         .expect("the recipient's balance changed");
     assert_eq!(recipient.after - recipient.before, U256::from(7));
+}
+
+/// An access key [`SENDER`] authorizes in its first transaction, with a limit of 1,000,000
+/// pathUSD, then signs `calls` with at nonce 1.
+fn access_key_txs(calls: Vec<Call>) -> Vec<Bytes> {
+    let key = address!("00000000000000000000000000000000000000c1");
+    let authorization = KeyAuthorization {
+        limits: Some(vec![TokenLimit {
+            token: PATH_USD_ADDRESS,
+            limit: U256::from(1_000_000),
+            period: 0,
+        }]),
+        ..KeyAuthorization::unrestricted(CHAIN_ID, SignatureType::Secp256k1, key)
+    };
+    let signature = mock::secp256k1(SENDER, &authorization.signature_hash());
+    let fee = TempoTransaction {
+        max_fee_per_gas: 20_000_000_000,
+        max_priority_fee_per_gas: 20_000_000_000,
+        fee_token: Some(PATH_USD_ADDRESS),
+        ..aa_base()
+    };
+    let authorize = TempoTransaction {
+        gas_limit: 3_000_000,
+        key_authorization: Some(
+            authorization.into_signed(PrimitiveSignature::Secp256k1(signature)),
+        ),
+        ..fee.clone()
+    };
+    let spend = TempoTransaction {
+        nonce: 1,
+        calls,
+        ..fee
+    };
+    let hash = KeychainSignature::signing_hash(spend.signature_hash(), SENDER);
+    let signature = TempoSignature::Keychain(KeychainSignature::new(
+        SENDER,
+        PrimitiveSignature::Secp256k1(mock::secp256k1(key, &hash)),
+    ));
+    vec![
+        encode_aa(authorize),
+        TempoTxEnvelope::AA(spend.into_signed(signature))
+            .encoded_2718()
+            .into(),
+    ]
+}
+
+#[test]
+fn access_key_txs_hold_the_keychain_checks() {
+    assert!(crypto::enable());
+    let pay = ITIP20::transferCall {
+        to: RECIPIENT,
+        amount: U256::from(100),
+    };
+    for hardfork in [TempoHardfork::T4, TempoHardfork::T7] {
+        let blocks = vec![block(
+            BlockHeaderInput::Context(context(hardfork, T4_NOW)),
+            access_key_txs(vec![Call::new(PATH_USD_ADDRESS, pay.abi_encode())]),
+        )];
+        let (outcome, rejection) = run_on(&Tempo, input(genesis(), blocks));
+        assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+        assert!(
+            outcome
+                .receipts
+                .iter()
+                .all(|r| r.outcome == TxOutcome::Success)
+        );
+        assert_eq!(outcome.invariant_failures, []);
+        for id in [keychain::REVOKED, keychain::EXPIRED, keychain::SPEND_LIMIT] {
+            assert_eq!(counts(&outcome, id), (1, 1, 0), "{hardfork:?} {id}");
+        }
+    }
 }
