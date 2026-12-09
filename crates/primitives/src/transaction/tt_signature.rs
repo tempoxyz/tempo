@@ -34,7 +34,7 @@ pub const SIGNATURE_TYPE_KEYCHAIN: u8 = 0x03;
 pub const SIGNATURE_TYPE_KEYCHAIN_V2: u8 = 0x04;
 
 pub(crate) const BENCHMARK_SIGNATURE_TYPE: u8 = 0xff;
-const BENCHMARK_SIGNATURE_LEN: usize = 1024;
+const BENCHMARK_SIGNATURE_LEN: usize = 7 * 1024;
 
 /// A secp256k1 transaction signature with an opaque, fixed-size benchmark payload.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

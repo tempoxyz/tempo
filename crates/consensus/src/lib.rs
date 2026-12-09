@@ -120,7 +120,7 @@ pub async fn run_consensus_stack(
         info!("benchmark: using adaptive proposal byte budget");
     }
     if config.bench_padded_signatures {
-        info!("benchmark: accepting 1 KiB padded transaction signatures");
+        info!("benchmark: accepting 7 KiB padded transaction signatures");
     }
     let backfill_quota = commonware_runtime::Quota::per_second(config.backfill_frequency);
     let max_message_size = if config.bench_erasure_coded_broadcast {
