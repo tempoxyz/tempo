@@ -47,7 +47,7 @@ pub const CHECKS: &[Check<Tx>] = &[
         id: GAS_BOUNDS,
         doc: "Every non-system transaction stays within the hardfork per-transaction and block gas caps, records and covers the EIP-7623 calldata floor, and respects the fork's refund cap.",
         tip: "TIP-1000",
-        covers: ["BGL4", "GP9", "GP11", "GP12", "GP13", "TEMPO-GAS2", "TEMPO-GAS3", "TEMPO-GAS4"],
+        covers: ["BGL4", "GP9", "GP11", "GP12", "GP13", "TEMPO-BLOCK3", "TEMPO-GAS2", "TEMPO-GAS3", "TEMPO-GAS4"],
         judge: |tx: &Tx| {
             if tx.is_system_tx() {
                 return None;
