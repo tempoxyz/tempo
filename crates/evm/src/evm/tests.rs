@@ -45,7 +45,8 @@ use tempo_primitives::{
         TEMPO_EXPIRING_NONCE_KEY, TempoSignedAuthorization,
         tempo_transaction::Call,
         tt_signature::{
-            PrimitiveSignature, TempoSignature, WebAuthnSignature, normalize_p256_s, p256_keypair,
+            P256SignatureWithPreHash, PrimitiveSignature, TempoSignature, WebAuthnSignature,
+            normalize_p256_s, p256_keypair,
         },
     },
 };
@@ -1123,6 +1124,71 @@ fn test_same_tx_key_authorization_rejects_key_type_mismatch() -> eyre::Result<()
             Some(TempoInvalidTransaction::KeychainValidationFailed { .. })
         ),
         "expected KeychainValidationFailed, got: {err:?}"
+    );
+
+    Ok(())
+}
+
+/// A key authorization a P256 or WebAuthn key other than the root signs, for itself in a
+/// transaction it signs, is rejected both before T6 and from T6, where only an admin key may
+/// sign one.
+#[test_case(TempoHardfork::T5, SignatureType::P256; "P256 before T6")]
+#[test_case(TempoHardfork::T5, SignatureType::WebAuthn; "WebAuthn before T6")]
+#[test_case(TempoHardfork::T6, SignatureType::P256; "P256 from T6")]
+#[test_case(TempoHardfork::T6, SignatureType::WebAuthn; "WebAuthn from T6")]
+fn test_key_authorization_signed_by_another_p256_key_rejected(
+    spec: TempoHardfork,
+    key_type: SignatureType,
+) -> eyre::Result<()> {
+    let root = P256KeyPair::random();
+    let other = P256KeyPair::random();
+    let mut evm = funded_evm(spec, 0, root.address);
+    let sign = |hash: B256| -> eyre::Result<PrimitiveSignature> {
+        if key_type == SignatureType::WebAuthn {
+            return Ok(PrimitiveSignature::WebAuthn(
+                other.sign_webauthn(hash.as_slice())?,
+            ));
+        }
+        let signature: p256::ecdsa::Signature = other.signing_key.sign_prehash(hash.as_slice())?;
+        let sig_bytes = signature.to_bytes();
+        Ok(PrimitiveSignature::P256(P256SignatureWithPreHash {
+            r: B256::from_slice(&sig_bytes[0..32]),
+            s: normalize_p256_s(&sig_bytes[32..64]).map_err(|e| eyre::eyre!(e))?,
+            pub_key_x: other.pub_key_x,
+            pub_key_y: other.pub_key_y,
+            pre_hash: false,
+        }))
+    };
+
+    let mut key_auth = KeyAuthorization::unrestricted(1, key_type, other.address);
+    if spec.is_t6() {
+        // From T6 a key authorization not signed by the root must name the account.
+        key_auth = key_auth.with_account(root.address);
+    }
+    let key_auth_sig = sign(key_auth.signature_hash())?;
+    let tx = TxBuilder::new()
+        .call_identity(&[0x01])
+        .key_authorization(key_auth.into_signed(key_auth_sig))
+        .gas_limit(5_000_000)
+        .build();
+    let keychain_hash = KeychainSignature::signing_hash(tx.signature_hash(), root.address);
+    let signed = tx.into_signed(TempoSignature::Keychain(KeychainSignature::new(
+        root.address,
+        sign(keychain_hash)?,
+    )));
+    let tx_env: TempoTxEnv =
+        Recovered::new_unchecked(TempoTxEnvelope::AA(signed), root.address).into();
+
+    let err = evm
+        .transact_commit(tx_env)
+        .expect_err("a key authorization not signed by the root must be rejected");
+    assert_eq!(
+        err.external_ref::<TempoInvalidTransaction>(),
+        Some(&TempoInvalidTransaction::KeyAuthorizationNotSignedByRoot {
+            expected: root.address,
+            actual: other.address,
+        }),
+        "{err:?}"
     );
 
     Ok(())
