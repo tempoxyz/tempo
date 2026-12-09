@@ -496,7 +496,7 @@ pub enum KeychainVersionError {
 /// Keychain signature wrapping another signature with a user address.
 /// This allows an access key to sign on behalf of a root account.
 /// V1 accepts only primitive signatures; V2 also accepts configurable account signatures.
-/// Serde permits V1 + configurable account values; `key_id()` and execution validation reject them.
+/// Serde permits V1 + configurable account values; execution validation rejects them.
 ///
 /// No `Compact` impl — always wrapped in [`TempoSignature`] whose `Compact` delegates
 /// to `to_bytes()`/`from_bytes()` which encodes the version via the wire type byte
