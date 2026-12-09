@@ -8,23 +8,81 @@
 //! invariants checked after every step. It exports the Tempo harness's C ABI, so the same loader
 //! runs either.
 
-mod consensus;
+mod accounts;
+mod chain;
 mod engine;
+mod protocol;
 mod types;
 
 use core::ffi::c_int;
 
+use alloy_eips::Decodable2718 as _;
+use alloy_primitives::Address;
+use reth_primitives_traits::transaction::signed::SignedTransaction as _;
 use tempo_fuzz_engine::{Rejection, ffi};
-use tempo_fuzz_types::TempoHarnessOutcome;
+use tempo_fuzz_types::{PreState, TempoHarnessInput, TempoHarnessOutcome};
+use tempo_primitives::TempoTxEnvelope;
 
-pub use consensus::ZoneConsensus;
-pub use engine::{L1, Zone};
-pub use types::{L1StateInput, ZoneHarnessInput};
+pub use accounts::Last;
+pub use engine::{L1, L1Chain, SEQUENCER_ENCRYPTION_KEY, Zone};
+pub use types::{L1Input, L1RecordedInput, L1StateInput, ZoneHarnessInput};
 
 /// Executes `input` on a zone that reads its L1 state. Returns the outcome and, unless its error
 /// is `None`, why it stopped short.
 pub fn run(input: ZoneHarnessInput) -> (TempoHarnessOutcome, Option<Rejection>) {
-    tempo_fuzz_engine::run(&Zone::new(input.l1), input.input)
+    match input.l1 {
+        L1Input::State(l1) => {
+            let (senders, named) = watched(&input.input);
+            tempo_fuzz_engine::run(&Zone::new(L1::state(l1), senders, named), input.input)
+        }
+        L1Input::Chain(tempo) => chain::run(&tempo, input.input),
+        L1Input::Recorded(l1) => {
+            let (senders, named) = watched(&input.input);
+            tempo_fuzz_engine::run(&Zone::new(L1::recorded(l1), senders, named), input.input)
+        }
+    }
+}
+
+/// The accounts `input` names, which the account checks watch: its senders, and its pre-state's.
+pub(crate) fn watched(input: &TempoHarnessInput) -> (Vec<Address>, Vec<Address>) {
+    match input {
+        // The zone engine rejects transaction inputs before running any check.
+        TempoHarnessInput::Transaction(_) => (Vec::new(), Vec::new()),
+        TempoHarnessInput::State(input) => (
+            input
+                .sender
+                .or_else(|| recover(&input.tx))
+                .into_iter()
+                .collect(),
+            input.pre_state.accounts.keys().copied().collect(),
+        ),
+        TempoHarnessInput::Blockchain(input) => {
+            let (PreState::Genesis(state) | PreState::Exact { state, .. }) = &input.pre_state;
+            // A block without senders asks the harness to recover them, so they are recovered
+            // here too; a transaction that does not recover is rejected before any check runs.
+            let senders = input
+                .blocks
+                .as_slice()
+                .iter()
+                .flat_map(|block| {
+                    if block.senders.is_empty() {
+                        block.txs.iter().filter_map(|tx| recover(tx)).collect()
+                    } else {
+                        block.senders.clone()
+                    }
+                })
+                .collect();
+            (senders, state.accounts.keys().copied().collect())
+        }
+    }
+}
+
+/// The sender of the encoded transaction `tx`, as the harness recovers one it is not given.
+fn recover(tx: &[u8]) -> Option<Address> {
+    TempoTxEnvelope::decode_2718_exact(tx)
+        .ok()?
+        .try_recover()
+        .ok()
 }
 
 /// Executes a bincode-encoded [`ZoneHarnessInput`] and writes the bincode-encoded

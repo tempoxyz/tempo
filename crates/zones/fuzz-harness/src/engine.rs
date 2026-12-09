@@ -1,41 +1,66 @@
 //! The zone [`Engine`]: a zone's chain spec, EVM and consensus, its genesis, and the system
 //! transactions its sequencer opens and closes every block with.
 
-use std::sync::{Arc, LazyLock};
+use std::{
+    borrow::Cow,
+    collections::BTreeSet,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
-use alloy_consensus::{Header, SignableTransaction as _, TxLegacy, transaction::Recovered};
+use alloy_consensus::{
+    Header, Sealable as _, SignableTransaction as _, TxLegacy, transaction::Recovered,
+};
 use alloy_genesis::Genesis;
-use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, Log, U256, b256};
 use alloy_sol_types::SolCall;
-use evm2::evm::{Cache, Db, DynDatabase, SystemTx};
+use evm2::evm::{Db, DynDatabase, SystemTx};
+use eyre::OptionExt as _;
+use invariants_core::Report;
 use reth_evm::{BlockExecutionError, BlockValidationError, Database};
+use reth_primitives_traits::SealedHeader;
 use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork};
 use tempo_contracts::{
     precompiles::{IAccountKeychain, INonce, IStorageCredits, ITIP20},
     zones::{IZoneInbox, IZoneOutbox, tempo_state::TempoState},
 };
 use tempo_evm::TempoEvm;
-use tempo_fuzz_engine::{Area, Chain, Engine, Rejection, chain_spec_on, genesis_cache};
-use tempo_fuzz_types::{ChainSpecInput, ErrorClass, HarnessInputKind};
+use tempo_fuzz_engine::{
+    Anchor, Area, Chain, Engine, GenesisState, Rejection, StepState, chain_spec_on,
+};
+use tempo_fuzz_types::{ChainSpecInput, ErrorClass, HarnessInputKind, InvariantInfo};
+
 use tempo_precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, STORAGE_CREDITS_ADDRESS,
+    storage::account_config_commitment,
     tip20::is_tip20_prefix,
+    zone_factory::{portal::slots as portal_slots, portal_address},
 };
 use tempo_primitives::{
     TempoHeader, TempoTxEnvelope,
     transaction::envelope::{TEMPO_SYSTEM_TX_SENDER, TEMPO_SYSTEM_TX_SIGNATURE},
 };
 use zone_chainspec::ZoneChainSpec;
-use zone_evm::{L1OverlayDB, ZoneDbError, ZoneEvmConfig};
+use zone_evm::{
+    L1OverlayDB, ZoneConsensus, ZoneDbError, ZoneEvmConfig, build_advance_tempo_tx_from_parts,
+};
+use zone_l1::{EncryptionKeyRing, L1BlockDeposits, L1PortalEvents, PreparedL1Block};
 use zone_precompiles::{
-    L1StateError, L1StorageReader, ecies::AUTHENTICATED_WITHDRAWAL_ENCRYPTED_SIZE,
-    tempo_state::TEMPO_BLOCK_NUMBER_SLOT,
+    L1StateError, L1StorageReader,
+    ecies::AUTHENTICATED_WITHDRAWAL_ENCRYPTED_SIZE,
+    tempo_state::{TEMPO_BLOCK_NUMBER_SLOT, slots::TEMPO_BLOCK_HASH},
 };
 use zone_primitives::constants::{
     TEMPO_STATE_ADDRESS, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, decode_zone_chain_id,
 };
 
-use crate::{consensus::ZoneConsensus, types::L1StateInput};
+use crate::{
+    accounts::{self, AccountChecks, Last},
+    protocol,
+    types::{L1RecordedInput, L1StateInput},
+};
 
 /// The zone genesis the node ships, which every zone input's chain starts from.
 const GENESIS_JSON: &str = include_str!("../../node/assets/zone-dev-genesis.json");
@@ -44,23 +69,67 @@ pub(crate) static GENESIS: LazyLock<Genesis> =
     LazyLock::new(|| serde_json::from_str(GENESIS_JSON).expect("the zone genesis parses"));
 
 /// The zone genesis allocation, seeded once per process, as the Tempo harness seeds its own.
-static GENESIS_STATE: LazyLock<Cache> = LazyLock::new(|| genesis_cache(&GENESIS));
+static GENESIS_STATE: LazyLock<GenesisState> = LazyLock::new(|| GenesisState::new(&GENESIS));
 
 /// The zone genesis's chain spec.
 static GENESIS_SPEC: LazyLock<TempoChainSpec> =
     LazyLock::new(|| TempoChainSpec::from_genesis(GENESIS.clone()));
 
+/// The secp256k1 private key the sequencer of a zone on a Tempo chain decrypts deposits with:
+/// account 0 of the `test test ... junk` mnemonic, the zone dev node's default key. A Tempo chain
+/// registers it with `ZonePortal.setSequencerEncryptionKey` for deposits to reach the zone.
+pub const SEQUENCER_ENCRYPTION_KEY: B256 =
+    b256!("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
+
+thread_local! {
+    /// Runs the sequencer's deposit preparation, which is async, on the harness's thread.
+    static RUNTIME: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a current-thread runtime builds");
+}
+
 /// A zone reading `l1`, executed as its node executes it.
 #[derive(Debug, Clone)]
 pub struct Zone {
     l1: L1,
+    /// The zone genesis, anchored to the Tempo genesis on a Tempo chain.
+    genesis: Cow<'static, GenesisState>,
+    /// The TIP-1154 account checks, over the zone's system contracts, `watched` and the accounts
+    /// `l1` commits to.
+    accounts: AccountChecks,
+    /// Whether the block being built imported deposits, which its close must finalize a batch for.
+    imported_deposits: Arc<AtomicBool>,
 }
 
 impl Zone {
-    /// A zone that reads `l1` at every anchor.
-    pub fn new(l1: L1StateInput) -> Self {
+    /// A zone that reads `l1`, its account checks watching `senders`, then `watched`.
+    pub fn new(
+        l1: L1,
+        senders: impl IntoIterator<Item = Address>,
+        watched: impl IntoIterator<Item = Address>,
+    ) -> Self {
+        let genesis = match &l1 {
+            L1::State(_) | L1::Recorded(_) => Cow::Borrowed(&*GENESIS_STATE),
+            // The zone starts anchored to the Tempo genesis.
+            L1::Chain(chain) => {
+                let mut genesis = GENESIS_STATE.clone();
+                let hash = chain.anchors[0].header().hash_slow();
+                genesis.set_storage(
+                    TEMPO_STATE_ADDRESS,
+                    [
+                        (TEMPO_BLOCK_HASH, hash.into()),
+                        (TEMPO_BLOCK_NUMBER_SLOT, U256::ZERO),
+                    ],
+                );
+                Cow::Owned(genesis)
+            }
+        };
+        let accounts = AccountChecks::new(l1.committed(), senders, watched);
         Self {
-            l1: L1(Arc::new(l1)),
+            l1,
+            genesis,
+            accounts,
+            imported_deposits: Default::default(),
         }
     }
 }
@@ -69,6 +138,9 @@ impl Engine for Zone {
     type ChainSpec = ZoneChainSpec;
     type EvmConfig = ZoneEvmConfig<L1>;
     type Consensus = ZoneConsensus;
+    /// What the zone showed after the run's last step, which the account checks judge the next
+    /// against.
+    type Checks = Last;
 
     const IMPLEMENTATION: &'static str = "tempo-zone";
     const HARDFORKS: &'static [TempoHardfork] = TempoHardfork::VARIANTS
@@ -94,7 +166,10 @@ impl Engine for Zone {
     }
 
     /// A zone runs no fee AMM, stablecoin DEX, local TIP-403 registry (its TIP-403 storage is
-    /// mirrored read-only from Tempo L1), validator config, or L1 address registry.
+    /// mirrored read-only from Tempo L1), validator config, or L1 address registry, and mirrors
+    /// Tempo's configurable account commitments rather than keeping its own, so the TIP-1154
+    /// checks in [`Self::check_step`] replace the TIP-1107 commitment ones; its signature checks,
+    /// in [`Area::AccountSignatures`], still run.
     fn runs(area: Area) -> bool {
         !matches!(
             area,
@@ -103,11 +178,34 @@ impl Engine for Zone {
                 | Area::Tip403
                 | Area::ValidatorConfig
                 | Area::VirtualAddresses
+                | Area::ConfigurableAccount
         )
     }
 
-    fn genesis(&self) -> &Cache {
-        &GENESIS_STATE
+    fn genesis(&self) -> &GenesisState {
+        &self.genesis
+    }
+
+    fn check_step(
+        &self,
+        last: &mut Last,
+        state: &StepState<'_, Self::EvmConfig>,
+        report: &mut Report,
+    ) {
+        self.accounts.check(last, state, report);
+        protocol::check(state, report);
+    }
+
+    /// The sequencer leaves out the transactions the zone rejects.
+    fn skips_invalid_txs(&self) -> bool {
+        true
+    }
+
+    fn own_invariants() -> Vec<InvariantInfo> {
+        accounts::catalog()
+            .into_iter()
+            .chain(protocol::catalog())
+            .collect()
     }
 
     /// First argument of an account-scoped getter, which every one takes as the account it reads.
@@ -174,13 +272,16 @@ impl Engine for Zone {
         }
     }
 
-    /// `advanceTempo` to the direct child of the Tempo block the zone last imported, at the zone
-    /// block's timestamp, with no deposits, decryptions or newly enabled tokens.
+    /// `advanceTempo` to the direct child of the Tempo block the zone last imported. On a Tempo
+    /// chain it imports that block's header with the portal work the sequencer would, as
+    /// `L1Chain::portal_work` prepares it; otherwise a header made up at the zone block's
+    /// timestamp, with no deposits, decryptions or newly enabled tokens.
     fn open_block(
         &self,
         evm: &mut TempoEvm<'_>,
         header: &TempoHeader,
     ) -> Result<Vec<Recovered<TempoTxEnvelope>>, BlockExecutionError> {
+        let chain_id = evm.version().chain_id;
         let parent_hash = view(evm, TEMPO_STATE_ADDRESS, TempoState::tempoBlockHashCall {})?;
         let number = view(
             evm,
@@ -189,21 +290,58 @@ impl Engine for Zone {
         )?
         .checked_add(1)
         .ok_or_else(|| BlockValidationError::msg("the next Tempo block number overflows"))?;
-        let tempo = TempoHeader {
-            inner: Header {
-                number,
-                parent_hash,
-                timestamp: header.inner.timestamp,
-                ..Default::default()
-            },
-            timestamp_millis_part: header.timestamp_millis_part,
-            ..Default::default()
+        let prepared = match &self.l1 {
+            L1::State(_) | L1::Recorded(_) => {
+                let tempo = TempoHeader {
+                    inner: Header {
+                        number,
+                        parent_hash,
+                        timestamp: header.inner.timestamp,
+                        ..Default::default()
+                    },
+                    timestamp_millis_part: header.timestamp_millis_part,
+                    ..Default::default()
+                };
+                return Ok(vec![build_advance_tempo_tx_from_parts(
+                    &tempo,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    chain_id,
+                )]);
+            }
+            L1::Chain(chain) => {
+                let (_, zone_id) = decode_zone_chain_id(chain_id)
+                    .map_err(|err| BlockValidationError::msg(err.to_string()))?;
+                let processed = view(
+                    evm,
+                    ZONE_INBOX_ADDRESS,
+                    IZoneInbox::processedDepositNumberCall {},
+                )?;
+                chain
+                    .portal_work(number, portal_address(zone_id), processed)
+                    .map_err(|err| {
+                        BlockValidationError::msg(format!(
+                            "the sequencer cannot import Tempo block {number}: {err:#}"
+                        ))
+                    })?
+            }
         };
-        Ok(vec![advance_tempo_tx(&tempo, evm.version().chain_id)])
+        let mut prepared = prepared;
+        screen_virtual_deposits(&mut prepared.queued_deposits);
+        self.imported_deposits
+            .store(!prepared.queued_deposits.is_empty(), Ordering::Relaxed);
+        Ok(vec![build_advance_tempo_tx_from_parts(
+            prepared.header.header(),
+            prepared.queued_deposits,
+            prepared.decryptions,
+            prepared.enabled_tokens,
+            chain_id,
+        )])
     }
 
     /// `finalizeWithdrawalBatch` over the withdrawals the block left pending, as the sequencer
-    /// closes a block that requested any. A block that requested none needs no batch.
+    /// closes a block that requested any or imported deposits. Any other block needs no batch.
     fn close_block(
         &self,
         evm: &mut TempoEvm<'_>,
@@ -214,7 +352,9 @@ impl Engine for Zone {
             ZONE_OUTBOX_ADDRESS,
             IZoneOutbox::getPendingWithdrawalsCall {},
         )?;
-        if pending.is_empty() {
+        // The sequencer finalizes a batch, empty or not, in every block that imports deposits.
+        let imported_deposits = self.imported_deposits.swap(false, Ordering::Relaxed);
+        if pending.is_empty() && !imported_deposits {
             return Ok(Vec::new());
         }
         // The sequencer encrypts each sender to its withdrawal's `revealTo` key. Zone execution
@@ -239,40 +379,240 @@ impl Engine for Zone {
     }
 }
 
-/// Tempo L1 as an input describes it: the same storage at every block.
+/// The Tempo L1 a zone reads.
 #[derive(Debug, Clone)]
-pub struct L1(Arc<L1StateInput>);
+pub enum L1 {
+    /// The same storage at every block.
+    State(Arc<L1StateInput>),
+    /// A Tempo chain the harness executed, read at each block.
+    Chain(Arc<L1Chain>),
+    /// The state recorded at each block, zero where none was.
+    Recorded(Arc<L1RecordedInput>),
+}
+
+/// A Tempo chain the harness executed, which a zone reads.
+#[derive(Debug)]
+pub struct L1Chain {
+    /// The genesis, then each block that applied, by number.
+    anchors: Vec<Anchor>,
+    /// The logs each block's transactions emitted, in order, by number: the genesis emitted none.
+    logs: Vec<Vec<Log>>,
+}
+
+impl L1Chain {
+    /// Tempo block `number`, `None` past the last that applied.
+    fn anchor(&self, number: u64) -> Option<&Anchor> {
+        self.anchors.get(usize::try_from(number).ok()?)
+    }
+
+    /// The portal work a sequencer imports with Tempo block `number`, a full import, into a zone
+    /// whose inbox processed the first `processed` entries of `portal`'s deposit queue, prepared
+    /// as its node prepares it ([`L1BlockDeposits::prepare_many`]).
+    ///
+    /// The node reads the portal's events from each block's logs and binds each encryption key the
+    /// portal registers to the private key it holds, [`SEQUENCER_ENCRYPTION_KEY`]; one it does not
+    /// hold stops it. It owes the queue entries Tempo appended up to `number` that the zone has not
+    /// processed: those an earlier import deferred, then the block's own, up to the end of the
+    /// range the portal lets one import take from T15 (all of them before). It imports the tokens
+    /// the block enables, and decrypts each deposit to the key it names, or proves the failure.
+    fn portal_work(
+        &self,
+        number: u64,
+        portal: Address,
+        processed: u64,
+    ) -> eyre::Result<PreparedL1Block> {
+        let anchor = self
+            .anchor(number)
+            .ok_or_eyre("no Tempo block to advance to")?;
+        let keys = EncryptionKeyRing::new([k256::SecretKey::from_slice(
+            SEQUENCER_ENCRYPTION_KEY.as_slice(),
+        )?]);
+        let mut entries = 0;
+        let mut deferred = Vec::new();
+        let mut current = L1PortalEvents::default();
+        for (block, logs) in (0..=number).zip(&self.logs).skip(1) {
+            let mut events = L1PortalEvents::default();
+            for log in logs.iter().filter(|log| log.address == portal) {
+                let log = alloy_rpc_types_eth::Log {
+                    inner: log.clone(),
+                    block_number: Some(block),
+                    ..Default::default()
+                };
+                events.push_log(&log, block)?;
+            }
+            for rotation in &events.encryption_key_rotations {
+                keys.apply_rotation(rotation)?;
+            }
+            for deposit in events.deposits {
+                entries += 1;
+                if entries <= processed {
+                    continue;
+                }
+                match block < number {
+                    true => deferred.push(deposit),
+                    false => current.deposits.push(deposit),
+                }
+            }
+            if block == number {
+                current.enabled_tokens = events.enabled_tokens;
+            }
+        }
+
+        let owed = deferred.len() + current.deposits.len();
+        let range = match anchor.spec().is_t15() {
+            true => {
+                let word = |slot: U256| U256::from_be_bytes(anchor.storage(&portal, slot.into()).0);
+                zone_l1::range_len(
+                    word(portal_slots::DEPOSIT_COUNT),
+                    word(portal_slots::DEPOSIT_BUCKETS),
+                    word(portal_slots::DEPOSIT_BUCKET_BASE),
+                    owed,
+                )?
+            }
+            false => owed,
+        };
+        // Deferred entries first, as one block at the import that deferred them, then the block's.
+        let mut work = Vec::with_capacity(2);
+        if !deferred.is_empty() {
+            let previous = self
+                .anchor(number - 1)
+                .ok_or_eyre("an earlier Tempo block deferred deposits")?;
+            deferred.truncate(range);
+            current.deposits.truncate(range - deferred.len());
+            work.push(L1BlockDeposits {
+                header: SealedHeader::seal_slow(previous.header().clone()),
+                events: L1PortalEvents::from_deposits(deferred),
+            });
+        } else {
+            current.deposits.truncate(range);
+        }
+        work.push(L1BlockDeposits {
+            header: SealedHeader::seal_slow(anchor.header().clone()),
+            events: current,
+        });
+        RUNTIME.with(|runtime| runtime.block_on(L1BlockDeposits::prepare_many(work, &keys, portal)))
+    }
+}
+
+impl L1 {
+    /// The L1 `input` describes: the same storage at every block.
+    pub fn state(input: L1StateInput) -> Self {
+        Self::State(Arc::new(input))
+    }
+
+    /// The state `input` recorded at each block.
+    pub fn recorded(input: L1RecordedInput) -> Self {
+        Self::Recorded(Arc::new(input))
+    }
+
+    /// A Tempo chain's `anchors`, from its genesis, with the `logs` each block emitted.
+    pub fn chain(anchors: Vec<Anchor>, logs: Vec<Vec<Log>>) -> Self {
+        assert!(!anchors.is_empty(), "a Tempo chain has a genesis");
+        assert_eq!(anchors.len(), logs.len(), "every Tempo block has its logs");
+        Self::Chain(Arc::new(L1Chain { anchors, logs }))
+    }
+
+    /// The accounts L1 holds a nonzero commitment for, at any block.
+    pub(crate) fn committed(&self) -> Vec<Address> {
+        match self {
+            Self::State(state) => state
+                .commitments
+                .iter()
+                .filter(|(_, commitment)| !commitment.is_zero())
+                .map(|(address, _)| *address)
+                .collect(),
+            Self::Recorded(recorded) => recorded
+                .blocks
+                .values()
+                .flat_map(|state| &state.commitments)
+                .filter(|(_, commitment)| !commitment.is_zero())
+                .map(|(address, _)| *address)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            Self::Chain(chain) => chain
+                .anchors
+                .iter()
+                .flat_map(|anchor| {
+                    anchor.accounts().filter_map(|(address, info)| {
+                        let commitment = account_config_commitment(info, anchor.spec()).ok()?;
+                        (!commitment.is_zero()).then_some(*address)
+                    })
+                })
+                .collect(),
+        }
+    }
+}
 
 impl L1StorageReader for L1 {
     fn read_l1_storage(
         &self,
         account: Address,
         slot: B256,
-        _block_number: u64,
+        block_number: u64,
     ) -> Result<B256, L1StateError> {
-        let value = self
-            .0
-            .storage
-            .get(&account)
-            .and_then(|slots| slots.get(&U256::from_be_bytes(slot.0)));
-        Ok(value.copied().map(B256::from).unwrap_or_default())
+        match self {
+            Self::State(state) => Ok(state.storage(&account, slot)),
+            Self::Recorded(recorded) => Ok(recorded
+                .at(block_number)
+                .map(|state| state.storage(&account, slot))
+                .unwrap_or_default()),
+            Self::Chain(chain) => match chain.anchor(block_number) {
+                Some(anchor) => Ok(anchor.storage(&account, slot)),
+                None => Err(L1StateError::StorageUnavailable {
+                    account,
+                    slot,
+                    block_number,
+                    reason: "no such Tempo block".to_string(),
+                }),
+            },
+        }
     }
 
     fn read_l1_commitment(
         &self,
         account: Address,
-        _block_number: u64,
+        block_number: u64,
     ) -> Result<B256, L1StateError> {
-        Ok(self
-            .0
-            .commitments
-            .get(&account)
-            .copied()
-            .unwrap_or_default())
+        match self {
+            Self::State(state) => Ok(state.commitment(&account)),
+            Self::Recorded(recorded) => Ok(recorded
+                .at(block_number)
+                .map(|state| state.commitment(&account))
+                .unwrap_or_default()),
+            Self::Chain(chain) => {
+                let unavailable = |reason| L1StateError::AccountUnavailable {
+                    account,
+                    block_number,
+                    reason,
+                };
+                let anchor = chain
+                    .anchor(block_number)
+                    .ok_or_else(|| unavailable("no such Tempo block".to_string()))?;
+                match anchor.account(&account) {
+                    Some(info) => account_config_commitment(info, anchor.spec())
+                        .map_err(|err| unavailable(err.to_string())),
+                    None => Ok(B256::ZERO),
+                }
+            }
+        }
     }
 }
 
 /// Calls the view `call` on `to` as the system sender, without committing.
+/// Rejects about one in five virtual deposits, as a sequencer's deposit allowlist would turn
+/// away unlisted originators or recipients. Keyed on the deposit's own bytes, so a replayed input
+/// screens the same deposits; the inbox must refund each rejected one without resolving it.
+fn screen_virtual_deposits(queued: &mut [zone_l1::abi::QueuedDeposit]) {
+    for queued in queued {
+        if queued.depositType == zone_l1::abi::DepositType::ZoneVirtual
+            && alloy_primitives::keccak256(&queued.depositData)[0] < 0x33
+        {
+            queued.rejected = true;
+        }
+    }
+}
+
 fn view<C: SolCall>(
     evm: &mut TempoEvm<'_>,
     to: Address,
@@ -289,18 +629,6 @@ fn view<C: SolCall>(
     }
     C::abi_decode_returns(&result.discard().output)
         .map_err(|err| fail(format!("{} view returned garbage: {err}", C::SIGNATURE)))
-}
-
-/// The `advanceTempo` system transaction importing `tempo` with no deposits, decryptions or newly
-/// enabled tokens, as the sequencer builds it.
-fn advance_tempo_tx(tempo: &TempoHeader, chain_id: u64) -> Recovered<TempoTxEnvelope> {
-    let call = IZoneInbox::advanceTempoCall {
-        header: alloy_rlp::encode(tempo).into(),
-        deposits: Vec::new(),
-        decryptions: Vec::new(),
-        enabledTokens: Vec::new(),
-    };
-    system_tx(chain_id, ZONE_INBOX_ADDRESS, call.abi_encode())
 }
 
 /// A system transaction calling `to` with `input`, as the sequencer builds them.
@@ -334,6 +662,6 @@ mod tests {
     #[test_case(PATH_USD_ADDRESS, ITIP20::totalSupplyCall {}.abi_encode() => Address::ZERO)]
     #[test_case(ACCOUNT_KEYCHAIN_ADDRESS, IAccountKeychain::getKeyCall { account: OWNER, keyId: OTHER }.abi_encode() => OWNER)]
     fn views_run_as_the_account_a_scoped_getter_reads(target: Address, data: Vec<u8>) -> Address {
-        Zone::new(L1StateInput::default()).view_caller(target, &data)
+        Zone::new(L1::state(L1StateInput::default()), [], []).view_caller(target, &data)
     }
 }

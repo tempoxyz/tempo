@@ -6,20 +6,84 @@ use alloy_primitives::{Address, B256, KECCAK256_EMPTY};
 use alloy_sol_types::SolEvent;
 use invariants_core::{check, ensure};
 use tempo_contracts::precompiles::{
-    ACCOUNT_KEYCHAIN_ADDRESS,
+    ACCOUNT_KEYCHAIN_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS,
     IAccountKeychain::{AdminKeyAuthorized, KeyAuthorized, KeyRevoked, SpendingLimitUpdated},
 };
 use tempo_primitives::is_tip20_prefix;
 
 use super::{
     AccountUpgraded, Commitments, ConfigurableAccountConfig, ConfigurableAccountConfigUpdated, Key,
-    LeafChange, Leaves, Quorum, Role,
+    LeafChange, Leaves, Quorum, Role, Signatures,
     spec::{self, CONFIGURABLE_KEY_TYPE, MARKER_CODE_HASH, MAX_APPROVAL_BYTES, MAX_APPROVALS},
 };
-use crate::{Check, Checked, Ran, Step, StepChecked, TempoHardfork, Verdict};
+use crate::{Check, Checked, Ran, Step, StepChecked, TempoHardfork, Tx, Verdict};
 
 /// The configurable account precompile's views answer. Counted by runners, not judged here.
 pub const VIEW: &str = "TEMPO-ACCOUNT-VIEW";
+
+/// The keychain and configurable account views the signature checks read answer. Counted by
+/// runners, not judged here.
+pub const SIGNATURE_VIEW: &str = "TEMPO-ACCOUNT-SIGNATURE-VIEW";
+
+/// Checks of a transaction's signatures alone. They read no account state, so they hold on every
+/// chain that executes Tempo transactions, a zone's included.
+pub const TX_CHECKS: &[Check<Tx>] = &[
+    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1107.md#L338>
+    check! {
+        id: "TEMPO-ACCOUNT-SENDER-QUORUM",
+        doc: "The transaction's own configurable signature names its sender.",
+        tip: "TIP-1107",
+        over: |tx: &Tx| tx.authority.quorums.iter().filter(|q| q.role == Role::Sender),
+        judge: |tx, q| {
+            ensure!(q.account == tx.sender, "authorizes a transaction from {}", tx.sender)
+        },
+    },
+    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1111.md#L177>
+    check! {
+        id: "TEMPO-ACCOUNT-GRANT-TYPE",
+        doc: "An access key using a grant made in the same transaction signs as the grant's key type.",
+        tip: "TIP-1111",
+        since: TempoHardfork::T14,
+        over: |tx: &Tx| {
+            tx.authority
+                .grant
+                .filter(|grant| tx.authority.access_keys().any(|(key, _)| key == grant.key_id))
+                .map(|grant| grant.key_id)
+        },
+        judge: |tx, _| {
+            let grant = tx.authority.grant?;
+            ensure!(
+                tx.authority.access_key_type == Some(grant.key_type),
+                "signs as key type {:?} under its same-transaction grant of key type {}",
+                tx.authority.access_key_type,
+                grant.key_type
+            )
+        },
+    },
+    // <https://github.com/tempoxyz/tempo/blob/be1afa64ce7582c8ed7dc9fffa932e141c1b0c3b/tips/tip-1107.md#L519>
+    check! {
+        id: "TEMPO-ACCOUNT-QUORUM-WEIGHT",
+        doc: "Approvals are ascending owners that reach the threshold and fall below it without any one.",
+        tip: "TIP-1107",
+        over: |tx: &Tx| tx.authority.quorums.iter(),
+        judge: |_, q| Some(quorum_weight(q).map_or(Verdict::Holds, Verdict::Broken)),
+    },
+    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1107.md#L521>
+    check! {
+        id: "TEMPO-ACCOUNT-APPROVAL-BOUNDS",
+        doc: "1 to 8 approvals, each at most 2,049 bytes.",
+        tip: "TIP-1107",
+        over: |tx: &Tx| tx.authority.quorums.iter(),
+        judge: |_, q| {
+            let count = q.approvals.len();
+            let largest = q.approvals.iter().map(|a| a.len).max().unwrap_or(0);
+            ensure!(
+                (1..=MAX_APPROVALS).contains(&count) && largest <= MAX_APPROVAL_BYTES,
+                "carries {count} approvals, the largest {largest} bytes"
+            )
+        },
+    },
+];
 
 /// Checks of a step against its signatures and events.
 pub const STEP_CHECKS: &[Check<AccountStep>] = &[
@@ -100,7 +164,7 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
                 return None;
             }
             // A change no event announces is judged by COMMITMENT-EVENT.
-            let written = configs_written(s, **account).last()?.clone();
+            let written = configs_written(s, s.post.precompile, **account).last()?.clone();
             let want = spec::commitment(&written);
             ensure!(
                 want == Some(post),
@@ -108,32 +172,6 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
                 written.version,
                 want.map_or_else(|| "nothing".to_string(), |want| want.to_string())
             )
-        },
-    },
-    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1107.md#L522>
-    check! {
-        id: "TEMPO-ACCOUNT-CONFIG-RULES",
-        doc: "Every carried or announced configuration passes the configuration rules.",
-        tip: "TIP-1107",
-        over: |step: &AccountStep| step.post.of.keys(),
-        judge: |s, account| {
-            let quorums = s
-                .ran
-                .tx()
-                .into_iter()
-                .flat_map(|tx| tx.authority.quorums_of(**account))
-                .map(|q| q.config.clone());
-            let mut configs = quorums.chain(configs_written(s, **account)).peekable();
-            configs.peek()?;
-            let broken = configs.find_map(|c| {
-                spec::broken_rule(c.threshold, &c.owners).map(|rule| (c.version, rule))
-            });
-            Some(match broken {
-                None => Verdict::Holds,
-                Some((version, rule)) => {
-                    Verdict::Broken(format!("its configuration at version {version}: {rule}"))
-                }
-            })
         },
     },
     // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1107.md#L505>
@@ -178,40 +216,6 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
                 config.version,
                 if listed { " that lists the account as an owner" } else { "" },
                 other.map_or_else(String::new, |post| format!(", storing commitment {post}"))
-            )
-        },
-    },
-    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1107.md#L338>
-    check! {
-        id: "TEMPO-ACCOUNT-SENDER-QUORUM",
-        doc: "The transaction's own configurable signature names its sender.",
-        tip: "TIP-1107",
-        over: |step: &AccountStep| quorums(step).filter(|q| q.role == Role::Sender),
-        judge: |s, q| {
-            let sender = s.ran.tx()?.sender;
-            ensure!(q.account == sender, "authorizes a transaction from {sender}")
-        },
-    },
-    // <https://github.com/tempoxyz/tempo/blob/be1afa64ce7582c8ed7dc9fffa932e141c1b0c3b/tips/tip-1107.md#L519>
-    check! {
-        id: "TEMPO-ACCOUNT-QUORUM-WEIGHT",
-        doc: "Approvals are ascending owners that reach the threshold and fall below it without any one.",
-        tip: "TIP-1107",
-        over: |step: &AccountStep| quorums(step),
-        judge: |_, q| Some(quorum_weight(q).map_or(Verdict::Holds, Verdict::Broken)),
-    },
-    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1107.md#L521>
-    check! {
-        id: "TEMPO-ACCOUNT-APPROVAL-BOUNDS",
-        doc: "1 to 8 approvals, each at most 2,049 bytes.",
-        tip: "TIP-1107",
-        over: |step: &AccountStep| quorums(step),
-        judge: |_, q| {
-            let count = q.approvals.len();
-            let largest = q.approvals.iter().map(|a| a.len).max().unwrap_or(0);
-            ensure!(
-                (1..=MAX_APPROVALS).contains(&count) && largest <= MAX_APPROVAL_BYTES,
-                "carries {count} approvals, the largest {largest} bytes"
             )
         },
     },
@@ -347,31 +351,6 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
             ensure!(pre.is_zero(), "signed with an ordinary key, its commitment is {pre}")
         },
     },
-    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1111.md#L178>
-    check! {
-        id: "TEMPO-ACCOUNT-FORK-GATED",
-        doc: "Before T14, no configurable signatures or key-type-3 grants.",
-        tip: "TIP-1111",
-        until: TempoHardfork::T14,
-        over: |step: &AccountStep| {
-            step.ran.tx().into_iter().map(|tx| tx.sender)
-        },
-        judge: |s, _| {
-            let authority = &s.ran.tx()?.authority;
-            let grant = authority.grant.map(|g| g.key_type);
-            let granted = s
-                .events::<KeyAuthorized>(ACCOUNT_KEYCHAIN_ADDRESS)
-                .into_iter()
-                .filter(|e| e.signatureType == CONFIGURABLE_KEY_TYPE)
-                .count();
-            ensure!(
-                authority.quorums.is_empty() && grant != Some(CONFIGURABLE_KEY_TYPE) && granted == 0,
-                "before T14 carries {} configurable-account signatures, grant key type {grant:?}, \
-                 {granted} key-type-3 grants",
-                authority.quorums.len()
-            )
-        },
-    },
     // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1107.md#L528>
     // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1113.md#L261>
     check! {
@@ -411,89 +390,6 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
                 None => Verdict::Holds,
                 Some(space) => Verdict::Broken(format!("registers at {space}")),
             })
-        },
-    },
-    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1111.md#L61>
-    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1111.md#L175>
-    check! {
-        id: "TEMPO-ACCOUNT-GRANT-SIGNER",
-        doc: "An inline grant is signed by its parent's own key or quorum, or by an admin key the parent already had that also signs the transaction.",
-        tip: "TIP-1111",
-        since: TempoHardfork::T14,
-        over: |step: &AccountStep| {
-            step.ran
-                .tx()
-                .into_iter()
-                .filter(|tx| tx.authority.grant.is_some())
-                .map(|tx| tx.sender)
-        },
-        judge: |s, sender| {
-            let tx = s.ran.tx()?;
-            let signers: Vec<Address> = tx.authority.key_authorization_signers().collect();
-            if signers.is_empty() {
-                return Some(Verdict::Broken(
-                    "carries a grant whose signature recovers to no signer".to_string(),
-                ));
-            }
-            let mut unknown = false;
-            for signer in signers {
-                if signer == *sender {
-                    continue;
-                }
-                let by_quorum = tx
-                    .authority
-                    .quorums
-                    .iter()
-                    .any(|q| q.role == Role::KeyAuthorization && q.account == signer);
-                let signs_tx = tx.authority.keys.contains(&Key {
-                    role: Role::AccessKey,
-                    account: signer,
-                });
-                if by_quorum || !signs_tx {
-                    return Some(Verdict::Broken(format!(
-                        "grant signed by {signer}, not the parent or its acting admin key"
-                    )));
-                }
-                match s.pre.admins.get(&(*sender, signer)) {
-                    Some(true) => {}
-                    Some(false) => {
-                        return Some(Verdict::Broken(format!(
-                            "grant signed by {signer}, not an admin key"
-                        )));
-                    }
-                    None => unknown = true,
-                }
-            }
-            (!unknown).then_some(Verdict::Holds)
-        },
-    },
-    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1111.md#L177>
-    check! {
-        id: "TEMPO-ACCOUNT-GRANT-TYPE",
-        doc: "An access key using a grant made in the same transaction signs as the grant's key type.",
-        tip: "TIP-1111",
-        since: TempoHardfork::T14,
-        over: |step: &AccountStep| {
-            step.ran
-                .tx()
-                .into_iter()
-                .filter_map(|tx| {
-                    let grant = tx.authority.grant?;
-                    tx.authority
-                        .access_keys()
-                        .any(|(key, _)| key == grant.key_id)
-                        .then_some(grant.key_id)
-                })
-        },
-        judge: |s, _| {
-            let tx = s.ran.tx()?;
-            let grant = tx.authority.grant?;
-            ensure!(
-                tx.authority.access_key_type == Some(grant.key_type),
-                "signs as key type {:?} under its same-transaction grant of key type {}",
-                tx.authority.access_key_type,
-                grant.key_type
-            )
         },
     },
     // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1111.md#L184>
@@ -540,40 +436,162 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
             judged.then_some(Verdict::Holds)
         },
     },
+];
+
+/// Checks of a step's signatures against the admin keys the keychain stored, and of the
+/// configurations they carry or the step announced. They read no commitments, so they hold on a
+/// zone too, which mirrors Tempo's commitments rather than keeping its own.
+pub const SIGNATURE_CHECKS: &[Check<SignatureStep>] = &[
+    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1107.md#L522>
+    check! {
+        id: "TEMPO-ACCOUNT-CONFIG-RULES",
+        doc: "Every carried or announced configuration passes the configuration rules.",
+        tip: "TIP-1107",
+        over: |step: &SignatureStep| configured(step),
+        judge: |s, account| {
+            let quorums = s
+                .ran
+                .tx()
+                .into_iter()
+                .flat_map(|tx| tx.authority.quorums_of(*account))
+                .map(|q| q.config.clone());
+            let mut configs = quorums.chain(configs_written(s, CONFIGURABLE_ACCOUNT_ADDRESS, *account)).peekable();
+            configs.peek()?;
+            let broken = configs.find_map(|c| {
+                spec::broken_rule(c.threshold, &c.owners).map(|rule| (c.version, rule))
+            });
+            Some(match broken {
+                None => Verdict::Holds,
+                Some((version, rule)) => {
+                    Verdict::Broken(format!("its configuration at version {version}: {rule}"))
+                }
+            })
+        },
+    },
+    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1111.md#L178>
+    check! {
+        id: "TEMPO-ACCOUNT-FORK-GATED",
+        doc: "Before T14, no configurable signatures or key-type-3 grants.",
+        tip: "TIP-1111",
+        until: TempoHardfork::T14,
+        over: |step: &SignatureStep| {
+            step.ran.tx().into_iter().map(|tx| tx.sender)
+        },
+        judge: |s, _| {
+            let authority = &s.ran.tx()?.authority;
+            let grant = authority.grant.map(|g| g.key_type);
+            let granted = s
+                .events::<KeyAuthorized>(ACCOUNT_KEYCHAIN_ADDRESS)
+                .into_iter()
+                .filter(|e| e.signatureType == CONFIGURABLE_KEY_TYPE)
+                .count();
+            ensure!(
+                authority.quorums.is_empty() && grant != Some(CONFIGURABLE_KEY_TYPE) && granted == 0,
+                "before T14 carries {} configurable-account signatures, grant key type {grant:?}, \
+                 {granted} key-type-3 grants",
+                authority.quorums.len()
+            )
+        },
+    },
+    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1111.md#L61>
+    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1111.md#L175>
+    check! {
+        id: "TEMPO-ACCOUNT-GRANT-SIGNER",
+        doc: "An inline grant is signed by its parent's own key or quorum, or by an admin key the parent already had that also signs the transaction.",
+        tip: "TIP-1111",
+        since: TempoHardfork::T14,
+        over: |step: &SignatureStep| {
+            step.ran
+                .tx()
+                .into_iter()
+                .filter(|tx| tx.authority.grant.is_some())
+                .map(|tx| tx.sender)
+        },
+        judge: |s, sender| {
+            let tx = s.ran.tx()?;
+            let signers: Vec<Address> = tx.authority.key_authorization_signers().collect();
+            if signers.is_empty() {
+                return Some(Verdict::Broken(
+                    "carries a grant whose signature recovers to no signer".to_string(),
+                ));
+            }
+            let mut unknown = false;
+            for signer in signers {
+                if signer == *sender {
+                    continue;
+                }
+                let by_quorum = tx
+                    .authority
+                    .quorums
+                    .iter()
+                    .any(|q| q.role == Role::KeyAuthorization && q.account == signer);
+                let signs_tx = tx.authority.keys.contains(&Key {
+                    role: Role::AccessKey,
+                    account: signer,
+                });
+                if by_quorum || !signs_tx {
+                    return Some(Verdict::Broken(format!(
+                        "grant signed by {signer}, not the parent or its acting admin key"
+                    )));
+                }
+                match s.pre.admins.get(&(*sender, signer)) {
+                    Some(true) => {}
+                    Some(false) => {
+                        return Some(Verdict::Broken(format!(
+                            "grant signed by {signer}, not an admin key"
+                        )));
+                    }
+                    None => unknown = true,
+                }
+            }
+            (!unknown).then_some(Verdict::Holds)
+        },
+    },
     // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1111.md#L175-L176>
     check! {
         id: "TEMPO-ACCOUNT-GRANT-AUTHORITY",
         doc: "Grants change only in the parent's own transactions, by its key or quorum, and never as an admin key.",
         tip: "TIP-1111",
+        since: TempoHardfork::T15,
+        over: |step: &SignatureStep| grant_changes(step),
+        judge: |s, change| grant_authority(s, change, false),
+    },
+    // Before T15 the keychain took an access key registered under the account's own address
+    // for the implicit root key when deciding who may administer keys.
+    check! {
+        id: "TEMPO-ACCOUNT-GRANT-AUTHORITY-T14",
+        doc: "Before T15, grants change only in the parent's own transactions, by its key, quorum or an access key with its own address, and never as an admin key.",
+        tip: "TIP-1111",
         since: TempoHardfork::T14,
-        over: |step: &AccountStep| grant_changes(step),
-        judge: |s, change| {
-            let tx = s.ran.tx()?;
-            if change.account != tx.sender {
-                return Some(Verdict::Broken(format!(
-                    "changed in a transaction from {}",
-                    tx.sender
-                )));
-            }
-            if change.kind == GrantKind::Admin {
-                return Some(Verdict::Broken("authorized an admin key".to_string()));
-            }
-            let by_access_key = tx.authority.keys.iter().any(|k| k.role == Role::AccessKey)
-                || tx.authority.quorums.iter().any(|q| q.role == Role::AccessKey);
-            // Only the one event recording the inline grant itself is exempt.
-            let events = grant_changes(s)
-                .into_iter()
-                .filter(|c| c.kind == GrantKind::Authorized && c.key == change.key)
-                .count();
-            let inline = change.kind == GrantKind::Authorized
-                && events == 1
-                && tx
-                    .authority
-                    .grant
-                    .is_some_and(|g| g.key_id == change.key && change.key_type == Some(g.key_type));
+        until: TempoHardfork::T15,
+        over: |step: &SignatureStep| grant_changes(step),
+        judge: |s, change| grant_authority(s, change, true),
+    },
+];
+
+/// Checks of the delegates a transaction's key-type-3 grants name.
+pub const DELEGATE_CHECKS: &[Check<Leaves>] = &[
+    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1111.md#L177>
+    check! {
+        id: "TEMPO-ACCOUNT-GRANT-DELEGATE",
+        doc: "A key-type-3 grant names a delegate other than the parent, outside the reserved spaces, without other code.",
+        tip: "TIP-1111",
+        over: |l: &Leaves| l.delegates.iter(),
+        judge: |l, grant| {
+            let delegate = &grant.delegate;
+            let LeafChange { before, after } = *l.of.get(delegate)?;
+            let eligible = |hash| hash == KECCAK256_EMPTY || hash == MARKER_CODE_HASH;
+            // An authorization list runs before the calls and may clear the delegate's code first.
+            let cleared = l.tx.authority.authorization_list && eligible(after.code_hash);
+            let reserved = spec::reserved(*delegate);
             ensure!(
-                !by_access_key || inline,
-                "changed in a transaction an access key signed"
+                *delegate != grant.parent
+                    && reserved.is_none()
+                    && (eligible(before.code_hash) || cleared),
+                "granted by {} to a delegate with code hash {}{}",
+                grant.parent,
+                before.code_hash,
+                reserved.map_or_else(String::new, |space| format!(" at {space}"))
             )
         },
     },
@@ -626,30 +644,6 @@ pub const LEAF_CHECKS: &[Check<Leaves>] = &[
             )
         },
     },
-    // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1111.md#L177>
-    check! {
-        id: "TEMPO-ACCOUNT-GRANT-DELEGATE",
-        doc: "A key-type-3 grant names a delegate other than the parent, outside the reserved spaces, without other code.",
-        tip: "TIP-1111",
-        over: |l: &Leaves| l.delegates.iter(),
-        judge: |l, grant| {
-            let delegate = &grant.delegate;
-            let LeafChange { before, after } = *l.of.get(delegate)?;
-            let eligible = |hash| hash == KECCAK256_EMPTY || hash == MARKER_CODE_HASH;
-            // An authorization list runs before the calls and may clear the delegate's code first.
-            let cleared = l.tx.authority.authorization_list && eligible(after.code_hash);
-            let reserved = spec::reserved(*delegate);
-            ensure!(
-                *delegate != grant.parent
-                    && reserved.is_none()
-                    && (eligible(before.code_hash) || cleared),
-                "granted by {} to a delegate with code hash {}{}",
-                grant.parent,
-                before.code_hash,
-                reserved.map_or_else(String::new, |space| format!(" at {space}"))
-            )
-        },
-    },
     // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1107.md#L514>
     check! {
         id: "TEMPO-ACCOUNT-MARKER-KEPT",
@@ -671,6 +665,8 @@ pub const LEAF_CHECKS: &[Check<Leaves>] = &[
 ];
 
 type AccountStep = Step<Commitments, Ran>;
+
+type SignatureStep = Step<Signatures, Ran>;
 
 /// What a keychain event did to a grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -726,6 +722,15 @@ impl StepChecked<Ran, TempoHardfork> for Commitments {
     const STEP_CHECKS: &'static [Check<Step<Self, Ran>>] = STEP_CHECKS;
 }
 
+/// Signatures are judged only across a step.
+impl Checked<TempoHardfork> for Signatures {
+    const CHECKS: &'static [Check<Self>] = &[];
+}
+
+impl StepChecked<Ran, TempoHardfork> for Signatures {
+    const STEP_CHECKS: &'static [Check<Step<Self, Ran>>] = SIGNATURE_CHECKS;
+}
+
 impl Checked<TempoHardfork> for Leaves {
     const CHECKS: &'static [Check<Self>] = LEAF_CHECKS;
 }
@@ -752,7 +757,54 @@ fn own_writes(s: &AccountStep, account: Address) -> Vec<u64> {
 }
 
 /// The grants the step's keychain events changed.
-fn grant_changes(step: &AccountStep) -> Vec<GrantChange> {
+/// Judges TEMPO-ACCOUNT-GRANT-AUTHORITY. With `self_key_is_root`, an access key whose ID is the
+/// sender's own address counts as the root key, as the keychain treated it before T15.
+fn grant_authority(
+    s: &SignatureStep,
+    change: &GrantChange,
+    self_key_is_root: bool,
+) -> Option<Verdict> {
+    let tx = s.ran.tx()?;
+    if change.account != tx.sender {
+        return Some(Verdict::Broken(format!(
+            "changed in a transaction from {}",
+            tx.sender
+        )));
+    }
+    if change.kind == GrantKind::Admin {
+        return Some(Verdict::Broken("authorized an admin key".to_string()));
+    }
+    let access_key = |role: Role, key: Address| {
+        role == Role::AccessKey && !(self_key_is_root && key == tx.sender)
+    };
+    let by_access_key = tx
+        .authority
+        .keys
+        .iter()
+        .any(|k| access_key(k.role, k.account))
+        || tx
+            .authority
+            .quorums
+            .iter()
+            .any(|q| access_key(q.role, q.account));
+    // Only the one event recording the inline grant itself is exempt.
+    let events = grant_changes(s)
+        .into_iter()
+        .filter(|c| c.kind == GrantKind::Authorized && c.key == change.key)
+        .count();
+    let inline = change.kind == GrantKind::Authorized
+        && events == 1
+        && tx
+            .authority
+            .grant
+            .is_some_and(|g| g.key_id == change.key && change.key_type == Some(g.key_type));
+    ensure!(
+        !by_access_key || inline,
+        "changed in a transaction an access key signed"
+    )
+}
+
+fn grant_changes<M>(step: &Step<M, Ran>) -> Vec<GrantChange> {
     let keychain = ACCOUNT_KEYCHAIN_ADDRESS;
     let change = |kind, account, key| GrantChange {
         kind,
@@ -786,8 +838,33 @@ fn grant_changes(step: &AccountStep) -> Vec<GrantChange> {
     changes
 }
 
+/// The accounts the step's quorums sign for or its configuration events name, in order.
+fn configured(step: &SignatureStep) -> Vec<Address> {
+    let mut accounts: Vec<Address> = quorums_of_step(step).map(|q| q.account).collect();
+    accounts.extend(
+        step.logs_from(CONFIGURABLE_ACCOUNT_ADDRESS)
+            .filter_map(|log| {
+                AccountUpgraded::decode_log_data(&log.data)
+                    .map(|e| e.account)
+                    .or_else(|_| {
+                        ConfigurableAccountConfigUpdated::decode_log_data(&log.data)
+                            .map(|e| e.account)
+                    })
+                    .ok()
+            }),
+    );
+    accounts.sort_unstable();
+    accounts.dedup();
+    accounts
+}
+
 /// The quorums of the step's transaction.
 fn quorums(step: &AccountStep) -> impl Iterator<Item = &Quorum> {
+    quorums_of_step(step)
+}
+
+/// The quorums of the step's transaction, whatever its model.
+fn quorums_of_step<M>(step: &Step<M, Ran>) -> impl Iterator<Item = &Quorum> {
     step.ran
         .tx()
         .into_iter()
@@ -815,8 +892,12 @@ fn updates_of(s: &AccountStep, account: Address) -> Option<Vec<ConfigurableAccou
 }
 
 /// The configurations the step's events wrote for `account`, in order.
-fn configs_written(s: &AccountStep, account: Address) -> Vec<ConfigurableAccountConfig> {
-    s.logs_from(s.post.precompile)
+fn configs_written<M>(
+    s: &Step<M, Ran>,
+    precompile: Address,
+    account: Address,
+) -> Vec<ConfigurableAccountConfig> {
+    s.logs_from(precompile)
         .filter_map(|log| {
             let (written, config) = match AccountUpgraded::decode_log_data(&log.data) {
                 Ok(e) => (

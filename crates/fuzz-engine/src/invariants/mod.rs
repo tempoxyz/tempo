@@ -6,15 +6,17 @@
 //! that reads a key the pre-state lacks answers nothing rather than failing.
 
 use alloy_primitives::{Address, Log};
-use invariants_core::{Effects, Frame, Report, SlotChange, Step};
+use evm2::{block::BundleState, evm::AccountInfo};
+use invariants_core::{Effects, Frame, Report, SlotChange, Step, Violation};
 use std::{
+    borrow::Cow,
     ops::Deref,
     sync::{Arc, LazyLock},
 };
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_evm::TempoEvmEnv;
 use tempo_fuzz_types::{InvariantFailure, InvariantInfo, InvariantScope, TxReceiptOutput};
-use tempo_invariants::{Area, Ran, block, model, storage::Diff};
+use tempo_invariants::{Area, Check, Ran, block, model, storage::Diff};
 use tempo_primitives::is_tip20_prefix;
 
 use crate::{
@@ -28,13 +30,20 @@ pub(crate) static ENABLED: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("TEMPO_FUZZ_INVARIANTS").is_none_or(|value| value != "0"));
 
 use reader::EvmReader;
-pub(crate) use views::ViewCache;
+pub(crate) use views::{PreView, ViewCache};
 
 mod reader;
 mod views;
 
+pub use reader::observed;
+pub(crate) use reader::{account_at, leaf};
+
 /// Counts transactions, armed for each whose call trace was kept for the checks that read calls.
 const TRACE: &str = "TEMPO-TRACE";
+
+/// The state a block's executor returns is the state its steps streamed, account by account and
+/// slot by slot: what a node persists and what the checks judged.
+const BUNDLE: &str = "TEMPO-BLOCK-BUNDLE";
 
 /// The areas whose checks `E`'s harness runs.
 fn areas<E: Engine>() -> impl Iterator<Item = Area> + Clone {
@@ -80,6 +89,11 @@ impl<'a> StepEffects<'a> {
         }
     }
 
+    /// What the step did, which every model's step shares.
+    pub(crate) fn shared(&self) -> Arc<Effects<Ran>> {
+        Arc::clone(&self.shared)
+    }
+
     /// The step from `pre` to `post`.
     fn step<M>(&self, pre: M, post: M) -> Step<M, Ran> {
         Step::new(pre, post, Arc::clone(&self.shared))
@@ -92,6 +106,18 @@ impl Deref for StepEffects<'_> {
     fn deref(&self) -> &Self::Target {
         &self.shared
     }
+}
+
+/// Each of `checks` as the harness's catalog describes it.
+pub fn infos<C>(checks: &[Check<C>]) -> impl Iterator<Item = InvariantInfo> + '_ {
+    checks.iter().map(|check| InvariantInfo {
+        id: check.id.to_string(),
+        doc: check.meta.doc.to_string(),
+        tip: check.meta.tip.map(String::from),
+        covers: check.meta.covers.iter().map(|&id| id.to_string()).collect(),
+        since: check.meta.since,
+        until: check.meta.until,
+    })
 }
 
 /// Appends to `failures`, at `scope`, each invariant of `E`'s harness the block's `receipts` break
@@ -117,6 +143,82 @@ pub(crate) fn check_block<E: Engine>(
 }
 
 /// Moves the violations `report` found past its first `start` to `failures`, at `scope`.
+/// Appends to `failures`, at `scope`, each account of `bundle`, the state a block's executor
+/// returned, whose info or a slot differs from what `db` holds once the block's streamed changes
+/// are committed, and counts them in `report`. An account an exact pre-state cannot say is left
+/// unjudged.
+pub(crate) fn check_bundle(
+    db: &Db,
+    bundle: &BundleState,
+    scope: &InvariantScope,
+    failures: &mut Vec<InvariantFailure>,
+    report: &mut Report,
+) {
+    use evm2::evm::Database as _;
+    if !*ENABLED {
+        return;
+    }
+    let missed = db.pre.missed();
+    let counts = report.counts.entry(BUNDLE).or_default();
+    for (address, account) in &bundle.state {
+        counts.evaluated += 1;
+        let Some(streamed) = account_at(db, None, *address) else {
+            continue;
+        };
+        let mut differs = Vec::new();
+        if streamed != account.info {
+            differs.push(format!(
+                "returned {}, streamed {}",
+                summary(account.info.as_ref()),
+                summary(streamed.as_ref())
+            ));
+        }
+        let mut unread = false;
+        for (slot, value) in &account.storage {
+            db.pre.restore_missed(false);
+            let held = db.view().get_storage(address, slot);
+            match held {
+                _ if db.pre.missed() => unread = true,
+                Ok(held) if held == value.present_value => {}
+                Ok(held) => differs.push(format!(
+                    "returned slot {slot} = {}, streamed {held}",
+                    value.present_value
+                )),
+                Err(_) => unread = true,
+            }
+        }
+        if unread && differs.is_empty() {
+            continue;
+        }
+        counts.armed += 1;
+        if !differs.is_empty() {
+            counts.fired += 1;
+            failures.push(InvariantFailure {
+                violation: Violation {
+                    id: Cow::Borrowed(BUNDLE),
+                    subject: address.to_string(),
+                    detail: differs.join("; "),
+                },
+                scope: scope.clone(),
+            });
+        }
+    }
+    db.pre.restore_missed(missed);
+}
+
+/// An account's persisted fields, or that it is absent.
+fn summary(info: Option<&AccountInfo>) -> String {
+    info.map_or_else(
+        || "no account".to_string(),
+        |info| {
+            format!(
+                "balance {}, nonce {}, code hash {}, extension {:?}",
+                info.balance, info.nonce, info.code_hash, info.extension
+            )
+        },
+    )
+}
+
 fn take_failures(
     report: &mut Report,
     start: usize,
@@ -131,7 +233,7 @@ fn take_failures(
 }
 
 /// Every invariant `E`'s harness checks, and each model's counter of reads that failed, of the areas
-/// its chain runs.
+/// its chain runs, then the engine's own.
 pub(crate) fn catalog<E: Engine>() -> Vec<InvariantInfo> {
     let info = |id: &str, doc: &str| InvariantInfo {
         id: id.to_string(),
@@ -151,11 +253,20 @@ pub(crate) fn catalog<E: Engine>() -> Vec<InvariantInfo> {
             ..info(check.id(), meta.doc)
         }
     });
-    let views = areas::<E>().filter_map(Area::view).chain([(
-        TRACE,
-        "A transaction's call trace is kept for the checks that read its calls.",
-    )]);
-    checks.chain(views.map(|(id, doc)| info(id, doc))).collect()
+    let views = areas::<E>().filter_map(Area::view).chain([
+        (
+            TRACE,
+            "A transaction's call trace is kept for the checks that read its calls.",
+        ),
+        (
+            BUNDLE,
+            "The state a block's executor returns is the state its steps streamed.",
+        ),
+    ]);
+    checks
+        .chain(views.map(|(id, doc)| info(id, doc)))
+        .chain(E::own_invariants())
+        .collect()
 }
 
 /// Appends to `failures`, at `scope`, each invariant of the areas `E`'s harness runs that `db`
@@ -171,7 +282,7 @@ pub(crate) fn check<E: Engine>(
     engine: &E,
     db: &Db,
     evm_config: &E::EvmConfig,
-    env: TempoEvmEnv,
+    env: &TempoEvmEnv,
     scope: &InvariantScope,
     selected: impl Fn(&Address) -> bool,
     holders: &[Address],
@@ -196,7 +307,7 @@ pub(crate) fn check<E: Engine>(
         engine,
         db,
         evm_config,
-        &env,
+        env,
         effects.as_ref(),
         view_cache,
         report,

@@ -22,6 +22,7 @@ pub use tempo_hardfork::TempoHardfork;
 use crate::storage::Diff;
 
 pub mod block;
+pub mod channel_reserve;
 pub mod configurable_account;
 pub mod dex;
 pub mod fee_amm;
@@ -35,6 +36,8 @@ pub mod tip403;
 pub mod tx;
 pub mod validator_config;
 pub mod virtual_addresses;
+pub mod zone_account;
+pub mod zone_protocol;
 
 /// A Tempo check, applying from and until the hardforks its metadata names.
 pub type Check<C> = invariants_core::Check<C, TempoHardfork>;
@@ -48,6 +51,9 @@ pub struct Tx {
     pub gas_limit: u64,
     /// Who sent it.
     pub sender: Address,
+    /// Whether it carries the system signature: the chain's own transaction, which acts for no
+    /// account, whoever its sender.
+    pub system: bool,
     /// Whether execution succeeded (not reverted or halted).
     pub success: bool,
     /// The gas it spent before the refund, execution and state gas together.
@@ -202,6 +208,13 @@ areas! {
         ],
         view: configurable_account::VIEW => "The configurable account precompile's views answer.",
     }
+    AccountSignatures {
+        model: configurable_account::check_signatures => [
+            configurable_account::SIGNATURE_CHECKS,
+            configurable_account::DELEGATE_CHECKS,
+        ],
+        view: configurable_account::SIGNATURE_VIEW => "The keychain views the signature checks read answer.",
+    }
     ValidatorConfig {
         model: validator_config::check => [validator_config::v1::CHECKS, validator_config::v2::CHECKS],
     }
@@ -213,16 +226,22 @@ areas! {
         view: virtual_addresses::VIEW => "The address registry's views answer.",
     }
     Keychain {
-        unrun: [keychain::CHECKS],
+        model: keychain::check => [keychain::CHECKS],
+        view: keychain::VIEW => "The keychain's views the spend checks read answer.",
     }
+    // TODO: run once a model function reads claims and the key that set each receipt's recovery
+    // authority, which needs the signer of the account's last setReceivePolicy kept across steps.
     ReceivePolicy {
         unrun: [receive_policy::CHECKS],
     }
     SignatureVerifier {
         model: signature_verifier::check => [signature_verifier::CHECKS],
     }
+    ChannelReserve {
+        model: channel_reserve::check => [channel_reserve::CHECKS],
+    }
     Tx {
-        tx: [tx::CHECKS],
+        tx: [tx::CHECKS, configurable_account::TX_CHECKS],
     }
     Block {
         block: [block::CHECKS],
@@ -232,9 +251,23 @@ areas! {
     }
 }
 
-/// Every Tempo check, whatever its context.
+/// Every Tempo check, whatever its context: each area's, then the zone account and protocol checks a
+/// zone's harness runs itself.
 pub fn all() -> impl Iterator<Item = &'static dyn AnyCheck<TempoHardfork>> {
-    Area::ALL.iter().flat_map(|area| area.checks())
+    fn erased<C>(
+        checks: &'static [Check<C>],
+    ) -> impl Iterator<Item = &'static dyn AnyCheck<TempoHardfork>> {
+        checks
+            .iter()
+            .map(|check| check as &dyn AnyCheck<TempoHardfork>)
+    }
+    Area::ALL
+        .iter()
+        .flat_map(|area| area.checks())
+        .chain(erased(zone_account::CHECKS))
+        .chain(erased(zone_account::STEP_CHECKS))
+        .chain(erased(zone_account::LEAF_CHECKS))
+        .chain(erased(zone_protocol::CHECKS))
 }
 
 #[cfg(test)]
@@ -254,8 +287,19 @@ mod tests {
     /// `INVARIANTS.md` is the catalog [`all`] renders, rewritten when `UPDATE_CATALOG` is set.
     #[test]
     fn the_catalog_lists_every_check() {
+        let unrun: Vec<String> = Area::ALL
+            .iter()
+            .filter(|area| !area.is_run())
+            .flat_map(|area| area.checks())
+            .map(|check| format!("`{}`", check.id()))
+            .collect();
+        let unrun = if unrun.is_empty() {
+            String::new()
+        } else {
+            format!(" No harness runs {} yet.", unrun.join(", "))
+        };
         let catalog = format!(
-            "# Tempo invariants\n\nGenerated from each check's metadata by `the_catalog_lists_every_check`.\n\n{}",
+            "# Tempo invariants\n\nGenerated from each check's metadata by `the_catalog_lists_every_check`.{unrun}\n\n{}",
             invariants_core::markdown(all())
         );
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/INVARIANTS.md");
