@@ -46,9 +46,10 @@ use tempo_fuzz_types::InvariantInfo;
 use tempo_invariants::{
     Ran,
     zone_protocol::{
-        self, AddressKeys, CallEnd, CreditEvent, EntryKind, Executed, Identity, IdentityCall,
-        MirroredWrite, Movement, PausedRead, QueueEntry, QueuePositions, Route, ScopedRead,
-        Settled, Settlement, TransferCall, Withdrawal, WithdrawalCap, WithdrawalIdentity,
+        self, AddressKeys, CallEnd, CreditEvent, EntryKind, Executed, Forged, Identity,
+        IdentityCall, MirroredWrite, Movement, PausedRead, QueueEntry, QueuePositions, Route,
+        ScopedRead, Settled, Settlement, TransferCall, Withdrawal, WithdrawalCap,
+        WithdrawalIdentity,
     },
 };
 use tempo_precompiles::{
@@ -82,11 +83,16 @@ pub(crate) fn catalog() -> impl Iterator<Item = InvariantInfo> {
 
 /// Judges the step `state` ends against the zone protocol checks. A pre-state checked on its own
 /// ran nothing, so it breaks none of them.
-pub(crate) fn check(state: &StepState<'_, ZoneEvmConfig<L1>>, report: &mut Report) {
+pub(crate) fn check(
+    state: &StepState<'_, ZoneEvmConfig<L1>>,
+    forged: Vec<Forged>,
+    report: &mut Report,
+) {
     if state.start() {
         return;
     }
-    let executed = Reads { state }.executed();
+    let mut executed = Reads { state }.executed();
+    executed.forged = forged;
     report.run(zone_protocol::CHECKS, &executed, Some(&state.env().spec));
 }
 
@@ -232,6 +238,7 @@ impl Reads<'_, '_> {
             mirrored_writes: self.mirrored_writes(),
             address_keys: self.address_keys(),
             reads: user.then(|| self.reads(identity_changed)).flatten(),
+            forged: Vec::new(),
         }
     }
 

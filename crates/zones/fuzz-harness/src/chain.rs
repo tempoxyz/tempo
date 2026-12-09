@@ -11,6 +11,7 @@ use zone_primitives::constants::decode_zone_chain_id;
 
 use crate::{
     engine::{L1, Zone},
+    types::ForgedAdvance,
     watched,
 };
 
@@ -22,6 +23,7 @@ use crate::{
 pub(crate) fn run(
     tempo: &TempoBlockchainInput,
     mut input: TempoHarnessInput,
+    forged: Vec<ForgedAdvance>,
 ) -> (TempoHarnessOutcome, Option<Rejection>) {
     if let Some(why) = invalid(tempo, &input) {
         let rejection = Rejection::new(ErrorClass::InvalidInput, why);
@@ -50,7 +52,7 @@ pub(crate) fn run(
         }
     }
     let (senders, named) = watched(&input);
-    let zone = Zone::new(L1::chain(anchors, logs), senders, named);
+    let zone = Zone::new(L1::chain(anchors, logs), senders, named).forging(forged);
     let (mut outcome, mut rejection) = tempo_fuzz_engine::run(&zone, input);
     if let TempoHarnessOutcome::State(zone) | TempoHarnessOutcome::Blockchain(zone) = &mut outcome
         && let Some(l1_rejection) = add(zone, l1, l1_rejection)

@@ -4,8 +4,9 @@
 use std::{
     borrow::Cow,
     collections::BTreeSet,
+    mem,
     sync::{
-        Arc, LazyLock,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -16,8 +17,11 @@ use alloy_consensus::{
 };
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, B256, Bytes, Log, U256, b256};
-use alloy_sol_types::SolCall;
-use evm2::evm::{Db, DynDatabase, SystemTx};
+use alloy_sol_types::{SolCall, SolEvent, SolValue as _};
+use evm2::{
+    NoopInspector,
+    evm::{Db, DynDatabase, SystemTx},
+};
 use eyre::OptionExt as _;
 use invariants_core::Report;
 use reth_evm::{BlockExecutionError, BlockValidationError, Database};
@@ -25,13 +29,17 @@ use reth_primitives_traits::SealedHeader;
 use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork};
 use tempo_contracts::{
     precompiles::{IAccountKeychain, INonce, IStorageCredits, ITIP20},
-    zones::{IZoneInbox, IZoneOutbox, tempo_state::TempoState},
+    zones::{
+        ChaumPedersenProof, DecryptionData, DepositType, EnabledToken, IZoneInbox, IZoneOutbox,
+        QueuedDeposit, WithdrawalBounceBackDeposit, tempo_state::TempoState,
+    },
 };
-use tempo_evm::TempoEvm;
+use tempo_evm::{TempoEvm, TempoTxEnv};
 use tempo_fuzz_engine::{
     Anchor, Area, Chain, Engine, GenesisState, Rejection, StepState, chain_spec_on,
 };
 use tempo_fuzz_types::{ChainSpecInput, ErrorClass, HarnessInputKind, InvariantInfo};
+use tempo_invariants::zone_protocol::{CallEnd, Forged};
 
 use tempo_precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, STORAGE_CREDITS_ADDRESS,
@@ -60,7 +68,7 @@ use zone_primitives::constants::{
 use crate::{
     accounts::{self, AccountChecks, Last},
     protocol,
-    types::{L1RecordedInput, L1StateInput},
+    types::{AdvanceFault, ForgedAdvance, L1RecordedInput, L1StateInput},
 };
 
 /// The zone genesis the node ships, which every zone input's chain starts from.
@@ -100,6 +108,11 @@ pub struct Zone {
     accounts: AccountChecks,
     /// Whether the block being built imported deposits, which its close must finalize a batch for.
     imported_deposits: Arc<AtomicBool>,
+    /// The forged `advanceTempo` calls to simulate, as [`crate::ZoneHarnessInput::forged`].
+    forged: Arc<[ForgedAdvance]>,
+    /// How each forged `advanceTempo` simulated since the last step ended, which that step's
+    /// checks judge.
+    probed: Arc<Mutex<Vec<Forged>>>,
 }
 
 impl Zone {
@@ -131,7 +144,168 @@ impl Zone {
             genesis,
             accounts,
             imported_deposits: Default::default(),
+            forged: Arc::new([]),
+            probed: Default::default(),
         }
+    }
+
+    /// The zone, simulating `forged` before the blocks they name open.
+    pub fn forging(mut self, forged: Vec<ForgedAdvance>) -> Self {
+        self.forged = forged.into();
+        self
+    }
+
+    /// Simulates each forged `advanceTempo` for zone block `block`, changing `advance`, the one
+    /// the harness opens it with, and keeps how each ended for the block's first step.
+    fn probe_forged(&self, evm: &mut TempoEvm<'_>, block: u64, advance: &Advance, chain_id: u64) {
+        for forged in self.forged.iter().filter(|forged| forged.block == block) {
+            let Some(call) = advance.forged(forged.fault, forged.entry) else {
+                continue;
+            };
+            let tx = Recovered::new_unchecked(
+                TempoTxEnv::from(call.tx(chain_id)),
+                TEMPO_SYSTEM_TX_SENDER,
+            );
+            let (end, credited) =
+                match evm.transact_with_inspector(&tx, &mut NoopInspector::default()) {
+                    Ok(executed) => {
+                        let result = executed.discard();
+                        let credited = result
+                            .logs
+                            .iter()
+                            .filter(|log| {
+                                log.address == ZONE_INBOX_ADDRESS
+                                && log.topics().first()
+                                    == Some(
+                                        &<IZoneInbox::DepositProcessed as SolEvent>::SIGNATURE_HASH,
+                                    )
+                            })
+                            .count();
+                        let end = if result.status {
+                            CallEnd::Returned
+                        } else {
+                            CallEnd::Failed
+                        };
+                        (end, credited)
+                    }
+                    Err(_) => (CallEnd::Failed, 0),
+                };
+            self.probed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(Forged {
+                    fault: forged.fault.name(),
+                    refunds: forged.fault == AdvanceFault::CorruptProofs,
+                    end,
+                    credited,
+                });
+        }
+    }
+}
+
+/// The parts of an `advanceTempo` call.
+#[derive(Clone)]
+struct Advance {
+    header: TempoHeader,
+    deposits: Vec<QueuedDeposit>,
+    decryptions: Vec<DecryptionData>,
+    enabled_tokens: Vec<EnabledToken>,
+}
+
+impl Advance {
+    fn tx(&self, chain_id: u64) -> Recovered<TempoTxEnvelope> {
+        build_advance_tempo_tx_from_parts(
+            &self.header,
+            self.deposits.clone(),
+            self.decryptions.clone(),
+            self.enabled_tokens.clone(),
+            chain_id,
+        )
+    }
+
+    /// This call with `fault` at `entry`; `None` when it has no entry the fault changes.
+    fn forged(&self, fault: AdvanceFault, entry: u32) -> Option<Self> {
+        let pick = |len: usize| (len != 0).then(|| entry as usize % len);
+        let mut call = self.clone();
+        match fault {
+            AdvanceFault::DropDecryption => {
+                call.decryptions.remove(pick(call.decryptions.len())?);
+            }
+            AdvanceFault::ExtraDecryption => {
+                let extra = match pick(call.decryptions.len()) {
+                    Some(index) => call.decryptions[index].clone(),
+                    None => DecryptionData {
+                        sharedSecret: B256::ZERO,
+                        sharedSecretYParity: 0,
+                        cpProof: ChaumPedersenProof {
+                            s: B256::ZERO,
+                            c: B256::ZERO,
+                        },
+                    },
+                };
+                call.decryptions.push(extra);
+            }
+            AdvanceFault::CorruptProofs => {
+                pick(call.decryptions.len())?;
+                for decryption in &mut call.decryptions {
+                    decryption.cpProof.s.0[31] ^= 1;
+                }
+            }
+            AdvanceFault::DropDeposit => {
+                call.deposits.remove(pick(call.deposits.len())?);
+            }
+            AdvanceFault::AlterDeposit => {
+                let index = pick(call.deposits.len())?;
+                let data = call.deposits[index].depositData.to_vec();
+                let byte = pick(data.len())?;
+                let mut data = data;
+                data[byte] ^= 1;
+                call.deposits[index].depositData = data.into();
+            }
+            AdvanceFault::ExtraDeposit => {
+                let extra = match pick(call.deposits.len()) {
+                    Some(index) => call.deposits[index].clone(),
+                    None => QueuedDeposit {
+                        depositType: DepositType::WithdrawalBounceBack,
+                        depositData: WithdrawalBounceBackDeposit {
+                            token: tempo_contracts::precompiles::PATH_USD_ADDRESS,
+                            to: Address::ZERO,
+                            amount: 0,
+                        }
+                        .abi_encode()
+                        .into(),
+                        rejected: false,
+                    },
+                };
+                call.deposits.push(extra);
+            }
+            AdvanceFault::DropEnabledToken => {
+                call.enabled_tokens.remove(pick(call.enabled_tokens.len())?);
+            }
+            AdvanceFault::ExtraEnabledToken => {
+                let extra = match pick(call.enabled_tokens.len()) {
+                    Some(index) => call.enabled_tokens[index].clone(),
+                    None => EnabledToken {
+                        token: tempo_contracts::precompiles::PATH_USD_ADDRESS,
+                        name: "pathUSD".into(),
+                        symbol: "pathUSD".into(),
+                        currency: "USD".into(),
+                    },
+                };
+                call.enabled_tokens.push(extra);
+            }
+            AdvanceFault::WrongParent => {
+                call.header.inner.parent_hash.0[31 - entry as usize % 32] ^= 1;
+            }
+            AdvanceFault::WrongNumber => {
+                call.header.inner.number = call
+                    .header
+                    .inner
+                    .number
+                    .checked_add(1 + u64::from(entry % 4))?;
+            }
+        }
+        Some(call)
     }
 }
 
@@ -194,7 +368,13 @@ impl Engine for Zone {
         report: &mut Report,
     ) {
         self.accounts.check(last, state, report);
-        protocol::check(state, report);
+        let forged = mem::take(
+            &mut *self
+                .probed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        protocol::check(state, forged, report);
     }
 
     /// The sequencer leaves out the transactions the zone rejects.
@@ -300,9 +480,9 @@ impl Engine for Zone {
         )?
         .checked_add(1)
         .ok_or_else(|| BlockValidationError::msg("the next Tempo block number overflows"))?;
-        let prepared = match &self.l1 {
-            L1::State(_) | L1::Recorded(_) => {
-                let tempo = TempoHeader {
+        let advance = match &self.l1 {
+            L1::State(_) | L1::Recorded(_) => Advance {
+                header: TempoHeader {
                     inner: Header {
                         number,
                         parent_hash,
@@ -311,15 +491,11 @@ impl Engine for Zone {
                     },
                     timestamp_millis_part: header.timestamp_millis_part,
                     ..Default::default()
-                };
-                return Ok(vec![build_advance_tempo_tx_from_parts(
-                    &tempo,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    chain_id,
-                )]);
-            }
+                },
+                deposits: Vec::new(),
+                decryptions: Vec::new(),
+                enabled_tokens: Vec::new(),
+            },
             L1::Chain(chain) => {
                 let (_, zone_id) = decode_zone_chain_id(chain_id)
                     .map_err(|err| BlockValidationError::msg(err.to_string()))?;
@@ -328,26 +504,26 @@ impl Engine for Zone {
                     ZONE_INBOX_ADDRESS,
                     IZoneInbox::processedDepositNumberCall {},
                 )?;
-                chain
+                let mut prepared = chain
                     .portal_work(number, portal_address(zone_id), processed)
                     .map_err(|err| {
                         BlockValidationError::msg(format!(
                             "the sequencer cannot import Tempo block {number}: {err:#}"
                         ))
-                    })?
+                    })?;
+                screen_virtual_deposits(&mut prepared.queued_deposits);
+                Advance {
+                    header: prepared.header.header().clone(),
+                    deposits: prepared.queued_deposits,
+                    decryptions: prepared.decryptions,
+                    enabled_tokens: prepared.enabled_tokens,
+                }
             }
         };
-        let mut prepared = prepared;
-        screen_virtual_deposits(&mut prepared.queued_deposits);
         self.imported_deposits
-            .store(!prepared.queued_deposits.is_empty(), Ordering::Relaxed);
-        Ok(vec![build_advance_tempo_tx_from_parts(
-            prepared.header.header(),
-            prepared.queued_deposits,
-            prepared.decryptions,
-            prepared.enabled_tokens,
-            chain_id,
-        )])
+            .store(!advance.deposits.is_empty(), Ordering::Relaxed);
+        self.probe_forged(evm, header.inner.number, &advance, chain_id);
+        Ok(vec![advance.tx(chain_id)])
     }
 
     /// `finalizeWithdrawalBatch` over the withdrawals the block left pending, as the sequencer

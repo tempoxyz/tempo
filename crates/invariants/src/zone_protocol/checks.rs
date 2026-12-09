@@ -776,6 +776,29 @@ pub const CHECKS: &[Check<Executed>] = &[
             )
         },
     },
+    // `advanceTempo` imports only what Tempo committed: the next header after the one the zone
+    // imported, the portal's deposit queue and token enablements exactly, and one decryption per
+    // encrypted deposit. The sequencer cannot prove a decryption it did not do, so a deposit whose
+    // proof does not verify is refunded, never credited.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L586-L588>
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L1453>
+    check! {
+        id: "TEMPO-ZONE-FORGED-ADVANCE",
+        doc: "An advanceTempo that changes the header, deposits, decryptions or enabled tokens the sequencer read from Tempo reverts, except that one whose decryption proofs do not verify may refund those deposits and credits none.",
+        tip: "TIP-1094",
+        over: |m: &Executed| m.forged.iter(),
+        judge: |_, forged| {
+            if forged.refunds {
+                ensure!(
+                    forged.end != CallEnd::Returned || forged.credited == 0,
+                    "{forged} credited {} deposits",
+                    forged.credited
+                )
+            } else {
+                ensure!(forged.end != CallEnd::Returned, "{forged} returned")
+            }
+        },
+    },
 ];
 
 /// Whether `t` moves an account's funds as a transfer-family call does, rather than minting,
@@ -988,6 +1011,7 @@ mod tests {
                 block: 10,
             }),
             settlement: None,
+            forged: Vec::new(),
         }
     }
 

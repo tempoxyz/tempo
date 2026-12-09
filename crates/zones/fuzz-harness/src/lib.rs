@@ -25,7 +25,9 @@ use tempo_primitives::TempoTxEnvelope;
 
 pub use accounts::Last;
 pub use engine::{L1, L1Chain, SEQUENCER_ENCRYPTION_KEY, Zone};
-pub use types::{L1Input, L1RecordedInput, L1StateInput, ZoneHarnessInput};
+pub use types::{
+    AdvanceFault, ForgedAdvance, L1Input, L1RecordedInput, L1StateInput, ZoneHarnessInput,
+};
 
 /// Executes `input` on a zone that reads its L1 state. Returns the outcome and, unless its error
 /// is `None`, why it stopped short.
@@ -33,12 +35,14 @@ pub fn run(input: ZoneHarnessInput) -> (TempoHarnessOutcome, Option<Rejection>) 
     match input.l1 {
         L1Input::State(l1) => {
             let (senders, named) = watched(&input.input);
-            tempo_fuzz_engine::run(&Zone::new(L1::state(l1), senders, named), input.input)
+            let zone = Zone::new(L1::state(l1), senders, named).forging(input.forged);
+            tempo_fuzz_engine::run(&zone, input.input)
         }
-        L1Input::Chain(tempo) => chain::run(&tempo, input.input),
+        L1Input::Chain(tempo) => chain::run(&tempo, input.input, input.forged),
         L1Input::Recorded(l1) => {
             let (senders, named) = watched(&input.input);
-            tempo_fuzz_engine::run(&Zone::new(L1::recorded(l1), senders, named), input.input)
+            let zone = Zone::new(L1::recorded(l1), senders, named).forging(input.forged);
+            tempo_fuzz_engine::run(&zone, input.input)
         }
     }
 }

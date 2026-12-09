@@ -13,6 +13,66 @@ pub struct ZoneHarnessInput {
     pub l1: L1Input,
     /// The chain, pre-state and blocks, as the Tempo harness takes them.
     pub input: TempoHarnessInput,
+    /// `advanceTempo` calls a dishonest sequencer would open zone blocks with instead of the
+    /// harness's own. The harness simulates each, without committing it, before the block's own
+    /// `advanceTempo`, and judges how the zone answered.
+    #[serde(default)]
+    pub forged: Vec<ForgedAdvance>,
+}
+
+/// The `advanceTempo` the harness opens zone block `block` with, changed by `fault`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ForgedAdvance {
+    /// The zone block's number.
+    pub block: u64,
+    pub fault: AdvanceFault,
+    /// Which entry the fault changes, taken modulo the entries there are.
+    pub entry: u32,
+}
+
+/// What a forged `advanceTempo` changes in the call the harness builds. A fault on entries the
+/// call has none of is not simulated.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvanceFault {
+    /// Leaves out a deposit's decryption.
+    DropDecryption,
+    /// Adds a decryption no deposit uses.
+    ExtraDecryption,
+    /// Changes every decryption's Chaum-Pedersen proof.
+    CorruptProofs,
+    /// Leaves out a queued deposit.
+    DropDeposit,
+    /// Changes a byte of a queued deposit's data.
+    AlterDeposit,
+    /// Adds a queued deposit the portal never queued.
+    ExtraDeposit,
+    /// Leaves out a newly enabled token.
+    DropEnabledToken,
+    /// Adds a token the portal never enabled.
+    ExtraEnabledToken,
+    /// Imports a Tempo header whose parent is not the block the zone last imported.
+    WrongParent,
+    /// Imports a Tempo header numbered past the next block.
+    WrongNumber,
+}
+
+impl AdvanceFault {
+    /// The fault's name, as the zone protocol checks report it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::DropDecryption => "a dropped decryption",
+            Self::ExtraDecryption => "an extra decryption",
+            Self::CorruptProofs => "corrupted decryption proofs",
+            Self::DropDeposit => "a dropped deposit",
+            Self::AlterDeposit => "an altered deposit",
+            Self::ExtraDeposit => "an extra deposit",
+            Self::DropEnabledToken => "a dropped token enablement",
+            Self::ExtraEnabledToken => "an extra token enablement",
+            Self::WrongParent => "a header off the imported parent",
+            Self::WrongNumber => "a header skipping a Tempo block",
+        }
+    }
 }
 
 /// The Tempo L1 a zone reads.

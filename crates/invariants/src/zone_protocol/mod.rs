@@ -62,6 +62,28 @@ pub struct Executed {
     /// Each account-scoped getter a user transaction called, with whether its caller may read
     /// the accounts it names; `None` when calls were not traced or for any other step.
     pub reads: Option<Vec<ScopedRead>>,
+    /// The forged `advanceTempo` calls a producer simulated, without committing them, before
+    /// the block the step opens imported its own; empty for any other step.
+    pub forged: Vec<Forged>,
+}
+
+/// A forged `advanceTempo`: the call a block opens with, changed as a dishonest sequencer would.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Forged {
+    /// What the forger changed.
+    pub fault: &'static str,
+    /// Whether the change is to decryptions' proofs alone, which the inbox answers by refunding
+    /// the deposits it cannot decrypt rather than by rejecting the call.
+    pub refunds: bool,
+    pub end: CallEnd,
+    /// The `DepositProcessed` events the call emitted, each crediting a deposit's recipient.
+    pub credited: usize,
+}
+
+impl fmt::Display for Forged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "an advanceTempo with {}", self.fault)
+    }
 }
 
 /// How a call ended, as far as a zone's access rules tell.

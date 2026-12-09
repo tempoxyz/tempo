@@ -264,8 +264,11 @@ fn execute(
 
 fn execute_on(fork: TempoHardfork, l1: L1Input, blocks: Vec<Vec<Bytes>>) -> TempoExecutionOutcome {
     let input = TempoHarnessInput::Blockchain(blockchain(fork, blocks));
-    let (TempoHarnessOutcome::Blockchain(outcome), rejection) = run(ZoneHarnessInput { l1, input })
-    else {
+    let (TempoHarnessOutcome::Blockchain(outcome), rejection) = run(ZoneHarnessInput {
+        l1,
+        input,
+        forged: Vec::new(),
+    }) else {
         panic!("a blockchain input has a blockchain outcome");
     };
     assert_eq!(rejection, None);
@@ -547,6 +550,7 @@ fn inputs_the_zone_node_would_not_execute_are_stopped(
     let (outcome, rejection) = run(ZoneHarnessInput {
         l1: L1Input::State(l1(true)),
         input,
+        forged: Vec::new(),
     });
     let error = match outcome {
         TempoHarnessOutcome::Transaction(outcome) => outcome.error,
@@ -606,6 +610,7 @@ fn the_c_abi_takes_a_zone_input_and_reports_zone_capabilities() {
             TempoHardfork::T15,
             vec![vec![transfer(0, RECIPIENT, 100)]],
         )),
+        forged: Vec::new(),
     };
     let bytes = bincode_options().serialize(&input).unwrap();
     let mut out = vec![0; 1 << 20];
@@ -725,6 +730,7 @@ fn on_chain(
     let input = ZoneHarnessInput {
         l1: L1Input::Chain(tempo),
         input: TempoHarnessInput::Blockchain(zone),
+        forged: Vec::new(),
     };
     let (TempoHarnessOutcome::Blockchain(outcome), rejection) = run(input) else {
         panic!("a blockchain input has a blockchain outcome");
@@ -923,6 +929,7 @@ fn l1_mirrored_policy_and_finite_outbox_allowance_hold_on_zones() {
     let (TempoHarnessOutcome::Blockchain(outcome), rejection) = run(ZoneHarnessInput {
         l1: L1Input::State(l1_state),
         input: TempoHarnessInput::Blockchain(input),
+        forged: Vec::new(),
     }) else {
         panic!("a blockchain input has a blockchain outcome");
     };
@@ -983,6 +990,7 @@ fn an_address_reserved_from_t15_stops_reading_its_commitment_at_the_fork() {
     let (TempoHarnessOutcome::Blockchain(outcome), rejection) = run(ZoneHarnessInput {
         l1: L1Input::State(l1),
         input: TempoHarnessInput::Blockchain(input),
+        forged: Vec::new(),
     }) else {
         panic!("a blockchain input has a blockchain outcome");
     };
@@ -1022,6 +1030,7 @@ fn a_zone_create_onto_a_committed_address_deploys_nothing() {
     let (TempoHarnessOutcome::Blockchain(outcome), rejection) = run(ZoneHarnessInput {
         l1: L1Input::State(l1),
         input,
+        forged: Vec::new(),
     }) else {
         panic!("a blockchain input has a blockchain outcome");
     };
@@ -1117,6 +1126,7 @@ fn a_migrated_access_key_signs_under_its_primitive_grant_on_the_zone() {
     let (TempoHarnessOutcome::Blockchain(outcome), rejection) = run(ZoneHarnessInput {
         l1: L1Input::State(l1),
         input: TempoHarnessInput::Blockchain(input),
+        forged: Vec::new(),
     }) else {
         panic!("a blockchain input has a blockchain outcome");
     };
