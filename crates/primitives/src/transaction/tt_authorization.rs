@@ -92,33 +92,15 @@ impl TempoSignedAuthorization {
     }
 
     /// Decodes the authorization from RLP bytes, including the signature.
-    ///
-    /// SLH-DSA never signs an authorization (TIP-1190).
     fn decode_fields(buf: &mut &[u8]) -> RlpResult<Self> {
-        let this = Self {
+        Ok(Self {
             inner: Authorization {
                 chain_id: Decodable::decode(buf)?,
                 address: Decodable::decode(buf)?,
                 nonce: Decodable::decode(buf)?,
             },
             signature: Decodable::decode(buf)?,
-        };
-        // Configurable account approvals, SLH-DSA or not, are rejected at validation.
-        let signs_with_slh_dsa = match &this.signature {
-            TempoSignature::Primitive(signature) => signature.is_slh_dsa(),
-            TempoSignature::Keychain(keychain) => matches!(
-                &keychain.signature,
-                crate::transaction::tt_signature::AccountSignature::Primitive(signature)
-                    if signature.is_slh_dsa()
-            ),
-            TempoSignature::ConfigurableAccount(_) => false,
-        };
-        if signs_with_slh_dsa {
-            return Err(alloy_rlp::Error::Custom(
-                "SLH-DSA cannot sign an authorization",
-            ));
-        }
-        Ok(this)
+        })
     }
 
     /// Outputs the length of the authorization's fields, without a RLP header.

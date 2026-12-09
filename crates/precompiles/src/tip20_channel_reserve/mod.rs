@@ -910,10 +910,8 @@ impl TIP20ChannelReserve {
         let expected_signer = self.expected_signer(descriptor);
         if self.storage.spec().is_t15() {
             let commitment = opening_commitment(descriptor, state);
-            // SLH-DSA owner approvals never sign vouchers: such a signature is malformed.
             if let Ok(TempoSignature::ConfigurableAccount(signature)) =
                 TempoSignature::from_bytes(signature)
-                && !signature.has_slh_dsa_approval()
             {
                 let valid = SignatureVerifier::new()
                     .verify_configurable_signature_against(
@@ -940,11 +938,12 @@ impl TIP20ChannelReserve {
                 return Err(TIP20ChannelReserveError::invalid_signature().into());
             }
         }
-        // SLH-DSA never signs payment channel vouchers (TIP-1190): `from_bytes` rejects it, so
-        // it is decoded here rather than by `SignatureVerifier::recover`, which accepts it from T15.
-        let signature = PrimitiveSignature::from_bytes(signature)
-            .map_err(|_| TIP20ChannelReserveError::invalid_signature())?;
         let is_t15 = self.storage.spec().is_t15();
+        // SLH-DSA vouchers (TIP-1190) activate at T15.
+        let signature = PrimitiveSignature::from_bytes(signature)
+            .ok()
+            .filter(|signature| is_t15 || !signature.is_slh_dsa())
+            .ok_or_else(TIP20ChannelReserveError::invalid_signature)?;
         let signer = SignatureVerifier::new()
             .recover_primitive(digest, &signature)
             .map_err(|error| {
@@ -3379,12 +3378,20 @@ mod tests {
     }
 
     #[test]
-    fn test_t15_slh_dsa_voucher_rejected() -> eyre::Result<()> {
+    fn test_slh_dsa_voucher_accepted_from_t15() -> eyre::Result<()> {
+        for spec in [TempoHardfork::T14, TempoHardfork::T15] {
+            check_slh_dsa_voucher(spec)?;
+        }
+        Ok(())
+    }
+
+    /// Settles an SLH-DSA-signed voucher at `spec`: valid from T15 (TIP-1190), malformed before.
+    fn check_slh_dsa_voucher(spec: TempoHardfork) -> eyre::Result<()> {
         use tempo_primitives::{
             crypto::{derive_slh_dsa_128s_address, slh_dsa_test_utils},
             transaction::tt_signature::{PrimitiveSignature, SlhDsa128sSignature},
         };
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
+        let mut storage = HashMapStorageProvider::new_with_spec(1, spec);
         let payer = Address::random();
         let payee = Address::random();
         let salt = B256::random();
@@ -3418,22 +3425,20 @@ mod tests {
                     channelId: channel_id,
                     cumulativeAmount: U96::from(30),
                 })?;
-            // A valid SLH-DSA signature by the voucher signer, as `recover` accepts it from T15.
             let signature = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
                 public_key,
                 signature: slh_dsa_test_utils::sign(&key, &digest).into(),
             })
             .to_bytes();
-            assert_eq!(
-                SignatureVerifier::new().recover(digest, &signature)?,
-                signer
-            );
-
-            assert!(!reserve.verify_voucher(verify_call(&descriptor, 30, signature.clone()))?);
-            assert_eq!(
-                reserve.settle(payee, settle_call(&descriptor, 30, signature)),
-                Err(TIP20ChannelReserveError::invalid_signature().into())
-            );
+            if !spec.is_t15() {
+                assert_eq!(
+                    reserve.settle(payee, settle_call(&descriptor, 30, signature)),
+                    Err(TIP20ChannelReserveError::invalid_signature().into())
+                );
+                return Ok(());
+            }
+            assert!(reserve.verify_voucher(verify_call(&descriptor, 30, signature.clone()))?);
+            reserve.settle(payee, settle_call(&descriptor, 30, signature))?;
             Ok(())
         })
     }

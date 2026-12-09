@@ -1401,7 +1401,8 @@ fn prepare_aa(
         return Err(TempoInvalidTransaction::SubblockTransactionsDisabled.into());
     }
 
-    // A configurable-account quorum or an SLH-DSA key cannot sign an EIP-7702 delegation.
+    // A configurable-account quorum or an SLH-DSA key, standalone or keychain-wrapped, cannot
+    // sign an EIP-7702 delegation at any fork.
     if tx.tempo_authorization_list.iter().any(|authorization| {
         authorization.signature().is_or_wraps_configurable_account()
             || authorization.signature().carries_slh_dsa()

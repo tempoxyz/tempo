@@ -268,7 +268,7 @@ fn decode_owner_approval(approval: &[u8]) -> Result<PrimitiveSignature, RlpError
     let encoded = alloy_rlp::encode(approval);
     let mut buf = encoded.as_slice();
     let bytes = Header::decode_bytes(&mut buf, false)?;
-    PrimitiveSignature::from_standalone_bytes(bytes).map_err(RlpError::Custom)
+    PrimitiveSignature::from_bytes(bytes).map_err(RlpError::Custom)
 }
 
 #[cfg(feature = "arbitrary")]
@@ -473,6 +473,24 @@ fn configurable_account_signature_construction_reports_the_first_broken_rule() {
             "{case}"
         );
     }
+}
+
+/// Precompile helpers charge each approval's base verification gas only: their input cost
+/// already covers WebAuthn data, as it does SLH-DSA encodings.
+#[test]
+fn precompile_verification_gas_excludes_approval_calldata() {
+    let webauthn = webauthn_approval(MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES);
+    let signature = ConfigurableAccountSignature::try_new(
+        Address::repeat_byte(0x11),
+        current_config(indexed_owner(2)),
+        vec![owner_approval(), webauthn.clone()],
+    )
+    .unwrap();
+    assert!(webauthn.verification_gas() > webauthn.base_verification_gas());
+    assert_eq!(
+        signature.verification_gas().unwrap() - signature.precompile_verification_gas().unwrap(),
+        webauthn.verification_gas() - webauthn.base_verification_gas()
+    );
 }
 
 #[test]

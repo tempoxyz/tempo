@@ -570,7 +570,7 @@ mod tests {
     /// (normally `KeychainSignature::signing_hash(hash, account)`).
     fn slh_keychain_signature(seed: u8, account: Address, digest: &B256) -> (Address, Vec<u8>) {
         let (key_id, inner) = slh_signature(seed, digest);
-        let inner = PrimitiveSignature::from_standalone_bytes(&inner).expect("valid SLH-DSA");
+        let inner = PrimitiveSignature::from_bytes(&inner).expect("valid SLH-DSA");
         (
             key_id,
             TempoSignature::Keychain(KeychainSignature::new(account, inner))

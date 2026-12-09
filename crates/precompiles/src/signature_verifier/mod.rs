@@ -31,12 +31,11 @@ impl SignatureVerifier {
     /// `recover`: from T15 also accepts SLH-DSA (TIP-1190) signatures over `hash`.
     pub fn recover(&self, hash: B256, signature: &[u8]) -> Result<Address> {
         // Parse and validate signature (handles size checks + type disambiguation).
-        let sig = if self.storage.spec().is_t15() {
-            PrimitiveSignature::from_standalone_bytes(signature)
-        } else {
-            PrimitiveSignature::from_bytes(signature)
+        let sig = PrimitiveSignature::from_bytes(signature)
+            .map_err(|_| SignatureVerifierError::invalid_format())?;
+        if sig.is_slh_dsa() && !self.storage.spec().is_t15() {
+            return Err(SignatureVerifierError::invalid_format().into());
         }
-        .map_err(|_| SignatureVerifierError::invalid_format())?;
         self.recover_primitive(hash, &sig)
     }
 
@@ -256,8 +255,13 @@ impl SignatureVerifier {
         } else {
             0
         };
-        let verification_gas = signature
-            .precompile_verification_gas()
+        // From T15 the input cost covers the approval bytes (TIP-1190).
+        let verification_gas = if self.storage.spec().is_t15() {
+            signature.precompile_verification_gas()
+        } else {
+            signature.verification_gas()
+        };
+        let verification_gas = verification_gas
             .and_then(|gas| gas.checked_add(initial_proof_gas))
             .ok_or(TempoPrecompileError::OutOfGas)?;
         self.storage.deduct_gas(verification_gas)?;
