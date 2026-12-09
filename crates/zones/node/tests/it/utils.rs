@@ -1246,6 +1246,8 @@ impl ZoneTestNode {
                     batch_anchor_config: Default::default(),
                     withdrawal_poll_interval: Duration::from_secs(5),
                     withdrawal_batch_limits: Default::default(),
+                    max_in_flight_settlement_batches:
+                        zone_sequencer::DEFAULT_MAX_IN_FLIGHT_SETTLEMENT_BATCHES,
                     deposit_allowlist: deposit_allowlist.clone(),
                 });
             }
@@ -3137,6 +3139,7 @@ pub(crate) async fn spawn_sequencer_with_config(
         zone_poll_interval: Duration::from_secs(1),
         withdrawal_poll_interval: Duration::from_millis(500),
         withdrawal_batch_limits,
+        max_in_flight_settlement_batches: zone_sequencer::DEFAULT_MAX_IN_FLIGHT_SETTLEMENT_BATCHES,
         outbox_address: ZONE_OUTBOX_ADDRESS,
         inbox_address: ZONE_INBOX_ADDRESS,
         batch_anchor_config,

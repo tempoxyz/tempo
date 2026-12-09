@@ -67,7 +67,7 @@ use tracing::{info, instrument, warn};
 use zone_chainspec::ZoneChainSpec;
 use zone_prover::{ProofBundle, VerifierMode};
 
-use crate::nonce_keys::{NonceLane, SUBMIT_BATCH_NONCE_KEY};
+use crate::nonce_keys::{NonceLane, NonceLease, SUBMIT_BATCH_NONCE_KEY};
 
 #[derive(Debug)]
 pub enum BatchSubmitError {
@@ -407,7 +407,7 @@ impl BatchSubmitter {
         Ok(PreparedBatch { batch, anchor })
     }
 
-    /// Submit a batch to the ZonePortal on Tempo L1.
+    /// Submit a batch to the ZonePortal on Tempo L1 and wait for its receipt.
     ///
     /// Uses the anchor already selected by the zone monitor:
     ///
@@ -420,7 +420,37 @@ impl BatchSubmitter {
     /// `verifier_mode` sets `verifierConfig`, which the certificate must commit to. A supplied
     /// proof must match the mode's shape; without one, an empty proof is left to the verifier.
     ///
+    /// The portal must already be at this batch's predecessor. To send a batch while earlier
+    /// ones are still pending, the monitor builds and sends its transaction in two steps instead.
+    ///
     /// Returns the `BatchSubmitted` event decoded from the confirmed receipt.
+    pub async fn submit_batch(
+        &self,
+        prepared: &PreparedBatch,
+        proof_bundle: Option<&SettlementProof>,
+        certificate: Option<&SettlementCertificate>,
+        verifier_mode: VerifierMode,
+    ) -> std::result::Result<BatchSubmitted, BatchSubmitError> {
+        let submission = self
+            .build_submission(prepared, proof_bundle, certificate, verifier_mode, 0)
+            .await?;
+        let lease = self
+            .nonces
+            .as_ref()
+            .ok_or_eyre("batch submission requires the local sequencer signer")?
+            .lease(&self.l1_provider)
+            .await
+            .map_err(|error| BatchSubmitError::Other(error.into()))?;
+        self.send_submission(submission, lease).await
+    }
+
+    /// Run every check that can fail before a `submitBatch` transaction is sent, and sign
+    /// the call.
+    ///
+    /// `ahead` is the number of earlier batches whose transactions are sent but not yet
+    /// confirmed. The portal may then be up to `ahead` batches behind this batch's
+    /// predecessor, and the call is sent with [`SUBMIT_BATCH_GAS_LIMIT`], because
+    /// `eth_estimateGas` would run against a portal that cannot accept this batch yet.
     #[instrument(skip_all, fields(
         portal = %self.portal_address,
         tempo_block = prepared.batch.tempo_block_number,
@@ -430,14 +460,16 @@ impl BatchSubmitter {
         withdrawal_queue_hash = %prepared.batch.withdrawal_queue_hash,
         withdrawal_batch_index = prepared.batch.withdrawal_batch_index,
         prover_hardfork = ?proof_bundle.map(|proof| proof.hardfork),
+        ahead,
     ))]
-    pub async fn submit_batch(
+    pub(crate) async fn build_submission(
         &self,
         prepared: &PreparedBatch,
         proof_bundle: Option<&SettlementProof>,
         certificate: Option<&SettlementCertificate>,
         verifier_mode: VerifierMode,
-    ) -> std::result::Result<BatchSubmitted, BatchSubmitError> {
+        ahead: u64,
+    ) -> std::result::Result<BatchSubmission, BatchSubmitError> {
         let active = active_l1_hardfork(&self.l1_provider, self.chain_spec.as_ref()).await?;
         if let Some(proved) = proof_bundle.map(|proof| proof.hardfork)
             && proved != active
@@ -470,7 +502,7 @@ impl BatchSubmitter {
         let metadata = self
             .read_submission_metadata(signer.map_or(Address::ZERO, PrivateKeySigner::address))
             .await?;
-        self.validate_submission_metadata(batch, metadata, certificate.is_some())?;
+        self.validate_submission_metadata(batch, metadata, certificate.is_some(), ahead)?;
         if let Some(certificate) = certificate {
             self.validate_certificate(
                 prepared,
@@ -519,15 +551,7 @@ impl BatchSubmitter {
             )?]
         };
 
-        let lease = self
-            .nonces
-            .as_ref()
-            .ok_or_eyre("batch submission requires the local sequencer signer")?
-            .lease(&self.l1_provider)
-            .await
-            .map_err(|error| BatchSubmitError::Other(error.into()))?;
-        let nonce = lease.nonce();
-
+        let fixed_gas = anchors_to_current_tip || ahead > 0;
         info!(
             anchor_mode = prepared.anchor.mode_name(),
             anchor_block_number,
@@ -535,10 +559,61 @@ impl BatchSubmitter {
             recent_tempo_block_number,
             current_l1_block,
             anchors_to_current_tip,
+            fixed_gas,
             ?verifier_mode,
             batch_prev_block_hash = %batch.prev_block_hash,
+            "Built batch submission"
+        );
+
+        Ok(BatchSubmission {
+            settlement_abi,
+            tempo_block_number: batch.tempo_block_number,
+            recent_tempo_block_number,
+            block_transition,
+            deposit_transition,
+            token_transition,
+            withdrawal_queue_hash: batch.withdrawal_queue_hash,
+            verifier_config,
+            proof,
+            zone_height: batch.zone_height,
+            signatures,
+            fixed_gas,
+        })
+    }
+
+    /// Send a built `submitBatch` call with the leased nonce and wait for its receipt.
+    ///
+    /// The lease is marked landed once the transaction has a receipt, even a reverted one.
+    /// Returns the `BatchSubmitted` event decoded from the confirmed receipt.
+    #[instrument(skip_all, fields(
+        portal = %self.portal_address,
+        zone_height = submission.zone_height,
+        nonce = lease.nonce(),
+    ))]
+    pub(crate) async fn send_submission(
+        &self,
+        submission: BatchSubmission,
+        lease: NonceLease,
+    ) -> std::result::Result<BatchSubmitted, BatchSubmitError> {
+        let BatchSubmission {
+            settlement_abi,
+            tempo_block_number,
+            recent_tempo_block_number,
+            block_transition,
+            deposit_transition,
+            token_transition,
+            withdrawal_queue_hash,
+            verifier_config,
+            proof,
+            zone_height,
+            signatures,
+            fixed_gas,
+        } = submission;
+        let nonce = lease.nonce();
+        info!(
             nonce_key = ?SUBMIT_BATCH_NONCE_KEY,
             nonce,
+            fixed_gas,
             "Submitting batch to ZonePortal on L1"
         );
 
@@ -547,21 +622,21 @@ impl BatchSubmitter {
                 let mut submission = self
                     .portal
                     .submitBatch_0(
-                        batch.tempo_block_number,
+                        tempo_block_number,
                         recent_tempo_block_number,
                         block_transition,
                         deposit_transition,
-                        batch.withdrawal_queue_hash,
+                        withdrawal_queue_hash,
                         verifier_config,
                         proof,
-                        U256::from(batch.zone_height),
+                        U256::from(zone_height),
                         signatures,
                     )
                     .nonce_key(SUBMIT_BATCH_NONCE_KEY)
                     .nonce(nonce)
                     .max_fee_per_gas(crate::TEMPO_L1_MAX_FEE_PER_GAS)
                     .max_priority_fee_per_gas(0);
-                if anchors_to_current_tip {
+                if fixed_gas {
                     submission = submission.gas(SUBMIT_BATCH_GAS_LIMIT);
                 }
                 submission
@@ -573,22 +648,22 @@ impl BatchSubmitter {
                 let mut submission = self
                     .portal
                     .submitBatch_1(
-                        batch.tempo_block_number,
+                        tempo_block_number,
                         recent_tempo_block_number,
                         block_transition,
                         deposit_transition,
                         token_transition,
-                        batch.withdrawal_queue_hash,
+                        withdrawal_queue_hash,
                         verifier_config,
                         proof,
-                        U256::from(batch.zone_height),
+                        U256::from(zone_height),
                         signatures,
                     )
                     .nonce_key(SUBMIT_BATCH_NONCE_KEY)
                     .nonce(nonce)
                     .max_fee_per_gas(crate::TEMPO_L1_MAX_FEE_PER_GAS)
                     .max_priority_fee_per_gas(0);
-                if anchors_to_current_tip {
+                if fixed_gas {
                     submission = submission.gas(SUBMIT_BATCH_GAS_LIMIT);
                 }
                 submission
@@ -748,21 +823,27 @@ impl BatchSubmitter {
         }
     }
 
+    /// Check the portal state read for a submission.
+    ///
+    /// With `ahead` earlier batches still pending, the portal's withdrawal batch index may be up to
+    /// `ahead` behind this batch's predecessor; with none it must be exactly the predecessor.
     fn validate_submission_metadata(
         &self,
         batch: &BatchData,
         metadata: PortalSubmissionMetadata,
         has_certificate: bool,
+        ahead: u64,
     ) -> Result<()> {
-        let expected_l2_index = metadata
+        let behind = batch
             .withdrawal_batch_index
-            .checked_add(1)
-            .ok_or_else(|| eyre::eyre!("portal withdrawal batch index overflow"))?;
+            .checked_sub(metadata.withdrawal_batch_index);
         eyre::ensure!(
-            batch.withdrawal_batch_index == expected_l2_index,
-            "withdrawal batch index mismatch for zone block {}: L2 finalized index {}, expected portal index + 1 ({expected_l2_index})",
+            behind.is_some_and(|behind| (1..=ahead.saturating_add(1)).contains(&behind)),
+            "withdrawal batch index mismatch for zone block {}: L2 finalized index {}, portal index {}, \
+             {ahead} earlier batches pending",
             batch.zone_height,
             batch.withdrawal_batch_index,
+            metadata.withdrawal_batch_index,
         );
         eyre::ensure!(
             metadata.sequencer_threshold > 0,
@@ -1503,6 +1584,45 @@ struct SettlementAttestationInput<'a> {
     block_transition: &'a BlockTransition,
     deposit_transition: &'a DepositQueueTransition,
     verifier_config: &'a Bytes,
+}
+
+/// A signed `submitBatch` call that passed every check before sending and waits for a nonce.
+///
+/// Built by [`BatchSubmitter::build_submission`] and sent by [`BatchSubmitter::send_submission`].
+#[derive(Debug)]
+pub(crate) struct BatchSubmission {
+    /// `submitBatch` overload for the L1 hardfork active when the call was built.
+    settlement_abi: SettlementAbi,
+    /// Tempo block the zone batch committed to.
+    tempo_block_number: u64,
+    /// Recent L1 block whose hash the portal reads from EIP-2935.
+    recent_tempo_block_number: u64,
+    /// Zone block hash transition.
+    block_transition: BlockTransition,
+    /// Deposit queue transition.
+    deposit_transition: DepositQueueTransition,
+    /// Token enablement transition (T13 only).
+    token_transition: TokenEnablementTransition,
+    /// Hash of the batch's withdrawal queue segment.
+    withdrawal_queue_hash: B256,
+    /// Verifier configuration the signatures commit to.
+    verifier_config: Bytes,
+    /// Settlement proof, empty without one.
+    proof: Bytes,
+    /// Zone height of the batch's last block.
+    zone_height: u64,
+    /// Sequencer signatures over the settlement attestation.
+    signatures: Vec<Bytes>,
+    /// Send with [`SUBMIT_BATCH_GAS_LIMIT`] instead of estimating gas.
+    fixed_gas: bool,
+}
+
+#[cfg(test)]
+impl BatchSubmission {
+    /// Whether the call is sent with [`SUBMIT_BATCH_GAS_LIMIT`] instead of estimating gas.
+    pub(crate) const fn fixed_gas_for_test(&self) -> bool {
+        self.fixed_gas
+    }
 }
 
 fn settlement_proof(
@@ -2915,7 +3035,7 @@ mod tests {
         };
 
         let err = submitter
-            .validate_submission_metadata(&batch, metadata, false)
+            .validate_submission_metadata(&batch, metadata, false, 0)
             .unwrap_err();
         assert!(
             err.to_string()
@@ -2923,8 +3043,94 @@ mod tests {
         );
 
         submitter
-            .validate_submission_metadata(&batch, metadata, true)
+            .validate_submission_metadata(&batch, metadata, true, 0)
             .unwrap();
+    }
+
+    fn metadata_with_portal_index(withdrawal_batch_index: u64) -> PortalSubmissionMetadata {
+        PortalSubmissionMetadata {
+            withdrawal_batch_index,
+            stable: StablePortalMetadata {
+                zone_id: 1,
+                chain_id: 1,
+            },
+            sequencer_set_version: 1,
+            sequencer_threshold: 1,
+            signer_is_sequencer: true,
+            verifier: Address::ZERO,
+        }
+    }
+
+    #[test_case::test_case(4, 0 => true ; "portal at predecessor")]
+    #[test_case::test_case(3, 0 => false ; "portal behind without pending batches")]
+    #[test_case::test_case(3, 1 => true ; "portal behind one pending batch")]
+    #[test_case::test_case(1, 3 => true ; "portal at oldest pending predecessor")]
+    #[test_case::test_case(0, 3 => false ; "portal behind more batches than pending")]
+    #[test_case::test_case(5, 3 => false ; "portal already at batch")]
+    #[test_case::test_case(6, 3 => false ; "portal past batch")]
+    fn submission_metadata_accepts_portal_behind_pending_batches(
+        portal_index: u64,
+        ahead: u64,
+    ) -> bool {
+        let submitter =
+            BatchSubmitter::new(Address::ZERO, mock_l1(Asserter::new()), test_chain_spec());
+        let mut batch = test_prepared_batch(120, 100).batch;
+        batch.withdrawal_batch_index = 5;
+        submitter
+            .validate_submission_metadata(
+                &batch,
+                metadata_with_portal_index(portal_index),
+                false,
+                ahead,
+            )
+            .is_ok()
+    }
+
+    #[test_case::test_case(0, 1, false ; "estimates gas once the anchor hash is readable")]
+    #[test_case::test_case(0, 0, true ; "fixed gas while anchoring to the tip")]
+    #[test_case::test_case(2, 1, true ; "fixed gas behind pending batches")]
+    #[tokio::test]
+    async fn build_submission_fixes_gas_when_estimation_would_fail(
+        ahead: u64,
+        blocks_past_anchor: u64,
+        fixed_gas: bool,
+    ) {
+        let l1 = Asserter::new();
+        let submitter = BatchSubmitter::with_signer_and_anchor_config(
+            Address::repeat_byte(0x11),
+            mock_l1(l1.clone()),
+            test_chain_spec(),
+            PrivateKeySigner::random(),
+            BatchAnchorConfig::default(),
+        );
+        let mut prepared = test_prepared_batch(120, 100);
+        prepared.batch.withdrawal_batch_index = 3;
+        // The mocked L1 header hash is zero.
+        prepared.anchor = BatchAnchor::Direct {
+            block_hash: B256::ZERO,
+        };
+
+        l1.push_success(&mock_fork_header(1_000));
+        l1.push_success(&abi_encode_multicall(vec![
+            abi_word(2 - ahead),
+            abi_word(1_u64),
+            abi_word(U256::ONE),
+            abi_word(true),
+            abi_word(Address::ZERO),
+            abi_word(42_u32),
+            abi_word(U256::from(42431)),
+        ]));
+        l1.push_success(&format!("{:#x}", 100 + blocks_past_anchor));
+        l1.push_success(&mock_fork_header(1_000));
+
+        let submission = submitter
+            .build_submission(&prepared, None, None, VerifierMode::NoProof, ahead)
+            .await
+            .unwrap();
+
+        assert_eq!(submission.fixed_gas, fixed_gas);
+        assert_eq!(submission.signatures.len(), 1);
+        assert!(l1.read_q().is_empty());
     }
 
     #[tokio::test]

@@ -34,9 +34,10 @@ pub const ADMIN_OPS_NONCE_KEY: U256 = U256::ZERO;
 /// (`latest`) nonce from L1 only when it has no value it trusts: before the first lease, and
 /// after a lease ends without a receipt.
 ///
-/// Before it reads, the lane waits until no lease is out. Every sender waits for the receipt
-/// of its transaction (`eth_sendRawTransactionSync`), so at that point the committed nonce
-/// counts every transaction that landed. A transaction that timed out can still land later.
+/// Before it reads, the lane waits until no lease is out. Every lease holder waits for the
+/// receipt of its transaction (`eth_sendRawTransactionSync`) before the lease ends, so at that
+/// point the committed nonce counts every transaction that landed. Several leases can be out at
+/// once through [`NonceLane::try_lease`], which never reads L1. A transaction that timed out can still land later.
 /// Then the next transaction with its nonce is refused or skipped, that lease ends without a
 /// receipt, and the lane reads the nonce again.
 #[derive(Debug, Clone)]

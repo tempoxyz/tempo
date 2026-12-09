@@ -20,8 +20,20 @@
 //! switches to **ancestry mode** for that batch: it supplies a recent L1 block
 //! number that IS within the EIP-2935 window, and the proof must include a
 //! block header chain linking that anchor back to `tempoBlockNumber`.
+//!
+//! ## Pipelined submission
+//!
+//! Sending a `submitBatch` transaction returns only once its receipt is visible, so one batch
+//! at a time settles at most one batch per receipt round trip. The monitor instead keeps up to
+//! [`ZoneMonitorConfig::max_in_flight_batches`] transactions in flight. Each extends the batch
+//! before it, takes the next nonce on the submit lane, and is sent with a fixed gas limit, since
+//! estimating gas would run against a portal its predecessors have not moved yet. Receipts are
+//! handled in submission order. If a batch cannot be pipelined, or a pending submission fails,
+//! the monitor waits for every pending receipt and submits the remaining batches one at a time.
 
 use std::{
+    collections::VecDeque,
+    num::NonZeroUsize,
     ops::ControlFlow,
     sync::{
         Arc,
@@ -33,8 +45,8 @@ use std::{
 use alloy_primitives::{Address, B256};
 use alloy_provider::DynProvider;
 use alloy_signer_local::PrivateKeySigner;
-use eyre::{Result, WrapErr};
-use futures::StreamExt;
+use eyre::{OptionExt as _, Result, WrapErr};
+use futures::{FutureExt as _, StreamExt, future::BoxFuture, stream::FuturesOrdered};
 use reth_chain_state::PersistedBlockSubscriptions;
 use tempo_alloy::TempoNetwork;
 use tokio::sync::{Notify, mpsc};
@@ -44,15 +56,15 @@ use zone_prover::VerifierMode;
 
 use crate::{
     SettlementManager, ZoneSequencerProvider,
-    abi::{self, NO_QUEUE_INDEX},
+    abi::{self, BatchSubmitted, NO_QUEUE_INDEX},
     attestation::SettlementCertificate,
-    nonce_keys::NonceLane,
+    nonce_keys::{NonceLane, NonceLease},
     prover::{SettlementProof, SettlementProver},
     prover_config::active_l1_hardfork,
     resolve_portal_zone_anchor,
     settlement::{
-        BatchAnchorConfig, BatchData, BatchSubmitError, BatchSubmitter, FinalizedBatchLog,
-        PreparedBatch, WithdrawalPage, ZoneBlockSnapshot, fetch_finalized_batch,
+        BatchAnchorConfig, BatchData, BatchSubmission, BatchSubmitError, BatchSubmitter,
+        FinalizedBatchLog, PreparedBatch, WithdrawalPage, ZoneBlockSnapshot, fetch_finalized_batch,
         fetch_finalized_batch_boundaries, read_zone_block_snapshot,
     },
     withdrawals::SharedWithdrawalStore,
@@ -69,6 +81,12 @@ const INITIAL_RESTART_BACKOFF: Duration = Duration::from_millis(200);
 
 /// Longest backoff between consecutive monitor rebuilds.
 const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Default number of `submitBatch` transactions kept in flight.
+pub const DEFAULT_MAX_IN_FLIGHT_SETTLEMENT_BATCHES: NonZeroUsize = match NonZeroUsize::new(8) {
+    Some(limit) => limit,
+    None => panic!("default in-flight settlement batch limit must be non-zero"),
+};
 
 /// Configuration for the [`ZoneMonitor`].
 #[derive(Debug, Clone)]
@@ -89,6 +107,9 @@ pub struct ZoneMonitorConfig {
     pub settlements: Option<SettlementManager>,
     /// Nonces of the sequencer's L1 account, shared with every task that sends from it.
     pub nonces: NonceLane,
+    /// Maximum number of `submitBatch` transactions sent and waiting for receipts. `1` submits
+    /// each batch only after the previous one is confirmed.
+    pub max_in_flight_batches: NonZeroUsize,
 }
 
 /// Withdrawal state shared between the zone monitor and withdrawal processor.
@@ -117,8 +138,10 @@ impl ZoneMonitorSharedState {
 /// Monitors the Zone L2 chain for new finalized batch boundaries and submits
 /// them to the ZonePortal on L1.
 ///
-/// Prepared batches are submitted in order. A submission failure rebuilds the monitor and its
-/// preparation pipeline from the portal-confirmed checkpoint.
+/// Prepared batches are submitted in order, with up to
+/// [`ZoneMonitorConfig::max_in_flight_batches`] transactions awaiting receipts. A submission
+/// failure that the in-order retry cannot resolve rebuilds the monitor and its preparation
+/// pipeline from the portal-confirmed checkpoint.
 ///
 /// At startup, a non-zero portal anchor must resolve to a canonical local block. Startup fails
 /// closed if that anchor is unavailable or inconsistent instead of silently replaying from genesis.
@@ -175,6 +198,80 @@ struct ReadyBatch {
     verifier_mode: VerifierMode,
     certificate: Option<SettlementCertificate>,
     withdrawals: Vec<abi::Withdrawal>,
+}
+
+/// Outcome of one pipelined `submitBatch` transaction: the batch, when it was sent, and its
+/// receipt's result.
+type SubmissionOutcome = (
+    ReadyBatch,
+    std::time::Instant,
+    std::result::Result<BatchSubmitted, BatchSubmitError>,
+);
+
+/// Batches whose `submitBatch` transactions are sent and wait for receipts, oldest first.
+///
+/// Every batch extends the one before it, and their nonces were leased in the same order, so
+/// L1 includes them in this order too.
+#[derive(Default)]
+struct InFlightBatches {
+    /// Pending receipts, yielded in submission order.
+    receipts: FuturesOrdered<BoxFuture<'static, SubmissionOutcome>>,
+    /// Block transitions of the pending batches.
+    transitions: PendingTransitions,
+}
+
+impl InFlightBatches {
+    fn len(&self) -> usize {
+        self.transitions.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.transitions.is_empty()
+    }
+
+    /// Block transitions of the pending batches, which unlike the receipts can be shared across
+    /// an `.await` in a `Send` future.
+    const fn pending(&self) -> &PendingTransitions {
+        &self.transitions
+    }
+
+    fn push(&mut self, batch: &BatchData, receipt: BoxFuture<'static, SubmissionOutcome>) {
+        self.transitions
+            .0
+            .push_back((batch.prev_block_hash, batch.next_block_hash));
+        self.receipts.push_back(receipt);
+    }
+
+    /// Waits for the oldest pending receipt. Returns `None` when nothing is pending.
+    async fn next(&mut self) -> Option<SubmissionOutcome> {
+        let outcome = self.receipts.next().await?;
+        self.transitions.0.pop_front();
+        Some(outcome)
+    }
+}
+
+/// `(prev_block_hash, next_block_hash)` of each pending batch, oldest first.
+#[derive(Debug, Default)]
+struct PendingTransitions(VecDeque<(B256, B256)>);
+
+impl PendingTransitions {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The zone block hash the newest pending batch moves the portal to.
+    fn tail_block_hash(&self) -> Option<B256> {
+        self.0.back().map(|(_, next)| *next)
+    }
+
+    /// Whether the portal may still be at `portal_hash` before the pending batches land.
+    fn awaits_portal_at(&self, portal_hash: B256) -> bool {
+        self.0.iter().any(|(prev, _)| *prev == portal_hash)
+    }
 }
 
 /// Exponential delay between consecutive monitor rebuilds.
@@ -380,24 +477,31 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
             self.config.poll_interval,
         );
         let submission = async {
+            let max_in_flight = self.config.max_in_flight_batches.get();
+            let mut in_flight = InFlightBatches::default();
             loop {
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => {
-                        info!("Zone monitor observed shutdown");
+                        info!(pending = in_flight.len(), "Zone monitor observed shutdown");
+                        // Let sent transactions resolve so their batches are recorded.
+                        self.drain_in_flight(&mut in_flight, Vec::new()).await?;
                         return Ok(());
                     }
                     joined = &mut preparation_task => {
-                        return joined.wrap_err("batch preparation task panicked")?;
+                        return self.stop_after_preparation(joined, &mut in_flight).await;
                     }
                     _ = self.repair_notify.notified() => {
                         self.refill_withdrawal_cache().await;
                     }
-                    ready = ready_rx.recv() => {
+                    Some(outcome) = in_flight.next(), if !in_flight.is_empty() => {
+                        self.settle_in_flight(outcome, &mut in_flight).await?;
+                    }
+                    ready = ready_rx.recv(), if in_flight.len() < max_in_flight => {
                         let Some(ready) = ready else {
                             return Err(eyre::eyre!("batch preparation channel closed"));
                         };
-                        self.submit_ready_batch(ready).await?;
+                        self.dispatch_ready_batch(ready, &mut in_flight).await?;
                     }
                 }
             }
@@ -721,20 +825,284 @@ impl<P: ZoneSequencerProvider> BatchPreparer<P> {
 }
 
 impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
+    /// Send a prepared batch without waiting for the receipts of the batches before it.
+    ///
+    /// Before sending, the portal must be at this batch's predecessor or at the predecessor of a
+    /// pending batch, and this batch must extend the newest pending one. The nonce is leased here,
+    /// in batch order, so L1 includes the transactions in that order. If any check fails, every
+    /// pending batch is drained and the rest is submitted one at a time by
+    /// [`Self::submit_ready_batch`], which retries and decides whether to rebuild the pipeline.
+    async fn dispatch_ready_batch(
+        &mut self,
+        ready: ReadyBatch,
+        in_flight: &mut InFlightBatches,
+    ) -> Result<()> {
+        match self
+            .build_pipelined_submission(&ready, in_flight.pending())
+            .await
+        {
+            Ok((submission, lease)) => {
+                let submitter = self.batch_submitter.clone();
+                let batch = ready.prepared.batch.clone();
+                let started = std::time::Instant::now();
+                in_flight.push(
+                    &batch,
+                    async move {
+                        let result = submitter.send_submission(submission, lease).await;
+                        (ready, started, result)
+                    }
+                    .boxed(),
+                );
+                Ok(())
+            }
+            Err(error) => {
+                warn!(
+                    zone_block = ready.prepared.batch.zone_height,
+                    pending = in_flight.len(),
+                    %error,
+                    "Cannot pipeline batch submission; submitting in order"
+                );
+                let mut batches = self.drain_in_flight(in_flight, Vec::new()).await?;
+                batches.push(ready);
+                self.submit_in_order(batches).await
+            }
+        }
+    }
+
+    /// Check a batch against the portal and the pending batches, build its `submitBatch` call,
+    /// and lease its nonce.
+    async fn build_pipelined_submission(
+        &self,
+        ready: &ReadyBatch,
+        pending: &PendingTransitions,
+    ) -> Result<(BatchSubmission, NonceLease)> {
+        let batch = &ready.prepared.batch;
+        if let Some(tail) = pending.tail_block_hash() {
+            eyre::ensure!(
+                tail == batch.prev_block_hash,
+                "zone batch {} starts at {}, not at the newest pending batch's end {tail}",
+                batch.zone_height,
+                batch.prev_block_hash,
+            );
+        }
+        let portal_hash = self.batch_submitter.read_portal_block_hash().await?;
+        eyre::ensure!(
+            portal_hash == batch.prev_block_hash || pending.awaits_portal_at(portal_hash),
+            "portal block hash {portal_hash} is neither the predecessor {} of zone batch {} nor \
+             that of a pending batch",
+            batch.prev_block_hash,
+            batch.zone_height,
+        );
+        let ahead = pending.len() as u64;
+        let submission = self
+            .batch_submitter
+            .build_submission(
+                &ready.prepared,
+                ready.proof.as_ref(),
+                ready.certificate.as_ref(),
+                ready.verifier_mode,
+                ahead,
+            )
+            .await?;
+        // `lease` waits until no lease is out, so it would wait forever on the leases held by
+        // pending batches, which only this loop polls.
+        let lease = if pending.is_empty() {
+            self.config
+                .nonces
+                .lease(self.batch_submitter.l1_provider())
+                .await?
+        } else {
+            self.config
+                .nonces
+                .try_lease()
+                .ok_or_eyre("L1 nonce must be read again while batches are pending")?
+        };
+        Ok((submission, lease))
+    }
+
+    /// Record a confirmed pipelined batch, or drain the pipeline after a failed one and submit
+    /// the failed batch and every later one in order.
+    async fn settle_in_flight(
+        &mut self,
+        (ready, started, result): SubmissionOutcome,
+        in_flight: &mut InFlightBatches,
+    ) -> Result<()> {
+        match result {
+            Ok(event) => self.record_submitted_batch(ready, started, &event),
+            Err(error) => {
+                warn!(
+                    zone_block = ready.prepared.batch.zone_height,
+                    pending = in_flight.len(),
+                    %error,
+                    "Pipelined batch submission failed; submitting in order"
+                );
+                let batches = self.drain_in_flight(in_flight, vec![ready]).await?;
+                self.submit_in_order(batches).await
+            }
+        }
+    }
+
+    /// Drain the pipeline after the batch preparation task stopped, then return its result.
+    ///
+    /// Pending sends only make progress while [`InFlightBatches`] is polled, so returning without
+    /// draining would drop a dispatched batch, possibly before its transaction was broadcast.
+    /// This takes the task's join result, so every way it stops, including a panic, drains first.
+    /// Draining records every confirmed batch; the rest are prepared again after the restart. A
+    /// drain error is logged so it does not mask why preparation stopped.
+    async fn stop_after_preparation(
+        &mut self,
+        joined: std::result::Result<Result<()>, tokio::task::JoinError>,
+        in_flight: &mut InFlightBatches,
+    ) -> Result<()> {
+        let prepared = joined
+            .wrap_err("batch preparation task panicked")
+            .and_then(|prepared| prepared);
+        if !in_flight.is_empty() {
+            info!(
+                pending = in_flight.len(),
+                "Batch preparation stopped; waiting for pending submissions"
+            );
+        }
+        match self.drain_in_flight(in_flight, Vec::new()).await {
+            Ok(unrecorded) if !unrecorded.is_empty() => warn!(
+                unrecorded = unrecorded.len(),
+                "Pending batches not recorded after batch preparation stopped"
+            ),
+            Ok(_) => {}
+            Err(error) => warn!(
+                %error,
+                "Failed to record pending batches after batch preparation stopped"
+            ),
+        }
+        prepared
+    }
+
+    /// Wait for every pending receipt, which each time out after 30 seconds.
+    ///
+    /// `unconfirmed` holds batches older than every pending one that are already known not to be
+    /// recorded, such as a failed batch the caller popped, oldest first. Records confirmed batches
+    /// up to the first failure, counting `unconfirmed`, and returns the failed batch and every
+    /// later one, oldest first. A later batch is returned even if it was confirmed, because it
+    /// cannot be recorded before its predecessor; [`Self::submit_ready_batch`] then finds the
+    /// portal moved and rebuilds the pipeline.
+    async fn drain_in_flight(
+        &mut self,
+        in_flight: &mut InFlightBatches,
+        mut unconfirmed: Vec<ReadyBatch>,
+    ) -> Result<Vec<ReadyBatch>> {
+        while let Some((ready, started, result)) = in_flight.next().await {
+            match result {
+                Ok(event) if unconfirmed.is_empty() => {
+                    self.record_submitted_batch(ready, started, &event)?;
+                }
+                Ok(_) => unconfirmed.push(ready),
+                Err(error) => {
+                    warn!(
+                        zone_block = ready.prepared.batch.zone_height,
+                        %error,
+                        "Pending batch submission failed"
+                    );
+                    unconfirmed.push(ready);
+                }
+            }
+        }
+        Ok(unconfirmed)
+    }
+
+    /// Submit batches one at a time, each after the portal reached its predecessor.
+    async fn submit_in_order(&mut self, batches: Vec<ReadyBatch>) -> Result<()> {
+        for ready in batches {
+            self.submit_ready_batch(ready).await?;
+        }
+        Ok(())
+    }
+
+    /// Record a batch confirmed on L1 and hand its withdrawals to the withdrawal processor.
+    fn record_submitted_batch(
+        &mut self,
+        ready: ReadyBatch,
+        started: std::time::Instant,
+        event: &BatchSubmitted,
+    ) -> Result<()> {
+        let ReadyBatch {
+            prepared,
+            verifier_mode,
+            withdrawals,
+            ..
+        } = ready;
+        let batch_data = &prepared.batch;
+        let last_zone_block = batch_data.zone_height;
+        let portal_index =
+            if event.withdrawalQueueIndex == NO_QUEUE_INDEX {
+                None
+            } else {
+                Some(event.withdrawalQueueIndex.try_into().map_err(|_| {
+                    eyre::eyre!("withdrawal queue index overflow in BatchSubmitted")
+                })?)
+            };
+
+        self.metrics
+            .batch_submit_latency_seconds
+            .record(started.elapsed().as_secs_f64());
+        let previous_zone_block = self.submitted_zone_block();
+        let blocks_in_batch = last_zone_block - previous_zone_block;
+        info!(
+            last_zone_block,
+            blocks_in_batch,
+            zone_from = previous_zone_block + 1,
+            zone_to = last_zone_block,
+            prev_block_hash = %batch_data.prev_block_hash,
+            ?verifier_mode,
+            tempo_block_number = batch_data.tempo_block_number,
+            withdrawal_batch_index = event.withdrawalBatchIndex,
+            withdrawal_queue_index = %event.withdrawalQueueIndex,
+            withdrawal_queue_hash = %batch_data.withdrawal_queue_hash,
+            "Batch successfully submitted to L1"
+        );
+        self.metrics.batch_submit_success_total.increment(1);
+        self.metrics
+            .batch_size_blocks
+            .record(blocks_in_batch as f64);
+        self.metrics
+            .withdrawals_per_batch
+            .record(withdrawals.len() as f64);
+
+        self.submitted_zone_block
+            .store(last_zone_block, Ordering::Relaxed);
+        self.metrics
+            .latest_zone_block_submitted_to_l1
+            .set(last_zone_block as f64);
+
+        if let Some(portal_index) = portal_index {
+            if !withdrawals.is_empty() {
+                let count = withdrawals.len();
+                let mut store = self.withdrawal_store.lock();
+                if !store.add_batch(portal_index, withdrawals) {
+                    debug!(
+                        portal_index,
+                        count, "Withdrawal cache full; dropped reconstructible far-tail payload"
+                    );
+                }
+            }
+        } else if !batch_data.withdrawal_queue_hash.is_zero() || !withdrawals.is_empty() {
+            warn!(
+                withdrawal_queue_hash = %batch_data.withdrawal_queue_hash,
+                withdrawal_count = withdrawals.len(),
+                "submitBatch emitted NO_QUEUE_INDEX for a batch that locally had withdrawals"
+            );
+        }
+
+        self.withdrawal_notify.notify_one();
+        Ok(())
+    }
+
     /// Submit a prepared batch to the ZonePortal on L1 with exponential backoff retry.
     ///
     /// A portal mismatch or exhausted retries invalidates the pipeline so the monitor can restart
     /// from portal-confirmed state. The verifier mode, proof, and certificate stay fixed across
     /// retries.
     async fn submit_ready_batch(&mut self, ready: ReadyBatch) -> Result<()> {
-        let ReadyBatch {
-            prepared,
-            proof,
-            verifier_mode,
-            certificate,
-            withdrawals,
-        } = ready;
-        let batch_data = &prepared.batch;
+        let batch_data = &ready.prepared.batch;
         let last_zone_block = batch_data.zone_height;
         let mut delay = INITIAL_RETRY_DELAY;
 
@@ -778,76 +1146,15 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
             match self
                 .batch_submitter
                 .submit_batch(
-                    &prepared,
-                    proof.as_ref(),
-                    certificate.as_ref(),
-                    verifier_mode,
+                    &ready.prepared,
+                    ready.proof.as_ref(),
+                    ready.certificate.as_ref(),
+                    ready.verifier_mode,
                 )
                 .await
             {
                 Ok(event) => {
-                    let portal_index = if event.withdrawalQueueIndex == NO_QUEUE_INDEX {
-                        None
-                    } else {
-                        Some(event.withdrawalQueueIndex.try_into().map_err(|_| {
-                            eyre::eyre!("withdrawal queue index overflow in BatchSubmitted")
-                        })?)
-                    };
-
-                    self.metrics
-                        .batch_submit_latency_seconds
-                        .record(submit_started.elapsed().as_secs_f64());
-                    let previous_zone_block = self.submitted_zone_block();
-                    let blocks_in_batch = last_zone_block - previous_zone_block;
-                    info!(
-                        last_zone_block,
-                        blocks_in_batch,
-                        zone_from = previous_zone_block + 1,
-                        zone_to = last_zone_block,
-                        prev_block_hash = %batch_data.prev_block_hash,
-                        ?verifier_mode,
-                        tempo_block_number = batch_data.tempo_block_number,
-                        withdrawal_batch_index = event.withdrawalBatchIndex,
-                        withdrawal_queue_index = %event.withdrawalQueueIndex,
-                        withdrawal_queue_hash = %batch_data.withdrawal_queue_hash,
-                        "Batch successfully submitted to L1"
-                    );
-                    self.metrics.batch_submit_success_total.increment(1);
-                    self.metrics
-                        .batch_size_blocks
-                        .record(blocks_in_batch as f64);
-                    self.metrics
-                        .withdrawals_per_batch
-                        .record(withdrawals.len() as f64);
-
-                    self.submitted_zone_block
-                        .store(last_zone_block, Ordering::Relaxed);
-                    self.metrics
-                        .latest_zone_block_submitted_to_l1
-                        .set(last_zone_block as f64);
-
-                    if let Some(portal_index) = portal_index {
-                        if !withdrawals.is_empty() {
-                            let count = withdrawals.len();
-                            let mut store = self.withdrawal_store.lock();
-                            if !store.add_batch(portal_index, withdrawals) {
-                                debug!(
-                                    portal_index,
-                                    count,
-                                    "Withdrawal cache full; dropped reconstructible far-tail payload"
-                                );
-                            }
-                        }
-                    } else if !batch_data.withdrawal_queue_hash.is_zero() || !withdrawals.is_empty()
-                    {
-                        warn!(
-                            withdrawal_queue_hash = %batch_data.withdrawal_queue_hash,
-                            withdrawal_count = withdrawals.len(),
-                            "submitBatch emitted NO_QUEUE_INDEX for a batch that locally had withdrawals"
-                        );
-                    }
-
-                    self.withdrawal_notify.notify_one();
+                    self.record_submitted_batch(ready, submit_started, &event)?;
                     return Ok(());
                 }
                 Err(BatchSubmitError::PortalAdvanced) => {
@@ -875,7 +1182,7 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
 
                     // A failed submission may mean L1 crossed a prover-policy hardfork while this
                     // batch was being prepared. Rebuild it with the current verifier in that case.
-                    if let Some(proved) = proof.as_ref().map(|proof| proof.hardfork) {
+                    if let Some(proved) = ready.proof.as_ref().map(|proof| proof.hardfork) {
                         match active_l1_hardfork(
                             self.batch_submitter.l1_provider(),
                             self.config.chain_spec.as_ref(),
@@ -1180,6 +1487,7 @@ mod tests {
             batch_anchor_config: BatchAnchorConfig::default(),
             settlements: None,
             nonces: NonceLane::new(Address::ZERO),
+            max_in_flight_batches: DEFAULT_MAX_IN_FLIGHT_SETTLEMENT_BATCHES,
         };
         let l1_provider = mock_provider(l1);
         let chain_spec = config.chain_spec.clone();
@@ -1239,6 +1547,305 @@ mod tests {
             certificate: None,
             withdrawals: Vec::new(),
         }
+    }
+
+    fn next_batch_data() -> BatchData {
+        BatchData {
+            zone_height: 30,
+            prev_block_hash: B256::repeat_byte(0xcc),
+            next_block_hash: B256::repeat_byte(0xee),
+            withdrawal_batch_index: 2,
+            ..test_batch_data()
+        }
+    }
+
+    fn pending_receipt() -> BoxFuture<'static, SubmissionOutcome> {
+        futures::future::pending().boxed()
+    }
+
+    fn failed_receipt(batch: BatchData) -> BoxFuture<'static, SubmissionOutcome> {
+        futures::future::ready((
+            ready_batch(batch),
+            std::time::Instant::now(),
+            Err(BatchSubmitError::Other(eyre::eyre!("receipt timed out"))),
+        ))
+        .boxed()
+    }
+
+    #[tokio::test]
+    async fn in_flight_batches_yield_in_submission_order() {
+        let first = test_batch_data();
+        let second = next_batch_data();
+        let mut in_flight = InFlightBatches::default();
+        in_flight.push(&first, failed_receipt(first.clone()));
+        in_flight.push(&second, failed_receipt(second.clone()));
+
+        assert_eq!(in_flight.len(), 2);
+        assert_eq!(
+            in_flight.pending().tail_block_hash(),
+            Some(second.next_block_hash)
+        );
+        assert!(in_flight.pending().awaits_portal_at(first.prev_block_hash));
+        assert!(in_flight.pending().awaits_portal_at(second.prev_block_hash));
+        assert!(!in_flight.pending().awaits_portal_at(second.next_block_hash));
+
+        let (ready, _, _) = in_flight.next().await.unwrap();
+        assert_eq!(ready.prepared.batch.zone_height, first.zone_height);
+        assert!(!in_flight.pending().awaits_portal_at(first.prev_block_hash));
+        let (ready, _, _) = in_flight.next().await.unwrap();
+        assert_eq!(ready.prepared.batch.zone_height, second.zone_height);
+        assert!(in_flight.is_empty());
+        assert!(in_flight.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn pipelined_batch_must_extend_newest_pending_batch() {
+        let l1 = Asserter::new();
+        let monitor = test_monitor(l1.clone(), TestZoneProvider::new());
+        let mut in_flight = InFlightBatches::default();
+        in_flight.push(&test_batch_data(), pending_receipt());
+        let unlinked = BatchData {
+            prev_block_hash: B256::repeat_byte(0x99),
+            ..next_batch_data()
+        };
+
+        let error = monitor
+            .build_pipelined_submission(&ready_batch(unlinked), in_flight.pending())
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("not at the newest pending batch's end")
+        );
+        assert!(l1.read_q().is_empty(), "rejected before reading L1");
+    }
+
+    #[test_case::test_case(B256::repeat_byte(0xbb) => true ; "portal at pending batch predecessor")]
+    #[test_case::test_case(B256::repeat_byte(0xcc) => true ; "portal at batch predecessor")]
+    #[test_case::test_case(B256::repeat_byte(0xee) => false ; "portal past batch")]
+    #[test_case::test_case(B256::repeat_byte(0x99) => false ; "portal on another chain")]
+    fn pipelined_batch_accepts_portal_at_pending_predecessors(portal_hash: B256) -> bool {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let l1 = Asserter::new();
+                let monitor = test_monitor(l1.clone(), TestZoneProvider::new());
+                let mut in_flight = InFlightBatches::default();
+                in_flight.push(&test_batch_data(), pending_receipt());
+                l1.push_success(&abi_encode_b256(portal_hash));
+
+                let error = monitor
+                    .build_pipelined_submission(
+                        &ready_batch(next_batch_data()),
+                        in_flight.pending(),
+                    )
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                // An accepted portal hash proceeds to building the call, which needs a signer
+                // this monitor does not have.
+                !error.contains("is neither the predecessor")
+            })
+    }
+
+    #[test_case::test_case(true ; "known nonce continues after pending batch")]
+    #[test_case::test_case(false ; "unknown nonce stops pipelining")]
+    #[tokio::test]
+    async fn pipelined_batch_leases_next_nonce_with_fixed_gas(nonce_known: bool) {
+        let l1 = Asserter::new();
+        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new());
+        monitor.batch_submitter = Arc::new(BatchSubmitter::with_signer_and_anchor_config(
+            monitor.config.portal_address,
+            mock_provider(l1.clone()),
+            monitor.config.chain_spec.clone(),
+            PrivateKeySigner::random(),
+            BatchAnchorConfig::default(),
+        ));
+        // The pending batch holds nonce 7 until its receipt arrives.
+        let _pending_lease = if nonce_known {
+            l1.push_success(&"0x7");
+            Some(
+                monitor
+                    .config
+                    .nonces
+                    .lease(monitor.batch_submitter.l1_provider())
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        let mut in_flight = InFlightBatches::default();
+        in_flight.push(&test_batch_data(), pending_receipt());
+
+        // The portal is still at the pending batch's predecessor and withdrawal batch index.
+        l1.push_success(&abi_encode_b256(B256::repeat_byte(0xbb)));
+        l1.push_success(&mock_l1_header(1_000));
+        l1.push_success(&abi_encode_multicall(vec![
+            abi_encode_u64(0),
+            abi_encode_u64(1),
+            abi_encode_u64(1),
+            true.abi_encode().into(),
+            Address::ZERO.abi_encode().into(),
+            abi_encode_u64(42),
+            abi_encode_u64(42431),
+        ]));
+        // One block past the anchor, where gas estimation could see the anchor hash.
+        l1.push_success(&"0x7c");
+        l1.push_success(&mock_l1_header(1_000));
+
+        let result = monitor
+            .build_pipelined_submission(&ready_batch(next_batch_data()), in_flight.pending())
+            .await;
+
+        assert!(l1.read_q().is_empty());
+        if nonce_known {
+            let (submission, lease) = result.unwrap();
+            assert_eq!(lease.nonce(), 8);
+            assert!(submission.fixed_gas_for_test());
+        } else {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("L1 nonce must be read again"));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_pipelined_batch_is_resubmitted_in_order() {
+        let l1 = Asserter::new();
+        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new());
+        let mut in_flight = InFlightBatches::default();
+        in_flight.push(&next_batch_data(), failed_receipt(next_batch_data()));
+        // The portal moved elsewhere, so the in-order retry of the failed batch rebuilds.
+        l1.push_success(&abi_encode_b256(B256::repeat_byte(0x99)));
+
+        let failed = (
+            ready_batch(test_batch_data()),
+            std::time::Instant::now(),
+            Err(BatchSubmitError::Other(eyre::eyre!("receipt timed out"))),
+        );
+        let error = monitor
+            .settle_in_flight(failed, &mut in_flight)
+            .await
+            .unwrap_err();
+
+        assert!(in_flight.is_empty(), "pending batches are drained first");
+        assert!(
+            error.to_string().contains("for zone batch 20"),
+            "the failed batch is retried before later ones: {error}"
+        );
+        assert_eq!(monitor.submitted_zone_block(), 10);
+        assert!(l1.read_q().is_empty());
+    }
+
+    fn confirmed_receipt(batch: BatchData) -> BoxFuture<'static, SubmissionOutcome> {
+        let event = BatchSubmitted {
+            withdrawalBatchIndex: batch.withdrawal_batch_index,
+            withdrawalQueueIndex: NO_QUEUE_INDEX,
+            nextProcessedDepositQueueHash: B256::ZERO,
+            nextBlockHash: batch.next_block_hash,
+            withdrawalQueueHash: batch.withdrawal_queue_hash,
+            lastProcessedDepositNumber: 0,
+            lastProcessedEnabledTokenCount: 0,
+        };
+        futures::future::ready((ready_batch(batch), std::time::Instant::now(), Ok(event))).boxed()
+    }
+
+    #[tokio::test]
+    async fn confirmed_batch_is_not_recorded_ahead_of_failed_predecessor() {
+        let l1 = Asserter::new();
+        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new());
+        let mut in_flight = InFlightBatches::default();
+        // The later batch confirmed, but its predecessor's receipt failed.
+        in_flight.push(&next_batch_data(), confirmed_receipt(next_batch_data()));
+        // The portal moved elsewhere, so the in-order retry of the failed batch rebuilds.
+        l1.push_success(&abi_encode_b256(B256::repeat_byte(0x99)));
+
+        let failed = (
+            ready_batch(test_batch_data()),
+            std::time::Instant::now(),
+            Err(BatchSubmitError::Other(eyre::eyre!("receipt timed out"))),
+        );
+        let error = monitor
+            .settle_in_flight(failed, &mut in_flight)
+            .await
+            .unwrap_err();
+
+        assert!(in_flight.is_empty(), "pending batches are drained first");
+        assert!(
+            error.to_string().contains("for zone batch 20"),
+            "the failed batch is retried before later ones: {error}"
+        );
+        assert_eq!(
+            monitor.submitted_zone_block(),
+            10,
+            "the confirmed later batch is not recorded ahead of its failed predecessor"
+        );
+        assert!(l1.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn preparation_failure_drains_pending_batches_first() {
+        let l1 = Asserter::new();
+        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new());
+        let mut in_flight = InFlightBatches::default();
+        // The send future is lazy: it only resolves if the pipeline is polled before returning.
+        in_flight.push(&test_batch_data(), confirmed_receipt(test_batch_data()));
+
+        let error = monitor
+            .stop_after_preparation(
+                Ok(Err(eyre::eyre!("proof generation failed"))),
+                &mut in_flight,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("proof generation failed"),
+            "the preparation error is returned: {error}"
+        );
+        assert!(in_flight.is_empty(), "pending batches are drained first");
+        assert_eq!(
+            monitor.submitted_zone_block(),
+            20,
+            "the batch dispatched before preparation failed is recorded"
+        );
+        assert!(l1.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn preparation_panic_drains_pending_batches_first() {
+        let l1 = Asserter::new();
+        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new());
+        let mut in_flight = InFlightBatches::default();
+        // The send future is lazy: it only resolves if the pipeline is polled before returning.
+        in_flight.push(&test_batch_data(), confirmed_receipt(test_batch_data()));
+        let panicked = tokio::spawn(async { panic!("batch preparer panicked") })
+            .await
+            .map(|()| Ok(()));
+        assert!(panicked.as_ref().is_err_and(|error| error.is_panic()));
+
+        let error = monitor
+            .stop_after_preparation(panicked, &mut in_flight)
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("batch preparation task panicked"),
+            "the panic is returned: {error}"
+        );
+        assert!(in_flight.is_empty(), "pending batches are drained first");
+        assert_eq!(
+            monitor.submitted_zone_block(),
+            20,
+            "the batch dispatched before preparation panicked is recorded"
+        );
+        assert!(l1.read_q().is_empty());
     }
 
     #[tokio::test]
@@ -1482,6 +2089,7 @@ mod tests {
             batch_anchor_config: BatchAnchorConfig::default(),
             settlements: None,
             nonces: NonceLane::new(Address::ZERO),
+            max_in_flight_batches: DEFAULT_MAX_IN_FLIGHT_SETTLEMENT_BATCHES,
         };
 
         l1.push_failure_msg("boom");

@@ -30,7 +30,8 @@ use crate::{
 };
 use zone_checker::{CheckerConfig, CheckerExEx, CheckerMode};
 use zone_sequencer::{
-    BatchAnchorConfig, DEFAULT_MAX_IN_FLIGHT_WITHDRAWAL_BATCHES, DEFAULT_MAX_WITHDRAWAL_BATCH_GAS,
+    BatchAnchorConfig, DEFAULT_MAX_IN_FLIGHT_SETTLEMENT_BATCHES,
+    DEFAULT_MAX_IN_FLIGHT_WITHDRAWAL_BATCHES, DEFAULT_MAX_WITHDRAWAL_BATCH_GAS,
     HardforkProverAddress, MAX_WITHDRAWAL_BATCH_GAS, ProverAddresses, WithdrawalBatchLimits,
 };
 
@@ -414,6 +415,7 @@ async fn configure_sequencing(
                 max_batch_gas: args.withdrawal_max_batch_gas,
                 max_in_flight_batches: args.withdrawal_max_in_flight_batches,
             },
+            max_in_flight_settlement_batches: args.settlement_max_in_flight_batches,
             deposit_allowlist,
         });
     }
@@ -713,6 +715,14 @@ pub struct ZoneArgs {
         value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
     )]
     pub withdrawal_max_in_flight_batches: usize,
+
+    /// Maximum number of ordered submitBatch transactions kept in flight.
+    #[arg(
+        long = "settlement-max-in-flight-batches",
+        env = "SETTLEMENT_MAX_IN_FLIGHT_BATCHES",
+        default_value_t = DEFAULT_MAX_IN_FLIGHT_SETTLEMENT_BATCHES
+    )]
+    pub settlement_max_in_flight_batches: std::num::NonZeroUsize,
 
     /// Maximum number of concurrent L1 receipt fetches.
     #[arg(
