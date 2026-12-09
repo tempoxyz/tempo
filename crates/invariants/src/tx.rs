@@ -2,7 +2,7 @@
 
 use std::{fmt, sync::Arc};
 
-use alloy_consensus::Transaction as _;
+use alloy_consensus::{Transaction as _, transaction::TxHashRef as _};
 use alloy_primitives::{KECCAK256_EMPTY, U256};
 use evm2::{EvmFeatures, SpecId, constants::MAX_INITCODE_SIZE, version::GasId};
 use invariants_core::{CallKind, Outcome, check, ensure, ensure_le};
@@ -18,7 +18,7 @@ use tempo_primitives::{
 
 use crate::{
     AccountState, Change, Check, Checked, TempoHardfork, Tx, TxOutcome,
-    model::{Reader, Scope},
+    model::{self, Reader, Scope},
     storage::Changed,
     storage_credits,
 };
@@ -33,6 +33,7 @@ pub const TIME_WINDOW: &str = "TEMPO-TX-TIME-WINDOW";
 pub const FEE_PAYER: &str = "TEMPO-TX-FEE-PAYER";
 pub const PROTOCOL_NONCE: &str = "TEMPO-TX-PROTOCOL-NONCE";
 pub const STATE_CREATION_GAS: &str = "TEMPO-TX-STATE-CREATION-GAS";
+pub const EXPIRING_NONCE_REPLAY: &str = "TEMPO-TX-EXPIRING-NONCE-REPLAY";
 
 /// EIP-3529 refund quotient applied before T7.
 const PRE_T7_REFUND_QUOTIENT: u64 = 5;
@@ -286,6 +287,22 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
             ensure!(spent >= required, "created {} slots, {} contracts, and {} code bytes requiring at least {required} gas, tx spent only {spent}", state.created_slots, state.created_contracts, state.created_code_bytes)
         },
     },
+    check! {
+        id: EXPIRING_NONCE_REPLAY,
+        doc: "From T1, an expiring-nonce Tempo AA transaction executes only while its replay entry in the nonce manager is unset or expired at the block timestamp, and records its valid_before there. The entry is keyed by the transaction hash before T1B and from T1B by the sender-scoped identifier, which excludes the fee payer's signature, so a copy re-signed by another sponsor is a replay.",
+        tip: "TIP-1009",
+        covers: ["E1"],
+        since: TempoHardfork::T1,
+        judge: |state: &TxState| {
+            let seen = state.expiring_nonce_seen?;
+            let TempoTxEnvelope::AA(aa) = state.tx.inner() else {
+                return None;
+            };
+            let valid_before = aa.tx().valid_before?.get();
+            let now = state.tx.block.timestamp;
+            ensure!(seen.before <= now && seen.after == valid_before, "expiring-nonce entry went from expiry {} to {} at timestamp {now}, want an unset or expired entry recording valid_before {valid_before}", seen.before, seen.after)
+        },
+    },
 ];
 
 impl Checked<TempoHardfork> for Tx {
@@ -302,6 +319,9 @@ pub struct TxState {
     pub created_slots: u64,
     pub created_contracts: u64,
     pub created_code_bytes: u64,
+    /// The expiry an expiring-nonce transaction's replay entry held before and after it, `None`
+    /// for other transactions or a state that lacks the entry.
+    pub expiring_nonce_seen: Option<Change<u64>>,
 }
 
 impl fmt::Display for TxState {
@@ -339,6 +359,23 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             .changed(diff)
         }
         _ => None,
+    };
+    let expiring_nonce_seen = if is_expiring {
+        let replay_hash = if tx.block.spec.is_t1b() {
+            tx.inner().unique_tx_identifier(tx.signer())
+        } else {
+            *tx.tx_hash()
+        };
+        model::around(
+            reader,
+            diff,
+            &Slot::<u64>::new(
+                replay_hash.mapping_slot(nonce::slots::EXPIRING_NONCE_SEEN),
+                NONCE_PRECOMPILE_ADDRESS,
+            ),
+        )
+    } else {
+        None
     };
     let (created_slots, created_contracts, created_code_bytes) = if tx.block.spec.is_t1() {
         let slots = u64::try_from(
@@ -383,6 +420,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             created_slots,
             created_contracts,
             created_code_bytes,
+            expiring_nonce_seen,
         },
     );
 }
@@ -473,6 +511,7 @@ pub(crate) mod tests {
             created_slots: 0,
             created_contracts: 0,
             created_code_bytes: 0,
+            expiring_nonce_seen: None,
         }
     }
 
@@ -815,6 +854,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn expiring_nonce_replay_requires_unset_or_expired_entry() {
+        for (spec, before, after, broken) in [
+            (TempoHardfork::T1, 0, 110, false),
+            (TempoHardfork::T4, 0, 110, false),
+            (TempoHardfork::T4, 100, 110, false),
+            (TempoHardfork::T4, 101, 110, true),
+            (TempoHardfork::T4, 110, 110, true),
+            (TempoHardfork::T4, 0, 0, true),
+            (TempoHardfork::T4, 0, 111, true),
+        ] {
+            let tx = aa_tx(
+                block_env(spec),
+                TempoTransaction {
+                    chain_id: 1,
+                    nonce_key: TEMPO_EXPIRING_NONCE_KEY,
+                    gas_limit: 100_000,
+                    valid_before: NonZeroU64::new(110),
+                    calls: vec![Call::new(SPONSOR, Bytes::new())],
+                    ..Default::default()
+                },
+                secp_sig(),
+                SENDER,
+            );
+            let mut state = nonce_state(Arc::new(tx), 7, 7);
+            state.expiring_nonce_seen = Some(Change { before, after });
+            assert_eq!(
+                fired_state(&state),
+                if broken {
+                    &[EXPIRING_NONCE_REPLAY][..]
+                } else {
+                    &[]
+                }
+            );
+        }
+    }
+
+    #[test]
     fn state_creation_gas_enforces_slot_and_create_floors() {
         for (spec, gas_spent, created_slots, created_contracts, created_code_bytes, broken) in [
             (TempoHardfork::T4, 249_999, 1, 0, 0, true),
@@ -840,6 +916,7 @@ pub(crate) mod tests {
                 created_slots,
                 created_contracts,
                 created_code_bytes,
+                expiring_nonce_seen: None,
             };
             assert_eq!(
                 fired_state(&state),

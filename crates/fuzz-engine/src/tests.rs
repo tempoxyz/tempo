@@ -29,7 +29,7 @@ use reth_trie_common::{
 use tempo_chainspec::{
     constants::{
         gas::TEMPO_T1_TX_GAS_LIMIT_CAP,
-        moderato::{MODERATO_CHAIN_ID, MODERATO_T4_TIMESTAMP},
+        moderato::{MODERATO_CHAIN_ID, MODERATO_T1A_TIMESTAMP, MODERATO_T4_TIMESTAMP},
     },
     hardfork::{TempoHardfork, TempoHardforks},
 };
@@ -176,6 +176,19 @@ fn subblocks_system_tx(block_number: u64) -> Bytes {
     )
     .encoded_2718()
     .into()
+}
+
+/// A block before T4 at `header` holding `txs` from [`SENDER`], closed by the end-of-block
+/// system transaction consensus requires there.
+fn pre_t4_block(header: BlockContextInput, mut txs: Vec<Bytes>) -> TempoBlock {
+    let mut senders = vec![SENDER; txs.len()];
+    txs.push(subblocks_system_tx(header.block_number));
+    senders.push(Address::ZERO);
+    TempoBlock {
+        header: BlockHeaderInput::Context(header),
+        txs,
+        senders,
+    }
 }
 
 /// A block at T4 holding `txs` from [`SENDER`].
@@ -2228,14 +2241,7 @@ fn tip403_compound_policies_are_gated_to_t2() {
     };
     use tempo_precompiles::tip403_registry::slots as tip403_slots;
 
-    let make_t1_block = |tx: Bytes| {
-        let header = context(TempoHardfork::T1, 0);
-        TempoBlock {
-            txs: vec![tx, subblocks_system_tx(header.block_number)],
-            header: BlockHeaderInput::Context(header),
-            senders: vec![SENDER, Address::ZERO],
-        }
-    };
+    let make_t1_block = |tx: Bytes| pre_t4_block(context(TempoHardfork::T1, 0), vec![tx]);
 
     // Valid T1 state: simple policy views and pre-T2 compound absence hold; T2 compound views stay inactive.
     let create = call(
@@ -2730,6 +2736,7 @@ fn tempo_aa_tx_invariants_arm() {
         tx::TIME_WINDOW,
         tx::FEE_PAYER,
         tx::PROTOCOL_NONCE,
+        tx::EXPIRING_NONCE_REPLAY,
     ] {
         assert!(counts(&outcome, id).1 > 0, "{id} did not arm");
     }
@@ -3016,58 +3023,77 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
 }
 
 #[test]
-fn expiring_nonce_cross_sponsor_replay_rejected_on_t1b_plus() {
+fn expiring_nonce_cross_sponsor_copy_is_replay_only_from_t1b() {
     let amount = U256::from(1_000_000u64);
-    let base = TempoTransaction {
-        nonce_key: TEMPO_EXPIRING_NONCE_KEY,
-        max_fee_per_gas: 1_000_000_000,
-        fee_token: Some(PATH_USD_ADDRESS),
-        valid_before: NonZeroU64::new(T4_NOW + 15),
-        calls: vec![Call::new(
-            PATH_USD_ADDRESS,
-            ITIP20::transferCall {
-                to: RECIPIENT,
-                amount,
-            }
-            .abi_encode(),
-        )],
-        ..aa_base()
+    // Two copies of one expiring-nonce transfer valid until `now + 15`, co-signed by different
+    // sponsors, and the genesis edits funding both.
+    let sponsored_copies = |now: u64| {
+        let base = TempoTransaction {
+            nonce_key: TEMPO_EXPIRING_NONCE_KEY,
+            max_fee_per_gas: 1_000_000_000,
+            fee_token: Some(PATH_USD_ADDRESS),
+            valid_before: NonZeroU64::new(now + 15),
+            calls: vec![Call::new(
+                PATH_USD_ADDRESS,
+                ITIP20::transferCall {
+                    to: RECIPIENT,
+                    amount,
+                }
+                .abi_encode(),
+            )],
+            ..aa_base()
+        };
+        let sponsor_a_sig = Signature::test_signature();
+        let sponsor_b_sig = Signature::new(U256::from(2), U256::from(2), false);
+        let fee_hash = base.fee_payer_signature_hash(SENDER);
+        let sponsor_a = sponsor_a_sig
+            .recover_address_from_prehash(&fee_hash)
+            .expect("valid sponsor A signature");
+        let sponsor_b = sponsor_b_sig
+            .recover_address_from_prehash(&fee_hash)
+            .expect("valid sponsor B signature");
+        assert_ne!(sponsor_a, sponsor_b);
+        assert_ne!(sponsor_a, SENDER);
+        assert_ne!(sponsor_b, SENDER);
+
+        let tx_a = encode_aa(TempoTransaction {
+            fee_payer_signature: Some(sponsor_a_sig),
+            ..base.clone()
+        });
+        let tx_b = encode_aa(TempoTransaction {
+            fee_payer_signature: Some(sponsor_b_sig),
+            ..base
+        });
+
+        let sponsor_fund = U256::from(10_000_000_000_000_000u64);
+        let mut path_usd = path_usd(&mut genesis_state()).clone();
+        for sponsor in [sponsor_a, sponsor_b] {
+            *path_usd
+                .storage
+                .entry(sponsor.mapping_slot(tip20_slots::BALANCES))
+                .or_default() += sponsor_fund;
+            *path_usd.storage.entry(TOTAL_SUPPLY).or_default() += sponsor_fund;
+        }
+        let edits = StateInput {
+            accounts: [(PATH_USD_ADDRESS, path_usd)].into(),
+        };
+        (tx_a, tx_b, edits)
     };
-    let sponsor_a_sig = Signature::test_signature();
-    let sponsor_b_sig = Signature::new(U256::from(2), U256::from(2), false);
-    let fee_hash = base.fee_payer_signature_hash(SENDER);
-    let sponsor_a = sponsor_a_sig
-        .recover_address_from_prehash(&fee_hash)
-        .expect("valid sponsor A signature");
-    let sponsor_b = sponsor_b_sig
-        .recover_address_from_prehash(&fee_hash)
-        .expect("valid sponsor B signature");
-    assert_ne!(sponsor_a, sponsor_b);
-    assert_ne!(sponsor_a, SENDER);
-    assert_ne!(sponsor_b, SENDER);
 
-    let tx_a = encode_aa(TempoTransaction {
-        fee_payer_signature: Some(sponsor_a_sig),
-        ..base.clone()
-    });
-    let tx_b = encode_aa(TempoTransaction {
-        fee_payer_signature: Some(sponsor_b_sig),
-        ..base
-    });
+    // Before T1B the replay entry is keyed by the transaction hash, which covers the fee
+    // payer's signature, so each sponsor's copy executes once.
+    let t1_now = MODERATO_T1A_TIMESTAMP - 1;
+    let (tx_a, tx_b, edits) = sponsored_copies(t1_now);
+    let t1_block = pre_t4_block(context(TempoHardfork::T1, t1_now), vec![tx_a, tx_b]);
+    let (t1_outcome, t1_rejection) =
+        run_on(&Tempo, input(PreState::Genesis(edits), vec![t1_block]));
+    assert_eq!(t1_outcome.error, ErrorClass::None, "{t1_rejection:?}");
+    assert_eq!(t1_outcome.invariant_failures, []);
+    assert_eq!(t1_outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(t1_outcome.receipts[1].outcome, TxOutcome::Success);
+    assert_eq!(counts(&t1_outcome, tx::EXPIRING_NONCE_REPLAY).1, 2);
 
-    let sponsor_fund = U256::from(10_000_000_000_000_000u64);
-    let mut path_usd = path_usd(&mut genesis_state()).clone();
-    for sponsor in [sponsor_a, sponsor_b] {
-        *path_usd
-            .storage
-            .entry(sponsor.mapping_slot(tip20_slots::BALANCES))
-            .or_default() += sponsor_fund;
-        *path_usd.storage.entry(TOTAL_SUPPLY).or_default() += sponsor_fund;
-    }
-    let edits = StateInput {
-        accounts: [(PATH_USD_ADDRESS, path_usd)].into(),
-    };
-
+    let (tx_a, tx_b, edits) = sponsored_copies(T4_NOW);
     let mut pre_state = exact_genesis(
         edits.clone(),
         &[block(
@@ -3128,6 +3154,7 @@ fn expiring_nonce_cross_sponsor_replay_rejected_on_t1b_plus() {
     assert_eq!(outcome.invariant_failures, []);
     assert_eq!(outcome.receipts.len(), 1);
     assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(counts(&outcome, tx::EXPIRING_NONCE_REPLAY).1, 1);
     let recipient_balance = storage_at(&outcome.state_diff.total, PATH_USD_ADDRESS)
         .find(|change| change.slot == RECIPIENT.mapping_slot(tip20_slots::BALANCES))
         .expect("recipient balance changed");
