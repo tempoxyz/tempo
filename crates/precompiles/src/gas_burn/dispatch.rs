@@ -1,14 +1,25 @@
 //! ABI dispatch for the [`GasBurn`] precompile.
 
-use crate::{Precompile, dispatch, gas_burn::GasBurn, view};
+use crate::{
+    Precompile, charge_input_cost, dispatch,
+    gas_burn::{BURN_GAS_CALLDATA_LEN, GasBurn},
+    view,
+};
 use alloy::primitives::Address;
 use evm2::precompiles::PrecompileResult;
 use tempo_contracts::precompiles::IGasBurn;
 
 impl Precompile for GasBurn {
-    /// Charges no input cost, so a call consumes exactly the gas it burns. Decoding the fixed-size
-    /// `burnGas` calldata is constant work, and the caller already paid to place it in memory.
+    /// Charges no input cost for canonical `burnGas` calldata, so such a call consumes exactly the
+    /// gas it burns. Any other length pays the input cost like every other precompile, which keeps
+    /// copying long calldata bounded by gas.
     fn call(&mut self, calldata: &[u8], _msg_sender: Address) -> PrecompileResult {
+        if calldata.len() != BURN_GAS_CALLDATA_LEN
+            && let Some(err) = charge_input_cost(&mut self.storage, calldata)
+        {
+            return err;
+        }
+
         dispatch!(
             calldata,
             |call| match call {

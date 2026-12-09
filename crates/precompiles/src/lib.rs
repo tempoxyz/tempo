@@ -367,11 +367,13 @@ where
             )));
         }
 
-        // GasBurn charges no input cost, so a call with less gas than the input cost can still
-        // burn a smaller amount.
-        if message.call_target != GAS_BURN_ADDRESS
-            && !has_input_gas(self.spec, evm.message_input(message).len(), gas.remaining())
-        {
+        // GasBurn charges no input cost for canonical `burnGas` calldata, so such a call with less
+        // gas than the input cost can still burn a smaller amount. Any other length keeps the
+        // check, so copying the input below stays bounded by gas.
+        let input_len = evm.message_input(message).len();
+        let free_input =
+            message.call_target == GAS_BURN_ADDRESS && input_len == gas_burn::BURN_GAS_CALLDATA_LEN;
+        if !free_input && !has_input_gas(self.spec, input_len, gas.remaining()) {
             return Some(Err(PrecompileHalt::OutOfGas.into()));
         }
         Some(self.execute_in_frame(evm, message, gas, |input| {
@@ -1340,6 +1342,27 @@ mod tests {
         gas_limit: u64,
         amount: U256,
     ) -> Option<u64> {
+        let input = IGasBurn::burnGasCall { amount }.abi_encode();
+        gas_burn_spent(kind, gas_limit, input)
+    }
+
+    /// Calldata longer than canonical `burnGas` calldata pays the input cost of 30 gas per word,
+    /// so the copy of long input stays bounded by gas.
+    #[test_case(1_000_000, 32 => Some(90))]
+    #[test_case(1_000_000, 1 => Some(60))]
+    #[test_case(89, 32 => None)]
+    fn test_gas_burn_charges_input_cost_for_trailing_bytes(
+        gas_limit: u64,
+        trailing: usize,
+    ) -> Option<u64> {
+        let mut input = IGasBurn::burnGasCall { amount: U256::ZERO }.abi_encode();
+        input.resize(input.len() + trailing, 0);
+        gas_burn_spent(MessageKind::Call, gas_limit, input)
+    }
+
+    /// Returns the gas spent by a successful call to GasBurn with `input`, or `None` when it runs
+    /// out of gas.
+    fn gas_burn_spent(kind: MessageKind, gas_limit: u64, input: Vec<u8>) -> Option<u64> {
         let mut evm = test_evm(TempoHardfork::T15, false);
         let message = Message::<TestTypes> {
             kind,
@@ -1347,7 +1370,7 @@ mod tests {
             destination: GAS_BURN_ADDRESS,
             call_target: GAS_BURN_ADDRESS,
             code_address: GAS_BURN_ADDRESS,
-            input: Bytes::from(IGasBurn::burnGasCall { amount }.abi_encode()).into(),
+            input: Bytes::from(input).into(),
             ..Default::default()
         };
         let mut gas = GasTracker::new(gas_limit);
