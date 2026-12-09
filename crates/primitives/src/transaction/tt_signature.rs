@@ -155,10 +155,7 @@ pub enum PrimitiveSignature {
     /// WebAuthn signature with variable-length authenticator data
     WebAuthn(WebAuthnSignature),
 
-    /// SLH-DSA-SHAKE-128s signature with embedded public key (7,889 bytes). It deserializes only
-    /// as a transaction's own [`TempoSignature::Primitive`]: owner approvals deserialize through
-    /// their RLP encoding.
-    #[cfg_attr(feature = "serde", serde(skip_deserializing))]
+    /// SLH-DSA-SHAKE-128s signature with embedded public key (7,889 bytes, TIP-1190).
     SlhDsa128s(SlhDsa128sSignature),
 }
 
@@ -908,10 +905,6 @@ impl From<AccountSignatureError> for &'static str {
 #[cfg_attr(test, reth_codecs::add_arbitrary_tests(compact, rlp))]
 pub enum TempoSignature {
     /// Primitive signature types: Secp256k1, P256, WebAuthn, or SLH-DSA (TIP-1190)
-    #[cfg_attr(
-        feature = "serde",
-        serde(deserialize_with = "deserialize_standalone_primitive")
-    )]
     Primitive(PrimitiveSignature),
 
     /// Parent address plus a direct primitive or configurable account approval.
@@ -1201,33 +1194,6 @@ impl From<AccountSignature> for TempoSignature {
             }
         }
     }
-}
-
-/// Deserializes a transaction's own primitive signature, which, unlike a nested
-/// [`PrimitiveSignature`], may be SLH-DSA (TIP-1190).
-#[cfg(feature = "serde")]
-fn deserialize_standalone_primitive<'de, D>(deserializer: D) -> Result<PrimitiveSignature, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    /// [`PrimitiveSignature`]'s serde format, with SLH-DSA deserializable.
-    #[derive(serde::Deserialize)]
-    #[serde(tag = "type", rename_all = "camelCase")]
-    enum Standalone {
-        Secp256k1(Signature),
-        P256(P256SignatureWithPreHash),
-        WebAuthn(WebAuthnSignature),
-        SlhDsa128s(SlhDsa128sSignature),
-    }
-
-    Ok(
-        match <Standalone as serde::Deserialize>::deserialize(deserializer)? {
-            Standalone::Secp256k1(signature) => PrimitiveSignature::Secp256k1(signature),
-            Standalone::P256(signature) => PrimitiveSignature::P256(signature),
-            Standalone::WebAuthn(signature) => PrimitiveSignature::WebAuthn(signature),
-            Standalone::SlhDsa128s(signature) => PrimitiveSignature::SlhDsa128s(signature),
-        },
-    )
 }
 
 // ============================================================================
@@ -2340,18 +2306,27 @@ mod slh_dsa_tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn slh_dsa_deserializes_only_as_transaction_signature() {
+    fn slh_dsa_round_trips_through_serde() {
         let approval = sign(1, &INNER_DIGEST);
         let json = serde_json::to_string(&approval).unwrap();
-        assert!(serde_json::from_str::<PrimitiveSignature>(&json).is_err());
-        assert!(serde_json::from_str::<AccountSignature>(&json).is_err());
+        assert_eq!(
+            serde_json::from_str::<PrimitiveSignature>(&json).unwrap(),
+            approval
+        );
+        assert_eq!(
+            serde_json::from_str::<AccountSignature>(&json).unwrap(),
+            AccountSignature::Primitive(approval.clone())
+        );
         assert_eq!(
             serde_json::from_str::<TempoSignature>(&json).unwrap(),
             TempoSignature::Primitive(approval.clone())
         );
         let keychain = TempoSignature::Keychain(KeychainSignature::new(Address::ZERO, approval));
         let json = serde_json::to_string(&keychain).unwrap();
-        assert!(serde_json::from_str::<TempoSignature>(&json).is_err());
+        assert_eq!(
+            serde_json::from_str::<TempoSignature>(&json).unwrap(),
+            keychain
+        );
 
         // Classical signatures keep their format.
         let classical = TempoSignature::from(ecdsa().sign_hash_sync(&INNER_DIGEST).unwrap());
