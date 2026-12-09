@@ -74,8 +74,8 @@ use tempo_primitives::{
     ed25519::PublicKey,
     is_tip20_prefix,
     transaction::{
-        Call, KeyAuthorization, KeychainSignature, SignatureType, TEMPO_EXPIRING_NONCE_KEY,
-        TempoTransaction, TokenLimit, calc_gas_balance_spending,
+        Call, KeyAuthorization, KeychainSignature, SignatureType, SignedKeyAuthorization,
+        TEMPO_EXPIRING_NONCE_KEY, TempoTransaction, TokenLimit, calc_gas_balance_spending,
         tt_signature::{
             P256N_HALF, P256SignatureWithPreHash, PrimitiveSignature, SIGNATURE_TYPE_KEYCHAIN,
             SIGNATURE_TYPE_P256, TempoSignature, p256_keypair,
@@ -4034,5 +4034,113 @@ fn a_pre_t3_access_key_pays_its_fee_and_transfer_from_its_limit(
     assert_eq!(
         (limit.before, limit.after),
         (authorized, authorized - fee - spent)
+    );
+}
+
+/// [`SENDER`]'s second access key in [`root_signed_txs_leave_access_key_limits_untouched`].
+const ACCESS_KEY: Address = address!("00000000000000000000000000000000000000ac");
+
+/// `authorization` signed with `signer`'s mock.
+fn signed_by(signer: Address, authorization: KeyAuthorization) -> SignedKeyAuthorization {
+    let hash = authorization.signature_hash();
+    authorization.into_signed(mock::secp256k1(signer, &hash))
+}
+
+/// A pathUSD transfer of one unit to [`RECIPIENT`].
+fn spend_one_path_usd() -> Call {
+    let input = ITIP20::transferCall {
+        to: RECIPIENT,
+        amount: U256::ONE,
+    }
+    .abi_encode();
+    Call::new(PATH_USD_ADDRESS, input)
+}
+
+/// K-REFUND2: root-signed transactions refund their unused fee without touching any access key's
+/// limit. After the key [`access_key_txs`] authorizes spends, [`SENDER`] authorizes
+/// [`ACCESS_KEY`] with a pathUSD limit, revokes the first key, then transfers pathUSD: neither of
+/// the last two transactions changes either key's limit, the revoked key keeping what it had left.
+#[test_case(TempoHardfork::T1C)]
+#[test_case(TempoHardfork::T2)]
+#[test_case(TempoHardfork::T4)]
+fn root_signed_txs_leave_access_key_limits_untouched(hardfork: TempoHardfork) {
+    assert!(crypto::enable());
+    let pay = ITIP20::transferCall {
+        to: RECIPIENT,
+        amount: U256::from(100),
+    };
+    let mut txs = access_key_txs(
+        hardfork,
+        vec![Call::new(PATH_USD_ADDRESS, pay.abi_encode())],
+    );
+    let authorized = U256::from(1_000_000);
+    let root = |nonce, call, key_authorization| {
+        encode_aa(TempoTransaction {
+            nonce,
+            calls: vec![call],
+            key_authorization,
+            max_fee_per_gas: 20_000_000_000,
+            max_priority_fee_per_gas: 20_000_000_000,
+            fee_token: Some(PATH_USD_ADDRESS),
+            ..aa_base()
+        })
+    };
+    let other = KeyAuthorization {
+        limits: Some(vec![TokenLimit {
+            token: PATH_USD_ADDRESS,
+            limit: authorized,
+            period: 0,
+        }]),
+        ..KeyAuthorization::unrestricted(CHAIN_ID, SignatureType::Secp256k1, ACCESS_KEY)
+    };
+    let revoke = IAccountKeychain::revokeKeyCall {
+        keyId: LIMITED_ACCESS_KEY,
+    };
+    txs.extend([
+        root(
+            2,
+            Call::new(RECIPIENT, Bytes::new()),
+            Some(signed_by(SENDER, other)),
+        ),
+        root(
+            3,
+            Call::new(ACCOUNT_KEYCHAIN_ADDRESS, revoke.abi_encode()),
+            None,
+        ),
+        root(4, spend_one_path_usd(), None),
+    ]);
+    let header = context(hardfork, T4_NOW);
+    let blocks = vec![if hardfork.is_t4() {
+        block(BlockHeaderInput::Context(header), txs)
+    } else {
+        pre_t4_block(header, txs)
+    }];
+    let (outcome, rejection) = run_on(&Tempo, input(genesis(), blocks));
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.invariant_failures, []);
+    assert!(
+        outcome.receipts[..5]
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success)
+    );
+    let limit_slots = [LIMITED_ACCESS_KEY, ACCESS_KEY].map(path_usd_limit_slot);
+    let limit_after = |changes: &StateChanges, slot: U256| {
+        storage_at(changes, ACCOUNT_KEYCHAIN_ADDRESS)
+            .find(|change| change.slot == slot)
+            .map(|change| change.after)
+    };
+    let txs = &outcome.state_diff.blocks[0].txs;
+    let spent_down = limit_after(&txs[1], limit_slots[0]).expect("the key spends");
+    assert!(spent_down < authorized - U256::from(100));
+    for (i, changes) in txs.iter().enumerate().skip(3) {
+        assert_eq!(
+            limit_slots.map(|slot| limit_after(changes, slot)),
+            [None; 2],
+            "tx {i}"
+        );
+    }
+    assert_eq!(
+        limit_slots.map(|slot| limit_after(&outcome.state_diff.total, slot)),
+        [Some(spent_down), Some(authorized)]
     );
 }
