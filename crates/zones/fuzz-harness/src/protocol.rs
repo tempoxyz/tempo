@@ -834,11 +834,25 @@ impl Reads<'_, '_> {
                 None => unmatched.push(format!("{settled:?}")),
             }
         }
+        let inbox = ZoneInbox::new();
+        let mut parked = BTreeMap::new();
+        for settled in entries.iter().flat_map(|entry| &entry.settled) {
+            if let Settled::Parked { token, to, .. } = *settled {
+                let slot = inbox.withdrawal_bounce_backs[token][to].slot();
+                let words = self
+                    .word_before(ZONE_INBOX_ADDRESS, slot)
+                    .zip(self.word(ZONE_INBOX_ADDRESS, slot));
+                if let Some(words) = words {
+                    parked.insert((token, to), words);
+                }
+            }
+        }
         Some(Settlement {
             entries,
             unmatched,
             misordered,
             positions,
+            parked,
         })
     }
 

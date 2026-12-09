@@ -276,6 +276,9 @@ pub struct Settlement {
     pub misordered: Option<String>,
     /// The queue positions around the import; `None` when unread.
     pub positions: Option<QueuePositions>,
+    /// The inbox's held bounce-back balance, as the raw storage word, before and after the step
+    /// for each token and recipient a parked bounce-back names; unread ones are left out.
+    pub parked: BTreeMap<(Address, Address), (U256, U256)>,
 }
 
 /// The TIP-1171 deposit-queue positions one `advanceTempo` ran against.

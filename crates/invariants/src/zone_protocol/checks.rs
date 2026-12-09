@@ -511,6 +511,32 @@ pub const CHECKS: &[Check<Executed>] = &[
             )
         },
     },
+    // A bounce-back the inbox parks instead of crediting adds its amount to the balance the inbox
+    // holds for its token and fallback recipient, which the recipient later claims.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L339-L351>
+    check! {
+        id: "TEMPO-ZONE-BOUNCE-BACK-PARKING",
+        doc: "An advanceTempo that parks bounce-backs raises the inbox's held balance for each token and fallback recipient by exactly the amounts it parks for them.",
+        tip: "TIP-1094",
+        over: |m: &Executed| m.settlement.iter().filter(|s| !s.parked.is_empty()),
+        judge: |_, settlement| {
+            let mut owed: BTreeMap<(Address, Address), U256> = BTreeMap::new();
+            for settled in settlement.entries.iter().flat_map(|entry| &entry.settled) {
+                if let Settled::Parked { token, to, amount } = *settled {
+                    *owed.entry((token, to)).or_default() += U256::from(amount);
+                }
+            }
+            for (&(token, to), &(before, after)) in &settlement.parked {
+                let parked = owed.get(&(token, to)).copied().unwrap_or_default();
+                if before.checked_add(parked) != Some(after) {
+                    return Some(Verdict::Broken(format!(
+                        "parked {parked} of {token} for {to} while its held balance moved {before} -> {after}"
+                    )));
+                }
+            }
+            Some(Verdict::Holds)
+        },
+    },
     // While ZoneIdentity is enforced, a user's withdrawal request goes only to a Tempo recipient
     // the sender's org may withdraw the token to, names a fallback recipient other than the sender
     // only along an edge the sender may pay in the zone, and commits the sender's org exactly when
@@ -1032,6 +1058,7 @@ mod tests {
                     settled: 5,
                     count: 12,
                 }),
+                parked: BTreeMap::from([((TOKEN, BOB), (U256::ZERO, U256::from(20)))]),
             }),
             reads: None,
             ..executed()
