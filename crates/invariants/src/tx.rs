@@ -11,10 +11,7 @@ use tempo_precompiles::{
     nonce,
     storage::{Mapping, Slot, StorageKey as _},
 };
-use tempo_primitives::{
-    TempoTxEnvelope,
-    transaction::{TEMPO_EXPIRING_NONCE_KEY, calc_gas_balance_spending},
-};
+use tempo_primitives::{TempoTxEnvelope, transaction::TEMPO_EXPIRING_NONCE_KEY};
 
 use crate::{
     AccountState, Change, Check, Checked, TempoHardfork, Tx, TxOutcome,
@@ -92,7 +89,7 @@ pub const CHECKS: &[Check<Tx>] = &[
             if effective < basefee || effective > max_fee {
                 return ensure!(false, "effective gas price {effective} outside [{basefee}, {max_fee}]");
             }
-            let actual_fee = calc_gas_balance_spending(tx.gas.used(), effective);
+            let actual_fee = tx.fee();
             let limit = tx.fee_limit();
             ensure!(actual_fee <= limit, "actual fee {actual_fee} exceeds fee limit {limit}")
         },

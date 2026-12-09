@@ -72,7 +72,7 @@ use tempo_primitives::{
     ed25519::PublicKey,
     is_tip20_prefix,
     transaction::{
-        Call, TEMPO_EXPIRING_NONCE_KEY, TempoTransaction,
+        Call, TEMPO_EXPIRING_NONCE_KEY, TempoTransaction, calc_gas_balance_spending,
         tt_signature::{
             P256N_HALF, PrimitiveSignature, SIGNATURE_TYPE_KEYCHAIN, SIGNATURE_TYPE_P256,
             TempoSignature, p256_keypair,
@@ -3228,6 +3228,85 @@ fn expiring_nonce_cross_sponsor_copy_is_replay_only_from_t1b() {
         .find(|change| change.slot == RECIPIENT.mapping_slot(tip20_slots::BALANCES))
         .expect("recipient balance changed");
     assert_eq!(recipient_balance.after - recipient_balance.before, amount);
+}
+
+#[test_case(TempoHardfork::T4)]
+#[test_case(TempoHardfork::T7)]
+#[test_case(TempoHardfork::latest())]
+fn fees_are_charged_to_the_fee_payer_by_the_gas_used(hardfork: TempoHardfork) {
+    let basefee = 1_000_000_000;
+    let amount = U256::from(1_000_000u64);
+    let mut sponsored = TempoTransaction {
+        nonce_key: U256::ONE,
+        max_fee_per_gas: 2 * u128::from(basefee),
+        fee_token: Some(PATH_USD_ADDRESS),
+        calls: vec![Call::new(
+            PATH_USD_ADDRESS,
+            ITIP20::transferCall {
+                to: RECIPIENT,
+                amount,
+            }
+            .abi_encode(),
+        )],
+        ..aa_base()
+    };
+    let sponsor_sig = Signature::test_signature();
+    let sponsor = sponsor_sig
+        .recover_address_from_prehash(&sponsored.fee_payer_signature_hash(SENDER))
+        .expect("valid test signature");
+    sponsored.fee_payer_signature = Some(sponsor_sig);
+    let sponsor_slot = sponsor.mapping_slot(tip20_slots::BALANCES);
+    let mut genesis = genesis_state();
+    let path_usd = path_usd(&mut genesis);
+    let sponsor_fund = U256::from(1_000_000_000u64);
+    path_usd.storage.insert(sponsor_slot, sponsor_fund);
+    *path_usd.storage.entry(TOTAL_SUPPLY).or_default() += sponsor_fund;
+    let edits = StateInput {
+        accounts: [(PATH_USD_ADDRESS, path_usd.clone())].into(),
+    };
+
+    let blocks = vec![
+        // Free at a zero base fee: nothing is charged.
+        block(
+            BlockHeaderInput::Context(context(hardfork, 0)),
+            vec![transfer(0, 1)],
+        ),
+        block(
+            BlockHeaderInput::Context(BlockContextInput {
+                basefee,
+                ..context(hardfork, 1)
+            }),
+            vec![encode_aa(sponsored)],
+        ),
+    ];
+    let (outcome, rejection) = run_on(&Tempo, input(PreState::Genesis(edits), blocks));
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.invariant_failures, []);
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|r| r.outcome == TxOutcome::Success)
+    );
+    assert_eq!(counts(&outcome, fee_amm::CHARGE).1, 2);
+
+    let fee = calc_gas_balance_spending(
+        outcome.receipts[1].gas.tx_gas_used(),
+        outcome.receipts[1].effective_gas_price,
+    );
+    assert!(!fee.is_zero());
+    let moved = |holder: Address| {
+        let change = storage_at(&outcome.state_diff.total, PATH_USD_ADDRESS)
+            .find(|change| change.slot == holder.mapping_slot(tip20_slots::BALANCES))
+            .expect("balance changed");
+        (change.before, change.after)
+    };
+    let (before, after) = moved(sponsor);
+    assert_eq!(before - after, fee);
+    let (before, after) = moved(SENDER);
+    assert_eq!(before - after, amount + U256::ONE);
+    let (before, after) = moved(TIP_FEE_MANAGER_ADDRESS);
+    assert_eq!(after - before, fee);
 }
 
 #[test]

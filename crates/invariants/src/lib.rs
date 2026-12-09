@@ -150,6 +150,11 @@ impl Tx {
         calc_gas_balance_spending(self.gas_limit(), self.effective_gas_price())
     }
 
+    /// Fee its gas used costs at its effective gas price, in fee-token base units.
+    pub fn fee(&self) -> U256 {
+        calc_gas_balance_spending(self.gas.used(), self.effective_gas_price())
+    }
+
     /// Execution lane under `self.block.spec`.
     pub fn lane(&self) -> TxLane {
         if self.tx.is_system_tx() {
@@ -344,6 +349,7 @@ areas! {
         view: tip403::VIEW => "The TIP-403 registry's views answer.",
     }
     FeeAmm {
+        diff: [fee_amm::DIFF_CHECKS],
         model: fee_amm::check => [fee_amm::CHECKS, fee_amm::exit::CHECKS],
         view: fee_amm::VIEW => "The fee manager's views answer.",
     }
