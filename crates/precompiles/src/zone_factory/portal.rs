@@ -157,9 +157,9 @@ pub struct ZonePortalStorage {
     /// Reserved for the lower bound on the entry weight settled since bootstrap, in slot 30. Zero
     /// while every entry weighs one unit.
     settled_deposit_weight: u64,
-    /// Tempo block whose first append or settlement fixed `deposit_price_tier`, in slot 30.
+    /// Reserved and never written, in slot 30.
     deposit_price_block: u64,
-    /// Congestion tier charged to deposits in `deposit_price_block`, in slot 30.
+    /// Reserved and never written, in slot 30.
     deposit_price_tier: u64,
     /// `deposit_count` when checkpoints bootstrapped, stored in slot 31.
     deposit_bucket_base: u64,
