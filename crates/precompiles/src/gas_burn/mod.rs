@@ -12,7 +12,7 @@ use alloy::primitives::U256;
 pub struct GasBurn {}
 
 impl GasBurn {
-    /// Consumes exactly `amount` gas on top of the input cost.
+    /// Consumes exactly `amount` gas, the whole cost of the call to this precompile.
     ///
     /// Out of gas, which consumes all forwarded gas, when less than `amount` remains. An `amount`
     /// above `u64::MAX` can never be covered.

@@ -367,7 +367,11 @@ where
             )));
         }
 
-        if !has_input_gas(self.spec, evm.message_input(message).len(), gas.remaining()) {
+        // GasBurn charges no input cost, so a call with less gas than the input cost can still
+        // burn a smaller amount.
+        if message.call_target != GAS_BURN_ADDRESS
+            && !has_input_gas(self.spec, evm.message_input(message).len(), gas.remaining())
+        {
             return Some(Err(PrecompileHalt::OutOfGas.into()));
         }
         Some(self.execute_in_frame(evm, message, gas, |input| {
@@ -1320,25 +1324,36 @@ mod tests {
         test_tempo_precompiles(spec).contains(&GAS_BURN_ADDRESS)
     }
 
-    /// Returns the gas spent by a successful `burnGas(amount)` call with 1,000,000 gas, or `None`
+    /// Returns the gas spent by a successful `burnGas(amount)` call given `gas_limit`, or `None`
     /// when it runs out of gas.
-    #[test_case(MessageKind::Call, U256::ZERO => Some(60))]
-    #[test_case(MessageKind::Call, U256::from(999_940) => Some(1_000_000))]
-    #[test_case(MessageKind::Call, U256::from(999_941) => None)]
-    #[test_case(MessageKind::Call, U256::from(u64::MAX) + U256::ONE => None)]
-    #[test_case(MessageKind::StaticCall, U256::ZERO => Some(60))]
-    #[test_case(MessageKind::StaticCall, U256::from(999_940) => Some(1_000_000))]
-    #[test_case(MessageKind::StaticCall, U256::from(999_941) => None)]
-    fn test_gas_burn_consumes_requested_gas(kind: MessageKind, amount: U256) -> Option<u64> {
-        let calldata = IGasBurn::burnGasCall { amount }.abi_encode().into();
-        let (result, gas) = call_tempo(
-            TempoHardfork::T15,
-            calldata,
+    #[test_case(MessageKind::Call, 1_000_000, U256::ZERO => Some(0))]
+    #[test_case(MessageKind::Call, 1_000_000, U256::from(1_000_000) => Some(1_000_000))]
+    #[test_case(MessageKind::Call, 1_000_000, U256::from(1_000_001) => None)]
+    #[test_case(MessageKind::Call, 1_000_000, U256::from(u64::MAX) + U256::ONE => None)]
+    #[test_case(MessageKind::Call, 10, U256::from(10) => Some(10))]
+    #[test_case(MessageKind::Call, 10, U256::from(11) => None)]
+    #[test_case(MessageKind::StaticCall, 1_000_000, U256::ZERO => Some(0))]
+    #[test_case(MessageKind::StaticCall, 1_000_000, U256::from(1_000_000) => Some(1_000_000))]
+    #[test_case(MessageKind::StaticCall, 1_000_000, U256::from(1_000_001) => None)]
+    fn test_gas_burn_consumes_requested_gas(
+        kind: MessageKind,
+        gas_limit: u64,
+        amount: U256,
+    ) -> Option<u64> {
+        let mut evm = test_evm(TempoHardfork::T15, false);
+        let message = Message::<TestTypes> {
             kind,
-            GAS_BURN_ADDRESS,
-            GAS_BURN_ADDRESS,
-            false,
-        );
+            gas_limit,
+            destination: GAS_BURN_ADDRESS,
+            call_target: GAS_BURN_ADDRESS,
+            code_address: GAS_BURN_ADDRESS,
+            input: Bytes::from(IGasBurn::burnGasCall { amount }.abi_encode()).into(),
+            ..Default::default()
+        };
+        let mut gas = GasTracker::new(gas_limit);
+        let result = test_tempo_precompiles(TempoHardfork::T15)
+            .execute(&mut evm, &message, &mut gas)
+            .expect("GasBurn is registered from T15");
         match result {
             Ok(output) => {
                 assert!(output.bytes().is_empty());
