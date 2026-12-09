@@ -13,8 +13,9 @@ use tempo_primitives::{
 const MAX_CALLDATA_LEN: usize =
     4 + 32 * 4 + (MAX_WEBAUTHN_SIGNATURE_LENGTH + 1).next_multiple_of(32);
 
-/// From T15, the maximum `recover` and `verify` calldata size: `verify(address,bytes32,bytes)`
-/// with an SLH-DSA signature (`8,036` bytes) fits (TIP-1190). Other selectors keep
+/// From T15, the maximum `recover`, `verify` and `verifyKeychainAdmin` calldata size:
+/// `verify(address,bytes32,bytes)` with an SLH-DSA signature (`8,036` bytes) and
+/// `verifyKeychainAdmin` with an SLH-DSA keychain signature fit (TIP-1190). Other selectors keep
 /// [`MAX_CALLDATA_LEN`].
 const MAX_VERIFIER_RECOVER_CALLDATA: usize = 8_192;
 
@@ -37,6 +38,7 @@ impl Precompile for SignatureVerifier {
             && [
                 ISignatureVerifier::recoverCall::SELECTOR,
                 ISignatureVerifier::verifyCall::SELECTOR,
+                ISignatureVerifier::verifyKeychainAdminCall::SELECTOR,
             ]
             .iter()
             .any(|selector| calldata.starts_with(selector))
@@ -53,6 +55,19 @@ impl Precompile for SignatureVerifier {
                 ]
                 .iter()
                 .any(|selector| calldata.starts_with(selector)))
+        {
+            return self
+                .storage
+                .abi_revert(SignatureVerifierError::invalid_format());
+        }
+
+        // From T15, `verifyKeychainAdmin` input past [`MAX_CALLDATA_LEN`] must be canonically
+        // encoded, so the larger bound only admits a longer signature, not trailing bytes.
+        if self.storage.spec().is_t15()
+            && calldata.len() > MAX_CALLDATA_LEN
+            && calldata.starts_with(&ISignatureVerifier::verifyKeychainAdminCall::SELECTOR)
+            && !ISignatureVerifier::verifyKeychainAdminCall::abi_decode(calldata)
+                .is_ok_and(|call| call.abi_encoded_size() + 4 == calldata.len())
         {
             return self
                 .storage
@@ -547,6 +562,113 @@ mod tests {
                 let result = SignatureVerifier::new().call(&calldata, Address::ZERO);
                 expect_precompile_revert(&result, SignatureVerifierError::invalid_signature());
             }
+            Ok(())
+        })
+    }
+
+    /// An SLH-DSA access key's `verifyKeychain` signature for `account`, signing `digest`
+    /// (normally `KeychainSignature::signing_hash(hash, account)`).
+    fn slh_keychain_signature(seed: u8, account: Address, digest: &B256) -> (Address, Vec<u8>) {
+        let (key_id, inner) = slh_signature(seed, digest);
+        let inner = PrimitiveSignature::from_bytes(&inner).expect("valid SLH-DSA");
+        (
+            key_id,
+            TempoSignature::Keychain(KeychainSignature::new(account, inner))
+                .to_bytes()
+                .to_vec(),
+        )
+    }
+
+    #[test]
+    fn test_slh_dsa_access_key_verifies_keychain_from_t15() -> eyre::Result<()> {
+        use tempo_contracts::precompiles::IAccountKeychain::SignatureType;
+        with_storage(TempoHardfork::T15, || {
+            let account = Address::random();
+            let hash = B256::repeat_byte(0x5A);
+            let (key_id, signature) = slh_keychain_signature(
+                11,
+                account,
+                &KeychainSignature::signing_hash(hash, account),
+            );
+
+            let mut keychain = AccountKeychain::initialized()?;
+            keychain.set_transaction_key(Address::ZERO)?;
+            keychain.set_tx_origin(account)?;
+            keychain.authorize_key(
+                account,
+                key_id,
+                SignatureType::SlhDsa128,
+                KeyRestrictions::unrestricted(),
+                None,
+            )?;
+
+            assert!(call_verify_keychain(account, hash, signature.clone())?);
+            // From T14 every access key is a regular key, never an admin key.
+            assert!(!call_verify_keychain_admin(
+                account,
+                hash,
+                signature.clone()
+            )?);
+
+            // Trailing bytes past the canonical encoding still revert.
+            let mut calldata = ISignatureVerifier::verifyKeychainAdminCall {
+                account,
+                hash,
+                signature: signature.into(),
+            }
+            .abi_encode();
+            calldata.extend([0u8; 32]);
+            assert!(calldata.len() <= MAX_VERIFIER_RECOVER_CALLDATA);
+            let result = SignatureVerifier::new().call(&calldata, Address::ZERO);
+            expect_precompile_revert(&result, SignatureVerifierError::invalid_format());
+
+            // The same key signing another digest, such as the bare hash or another account's
+            // keychain signing hash, does not verify.
+            for digest in [
+                hash,
+                KeychainSignature::signing_hash(hash, Address::random()),
+            ] {
+                let (_, wrong) = slh_keychain_signature(11, account, &digest);
+                assert!(call_verify_keychain(account, hash, wrong).is_err());
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_slh_dsa_keychain_rejected_before_t15() -> eyre::Result<()> {
+        use tempo_contracts::precompiles::{AccountKeychainError, IAccountKeychain::SignatureType};
+        with_storage(TempoHardfork::T14, || {
+            let account = Address::random();
+            let hash = B256::repeat_byte(0x7C);
+            let (key_id, signature) = slh_keychain_signature(
+                13,
+                account,
+                &KeychainSignature::signing_hash(hash, account),
+            );
+
+            let mut keychain = AccountKeychain::initialized()?;
+            keychain.set_transaction_key(Address::ZERO)?;
+            keychain.set_tx_origin(account)?;
+            assert_eq!(
+                keychain.authorize_key(
+                    account,
+                    key_id,
+                    SignatureType::SlhDsa128,
+                    KeyRestrictions::unrestricted(),
+                    None,
+                ),
+                Err(AccountKeychainError::invalid_signature_type().into())
+            );
+
+            let calldata = ISignatureVerifier::verifyKeychainCall {
+                account,
+                hash,
+                signature: signature.into(),
+            }
+            .abi_encode();
+            let result = SignatureVerifier::new().call(&calldata, Address::ZERO);
+            expect_precompile_revert(&result, SignatureVerifierError::invalid_format());
             Ok(())
         })
     }

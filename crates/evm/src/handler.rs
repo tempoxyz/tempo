@@ -495,9 +495,9 @@ fn access_key_id(
     {
         return Ok(Some(delegate.account()));
     }
-    signature
-        .key_id(&signed.signature_hash())
-        .map(Some)
+    signed
+        .access_key_id()
+        .transpose()
         .map_err(|_| TempoInvalidTransaction::AccessKeyRecoveryFailed)
 }
 
@@ -1409,21 +1409,24 @@ fn prepare_aa(
     }) {
         return Err(ConfigurableAccountError::InvalidSignatureContext.into());
     }
-    // Standalone SLH-DSA senders (TIP-1190) activate at T15.
-    if signed.signature().is_slh_dsa() && !spec.is_t15() {
-        return Err(ConfigurableAccountError::SlhDsaInactive.into());
-    }
-    // An SLH-DSA key cannot sign as an access key or as an inline key authorization's root.
-    if signed
-        .signature()
-        .as_keychain()
-        .is_some_and(|keychain| keychain.signature.is_slh_dsa())
-        || tx
-            .key_authorization
-            .as_ref()
-            .is_some_and(|auth| auth.signature().is_slh_dsa())
+    // Standalone SLH-DSA senders and SLH-DSA access keys (TIP-1190) activate at T15. Configurable
+    // roles with SLH-DSA owner approvals are gated in `validate_configurable_roles`.
+    if !spec.is_t15()
+        && (signed.signature().is_slh_dsa()
+            || signed
+                .signature()
+                .as_keychain()
+                .is_some_and(|keychain| keychain.carries_slh_dsa())
+            || tx.key_authorization.as_ref().is_some_and(|auth| {
+                auth.key_type == tempo_primitives::transaction::SignatureType::SlhDsa128s
+                    || auth
+                        .signature()
+                        .primitive_signatures()
+                        .iter()
+                        .any(|signature| signature.is_slh_dsa())
+            }))
     {
-        return Err(ConfigurableAccountError::InvalidSignatureContext.into());
+        return Err(ConfigurableAccountError::SlhDsaInactive.into());
     }
     // Validate AA transaction structure (calls list, CREATE rules)
     validate_calls(&tx.calls, !tx.tempo_authorization_list.is_empty())

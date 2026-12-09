@@ -326,9 +326,17 @@ impl AASigned {
     /// Does nothing for other signature types. A failed recovery caches nothing, and the
     /// transaction then serializes without `keyId`.
     pub fn populate_key_id(&self) {
-        if let TempoSignature::Keychain(keychain_sig) = &self.signature {
-            let _ = keychain_sig.key_id(&self.signature_hash());
-        }
+        let _ = self.access_key_id();
+    }
+
+    /// Recovers and caches a keychain signature's access key ID. `None` for other signature types.
+    pub fn access_key_id(
+        &self,
+    ) -> Option<Result<alloy_primitives::Address, alloy_consensus::crypto::RecoveryError>> {
+        let TempoSignature::Keychain(keychain_sig) = &self.signature else {
+            return None;
+        };
+        Some(keychain_sig.key_id(&self.signature_hash()))
     }
 }
 

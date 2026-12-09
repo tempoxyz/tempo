@@ -42,8 +42,8 @@ pub enum SignatureType {
     WebAuthn = 2,
     /// A configurable delegate authenticated by its primitive owner quorum (T14).
     ConfigurableAccount = 3,
-    /// An SLH-DSA-SHAKE-128s owner approval (TIP-1190). Not yet an access key type: RLP decoding
-    /// and the keychain reject it. Also deserializes from TIP-1190's simulation name `slhDsa128`.
+    /// An SLH-DSA-SHAKE-128s key (TIP-1190): an owner approval or, from T15, an access key.
+    /// Also deserializes from TIP-1190's simulation name `slhDsa128`.
     #[cfg_attr(feature = "serde", serde(alias = "slhDsa128"))]
     SlhDsa128s = 4,
 }
@@ -69,8 +69,7 @@ impl From<SignatureType> for AbiSignatureType {
             SignatureType::P256 => Self::P256,
             SignatureType::WebAuthn => Self::WebAuthn,
             SignatureType::ConfigurableAccount => Self::ConfigurableAccount,
-            // Not a keychain key type; the keychain rejects the invalid value.
-            SignatureType::SlhDsa128s => Self::__Invalid,
+            SignatureType::SlhDsa128s => Self::SlhDsa128,
         }
     }
 }
@@ -84,6 +83,7 @@ impl TryFrom<AbiSignatureType> for SignatureType {
             AbiSignatureType::P256 => Ok(Self::P256),
             AbiSignatureType::WebAuthn => Ok(Self::WebAuthn),
             AbiSignatureType::ConfigurableAccount => Ok(Self::ConfigurableAccount),
+            AbiSignatureType::SlhDsa128 => Ok(Self::SlhDsa128s),
             _ => Err(sig_type as u8),
         }
     }
@@ -107,7 +107,7 @@ impl alloy_rlp::Decodable for SignatureType {
             1 => Ok(Self::P256),
             2 => Ok(Self::WebAuthn),
             3 => Ok(Self::ConfigurableAccount),
-            // SLH-DSA (4) is not a key authorization key type.
+            4 => Ok(Self::SlhDsa128s),
             _ => Err(alloy_rlp::Error::Custom("Invalid signature type")),
         }
     }

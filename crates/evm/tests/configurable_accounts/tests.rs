@@ -5687,11 +5687,10 @@ fn slh_dsa_authorization_list_entries_rejected() {
     }
 }
 
-/// SLH-DSA owner approvals (TIP-1190) sign only their account's own transaction. Recovery accepts
-/// them in any role, so the handler rejects one as a keychain delegate or as an inline key
-/// authorization's root.
+/// Before T15, the handler rejects SLH-DSA owner approvals (TIP-1190) as a keychain delegate or as
+/// an inline key authorization's root, like every other SLH-DSA role.
 #[test]
-fn slh_dsa_approvals_rejected_outside_the_transaction() {
+fn slh_dsa_approvals_outside_the_transaction_inactive_before_t15() {
     use ConfigurableAccountError::*;
     use tempo_primitives::{
         crypto::{derive_slh_dsa_128s_address, slh_dsa_test_utils as slh},
@@ -5718,10 +5717,8 @@ fn slh_dsa_approvals_rejected_outside_the_transaction() {
         });
         ConfigurableAccountSignature::try_new(slh_account, config.clone(), vec![approval]).unwrap()
     };
-    for (spec, expected) in [
-        (TempoHardfork::T14, SlhDsaInactive),
-        (TempoHardfork::T15, InvalidSignatureContext),
-    ] {
+    {
+        let (spec, expected) = (TempoHardfork::T14, SlhDsaInactive);
         let mut f = Fixture::with_spec(true, spec);
         seed_account(&mut f, slh_account, false);
         let account = f.account;

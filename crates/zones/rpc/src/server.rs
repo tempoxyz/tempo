@@ -327,9 +327,12 @@ pub(crate) async fn authenticate_token(
 
     let signature =
         TempoSignature::from_bytes(&token.signature).map_err(|_| AuthError::InvalidSignature)?;
-    // The legacy keychain signature does not cover `user_address`, and zones reject SLH-DSA
-    // (TIP-1190) in every position: standalone, as an owner approval, or inside a keychain.
-    if signature.is_legacy_keychain() || signature.carries_slh_dsa() {
+    // The legacy keychain signature does not cover `user_address`.
+    if signature.is_legacy_keychain() {
+        return Err(AuthError::InvalidSignature.into());
+    }
+    // Zones reject SLH-DSA (TIP-1190) until they are upgraded with its verifier.
+    if signature.carries_slh_dsa() {
         return Err(AuthError::InvalidSignature.into());
     }
     let caller = signature
@@ -450,7 +453,9 @@ mod tests {
     use tempo_contracts::precompiles::account_keychain::IAccountKeychain::{
         KeyInfo, SignatureType as KeyInfoSignatureType,
     };
-    use tempo_primitives::transaction::tt_signature::{KeychainSignature, TempoSignature};
+    use tempo_primitives::transaction::tt_signature::{
+        KeychainSignature, PrimitiveSignature, TempoSignature,
+    };
 
     #[allow(dead_code)]
     mod auth_tokens {
@@ -779,72 +784,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn slh_dsa_tokens_are_rejected() {
-        // Validly signed SLH-DSA tokens (TIP-1190), so only the zone's SLH-DSA ban rejects them.
-        use tempo_primitives::{
-            crypto::slh_dsa_test_utils as slh,
-            transaction::{
-                ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountSignature,
-                PrimitiveSignature, SlhDsa128sSignature, configurable_account_digest,
-                derive_slh_dsa_128s_address,
-            },
-        };
-        let key = slh::signing_key(7);
-        let public_key = slh::public_key(&key);
-        let sign = |digest: B256| {
-            PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
-                public_key,
-                signature: slh::sign(&key, &digest).into(),
-            })
-        };
-        let config = ConfigurableAccountConfig {
-            salt: B256::repeat_byte(0x51),
-            version: 0,
-            threshold: 1,
-            owners: vec![ConfigurableAccountOwner {
-                owner: derive_slh_dsa_128s_address(&public_key),
-                weight: 1,
-            }],
-        };
-        let account = config.derive_account().unwrap();
-        let root = Address::repeat_byte(0x55);
-        let now = now_secs();
-        let (fields, digest) = build_token_fields(ZONE_ID, CHAIN_ID, now, now + 600);
-        let owner_approval = ConfigurableAccountSignature::try_new(
-            account,
-            config.clone(),
-            vec![sign(configurable_account_digest(
-                digest,
-                account,
-                config.version,
-            ))],
-        )
-        .unwrap();
-        let keychain =
-            KeychainSignature::new(root, sign(KeychainSignature::signing_hash(digest, root)));
-        for (label, signature) in [
-            ("standalone", TempoSignature::Primitive(sign(digest))),
-            (
-                "owner approval",
-                TempoSignature::ConfigurableAccount(owner_approval),
-            ),
-            ("keychain", TempoSignature::Keychain(keychain)),
-        ] {
-            let err = authenticate_token(
-                &build_token_with_signature(signature, &fields),
-                &test_config(),
-                &TestApi::default(),
-            )
-            .await
-            .expect_err(label);
-            assert!(
-                matches!(err, AuthenticateError::Invalid(AuthError::InvalidSignature)),
-                "{label}: {err:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn legacy_keychain_tokens_are_rejected() {
         let access_signer = P256SigningKey::random(&mut OsRng);
         let root_account = Address::repeat_byte(0x55);
@@ -883,6 +822,57 @@ mod tests {
             .await
             .expect("the same key authenticates with a V2 token");
         assert_eq!(auth.caller, root_account);
+    }
+
+    /// Zone tokens do not accept SLH-DSA (TIP-1190) yet: neither an SLH-DSA root nor an SLH-DSA
+    /// access key registered on the zone authenticates, whichever digest it signs.
+    #[tokio::test]
+    async fn slh_dsa_tokens_are_rejected() {
+        use tempo_primitives::{
+            crypto::slh_dsa_test_utils,
+            transaction::{SlhDsa128sSignature, derive_slh_dsa_128s_address},
+        };
+
+        let key = slh_dsa_test_utils::signing_key(7);
+        let public_key = slh_dsa_test_utils::public_key(&key);
+        let key_id = derive_slh_dsa_128s_address(&public_key);
+        let sign = |digest: B256| {
+            PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+                public_key,
+                signature: slh_dsa_test_utils::sign(&key, &digest).into(),
+            })
+        };
+        let root = Address::repeat_byte(0x55);
+        let now = now_secs();
+        let (fields, digest) = build_token_fields(ZONE_ID, CHAIN_ID, now, now + 600);
+        let api = TestApi::with_key_info(
+            root,
+            key_id,
+            KeyInfo {
+                signatureType: KeyInfoSignatureType::SlhDsa128,
+                keyId: key_id,
+                expiry: u64::MAX,
+                enforceLimits: false,
+                isRevoked: false,
+            },
+        );
+
+        let keychain =
+            |digest| TempoSignature::Keychain(KeychainSignature::new(root, sign(digest)));
+        for signature in [
+            TempoSignature::Primitive(sign(digest)),
+            keychain(KeychainSignature::signing_hash(digest, root)),
+            keychain(digest),
+        ] {
+            let token = build_token_with_signature(signature, &fields);
+            let err = authenticate_token(&token, &test_config(), &api)
+                .await
+                .expect_err("an SLH-DSA token must be rejected");
+            assert!(matches!(
+                err,
+                AuthenticateError::Invalid(AuthError::InvalidSignature)
+            ));
+        }
     }
 
     #[tokio::test]

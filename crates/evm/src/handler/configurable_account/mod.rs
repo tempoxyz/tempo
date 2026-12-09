@@ -326,17 +326,14 @@ fn validate_configurable_roles(
     if roles.iter().any(Option::is_some) && !spec.is_t14() {
         return Err(ConfigurableAccountError::UnsupportedContext.into());
     }
-    // SLH-DSA owner approvals (TIP-1190) activate at T15 and authorize only the account's own
-    // transaction.
-    for role in roles.iter().flatten() {
-        if role.signature.has_slh_dsa_approval() {
-            if !spec.is_t15() {
-                return Err(ConfigurableAccountError::SlhDsaInactive.into());
-            }
-            if !matches!(role.signed, ConfigurableRoleSigned::Transaction) {
-                return Err(ConfigurableAccountError::InvalidSignatureContext.into());
-            }
-        }
+    // SLH-DSA owner approvals (TIP-1190) activate at T15.
+    if !spec.is_t15()
+        && roles
+            .iter()
+            .flatten()
+            .any(|role| role.signature.has_slh_dsa_approval())
+    {
+        return Err(ConfigurableAccountError::SlhDsaInactive.into());
     }
     if spec.is_t14() && aa.signature().is_keychain() {
         let account = load_account(host, caller, spec)?;

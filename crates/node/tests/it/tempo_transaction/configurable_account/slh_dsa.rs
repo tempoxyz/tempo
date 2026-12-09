@@ -3,12 +3,18 @@
 use super::*;
 use alloy::sol_types::SolError;
 use jsonrpsee::types::error::INVALID_PARAMS_CODE;
-use tempo_contracts::precompiles::{ISignatureVerifier, SIGNATURE_VERIFIER_ADDRESS};
+use tempo_contracts::precompiles::{
+    ACCOUNT_KEYCHAIN_ADDRESS, ISignatureVerifier, SIGNATURE_VERIFIER_ADDRESS,
+    account_keychain::IAccountKeychain::{KeyRestrictions, SignatureType as KeychainSignatureType},
+    authorizeKeyCall,
+};
 use tempo_evm::transaction_error::ConfigurableAccountError;
 use tempo_primitives::{
     crypto::slh_dsa_test_utils,
-    gas::SECP256K1_VERIFY_GAS,
-    transaction::{SlhDsa128sSignature, derive_slh_dsa_128s_address},
+    gas::{SECP256K1_VERIFY_GAS, SLH_DSA_128S_VERIFY_GAS},
+    transaction::{
+        KeyAuthorization, SignedKeyAuthorization, SlhDsa128sSignature, derive_slh_dsa_128s_address,
+    },
 };
 use tempo_transaction_pool::transaction::MAX_AA_TX_ENCODED_BYTES;
 
@@ -653,5 +659,339 @@ async fn standalone_slh_dsa_eoa_upgrades() -> eyre::Result<()> {
     .await?;
     let signature = account.sign(&tx)?;
     account.submit(&mut env, tx, signature, true).await?;
+    Ok(())
+}
+
+/// A Keychain V2 signature of `tx` for `account` by the SLH-DSA access key `slh`.
+fn slh_access_key_signed(
+    slh: &SlhDsaOwner,
+    tx: &TempoTransaction,
+    account: Address,
+) -> TempoSignature {
+    TempoSignature::Keychain(KeychainSignature::new(
+        account,
+        slh.sign(&KeychainSignature::signing_hash(
+            tx.signature_hash(),
+            account,
+        )),
+    ))
+}
+
+/// A Keychain V2 signature of `tx` for `account` by the secp256k1 access key `key`.
+fn secp_access_key_signed(
+    key: &PrivateKeySigner,
+    tx: &TempoTransaction,
+    account: Address,
+) -> eyre::Result<TempoSignature> {
+    let digest = KeychainSignature::signing_hash(tx.signature_hash(), account);
+    Ok(TempoSignature::Keychain(KeychainSignature::new(
+        account,
+        PrimitiveSignature::Secp256k1(key.sign_hash_sync(&digest)?),
+    )))
+}
+
+/// An unrestricted grant of the SLH-DSA access key `slh`, signed by the secp256k1 `root`.
+fn slh_grant(
+    chain_id: u64,
+    slh: &SlhDsaOwner,
+    root: &PrivateKeySigner,
+) -> eyre::Result<SignedKeyAuthorization> {
+    let grant = KeyAuthorization::unrestricted(chain_id, SignatureType::SlhDsa128s, slh.address());
+    let signature = PrimitiveSignature::Secp256k1(root.sign_hash_sync(&grant.signature_hash())?);
+    Ok(grant.into_signed(signature))
+}
+
+/// `verifyKeychain` of `signature` over `hash` for `account`.
+async fn verify_keychain(
+    env: &Localnet,
+    account: Address,
+    hash: B256,
+    signature: TempoSignature,
+) -> Result<bool, alloy::contract::Error> {
+    ISignatureVerifier::new(SIGNATURE_VERIFIER_ADDRESS, env.provider())
+        .verifyKeychain(account, hash, signature.to_bytes())
+        .call()
+        .await
+}
+
+/// From T15 a secp256k1 root grants an SLH-DSA access key inline and with `authorizeKey`; each
+/// key sends Keychain V2 transactions by signing the keychain signing hash, and `verifyKeychain`
+/// accepts its signatures over the keychain message hash.
+#[tokio::test(flavor = "multi_thread")]
+async fn slh_dsa_access_key_grants_and_sends() -> eyre::Result<()> {
+    let mut env = t15_environment().await?;
+    let chain_id = env.chain_id();
+    let root = signer(0xa1);
+    let account = root.address();
+    let inline = SlhDsaOwner::new(0xa2);
+    let called = SlhDsaOwner::new(0xa3);
+    env.fund_account(account).await?;
+
+    // The inline grant's transaction, signed by the granted key itself.
+    let mut tx = create_basic_aa_tx(chain_id, 0, vec![noop()], GAS_LIMIT);
+    tx.key_authorization = Some(slh_grant(chain_id, &inline, &root)?);
+    // A signature over the bare transaction hash names no keychain key.
+    let wrong = TempoSignature::Keychain(KeychainSignature::new(
+        account,
+        inline.sign(&tx.signature_hash()),
+    ));
+    rejection(&env, tx.clone(), wrong).await;
+    let signature = slh_access_key_signed(&inline, &tx, account);
+    let receipt = submit(&mut env, tx, signature, true).await?;
+    assert_eq!(receipt.from(), account);
+
+    // The root authorizes a second SLH-DSA key with `authorizeKey`; both keys then send.
+    let authorize = authorizeKeyCall {
+        keyId: called.address(),
+        signatureType: KeychainSignatureType::SlhDsa128,
+        config: KeyRestrictions::unrestricted(),
+    };
+    let tx = create_basic_aa_tx(
+        chain_id,
+        1,
+        vec![Call::new(ACCOUNT_KEYCHAIN_ADDRESS, authorize.abi_encode())],
+        GAS_LIMIT,
+    );
+    let signature = TempoSignature::from(root.sign_hash_sync(&tx.signature_hash())?);
+    submit(&mut env, tx, signature, true).await?;
+    let tx = create_basic_aa_tx(chain_id, 2, vec![noop()], GAS_LIMIT);
+    let signature = slh_access_key_signed(&called, &tx, account);
+    submit(&mut env, tx, signature, true).await?;
+    let tx = create_basic_aa_tx(chain_id, 3, vec![noop()], GAS_LIMIT);
+    let signature = slh_access_key_signed(&inline, &tx, account);
+    submit(&mut env, tx, signature, true).await?;
+
+    let hash = B256::repeat_byte(0x5d);
+    let message = |slh: &SlhDsaOwner, digest: B256| {
+        TempoSignature::Keychain(KeychainSignature::new(account, slh.sign(&digest)))
+    };
+    for key in [&inline, &called] {
+        assert!(
+            verify_keychain(
+                &env,
+                account,
+                hash,
+                message(key, KeychainSignature::signing_hash(hash, account))
+            )
+            .await?
+        );
+    }
+    assert!(
+        !verify_keychain(
+            &env,
+            Address::repeat_byte(1),
+            hash,
+            message(&inline, KeychainSignature::signing_hash(hash, account))
+        )
+        .await?
+    );
+    // A signature over the bare hash is not a keychain signature.
+    verify_keychain(&env, account, hash, message(&inline, hash))
+        .await
+        .expect_err("a bare-hash signature names no keychain key");
+    Ok(())
+}
+
+/// A standalone SLH-DSA root signs an inline key authorization's signature hash, and its granted
+/// secp256k1 key sends for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn slh_dsa_root_signs_a_key_authorization() -> eyre::Result<()> {
+    let mut env = t15_environment().await?;
+    let chain_id = env.chain_id();
+    let slh = SlhDsaOwner::new(0xa4);
+    let account = slh.address();
+    let key = signer(0xa5);
+    env.fund_account(account).await?;
+
+    let grant = KeyAuthorization::unrestricted(chain_id, SignatureType::Secp256k1, key.address());
+    let mut tx = create_basic_aa_tx(chain_id, 0, vec![noop()], GAS_LIMIT);
+    // A signature over another digest recovers no grant signer.
+    tx.key_authorization = Some(grant.clone().into_signed(slh.sign(
+        &KeychainSignature::signing_hash(grant.signature_hash(), account),
+    )));
+    rejection(
+        &env,
+        tx.clone(),
+        secp_access_key_signed(&key, &tx, account)?,
+    )
+    .await;
+
+    tx.key_authorization = Some(grant.clone().into_signed(slh.sign(&grant.signature_hash())));
+    let signature = secp_access_key_signed(&key, &tx, account)?;
+    let receipt = submit(&mut env, tx, signature, true).await?;
+    assert_eq!(receipt.from(), account);
+    let tx = create_basic_aa_tx(chain_id, 1, vec![noop()], GAS_LIMIT);
+    let signature = secp_access_key_signed(&key, &tx, account)?;
+    submit(&mut env, tx, signature, true).await?;
+    Ok(())
+}
+
+/// A configurable parent with an SLH-DSA owner grants a configurable delegate with an SLH-DSA
+/// owner: each approval signs the same configurable account digest a classical owner would, for the
+/// grant, the delegate's transaction, and the delegate's `verifyKeychain` message.
+#[tokio::test(flavor = "multi_thread")]
+async fn slh_dsa_configurable_delegate_grants_and_sends() -> eyre::Result<()> {
+    let mut env = t15_environment().await?;
+    let chain_id = env.chain_id();
+    let parent_owner = SlhDsaOwner::new(0xa6);
+    let delegate_owner = SlhDsaOwner::new(0xa7);
+    let parent_config = config(B256::repeat_byte(0xa8), 0, &[parent_owner.address()]);
+    let delegate_config = config(B256::repeat_byte(0xa9), 0, &[delegate_owner.address()]);
+    let parent = parent_config.derive_account().unwrap();
+    let delegate = delegate_config.derive_account().unwrap();
+    env.fund_account(parent).await?;
+
+    let grant =
+        KeyAuthorization::unrestricted(chain_id, SignatureType::ConfigurableAccount, delegate)
+            .with_account(parent);
+    let approval = parent_owner.sign(&configurable_account_digest(
+        grant.signature_hash(),
+        parent,
+        0,
+    ));
+    let grant_signature =
+        ConfigurableAccountSignature::try_new(parent, parent_config.clone(), vec![approval])
+            .expect("one bounded owner approval");
+    let delegate_signed = |digest: B256| {
+        TempoSignature::Keychain(KeychainSignature::new(
+            parent,
+            ConfigurableAccountSignature::try_new(
+                delegate,
+                delegate_config.clone(),
+                vec![delegate_owner.sign(&digest)],
+            )
+            .expect("one bounded owner approval"),
+        ))
+    };
+    let mut tx = create_basic_aa_tx(chain_id, 0, vec![noop()], GAS_LIMIT);
+    tx.key_authorization = Some(grant.into_signed(grant_signature));
+    // The direct keychain digest, without the delegate's configurable account binding, is not the
+    // delegate's.
+    let wrong = delegate_signed(KeychainSignature::signing_hash(tx.signature_hash(), parent));
+    rejection(&env, tx.clone(), wrong).await;
+    let signature = delegate_signed(configurable_account_digest(
+        KeychainSignature::signing_hash(tx.signature_hash(), parent),
+        delegate,
+        0,
+    ));
+    let receipt = submit(&mut env, tx, signature, true).await?;
+    assert_eq!(receipt.from(), parent);
+    assert_eq!(
+        commitment(&env, parent).await?,
+        parent_config.commitment().unwrap()
+    );
+
+    let hash = B256::repeat_byte(0x5e);
+    assert!(
+        verify_keychain(
+            &env,
+            parent,
+            hash,
+            delegate_signed(configurable_account_digest(
+                KeychainSignature::signing_hash(hash, parent),
+                delegate,
+                0,
+            ))
+        )
+        .await?
+    );
+    let tx = create_basic_aa_tx(chain_id, 1, vec![noop()], GAS_LIMIT);
+    let signature = delegate_signed(configurable_account_digest(
+        KeychainSignature::signing_hash(tx.signature_hash(), parent),
+        delegate,
+        0,
+    ));
+    submit(&mut env, tx, signature, true).await?;
+    Ok(())
+}
+
+/// Before T15, an SLH-DSA access key grant and an SLH-DSA-signed key authorization are rejected
+/// before execution.
+#[tokio::test(flavor = "multi_thread")]
+async fn slh_dsa_access_keys_rejected_when_inactive() -> eyre::Result<()> {
+    let mut env = environment().await?;
+    let chain_id = env.chain_id();
+    let root = signer(0xaa);
+    let slh = SlhDsaOwner::new(0xab);
+    env.fund_account(root.address()).await?;
+    env.fund_account(slh.address()).await?;
+    let inactive =
+        || TempoInvalidTransaction::ConfigurableAccount(ConfigurableAccountError::SlhDsaInactive);
+
+    let mut tx = create_basic_aa_tx(chain_id, 0, vec![noop()], GAS_LIMIT);
+    tx.key_authorization = Some(slh_grant(chain_id, &slh, &root)?);
+    let signature = slh_access_key_signed(&slh, &tx, root.address());
+    reject_with(&env, tx, signature, inactive()).await?;
+
+    let key = signer(0xac);
+    let grant = KeyAuthorization::unrestricted(chain_id, SignatureType::Secp256k1, key.address());
+    let mut tx = create_basic_aa_tx(chain_id, 0, vec![noop()], GAS_LIMIT);
+    tx.key_authorization = Some(grant.clone().into_signed(slh.sign(&grant.signature_hash())));
+    let signature = secp_access_key_signed(&key, &tx, slh.address())?;
+    reject_with(&env, tx, signature, inactive()).await?;
+    Ok(())
+}
+
+/// `eth_estimateGas` for a Keychain V2 transaction by a registered SLH-DSA access key covers its
+/// send when the request names the key type. A request that omits it is modeled with a
+/// secp256k1 signature, which the key does not accept, so estimation fails rather than returning
+/// a limit too low for the SLH-DSA verification.
+#[tokio::test(flavor = "multi_thread")]
+async fn slh_dsa_access_key_estimate_covers_the_send() -> eyre::Result<()> {
+    let mut env = t15_environment().await?;
+    let chain_id = env.chain_id();
+    let root = signer(0xad);
+    let account = root.address();
+    let slh = SlhDsaOwner::new(0xae);
+    env.fund_account(account).await?;
+
+    let authorize = authorizeKeyCall {
+        keyId: slh.address(),
+        signatureType: KeychainSignatureType::SlhDsa128,
+        config: KeyRestrictions::unrestricted(),
+    };
+    let tx = create_basic_aa_tx(
+        chain_id,
+        0,
+        vec![Call::new(ACCOUNT_KEYCHAIN_ADDRESS, authorize.abi_encode())],
+        GAS_LIMIT,
+    );
+    let signature = TempoSignature::from(root.sign_hash_sync(&tx.signature_hash())?);
+    submit(&mut env, tx, signature, true).await?;
+
+    let request = |key_type: Option<SignatureType>| TempoTransactionRequest {
+        inner: TransactionRequest {
+            from: Some(account),
+            to: Some(noop().to),
+            ..Default::default()
+        },
+        fee_token: Some(DEFAULT_FEE_TOKEN),
+        key_id: Some(slh.address()),
+        key_type,
+        ..Default::default()
+    };
+    let estimate = tempo_provider(&env)
+        .estimate_gas(request(Some(SignatureType::SlhDsa128s)))
+        .latest()
+        .await?;
+    tempo_provider(&env)
+        .estimate_gas(request(None))
+        .latest()
+        .await
+        .expect_err("a secp256k1 model of an SLH-DSA access key must not estimate");
+
+    let tx = create_basic_aa_tx(chain_id, 1, vec![noop()], estimate);
+    let signature = slh_access_key_signed(&slh, &tx, account);
+    let send = submit(&mut env, tx, signature, true).await?;
+    assert!(
+        send.gas_used() <= estimate,
+        "{} > {estimate}",
+        send.gas_used()
+    );
+    assert!(
+        send.gas_used() > SLH_DSA_128S_VERIFY_GAS,
+        "{}",
+        send.gas_used()
+    );
     Ok(())
 }

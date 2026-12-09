@@ -16,19 +16,9 @@ use tempo_primitives::transaction::{
 };
 use tracing::trace;
 
-/// Decodes a `verifyKeychain` / `verifyKeychainAdmin` signature. An SLH-DSA access key is
-/// malformed (TIP-1190).
-fn decode_keychain_signature(signature: &[u8]) -> Result<TempoSignature> {
-    let sig = TempoSignature::from_bytes(signature)
-        .map_err(|_| SignatureVerifierError::invalid_format())?;
-    if sig
-        .as_keychain()
-        .is_some_and(|keychain| keychain.signature.is_slh_dsa())
-    {
-        return Err(SignatureVerifierError::invalid_format().into());
-    }
-    Ok(sig)
-}
+/// Largest `verifyConfigurableAccount` or `verifyKeychain` signature carrying an SLH-DSA approval:
+/// eight 7,889-byte approvals, the `configV0` witness and margin (TIP-1190).
+const MAX_VERIFIER_CONFIG_SIG_BYTES: usize = 131_072;
 
 #[contract(addr = SIGNATURE_VERIFIER_ADDRESS)]
 pub struct SignatureVerifier {}
@@ -68,16 +58,15 @@ impl SignatureVerifier {
     /// From T14, `false` when a primitive inner signature's key ID has a nonzero configuration
     /// commitment (TIP-1113), even under a stored grant, or when the inner signature type differs
     /// from the stored key type.
+    ///
+    /// From T15 the access key, or a configurable delegate's owner approvals, may be SLH-DSA
+    /// (TIP-1190), signing the same keychain signing hash as classical signatures.
     pub fn verify_keychain(&self, account: Address, hash: B256, signature: &[u8]) -> Result<bool> {
-        let sig = decode_keychain_signature(signature)?;
+        let sig = self.decode_keychain_signature(signature)?;
         if self.storage.spec().is_t14()
             && let Some(keychain_sig) = sig.as_keychain()
             && let Some(delegate) = keychain_sig.signature.as_configurable_account()
         {
-            // SLH-DSA approvals never authorize an access key.
-            if delegate.has_slh_dsa_approval() {
-                return Err(SignatureVerifierError::invalid_format().into());
-            }
             if keychain_sig.user_address != account {
                 return Ok(false);
             }
@@ -118,7 +107,7 @@ impl SignatureVerifier {
         hash: B256,
         signature: &[u8],
     ) -> Result<bool> {
-        let sig = decode_keychain_signature(signature)?;
+        let sig = self.decode_keychain_signature(signature)?;
         let recovered = self.recover_keychain_key(hash, &sig)?;
         if recovered.account != account || self.storage.is_retired_root(recovered.key_id)? {
             return Ok(false);
@@ -159,6 +148,19 @@ impl SignatureVerifier {
         }
     }
 
+    /// Decodes a `verifyKeychain` or `verifyKeychainAdmin` signature. SLH-DSA (TIP-1190) is
+    /// malformed before T15, and from T15 beyond `MAX_VERIFIER_CONFIG_SIG_BYTES`.
+    fn decode_keychain_signature(&self, signature: &[u8]) -> Result<TempoSignature> {
+        let sig = TempoSignature::from_bytes(signature)
+            .map_err(|_| SignatureVerifierError::invalid_format())?;
+        if sig.carries_slh_dsa()
+            && (!self.storage.spec().is_t15() || signature.len() > MAX_VERIFIER_CONFIG_SIG_BYTES)
+        {
+            return Err(SignatureVerifierError::invalid_format().into());
+        }
+        Ok(sig)
+    }
+
     fn recover_keychain_key(
         &self,
         hash: B256,
@@ -197,8 +199,11 @@ impl SignatureVerifier {
         let Some(signature) = signature.as_configurable_account() else {
             return Err(SignatureVerifierError::invalid_format().into());
         };
-        // SLH-DSA owner approvals (TIP-1190) are malformed before T15.
-        if signature.has_slh_dsa_approval() && !self.storage.spec().is_t15() {
+        // SLH-DSA owner approvals (TIP-1190) are malformed before T15, and from T15 beyond
+        // [`MAX_VERIFIER_CONFIG_SIG_BYTES`].
+        if signature.has_slh_dsa_approval()
+            && (!self.storage.spec().is_t15() || bytes.len() > MAX_VERIFIER_CONFIG_SIG_BYTES)
+        {
             return Err(SignatureVerifierError::invalid_format().into());
         }
         Ok(self

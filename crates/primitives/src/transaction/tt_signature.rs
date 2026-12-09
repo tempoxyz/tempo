@@ -579,14 +579,14 @@ impl KeychainSignature {
         &self,
         sig_hash: &B256,
     ) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
-        if self.is_legacy() && self.signature.is_configurable_account() {
+        if self.is_legacy() && (self.signature.is_configurable_account() || self.carries_slh_dsa())
+        {
             return Err(RecoveryError::new());
         }
         // Check if already cached
         if let Some(cached) = self.cached_key_id.get() {
             return Ok(*cached);
         }
-
         // Not cached - recover and cache
         let effective_hash = self.effective_sig_hash(sig_hash);
         let key_id = self.signature.recover_account(&effective_hash)?;
@@ -703,7 +703,7 @@ fn type_identifier(data: &[u8]) -> Option<u8> {
 #[cfg_attr(feature = "serde", serde(untagged))]
 #[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
 pub enum AccountSignature {
-    /// An existing primitive approval.
+    /// An existing primitive approval, including SLH-DSA (TIP-1190).
     Primitive(PrimitiveSignature),
     /// An account's primitive-owner quorum.
     ConfigurableAccount(ConfigurableAccountSignature),
@@ -2300,10 +2300,15 @@ mod slh_dsa_tests {
             TempoSignature::from_bytes(&bytes).unwrap(),
             TempoSignature::Primitive(approval.clone())
         );
-        // Decoding accepts it in a keychain envelope too; the handler rejects it there.
+        // A Keychain V2 access key (TIP-1190). Keychain V1 decodes too, but recovers no key.
         let keychain = [&[SIGNATURE_TYPE_KEYCHAIN_V2][..], &[0x11; 20], &bytes].concat();
-        let keychain = TempoSignature::from_bytes(&keychain).unwrap();
-        assert!(keychain.as_keychain().unwrap().carries_slh_dsa());
+        assert_eq!(
+            TempoSignature::from_bytes(&keychain).unwrap(),
+            TempoSignature::Keychain(KeychainSignature::new(
+                Address::repeat_byte(0x11),
+                approval.clone()
+            ))
+        );
         assert!(PrimitiveSignature::from_bytes(&bytes[..7_888]).is_err());
         assert!(PrimitiveSignature::from_bytes(&[&bytes[..], &[0]].concat()).is_err());
         assert_eq!(
@@ -2380,6 +2385,70 @@ mod slh_dsa_tests {
                 .recover_signer(&INNER_DIGEST)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn slh_dsa_access_key_signs_the_keychain_signing_hash() {
+        let owner = slh_owner(1);
+        let user = Address::repeat_byte(0x22);
+        let signing_hash = KeychainSignature::signing_hash(INNER_DIGEST, user);
+
+        // A Keychain V2 SLH-DSA access key round-trips and recovers over the V2 signing hash.
+        let keychain =
+            TempoSignature::Keychain(KeychainSignature::new(user, sign(1, &signing_hash)));
+        let decoded = TempoSignature::from_bytes(&keychain.to_bytes()).unwrap();
+        assert_eq!(decoded, keychain);
+        let decoded = decoded.as_keychain().unwrap();
+        assert!(decoded.carries_slh_dsa());
+        assert_eq!(decoded.key_id(&INNER_DIGEST).unwrap(), owner);
+
+        // Signing the bare transaction hash, or another user's signing hash, recovers no key.
+        for digest in [
+            INNER_DIGEST,
+            KeychainSignature::signing_hash(INNER_DIGEST, Address::ZERO),
+        ] {
+            let wrong = KeychainSignature::new(user, sign(1, &digest));
+            assert!(wrong.key_id(&INNER_DIGEST).is_err());
+        }
+
+        // A legacy V1 keychain signature never recovers an SLH-DSA access key.
+        let v1 = TempoSignature::Keychain(KeychainSignature::new_v1(user, sign(1, &INNER_DIGEST)));
+        let decoded = TempoSignature::from_bytes(&v1.to_bytes()).unwrap();
+        assert!(
+            decoded
+                .as_keychain()
+                .unwrap()
+                .key_id(&INNER_DIGEST)
+                .is_err()
+        );
+
+        // A configurable delegate's SLH-DSA owner signs the owner-approval digest of the V2
+        // signing hash, bound to the delegate account.
+        let config = ConfigurableAccountConfig {
+            salt: B256::repeat_byte(0x44),
+            version: 0,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner { owner, weight: 1 }],
+        };
+        let delegate = config.derive_account().unwrap();
+        let delegate_signed = |digest: B256| {
+            KeychainSignature::new(
+                user,
+                ConfigurableAccountSignature::try_new(
+                    delegate,
+                    config.clone(),
+                    vec![sign(1, &digest)],
+                )
+                .unwrap(),
+            )
+        };
+        assert_eq!(
+            delegate_signed(configurable_account_digest(signing_hash, delegate, 0))
+                .key_id(&INNER_DIGEST)
+                .unwrap(),
+            delegate
+        );
+        assert!(delegate_signed(signing_hash).key_id(&INNER_DIGEST).is_err());
     }
 
     #[test]
