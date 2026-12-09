@@ -317,7 +317,8 @@ pub struct QueueEntry {
     pub to: Option<Address>,
     /// Whether the entry is a deposit the harness read resolves to no recipient, so the inbox may
     /// not credit it: an encrypted deposit whose ciphertext does not open with the sequencer key
-    /// it names, which the inbox refunds; a virtual deposit whose address does not
+    /// it names, or whose decryption does not carry that key's shared secret with a valid proof,
+    /// which the inbox refunds; a virtual deposit whose address does not
     /// decode for the zone, whose key is unset or whose master ID is unregistered, which it
     /// refunds silently.
     pub unresolved: bool,

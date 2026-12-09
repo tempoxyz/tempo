@@ -596,9 +596,11 @@ impl Reads<'_, '_> {
                         Some(Some(recipient)) => {
                             to = Some(recipient);
                             // Admission is judged on the shared secret the key derives and a valid
-                            // proof of it: anything else lets the inbox refund the deposit.
+                            // proof of it: anything else must be refunded, never credited.
                             if decryption.is_some_and(|d| honest_decryption(&deposit, d)) {
                                 originator = Some(deposit.sender);
+                            } else {
+                                unresolved = true;
                             }
                         }
                         Some(None) => unresolved = true,
