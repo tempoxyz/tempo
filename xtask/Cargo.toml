@@ -86,7 +86,7 @@ antithesis-coverage = ["dep:antithesis-instrumentation"]
 
 [dev-dependencies]
 base64.workspace = true
-zone-chainspec.workspace = true
+zone-chainspec = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true
 
 [[bin]]

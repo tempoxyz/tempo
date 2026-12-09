@@ -83,7 +83,7 @@ jobs:
       pr-head-ref: ${{ steps.args.outputs.pr-head-ref }}
     steps:
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - name: Detect bench command
         id: command
@@ -99,7 +99,7 @@ jobs:
       - name: Fetch GitHub token via STS
         id: github-sts
         if: steps.command.outputs.is-bench-command == 'true' || steps.command.outputs.is-clear-command == 'true'
-        uses: tempoxyz/gh-actions/actions/github-sts@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/github-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           policy: bench-ack
 
@@ -683,7 +683,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: ./.github/workflows/bench-e2e.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    uses: $/.github/workflows/bench-e2e.yml
     with:
       pr: ${{ needs.tempo-bench-ack.outputs.pr }}
       actor: ${{ needs.tempo-bench-ack.outputs.actor }}
@@ -738,7 +738,6 @@ jobs:
       BENCH_VICTORIAMETRICS_URL: ${{ secrets.BENCH_VICTORIAMETRICS_URL }}
       VICTORIAMETRICS_URL: ${{ secrets.VICTORIAMETRICS_URL }}
       VICTORIALOGS_URL: ${{ secrets.VICTORIALOGS_URL }}
-      SLACK_BENCH_BOT_TOKEN: ${{ secrets.SLACK_BENCH_BOT_TOKEN }}
       SLACK_BENCH_CHANNEL: ${{ secrets.SLACK_BENCH_CHANNEL }}
 
   bench-replay:
@@ -747,7 +746,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: ./.github/workflows/bench-replay.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    uses: $/.github/workflows/bench-replay.yml
     with:
       chain: ${{ needs.tempo-bench-ack.outputs.chain }}
       pr: ${{ needs.tempo-bench-ack.outputs.pr }}
@@ -772,7 +771,6 @@ jobs:
       slack: ${{ needs.tempo-bench-ack.outputs.no-slack == 'true' && 'never' || 'always' }}
     secrets:
       DEREK_UPDATE_RETH_TOKEN: ${{ secrets.DEREK_UPDATE_RETH_TOKEN }}
-      SLACK_BENCH_BOT_TOKEN: ${{ secrets.SLACK_BENCH_BOT_TOKEN }}
       SLACK_BENCH_CHANNEL: ${{ secrets.SLACK_BENCH_CHANNEL }}
       TEMPO_TELEMETRY_URL: ${{ secrets.TEMPO_TELEMETRY_URL }}
       GRAFANA_TEMPO: ${{ secrets.GRAFANA_TEMPO }}
@@ -786,7 +784,7 @@ jobs:
       id-token: write
       issues: write
       pull-requests: write
-    uses: ./.github/workflows/zones-prover-benchmark.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    uses: $/.github/workflows/zones-prover-benchmark.yml
     with:
       pr: ${{ needs.tempo-bench-ack.outputs.pr }}
       actor: ${{ needs.tempo-bench-ack.outputs.actor }}
@@ -806,7 +804,6 @@ jobs:
       pr-head-sha: ${{ needs.tempo-bench-ack.outputs.pr-head-sha }}
       slack: ${{ needs.tempo-bench-ack.outputs.no-slack == 'true' && 'never' || 'always' }}
     secrets:
-      SLACK_BENCH_BOT_TOKEN: ${{ secrets.SLACK_BENCH_BOT_TOKEN }}
       SLACK_BENCH_CHANNEL: ${{ secrets.SLACK_BENCH_CHANNEL }}
       BENCH_VICTORIAMETRICS_URL: ${{ secrets.BENCH_VICTORIAMETRICS_URL }}
       CLICKHOUSE_URL: ${{ secrets.CLICKHOUSE_URL }}

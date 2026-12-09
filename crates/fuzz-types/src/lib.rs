@@ -208,7 +208,8 @@ pub struct TempoBlockchainInput {
     pub blocks: NonEmpty<TempoBlock>,
 }
 
-/// The state blocks execute on.
+/// The state blocks execute on, assumed to hold every protocol invariant: steps check only what
+/// they change.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum PreState {
     /// The dev genesis allocation plus these accounts. One at a genesis address replaces it whole: its

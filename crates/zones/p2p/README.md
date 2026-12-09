@@ -10,27 +10,37 @@ from finalized Tempo L1 state — the `ZonePortal`'s `leader`, `leaderEpoch`, an
 `leaderActivationTempoBlock` fields and its `LeaderUpdated` event. Every observed transition
 is retained in an activation-indexed `LeadershipSchedule`.
 
-For manual crashed-leader recovery, the operator stops the nodes, selects a canonical tip shared by
-the survivors, adds the same `[forced_recovery]` directive to every manifest, and restarts them.
-Each node verifies that the configured hash remains in its local canonical chain before any role
-task starts. On the initial recovery start it should be the canonical head shared by every
-survivor. On a later restart it may be an ancestor of the local head; the node reconstructs the
-original recovery anchor and epoch instead of starting a new recovery window. The selected
-replacement governs from the next Tempo anchor until the first subsequent finalized portal
-transition reaches its activation anchor. Nodes never submit that transition automatically: the
-operator may call the ordinary `zone_setLeader` RPC whenever the zone is ready to return to the
-on-chain schedule.
+To recover from a crashed leader, the operator sends the same `zone_forceRecovery` directive to
+every surviving node (see [the manifest section](#manifest-example)). Each node checks that the
+named block is persisted and in its local canonical chain, installs the override without a restart
+and persists it with its derived recovery window, so a later restart reinstalls the same window
+without reading historical state. The selected replacement governs from the next Tempo anchor until
+the first subsequent finalized portal transition reaches its activation anchor. Nodes never submit
+that transition automatically: the operator calls the ordinary `zone_setLeader` RPC when the zone
+is ready to return to the on-chain schedule. If the recovery leader fails too before then, sending
+a different directive replaces the installed one on every node that receives it.
 
-Restarting during recovery assumes every participating node's descendants of
-`recovery_block_hash` belong to the same chain produced by the selected, non-equivocating recovery
-leader. Canonical ancestry is local evidence and cannot prove cross-node convergence; operators
-must compare the survivors' heads before restarting if that assumption is in doubt. The configured
-L1 RPC must also serve historical Portal state at the Tempo block embedded in the recovery
-checkpoint. A node fails closed if the checkpoint is unknown or non-canonical, historical state is
-unavailable, or skipped Portal epochs make the recovery boundary ambiguous.
+Before sending a directive, confirm the process of the leader it replaces, the crashed leader or a
+failed recovery leader, is stopped. A leader that is still running can finish a block it started,
+which conflicts with the replacement leader's first block; if the crashed leader is alive, use
+`zone_setLeader` instead.
 
-After a normal Portal transition ends recovery, a restart skips the completed stale directive and
-logs a removal warning. Operators should still remove the directive from every manifest promptly.
+A node that was down while a directive was sent has none, or a superseded one, and would lead or
+follow the wrong schedule. Before starting it, unwind it to the recovery block if it built past
+it, and copy `<datadir>/forced-recovery.json` from a survivor over its own: it is read before any
+role task starts. Once the closing transition has activated, the node needs neither step.
+
+Recovery assumes every participating node's descendants of the recovery block belong to the same
+chain produced by the selected, non-equivocating recovery leader. Canonical ancestry is local
+evidence and cannot prove cross-node convergence; operators must compare the nodes' heads before
+sending the directive if that assumption is in doubt. The configured L1 RPC must also serve
+historical Portal state at the Tempo block embedded in the recovery block. A node rejects the
+directive if the block is unknown, non-canonical or not yet persisted, or historical state is
+unavailable.
+
+After a normal Portal transition ends recovery, the next restart deletes the completed directive.
+Manifests no longer accept a `[forced_recovery]` table: remove it before upgrading, and send any
+recovery still in progress over `zone_forceRecovery`.
 
 If a manifest is not specified, `tempo-zone` retains its existing single-sequencer startup
 behavior.
@@ -145,23 +155,32 @@ secp256k1_address = "0x4444444444444444444444444444444444444444"
 blocks while that address was leader. Keep an entry while any persisted node checkpoint can still
 precede the leader's removal, or while finalized leadership events that name it may need replay.
 These entries are identity history only: they are excluded from the P2P topology and settlement
-quorum, cannot be selected by `zone_setLeader` or `[forced_recovery]`, and are not checked against
+quorum, cannot be selected by `zone_setLeader` or `zone_forceRecovery`, and are not checked against
 the Portal's current registered sequencer set. Once every retained checkpoint and replay window is
 past that leader's last epoch, the entry can be removed.
 
-To recover a crashed leader, add this top-level table before restarting the fleet:
+To recover a crashed leader, send the same directive to every node's operator RPC, RPC-only
+members included:
 
-```toml
-[forced_recovery]
-leader = "follower-a"
-recovery_block_hash = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+```json
+{"jsonrpc": "2.0", "id": 1, "method": "zone_forceRecovery", "params": [{"leader": "0x2222222222222222222222222222222222222222", "recoveryBlockHash": "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}
 ```
 
-`leader` is a manifest node name and must identify a quorum member. The hash must be the shared
-canonical head on the first recovery start. On subsequent restarts it may be a canonical ancestor;
-the first recovery anchor and Portal epoch are recovered from the zone state and historical Portal
-state at that checkpoint, so no independently configured height or epoch can disagree with the
-hash.
+`leader` is the `secp256k1_address` of a quorum member. The hash must be the highest
+`zone_getSequencerInfo` `localTip` among the surviving quorum members. Sequencers persist every
+block, so once the leader stops that tip matches their live head. Nodes
+backfill only from quorum members, so unwind any node, RPC-only members included, whose head is
+past that block. A node rejects the directive until the block is persisted and in its canonical
+chain, so retry a node that is still backfilling or persisting. The recovery anchor and Portal
+epoch are derived from the zone state and historical Portal state at that block, so no
+independently supplied height or epoch can disagree with the hash. Repeating the directive is a
+no-op and a different one replaces it.
+
+The replacement leader produces from the anchor after the recovery block. Each node persists the
+directive in `<datadir>/forced-recovery.json` and reinstalls it on restart. Call `zone_setLeader`
+with a leader other than the crashed one to end the recovery window: the Portal still names the
+crashed leader, so selecting it again is a no-op. Once that transition finalizes, ordinary Portal
+authority resumes at its activation anchor, and the next restart deletes the file.
 
 An `rpc_only` entry declares no `secp256k1_address` and the node is started without
 `--secp256k1.key`. It never signs a settlement attestation, so the key would be dead weight —

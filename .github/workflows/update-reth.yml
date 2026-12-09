@@ -43,7 +43,7 @@ jobs:
     steps:
       # ── checkout ───────────────────────────────────────────────
       - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 # zizmor: ignore[artipacked]
         with:
@@ -104,10 +104,10 @@ jobs:
           fi
 
       # ── toolchain (matches test.yml) ───────────────────────────
-      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
-      - uses: tempoxyz/gh-actions/actions/setup-mold@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
-      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
-      - uses: tempoxyz/gh-actions/vendor/taiki-e/install-action@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/actions/setup-mold@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+      - uses: tempoxyz/gh-actions/vendor/taiki-e/install-action@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           tool: nextest@0.9.127
 
@@ -200,7 +200,8 @@ jobs:
           find . -name 'Cargo.toml' -exec sed -i "s|paradigmxyz/reth\", rev = \"[0-9a-f]*\"|paradigmxyz/reth\", rev = \"${NEW_REV}\"|g" {} +
           echo "Updated reth rev: $CURRENT_REV -> $NEW_REV"
 
-          # Match the reth-core and evm2 pins to the ones the new reth rev uses.
+          # Match any reth-core and evm2 git pins to the ones the new reth rev uses. Tempo
+          # takes them from crates.io when reth does, so a missing pin is not an error.
           RETH_TOML=$(gh api "repos/paradigmxyz/reth/contents/Cargo.toml?ref=${NEW_REV}" -H 'Accept: application/vnd.github.raw' | grep -v '^[[:space:]]*#')
           reth_pin() {
             echo "$RETH_TOML" | grep -m1 "github.com/$1\", rev = " | sed 's/.*rev = "\([^"]*\)".*/\1/' || true
@@ -210,16 +211,9 @@ jobs:
             echo "Set $1 rev: $2"
           }
           RETH_CORE_REV=$(reth_pin paradigmxyz/reth-core)
-          # Tempo patches alloy-rs/evm2 with DaniPopes/evm2; keep both at the evm2 rev reth builds with.
-          EVM2_REV=$(reth_pin DaniPopes/evm2)
-          [ -n "$EVM2_REV" ] || EVM2_REV=$(reth_pin alloy-rs/evm2)
-          if [ -z "$RETH_CORE_REV" ] || [ -z "$EVM2_REV" ]; then
-            echo "::error::Could not read reth-core or evm2 rev from reth ${NEW_REV}"
-            exit 1
-          fi
-          set_pin paradigmxyz/reth-core "$RETH_CORE_REV"
-          set_pin alloy-rs/evm2 "$EVM2_REV"
-          set_pin DaniPopes/evm2 "$EVM2_REV"
+          [ -z "$RETH_CORE_REV" ] || set_pin paradigmxyz/reth-core "$RETH_CORE_REV"
+          EVM2_REV=$(reth_pin alloy-rs/evm2)
+          [ -z "$EVM2_REV" ] || set_pin alloy-rs/evm2 "$EVM2_REV"
 
       # ── commit rev bump if changed ──────────────────────────────
       - name: Commit reth rev bump
@@ -386,7 +380,7 @@ jobs:
           fi
 
       # ── zepter feature lint ─────────────────────────────────────
-      - uses: tempoxyz/gh-actions/actions/cargo-install@35019557465e3c38ee3468be171771fd73577584 # 2026-10-20T06-22-38Z-35019557
+      - uses: tempoxyz/gh-actions/actions/cargo-install@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         if: steps.update.outputs.bumped == 'true'
         with:
           tool: zepter

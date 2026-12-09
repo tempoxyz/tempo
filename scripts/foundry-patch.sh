@@ -148,13 +148,21 @@ else
 fi
 
 # ── 4. Patch [patch.crates-io] ──────────────────────────────────────────────
-# Upstream foundry pins some tempo crates to git revisions in [patch.crates-io].
-# Replace those with local paths so Cargo doesn't conflict. Tempo's own git
-# patches for other crates (e.g. reth-core) only apply inside the Tempo
-# workspace, so carry them over too.
+# Upstream foundry may pin some tempo crates to git revisions in
+# [patch.crates-io]. Replace only those with local paths so Cargo doesn't
+# conflict: patching the others would move the older crates.io tempo-* releases
+# that Foundry's other dependencies (such as mpp) use onto the local crates,
+# which they don't build against. Tempo's own git patches for other crates (e.g.
+# reth-core) only apply inside the Tempo workspace, so carry them over too.
+FOUNDRY_CRATES_IO_PATCHED="$(awk '
+  /^\[patch\.crates-io\]/ { in_section = 1; next }
+  in_section && /^\[/ { exit }
+  in_section && $1 ~ /^tempo-/ { print $1 }
+' "$FOUNDRY_CARGO")"
 CRATES_IO_PATCHES="$({
   while IFS=$'\t' read -r crate path; do
     [[ -n "$crate" ]] || continue
+    grep -qxF "$crate" <<< "$FOUNDRY_CRATES_IO_PATCHED" || continue
     printf '%s\t%s = { path = "%s/%s" }\n' "$crate" "$crate" "$TEMPO_ROOT" "$path"
   done <<< "$PATCHES"
   awk '
@@ -204,16 +212,14 @@ done <<< "$CRATES_IO_PATCHES"
 
 # ── 5. Patch evm2 ────────────────────────────────────────────────────────────
 # Tempo's reth crates and Foundry must share one evm2, and Foundry may depend on
-# a fork or another revision of it. Redirect every evm2 source in the graph to
-# Tempo's pinned revision. The redirect goes through evm2's pre-transfer URL,
-# which Cargo treats as another source, because it rejects a patch from the same
-# source.
+# a fork or another revision of it from git. Redirect every git evm2 source in
+# the graph to the crates.io release Tempo pins.
 EVM2_PATCH_URL="https://github.com/alloy-rs/evm2"
-EVM2_REV="$(sed -nE 's/^evm2 = \{.*rev = "([0-9a-f]+)".*/\1/p' "$TEMPO_CARGO" | head -n1)"
+EVM2_VERSION="$(sed -nE 's/^evm2 = \{.*version = "([^"]+)".*/\1/p' "$TEMPO_CARGO" | head -n1)"
 EVM2_PATCHES=""
-if [[ -n "$EVM2_REV" ]]; then
+if [[ -n "$EVM2_VERSION" ]]; then
   for crate in evm2 evm2-inspectors evm2-jit evm2-macros; do
-    EVM2_PATCHES+="$crate = { git = \"https://github.com/DaniPopes/evm2\", rev = \"$EVM2_REV\" }"$'\n'
+    EVM2_PATCHES+="$crate = \"$EVM2_VERSION\""$'\n'
   done
 fi
 

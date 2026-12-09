@@ -6,7 +6,7 @@ use alloy_primitives::{Address, B256, U256, address, keccak256};
 use alloy_provider::{DynProvider, Provider, ProviderBuilder, bindings::IMulticall3};
 use alloy_rpc_types_eth::{BlockId, BlockNumberOrTag, Filter, TransactionRequest};
 use alloy_signer::SignerSync;
-use alloy_signer_local::{MnemonicBuilder, PrivateKeySigner, coins_bip39::English};
+use alloy_signer_local::{MnemonicBuilder, MnemonicKey, PrivateKeySigner};
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use commonware_codec::Encode as _;
 use commonware_cryptography::{Signer as _, ed25519::PrivateKey as Ed25519PrivateKey};
@@ -30,7 +30,7 @@ use std::{
     ops::Deref,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -86,6 +86,7 @@ use zone_precompiles::{
     ecies::{
         self, build_plaintext, compressed_x_and_parity, encrypt_plaintext, hkdf_info, hkdf_sha256,
     },
+    zone_identity::{L1Policy, ZoneIdentity},
 };
 use zone_primitives::constants::{ZONE_INBOX_ADDRESS, zone_chain_id};
 
@@ -104,23 +105,95 @@ pub(crate) use network::{P2pChaosNetwork, TcpChaosProxy};
 /// Atomic counter for unique zone IDs across concurrent tests.
 static NEXT_ZONE_ID: AtomicU64 = AtomicU64::new(71_000);
 
+/// Shared BIP-44 parent for the fixture's signers and dev org addresses.
+static TEST_MNEMONIC_PARENT: LazyLock<MnemonicKey> = LazyLock::new(|| {
+    MnemonicBuilder::from_phrase(TEST_MNEMONIC)
+        .build_parent_key()
+        .expect("valid test mnemonic")
+});
+
 pub(crate) fn next_unique_chain_id() -> u64 {
     zone_chain_id(1_337, NEXT_ZONE_ID.fetch_add(1, Ordering::Relaxed) as u32)
         .expect("test zone ID fits in u32")
 }
 
-/// Returns the [`TEST_MNEMONIC`] signer at a BIP-44 index. Only for fixed roles and owners.
-pub(crate) fn signer_at(index: u32) -> alloy_signer_local::PrivateKeySigner {
-    MnemonicBuilder::<English>::default()
-        .phrase(TEST_MNEMONIC)
-        .index(index)
+/// Returns the [`TEST_MNEMONIC`] signer at an unhardened BIP-44 index. Only for fixed roles and owners.
+pub(crate) fn signer_at(index: u32) -> PrivateKeySigner {
+    assert!(index < 1 << 31, "BIP-44 address index must be unhardened");
+    TEST_MNEMONIC_PARENT
+        .child(index)
         .expect("valid derivation index")
-        .build()
-        .expect("valid test mnemonic")
+        .signer()
 }
 
 pub(crate) fn l1_dev_signer() -> alloy_signer_local::PrivateKeySigner {
     signer_at(0)
+}
+
+/// How many [`TEST_MNEMONIC`] accounts the dev org holds.
+const DEV_ORG_ACCOUNTS: u32 = 1_000;
+
+/// Tokens the dev org opens, beyond pathUSD: those `enable_token.rs` enables.
+const DEV_ORG_EXTRA_TOKENS: [Address; 3] = [
+    address!("0x20C0000000000000000000000000000000AA0001"),
+    address!("0x20C0000000000000000000000000000000BB0001"),
+    address!("0x20C0000000000000000000000000000000CC0001"),
+];
+
+/// The first [`DEV_ORG_ACCOUNTS`] [`TEST_MNEMONIC`] accounts, derived once.
+fn dev_org_accounts() -> &'static [Address] {
+    static ACCOUNTS: LazyLock<Vec<Address>> = LazyLock::new(|| {
+        TEST_MNEMONIC_PARENT
+            .children()
+            .take(DEV_ORG_ACCOUNTS as usize)
+            .map(|signer| signer.expect("valid derivation index").address())
+            .collect()
+    });
+    &ACCOUNTS
+}
+
+/// The [`TEST_MNEMONIC`] account at `index`, a dev org member when below [`DEV_ORG_ACCOUNTS`].
+pub(crate) fn dev_account(index: u32) -> Address {
+    dev_org_accounts()[index as usize]
+}
+
+/// Installs the dev org in a zone's genesis: every [`dev_org_accounts`] account in one org,
+/// administered by the dev key, whose edge to itself is open for pathUSD and the test tokens and
+/// which accepts deposits from and withdrawals to any Tempo address. Once ZoneIdentity is enforced,
+/// by [`seed_fixture_for_zone`] or [`ZoneTestNode::enable_transfers`], dev accounts move funds
+/// among themselves without further setup.
+fn install_dev_org(genesis: &mut Genesis) -> eyre::Result<()> {
+    let registrar = l1_dev_signer().address();
+    let tokens: Vec<Address> = std::iter::once(PATH_USD_ADDRESS)
+        .chain(DEV_ORG_EXTRA_TOKENS)
+        .collect();
+    let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
+    StorageCtx::enter(&mut storage, || {
+        let mut identity = ZoneIdentity::new();
+        let org = identity.create_org(registrar, registrar, registrar)?;
+        identity.add_members(registrar, org, dev_org_accounts())?;
+        identity.set_edge(registrar, org, org, &tokens, true)?;
+        identity.set_l1_policy(
+            registrar,
+            org,
+            &tokens,
+            L1Policy {
+                open_deposit: true,
+                open_withdrawal: true,
+            },
+        )
+    })
+    .map_err(|err| eyre::eyre!("dev org setup failed: {err:?}"))?;
+    for (address, slot, value) in storage.into_storage() {
+        genesis
+            .alloc
+            .entry(address)
+            .or_default()
+            .storage
+            .get_or_insert_default()
+            .insert(slot.into(), value.into());
+    }
+    Ok(())
 }
 
 /// Returns the signer every test portal is created with as admin.
@@ -692,6 +765,8 @@ pub(crate) struct ZoneTestNode {
     engine_stop: Option<CancellationToken>,
     /// The shared leadership schedule
     leadership: Option<LeadershipSchedule>,
+    /// Whether genesis holds the dev org; see [`ZoneLaunch::dev_org`].
+    dev_org: bool,
     _tasks: Runtime,
 }
 
@@ -855,10 +930,14 @@ impl ZoneTestNode {
             .await
     }
 
-    /// Enables or disables zone-internal TIP-20 transfers.
-    pub(crate) async fn enable_transfers(&self, enabled: bool) -> eyre::Result<u64> {
-        self.portal_admin_call(ZonePortal::setTransfersEnabledCall { enabled })
-            .await
+    /// Enables zone-internal TIP-20 transfers among dev accounts: turns on ZoneIdentity enforcement
+    /// on Tempo with the dev key, which administers the genesis dev org, as registrar.
+    pub(crate) async fn enable_transfers(&self) -> eyre::Result<u64> {
+        self.portal_admin_call(ZonePortal::setIdentityConfigCall {
+            registrar: l1_dev_signer().address(),
+            enforced: true,
+        })
+        .await
     }
 
     /// Pauses or resumes deposits of `token`.
@@ -1128,6 +1207,8 @@ impl ZoneTestNode {
             deposit_allowlist,
             deposit_allowlist_relay,
             virtual_address_keys,
+            require_enabled_token_balance,
+            dev_org,
         } = config;
         let tasks = Runtime::test();
         let is_local_dummy_l1 = matches!(l1, ZoneL1::Stub(_));
@@ -1173,6 +1254,9 @@ impl ZoneTestNode {
             }
             ZoneGenesis::Custom(genesis) => genesis,
         };
+        if dev_org {
+            install_dev_org(&mut genesis)?;
+        }
         genesis.config.chain_id = chain_id;
         let chain_spec = Arc::new(ZoneChainSpec::from_genesis(genesis)?);
 
@@ -1203,6 +1287,9 @@ impl ZoneTestNode {
                     .map(|(key, version)| (version, zone_payload::VirtualAddressKey::new(key)))
                     .collect(),
             );
+        }
+        if require_enabled_token_balance {
+            zone_node = zone_node.with_enabled_token_balance_admission();
         }
         if is_local_dummy_l1 {
             zone_node = zone_node
@@ -1397,6 +1484,7 @@ impl ZoneTestNode {
             node_handle: Box::new(node_handle),
             engine_stop,
             leadership,
+            dev_org,
             _tasks: tasks,
         })
     }
@@ -1424,6 +1512,10 @@ pub(crate) struct ZoneLaunch {
     pub(crate) deposit_allowlist_relay: Option<zone_node::DepositAllowlistAdmin>,
     /// TIP-1094 address keys in version order, which the sequencer initializes once T15 is active.
     pub(crate) virtual_address_keys: Vec<B256>,
+    /// Rejects pool transactions whose sender and fee payer hold no enabled zone token.
+    pub(crate) require_enabled_token_balance: bool,
+    /// Installs the dev org in genesis; see [`install_dev_org`].
+    pub(crate) dev_org: bool,
 }
 
 impl ZoneLaunch {
@@ -1456,6 +1548,8 @@ impl Default for ZoneLaunch {
             deposit_allowlist: None,
             deposit_allowlist_relay: None,
             virtual_address_keys: Vec::new(),
+            require_enabled_token_balance: false,
+            dev_org: true,
         }
     }
 }
@@ -3112,11 +3206,12 @@ pub(crate) async fn spawn_sequencer(
         sequencer_signer,
         zone_sequencer::BatchAnchorConfig::default(),
         zone_sequencer::WithdrawalBatchLimits::default(),
+        Duration::from_millis(500),
     )
     .await
 }
 
-/// Spawn the zone sequencer background tasks with custom limits.
+/// Spawn the zone sequencer background tasks with custom limits and withdrawal poll interval.
 pub(crate) async fn spawn_sequencer_with_config(
     l1: &L1TestNode,
     zone: &ZoneTestNode,
@@ -3124,6 +3219,7 @@ pub(crate) async fn spawn_sequencer_with_config(
     sequencer_signer: alloy_signer_local::PrivateKeySigner,
     batch_anchor_config: zone_sequencer::BatchAnchorConfig,
     withdrawal_batch_limits: zone_sequencer::WithdrawalBatchLimits,
+    withdrawal_poll_interval: Duration,
 ) -> zone_sequencer::ZoneSequencerHandle {
     let config = zone_sequencer::ZoneSequencerConfig {
         chain_spec: std::sync::Arc::new(zone_chainspec::ZoneChainSpec {
@@ -3133,7 +3229,7 @@ pub(crate) async fn spawn_sequencer_with_config(
         l1_rpc_url: l1.http_url().to_string(),
         retry_connection_interval: Duration::from_millis(100),
         zone_poll_interval: Duration::from_secs(1),
-        withdrawal_poll_interval: Duration::from_millis(500),
+        withdrawal_poll_interval,
         withdrawal_batch_limits,
         outbox_address: ZONE_OUTBOX_ADDRESS,
         inbox_address: ZONE_INBOX_ADDRESS,
@@ -3150,13 +3246,7 @@ pub(crate) async fn start_local_zone_with_fixture(
     let zone = ZoneTestNode::start_local().await?;
     let fixture = L1Fixture::new();
 
-    fixture.seed_l1_cache(
-        zone.l1_state_cache(),
-        zone.enabled_tokens(),
-        Address::ZERO,
-        Address::ZERO,
-        seed_blocks,
-    );
+    seed_fixture_for_zone(&fixture, &zone, seed_blocks);
     Ok((zone, fixture))
 }
 
@@ -3173,6 +3263,7 @@ pub(crate) async fn start_local_zone_with_fixture_and_withdrawal_batch_interval(
         l1: ZoneL1::Stub(zone_chain_id(1_337, zone_id)?),
         genesis: ZoneGenesis::Custom(genesis),
         withdrawal_batch_interval_blocks,
+        dev_org: false,
         ..Default::default()
     })
     .await?;
@@ -3395,14 +3486,10 @@ fn unreachable_settlement_prover() -> eyre::Result<zone_sequencer::ProverAddress
         .collect();
     // Use a synthetic transport policy even for forks without approved enclave measurements.
     // These endpoints never serve a proof; the tests exercise NoProof fallback.
-    let pcr = "11".repeat(48);
-    let policy = serde_json::to_vec(&serde_json::json!({
-        "pcrs": { "0": [&pcr], "1": [&pcr], "2": [&pcr] }
-    }))?;
-    Ok(
-        zone_sequencer::ProverAddresses::new(unreachable, Some(&policy))?
-            .expect("hardforks are non-empty"),
-    )
+    let policy =
+        zone_chainspec::test_utils::pcr_policy(TempoHardfork::VARIANTS.iter().copied(), "11");
+    Ok(zone_sequencer::ProverAddresses::new(unreachable, &policy)?
+        .expect("hardforks are non-empty"))
 }
 
 /// Returns a loopback address for a node's P2P listener, which Commonware binds later itself.
@@ -3677,6 +3764,8 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
                         deposit_allowlist: deposit_allowlists[index].clone(),
                         deposit_allowlist_relay: None,
                         virtual_address_keys: Vec::new(),
+                        require_enabled_token_balance: false,
+                        dev_org: true,
                     })
                 },
             )),
@@ -3704,6 +3793,8 @@ pub(crate) async fn start_real_p2p_cluster(config: ClusterConfig) -> eyre::Resul
                         .is_some_and(|setup| setup.rpc_relays_writes)
                         .then_some(allowlist_admin),
                     virtual_address_keys: Vec::new(),
+                    require_enabled_token_balance: false,
+                    dev_org: true,
                 })
                 .await
                 .map(Some)
@@ -3814,13 +3905,7 @@ pub(crate) async fn start_local_p2p_cluster(seed_blocks: u64) -> eyre::Result<P2
 
     let fixture = L1Fixture::new();
     for zone in &nodes {
-        fixture.seed_l1_cache(
-            zone.l1_state_cache(),
-            zone.enabled_tokens(),
-            Address::ZERO,
-            Address::ZERO,
-            seed_blocks,
-        );
+        seed_fixture_for_zone(&fixture, zone, seed_blocks);
     }
     Ok(P2pCluster {
         nodes,
@@ -3901,6 +3986,10 @@ pub(crate) fn seed_fixture_for_zone(fixture: &L1Fixture, zone: &ZoneTestNode, se
         Address::ZERO,
         seed_blocks,
     );
+    // Dev accounts transfer among themselves once the dev key enforces their org.
+    if zone.dev_org {
+        fixture.seed_identity_config(l1_dev_signer().address(), true);
+    }
 }
 
 // ============ Redacted RPC Test Utilities ============
@@ -4353,10 +4442,17 @@ fn build_redacted_rpc_ctx(
 /// - A redacted RPC server on a random port
 /// - Sequencer credentials for testing access control
 pub(crate) async fn start_zone_with_redacted_rpc() -> eyre::Result<RedactedRpcTestCtx> {
+    start_zone_with_redacted_rpc_launch(ZoneLaunch::default()).await
+}
+
+/// [`start_zone_with_redacted_rpc`] with the zone launched from `launch`.
+pub(crate) async fn start_zone_with_redacted_rpc_launch(
+    launch: ZoneLaunch,
+) -> eyre::Result<RedactedRpcTestCtx> {
     let sequencer_signer = alloy_signer_local::PrivateKeySigner::random();
     let sequencer_address = sequencer_signer.address();
 
-    let zone = ZoneTestNode::start_local().await?;
+    let zone = ZoneTestNode::launch(launch).await?;
     let fixture = L1Fixture::new();
 
     fixture.seed_l1_cache(
@@ -4538,17 +4634,6 @@ impl L1Fixture {
             .into();
         let enabled_token_config = enabled_deposits_active_token_config();
         let max_tempo_gas_rate = B256::from(U256::from(1_000_000_000_000_000_000_u128));
-        let mut portal_storage = HashMapStorageProvider::new(1);
-        StorageCtx::enter(&mut portal_storage, || {
-            ZonePortalStorage::new(portal_address)
-                .transfers_enabled
-                .write(true)
-        })
-        .expect("in-memory portal write succeeds");
-        let transfers_enabled: B256 = portal_storage
-            .sload(portal_address, portal::slots::TRANSFERS_ENABLED)
-            .expect("in-memory portal read succeeds")
-            .into();
         let encryption_key = Self::encryption_key();
         let (encryption_key_x, encryption_key_y_parity) =
             compressed_x_and_parity(encryption_key.public_key().as_affine());
@@ -4605,14 +4690,14 @@ impl L1Fixture {
                 block,
                 B256::ZERO,
             );
-            // Synthetic fixtures opt into zone transfers, as if the admin had called
-            // setTransfersEnabled(true). The other fields packed into this slot are not read on the
-            // zone.
+            // Synthetic fixtures start without a ZoneIdentity registrar or enforcement, which
+            // `seed_identity_config` turns on. The other fields packed into this
+            // slot are not read on the zone.
             cache.set(
                 portal_address,
-                portal::slots::TRANSFERS_ENABLED.into(),
+                portal::slots::IDENTITY_REGISTRAR.into(),
                 block,
-                transfers_enabled,
+                B256::ZERO,
             );
             // The Portal is unpaused in synthetic fixtures. Seed the packed pause slot so
             // withdrawal validation does not fall back to an unavailable L1 RPC endpoint.
@@ -4684,20 +4769,19 @@ impl L1Fixture {
     }
 
     /// Seed the portal's ZoneIdentity config from the current anchor on, as
-    /// `ZonePortal.setIdentityConfig(registrar, enforced)` would. Zone transfers stay enabled, like
-    /// the rest of the synthetic fixture.
+    /// `ZonePortal.setIdentityConfig(registrar, enforced)` would. Zone transfers are admitted only
+    /// while `enforced` is set.
     pub(crate) fn seed_identity_config(&self, registrar: Address, enforced: bool) {
         let portal_address = Address::ZERO;
         let mut portal_storage = HashMapStorageProvider::new(1);
         StorageCtx::enter(&mut portal_storage, || -> tempo_precompiles::Result<()> {
             let mut portal = ZonePortalStorage::new(portal_address);
-            portal.transfers_enabled.write(true)?;
             portal.identity_registrar.write(registrar)?;
             portal.identity_enforced.write(enforced)
         })
         .expect("in-memory portal write succeeds");
         let word: B256 = portal_storage
-            .sload(portal_address, portal::slots::TRANSFERS_ENABLED)
+            .sload(portal_address, portal::slots::IDENTITY_REGISTRAR)
             .expect("in-memory portal read succeeds")
             .into();
         // ZoneIdentity also reads whether `AccessPolicy` is abdicated; it is not.
@@ -4714,7 +4798,7 @@ impl L1Fixture {
             for block in anchor..=anchor + 64 {
                 cache.set(
                     portal_address,
-                    portal::slots::TRANSFERS_ENABLED.into(),
+                    portal::slots::IDENTITY_REGISTRAR.into(),
                     block,
                     word,
                 );
@@ -5097,5 +5181,16 @@ impl L1Fixture {
             nonce,
             tag,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "BIP-44 address index must be unhardened")]
+    fn signer_at_rejects_first_hardened_index() {
+        signer_at(1 << 31);
     }
 }

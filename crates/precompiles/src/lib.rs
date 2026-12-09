@@ -44,7 +44,7 @@ use crate::{
     signature_verifier::SignatureVerifier,
     stablecoin_dex::StablecoinDEX,
     storage::{
-        StorageCtx,
+        FieldLayout, StorageCtx,
         actions::StorageActions,
         evm::{EvmPrecompileStorageProvider, EvmStorageExt, Frame},
     },
@@ -373,6 +373,32 @@ where
 }
 
 /// Asserts that `result` is a reverted output whose bytes decode to `expected_error`.
+/// The storage layout of the Tempo precompile at `address`, `None` for any other address and for
+/// storage credits, which keys its slots by account rather than by field.
+pub fn storage_layout(address: Address) -> Option<&'static [FieldLayout]> {
+    Some(match address {
+        TIP20_FACTORY_ADDRESS => tip20_factory::slots::FIELDS,
+        TIP20_CHANNEL_RESERVE_ADDRESS => tip20_channel_reserve::slots::FIELDS,
+        ADDRESS_REGISTRY_ADDRESS => address_registry::slots::FIELDS,
+        TIP403_REGISTRY_ADDRESS => tip403_registry::slots::FIELDS,
+        TIP_FEE_MANAGER_ADDRESS => tip_fee_manager::slots::FIELDS,
+        STABLECOIN_DEX_ADDRESS => stablecoin_dex::slots::FIELDS,
+        NONCE_PRECOMPILE_ADDRESS => nonce::slots::FIELDS,
+        CONFIGURABLE_ACCOUNT_ADDRESS => configurable_account::slots::FIELDS,
+        VALIDATOR_CONFIG_ADDRESS => validator_config::slots::FIELDS,
+        ACCOUNT_KEYCHAIN_ADDRESS => account_keychain::slots::FIELDS,
+        VALIDATOR_CONFIG_V2_ADDRESS => validator_config_v2::slots::FIELDS,
+        SIGNATURE_VERIFIER_ADDRESS => signature_verifier::slots::FIELDS,
+        RECEIVE_POLICY_GUARD_ADDRESS => receive_policy_guard::slots::FIELDS,
+        STORAGE_CREDITS_ADDRESS => return None,
+        CURRENT_COMMITTEE_ADDRESS => current_committee::slots::FIELDS,
+        ZONE_FACTORY_ADDRESS => zone_factory::slots::FIELDS,
+        ZONE_VERIFIER_ADDRESS => zone_verifier::slots::FIELDS,
+        _ if address.is_tip20() => tip20::slots::FIELDS,
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 pub fn expect_precompile_revert<E>(result: &PrecompileResult, expected_error: E)
 where
@@ -503,6 +529,20 @@ mod tests {
             .execute(evm, &message, &mut gas)
             .expect("Tempo precompile must be registered");
         (result, gas)
+    }
+
+    #[test]
+    fn test_every_system_precompile_but_storage_credits_has_a_storage_layout() {
+        for (address, _) in SYSTEM_PRECOMPILES {
+            let layout = storage_layout(*address);
+            assert_eq!(
+                layout.is_some(),
+                *address != STORAGE_CREDITS_ADDRESS,
+                "{address}"
+            );
+        }
+        assert_eq!(storage_layout(PATH_USD_ADDRESS), Some(tip20::slots::FIELDS));
+        assert_eq!(storage_layout(Address::ZERO), None);
     }
 
     #[test]

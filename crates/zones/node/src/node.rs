@@ -10,11 +10,12 @@ use crate::{
         mirror_leader,
     },
     follower::PeerTipRegistry,
+    forced_recovery::{self, FORCED_RECOVERY_FILE_NAME},
     replication::{BACKFILL_SERVE_QUEUE_CAPACITY, serve_backfill_requests},
     role::{
         EventSinks, LeaderSequencerDeps, RoleControllerContext, SharedRoleStatus,
-        canonical_recovery_height, route_backfill_requests, route_backfill_responses,
-        route_events_to_generations, run_role_controller,
+        route_backfill_requests, route_backfill_responses, route_events_to_generations,
+        run_role_controller,
     },
     rpc::{
         NodeZoneDebugApi, OperatorWeb3Api, OperatorZoneApi, SequencerRpcContext,
@@ -65,6 +66,7 @@ use reth_transaction_pool::{
 };
 use std::{
     num::NonZeroU32,
+    path::PathBuf,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -265,6 +267,8 @@ pub struct ZoneNode {
     allowlist_mirror: AllowlistMirror,
     /// Whether a consumer outside this builder drains the deposit queue.
     external_deposit_consumer: bool,
+    /// Whether pool admission requires the sender or fee payer to hold an enabled zone token.
+    require_enabled_token_balance: bool,
 }
 
 impl ZoneNode {
@@ -315,7 +319,14 @@ impl ZoneNode {
             deposit_allowlist_admin: None,
             allowlist_mirror: AllowlistMirror::default(),
             external_deposit_consumer: false,
+            require_enabled_token_balance: false,
         }
+    }
+
+    /// Reject pool transactions whose sender and fee payer hold no token enabled for the zone.
+    pub fn with_enabled_token_balance_admission(mut self) -> Self {
+        self.require_enabled_token_balance = true;
+        self
     }
 
     /// On an RPC-only node, serve the `zoneAdmin` allowlist methods and relay writes signed by
@@ -725,15 +736,14 @@ where
                 // Seed the applied anchor from the persisted checkpoint so it targets the leader
                 // of the next anchor from the very start (and not after the first post-restart block)
                 schedule.record_applied_anchor(snapshot_anchor);
-                install_manifest_forced_recovery(
-                    ctx.node.provider(),
-                    &l1_provider,
-                    self.portal_address,
-                    snapshot_anchor,
+                forced_recovery::restore(
+                    &ctx.config
+                        .datadir()
+                        .data_dir()
+                        .join(FORCED_RECOVERY_FILE_NAME),
                     p2p.manifest(),
                     &schedule,
-                )
-                .await?;
+                )?;
                 Some(Arc::new(ScheduleLeadershipSink {
                     schedule,
                     manifest: p2p.manifest().clone(),
@@ -792,6 +802,11 @@ where
                     self.encryption_keys.clone().unwrap_or_default(),
                     &task_executor,
                     &sequencer_rpc_slot,
+                    ctx.config
+                        .datadir()
+                        .data_dir()
+                        .join(FORCED_RECOVERY_FILE_NAME),
+                    self.l1_block_tracker.clone(),
                 )
                 .await?,
             )
@@ -1123,95 +1138,6 @@ impl LeadershipSink for ScheduleLeadershipSink {
     }
 }
 
-/// Install the manifest's temporary runtime authority before any role-dependent task starts.
-///
-/// The selected block must remain in the persisted canonical chain. Its historical state restores
-/// the original Tempo anchor and portal epoch, while the current portal snapshot distinguishes an
-/// in-progress recovery from a completed directive left in the manifest after restart.
-///
-/// Canonical ancestry is intentionally a local restart check. Cross-node convergence still relies
-/// on the operational invariant that every descendant was produced on the same chain by the
-/// selected, non-equivocating recovery leader.
-async fn install_manifest_forced_recovery<P>(
-    provider: &P,
-    l1_provider: &alloy_provider::DynProvider<TempoNetwork>,
-    portal_address: Address,
-    snapshot_anchor: u64,
-    manifest: &ZoneManifest,
-    schedule: &LeadershipSchedule,
-) -> eyre::Result<()>
-where
-    P: HeaderProvider<Header = TempoHeader> + StateProviderFactory,
-{
-    let Some(recovery) = manifest.forced_recovery() else {
-        return Ok(());
-    };
-    let portal_leadership = schedule.latest().ok_or_else(|| {
-        eyre::eyre!(
-            "forced recovery requires a portal leadership snapshot at the local Tempo checkpoint"
-        )
-    })?;
-    let recovery_zone_height = canonical_recovery_height(provider, recovery.recovery_block_hash())?;
-    let recovery_anchor = provider
-        .history_by_block_number(recovery_zone_height)?
-        .tempo_block_number()?;
-    let recovery_start_tempo_block = recovery_anchor
-        .checked_add(1)
-        .ok_or_else(|| eyre::eyre!("forced recovery Tempo anchor overflow"))?;
-
-    let recovery_portal_epoch = if recovery_anchor == snapshot_anchor {
-        portal_leadership.epoch
-    } else {
-        ZonePortal::new(portal_address, l1_provider)
-            .leaderEpoch()
-            .block(alloy_rpc_types_eth::BlockId::number(recovery_anchor))
-            .call()
-            .await
-            .map_err(|err| {
-                eyre::eyre!(
-                    "failed to read portal epoch at recovery Tempo block {recovery_anchor}: {err}"
-                )
-            })?
-    };
-    let recovery_epoch = recovery_portal_epoch
-        .checked_add(1)
-        .ok_or_else(|| eyre::eyre!("forced recovery epoch overflow"))?;
-
-    if portal_leadership.epoch >= recovery_epoch {
-        warn!(
-            target: "reth::cli",
-            leader = %recovery.leader(),
-            recovery_epoch,
-            recovery_zone_height,
-            recovery_zone_hash = %recovery.recovery_block_hash(),
-            snapshot_anchor,
-            portal_epoch = portal_leadership.epoch,
-            portal_activation_tempo_block = portal_leadership.activation_tempo_block,
-            "Skipping completed manifest forced recovery; remove the stale directive"
-        );
-        metrics::counter!("zone_forced_recovery_directives_total", "result" => "completed")
-            .increment(1);
-        return Ok(());
-    }
-    schedule.install_forced_recovery(
-        recovery_epoch,
-        recovery.leader().clone(),
-        recovery.recovery_block_hash(),
-        recovery_start_tempo_block,
-    )?;
-    info!(
-        target: "reth::cli",
-        leader = %recovery.leader(),
-        recovery_portal_epoch,
-        recovery_zone_height,
-        recovery_zone_hash = %recovery.recovery_block_hash(),
-        recovery_start_tempo_block,
-        resumed = snapshot_anchor >= recovery_start_tempo_block,
-        "Installed manifest forced recovery"
-    );
-    Ok(())
-}
-
 /// Seed the leadership schedule from the portal snapshot at the local Tempo anchor.
 ///
 /// `snapshot_anchor` is the zone's persisted checkpoint (or the genesis anchor for a fresh zone).
@@ -1301,6 +1227,8 @@ where
         encryption_keys: EncryptionKeyRing,
         task_executor: &TaskExecutor,
         sequencer_rpc_slot: &Arc<OnceLock<SequencerRpcContext>>,
+        forced_recovery_path: PathBuf,
+        l1_block_tracker: L1BlockTracker,
     ) -> eyre::Result<P2PRuntime> {
         let network_id = P2pNetworkId::new(l1_chain_id, portal_address);
         let attestation_domain = AttestationDomain {
@@ -1383,7 +1311,10 @@ where
                 local_secp256k1_address,
                 local_ed25519_public_key.clone(),
                 relayer,
+                l1_provider.clone(),
+                forced_recovery::Store::new(forced_recovery_path),
                 encryption_keys,
+                l1_block_tracker,
             ))
             .expect("the sequencer RPC context is installed exactly once");
 
@@ -1792,6 +1723,9 @@ where
             executor_builder.enabled_tokens.clone(),
             self.l1_state_cache.clone(),
         );
+        if self.require_enabled_token_balance {
+            pool_builder = pool_builder.with_enabled_token_balance_check();
+        }
         if let Some(allowlist) = self
             .sequencer_config
             .as_ref()
@@ -1975,6 +1909,8 @@ pub struct ZonePoolBuilder {
     l1_state_cache: L1StateCache,
     /// Allowlist that transfer calls must satisfy. `None` admits every transfer.
     transfer_allowlist: Option<Arc<dyn TransferAllowlist>>,
+    /// Whether the sender or fee payer must hold a nonzero balance of an enabled zone token.
+    require_enabled_token_balance: bool,
 }
 
 impl ZonePoolBuilder {
@@ -1985,7 +1921,14 @@ impl ZonePoolBuilder {
             enabled_tokens,
             l1_state_cache,
             transfer_allowlist: None,
+            require_enabled_token_balance: false,
         }
+    }
+
+    /// Reject transactions whose sender and fee payer hold no token enabled for the zone.
+    pub(crate) fn with_enabled_token_balance_check(mut self) -> Self {
+        self.require_enabled_token_balance = true;
+        self
     }
 
     /// Reject transactions whose calls move funds to or from accounts `allowlist` does not
@@ -1996,11 +1939,20 @@ impl ZonePoolBuilder {
     }
 }
 
+/// Accepts the transaction when its sender or its fee payer holds a nonzero balance of an
+/// enabled zone token, so a funded sponsor can submit for an account that holds none yet.
 fn validate_has_enabled_token_balance(
     provider: &impl StateProviderFactory,
     enabled_tokens: &EnabledTokenRegistry,
-    sender: Address,
+    tx: &TempoPooledTransaction,
 ) -> Result<(), InvalidPoolTransactionError> {
+    let sender = *tx.sender_ref();
+    let fee_payer = tx.fee_payer().map_err(|_| {
+        InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(HandlerError::External(
+            "could not recover the transaction fee payer".into(),
+        )))
+    })?;
+
     let state = provider.latest().map_err(|err| {
         warn!(%err, "Failed to read latest state for zone token-balance admission check");
         InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(HandlerError::External(
@@ -2008,22 +1960,31 @@ fn validate_has_enabled_token_balance(
         )))
     })?;
 
+    let accounts: &[Address] = if fee_payer == sender {
+        &[sender]
+    } else {
+        &[sender, fee_payer]
+    };
     for token in enabled_tokens.read().iter().copied() {
-        let slot = TIP20Token::from_address_unchecked(token).balances[sender].slot();
-        let balance = state.storage(token, slot.into()).map_err(|err| {
-            warn!(%err, %sender, "Failed to read zone token balance during pool admission");
-            InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(
-                HandlerError::External("could not verify balance of an enabled zone token".into()),
-            ))
-        })?;
-        if balance.is_some_and(|balance| !balance.is_zero()) {
-            return Ok(());
+        for &account in accounts {
+            let slot = TIP20Token::from_address_unchecked(token).balances[account].slot();
+            let balance = state.storage(token, slot.into()).map_err(|err| {
+                warn!(%err, %account, "Failed to read zone token balance during pool admission");
+                InvalidPoolTransactionError::other(TempoPoolTransactionError::Evm(
+                    HandlerError::External(
+                        "could not verify balance of an enabled zone token".into(),
+                    ),
+                ))
+            })?;
+            if balance.is_some_and(|balance| !balance.is_zero()) {
+                return Ok(());
+            }
         }
     }
 
     Err(InvalidPoolTransactionError::other(
         TempoPoolTransactionError::Evm(HandlerError::External(
-            "sender must hold a nonzero balance of an enabled zone token".into(),
+            "sender or fee payer must hold a nonzero balance of an enabled zone token".into(),
         )),
     ))
 }
@@ -2061,12 +2022,16 @@ where
         let provider = ctx.provider().clone();
         let enabled_tokens = self.enabled_tokens;
         let transfer_allowlist = self.transfer_allowlist;
+        let require_enabled_token_balance = self.require_enabled_token_balance;
         validator.set_additional_stateful_validation(move |_origin, tx, _account_state| {
             // The in-memory allowlist check runs before the balance check, which reads state.
             if let Some(allowlist) = &transfer_allowlist {
                 validate_transfer_calls(allowlist.as_ref(), tx)?;
             }
-            validate_has_enabled_token_balance(&provider, &enabled_tokens, *tx.sender_ref())
+            if require_enabled_token_balance {
+                validate_has_enabled_token_balance(&provider, &enabled_tokens, tx)?;
+            }
+            Ok(())
         });
 
         let validator =
@@ -2324,14 +2289,12 @@ mod tests {
                 portal.activation_tempo_block,
             ));
             schedule.record_applied_anchor(snapshot_anchor);
-            schedule
-                .install_forced_recovery(
-                    recovery_epoch,
-                    recovery_leader.clone(),
-                    recovery_hash,
-                    recovery_start,
-                )
-                .unwrap();
+            assert!(schedule.install_forced_recovery(
+                recovery_epoch,
+                recovery_leader.clone(),
+                recovery_hash,
+                recovery_start,
+            ));
             schedule
         };
 

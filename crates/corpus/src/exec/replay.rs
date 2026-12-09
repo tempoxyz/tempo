@@ -3,9 +3,11 @@
 use crate::{
     exec::{
         block::{Executed, decode_block, execute_block, standalone_cases, verify_changesets},
+        chain::Chain,
         db::View,
     },
-    store::{self, Catalog, MAX_RECORD_BYTES, Record, Store},
+    fuzz,
+    store::{self, Catalog, Context, MAX_RECORD_BYTES, Record, Store},
     types::{Case, Input, Phases},
 };
 use alloy_primitives::B256;
@@ -15,18 +17,19 @@ use eyre::OptionExt;
 use parking_lot::Mutex;
 use reth_chainspec::EthChainSpec;
 use reth_cli_util::cancellation::CancellationToken;
+use reth_consensus::FullConsensus;
 use reth_primitives_traits::RecoveredBlock;
 use slatedb::DbReader;
 use std::{
     ops::Range,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
-use tempo_evm::{TempoEvmConfig, consensus::TempoConsensus};
-use tempo_primitives::Block;
+use tempo_primitives::{Block, TempoPrimitives};
 use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
@@ -39,6 +42,27 @@ use tracing::info;
 /// state, SlateDB scan/cache buffers and SDK allocations are excluded.
 const REPLAY_BUDGET: usize = 2 * MAX_RECORD_BYTES;
 
+/// What a `corpus replay` command replays.
+#[derive(Debug)]
+pub struct Request {
+    /// The blocks or transactions it replays.
+    pub selection: Selection,
+    /// Execution worker threads.
+    pub workers: usize,
+}
+
+/// The part of a corpus a [`Request`] replays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selection {
+    /// Blocks from `from`, or the corpus start, to the exclusive `to`, or the end of the
+    /// published blocks.
+    Range { from: Option<u64>, to: Option<u64> },
+    /// Only the transactions with ordinals in `[from, to)`, each independently.
+    Transactions { from: u64, to: u64 },
+    /// Only the blocks this block list file names, such as a fuzz corpus minimizer's.
+    Blocks(PathBuf),
+}
+
 struct Ready {
     record: Record,
     bytes: Bytes,
@@ -49,21 +73,88 @@ struct Ready {
     _reservation: OwnedSemaphorePermit,
 }
 
+/// Replays what `request` selects of the published corpus `catalog` describes, after checking it
+/// was captured from `chain`, and passes each verified block, its input and its execution to
+/// `on_block` (not called for a transaction replay). Only a range replay stops on `cancellation`.
+///
+/// Blocking: run it on a blocking thread.
+pub fn run_request<C: Chain, K: FullConsensus<TempoPrimitives>>(
+    store: Store,
+    catalog: Catalog,
+    chain: C,
+    consensus: K,
+    request: Request,
+    cancellation: CancellationToken,
+    on_block: impl Fn(&Arc<Input>, &RecoveredBlock<Block>, &Executed) -> eyre::Result<()> + Sync,
+) -> eyre::Result<()> {
+    // run and run_blocks check the chain context themselves.
+    let context = &catalog.context;
+    let published = &catalog.cursor;
+    let (range, transactions) = match request.selection {
+        Selection::Blocks(path) => {
+            let blocks = fuzz::read_blocks(&path, &catalog)?;
+            eyre::ensure!(
+                !blocks.is_empty(),
+                "{} lists no block of the corpus",
+                path.display()
+            );
+            return run_blocks(
+                store,
+                catalog,
+                &blocks,
+                chain,
+                consensus,
+                request.workers,
+                on_block,
+            );
+        }
+        Selection::Range { from, to } => {
+            let from = from.unwrap_or(context.start);
+            let end = to.unwrap_or(published.next).min(published.next);
+            eyre::ensure!(
+                from >= context.start && from < end,
+                "corpus block range mismatch"
+            );
+            (from..end, None)
+        }
+        Selection::Transactions { from, to } => {
+            eyre::ensure!(
+                from >= context.first_tx && from < to && to <= published.tx,
+                "transaction ordinal range outside the corpus"
+            );
+            // run replaces the range with the blocks holding these transactions.
+            (context.start..published.next, Some((from, to)))
+        }
+    };
+    run(
+        store,
+        catalog,
+        range,
+        chain,
+        consensus,
+        request.workers,
+        transactions,
+        cancellation,
+        on_block,
+    )
+}
+
 /// Replays a published corpus range with `workers` execution threads and passes each verified
 /// block, its input and its execution to `on_block`. With `standalone`, only transactions with
 /// ordinals in that range are replayed, each independently, and `on_block` is not called.
 #[allow(clippy::too_many_arguments)]
-pub fn run(
+pub fn run<C: Chain, K: FullConsensus<TempoPrimitives>>(
     store: Store,
     mut catalog: Catalog,
     mut range: Range<u64>,
-    config: TempoEvmConfig,
-    consensus: TempoConsensus,
+    chain: C,
+    consensus: K,
     workers: usize,
     standalone: Option<(u64, u64)>,
     cancellation: CancellationToken,
     on_block: impl Fn(&Arc<Input>, &RecoveredBlock<Block>, &Executed) -> eyre::Result<()> + Sync,
 ) -> eyre::Result<()> {
+    ensure_context(&catalog.context, &chain)?;
     eyre::ensure!(workers > 0, "num-tasks must be positive");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(env_usize("TEMPO_CORPUS_IO_THREADS").unwrap_or((workers * 3 / 4).max(4)))
@@ -77,16 +168,7 @@ pub fn run(
         // Stop reading before the lease may expire.
         move || cancellation.cancel()
     })?;
-    let reader = Arc::new(runtime.block_on(store.reader(&catalog))?);
-    let tip_timestamp = runtime.block_on(store::tip_timestamp(&reader, &catalog.cursor))?;
-    eyre::ensure!(
-        store::forks_agree(
-            &catalog.context.forks,
-            &config.chain_spec().display_hardforks().to_string(),
-            tip_timestamp,
-        ),
-        "corpus fork schedule mismatch"
-    );
+    let reader = Arc::new(runtime.block_on(open(&store, &catalog, &chain))?);
     if let Some((from, to)) = standalone {
         range = runtime.block_on(transaction_range(&reader, &catalog, from, to))?;
     }
@@ -161,8 +243,8 @@ pub fn run(
                     (0, 0, 0)
                 })
         });
-        let (config, consensus, cancellation, runtime, reader, on_block) = (
-            &config,
+        let (chain, consensus, cancellation, runtime, reader, on_block) = (
+            &chain,
             &consensus,
             &cancellation,
             &runtime,
@@ -198,7 +280,7 @@ pub fn run(
                                 decode_record(&input, &ready.cases, &ready.record)?;
                             let (mut transactions, mut gas) = (0, 0);
                             standalone_cases(
-                                config,
+                                &chain.replaying(&input)?,
                                 &block,
                                 View::new(input.clone()),
                                 phases,
@@ -215,7 +297,7 @@ pub fn run(
                             (transactions, gas)
                         } else {
                             let (block, executed) =
-                                verify(config, consensus, &input, &ready.cases, &ready.record)?;
+                                verify(chain, consensus, &input, &ready.cases, &ready.record)?;
                             on_block(&input, &block, &executed)?;
                             (ready.record.transactions, ready.record.gas)
                         };
@@ -287,14 +369,14 @@ pub fn run(
     }
 }
 
-/// Opens the corpus and checks it was captured under `config`'s fork schedule.
-async fn open(store: &Store, catalog: &Catalog, config: &TempoEvmConfig) -> eyre::Result<DbReader> {
+/// Opens the corpus and checks it was captured under `chain`'s fork schedule.
+async fn open(store: &Store, catalog: &Catalog, chain: &impl Chain) -> eyre::Result<DbReader> {
     let reader = store.reader(catalog).await?;
     let tip_timestamp = store::tip_timestamp(&reader, &catalog.cursor).await?;
     eyre::ensure!(
         store::forks_agree(
             &catalog.context.forks,
-            &config.chain_spec().display_hardforks().to_string(),
+            &chain.chain_spec().display_hardforks().to_string(),
             tip_timestamp,
         ),
         "corpus fork schedule mismatch"
@@ -304,22 +386,23 @@ async fn open(store: &Store, catalog: &Catalog, config: &TempoEvmConfig) -> eyre
 
 /// Replays the listed `blocks` of a published corpus on `workers` threads, as [`run`] does a
 /// range, then passes each verified block, its input and its execution to `on_block`.
-pub fn run_blocks(
+pub fn run_blocks<C: Chain, K: FullConsensus<TempoPrimitives>>(
     store: Store,
     mut catalog: Catalog,
     blocks: &[u64],
-    config: TempoEvmConfig,
-    consensus: TempoConsensus,
+    chain: C,
+    consensus: K,
     workers: usize,
     on_block: impl Fn(&Arc<Input>, &RecoveredBlock<Block>, &Executed) -> eyre::Result<()> + Sync,
 ) -> eyre::Result<()> {
+    ensure_context(&catalog.context, &chain)?;
     eyre::ensure!(workers > 0, "num-tasks must be positive");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     // A lease of our own, as in [run]; workers stop once it may expire.
     let lease = store.lease_published(&runtime, &mut catalog, || {})?;
-    let reader = runtime.block_on(open(&store, &catalog, &config))?;
+    let reader = runtime.block_on(open(&store, &catalog, &chain))?;
     let started = Instant::now();
     let next = AtomicUsize::new(0);
     let replay =
@@ -342,7 +425,7 @@ pub fn run_blocks(
                         eyre::Ok((record, input, cases))
                     });
                 if let Err(error) = replayed.and_then(|(record, input, cases)| {
-                    let (block, executed) = verify(&config, &consensus, &input, &cases, &record)?;
+                    let (block, executed) = verify(&chain, &consensus, &input, &cases, &record)?;
                     on_block(&input, &block, &executed)
                 }) {
                     // Stop the other workers too.
@@ -609,6 +692,18 @@ async fn read_catalog(
     Ok(totals)
 }
 
+/// Checks the corpus was captured from `chain`: its chain ID, genesis and, for a zone, portal.
+fn ensure_context(context: &Context, chain: &impl Chain) -> eyre::Result<()> {
+    let spec = chain.chain_spec();
+    eyre::ensure!(
+        context.chain_id == spec.chain_id()
+            && context.genesis == spec.genesis_hash().to_string()
+            && context.portal == chain.portal(),
+        "corpus chain context mismatch"
+    );
+    Ok(())
+}
+
 /// Parses a `usize` tuning override from the environment; unset or invalid means `None`.
 fn env_usize(name: &str) -> Option<usize> {
     std::env::var(name).ok()?.parse().ok()
@@ -643,16 +738,20 @@ fn decode_record<'a>(
 /// Verifies one published block: executes it from its record alone and checks every
 /// transaction against its stored record, consensus rules and the historical changesets.
 /// Returns the block and its execution.
-pub fn verify(
-    config: &TempoEvmConfig,
-    consensus: &TempoConsensus,
+pub fn verify<C, K>(
+    chain: &C,
+    consensus: &K,
     input: &Arc<Input>,
     cases: &[Bytes],
     record: &Record,
-) -> eyre::Result<(RecoveredBlock<Block>, Executed)> {
+) -> eyre::Result<(RecoveredBlock<Block>, Executed)>
+where
+    C: Chain,
+    K: FullConsensus<TempoPrimitives> + ?Sized,
+{
     let (expected, block, phases) = decode_record(input, cases, record)?;
     let executed = execute_block(
-        config,
+        &chain.replaying(input)?,
         consensus,
         &View::new(input.clone()),
         &block,
@@ -665,4 +764,79 @@ pub fn verify(
         "transaction/gas totals mismatch"
     );
     Ok((block, executed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::Address;
+    use tempo_chainspec::spec::DEV;
+    use tempo_evm::TempoEvmConfig;
+
+    #[test]
+    fn context_pins_the_chain_and_its_kind() {
+        let chain = TempoEvmConfig::new(DEV.clone());
+        let mut context = Context {
+            chain_id: DEV.chain_id(),
+            genesis: DEV.genesis_hash().to_string(),
+            forks: String::new(),
+            start: 1,
+            parent: B256::ZERO.to_string(),
+            first_tx: 0,
+            portal: None,
+        };
+        ensure_context(&context, &chain).unwrap();
+        // A zone corpus does not replay as Tempo L1, even under the same chain ID and genesis.
+        context.portal = Some(Address::repeat_byte(1));
+        assert_eq!(
+            ensure_context(&context, &chain).unwrap_err().to_string(),
+            "corpus chain context mismatch"
+        );
+        context.portal = None;
+        context.chain_id += 1;
+        assert_eq!(
+            ensure_context(&context, &chain).unwrap_err().to_string(),
+            "corpus chain context mismatch"
+        );
+    }
+
+    /// Both entry points the replay CLIs call refuse a corpus of the other kind before reading it.
+    #[test]
+    fn range_and_block_replay_refuse_a_zone_corpus_on_tempo() {
+        let chain = TempoEvmConfig::new(DEV.clone());
+        let consensus = tempo_evm::consensus::TempoConsensus::new(DEV.clone());
+        let mut catalog = store::tests::catalog(1, 1, 0);
+        catalog.context.chain_id = DEV.chain_id();
+        catalog.context.genesis = DEV.genesis_hash().to_string();
+        catalog.context.portal = Some(Address::repeat_byte(1));
+        let on_block = |_: &Arc<Input>, _: &RecoveredBlock<Block>, _: &Executed| Ok(());
+        let range = run(
+            store::tests::in_memory("zone"),
+            catalog.clone(),
+            1..2,
+            chain.clone(),
+            consensus.clone(),
+            1,
+            None,
+            CancellationToken::new(),
+            on_block,
+        );
+        assert_eq!(
+            range.unwrap_err().to_string(),
+            "corpus chain context mismatch"
+        );
+        let blocks = run_blocks(
+            store::tests::in_memory("zone"),
+            catalog,
+            &[1],
+            chain,
+            consensus,
+            1,
+            on_block,
+        );
+        assert_eq!(
+            blocks.unwrap_err().to_string(),
+            "corpus chain context mismatch"
+        );
+    }
 }

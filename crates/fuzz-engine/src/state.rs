@@ -20,6 +20,7 @@ use reth_trie_common::{
 use tempo_fuzz_types::{
     AccountDiff, AccountInput, ErrorClass, PreState, StateChanges, StateInput, StorageChangeOutput,
 };
+use tempo_precompiles::storage::slot_keys::SlotKeys;
 
 /// The state blocks execute on: what the pre-state and the blocks before left in `cache`, over
 /// `pre`, which answers what the cache does not hold.
@@ -31,6 +32,8 @@ pub(crate) struct Db {
     pub(crate) pre: PreStateDb,
     /// The accounts execution read or changed.
     touched: RefCell<BTreeSet<Address>>,
+    /// The derivations of the hashed slots execution computed, recorded for invariant checks.
+    pub(crate) slot_keys: RefCell<SlotKeys>,
 }
 
 impl Db {
@@ -42,6 +45,7 @@ impl Db {
                 missed: Cell::new(false),
             },
             touched: RefCell::default(),
+            slot_keys: RefCell::default(),
         }
     }
 
@@ -263,6 +267,11 @@ impl Database for Reader<'_> {
 
 /// `genesis`'s allocation as a cache, which a genesis pre-state starts from.
 pub fn genesis_cache(genesis: &alloy_genesis::Genesis) -> Cache {
+    try_genesis_cache(genesis).expect("the genesis code is well-formed")
+}
+
+/// [`genesis_cache`], or `None` if an account's code is not well-formed.
+pub(crate) fn try_genesis_cache(genesis: &alloy_genesis::Genesis) -> Option<Cache> {
     let mut cache = Cache::default();
     for (address, account) in &genesis.alloc {
         let account = AccountInput {
@@ -276,9 +285,9 @@ pub fn genesis_cache(genesis: &alloy_genesis::Genesis) -> Cache {
                 .map(|(slot, value)| ((*slot).into(), (*value).into()))
                 .collect(),
         };
-        insert(&mut cache, *address, &account).expect("the genesis code is well-formed");
+        insert(&mut cache, *address, &account).ok()?;
     }
-    cache
+    Some(cache)
 }
 
 /// `pre_state` as a database. A genesis pre-state's account at a genesis address replaces it whole,
@@ -439,11 +448,6 @@ impl Net {
                     });
             }
         }
-    }
-
-    /// Whether the span changed the account at `address`.
-    pub(crate) fn contains(&self, address: &Address) -> bool {
-        self.0.contains_key(address)
     }
 
     /// The accounts the span changed.
