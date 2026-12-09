@@ -49,7 +49,7 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
         id: REVERT_ATOMICITY,
         doc: "A reverted or halted transaction never changes any account's storage credit balance.",
         tip: "TIP-1060",
-        covers: ["SC5", "SC8"],
+        covers: ["SC8"],
         since: TempoHardfork::T7,
         over: |diff: &Diff| diff.ran.tx().is_some_and(|tx| !tx.success()).then_some(STORAGE_CREDITS_ADDRESS),
         judge: |diff, _| {
