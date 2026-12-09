@@ -2805,10 +2805,15 @@ fn test_tip1060_reverted_scopes_unwind_credit_accounting(
 /// TIP-1060: Refund settlement consumes exactly `min(pending_creations, balance)`.
 ///
 /// End-of-tx settlement may consume no more credits than either pending creations or starting
-/// balance.
-#[test_case(2, 1 => 0)]
-#[test_case(1, 2 => 1)]
-fn test_tip1060_refund_settlement_min_pending_balance(creates: u8, starting_balance: u64) -> u64 {
+/// balance, and refunds `STORAGE_CREDIT_VALUE` gas per consumed credit. Returns the remaining
+/// balance and the gas refunded relative to the same tx without credits.
+#[test_case(2, 1 => (0, STORAGE_CREDIT_VALUE))]
+#[test_case(1, 2 => (1, STORAGE_CREDIT_VALUE))]
+#[test_case(2, 2 => (0, 2 * STORAGE_CREDIT_VALUE))]
+fn test_tip1060_refund_settlement_min_pending_balance(
+    creates: u8,
+    starting_balance: u64,
+) -> (u64, u64) {
     let contract = Address::repeat_byte(0x70 + creates);
 
     // Write 0x01 to `creates` fresh slots, then STOP.
@@ -2818,7 +2823,9 @@ fn test_tip1060_refund_settlement_min_pending_balance(creates: u8, starting_bala
     }
     bytecode.push(opcode::STOP);
 
-    let (_, mut evm) = run_tx_on_tip1060_contract_with_setup(
+    let (baseline_gas, _) =
+        run_tx_on_tip1060_contract(CreditMode::Refund, contract, &bytecode).unwrap();
+    let (gas_used, mut evm) = run_tx_on_tip1060_contract_with_setup(
         CreditMode::Refund,
         contract,
         &bytecode,
@@ -2829,7 +2836,10 @@ fn test_tip1060_refund_settlement_min_pending_balance(creates: u8, starting_bala
     )
     .unwrap();
 
-    storage_credit_balance(&mut evm, contract)
+    (
+        storage_credit_balance(&mut evm, contract),
+        baseline_gas - gas_used,
+    )
 }
 
 /// TIP-1060: Refund settlement is per-account, including across nested calls.
