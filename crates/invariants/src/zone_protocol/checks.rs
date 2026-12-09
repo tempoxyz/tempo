@@ -400,19 +400,28 @@ pub const CHECKS: &[Check<Executed>] = &[
                         && (*token, *amount) == (entry.token, entry.amount)
                         && entry.to.is_none_or(|expected| expected == *to)
                 }
-                (EntryKind::Deposit, Settled::Refused { to, .. }) => to.is_none(),
-                (EntryKind::Virtual { rejected }, Settled::Refused { to, .. }) => {
+                (EntryKind::Deposit, Settled::Refused { to, named, .. }) => {
+                    to.is_none() && named.is_none()
+                }
+                (EntryKind::Virtual { rejected }, Settled::Refused { to, named, .. }) => {
                     !rejected
                         && to.is_some()
                         && entry.to.is_none_or(|expected| Some(expected) == *to)
+                        && entry.refund_to.is_some_and(|originator| {
+                            *named == Some((entry.token, originator, entry.amount))
+                        })
                 }
                 (EntryKind::BounceBack, Settled::Parked { to }) => {
                     entry.to.is_none_or(|expected| expected == *to)
                 }
                 _ => false,
             });
+            // A virtual deposit resolved to a recipient is credited or refunded with an event;
+            // one resolved to none, or rejected, only silently.
             let once = match entry.kind {
                 EntryKind::Deposit | EntryKind::BounceBack => settled.len() == 1,
+                EntryKind::Virtual { rejected: false } if entry.unresolved => settled.is_empty(),
+                EntryKind::Virtual { rejected: false } if entry.to.is_some() => settled.len() == 1,
                 EntryKind::Virtual { .. } => settled.len() <= 1,
             };
             if !fits || !once {
@@ -421,7 +430,7 @@ pub const CHECKS: &[Check<Executed>] = &[
                     entry.amount, entry.token
                 )));
             }
-            if let [Settled::Refused { to: Some(to), refusable: Some(false) }] = settled {
+            if let [Settled::Refused { to: Some(to), refusable: Some(false), .. }] = settled {
                 return Some(Verdict::Broken(format!(
                     "refunded {entry} of {} {}, though neither ZoneIdentity nor the token refuses \
                      its recipient {to}",
@@ -951,6 +960,7 @@ mod tests {
             amount,
             refund_to: (kind != EntryKind::BounceBack).then_some(ALICE),
             to: (kind == EntryKind::BounceBack).then_some(BOB),
+            unresolved: false,
             settled: vec![settled],
         }
     }
@@ -986,6 +996,7 @@ mod tests {
                         Settled::Refused {
                             to: Some(BOB),
                             refusable: Some(true),
+                            named: Some((TOKEN, ALICE, 30)),
                         },
                     ),
                     entry(EntryKind::BounceBack, 3, 20, Settled::Parked { to: BOB }),
@@ -1239,8 +1250,41 @@ mod tests {
         m.settlement.as_mut().unwrap().entries[1].settled = vec![Settled::Refused {
             to: Some(BOB),
             refusable: Some(false),
+            named: Some((TOKEN, ALICE, 30)),
         }];
         assert_eq!(broken(&m), ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]);
+    }
+
+    #[test]
+    fn a_refund_naming_another_deposit_breaks_settlement() {
+        let mut m = advanced();
+        m.settlement.as_mut().unwrap().entries[1].settled = vec![Settled::Refused {
+            to: Some(BOB),
+            refusable: Some(true),
+            named: Some((TOKEN, BOB, 30)),
+        }];
+        assert_eq!(broken(&m), ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]);
+    }
+
+    #[test]
+    fn a_resolved_virtual_deposit_refunded_silently_breaks_settlement() {
+        let mut m = advanced();
+        let virtual_deposit = &mut m.settlement.as_mut().unwrap().entries[1];
+        virtual_deposit.settled.clear();
+        assert_eq!(broken(&m), Vec::<String>::new(), "unread recipient");
+        let virtual_deposit = &mut m.settlement.as_mut().unwrap().entries[1];
+        virtual_deposit.to = Some(BOB);
+        assert_eq!(broken(&m), ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]);
+    }
+
+    #[test]
+    fn an_unresolved_virtual_deposit_settled_with_an_event_breaks_settlement() {
+        let mut m = advanced();
+        m.settlement.as_mut().unwrap().entries[1].unresolved = true;
+        assert_eq!(broken(&m), ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]);
+        let virtual_deposit = &mut m.settlement.as_mut().unwrap().entries[1];
+        virtual_deposit.settled.clear();
+        assert_eq!(broken(&m), Vec::<String>::new());
     }
 
     #[test]
@@ -1250,6 +1294,7 @@ mod tests {
         entries[0].settled.push(Settled::Refused {
             to: None,
             refusable: None,
+            named: None,
         });
         assert_eq!(broken(&m), ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]);
         let mut m = advanced();

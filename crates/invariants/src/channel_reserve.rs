@@ -111,6 +111,8 @@ pub struct Opened {
     pub recorded: Vec<(Address, B256)>,
     /// The signer's configuration commitment, `None` before T15 or when the step changed it.
     pub commitment: Option<B256>,
+    /// Whether the open emitted `ChannelOpened` for the channel.
+    pub announced: bool,
 }
 
 impl fmt::Display for Opened {
@@ -185,6 +187,9 @@ pub const CHECKS: &[Check<Channels>] = &[
         covers: ["TIP-1166-3"],
         over: |m: &Channels| m.opened.iter(),
         judge: |m, open| {
+            if !open.announced {
+                return Some(Verdict::Broken(format!("{open} emitted no ChannelOpened")));
+            }
             let recorded = !open.recorded.is_empty();
             if open.committed.is_some_and(|committed| committed != recorded) {
                 return Some(Verdict::Broken(format!(
@@ -297,30 +302,32 @@ impl Channels {
             };
             match selector {
                 openCall::SELECTOR => {
-                    // The salt and signer come from the call, so an event misreporting them breaks
-                    // the check instead of feeding it.
-                    let (Some(call), Some(opened)) = (
+                    // The salt, signer and channel come from the call and its return value, so an
+                    // event misreporting or missing them breaks the check instead of feeding it.
+                    let (Some(call), Some(id)) = (
                         frame.decode::<openCall>(),
-                        events::<ChannelOpened>(logs).next(),
+                        frame.outcome.returns::<openCall>(),
                     ) else {
                         continue;
                     };
+                    let announced =
+                        events::<ChannelOpened>(logs).any(|opened| opened.channelId == id);
                     let signer = if call.authorizedSigner.is_zero() {
                         frame.caller
                     } else {
                         call.authorizedSigner
                     };
-                    let committed = state(reader, diff, opened.channelId)
+                    let committed = state(reader, diff, id)
                         .map(|(_, after)| after)
                         .filter(|after| after.exists())
                         .map(State::committed);
                     let recorded: Vec<(Address, B256)> = events::<OpeningCommitmentRecorded>(logs)
-                        .filter(|recorded| recorded.channelId == opened.channelId)
+                        .filter(|recorded| recorded.channelId == id)
                         .map(|recorded| (recorded.signer, recorded.commitment))
                         .collect();
-                    set_flag(&mut opened_flags, opened.channelId, !recorded.is_empty());
+                    set_flag(&mut opened_flags, id, !recorded.is_empty());
                     channels.opened.push(Opened {
-                        id: opened.channelId,
+                        id,
                         salt: call.salt,
                         signer,
                         committed,
@@ -330,6 +337,7 @@ impl Channels {
                         } else {
                             None
                         },
+                        announced,
                     });
                 }
                 topUpCall::SELECTOR if t15 => {
@@ -520,6 +528,7 @@ mod tests {
                     vec![]
                 },
                 commitment: Some(if committed { SALT } else { B256::ZERO }),
+                announced: true,
             }],
             ..Default::default()
         }
@@ -543,6 +552,13 @@ mod tests {
             broken(&opened(false), TempoHardfork::T15),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn an_open_without_channel_opened_breaks_open_commitment() {
+        let mut m = opened(true);
+        m.opened[0].announced = false;
+        assert_eq!(broken(&m, TempoHardfork::T15), ["TEMPO-CR-OPEN-COMMITMENT"]);
     }
 
     #[test]
@@ -679,7 +695,7 @@ mod tests {
         };
         let mut signature = vec![0u8; 65];
         signature[64] = 27;
-        let frame = |input: Vec<u8>, logs| Frame {
+        let frame = |input: Vec<u8>, output: Vec<u8>, logs| Frame {
             parent: None,
             kind: CallKind::Call,
             caller: SIGNER,
@@ -687,7 +703,7 @@ mod tests {
             input: input.into(),
             value: U256::ZERO,
             committed: true,
-            outcome: Outcome::Return(Bytes::new()),
+            outcome: Outcome::Return(output.into()),
             logs,
         };
         let open = openCall {
@@ -711,8 +727,8 @@ mod tests {
                 log(recorded.encode_log_data()),
             ],
             calls: Some(vec![
-                frame(open.abi_encode(), 0..2),
-                frame(close.abi_encode(), 2..2),
+                frame(open.abi_encode(), id.to_vec(), 0..2),
+                frame(close.abi_encode(), Vec::new(), 2..2),
             ]),
             ran: Ran::PreBlock,
         };

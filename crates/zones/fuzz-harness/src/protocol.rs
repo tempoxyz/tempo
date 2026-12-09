@@ -574,8 +574,10 @@ impl Reads<'_, '_> {
         let mut entries = Vec::with_capacity(call.deposits.len());
         for queued in &call.deposits {
             let data = &queued.depositData;
-            // The zone account a bounce-back pays.
+            // The zone account a bounce-back or virtual deposit pays, and whether a virtual deposit
+            // resolves to none.
             let mut to = None;
+            let mut unresolved = false;
             let (entry, encoded) = match queued.depositType {
                 DepositType::Deposit => {
                     let deposit = Deposit::abi_decode(data).ok()?;
@@ -591,7 +593,11 @@ impl Reads<'_, '_> {
                     let kind = EntryKind::Virtual {
                         rejected: queued.rejected,
                     };
-                    to = self.virtual_recipient(deposit.destination);
+                    match self.virtual_recipient(deposit.destination) {
+                        Some(Some(recipient)) => to = Some(recipient),
+                        Some(None) => unresolved = true,
+                        None => {}
+                    }
                     let entry = (kind, deposit.token, deposit.amount);
                     let refund = Some(deposit.originator);
                     (
@@ -620,6 +626,7 @@ impl Reads<'_, '_> {
                 amount,
                 refund_to,
                 to,
+                unresolved,
                 settled: Vec::new(),
             });
         }
@@ -646,10 +653,13 @@ impl Reads<'_, '_> {
             .into_iter()
             .map(|enabled| enabled.token)
             .collect();
-        let minted = |token: Address| -> U256 {
-            effects
-                .events::<ITIP20::Transfer>(token)
-                .into_iter()
+        // What the step minted of `token` before its log `index`: the earlier entries' credits a
+        // later entry's supply cap counts.
+        let minted = |token: Address, index: usize| -> U256 {
+            effects.logs[..index]
+                .iter()
+                .filter(|log| log.address == token)
+                .filter_map(|log| ITIP20::Transfer::decode_log_data(&log.data).ok())
                 .filter(|transfer| transfer.from.is_zero())
                 .map(|transfer| transfer.amount)
                 .sum()
@@ -666,7 +676,12 @@ impl Reads<'_, '_> {
             .collect::<Vec<_>>()
             .into_iter();
         let mut unmatched = Vec::new();
-        for log in effects.logs_from(ZONE_INBOX_ADDRESS) {
+        let inbox_logs = effects
+            .logs
+            .iter()
+            .enumerate()
+            .filter(|(_, log)| log.address == ZONE_INBOX_ADDRESS);
+        for (index, log) in inbox_logs {
             let data = &log.data;
             let (entry, settled) = if let Ok(e) = DepositProcessed::decode_log_data(data) {
                 let settled = Settled::Credited {
@@ -679,6 +694,7 @@ impl Reads<'_, '_> {
                 let settled = Settled::Refused {
                     to: None,
                     refusable: None,
+                    named: None,
                 };
                 (by_hash(&mut entries, e.depositHash), settled)
             } else if let Ok(e) = VirtualDepositProcessed::decode_log_data(data) {
@@ -689,21 +705,30 @@ impl Reads<'_, '_> {
                 };
                 (by_hash(&mut entries, e.depositHash), settled)
             } else if let Ok(e) = VirtualDepositFailed::decode_log_data(data) {
-                let refusable = match (anchor, enforced) {
-                    (Some(anchor), Some(enforced)) if !enabled.contains(&e.token) => self
-                        .refuses_deposit(
+                // Judged on the deposit the queue holds, not on what the event names.
+                let queued = entries
+                    .iter()
+                    .find(|entry| entry.hash == e.depositHash)
+                    .and_then(|entry| Some((entry.token, entry.refund_to?, entry.amount)));
+                let refusable = match (anchor, enforced, queued) {
+                    (Some(anchor), Some(enforced), Some((token, originator, amount)))
+                        if !enabled.contains(&token) =>
+                    {
+                        self.refuses_deposit(
                             anchor,
                             enforced,
-                            e.token,
-                            e.originator,
+                            token,
+                            originator,
                             e.to,
-                            U256::from(e.amount) + minted(e.token),
-                        ),
+                            U256::from(amount) + minted(token, index),
+                        )
+                    }
                     _ => None,
                 };
                 let settled = Settled::Refused {
                     to: Some(e.to),
                     refusable,
+                    named: Some((e.token, e.originator, e.amount)),
                 };
                 (by_hash(&mut entries, e.depositHash), settled)
             } else if let Ok(e) = WithdrawalBounceBackProcessed::decode_log_data(data) {
@@ -809,20 +834,24 @@ impl Reads<'_, '_> {
     }
 
     /// The zone account a virtual deposit to `destination` resolves to, read independently of the
-    /// inbox: the registry's recipient for the master ID the zone's address key decrypts, `None`
-    /// when it resolves to none or the state cannot say.
-    fn virtual_recipient(&self, destination: Address) -> Option<Address> {
+    /// inbox: the registry's recipient for the master ID the zone's address key decrypts.
+    /// `Some(None)` when it resolves to none, `None` when the state cannot say.
+    fn virtual_recipient(&self, destination: Address) -> Option<Option<Address>> {
         let zone_id = address_registry::zone_id(self.state.evm_config().portal_address());
-        let address = ZoneDepositAddress::decode(&destination)
-            .filter(|address| address.version != 0 && address.zone_id == zone_id)?;
+        let Some(address) = ZoneDepositAddress::decode(&destination)
+            .filter(|address| address.version != 0 && address.zone_id == zone_id)
+        else {
+            return Some(None);
+        };
         // Keys are written once, possibly by the same `advanceTempo` before its deposits.
-        let key = self
-            .after(&ZoneInbox::new().address_keys[address.version])
-            .filter(|key| !key.is_zero())?;
+        let key = self.after(&ZoneInbox::new().address_keys[address.version])?;
+        if key.is_zero() {
+            return Some(None);
+        }
         let plaintext = ff1::decrypt(&key.0, address.version, zone_id, address.ciphertext.0);
         let master_id = u32::from_be_bytes(plaintext[..4].try_into().ok()?);
-        self.before(&ZoneAddressRegistry::new().recipients[master_id])
-            .filter(|recipient| !recipient.is_zero())
+        let recipient = self.before(&ZoneAddressRegistry::new().recipients[master_id])?;
+        Some((!recipient.is_zero()).then_some(recipient))
     }
 
     /// `slot` after the step.

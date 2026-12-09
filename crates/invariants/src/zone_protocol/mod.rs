@@ -312,6 +312,10 @@ pub struct QueueEntry {
     /// stored, for a virtual deposit the registry's recipient its address resolves to; `None` for
     /// an encrypted deposit, or when unread or unresolved.
     pub to: Option<Address>,
+    /// Whether the entry is a virtual deposit the harness read resolves to no recipient: its
+    /// address does not decode for the zone, its key is unset or its master ID unregistered. The
+    /// inbox refunds such a deposit silently.
+    pub unresolved: bool,
     /// The inbox events naming the entry, in order.
     pub settled: Vec<Settled>,
 }
@@ -344,6 +348,9 @@ pub enum Settled {
     Refused {
         to: Option<Address>,
         refusable: Option<bool>,
+        /// The token, originator and amount a `VirtualDepositFailed` names; `None` for a
+        /// `DepositFailed`, which names none.
+        named: Option<(Address, Address, u128)>,
     },
     /// Parked for `to` to claim later: `WithdrawalBounceBackPending`.
     Parked { to: Address },
