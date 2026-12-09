@@ -14,7 +14,10 @@ use alloy_primitives::{
 use alloy_sol_types::{SolCall, SolValue as _};
 use bincode::Options as _;
 use commonware_codec::Encode as _;
-use evm2::evm::{AccountInfo, Cache, Database as _};
+use evm2::{
+    evm::{AccountInfo, Cache, Database as _},
+    interpreter::op as opcode,
+};
 use invariants_core::Report;
 use reth_consensus::HeaderValidator as _;
 use reth_evm::{BlockExecutionError, ConfigureEvm as _};
@@ -2327,11 +2330,10 @@ fn block_gas_limits_and_lane_separation_hold() {
     let mut env = context(TempoHardfork::T4, 1);
     env.gas_limit = 500_000_000;
     let burner = address!("000000000000000000000000000000000000b001");
-    // JUMPDEST PUSH1 0 JUMP
     let edits = one_account(
         burner,
         AccountInput {
-            code: Bytes::from_static(&[0x5b, 0x60, 0x00, 0x56]),
+            code: Bytes::from_static(&[opcode::JUMPDEST, opcode::PUSH1, 0x00, opcode::JUMP]),
             ..Default::default()
         },
     );
@@ -2361,7 +2363,7 @@ fn block_gas_limits_and_lane_separation_hold() {
         assert!(counts(&outcome, id).1 > 0, "{id} did not arm");
     }
 
-    // PUSH2 0x6000 PUSH1 0x00 RETURN deploys 24,576 bytes of zero bytecode within the tx gas cap.
+    // Deploys 24,576 zero bytes within the tx gas cap.
     let max_contract_deploy: Bytes = TempoTxEnvelope::Legacy(
         TxLegacy {
             chain_id: Some(CHAIN_ID),
@@ -2370,7 +2372,14 @@ fn block_gas_limits_and_lane_separation_hold() {
             gas_limit: TEMPO_T1_TX_GAS_LIMIT_CAP,
             to: TxKind::Create,
             value: U256::ZERO,
-            input: Bytes::from_static(&[0x61, 0x60, 0x00, 0x60, 0x00, 0xf3]),
+            input: Bytes::from_static(&[
+                opcode::PUSH2,
+                0x60,
+                0x00,
+                opcode::PUSH1,
+                0x00,
+                opcode::RETURN,
+            ]),
         }
         .into_signed(Signature::test_signature()),
     )
@@ -2398,21 +2407,35 @@ fn storage_credits_checks_arm_and_hold_across_pre_t7_and_t7() {
     let reverter = address!("000000000000000000000000000000000000c002");
     let edits = StateInput {
         accounts: [
-            // SSTORE(0, calldata[0..32])
             (
                 writer,
                 AccountInput {
-                    code: Bytes::from_static(&[0x60, 0x00, 0x35, 0x60, 0x00, 0x55]),
+                    code: Bytes::from_static(&[
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::CALLDATALOAD,
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::SSTORE,
+                    ]),
                     storage: [(U256::ZERO, U256::ONE)].into(),
                     ..Default::default()
                 },
             ),
-            // SSTORE(0, 0) then REVERT(0, 0)
             (
                 reverter,
                 AccountInput {
                     code: Bytes::from_static(&[
-                        0x60, 0x00, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xfd,
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::SSTORE,
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::REVERT,
                     ]),
                     storage: [(U256::ZERO, U256::ONE)].into(),
                     ..Default::default()
@@ -2472,9 +2495,9 @@ fn aa_base() -> TempoTransaction {
     }
 }
 
-fn encode_aa(inner: TempoTransaction) -> Bytes {
+fn encode_aa(tx: TempoTransaction) -> Bytes {
     let sig = TempoSignature::Primitive(PrimitiveSignature::Secp256k1(Signature::test_signature()));
-    TempoTxEnvelope::AA(inner.into_signed(sig))
+    TempoTxEnvelope::AA(tx.into_signed(sig))
         .encoded_2718()
         .into()
 }
@@ -2598,7 +2621,7 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
         outcome
             .receipts
             .iter()
-            .all(|r| r.outcome == TxOutcome::Success)
+            .all(|receipt| receipt.outcome == TxOutcome::Success)
     );
     assert_eq!(
         IStorageCredits::modeOfCall::abi_decode_returns(&outcome.receipts[1].output).unwrap(),
@@ -2618,30 +2641,30 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
         for (i, chunk) in data.chunks(32).enumerate() {
             let mut word = [0u8; 32];
             word[..chunk.len()].copy_from_slice(chunk);
-            code.push(0x7f);
+            code.push(opcode::PUSH32);
             code.extend_from_slice(&word);
-            code.extend_from_slice(&[0x60, (i * 32) as u8, 0x52]);
+            code.extend_from_slice(&[opcode::PUSH1, (i * 32) as u8, opcode::MSTORE]);
         }
         let (ret_sz, ret_pos, op) = match ret_off {
-            Some(off) => (0x20, off, 0xfa),
-            None => (0x00, 0x00, 0xf1),
+            Some(off) => (0x20, off, opcode::STATICCALL),
+            None => (0x00, 0x00, opcode::CALL),
         };
         code.extend_from_slice(&[
-            0x60,
+            opcode::PUSH1,
             ret_sz,
-            0x60,
+            opcode::PUSH1,
             ret_pos,
-            0x60,
+            opcode::PUSH1,
             data.len() as u8,
-            0x60,
+            opcode::PUSH1,
             0x00,
         ]);
-        if op == 0xf1 {
-            code.extend_from_slice(&[0x60, 0x00]);
+        if op == opcode::CALL {
+            code.extend_from_slice(&[opcode::PUSH1, 0x00]);
         }
-        code.push(0x73);
+        code.push(opcode::PUSH20);
         code.extend_from_slice(STORAGE_CREDITS_ADDRESS.as_slice());
-        code.extend_from_slice(&[0x5a, op, 0x50]);
+        code.extend_from_slice(&[opcode::GAS, op, opcode::POP]);
     };
 
     let mut inner_code = Vec::new();
@@ -2650,7 +2673,18 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
         &IStorageCredits::setBudgetCall { credits: 7 }.abi_encode(),
         None,
     );
-    inner_code.extend_from_slice(&[0x60, 0x01, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xfd]);
+    inner_code.extend_from_slice(&[
+        opcode::PUSH1,
+        0x01,
+        opcode::PUSH1,
+        0x00,
+        opcode::SSTORE,
+        opcode::PUSH1,
+        0x00,
+        opcode::PUSH1,
+        0x00,
+        opcode::REVERT,
+    ]);
 
     let mut outer_code = Vec::new();
     push_call(
@@ -2662,9 +2696,19 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
         None,
     );
     // DELEGATECALL inner so inner mutates outer's transient state before reverting.
-    outer_code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73]);
+    outer_code.extend_from_slice(&[
+        opcode::PUSH1,
+        0x00,
+        opcode::PUSH1,
+        0x00,
+        opcode::PUSH1,
+        0x00,
+        opcode::PUSH1,
+        0x00,
+        opcode::PUSH20,
+    ]);
     outer_code.extend_from_slice(inner.as_slice());
-    outer_code.extend_from_slice(&[0x5a, 0xf4, 0x50]);
+    outer_code.extend_from_slice(&[opcode::GAS, opcode::DELEGATECALL, opcode::POP]);
     push_call(
         &mut outer_code,
         &IStorageCredits::modeOfCall { account: outer }.abi_encode(),
@@ -2675,7 +2719,7 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
         &IStorageCredits::budgetOfCall { account: outer }.abi_encode(),
         Some(0x60),
     );
-    outer_code.extend_from_slice(&[0x60, 0x40, 0x60, 0x40, 0xf3]);
+    outer_code.extend_from_slice(&[opcode::PUSH1, 0x40, opcode::PUSH1, 0x40, opcode::RETURN]);
 
     let edits = StateInput {
         accounts: [

@@ -32,7 +32,7 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
         tip: "TIP-1060",
         covers: ["SC1"],
         since: TempoHardfork::T7,
-        over: |diff: &Diff| diff.contract_writes(STORAGE_CREDITS_ADDRESS).iter().filter(|w| w.change.before != w.change.after),
+        over: |diff: &Diff| diff.contract_writes(STORAGE_CREDITS_ADDRESS).iter().filter(|write| write.change.before != write.change.after),
         judge: |_, write| {
             let change = write.change;
             if !storage::is_address_slot(change.slot) {
@@ -53,7 +53,7 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
         since: TempoHardfork::T7,
         over: |diff: &Diff| diff.ran.tx().is_some_and(|tx| !tx.success()).then_some(STORAGE_CREDITS_ADDRESS),
         judge: |diff, _| {
-            let Some(write) = diff.contract_writes(STORAGE_CREDITS_ADDRESS).iter().find(|w| w.change.before != w.change.after) else {
+            let Some(write) = diff.contract_writes(STORAGE_CREDITS_ADDRESS).iter().find(|write| write.change.before != write.change.after) else {
                 return ensure!(true, "");
             };
             ensure!(false, "failed transaction changed storage credit slot {:#x}: {} -> {}", write.change.slot, write.change.before, write.change.after)
@@ -61,19 +61,7 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
     },
 ];
 
-/// Pre-T7 state of the storage credits precompile address observed on one step.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreT7Step {
-    pub has_code: bool,
-    pub write: Option<SlotChange>,
-}
-
-impl fmt::Display for PreT7Step {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "storage credits pre-T7")
-    }
-}
-
+/// Checks over pre-T7 storage writes at [`STORAGE_CREDITS_ADDRESS`].
 pub const PRE_T7_CHECKS: &[Check<PreT7Step>] = &[check! {
     id: PRE_T7,
     doc: "Before T7, no step writes storage at an empty-code storage credits precompile address.",
@@ -91,6 +79,7 @@ pub const PRE_T7_CHECKS: &[Check<PreT7Step>] = &[check! {
     },
 }];
 
+/// Checks over per-transaction storage-credit conservation for non-exempt accounts.
 pub const CHECKS: &[Check<CreditStep>] = &[check! {
     id: CONSERVATION,
     doc: "For non-exempt accounts across a transaction, net credit consumption never exceeds net slots created, net cleared slots mint credits unless saturated at u64::MAX, and every credit gained beyond net cleared slots is backed by at least 245,000 net gas.",
@@ -103,12 +92,12 @@ pub const CHECKS: &[Check<CreditStep>] = &[check! {
         }
         let mut total_paid = 0u128;
         for account in &step.accounts {
-            let delta = account.credits.map_or(0, |c| i128::from(c.after) - i128::from(c.before));
+            let delta = account.credits.map_or(0, |credits| i128::from(credits.after) - i128::from(credits.before));
             let paid = delta + i128::from(account.created) - i128::from(account.cleared);
-            let may_saturate = account.credits.is_none_or(|c| {
-                c.before == u64::MAX
-                    || c.after == u64::MAX
-                    || c.before.checked_add(step.tx.gas.spent.max(account.cleared)).is_none()
+            let may_saturate = account.credits.is_none_or(|credits| {
+                credits.before == u64::MAX
+                    || credits.after == u64::MAX
+                    || credits.before.checked_add(step.tx.gas.spent.max(account.cleared)).is_none()
             });
             if !account.destroyed && !may_saturate {
                 if delta < -i128::from(account.created) {
@@ -130,6 +119,19 @@ pub const CHECKS: &[Check<CreditStep>] = &[check! {
         ensure!(required_gas <= net_gas, "net paid creations {total_paid} require {required_gas} gas, tx used only {net_gas}")
     },
 }];
+
+/// Pre-T7 state of the storage credits precompile address observed on one step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreT7Step {
+    pub has_code: bool,
+    pub write: Option<SlotChange>,
+}
+
+impl fmt::Display for PreT7Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "storage credits pre-T7")
+    }
+}
 
 /// Credit and slot accounting across non-exempt accounts for one committed transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,13 +165,18 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         return;
     };
     if !scope.block.spec.is_t7() {
-        let has_code = reader.account(STORAGE_CREDITS_ADDRESS).is_some_and(|a| {
-            a.before.code_hash != KECCAK256_EMPTY || a.after.code_hash != KECCAK256_EMPTY
-        });
+        let has_code = reader
+            .account(STORAGE_CREDITS_ADDRESS)
+            .is_some_and(|account| {
+                account.before.code_hash != KECCAK256_EMPTY
+                    || account.after.code_hash != KECCAK256_EMPTY
+            });
         let write = diff
             .changes
             .iter()
-            .find(|c| c.address == STORAGE_CREDITS_ADDRESS && c.before != c.after)
+            .find(|change| {
+                change.address == STORAGE_CREDITS_ADDRESS && change.before != change.after
+            })
             .copied();
         reader.run(PRE_T7_CHECKS, &PreT7Step { has_code, write });
         return;
@@ -217,9 +224,9 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
                         StorageCredits::slot(change.address),
                     )
                     .and_then(|word| u64::try_from(word).ok())
-                    .map(|b| Change {
-                        before: b,
-                        after: b,
+                    .map(|balance| Change {
+                        before: balance,
+                        after: balance,
                     }),
                 created: 0,
                 cleared: 0,
@@ -239,8 +246,8 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             && let Some(account) = accounts.get_mut(&frame.target)
             && !account.destroyed
         {
-            account.destroyed = reader.account(frame.target).is_some_and(|a| {
-                a.before.code_hash == KECCAK256_EMPTY && a.after == AccountState::EMPTY
+            account.destroyed = reader.account(frame.target).is_some_and(|account| {
+                account.before.code_hash == KECCAK256_EMPTY && account.after == AccountState::EMPTY
             });
         }
     }
@@ -451,13 +458,13 @@ mod tests {
             U256::ONE,
         );
         let diff = diff_with(Ran::Tx(tx(300_000, 21_000)), vec![write], None, false);
-        let with_account = |a| {
-            move |r: &mut MemReader| {
-                r.accounts.insert(
+        let with_account = |account| {
+            move |reader: &mut MemReader| {
+                reader.accounts.insert(
                     STORAGE_CREDITS_ADDRESS,
                     Change {
-                        before: a,
-                        after: a,
+                        before: account,
+                        after: account,
                     },
                 );
             }
@@ -498,7 +505,9 @@ mod tests {
             [CONSERVATION]
         );
         assert_eq!(
-            check_with(TempoHardfork::T7, &underpriced, |r| r.sparse_storage = true),
+            check_with(TempoHardfork::T7, &underpriced, |reader| {
+                reader.sparse_storage = true
+            }),
             [CONSERVATION]
         );
 
@@ -509,8 +518,8 @@ mod tests {
             U256::ZERO,
         );
         let set_eoa = |after| {
-            move |r: &mut MemReader| {
-                r.accounts.insert(
+            move |reader: &mut MemReader| {
+                reader.accounts.insert(
                     EOA,
                     Change {
                         before: AccountState::EMPTY,
@@ -609,6 +618,11 @@ mod tests {
         );
         let diff = diff_with(Ran::Tx(tx(100_000, 30_000)), vec![change], None, true);
         assert_eq!(check_with(TempoHardfork::T7, &diff, |_| {}), [CONSERVATION]);
-        assert!(check_with(TempoHardfork::T13, &diff, |r| r.kind = TempoEvmKind::Zone).is_empty());
+        assert!(
+            check_with(TempoHardfork::T13, &diff, |reader| {
+                reader.kind = TempoEvmKind::Zone
+            })
+            .is_empty()
+        );
     }
 }

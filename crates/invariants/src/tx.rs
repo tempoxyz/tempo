@@ -23,9 +23,6 @@ use crate::{
     storage_credits,
 };
 
-/// EIP-3529 refund quotient applied before T7.
-const PRE_T7_REFUND_QUOTIENT: u64 = 5;
-
 pub const GAS_LIMIT: &str = "TEMPO-TX-GAS-LIMIT";
 pub const GAS_BOUNDS: &str = "TEMPO-TX-GAS-BOUNDS";
 pub const GAS_PRICE: &str = "TEMPO-TX-GAS-PRICE";
@@ -36,6 +33,9 @@ pub const TIME_WINDOW: &str = "TEMPO-TX-TIME-WINDOW";
 pub const FEE_PAYER: &str = "TEMPO-TX-FEE-PAYER";
 pub const PROTOCOL_NONCE: &str = "TEMPO-TX-PROTOCOL-NONCE";
 pub const STATE_CREATION_GAS: &str = "TEMPO-TX-STATE-CREATION-GAS";
+
+/// EIP-3529 refund quotient applied before T7.
+const PRE_T7_REFUND_QUOTIENT: u64 = 5;
 
 pub const CHECKS: &[Check<Tx>] = &[
     check! {
@@ -167,19 +167,19 @@ pub const CHECKS: &[Check<Tx>] = &[
             let TempoTxEnvelope::AA(aa) = tx.inner() else {
                 return None;
             };
-            let inner = aa.tx();
+            let aa = aa.tx();
             let now = tx.block.timestamp;
-            if let Some(after) = inner.valid_after && now < after.get() {
+            if let Some(after) = aa.valid_after && now < after.get() {
                 return ensure!(false, "block timestamp {now} before valid_after {}", after.get());
             }
-            if let Some(before) = inner.valid_before && now >= before.get() {
+            if let Some(before) = aa.valid_before && now >= before.get() {
                 return ensure!(false, "block timestamp {now} at or after valid_before {}", before.get());
             }
             if is_expiring_nonce(tx) {
-                if !tx.block.spec.is_t12() && inner.nonce != 0 {
-                    return ensure!(false, "expiring-nonce tx has non-zero nonce {}", inner.nonce);
+                if !tx.block.spec.is_t12() && aa.nonce != 0 {
+                    return ensure!(false, "expiring-nonce tx has non-zero nonce {}", aa.nonce);
                 }
-                let Some(before) = inner.valid_before else {
+                let Some(before) = aa.valid_before else {
                     return ensure!(false, "expiring-nonce tx missing valid_before");
                 };
                 let max_window = tx.block.spec.expiring_nonce_max_expiry_secs();
@@ -204,6 +204,7 @@ pub const CHECKS: &[Check<Tx>] = &[
     },
 ];
 
+/// Checks over a committed non-system transaction alongside its pre/post account state and effects.
 pub const STATE_CHECKS: &[Check<TxState>] = &[
     check! {
         id: PROTOCOL_NONCE,
@@ -217,15 +218,15 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
             let Some(sender) = state.sender else {
                 return is_expiring.then(|| ensure!(true, "")).flatten();
             };
-            let inner = state.tx.inner();
-            let has_create = match inner {
+            let envelope = state.tx.inner();
+            let has_create = match envelope {
                 TempoTxEnvelope::AA(aa) => aa.tx().calls.iter().any(|call| call.to.is_create()),
                 _ => state.tx.kind().is_create(),
             };
-            let has_auth_list = inner.authorization_list().is_some_and(|l| !l.is_empty())
-                || inner.tempo_authorization_list().is_some_and(|l| !l.is_empty());
+            let has_auth_list = envelope.authorization_list().is_some_and(|list| !list.is_empty())
+                || envelope.tempo_authorization_list().is_some_and(|list| !list.is_empty());
             let may_bump_extra = has_create || has_auth_list || sender.before.code_hash != KECCAK256_EMPTY;
-            if let TempoTxEnvelope::AA(aa) = inner && !aa.tx().nonce_key.is_zero() {
+            if let TempoTxEnvelope::AA(aa) = envelope && !aa.tx().nonce_key.is_zero() {
                 if may_bump_extra {
                     return is_expiring.then(|| ensure!(true, "")).flatten();
                 }
@@ -237,7 +238,7 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
             let t1_key_auth_create_halt = state.tx.block.spec.is_t1()
                 && !state.tx.block.spec.is_t1b()
                 && matches!(state.tx.outcome, TxOutcome::Halt)
-                && matches!(inner, TempoTxEnvelope::AA(aa) if aa.tx().key_authorization.is_some() && aa.tx().calls.first().is_some_and(|c| c.to.is_create()));
+                && matches!(envelope, TempoTxEnvelope::AA(aa) if aa.tx().key_authorization.is_some() && aa.tx().calls.first().is_some_and(|call| call.to.is_create()));
             if t1_key_auth_create_halt {
                 return ensure!(sender.after.nonce >= sender.before.nonce, "sender {} protocol nonce regressed {} -> {}", state.tx.signer(), sender.before.nonce, sender.after.nonce);
             }
@@ -311,11 +312,11 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         let slots = u64::try_from(
             diff.changes
                 .iter()
-                .filter(|c| {
-                    c.before.is_zero()
-                        && !c.after.is_zero()
-                        && !storage_credits::is_tip1060_exempt(c.address)
-                        && !reader.is_precompile(&c.address)
+                .filter(|change| {
+                    change.before.is_zero()
+                        && !change.after.is_zero()
+                        && !storage_credits::is_tip1060_exempt(change.address)
+                        && !reader.is_precompile(&change.address)
                 })
                 .count(),
         )
@@ -324,8 +325,9 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             Some(frames) => u64::try_from(
                 frames
                     .iter()
-                    .filter(|f| {
-                        f.committed && matches!(f.kind, CallKind::Create | CallKind::Create2)
+                    .filter(|frame| {
+                        frame.committed
+                            && matches!(frame.kind, CallKind::Create | CallKind::Create2)
                     })
                     .count(),
             )
@@ -416,7 +418,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn acct(nonce: u64) -> AccountState {
+    fn account(nonce: u64) -> AccountState {
         AccountState {
             nonce,
             ..AccountState::EMPTY
@@ -427,8 +429,8 @@ pub(crate) mod tests {
         TxState {
             tx,
             sender: Some(Change {
-                before: acct(before),
-                after: acct(after),
+                before: account(before),
+                after: account(after),
             }),
             touched_2d_nonce: false,
             created_slots: 0,
@@ -436,8 +438,8 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn legacy_tx(block: BlockEnv, inner: TxLegacy, gas_spent: u64) -> Tx {
-        let signed = Signed::new_unchecked(inner, Signature::test_signature(), B256::ZERO);
+    pub(crate) fn legacy_tx(block: BlockEnv, legacy: TxLegacy, gas_spent: u64) -> Tx {
+        let signed = Signed::new_unchecked(legacy, Signature::test_signature(), B256::ZERO);
         let mut tx = Tx {
             tx: Recovered::new_unchecked(TempoTxEnvelope::Legacy(signed), SENDER),
             fee_payer: SENDER,
@@ -470,16 +472,11 @@ pub(crate) mod tests {
         ))
     }
 
-    fn aa_tx(
-        block: BlockEnv,
-        inner: TempoTransaction,
-        sig: TempoSignature,
-        fee_payer: Address,
-    ) -> Tx {
-        let gas_limit = inner.gas_limit;
+    fn aa_tx(block: BlockEnv, aa: TempoTransaction, sig: TempoSignature, fee_payer: Address) -> Tx {
+        let gas_limit = aa.gas_limit;
         let mut tx = Tx {
             tx: Recovered::new_unchecked(
-                TempoTxEnvelope::AA(AASigned::new_unhashed(inner, sig)),
+                TempoTxEnvelope::AA(AASigned::new_unhashed(aa, sig)),
                 SENDER,
             ),
             fee_payer,
@@ -495,6 +492,10 @@ pub(crate) mod tests {
 
     fn fired_tx(tx: &Tx) -> Vec<String> {
         fired(CHECKS, tx, tx.block.spec)
+    }
+
+    fn fired_state(state: &TxState) -> Vec<String> {
+        fired(STATE_CHECKS, state, state.tx.block.spec)
     }
 
     #[test]
@@ -625,13 +626,12 @@ pub(crate) mod tests {
         use TempoHardfork::*;
         use TxOutcome::*;
 
-        let check_state = |s: &TxState, spec| fired(STATE_CHECKS, s, spec);
-        let expect = |b| if b { &[PROTOCOL_NONCE][..] } else { &[] };
+        let expect = |broken| if broken { &[PROTOCOL_NONCE][..] } else { &[] };
 
         let base_tx = tx(21_000, 21_000);
         for (after, broken) in [(1, false), (0, true), (2, true)] {
             assert_eq!(
-                check_state(&nonce_state(Arc::clone(&base_tx), 0, after), T4),
+                fired_state(&nonce_state(Arc::clone(&base_tx), 0, after)),
                 expect(broken)
             );
         }
@@ -640,7 +640,7 @@ pub(crate) mod tests {
         let code = B256::repeat_byte(0x11);
         delegated.sender.as_mut().unwrap().before.code_hash = code;
         delegated.sender.as_mut().unwrap().after.code_hash = code;
-        assert!(check_state(&delegated, T4).is_empty());
+        assert!(fired_state(&delegated).is_empty());
 
         let block = block_env(T4);
         let tx_2d = Arc::new(aa_tx(
@@ -658,7 +658,7 @@ pub(crate) mod tests {
         for (after, broken) in [(7, false), (8, true)] {
             let mut state = nonce_state(Arc::clone(&tx_2d), 7, after);
             state.touched_2d_nonce = true;
-            assert_eq!(check_state(&state, T4), expect(broken));
+            assert_eq!(fired_state(&state), expect(broken));
         }
 
         let expiring = Arc::new(aa_tx(
@@ -676,7 +676,7 @@ pub(crate) mod tests {
         ));
         let mut expiring_touched = nonce_state(expiring, 7, 7);
         expiring_touched.touched_2d_nonce = true;
-        assert_eq!(check_state(&expiring_touched, T4), [PROTOCOL_NONCE]);
+        assert_eq!(fired_state(&expiring_touched), [PROTOCOL_NONCE]);
 
         let key_auth = KeyAuthorization::unrestricted(1, SignatureType::Secp256k1, SPONSOR)
             .into_signed(PrimitiveSignature::Secp256k1(Signature::test_signature()));
@@ -695,7 +695,7 @@ pub(crate) mod tests {
             } else {
                 TxKind::Call(SPONSOR)
             };
-            let mut inner = aa_tx(
+            let mut tx = aa_tx(
                 block_env(spec),
                 TempoTransaction {
                     chain_id: 1,
@@ -708,9 +708,9 @@ pub(crate) mod tests {
                 secp_sig(),
                 SENDER,
             );
-            inner.outcome = outcome;
+            tx.outcome = outcome;
             assert_eq!(
-                check_state(&nonce_state(Arc::new(inner), 5, after), spec),
+                fired_state(&nonce_state(Arc::new(tx), 5, after)),
                 expect(broken)
             );
         }
@@ -728,17 +728,17 @@ pub(crate) mod tests {
             (TempoHardfork::T7, 504_999, 1, 1, true),
             (TempoHardfork::T7, 505_000, 1, 1, false),
         ] {
-            let mut inner = (*tx(2_000_000, gas_spent)).clone();
-            inner.block.spec = spec;
+            let mut tx = (*tx(2_000_000, gas_spent)).clone();
+            tx.block.spec = spec;
             let state = TxState {
-                tx: Arc::new(inner),
+                tx: Arc::new(tx),
                 sender: None,
                 touched_2d_nonce: false,
                 created_slots,
                 created_contracts,
             };
             assert_eq!(
-                fired(STATE_CHECKS, &state, spec),
+                fired_state(&state),
                 if broken {
                     &[STATE_CREATION_GAS][..]
                 } else {

@@ -18,9 +18,9 @@ pub const CHECKS: &[Check<Block>] = &[
     check! {
         id: GAS_MONOTONIC,
         doc: "A block's receipts never lower its cumulative gas used.",
-        over: |b: &Block| 1..b.txs.len(),
-        judge: |b, index| {
-            let (before, after) = (b.txs[index - 1].cumulative_gas_used, b.txs[*index].cumulative_gas_used);
+        over: |block: &Block| 1..block.txs.len(),
+        judge: |block, index| {
+            let (before, after) = (block.txs[index - 1].cumulative_gas_used, block.txs[*index].cumulative_gas_used);
             ensure!(after >= before, "receipt {index}: cumulative gas {before} -> {after}")
         },
     },
@@ -28,12 +28,12 @@ pub const CHECKS: &[Check<Block>] = &[
         id: CUMULATIVE_GAS,
         doc: "Each committed transaction advances cumulative gas used by its billed gas, system transactions use zero gas, and block cumulative gas never exceeds the block gas limit.",
         covers: ["BGL3", "BGL5", "BGL6"],
-        judge: |b: &Block| {
-            if b.txs.is_empty() {
+        judge: |block: &Block| {
+            if block.txs.is_empty() {
                 return None;
             }
             let mut expected = 0u128;
-            for (index, committed) in b.txs.iter().enumerate() {
+            for (index, committed) in block.txs.iter().enumerate() {
                 let used = committed.tx.gas.used();
                 if committed.tx.is_system_tx() && used != 0 {
                     return ensure!(false, "tx {index}: system transaction used {used} gas");
@@ -42,8 +42,8 @@ pub const CHECKS: &[Check<Block>] = &[
                 if u128::from(committed.cumulative_gas_used) != expected {
                     return ensure!(false, "tx {index}: receipt cumulative gas {} != expected {expected}", committed.cumulative_gas_used);
                 }
-                if committed.cumulative_gas_used > b.env.gas_limit {
-                    return ensure!(false, "tx {index}: cumulative gas {} exceeds block gas limit {}", committed.cumulative_gas_used, b.env.gas_limit);
+                if committed.cumulative_gas_used > block.env.gas_limit {
+                    return ensure!(false, "tx {index}: cumulative gas {} exceeds block gas limit {}", committed.cumulative_gas_used, block.env.gas_limit);
                 }
             }
             ensure!(true, "")
@@ -54,22 +54,17 @@ pub const CHECKS: &[Check<Block>] = &[
         doc: "Total non-system gas used in a block never exceeds the block gas limit minus its shared gas limit.",
         tip: "TIP-1010",
         covers: ["BGL2", "BGL3", "BGL5", "BGL6"],
-        judge: |b: &Block| {
-            let mut any = false;
-            let mut total = 0u128;
-            for committed in &b.txs {
-                if !committed.tx.is_system_tx() {
-                    any = true;
-                    total += u128::from(committed.tx.gas.used());
-                }
-            }
-            if !any {
-                return None;
-            }
-            let Some(cap) = b.env.gas_limit.checked_sub(b.env.shared_gas_limit) else {
-                return ensure!(false, "shared gas limit {} exceeds block gas limit {}", b.env.shared_gas_limit, b.env.gas_limit);
+        judge: |block: &Block| {
+            let total = block
+                .txs
+                .iter()
+                .filter(|committed| !committed.tx.is_system_tx())
+                .map(|committed| u128::from(committed.tx.gas.used()))
+                .reduce(|acc, gas| acc + gas)?;
+            let Some(cap) = block.env.gas_limit.checked_sub(block.env.shared_gas_limit) else {
+                return ensure!(false, "shared gas limit {} exceeds block gas limit {}", block.env.shared_gas_limit, block.env.gas_limit);
             };
-            ensure!(total <= u128::from(cap), "non-system gas used {total} exceeds non-shared limit {cap} (gas_limit {}, shared {})", b.env.gas_limit, b.env.shared_gas_limit)
+            ensure!(total <= u128::from(cap), "non-system gas used {total} exceeds non-shared limit {cap} (gas_limit {}, shared {})", block.env.gas_limit, block.env.shared_gas_limit)
         },
     },
     check! {
@@ -77,42 +72,40 @@ pub const CHECKS: &[Check<Block>] = &[
         doc: "General-lane gas used in a block never exceeds the block's general gas limit.",
         tip: "TIP-1010",
         covers: ["BGL1", "BGL2", "BGL5", "BGL6", "BGL8"],
-        judge: |b: &Block| {
-            match b.env.kind {
+        judge: |block: &Block| {
+            match block.env.kind {
                 TempoEvmKind::L1 => {}
                 TempoEvmKind::Zone => return None,
             }
-            let mut any = false;
-            let mut general = 0u128;
-            for committed in &b.txs {
+            let mut general = None::<u128>;
+            for committed in &block.txs {
                 match committed.tx.lane() {
                     TxLane::System => continue,
-                    TxLane::Payment => any = true,
+                    TxLane::Payment => {
+                        general.get_or_insert(0);
+                    }
                     TxLane::General => {
-                        any = true;
-                        general += u128::from(committed.tx.gas.used());
+                        *general.get_or_insert(0) += u128::from(committed.tx.gas.used());
                     }
                 }
             }
-            if !any {
-                return None;
-            }
-            ensure!(general <= u128::from(b.env.general_gas_limit), "general-lane gas used {general} exceeds general gas limit {}", b.env.general_gas_limit)
+            let general = general?;
+            ensure!(general <= u128::from(block.env.general_gas_limit), "general-lane gas used {general} exceeds general gas limit {}", block.env.general_gas_limit)
         },
     },
     check! {
         id: SYSTEM_TX_ORDER,
         doc: "No non-system transaction follows an end-of-block subblocks system transaction, at most one appears per block, and none appears from T4.",
         covers: ["BGL7"],
-        judge: |b: &Block| {
-            if b.txs.is_empty() {
+        judge: |block: &Block| {
+            if block.txs.is_empty() {
                 return None;
             }
             let mut seen_subblocks_system = false;
-            for (index, committed) in b.txs.iter().enumerate() {
+            for (index, committed) in block.txs.iter().enumerate() {
                 if committed.tx.is_system_tx() && committed.tx.to() == Some(Address::ZERO) {
-                    if b.env.spec.is_t4() {
-                        return ensure!(false, "tx {index}: subblocks system transaction present on {}", b.env.spec);
+                    if block.env.spec.is_t4() {
+                        return ensure!(false, "tx {index}: subblocks system transaction present on {}", block.env.spec);
                     }
                     if seen_subblocks_system {
                         return ensure!(false, "tx {index}: duplicate subblocks system transaction");
@@ -177,9 +170,9 @@ mod tests {
         }
     }
 
-    fn payment_tx(block: BlockEnv, gas: u64) -> Arc<Tx> {
+    fn payment_tx(env: BlockEnv, gas: u64) -> Arc<Tx> {
         Arc::new(legacy_tx(
-            block,
+            env,
             TxLegacy {
                 gas_limit: gas,
                 to: TxKind::Call(PATH_USD_ADDRESS),
