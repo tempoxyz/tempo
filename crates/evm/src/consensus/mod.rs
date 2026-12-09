@@ -648,6 +648,58 @@ mod tests {
         consensus.validate_header(&sealed).expect("should be valid");
     }
 
+    /// Both lane limits must equal the hardfork values on either side of T4, which drops the
+    /// shared lane. Each wrong shared limit is the other fork's value.
+    #[test]
+    fn test_validate_header_lane_limits_around_t4() {
+        let consensus = TempoConsensus::new(MODERATO.clone());
+        for (timestamp, shared, wrong_shared) in [
+            (MODERATO_T4_TIMESTAMP - 1, 50_000_000, 0),
+            (MODERATO_T4_TIMESTAMP, 0, 50_000_000),
+        ] {
+            let header = |shared_gas_limit, general_gas_limit| {
+                SealedHeader::seal_slow(
+                    TestHeaderBuilder::default()
+                        .gas_limit(500_000_000)
+                        .timestamp(timestamp)
+                        .shared_gas_limit(shared_gas_limit)
+                        .general_gas_limit(general_gas_limit)
+                        .build(),
+                )
+            };
+
+            consensus
+                .validate_header(&header(shared, 30_000_000))
+                .unwrap_or_else(|err| panic!("valid lane limits at {timestamp}: {err:?}"));
+
+            let err = consensus
+                .validate_header(&header(wrong_shared, 30_000_000))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_other_ref::<TempoConsensusError>(),
+                    Some(&TempoConsensusError::SharedGasLimitMismatch { expected, actual })
+                        if expected == shared && actual == wrong_shared
+                ),
+                "Expected SharedGasLimitMismatch at {timestamp}, got: {err:?}"
+            );
+
+            let err = consensus
+                .validate_header(&header(shared, 30_000_001))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_other_ref::<TempoConsensusError>(),
+                    Some(&TempoConsensusError::GeneralGasLimitMismatch {
+                        expected: 30_000_000,
+                        actual: 30_000_001
+                    })
+                ),
+                "Expected GeneralGasLimitMismatch at {timestamp}, got: {err:?}"
+            );
+        }
+    }
+
     #[test]
     fn test_validate_header_timestamp_milli_gte_1000() {
         let consensus = TempoConsensus::new(MODERATO.clone());
