@@ -1177,13 +1177,15 @@ contract ZonePortal is IZonePortal {
     }
 
     /// @dev Burns the gas this deposit has used below `DEPOSIT_GAS_FLOOR`, forwarding all
-    ///      remaining gas to GasBurn, and reverts if that is not enough.
+    ///      remaining gas to GasBurn, and reverts if that is not enough. Checking the 63/64
+    ///      forwarding limit first keeps a short-gas revert cheap, instead of GasBurn halting
+    ///      and consuming the forwarded gas.
     function _burnToDepositGasFloor(uint256 gasAtEntry) internal view {
         uint256 used = gasAtEntry - gasleft();
         if (used >= DEPOSIT_GAS_FLOOR) return;
-        (bool ok,) = GAS_BURN_ADDRESS.staticcall(
-            abi.encodeCall(IGasBurn.burnGas, (DEPOSIT_GAS_FLOOR - used))
-        );
+        uint256 shortfall = DEPOSIT_GAS_FLOOR - used;
+        if (gasleft() - gasleft() / 64 < shortfall) revert DepositGasFloorNotMet();
+        (bool ok,) = GAS_BURN_ADDRESS.staticcall(abi.encodeCall(IGasBurn.burnGas, (shortfall)));
         if (!ok) revert DepositGasFloorNotMet();
     }
 

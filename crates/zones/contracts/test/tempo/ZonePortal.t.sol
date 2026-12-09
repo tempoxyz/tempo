@@ -2704,6 +2704,8 @@ contract ZonePortalTest is BaseTest {
         bytes32 queueHash = portal.currentDepositQueueHash();
 
         vm.startPrank(alice);
+        // Too little gas left for the floor reverts before calling GasBurn.
+        vm.expectCall(GAS_BURN_ADDRESS, "", 0);
         vm.expectRevert(IZonePortal.DepositGasFloorNotMet.selector);
         portal.deposit{ gas: 600_000 }(address(pathUSD), 1, 0, _depositPayload(bob, "low"), bob);
         vm.expectRevert(IZonePortal.DepositGasFloorNotMet.selector);
