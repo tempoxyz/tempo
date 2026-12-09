@@ -2441,6 +2441,22 @@ mod slh_dsa_tests {
         );
     }
 
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn parallel_slh_dsa_verification_matches_serial() {
+        let ecdsa = ecdsa();
+        let config = config(&ecdsa, 4);
+        for signed in [INNER_DIGEST, B256::ZERO] {
+            let signature = || two_of_two(&config, &ecdsa, 4, signed, false);
+            assert_eq!(
+                crate::transaction::with_parallel_slh_dsa_verification(|| {
+                    signature().verify_approvals(INNER_DIGEST)
+                }),
+                signature().verify_approvals(INNER_DIGEST)
+            );
+        }
+    }
+
     #[test]
     fn slh_dsa_approval_must_have_exact_length() {
         let config = config(&ecdsa(), 4);
