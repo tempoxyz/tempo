@@ -34,8 +34,9 @@ use tempo_chainspec::{
     hardfork::{TempoHardfork, TempoHardforks},
 };
 use tempo_contracts::precompiles::{
-    ADDRESS_REGISTRY_ADDRESS, CURRENT_COMMITTEE_ADDRESS, IAddressRegistry, INonce, IRolesAuth,
-    ISignatureVerifier, IStablecoinDEX, IStorageCredits, ITIP20, ITIP20Factory,
+    ACCOUNT_KEYCHAIN_ADDRESS, ADDRESS_REGISTRY_ADDRESS, CURRENT_COMMITTEE_ADDRESS,
+    IAccountKeychain, IAddressRegistry, INonce, IRolesAuth, ISignatureVerifier, IStablecoinDEX,
+    IStorageCredits, ITIP20, ITIP20Factory,
     ITIP403Registry::{self, PolicyType},
     ITIPFeeAMM, IValidatorConfig, IValidatorConfigV2, NONCE_PRECOMPILE_ADDRESS, PATH_USD_ADDRESS,
     SIGNATURE_VERIFIER_ADDRESS, STABLECOIN_DEX_ADDRESS, STORAGE_CREDITS_ADDRESS,
@@ -3855,11 +3856,14 @@ fn successful_aa_batch_applies_every_call_in_order() {
     assert_eq!(recipient.after - recipient.before, U256::from(7));
 }
 
+/// The access key [`access_key_txs`] authorizes.
+const LIMITED_ACCESS_KEY: Address = address!("00000000000000000000000000000000000000c1");
+
 /// An access key [`SENDER`] authorizes in its first transaction, with a limit of 1,000,000
 /// pathUSD, then signs a transaction making `calls` at nonce 1, in the keychain signature version
 /// `hardfork` accepts.
 fn access_key_txs(hardfork: TempoHardfork, calls: Vec<Call>) -> Vec<Bytes> {
-    let key = address!("00000000000000000000000000000000000000c1");
+    let key = LIMITED_ACCESS_KEY;
     let authorization = KeyAuthorization {
         limits: Some(vec![TokenLimit {
             token: PATH_USD_ADDRESS,
@@ -3954,4 +3958,81 @@ fn access_key_txs_hold_the_keychain_checks() {
             assert_eq!(counts(&outcome, id), (1, 1, 0), "{hardfork:?} {id}");
         }
     }
+}
+
+/// The slot holding what [`SENDER`]'s access key `key_id` has left to spend in pathUSD.
+fn path_usd_limit_slot(key_id: Address) -> U256 {
+    use tempo_precompiles::{
+        account_keychain::{AccountKeychain, SpendingLimitState, slots},
+        storage::Mapping,
+    };
+    let limits = Mapping::<B256, Mapping<Address, SpendingLimitState>>::new(
+        slots::SPENDING_LIMITS,
+        ACCOUNT_KEYCHAIN_ADDRESS,
+    );
+    limits[AccountKeychain::spending_limit_key(SENDER, key_id)][PATH_USD_ADDRESS]
+        .remaining
+        .slot()
+}
+
+/// Before T3, where no invariant judges its spends, the key [`access_key_txs`] authorizes pays
+/// its fee and a pathUSD transfer of `amount` out of its limit. The fee comes off first, at most
+/// the 20,000 its gas limit allows, so the transfer can spend the 980,000 left: within that it
+/// succeeds and the limit falls by the fee and the transfer, over it the call reverts with
+/// `SpendingLimitExceeded` and the limit falls by the fee alone. From T1C the unused fee is
+/// refunded to the limit, so the fee charged is the gas used; at T1 it stays the maximum.
+#[test_case(TempoHardfork::T1, 980_000, TxOutcome::Success; "T1 within the limit")]
+#[test_case(TempoHardfork::T1, 980_001, TxOutcome::Revert; "T1 over the limit")]
+#[test_case(TempoHardfork::T1C, 980_000, TxOutcome::Success; "T1C within the limit")]
+#[test_case(TempoHardfork::T1C, 980_001, TxOutcome::Revert; "T1C over the limit")]
+#[test_case(TempoHardfork::T2, 980_000, TxOutcome::Success; "T2 within the limit")]
+#[test_case(TempoHardfork::T2, 980_001, TxOutcome::Revert; "T2 over the limit")]
+fn a_pre_t3_access_key_pays_its_fee_and_transfer_from_its_limit(
+    hardfork: TempoHardfork,
+    amount: u64,
+    expected: TxOutcome,
+) {
+    assert!(crypto::enable());
+    let pay = ITIP20::transferCall {
+        to: RECIPIENT,
+        amount: U256::from(amount),
+    };
+    let txs = access_key_txs(
+        hardfork,
+        vec![Call::new(PATH_USD_ADDRESS, pay.abi_encode())],
+    );
+    let blocks = vec![pre_t4_block(context(hardfork, T4_NOW), txs)];
+    let (outcome, rejection) = run_on(&Tempo, input(genesis(), blocks));
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.invariant_failures, []);
+    let spend = &outcome.receipts[1];
+    assert_eq!(spend.outcome, expected);
+    let spent = if expected == TxOutcome::Success {
+        U256::from(amount)
+    } else {
+        assert_eq!(
+            spend.output.as_ref(),
+            IAccountKeychain::SpendingLimitExceeded::SELECTOR
+        );
+        U256::ZERO
+    };
+    let max_fee = calc_gas_balance_spending(aa_base().gas_limit, spend.effective_gas_price);
+    assert_eq!(max_fee, U256::from(20_000));
+    let fee = if hardfork.is_t1c() {
+        calc_gas_balance_spending(spend.gas.tx_gas_used(), spend.effective_gas_price)
+    } else {
+        max_fee
+    };
+    let limit_slot = path_usd_limit_slot(LIMITED_ACCESS_KEY);
+    let limit = storage_at(
+        &outcome.state_diff.blocks[0].txs[1],
+        ACCOUNT_KEYCHAIN_ADDRESS,
+    )
+    .find(|change| change.slot == limit_slot)
+    .expect("the spend charges the key's limit");
+    let authorized = U256::from(1_000_000);
+    assert_eq!(
+        (limit.before, limit.after),
+        (authorized, authorized - fee - spent)
+    );
 }
