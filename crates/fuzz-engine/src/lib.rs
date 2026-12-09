@@ -30,6 +30,7 @@ pub use rejection::Rejection;
 pub use state::GenesisState;
 pub use step::StepState;
 pub use tempo_invariants::Area;
+pub use trace::CallState;
 
 #[cfg(test)]
 mod tests;

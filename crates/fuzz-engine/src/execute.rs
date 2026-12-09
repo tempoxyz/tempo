@@ -731,21 +731,25 @@ struct BlockRun<'a, E: Engine> {
     outputs: BlockOutputs,
 }
 
-impl<E: Engine> BlockRun<'_, E> {
+impl<'a, E: Engine> BlockRun<'a, E> {
     /// Applies the block's pre-execution changes and its txs, checking invariants after each step.
     /// Records each receipt and the changes at each step.
     fn execute_txs<'e>(
         &mut self,
         executor: &mut impl TempoExecutor<'e>,
         block: &PreparedBlock,
-    ) -> Result<(), BlockExecutionError> {
+    ) -> Result<(), BlockExecutionError>
+    where
+        'a: 'e,
+    {
         executor.apply_pre_execution_changes()?;
         let scope = InvariantScope::Block {
             block_index: self.block_index,
         };
         self.outputs.changes.pre_block = self.step(executor, scope, Ran::PreBlock, &[], None);
         // Only invariant checks read the trace.
-        self.calls = invariants::ENABLED.then(|| Calls::install(executor.evm_mut()));
+        self.calls = invariants::ENABLED
+            .then(|| Calls::install(executor.evm_mut(), self.db, self.engine.call_observer()));
 
         let header = block.recovered.header();
         let basefee = header.base_fee_per_gas();

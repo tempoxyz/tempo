@@ -42,7 +42,7 @@ use tempo_contracts::{
     },
 };
 use tempo_evm::TempoStateAccess;
-use tempo_fuzz_engine::{StepState, invariant_infos};
+use tempo_fuzz_engine::{CallState, StepState, invariant_infos};
 use tempo_fuzz_types::InvariantInfo;
 use tempo_invariants::{
     Ran,
@@ -109,18 +109,43 @@ pub(crate) fn catalog() -> impl Iterator<Item = InvariantInfo> {
     invariant_infos(zone_protocol::CHECKS)
 }
 
+/// Whether a scoped getter's caller may read its accounts at call entry; `None` for other calls
+/// or when the state cannot answer. Reading the snapshot never uses the call's outcome.
+pub(crate) fn read_permission(frame: &Frame, state: &mut CallState<'_, '_>) -> Option<bool> {
+    if !frame.enters(frame.target) {
+        return None;
+    }
+    let spec = state.spec();
+    let accounts = scoped_accounts(frame.target, &frame.input, spec)?;
+    if accounts.contains(&frame.caller) {
+        return Some(true);
+    }
+    if !spec.is_t15() {
+        return Some(false);
+    }
+    state
+        .with_read_only_storage_ctx(spec, StorageActions::disabled(), || {
+            ZoneIdentity::new().can_read_any(frame.caller, &accounts)
+        })
+        .ok()
+}
+
 /// Judges the step `state` ends against the zone protocol checks. A pre-state checked on its own
 /// ran nothing, so it breaks none of them.
 pub(crate) fn check(
     state: &StepState<'_, ZoneEvmConfig<L1>>,
     forged: Vec<Forged>,
+    read_permissions: &BTreeMap<usize, bool>,
     started: Option<&BTreeMap<Address, B256>>,
     report: &mut Report,
 ) {
     if state.start() {
         return;
     }
-    let reads = Reads { state };
+    let reads = Reads {
+        state,
+        read_permissions,
+    };
     let mut executed = reads.executed();
     executed.forged = forged;
     executed.boundary = started.map_or_else(Vec::new, |started| reads.boundary(started));
@@ -130,6 +155,7 @@ pub(crate) fn check(
 /// Reads of the zone's state around one step, and of Tempo's at its anchor.
 struct Reads<'a, 's> {
     state: &'a StepState<'s, ZoneEvmConfig<L1>>,
+    read_permissions: &'a BTreeMap<usize, bool>,
 }
 
 impl Reads<'_, '_> {
@@ -271,7 +297,7 @@ impl Reads<'_, '_> {
             },
             mirrored_writes: self.mirrored_writes(),
             address_keys: self.address_keys(),
-            reads: user.then(|| self.reads(identity_changed)).flatten(),
+            reads: user.then(|| self.reads()).flatten(),
             forged: Vec::new(),
             checkpoint: if user { None } else { self.checkpoint() },
             boundary: Vec::new(),
@@ -446,31 +472,20 @@ impl Reads<'_, '_> {
     }
 
     /// Each account-scoped getter a zone precompile answered, with whether ZoneIdentity lets its
-    /// caller read the accounts as the registry stood before the step; `None` when calls were
-    /// not traced.
-    fn reads(&self, identity_changed: bool) -> Option<Vec<ScopedRead>> {
+    /// caller read the accounts at call entry, even if the call or an ancestor later reverted;
+    /// `None` when calls were not traced.
+    fn reads(&self) -> Option<Vec<ScopedRead>> {
         let calls = self.effects().calls.as_ref()?;
         let spec = self.state.env().spec;
         let reads = calls
             .iter()
-            .filter(|frame| frame.enters(frame.target))
-            .filter_map(|frame| {
+            .enumerate()
+            .filter(|(_, frame)| frame.enters(frame.target))
+            .filter_map(|(index, frame)| {
                 let accounts = scoped_accounts(frame.target, &frame.input, spec)?;
                 let end = call_end(frame)?;
                 let caller = frame.caller;
-                let delegated = if !spec.is_t15() {
-                    Some(false)
-                } else if accounts.contains(&caller) {
-                    Some(true)
-                } else if identity_changed {
-                    None
-                } else {
-                    PreStep(self)
-                        .with_read_only_storage_ctx(spec, StorageActions::disabled(), || {
-                            ZoneIdentity::new().can_read_any(caller, &accounts)
-                        })
-                        .ok()
-                };
+                let delegated = self.read_permissions.get(&index).copied();
                 Some(ScopedRead {
                     target: frame.target,
                     caller,
