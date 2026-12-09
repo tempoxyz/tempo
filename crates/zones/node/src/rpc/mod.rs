@@ -1777,13 +1777,25 @@ where
                         .collect::<Vec<_>>();
                     futures::stream::iter(hashes)
                 })
-                .then(move |hash| {
+                .filter_map(move |hash| {
                     let api = api.clone();
                     async move {
-                        let block = caller_block(&api, hash.into(), false, caller)
-                            .await?
-                            .ok_or_else(|| JsonRpcError::internal("new block not found"))?;
-                        to_raw(&block)
+                        // Skip a block whose view can't be built rather than ending the stream,
+                        // which would close the whole WebSocket session.
+                        let view = async {
+                            let block = caller_block(&api, hash.into(), false, caller)
+                                .await?
+                                .ok_or_else(|| JsonRpcError::internal("new block not found"))?;
+                            to_raw(&block)
+                        }
+                        .await;
+                        match view {
+                            Ok(raw) => Some(Ok(raw)),
+                            Err(err) => {
+                                tracing::error!(%hash, ?err, "failed to build newHeads block view");
+                                None
+                            }
+                        }
                     }
                 });
             let stream: zone_rpc::WsSubscriptionStream = Box::pin(stream);
