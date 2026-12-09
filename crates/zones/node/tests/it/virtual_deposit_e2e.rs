@@ -635,7 +635,6 @@ async fn test_creator_derives_addresses_without_seeing_results() -> eyre::Result
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
-    let by_creator = derive(&creator, created).await?["result"].clone();
     assert_eq!(
         serde_json::from_value::<Address>(by_creator["recipient"].clone())?,
         recipient.address()
@@ -655,13 +654,14 @@ async fn test_creator_derives_addresses_without_seeing_results() -> eyre::Result
 
     // A self-named creator binds no creator.
     assert_eq!(
-        serde_json::from_value::<Address>(own_derived["creator"].clone())?,
+        serde_json::from_value::<Address>(own_derived["result"]["creator"].clone())?,
         Address::ZERO
     );
 
     // Pay one address under each master ID.
     let created_address: Vec<Address> = serde_json::from_value(by_creator["addresses"].clone())?;
-    let own_address: Vec<Address> = serde_json::from_value(own_derived["addresses"].clone())?;
+    let own_address: Vec<Address> =
+        serde_json::from_value(own_derived["result"]["addresses"].clone())?;
     assert_eq!(
         created_address,
         vec![deposit_address(zone_id, created.0, 1)]
