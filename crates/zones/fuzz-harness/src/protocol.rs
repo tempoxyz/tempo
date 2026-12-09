@@ -677,10 +677,15 @@ impl Reads<'_, '_> {
         let refusable = |hash: B256, to: Address, index: usize, credited: bool| -> Option<bool> {
             let (anchor, enforced) = (anchor?, enforced?);
             let &(_, token, originator, amount) = queued.iter().find(|q| q.0 == hash)?;
-            // A credit's own mint counts only when it is logged before the credit: a credit
-            // without one is judged on the supply the earlier entries minted, not skipped.
+            // A credit's own mint counts only when it is logged before the credit and after the
+            // previous inbox event, so an earlier entry's identical mint is never taken for it: a
+            // credit without one is judged on the supply the earlier entries minted, not skipped.
+            let start = effects.logs[..index]
+                .iter()
+                .rposition(|log| log.address == ZONE_INBOX_ADDRESS)
+                .map_or(0, |previous| previous + 1);
             let own = credited
-                && effects.logs[..index]
+                && effects.logs[start..index]
                     .iter()
                     .filter(|log| log.address == token)
                     .filter_map(|log| ITIP20::Transfer::decode_log_data(&log.data).ok())
