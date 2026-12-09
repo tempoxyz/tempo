@@ -919,6 +919,37 @@ pub(crate) fn build_advance_tempo_tx_owned(
     )
 }
 
+fn build_advance_tempo_tx_from_parts(
+    header: &TempoHeader,
+    deposits: Vec<abi::QueuedDeposit>,
+    decryptions: Vec<abi::DecryptionData>,
+    enabled_tokens: Vec<abi::EnabledToken>,
+    chain_id: u64,
+) -> Recovered<TempoTxEnvelope> {
+    let calldata = abi::IZoneInbox::advanceTempo_0Call {
+        header: alloy_rlp::encode(header).into(),
+        deposits,
+        decryptions,
+        enabledTokens: enabled_tokens,
+    }
+    .abi_encode();
+
+    let tx = TxLegacy {
+        chain_id: Some(chain_id),
+        nonce: 0,
+        gas_price: 0,
+        gas_limit: 0,
+        to: ZONE_INBOX_ADDRESS.into(),
+        value: U256::ZERO,
+        input: calldata.into(),
+    };
+
+    Recovered::new_unchecked(
+        TempoTxEnvelope::Legacy(tx.into_signed(TEMPO_SYSTEM_TX_SIGNATURE)),
+        TEMPO_SYSTEM_TX_SENDER,
+    )
+}
+
 /// Runs `f` against the parent block's state in a read-only storage context.
 fn read_parent_state<R>(state: &dyn reth_storage_api::StateProvider, f: impl FnOnce() -> R) -> R {
     use tempo_evm::TempoStateAccess as _;
@@ -1407,7 +1438,7 @@ mod tests {
             }
             _ => panic!("expected Legacy tx"),
         };
-        let decoded = IZoneInbox::advanceTempoCall::abi_decode(input)
+        let decoded = IZoneInbox::advanceTempo_0Call::abi_decode(input)
             .expect("calldata should decode as advanceTempo");
 
         // Should have 2 queued deposits

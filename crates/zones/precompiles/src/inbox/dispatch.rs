@@ -1,5 +1,7 @@
 //! ABI dispatch for the [`ZoneInbox`] precompile.
 
+use alloc::vec::Vec;
+
 use alloy_primitives::{Address, Bytes};
 use evm2::precompiles::PrecompileResult;
 use tempo_contracts::zones::IZoneInbox;
@@ -51,7 +53,23 @@ impl ZoneInbox {
                     claimRefund(call) => crate::dispatch::mutate(call, msg_sender, |caller, call| {
                         self.claim_refund(caller, call.token)
                     }),
-                    advanceTempo(call) => {
+                    advanceTempo_0(call) => {
+                        if self.storage.is_static() {
+                            self.storage.revert_result(Bytes::new())
+                        } else {
+                            let call = IZoneInbox::advanceTempo_1Call {
+                                header: call.header,
+                                deposits: call.deposits,
+                                decryptions: call.decryptions,
+                                symmetricOpenings: Vec::new(),
+                                enabledTokens: call.enabledTokens,
+                            };
+                            self.advance_tempo(l1, l1.portal(), msg_sender, call)
+                                .encode_precompile_result(|()| Bytes::new())
+                        }
+                    },
+                    #[schedule(since = T16)]
+                    advanceTempo_1(call) => {
                         if self.storage.is_static() {
                             self.storage.revert_result(Bytes::new())
                         } else {

@@ -32,7 +32,9 @@ use tempo_evm::{
 };
 use tempo_primitives::{TempoReceipt, TempoTxEnvelope, TempoTxType};
 use zone_chainspec::ZoneChainSpec;
-use zone_precompiles::{ADVANCE_TEMPO_HEADERS_SELECTOR, ADVANCE_TEMPO_SELECTOR};
+use zone_precompiles::{
+    ADVANCE_TEMPO_HEADERS_SELECTOR, ADVANCE_TEMPO_SELECTOR, ADVANCE_TEMPO_T16_SELECTOR,
+};
 use zone_primitives::constants::{ZONE_IDENTITY_ADDRESS, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS};
 
 use crate::{
@@ -157,7 +159,9 @@ impl ZoneTransactionKind {
         }
 
         if calls().any(|(kind, input)| {
-            kind.to() == Some(&ZONE_INBOX_ADDRESS) && input.starts_with(&ADVANCE_TEMPO_SELECTOR)
+            kind.to() == Some(&ZONE_INBOX_ADDRESS)
+                && (input.starts_with(&ADVANCE_TEMPO_SELECTOR)
+                    || input.starts_with(&ADVANCE_TEMPO_T16_SELECTOR))
         }) {
             return Self::AdvanceTempo;
         }
@@ -1211,7 +1215,7 @@ mod tests {
 
         // The header is the valid next checkpoint, but a decryption entry without an encrypted
         // deposit makes the Inbox precompile revert after attempting the checkpoint transition.
-        let calldata = IZoneInbox::advanceTempoCall {
+        let calldata = IZoneInbox::advanceTempo_0Call {
             header: alloy_rlp::encode(&child).into(),
             deposits: Vec::new(),
             decryptions: vec![DecryptionData {

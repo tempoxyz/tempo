@@ -245,7 +245,7 @@ fn execute_advance_tempo(
     block_index: usize,
     chain_id: u64,
 ) -> Result<TempoTxEnvelope, Error> {
-    let calldata = IZoneInbox::advanceTempoCall {
+    let calldata = IZoneInbox::advanceTempo_0Call {
         header: header.clone(),
         deposits: deposits.to_vec(),
         decryptions: decryptions.to_vec(),

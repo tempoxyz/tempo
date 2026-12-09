@@ -19,8 +19,9 @@ use alloy_primitives::{Address, B256, FixedBytes, U256};
 use alloy_sol_types::{SolCall, SolValue, abi::AbiDecoderConfig};
 use tempo_contracts::zones::{
     DecryptionData, Deposit, DepositType, EnabledToken, IZoneInbox, IZoneOutbox,
-    LegacyTempoAdvanced, QueuedDeposit, TempoAdvanced, VirtualDeposit, WithdrawalBounceBackDeposit,
-    ZoneDepositAddress, ZoneInboxError, ZoneInboxEvent,
+    LegacyTempoAdvanced, QueuedDeposit, SymmetricDeposit, SymmetricOpening, TempoAdvanced,
+    VirtualDeposit, WithdrawalBounceBackDeposit, ZoneDepositAddress, ZoneInboxError,
+    ZoneInboxEvent,
 };
 use tempo_precompiles::{
     PATH_USD_ADDRESS,
@@ -31,7 +32,7 @@ use tempo_precompiles::{
 };
 use tempo_precompiles_macros::contract;
 use zone_primitives::{
-    constants::{ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS},
+    constants::{ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, decode_l1_chain_id},
     deposit_queue::DepositRangeEnd,
 };
 
@@ -43,12 +44,15 @@ use crate::{
     ff1,
     outbox::ZoneOutbox,
     storage::{L1State, L1StorageReader},
+    symmetric_deposit,
     tempo_state::TempoState,
     zone_identity::{TransferKind, ZoneIdentity},
 };
 
 /// ABI selector for the block-opening `advanceTempo` system call.
-pub const ADVANCE_TEMPO_SELECTOR: [u8; 4] = IZoneInbox::advanceTempoCall::SELECTOR;
+pub const ADVANCE_TEMPO_SELECTOR: [u8; 4] = IZoneInbox::advanceTempo_0Call::SELECTOR;
+/// ABI selector for the TIP-1196 `advanceTempo` system call with symmetric openings (+T16).
+pub const ADVANCE_TEMPO_T16_SELECTOR: [u8; 4] = IZoneInbox::advanceTempo_1Call::SELECTOR;
 /// ABI selector for the checkpoint-only `advanceTempoHeaders` system call.
 pub const ADVANCE_TEMPO_HEADERS_SELECTOR: [u8; 4] = IZoneInbox::advanceTempoHeadersCall::SELECTOR;
 
@@ -75,12 +79,14 @@ impl ZoneInbox {
         self.__initialize()
     }
 
+    /// Advances the Tempo checkpoint and consumes deposits. The pre-T16 overload is handled as a
+    /// call with no symmetric openings.
     fn advance_tempo<P: L1StorageReader>(
         &mut self,
         l1: &L1State<P>,
         portal: Address,
         caller: Address,
-        call: IZoneInbox::advanceTempoCall,
+        call: IZoneInbox::advanceTempo_1Call,
     ) -> ZoneResult<()> {
         if !caller.is_zero() {
             return Err(ZoneInboxError::only_sequencer().into());
@@ -88,7 +94,11 @@ impl ZoneInbox {
 
         let deposit_count = u64::try_from(call.deposits.len())
             .map_err(|_| TempoPrecompileError::under_overflow())?;
-        let deposits = decode_deposits(call.deposits, StorageCtx.spec().is_t15())?;
+        let deposits = decode_deposits(
+            call.deposits,
+            StorageCtx.spec().is_t15(),
+            StorageCtx.spec().is_t16(),
+        )?;
 
         let mut tempo_state = TempoState::new();
 
@@ -162,6 +172,7 @@ impl ZoneInbox {
         let tempo_block_hash = tempo_state.tempo_block_hash()?;
         let mut current_hash = self.processed_deposit_queue_hash.read()?;
         let mut decryptions = call.decryptions.into_iter();
+        let mut symmetric_openings = call.symmetricOpenings.into_iter();
         let mut outbox = ZoneOutbox::new();
         let zone_id = crate::address_registry::zone_id(portal);
 
@@ -206,11 +217,27 @@ impl ZoneInbox {
                     deposit,
                     identity_enforced,
                 ),
+                DecodedQueuedDeposit::Symmetric(deposit) => {
+                    let Some(opening) = symmetric_openings.next() else {
+                        return Err(ZoneInboxError::missing_symmetric_opening().into());
+                    };
+                    self.process_symmetric_deposit(
+                        &mut outbox,
+                        zone_id,
+                        current_hash,
+                        deposit,
+                        opening,
+                        identity_enforced,
+                    )
+                }
             }?;
         }
 
         if decryptions.next().is_some() {
             return Err(ZoneInboxError::extra_decryption_data().into());
+        }
+        if symmetric_openings.next().is_some() {
+            return Err(ZoneInboxError::extra_symmetric_opening().into());
         }
 
         // Step 3: Bind the supplied range to its commitment on Tempo.
@@ -368,6 +395,77 @@ impl ZoneInbox {
         outbox: &mut ZoneOutbox,
         current_hash: B256,
         deposit: Deposit,
+    ) -> ZoneResult<()> {
+        outbox.enqueue_deposit_bounce_back(
+            ZONE_INBOX_ADDRESS,
+            IZoneOutbox::enqueueDepositBounceBackCall {
+                token: deposit.token,
+                amount: deposit.amount,
+                tempoRefundRecipient: deposit.tempoRefundRecipient,
+            },
+        )?;
+        self.emit_event(deposit.failed_event(current_hash))?;
+        Ok(())
+    }
+
+    /// TIP-1196: verify the sequencer's opening against the deposit's commitment and mint to the
+    /// opened recipient, or bounce the deposit to its Tempo refund recipient.
+    ///
+    /// An unopened deposit bounces. An opening that is non-canonical or does not match the
+    /// commitment is an invalid witness and reverts the whole call.
+    fn process_symmetric_deposit(
+        &mut self,
+        outbox: &mut ZoneOutbox,
+        zone_id: u32,
+        current_hash: B256,
+        deposit: SymmetricDeposit,
+        opening: SymmetricOpening,
+        identity_enforced: bool,
+    ) -> ZoneResult<()> {
+        if !opening.opened {
+            if !symmetric_deposit::is_canonical_unopened(&opening) {
+                return Err(ZoneInboxError::invalid_symmetric_opening().into());
+            }
+            return self.fail_symmetric_deposit(outbox, current_hash, deposit);
+        }
+
+        let tempo_chain_id = decode_l1_chain_id(self.storage.chain_id())
+            .map_err(|_| ZoneInboxError::invalid_symmetric_opening())?;
+        let preimage = symmetric_deposit::tag_preimage(
+            tempo_chain_id,
+            zone_id,
+            opening.blind,
+            opening.recipient,
+            opening.memo,
+        );
+        if self.storage.keccak256(&preimage)? != deposit.payload.tag {
+            return Err(ZoneInboxError::invalid_symmetric_opening().into());
+        }
+
+        // Bounce a deposit whose recipient's org does not accept its L1 sender, as for encrypted
+        // deposits.
+        let memo = (!opening.memo.is_zero()).then_some(opening.memo);
+        if (identity_enforced
+            && !ZoneIdentity::new().allows(
+                deposit.token,
+                deposit.sender,
+                opening.recipient,
+                TransferKind::Deposit,
+            )?)
+            || !self.try_mint_with_memo(deposit.token, opening.recipient, deposit.amount, memo)?
+        {
+            return self.fail_symmetric_deposit(outbox, current_hash, deposit);
+        }
+
+        self.emit_event(deposit.processed_event(current_hash, opening.recipient, opening.memo))?;
+        Ok(())
+    }
+
+    fn fail_symmetric_deposit(
+        &mut self,
+        outbox: &mut ZoneOutbox,
+        current_hash: B256,
+        deposit: SymmetricDeposit,
     ) -> ZoneResult<()> {
         outbox.enqueue_deposit_bounce_back(
             ZONE_INBOX_ADDRESS,
@@ -713,6 +811,9 @@ enum DecodedQueuedDeposit {
         deposit: VirtualDeposit,
         rejected: bool,
     },
+    /// TIP-1196 deposit, opened by the sequencer. The queue entry's `rejected` flag is ignored:
+    /// an unopened opening already bounces it.
+    Symmetric(SymmetricDeposit),
 }
 
 impl DecodedQueuedDeposit {
@@ -720,7 +821,7 @@ impl DecodedQueuedDeposit {
     /// flag from Tempo. No wildcard: a new variant must decide.
     fn checks_identity(&self) -> bool {
         match self {
-            Self::Deposit(_) => true,
+            Self::Deposit(_) | Self::Symmetric(_) => true,
             // A rejected virtual deposit is refunded without being resolved.
             Self::ZoneVirtual { rejected, .. } => !rejected,
             Self::WithdrawalBounceBack(_) => false,
@@ -738,6 +839,9 @@ impl DecodedQueuedDeposit {
             Self::ZoneVirtual { deposit, .. } => {
                 (DepositType::ZoneVirtual, deposit.clone(), tail).abi_encode_params()
             }
+            Self::Symmetric(deposit) => {
+                (DepositType::SymmetricDeposit, deposit.clone(), tail).abi_encode_params()
+            }
         };
         StorageCtx::default().keccak256(&encoded)
     }
@@ -746,6 +850,7 @@ impl DecodedQueuedDeposit {
 fn decode_deposits(
     deposits: Vec<QueuedDeposit>,
     virtual_deposits: bool,
+    symmetric_deposits: bool,
 ) -> ZoneResult<Vec<DecodedQueuedDeposit>> {
     // Nested deposits must match their canonical L1 event encoding on every hardfork.
     let config = AbiDecoderConfig::new().strict(true);
@@ -766,6 +871,10 @@ fn decode_deposits(
                 DepositType::ZoneVirtual if virtual_deposits => {
                     VirtualDeposit::abi_decode_with_config(&queued.depositData, config)
                         .map(|deposit| DecodedQueuedDeposit::ZoneVirtual { deposit, rejected })
+                }
+                DepositType::SymmetricDeposit if symmetric_deposits => {
+                    SymmetricDeposit::abi_decode_with_config(&queued.depositData, config)
+                        .map(DecodedQueuedDeposit::Symmetric)
                 }
                 _ => return Err(ZonePrecompileError::MalformedCalldata),
             }
