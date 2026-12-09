@@ -36,7 +36,6 @@ use tracing::warn;
 
 use crate::{
     auth::{self, AuthContext, AuthError, AuthSigner},
-    block_view::BlockViewFilter,
     error::AuthenticateError,
     handlers::ZoneRpcApi,
     server::{
@@ -46,10 +45,6 @@ use crate::{
     subscription::WsSubscriptionStream,
     types::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, to_raw},
 };
-
-/// The `eth_subscribe` kind of [`ZoneRpcApi::ws_subscribe_filtered_blocks`], which alloy's
-/// [`SubscriptionKind`] lacks.
-const FILTERED_BLOCKS_SUBSCRIPTION: &str = "zoneFilteredBlocks";
 
 /// Maximum WebSocket message size (1 MiB).
 const MAX_WS_MESSAGE_SIZE: usize = 1 << 20;
@@ -262,35 +257,6 @@ async fn handle_subscribe(
     state: &Arc<RpcState>,
     session: &mut WsSession,
 ) -> WsDispatchResult {
-    let params = parse_ws_params::<Vec<Value>>(req, "expected [subscription, params?]");
-    if let Ok(params) = &params
-        && params.first().and_then(Value::as_str) == Some(FILTERED_BLOCKS_SUBSCRIPTION)
-    {
-        let filter = match params.as_slice() {
-            [_] => Ok(BlockViewFilter::default()),
-            [_, filter] => serde_json::from_value(filter.clone()),
-            _ => serde_json::from_value(Value::Null),
-        };
-        let Ok(filter) = filter else {
-            return WsDispatchResult::response_only(JsonRpcResponse::error(
-                req.id.clone(),
-                JsonRpcError::invalid_params(
-                    "eth_subscribe(zoneFilteredBlocks) expects [kind, {accounts?}?]",
-                ),
-            ));
-        };
-        return match state
-            .api
-            .ws_subscribe_filtered_blocks(filter, auth.clone())
-            .await
-        {
-            Ok(subscription) => register_subscription(req, session, subscription),
-            Err(err) => {
-                WsDispatchResult::response_only(JsonRpcResponse::error(req.id.clone(), err))
-            }
-        };
-    }
-
     let SubscribeParams(kind, params) =
         match parse_ws_params(req, "expected [subscription, params?]") {
             Ok(params) => params,
@@ -363,15 +329,6 @@ async fn handle_subscribe(
         }
     };
 
-    register_subscription(req, session, subscription)
-}
-
-/// Registers `subscription` in `session` and answers `req` with its id.
-fn register_subscription(
-    req: &JsonRpcRequest,
-    session: &mut WsSession,
-    subscription: WsSubscriptionStream,
-) -> WsDispatchResult {
     let subscription_id = match session.reserve_subscription_id() {
         Ok(subscription_id) => subscription_id,
         Err(err) => {

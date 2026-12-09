@@ -21,8 +21,8 @@ use alloy_primitives::{
 };
 use alloy_provider::{DynProvider, Provider};
 use alloy_rpc_types_eth::{
-    Block, BlockId, BlockNumberOrTag, BlockTransactions, EIP1186AccountProofResponse, FeeHistory,
-    Filter, FilterChanges, FilterId, Log, TransactionRequest,
+    BlockId, BlockNumberOrTag, EIP1186AccountProofResponse, FeeHistory, Filter, FilterChanges,
+    FilterId, Log, TransactionRequest,
     error::EthRpcErrorCode,
     state::{EvmOverrides, StateOverride},
 };
@@ -63,7 +63,7 @@ use reth_trie_common::{ExecutionWitnessMode, HashedPostState, HashedStorage};
 use tempo_alloy::{
     TempoNetwork,
     provider::ext::TempoProviderExt as _,
-    rpc::{TempoCallBuilderExt as _, TempoHeaderResponse, TempoTransactionRequest},
+    rpc::{TempoCallBuilderExt as _, TempoTransactionRequest},
 };
 use tempo_chainspec::{
     TempoHardforks,
@@ -80,7 +80,7 @@ use tempo_node::rpc::{
     strip_fee_payer_marker,
 };
 use tempo_primitives::{
-    TempoHeader, TempoPrimitives, TempoTxEnvelope,
+    TempoHeader, TempoPrimitives,
     account::{
         CONFIGURABLE_ACCOUNT_CODE, CONFIGURABLE_ACCOUNT_CODE_HASH, encode_config_commitment,
     },
@@ -109,7 +109,7 @@ use zone_precompiles::{
 use zone_primitives::constants::MAX_WS_FRAME_AND_MESSAGE_SIZE;
 use zone_rpc::{
     auth::AuthContext,
-    block_view::{BlockViewFilter, FilteredBlock, filter_block, redact_header},
+    block_view::{filter_block, redact_header},
     filter::LogScope,
     types::{
         ActiveLeaderInfo, AuthorizationTokenInfoResponse, BoundDecryptionKey, BoxEyreFut, BoxFut,
@@ -961,7 +961,6 @@ where
     })
 }
 
-type RpcBlock = Block<alloy_rpc_types_eth::Transaction<TempoTxEnvelope>, TempoHeaderResponse>;
 const FILTER_OWNER_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Bounds the Tempo reads of token authentication and session rechecks, so they fail instead of
@@ -1115,8 +1114,8 @@ async fn prune_filter_owners<Api: EthApiTypes + 'static>(
 /// For every allowed endpoint it applies typed privacy checks *before*
 /// serializing to JSON:
 ///
-/// - **Block redaction** — zeroing `logsBloom` and clearing transaction
-///   lists on the redacted RPC.
+/// - **Block redaction** — zeroing `logsBloom` and other activity-derived header fields, and
+///   listing only the transactions whose sender the caller may read.
 /// - **Account-scoped access** — `null`, `0x0` or no logs unless the authenticated caller may read
 ///   the account, or the org whose `ZoneIdentity` events it queries.
 /// - **`from`-enforcement** — `eth_call` / `eth_estimateGas` may only
@@ -1240,27 +1239,28 @@ impl<Api: EthApiTypes + 'static> ZoneRpc<Api> {
 impl<Api> ZoneRpc<Api>
 where
     Api: FullEthApi + EthApiTypes<NetworkTypes = TempoNetwork>,
-{
-    fn block_by_id(&self, id: BlockId) -> BoxFut<'_> {
-        Box::pin(async move {
-            let block = EthBlocks::rpc_block(&self.eth.api, id, false).await?;
-
-            let Some(mut block) = block else {
-                return Ok(raw_null());
-            };
-
-            redact_block(&mut block);
-
-            to_raw(&block)
-        })
-    }
-}
-
-impl<Api> ZoneRpc<Api>
-where
-    Api: FullEthApi + EthApiTypes<NetworkTypes = TempoNetwork>,
     Api::Provider: ChainSpecProvider<ChainSpec: TempoHardforks>,
 {
+    /// Block `id` as `caller` sees it, with full transactions if `full`: see [`filter_block`].
+    fn block_by_id(&self, id: BlockId, full: bool, caller: Address) -> BoxFut<'_> {
+        Box::pin(async move {
+            let Some(block) = EthBlocks::rpc_block(&self.eth.api, id, true).await? else {
+                return Ok(raw_null());
+            };
+            let readable = read_access::readable_accounts(
+                self.eth.api.provider(),
+                caller,
+                block.transactions.txns().map(TransactionResponse::from),
+            )
+            .map_err(eyre_internal)?;
+            to_raw(&filter_block(
+                block,
+                |sender| readable.contains(&sender),
+                full,
+            )?)
+        })
+    }
+
     /// Where `reader` reads `account`'s state, with delegated `latest` pinned; `None` if denied.
     fn readable_block(
         &self,
@@ -1466,14 +1466,14 @@ where
     fn block_by_number(
         &self,
         number: BlockNumberOrTag,
-        _full: bool,
-        _auth: AuthContext,
+        full: bool,
+        auth: AuthContext,
     ) -> BoxFut<'_> {
-        self.block_by_id(number.into())
+        self.block_by_id(number.into(), full, auth.caller)
     }
 
-    fn block_by_hash(&self, hash: B256, _full: bool, _auth: AuthContext) -> BoxFut<'_> {
-        self.block_by_id(hash.into())
+    fn block_by_hash(&self, hash: B256, full: bool, auth: AuthContext) -> BoxFut<'_> {
+        self.block_by_id(hash.into(), full, auth.caller)
     }
 
     fn transaction_by_hash(&self, hash: B256, auth: AuthContext) -> BoxFut<'_> {
@@ -1864,79 +1864,6 @@ where
             });
             let stream: zone_rpc::WsSubscriptionStream = Box::pin(stream);
             Ok(stream)
-        })
-    }
-
-    fn ws_subscribe_filtered_blocks(
-        &self,
-        filter: BlockViewFilter,
-        auth: AuthContext,
-    ) -> BoxWsSubscriptionFut<'_> {
-        Box::pin(async move {
-            let api = self.eth.api.clone();
-            let caller = auth.caller;
-            let accounts = filter.accounts(caller)?;
-            if !read_access::can_read_accounts(api.provider(), caller, &accounts)
-                .map_err(eyre_internal)?
-            {
-                return Err(JsonRpcError::invalid_params(
-                    "no read access to the viewed accounts",
-                ));
-            }
-
-            let stream = api
-                .provider()
-                .canonical_state_stream()
-                .flat_map(|new_chain| {
-                    futures::stream::iter(
-                        new_chain
-                            .committed()
-                            .blocks_iter()
-                            .map(|block| block.hash())
-                            .collect::<Vec<_>>(),
-                    )
-                })
-                .then(move |hash| {
-                    let api = api.clone();
-                    let accounts = accounts.clone();
-                    async move {
-                        // Rechecked per block; a revoked reader's subscription fails, which
-                        // closes the session, before the first block it may no longer read.
-                        if !read_access::can_read_accounts(api.provider(), caller, &accounts)
-                            .map_err(eyre_internal)?
-                        {
-                            return Err(JsonRpcError::internal("block view read access revoked"));
-                        }
-                        filtered_block(&api, hash.into(), &accounts)
-                            .await?
-                            .ok_or_else(|| JsonRpcError::internal("committed block not found"))
-                            .and_then(|view| to_raw(&view))
-                    }
-                });
-            let stream: zone_rpc::WsSubscriptionStream = Box::pin(stream);
-            Ok(stream)
-        })
-    }
-
-    fn zone_get_filtered_block(
-        &self,
-        block: BlockId,
-        filter: BlockViewFilter,
-        auth: AuthContext,
-    ) -> BoxFut<'_> {
-        Box::pin(async move {
-            let accounts = filter.accounts(auth.caller)?;
-            if !read_access::can_read_accounts(self.eth.api.provider(), auth.caller, &accounts)
-                .map_err(eyre_internal)?
-            {
-                return Err(JsonRpcError::invalid_params(
-                    "no read access to the viewed accounts",
-                ));
-            }
-            match filtered_block(&self.eth.api, block, &accounts).await? {
-                Some(view) => to_raw(&view),
-                None => Ok(raw_null()),
-            }
         })
     }
 
@@ -2336,44 +2263,6 @@ fn apply_public_fee_policy(request: &mut TempoTransactionRequest) {
     }
 }
 
-/// Strip privacy-sensitive fields from a block returned by the redacted RPC.
-fn redact_block(block: &mut RpcBlock) {
-    redact_header(&mut block.header);
-    block.transactions = BlockTransactions::Hashes(Vec::new());
-    block.withdrawals = block.withdrawals.take().map(|_| Default::default());
-}
-
-/// `accounts`' view of block `id`, or `None` if there is no such block.
-async fn filtered_block<Api>(
-    api: &Api,
-    id: BlockId,
-    accounts: &[Address],
-) -> Result<Option<FilteredBlock>, JsonRpcError>
-where
-    Api: FullEthApi + EthApiTypes<NetworkTypes = TempoNetwork>,
-{
-    let Some(block) = EthBlocks::rpc_block(api, id, true).await? else {
-        return Ok(None);
-    };
-    let BlockTransactions::Full(transactions) = block.transactions else {
-        return Err(JsonRpcError::internal("block without full transactions"));
-    };
-    // By hash, so the receipts come from the same block even if `id` was reorged meanwhile.
-    let receipts = EthBlocks::block_receipts(api, block.header.hash.into())
-        .await?
-        .ok_or_else(|| JsonRpcError::internal("block receipts not found"))?;
-    if receipts.len() != transactions.len() {
-        return Err(JsonRpcError::internal(
-            "block receipts do not match its transactions",
-        ));
-    }
-    Ok(Some(filter_block(
-        block.header,
-        transactions.into_iter().zip(receipts),
-        accounts,
-    )))
-}
-
 pub(crate) fn rpc_connection_config(retry_connection_interval: Duration) -> ConnectionConfig {
     ConnectionConfig::new()
         .with_max_retries(u32::MAX)
@@ -2395,7 +2284,7 @@ mod tests {
     };
     use reth_provider::test_utils::MockEthProvider;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tempo_alloy::rpc::ForkSchedule;
+    use tempo_alloy::rpc::{ForkSchedule, TempoHeaderResponse};
     use tempo_chainspec::{hardfork::TempoHardfork, spec::DEV};
     use zone_chainspec::{ZoneChainSpec, test_utils::set_tempo_fork};
     use zone_primitives::constants::zone_chain_id;

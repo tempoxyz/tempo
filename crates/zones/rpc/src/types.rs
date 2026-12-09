@@ -166,15 +166,6 @@ impl JsonRpcError {
         }
     }
 
-    /// Sequencer-only method (-32005).
-    pub fn sequencer_only() -> Self {
-        Self {
-            code: -32005,
-            message: "Sequencer only".to_string(),
-            data: None,
-        }
-    }
-
     /// Invalid params (-32602).
     pub fn invalid_params(msg: impl Into<String>) -> Self {
         Self {
@@ -548,7 +539,6 @@ define_methods! {
     ZoneGetZoneInfo => "zone_getZoneInfo",
     ZoneGetEncryptionKey => "zone_getEncryptionKey",
     ZoneDeriveDepositAddresses => "zone_deriveDepositAddresses",
-    ZoneGetFilteredBlock => "zone_getFilteredBlock",
     EthGetTransactionByHash => "eth_getTransactionByHash",
     EthGetTransactionReceipt => "eth_getTransactionReceipt",
     EthGetLogs => "eth_getLogs",
