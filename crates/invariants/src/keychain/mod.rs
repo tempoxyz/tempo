@@ -24,7 +24,7 @@ use crate::{
 pub mod authorization;
 mod checks;
 
-pub use checks::{CHECKS, EXPIRED, REVOKED, SPEND_LIMIT};
+pub use checks::{CHECKS, EXPIRED, FEE_REFUND, REVOKED, SPEND_LIMIT};
 
 /// A committed transaction signed by `key_id`, one of its sender's access keys.
 #[derive(Debug, Clone)]

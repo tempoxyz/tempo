@@ -3829,7 +3829,7 @@ fn access_key_txs_hold_the_keychain_checks() {
             keychain::authorization::KEY_AUTHORIZATION_LIMITS,
         ];
         if hardfork.is_t3() {
-            ids.push(keychain::SPEND_LIMIT);
+            ids.extend([keychain::SPEND_LIMIT, keychain::FEE_REFUND]);
         }
         for id in ids {
             assert_eq!(counts(&outcome, id), (1, 1, 0), "{hardfork:?} {id}");
