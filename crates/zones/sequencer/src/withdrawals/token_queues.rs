@@ -9,6 +9,7 @@
 
 use std::{future::Future, sync::atomic::Ordering, time::Duration};
 
+use alloy_eips::BlockId;
 use alloy_network::ReceiptResponse as _;
 use alloy_primitives::{Address, U256};
 use alloy_provider::Provider;
@@ -224,19 +225,29 @@ impl WithdrawalProcessor {
         &self,
         backlogs: &[(Address, u64, u64)],
     ) -> eyre::Result<Vec<TokenQueue>> {
+        // Pin every read to one block so a drain decision never mixes state from before and after
+        // a policy or role change that lands between batches.
+        let block = BlockId::number(self.provider.get_block_number().await?);
         let mut limits = self
             .provider
             .multicall()
-            .dynamic::<ZonePortal::withdrawalLimitCall>();
+            .dynamic::<ZonePortal::withdrawalLimitCall>()
+            .block(block);
         let mut heads = self
             .provider
             .multicall()
-            .dynamic::<ZonePortal::queuedWithdrawalAtCall>();
-        let mut paused = self.provider.multicall().dynamic::<ITIP20::pausedCall>();
+            .dynamic::<ZonePortal::queuedWithdrawalAtCall>()
+            .block(block);
+        let mut paused = self
+            .provider
+            .multicall()
+            .dynamic::<ITIP20::pausedCall>()
+            .block(block);
         let mut policies = self
             .provider
             .multicall()
-            .dynamic::<ITIP20::transferPolicyIdCall>();
+            .dynamic::<ITIP20::transferPolicyIdCall>()
+            .block(block);
         for &(token, head, _) in backlogs {
             let tip20 = ITIP20::new(token, &self.provider);
             limits = limits.add_dynamic(self.portal.withdrawalLimit(token));
@@ -249,14 +260,15 @@ impl WithdrawalProcessor {
             async { eyre::Ok(heads.aggregate().await?) },
             async { eyre::Ok(paused.aggregate().await?) },
             async { eyre::Ok(policies.aggregate().await?) },
-            async { eyre::Ok(self.portal.isAccessEnforced().call().await?) },
-            async { eyre::Ok(self.portal.isGatewayOpen().call().await?) },
+            async { eyre::Ok(self.portal.isAccessEnforced().block(block).call().await?) },
+            async { eyre::Ok(self.portal.isGatewayOpen().block(block).call().await?) },
         )?;
         let registry = ITIP403Registry::new(TIP403_REGISTRY_ADDRESS, &self.provider);
         let mut senders = self
             .provider
             .multicall()
-            .dynamic::<ITIP403Registry::isAuthorizedSenderCall>();
+            .dynamic::<ITIP403Registry::isAuthorizedSenderCall>()
+            .block(block);
         for &policy in &policies {
             senders =
                 senders.add_dynamic(registry.isAuthorizedSender(policy, *self.portal.address()));
@@ -265,17 +277,20 @@ impl WithdrawalProcessor {
         let mut accounts = self
             .provider
             .multicall()
-            .dynamic::<ZonePortal::hasRoleCall>();
+            .dynamic::<ZonePortal::hasRoleCall>()
+            .block(block);
         let mut gateways = self
             .provider
             .multicall()
-            .dynamic::<ZonePortal::hasRoleCall>();
+            .dynamic::<ZonePortal::hasRoleCall>()
+            .block(block);
         // Each head recipient resolved from a virtual address, for the token's receive policy.
         let address_registry = IAddressRegistry::new(ADDRESS_REGISTRY_ADDRESS, &self.provider);
         let mut resolved = self
             .provider
             .multicall()
-            .dynamic::<IAddressRegistry::resolveRecipientCall>();
+            .dynamic::<IAddressRegistry::resolveRecipientCall>()
+            .block(block);
         for record in &heads {
             accounts =
                 accounts.add_dynamic(self.portal.hasRole(record.to, ZonePortal::Role::Account));
@@ -294,12 +309,14 @@ impl WithdrawalProcessor {
         let mut receivers = self
             .provider
             .multicall()
-            .dynamic::<ITIP403Registry::validateReceivePolicyCall>();
+            .dynamic::<ITIP403Registry::validateReceivePolicyCall>()
+            .block(block);
         // Each head recipient's authorization under the token's transfer policy.
         let mut recipients = self
             .provider
             .multicall()
-            .dynamic::<ITIP403Registry::isAuthorizedRecipientCall>();
+            .dynamic::<ITIP403Registry::isAuthorizedRecipientCall>()
+            .block(block);
         for ((&(token, ..), &policy), resolved) in backlogs.iter().zip(&policies).zip(&resolved) {
             let receiver = resolved.as_ref().copied().unwrap_or_default();
             receivers = receivers.add_dynamic(registry.validateReceivePolicy(
