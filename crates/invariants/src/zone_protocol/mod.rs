@@ -68,6 +68,26 @@ pub struct Executed {
     /// What a checkpoint-only block's `advanceTempoHeaders` moved; `None` for any other step, or
     /// when calls were not traced or the cursors were unread.
     pub checkpoint: Option<Checkpoint>,
+    /// At the first T15 step of a zone that ran blocks before T15, the code of each predeploy
+    /// the input left as genesis has it, beside the code a zone started at T15 holds there; empty
+    /// for any other step.
+    pub boundary: Vec<BoundaryCode>,
+}
+
+/// The code at a predeploy after a zone crossed into T15, and at a zone started at T15.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundaryCode {
+    pub address: Address,
+    /// The code hash the crossing zone holds.
+    pub crossed: B256,
+    /// The code hash a zone started at T15 holds after its first block.
+    pub started: B256,
+}
+
+impl fmt::Display for BoundaryCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the code at {}", self.address)
+    }
 }
 
 /// The inbox's cursors around an `advanceTempoHeaders` that returned, each before and after.

@@ -304,6 +304,46 @@ fn empty_blocks_execute_on_every_zone_hardfork() {
     }
 }
 
+/// A zone that runs a T14 block, then crosses into T15, ends its first T15 block with the
+/// predeploys of a zone started at T15, which the boundary check compares at every predeploy.
+#[test]
+fn a_zone_crossing_into_t15_holds_the_predeploys_of_one_started_there() {
+    let mut chain = blockchain(TempoHardfork::T14, vec![Vec::new(), Vec::new(), Vec::new()]);
+    for (fork, activation) in &mut chain.chain_spec.hardforks {
+        if *fork == TempoHardfork::T15 {
+            *activation = 1_000;
+        }
+    }
+    let mut blocks = chain.blocks.as_slice().to_vec();
+    for (index, block) in blocks.iter_mut().enumerate().skip(1) {
+        if let BlockHeaderInput::Context(context) = &mut block.header {
+            context.hardfork = TempoHardfork::T15;
+            context.timestamp = 1_000 + index as u64;
+        }
+    }
+    chain.blocks = blocks.try_into().unwrap();
+    let (TempoHarnessOutcome::Blockchain(outcome), rejection) = run(ZoneHarnessInput {
+        l1: L1Input::State(l1(true)),
+        input: TempoHarnessInput::Blockchain(chain),
+        forged: Vec::new(),
+        checkpoints: Vec::new(),
+    }) else {
+        panic!("a blockchain input has a blockchain outcome");
+    };
+    assert_eq!(rejection, None);
+    assert!(
+        outcome.invariant_failures.is_empty(),
+        "{:#?}",
+        outcome.invariant_failures
+    );
+    assert_eq!(receipts(&outcome), [ADVANCED; 3]);
+    // Every genesis predeploy, Permit2, Multicall3, the address registry and ZoneIdentity, at the
+    // first T15 step only; the pre-state replaces ZoneIdentity, which leaves it out.
+    let counts = &outcome.invariant_counts["TEMPO-ZONE-T15-BOUNDARY"];
+    assert_eq!(counts.fired, 0, "{counts:?}");
+    assert!(counts.armed > 4, "{counts:?}");
+}
+
 #[test]
 fn t15_transfers_follow_identity_enforcement() {
     let outcome = execute(

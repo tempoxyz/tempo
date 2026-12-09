@@ -62,6 +62,12 @@ anchor. A transfer's org route, and what the registry allowed a withdrawal's sen
 run read-only on the state before the step), are read only when the step left the registry
 unchanged.
 
+A zone whose blocks cross into T15 mid-run, an earlier block at T14 and a later one at T15, is also
+compared with one started at T15 (`TEMPO-ZONE-T15-BOUNDARY`): at its first T15 step, each genesis
+predeploy, Permit2, Multicall3, the address registry and ZoneIdentity must hold the code a zone
+started at T15 on the zone genesis holds after its first block, which the harness runs once per
+process. A predeploy the input's pre-state gave other code than genesis is left out.
+
 ## Deposits from a Tempo chain
 
 On a `Chain`, the zone's portal is `portal_address(zone_id)`, its zone ID taken from the zone

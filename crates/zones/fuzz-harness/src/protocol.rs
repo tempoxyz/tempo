@@ -46,10 +46,10 @@ use tempo_fuzz_types::InvariantInfo;
 use tempo_invariants::{
     Ran,
     zone_protocol::{
-        self, AddressKeys, CallEnd, Checkpoint, CreditEvent, EntryKind, Executed, Forged, Identity,
-        IdentityCall, MirroredWrite, Movement, PausedRead, QueueEntry, QueuePositions, Route,
-        ScopedRead, Settled, Settlement, TransferCall, Withdrawal, WithdrawalCap,
-        WithdrawalIdentity,
+        self, AddressKeys, BoundaryCode, CallEnd, Checkpoint, CreditEvent, EntryKind, Executed,
+        Forged, Identity, IdentityCall, MirroredWrite, Movement, PausedRead, QueueEntry,
+        QueuePositions, Route, ScopedRead, Settled, Settlement, TransferCall, Withdrawal,
+        WithdrawalCap, WithdrawalIdentity,
     },
 };
 use tempo_precompiles::{
@@ -74,7 +74,34 @@ use zone_precompiles::{
 };
 use zone_primitives::constants::{TEMPO_STATE_ADDRESS, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS};
 
-use crate::engine::{L1, SEQUENCER_ENCRYPTION_KEY};
+use crate::engine::{GENESIS, L1, SEQUENCER_ENCRYPTION_KEY};
+
+/// The addresses whose code the T15 boundary removes, adds or keeps: the zone genesis
+/// allocation's and the predeploys T15 deploys.
+fn predeploys() -> BTreeSet<Address> {
+    GENESIS
+        .alloc
+        .keys()
+        .copied()
+        .chain([
+            PERMIT2_ADDRESS,
+            MULTICALL3_ADDRESS,
+            tempo_contracts::zones::ZONE_ADDRESS_REGISTRY_ADDRESS,
+            ZONE_IDENTITY_ADDRESS,
+        ])
+        .collect()
+}
+
+/// The code hash at each predeploy after `state`'s step, where the state can say.
+pub(crate) fn predeploy_codes(state: &StepState<'_, ZoneEvmConfig<L1>>) -> BTreeMap<Address, B256> {
+    predeploys()
+        .into_iter()
+        .filter_map(|address| {
+            let info = state.account(address)?;
+            Some((address, info.map_or(KECCAK256_EMPTY, |info| info.code_hash)))
+        })
+        .collect()
+}
 
 /// The zone protocol checks, for the harness's catalog.
 pub(crate) fn catalog() -> impl Iterator<Item = InvariantInfo> {
@@ -86,13 +113,16 @@ pub(crate) fn catalog() -> impl Iterator<Item = InvariantInfo> {
 pub(crate) fn check(
     state: &StepState<'_, ZoneEvmConfig<L1>>,
     forged: Vec<Forged>,
+    started: Option<&BTreeMap<Address, B256>>,
     report: &mut Report,
 ) {
     if state.start() {
         return;
     }
-    let mut executed = Reads { state }.executed();
+    let reads = Reads { state };
+    let mut executed = reads.executed();
     executed.forged = forged;
+    executed.boundary = started.map_or_else(Vec::new, |started| reads.boundary(started));
     report.run(zone_protocol::CHECKS, &executed, Some(&state.env().spec));
 }
 
@@ -240,7 +270,32 @@ impl Reads<'_, '_> {
             reads: user.then(|| self.reads(identity_changed)).flatten(),
             forged: Vec::new(),
             checkpoint: if user { None } else { self.checkpoint() },
+            boundary: Vec::new(),
         }
+    }
+
+    /// Each predeploy's code after the step beside `started`'s, those of a zone started at T15,
+    /// for a step that crossed into T15. A predeploy the input gave other code than genesis has
+    /// no zone started at T15 to match, so it is left out, as is one the pre-state cannot say.
+    fn boundary(&self, started: &BTreeMap<Address, B256>) -> Vec<BoundaryCode> {
+        let code = |info: Option<AccountInfo>| info.map_or(KECCAK256_EMPTY, |info| info.code_hash);
+        started
+            .iter()
+            .filter_map(|(&address, &started)| {
+                let genesis = GENESIS
+                    .alloc
+                    .get(&address)
+                    .and_then(|account| account.code.as_ref())
+                    .filter(|code| !code.is_empty())
+                    .map_or(KECCAK256_EMPTY, keccak256);
+                (code(self.state.account_before(address)?) == genesis).then_some(())?;
+                Some(BoundaryCode {
+                    address,
+                    crossed: code(self.state.account(address)?),
+                    started,
+                })
+            })
+            .collect()
     }
 
     /// The inbox's cursors around the step's `advanceTempoHeaders`, when one returned.

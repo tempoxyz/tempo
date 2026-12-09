@@ -830,6 +830,23 @@ pub const CHECKS: &[Check<Executed>] = &[
             )
         },
     },
+    // T15 removes Permit2 and Multicall3 from zones and gives the address registry and
+    // ZoneIdentity their code at the boundary: a zone that crosses into T15 ends its first T15
+    // block with the predeploys of a zone started at T15.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L155-L160>
+    check! {
+        id: "TEMPO-ZONE-T15-BOUNDARY",
+        doc: "A zone that crosses into T15 holds, at its first T15 block, the predeploy code of a zone started at T15.",
+        tip: "TIP-1160",
+        since: TempoHardfork::T15,
+        over: |m: &Executed| m.boundary.iter(),
+        judge: |_, code| ensure!(
+            code.crossed == code.started,
+            "holds code {} where a zone started at T15 holds {}",
+            code.crossed,
+            code.started
+        ),
+    },
 ];
 
 /// Whether `t` moves an account's funds as a transfer-family call does, rather than minting,
@@ -1044,6 +1061,7 @@ mod tests {
             settlement: None,
             forged: Vec::new(),
             checkpoint: None,
+            boundary: Vec::new(),
         }
     }
 
@@ -1944,6 +1962,21 @@ mod tests {
         assert_eq!(judge((7, 9), 4, 1), ["TEMPO-ZONE-CHECKPOINT-ONLY"]);
         assert_eq!(judge((7, 10), 5, 1), ["TEMPO-ZONE-CHECKPOINT-ONLY"]);
         assert_eq!(judge((7, 10), 4, 2), ["TEMPO-ZONE-CHECKPOINT-ONLY"]);
+    }
+
+    #[test]
+    fn a_crossed_predeploy_must_match_a_zone_started_at_t15() {
+        let judge = |crossed| {
+            let mut m = executed();
+            m.boundary.push(crate::zone_protocol::BoundaryCode {
+                address: Address::repeat_byte(0xca),
+                crossed,
+                started: B256::repeat_byte(1),
+            });
+            broken(&m)
+        };
+        assert_eq!(judge(B256::repeat_byte(1)), Vec::<String>::new());
+        assert_eq!(judge(B256::repeat_byte(2)), ["TEMPO-ZONE-T15-BOUNDARY"]);
     }
 
     #[test]

@@ -38,7 +38,10 @@ use tempo_evm::{TempoEvm, TempoTxEnv};
 use tempo_fuzz_engine::{
     Anchor, Area, Chain, Engine, GenesisState, Rejection, StepState, chain_spec_on,
 };
-use tempo_fuzz_types::{ChainSpecInput, ErrorClass, HarnessInputKind, InvariantInfo};
+use tempo_fuzz_types::{
+    BlockContextInput, BlockHeaderInput, ChainSpecInput, ErrorClass, HarnessInputKind,
+    InvariantInfo, PreState, StateInput, TempoBlock, TempoBlockchainInput, TempoHarnessInput,
+};
 use tempo_invariants::zone_protocol::{CallEnd, Forged};
 
 use tempo_precompiles::{
@@ -63,6 +66,7 @@ use zone_precompiles::{
 };
 use zone_primitives::constants::{
     TEMPO_STATE_ADDRESS, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, decode_zone_chain_id,
+    zone_chain_id,
 };
 
 use crate::{
@@ -115,7 +119,56 @@ pub struct Zone {
     probed: Arc<Mutex<Vec<Forged>>>,
     /// The Tempo headers each checkpoint-only zone block imports, by the block's number.
     checkpoints: Arc<BTreeMap<u64, u64>>,
+    /// The hardfork of the last step checked, which tells a step that crosses into T15.
+    last_spec: Arc<Mutex<Option<TempoHardfork>>>,
+    /// Where a zone started at T15 keeps its predeploys' code after its first step, as
+    /// [`T15_START`] reads it.
+    recorder: Option<Arc<Mutex<Option<Codes>>>>,
 }
+
+/// Code hashes by account.
+type Codes = BTreeMap<Address, B256>;
+
+/// The code hash at each predeploy of a zone started at T15, after the first step of its first
+/// block: what a zone that crosses into T15 holds at its first T15 step too.
+static T15_START: LazyLock<Codes> = LazyLock::new(|| {
+    let recorder = Arc::new(Mutex::new(None));
+    let mut zone = Zone::new(L1::state(L1StateInput::default()), [], []);
+    zone.recorder = Some(Arc::clone(&recorder));
+    let hardforks = TempoHardfork::VARIANTS
+        .iter()
+        .map(|&fork| {
+            let activation = if fork <= TempoHardfork::T15 {
+                0
+            } else {
+                u64::MAX / 2
+            };
+            (fork, activation)
+        })
+        .collect();
+    let block = TempoBlock {
+        header: BlockHeaderInput::Context(BlockContextInput {
+            hardfork: TempoHardfork::T15,
+            ..Default::default()
+        }),
+        txs: Vec::new(),
+        senders: Vec::new(),
+    };
+    let input = TempoHarnessInput::Blockchain(TempoBlockchainInput {
+        chain_spec: ChainSpecInput {
+            chain_id: zone_chain_id(1_337, 1).expect("zone 1 has a chain ID"),
+            hardforks,
+        },
+        pre_state: PreState::Genesis(StateInput::default()),
+        blocks: vec![block].try_into().expect("one block"),
+    });
+    let _ = tempo_fuzz_engine::run(&zone, input);
+    recorder
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .expect("a zone started at T15 runs its first block")
+});
 
 impl Zone {
     /// A zone that reads `l1`, its account checks watching `senders`, then `watched`.
@@ -149,6 +202,8 @@ impl Zone {
             forged: Arc::new([]),
             probed: Default::default(),
             checkpoints: Default::default(),
+            last_spec: Default::default(),
+            recorder: None,
         }
     }
 
@@ -440,13 +495,32 @@ impl Engine for Zone {
         report: &mut Report,
     ) {
         self.accounts.check(last, state, report);
+        let spec = state.env().spec;
+        let previous = self
+            .last_spec
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replace(spec);
+        if let Some(recorder) = &self.recorder
+            && !state.start()
+        {
+            let mut recorded = recorder
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if recorded.is_none() {
+                *recorded = Some(protocol::predeploy_codes(state));
+            }
+        }
+        // The first step at T15 after one before it, which T15_START judges.
+        let crossed =
+            !state.start() && spec.is_t15() && previous.is_some_and(|spec| !spec.is_t15());
         let forged = mem::take(
             &mut *self
                 .probed
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
-        protocol::check(state, forged, report);
+        protocol::check(state, forged, crossed.then(|| &*T15_START), report);
     }
 
     /// The sequencer leaves out the transactions the zone rejects.
