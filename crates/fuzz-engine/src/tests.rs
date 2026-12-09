@@ -426,7 +426,7 @@ fn the_dev_genesis_holds_every_invariant_at_every_hardfork() {
             &Tempo,
             &db,
             &evm_config,
-            BlockEnv::from_header(&header, env.spec, env.version.chain_id),
+            BlockEnv::from_header(&header, Tempo::KIND, env.spec, env.version.chain_id),
             env,
             &InvariantScope::Execution,
             |_| true,

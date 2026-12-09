@@ -22,10 +22,7 @@ use reth_evm::{
 };
 use reth_execution_types::StateUpdate;
 use reth_primitives_traits::{RecoveredBlock, transaction::signed::SignedTransaction as _};
-use tempo_chainspec::{
-    hardfork::{TempoHardfork, TempoHardforks as _},
-    spec::TempoConsensusSpec,
-};
+use tempo_chainspec::{hardfork::TempoHardforks as _, spec::TempoConsensusSpec};
 use tempo_evm::{TempoEvm, TempoEvmEnv, TempoInvalidTransaction};
 use tempo_fuzz_types::{
     BlockChanges, BlockHeaderInput, ChainSpecInput, ErrorClass, HarnessInputKind, InvariantFailure,
@@ -35,7 +32,7 @@ use tempo_fuzz_types::{
 };
 use tempo_invariants::{BlockEnv, Ran, Tx, TxGas, block};
 use tempo_precompiles::storage::slot_keys;
-use tempo_primitives::{Block, BlockBody, TempoHeader, TempoReceipt, TempoTxEnvelope};
+use tempo_primitives::{Block, BlockBody, TempoReceipt, TempoTxEnvelope};
 
 use crate::{
     chain,
@@ -298,7 +295,12 @@ fn broken_start<E: Engine>(
         engine,
         &start,
         evm_config,
-        block_env::<E>(block.recovered.header(), env.spec, env.version.chain_id),
+        BlockEnv::from_header(
+            block.recovered.header(),
+            E::KIND,
+            env.spec,
+            env.version.chain_id,
+        ),
         env,
         &InvariantScope::Execution,
         |address| listed.accounts.contains_key(address),
@@ -309,18 +311,6 @@ fn broken_start<E: Engine>(
         &mut Report::default(),
     );
     failures
-}
-
-fn block_env<E: Engine + ?Sized>(
-    header: &TempoHeader,
-    spec: TempoHardfork,
-    chain_id: u64,
-) -> BlockEnv {
-    let mut env = BlockEnv::from_header(header, spec, chain_id);
-    if !E::HAS_GAS_LANES {
-        env.general_gas_limit = None;
-    }
-    env
 }
 
 /// A block ready to execute.
@@ -488,8 +478,9 @@ fn execute_block<E: Engine>(
         .map_err(rejected)?;
     let ctx = evm_config.context_for_block(sealed).map_err(rejected)?;
     let mut executor = evm_config.create_executor(evm, ctx);
-    let block_env = block_env::<E>(
+    let block_env = BlockEnv::from_header(
         block.recovered.header(),
+        E::KIND,
         executor.evm().config_spec_id(),
         executor.evm().version().chain_id,
     );

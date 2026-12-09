@@ -22,6 +22,7 @@ pub use invariants_core::{
 };
 use invariants_core::{Batch, optional, view_many};
 pub use tempo_hardfork::TempoHardfork;
+pub use tempo_primitives::TempoEvmKind;
 use tempo_primitives::{TempoHeader, TempoTxEnvelope, transaction::calc_gas_balance_spending};
 
 use crate::storage::Diff;
@@ -73,15 +74,16 @@ impl AccountState {
 }
 
 /// Pre-execution block context shared across transaction, block, and model checks (`basefee` in
-/// attodollars, `general_gas_limit` `None` on chains without gas lanes).
+/// attodollars).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BlockEnv {
+    pub kind: TempoEvmKind,
     pub spec: TempoHardfork,
     pub chain_id: u64,
     pub number: u64,
     pub timestamp: u64,
     pub gas_limit: u64,
-    pub general_gas_limit: Option<u64>,
+    pub general_gas_limit: u64,
     pub shared_gas_limit: u64,
     pub basefee: u64,
     pub beneficiary: Address,
@@ -89,14 +91,20 @@ pub struct BlockEnv {
 
 impl BlockEnv {
     /// Builds the pre-execution block context from `header`.
-    pub fn from_header(header: &TempoHeader, spec: TempoHardfork, chain_id: u64) -> Self {
+    pub fn from_header(
+        header: &TempoHeader,
+        kind: TempoEvmKind,
+        spec: TempoHardfork,
+        chain_id: u64,
+    ) -> Self {
         Self {
+            kind,
             spec,
             chain_id,
             number: header.number(),
             timestamp: header.timestamp(),
             gas_limit: header.gas_limit(),
-            general_gas_limit: Some(header.general_gas_limit),
+            general_gas_limit: header.general_gas_limit,
             shared_gas_limit: header.shared_gas_limit,
             basefee: header.base_fee_per_gas().unwrap_or_default(),
             beneficiary: header.beneficiary(),
