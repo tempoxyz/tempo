@@ -1498,21 +1498,37 @@ mod tests {
     fn a_withdrawal_fee_off_the_gas_rate_breaks_withdrawal_fee() {
         let mut m = charged();
         m.withdrawals[0].requested.fee = 99_999;
-        assert!(broken(&m).contains(&"TEMPO-ZONE-WITHDRAWAL-FEE".to_string()));
+        assert!(
+            broken(&m)
+                .iter()
+                .any(|id| id == "TEMPO-ZONE-WITHDRAWAL-FEE")
+        );
         // A step that sets the rate is not judged.
         let config = m.outbox_config.as_mut().unwrap();
         config.gas_rate = (2, 3);
         config.setters = vec![set(true, OutboxSetting::GasRate(3))];
-        assert!(!broken(&m).contains(&"TEMPO-ZONE-WITHDRAWAL-FEE".to_string()));
+        assert!(
+            !broken(&m)
+                .iter()
+                .any(|id| id == "TEMPO-ZONE-WITHDRAWAL-FEE")
+        );
     }
 
     #[test]
     fn a_withdrawal_while_paused_breaks_withdrawal_pause() {
         let mut m = charged();
         m.outbox_config.as_mut().unwrap().pause_expiry = Some(101);
-        assert!(broken(&m).contains(&"TEMPO-ZONE-WITHDRAWAL-PAUSE".to_string()));
+        assert!(
+            broken(&m)
+                .iter()
+                .any(|id| id == "TEMPO-ZONE-WITHDRAWAL-PAUSE")
+        );
         m.outbox_config.as_mut().unwrap().pause_expiry = Some(100);
-        assert!(!broken(&m).contains(&"TEMPO-ZONE-WITHDRAWAL-PAUSE".to_string()));
+        assert!(
+            !broken(&m)
+                .iter()
+                .any(|id| id == "TEMPO-ZONE-WITHDRAWAL-PAUSE")
+        );
     }
 
     #[test]
@@ -1520,7 +1536,7 @@ mod tests {
         let outbox = |config: OutboxConfig| {
             let mut m = executed();
             m.outbox_config = Some(config);
-            broken(&m).contains(&"TEMPO-ZONE-OUTBOX-CONFIG".to_string())
+            broken(&m).iter().any(|id| id == "TEMPO-ZONE-OUTBOX-CONFIG")
         };
         let mut config = configured(vec![
             set(true, OutboxSetting::GasRate(5)),
