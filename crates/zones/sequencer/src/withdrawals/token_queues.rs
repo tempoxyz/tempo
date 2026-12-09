@@ -117,8 +117,8 @@ impl WithdrawalProcessor {
     /// Reads every enabled token's queue and, unless the portal is paused, sends one
     /// `processQueuedWithdrawals` for each token [`should_drain`] selects. Queues are read
     /// [`QUEUE_READ_CHUNK`] tokens at a time, each read within [`QUEUE_READ_TIMEOUT`], and each
-    /// chunk's selected tokens are drained, each within [`DRAIN_TIMEOUT`], before the next chunk is
-    /// read. A failed or timed-out read or drain skips only its own tokens.
+    /// chunk's selected tokens are drained concurrently, each within [`DRAIN_TIMEOUT`], before the
+    /// next chunk is read. A failed or timed-out read or drain skips only its own tokens.
     ///
     /// Returns whether some token's drain completed a full batch.
     async fn drain_token_queues_once(&self) -> eyre::Result<bool> {
@@ -382,22 +382,29 @@ async fn within<T>(
         .map_err(|_| eyre::eyre!("timed out after {} seconds", timeout.as_secs()))?
 }
 
-/// Runs `drain` for each of `queues` in order, each within [`DRAIN_TIMEOUT`]. A drain that fails
-/// or times out is counted and logged, and the next queue still runs.
+/// Runs `drain` for all of `queues` concurrently, each within [`DRAIN_TIMEOUT`], so a slow token
+/// never delays another token's drain. Each token sends on its own nonce lane, so the drains don't
+/// contend for nonces. A drain that fails or times out is counted and logged.
 ///
 /// Returns whether some drain completed a full batch.
 async fn drain_each<'a, F, Fut>(
     queues: &'a [TokenQueue],
     metrics: &QueuedWithdrawalDrainMetrics,
-    mut drain: F,
+    drain: F,
 ) -> bool
 where
-    F: FnMut(&'a TokenQueue) -> Fut,
+    F: Fn(&'a TokenQueue) -> Fut,
     Fut: Future<Output = eyre::Result<bool>>,
 {
+    let results = futures::future::join_all(
+        queues
+            .iter()
+            .map(|queue| tokio::time::timeout(DRAIN_TIMEOUT, drain(queue))),
+    )
+    .await;
     let mut rescan = false;
-    for queue in queues {
-        let error = match tokio::time::timeout(DRAIN_TIMEOUT, drain(queue)).await {
+    for (queue, result) in queues.iter().zip(results) {
+        let error = match result {
             Ok(Ok(full)) => {
                 rescan |= full;
                 continue;
@@ -766,8 +773,8 @@ mod tests {
         assert_eq!(completed_records(&[], PORTAL, TOKEN), 0);
     }
 
-    /// A drain that never finishes is abandoned at [`DRAIN_TIMEOUT`], and the next token still
-    /// drains.
+    /// A drain that never finishes is abandoned at [`DRAIN_TIMEOUT`], and the next token drains
+    /// without waiting for it.
     #[tokio::test(start_paused = true)]
     async fn timed_out_drain_lets_the_next_token_run() {
         let queues = [
@@ -786,14 +793,14 @@ mod tests {
                 if queue.token == TOKEN {
                     std::future::pending::<()>().await;
                 }
-                drained.borrow_mut().push(queue.token);
+                drained.borrow_mut().push((queue.token, start.elapsed()));
                 Ok(true)
             }
         })
         .await;
 
         assert!(rescan);
-        assert_eq!(drained.into_inner(), vec![OTHER_TOKEN]);
+        assert_eq!(drained.into_inner(), vec![(OTHER_TOKEN, Duration::ZERO)]);
         assert_eq!(start.elapsed(), DRAIN_TIMEOUT);
     }
 
