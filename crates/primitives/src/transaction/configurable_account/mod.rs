@@ -363,8 +363,6 @@ impl ConfigurableAccountSignature {
 
     /// Verifies the owner approvals against this configuration, without checking account state.
     ///
-    /// Every approval, classical or SLH-DSA (TIP-1190), signs [`Self::digest`] of `inner_digest`.
-    ///
     /// Caches a successful digest, so repeated checks of the same role are free.
     pub fn verify_approvals(
         &self,

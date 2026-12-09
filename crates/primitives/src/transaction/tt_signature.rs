@@ -678,7 +678,7 @@ fn type_identifier(data: &[u8]) -> Option<u8> {
 #[cfg_attr(feature = "serde", serde(untagged))]
 #[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
 pub enum AccountSignature {
-    /// An existing primitive approval, including SLH-DSA (TIP-1190).
+    /// An existing primitive approval.
     Primitive(PrimitiveSignature),
     /// An account's primitive-owner quorum.
     ConfigurableAccount(ConfigurableAccountSignature),
