@@ -300,7 +300,7 @@ crate::sol! {
         error InvalidCiphertextLength(uint256 actual, uint256 expected);
         error InvalidProofOfPossession();
         error DepositTooSmall();
-        error FeeTooHigh(uint128 fee, uint128 maxFee);
+        error DepositGasFloorNotMet();
         error TokenEnablementBlockCapacityExceeded(uint64 maximum);
         error TokenMetadataTooLong();
         error GasFeeRateTooHigh();
@@ -391,12 +391,12 @@ crate::sol! {
         function MAX_UNPROCESSED_DEPOSITS() external view returns (uint64);
         function DEPOSITS_PER_BUCKET() external view returns (uint64);
         function DEPOSIT_BUCKETS_PRUNED_PER_CALL() external view returns (uint64);
-        function DEPOSITS_PER_CONGESTION_TIER() external view returns (uint64);
-        function CONGESTION_MAX_TIER() external view returns (uint64);
-        function CONGESTION_MAX_FEE() external view returns (uint128);
+        function DEPOSIT_GAS_FLOOR() external view returns (uint64);
         function depositBucketBase() external view returns (uint64);
         function nextDepositBucketToPrune() external view returns (uint64);
+        /// Reserved, never written.
         function depositPriceBlock() external view returns (uint64);
+        /// Reserved, never written.
         function depositPriceTier() external view returns (uint64);
         function depositBuckets(uint256 index) external view returns (bytes32 hash, uint64 cumulativeWeight);
         function MAX_UNPROCESSED_TOKEN_ENABLEMENTS() external view returns (uint64);
@@ -473,30 +473,12 @@ crate::sol! {
             address tempoRefundRecipient
         ) external returns (bytes32 newCurrentDepositQueueHash);
 
-        function deposit(
-            address token,
-            uint128 amount,
-            uint256 keyIndex,
-            DepositPayload calldata encrypted,
-            address tempoRefundRecipient,
-            uint128 maxFee
-        ) external returns (bytes32 newCurrentDepositQueueHash);
-
         function depositEncrypted(
             address token,
             uint128 amount,
             uint256 keyIndex,
             DepositPayload calldata encrypted,
             address tempoRefundRecipient
-        ) external returns (bytes32 newCurrentDepositQueueHash);
-
-        function depositEncrypted(
-            address token,
-            uint128 amount,
-            uint256 keyIndex,
-            DepositPayload calldata encrypted,
-            address tempoRefundRecipient,
-            uint128 maxFee
         ) external returns (bytes32 newCurrentDepositQueueHash);
 
         function setSequencerEncryptionKey(

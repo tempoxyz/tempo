@@ -5,6 +5,7 @@ import {
     BlockTransition,
     Capability,
     DepositQueueTransition,
+    GAS_BURN_ADDRESS,
     IWithdrawalReceiver,
     IZonePortal,
     QueuedWithdrawal,
@@ -1347,8 +1348,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
     }
 
     /// @dev A queued transfer that bounces appends to the TIP-1171 deposit queue like any other
-    ///      bounce-back: it lands on a real checkpoint, counts toward congestion, and pays no
-    ///      premium.
+    ///      bounce-back: it lands on a real checkpoint and burns no gas for the deposit gas floor.
     function test_queuedTransferBounce_crossesDepositCheckpoint() public {
         _setLimit(address(pathUSD), MAX, PERIOD);
         address outsider = address(0xD00D);
@@ -1374,7 +1374,6 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         uint256 checkpoint = (thisDeposit - base) / perBucket;
         vm.expectRevert();
         portal.depositBuckets(checkpoint);
-        uint128 feeBefore = portal.calculateDepositFee();
 
         bytes32 expectedHash = DepositQueueLib.enqueue(
             portal.currentDepositQueueHash(),
@@ -1392,6 +1391,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         );
         vm.expectEmit(address(portal));
         emit IZonePortal.QueuedWithdrawalPaid(address(pathUSD), 0, 0, 0);
+        vm.expectCall(GAS_BURN_ADDRESS, "", 0);
         assertEq(_processQueued(address(pathUSD)), 1);
 
         assertEq(portal.currentDepositQueueHash(), expectedHash);
@@ -1399,10 +1399,8 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         (bytes32 bucketHash,) = portal.depositBuckets(checkpoint);
         assertEq(bucketHash, expectedHash);
         assertEq(pathUSD.balanceOf(address(portal)), escrowBefore, "the whole amount stays");
-        assertEq(pathUSD.balanceOf(admin), adminBefore, "no premium or fee");
+        assertEq(pathUSD.balanceOf(admin), adminBefore, "no fee");
         assertEq(_available(address(pathUSD)), MAX, "no capacity used");
-        // It crosses a congestion tier, so the next deposit pays a premium this one did not.
-        assertGt(portal.calculateDepositFee(), feeBefore, "premium for the next deposit");
     }
 
     /*//////////////////////////////////////////////////////////////

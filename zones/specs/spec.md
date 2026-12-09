@@ -536,7 +536,7 @@ The newest deposit is always outermost, making onchain addition O(1). The zone t
 
 Before T15, at most `MAX_UNPROCESSED_DEPOSITS` (230) entries may remain queued on the portal but unprocessed by an accepted zone batch. The bound covers encrypted deposits and internal withdrawal bounce-backs because both use the same queue. Public deposits normally stop at 210 outstanding entries, reserving 20 slots for one maximum-size withdrawal batch to bounce back; one guarded withdrawal callback may consume a reserved slot when returning value through a deposit. The global bound keeps the complete deferred deposit suffix within the zone's `advanceTempo()` execution and proof budget and guarantees withdrawal progress under sustained public deposit load. Before T15, `advanceTempo()` reads the portal's `currentDepositQueueHash` from Tempo L1 at the zone's finalized checkpoint and must process deposits through the current queue head: after rebuilding the hash chain, the resulting `processedDepositQueueHash` must equal the portal's `currentDepositQueueHash`.
 
-From T15 (TIP-1171), the queue is unbounded. Each full zone block receives at most `DEPOSITS_PER_BUCKET` (230) entries after `processedDepositNumber`, ending at the queue head or the next portal checkpoint, and executes all of them. Deposits pay a congestion premium of up to `CONGESTION_MAX_FEE`; the `maxFee` overloads revert with `FeeTooHigh` above the caller's cap.
+From T15 (TIP-1171), the queue is unbounded. Each full zone block receives at most `DEPOSITS_PER_BUCKET` (230) entries after `processedDepositNumber`, ending at the queue head or the next portal checkpoint, and executes all of them. Each deposit consumes at least `DEPOSIT_GAS_FLOOR` (900,000) gas on Tempo: the portal burns the shortfall through the TIP-1189 `GasBurn` precompile and reverts with `DepositGasFloorNotMet` if the transaction cannot pay it. The deposit made from a withdrawal callback is exempt.
 
 After a batch is accepted, the portal updates `lastSyncedTempoBlockNumber` to record how far Tempo state was synced, and updates `lastProcessedDepositNumber` from the proven `DepositQueueTransition`. Users should track deposit inclusion by deposit number: `DepositMade` emits `depositNumber`, `ZoneInbox.TempoAdvanced` emits the inbox's `lastProcessedDepositNumber`, and `ZonePortal.BatchSubmitted` emits the accepted portal value. A deposit with number `N` is processed once `lastProcessedDepositNumber >= N`.
 
@@ -1951,7 +1951,7 @@ interface IZonePortal {
     error InvalidProofOfPossession();
     error DepositTooSmall();
     error DepositBlockCapacityExceeded(uint64 maximum); // before T15
-    error FeeTooHigh(uint128 fee, uint128 maxFee); // T15+
+    error DepositGasFloorNotMet(); // T15+
     error TokenEnablementBlockCapacityExceeded(uint64 maximum);
     error TokenMetadataTooLong();
     error GasFeeRateTooHigh();
@@ -1972,9 +1972,7 @@ interface IZonePortal {
     function FIXED_DEPOSIT_GAS() external view returns (uint64);
     function MAX_UNPROCESSED_DEPOSITS() external view returns (uint64); // before T15
     function DEPOSITS_PER_BUCKET() external view returns (uint64); // T15+
-    function DEPOSITS_PER_CONGESTION_TIER() external view returns (uint64); // T15+
-    function CONGESTION_MAX_TIER() external view returns (uint64); // T15+
-    function CONGESTION_MAX_FEE() external view returns (uint128); // T15+
+    function DEPOSIT_GAS_FLOOR() external view returns (uint64); // T15+
     function MAX_UNPROCESSED_TOKEN_ENABLEMENTS() external view returns (uint64);
     function MAX_TOKEN_METADATA_BYTES() external view returns (uint256);
     function MAX_WITHDRAWAL_GAS_LIMIT() external view returns (uint64);
@@ -2026,18 +2024,6 @@ interface IZonePortal {
         address token, uint128 amount, uint256 keyIndex,
         DepositPayload calldata encrypted, address tempoRefundRecipient
     ) external returns (bytes32 newCurrentDepositQueueHash);
-    /// @dev T15+. Reverts with FeeTooHigh if the total fee exceeds maxFee.
-    function deposit(
-        address token, uint128 amount, uint256 keyIndex,
-        DepositPayload calldata encrypted, address tempoRefundRecipient, uint128 maxFee
-    ) external returns (bytes32 newCurrentDepositQueueHash);
-    /// @dev T15+. Reverts with FeeTooHigh if the total fee exceeds maxFee.
-    function depositEncrypted(
-        address token, uint128 amount, uint256 keyIndex,
-        DepositPayload calldata encrypted, address tempoRefundRecipient, uint128 maxFee
-    ) external returns (bytes32 newCurrentDepositQueueHash);
-    /// @dev From T15, includes the congestion premium for the next block, except inside a
-    ///      withdrawal callback whose premium-exempt deposit is still unused.
     function calculateDepositFee() external view returns (uint128 fee);
     function calculateBouncebackFee() external view returns (uint128 fee);
     function bouncebackGas() external view returns (uint64);
