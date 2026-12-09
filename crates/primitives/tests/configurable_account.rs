@@ -17,7 +17,7 @@ use tempo_primitives::transaction::{
     CONFIGURABLE_ACCOUNT_SIGNATURE_DOMAIN, ConfigurableAccountConfig,
     ConfigurableAccountConfigError, ConfigurableAccountOwner, ConfigurableAccountQuorumError,
     ConfigurableAccountSignature, ConfigurableAccountSignatureError, ConfigurableAccountStateError,
-    ConfigurableAccountWeightAccumulator, KeychainSignature, KeychainVersion,
+    ConfigurableAccountWeightAccumulator, KeychainSignature,
     MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES, MAX_CONFIGURABLE_ACCOUNT_OWNERS,
     MAX_CONFIGURABLE_ACCOUNT_SIGNATURES, PrimitiveSignature, SIGNATURE_TYPE_CONFIGURABLE_ACCOUNT,
     SignatureType, TempoSignature, configurable_account_digest, derive_p256_address,
@@ -1105,10 +1105,6 @@ fn bounded_access_key_envelope_roundtrips_and_rejects_v1() {
         envelope.as_keychain().unwrap().key_id(&B256::ZERO).unwrap(),
         configurable_account.account()
     );
-    // Changing the version must reject the envelope even with a cached key ID.
-    let mut keychain = envelope.as_keychain().unwrap().clone();
-    keychain.version = KeychainVersion::V1;
-    assert!(keychain.key_id(&B256::ZERO).is_err());
     assert!(matches!(
         envelope.as_keychain().unwrap().signature,
         AccountSignature::ConfigurableAccount(_)
@@ -1126,14 +1122,8 @@ fn bounded_access_key_envelope_roundtrips_and_rejects_v1() {
     {
         use serde_json::{from_value, to_value};
 
-        let mut json = to_value(&envelope).unwrap();
-        assert_eq!(
-            from_value::<TempoSignature>(json.clone()).unwrap(),
-            envelope
-        );
-        json["version"] = to_value(KeychainVersion::V1).unwrap();
-        let legacy = from_value::<TempoSignature>(json).unwrap();
-        assert!(legacy.as_keychain().unwrap().key_id(&B256::ZERO).is_err());
+        let json = to_value(&envelope).unwrap();
+        assert_eq!(from_value::<TempoSignature>(json).unwrap(), envelope);
     }
 }
 

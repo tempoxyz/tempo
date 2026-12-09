@@ -144,6 +144,7 @@ impl SlhDsa128sSignature {
     all(test, feature = "reth-codec"),
     reth_codecs::add_arbitrary_tests(compact, rlp)
 )]
+#[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
 pub enum PrimitiveSignature {
     /// Standard secp256k1 ECDSA signature (65 bytes: r, s, v)
     Secp256k1(Signature),
@@ -578,10 +579,6 @@ impl KeychainSignature {
         &self,
         sig_hash: &B256,
     ) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
-        if self.is_legacy() && (self.signature.is_configurable_account() || self.carries_slh_dsa())
-        {
-            return Err(RecoveryError::new());
-        }
         // Check if already cached
         if let Some(cached) = self.cached_key_id.get() {
             return Ok(*cached);
@@ -592,11 +589,6 @@ impl KeychainSignature {
         #[allow(clippy::useless_conversion)]
         let _ = self.cached_key_id.set(key_id.into());
         Ok(key_id)
-    }
-
-    /// Whether the access key's approval is or includes an SLH-DSA signature (TIP-1190).
-    pub fn carries_slh_dsa(&self) -> bool {
-        self.signature.carries_slh_dsa()
     }
 
     /// Returns true if this is a legacy V1 keychain signature.
@@ -636,19 +628,6 @@ impl core::hash::Hash for KeychainSignature {
         self.user_address.hash(state);
         self.signature.hash(state);
         self.version.hash(state);
-    }
-}
-
-// Generation excludes SLH-DSA, which access keys, inline key authorizations and 7702
-// authorizations never accept; configurable account owner approvals generate it.
-#[cfg(any(test, feature = "arbitrary"))]
-impl<'a> arbitrary::Arbitrary<'a> for PrimitiveSignature {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        Ok(match u.int_in_range(0..=2u8)? {
-            0 => Self::Secp256k1(u.arbitrary()?),
-            1 => Self::P256(u.arbitrary()?),
-            _ => Self::WebAuthn(u.arbitrary()?),
-        })
     }
 }
 
@@ -800,11 +779,6 @@ impl AccountSignature {
     /// Whether this is a configurable account approval.
     pub const fn is_configurable_account(&self) -> bool {
         matches!(self, Self::ConfigurableAccount(_))
-    }
-
-    /// Whether this is a direct SLH-DSA approval (TIP-1190).
-    pub const fn is_slh_dsa(&self) -> bool {
-        matches!(self, Self::Primitive(signature) if signature.is_slh_dsa())
     }
 
     /// Full gas to verify the approval: [`PrimitiveSignature::verification_gas`] or
@@ -1081,11 +1055,6 @@ impl TempoSignature {
                 configurable_account_sig.recover_account(*sig_hash)
             }
         }
-    }
-
-    /// Whether this is a standalone SLH-DSA signature (TIP-1190).
-    pub const fn is_slh_dsa(&self) -> bool {
-        matches!(self, Self::Primitive(signature) if signature.is_slh_dsa())
     }
 
     /// Whether this signature is or includes an SLH-DSA signature (TIP-1190): standalone, as a
@@ -2303,7 +2272,7 @@ mod slh_dsa_tests {
             TempoSignature::from_bytes(&bytes).unwrap(),
             TempoSignature::Primitive(approval.clone())
         );
-        // A Keychain V2 access key (TIP-1190). Keychain V1 decodes too, but recovers no key.
+        // A Keychain V2 access key (TIP-1190).
         let keychain = [&[SIGNATURE_TYPE_KEYCHAIN_V2][..], &[0x11; 20], &bytes].concat();
         assert_eq!(
             TempoSignature::from_bytes(&keychain).unwrap(),
@@ -2402,7 +2371,7 @@ mod slh_dsa_tests {
         let decoded = TempoSignature::from_bytes(&keychain.to_bytes()).unwrap();
         assert_eq!(decoded, keychain);
         let decoded = decoded.as_keychain().unwrap();
-        assert!(decoded.carries_slh_dsa());
+        assert!(decoded.signature.carries_slh_dsa());
         assert_eq!(decoded.key_id(&INNER_DIGEST).unwrap(), owner);
 
         // Signing the bare transaction hash, or another user's signing hash, recovers no key.
@@ -2413,17 +2382,6 @@ mod slh_dsa_tests {
             let wrong = KeychainSignature::new(user, sign(1, &digest));
             assert!(wrong.key_id(&INNER_DIGEST).is_err());
         }
-
-        // A legacy V1 keychain signature never recovers an SLH-DSA access key.
-        let v1 = TempoSignature::Keychain(KeychainSignature::new_v1(user, sign(1, &INNER_DIGEST)));
-        let decoded = TempoSignature::from_bytes(&v1.to_bytes()).unwrap();
-        assert!(
-            decoded
-                .as_keychain()
-                .unwrap()
-                .key_id(&INNER_DIGEST)
-                .is_err()
-        );
 
         // A configurable delegate's SLH-DSA owner signs the owner-approval digest of the V2
         // signing hash, bound to the delegate account.

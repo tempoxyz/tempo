@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use alloy_consensus::crypto::RecoveryError;
 use alloy_eips::eip7623::{STANDARD_TOKEN_COST, tokens_in_calldata};
 use alloy_primitives::{Address, B256, Keccak256, keccak256};
-use alloy_rlp::{BufMut, Decodable, Encodable, Error as RlpError, Header};
+use alloy_rlp::{BufMut, Decodable, Encodable, Error as RlpError};
 
 #[cfg(not(feature = "std"))]
 use once_cell::race::OnceBox as OnceLock;
@@ -262,9 +262,7 @@ pub struct ConfigurableAccountSignature {
     ///
     /// Each approval is a primitive signature; recursive authorization is not supported.
     signatures: Vec<PrimitiveSignature>,
-    /// Inner digest whose owner quorum last verified, hashed with the role's SLH-DSA payload when
-    /// the approvals include SLH-DSA, and whether it was so hashed: a digest verified untyped
-    /// never matches a role's key, nor the reverse.
+    /// Inner digest whose owner quorum last verified.
     ///
     /// Excluded from encoding, equality and hashing.
     #[rlp(skip)]
@@ -325,9 +323,7 @@ impl ConfigurableAccountSignature {
         &self.signatures
     }
 
-    /// Whether any owner approval is an SLH-DSA signature, accepted only from T15 and, until the
-    /// access-key roles land, only for the account's own transactions and
-    /// `verifyConfigurableAccount`.
+    /// Whether any owner approval is an SLH-DSA signature (TIP-1190).
     pub fn has_slh_dsa_approval(&self) -> bool {
         self.signatures.iter().any(PrimitiveSignature::is_slh_dsa)
     }
@@ -515,28 +511,11 @@ impl Decodable for ConfigurableAccountSignature {
         struct WireSignature {
             account: Address,
             config: ConfigurableAccountConfig,
-            signatures: Vec<OwnerApproval>,
+            signatures: Vec<PrimitiveSignature>,
         }
         let wire = <WireSignature as Decodable>::decode(buf)?;
-        let signatures = wire
-            .signatures
-            .into_iter()
-            .map(|approval| approval.0)
-            .collect();
-        Self::try_new(wire.account, wire.config, signatures)
+        Self::try_new(wire.account, wire.config, wire.signatures)
             .map_err(|error| RlpError::Custom(error.as_str()))
-    }
-}
-
-/// One owner approval on the wire, decoded by [`PrimitiveSignature::from_bytes`].
-struct OwnerApproval(PrimitiveSignature);
-
-impl Decodable for OwnerApproval {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let bytes = Header::decode_bytes(buf, false)?;
-        PrimitiveSignature::from_bytes(bytes)
-            .map(Self)
-            .map_err(RlpError::Custom)
     }
 }
 
@@ -874,12 +853,7 @@ mod arbitrary_impl {
             let len = u.int_in_range(1..=MAX_CONFIGURABLE_ACCOUNT_SIGNATURES)?;
             let mut signatures = Vec::with_capacity(len);
             for _ in 0..len {
-                // Standalone generation excludes SLH-DSA, which only an owner approval may be.
-                let mut signature = if u.ratio(1, 4)? {
-                    PrimitiveSignature::SlhDsa128s(u.arbitrary()?)
-                } else {
-                    PrimitiveSignature::arbitrary(u)?
-                };
+                let mut signature = PrimitiveSignature::arbitrary(u)?;
                 if let PrimitiveSignature::WebAuthn(signature) = &mut signature {
                     // Standalone primitive generation is unbounded; an owner approval is not.
                     let len = signature
