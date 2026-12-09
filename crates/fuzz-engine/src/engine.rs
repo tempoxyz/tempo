@@ -14,7 +14,9 @@ use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardfork, spec::TempoConsen
 use tempo_evm::{TempoEvm, TempoEvmConfig, TempoEvmEnv, consensus::TempoConsensus};
 use tempo_fuzz_types::{ChainSpecInput, HarnessInputKind};
 use tempo_invariants::Area;
-use tempo_primitives::{Block, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope};
+use tempo_primitives::{
+    Block, TempoEvmKind, TempoHeader, TempoPrimitives, TempoReceipt, TempoTxEnvelope,
+};
 
 use crate::{Rejection, chain, state};
 
@@ -96,8 +98,8 @@ pub trait Engine {
     const HARDFORKS: &'static [TempoHardfork];
     /// The input modes the harness executes.
     const INPUTS: &'static [HarnessInputKind];
-    /// Whether the chain enforces separate payment and general gas lanes in each block.
-    const HAS_GAS_LANES: bool = true;
+    /// Which Tempo EVM variant the chain runs (L1 or a zone).
+    const KIND: TempoEvmKind = TempoEvmKind::L1;
 
     /// The chain `input` describes, or why it is not executable.
     fn chain(&self, input: &ChainSpecInput) -> Result<Chain<Self>, Rejection>;
