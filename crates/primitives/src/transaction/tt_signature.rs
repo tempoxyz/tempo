@@ -585,14 +585,6 @@ impl KeychainSignature {
         if self.is_legacy() && self.signature.is_configurable_account() {
             return Err(RecoveryError::new());
         }
-        // SLH-DSA approvals authorize only an account's own transactions, not an access key.
-        if self
-            .signature
-            .as_configurable_account()
-            .is_some_and(ConfigurableAccountSignature::has_slh_dsa_approval)
-        {
-            return Err(RecoveryError::new());
-        }
         // Check if already cached
         if let Some(cached) = self.cached_key_id.get() {
             return Ok(*cached);
@@ -2438,10 +2430,6 @@ mod slh_dsa_tests {
             signature.recover_account(INNER_DIGEST).unwrap(),
             signature.account()
         );
-
-        // A keychain never accepts an SLH-DSA delegate quorum.
-        let keychain = KeychainSignature::new(Address::repeat_byte(9), signature);
-        assert!(keychain.key_id(&INNER_DIGEST).is_err());
     }
 
     #[test]
