@@ -57,6 +57,7 @@ use tempo_invariants::{
 };
 use tempo_precompiles::{
     storage::StorageKey as _,
+    storage_credits::StorageCredits,
     storage_layout,
     tip20::{
         BURN_BLOCKED_ROLE, ISSUER_ROLE, PAUSE_ROLE, UNPAUSE_ROLE,
@@ -2648,6 +2649,7 @@ fn storage_credits_checks_arm_and_hold_across_pre_t7_and_t7() {
         storage_credits::RESERVED_BITS,
         storage_credits::REVERT_ATOMICITY,
         storage_credits::CONSERVATION,
+        storage_credits::MODEL,
         tx::STATE_CREATION_GAS,
     ] {
         assert!(counts(&outcome, id).1 > 0, "{id} did not arm on T7");
@@ -3118,6 +3120,155 @@ fn create_transactions_deploy_at_the_derived_address_and_bump_the_protocol_nonce
     assert_eq!(counts(&outcome, tx::CREATE_ADDRESS).1, 8);
 }
 
+/// Appends code that halts with an invalid jump when the top of the stack is zero.
+fn require_nonzero(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[opcode::ISZERO, opcode::PUSH2, 0xff, 0xff, opcode::JUMPI]);
+}
+
+/// Appends code that calls the storage credits precompile with `data`, statically with its
+/// 32-byte return word at memory `ret_off` when one is given, and halts unless the call succeeds.
+fn push_call(code: &mut Vec<u8>, data: &[u8], ret_off: Option<u8>) {
+    for (i, chunk) in data.chunks(32).enumerate() {
+        let mut word = [0u8; 32];
+        word[..chunk.len()].copy_from_slice(chunk);
+        code.push(opcode::PUSH32);
+        code.extend_from_slice(&word);
+        code.extend_from_slice(&[opcode::PUSH1, (i * 32) as u8, opcode::MSTORE]);
+    }
+    let (ret_sz, ret_pos, op) = match ret_off {
+        Some(off) => (0x20, off, opcode::STATICCALL),
+        None => (0x00, 0x00, opcode::CALL),
+    };
+    code.extend_from_slice(&[
+        opcode::PUSH1,
+        ret_sz,
+        opcode::PUSH1,
+        ret_pos,
+        opcode::PUSH1,
+        data.len() as u8,
+        opcode::PUSH1,
+        0x00,
+    ]);
+    if op == opcode::CALL {
+        code.extend_from_slice(&[opcode::PUSH1, 0x00]);
+    }
+    code.push(opcode::PUSH20);
+    code.extend_from_slice(STORAGE_CREDITS_ADDRESS.as_slice());
+    code.extend_from_slice(&[opcode::GAS, op]);
+    require_nonzero(code);
+}
+
+/// Each credit mode prices a contract's zero crossings exactly as TIP-1060 does, which
+/// TEMPO-SC-MODEL replays against what execution commits.
+#[test]
+fn storage_credit_modes_price_zero_crossings_exactly() {
+    // A contract that sets the mode and budget, then writes `writes` as (slot, value) in order.
+    let program = |mode: Option<IStorageCredits::Mode>,
+                   budget: Option<u64>,
+                   writes: &[(u8, u8)]| {
+        let mut code = Vec::new();
+        if let Some(new_mode) = mode {
+            push_call(
+                &mut code,
+                &IStorageCredits::setModeCall { newMode: new_mode }.abi_encode(),
+                None,
+            );
+        }
+        if let Some(credits) = budget {
+            push_call(
+                &mut code,
+                &IStorageCredits::setBudgetCall { credits }.abi_encode(),
+                None,
+            );
+        }
+        for &(slot, value) in writes {
+            code.extend_from_slice(&[opcode::PUSH1, value, opcode::PUSH1, slot, opcode::SSTORE]);
+        }
+        Bytes::from(code)
+    };
+    use IStorageCredits::Mode::{Direct, Preserve};
+    // (contract, credits before, program, credits after)
+    let cases = [
+        // Refund: a clear mints, a creation and a slot cleared and refilled are refunded at the end.
+        (
+            address!("000000000000000000000000000000000000c301"),
+            5,
+            program(None, None, &[(0, 0), (2, 1), (1, 0), (1, 7)]),
+            5,
+        ),
+        (
+            address!("000000000000000000000000000000000000c302"),
+            5,
+            program(Some(Preserve), None, &[(0, 0), (2, 1)]),
+            6,
+        ),
+        // Unbounded Direct spends the one credit, then pays gas; the clear mints it back.
+        (
+            address!("000000000000000000000000000000000000c303"),
+            1,
+            program(Some(Direct), None, &[(2, 1), (3, 1), (0, 0)]),
+            1,
+        ),
+        // Bounded Direct spends credits only up to the budget.
+        (
+            address!("000000000000000000000000000000000000c304"),
+            5,
+            program(Some(Direct), Some(1), &[(2, 1), (3, 1)]),
+            4,
+        ),
+        // Minting saturates, and the refund is then settled from the saturated balance.
+        (
+            address!("000000000000000000000000000000000000c305"),
+            u64::MAX,
+            program(None, None, &[(0, 0), (2, 1)]),
+            u64::MAX - 1,
+        ),
+    ];
+
+    let mut credits = genesis_state()
+        .accounts
+        .remove(&STORAGE_CREDITS_ADDRESS)
+        .unwrap_or_default();
+    let mut accounts = BTreeMap::new();
+    let mut txs = Vec::new();
+    for (nonce, (contract, before, code, _)) in cases.iter().enumerate() {
+        credits
+            .storage
+            .insert(StorageCredits::slot(*contract), U256::from(*before));
+        accounts.insert(
+            *contract,
+            AccountInput {
+                code: code.clone(),
+                storage: [(U256::ZERO, U256::ONE), (U256::ONE, U256::ONE)].into(),
+                ..Default::default()
+            },
+        );
+        txs.push(call(nonce as u64, *contract, Bytes::new(), 2_000_000));
+    }
+    accounts.insert(STORAGE_CREDITS_ADDRESS, credits);
+    let edits = StateInput { accounts };
+    let blocks = vec![block(
+        BlockHeaderInput::Context(context(TempoHardfork::T7, 1)),
+        txs,
+    )];
+    let (outcome, rejection) = run_on(&Tempo, input(exact(exact_genesis(edits, &blocks)), blocks));
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.invariant_failures, []);
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success)
+    );
+    for (contract, before, _, after) in cases {
+        let committed = storage_at(&outcome.state_diff.total, STORAGE_CREDITS_ADDRESS)
+            .find(|change| change.slot == StorageCredits::slot(contract))
+            .map_or(U256::from(before), |change| change.after);
+        assert_eq!(committed, U256::from(after), "{contract}");
+    }
+    assert!(counts(&outcome, storage_credits::MODEL).1 > 0);
+}
+
 #[test]
 fn tip1060_transient_mode_and_budget_reset_across_transactions() {
     let set_transient = TempoTransaction {
@@ -3181,40 +3332,6 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
         address!("000000000000000000000000000000000000c201"),
         address!("000000000000000000000000000000000000c202"),
     );
-    fn require_nonzero(code: &mut Vec<u8>) {
-        code.extend_from_slice(&[opcode::ISZERO, opcode::PUSH2, 0xff, 0xff, opcode::JUMPI]);
-    }
-    let push_call = |code: &mut Vec<u8>, data: &[u8], ret_off: Option<u8>| {
-        for (i, chunk) in data.chunks(32).enumerate() {
-            let mut word = [0u8; 32];
-            word[..chunk.len()].copy_from_slice(chunk);
-            code.push(opcode::PUSH32);
-            code.extend_from_slice(&word);
-            code.extend_from_slice(&[opcode::PUSH1, (i * 32) as u8, opcode::MSTORE]);
-        }
-        let (ret_sz, ret_pos, op) = match ret_off {
-            Some(off) => (0x20, off, opcode::STATICCALL),
-            None => (0x00, 0x00, opcode::CALL),
-        };
-        code.extend_from_slice(&[
-            opcode::PUSH1,
-            ret_sz,
-            opcode::PUSH1,
-            ret_pos,
-            opcode::PUSH1,
-            data.len() as u8,
-            opcode::PUSH1,
-            0x00,
-        ]);
-        if op == opcode::CALL {
-            code.extend_from_slice(&[opcode::PUSH1, 0x00]);
-        }
-        code.push(opcode::PUSH20);
-        code.extend_from_slice(STORAGE_CREDITS_ADDRESS.as_slice());
-        code.extend_from_slice(&[opcode::GAS, op]);
-        require_nonzero(code);
-    };
-
     let sentinel = [0xde, 0xad, 0xbe, 0xef];
     let mut inner_code = Vec::new();
     push_call(

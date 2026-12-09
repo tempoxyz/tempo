@@ -768,6 +768,7 @@ pub(crate) mod tests {
             },
             outcome: TxOutcome::Success,
             authority: Default::default(),
+            writes: None,
         };
         tx.gas.floor = expected_floor(&tx).unwrap_or(0);
         tx
@@ -804,6 +805,7 @@ pub(crate) mod tests {
             gas: TxGas::default(),
             outcome: TxOutcome::Success,
             authority: Default::default(),
+            writes: None,
         };
         tx.gas.floor = expected_floor(&tx).unwrap_or(0);
         tx.gas.spent = tx.gas.floor.max(min_intrinsic_gas(&tx)).min(gas_limit);

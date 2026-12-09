@@ -663,6 +663,9 @@ impl<E: Engine> BlockRun<'_, E> {
             output,
             logs: receipt.logs.clone(),
         };
+        let (calls, writes) = self.calls.as_ref().map_or((None, None), |calls| {
+            calls.take(receipt.logs.len(), &receipt.outcome)
+        });
         let ran = (*invariants::ENABLED).then(|| {
             // Recovering every signer is costly, and only the invariants read it.
             let authority = tempo_invariants::configurable_account::authority(tx.inner(), sender);
@@ -682,6 +685,7 @@ impl<E: Engine> BlockRun<'_, E> {
                     TxOutcome::Halt(_) => tempo_invariants::TxOutcome::Halt,
                 },
                 authority,
+                writes,
             });
             self.committed_txs.push(block::CommittedTx {
                 tx: Arc::clone(&tx),
@@ -693,10 +697,6 @@ impl<E: Engine> BlockRun<'_, E> {
             block_index: self.block_index,
             tx: index,
         };
-        let calls = self
-            .calls
-            .as_ref()
-            .and_then(|calls| calls.take(receipt.logs.len(), &receipt.outcome));
         let changes = self.step(executor, scope, ran, &receipt.logs, calls);
         self.outputs.receipts.push(receipt);
         Ok(changes)

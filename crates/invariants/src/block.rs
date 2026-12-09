@@ -163,7 +163,7 @@ pub struct CommittedTx {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use alloy_consensus::{Signed, TxLegacy, transaction::Recovered};
     use alloy_primitives::{B256, TxKind};
     use tempo_contracts::precompiles::PATH_USD_ADDRESS;
@@ -201,7 +201,7 @@ mod tests {
         ))
     }
 
-    fn system_tx(spec: TempoHardfork) -> Arc<Tx> {
+    pub(crate) fn system_tx(spec: TempoHardfork) -> Arc<Tx> {
         let signed = Signed::new_unchecked(
             TxLegacy {
                 to: TxKind::Call(Address::ZERO),
@@ -217,6 +217,7 @@ mod tests {
             gas: TxGas::default(),
             outcome: TxOutcome::Success,
             authority: Default::default(),
+            writes: None,
         })
     }
 

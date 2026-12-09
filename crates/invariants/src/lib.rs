@@ -20,7 +20,7 @@ pub use invariants_core::{
     AnyCheck, Checked, Observe, ObserveError, Replay, Report, Step, StepChecked, Verdict, Views,
     Violation, view,
 };
-use invariants_core::{Batch, optional, view_many};
+use invariants_core::{Batch, SlotChange, optional, view_many};
 pub use tempo_hardfork::TempoHardfork;
 pub use tempo_primitives::TempoEvmKind;
 use tempo_primitives::{TempoHeader, TempoTxEnvelope, transaction::calc_gas_balance_spending};
@@ -127,6 +127,18 @@ pub struct Tx {
     pub outcome: TxOutcome,
     /// Who its signatures authorize it for.
     pub authority: configurable_account::Authority,
+    /// The storage writes a successful transaction kept, in the order it made them; `None` when
+    /// it failed or they were not recorded.
+    pub writes: Option<Vec<TxWrite>>,
+}
+
+/// A storage write a transaction made and kept, with the value it replaced and the one it wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxWrite {
+    /// A persistent storage slot changed.
+    Persistent(SlotChange),
+    /// A transient (EIP-1153) storage slot changed.
+    Transient(SlotChange),
 }
 
 impl Tx {
@@ -385,7 +397,11 @@ areas! {
     }
     StorageCredits {
         diff: [storage_credits::DIFF_CHECKS],
-        model: storage_credits::check => [storage_credits::PRE_T7_CHECKS, storage_credits::CHECKS],
+        model: storage_credits::check => [
+            storage_credits::PRE_T7_CHECKS,
+            storage_credits::CHECKS,
+            storage_credits::MODEL_CHECKS,
+        ],
     }
     Tx {
         tx: [tx::CHECKS],
