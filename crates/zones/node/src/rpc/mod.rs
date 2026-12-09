@@ -1929,21 +1929,34 @@ where
                 let number = block.header.number();
                 let at = BlockId::number(number);
                 let portal = ZonePortal::new(self.config.zone_portal, &self.l1_provider);
-                let (zone_gas_rate, fixed_deposit_gas, bounceback_gas, identity_enforced) = self
+                let (zone_gas_rate, fixed_deposit_gas, bounceback_gas) = self
                     .l1_provider
                     .multicall()
                     .add(portal.zoneGasRate())
                     .add(portal.FIXED_DEPOSIT_GAS())
                     .add(portal.bouncebackGas())
-                    .add(portal.isIdentityEnforced())
                     .block(at)
                     .aggregate()
                     .await
                     .map_err(internal)?;
 
                 // As the outbox, the callback sees the caller's org only while ZoneIdentity is
-                // enforced.
-                let sender_org = if request.reveal_org && identity_enforced {
+                // enforced, which the portal tracks from T15.
+                let sender_org = if request.reveal_org
+                    && self
+                        .eth
+                        .api
+                        .provider()
+                        .chain_spec()
+                        .tempo_hardfork_at(block.header.timestamp())
+                        .is_t15()
+                    && portal
+                        .isIdentityEnforced()
+                        .block(at)
+                        .call()
+                        .await
+                        .map_err(internal)?
+                {
                     let org_request = TempoTransactionRequest::default()
                         .with_from(auth.caller)
                         .with_to(ZONE_IDENTITY_ADDRESS)
