@@ -149,7 +149,7 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-SV-TYPE` |  | T3 |  | TIP-1020 | SV6 | Non-65-byte signatures with an unknown type prefix revert with `InvalidFormat`. |
 | `TEMPO-SV-KEYCHAIN-REJECT` |  | T3 |  | TIP-1020 | SV7 | Non-65-byte signatures with a keychain prefix (`0x03` or `0x04`) revert with `InvalidFormat` on `recover` and `verify`. |
 | `TEMPO-SC-RESERVED-BITS` |  | T7 |  | TIP-1060 | SC1 | Every changed storage credit slot is keyed by an address other than the precompile itself and stores a uint64 balance with zero upper 192 bits. |
-| `TEMPO-SC-REVERT-ATOMICITY` |  | T7 |  | TIP-1060 | SC5, SC8 | A reverted or halted transaction never changes any account's storage credit balance. |
+| `TEMPO-SC-REVERT-ATOMICITY` |  | T7 |  | TIP-1060 | SC8 | A reverted or halted transaction never changes any account's storage credit balance. |
 | `TEMPO-SC-PRE-T7` |  |  | T7 | TIP-1060 | SC2 | Before T7, no step writes storage at an empty-code storage credits precompile address. |
 | `TEMPO-SC-CONSERVATION` |  | T7 |  | TIP-1060 | SC3, SC4, SC6, SC7, SC9, SC10, SC11 | For non-exempt accounts across a transaction, net credit consumption never exceeds net slots created, net cleared slots mint credits unless saturated at u64::MAX, and every credit gained beyond net cleared slots is backed by at least 245,000 net gas. |
 | `TEMPO-TX-GAS-LIMIT` |  |  |  |  |  | A transaction never spends more gas than its gas limit. |
