@@ -4209,6 +4209,39 @@ fn test_state_gas_aa_nonce_zero_new_account() {
     );
 }
 
+/// TIP-1016: A 2D-nonce CREATE from a nonce-zero caller also pays the caller's account creation,
+/// split into regular and state gas.
+#[test]
+fn test_state_gas_2d_create_charges_caller_account_creation() {
+    let gas = |caller_nonce: u64| {
+        let mut evm = test_evm_with_amsterdam(TempoHardfork::T4, true);
+        evm.overlay_db_mut()
+            .insert_account_info(&SIGNER, AccountInfo::default().with_nonce(caller_nonce));
+        let env = aa_env_for(
+            SIGNER,
+            TempoTransaction {
+                chain_id: 1,
+                nonce_key: U256::ONE,
+                gas_limit: 2_000_000,
+                fee_token: Some(PATH_USD_ADDRESS),
+                calls: vec![Call::new(TxKind::Create, Bytes::new())],
+                ..Default::default()
+            },
+        );
+        let result = evm
+            .transact(&Recovered::new_unchecked(env, SIGNER))
+            .unwrap()
+            .commit();
+        assert!(result.status, "caller nonce {caller_nonce}: {result:?}");
+        (result.tx_gas_used(), result.state_gas_spent)
+    };
+    let (funded_gas, funded_state_gas) = gas(1);
+    let (new_gas, new_state_gas) = gas(0);
+    // Hard-coded to catch missing gas_params overrides: 25k regular plus 225k state gas.
+    assert_eq!(new_state_gas - funded_state_gas, 225_000);
+    assert_eq!(new_gas - funded_gas, 25_000 + 225_000);
+}
+
 /// TIP-1016: Authorization-list state gas remains zero on T1.
 #[test]
 fn test_state_gas_auth_list_zero_on_t1() {
