@@ -193,12 +193,12 @@ fn join(c0: B256, c1: B256) -> [u8; PLAINTEXT_LEN] {
 fn cbc_encrypt(key: &[u8; 32], mut data: [u8; PLAINTEXT_LEN]) -> [u8; PLAINTEXT_LEN] {
     let cipher = Aes256::new(GenericArray::from_slice(key));
     let mut previous = [0u8; BLOCK_LEN];
-    for chunk in data.chunks_exact_mut(BLOCK_LEN) {
+    for chunk in data.as_chunks_mut::<BLOCK_LEN>().0 {
         for (byte, prev) in chunk.iter_mut().zip(previous) {
             *byte ^= prev;
         }
         cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
-        previous.copy_from_slice(chunk);
+        previous = *chunk;
     }
     data
 }
@@ -206,9 +206,8 @@ fn cbc_encrypt(key: &[u8; 32], mut data: [u8; PLAINTEXT_LEN]) -> [u8; PLAINTEXT_
 fn cbc_decrypt(key: &[u8; 32], mut data: [u8; PLAINTEXT_LEN]) -> [u8; PLAINTEXT_LEN] {
     let cipher = Aes256::new(GenericArray::from_slice(key));
     let mut previous = [0u8; BLOCK_LEN];
-    for chunk in data.chunks_exact_mut(BLOCK_LEN) {
-        let mut current = [0u8; BLOCK_LEN];
-        current.copy_from_slice(chunk);
+    for chunk in data.as_chunks_mut::<BLOCK_LEN>().0 {
+        let current = *chunk;
         cipher.decrypt_block(GenericArray::from_mut_slice(chunk));
         for (byte, prev) in chunk.iter_mut().zip(previous) {
             *byte ^= prev;
