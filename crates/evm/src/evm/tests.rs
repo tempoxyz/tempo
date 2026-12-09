@@ -2842,6 +2842,63 @@ fn test_tip1060_refund_settlement_min_pending_balance(
     )
 }
 
+/// TIP-1060: a failed top-level frame leaves storage credits untouched.
+///
+/// The frame's clear mint, Direct debit, or Refund pending creation is rolled back, and
+/// end-of-tx settlement does not run, so no credit is consumed and no creation gas is refunded.
+/// Returns the stop reason, slot 0, the remaining balance, and the tx gas.
+// Clear mint: SSTORE(0, 0); REVERT(0, 0)
+#[test_case(CreditMode::Refund, bytes!("600060005560006000fd"), U256::ONE, 0 => (InstrStop::Revert, U256::ONE, 0, 288_568))]
+// Refund pending creation: SSTORE(0, 1); REVERT(0, 0)
+#[test_case(CreditMode::Refund, bytes!("600160005560006000fd"), U256::ZERO, 1 => (InstrStop::Revert, U256::ZERO, 1, 532_968))]
+// Direct debit: setMode(Direct); SSTORE(0, 1); REVERT(0, 0)
+#[test_case(CreditMode::Direct, bytes!("600160005560006000fd"), U256::ZERO, 1 => (InstrStop::Revert, U256::ZERO, 1, 293_933))]
+// Refund pending creation: SSTORE(0, 1); INVALID
+#[test_case(CreditMode::Refund, bytes!("6001600055fe"), U256::ZERO, 1 => (InstrStop::InvalidFEOpcode, U256::ZERO, 1, 2_000_000))]
+fn test_tip1060_failed_top_level_frame_leaves_credits_untouched(
+    mode: CreditMode,
+    body: Bytes,
+    initial_slot: U256,
+    initial_credits: u64,
+) -> (InstrStop, U256, u64, u64) {
+    let key_pair = P256KeyPair::random();
+    let caller = key_pair.address;
+    let contract = Address::repeat_byte(0x8a);
+    let mut evm = funded_evm(TempoHardfork::T7, 0, caller);
+    evm.overlay_db_mut().insert_account_info(
+        &contract,
+        AccountInfo {
+            code: Some(bytecode_with_tip1060_mode(mode, &body)),
+            ..Default::default()
+        },
+    );
+    if !initial_slot.is_zero() {
+        evm.overlay_db_mut()
+            .insert_account_storage(&contract, &U256::ZERO, &initial_slot);
+    }
+    seed_storage_credit_balance(&mut evm, contract, initial_credits);
+
+    let tx = TxBuilder::new()
+        .call(contract, &[])
+        .gas_limit(2_000_000)
+        .build();
+    let result = evm
+        .transact_commit(
+            Recovered::new_unchecked(TempoTxEnvelope::AA(key_pair.sign_tx(tx).unwrap()), caller)
+                .into(),
+        )
+        .unwrap();
+
+    (
+        result.stop,
+        evm.overlay_db_mut()
+            .get_storage(&contract, &U256::ZERO)
+            .unwrap(),
+        storage_credit_balance(&mut evm, contract),
+        result.tx_gas_used(),
+    )
+}
+
 /// TIP-1060: Refund settlement is per-account, including across nested calls.
 ///
 /// A creates one slot and calls B, which creates one slot too. A's surplus credits must not be
