@@ -272,6 +272,8 @@ pub struct Settlement {
     pub entries: Vec<QueueEntry>,
     /// The inbox settlement events that name no imported entry.
     pub unmatched: Vec<String>,
+    /// The first inbox settlement event naming an entry before one an earlier event settled.
+    pub misordered: Option<String>,
     /// The queue positions around the import; `None` when unread.
     pub positions: Option<QueuePositions>,
 }

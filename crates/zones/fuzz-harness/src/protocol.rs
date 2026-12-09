@@ -732,8 +732,8 @@ impl Reads<'_, '_> {
             )
         };
 
-        fn by_hash(entries: &mut [QueueEntry], hash: B256) -> Option<&mut QueueEntry> {
-            entries.iter_mut().find(|entry| entry.hash == hash)
+        fn by_hash(entries: &[QueueEntry], hash: B256) -> Option<usize> {
+            entries.iter().position(|entry| entry.hash == hash)
         }
         let mut bounce_backs = entries
             .iter()
@@ -743,6 +743,9 @@ impl Reads<'_, '_> {
             .collect::<Vec<_>>()
             .into_iter();
         let mut unmatched = Vec::new();
+        // The inbox walks the queue in order, so each event names the entry it settles last or a
+        // later one.
+        let (mut last, mut misordered) = (None::<usize>, None);
         let inbox_logs = effects
             .logs
             .iter()
@@ -758,16 +761,17 @@ impl Reads<'_, '_> {
                     event: CreditEvent::Deposit,
                     refusable: refusable(e.depositHash, e.to, index, true),
                 };
-                (by_hash(&mut entries, e.depositHash), settled)
+                (by_hash(&entries, e.depositHash), settled)
             } else if let Ok(e) = DepositFailed::decode_log_data(data) {
                 // The event names no recipient: judged on the one the ciphertext names.
-                let recipient = by_hash(&mut entries, e.depositHash).and_then(|entry| entry.to);
+                let recipient =
+                    by_hash(&entries, e.depositHash).and_then(|position| entries[position].to);
                 let settled = Settled::Refused {
                     to: None,
                     refusable: recipient.and_then(|to| refusable(e.depositHash, to, index, false)),
                     named: None,
                 };
-                (by_hash(&mut entries, e.depositHash), settled)
+                (by_hash(&entries, e.depositHash), settled)
             } else if let Ok(e) = VirtualDepositProcessed::decode_log_data(data) {
                 // The credit's own mint, logged before its event, is no earlier entry's.
                 let refusable = refusable(e.depositHash, e.to, index, true);
@@ -778,7 +782,7 @@ impl Reads<'_, '_> {
                     event: CreditEvent::Virtual,
                     refusable,
                 };
-                (by_hash(&mut entries, e.depositHash), settled)
+                (by_hash(&entries, e.depositHash), settled)
             } else if let Ok(e) = VirtualDepositFailed::decode_log_data(data) {
                 let refusable = refusable(e.depositHash, e.to, index, false);
                 let settled = Settled::Refused {
@@ -786,7 +790,7 @@ impl Reads<'_, '_> {
                     refusable,
                     named: Some((e.token, e.originator, e.amount)),
                 };
-                (by_hash(&mut entries, e.depositHash), settled)
+                (by_hash(&entries, e.depositHash), settled)
             } else if let Ok(e) = WithdrawalBounceBackProcessed::decode_log_data(data) {
                 let settled = Settled::Credited {
                     token: e.token,
@@ -795,10 +799,7 @@ impl Reads<'_, '_> {
                     event: CreditEvent::BounceBack,
                     refusable: None,
                 };
-                (
-                    bounce_backs.next().map(|index| &mut entries[index]),
-                    settled,
-                )
+                (bounce_backs.next(), settled)
             } else if let Ok(e) = LegacyWithdrawalBounceBackProcessed::decode_log_data(data) {
                 let settled = Settled::Credited {
                     token: e.token,
@@ -807,29 +808,32 @@ impl Reads<'_, '_> {
                     event: CreditEvent::BounceBack,
                     refusable: None,
                 };
-                (
-                    bounce_backs.next().map(|index| &mut entries[index]),
-                    settled,
-                )
+                (bounce_backs.next(), settled)
             } else if let Ok(e) = WithdrawalBounceBackPending::decode_log_data(data) {
                 let settled = Settled::Parked {
                     to: e.zoneFallbackRecipient,
                 };
-                (
-                    bounce_backs.next().map(|index| &mut entries[index]),
-                    settled,
-                )
+                (bounce_backs.next(), settled)
             } else {
                 continue;
             };
             match entry {
-                Some(entry) => entry.settled.push(settled),
+                Some(position) => {
+                    if let Some(previous) = last.filter(|&previous| position < previous) {
+                        misordered.get_or_insert_with(|| {
+                            format!("{settled:?} for entry {position} after entry {previous}")
+                        });
+                    }
+                    last = Some(position);
+                    entries[position].settled.push(settled);
+                }
                 None => unmatched.push(format!("{settled:?}")),
             }
         }
         Some(Settlement {
             entries,
             unmatched,
+            misordered,
             positions,
         })
     }
@@ -863,7 +867,8 @@ impl Reads<'_, '_> {
                 if to.is_zero()
                     || to.is_virtual()
                     || is_tip20_prefix(to)
-                    || ZoneDepositAddress::is_reserved(&to)
+                    // +T15: TIP-20 reserves the zone deposit address prefix as a recipient.
+                    || (spec.is_t15() && ZoneDepositAddress::is_reserved(&to))
                     // +T6: TIP-20 reserves the receive-policy guard as a mint destination.
                     || (spec.is_t6() && to == RECEIVE_POLICY_GUARD_ADDRESS)
                 {
@@ -1128,8 +1133,12 @@ fn honest_decryption(deposit: &Deposit, decryption: &DecryptionData) -> bool {
         payload.ephemeralPubkeyYParity,
     )
     .is_some_and(|proof| {
-        (proof.shared_secret, proof.shared_secret_y_parity)
-            == (decryption.sharedSecret, decryption.sharedSecretYParity)
+        // The inbox also accepts the compact 0x05 tag for an even y, the point 0x02 names.
+        let parity = match decryption.sharedSecretYParity {
+            0x05 => 0x02,
+            parity => parity,
+        };
+        (proof.shared_secret, proof.shared_secret_y_parity) == (decryption.sharedSecret, parity)
     });
     let (key_x, key_y_parity) = ecies::compressed_x_and_parity(secret.public_key().as_affine());
     derived

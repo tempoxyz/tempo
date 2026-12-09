@@ -462,6 +462,9 @@ pub const CHECKS: &[Check<Executed>] = &[
             if let Some(event) = settlement.unmatched.first() {
                 return Some(Verdict::Broken(format!("emitted {event}, naming no imported entry")));
             }
+            if let Some(event) = &settlement.misordered {
+                return Some(Verdict::Broken(format!("emitted {event}, out of queue order")));
+            }
             let mut minted: Vec<(Address, Address, U256)> = m
                 .transfers
                 .iter()
@@ -1013,6 +1016,7 @@ mod tests {
                     entry(EntryKind::BounceBack, 3, 20, Settled::Parked { to: BOB }),
                 ],
                 unmatched: vec![],
+                misordered: None,
                 positions: Some(QueuePositions {
                     processed: (7, 10),
                     settled: 5,
