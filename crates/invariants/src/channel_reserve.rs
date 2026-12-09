@@ -207,9 +207,10 @@ pub const CHECKS: &[Check<Channels>] = &[
                 return Some(Verdict::Holds);
             };
             ensure!(
-                recorded == !commitment.is_zero(),
-                "{open} recorded {:?} while the signer's commitment is {commitment}",
-                open.recorded
+                recorded == !commitment.is_zero() && (!recorded || open.salt == commitment),
+                "{open} recorded {:?} with salt {} while the signer's commitment is {commitment}",
+                open.recorded,
+                open.salt
             )
         },
     },
