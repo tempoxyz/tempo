@@ -20,10 +20,7 @@ pub const CHECKS: &[Check<Block>] = &[
         doc: "A block's receipts never lower its cumulative gas used.",
         over: |b: &Block| 1..b.txs.len(),
         judge: |b, index| {
-            let (before, after) = (
-                b.txs[index - 1].cumulative_gas_used,
-                b.txs[*index].cumulative_gas_used,
-            );
+            let (before, after) = (b.txs[index - 1].cumulative_gas_used, b.txs[*index].cumulative_gas_used);
             ensure!(after >= before, "receipt {index}: cumulative gas {before} -> {after}")
         },
     },
@@ -43,19 +40,10 @@ pub const CHECKS: &[Check<Block>] = &[
                 }
                 expected += u128::from(used);
                 if u128::from(committed.cumulative_gas_used) != expected {
-                    return ensure!(
-                        false,
-                        "tx {index}: receipt cumulative gas {} != expected {expected}",
-                        committed.cumulative_gas_used
-                    );
+                    return ensure!(false, "tx {index}: receipt cumulative gas {} != expected {expected}", committed.cumulative_gas_used);
                 }
                 if committed.cumulative_gas_used > b.env.gas_limit {
-                    return ensure!(
-                        false,
-                        "tx {index}: cumulative gas {} exceeds block gas limit {}",
-                        committed.cumulative_gas_used,
-                        b.env.gas_limit
-                    );
+                    return ensure!(false, "tx {index}: cumulative gas {} exceeds block gas limit {}", committed.cumulative_gas_used, b.env.gas_limit);
                 }
             }
             ensure!(true, "")
@@ -79,19 +67,9 @@ pub const CHECKS: &[Check<Block>] = &[
                 return None;
             }
             let Some(cap) = b.env.gas_limit.checked_sub(b.env.shared_gas_limit) else {
-                return ensure!(
-                    false,
-                    "shared gas limit {} exceeds block gas limit {}",
-                    b.env.shared_gas_limit,
-                    b.env.gas_limit
-                );
+                return ensure!(false, "shared gas limit {} exceeds block gas limit {}", b.env.shared_gas_limit, b.env.gas_limit);
             };
-            ensure!(
-                total <= u128::from(cap),
-                "non-system gas used {total} exceeds non-shared limit {cap} (gas_limit {}, shared {})",
-                b.env.gas_limit,
-                b.env.shared_gas_limit
-            )
+            ensure!(total <= u128::from(cap), "non-system gas used {total} exceeds non-shared limit {cap} (gas_limit {}, shared {})", b.env.gas_limit, b.env.shared_gas_limit)
         },
     },
     check! {
@@ -119,11 +97,7 @@ pub const CHECKS: &[Check<Block>] = &[
             if !any {
                 return None;
             }
-            ensure!(
-                general <= u128::from(b.env.general_gas_limit),
-                "general-lane gas used {general} exceeds general gas limit {}",
-                b.env.general_gas_limit
-            )
+            ensure!(general <= u128::from(b.env.general_gas_limit), "general-lane gas used {general} exceeds general gas limit {}", b.env.general_gas_limit)
         },
     },
     check! {
@@ -136,28 +110,16 @@ pub const CHECKS: &[Check<Block>] = &[
             }
             let mut seen_subblocks_system = false;
             for (index, committed) in b.txs.iter().enumerate() {
-                let is_subblocks_system =
-                    committed.tx.is_system_tx() && committed.tx.to() == Some(Address::ZERO);
-                if is_subblocks_system {
+                if committed.tx.is_system_tx() && committed.tx.to() == Some(Address::ZERO) {
                     if b.env.spec.is_t4() {
-                        return ensure!(
-                            false,
-                            "tx {index}: subblocks system transaction present on {}",
-                            b.env.spec
-                        );
+                        return ensure!(false, "tx {index}: subblocks system transaction present on {}", b.env.spec);
                     }
                     if seen_subblocks_system {
-                        return ensure!(
-                            false,
-                            "tx {index}: duplicate subblocks system transaction"
-                        );
+                        return ensure!(false, "tx {index}: duplicate subblocks system transaction");
                     }
                     seen_subblocks_system = true;
                 } else if !committed.tx.is_system_tx() && seen_subblocks_system {
-                    return ensure!(
-                        false,
-                        "tx {index}: non-system transaction after subblocks system transaction"
-                    );
+                    return ensure!(false, "tx {index}: non-system transaction after subblocks system transaction");
                 }
             }
             ensure!(true, "")
@@ -247,37 +209,33 @@ mod tests {
     }
 
     fn fired(env: BlockEnv, txs: impl IntoIterator<Item = (Arc<Tx>, u64)>) -> Vec<String> {
-        Block {
-            env,
-            txs: txs
-                .into_iter()
-                .map(|(tx, cumulative_gas_used)| CommittedTx {
-                    tx,
-                    cumulative_gas_used,
-                })
-                .collect(),
-        }
-        .check()
-        .into_iter()
-        .map(|v| v.id.into_owned())
-        .collect()
+        let txs = txs
+            .into_iter()
+            .map(|(tx, cumulative_gas_used)| CommittedTx {
+                tx,
+                cumulative_gas_used,
+            })
+            .collect();
+        Block { env, txs }
+            .check()
+            .into_iter()
+            .map(|v| v.id.into_owned())
+            .collect()
     }
 
     #[test]
     fn cumulative_gas_never_falls_and_matches_billed_sum() {
         let env = block_env(TempoHardfork::T4, 60_000_000, 30_000_000, 0);
+        let t = tx(21_000, 21_000);
         assert!(
             fired(
                 env,
-                [(tx(21_000, 21_000), 21_000), (tx(50_000, 29_000), 50_000)],
+                [(Arc::clone(&t), 21_000), (tx(50_000, 29_000), 50_000)]
             )
             .is_empty()
         );
         assert_eq!(
-            fired(
-                env,
-                [(tx(21_000, 21_000), 21_000), (tx(21_000, 21_000), 20_999)],
-            ),
+            fired(env, [(Arc::clone(&t), 21_000), (t, 20_999)]),
             [GAS_MONOTONIC, CUMULATIVE_GAS]
         );
     }
@@ -299,40 +257,28 @@ mod tests {
             [GENERAL_GAS]
         );
 
-        let over_non_shared = payment_tx(env, 28_000_000);
+        let over = payment_tx(env, 28_000_000);
         assert_eq!(
-            fired(
-                env,
-                [
-                    (Arc::clone(&over_non_shared), 28_000_000),
-                    (over_non_shared, 56_000_000),
-                ],
-            ),
+            fired(env, [(Arc::clone(&over), 28_000_000), (over, 56_000_000)]),
             [NON_SHARED_GAS]
         );
 
-        let invalid_shared = block_env(TempoHardfork::T4, 10_000_000, 10_000_000, 20_000_000);
+        let bad_shared = block_env(TempoHardfork::T4, 10_000_000, 10_000_000, 20_000_000);
         assert_eq!(
-            fired(invalid_shared, [(tx(21_000, 21_000), 21_000)]),
+            fired(bad_shared, [(tx(21_000, 21_000), 21_000)]),
             [NON_SHARED_GAS]
         );
 
-        let zero_general = block_env(TempoHardfork::T4, 60_000_000, 0, 0);
+        let zero_gen = block_env(TempoHardfork::T4, 60_000_000, 0, 0);
         assert_eq!(
-            fired(zero_general, [(tx(21_000, 21_000), 21_000)]),
+            fired(zero_gen, [(tx(21_000, 21_000), 21_000)]),
             [GENERAL_GAS]
         );
-        assert!(
-            fired(
-                zero_general,
-                [(payment_tx(zero_general, 25_000_000), 25_000_000)]
-            )
-            .is_empty()
-        );
+        assert!(fired(zero_gen, [(payment_tx(zero_gen, 25_000_000), 25_000_000)]).is_empty());
 
         let zone = BlockEnv {
             kind: TempoEvmKind::Zone,
-            ..zero_general
+            ..zero_gen
         };
         assert!(fired(zone, [(tx(21_000, 21_000), 21_000)]).is_empty());
     }
@@ -340,26 +286,10 @@ mod tests {
     #[test]
     fn subblocks_system_tx_order_and_fork_gate() {
         let t3 = block_env(TempoHardfork::T3, 60_000_000, 30_000_000, 6_000_000);
-        assert!(
-            fired(
-                t3,
-                [
-                    (tx(21_000, 21_000), 21_000),
-                    (system_tx(TempoHardfork::T3), 21_000)
-                ],
-            )
-            .is_empty()
-        );
-        assert_eq!(
-            fired(
-                t3,
-                [
-                    (system_tx(TempoHardfork::T3), 0),
-                    (tx(21_000, 21_000), 21_000)
-                ],
-            ),
-            [SYSTEM_TX_ORDER]
-        );
+        let t = tx(21_000, 21_000);
+        let sys3 = system_tx(TempoHardfork::T3);
+        assert!(fired(t3, [(Arc::clone(&t), 21_000), (Arc::clone(&sys3), 21_000)]).is_empty());
+        assert_eq!(fired(t3, [(sys3, 0), (t, 21_000)]), [SYSTEM_TX_ORDER]);
 
         let t4 = block_env(TempoHardfork::T4, 60_000_000, 30_000_000, 0);
         assert_eq!(
