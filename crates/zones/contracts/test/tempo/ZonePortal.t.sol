@@ -27,6 +27,8 @@ import {
     PORTAL_LEADER_SLOT,
     PORTAL_ROLE_SLOT,
     Role,
+    SymmetricDeposit,
+    SymmetricPayload,
     TokenEnablementTransition,
     VirtualDeposit,
     Withdrawal,
@@ -6361,6 +6363,116 @@ contract ZonePortalTest is BaseTest {
         vm.expectRevert(IZonePortal.InvalidBouncebackRecipient.selector);
         _deposit(portal, address(pathUSD), alice, 1000e6, bytes32(""), depositAddress);
         vm.stopPrank();
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                       SYMMETRIC DEPOSIT TESTS (TIP-1196)
+    //////////////////////////////////////////////////////////////*/
+
+    function _makeSymmetricPayload() internal pure returns (SymmetricPayload memory) {
+        return SymmetricPayload({
+            c0: bytes32(uint256(0xc0)), c1: bytes32(uint256(0xc1)), tag: bytes32(uint256(0x7a9))
+        });
+    }
+
+    function test_depositSymmetric_hashChainAndEvent() public {
+        _setZoneGasRate(1);
+        uint128 depositAmount = 1000e6;
+        uint128 fee = portal.calculateDepositFee();
+        uint128 netAmount = depositAmount - fee;
+        SymmetricPayload memory payload = _makeSymmetricPayload();
+        uint256 aliceBefore = pathUSD.balanceOf(alice);
+        uint256 adminBefore = pathUSD.balanceOf(admin);
+
+        bytes32 prevHash = portal.currentDepositQueueHash();
+        SymmetricDeposit memory sd = SymmetricDeposit({
+            token: address(pathUSD),
+            sender: alice,
+            amount: netAmount,
+            tempoRefundRecipient: bob,
+            payload: payload
+        });
+        bytes32 expectedHash = keccak256(abi.encode(DepositType.SymmetricDeposit, sd, prevHash));
+        assertEq(DepositQueueLib.enqueueSymmetric(prevHash, sd), expectedHash);
+
+        vm.startPrank(alice);
+        pathUSD.approve(address(portal), depositAmount);
+        vm.expectEmit(true, true, false, true);
+        emit IZonePortal.SymmetricDepositMade(
+            expectedHash,
+            alice,
+            address(pathUSD),
+            netAmount,
+            fee,
+            payload.c0,
+            payload.c1,
+            payload.tag,
+            bob,
+            portal.depositCount() + 1
+        );
+        bytes32 hash = portal.depositSymmetric(address(pathUSD), depositAmount, payload, bob, fee);
+        vm.stopPrank();
+
+        assertEq(hash, expectedHash);
+        assertEq(portal.currentDepositQueueHash(), expectedHash);
+        assertEq(pathUSD.balanceOf(alice), aliceBefore - depositAmount);
+        assertEq(pathUSD.balanceOf(admin), adminBefore + fee);
+    }
+
+    function test_depositSymmetric_doesNotInspectPayload() public {
+        vm.startPrank(alice);
+        pathUSD.approve(address(portal), 1000e6);
+        bytes32 hash = portal.depositSymmetric(
+            address(pathUSD),
+            1000e6,
+            SymmetricPayload({ c0: bytes32(0), c1: bytes32(0), tag: bytes32(0) }),
+            alice,
+            portal.calculateDepositFee()
+        );
+        vm.stopPrank();
+        assertEq(portal.currentDepositQueueHash(), hash);
+    }
+
+    function test_depositSymmetric_chainsWithEncryptedDeposit() public {
+        _setEncKeyWithPoP(ENC_KEY_1);
+        vm.startPrank(alice);
+        pathUSD.approve(address(portal), 2000e6);
+        bytes32 h1 = portal.deposit(address(pathUSD), 1000e6, 0, _makeDepositPayload(), alice);
+        bytes32 h2 = portal.depositSymmetric(
+            address(pathUSD), 1000e6, _makeSymmetricPayload(), alice, portal.calculateDepositFee()
+        );
+        vm.stopPrank();
+        assertTrue(h1 != h2);
+        assertEq(portal.currentDepositQueueHash(), h2);
+    }
+
+    function test_depositSymmetric_revertsWhenFeeAboveMax() public {
+        _setZoneGasRate(1);
+        uint128 fee = portal.calculateDepositFee();
+        SymmetricPayload memory payload = _makeSymmetricPayload();
+        vm.startPrank(alice);
+        pathUSD.approve(address(portal), 1000e6);
+        vm.expectRevert(abi.encodeWithSelector(IZonePortal.FeeTooHigh.selector, fee, fee - 1));
+        portal.depositSymmetric(address(pathUSD), 1000e6, payload, alice, fee - 1);
+        vm.stopPrank();
+    }
+
+    function test_depositSymmetric_revertsForZeroRefundRecipient() public {
+        SymmetricPayload memory payload = _makeSymmetricPayload();
+        vm.startPrank(alice);
+        pathUSD.approve(address(portal), 1000e6);
+        vm.expectRevert(IZonePortal.InvalidBouncebackRecipient.selector);
+        portal.depositSymmetric(address(pathUSD), 1000e6, payload, address(0), 0);
+        vm.stopPrank();
+    }
+
+    function test_depositSymmetric_revertsWhenPaused() public {
+        vm.prank(sequencer);
+        portal.pause();
+        SymmetricPayload memory payload = _makeSymmetricPayload();
+        vm.prank(alice);
+        vm.expectRevert(IZonePortal.PortalIsPaused.selector);
+        portal.depositSymmetric(address(pathUSD), 1000e6, payload, alice, 0);
     }
 
     /// @notice A withdrawal backlog cannot prevent a batch from being submitted.
