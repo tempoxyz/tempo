@@ -14,19 +14,6 @@ pub const NON_SHARED_GAS: &str = "TEMPO-BLOCK-NON-SHARED-GAS";
 pub const GENERAL_GAS: &str = "TEMPO-BLOCK-GENERAL-GAS";
 pub const SYSTEM_TX_ORDER: &str = "TEMPO-BLOCK-SYSTEM-TX-ORDER";
 
-/// A block's execution environment and committed transactions, in block order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Block {
-    pub env: BlockEnv,
-    pub txs: Vec<CommittedTx>,
-}
-
-impl fmt::Display for Block {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "block {}", self.env.number)
-    }
-}
-
 pub const CHECKS: &[Check<Block>] = &[
     check! {
         id: GAS_MONOTONIC,
@@ -83,7 +70,7 @@ pub const CHECKS: &[Check<Block>] = &[
         tip: "TIP-1010",
         covers: ["BGL2", "BGL3", "BGL5", "BGL6"],
         judge: |b: &Block| {
-            if b.txs.iter().all(|c| c.tx.is_system_tx()) {
+            if b.txs.iter().all(|committed| committed.tx.is_system_tx()) {
                 return None;
             }
             let mut total = 0u64;
@@ -113,7 +100,9 @@ pub const CHECKS: &[Check<Block>] = &[
         covers: ["BGL1", "BGL2", "BGL5", "BGL6", "BGL8"],
         judge: |b: &Block| {
             // Chains without a separate general lane (such as zones) set general_gas_limit to 0.
-            if b.env.general_gas_limit == 0 || b.txs.iter().all(|c| c.tx.is_system_tx()) {
+            if b.env.general_gas_limit == 0
+                || b.txs.iter().all(|committed| committed.tx.is_system_tx())
+            {
                 return None;
             }
             let mut general = 0u64;
@@ -173,6 +162,19 @@ pub const CHECKS: &[Check<Block>] = &[
     },
 ];
 
+/// A block's execution environment and committed transactions, in block order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub env: BlockEnv,
+    pub txs: Vec<CommittedTx>,
+}
+
+impl fmt::Display for Block {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "block {}", self.env.number)
+    }
+}
+
 impl Checked<TempoHardfork> for Block {
     const CHECKS: &'static [Check<Self>] = CHECKS;
 }
@@ -197,7 +199,7 @@ mod tests {
     use super::*;
     use crate::{
         TxGas, TxOutcome,
-        tx::tests::{payment_tx, tx},
+        tx::tests::{legacy_tx, tx},
     };
 
     fn block_env(spec: TempoHardfork, gas_limit: u64, general: u64, shared: u64) -> BlockEnv {
@@ -208,6 +210,18 @@ mod tests {
             shared_gas_limit: shared,
             ..Default::default()
         }
+    }
+
+    fn payment_tx(block: BlockEnv, token: Address, gas_limit: u64, gas_spent: u64) -> Arc<Tx> {
+        Arc::new(legacy_tx(
+            block,
+            TxLegacy {
+                gas_limit,
+                to: TxKind::Call(token),
+                ..Default::default()
+            },
+            gas_spent,
+        ))
     }
 
     fn system_tx(spec: TempoHardfork, to: Address, spent: u64) -> Arc<Tx> {
@@ -232,109 +246,71 @@ mod tests {
         })
     }
 
-    fn fired(block: Block) -> Vec<String> {
-        block
-            .check()
-            .into_iter()
-            .map(|v| v.id.into_owned())
-            .collect()
+    fn fired(env: BlockEnv, txs: impl IntoIterator<Item = (Arc<Tx>, u64)>) -> Vec<String> {
+        Block {
+            env,
+            txs: txs
+                .into_iter()
+                .map(|(tx, cumulative_gas_used)| CommittedTx {
+                    tx,
+                    cumulative_gas_used,
+                })
+                .collect(),
+        }
+        .check()
+        .into_iter()
+        .map(|v| v.id.into_owned())
+        .collect()
     }
 
     #[test]
     fn cumulative_gas_never_falls_and_matches_billed_sum() {
         let env = block_env(TempoHardfork::T4, 60_000_000, 30_000_000, 0);
         assert!(
-            fired(Block {
+            fired(
                 env,
-                txs: vec![
-                    CommittedTx {
-                        tx: tx(21_000, 21_000),
-                        cumulative_gas_used: 21_000,
-                    },
-                    CommittedTx {
-                        tx: tx(50_000, 29_000),
-                        cumulative_gas_used: 50_000,
-                    },
-                ],
-            })
+                [(tx(21_000, 21_000), 21_000), (tx(50_000, 29_000), 50_000)],
+            )
             .is_empty()
         );
-
-        let broken = fired(Block {
-            env,
-            txs: vec![
-                CommittedTx {
-                    tx: tx(21_000, 21_000),
-                    cumulative_gas_used: 21_000,
-                },
-                CommittedTx {
-                    tx: tx(21_000, 21_000),
-                    cumulative_gas_used: 20_999,
-                },
-            ],
-        });
-        assert_eq!(broken, [GAS_MONOTONIC, CUMULATIVE_GAS]);
+        assert_eq!(
+            fired(
+                env,
+                [(tx(21_000, 21_000), 21_000), (tx(21_000, 21_000), 20_999)],
+            ),
+            [GAS_MONOTONIC, CUMULATIVE_GAS]
+        );
     }
 
     #[test]
-    fn lane_and_non_shared_limits_enforce_bgl_rules() {
+    fn lane_and_non_shared_gas_limits() {
         let env = block_env(TempoHardfork::T4, 60_000_000, 30_000_000, 6_000_000);
-        // Payment txs can exceed general_gas_limit while staying under non-shared limit (54M).
         let pay = payment_tx(env, PATH_USD_ADDRESS, 25_000_000, 25_000_000);
-        assert!(
-            fired(Block {
-                env,
-                txs: vec![
-                    CommittedTx {
-                        tx: Arc::clone(&pay),
-                        cumulative_gas_used: 25_000_000,
-                    },
-                    CommittedTx {
-                        tx: Arc::clone(&pay),
-                        cumulative_gas_used: 50_000_000,
-                    },
-                ],
-            })
-            .is_empty()
-        );
+        assert!(fired(env, [(Arc::clone(&pay), 25_000_000), (pay, 50_000_000)]).is_empty());
 
-        // General txs exceeding general_gas_limit (30M) fail GENERAL_GAS even when reverted.
-        let mut gen_tx = (*tx(20_000_000, 20_000_000)).clone();
-        gen_tx.outcome = TxOutcome::Revert;
-        let gen_tx = Arc::new(gen_tx);
+        let mut reverted_general = (*tx(20_000_000, 20_000_000)).clone();
+        reverted_general.outcome = TxOutcome::Revert;
+        let reverted_general = Arc::new(reverted_general);
         assert_eq!(
-            fired(Block {
+            fired(
                 env,
-                txs: vec![
-                    CommittedTx {
-                        tx: Arc::clone(&gen_tx),
-                        cumulative_gas_used: 20_000_000,
-                    },
-                    CommittedTx {
-                        tx: Arc::clone(&gen_tx),
-                        cumulative_gas_used: 40_000_000,
-                    },
+                [
+                    (Arc::clone(&reverted_general), 20_000_000),
+                    (reverted_general, 40_000_000),
                 ],
-            }),
+            ),
             [GENERAL_GAS]
         );
 
-        // Total non-system gas exceeding non-shared limit (54M) fails NON_SHARED_GAS.
-        let pay_big = payment_tx(env, PATH_USD_ADDRESS, 28_000_000, 28_000_000);
+        let pay_over_non_shared = payment_tx(env, PATH_USD_ADDRESS, 28_000_000, 28_000_000);
         assert_eq!(
-            fired(Block {
+            fired(
                 env,
-                txs: vec![
-                    CommittedTx {
-                        tx: Arc::clone(&pay_big),
-                        cumulative_gas_used: 28_000_000,
-                    },
-                    CommittedTx {
-                        tx: Arc::clone(&pay_big),
-                        cumulative_gas_used: 56_000_000,
-                    },
+                [
+                    (Arc::clone(&pay_over_non_shared), 28_000_000),
+                    (pay_over_non_shared, 56_000_000),
                 ],
-            }),
+            ),
             [NON_SHARED_GAS]
         );
     }
@@ -342,52 +318,30 @@ mod tests {
     #[test]
     fn subblocks_system_tx_order_and_fork_gate() {
         let t3 = block_env(TempoHardfork::T3, 60_000_000, 30_000_000, 6_000_000);
-        // Valid on T3: regular tx followed by end-of-block subblocks system tx.
         assert!(
-            fired(Block {
-                env: t3,
-                txs: vec![
-                    CommittedTx {
-                        tx: tx(21_000, 21_000),
-                        cumulative_gas_used: 21_000,
-                    },
-                    CommittedTx {
-                        tx: system_tx(TempoHardfork::T3, Address::ZERO, 0),
-                        cumulative_gas_used: 21_000,
-                    },
+            fired(
+                t3,
+                [
+                    (tx(21_000, 21_000), 21_000),
+                    (system_tx(TempoHardfork::T3, Address::ZERO, 0), 21_000),
                 ],
-            })
+            )
             .is_empty()
         );
-
-        // Invalid on T3: regular tx after subblocks system tx.
         assert_eq!(
-            fired(Block {
-                env: t3,
-                txs: vec![
-                    CommittedTx {
-                        tx: system_tx(TempoHardfork::T3, Address::ZERO, 0),
-                        cumulative_gas_used: 0,
-                    },
-                    CommittedTx {
-                        tx: tx(21_000, 21_000),
-                        cumulative_gas_used: 21_000,
-                    },
+            fired(
+                t3,
+                [
+                    (system_tx(TempoHardfork::T3, Address::ZERO, 0), 0),
+                    (tx(21_000, 21_000), 21_000),
                 ],
-            }),
+            ),
             [SYSTEM_TX_ORDER]
         );
 
-        // Invalid on T4: subblocks system tx is retired from T4.
         let t4 = block_env(TempoHardfork::T4, 60_000_000, 30_000_000, 0);
         assert_eq!(
-            fired(Block {
-                env: t4,
-                txs: vec![CommittedTx {
-                    tx: system_tx(TempoHardfork::T4, Address::ZERO, 0),
-                    cumulative_gas_used: 0,
-                }],
-            }),
+            fired(t4, [(system_tx(TempoHardfork::T4, Address::ZERO, 0), 0)]),
             [SYSTEM_TX_ORDER]
         );
     }

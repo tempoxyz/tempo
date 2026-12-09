@@ -358,7 +358,7 @@ impl fmt::Display for Write {
 }
 
 /// Whether `slot` is a left-padded 20-byte address (zero in its upper 12 bytes).
-fn is_address_slot(slot: U256) -> bool {
+pub(crate) fn is_address_slot(slot: U256) -> bool {
     (slot >> (Address::len_bytes() * 8)).is_zero()
 }
 

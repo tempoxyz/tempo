@@ -4,6 +4,7 @@ use std::{fmt, sync::Arc};
 
 use alloy_consensus::Transaction as _;
 use alloy_primitives::KECCAK256_EMPTY;
+use evm2::constants::MAX_INITCODE_SIZE;
 use invariants_core::{check, ensure, ensure_le};
 use tempo_primitives::{
     TempoTxEnvelope,
@@ -15,8 +16,8 @@ use crate::{
     model::{Reader, Scope},
 };
 
-/// EIP-3860 maximum initcode length in bytes (2 * MAX_CODE_SIZE).
-const MAX_INITCODE_SIZE: usize = 49_152;
+/// EIP-3529 refund quotient applied before T7.
+const PRE_T7_REFUND_QUOTIENT: u64 = 5;
 
 pub const GAS_LIMIT: &str = "TEMPO-TX-GAS-LIMIT";
 pub const GAS_BOUNDS: &str = "TEMPO-TX-GAS-BOUNDS";
@@ -83,7 +84,7 @@ pub const CHECKS: &[Check<Tx>] = &[
             let max_refund = if tx.block.spec.is_t7() {
                 tx.gas.spent
             } else {
-                tx.gas.spent / 5
+                tx.gas.spent / PRE_T7_REFUND_QUOTIENT
             };
             ensure!(
                 tx.gas.refunded <= max_refund,
@@ -297,6 +298,48 @@ pub const CHECKS: &[Check<Tx>] = &[
     },
 ];
 
+pub const STATE_CHECKS: &[Check<TxState>] = &[check! {
+    id: PROTOCOL_NONCE,
+    doc: "A protocol-nonce transaction matches the sender's pre-transaction nonce and advances it by at least one, while a 2D-nonce or expiring-nonce transaction without CREATE, code, or an authorization list leaves the sender's protocol nonce unchanged.",
+    covers: ["TEMPO-NONCE1", "TEMPO-NONCE2", "TEMPO-TX3", "TEMPO-TX4"],
+    judge: |state: &TxState| {
+        if let TempoTxEnvelope::AA(aa) = state.tx.inner()
+            && !aa.tx().nonce_key.is_zero()
+        {
+            let has_create = aa.tx().calls.first().is_some_and(|c| c.to.is_create());
+            if has_create
+                || !aa.tx().tempo_authorization_list.is_empty()
+                || state.sender.before.code_hash != KECCAK256_EMPTY
+            {
+                return None;
+            }
+            return ensure!(
+                state.sender.after.nonce == state.sender.before.nonce,
+                "non-protocol nonce key {} changed sender {} protocol nonce {} -> {}",
+                aa.tx().nonce_key,
+                state.tx.signer(),
+                state.sender.before.nonce,
+                state.sender.after.nonce
+            );
+        }
+        if state.sender.before.nonce != state.tx.nonce() {
+            return ensure!(
+                false,
+                "sender {} pre-tx nonce {} != tx nonce {}",
+                state.tx.signer(),
+                state.sender.before.nonce,
+                state.tx.nonce()
+            );
+        }
+        ensure!(
+            state.sender.after.nonce > state.sender.before.nonce,
+            "sender {} protocol nonce did not advance from {}",
+            state.tx.signer(),
+            state.sender.before.nonce
+        )
+    },
+}];
+
 impl Checked<TempoHardfork> for Tx {
     const CHECKS: &'static [Check<Self>] = CHECKS;
 }
@@ -304,7 +347,9 @@ impl Checked<TempoHardfork> for Tx {
 /// Sender account transition observed around a committed non-system transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxState {
+    /// Committed non-system transaction.
     pub tx: Arc<Tx>,
+    /// Sender account state before and after execution.
     pub sender: Change<AccountState>,
 }
 
@@ -313,53 +358,6 @@ impl fmt::Display for TxState {
         write!(f, "{}", self.tx)
     }
 }
-
-pub const STATE_CHECKS: &[Check<TxState>] = &[check! {
-    id: PROTOCOL_NONCE,
-    doc: "A protocol-nonce transaction matches the sender's pre-transaction nonce and advances it by at least one, while a 2D-nonce or expiring-nonce transaction without CREATE, code, or an authorization list leaves the sender's protocol nonce unchanged.",
-    covers: ["TEMPO-NONCE1", "TEMPO-NONCE2", "TEMPO-TX3", "TEMPO-TX4"],
-    judge: |s: &TxState| {
-        let non_protocol = match s.tx.inner() {
-            TempoTxEnvelope::AA(aa) => !aa.tx().nonce_key.is_zero(),
-            _ => false,
-        };
-        if !non_protocol {
-            if s.sender.before.nonce != s.tx.nonce() {
-                return ensure!(
-                    false,
-                    "sender {} pre-tx nonce {} != tx nonce {}",
-                    s.tx.signer(),
-                    s.sender.before.nonce,
-                    s.tx.nonce()
-                );
-            }
-            return ensure!(
-                s.sender.after.nonce > s.sender.before.nonce,
-                "sender {} protocol nonce did not advance from {}",
-                s.tx.signer(),
-                s.sender.before.nonce
-            );
-        }
-        let TempoTxEnvelope::AA(aa) = s.tx.inner() else {
-            return None;
-        };
-        let has_create = aa.tx().calls.first().is_some_and(|c| c.to.is_create());
-        if has_create
-            || !aa.tx().tempo_authorization_list.is_empty()
-            || s.sender.before.code_hash != KECCAK256_EMPTY
-        {
-            return None;
-        }
-        ensure!(
-            s.sender.after.nonce == s.sender.before.nonce,
-            "non-protocol nonce key {} changed sender {} protocol nonce {} -> {}",
-            aa.tx().nonce_key,
-            s.tx.signer(),
-            s.sender.before.nonce,
-            s.sender.after.nonce
-        )
-    },
-}];
 
 /// Checks transaction invariants that need pre/post account state alongside [`Tx`].
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
@@ -385,6 +383,7 @@ pub(crate) mod tests {
 
     use alloy_consensus::{Signed, TxLegacy, transaction::Recovered};
     use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address};
+    use tempo_hardfork::constants::gas::{TEMPO_T1_BASE_FEE, TEMPO_T1_TX_GAS_LIMIT_CAP};
     use tempo_primitives::{
         AASigned, TempoSignature, TempoTransaction,
         transaction::{Call, KeychainSignature, PrimitiveSignature},
@@ -396,51 +395,9 @@ pub(crate) mod tests {
     const SENDER: Address = address!("1111111111111111111111111111111111111111");
     const SPONSOR: Address = address!("2222222222222222222222222222222222222222");
 
-    /// A successful legacy transaction with `gas_limit` that spent `gas_spent`.
-    pub(crate) fn tx(gas_limit: u64, gas_spent: u64) -> Arc<Tx> {
-        let signed = Signed::new_unchecked(
-            TxLegacy {
-                gas_limit,
-                to: TxKind::Call(Address::ZERO),
-                ..Default::default()
-            },
-            Signature::test_signature(),
-            B256::ZERO,
-        );
-        Arc::new(Tx {
-            tx: Recovered::new_unchecked(TempoTxEnvelope::Legacy(signed), SENDER),
-            fee_payer: SENDER,
-            block: BlockEnv {
-                spec: TempoHardfork::T4,
-                gas_limit: gas_limit.max(30_000_000),
-                ..Default::default()
-            },
-            gas: TxGas {
-                spent: gas_spent,
-                ..Default::default()
-            },
-            outcome: TxOutcome::Success,
-            authority: Default::default(),
-        })
-    }
-
-    /// A successful payment-lane transaction calling a TIP-20 `token`.
-    pub(crate) fn payment_tx(
-        block: BlockEnv,
-        token: Address,
-        gas_limit: u64,
-        gas_spent: u64,
-    ) -> Arc<Tx> {
-        let signed = Signed::new_unchecked(
-            TxLegacy {
-                gas_limit,
-                to: TxKind::Call(token),
-                ..Default::default()
-            },
-            Signature::test_signature(),
-            B256::ZERO,
-        );
-        Arc::new(Tx {
+    pub(crate) fn legacy_tx(block: BlockEnv, inner: TxLegacy, gas_spent: u64) -> Tx {
+        let signed = Signed::new_unchecked(inner, Signature::test_signature(), B256::ZERO);
+        Tx {
             tx: Recovered::new_unchecked(TempoTxEnvelope::Legacy(signed), SENDER),
             fee_payer: SENDER,
             block,
@@ -450,7 +407,24 @@ pub(crate) mod tests {
             },
             outcome: TxOutcome::Success,
             authority: Default::default(),
-        })
+        }
+    }
+
+    /// A successful legacy transaction with `gas_limit` that spent `gas_spent`.
+    pub(crate) fn tx(gas_limit: u64, gas_spent: u64) -> Arc<Tx> {
+        Arc::new(legacy_tx(
+            BlockEnv {
+                spec: TempoHardfork::T4,
+                gas_limit: gas_limit.max(TEMPO_T1_TX_GAS_LIMIT_CAP),
+                ..Default::default()
+            },
+            TxLegacy {
+                gas_limit,
+                to: TxKind::Call(Address::ZERO),
+                ..Default::default()
+            },
+            gas_spent,
+        ))
     }
 
     fn aa_tx(
@@ -501,27 +475,31 @@ pub(crate) mod tests {
         assert!(fired(&tx(21_000, 21_000)).is_empty());
         assert_eq!(fired(&tx(21_000, 21_001)), [GAS_LIMIT]);
 
-        // Over T1A 30M cap breaks GAS_BOUNDS.
-        let mut over_cap = (*tx(30_000_001, 21_000)).clone();
-        over_cap.block.gas_limit = 60_000_000;
-        assert_eq!(fired(&over_cap), [GAS_BOUNDS]);
+        let mut over_tx_cap = (*tx(TEMPO_T1_TX_GAS_LIMIT_CAP + 1, 21_000)).clone();
+        over_tx_cap.block.gas_limit = 60_000_000;
+        assert_eq!(fired(&over_tx_cap), [GAS_BOUNDS]);
 
-        // Refund over 20% breaks pre-T7 but holds on T7.
-        let mut refund = (*tx(100_000, 100_000)).clone();
-        refund.gas.refunded = 25_000;
-        refund.block.spec = TempoHardfork::T6;
-        assert_eq!(fired(&refund), [GAS_BOUNDS]);
-        refund.block.spec = TempoHardfork::T7;
-        assert!(fired(&refund).is_empty());
+        let mut over_refund_cap = (*tx(100_000, 100_000)).clone();
+        over_refund_cap.gas.refunded = 25_000;
+        over_refund_cap.block.spec = TempoHardfork::T6;
+        assert_eq!(fired(&over_refund_cap), [GAS_BOUNDS]);
+        over_refund_cap.block.spec = TempoHardfork::T7;
+        assert!(fired(&over_refund_cap).is_empty());
     }
 
     #[test]
     fn gas_price_value_and_chain_id_checks() {
-        let mut t = (*tx(50_000, 21_000)).clone();
-        t.block.basefee = 20_000_000_000;
-        assert_eq!(fired(&t), [GAS_PRICE]);
+        let mut underpriced = (*tx(50_000, 21_000)).clone();
+        underpriced.block.basefee = TEMPO_T1_BASE_FEE;
+        assert_eq!(fired(&underpriced), [GAS_PRICE]);
 
-        let signed = Signed::new_unchecked(
+        let wrong_value_and_chain = legacy_tx(
+            BlockEnv {
+                spec: TempoHardfork::T4,
+                chain_id: 1,
+                gas_limit: TEMPO_T1_TX_GAS_LIMIT_CAP,
+                ..Default::default()
+            },
             TxLegacy {
                 chain_id: Some(99),
                 gas_limit: 50_000,
@@ -529,26 +507,9 @@ pub(crate) mod tests {
                 value: U256::from(1),
                 ..Default::default()
             },
-            Signature::test_signature(),
-            B256::ZERO,
+            21_000,
         );
-        let bad = Tx {
-            tx: Recovered::new_unchecked(TempoTxEnvelope::Legacy(signed), SENDER),
-            fee_payer: SENDER,
-            block: BlockEnv {
-                spec: TempoHardfork::T4,
-                chain_id: 1,
-                gas_limit: 30_000_000,
-                ..Default::default()
-            },
-            gas: TxGas {
-                spent: 21_000,
-                ..Default::default()
-            },
-            outcome: TxOutcome::Success,
-            authority: Default::default(),
-        };
-        assert_eq!(fired(&bad), [ZERO_VALUE, CHAIN_ID]);
+        assert_eq!(fired(&wrong_value_and_chain), [ZERO_VALUE, CHAIN_ID]);
     }
 
     #[test]
@@ -557,7 +518,7 @@ pub(crate) mod tests {
             spec: TempoHardfork::T4,
             chain_id: 1,
             timestamp: 100,
-            gas_limit: 30_000_000,
+            gas_limit: TEMPO_T1_TX_GAS_LIMIT_CAP,
             ..Default::default()
         };
         let sig =
@@ -578,9 +539,7 @@ pub(crate) mod tests {
         );
         assert!(fired(&valid).is_empty());
 
-        // Self-sponsored on T2+ breaks FEE_PAYER, CREATE at index 1 breaks AA_CALLS,
-        // and valid_before == timestamp breaks TIME_WINDOW.
-        let broken = aa_tx(
+        let self_sponsored_invalid_batch = aa_tx(
             block,
             TempoTransaction {
                 chain_id: 1,
@@ -596,14 +555,16 @@ pub(crate) mod tests {
             sig,
             SENDER,
         );
-        assert_eq!(fired(&broken), [AA_CALLS, TIME_WINDOW, FEE_PAYER]);
+        assert_eq!(
+            fired(&self_sponsored_invalid_batch),
+            [AA_CALLS, TIME_WINDOW, FEE_PAYER]
+        );
 
-        // Access-key CREATE breaks AA_CALLS on T3+.
         let keychain_sig = TempoSignature::Keychain(KeychainSignature::new(
             SENDER,
             PrimitiveSignature::Secp256k1(Signature::test_signature()),
         ));
-        let kc_create = aa_tx(
+        let keychain_create = aa_tx(
             block,
             TempoTransaction {
                 chain_id: 1,
@@ -614,12 +575,12 @@ pub(crate) mod tests {
             keychain_sig,
             SENDER,
         );
-        assert_eq!(fired(&kc_create), [AA_CALLS]);
+        assert_eq!(fired(&keychain_create), [AA_CALLS]);
     }
 
     #[test]
     fn protocol_nonce_check_distinguishes_protocol_and_2d_nonces() {
-        let base = TxState {
+        let advanced = TxState {
             tx: tx(21_000, 21_000),
             sender: Change {
                 before: AccountState {
@@ -632,21 +593,21 @@ pub(crate) mod tests {
                 },
             },
         };
-        assert!(fired_state(&base, TempoHardfork::T4).is_empty());
+        assert!(fired_state(&advanced, TempoHardfork::T4).is_empty());
 
         let stuck = TxState {
             sender: Change {
                 before: AccountState::EMPTY,
                 after: AccountState::EMPTY,
             },
-            ..base
+            ..advanced
         };
         assert_eq!(fired_state(&stuck, TempoHardfork::T4), [PROTOCOL_NONCE]);
 
         let block = BlockEnv {
             spec: TempoHardfork::T4,
             chain_id: 1,
-            gas_limit: 30_000_000,
+            gas_limit: TEMPO_T1_TX_GAS_LIMIT_CAP,
             ..Default::default()
         };
         let sig =
