@@ -66,7 +66,7 @@ use zone_evm::ZoneEvmConfig;
 use zone_precompiles::{
     L1StorageReader as _, ZoneOutbox,
     address_registry::{self, ZoneAddressRegistry},
-    ecies, ff1,
+    chaum_pedersen, ecies, ff1,
     inbox::ZoneInbox,
     tempo_state::{TEMPO_BLOCK_NUMBER_SLOT, slots::TEMPO_BLOCK_NUMBER_OFFSET},
     zone_identity::{TransferKind, ZoneIdentity},
@@ -595,8 +595,8 @@ impl Reads<'_, '_> {
                     {
                         Some(Some(recipient)) => {
                             to = Some(recipient);
-                            // Admission is judged only on the shared secret the key derives: any
-                            // other lets the inbox refund the deposit as undecryptable.
+                            // Admission is judged on the shared secret the key derives and a valid
+                            // proof of it: anything else lets the inbox refund the deposit.
                             if decryption.is_some_and(|d| honest_decryption(&deposit, d)) {
                                 originator = Some(deposit.sender);
                             }
@@ -1115,13 +1115,14 @@ fn scoped_accounts(
 }
 
 /// Whether `decryption` carries the shared secret the sequencer's key derives for `deposit`,
-/// as an honest sequencer proves it. Only then must the inbox decrypt the deposit as the key does.
+/// with a Chaum-Pedersen proof the inbox accepts, as an honest sequencer proves it. Only then must
+/// the inbox decrypt the deposit as the key does.
 fn honest_decryption(deposit: &Deposit, decryption: &DecryptionData) -> bool {
     let Ok(secret) = k256::SecretKey::from_slice(SEQUENCER_ENCRYPTION_KEY.as_slice()) else {
         return false;
     };
     let payload = &deposit.encrypted;
-    ecies::compute_ecdh_proof(
+    let derived = ecies::compute_ecdh_proof(
         &secret,
         &payload.ephemeralPubkeyX,
         payload.ephemeralPubkeyYParity,
@@ -1129,7 +1130,18 @@ fn honest_decryption(deposit: &Deposit, decryption: &DecryptionData) -> bool {
     .is_some_and(|proof| {
         (proof.shared_secret, proof.shared_secret_y_parity)
             == (decryption.sharedSecret, decryption.sharedSecretYParity)
-    })
+    });
+    let (key_x, key_y_parity) = ecies::compressed_x_and_parity(secret.public_key().as_affine());
+    derived
+        && chaum_pedersen::verify(
+            &payload.ephemeralPubkeyX.0,
+            payload.ephemeralPubkeyYParity,
+            &decryption.sharedSecret.0,
+            decryption.sharedSecretYParity,
+            &key_x.0,
+            key_y_parity,
+            &decryption.cpProof,
+        )
 }
 
 /// The Tempo block number the zone is anchored to.
@@ -1160,5 +1172,72 @@ impl StorageOps for Word {
 
     fn load(&self, _: U256) -> tempo_precompiles::Result<U256> {
         Ok(self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempo_contracts::zones::{ChaumPedersenProof, DepositPayload};
+
+    /// A deposit to the fixture key and the decryption an honest sequencer gives it.
+    fn honestly_decrypted() -> (Deposit, DecryptionData) {
+        let secret = k256::SecretKey::from_slice(SEQUENCER_ENCRYPTION_KEY.as_slice()).unwrap();
+        let (key_x, key_y_parity) = ecies::compressed_x_and_parity(secret.public_key().as_affine());
+        let args = ecies::encrypt_deposit(
+            &key_x,
+            key_y_parity,
+            Address::repeat_byte(0x11),
+            B256::ZERO,
+            Address::repeat_byte(0x22),
+            Address::repeat_byte(0x33),
+            U256::ZERO,
+        )
+        .unwrap();
+        let deposit = Deposit {
+            token: Address::ZERO,
+            sender: Address::repeat_byte(0x22),
+            amount: 1,
+            tempoRefundRecipient: Address::repeat_byte(0x22),
+            keyIndex: U256::ZERO,
+            encrypted: DepositPayload {
+                ephemeralPubkeyX: args.eph_pub_x,
+                ephemeralPubkeyYParity: args.eph_pub_y_parity,
+                ciphertext: args.ciphertext.into(),
+                nonce: args.nonce.into(),
+                tag: args.tag.into(),
+            },
+        };
+        let proof =
+            ecies::compute_ecdh_proof(&secret, &args.eph_pub_x, args.eph_pub_y_parity).unwrap();
+        let decryption = DecryptionData {
+            sharedSecret: proof.shared_secret,
+            sharedSecretYParity: proof.shared_secret_y_parity,
+            cpProof: proof.cp_proof,
+        };
+        (deposit, decryption)
+    }
+
+    #[test]
+    fn only_a_proven_shared_secret_admits_an_encrypted_deposit() {
+        let (deposit, decryption) = honestly_decrypted();
+        assert!(honest_decryption(&deposit, &decryption));
+
+        let mut forged = decryption.clone();
+        forged.cpProof = ChaumPedersenProof {
+            s: B256::repeat_byte(1),
+            c: decryption.cpProof.c,
+        };
+        assert!(
+            !honest_decryption(&deposit, &forged),
+            "an invalid proof lets the inbox refund"
+        );
+
+        let mut wrong = decryption;
+        wrong.sharedSecretYParity ^= 1;
+        assert!(
+            !honest_decryption(&deposit, &wrong),
+            "another point lets the inbox refund"
+        );
     }
 }
