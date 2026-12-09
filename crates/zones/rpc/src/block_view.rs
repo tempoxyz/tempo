@@ -156,6 +156,8 @@ pub fn verify(
         .iter()
         .filter(|transaction| readable(transaction.from()));
     match &view.transactions {
+        // An empty list carries no form: JSON `[]` decodes as `Full` either way.
+        BlockTransactions::Full(viewed) if viewed.is_empty() => {}
         BlockTransactions::Full(viewed) if full => {
             for viewed in viewed {
                 let source = expected.next().ok_or(Error::TransactionSet)?;
@@ -545,6 +547,15 @@ mod tests {
         let hashes: Vec<_> = view.transactions.hashes().collect();
         assert_eq!(hashes, [fixture_hash(1), fixture_hash(3)]);
         assert_eq!(view.transactions.is_full(), full);
+    }
+
+    #[test_case(true)]
+    #[test_case(false)]
+    fn empty_view_verifies_after_json_round_trip(full: bool) {
+        let source = fixture();
+        let view = filter_block(source.clone(), readable_by(&[]), full).unwrap();
+        let decoded: RpcBlock = serde_json::from_value(to_value(&view)).unwrap();
+        assert_eq!(verify(&source, readable_by(&[]), full, &decoded), Ok(()));
     }
 
     #[test]
