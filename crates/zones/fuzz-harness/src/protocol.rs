@@ -248,20 +248,24 @@ impl Reads<'_, '_> {
                     && frame.caller != ZONE_INBOX_ADDRESS
                     && frame.caller != ZONE_OUTBOX_ADDRESS
             })
-            .filter(|frame| {
-                matches!(
-                    ITIP20::ITIP20Calls::abi_decode_with_config(&frame.input, config),
-                    Ok(ITIP20::ITIP20Calls::transfer(_)
-                        | ITIP20::ITIP20Calls::transferWithMemo(_)
-                        | ITIP20::ITIP20Calls::transferFrom(_)
-                        | ITIP20::ITIP20Calls::transferFromWithMemo(_))
-                )
-            })
             .filter_map(|frame| {
+                use ITIP20::ITIP20Calls as C;
+                let call = C::abi_decode_with_config(&frame.input, config).ok()?;
+                let end = match call {
+                    C::transfer(_) | C::transferFrom(_) | C::transferFromWithMemo(_) => {
+                        call_end(frame)?
+                    }
+                    // It returns nothing, so an empty return is its success.
+                    C::transferWithMemo(_) if matches!(frame.outcome, Outcome::Return(_)) => {
+                        CallEnd::Returned
+                    }
+                    C::transferWithMemo(_) => call_end(frame)?,
+                    _ => return None,
+                };
                 Some(TransferCall {
                     token: frame.target,
                     caller: frame.caller,
-                    end: call_end(frame)?,
+                    end,
                 })
             })
             .collect();
