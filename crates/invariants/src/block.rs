@@ -106,10 +106,7 @@ pub const CHECKS: &[Check<Block>] = &[
         tip: "TIP-1010",
         covers: ["BGL1", "BGL2", "BGL5", "BGL6", "BGL8"],
         judge: |b: &Block| {
-            // Chains without a separate general lane (such as zones) set general_gas_limit to 0.
-            if b.env.general_gas_limit == 0
-                || b.txs.iter().all(|committed| committed.tx.is_system_tx())
-            {
+            if b.txs.iter().all(|committed| committed.tx.is_system_tx()) {
                 return None;
             }
             let mut general = 0u64;
@@ -321,11 +318,20 @@ mod tests {
             [NON_SHARED_GAS]
         );
 
-        let invalid_shared = block_env(TempoHardfork::T4, 10_000_000, 0, 20_000_000);
+        let invalid_shared = block_env(TempoHardfork::T4, 10_000_000, 10_000_000, 20_000_000);
         assert_eq!(
             fired(invalid_shared, [(tx(21_000, 21_000), 21_000)]),
             [NON_SHARED_GAS]
         );
+
+        let zero_general = block_env(TempoHardfork::T4, 60_000_000, 0, 0);
+        assert_eq!(
+            fired(zero_general, [(tx(21_000, 21_000), 21_000)]),
+            [GENERAL_GAS]
+        );
+        let payment_under_zero_general =
+            payment_tx(zero_general, PATH_USD_ADDRESS, 25_000_000, 25_000_000);
+        assert!(fired(zero_general, [(payment_under_zero_general, 25_000_000)]).is_empty());
     }
 
     #[test]

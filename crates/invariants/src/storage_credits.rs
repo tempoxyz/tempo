@@ -138,10 +138,20 @@ pub const CHECKS: &[Check<CreditStep>] = &[check! {
         }
         let mut total_paid = 0u128;
         for account in &step.accounts {
-            let delta = i128::from(account.credits.after) - i128::from(account.credits.before);
+            let delta = account
+                .credits
+                .map_or(0, |credits| i128::from(credits.after) - i128::from(credits.before));
             let net_slots = i128::from(account.created) - i128::from(account.cleared);
             let paid = delta + net_slots;
-            if !account.destroyed {
+            let may_saturate = account.credits.is_none_or(|credits| {
+                credits.before == u64::MAX
+                    || credits.after == u64::MAX
+                    || credits
+                        .before
+                        .checked_add(step.tx.gas.spent.max(account.cleared))
+                        .is_none()
+            });
+            if !account.destroyed && !may_saturate {
                 if delta < -i128::from(account.created) {
                     return ensure!(
                         false,
@@ -151,7 +161,7 @@ pub const CHECKS: &[Check<CreditStep>] = &[check! {
                         account.created
                     );
                 }
-                if account.credits.before < u64::MAX && account.credits.after < u64::MAX && paid < 0 {
+                if paid < 0 {
                     return ensure!(
                         false,
                         "account {} cleared {} and created {} slots but credit delta was {delta}",
@@ -209,8 +219,8 @@ impl fmt::Display for CreditStep {
 pub struct AccountCredits {
     /// Account owning the storage slots and credit balance.
     pub owner: Address,
-    /// Credit balance before and after the transaction.
-    pub credits: Change<u64>,
+    /// Credit balance before and after the transaction, when known.
+    pub credits: Option<Change<u64>>,
     /// Storage slots transitioned from zero to non-zero.
     pub created: u64,
     /// Storage slots transitioned from non-zero to zero.
@@ -269,9 +279,10 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         }
     }
 
-    let mut credit_changes: BTreeMap<Address, Change<u64>> = diff
+    let mut credit_changes: BTreeMap<Address, Option<Change<u64>>> = diff
         .address_keyed::<u64>(STORAGE_CREDITS_ADDRESS)
         .filter(|(owner, change)| !is_tip1060_exempt(*owner) && change.before != change.after)
+        .map(|(owner, change)| (owner, Some(change)))
         .collect();
 
     // Include non-exempt accounts that created or cleared slots without a credit write so
@@ -280,14 +291,15 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         if counts.cleared == 0 && counts.created == 0 {
             continue;
         }
-        if let Entry::Vacant(vacant) = credit_changes.entry(owner)
-            && let Some(word) = reader.sload(STORAGE_CREDITS_ADDRESS, StorageCredits::slot(owner))
-            && let Ok(balance) = u64::try_from(word)
-        {
-            vacant.insert(Change {
-                before: balance,
-                after: balance,
-            });
+        if let Entry::Vacant(vacant) = credit_changes.entry(owner) {
+            let credits = reader
+                .sload(STORAGE_CREDITS_ADDRESS, StorageCredits::slot(owner))
+                .and_then(|word| u64::try_from(word).ok())
+                .map(|balance| Change {
+                    before: balance,
+                    after: balance,
+                });
+            vacant.insert(credits);
         }
     }
 
@@ -388,6 +400,7 @@ mod tests {
     struct MemReader {
         spec: TempoHardfork,
         precompile_active: bool,
+        sparse_storage: bool,
         storage: BTreeMap<(Address, U256), U256>,
         accounts: BTreeMap<Address, Change<AccountState>>,
         report: crate::Report,
@@ -398,6 +411,7 @@ mod tests {
             Self {
                 spec,
                 precompile_active: true,
+                sparse_storage: false,
                 storage: BTreeMap::new(),
                 accounts: BTreeMap::new(),
                 report: crate::Report::default(),
@@ -436,12 +450,11 @@ mod tests {
         }
 
         fn sload(&mut self, address: Address, slot: U256) -> Option<U256> {
-            Some(
-                self.storage
-                    .get(&(address, slot))
-                    .copied()
-                    .unwrap_or(U256::ZERO),
-            )
+            match self.storage.get(&(address, slot)).copied() {
+                Some(word) => Some(word),
+                None if self.sparse_storage => None,
+                None => Some(U256::ZERO),
+            }
         }
 
         fn account(&mut self, address: Address) -> Option<Change<AccountState>> {
@@ -526,7 +539,7 @@ mod tests {
     ) -> AccountCredits {
         AccountCredits {
             owner: CONTRACT,
-            credits: Change { before, after },
+            credits: Some(Change { before, after }),
             created,
             cleared,
             destroyed,
@@ -667,6 +680,11 @@ mod tests {
         run_check(&mut reader, &underpriced_diff);
         assert_eq!(reader.fired(), [CONSERVATION]);
 
+        let mut sparse_reader = MemReader::new(TempoHardfork::T7);
+        sparse_reader.sparse_storage = true;
+        run_check(&mut sparse_reader, &underpriced_diff);
+        assert_eq!(sparse_reader.fired(), [CONSERVATION]);
+
         let eoa_debit = SlotChange {
             address: STORAGE_CREDITS_ADDRESS,
             slot: StorageCredits::slot(EOA),
@@ -735,5 +753,12 @@ mod tests {
 
         let same_tx_selfdestruct = credit_step(100_000, 30_000, account_credits(1, 0, 0, 0, true));
         assert!(fired_step(&same_tx_selfdestruct, TempoHardfork::T7).is_empty());
+
+        let saturate_then_spend = credit_step(
+            100_000,
+            30_000,
+            account_credits(u64::MAX - 1, u64::MAX - 2, 0, 0, false),
+        );
+        assert!(fired_step(&saturate_then_spend, TempoHardfork::T7).is_empty());
     }
 }
