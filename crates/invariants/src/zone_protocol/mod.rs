@@ -309,12 +309,15 @@ pub struct QueueEntry {
     /// The Tempo account a refund of the entry pays; `None` for a bounce-back, which has none.
     pub refund_to: Option<Address>,
     /// The zone account the entry pays: for a bounce-back the fallback recipient its withdrawal
-    /// stored, for a virtual deposit the registry's recipient its address resolves to; `None` for
-    /// an encrypted deposit, or when unread or unresolved.
+    /// stored, for an encrypted deposit the recipient its ciphertext authenticates, for a virtual
+    /// deposit the registry's recipient its address resolves to; `None` when unread or
+    /// unresolved.
     pub to: Option<Address>,
-    /// Whether the entry is a virtual deposit the harness read resolves to no recipient: its
-    /// address does not decode for the zone, its key is unset or its master ID unregistered. The
-    /// inbox refunds such a deposit silently.
+    /// Whether the entry is a deposit the harness read resolves to no recipient, so the inbox may
+    /// not credit it: an encrypted deposit whose named key is not the sequencer's or whose
+    /// ciphertext does not open, which the inbox refunds; a virtual deposit whose address does not
+    /// decode for the zone, whose key is unset or whose master ID is unregistered, which it
+    /// refunds silently.
     pub unresolved: bool,
     /// The inbox events naming the entry, in order.
     pub settled: Vec<Settled>,

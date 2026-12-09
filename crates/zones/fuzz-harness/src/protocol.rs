@@ -66,14 +66,14 @@ use zone_evm::ZoneEvmConfig;
 use zone_precompiles::{
     L1StorageReader as _, ZoneOutbox,
     address_registry::{self, ZoneAddressRegistry},
-    ff1,
+    ecies, ff1,
     inbox::ZoneInbox,
     tempo_state::{TEMPO_BLOCK_NUMBER_SLOT, slots::TEMPO_BLOCK_NUMBER_OFFSET},
     zone_identity::{TransferKind, ZoneIdentity},
 };
 use zone_primitives::constants::{TEMPO_STATE_ADDRESS, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS};
 
-use crate::engine::L1;
+use crate::engine::{L1, SEQUENCER_ENCRYPTION_KEY};
 
 /// The zone protocol checks, for the harness's catalog.
 pub(crate) fn catalog() -> impl Iterator<Item = InvariantInfo> {
@@ -572,15 +572,23 @@ impl Reads<'_, '_> {
         let spec = self.state.env().spec;
         let mut tail = self.before(&ZoneInbox::new().processed_deposit_queue_hash)?;
         let mut entries = Vec::with_capacity(call.deposits.len());
+        // Deposits are judged against the anchor `advanceTempo` advanced to.
+        let anchor = self.after(&anchor_slot());
         for queued in &call.deposits {
             let data = &queued.depositData;
-            // The zone account a bounce-back or virtual deposit pays, and whether a virtual deposit
-            // resolves to none.
+            // The zone account an entry pays, and whether an encrypted or virtual deposit resolves
+            // to none.
             let mut to = None;
             let mut unresolved = false;
             let (entry, encoded) = match queued.depositType {
                 DepositType::Deposit => {
                     let deposit = Deposit::abi_decode(data).ok()?;
+                    match anchor.and_then(|anchor| self.deposit_recipient(portal, &deposit, anchor))
+                    {
+                        Some(Some(recipient)) => to = Some(recipient),
+                        Some(None) => unresolved = true,
+                        None => {}
+                    }
                     let entry = (EntryKind::Deposit, deposit.token, deposit.amount);
                     let refund = Some(deposit.tempoRefundRecipient);
                     (
@@ -631,8 +639,6 @@ impl Reads<'_, '_> {
             });
         }
 
-        // Deposits are judged against the anchor `advanceTempo` advanced to.
-        let anchor = self.after(&anchor_slot());
         let processed = &ZoneInbox::new().processed_deposit_number;
         let positions = match anchor {
             Some(anchor) if !self.state.evm_config().portal_address().is_zero() => (|| {
@@ -881,6 +887,42 @@ impl Reads<'_, '_> {
             return None;
         }
         read.ok()
+    }
+
+    /// The zone account an encrypted deposit pays, recovered independently of the inbox and of the
+    /// decryption the sequencer supplied: its ciphertext opened with the private key the sequencer
+    /// holds, [`SEQUENCER_ENCRYPTION_KEY`], when the key the deposit names on Tempo at `anchor` is
+    /// that key. `Some(None)` when the key it names is another or its ciphertext does not open,
+    /// so the inbox can only refund it, `None` when the state cannot say.
+    fn deposit_recipient(
+        &self,
+        portal: &ZonePortalStorage,
+        deposit: &Deposit,
+        anchor: u64,
+    ) -> Option<Option<Address>> {
+        let index = usize::try_from(deposit.keyIndex).ok()?;
+        let named = &portal.encryption_keys[index];
+        let named = (
+            self.l1(&named.x, anchor)?,
+            self.l1(&named.y_parity, anchor)?,
+        );
+        let secret = k256::SecretKey::from_slice(SEQUENCER_ENCRYPTION_KEY.as_slice()).ok()?;
+        if named != ecies::compressed_x_and_parity(secret.public_key().as_affine()) {
+            return Some(None);
+        }
+        let payload = &deposit.encrypted;
+        let decrypted = ecies::decrypt_deposit(
+            &secret,
+            &payload.ephemeralPubkeyX,
+            payload.ephemeralPubkeyYParity,
+            &payload.ciphertext,
+            &payload.nonce.0,
+            &payload.tag.0,
+            self.state.evm_config().portal_address(),
+            deposit.keyIndex,
+            deposit.sender,
+        );
+        Some(decrypted.map(|decrypted| decrypted.to))
     }
 
     /// The zone account a virtual deposit to `destination` resolves to, read independently of the

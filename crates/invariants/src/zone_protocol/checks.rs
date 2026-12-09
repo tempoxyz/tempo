@@ -383,7 +383,8 @@ pub const CHECKS: &[Check<Executed>] = &[
     // Each deposit-queue entry an `advanceTempo` imports settles once, as the queue holds it: an
     // encrypted deposit is credited or refunded, a bounce-back credited or parked, a virtual
     // deposit credited, refunded or (unresolved) refunded silently, and one the sequencer rejected
-    // only refunded, never resolved. A credit pays the entry's token and amount, and a refund names
+    // only refunded, never resolved. A credit pays the entry's token and amount to the recipient its
+    // ciphertext, address or withdrawal names, never one that resolves to none, and a refund names
     // a recipient only when the registry or the token refuses it the deposit.
     // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1094.md#L398>
     // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L339-L351>
@@ -397,6 +398,7 @@ pub const CHECKS: &[Check<Executed>] = &[
             let fits = settled.iter().all(|s| match (entry.kind, s) {
                 (_, Settled::Credited { token, to, amount, event, refusable }) => {
                     !matches!(entry.kind, EntryKind::Virtual { rejected: true })
+                        && !entry.unresolved
                         && event.credits(entry.kind)
                         && *refusable != Some(true)
                         && (*token, *amount) == (entry.token, entry.amount)
@@ -961,7 +963,7 @@ mod tests {
             token: TOKEN,
             amount,
             refund_to: (kind != EntryKind::BounceBack).then_some(ALICE),
-            to: (kind == EntryKind::BounceBack).then_some(BOB),
+            to: matches!(kind, EntryKind::Deposit | EntryKind::BounceBack).then_some(BOB),
             unresolved: false,
             settled: vec![settled],
         }
@@ -1734,6 +1736,44 @@ mod tests {
         assert_eq!(broken(&m), ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]);
         bounce_unread(&mut m);
         assert_eq!(broken(&m), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_encrypted_deposit_credited_to_another_breaks_settlement() {
+        let mut m = advanced();
+        let entries = &mut m.settlement.as_mut().unwrap().entries;
+        let Settled::Credited { to, .. } = &mut entries[0].settled[0] else {
+            panic!("the deposit is credited");
+        };
+        *to = ALICE;
+        m.transfers = vec![moved(Address::ZERO, ALICE, 50)];
+        assert_eq!(broken(&m), ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]);
+        bounce_unread(&mut m);
+        assert_eq!(broken(&m), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_encrypted_deposit_that_does_not_open_credited_breaks_settlement() {
+        let mut m = advanced();
+        let deposit = &mut m.settlement.as_mut().unwrap().entries[0];
+        deposit.to = None;
+        deposit.unresolved = true;
+        assert_eq!(broken(&m), ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]);
+        deposit_refunded(&mut m);
+        assert_eq!(broken(&m), Vec::<String>::new());
+    }
+
+    /// Refunds [`advanced`]'s encrypted deposit instead of crediting it.
+    fn deposit_refunded(m: &mut Executed) {
+        m.settlement.as_mut().unwrap().entries[0].settled = vec![Settled::Refused {
+            to: None,
+            refusable: None,
+            named: None,
+        }];
+        m.transfers.clear();
+        let mut refund = withdrawal(5, 50, 0);
+        refund.requested.to = ALICE;
+        m.withdrawals.push(refund);
     }
 
     fn bounce_unread(m: &mut Executed) {
