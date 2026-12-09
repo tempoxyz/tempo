@@ -1,5 +1,5 @@
 //! The account keychain: the access key that signed a committed transaction, judged against its
-//! row and spending limits around the transaction.
+//! row and spending limits around the transaction, and the key authorization it carried.
 
 use std::{fmt, sync::Arc};
 
@@ -18,8 +18,10 @@ use crate::{
     Change, Tx,
     configurable_account::Role,
     model::{Reader, Scope, around},
+    storage::Diff,
 };
 
+pub mod authorization;
 mod checks;
 
 pub use checks::{CHECKS, EXPIRED, REVOKED, SPEND_LIMIT};
@@ -83,7 +85,55 @@ fn remaining(limit: &SpendingLimitState, is_t7: bool) -> U256 {
     }
 }
 
-/// Checks the access key that signed the step's transaction, if one did.
+/// The row of `account`'s key `key_id` around the step.
+fn key_around<R: Reader>(
+    reader: &mut R,
+    diff: &Diff,
+    account: Address,
+    key_id: Address,
+) -> Option<Change<AuthorizedKey>> {
+    let row = Slot::<AuthorizedKey>::new(
+        key_id.mapping_slot(account.mapping_slot(slots::KEYS)),
+        ACCOUNT_KEYCHAIN_ADDRESS,
+    );
+    around(reader, diff, &row)
+}
+
+/// The limit of `account`'s key `key_id` in `token` around the step.
+fn limit_around<R: Reader>(
+    reader: &mut R,
+    diff: &Diff,
+    account: Address,
+    key_id: Address,
+    token: Address,
+) -> Option<Change<SpendingLimitState>> {
+    let limits = Mapping::<_, Mapping<Address, SpendingLimitState>>::new(
+        slots::SPENDING_LIMITS,
+        ACCOUNT_KEYCHAIN_ADDRESS,
+    );
+    let limit = &limits[AccountKeychain::spending_limit_key(account, key_id)][token];
+    let remaining = around(reader, diff, &limit.remaining)?;
+    let max = around(reader, diff, &limit.max)?;
+    let period = around(reader, diff, &limit.period)?;
+    let period_end = around(reader, diff, &limit.period_end)?;
+    Some(Change {
+        before: SpendingLimitState {
+            remaining: remaining.before,
+            max: max.before,
+            period: period.before,
+            period_end: period_end.before,
+        },
+        after: SpendingLimitState {
+            remaining: remaining.after,
+            max: max.after,
+            period: period.after,
+            period_end: period_end.after,
+        },
+    })
+}
+
+/// Checks the access key that signed the step's transaction and the key authorization it
+/// carries, if any.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let Some(diff) = scope.diff else {
         return;
@@ -97,28 +147,26 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     if !reader.is_precompile(&ACCOUNT_KEYCHAIN_ADDRESS) {
         return;
     }
-    let Some(key_id) = tx
+    let access_key = tx
         .authority
         .keys
         .iter()
         .find(|key| key.role == Role::AccessKey)
-        .map(|key| key.account)
-    else {
+        .map(|key| key.account);
+    let authorization = aa.tx().key_authorization.as_ref();
+    if let Some(authorization) = authorization
+        && let Some(model) =
+            authorization::KeyAuthorizationTx::new(reader, diff, tx, authorization, access_key)
+    {
+        reader.run(authorization::CHECKS, &model);
+    }
+    let Some(key_id) = access_key else {
         return;
     };
     let account = tx.signer();
-    let row = Slot::<AuthorizedKey>::new(
-        key_id.mapping_slot(account.mapping_slot(slots::KEYS)),
-        ACCOUNT_KEYCHAIN_ADDRESS,
-    );
-    let Some(key) = around(reader, diff, &row) else {
+    let Some(key) = key_around(reader, diff, account, key_id) else {
         return;
     };
-    let limits = Mapping::<_, Mapping<Address, SpendingLimitState>>::new(
-        slots::SPENDING_LIMITS,
-        ACCOUNT_KEYCHAIN_ADDRESS,
-    );
-    let limits = &limits[AccountKeychain::spending_limit_key(account, key_id)];
     let updated: Vec<_> = diff
         .events::<SpendingLimitUpdated>(ACCOUNT_KEYCHAIN_ADDRESS)
         .into_iter()
@@ -134,40 +182,18 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             token.spends.push(spend);
             continue;
         }
-        let limit = &limits[spend.token];
-        let (Some(remaining), Some(max), Some(period), Some(period_end)) = (
-            around(reader, diff, &limit.remaining),
-            around(reader, diff, &limit.max),
-            around(reader, diff, &limit.period),
-            around(reader, diff, &limit.period_end),
-        ) else {
+        let Some(limit) = limit_around(reader, diff, account, key_id, spend.token) else {
             return;
         };
         tokens.push(TokenSpends {
             token: spend.token,
-            limit: Change {
-                before: SpendingLimitState {
-                    remaining: remaining.before,
-                    max: max.before,
-                    period: period.before,
-                    period_end: period_end.before,
-                },
-                after: SpendingLimitState {
-                    remaining: remaining.after,
-                    max: max.after,
-                    period: period.after,
-                    period_end: period_end.after,
-                },
-            },
+            limit,
             limit_updated: updated.contains(&spend.token),
             spends: vec![spend],
         });
     }
-    let authorizes_itself = aa
-        .tx()
-        .key_authorization
-        .as_ref()
-        .is_some_and(|authorization| authorization.key_id == key_id);
+    let authorizes_itself =
+        authorization.is_some_and(|authorization| authorization.key_id == key_id);
     reader.run(
         CHECKS,
         &AccessKeyTx {

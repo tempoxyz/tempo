@@ -3737,8 +3737,9 @@ fn successful_aa_batch_applies_every_call_in_order() {
 }
 
 /// An access key [`SENDER`] authorizes in its first transaction, with a limit of 1,000,000
-/// pathUSD, then signs `calls` with at nonce 1.
-fn access_key_txs(calls: Vec<Call>) -> Vec<Bytes> {
+/// pathUSD, then signs a transaction making `calls` at nonce 1, in the keychain signature version
+/// `hardfork` accepts.
+fn access_key_txs(hardfork: TempoHardfork, calls: Vec<Call>) -> Vec<Bytes> {
     let key = address!("00000000000000000000000000000000000000c1");
     let authorization = KeyAuthorization {
         limits: Some(vec![TokenLimit {
@@ -3767,11 +3768,17 @@ fn access_key_txs(calls: Vec<Call>) -> Vec<Bytes> {
         calls,
         ..fee
     };
-    let hash = KeychainSignature::signing_hash(spend.signature_hash(), SENDER);
-    let signature = TempoSignature::Keychain(KeychainSignature::new(
-        SENDER,
-        PrimitiveSignature::Secp256k1(mock::secp256k1(key, &hash)),
-    ));
+    let signature = if hardfork.is_t1c() {
+        let hash = KeychainSignature::signing_hash(spend.signature_hash(), SENDER);
+        KeychainSignature::new(
+            SENDER,
+            PrimitiveSignature::Secp256k1(mock::secp256k1(key, &hash)),
+        )
+    } else {
+        let signature = mock::secp256k1(key, &spend.signature_hash());
+        KeychainSignature::new_v1(SENDER, PrimitiveSignature::Secp256k1(signature))
+    };
+    let signature = TempoSignature::Keychain(signature);
     vec![
         encode_aa(authorize),
         TempoTxEnvelope::AA(spend.into_signed(signature))
@@ -3787,11 +3794,23 @@ fn access_key_txs_hold_the_keychain_checks() {
         to: RECIPIENT,
         amount: U256::from(100),
     };
-    for hardfork in [TempoHardfork::T4, TempoHardfork::T7] {
-        let blocks = vec![block(
-            BlockHeaderInput::Context(context(hardfork, T4_NOW)),
-            access_key_txs(vec![Call::new(PATH_USD_ADDRESS, pay.abi_encode())]),
-        )];
+    for hardfork in [
+        TempoHardfork::T1,
+        TempoHardfork::T1C,
+        TempoHardfork::T2,
+        TempoHardfork::T4,
+        TempoHardfork::T7,
+    ] {
+        let txs = access_key_txs(
+            hardfork,
+            vec![Call::new(PATH_USD_ADDRESS, pay.abi_encode())],
+        );
+        let header = context(hardfork, T4_NOW);
+        let blocks = vec![if hardfork.is_t4() {
+            block(BlockHeaderInput::Context(header), txs)
+        } else {
+            pre_t4_block(header, txs)
+        }];
         let (outcome, rejection) = run_on(&Tempo, input(genesis(), blocks));
         assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
         assert!(
@@ -3801,7 +3820,18 @@ fn access_key_txs_hold_the_keychain_checks() {
                 .all(|r| r.outcome == TxOutcome::Success)
         );
         assert_eq!(outcome.invariant_failures, []);
-        for id in [keychain::REVOKED, keychain::EXPIRED, keychain::SPEND_LIMIT] {
+        let mut ids = vec![
+            keychain::REVOKED,
+            keychain::EXPIRED,
+            keychain::authorization::KEY_AUTHORIZATION_SIGNER,
+            keychain::authorization::KEY_AUTHORIZATION_CHAIN,
+            keychain::authorization::KEY_AUTHORIZATION_RECORDED,
+            keychain::authorization::KEY_AUTHORIZATION_LIMITS,
+        ];
+        if hardfork.is_t3() {
+            ids.push(keychain::SPEND_LIMIT);
+        }
+        for id in ids {
             assert_eq!(counts(&outcome, id), (1, 1, 0), "{hardfork:?} {id}");
         }
     }
