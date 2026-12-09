@@ -17,7 +17,7 @@ fn reserved_addresses_are_not_native_accounts() {
     ]
     .into_iter()
     .map(|address| (address, TempoHardfork::T14))
-    // Each system precompile is reserved from the hardfork that registers it.
+    // Checked at T14, or at the precompile's activation fork if later.
     .chain(
         SYSTEM_PRECOMPILES
             .iter()

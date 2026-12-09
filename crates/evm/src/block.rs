@@ -3058,6 +3058,25 @@ mod tests {
         assert!(!info.is_empty_code_hash());
     }
 
+    #[test_case(TempoHardfork::T14 => false)]
+    #[test_case(TempoHardfork::T15 => true)]
+    fn test_apply_pre_execution_deploys_gas_burn_code_from_t15(spec: TempoHardfork) -> bool {
+        let chainspec = Arc::new(TempoChainSpec::from_genesis(DEV.genesis().clone()));
+        let mut db = InMemoryDB::default();
+        let mut executor = TestExecutorBuilder::default()
+            .with_parent_beacon_block_root(B256::ZERO)
+            .with_spec(spec)
+            .build(&mut db, &chainspec);
+
+        executor.apply_pre_execution_changes().unwrap();
+        executor
+            .evm()
+            .state()
+            .overlay_db()
+            .account_info(&GAS_BURN_ADDRESS)
+            .is_some_and(|info| !info.is_empty_code_hash())
+    }
+
     #[test]
     fn test_pre_t3_does_not_deploy_signature_verifier_code() {
         // Moderato does not have T4 active (no t3Time set), so the code should NOT be deployed.
