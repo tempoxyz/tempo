@@ -203,9 +203,8 @@ pub const CHECKS: &[Check<Channels>] = &[
             if !well_formed {
                 return Some(Verdict::Broken(format!("{open} recorded {:?}", open.recorded)));
             }
-            let Some(commitment) = open.commitment else {
-                return Some(Verdict::Holds);
-            };
+            // Unknown, such as when the same transaction changed the signer's commitment.
+            let commitment = open.commitment?;
             ensure!(
                 recorded == !commitment.is_zero() && (!recorded || open.salt == commitment),
                 "{open} recorded {:?} with salt {} while the signer's commitment is {commitment}",
@@ -298,13 +297,18 @@ impl Channels {
             };
             match selector {
                 openCall::SELECTOR => {
-                    let Some(opened) = events::<ChannelOpened>(logs).next() else {
+                    // The salt and signer come from the call, so an event misreporting them breaks
+                    // the check instead of feeding it.
+                    let (Some(call), Some(opened)) = (
+                        frame.decode::<openCall>(),
+                        events::<ChannelOpened>(logs).next(),
+                    ) else {
                         continue;
                     };
-                    let signer = if opened.authorizedSigner.is_zero() {
-                        opened.payer
+                    let signer = if call.authorizedSigner.is_zero() {
+                        frame.caller
                     } else {
-                        opened.authorizedSigner
+                        call.authorizedSigner
                     };
                     let committed = state(reader, diff, opened.channelId)
                         .map(|(_, after)| after)
@@ -317,7 +321,7 @@ impl Channels {
                     set_flag(&mut opened_flags, opened.channelId, !recorded.is_empty());
                     channels.opened.push(Opened {
                         id: opened.channelId,
-                        salt: opened.salt,
+                        salt: call.salt,
                         signer,
                         committed,
                         recorded,
