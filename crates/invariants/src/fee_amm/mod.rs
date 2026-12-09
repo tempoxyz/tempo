@@ -129,7 +129,7 @@ impl Flows {
     /// What `diff` wrote of the fee manager's books, reading the storage around it via `reader`. A
     /// written pool no token of the step names is looked up among `known`, the chain's tokens.
     pub fn read<R: Reader>(
-        reader: &R,
+        reader: &mut R,
         diff: &Diff,
         beneficiary: Address,
         known: &[Address],
@@ -455,7 +455,7 @@ impl Settled {
     /// running through the fee token's quote token before the step. `None` when calls were not
     /// traced or a pool's fee swap or the quote token cannot be told.
     fn read<R: Reader>(
-        reader: &R,
+        reader: &mut R,
         diff: &Diff,
         pools: &[PoolFlow],
         quotes: &BTreeMap<Address, Change<Address>>,
@@ -533,7 +533,7 @@ pub struct Planned {
 impl Planned {
     /// What the fee manager read to plan `route`, `None` when unknown.
     fn read<R: Reader>(
-        reader: &R,
+        reader: &mut R,
         diff: &Diff,
         beneficiary: Address,
         token: Address,
@@ -547,7 +547,7 @@ impl Planned {
         {
             return None;
         }
-        let reserve = |(user, validator): (Address, Address)| {
+        let mut reserve = |(user, validator): (Address, Address)| {
             let pool = &manager.pools[manager.pool_id(user, validator)];
             Some(model::around(reader, diff, &pool.reserve_validator_token)?.before)
         };

@@ -4,10 +4,49 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 
 | ID | Severity | Since | Until | Spec | Covers | Invariant |
 |---|---|---|---|---|---|---|
-| `TEMPO-TIP20-SUPPLY-BALANCES` |  |  |  |  |  | A token's total supply moves by exactly the sum of its balances' moves. |
-| `TEMPO-TIP20-TRANSFER-EVENTS` |  |  |  |  |  | Each balance moves by exactly the step's `Transfer` events into and out of it, and the supply by its mints and burns, never leaving `U256` between them. |
-| `TEMPO-TIP20-SUPPLY-CAP` |  |  |  |  |  | A token's total supply never exceeds its supply cap. |
-| `TEMPO-TIP20-ROLE-AUTHZ` |  |  |  |  |  | Only an account holding a token's role calls the token directly for what the role gates: mint, pause, unpause, burnBlocked and burnAt. |
+| `TEMPO-TIP20-SUPPLY-BALANCES` |  |  |  |  | TEMPO-TIP20 | A token's total supply moves by exactly the sum of its balances' moves. |
+| `TEMPO-TIP20-TRANSFER-EVENTS` |  |  |  |  | TEMPO-TIP1, TEMPO-TIP2, TEMPO-TIP6, TEMPO-TIP8, TEMPO-TIP9, TEMPO-TIP18 | Each balance moves by exactly the step's `Transfer` events into and out of it, and the supply by its mints and burns, never leaving `U256` between them. |
+| `TEMPO-TIP20-PERMIT-NONCE-MONOTONIC` |  |  |  |  | TEMPO-TIP31 | A token's permit nonce for an account only ever increases. |
+| `TEMPO-TIP20-LOGO-URI-PRE-T5` |  |  | T5 | TIP-1026 |  | Before T5, a step never writes a token's logo URI slot. |
+| `TEMPO-TIP20-OPTED-IN-FROZEN` |  | T8 |  |  |  | From T8, a token's opted-in supply never changes. |
+| `TEMPO-TIP20-SUPPLY-CAP` |  |  |  |  | TEMPO-TIP7, TEMPO-TIP22 | A token's total supply never exceeds its supply cap. |
+| `TEMPO-TIP20-OPTED-IN-SUPPLY` |  |  | T8 |  | TEMPO-TIP19 | Before T8, a token's opted-in supply never exceeds its total supply. |
+| `TEMPO-TIP20-QUOTE-GRAPH` |  |  |  |  | TEMPO-FAC7, TEMPO-FAC12 | A token's quote token chain is acyclic, and a USD token's quote token is also USD. |
+| `TEMPO-TIP20-LOGO-URI` |  | T5 |  | TIP-1026 | TEMPO-1026-1 | From T5, a token's logo URI is at most 256 bytes and either empty or uses an allowed scheme. |
+| `TEMPO-TIP20-ROLE-AUTHZ` |  |  |  |  | TEMPO-TIP26, TEMPO-TIP27, TEMPO-TIP28, TEMPO-TIP29 | Only an account holding a token's role calls the token directly for what the role gates: mint, burn, pause, unpause, burnBlocked, burnAt, setSupplyCap, setLogoURI, changeTransferPolicyId and quote token updates. |
+| `TEMPO-TIP20-ALLOWANCE` |  |  |  |  | TEMPO-TIP3, TEMPO-TIP4, TEMPO-TIP5, TEMPO-TIP36 | Each allowance changes only through `approve`, `permit`, `transferFrom` and `transferFromWithMemo`: approvals and permits set it and emit `Approval`, finite allowances fall by each transfer's amount, and `U256::MAX` allowances stay unchanged. |
+| `TEMPO-TIP20-PERMIT` |  | T2 |  |  | TEMPO-TIP32, TEMPO-TIP33, TEMPO-TIP34, TEMPO-TIP35 | From T2, each committed `permit` has `deadline >= block.timestamp`, recovers `owner` from the EIP-712 permit digest for the owner's current nonce, and increments `permit_nonces[owner]` by one, while nonces change only on committed permits. |
+| `TEMPO-TIP20-PAUSE` |  |  |  |  | TEMPO-TIP17 | No transfer or active reward call commits while a token is paused (nor mint, burn, `burnBlocked` or `burnAt` from T3), and `paused` changes only through `pause` and `unpause`. |
+| `TEMPO-TIP20-POLICY` |  |  |  |  | TEMPO-TIP16, TEMPO-TIP23 | Committed transfers, mints, reward calls and `burnBlocked` obey the token's TIP-403 transfer policy: transfer senders and recipients are authorized, and `burnBlocked` targets are blocked from sending. |
+| `TEMPO-TIP20-PROTECTED-BURN` |  |  |  |  | TEMPO-TIP24 | Neither `burnBlocked` nor `burnAt` ever commits on a protected system custody address. |
+| `TEMPO-TIP20-CALL` |  |  |  |  | TEMPO-TIP1, TEMPO-TIP2, TEMPO-TIP6, TEMPO-TIP8, TEMPO-TIP9, TEMPO-TIP23 | Each committed transfer, mint, burn, `burnBlocked`, `burnAt`, `setSupplyCap`, `setLogoURI`, `changeTransferPolicyId`, `setNextQuoteToken` and `completeQuoteTokenUpdate` returns its expected value and emits the matching events. |
+| `TEMPO-TIP20-OPTED-IN-STEP` |  |  | T8 |  | TEMPO-TIP11, TEMPO-TIP25 | Before T8, a token's opted-in supply moves by exactly the net change in balances held by opted-in accounts. |
+| `TEMPO-TIP20-REWARD-CALL` |  |  | T7 |  | TEMPO-TIP10, TEMPO-TIP12, TEMPO-TIP13, TEMPO-TIP25 | Before T7, `setRewardRecipient` updates the caller's reward recipient and emits `RewardRecipientSet`, and `distributeReward` transfers a nonzero amount to the token, emits `RewardDistributed` and raises `globalRewardPerToken` by `amount * 1e18 / optedInSupply`. |
+| `TEMPO-TIP20-REWARD-DISABLED` |  | T7 |  |  |  | From T7, `setRewardRecipient` and `distributeReward` are no-ops, and neither `globalRewardPerToken` nor any account's `rewardRecipient` changes. |
+| `TEMPO-TIP20-CLAIM-REWARDS` |  |  |  |  | TEMPO-TIP14, TEMPO-TIP15 | Each committed `claimRewards` transfers its returned amount from the token's balance to the caller, bounded by the token's balance and the caller's owed rewards. |
+| `TEMPO-TIP20-FACTORY-CREATE` |  |  |  |  | TEMPO-FAC1, TEMPO-FAC2, TEMPO-FAC3, TEMPO-FAC4, TEMPO-FAC5, TEMPO-FAC6, TEMPO-FAC7, TEMPO-FAC8, TEMPO-FAC11, TEMPO-FAC12 | Each committed `createToken` deploys to `compute_tip20_address(caller, salt)` outside the reserved range at an empty address with a valid deployed quote token (USD for USD tokens), emits `TokenCreated`, initializes metadata, and for the 7-arg overload sets and announces a valid `logoURI`. |
+| `TEMPO-TIP20-FACTORY-VIEWS` |  |  |  |  | TEMPO-FAC8, TEMPO-FAC9, TEMPO-FAC10 | Committed `getTokenAddress(sender, salt)` calls return `compute_tip20_address(sender, salt)` outside the reserved range, and `isTIP20(token)` matches whether `token` has the TIP-20 prefix and deployed code. |
+| `TEMPO-TIP403-COUNTER` |  |  |  |  | TEMPO-REG1, TEMPO-REG2, TEMPO-REG15 | The policy ID counter never decreases, starts at 2, and grows by one for each policy created, assigning sequential IDs from its prior value. |
+| `TEMPO-TIP403-IMMUTABLE` |  |  |  |  | TEMPO-REG16, TEMPO-REG17, TEMPO-REG18, TEMPO-1015-2 | Built-in policies 0 and 1 and uncreated policy IDs are never written, a policy's type never changes once created, and a compound policy keeps zero admin, immutable sub-policies, and no membership entries. |
+| `TEMPO-TIP403-COMPOUND-REFS` |  | T2 |  | TIP-1015 | TEMPO-1015-1, TEMPO-1015-3, TEMPO-1015-6 | Every compound policy references only existing built-in (0 or 1) or simple (whitelist or blacklist) sub-policies, never a compound or uncreated policy. |
+| `TEMPO-TIP403-SET-EVENTS` |  |  |  |  | TEMPO-REG5, TEMPO-REG8, TEMPO-REG9, TEMPO-REG10, TEMPO-REG19 | Every change to a policy's membership set matches its `WhitelistUpdated` or `BlacklistUpdated` events, using only the event kind that matches the policy's type. |
+| `TEMPO-TIP403-ADMIN-EVENTS` |  |  |  |  | TEMPO-REG4, TEMPO-REG6 | Every policy admin change matches its `PolicyAdminUpdated` events. |
+| `TEMPO-TIP403-CALL` |  |  |  |  | TEMPO-REG1, TEMPO-REG2, TEMPO-REG4, TEMPO-REG5, TEMPO-REG6, TEMPO-REG7, TEMPO-REG8, TEMPO-REG9, TEMPO-REG10, TEMPO-1015-1, TEMPO-1015-2, TEMPO-1015-3, TEMPO-1015-6 | Each committed policy creation returns its created ID and emits its creation, initial-account and admin events, and each admin, whitelist or blacklist update is called by the policy's current admin, matches its policy type, and emits its matching event. |
+| `TEMPO-TIP403-BUILTINS` |  |  |  |  | TEMPO-REG11, TEMPO-REG12, TEMPO-REG13 | Built-in policies 0 and 1 always exist, policy 0 always rejects non-exempt accounts, and policy 1 always allows. |
+| `TEMPO-TIP403-POLICY-VIEWS` |  |  |  |  | TEMPO-REG3, TEMPO-REG4, TEMPO-REG14 | Every created policy exists with simple policy metadata (`policyData`) matching storage, `policyIdCounter` agrees with storage, and policy IDs at or above the counter do not exist. |
+| `TEMPO-TIP403-COMPOUND-VIEWS` |  | T2 |  | TIP-1015 | TEMPO-1015-2, TEMPO-1015-3 | From T2, every created compound policy's `policyData` (with zero admin) and `compoundPolicyData` agree with storage. |
+| `TEMPO-TIP403-NO-COMPOUND-PRE-T2` |  |  | T2 | TIP-1015 |  | Before T2, no stored policy record has `PolicyType::COMPOUND`. |
+| `TEMPO-TIP403-NON-EXISTENT-AUTH` |  |  | T2 |  | TEMPO-REG20 | Before T2, `isAuthorized` returns false for non-existent policy IDs. |
+| `TEMPO-TIP403-NON-EXISTENT-REVERT` |  | T2 |  | TIP-1015 | TEMPO-REG20 | From T2, `isAuthorized` reverts with `PolicyNotFound` for non-existent policy IDs. |
+| `TEMPO-TIP403-AUTH-SET` |  |  |  |  | TEMPO-REG5, TEMPO-REG8, TEMPO-REG9, TEMPO-REG19 | For simple policies, `isAuthorized` matches stored membership: whitelists allow members and blacklists reject members. |
+| `TEMPO-TIP403-SIMPLE-EQUIV` |  | T2 |  | TIP-1015 | TEMPO-1015-4 | From T2, built-in and simple policies return the same result across `isAuthorized`, `isAuthorizedSender`, `isAuthorizedRecipient`, and `isAuthorizedMintRecipient`. |
+| `TEMPO-TIP403-AUTH-EQUIV` |  | T2 |  | TIP-1015 | TEMPO-1015-5 | From T2, `isAuthorized(p, u)` equals `isAuthorizedSender(p, u) && isAuthorizedRecipient(p, u)`. |
+| `TEMPO-TIP403-COMPOUND-DELEGATION` |  | T2 |  | TIP-1015 | TEMPO-1015-6 | From T2, a compound policy's sender, recipient, and mint-recipient checks delegate to `isAuthorized` on its respective sub-policies, including built-ins 0 and 1. |
+| `TEMPO-TIP403-REJECT-MUTATION` |  |  |  |  | TEMPO-REG7, TEMPO-REG10, TEMPO-REG17, TEMPO-REG18 | Non-admins cannot change a policy's admin, wrong-type whitelist/blacklist updates revert with `IncompatiblePolicyType`, and built-in policies (0 and 1) reject admin and membership mutations. |
+| `TEMPO-TIP403-REJECT-COMPOUND` |  | T2 |  | TIP-1015 | TEMPO-1015-1, TEMPO-1015-2, TEMPO-1015-3 | From T2, compound policies reject admin and membership mutations, and `createCompoundPolicy` reverts with `PolicyNotSimple` when referencing a compound policy and `PolicyNotFound` when referencing a non-existent policy. |
+| `TEMPO-TIP403-REWARD-DISTRIBUTE` |  |  | T7 | TIP-1015 | TEMPO-1015-7 | Before T7, a committed `distributeReward` requires the caller to be authorized as sender and the token contract as recipient under the token's transfer policy. |
+| `TEMPO-TIP403-REWARD-CLAIM-PRE-T9` |  |  | T9 | TIP-1015 | TEMPO-1015-8 | Before T9, a committed `claimRewards` requires the token contract to be authorized as sender and the claimer as recipient under the token's legacy transfer policy. |
+| `TEMPO-TIP403-REWARD-CLAIM` |  | T9 |  | TIP-1015 | TEMPO-1015-8 | From T9, a committed `claimRewards` requires the token contract to be authorized as sender and the claimer as recipient under the token's transfer policy. |
 | `TEMPO-FEE-CUSTODY` |  |  |  |  | TEMPO-FEE5, TEMPO-AMM13 | The fee manager's holdings of each token never fall by more than what it owes in it (its pools' reserves and the fees it collected), so they keep covering what it owes. |
 | `TEMPO-AMM-POOL-PAIR` |  |  |  |  |  | Every pool a step writes is of a pair of the chain's tokens. |
 | `TEMPO-AMM-POOL-SHAPE` |  |  |  |  | TEMPO-AMM15, TEMPO-AMM30 | A pool is uninitialized (no LP supply or reserves) or has at least the locked minimum LP supply. |
@@ -67,10 +106,47 @@ Generated from each check's metadata by `the_catalog_lists_every_check`.
 | `TEMPO-ACCOUNT-MARKER-INSTALL` |  |  |  | TIP-1107 |  | Only registration and migration install the marker. |
 | `TEMPO-ACCOUNT-GRANT-DELEGATE` |  |  |  | TIP-1111 |  | A key-type-3 grant names a delegate other than the parent, outside the reserved spaces, without other code. |
 | `TEMPO-ACCOUNT-MARKER-KEPT` |  |  |  | TIP-1107 |  | Nothing changes or clears the marker. |
+| `TEMPO-VAL-APPEND-ONLY` |  |  |  |  | TEMPO-VAL2 | The V1 validator count never decreases. |
+| `TEMPO-VAL-RECORD` |  |  |  |  | TEMPO-VAL2, TEMPO-VAL9, TEMPO-VAL10, TEMPO-VAL15, TEMPO-VAL16 | Every V1 validator in the array has a non-zero public key, matching address, sequential index and unique address in the array, and every live mapping entry sits at its index in the array. |
+| `TEMPO-VAL-AUTHZ` |  |  |  |  | TEMPO-VAL1, TEMPO-VAL4, TEMPO-VAL5, TEMPO-VAL8, TEMPO-VAL13 | Only the V1 owner adds validators, changes statuses, transfers ownership or sets the DKG epoch, and only a registered validator calls updateValidator. |
+| `TEMPO-VAL-CALL` |  |  |  |  | TEMPO-VAL2, TEMPO-VAL3, TEMPO-VAL6, TEMPO-VAL7, TEMPO-VAL9, TEMPO-VAL10, TEMPO-VAL11, TEMPO-VAL12, TEMPO-VAL14, TEMPO-VAL15, TEMPO-VAL16 | Each committed V1 call obeys its preconditions and the step's V1 storage changes match replaying its committed calls. |
+| `TEMPO-VALV2-INIT-ONE-WAY` |  | T2 |  |  | TEMPO-VALV2-22 | Once ValidatorConfigV2 is initialized, it stays initialized and its initialization height never changes. |
+| `TEMPO-VALV2-APPEND-ONLY` |  | T2 |  |  | TEMPO-VALV2-8, TEMPO-VALV2-17 | The V2 validator count never decreases. |
+| `TEMPO-VALV2-DELETE-ONCE` |  | T2 |  |  | TEMPO-VALV2-9 | A deactivated V2 validator's deactivatedAtHeight never changes, and its record stays immutable. |
+| `TEMPO-VALV2-HEIGHT` |  | T2 |  |  | TEMPO-VALV2-10 | Every V2 validator's deactivatedAtHeight is 0 or at least its addedAtHeight, and validators added at a positive block height record a positive addedAtHeight (except the rotated-out copy of a genesis validator deactivated at the current block). |
+| `TEMPO-VALV2-INDEX` |  | T2 |  |  | TEMPO-VALV2-14 | Every V2 validator's stored index equals its position in the validators array. |
+| `TEMPO-VALV2-ACTIVE-SUBSET` |  | T2 |  |  | TEMPO-VALV2-15 | active_indices and each validator's active_idx backpointer form a bijection with the active validators. |
+| `TEMPO-VALV2-ADDRESS-LOOKUP` |  | T2 |  |  | TEMPO-VALV2-6, TEMPO-VALV2-11, TEMPO-VALV2-18 | Every active V2 validator has an address uniquely mapped by addressToIndex to its slot, and every non-zero addressToIndex entry points to a validator with that address. |
+| `TEMPO-VALV2-PUBKEY-LOOKUP` |  | T2 |  |  | TEMPO-VALV2-7, TEMPO-VALV2-12, TEMPO-VALV2-19, TEMPO-VALV2-24 | Every V2 validator has a non-zero valid Ed25519 public key uniquely mapped by pubkeyToIndex to its slot, and pubkeyToIndex entries are never cleared. |
+| `TEMPO-VALV2-INGRESS-UNIQUE` |  | T2 |  |  | TEMPO-VALV2-13 | Every active V2 validator has a valid unique ingress endpoint marked active in activeIngressIps. |
+| `TEMPO-VALV2-AUTHZ` |  | T2 |  |  | TEMPO-VALV2-1, TEMPO-VALV2-2, TEMPO-VALV2-5 | Each committed V2 call obeys its initialization gate and caller authorization (owner-only or owner-or-validator). |
+| `TEMPO-VALV2-CALL` |  | T2 |  |  | TEMPO-VALV2-3, TEMPO-VALV2-4, TEMPO-VALV2-6, TEMPO-VALV2-7, TEMPO-VALV2-13, TEMPO-VALV2-16, TEMPO-VALV2-17, TEMPO-VALV2-20, TEMPO-VALV2-21, TEMPO-VALV2-22, TEMPO-VALV2-23, TEMPO-VALV2-24, TEMPO-VALV2-25 | Each committed V2 call obeys its preconditions, emits the matching event and matches the step's storage changes across config, counts, heights, records and lookup maps. |
+| `TEMPO-VA-MASTER-IMMUTABLE` |  | T3 |  | TIP-1022 | TEMPO-VA2 | A registered virtual-address master ID is never overwritten or cleared, and only a valid master address is stored. |
+| `TEMPO-VA-MASTER-ZONE-DEPOSIT` |  | T15 |  | TIP-1022 | TEMPO-VA2 | From T15, a reserved zone deposit address is never registered as a virtual-address master. |
+| `TEMPO-VA-REGISTER` |  | T3 |  | TIP-1022 | TEMPO-VA1, TEMPO-VA2 | Each committed `registerVirtualMaster` passes 32-bit PoW for a valid master, returns and stores the derived `masterId` without collision, emits `MasterRegistered`, and nothing else writes the registry. |
+| `TEMPO-VA-ZERO-BALANCE` |  | T3 |  | TIP-1022 | TEMPO-VA10 | A virtual address never gains a TIP-20 balance. |
+| `TEMPO-VA-FORWARD-CALL` |  | T3 |  | TIP-1022 | TEMPO-VA6, TEMPO-VA7, TEMPO-VA8, TEMPO-VA9, TEMPO-VA11, TEMPO-VA12, TEMPO-VA13 | Each committed TIP-20 transfer or mint to a virtual address resolves to a registered master, returns true when boolean, and emits the two-hop, memo and mint events (or diverts to the receive policy guard for the master). |
+| `TEMPO-VA-ALLOWANCE` |  | T3 |  | TIP-1022 | TEMPO-VA8 | Each `transferFrom` and `transferFromWithMemo` to a virtual address decrements finite allowance by its amount and leaves infinite allowance unchanged. |
+| `TEMPO-VA-POLICY-REJECT` |  | T3 |  | TIP-1022 | TEMPO-VA15 | TIP-403 policy operations reject virtual addresses and never store one as a policy member or receive-policy account. |
+| `TEMPO-VA-REWARD-STORAGE` |  | T3 |  | TIP-1022 | TEMPO-VA16 | A virtual address is never stored as a TIP-20 reward recipient, and a committed `setRewardRecipient` to a virtual alias emits no logs. |
+| `TEMPO-VA-REWARD-REJECT` |  | T3 | T7 | TIP-1022 | TEMPO-VA16 | Before T7, `setRewardRecipient` rejects virtual addresses. |
+| `TEMPO-VA-DECODE` |  | T3 |  | TIP-1022 | TEMPO-VA3, TEMPO-VA5 | `isVirtualAddress` and `decodeVirtualAddress` round-trip every virtual address and return false/zero with passthrough `resolveRecipient` for non-virtual addresses. |
+| `TEMPO-VA-RESOLVE` |  | T3 |  | TIP-1022 | TEMPO-VA4, TEMPO-VA6 | `getMaster`, `resolveVirtualAddress` and `resolveRecipient` agree with registry storage, resolving registered virtual aliases to their master and reverting with `VirtualAddressUnregistered` on unregistered ones. |
+| `TEMPO-VA-POLICY-ON-MASTER` |  | T3 |  | TIP-1022 | TEMPO-VA14 | A committed TIP-20 transfer or mint to a virtual address is authorized under the token's transfer policy for the resolved master. |
+| `TEMPO-VA-POLICY-PROBE` |  | T3 |  | TIP-1022 | TEMPO-VA15 | `createPolicyWithAccounts` reverts with `VirtualAddressNotAllowed` and leaves `policyIdCounter` unchanged when given a virtual address. |
+| `TEMPO-VA-BLOCKED-MASTER` |  | T3 |  | TIP-1022 | TEMPO-VA14 | A transfer to a virtual address whose resolved master is forbidden by the token's transfer policy reverts with `PolicyForbids`. |
+| `TEMPO-VA-REWARD-REJECT-PROBE` |  | T3 | T7 | TIP-1022 | TEMPO-VA16 | Before T7, `setRewardRecipient` reverts with `InvalidRecipient` when passed a virtual address. |
+| `TEMPO-VA-REWARD-NOOP-PROBE` |  | T7 |  | TIP-1022 | TEMPO-VA16 | From T7, `setRewardRecipient` with a virtual address leaves `rewardRecipient` and `optedInSupply` unchanged. |
 | `TEMPO-KEYCHAIN-REVOKED-KEY-SPENDS` |  |  |  |  |  | A revoked access key never spends. |
 | `TEMPO-KEYCHAIN-EXPIRED-KEY-SPENDS` |  |  |  |  |  | An access key never spends at or past its expiry. |
 | `TEMPO-KEYCHAIN-SPEND-LIMIT` |  |  |  |  |  | An access key with enforced limits never spends more than its remaining limit. |
 | `TEMPO-RECEIVE-POLICY-CLAIM-AUTHORITY` |  |  |  |  |  | Blocked value claimed to a third party is claimed under a recovery authority the receiver's root or an admin key set. |
+| `TEMPO-SV-VERIFY` |  | T3 |  | TIP-1020 | SV1 | A valid Tempo signature recovers to the same signer as transaction validation, and `verify` returns whether that signer matches. |
+| `TEMPO-SV-LOW-S` |  | T3 |  | TIP-1020 | SV2 | Signatures with high `s` (`s > n/2`) for secp256k1, P256 or WebAuthn revert on both `recover` and `verify`. |
+| `TEMPO-SV-SIZE` |  | T3 |  | TIP-1020 | SV3 | Wrong-sized signatures, empty signatures and oversized calldata revert with `InvalidFormat`. |
+| `TEMPO-SV-REVERT` |  | T3 |  | TIP-1020 | SV4 | Invalid signatures revert with `InvalidFormat` or `InvalidSignature`, never returning a signer or an unknown error. |
+| `TEMPO-SV-TYPE` |  | T3 |  | TIP-1020 | SV6 | Non-65-byte signatures with an unknown type prefix revert with `InvalidFormat`. |
+| `TEMPO-SV-KEYCHAIN-REJECT` |  | T3 |  | TIP-1020 | SV7 | Non-65-byte signatures with a keychain prefix (`0x03` or `0x04`) revert with `InvalidFormat` on `recover` and `verify`. |
 | `TEMPO-TX-GAS-LIMIT` |  |  |  |  |  | A transaction never spends more gas than its gas limit. |
 | `TEMPO-BLOCK-GAS-MONOTONIC` |  |  |  |  |  | A block's receipts never lower its cumulative gas used. |
 | `TEMPO-STORAGE-LAYOUT` |  |  |  |  |  | Every slot a step changes in a protocol contract belongs to a field of the contract's storage layout, and a step sets no bits of a field's own slot or a mapping's value outside its fields. |

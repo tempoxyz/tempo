@@ -89,7 +89,7 @@ pub enum Called {
 
 /// The committed calls into the fee manager in `diff` that change its books, in order, `None`
 /// when calls were not traced.
-pub(super) fn read<R: Reader>(reader: &R, diff: &Diff) -> Option<Vec<FeeCall>> {
+pub(super) fn read<R: Reader>(reader: &mut R, diff: &Diff) -> Option<Vec<FeeCall>> {
     diff.calls.as_ref()?;
     Some(
         diff.calls_to(TIP_FEE_MANAGER_ADDRESS)
@@ -99,7 +99,7 @@ pub(super) fn read<R: Reader>(reader: &R, diff: &Diff) -> Option<Vec<FeeCall>> {
     )
 }
 
-fn fee_call<R: Reader>(reader: &R, diff: &Diff, frame: &Frame) -> Option<FeeCall> {
+fn fee_call<R: Reader>(reader: &mut R, diff: &Diff, frame: &Frame) -> Option<FeeCall> {
     let selector: [u8; 4] = frame.input.get(..4)?.try_into().ok()?;
     let logs = diff.logs.get(frame.logs.clone()).unwrap_or_default();
     let fee_events_before = || {

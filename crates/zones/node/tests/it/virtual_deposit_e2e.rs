@@ -621,15 +621,17 @@ async fn test_creator_derives_addresses_without_seeing_results() -> eyre::Result
             serde_json::json!([{ "masterId": master_id, "userTags": [1] }]),
         )
     };
+    // The two registrations can land in different batches, so wait for both to settle.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
-    let by_creator = loop {
+    let (by_creator, own_derived) = loop {
         let response = derive(&creator, created).await?;
-        if let Some(result) = response.get("result") {
-            break result.clone();
+        let own_response = derive(&recipient, own).await?;
+        if let (Some(result), Some(_)) = (response.get("result"), own_response.get("result")) {
+            break (result.clone(), own_response);
         }
         eyre::ensure!(
             tokio::time::Instant::now() < deadline,
-            "registration never settled: {response}"
+            "registrations never settled: {response} {own_response}"
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
@@ -641,12 +643,16 @@ async fn test_creator_derives_addresses_without_seeing_results() -> eyre::Result
         serde_json::from_value::<Address>(by_creator["creator"].clone())?,
         creator.address()
     );
-    let by_recipient = derive(&recipient, created).await?;
-    assert_eq!(by_recipient["result"], by_creator);
+    // A later settlement can change zoneBlockHash, so compare everything else.
+    let mut by_recipient = derive(&recipient, created).await?["result"].take();
+    let mut expected = by_creator.clone();
+    for result in [&mut by_recipient, &mut expected] {
+        result.as_object_mut().unwrap().remove("zoneBlockHash");
+    }
+    assert_eq!(by_recipient, expected);
     assert!(derive(&creator, own).await?.get("result").is_none());
 
     // A self-named creator binds no creator.
-    let own_derived = derive(&recipient, own).await?;
     assert_eq!(
         serde_json::from_value::<Address>(own_derived["result"]["creator"].clone())?,
         Address::ZERO
