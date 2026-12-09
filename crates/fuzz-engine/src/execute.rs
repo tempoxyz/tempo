@@ -12,7 +12,7 @@ use alloy_consensus::{
     transaction::{Recovered, Transaction as _, TxHashRef as _},
 };
 use alloy_eips::Decodable2718 as _;
-use alloy_primitives::{Address, Log};
+use alloy_primitives::{Address, Log, U256};
 use evm2::{block::BlockTransactionResult as _, bytecode::Bytecode};
 use invariants_core::{Effects, Frame, Report};
 use reth_chainspec::EthChainSpec as _;
@@ -213,6 +213,17 @@ fn execute_with<E: Engine>(
     let spec = Arc::clone(&chain.spec);
     let mut anchor = |header: &TempoHeader, db: &Db| {
         if let Some(anchors) = anchors.as_deref_mut() {
+            // A linked chain's BLOCKHASH reads its own headers, as its history contract does,
+            // and only the last 256 of them, so each anchor's copy stays bounded.
+            let number = header.inner.number;
+            let mut cache = db.cache.borrow_mut();
+            cache
+                .block_hashes
+                .insert(U256::from(number), header.hash_slow());
+            if let Some(stale) = number.checked_sub(256) {
+                cache.block_hashes.remove(&U256::from(stale));
+            }
+            drop(cache);
             let fork = spec.tempo_hardfork_at(header.inner.timestamp);
             anchors.push(Anchor::new(header.clone(), fork, db.cache.borrow().clone()));
         }

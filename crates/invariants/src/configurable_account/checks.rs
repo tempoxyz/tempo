@@ -548,24 +548,15 @@ pub const SIGNATURE_CHECKS: &[Check<SignatureStep>] = &[
         },
     },
     // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1111.md#L175-L176>
+    // An access key registered under the account's own address can only be signed by the root
+    // key, so the keychain treats it as the root key.
     check! {
         id: "TEMPO-ACCOUNT-GRANT-AUTHORITY",
-        doc: "Grants change only in the parent's own transactions, by its key or quorum, and never as an admin key.",
-        tip: "TIP-1111",
-        since: TempoHardfork::T15,
-        over: |step: &SignatureStep| grant_changes(step),
-        judge: |s, change| grant_authority(s, change, false),
-    },
-    // Before T15 the keychain took an access key registered under the account's own address
-    // for the implicit root key when deciding who may administer keys.
-    check! {
-        id: "TEMPO-ACCOUNT-GRANT-AUTHORITY-T14",
-        doc: "Before T15, grants change only in the parent's own transactions, by its key, quorum or an access key with its own address, and never as an admin key.",
+        doc: "Grants change only in the parent's own transactions, by its key, quorum or an access key with its own address, and never as an admin key.",
         tip: "TIP-1111",
         since: TempoHardfork::T14,
-        until: TempoHardfork::T15,
         over: |step: &SignatureStep| grant_changes(step),
-        judge: |s, change| grant_authority(s, change, true),
+        judge: grant_authority,
     },
 ];
 
@@ -757,13 +748,9 @@ fn own_writes(s: &AccountStep, account: Address) -> Vec<u64> {
 }
 
 /// The grants the step's keychain events changed.
-/// Judges TEMPO-ACCOUNT-GRANT-AUTHORITY. With `self_key_is_root`, an access key whose ID is the
-/// sender's own address counts as the root key, as the keychain treated it before T15.
-fn grant_authority(
-    s: &SignatureStep,
-    change: &GrantChange,
-    self_key_is_root: bool,
-) -> Option<Verdict> {
+/// Judges TEMPO-ACCOUNT-GRANT-AUTHORITY. An access key whose ID is the sender's own address counts
+/// as the root key, since only the root key can sign for it.
+fn grant_authority(s: &SignatureStep, change: &GrantChange) -> Option<Verdict> {
     let tx = s.ran.tx()?;
     if change.account != tx.sender {
         return Some(Verdict::Broken(format!(
@@ -774,9 +761,7 @@ fn grant_authority(
     if change.kind == GrantKind::Admin {
         return Some(Verdict::Broken("authorized an admin key".to_string()));
     }
-    let access_key = |role: Role, key: Address| {
-        role == Role::AccessKey && !(self_key_is_root && key == tx.sender)
-    };
+    let access_key = |role: Role, key: Address| role == Role::AccessKey && key != tx.sender;
     let by_access_key = tx
         .authority
         .keys

@@ -4,7 +4,8 @@ use std::{
 };
 
 use alloy_consensus::{
-    SignableTransaction, TxLegacy, proofs::calculate_transaction_root, transaction::Recovered,
+    Sealable as _, SignableTransaction, TxLegacy, proofs::calculate_transaction_root,
+    transaction::Recovered,
 };
 use alloy_eips::{Decodable2718, Encodable2718, eip2935::HISTORY_STORAGE_ADDRESS};
 use alloy_primitives::{
@@ -2782,4 +2783,28 @@ fn a_pre_state_breaking_the_chains_own_check_is_broken() {
         .map(|failure| (failure.violation.id.as_ref(), failure.scope.clone()))
         .collect();
     assert_eq!(failures, [("TEST-FLAGGED", InvariantScope::Execution)]);
+}
+
+#[test]
+fn an_anchored_chain_answers_blockhash_with_its_own_headers() {
+    let blocks = vec![
+        t4_block(Vec::new()),
+        t4_block(Vec::new()),
+        t4_block(Vec::new()),
+    ];
+    let (outcome, rejection, anchors) =
+        crate::execute_anchored(&ChainSpecInput::default(), &genesis(), &blocks);
+    assert_eq!(rejection, None, "{outcome:?}");
+    assert_eq!(anchors.len(), blocks.len() + 1, "genesis and every block");
+    for pair in anchors.windows(2) {
+        let (parent, child) = (pair[0].header(), pair[1].header());
+        let number = parent.inner.number;
+        assert_eq!(child.inner.parent_hash, parent.hash_slow());
+        assert_eq!(
+            pair[1].block_hash(number),
+            Some(parent.hash_slow()),
+            "BLOCKHASH({number}) after block {}",
+            child.inner.number
+        );
+    }
 }
