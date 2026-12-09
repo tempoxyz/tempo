@@ -18,10 +18,7 @@ use alloy_consensus::{
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, B256, Bytes, Log, U256, b256};
 use alloy_sol_types::{SolCall, SolEvent, SolValue as _};
-use evm2::{
-    NoopInspector,
-    evm::{Db, DynDatabase, SystemTx},
-};
+use evm2::evm::{Db, DynDatabase, SystemTx};
 use eyre::OptionExt as _;
 use invariants_core::{Frame, Report};
 use reth_evm::{BlockExecutionError, BlockValidationError, Database};
@@ -34,11 +31,14 @@ use tempo_contracts::{
         QueuedDeposit, WithdrawalBounceBackDeposit, tempo_state::TempoState,
     },
 };
-use tempo_evm::{TempoEvm, TempoTxEnv};
+use tempo_evm::TempoEvm;
 use tempo_fuzz_engine::{
     Anchor, Area, CallState, Chain, Engine, GenesisState, Rejection, StepState, chain_spec_on,
 };
-use tempo_fuzz_types::{ChainSpecInput, ErrorClass, HarnessInputKind, InvariantInfo};
+use tempo_fuzz_types::{
+    BlockContextInput, BlockHeaderInput, ChainSpecInput, ErrorClass, HarnessInputKind,
+    InvariantInfo, PreState, StateInput, TempoBlock, TempoBlockchainInput, TempoHarnessInput,
+};
 use tempo_invariants::zone_protocol::{CallEnd, Forged};
 
 use tempo_precompiles::{
@@ -63,6 +63,7 @@ use zone_precompiles::{
 };
 use zone_primitives::constants::{
     TEMPO_STATE_ADDRESS, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, decode_zone_chain_id,
+    zone_chain_id,
 };
 
 use crate::{
@@ -115,9 +116,60 @@ pub struct Zone {
     probed: Arc<Mutex<Vec<Forged>>>,
     /// Read permissions observed at call entry, keyed by the transaction's trace frame index.
     read_permissions: Arc<Mutex<BTreeMap<usize, bool>>>,
+    /// The forged `advanceTempo` calls built for the block opening, for the engine to simulate.
+    forging: Arc<Mutex<Vec<Forging>>>,
     /// The Tempo headers each checkpoint-only zone block imports, by the block's number.
     checkpoints: Arc<BTreeMap<u64, u64>>,
+    /// The hardfork of the last step checked, which tells a step that crosses into T15.
+    last_spec: Arc<Mutex<Option<TempoHardfork>>>,
+    /// Where a zone started at T15 keeps its predeploys' code after its first step, as
+    /// [`T15_START`] reads it.
+    recorder: Option<Arc<Mutex<Option<Codes>>>>,
 }
+
+/// Code hashes by account.
+type Codes = BTreeMap<Address, B256>;
+
+/// The code hash at each predeploy of a zone started at T15, after the first step of its first
+/// block: what a zone that crosses into T15 holds at its first T15 step too.
+static T15_START: LazyLock<Codes> = LazyLock::new(|| {
+    let recorder = Arc::new(Mutex::new(None));
+    let mut zone = Zone::new(L1::state(L1StateInput::default()), [], []);
+    zone.recorder = Some(Arc::clone(&recorder));
+    let hardforks = TempoHardfork::VARIANTS
+        .iter()
+        .map(|&fork| {
+            let activation = if fork <= TempoHardfork::T15 {
+                0
+            } else {
+                u64::MAX / 2
+            };
+            (fork, activation)
+        })
+        .collect();
+    let block = TempoBlock {
+        header: BlockHeaderInput::Context(BlockContextInput {
+            hardfork: TempoHardfork::T15,
+            ..Default::default()
+        }),
+        txs: Vec::new(),
+        senders: Vec::new(),
+    };
+    let input = TempoHarnessInput::Blockchain(TempoBlockchainInput {
+        chain_spec: ChainSpecInput {
+            chain_id: zone_chain_id(1_337, 1).expect("zone 1 has a chain ID"),
+            hardforks,
+        },
+        pre_state: PreState::Genesis(StateInput::default()),
+        blocks: vec![block].try_into().expect("one block"),
+    });
+    let _ = tempo_fuzz_engine::run(&zone, input);
+    recorder
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .expect("a zone started at T15 runs its first block")
+});
 
 impl Zone {
     /// A zone that reads `l1`, its account checks watching `senders`, then `watched`.
@@ -151,7 +203,10 @@ impl Zone {
             forged: Arc::new([]),
             probed: Default::default(),
             read_permissions: Default::default(),
+            forging: Default::default(),
             checkpoints: Default::default(),
+            last_spec: Default::default(),
+            recorder: None,
         }
     }
 
@@ -230,53 +285,27 @@ impl Zone {
         self
     }
 
-    /// Simulates each forged `advanceTempo` for zone block `block`, changing `advance`, the one
-    /// the harness opens it with, and keeps how each ended for the block's first step.
-    fn probe_forged(&self, evm: &mut TempoEvm<'_>, block: u64, advance: &Advance, chain_id: u64) {
-        for forged in self.forged.iter().filter(|forged| forged.block == block) {
-            let Some(call) = advance.forged(forged.fault, forged.entry) else {
-                continue;
-            };
-            let tx = Recovered::new_unchecked(
-                TempoTxEnv::from(call.tx(chain_id)),
-                TEMPO_SYSTEM_TX_SENDER,
-            );
-            let (end, credited) =
-                match evm.transact_with_inspector(&tx, &mut NoopInspector::default()) {
-                    Ok(executed) => {
-                        let result = executed.discard();
-                        let credited = result
-                            .logs
-                            .iter()
-                            .filter(|log| {
-                                log.address == ZONE_INBOX_ADDRESS
-                                && log.topics().first()
-                                    == Some(
-                                        &<IZoneInbox::DepositProcessed as SolEvent>::SIGNATURE_HASH,
-                                    )
-                            })
-                            .count();
-                        let end = if result.status {
-                            CallEnd::Returned
-                        } else {
-                            CallEnd::Failed
-                        };
-                        (end, credited)
-                    }
-                    Err(_) => (CallEnd::Failed, 0),
-                };
-            self.probed
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(Forged {
-                    fault: forged.fault.name(),
-                    refunds: forged.fault == AdvanceFault::CorruptProofs,
-                    end,
-                    credited,
-                });
-        }
+    /// Builds each forged `advanceTempo` for zone block `block`, changing `advance`, the one the
+    /// harness opens it with, for the engine to simulate as [`Engine::probes`].
+    fn forge(&self, block: u64, advance: &Advance, chain_id: u64) {
+        let forging = self
+            .forged
+            .iter()
+            .filter(|forged| forged.block == block)
+            .filter_map(|forged| {
+                let call = advance.forged(forged.fault, forged.entry)?;
+                Some((forged.fault, call.tx(chain_id)))
+            })
+            .collect();
+        *self
+            .forging
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = forging;
     }
 }
+
+/// A forged `advanceTempo` built for a block's opening: its fault and the call.
+type Forging = (AdvanceFault, Recovered<TempoTxEnvelope>);
 
 /// The parts of an `advanceTempo` call.
 #[derive(Clone)]
@@ -458,6 +487,25 @@ impl Engine for Zone {
         report: &mut Report,
     ) {
         self.accounts.check(last, state, report);
+        let spec = state.env().spec;
+        let previous = self
+            .last_spec
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replace(spec);
+        if let Some(recorder) = &self.recorder
+            && !state.start()
+        {
+            let mut recorded = recorder
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if recorded.is_none() {
+                *recorded = Some(protocol::predeploy_codes(state));
+            }
+        }
+        // The first step at T15 after one before it, which T15_START judges.
+        let crossed =
+            !state.start() && spec.is_t15() && previous.is_some_and(|spec| !spec.is_t15());
         let forged = mem::take(
             &mut *self
                 .probed
@@ -470,7 +518,13 @@ impl Engine for Zone {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
-        protocol::check(state, forged, &read_permissions, report);
+        protocol::check(
+            state,
+            forged,
+            &read_permissions,
+            crossed.then(|| &*T15_START),
+            report,
+        );
     }
 
     /// The sequencer leaves out the transactions the zone rejects.
@@ -558,12 +612,59 @@ impl Engine for Zone {
         }
     }
 
+    fn probes(&self) -> Vec<Recovered<TempoTxEnvelope>> {
+        self.forging
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|(_, tx)| tx.clone())
+            .collect()
+    }
+
+    /// Keeps how each forged `advanceTempo` ended for the block's first step, leaving out those
+    /// whose end the pre-state cannot tell.
+    fn probed(&self, ends: Vec<Option<(bool, Vec<Log>)>>) {
+        let forging = mem::take(
+            &mut *self
+                .forging
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let mut probed = self
+            .probed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for ((fault, _), end) in forging.into_iter().zip(ends) {
+            let Some((status, logs)) = end else {
+                continue;
+            };
+            let credited = logs
+                .iter()
+                .filter(|log| {
+                    log.address == ZONE_INBOX_ADDRESS
+                        && log.topics().first()
+                            == Some(&<IZoneInbox::DepositProcessed as SolEvent>::SIGNATURE_HASH)
+                })
+                .count();
+            probed.push(Forged {
+                fault: fault.name(),
+                refunds: fault == AdvanceFault::CorruptProofs,
+                end: if status {
+                    CallEnd::Returned
+                } else {
+                    CallEnd::Failed
+                },
+                credited,
+            });
+        }
+    }
+
     /// `advanceTempo` to the direct child of the Tempo block the zone last imported. On a Tempo
     /// chain it imports that block's header with the portal work the sequencer would, as
     /// `L1Chain::portal_work` prepares it, including what the checkpoint-only blocks before it
     /// deferred; otherwise a header made up at the zone block's timestamp, with no deposits,
     /// decryptions or newly enabled tokens. A checkpoint-only block opens with
-    /// `advanceTempoHeaders` instead, as [`Zone::checkpoint`] builds it.
+    /// `advanceTempoHeaders` instead, as `Zone::checkpoint` builds it.
     fn open_block(
         &self,
         evm: &mut TempoEvm<'_>,
@@ -634,7 +735,7 @@ impl Engine for Zone {
             !advance.deposits.is_empty() || skipped != 0,
             Ordering::Relaxed,
         );
-        self.probe_forged(evm, header.inner.number, &advance, chain_id);
+        self.forge(header.inner.number, &advance, chain_id);
         Ok(vec![advance.tx(chain_id)])
     }
 

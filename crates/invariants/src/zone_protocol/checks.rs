@@ -12,7 +12,8 @@ use tempo_contracts::{
 use tempo_primitives::TempoAddressExt as _;
 
 use super::{
-    CallEnd, Checkpoint, EntryKind, Executed, Identity, Movement, QueuePositions, Settled,
+    CallEnd, Checkpoint, EntryKind, Executed, Identity, Movement, OutboxSetting, QueuePositions,
+    Settled,
 };
 use crate::{Check, TempoHardfork, Verdict};
 
@@ -830,7 +831,128 @@ pub const CHECKS: &[Check<Executed>] = &[
             )
         },
     },
+    // T15 removes Permit2 and Multicall3 from zones and gives the address registry and
+    // ZoneIdentity their code at the boundary: a zone that crosses into T15 ends its first T15
+    // block with the predeploys of a zone started at T15.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1160.md#L155-L160>
+    check! {
+        id: "TEMPO-ZONE-T15-BOUNDARY",
+        doc: "A zone that crosses into T15 holds, at its first T15 block, the predeploy code of a zone started at T15.",
+        tip: "TIP-1160",
+        since: TempoHardfork::T15,
+        over: |m: &Executed| m.boundary.iter(),
+        judge: |_, code| ensure!(
+            code.crossed == code.started,
+            "holds code {} where a zone started at T15 holds {}",
+            code.crossed,
+            code.started
+        ),
+    },
+    // Only the sequencer, holding the portal's sequencer role at the anchor, or the zone system
+    // sets the outbox's Tempo gas rate and per-block withdrawal cap; the gas rate never exceeds the
+    // portal's `maxTempoGasRate` at the anchor, and neither changes but by such a call.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L238-L239>
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L472-L476>
+    check! {
+        id: "TEMPO-ZONE-OUTBOX-CONFIG",
+        doc: "The outbox's Tempo gas rate and withdrawal cap change only by the sequencer's setter calls, and the gas rate never exceeds the portal's maximum at the anchor.",
+        tip: "TIP-1094",
+        over: |m: &Executed| m.outbox_config.iter().filter(|_| m.user),
+        judge: |_, config| {
+            for setter in &config.setters {
+                if !setter.caller.is_zero() && !setter.sequencer? {
+                    return Some(Verdict::Broken(format!(
+                        "{setter} returned without the sequencer role"
+                    )));
+                }
+                if let OutboxSetting::GasRate(rate) = setter.set
+                    && rate > config.max_gas_rate?
+                {
+                    return Some(Verdict::Broken(format!(
+                        "{setter} returned past the portal's maximum {}",
+                        config.max_gas_rate?
+                    )));
+                }
+            }
+            let rate = config
+                .setters
+                .iter()
+                .rev()
+                .find_map(|setter| match setter.set {
+                    OutboxSetting::GasRate(rate) => Some(rate),
+                    OutboxSetting::MaxPerBlock(_) => None,
+                })
+                .unwrap_or(config.gas_rate.0);
+            let max = config
+                .setters
+                .iter()
+                .rev()
+                .find_map(|setter| match setter.set {
+                    OutboxSetting::MaxPerBlock(max) => Some(max),
+                    OutboxSetting::GasRate(_) => None,
+                })
+                .unwrap_or(config.max_per_block.0);
+            ensure!(
+                (rate, max) == (config.gas_rate.1, config.max_per_block.1),
+                "{config}, its setters set gas rate {rate} and cap {max}"
+            )
+        },
+    },
+    // While the portal's pause at the anchor is active the outbox queues no withdrawal request.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L744>
+    check! {
+        id: "TEMPO-ZONE-WITHDRAWAL-PAUSE",
+        doc: "No withdrawal request is queued while the portal's pause at the anchor is active.",
+        tip: "TIP-1094",
+        over: |m: &Executed| m
+            .outbox_config
+            .iter()
+            .filter(|_| m.user && !m.withdrawals.is_empty()),
+        judge: |m, config| {
+            let expiry = config.pause_expiry?;
+            ensure!(
+                config.timestamp >= expiry,
+                "queued {} withdrawal requests at {} while the portal is paused until {expiry}",
+                m.withdrawals.len(),
+                config.timestamp
+            )
+        },
+    },
+    // A withdrawal request's fee is `(WITHDRAWAL_BASE_GAS + gasLimit) * tempoGasRate` at the
+    // time of the request. Judged only in steps that leave the gas rate alone.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L753-L754>
+    check! {
+        id: "TEMPO-ZONE-WITHDRAWAL-FEE",
+        doc: "A withdrawal request's fee is (50,000 + gasLimit) times the outbox's Tempo gas rate.",
+        tip: "TIP-1094",
+        over: |m: &Executed| m.withdrawals.iter().filter(|_| m.user),
+        judge: |m, withdrawal| {
+            let config = m.outbox_config.as_ref()?;
+            let (rate, after) = config.gas_rate;
+            if rate != after
+                || config
+                    .setters
+                    .iter()
+                    .any(|setter| matches!(setter.set, OutboxSetting::GasRate(_)))
+            {
+                return None;
+            }
+            let requested = &withdrawal.requested;
+            let expected = (u128::from(WITHDRAWAL_BASE_GAS) + u128::from(requested.gasLimit))
+                .checked_mul(rate);
+            ensure!(
+                expected == Some(requested.fee),
+                "queued withdrawal {} with fee {} at gas rate {rate} and gas limit {}",
+                requested.withdrawalIndex,
+                requested.fee,
+                requested.gasLimit
+            )
+        },
+    },
 ];
+
+/// The fixed Tempo gas every withdrawal pays for, beside its own `gasLimit`.
+const WITHDRAWAL_BASE_GAS: u64 = 50_000;
 
 /// Whether `t` moves an account's funds as a transfer-family call does, rather than minting,
 /// burning, paying out of the inbox or outbox, or the outbox pulling what it then burns for a
@@ -888,8 +1010,9 @@ mod tests {
 
     use super::*;
     use crate::zone_protocol::{
-        AddressKeys, CreditEvent, IdentityCall, MirroredWrite, PausedRead, QueueEntry, Route,
-        ScopedRead, Settlement, TransferCall, Withdrawal, WithdrawalCap, WithdrawalIdentity,
+        AddressKeys, CreditEvent, IdentityCall, MirroredWrite, OutboxConfig, OutboxSetter,
+        PausedRead, QueueEntry, Route, ScopedRead, Settlement, TransferCall, Withdrawal,
+        WithdrawalCap, WithdrawalIdentity,
     };
     use tempo_contracts::zones::IZoneOutbox::WithdrawalRequested;
 
@@ -1044,6 +1167,8 @@ mod tests {
             settlement: None,
             forged: Vec::new(),
             checkpoint: None,
+            boundary: Vec::new(),
+            outbox_config: None,
         }
     }
 
@@ -1330,6 +1455,112 @@ mod tests {
             block: 10,
         });
         assert_eq!(broken(&m), Vec::<String>::new());
+    }
+
+    fn configured(setters: Vec<OutboxSetter>) -> OutboxConfig {
+        OutboxConfig {
+            gas_rate: (2, 2),
+            max_per_block: (0, 0),
+            max_gas_rate: Some(10),
+            pause_expiry: Some(0),
+            timestamp: 100,
+            setters,
+        }
+    }
+
+    fn set(sequencer: bool, set: OutboxSetting) -> OutboxSetter {
+        OutboxSetter {
+            caller: ALICE,
+            sequencer: Some(sequencer),
+            set,
+        }
+    }
+
+    /// One withdrawal of 100 paying its fee of 100,000 at gas rate 2.
+    fn charged() -> Executed {
+        let mut m = executed();
+        m.withdrawals = vec![withdrawal(4, 100, 100_000)];
+        for movement in &mut m.transfers {
+            if movement.amount == U256::from(105) {
+                movement.amount = U256::from(100_100);
+            }
+        }
+        m.outbox_config = Some(configured(Vec::new()));
+        m
+    }
+
+    #[test]
+    fn a_withdrawal_at_the_gas_rate_breaks_nothing() {
+        assert_eq!(broken(&charged()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_withdrawal_fee_off_the_gas_rate_breaks_withdrawal_fee() {
+        let mut m = charged();
+        m.withdrawals[0].requested.fee = 99_999;
+        assert!(
+            broken(&m)
+                .iter()
+                .any(|id| id == "TEMPO-ZONE-WITHDRAWAL-FEE")
+        );
+        // A step that sets the rate is not judged.
+        let config = m.outbox_config.as_mut().unwrap();
+        config.gas_rate = (2, 3);
+        config.setters = vec![set(true, OutboxSetting::GasRate(3))];
+        assert!(
+            !broken(&m)
+                .iter()
+                .any(|id| id == "TEMPO-ZONE-WITHDRAWAL-FEE")
+        );
+    }
+
+    #[test]
+    fn a_withdrawal_while_paused_breaks_withdrawal_pause() {
+        let mut m = charged();
+        m.outbox_config.as_mut().unwrap().pause_expiry = Some(101);
+        assert!(
+            broken(&m)
+                .iter()
+                .any(|id| id == "TEMPO-ZONE-WITHDRAWAL-PAUSE")
+        );
+        m.outbox_config.as_mut().unwrap().pause_expiry = Some(100);
+        assert!(
+            !broken(&m)
+                .iter()
+                .any(|id| id == "TEMPO-ZONE-WITHDRAWAL-PAUSE")
+        );
+    }
+
+    #[test]
+    fn outbox_settings_change_only_by_the_sequencer() {
+        let outbox = |config: OutboxConfig| {
+            let mut m = executed();
+            m.outbox_config = Some(config);
+            broken(&m).iter().any(|id| id == "TEMPO-ZONE-OUTBOX-CONFIG")
+        };
+        let mut config = configured(vec![
+            set(true, OutboxSetting::GasRate(5)),
+            set(true, OutboxSetting::MaxPerBlock(3)),
+            set(true, OutboxSetting::GasRate(10)),
+        ]);
+        config.gas_rate = (2, 10);
+        config.max_per_block = (0, 3);
+        assert!(!outbox(config.clone()));
+        // Not the last setter's value.
+        config.gas_rate = (2, 5);
+        assert!(outbox(config.clone()));
+        config.gas_rate = (2, 10);
+        // Past the portal's maximum.
+        config.max_gas_rate = Some(9);
+        assert!(outbox(config.clone()));
+        config.max_gas_rate = Some(10);
+        // Without the sequencer role.
+        config.setters[1].sequencer = Some(false);
+        assert!(outbox(config.clone()));
+        // Changed with no setter.
+        let mut config = configured(Vec::new());
+        config.max_per_block = (0, 1);
+        assert!(outbox(config));
     }
 
     #[test]
@@ -1944,6 +2175,21 @@ mod tests {
         assert_eq!(judge((7, 9), 4, 1), ["TEMPO-ZONE-CHECKPOINT-ONLY"]);
         assert_eq!(judge((7, 10), 5, 1), ["TEMPO-ZONE-CHECKPOINT-ONLY"]);
         assert_eq!(judge((7, 10), 4, 2), ["TEMPO-ZONE-CHECKPOINT-ONLY"]);
+    }
+
+    #[test]
+    fn a_crossed_predeploy_must_match_a_zone_started_at_t15() {
+        let judge = |crossed| {
+            let mut m = executed();
+            m.boundary.push(crate::zone_protocol::BoundaryCode {
+                address: Address::repeat_byte(0xca),
+                crossed,
+                started: B256::repeat_byte(1),
+            });
+            broken(&m)
+        };
+        assert_eq!(judge(B256::repeat_byte(1)), Vec::<String>::new());
+        assert_eq!(judge(B256::repeat_byte(2)), ["TEMPO-ZONE-T15-BOUNDARY"]);
     }
 
     #[test]

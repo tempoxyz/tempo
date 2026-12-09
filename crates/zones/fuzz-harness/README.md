@@ -60,7 +60,16 @@ its logs show, its ZoneIdentity calls and events, and its withdrawal requests, b
 ZoneIdentity registry before the step and the portal's enforcement flag and registrar at the zone's
 anchor. A transfer's org route, and what the registry allowed a withdrawal's sender (its own rules
 run read-only on the state before the step), are read only when the step left the registry
-unchanged.
+unchanged. The outbox's Tempo gas rate and withdrawal cap around a user step, its committed
+`setTempoGasRate` and `setMaxWithdrawalsPerBlock` calls with whether each caller held the portal's
+sequencer role at the anchor, and the portal's `maxTempoGasRate` and pause expiry there back
+`TEMPO-ZONE-OUTBOX-CONFIG`, `TEMPO-ZONE-WITHDRAWAL-PAUSE` and `TEMPO-ZONE-WITHDRAWAL-FEE`.
+
+A zone whose blocks cross into T15 mid-run, an earlier block at T14 and a later one at T15, is also
+compared with one started at T15 (`TEMPO-ZONE-T15-BOUNDARY`): at its first T15 step, each genesis
+predeploy, Permit2, Multicall3, the address registry and ZoneIdentity must hold the code a zone
+started at T15 on the zone genesis holds after its first block, which the harness runs once per
+process. A predeploy the input's pre-state gave other code than genesis is left out.
 
 ## Deposits from a Tempo chain
 

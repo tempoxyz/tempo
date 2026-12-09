@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use alloy_consensus::transaction::Recovered;
 use alloy_genesis::Genesis;
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, Log, U256};
 use invariants_core::{Frame, Report};
 use reth_consensus::{Consensus, HeaderValidator};
 use reth_evm::{BlockExecutionError, BlockExecutorFactory, ConfigureEvm, Database};
@@ -145,6 +145,16 @@ pub trait Engine {
     ) -> Result<Vec<Recovered<TempoTxEnvelope>>, BlockExecutionError> {
         Ok(Vec::new())
     }
+
+    /// Transactions to simulate, not execute, on the state a harness-built block opens on, which
+    /// [`Self::open_block`] just built: none by default, forged `advanceTempo` calls on zones.
+    fn probes(&self) -> Vec<Recovered<TempoTxEnvelope>> {
+        Vec::new()
+    }
+
+    /// How each of [`Self::probes`] ended, in order: whether it succeeded and its logs, or
+    /// `None` when it read a key an exact pre-state lacks, which leaves its end unknown.
+    fn probed(&self, _ends: Vec<Option<(bool, Vec<Log>)>>) {}
 
     /// Transactions that close a block (header built by the harness) after the input's, built
     /// against the state they leave: None by default, `finalizeWithdrawalBatch` on zones.
