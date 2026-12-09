@@ -266,7 +266,7 @@ mod tests {
     };
     use alloy_genesis::Genesis;
     use alloy_primitives::{Address, B256, Signature, TxKind, U256};
-    use reth_primitives_traits::SealedHeader;
+    use reth_primitives_traits::{GotExpected, SealedHeader};
     use std::time::{SystemTime, UNIX_EPOCH};
     use tempo_chainspec::{
         constants::moderato::MODERATO_T4_TIMESTAMP,
@@ -845,7 +845,56 @@ mod tests {
 
         let result = consensus.validate_header_against_parent(&child_sealed, &parent_sealed);
         assert!(
-            matches!(result, Err(ConsensusError::BaseFeeDiff(_))),
+            matches!(
+                result,
+                Err(ConsensusError::BaseFeeDiff(GotExpected {
+                    got: 10_000_000_000,
+                    expected: 20_000_000_000
+                }))
+            ),
+            "Expected BaseFeeDiff error, got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_header_against_parent_t0_wrong_base_fee() {
+        let consensus = TempoConsensus::new(create_pre_t1_chainspec());
+
+        let parent = TestHeaderBuilder::default()
+            .gas_limit(500_000_000)
+            .timestamp(1)
+            .number(1)
+            .base_fee(TEMPO_T0_BASE_FEE)
+            .build();
+        let parent_sealed = SealedHeader::seal_slow(parent);
+
+        let child = |base_fee| {
+            SealedHeader::seal_slow(
+                TestHeaderBuilder::default()
+                    .gas_limit(500_000_000)
+                    .timestamp(2)
+                    .number(2)
+                    .parent_hash(parent_sealed.hash())
+                    .base_fee(base_fee)
+                    .build(),
+            )
+        };
+
+        consensus
+            .validate_header_against_parent(&child(10_000_000_000), &parent_sealed)
+            .expect("T0 base fee is fixed at 10 gwei");
+
+        // Child uses the T1 base fee (wrong for a T0 chainspec)
+        let result =
+            consensus.validate_header_against_parent(&child(TEMPO_T1_BASE_FEE), &parent_sealed);
+        assert!(
+            matches!(
+                result,
+                Err(ConsensusError::BaseFeeDiff(GotExpected {
+                    got: 20_000_000_000,
+                    expected: 10_000_000_000
+                }))
+            ),
             "Expected BaseFeeDiff error, got: {result:?}"
         );
     }
