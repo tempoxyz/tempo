@@ -17,6 +17,7 @@ import {
     ENCRYPTION_KEY_GRACE_PERIOD,
     EncryptionKeyEntry,
     GAS_BURN_ADDRESS,
+    IGasBurn,
     IVerifier,
     IWithdrawalReceiver,
     IZoneMessenger,
@@ -2738,6 +2739,32 @@ contract ZonePortalTest is BaseTest {
         assertEq(portal.depositPriceTier(), 0);
     }
 
+    function test_deposit_revertsWhenAdminFeeTransferFails() public {
+        _depositMany(1, 1e6);
+        _setZoneGasRate(1);
+        uint128 fee = portal.calculateDepositFee();
+        uint64 countBefore = portal.depositCount();
+        bytes32 queueHash = portal.currentDepositQueueHash();
+
+        vm.mockCallRevert(
+            address(pathUSD),
+            abi.encodeCall(ITIP20.transfer, (admin, uint256(fee))),
+            "admin blocked"
+        );
+        vm.expectRevert("admin blocked");
+        vm.prank(alice);
+        portal.depositEncrypted(address(pathUSD), 1e6, 0, _depositPayload(bob, "blocked"), bob);
+
+        vm.expectRevert("admin blocked");
+        vm.prank(address(pathUSD));
+        portal.depositVirtual(
+            alice, VIRTUAL_GROSS, _virtualDestination(testZoneId, 1), false, bytes32(0)
+        );
+
+        assertEq(portal.depositCount(), countBefore);
+        assertEq(portal.currentDepositQueueHash(), queueHash);
+    }
+
     function test_submitBatch_keepsLatestSettledCheckpoint() public {
         _skipDepositGasFloor();
         uint64 entriesPerBucket = portal.DEPOSITS_PER_BUCKET();
@@ -3780,6 +3807,76 @@ contract ZonePortalTest is BaseTest {
             DepositQueueLib.enqueueDeposit(queueHashBefore, expectedDeposit)
         );
         assertEq(pathUSD.balanceOf(admin), adminBalance);
+    }
+
+    function test_callbackWithdrawal_secondDepositPaysGasFloor() public {
+        uint128 amount = 500e6;
+        _fundCallbackWithdrawal(amount);
+        zoneGateway.setSplitReturn(true);
+
+        bytes memory callbackData = _callbackData(GatewayFlow.Deposit);
+        Withdrawal memory withdrawal = _withdrawal(
+            address(pathUSD),
+            alice,
+            address(zoneGateway),
+            amount,
+            bytes32(0),
+            2_000_000,
+            alice,
+            callbackData
+        );
+        _enqueueWithdrawal(withdrawal);
+        _depositMany(1, 1);
+
+        uint64 countBefore = portal.depositCount();
+        GatewayCallbackData memory callback = abi.decode(callbackData, (GatewayCallbackData));
+        Deposit memory half = Deposit({
+            token: address(pathUSD),
+            sender: address(zoneGateway),
+            amount: amount / 2,
+            tempoRefundRecipient: alice,
+            keyIndex: callback.keyIndex,
+            encrypted: callback.encrypted
+        });
+        bytes32 expectedHash = DepositQueueLib.enqueueDeposit(
+            DepositQueueLib.enqueueDeposit(portal.currentDepositQueueHash(), half), half
+        );
+
+        // Only the first returned deposit is exempt; the second burns up to the floor.
+        vm.expectCall(GAS_BURN_ADDRESS, abi.encodePacked(IGasBurn.burnGas.selector), 1);
+        portal.processWithdrawals(_singleWithdrawal(withdrawal), bytes32(0));
+
+        assertEq(portal.depositCount(), countBefore + 2);
+        assertEq(portal.currentDepositQueueHash(), expectedHash);
+        assertEq(pathUSD.balanceOf(address(zoneGateway)), 0);
+    }
+
+    function test_callbackWithdrawal_secondDepositBelowGasFloorBouncesBack() public {
+        uint128 amount = 500e6;
+        _fundCallbackWithdrawal(amount);
+        zoneGateway.setSplitReturn(true);
+
+        // Covers the exempt first deposit but not the second deposit's floor.
+        Withdrawal memory withdrawal = _withdrawal(
+            address(pathUSD),
+            alice,
+            address(zoneGateway),
+            amount,
+            bytes32(0),
+            600_000,
+            alice,
+            _callbackData(GatewayFlow.Deposit)
+        );
+        _enqueueWithdrawal(withdrawal);
+        _depositMany(1, 1);
+        uint64 countBefore = portal.depositCount();
+
+        portal.processWithdrawals(_singleWithdrawal(withdrawal), bytes32(0));
+
+        // The callback reverts with both deposits, so only the withdrawal's bounce-back is queued.
+        assertEq(portal.depositCount(), countBefore + 1);
+        assertEq(portal.withdrawalQueueHead(), portal.withdrawalQueueTail());
+        assertEq(pathUSD.balanceOf(address(zoneGateway)), 0);
     }
 
     function test_callbackWithdrawal_completingBucketSpendsCredit() public {
