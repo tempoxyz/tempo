@@ -24,6 +24,7 @@ pub const RESERVED_BITS: &str = "TEMPO-SC-RESERVED-BITS";
 pub const REVERT_ATOMICITY: &str = "TEMPO-SC-REVERT-ATOMICITY";
 pub const CONSERVATION: &str = "TEMPO-SC-CONSERVATION";
 pub const MODEL: &str = "TEMPO-SC-MODEL";
+pub const TRANSIENT_RESET: &str = "TEMPO-SC-TRANSIENT-RESET";
 
 /// Checks over a step's storage writes for [`STORAGE_CREDITS_ADDRESS`] when running as a precompile.
 pub const DIFF_CHECKS: &[Check<Diff>] = &[
@@ -121,17 +122,35 @@ pub const CHECKS: &[Check<CreditStep>] = &[check! {
     },
 }];
 
-/// Checks each non-exempt account's credits against a replay of a successful transaction's kept
-/// storage writes.
-pub const MODEL_CHECKS: &[Check<CreditLedger>] = &[check! {
-    id: MODEL,
-    doc: "Replaying a successful transaction's kept storage writes in order from the default transient state (Refund mode, no budget, no pending refunds), a non-exempt account's credit balance changes only right after one of its own slots crosses zero, and exactly as TIP-1060 prices that crossing: x->0 mints one credit, saturating at u64::MAX; 0->x in Direct mode with credits and budget left spends one credit and one unit of a budget other than u64::MAX, in Refund mode records one pending refund, and in Preserve or exhausted Direct mode changes nothing. Its transient state otherwise changes only as a mode or budget setter changes it, keeping pending refunds and a zero budget outside Direct mode. The balance the transaction commits is the replayed one less min(pending refunds, replayed balance), the refunds settled at its end; a system transaction, which bypasses the handler that settles them, settles none.",
-    tip: "TIP-1060",
-    covers: ["SC1", "SC2", "SC3", "SC4"],
-    since: TempoHardfork::T7,
-    over: |ledger: &CreditLedger| ledger.accounts.iter(),
-    judge: |ledger, account| account.replay(!ledger.tx.is_system_tx()),
-}];
+/// Checks each non-exempt account's credits and transient credit state against a replay of a
+/// successful transaction's kept storage writes.
+pub const MODEL_CHECKS: &[Check<CreditLedger>] = &[
+    check! {
+        id: MODEL,
+        doc: "Replaying a successful transaction's kept storage writes in order from the default transient state (Refund mode, no budget, no pending refunds), a non-exempt account's credit balance changes only right after one of its own slots crosses zero, and exactly as TIP-1060 prices that crossing: x->0 mints one credit, saturating at u64::MAX; 0->x in Direct mode with credits and budget left spends one credit and one unit of a budget other than u64::MAX, in Refund mode records one pending refund, and in Preserve or exhausted Direct mode changes nothing. Its transient state otherwise changes only as a mode or budget setter changes it, keeping pending refunds and a zero budget outside Direct mode. The balance the transaction commits is the replayed one less min(pending refunds, replayed balance), the refunds settled at its end; a system transaction, which bypasses the handler that settles them, settles none.",
+        tip: "TIP-1060",
+        covers: ["SC1", "SC2", "SC3", "SC4"],
+        since: TempoHardfork::T7,
+        over: |ledger: &CreditLedger| ledger.accounts.iter(),
+        judge: |ledger, account| account.replay(!ledger.tx.is_system_tx()),
+    },
+    check! {
+        id: TRANSIENT_RESET,
+        doc: "A successful transaction's first write of a non-exempt account's transient credit state replaces the default (Refund mode, no budget, no pending refunds): the mode, budget and pending refunds an earlier transaction set never carry into a later one.",
+        tip: "TIP-1060",
+        covers: ["SC5"],
+        since: TempoHardfork::T7,
+        over: |ledger: &CreditLedger| ledger.accounts.iter(),
+        judge: |_, account| {
+            let first = account.events.iter().find_map(|event| match event {
+                CreditEvent::State(change) => Some(change.before),
+                _ => None,
+            })?;
+            let default: U256 = TransientState::default().into();
+            ensure_eq!(first, default, "{} transient credit state at its first write", account.owner)
+        },
+    },
+];
 
 /// Pre-T7 state of the storage credits precompile address observed on one step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -779,6 +798,14 @@ mod tests {
             replay((3, 3), vec![State(word(U256::ZERO, U256::from(3u64)))]),
             [MODEL]
         );
+    }
+
+    #[test]
+    fn transient_reset_fires_on_state_carried_into_the_transaction() {
+        let leaked = CreditEvent::State(word(state(CreditMode::Direct, 5, 0), U256::ZERO));
+        assert_eq!(replay((3, 3), vec![leaked]), [TRANSIENT_RESET]);
+        let fresh = CreditEvent::State(word(U256::ZERO, state(CreditMode::Preserve, 0, 0)));
+        assert!(replay((3, 3), vec![fresh]).is_empty());
     }
 
     #[test]

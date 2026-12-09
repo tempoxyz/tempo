@@ -3266,7 +3266,9 @@ fn storage_credit_modes_price_zero_crossings_exactly() {
             .map_or(U256::from(before), |change| change.after);
         assert_eq!(committed, U256::from(after), "{contract}");
     }
-    assert!(counts(&outcome, storage_credits::MODEL).1 > 0);
+    for id in [storage_credits::MODEL, storage_credits::TRANSIENT_RESET] {
+        assert!(counts(&outcome, id).1 > 0, "{id} did not arm");
+    }
 }
 
 #[test]
