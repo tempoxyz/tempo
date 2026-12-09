@@ -489,8 +489,7 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
                         return Ok(());
                     }
                     joined = &mut preparation_task => {
-                        let prepared = joined.wrap_err("batch preparation task panicked")?;
-                        return self.stop_after_preparation(prepared, &mut in_flight).await;
+                        return self.stop_after_preparation(joined, &mut in_flight).await;
                     }
                     _ = self.repair_notify.notified() => {
                         self.refill_withdrawal_cache().await;
@@ -947,13 +946,17 @@ impl<P: ZoneSequencerProvider> ZoneMonitor<P> {
     ///
     /// Pending sends only make progress while [`InFlightBatches`] is polled, so returning without
     /// draining would drop a dispatched batch, possibly before its transaction was broadcast.
+    /// This takes the task's join result, so every way it stops, including a panic, drains first.
     /// Draining records every confirmed batch; the rest are prepared again after the restart. A
     /// drain error is logged so it does not mask why preparation stopped.
     async fn stop_after_preparation(
         &mut self,
-        prepared: Result<()>,
+        joined: std::result::Result<Result<()>, tokio::task::JoinError>,
         in_flight: &mut InFlightBatches,
     ) -> Result<()> {
+        let prepared = joined
+            .wrap_err("batch preparation task panicked")
+            .and_then(|prepared| prepared);
         if !in_flight.is_empty() {
             info!(
                 pending = in_flight.len(),
@@ -1793,7 +1796,10 @@ mod tests {
         in_flight.push(&test_batch_data(), confirmed_receipt(test_batch_data()));
 
         let error = monitor
-            .stop_after_preparation(Err(eyre::eyre!("proof generation failed")), &mut in_flight)
+            .stop_after_preparation(
+                Ok(Err(eyre::eyre!("proof generation failed"))),
+                &mut in_flight,
+            )
             .await
             .unwrap_err();
 
@@ -1806,6 +1812,38 @@ mod tests {
             monitor.submitted_zone_block(),
             20,
             "the batch dispatched before preparation failed is recorded"
+        );
+        assert!(l1.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn preparation_panic_drains_pending_batches_first() {
+        let l1 = Asserter::new();
+        let mut monitor = test_monitor(l1.clone(), TestZoneProvider::new());
+        let mut in_flight = InFlightBatches::default();
+        // The send future is lazy: it only resolves if the pipeline is polled before returning.
+        in_flight.push(&test_batch_data(), confirmed_receipt(test_batch_data()));
+        let panicked = tokio::spawn(async { panic!("batch preparer panicked") })
+            .await
+            .map(|()| Ok(()));
+        assert!(panicked.as_ref().is_err_and(|error| error.is_panic()));
+
+        let error = monitor
+            .stop_after_preparation(panicked, &mut in_flight)
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("batch preparation task panicked"),
+            "the panic is returned: {error}"
+        );
+        assert!(in_flight.is_empty(), "pending batches are drained first");
+        assert_eq!(
+            monitor.submitted_zone_block(),
+            20,
+            "the batch dispatched before preparation panicked is recorded"
         );
         assert!(l1.read_q().is_empty());
     }
