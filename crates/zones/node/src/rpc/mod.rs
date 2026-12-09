@@ -1933,12 +1933,14 @@ where
                 let identity_enforced =
                     ZonePortalStorage::new(self.config.zone_portal).identity_enforced;
 
-                let (zone_gas_rate, fixed_deposit_gas, bounceback_gas) =
-                    futures::future::try_join3(
-                        portal.zoneGasRate().block(at).call().into_future(),
-                        portal.FIXED_DEPOSIT_GAS().block(at).call().into_future(),
-                        portal.bouncebackGas().block(at).call().into_future(),
-                    )
+                let (zone_gas_rate, fixed_deposit_gas, bounceback_gas) = self
+                    .l1_provider
+                    .multicall()
+                    .add(portal.zoneGasRate())
+                    .add(portal.FIXED_DEPOSIT_GAS())
+                    .add(portal.bouncebackGas())
+                    .block(at)
+                    .aggregate()
                     .await
                     .map_err(internal)?;
 
@@ -1954,19 +1956,12 @@ where
                         .byte(identity_enforced.offset().unwrap_or(0))
                         != 0
                 {
-                    let org_request = TempoTransactionRequest {
-                        inner: TransactionRequest {
-                            from: Some(auth.caller),
-                            to: Some(ZONE_IDENTITY_ADDRESS.into()),
-                            input: IZoneIdentity::orgOfCall {
-                                account: auth.caller,
-                            }
-                            .abi_encode()
-                            .into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    };
+                    let org_request = TempoTransactionRequest::default()
+                        .with_from(auth.caller)
+                        .with_to(ZONE_IDENTITY_ADDRESS)
+                        .with_call(&IZoneIdentity::orgOfCall {
+                            account: auth.caller,
+                        });
                     let output =
                         EthCall::call(&self.eth.api, org_request, None, EvmOverrides::default())
                             .await?;
@@ -1978,11 +1973,11 @@ where
 
                 // The portal delivers a callback by calling itself, so simulate that call. The
                 // real sender tag commits to a zone transaction that doesn't exist yet.
-                let deliver = |gas_limit: u64| TempoTransactionRequest {
-                    inner: TransactionRequest {
-                        from: Some(self.config.zone_portal),
-                        to: Some(self.config.zone_portal.into()),
-                        input: ZonePortal::deliverWithdrawalCall {
+                let deliver = |gas_limit: u64| {
+                    TempoTransactionRequest::default()
+                        .with_from(self.config.zone_portal)
+                        .with_to(self.config.zone_portal)
+                        .with_call(&ZonePortal::deliverWithdrawalCall {
                             token: request.token,
                             target: request.to,
                             amount: request.amount.to(),
@@ -1990,12 +1985,7 @@ where
                             senderOrg: sender_org,
                             gasLimit: gas_limit,
                             data: data.clone(),
-                        }
-                        .abi_encode()
-                        .into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
+                        })
                 };
                 // Keep Tempo's error, such as code 3 with the callback's revert data.
                 let tempo_error = |error: alloy_transport::TransportError| {
@@ -2054,18 +2044,11 @@ where
                 (0, None)
             };
 
-            let fee_request = TempoTransactionRequest {
-                inner: TransactionRequest {
-                    to: Some(ZONE_OUTBOX_ADDRESS.into()),
-                    input: IZoneOutbox::calculateWithdrawalFeeCall {
-                        gasLimit: gas_limit,
-                    }
-                    .abi_encode()
-                    .into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
+            let fee_request = TempoTransactionRequest::default()
+                .with_to(ZONE_OUTBOX_ADDRESS)
+                .with_call(&IZoneOutbox::calculateWithdrawalFeeCall {
+                    gasLimit: gas_limit,
+                });
             let output = EthCall::call(&self.eth.api, fee_request, None, EvmOverrides::default())
                 .await
                 .map_err(internal)?;
