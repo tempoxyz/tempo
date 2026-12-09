@@ -29,6 +29,12 @@ impl Anchor {
         &self.header
     }
 
+    /// The hash BLOCKHASH reads for block `number` after the block, if the chain recorded one.
+    #[cfg(test)]
+    pub(crate) fn block_hash(&self, number: u64) -> Option<B256> {
+        self.state.block_hashes.get(&U256::from(number)).copied()
+    }
+
     /// The hardfork active at the block.
     pub const fn spec(&self) -> TempoHardfork {
         self.spec
