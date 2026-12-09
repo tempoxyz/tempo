@@ -35,17 +35,14 @@ pub const CHECKS: &[Check<Block>] = &[
             if b.txs.is_empty() {
                 return None;
             }
-            let mut expected = 0u64;
+            let mut expected = 0u128;
             for (index, committed) in b.txs.iter().enumerate() {
                 let used = committed.tx.gas.used();
                 if committed.tx.is_system_tx() && used != 0 {
                     return ensure!(false, "tx {index}: system transaction used {used} gas");
                 }
-                let Some(next) = expected.checked_add(used) else {
-                    return ensure!(false, "tx {index}: cumulative gas overflow ({expected} + {used})");
-                };
-                expected = next;
-                if committed.cumulative_gas_used != expected {
+                expected += u128::from(used);
+                if u128::from(committed.cumulative_gas_used) != expected {
                     return ensure!(
                         false,
                         "tx {index}: receipt cumulative gas {} != expected {expected}",
@@ -70,19 +67,16 @@ pub const CHECKS: &[Check<Block>] = &[
         tip: "TIP-1010",
         covers: ["BGL2", "BGL3", "BGL5", "BGL6"],
         judge: |b: &Block| {
-            if b.txs.iter().all(|committed| committed.tx.is_system_tx()) {
-                return None;
-            }
-            let mut total = 0u64;
-            for (index, committed) in b.txs.iter().enumerate() {
-                if committed.tx.is_system_tx() {
-                    continue;
+            let mut any = false;
+            let mut total = 0u128;
+            for committed in &b.txs {
+                if !committed.tx.is_system_tx() {
+                    any = true;
+                    total += u128::from(committed.tx.gas.used());
                 }
-                let used = committed.tx.gas.used();
-                let Some(next) = total.checked_add(used) else {
-                    return ensure!(false, "tx {index}: non-system gas overflow");
-                };
-                total = next;
+            }
+            if !any {
+                return None;
             }
             let Some(cap) = b.env.gas_limit.checked_sub(b.env.shared_gas_limit) else {
                 return ensure!(
@@ -93,7 +87,7 @@ pub const CHECKS: &[Check<Block>] = &[
                 );
             };
             ensure!(
-                total <= cap,
+                total <= u128::from(cap),
                 "non-system gas used {total} exceeds non-shared limit {cap} (gas_limit {}, shared {})",
                 b.env.gas_limit,
                 b.env.shared_gas_limit
@@ -110,22 +104,23 @@ pub const CHECKS: &[Check<Block>] = &[
                 TempoEvmKind::L1 => {}
                 TempoEvmKind::Zone => return None,
             }
-            if b.txs.iter().all(|committed| committed.tx.is_system_tx()) {
+            let mut any = false;
+            let mut general = 0u128;
+            for committed in &b.txs {
+                match committed.tx.lane() {
+                    TxLane::System => continue,
+                    TxLane::Payment => any = true,
+                    TxLane::General => {
+                        any = true;
+                        general += u128::from(committed.tx.gas.used());
+                    }
+                }
+            }
+            if !any {
                 return None;
             }
-            let mut general = 0u64;
-            for (index, committed) in b.txs.iter().enumerate() {
-                if committed.tx.lane() != TxLane::General {
-                    continue;
-                }
-                let used = committed.tx.gas.used();
-                let Some(next) = general.checked_add(used) else {
-                    return ensure!(false, "tx {index}: general gas overflow");
-                };
-                general = next;
-            }
             ensure!(
-                general <= b.env.general_gas_limit,
+                general <= u128::from(b.env.general_gas_limit),
                 "general-lane gas used {general} exceeds general gas limit {}",
                 b.env.general_gas_limit
             )
@@ -220,22 +215,22 @@ mod tests {
         }
     }
 
-    fn payment_tx(block: BlockEnv, token: Address, gas_limit: u64, gas_spent: u64) -> Arc<Tx> {
+    fn payment_tx(block: BlockEnv, gas: u64) -> Arc<Tx> {
         Arc::new(legacy_tx(
             block,
             TxLegacy {
-                gas_limit,
-                to: TxKind::Call(token),
+                gas_limit: gas,
+                to: TxKind::Call(PATH_USD_ADDRESS),
                 ..Default::default()
             },
-            gas_spent,
+            gas,
         ))
     }
 
-    fn system_tx(spec: TempoHardfork, to: Address, spent: u64) -> Arc<Tx> {
+    fn system_tx(spec: TempoHardfork) -> Arc<Tx> {
         let signed = Signed::new_unchecked(
             TxLegacy {
-                to: TxKind::Call(to),
+                to: TxKind::Call(Address::ZERO),
                 ..Default::default()
             },
             TEMPO_SYSTEM_TX_SIGNATURE,
@@ -245,10 +240,7 @@ mod tests {
             tx: Recovered::new_unchecked(TempoTxEnvelope::Legacy(signed), TEMPO_SYSTEM_TX_SENDER),
             fee_payer: TEMPO_SYSTEM_TX_SENDER,
             block: block_env(spec, 60_000_000, 30_000_000, 0),
-            gas: TxGas {
-                spent,
-                ..Default::default()
-            },
+            gas: TxGas::default(),
             outcome: TxOutcome::Success,
             authority: Default::default(),
         })
@@ -293,30 +285,27 @@ mod tests {
     #[test]
     fn lane_and_non_shared_gas_limits() {
         let env = block_env(TempoHardfork::T4, 60_000_000, 30_000_000, 6_000_000);
-        let pay = payment_tx(env, PATH_USD_ADDRESS, 25_000_000, 25_000_000);
+        let pay = payment_tx(env, 25_000_000);
         assert!(fired(env, [(Arc::clone(&pay), 25_000_000), (pay, 50_000_000)]).is_empty());
 
-        let mut reverted_general = (*tx(20_000_000, 20_000_000)).clone();
-        reverted_general.outcome = TxOutcome::Revert;
-        let reverted_general = Arc::new(reverted_general);
+        let mut reverted = (*tx(20_000_000, 20_000_000)).clone();
+        reverted.outcome = TxOutcome::Revert;
+        let reverted = Arc::new(reverted);
         assert_eq!(
             fired(
                 env,
-                [
-                    (Arc::clone(&reverted_general), 20_000_000),
-                    (reverted_general, 40_000_000),
-                ],
+                [(Arc::clone(&reverted), 20_000_000), (reverted, 40_000_000)]
             ),
             [GENERAL_GAS]
         );
 
-        let pay_over_non_shared = payment_tx(env, PATH_USD_ADDRESS, 28_000_000, 28_000_000);
+        let over_non_shared = payment_tx(env, 28_000_000);
         assert_eq!(
             fired(
                 env,
                 [
-                    (Arc::clone(&pay_over_non_shared), 28_000_000),
-                    (pay_over_non_shared, 56_000_000),
+                    (Arc::clone(&over_non_shared), 28_000_000),
+                    (over_non_shared, 56_000_000),
                 ],
             ),
             [NON_SHARED_GAS]
@@ -333,9 +322,13 @@ mod tests {
             fired(zero_general, [(tx(21_000, 21_000), 21_000)]),
             [GENERAL_GAS]
         );
-        let payment_under_zero_general =
-            payment_tx(zero_general, PATH_USD_ADDRESS, 25_000_000, 25_000_000);
-        assert!(fired(zero_general, [(payment_under_zero_general, 25_000_000)]).is_empty());
+        assert!(
+            fired(
+                zero_general,
+                [(payment_tx(zero_general, 25_000_000), 25_000_000)]
+            )
+            .is_empty()
+        );
 
         let zone = BlockEnv {
             kind: TempoEvmKind::Zone,
@@ -352,7 +345,7 @@ mod tests {
                 t3,
                 [
                     (tx(21_000, 21_000), 21_000),
-                    (system_tx(TempoHardfork::T3, Address::ZERO, 0), 21_000),
+                    (system_tx(TempoHardfork::T3), 21_000)
                 ],
             )
             .is_empty()
@@ -361,8 +354,8 @@ mod tests {
             fired(
                 t3,
                 [
-                    (system_tx(TempoHardfork::T3, Address::ZERO, 0), 0),
-                    (tx(21_000, 21_000), 21_000),
+                    (system_tx(TempoHardfork::T3), 0),
+                    (tx(21_000, 21_000), 21_000)
                 ],
             ),
             [SYSTEM_TX_ORDER]
@@ -370,7 +363,7 @@ mod tests {
 
         let t4 = block_env(TempoHardfork::T4, 60_000_000, 30_000_000, 0);
         assert_eq!(
-            fired(t4, [(system_tx(TempoHardfork::T4, Address::ZERO, 0), 0)]),
+            fired(t4, [(system_tx(TempoHardfork::T4), 0)]),
             [SYSTEM_TX_ORDER]
         );
     }

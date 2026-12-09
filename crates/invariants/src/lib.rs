@@ -399,8 +399,18 @@ pub fn all() -> impl Iterator<Item = &'static dyn AnyCheck<TempoHardfork>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn fired<C>(checks: &[Check<C>], ctx: &C, spec: TempoHardfork) -> Vec<String> {
+        let mut report = Report::default();
+        report.run(checks, ctx, Some(&spec));
+        report
+            .violations
+            .into_iter()
+            .map(|v| v.id.into_owned())
+            .collect()
+    }
 
     /// Runners count checks by ID, so two checks sharing one would merge their counts.
     #[test]

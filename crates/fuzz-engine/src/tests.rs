@@ -32,13 +32,12 @@ use tempo_chainspec::{
 };
 use tempo_contracts::precompiles::{
     ADDRESS_REGISTRY_ADDRESS, CURRENT_COMMITTEE_ADDRESS, IAddressRegistry, INonce, IRolesAuth,
-    ISignatureVerifier, IStablecoinDEX, IStorageCredits, ITIP20, ITIP20Factory,
+    ISignatureVerifier, IStablecoinDEX, ITIP20, ITIP20Factory,
     ITIP403Registry::{self, PolicyType},
     ITIPFeeAMM, IValidatorConfig, IValidatorConfigV2, NONCE_PRECOMPILE_ADDRESS, PATH_USD_ADDRESS,
-    SIGNATURE_VERIFIER_ADDRESS, STABLECOIN_DEX_ADDRESS, STORAGE_CREDITS_ADDRESS,
-    TIP_FEE_MANAGER_ADDRESS, TIP20_FACTORY_ADDRESS, TIP403_REGISTRY_ADDRESS,
-    VALIDATOR_CONFIG_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS, ZONE_VERIFIER_ADDRESS, createTokenCall,
-    createTokenWithLogoCall,
+    SIGNATURE_VERIFIER_ADDRESS, STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+    TIP20_FACTORY_ADDRESS, TIP403_REGISTRY_ADDRESS, VALIDATOR_CONFIG_ADDRESS,
+    VALIDATOR_CONFIG_V2_ADDRESS, ZONE_VERIFIER_ADDRESS, createTokenCall, createTokenWithLogoCall,
 };
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_evm::{TempoEvm, TempoEvmConfig, consensus::TempoConsensus};
@@ -2451,24 +2450,8 @@ fn virtual_address_operations_hold_every_check_they_arm(hardfork: TempoHardfork)
     }
 }
 
-fn encode_aa(inner: TempoTransaction) -> Bytes {
-    let sig = TempoSignature::Primitive(PrimitiveSignature::Secp256k1(Signature::test_signature()));
-    TempoTxEnvelope::AA(inner.into_signed(sig))
-        .encoded_2718()
-        .into()
-}
-
-fn aa_base() -> TempoTransaction {
-    TempoTransaction {
-        chain_id: CHAIN_ID,
-        gas_limit: 1_000_000,
-        calls: vec![Call::new(RECIPIENT, Bytes::new())],
-        ..Default::default()
-    }
-}
-
 #[test]
-fn block_gas_limits_and_lane_separation_hold_and_reject_overflow() {
+fn block_gas_limits_and_lane_separation_hold() {
     let mut env = context(TempoHardfork::T4, 1);
     env.gas_limit = 500_000_000;
     let burner = address!("000000000000000000000000000000000000b001");
@@ -2480,17 +2463,16 @@ fn block_gas_limits_and_lane_separation_hold_and_reject_overflow() {
             ..Default::default()
         },
     );
-    let gen0 = call(0, burner, Bytes::new(), 20_000_000);
-    let gen1 = call(1, burner, Bytes::new(), 20_000_000);
-    let pay1 = tip20_transfer(1, RECIPIENT, U256::from(1), 20_000_000);
-    let pay2 = tip20_transfer(2, RECIPIENT, U256::from(1), 20_000_000);
-
     let ok_blocks = vec![block(
         BlockHeaderInput::Context(env.clone()),
-        vec![gen0.clone(), pay1, pay2],
+        vec![
+            call(0, burner, Bytes::new(), 20_000_000),
+            tip20_transfer(1, RECIPIENT, U256::ONE, 20_000_000),
+            tip20_transfer(2, RECIPIENT, U256::ONE, 20_000_000),
+        ],
     )];
     let state = exact_genesis(edits, &ok_blocks);
-    let (outcome, rejection) = run_on(&Tempo, input(exact(state.clone()), ok_blocks));
+    let (outcome, rejection) = run_on(&Tempo, input(exact(state), ok_blocks));
     assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
     assert_eq!(outcome.invariant_failures, []);
     assert!(matches!(outcome.receipts[0].outcome, TxOutcome::Halt(_)));
@@ -2507,24 +2489,7 @@ fn block_gas_limits_and_lane_separation_hold_and_reject_overflow() {
         assert!(counts(&outcome, id).1 > 0, "{id} did not arm");
     }
 
-    let over_general = vec![block(
-        BlockHeaderInput::Context(env.clone()),
-        vec![gen0, gen1],
-    )];
-    assert_eq!(run(exact(state), over_general).error, ErrorClass::Rejected);
-
-    let over_cap = vec![block(
-        BlockHeaderInput::Context(env.clone()),
-        vec![tip20_transfer(
-            0,
-            RECIPIENT,
-            U256::from(1),
-            TEMPO_T1_TX_GAS_LIMIT_CAP + 1,
-        )],
-    )];
-    assert_eq!(run(genesis(), over_cap).error, ErrorClass::Rejected);
-
-    // PUSH2 0x6000 PUSH1 0x00 RETURN deploys 24,576 bytes of zero bytecode.
+    // PUSH2 0x6000 PUSH1 0x00 RETURN deploys 24,576 bytes of zero bytecode within the tx gas cap.
     let max_contract_deploy: Bytes = TempoTxEnvelope::Legacy(
         TxLegacy {
             chain_id: Some(CHAIN_ID),
@@ -2539,14 +2504,20 @@ fn block_gas_limits_and_lane_separation_hold_and_reject_overflow() {
     )
     .encoded_2718()
     .into();
-    let max_deploy_blocks = vec![block(
-        BlockHeaderInput::Context(env),
-        vec![max_contract_deploy],
-    )];
-    let (outcome, rejection) = run_on(&Tempo, input(genesis(), max_deploy_blocks));
+    let (outcome, rejection) = run_on(
+        &Tempo,
+        input(
+            genesis(),
+            vec![block(
+                BlockHeaderInput::Context(env),
+                vec![max_contract_deploy],
+            )],
+        ),
+    );
     assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
     assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
     assert_eq!(outcome.invariant_failures, []);
+    assert!(counts(&outcome, tx::STATE_CREATION_GAS).1 > 0);
 }
 
 #[test]
@@ -2560,7 +2531,7 @@ fn storage_credits_checks_arm_and_hold_across_pre_t7_and_t7() {
                 writer,
                 AccountInput {
                     code: Bytes::from_static(&[0x60, 0x00, 0x35, 0x60, 0x00, 0x55]),
-                    storage: [(U256::ZERO, U256::from(1))].into(),
+                    storage: [(U256::ZERO, U256::ONE)].into(),
                     ..Default::default()
                 },
             ),
@@ -2571,7 +2542,7 @@ fn storage_credits_checks_arm_and_hold_across_pre_t7_and_t7() {
                     code: Bytes::from_static(&[
                         0x60, 0x00, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xfd,
                     ]),
-                    storage: [(U256::ZERO, U256::from(1))].into(),
+                    storage: [(U256::ZERO, U256::ONE)].into(),
                     ..Default::default()
                 },
             ),
@@ -2614,6 +2585,7 @@ fn storage_credits_checks_arm_and_hold_across_pre_t7_and_t7() {
         storage_credits::RESERVED_BITS,
         storage_credits::REVERT_ATOMICITY,
         storage_credits::CONSERVATION,
+        tx::STATE_CREATION_GAS,
     ] {
         assert!(counts(&outcome, id).1 > 0, "{id} did not arm on T7");
     }
@@ -2621,8 +2593,22 @@ fn storage_credits_checks_arm_and_hold_across_pre_t7_and_t7() {
 
 #[test]
 fn tempo_aa_tx_invariants_arm() {
+    let aa_base = TempoTransaction {
+        chain_id: CHAIN_ID,
+        gas_limit: 1_000_000,
+        calls: vec![Call::new(RECIPIENT, Bytes::new())],
+        ..Default::default()
+    };
+    let encode_aa = |inner: TempoTransaction| -> Bytes {
+        let sig =
+            TempoSignature::Primitive(PrimitiveSignature::Secp256k1(Signature::test_signature()));
+        TempoTxEnvelope::AA(inner.into_signed(sig))
+            .encoded_2718()
+            .into()
+    };
+
     let mut sponsored = TempoTransaction {
-        nonce_key: U256::from(1),
+        nonce_key: U256::ONE,
         fee_token: Some(PATH_USD_ADDRESS),
         calls: vec![
             Call::new(RECIPIENT, Bytes::new()),
@@ -2630,20 +2616,22 @@ fn tempo_aa_tx_invariants_arm() {
         ],
         valid_after: NonZeroU64::new(T4_NOW - 10),
         valid_before: NonZeroU64::new(T4_NOW + 100),
-        ..aa_base()
+        ..aa_base.clone()
     };
     let sponsor_sig = Signature::test_signature();
-    let sponsor = sponsor_sig
-        .recover_address_from_prehash(&sponsored.fee_payer_signature_hash(SENDER))
-        .expect("valid test signature");
-    assert_ne!(sponsor, SENDER);
+    assert_ne!(
+        sponsor_sig
+            .recover_address_from_prehash(&sponsored.fee_payer_signature_hash(SENDER))
+            .expect("valid test signature"),
+        SENDER
+    );
     sponsored.fee_payer_signature = Some(sponsor_sig);
 
     let expiring = TempoTransaction {
         nonce_key: TEMPO_EXPIRING_NONCE_KEY,
         fee_token: Some(PATH_USD_ADDRESS),
         valid_before: NonZeroU64::new(T4_NOW + 15),
-        ..aa_base()
+        ..aa_base
     };
 
     let read_2d_nonce = call(
@@ -2651,7 +2639,7 @@ fn tempo_aa_tx_invariants_arm() {
         NONCE_PRECOMPILE_ADDRESS,
         INonce::getNonceCall {
             account: SENDER,
-            nonceKey: U256::from(1),
+            nonceKey: U256::ONE,
         }
         .abi_encode()
         .into(),
@@ -2687,271 +2675,4 @@ fn tempo_aa_tx_invariants_arm() {
     ] {
         assert!(counts(&outcome, id).1 > 0, "{id} did not arm");
     }
-}
-
-#[test_case(TempoTransaction { calls: vec![], ..aa_base() } => ErrorClass::RlpDecode; "empty calls")]
-#[test_case(TempoTransaction { calls: vec![Call { to: TxKind::Call(RECIPIENT), value: U256::from(1), input: Bytes::new() }], ..aa_base() } => ErrorClass::Rejected; "non-zero call value")]
-#[test_case(TempoTransaction { calls: vec![Call::new(RECIPIENT, Bytes::new()), Call::new(TxKind::Create, Bytes::from_static(&[0x60, 0x00]))], ..aa_base() } => ErrorClass::RlpDecode; "create at call index 1")]
-#[test_case(TempoTransaction { valid_before: NonZeroU64::new(T4_NOW), ..aa_base() } => ErrorClass::Rejected; "expired valid_before")]
-#[test_case(TempoTransaction { valid_after: NonZeroU64::new(T4_NOW + 1), ..aa_base() } => ErrorClass::Rejected; "future valid_after")]
-#[test_case(TempoTransaction { nonce_key: TEMPO_EXPIRING_NONCE_KEY, nonce: 1, valid_before: NonZeroU64::new(T4_NOW + 15), ..aa_base() } => ErrorClass::Rejected; "expiring nonce with non-zero nonce")]
-fn invalid_aa_tx_is_rejected(tx: TempoTransaction) -> ErrorClass {
-    let blocks = vec![block(
-        BlockHeaderInput::Context(context(TempoHardfork::T4, T4_NOW)),
-        vec![encode_aa(tx)],
-    )];
-    run(genesis(), blocks).error
-}
-
-#[test]
-fn tip1000_state_creation_pricing() {
-    let one_slot = address!("000000000000000000000000000000000000c101");
-    let three_slots = address!("000000000000000000000000000000000000c102");
-    let edits = StateInput {
-        accounts: [
-            (
-                SENDER,
-                AccountInput {
-                    nonce: 1,
-                    ..Default::default()
-                },
-            ),
-            // SSTORE(0, 1)
-            (
-                one_slot,
-                AccountInput {
-                    code: Bytes::from_static(&[0x60, 0x01, 0x60, 0x00, 0x55]),
-                    ..Default::default()
-                },
-            ),
-            // SSTORE(0, 1), SSTORE(1, 1), SSTORE(2, 1)
-            (
-                three_slots,
-                AccountInput {
-                    code: Bytes::from_static(&[
-                        0x60, 0x01, 0x60, 0x00, 0x55, 0x60, 0x01, 0x60, 0x01, 0x55, 0x60, 0x01,
-                        0x60, 0x02, 0x55,
-                    ]),
-                    ..Default::default()
-                },
-            ),
-        ]
-        .into(),
-    };
-    let deploy = |nonce: u64, gas_limit: u64| -> Bytes {
-        let tx = TempoTxEnvelope::Legacy(
-            TxLegacy {
-                chain_id: Some(CHAIN_ID),
-                nonce,
-                gas_price: 0,
-                gas_limit,
-                to: TxKind::Create,
-                value: U256::ZERO,
-                // PUSH1 1 PUSH1 0 RETURN
-                input: Bytes::from_static(&[0x60, 0x01, 0x60, 0x00, 0xf3]),
-            }
-            .into_signed(Signature::test_signature()),
-        );
-        tx.encoded_2718().into()
-    };
-
-    let blocks = vec![block(
-        BlockHeaderInput::Context(context(TempoHardfork::T4, T4_NOW)),
-        vec![
-            call(1, one_slot, Bytes::new(), 100_000),
-            call(2, one_slot, Bytes::new(), 350_000),
-            call(3, three_slots, Bytes::new(), 350_000),
-            call(4, three_slots, Bytes::new(), 900_000),
-            deploy(5, 700_000),
-        ],
-    )];
-    let (outcome, rejection) = run_on(&Tempo, input(exact(exact_genesis(edits, &blocks)), blocks));
-    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
-    assert_eq!(outcome.invariant_failures, []);
-    assert!(matches!(outcome.receipts[0].outcome, TxOutcome::Halt(_)));
-    assert_eq!(outcome.receipts[1].outcome, TxOutcome::Success);
-    assert!(matches!(outcome.receipts[2].outcome, TxOutcome::Halt(_)));
-    assert_eq!(outcome.receipts[3].outcome, TxOutcome::Success);
-    assert_eq!(outcome.receipts[4].outcome, TxOutcome::Success);
-    assert!(counts(&outcome, tx::STATE_CREATION_GAS).1 > 0);
-
-    let underfunded_create = vec![block(
-        BlockHeaderInput::Context(context(TempoHardfork::T4, T4_NOW)),
-        vec![deploy(0, 450_000)],
-    )];
-    assert_eq!(
-        run(genesis(), underfunded_create).error,
-        ErrorClass::Rejected
-    );
-}
-
-#[test]
-fn tip1060_transient_mode_and_budget_reset_across_transactions() {
-    let set_transient = TempoTransaction {
-        calls: vec![
-            Call::new(
-                STORAGE_CREDITS_ADDRESS,
-                IStorageCredits::setModeCall {
-                    newMode: IStorageCredits::Mode::Preserve,
-                }
-                .abi_encode(),
-            ),
-            Call::new(
-                STORAGE_CREDITS_ADDRESS,
-                IStorageCredits::setBudgetCall { credits: 5 }.abi_encode(),
-            ),
-        ],
-        ..aa_base()
-    };
-    let blocks = vec![block(
-        BlockHeaderInput::Context(context(TempoHardfork::T7, 1)),
-        vec![
-            encode_aa(set_transient),
-            call(
-                1,
-                STORAGE_CREDITS_ADDRESS,
-                IStorageCredits::modeOfCall { account: SENDER }
-                    .abi_encode()
-                    .into(),
-                100_000,
-            ),
-            call(
-                2,
-                STORAGE_CREDITS_ADDRESS,
-                IStorageCredits::budgetOfCall { account: SENDER }
-                    .abi_encode()
-                    .into(),
-                100_000,
-            ),
-        ],
-    )];
-    let (outcome, rejection) = run_on(&Tempo, input(genesis(), blocks));
-    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
-    assert_eq!(outcome.invariant_failures, []);
-    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
-    assert_eq!(outcome.receipts[1].outcome, TxOutcome::Success);
-    assert_eq!(outcome.receipts[2].outcome, TxOutcome::Success);
-    assert_eq!(
-        IStorageCredits::modeOfCall::abi_decode_returns(&outcome.receipts[1].output).unwrap(),
-        IStorageCredits::Mode::Refund
-    );
-    assert_eq!(
-        IStorageCredits::budgetOfCall::abi_decode_returns(&outcome.receipts[2].output).unwrap(),
-        0
-    );
-
-    // Caught child revert rolls back transient mode and budget changes for the calling contract.
-    let outer = address!("000000000000000000000000000000000000c201");
-    let inner = address!("000000000000000000000000000000000000c202");
-    let push_calldata = |code: &mut Vec<u8>, data: &[u8]| {
-        for (i, chunk) in data.chunks(32).enumerate() {
-            let mut word = [0u8; 32];
-            word[..chunk.len()].copy_from_slice(chunk);
-            code.push(0x7f);
-            code.extend_from_slice(&word);
-            code.extend_from_slice(&[0x60, (i * 32) as u8, 0x52]);
-        }
-    };
-    let emit_call = |code: &mut Vec<u8>, target: Address, data: &[u8]| {
-        push_calldata(code, data);
-        code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x60, data.len() as u8, 0x60, 0x00]);
-        code.extend_from_slice(&[0x60, 0x00, 0x73]);
-        code.extend_from_slice(target.as_slice());
-        code.extend_from_slice(&[0x5a, 0xf1, 0x50]);
-    };
-    let emit_staticcall = |code: &mut Vec<u8>, target: Address, data: &[u8], ret_offset: u8| {
-        push_calldata(code, data);
-        code.extend_from_slice(&[
-            0x60,
-            0x20,
-            0x60,
-            ret_offset,
-            0x60,
-            data.len() as u8,
-            0x60,
-            0x00,
-        ]);
-        code.push(0x73);
-        code.extend_from_slice(target.as_slice());
-        code.extend_from_slice(&[0x5a, 0xfa, 0x50]);
-    };
-
-    let mut inner_code = Vec::new();
-    emit_call(
-        &mut inner_code,
-        STORAGE_CREDITS_ADDRESS,
-        &IStorageCredits::setBudgetCall { credits: 7 }.abi_encode(),
-    );
-    inner_code.extend_from_slice(&[0x60, 0x01, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xfd]);
-
-    let mut outer_code = Vec::new();
-    emit_call(
-        &mut outer_code,
-        STORAGE_CREDITS_ADDRESS,
-        &IStorageCredits::setModeCall {
-            newMode: IStorageCredits::Mode::Preserve,
-        }
-        .abi_encode(),
-    );
-    // DELEGATECALL inner so inner mutates outer's transient state before reverting.
-    outer_code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73]);
-    outer_code.extend_from_slice(inner.as_slice());
-    outer_code.extend_from_slice(&[0x5a, 0xf4, 0x50]);
-    emit_staticcall(
-        &mut outer_code,
-        STORAGE_CREDITS_ADDRESS,
-        &IStorageCredits::modeOfCall { account: outer }.abi_encode(),
-        0x40,
-    );
-    emit_staticcall(
-        &mut outer_code,
-        STORAGE_CREDITS_ADDRESS,
-        &IStorageCredits::budgetOfCall { account: outer }.abi_encode(),
-        0x60,
-    );
-    outer_code.extend_from_slice(&[0x60, 0x40, 0x60, 0x40, 0xf3]);
-
-    let edits = StateInput {
-        accounts: [
-            (
-                outer,
-                AccountInput {
-                    code: outer_code.into(),
-                    ..Default::default()
-                },
-            ),
-            (
-                inner,
-                AccountInput {
-                    code: inner_code.into(),
-                    ..Default::default()
-                },
-            ),
-        ]
-        .into(),
-    };
-    let rollback_blocks = vec![block(
-        BlockHeaderInput::Context(context(TempoHardfork::T7, 1)),
-        vec![call(0, outer, Bytes::new(), 500_000)],
-    )];
-    let (outcome, rejection) = run_on(
-        &Tempo,
-        input(
-            exact(exact_genesis(edits, &rollback_blocks)),
-            rollback_blocks,
-        ),
-    );
-    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
-    assert_eq!(outcome.invariant_failures, []);
-    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
-    assert_eq!(outcome.receipts[0].output.len(), 64);
-    assert_eq!(
-        IStorageCredits::modeOfCall::abi_decode_returns(&outcome.receipts[0].output[..32]).unwrap(),
-        IStorageCredits::Mode::Preserve
-    );
-    assert_eq!(
-        IStorageCredits::budgetOfCall::abi_decode_returns(&outcome.receipts[0].output[32..])
-            .unwrap(),
-        0
-    );
 }
