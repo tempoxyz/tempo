@@ -7,7 +7,9 @@ use std::{
 use alloy_consensus::{
     SignableTransaction, TxLegacy, proofs::calculate_transaction_root, transaction::Recovered,
 };
-use alloy_eips::{Decodable2718, Encodable2718, eip2935::HISTORY_STORAGE_ADDRESS};
+use alloy_eips::{
+    Decodable2718, Encodable2718, eip2935::HISTORY_STORAGE_ADDRESS, eip7825::MAX_TX_GAS_LIMIT_OSAKA,
+};
 use alloy_primitives::{
     Address, B256, Bytes, Keccak256, Signature, TxKind, U256, address, keccak256,
 };
@@ -4316,4 +4318,31 @@ fn failed_tx_swaps_its_fee_into_the_validator_token(hardfork: TempoHardfork) {
         U256::from(before.reserve_validator_token - after.reserve_validator_token),
         fee * U256::from(9970) / U256::from(10000)
     );
+}
+
+/// The transaction gas cap is the EIP-7825 Osaka limit before T1A and Tempo's own cap from T1A,
+/// so a transaction just over the Osaka limit is rejected at T1 and executes at T1A.
+#[test]
+fn the_transaction_gas_cap_rises_at_t1a() {
+    let over_osaka = tip20_transfer(0, RECIPIENT, U256::ONE, MAX_TX_GAS_LIMIT_OSAKA + 1);
+    let at = |hardfork, timestamp| {
+        let block = pre_t4_block(context(hardfork, timestamp), vec![over_osaka.clone()]);
+        run_on(&Tempo, input(genesis(), vec![block]))
+    };
+
+    let (outcome, rejection) = at(TempoHardfork::T1, MODERATO_T1A_TIMESTAMP - 1);
+    assert_eq!(outcome.error, ErrorClass::Rejected);
+    let rejection = rejection.expect("the T1 block is rejected");
+    assert_eq!(
+        rejection.reason(),
+        format!(
+            "Rejected/EthInvalidTxError/TxGasLimitGreaterThanCap: transaction gas limit {} exceeds cap {MAX_TX_GAS_LIMIT_OSAKA}",
+            MAX_TX_GAS_LIMIT_OSAKA + 1
+        )
+    );
+
+    let (outcome, rejection) = at(TempoHardfork::T1A, MODERATO_T1A_TIMESTAMP);
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.invariant_failures, []);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
 }
