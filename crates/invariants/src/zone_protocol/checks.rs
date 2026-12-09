@@ -384,8 +384,9 @@ pub const CHECKS: &[Check<Executed>] = &[
     // encrypted deposit is credited or refunded, a bounce-back credited or parked, a virtual
     // deposit credited, refunded or (unresolved) refunded silently, and one the sequencer rejected
     // only refunded, never resolved. A credit pays the entry's token and amount to the recipient its
-    // ciphertext, address or withdrawal names, never one that resolves to none, and a refund names
-    // a recipient only when the registry or the token refuses it the deposit.
+    // ciphertext, address or withdrawal names, never one that resolves to none or that ZoneIdentity
+    // or the token refuses, and a deposit decrypted or resolved to a recipient is refunded only
+    // when the registry or the token refuses it the deposit.
     // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1094.md#L398>
     // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L339-L351>
     check! {
@@ -434,7 +435,11 @@ pub const CHECKS: &[Check<Executed>] = &[
                     entry.amount, entry.token
                 )));
             }
-            if let [Settled::Refused { to: Some(to), refusable: Some(false), .. }] = settled {
+            // An encrypted deposit's refund names no recipient: it is judged on the one its
+            // ciphertext names.
+            if let [Settled::Refused { to, refusable: Some(false), .. }] = settled
+                && let Some(to) = to.or(entry.to)
+            {
                 return Some(Verdict::Broken(format!(
                     "refunded {entry} of {} {}, though neither ZoneIdentity nor the token refuses \
                      its recipient {to}",
@@ -1295,6 +1300,46 @@ mod tests {
             refusable: Some(false),
             named: Some((TOKEN, ALICE, 30)),
         }];
+        assert_eq!(broken(&m), ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]);
+    }
+
+    /// `advanced` with its encrypted deposit to Bob refunded, `refusable`.
+    fn encrypted_refunded(refusable: Option<bool>) -> Executed {
+        let mut m = advanced();
+        deposit_refunded(&mut m);
+        let Some(Settled::Refused { refusable: r, .. }) = m.settlement.as_mut().unwrap().entries[0]
+            .settled
+            .first_mut()
+        else {
+            unreachable!()
+        };
+        *r = refusable;
+        m
+    }
+
+    #[test]
+    fn an_encrypted_deposit_refunded_breaks_settlement_only_when_admitted() {
+        assert_eq!(
+            broken(&encrypted_refunded(Some(false))),
+            ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]
+        );
+        assert_eq!(
+            broken(&encrypted_refunded(Some(true))),
+            Vec::<String>::new()
+        );
+        assert_eq!(broken(&encrypted_refunded(None)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_encrypted_deposit_credited_though_refused_breaks_settlement() {
+        let mut m = advanced();
+        let Some(Settled::Credited { refusable, .. }) = m.settlement.as_mut().unwrap().entries[0]
+            .settled
+            .first_mut()
+        else {
+            unreachable!()
+        };
+        *refusable = Some(true);
         assert_eq!(broken(&m), ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]);
     }
 

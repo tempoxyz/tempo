@@ -363,8 +363,8 @@ impl CreditEvent {
 pub enum Settled {
     /// Minted `amount` of `token` to `to`: `DepositProcessed`, `VirtualDepositProcessed` or
     /// `WithdrawalBounceBackProcessed`, as `event` tells, with whether ZoneIdentity or the
-    /// token refuses a virtual deposit's recipient the deposit, as the step found them (`None`
-    /// for other credits, or when unread or unsure).
+    /// token refuses an encrypted or virtual deposit's recipient the deposit, as the step found
+    /// them (`None` for bounce-backs, or when unread or unsure).
     Credited {
         token: Address,
         to: Address,
@@ -373,8 +373,9 @@ pub enum Settled {
         refusable: Option<bool>,
     },
     /// Refunded on Tempo instead: `DepositFailed`, or `VirtualDepositFailed` naming the resolved
-    /// recipient `to`, with whether the registry or the token refuses that recipient the
-    /// deposit, as the step found them (`None` when unread or unsure).
+    /// recipient `to`, with whether the registry or the token refuses the deposit's recipient
+    /// (for `DepositFailed`, the one its ciphertext names) the deposit, as the step found them
+    /// (`None` when unread or unsure, or when the sequencer did not decrypt it as its key does).
     Refused {
         to: Option<Address>,
         refusable: Option<bool>,

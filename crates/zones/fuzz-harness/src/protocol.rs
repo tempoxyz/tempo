@@ -23,7 +23,7 @@ use tempo_contracts::{
         TIP403_REGISTRY_ADDRESS, ZonePortalCapability,
     },
     zones::{
-        Deposit, DepositType,
+        DecryptionData, Deposit, DepositType,
         IZoneIdentity::{IZoneIdentityEvents as Event, MemberAdded, MemberRemoved},
         IZoneInbox,
         IZoneInbox::{
@@ -574,18 +574,33 @@ impl Reads<'_, '_> {
         let mut entries = Vec::with_capacity(call.deposits.len());
         // Deposits are judged against the anchor `advanceTempo` advanced to.
         let anchor = self.after(&anchor_slot());
+        // Each queued encrypted deposit takes the next decryption, in queue order.
+        let mut decryptions = call.decryptions.iter();
+        // The queue hash, token, Tempo originator and amount of each entry ZoneIdentity and the
+        // token admit to its recipient: virtual deposits, and encrypted ones the call decrypts as
+        // the sequencer's key does.
+        let mut admissible: Vec<(B256, Address, Address, u128)> = Vec::new();
         for queued in &call.deposits {
             let data = &queued.depositData;
             // The zone account an entry pays, and whether an encrypted or virtual deposit resolves
             // to none.
             let mut to = None;
             let mut unresolved = false;
+            let mut originator = None;
             let (entry, encoded) = match queued.depositType {
                 DepositType::Deposit => {
                     let deposit = Deposit::abi_decode(data).ok()?;
+                    let decryption = decryptions.next();
                     match anchor.and_then(|anchor| self.deposit_recipient(portal, &deposit, anchor))
                     {
-                        Some(Some(recipient)) => to = Some(recipient),
+                        Some(Some(recipient)) => {
+                            to = Some(recipient);
+                            // Admission is judged only on the shared secret the key derives: any
+                            // other lets the inbox refund the deposit as undecryptable.
+                            if decryption.is_some_and(|d| honest_decryption(&deposit, d)) {
+                                originator = Some(deposit.sender);
+                            }
+                        }
                         Some(None) => unresolved = true,
                         None => {}
                     }
@@ -608,6 +623,7 @@ impl Reads<'_, '_> {
                     }
                     let entry = (kind, deposit.token, deposit.amount);
                     let refund = Some(deposit.originator);
+                    originator = refund;
                     (
                         (entry, refund),
                         (DepositType::ZoneVirtual, deposit, tail).abi_encode_params(),
@@ -627,6 +643,9 @@ impl Reads<'_, '_> {
             };
             tail = keccak256(encoded);
             let ((kind, token, amount), refund_to) = entry;
+            if let Some(originator) = originator {
+                admissible.push((tail, token, originator, amount));
+            }
             entries.push(QueueEntry {
                 kind,
                 hash: tail,
@@ -671,18 +690,13 @@ impl Reads<'_, '_> {
                 .sum()
         };
 
-        // Whether ZoneIdentity or the token refuses the queued virtual deposit `hash` to `to`,
+        // Whether ZoneIdentity or the token refuses the admissible queued deposit `hash` to `to`,
         // with the supply the earlier entries minted, judged on the deposit the queue holds, not
         // on what the event names. A token the same step enabled is judged as its enablement
         // initialized it, before any deposit.
-        let queued: Vec<(B256, Address, Address, u128)> = entries
-            .iter()
-            .filter(|entry| matches!(entry.kind, EntryKind::Virtual { .. }))
-            .filter_map(|entry| Some((entry.hash, entry.token, entry.refund_to?, entry.amount)))
-            .collect();
         let refusable = |hash: B256, to: Address, index: usize, credited: bool| -> Option<bool> {
             let (anchor, enforced) = (anchor?, enforced?);
-            let &(_, token, originator, amount) = queued.iter().find(|q| q.0 == hash)?;
+            let &(_, token, originator, amount) = admissible.iter().find(|q| q.0 == hash)?;
             // A credit's own mint counts only when it is logged before the credit and after the
             // previous inbox event, so an earlier entry's identical mint is never taken for it: a
             // credit without one is judged on the supply the earlier entries minted, not skipped.
@@ -742,13 +756,15 @@ impl Reads<'_, '_> {
                     to: e.to,
                     amount: e.amount,
                     event: CreditEvent::Deposit,
-                    refusable: None,
+                    refusable: refusable(e.depositHash, e.to, index, true),
                 };
                 (by_hash(&mut entries, e.depositHash), settled)
             } else if let Ok(e) = DepositFailed::decode_log_data(data) {
+                // The event names no recipient: judged on the one the ciphertext names.
+                let recipient = by_hash(&mut entries, e.depositHash).and_then(|entry| entry.to);
                 let settled = Settled::Refused {
                     to: None,
-                    refusable: None,
+                    refusable: recipient.and_then(|to| refusable(e.depositHash, to, index, false)),
                     named: None,
                 };
                 (by_hash(&mut entries, e.depositHash), settled)
@@ -1096,6 +1112,24 @@ fn scoped_accounts(
         };
     }
     None
+}
+
+/// Whether `decryption` carries the shared secret the sequencer's key derives for `deposit`,
+/// as an honest sequencer proves it. Only then must the inbox decrypt the deposit as the key does.
+fn honest_decryption(deposit: &Deposit, decryption: &DecryptionData) -> bool {
+    let Ok(secret) = k256::SecretKey::from_slice(SEQUENCER_ENCRYPTION_KEY.as_slice()) else {
+        return false;
+    };
+    let payload = &deposit.encrypted;
+    ecies::compute_ecdh_proof(
+        &secret,
+        &payload.ephemeralPubkeyX,
+        payload.ephemeralPubkeyYParity,
+    )
+    .is_some_and(|proof| {
+        (proof.shared_secret, proof.shared_secret_y_parity)
+            == (decryption.sharedSecret, decryption.sharedSecretYParity)
+    })
 }
 
 /// The Tempo block number the zone is anchored to.
