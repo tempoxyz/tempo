@@ -3,9 +3,9 @@
 use std::{fmt, sync::Arc};
 
 use alloy_consensus::{Transaction as _, transaction::TxHashRef as _};
-use alloy_primitives::{KECCAK256_EMPTY, U256};
+use alloy_primitives::{KECCAK256_EMPTY, U256, keccak256};
 use evm2::{EvmFeatures, SpecId, constants::MAX_INITCODE_SIZE, version::GasId};
-use invariants_core::{CallKind, Outcome, check, ensure, ensure_le};
+use invariants_core::{CallKind, Frame, Outcome, check, ensure, ensure_le};
 use tempo_contracts::precompiles::NONCE_PRECOMPILE_ADDRESS;
 use tempo_precompiles::{
     nonce,
@@ -34,6 +34,7 @@ pub const FEE_PAYER: &str = "TEMPO-TX-FEE-PAYER";
 pub const PROTOCOL_NONCE: &str = "TEMPO-TX-PROTOCOL-NONCE";
 pub const STATE_CREATION_GAS: &str = "TEMPO-TX-STATE-CREATION-GAS";
 pub const EXPIRING_NONCE_REPLAY: &str = "TEMPO-TX-EXPIRING-NONCE-REPLAY";
+pub const CREATE_ADDRESS: &str = "TEMPO-TX-CREATE-ADDRESS";
 
 /// EIP-3529 refund quotient applied before T7.
 const PRE_T7_REFUND_QUOTIENT: u64 = 5;
@@ -304,6 +305,25 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
             ensure!(seen.before <= now && seen.after == valid_before, "expiring-nonce entry went from expiry {} to {} at timestamp {now}, want an unset or expired entry recording valid_before {valid_before}", seen.before, seen.after)
         },
     },
+    check! {
+        id: CREATE_ADDRESS,
+        doc: "A CREATE transaction (a legacy or EIP-1559 CREATE, or a Tempo AA transaction whose first call is a CREATE) runs that CREATE as its first frame, top-level at the address derived from its sender and pre-transaction protocol nonce, and when the frame's effects persist the account there holds exactly the code the frame returned, unless a later call of the batch destroyed it (EIP-6780). A sender whose nonce is exhausted creates nothing and is not judged.",
+        covers: ["C5"],
+        judge: |state: &TxState| {
+            let (frame, target) = state.create.as_ref()?;
+            let sender = state.sender.filter(|sender| sender.before.nonce != u64::MAX)?;
+            let address = state.tx.signer().create(sender.before.nonce);
+            if frame.parent.is_some() || frame.kind != CallKind::Create || frame.target != address {
+                return ensure!(false, "first frame is a {:?} at {} with parent {:?}, expected a top-level CREATE at {address}", frame.kind, frame.target, frame.parent);
+            }
+            let (Outcome::Return(code), true) = (&frame.outcome, frame.committed) else {
+                return ensure!(true, "");
+            };
+            let destroyed_later = target.after == AccountState::EMPTY
+                && matches!(state.tx.inner(), TempoTxEnvelope::AA(aa) if aa.tx().calls.len() > 1);
+            ensure!(target.after.code_hash == keccak256(code) || destroyed_later, "created account {address} has code hash {}, expected the hash {} of the code its CREATE returned", target.after.code_hash, keccak256(code))
+        },
+    },
 ];
 
 impl Checked<TempoHardfork> for Tx {
@@ -323,6 +343,9 @@ pub struct TxState {
     /// The expiry an expiring-nonce transaction's replay entry held before and after it, `None`
     /// for other transactions or a state that lacks the entry.
     pub expiring_nonce_seen: Option<Change<u64>>,
+    /// A CREATE transaction's first call frame and the account that frame targets, `None` for
+    /// other transactions, one that ran no frame, or a state that lacks the account.
+    pub create: Option<(Frame, Change<AccountState>)>,
 }
 
 impl fmt::Display for TxState {
@@ -378,6 +401,12 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     } else {
         None
     };
+    let create = match diff.calls.as_deref() {
+        Some([frame, ..]) if tx.is_create() => reader
+            .account(frame.target)
+            .map(|target| (frame.clone(), target)),
+        _ => None,
+    };
     let (created_slots, created_contracts, created_code_bytes) = if tx.block.spec.is_t1() {
         let slots = u64::try_from(
             diff.changes
@@ -422,6 +451,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             created_contracts,
             created_code_bytes,
             expiring_nonce_seen,
+            create,
         },
     );
 }
@@ -513,6 +543,7 @@ pub(crate) mod tests {
             created_contracts: 0,
             created_code_bytes: 0,
             expiring_nonce_seen: None,
+            create: None,
         }
     }
 
@@ -952,6 +983,130 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn create_address_requires_the_derived_address_and_the_returned_code() {
+        let code = Bytes::from_static(&[0x00]);
+        let address = SENDER.create(5);
+        let frame = Frame {
+            parent: None,
+            kind: CallKind::Create,
+            caller: SENDER,
+            target: address,
+            input: Bytes::new(),
+            value: U256::ZERO,
+            outcome: Outcome::Return(code.clone()),
+            committed: true,
+            logs: 0..0,
+        };
+        let deployed = AccountState {
+            nonce: 1,
+            code_hash: keccak256(&code),
+            ..AccountState::EMPTY
+        };
+        let legacy = legacy_tx(
+            block_env(TempoHardfork::T4),
+            TxLegacy {
+                nonce: 5,
+                gas_limit: 100_000,
+                to: TxKind::Create,
+                ..Default::default()
+            },
+            100_000,
+        );
+        let batch = |calls| {
+            aa_tx(
+                block_env(TempoHardfork::T4),
+                TempoTransaction {
+                    chain_id: 1,
+                    nonce: 5,
+                    gas_limit: 600_000,
+                    calls,
+                    ..Default::default()
+                },
+                secp_sig(),
+                SENDER,
+            )
+        };
+        let create_call = Call::new(TxKind::Create, Bytes::new());
+        let lone_create = batch(vec![create_call.clone()]);
+        let create_then_call = batch(vec![create_call, Call::new(address, Bytes::new())]);
+        let reverted = Frame {
+            outcome: Outcome::Revert(Bytes::new()),
+            committed: false,
+            ..frame.clone()
+        };
+        for (tx, frame, after, broken) in [
+            (&legacy, frame.clone(), deployed, false),
+            (&lone_create, frame.clone(), deployed, false),
+            (&legacy, reverted.clone(), AccountState::EMPTY, false),
+            (&create_then_call, frame.clone(), AccountState::EMPTY, false),
+            (&lone_create, frame.clone(), AccountState::EMPTY, true),
+            (&legacy, frame.clone(), AccountState::EMPTY, true),
+            (
+                &legacy,
+                Frame {
+                    target: SENDER.create(6),
+                    ..reverted
+                },
+                AccountState::EMPTY,
+                true,
+            ),
+            (
+                &legacy,
+                Frame {
+                    parent: Some(0),
+                    ..frame.clone()
+                },
+                deployed,
+                true,
+            ),
+            (
+                &legacy,
+                Frame {
+                    kind: CallKind::Create2,
+                    ..frame.clone()
+                },
+                deployed,
+                true,
+            ),
+        ] {
+            let mut state = nonce_state(Arc::new(tx.clone()), 5, 6);
+            state.create = Some((
+                frame,
+                Change {
+                    before: AccountState::EMPTY,
+                    after,
+                },
+            ));
+            assert_eq!(
+                fired_state(&state),
+                if broken { &[CREATE_ADDRESS][..] } else { &[] }
+            );
+        }
+
+        // An exhausted creator nonce skips the CREATE and runs the batch's later calls.
+        let mut exhausted = nonce_state(
+            Arc::new(batch(vec![
+                Call::new(TxKind::Create, Bytes::new()),
+                Call::new(SPONSOR, Bytes::new()),
+            ])),
+            u64::MAX,
+            u64::MAX,
+        );
+        exhausted.create = Some((
+            Frame {
+                kind: CallKind::Call,
+                target: SPONSOR,
+                ..frame
+            },
+            Change {
+                before: AccountState::EMPTY,
+                after: AccountState::EMPTY,
+            },
+        ));
+        assert!(!fired_state(&exhausted).contains(&CREATE_ADDRESS.to_string()));
+    }
+
+    #[test]
     fn state_creation_gas_enforces_slot_and_create_floors() {
         for (spec, gas_spent, created_slots, created_contracts, created_code_bytes, broken) in [
             (TempoHardfork::T4, 249_999, 1, 0, 0, true),
@@ -978,6 +1133,7 @@ pub(crate) mod tests {
                 created_contracts,
                 created_code_bytes,
                 expiring_nonce_seen: None,
+                create: None,
             };
             assert_eq!(
                 fired_state(&state),

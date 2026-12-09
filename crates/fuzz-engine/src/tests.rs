@@ -2761,7 +2761,7 @@ fn legacy_create(nonce: u64, initcode: &'static [u8]) -> Bytes {
 }
 
 #[test]
-fn create_transactions_bump_the_protocol_nonce_once_whatever_their_initcode_does() {
+fn create_transactions_deploy_at_the_derived_address_and_bump_the_protocol_nonce_once() {
     const DEPLOY: &[u8] = &[opcode::PUSH1, 0x01, opcode::PUSH1, 0x00, opcode::RETURN];
     const REVERT: &[u8] = &[opcode::PUSH1, 0x00, opcode::PUSH1, 0x00, opcode::REVERT];
     const HALT: &[u8] = &[opcode::INVALID];
@@ -2808,6 +2808,7 @@ fn create_transactions_bump_the_protocol_nonce_once_whatever_their_initcode_does
         ]
     );
     assert_eq!(counts(&outcome, tx::PROTOCOL_NONCE).1, 8);
+    assert_eq!(counts(&outcome, tx::CREATE_ADDRESS).1, 8);
 }
 
 #[test]
