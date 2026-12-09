@@ -4974,7 +4974,7 @@ impl L1Fixture {
                         .expect("event recipient fixture seed must be admitted");
                 }
                 // The recipient is only known after zone-side decryption.
-                L1Deposit::ZoneVirtual(_) => {}
+                L1Deposit::ZoneVirtual(_) | L1Deposit::Symmetric(_) => {}
                 L1Deposit::Deposit(deposit) => {
                     if let Some(decrypted) = zone_precompiles::ecies::decrypt_deposit(
                         &Self::encryption_key(),

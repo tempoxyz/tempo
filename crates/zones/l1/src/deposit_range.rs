@@ -56,6 +56,7 @@ impl DepositQueuePosition {
                     DepositMade::SIGNATURE_HASH,
                     WithdrawalBounceBack::SIGNATURE_HASH,
                     VirtualDepositMade::SIGNATURE_HASH,
+                    SymmetricDepositMade::SIGNATURE_HASH,
                 ])
                 .select(from..=to)
                 .chunked()
@@ -68,6 +69,7 @@ impl DepositQueuePosition {
                     ZonePortalEvents::DepositMade(event) => event.depositNumber,
                     ZonePortalEvents::WithdrawalBounceBack(event) => event.depositNumber,
                     ZonePortalEvents::VirtualDepositMade(event) => event.depositNumber,
+                    ZonePortalEvents::SymmetricDepositMade(event) => event.depositNumber,
                     // TODO: match against forced exits when added
                     _ => continue,
                 };

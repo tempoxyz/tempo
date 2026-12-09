@@ -475,7 +475,10 @@ impl ZoneEngine {
                     .filter_map(|deposit| match deposit {
                         L1Deposit::Deposit(deposit) => Some(deposit.sender),
                         // Virtual deposits are rejected through `QueuedDeposit.rejected` below.
-                        L1Deposit::WithdrawalBounceBack(_) | L1Deposit::ZoneVirtual(_) => None,
+                        // TODO(TIP-1196): screen symmetric deposits once the sequencer opens them.
+                        L1Deposit::WithdrawalBounceBack(_)
+                        | L1Deposit::ZoneVirtual(_)
+                        | L1Deposit::Symmetric(_) => None,
                     })
                     .collect::<Vec<_>>()
             });
