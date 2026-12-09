@@ -11,7 +11,7 @@ use alloy_eips::{Decodable2718, Encodable2718, eip2935::HISTORY_STORAGE_ADDRESS}
 use alloy_primitives::{
     Address, B256, Bytes, Keccak256, Signature, TxKind, U256, address, keccak256,
 };
-use alloy_sol_types::{SolCall, SolValue as _};
+use alloy_sol_types::{SolCall, SolError, SolValue as _};
 use bincode::Options as _;
 use commonware_codec::Encode as _;
 use evm2::{
@@ -3018,6 +3018,15 @@ fn failed_aa_batch_rolls_back_prior_calls() {
     assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
     assert_eq!(outcome.invariant_failures, []);
     assert_eq!(outcome.receipts[0].outcome, TxOutcome::Revert);
+    assert_eq!(
+        outcome.receipts[0].output.as_ref(),
+        ITIP20::InsufficientBalance {
+            available: U256::from(4_000_000u64),
+            required: U256::from(6_000_000u64),
+            token: PATH_USD_ADDRESS,
+        }
+        .abi_encode()
+    );
     assert!(outcome.receipts[0].logs.is_empty());
     assert!(
         storage_at(&outcome.state_diff.total, PATH_USD_ADDRESS)
