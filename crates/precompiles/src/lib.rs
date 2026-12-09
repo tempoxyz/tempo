@@ -16,6 +16,7 @@ pub mod account_keychain;
 pub mod address_registry;
 pub mod configurable_account;
 pub mod current_committee;
+pub mod gas_burn;
 pub mod nonce;
 pub mod receive_policy_guard;
 pub mod signature_verifier;
@@ -39,6 +40,7 @@ use crate::{
     address_registry::AddressRegistry,
     configurable_account::ConfigurableAccount,
     current_committee::CurrentCommittee,
+    gas_burn::GasBurn,
     nonce::NonceManager,
     receive_policy_guard::ReceivePolicyGuard,
     signature_verifier::SignatureVerifier,
@@ -81,9 +83,9 @@ use evm2::{
 
 pub use tempo_contracts::precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, ADDRESS_REGISTRY_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS,
-    CURRENT_COMMITTEE_ADDRESS, DEFAULT_FEE_TOKEN, NONCE_PRECOMPILE_ADDRESS, PATH_USD_ADDRESS,
-    RECEIVE_POLICY_GUARD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS, STABLECOIN_DEX_ADDRESS,
-    STORAGE_CREDITS_ADDRESS, SYSTEM_PRECOMPILES, TIP_FEE_MANAGER_ADDRESS,
+    CURRENT_COMMITTEE_ADDRESS, DEFAULT_FEE_TOKEN, GAS_BURN_ADDRESS, NONCE_PRECOMPILE_ADDRESS,
+    PATH_USD_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS,
+    STABLECOIN_DEX_ADDRESS, STORAGE_CREDITS_ADDRESS, SYSTEM_PRECOMPILES, TIP_FEE_MANAGER_ADDRESS,
     TIP20_CHANNEL_RESERVE_ADDRESS, TIP20_FACTORY_ADDRESS, TIP403_REGISTRY_ADDRESS,
     VALIDATOR_CONFIG_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS, ZONE_FACTORY_ADDRESS,
     ZONE_MESSENGER_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS, ZONE_VERIFIER_ADDRESS,
@@ -275,6 +277,8 @@ impl<T: EvmTypesHost, B> TempoPrecompiles<T, B> {
             StorageCredits::new().call(calldata, caller)
         } else if address == CURRENT_COMMITTEE_ADDRESS {
             CurrentCommittee::new().call(calldata, caller)
+        } else if address == GAS_BURN_ADDRESS {
+            GasBurn::new().call(calldata, caller)
         } else if address == ZONE_FACTORY_ADDRESS {
             ZoneFactory::new().call(calldata, caller)
         } else if address == ZONE_VERIFIER_ADDRESS {
@@ -392,6 +396,7 @@ pub fn storage_layout(address: Address) -> Option<&'static [FieldLayout]> {
         RECEIVE_POLICY_GUARD_ADDRESS => receive_policy_guard::slots::FIELDS,
         STORAGE_CREDITS_ADDRESS => return None,
         CURRENT_COMMITTEE_ADDRESS => current_committee::slots::FIELDS,
+        GAS_BURN_ADDRESS => gas_burn::slots::FIELDS,
         ZONE_FACTORY_ADDRESS => zone_factory::slots::FIELDS,
         ZONE_VERIFIER_ADDRESS => zone_verifier::slots::FIELDS,
         _ if address.is_tip20() => tip20::slots::FIELDS,
@@ -438,7 +443,7 @@ mod tests {
         registry::TxRegistry,
     };
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use tempo_contracts::precompiles::{ITIP20, UnknownFunctionSelector};
+    use tempo_contracts::precompiles::{IGasBurn, ITIP20, UnknownFunctionSelector};
     use tempo_primitives::{TempoBlockEnv, TempoBlockExt};
     use test_case::test_case;
 
@@ -1307,5 +1312,40 @@ mod tests {
         let p256_addr = Address::from_word(U256::from(256).into());
 
         test_tempo_precompiles(spec).contains(&p256_addr)
+    }
+
+    #[test_case(TempoHardfork::T14 => false)]
+    #[test_case(TempoHardfork::T15 => true)]
+    fn test_gas_burn_registered_from_t15(spec: TempoHardfork) -> bool {
+        test_tempo_precompiles(spec).contains(&GAS_BURN_ADDRESS)
+    }
+
+    /// Returns the gas spent by a successful `burnGas(amount)` call with 1,000,000 gas, or `None`
+    /// when it runs out of gas.
+    #[test_case(MessageKind::Call, U256::ZERO => Some(60))]
+    #[test_case(MessageKind::Call, U256::from(999_940) => Some(1_000_000))]
+    #[test_case(MessageKind::Call, U256::from(999_941) => None)]
+    #[test_case(MessageKind::Call, U256::from(u64::MAX) + U256::ONE => None)]
+    #[test_case(MessageKind::StaticCall, U256::ZERO => Some(60))]
+    #[test_case(MessageKind::StaticCall, U256::from(999_940) => Some(1_000_000))]
+    #[test_case(MessageKind::StaticCall, U256::from(999_941) => None)]
+    fn test_gas_burn_consumes_requested_gas(kind: MessageKind, amount: U256) -> Option<u64> {
+        let calldata = IGasBurn::burnGasCall { amount }.abi_encode().into();
+        let (result, gas) = call_tempo(
+            TempoHardfork::T15,
+            calldata,
+            kind,
+            GAS_BURN_ADDRESS,
+            GAS_BURN_ADDRESS,
+            false,
+        );
+        match result {
+            Ok(output) => {
+                assert!(output.bytes().is_empty());
+                Some(gas.spent())
+            }
+            Err(PrecompileError::Halt(PrecompileHalt::OutOfGas)) => None,
+            Err(other) => panic!("unexpected burnGas result: {other:?}"),
+        }
     }
 }
