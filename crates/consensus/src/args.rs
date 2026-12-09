@@ -180,6 +180,14 @@ pub struct Args {
     )]
     pub bench_padded_signatures: bool,
 
+    /// Learn a local proposal byte budget on the padded TIP-20 benchmark chain.
+    #[arg(
+        long = "consensus.bench-adaptive-block-budget",
+        hide = true,
+        requires = "bench_padded_signatures"
+    )]
+    pub bench_adaptive_block_budget: bool,
+
     /// Benchmark-only coding marshal: notarize on an assigned shard, certify on a verified block.
     #[arg(long = "consensus.bench-erasure-coded-broadcast", hide = true)]
     pub bench_erasure_coded_broadcast: bool,
@@ -580,6 +588,10 @@ impl Args {
             *network_reserve_percentile = self.network_reserve_percentile;
             *network_reserve_fast_rise = self.network_reserve_fast_rise;
             *return_budget_overrun_tolerance = self.return_budget_overrun_tolerance.into_duration();
+        }
+        if self.bench_adaptive_block_budget {
+            config.adaptive_block_max_bytes =
+                std::num::NonZeroUsize::new(tempo_evm::consensus::max_rlp_block_size());
         }
         config
     }

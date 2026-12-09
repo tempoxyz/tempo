@@ -116,6 +116,9 @@ pub async fn run_consensus_stack(
             "benchmark: raised block size limit"
         );
     }
+    if config.bench_adaptive_block_budget {
+        info!("benchmark: using adaptive proposal byte budget");
+    }
     if config.bench_padded_signatures {
         info!("benchmark: accepting 1 KiB padded transaction signatures");
     }

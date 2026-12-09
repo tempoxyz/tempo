@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use super::BuildTimeMultiplier;
+use super::{BuildTimeMultiplier, adaptive::ByteBudget};
 use crate::{ValidationLatencyEstimate, ValidationLatencyWorkload};
 
 /// Point-in-time inputs for one payload build's stop decision.
@@ -16,6 +16,7 @@ pub struct BuildPlan {
     build_time_multiplier: BuildTimeMultiplier,
     dry_finish: Duration,
     validation_latency: Option<ValidationLatencyEstimate>,
+    pub(super) byte_budget: Option<ByteBudget>,
 }
 
 /// Projected total duration of a build and its validation, including elapsed time.
@@ -53,6 +54,7 @@ impl BuildPlan {
             build_time_multiplier,
             dry_finish,
             validation_latency,
+            byte_budget: None,
         }
     }
 
@@ -107,6 +109,27 @@ impl BuildPlan {
             predicted_validator_work,
             total_reserved,
         }
+    }
+
+    /// Whether the candidate size exceeds the adaptive byte allowance or time left
+    /// after taking the larger of replay and predicted post-return work.
+    pub fn exceeds_adaptive_budget(
+        &self,
+        bytes: usize,
+        elapsed: Duration,
+        idle_elapsed: Duration,
+        workload: ValidationLatencyWorkload,
+    ) -> bool {
+        self.byte_budget.is_some_and(|plan| {
+            if bytes > plan.limit {
+                return true;
+            }
+            let decision = self.decision(elapsed, idle_elapsed, workload);
+            decision.total_reserved.saturating_add(
+                plan.additional_handoff(bytes)
+                    .saturating_sub(decision.predicted_validator_work),
+            ) >= self.build_budget
+        })
     }
 
     /// Whether the projected total meets or exceeds this plan's build budget.

@@ -45,6 +45,8 @@ pub struct EstimatorConfig {
     pub build_time_multiplier: BuildTimeMultiplier,
     /// Whether the network reservation adapts or stays fixed.
     pub network_reservation_policy: NetworkReservation,
+    /// Opt-in proposer-only ceiling learned online, bounded by this RLP protocol limit.
+    pub adaptive_block_max_bytes: Option<std::num::NonZeroUsize>,
 }
 
 impl EstimatorConfig {
@@ -56,6 +58,7 @@ impl EstimatorConfig {
             target_block_time,
             network_budget,
             build_time_multiplier: BuildTimeMultiplier::default(),
+            adaptive_block_max_bytes: None,
             network_reservation_policy: NetworkReservation::Adaptive {
                 network_budget_max: network_budget
                     .saturating_add(target_block_time.saturating_sub(network_budget) / 2)
