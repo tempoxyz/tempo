@@ -363,6 +363,8 @@ pub struct WithdrawalProcessor {
     drain_notify: Notify,
     metrics: WithdrawalProcessorMetrics,
     drain_metrics: QueuedWithdrawalDrainMetrics,
+    /// Last value set on the drain's `pending_entries` gauge.
+    pending_entries: std::sync::atomic::AtomicU64,
     sequencer_metrics: SequencerMetrics,
 }
 
@@ -390,6 +392,7 @@ impl WithdrawalProcessor {
             drain_notify: Notify::new(),
             metrics: WithdrawalProcessorMetrics::default(),
             drain_metrics: QueuedWithdrawalDrainMetrics::default(),
+            pending_entries: Default::default(),
             sequencer_metrics: SequencerMetrics::default(),
         }
     }

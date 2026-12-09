@@ -29,7 +29,7 @@ use tempo_chainspec::{
 };
 use tempo_contracts::precompiles::{
     ADDRESS_REGISTRY_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, CURRENT_COMMITTEE_ADDRESS,
-    ICurrentCommittee, INITIAL_FACTORY_OWNER, InitialZoneFactoryAccount,
+    GAS_BURN_ADDRESS, ICurrentCommittee, INITIAL_FACTORY_OWNER, InitialZoneFactoryAccount,
     RECEIVE_POLICY_GUARD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS, STORAGE_CREDITS_ADDRESS,
     TIP20_CHANNEL_RESERVE_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS, initial_zone_factory_state,
     t13_zone_factory_state, t14_zone_factory_state, t15_zone_factory_state,
@@ -897,6 +897,9 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         }
         if self.evm().config_spec_id().is_t14() {
             self.deploy_precompile_at_boundary(CONFIGURABLE_ACCOUNT_ADDRESS, &[])?;
+        }
+        if self.evm().config_spec_id().is_t15() {
+            self.deploy_precompile_at_boundary(GAS_BURN_ADDRESS, &[])?;
         }
         // Chains starting at a runtime-upgrade fork supply its runtime code in genesis. Preserve
         // those allocations (including locally compiled contracts on test chains). Chains that
@@ -3053,6 +3056,25 @@ mod tests {
             .account_info(&RECEIVE_POLICY_GUARD_ADDRESS)
             .unwrap();
         assert!(!info.is_empty_code_hash());
+    }
+
+    #[test_case(TempoHardfork::T14 => false)]
+    #[test_case(TempoHardfork::T15 => true)]
+    fn test_apply_pre_execution_deploys_gas_burn_code_from_t15(spec: TempoHardfork) -> bool {
+        let chainspec = Arc::new(TempoChainSpec::from_genesis(DEV.genesis().clone()));
+        let mut db = InMemoryDB::default();
+        let mut executor = TestExecutorBuilder::default()
+            .with_parent_beacon_block_root(B256::ZERO)
+            .with_spec(spec)
+            .build(&mut db, &chainspec);
+
+        executor.apply_pre_execution_changes().unwrap();
+        executor
+            .evm()
+            .state()
+            .overlay_db()
+            .account_info(&GAS_BURN_ADDRESS)
+            .is_some_and(|info| !info.is_empty_code_hash())
     }
 
     #[test]
