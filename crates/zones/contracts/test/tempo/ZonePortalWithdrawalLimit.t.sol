@@ -828,6 +828,55 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         assertEq(_available(address(pathUSD)), MAX, "no capacity spent");
     }
 
+    /// A plain withdrawal that would queue but whose recipient the token's transfer policy does not
+    /// authorize bounces back at once instead of holding the token queue.
+    function test_transferPolicyBlockedRecipient_bouncesInsteadOfQueuing() public {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        _blockRecipient(bob);
+        uint64 depositsBefore = portal.depositCount();
+        _withdraw(_one(_plain(address(pathUSD), bob, MAX + 1)));
+        assertEq(portal.depositCount(), depositsBefore + 1, "bounced");
+        (, uint64 tail) = _queue(address(pathUSD));
+        assertEq(tail, 0, "nothing queued");
+        assertEq(_available(address(pathUSD)), MAX, "no capacity spent");
+    }
+
+    /// A queued plain withdrawal whose recipient the token's transfer policy no longer authorizes
+    /// bounces its remainder back as soon as it reaches the head, without waiting for capacity.
+    function test_queuedWithdrawal_transferPolicyBlockedRecipientBouncesWithoutWaitingForCapacity()
+        public
+    {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        Withdrawal memory w = _plain(address(pathUSD), bob, 1500e6);
+        Withdrawal memory next = _plain(address(pathUSD), charlie, 100e6);
+        _withdraw(_two(w, next));
+        _processQueued(address(pathUSD));
+        assertEq(_available(address(pathUSD)), 0);
+
+        _blockRecipient(bob);
+        uint64 depositsBefore = portal.depositCount();
+
+        vm.expectEmit(address(portal));
+        emit IZonePortal.WithdrawalProcessed(bob, w.senderTag, address(pathUSD), 500e6, false);
+        vm.expectEmit(address(portal));
+        emit IZonePortal.QueuedWithdrawalPaid(address(pathUSD), 0, 0, 0);
+        assertEq(_processQueued(address(pathUSD)), 1);
+        assertEq(portal.depositCount(), depositsBefore + 1);
+        assertEq(_available(address(pathUSD)), 0, "no capacity spent");
+        (uint64 head,) = _queue(address(pathUSD));
+        assertEq(head, 1, "the next record waits for capacity");
+    }
+
+    function _blockRecipient(address recipient) internal {
+        vm.mockCall(
+            StdPrecompiles.TIP403_REGISTRY_ADDRESS,
+            abi.encodeCall(
+                ITIP403Registry.isAuthorizedRecipient, (pathUSD.transferPolicyId(), recipient)
+            ),
+            abi.encode(false)
+        );
+    }
+
     function _blockReceiver(address receiver) internal {
         vm.mockCall(
             StdPrecompiles.TIP403_REGISTRY_ADDRESS,

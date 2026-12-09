@@ -2032,12 +2032,28 @@ contract ZonePortal is IZonePortal {
         }
     }
 
-    /// @dev True if the token's receive policy lets the portal pay `to`, resolving a virtual
-    ///      address to its master first. A lookup that reverts counts as unauthorized.
+    /// @dev True if the token's transfer policy authorizes `to` as a recipient and its receive
+    ///      policy lets the portal pay `to`, resolving a virtual address to its master first. A
+    ///      lookup that reverts counts as unauthorized.
     function _isAuthorizedRecipient(address token, address to) internal view returns (bool) {
         address effectiveRecipient;
         try StdPrecompiles.ADDRESS_REGISTRY.resolveRecipient(to) returns (address resolved) {
             effectiveRecipient = resolved;
+        } catch {
+            return false;
+        }
+
+        uint64 policyId;
+        try ITIP20(token).transferPolicyId() returns (uint64 id) {
+            policyId = id;
+        } catch {
+            return false;
+        }
+
+        try TIP403_REGISTRY.isAuthorizedRecipient(policyId, effectiveRecipient) returns (
+            bool authorized
+        ) {
+            if (!authorized) return false;
         } catch {
             return false;
         }

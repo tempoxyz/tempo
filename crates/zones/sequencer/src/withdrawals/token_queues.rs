@@ -76,8 +76,8 @@ struct TokenQueue {
     /// sender. The portal then returns its records without capacity.
     blocked: bool,
     /// Whether the head is a plain withdrawal whose recipient now fails the portal's recipient
-    /// role checks or the token's receive policy. The portal then returns it to the zone without
-    /// capacity.
+    /// role checks, the token's transfer policy or its receive policy. The portal then returns it to
+    /// the zone without capacity.
     head_undeliverable: bool,
 }
 
@@ -257,7 +257,7 @@ impl WithdrawalProcessor {
             .provider
             .multicall()
             .dynamic::<ITIP403Registry::isAuthorizedSenderCall>();
-        for policy in policies {
+        for &policy in &policies {
             senders =
                 senders.add_dynamic(registry.isAuthorizedSender(policy, *self.portal.address()));
         }
@@ -295,15 +295,24 @@ impl WithdrawalProcessor {
             .provider
             .multicall()
             .dynamic::<ITIP403Registry::validateReceivePolicyCall>();
-        for (&(token, ..), resolved) in backlogs.iter().zip(&resolved) {
+        // Each head recipient's authorization under the token's transfer policy.
+        let mut recipients = self
+            .provider
+            .multicall()
+            .dynamic::<ITIP403Registry::isAuthorizedRecipientCall>();
+        for ((&(token, ..), &policy), resolved) in backlogs.iter().zip(&policies).zip(&resolved) {
             let receiver = resolved.as_ref().copied().unwrap_or_default();
             receivers = receivers.add_dynamic(registry.validateReceivePolicy(
                 token,
                 *self.portal.address(),
                 receiver,
             ));
+            recipients = recipients.add_dynamic(registry.isAuthorizedRecipient(policy, receiver));
         }
-        let receivable = receivers.try_aggregate(false).await?;
+        let (receivable, recipients) = tokio::try_join!(
+            async { eyre::Ok(receivers.try_aggregate(false).await?) },
+            async { eyre::Ok(recipients.try_aggregate(false).await?) },
+        )?;
         // A lookup that reverts, such as for a policy type the registry no longer decodes, counts
         // as unauthorized, as it does in the portal, so it never fails the whole chunk's read.
         let authorized = authorized
@@ -311,9 +320,11 @@ impl WithdrawalProcessor {
             .map(|authorized| authorized.unwrap_or(false));
         let receivable = resolved
             .iter()
-            .zip(receivable)
-            .map(|(resolved, receivable)| {
-                resolved.is_ok() && receivable.is_ok_and(|receivable| receivable.authorized)
+            .zip(receivable.into_iter().zip(recipients))
+            .map(|(resolved, (receivable, recipient))| {
+                resolved.is_ok()
+                    && recipient.is_ok_and(|authorized| authorized)
+                    && receivable.is_ok_and(|receivable| receivable.authorized)
             });
         Ok(backlogs
             .iter()
@@ -463,8 +474,8 @@ fn completed_records(logs: &[alloy_rpc_types_eth::Log], portal: Address, token: 
 /// whichever is smaller. A deposit bounce-back's fee is capped at that payment. A token that is
 /// paused, or whose transfer policy does not authorize the portal as sender, is drained at once,
 /// since the portal then returns its records to the zone or to refunds without capacity. So is a
-/// plain withdrawal head whose recipient fails the recipient role checks or the token's receive
-/// policy, which the portal returns to the zone without capacity. A head deleted since the bounds
+/// plain withdrawal head whose recipient fails the recipient role checks, the token's transfer
+/// policy or its receive policy, which the portal returns to the zone without capacity. A head deleted since the bounds
 /// were read is skipped.
 fn should_drain(queue: &TokenQueue) -> bool {
     queue.head < queue.tail
