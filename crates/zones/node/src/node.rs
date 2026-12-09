@@ -209,6 +209,8 @@ pub struct ZoneSequencerAddOnsConfig {
     pub withdrawal_poll_interval: Duration,
     /// Gas and concurrency limits for withdrawal processing transactions.
     pub withdrawal_batch_limits: WithdrawalBatchLimits,
+    /// Maximum number of `submitBatch` transactions sent and waiting for receipts.
+    pub max_in_flight_settlement_batches: std::num::NonZeroUsize,
     /// Depositor and transfer allowlist enforced while leading. `None` credits every deposit and
     /// admits every transfer.
     pub deposit_allowlist: Option<DepositAllowlist>,
@@ -1503,6 +1505,7 @@ where
             zone_poll_interval: config.zone_poll_interval,
             withdrawal_poll_interval: config.withdrawal_poll_interval,
             withdrawal_batch_limits: config.withdrawal_batch_limits,
+            max_in_flight_settlement_batches: config.max_in_flight_settlement_batches,
             outbox_address: ZONE_OUTBOX_ADDRESS,
             inbox_address: ZONE_INBOX_ADDRESS,
             batch_anchor_config: config.batch_anchor_config,
@@ -1700,6 +1703,7 @@ where
             zone_poll_interval: config.zone_poll_interval,
             withdrawal_poll_interval: config.withdrawal_poll_interval,
             withdrawal_batch_limits: config.withdrawal_batch_limits,
+            max_in_flight_settlement_batches: config.max_in_flight_settlement_batches,
             outbox_address: ZONE_OUTBOX_ADDRESS,
             inbox_address: ZONE_INBOX_ADDRESS,
             batch_anchor_config: config.batch_anchor_config,

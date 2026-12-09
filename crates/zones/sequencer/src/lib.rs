@@ -41,7 +41,9 @@ pub use encryption_key::{
     EncryptionKeyProof, encryption_key_identity, prove_encryption_key_possession,
     register_encryption_key,
 };
-pub use monitor::{ZoneMonitorConfig, ZoneMonitorSharedState};
+pub use monitor::{
+    DEFAULT_MAX_IN_FLIGHT_SETTLEMENT_BATCHES, ZoneMonitorConfig, ZoneMonitorSharedState,
+};
 pub use proofs::{
     ProofCollectorConfig, ProofCollectorHandle, StoredBlockProof, create_proof_collector,
 };
@@ -118,6 +120,8 @@ pub struct ZoneSequencerConfig {
     pub withdrawal_poll_interval: Duration,
     /// Gas and concurrency limits for withdrawal processing transactions.
     pub withdrawal_batch_limits: WithdrawalBatchLimits,
+    /// Maximum number of `submitBatch` transactions sent and waiting for receipts.
+    pub max_in_flight_settlement_batches: std::num::NonZeroUsize,
     /// ZoneOutbox contract address on Zone L2.
     pub outbox_address: Address,
     /// ZoneInbox contract address on Zone L2.
@@ -202,6 +206,7 @@ where
         batch_anchor_config: config.batch_anchor_config,
         settlements,
         nonces,
+        max_in_flight_batches: config.max_in_flight_settlement_batches,
     };
     let withdrawal_handle = withdrawals::spawn_withdrawal_processor(
         withdrawal_config,
