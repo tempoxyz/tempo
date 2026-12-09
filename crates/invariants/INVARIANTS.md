@@ -194,3 +194,6 @@ Generated from each check's metadata by `the_catalog_lists_every_check`. No harn
 | `TEMPO-ZONE-FORGED-ADVANCE` |  |  |  | TIP-1094 |  | An advanceTempo that changes the header, deposits, decryptions or enabled tokens the sequencer read from Tempo reverts, except that one whose decryption proofs do not verify may refund those deposits and credits none. |
 | `TEMPO-ZONE-CHECKPOINT-ONLY` |  |  |  | TIP-1096 |  | An advanceTempoHeaders advances the imported Tempo block number by exactly the headers it imports and leaves the processed deposit and token-enablement cursors unchanged. |
 | `TEMPO-ZONE-T15-BOUNDARY` |  | T15 |  | TIP-1160 |  | A zone that crosses into T15 holds, at its first T15 block, the predeploy code of a zone started at T15. |
+| `TEMPO-ZONE-OUTBOX-CONFIG` |  |  |  | TIP-1094 |  | The outbox's Tempo gas rate and withdrawal cap change only by the sequencer's setter calls, and the gas rate never exceeds the portal's maximum at the anchor. |
+| `TEMPO-ZONE-WITHDRAWAL-PAUSE` |  |  |  | TIP-1094 |  | No withdrawal request is queued while the portal's pause at the anchor is active. |
+| `TEMPO-ZONE-WITHDRAWAL-FEE` |  |  |  | TIP-1094 |  | A withdrawal request's fee is (50,000 + gasLimit) times the outbox's Tempo gas rate. |

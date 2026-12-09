@@ -32,12 +32,13 @@ use tempo_contracts::{
             WithdrawalBounceBackPending,
         },
         IZoneOutbox::{
-            WithdrawalRequested, WithdrawalSenderOrg, requestWithdrawal_0Call,
+            self, WithdrawalRequested, WithdrawalSenderOrg, requestWithdrawal_0Call,
             requestWithdrawal_1Call,
         },
         LegacyWithdrawalBounceBackProcessed, Unauthorized, VirtualDeposit,
         WithdrawalBounceBackDeposit, WithdrawalBounceBackProcessed, ZONE_IDENTITY_ADDRESS,
         ZoneDepositAddress,
+        ZonePortal::Role,
     },
 };
 use tempo_evm::TempoStateAccess;
@@ -47,9 +48,9 @@ use tempo_invariants::{
     Ran,
     zone_protocol::{
         self, AddressKeys, BoundaryCode, CallEnd, Checkpoint, CreditEvent, EntryKind, Executed,
-        Forged, Identity, IdentityCall, MirroredWrite, Movement, PausedRead, QueueEntry,
-        QueuePositions, Route, ScopedRead, Settled, Settlement, TransferCall, Withdrawal,
-        WithdrawalCap, WithdrawalIdentity,
+        Forged, Identity, IdentityCall, MirroredWrite, Movement, OutboxConfig, OutboxSetter,
+        OutboxSetting, PausedRead, QueueEntry, QueuePositions, Route, ScopedRead, Settled,
+        Settlement, TransferCall, Withdrawal, WithdrawalCap, WithdrawalIdentity,
     },
 };
 use tempo_precompiles::{
@@ -232,6 +233,9 @@ impl Reads<'_, '_> {
         let withdrawal_cap = (user && !withdrawals.is_empty())
             .then(|| self.withdrawal_cap(&outbox))
             .flatten();
+        let outbox_config = user
+            .then(|| anchor.and_then(|anchor| self.outbox_config(&outbox, anchor, &portal)))
+            .flatten();
 
         let removed = if spec.is_t15() {
             [PERMIT2_ADDRESS, MULTICALL3_ADDRESS]
@@ -271,6 +275,7 @@ impl Reads<'_, '_> {
             forged: Vec::new(),
             checkpoint: if user { None } else { self.checkpoint() },
             boundary: Vec::new(),
+            outbox_config,
         }
     }
 
@@ -650,6 +655,51 @@ impl Reads<'_, '_> {
                 (self.after(block)?, self.after(counted)?),
             ),
             block: self.state.env().block.number.try_into().ok()?,
+        })
+    }
+
+    /// The outbox's Tempo gas rate and withdrawal cap around the step, the portal's maximum gas
+    /// rate and pause at `anchor`, and every committed setter call; `None` when calls were not
+    /// traced.
+    fn outbox_config(
+        &self,
+        outbox: &ZoneOutbox,
+        anchor: u64,
+        portal: &ZonePortalStorage,
+    ) -> Option<OutboxConfig> {
+        let calls = self.effects().calls.as_ref()?;
+        let setters = calls
+            .iter()
+            .filter(|frame| {
+                frame.enters(ZONE_OUTBOX_ADDRESS)
+                    && frame.committed
+                    && matches!(frame.outcome, Outcome::Return(_))
+            })
+            .filter_map(|frame| {
+                let set = if let Some(call) = frame.decode::<IZoneOutbox::setTempoGasRateCall>() {
+                    OutboxSetting::GasRate(call._tempoGasRate)
+                } else {
+                    let call = frame.decode::<IZoneOutbox::setMaxWithdrawalsPerBlockCall>()?;
+                    OutboxSetting::MaxPerBlock(call._maxWithdrawalsPerBlock)
+                };
+                Some(OutboxSetter {
+                    caller: frame.caller,
+                    sequencer: self
+                        .l1(&portal.role[frame.caller], anchor)
+                        .map(|role| role == u8::from(Role::Sequencer)),
+                    set,
+                })
+            })
+            .collect();
+        let rate = &outbox.tempo_gas_rate;
+        let max = &outbox.max_withdrawals_per_block;
+        Some(OutboxConfig {
+            gas_rate: (self.before(rate)?, self.after(rate)?),
+            max_per_block: (self.before(max)?, self.after(max)?),
+            max_gas_rate: self.l1(&portal.max_tempo_gas_rate, anchor),
+            pause_expiry: self.l1(&portal.pause_expiry, anchor),
+            timestamp: self.state.env().block.timestamp.try_into().ok()?,
+            setters,
         })
     }
 

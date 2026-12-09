@@ -72,6 +72,68 @@ pub struct Executed {
     /// the input left as genesis has it, beside the code a zone started at T15 holds there; empty
     /// for any other step.
     pub boundary: Vec<BoundaryCode>,
+    /// The outbox's sequencer-set parameters around a user step, beside the portal's at the
+    /// anchor; `None` for any other step, or when calls were not traced.
+    pub outbox_config: Option<OutboxConfig>,
+}
+
+/// The outbox's `tempoGasRate` and `maxWithdrawalsPerBlock` around a user step, the portal's
+/// limits at the anchor, and the setter calls into the outbox the step committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxConfig {
+    /// `tempoGasRate` before and after the step.
+    pub gas_rate: (u128, u128),
+    /// `maxWithdrawalsPerBlock` before and after the step.
+    pub max_per_block: (u32, u32),
+    /// The portal's `maxTempoGasRate` at the anchor; `None` when unread.
+    pub max_gas_rate: Option<u128>,
+    /// The portal's pause expiry at the anchor; `None` when unread.
+    pub pause_expiry: Option<u64>,
+    /// The zone block's timestamp.
+    pub timestamp: u64,
+    /// Each `setTempoGasRate` and `setMaxWithdrawalsPerBlock` into the outbox that returned and
+    /// persisted, in order.
+    pub setters: Vec<OutboxSetter>,
+}
+
+impl fmt::Display for OutboxConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "outbox gas rate {} -> {}, withdrawal cap {} -> {}",
+            self.gas_rate.0, self.gas_rate.1, self.max_per_block.0, self.max_per_block.1
+        )
+    }
+}
+
+/// A committed outbox setter call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutboxSetter {
+    pub caller: Address,
+    /// Whether the caller holds the portal's sequencer role at the anchor; `None` when unread.
+    pub sequencer: Option<bool>,
+    /// What it set.
+    pub set: OutboxSetting,
+}
+
+/// The parameter an [`OutboxSetter`] set, to its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxSetting {
+    GasRate(u128),
+    MaxPerBlock(u32),
+}
+
+impl fmt::Display for OutboxSetter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.set {
+            OutboxSetting::GasRate(rate) => {
+                write!(f, "{} setTempoGasRate({rate})", self.caller)
+            }
+            OutboxSetting::MaxPerBlock(max) => {
+                write!(f, "{} setMaxWithdrawalsPerBlock({max})", self.caller)
+            }
+        }
+    }
 }
 
 /// The code at a predeploy after a zone crossed into T15, and at a zone started at T15.
