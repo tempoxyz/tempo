@@ -14,10 +14,7 @@ use tempo_primitives::is_tip20_prefix;
 use super::{
     AccountUpgraded, Commitments, ConfigurableAccountConfig, ConfigurableAccountConfigUpdated, Key,
     LeafChange, Leaves, Quorum, Role,
-    spec::{
-        self, CONFIGURABLE_KEY_TYPE, MARKER_CODE_HASH, MAX_APPROVAL_BYTES, MAX_APPROVALS,
-        SLH_DSA_APPROVAL_BYTES,
-    },
+    spec::{self, CONFIGURABLE_KEY_TYPE, MARKER_CODE_HASH, MAX_APPROVAL_BYTES, MAX_APPROVALS},
 };
 use crate::{Check, Checked, Ran, Step, StepChecked, TempoHardfork, Verdict};
 
@@ -206,7 +203,7 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
     // <https://github.com/tempoxyz/tempo/blob/84040258b7d8696ff7c84cfb9622c5841e515bd4/tips/tip-1107.md#L521>
     check! {
         id: "TEMPO-ACCOUNT-APPROVAL-BOUNDS",
-        doc: "1 to 8 approvals, each at most 2,049 bytes, or exactly 7,889 bytes for SLH-DSA (TIP-1190).",
+        doc: "1 to 8 approvals, each at most 2,049 bytes, or exactly the fixed length of a post-quantum approval (TIP-1190, TIP-1193).",
         tip: "TIP-1107",
         over: |step: &AccountStep| quorums(step),
         judge: |_, q| {
@@ -214,10 +211,9 @@ pub const STEP_CHECKS: &[Check<AccountStep>] = &[
             let largest = q.approvals.iter().map(|a| a.len).max().unwrap_or(0);
             ensure!(
                 (1..=MAX_APPROVALS).contains(&count)
-                    && q.approvals.iter().all(|a| if a.slh_dsa {
-                        a.len == SLH_DSA_APPROVAL_BYTES
-                    } else {
-                        a.len <= MAX_APPROVAL_BYTES
+                    && q.approvals.iter().all(|a| match a.exact_len {
+                        Some(exact_len) => a.len == exact_len,
+                        None => a.len <= MAX_APPROVAL_BYTES,
                     }),
                 "carries {count} approvals, the largest {largest} bytes"
             )

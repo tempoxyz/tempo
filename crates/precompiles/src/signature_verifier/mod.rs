@@ -24,12 +24,13 @@ impl SignatureVerifier {
         self.__initialize()
     }
 
-    /// `recover`: from T15 also accepts SLH-DSA (TIP-1190) signatures over `hash`.
+    /// `recover`: from T15 also accepts SLH-DSA (TIP-1190) and ML-DSA (TIP-1193) signatures over
+    /// `hash`.
     pub fn recover(&self, hash: B256, signature: &[u8]) -> Result<Address> {
         // Parse and validate signature (handles size checks + type disambiguation).
         let sig = PrimitiveSignature::from_bytes(signature)
             .map_err(|_| SignatureVerifierError::invalid_format())?;
-        if sig.is_slh_dsa() && !self.storage.spec().is_t15() {
+        if !sig.signature_type().is_active_at(self.storage.spec()) {
             return Err(SignatureVerifierError::invalid_format().into());
         }
         self.recover_primitive(hash, &sig)
@@ -52,7 +53,8 @@ impl SignatureVerifier {
     /// from the stored key type.
     ///
     /// From T15 the access key, or a configurable delegate's owner approvals, may be SLH-DSA
-    /// (TIP-1190), signing the same keychain signing hash as classical signatures.
+    /// (TIP-1190) or ML-DSA (TIP-1193), signing the same keychain signing hash as classical
+    /// signatures.
     pub fn verify_keychain(&self, account: Address, hash: B256, signature: &[u8]) -> Result<bool> {
         let sig = self.decode_keychain_signature(signature)?;
         if self.storage.spec().is_t14()
@@ -140,12 +142,12 @@ impl SignatureVerifier {
         }
     }
 
-    /// Decodes a `verifyKeychain` or `verifyKeychainAdmin` signature. SLH-DSA (TIP-1190) is
-    /// malformed before T15.
+    /// Decodes a `verifyKeychain` or `verifyKeychainAdmin` signature. A signature type not active
+    /// at this fork is malformed.
     fn decode_keychain_signature(&self, signature: &[u8]) -> Result<TempoSignature> {
         let sig = TempoSignature::from_bytes(signature)
             .map_err(|_| SignatureVerifierError::invalid_format())?;
-        if sig.carries_slh_dsa() && !self.storage.spec().is_t15() {
+        if !sig.primitive_signatures_active_at(self.storage.spec()) {
             return Err(SignatureVerifierError::invalid_format().into());
         }
         Ok(sig)
@@ -186,13 +188,13 @@ impl SignatureVerifier {
             trace!(%error, "malformed configurable account signature");
             SignatureVerifierError::invalid_format()
         })?;
+        // Owner approvals of a type not active at this fork are malformed.
+        if !signature.primitive_signatures_active_at(self.storage.spec()) {
+            return Err(SignatureVerifierError::invalid_format().into());
+        }
         let Some(signature) = signature.as_configurable_account() else {
             return Err(SignatureVerifierError::invalid_format().into());
         };
-        // SLH-DSA owner approvals (TIP-1190) are malformed before T15.
-        if signature.has_slh_dsa_approval() && !self.storage.spec().is_t15() {
-            return Err(SignatureVerifierError::invalid_format().into());
-        }
         Ok(self
             .verify_configurable_signature(account, hash, signature)?
             .is_some())

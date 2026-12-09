@@ -367,7 +367,9 @@ async fn slh_dsa_owner_rejected_when_inactive() -> eyre::Result<()> {
             &tx,
             |target| Ok(slh.sign(&target.digest)),
         )?,
-        TempoInvalidTransaction::ConfigurableAccount(ConfigurableAccountError::SlhDsaInactive),
+        TempoInvalidTransaction::ConfigurableAccount(
+            ConfigurableAccountError::InactiveSignatureType,
+        ),
     )
     .await?;
     let signature = signed_by(account, &initial, &tx, |target| passkey.sign(target.digest))?;
@@ -424,7 +426,7 @@ async fn ecdsa_and_slh_dsa_128s_sign_two_of_two() -> eyre::Result<()> {
     let slh_gas = signature
         .primitive_signatures()
         .iter()
-        .find(|approval| approval.is_slh_dsa())
+        .find(|approval| approval.is_post_quantum())
         .map(PrimitiveSignature::verification_gas)
         .unwrap();
     let slh_send = submit(&mut env, tx, signature, true).await?;
@@ -536,7 +538,9 @@ async fn standalone_slh_dsa_rejected_when_inactive() -> eyre::Result<()> {
         &env,
         tx.clone(),
         standalone(&slh, &tx),
-        TempoInvalidTransaction::ConfigurableAccount(ConfigurableAccountError::SlhDsaInactive),
+        TempoInvalidTransaction::ConfigurableAccount(
+            ConfigurableAccountError::InactiveSignatureType,
+        ),
     )
     .await?;
 
@@ -877,8 +881,11 @@ async fn slh_dsa_access_keys_rejected_when_inactive() -> eyre::Result<()> {
     let slh = SlhDsaOwner::new(0xab);
     env.fund_account(root.address()).await?;
     env.fund_account(slh.address()).await?;
-    let inactive =
-        || TempoInvalidTransaction::ConfigurableAccount(ConfigurableAccountError::SlhDsaInactive);
+    let inactive = || {
+        TempoInvalidTransaction::ConfigurableAccount(
+            ConfigurableAccountError::InactiveSignatureType,
+        )
+    };
 
     let mut tx = create_basic_aa_tx(chain_id, 0, vec![noop()], GAS_LIMIT);
     tx.key_authorization = Some(slh_grant(chain_id, &slh, &root)?);

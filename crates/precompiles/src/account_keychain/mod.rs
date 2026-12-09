@@ -23,7 +23,7 @@ pub use tempo_contracts::precompiles::{
     },
     authorizeKeyCall, authorizeKeyWithWitnessCall, getAllowedCallsReturn, getRemainingLimitReturn,
 };
-use tempo_primitives::TempoAddressExt;
+use tempo_primitives::{TempoAddressExt, transaction::SignatureType as PrimitiveSignatureType};
 
 use crate::{
     ACCOUNT_KEYCHAIN_ADDRESS,
@@ -84,6 +84,7 @@ pub enum StoredSignatureType {
     WebAuthn,
     ConfigurableAccount,
     SlhDsa128,
+    MlDsa65,
 }
 
 impl TryFrom<SignatureType> for StoredSignatureType {
@@ -96,6 +97,7 @@ impl TryFrom<SignatureType> for StoredSignatureType {
             SignatureType::WebAuthn => Ok(Self::WebAuthn),
             SignatureType::ConfigurableAccount => Ok(Self::ConfigurableAccount),
             SignatureType::SlhDsa128 => Ok(Self::SlhDsa128),
+            SignatureType::MlDsa65 => Ok(Self::MlDsa65),
             _ => Err(AccountKeychainError::invalid_signature_type().into()),
         }
     }
@@ -109,6 +111,7 @@ impl From<StoredSignatureType> for SignatureType {
             StoredSignatureType::WebAuthn => Self::WebAuthn,
             StoredSignatureType::ConfigurableAccount => Self::ConfigurableAccount,
             StoredSignatureType::SlhDsa128 => Self::SlhDsa128,
+            StoredSignatureType::MlDsa65 => Self::MlDsa65,
         }
     }
 }
@@ -1673,20 +1676,16 @@ impl AccountKeychain {
 
     /// Rejects the ConfigurableAccount signature type before T14 and SlhDsa128 before T15.
     fn ensure_signature_type_active(&self, signature_type: StoredSignatureType) -> Result<()> {
-        let spec = self.storage.spec();
-        let active = match signature_type {
-            StoredSignatureType::ConfigurableAccount => spec.is_t14(),
-            StoredSignatureType::SlhDsa128 => spec.is_t15(),
-            _ => true,
-        };
-        if !active {
+        let signature_type = PrimitiveSignatureType::try_from(SignatureType::from(signature_type))
+            .expect("every stored signature type is a primitive signature type");
+        if !signature_type.is_active_at(self.storage.spec()) {
             return Err(AccountKeychainError::invalid_signature_type().into());
         }
         Ok(())
     }
 
     /// Returns whether `key` accepts a signature of `signature_type`
-    /// (0=Secp256k1, 1=P256, 2=WebAuthn, 3=ConfigurableAccount, 4=SlhDsa128).
+    /// (0=Secp256k1, 1=P256, 2=WebAuthn, 3=ConfigurableAccount, 4=SlhDsa128, 5=MlDsa65).
     ///
     /// A signature must have the key's stored type. From T14, a primitive key also accepts a
     /// configurable account signature when its key ID has a nonzero configuration commitment: the

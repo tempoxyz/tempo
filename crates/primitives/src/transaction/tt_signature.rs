@@ -6,8 +6,14 @@ use super::{
     },
 };
 use crate::{
-    crypto::{self, SLH_DSA_128S_PUBLIC_KEY_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH},
-    gas::{P256_VERIFY_GAS, SECP256K1_VERIFY_GAS, SLH_DSA_128S_VERIFY_GAS, WEBAUTHN_VERIFY_GAS},
+    crypto::{
+        self, ML_DSA_65_PUBLIC_KEY_LENGTH, ML_DSA_65_SIGNATURE_LENGTH,
+        SLH_DSA_128S_PUBLIC_KEY_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH,
+    },
+    gas::{
+        ML_DSA_65_VERIFY_GAS, P256_VERIFY_GAS, SECP256K1_VERIFY_GAS, SLH_DSA_128S_VERIFY_GAS,
+        WEBAUTHN_VERIFY_GAS,
+    },
 };
 use alloc::vec::Vec;
 use alloy_consensus::crypto::RecoveryError;
@@ -15,12 +21,14 @@ use alloy_eips::eip7623::{STANDARD_TOKEN_COST, tokens_in_calldata};
 use alloy_primitives::{Address, B256, Bytes, Signature, keccak256};
 use alloy_rlp::{BufMut, Decodable, Encodable, Error as RlpError, Header, decode_exact};
 use sha2::{Digest, Sha256};
+use tempo_hardfork::TempoHardfork;
 
 // Always mark `p256` as used to avoid `unused_crate_dependencies` warnings in `std` builds.
 use p256 as _;
 
 pub use crate::crypto::{
-    P256_ORDER, P256N_HALF, derive_p256_address, derive_slh_dsa_128s_address, normalize_p256_s,
+    P256_ORDER, P256N_HALF, derive_ml_dsa_65_address, derive_p256_address,
+    derive_slh_dsa_128s_address, normalize_p256_s,
 };
 
 #[cfg(not(feature = "std"))]
@@ -41,6 +49,12 @@ pub const SIGNATURE_TYPE_SLH_DSA_128S: u8 = 0x06;
 /// (7,856)`.
 pub const SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH: usize =
     1 + SLH_DSA_128S_PUBLIC_KEY_LENGTH + SLH_DSA_128S_SIGNATURE_LENGTH;
+/// ML-DSA-65 signature type identifier (TIP-1193).
+pub const SIGNATURE_TYPE_ML_DSA_65: u8 = 0x0a;
+
+/// Encoded length of an ML-DSA-65 signature: `0x0a || public_key (1,952) || signature (3,309)`.
+pub const ML_DSA_65_SIGNATURE_ENCODED_LENGTH: usize =
+    1 + ML_DSA_65_PUBLIC_KEY_LENGTH + ML_DSA_65_SIGNATURE_LENGTH;
 
 /// P256 signature with pre-hash flag
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -129,10 +143,36 @@ impl SlhDsa128sSignature {
     }
 }
 
+/// ML-DSA-65 signature (FIPS 204, pure mode, empty context) with its public key (TIP-1193).
+///
+/// Encoded as `0x0a || public_key || signature`. Signs the same 32-byte digest as every other
+/// signature type in the same role.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+pub struct MlDsa65Signature {
+    /// The 1,952-byte public key; decoding rejects any other length.
+    pub public_key: Bytes,
+    /// The 3,309-byte signature; decoding rejects any other length.
+    pub signature: Bytes,
+}
+
+impl MlDsa65Signature {
+    /// Whether the signature verifies over `digest`.
+    pub fn verify(&self, digest: &B256) -> bool {
+        crypto::verify_ml_dsa_65(&self.public_key, &self.signature, digest)
+    }
+
+    /// The address derived from the embedded public key.
+    pub fn address(&self) -> Address {
+        derive_ml_dsa_65_address(&self.public_key)
+    }
+}
+
 /// Primitive signature types that can be used standalone or within a Keychain signature.
-/// This enum contains only the base signature types: Secp256k1, P256, WebAuthn, and SLH-DSA
-/// (TIP-1190). Decoding accepts every type; the handler and precompiles decide where SLH-DSA may
-/// sign.
+/// This enum contains only the base signature types: Secp256k1, P256, WebAuthn, SLH-DSA (TIP-1190)
+/// and ML-DSA (TIP-1193). Decoding accepts every type; [`SignatureType::is_active_at`] and the
+/// handler and precompiles decide where each may sign.
 /// It does NOT support Keychain signatures to prevent recursion.
 ///
 /// Custom RLP and Compact encoding writes signature bytes directly through
@@ -157,6 +197,9 @@ pub enum PrimitiveSignature {
 
     /// SLH-DSA-SHAKE-128s signature with embedded public key (7,889 bytes, TIP-1190).
     SlhDsa128s(SlhDsa128sSignature),
+
+    /// ML-DSA-65 signature with embedded public key (5,262 bytes, TIP-1193).
+    MlDsa65(MlDsa65Signature),
 }
 
 impl PrimitiveSignature {
@@ -232,6 +275,16 @@ impl PrimitiveSignature {
                     signature: Bytes::copy_from_slice(signature),
                 }))
             }
+            SIGNATURE_TYPE_ML_DSA_65 => {
+                if sig_data.len() != ML_DSA_65_PUBLIC_KEY_LENGTH + ML_DSA_65_SIGNATURE_LENGTH {
+                    return Err("Invalid ML-DSA-65 signature length");
+                }
+                let (public_key, signature) = sig_data.split_at(ML_DSA_65_PUBLIC_KEY_LENGTH);
+                Ok(Self::MlDsa65(MlDsa65Signature {
+                    public_key: Bytes::copy_from_slice(public_key),
+                    signature: Bytes::copy_from_slice(signature),
+                }))
+            }
 
             _ => Err("Unknown signature type identifier"),
         }
@@ -278,6 +331,11 @@ impl PrimitiveSignature {
                 out.put_slice(slh_dsa_sig.public_key.as_slice());
                 out.put_slice(&slh_dsa_sig.signature);
             }
+            Self::MlDsa65(ml_dsa_sig) => {
+                out.put_u8(SIGNATURE_TYPE_ML_DSA_65);
+                out.put_slice(&ml_dsa_sig.public_key);
+                out.put_slice(&ml_dsa_sig.signature);
+            }
         }
     }
 
@@ -294,6 +352,9 @@ impl PrimitiveSignature {
             Self::SlhDsa128s(slh_dsa_sig) => {
                 1 + SLH_DSA_128S_PUBLIC_KEY_LENGTH + slh_dsa_sig.signature.len()
             }
+            Self::MlDsa65(ml_dsa_sig) => {
+                1 + ml_dsa_sig.public_key.len() + ml_dsa_sig.signature.len()
+            }
         }
     }
 
@@ -304,6 +365,7 @@ impl PrimitiveSignature {
             Self::P256(_) => SignatureType::P256,
             Self::WebAuthn(_) => SignatureType::WebAuthn,
             Self::SlhDsa128s(_) => SignatureType::SlhDsa128s,
+            Self::MlDsa65(_) => SignatureType::MlDsa65,
         }
     }
 
@@ -314,6 +376,9 @@ impl PrimitiveSignature {
                 Self::Secp256k1(_) | Self::P256(_) => 0,
                 Self::WebAuthn(webauthn_sig) => webauthn_sig.webauthn_data.len(),
                 Self::SlhDsa128s(slh_dsa_sig) => slh_dsa_sig.signature.len(),
+                Self::MlDsa65(ml_dsa_sig) => {
+                    ml_dsa_sig.public_key.len() + ml_dsa_sig.signature.len()
+                }
             }
     }
 
@@ -323,7 +388,7 @@ impl PrimitiveSignature {
     /// - secp256k1: Uses standard ecrecover (signature verification + address recovery)
     /// - P256: Verifies P256 signature then derives address from public key
     /// - WebAuthn: Parses WebAuthn data, verifies P256 signature, derives address
-    /// - SLH-DSA: Verifies the SLH-DSA signature over `sig_hash`, derives address from public key
+    /// - SLH-DSA/ML-DSA: Verifies the signature over `sig_hash`, derives address from public key
     pub fn recover_signer(
         &self,
         sig_hash: &B256,
@@ -372,12 +437,28 @@ impl PrimitiveSignature {
                 }
                 Ok(sig.address())
             }
+            Self::MlDsa65(sig) => {
+                if !sig.verify(sig_hash) {
+                    return Err(RecoveryError::new());
+                }
+                Ok(sig.address())
+            }
         }
     }
 
-    /// Whether this is an SLH-DSA signature (`0x06`).
-    pub const fn is_slh_dsa(&self) -> bool {
-        matches!(self, Self::SlhDsa128s(_))
+    /// Whether this is a post-quantum signature (SLH-DSA or ML-DSA).
+    pub fn is_post_quantum(&self) -> bool {
+        self.signature_type().is_post_quantum()
+    }
+
+    /// The only encoded length a well-formed signature of this type may have, for fixed-size types
+    /// whose decoding a configurable account's shape check mirrors.
+    pub const fn exact_encoded_length(&self) -> Option<usize> {
+        match self {
+            Self::SlhDsa128s(_) => Some(SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH),
+            Self::MlDsa65(_) => Some(ML_DSA_65_SIGNATURE_ENCODED_LENGTH),
+            Self::Secp256k1(_) | Self::P256(_) | Self::WebAuthn(_) => None,
+        }
     }
 
     /// Gas to verify the signature itself, excluding any calldata cost.
@@ -387,12 +468,13 @@ impl PrimitiveSignature {
             Self::P256(_) => P256_VERIFY_GAS,
             Self::WebAuthn(_) => WEBAUTHN_VERIFY_GAS,
             Self::SlhDsa128s(_) => SLH_DSA_128S_VERIFY_GAS,
+            Self::MlDsa65(_) => ML_DSA_65_VERIFY_GAS,
         }
     }
 
     /// Full gas to verify the signature: [`Self::base_verification_gas`] plus, for `WebAuthn`,
-    /// the calldata cost of `webauthn_data` and, for SLH-DSA, of the whole encoding
-    /// `type || public_key || signature` (TIP-1190).
+    /// the calldata cost of `webauthn_data` and, for SLH-DSA and ML-DSA, of the whole encoding
+    /// `type || public_key || signature` (TIP-1190, TIP-1193).
     ///
     /// This does not subtract the ecrecover baseline already covered by ordinary intrinsic gas.
     pub fn verification_gas(&self) -> u64 {
@@ -402,7 +484,7 @@ impl PrimitiveSignature {
                 self.base_verification_gas()
                     + tokens_in_calldata(&sig.webauthn_data) * STANDARD_TOKEN_COST
             }
-            Self::SlhDsa128s(_) => {
+            Self::SlhDsa128s(_) | Self::MlDsa65(_) => {
                 self.base_verification_gas()
                     + tokens_in_calldata(&self.to_bytes()) * STANDARD_TOKEN_COST
             }
@@ -415,6 +497,7 @@ impl PrimitiveSignature {
     /// - P256: 5000
     /// - WebAuthn: 5000 + calldata cost of `webauthn_data`
     /// - SLH-DSA-SHAKE-128s: 197,000 + calldata cost of its whole encoding
+    /// - ML-DSA-65: 97,000 + calldata cost of its whole encoding
     pub fn intrinsic_verification_gas(&self) -> u64 {
         // Every signature type costs at least a secp256k1 verification, so this cannot underflow.
         self.verification_gas() - SECP256K1_VERIFY_GAS
@@ -644,6 +727,20 @@ impl<'a> arbitrary::Arbitrary<'a> for SlhDsa128sSignature {
     }
 }
 
+#[cfg(any(test, feature = "arbitrary"))]
+impl<'a> arbitrary::Arbitrary<'a> for MlDsa65Signature {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let mut public_key = alloc::vec![0u8; ML_DSA_65_PUBLIC_KEY_LENGTH];
+        u.fill_buffer(&mut public_key)?;
+        let mut signature = alloc::vec![0u8; ML_DSA_65_SIGNATURE_LENGTH];
+        u.fill_buffer(&mut signature)?;
+        Ok(Self {
+            public_key: public_key.into(),
+            signature: signature.into(),
+        })
+    }
+}
+
 // Manual Arbitrary implementation that excludes cached_key_id (cache field)
 #[cfg(any(test, feature = "arbitrary"))]
 impl<'a> arbitrary::Arbitrary<'a> for KeychainSignature {
@@ -727,11 +824,12 @@ impl AccountSignature {
         }
     }
 
-    /// Whether the approval is or includes an SLH-DSA signature (TIP-1190).
-    pub fn carries_slh_dsa(&self) -> bool {
+    /// Whether every primitive signature of this approval ([`Self::primitive_signatures`]) has a
+    /// type active at `spec` ([`SignatureType::is_active_at`]).
+    pub fn primitive_signatures_active_at(&self, spec: TempoHardfork) -> bool {
         self.primitive_signatures()
             .iter()
-            .any(PrimitiveSignature::is_slh_dsa)
+            .all(|signature| signature.signature_type().is_active_at(spec))
     }
 
     /// Returns the signature's access-key type, including configurable account.
@@ -881,7 +979,8 @@ impl From<AccountSignatureError> for &'static str {
 #[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
 #[cfg_attr(test, reth_codecs::add_arbitrary_tests(compact, rlp))]
 pub enum TempoSignature {
-    /// Primitive signature types: Secp256k1, P256, WebAuthn, or SLH-DSA (TIP-1190)
+    /// Primitive signature types: Secp256k1, P256, WebAuthn, SLH-DSA (TIP-1190) or ML-DSA
+    /// (TIP-1193)
     Primitive(PrimitiveSignature),
 
     /// Parent address plus a direct primitive or configurable account approval.
@@ -1057,12 +1156,20 @@ impl TempoSignature {
         }
     }
 
-    /// Whether this signature is or includes an SLH-DSA signature (TIP-1190): standalone, as a
-    /// configurable account owner approval, or inside a keychain approval.
-    pub fn carries_slh_dsa(&self) -> bool {
+    /// Whether every primitive signature this carries ([`Self::primitive_signatures`]) has a type
+    /// active at `spec` ([`SignatureType::is_active_at`]).
+    pub fn primitive_signatures_active_at(&self, spec: TempoHardfork) -> bool {
         self.primitive_signatures()
             .iter()
-            .any(PrimitiveSignature::is_slh_dsa)
+            .all(|signature| signature.signature_type().is_active_at(spec))
+    }
+
+    /// Whether this signature is or includes a post-quantum signature: standalone, as a
+    /// configurable account owner approval, or inside a keychain approval.
+    pub fn carries_post_quantum(&self) -> bool {
+        self.primitive_signatures()
+            .iter()
+            .any(PrimitiveSignature::is_post_quantum)
     }
 
     /// Check if this is a Keychain signature
@@ -2165,10 +2272,10 @@ mod compact_tests {
 }
 
 #[cfg(test)]
-mod slh_dsa_tests {
+mod post_quantum_tests {
     use super::*;
     use crate::{
-        crypto::slh_dsa_test_utils,
+        crypto::post_quantum_test_utils::{address, sign},
         transaction::{
             ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountQuorumError,
             ConfigurableAccountSignatureError, configurable_account_digest,
@@ -2176,6 +2283,7 @@ mod slh_dsa_tests {
     };
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
+    use test_case::test_case;
 
     const INNER_DIGEST: B256 = B256::repeat_byte(0x11);
 
@@ -2183,29 +2291,19 @@ mod slh_dsa_tests {
         PrivateKeySigner::from_bytes(&B256::repeat_byte(3)).unwrap()
     }
 
-    fn sign(seed: u8, digest: &B256) -> PrimitiveSignature {
-        let key = slh_dsa_test_utils::signing_key(seed);
-        PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
-            public_key: slh_dsa_test_utils::public_key(&key),
-            signature: slh_dsa_test_utils::sign(&key, digest).into(),
-        })
-    }
-
-    fn slh_owner(seed: u8) -> Address {
-        derive_slh_dsa_128s_address(&slh_dsa_test_utils::public_key(
-            &slh_dsa_test_utils::signing_key(seed),
-        ))
-    }
-
-    /// A 2-of-2 configuration of `ecdsa` and the SLH-DSA key from `slh_seed`.
-    fn config(ecdsa: &PrivateKeySigner, slh_seed: u8) -> ConfigurableAccountConfig {
+    /// A 2-of-2 configuration of `ecdsa` and the `signature_type` key from `pq_seed`.
+    fn config(
+        ecdsa: &PrivateKeySigner,
+        signature_type: SignatureType,
+        pq_seed: u8,
+    ) -> ConfigurableAccountConfig {
         let mut owners = vec![
             ConfigurableAccountOwner {
                 owner: ecdsa.address(),
                 weight: 1,
             },
             ConfigurableAccountOwner {
-                owner: slh_owner(slh_seed),
+                owner: address(signature_type, pq_seed),
                 weight: 1,
             },
         ];
@@ -2218,14 +2316,15 @@ mod slh_dsa_tests {
         }
     }
 
-    /// Approvals of `INNER_DIGEST` for `config` by `ecdsa` and the SLH-DSA key `slh_seed`, which
-    /// signs the owner-approval digest of `slh_inner` instead, in ascending owner order unless
-    /// `reverse`.
+    /// Approvals of `INNER_DIGEST` for `config` by `ecdsa` and the `signature_type` key
+    /// `pq_seed`, which signs the owner-approval digest of `pq_inner` instead, in ascending
+    /// owner order unless `reverse`.
     fn two_of_two(
         config: &ConfigurableAccountConfig,
         ecdsa: &PrivateKeySigner,
-        slh_seed: u8,
-        slh_inner: B256,
+        signature_type: SignatureType,
+        pq_seed: u8,
+        pq_inner: B256,
         reverse: bool,
     ) -> ConfigurableAccountSignature {
         let account = config.derive_account().unwrap();
@@ -2236,10 +2335,11 @@ mod slh_dsa_tests {
                 PrimitiveSignature::Secp256k1(ecdsa.sign_hash_sync(&digest).unwrap()),
             ),
             (
-                slh_owner(slh_seed),
+                address(signature_type, pq_seed),
                 sign(
-                    slh_seed,
-                    &configurable_account_digest(slh_inner, account, 0),
+                    signature_type,
+                    pq_seed,
+                    &configurable_account_digest(pq_inner, account, 0),
                 ),
             ),
         ];
@@ -2258,21 +2358,25 @@ mod slh_dsa_tests {
         .unwrap()
     }
 
-    #[test]
-    fn encoding_has_tip_1190_length_and_decodes() {
-        let approval = sign(1, &INNER_DIGEST);
+    #[test_case(SignatureType::SlhDsa128s, 7_889, SLH_DSA_128S_VERIFY_GAS; "slh-dsa")]
+    #[test_case(SignatureType::MlDsa65, 5_262, ML_DSA_65_VERIFY_GAS; "ml-dsa")]
+    fn encoding_has_tip_length_and_decodes(
+        signature_type: SignatureType,
+        length: usize,
+        verify_gas: u64,
+    ) {
+        let approval = sign(signature_type, 1, &INNER_DIGEST);
         let bytes = approval.to_bytes();
-        assert_eq!(bytes.len(), 7_889);
-        assert_eq!(
-            approval.encoded_length(),
-            SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH
-        );
+        assert_eq!(bytes.len(), length);
+        assert_eq!(approval.encoded_length(), length);
+        assert_eq!(approval.exact_encoded_length(), Some(length));
+        assert_eq!(approval.signature_type(), signature_type);
         assert_eq!(PrimitiveSignature::from_bytes(&bytes).unwrap(), approval);
         assert_eq!(
             TempoSignature::from_bytes(&bytes).unwrap(),
             TempoSignature::Primitive(approval.clone())
         );
-        // A Keychain V2 access key (TIP-1190).
+        // A Keychain V2 access key.
         let keychain = [&[SIGNATURE_TYPE_KEYCHAIN_V2][..], &[0x11; 20], &bytes].concat();
         assert_eq!(
             TempoSignature::from_bytes(&keychain).unwrap(),
@@ -2281,18 +2385,34 @@ mod slh_dsa_tests {
                 approval.clone()
             ))
         );
-        assert!(PrimitiveSignature::from_bytes(&bytes[..7_888]).is_err());
+        assert!(PrimitiveSignature::from_bytes(&bytes[..length - 1]).is_err());
         assert!(PrimitiveSignature::from_bytes(&[&bytes[..], &[0]].concat()).is_err());
         assert_eq!(
             approval.verification_gas(),
-            SLH_DSA_128S_VERIFY_GAS + tokens_in_calldata(&bytes) * STANDARD_TOKEN_COST
+            verify_gas + tokens_in_calldata(&bytes) * STANDARD_TOKEN_COST
+        );
+    }
+
+    #[test]
+    fn ml_dsa_rejects_wrong_lengths() {
+        let bytes = sign(SignatureType::MlDsa65, 1, &INNER_DIGEST).to_bytes();
+        for len in [2, ML_DSA_65_SIGNATURE_ENCODED_LENGTH - 1] {
+            assert_eq!(
+                PrimitiveSignature::from_bytes(&bytes[..len]),
+                Err("Invalid ML-DSA-65 signature length")
+            );
+        }
+        assert_eq!(
+            PrimitiveSignature::from_bytes(&[&bytes[..], &[0]].concat()),
+            Err("Invalid ML-DSA-65 signature length")
         );
     }
 
     #[cfg(feature = "serde")]
-    #[test]
-    fn slh_dsa_round_trips_through_serde() {
-        let approval = sign(1, &INNER_DIGEST);
+    #[test_case(SignatureType::SlhDsa128s; "slh-dsa")]
+    #[test_case(SignatureType::MlDsa65; "ml-dsa")]
+    fn round_trips_through_serde(signature_type: SignatureType) {
+        let approval = sign(signature_type, 1, &INNER_DIGEST);
         let json = serde_json::to_string(&approval).unwrap();
         assert_eq!(
             serde_json::from_str::<PrimitiveSignature>(&json).unwrap(),
@@ -2323,8 +2443,8 @@ mod slh_dsa_tests {
 
         // Owner approvals still round-trip, through their RLP encoding.
         let ecdsa = ecdsa();
-        let config = config(&ecdsa, 1);
-        let signature = two_of_two(&config, &ecdsa, 1, INNER_DIGEST, false);
+        let config = config(&ecdsa, signature_type, 1);
+        let signature = two_of_two(&config, &ecdsa, signature_type, 1, INNER_DIGEST, false);
         let json = serde_json::to_string(&signature).unwrap();
         assert_eq!(
             serde_json::from_str::<ConfigurableAccountSignature>(&json).unwrap(),
@@ -2332,46 +2452,52 @@ mod slh_dsa_tests {
         );
     }
 
-    #[test]
-    fn standalone_signature_recovers_over_its_digest() {
-        let owner = slh_owner(1);
-        let signature = sign(1, &INNER_DIGEST);
+    #[test_case(SignatureType::SlhDsa128s; "slh-dsa")]
+    #[test_case(SignatureType::MlDsa65; "ml-dsa")]
+    fn standalone_signature_recovers_over_its_digest(signature_type: SignatureType) {
+        let owner = address(signature_type, 1);
+        let signature = sign(signature_type, 1, &INNER_DIGEST);
         assert_eq!(signature.recover_signer(&INNER_DIGEST).unwrap(), owner);
         assert!(signature.recover_signer(&B256::ZERO).is_err());
         // Signing the digest's hash instead of the digest itself does not verify.
         assert!(signature.recover_signer(&keccak256(INNER_DIGEST)).is_err());
 
         // A configurable owner approval signs the owner-approval digest, not the inner digest.
-        let approval = sign(1, &configurable_account_digest(INNER_DIGEST, owner, 0));
+        let approval = sign(
+            signature_type,
+            1,
+            &configurable_account_digest(INNER_DIGEST, owner, 0),
+        );
         assert!(approval.recover_signer(&INNER_DIGEST).is_err());
 
         // A tampered signature does not verify.
-        let PrimitiveSignature::SlhDsa128s(mut tampered) = signature else {
-            unreachable!()
-        };
-        let mut bytes = tampered.signature.to_vec();
-        bytes[100] ^= 1;
-        tampered.signature = bytes.into();
+        let mut bytes = signature.to_bytes().to_vec();
+        let len = bytes.len();
+        bytes[len - 100] ^= 1;
         assert!(
-            PrimitiveSignature::SlhDsa128s(tampered)
+            PrimitiveSignature::from_bytes(&bytes)
+                .unwrap()
                 .recover_signer(&INNER_DIGEST)
                 .is_err()
         );
     }
 
-    #[test]
-    fn slh_dsa_access_key_signs_the_keychain_signing_hash() {
-        let owner = slh_owner(1);
+    #[test_case(SignatureType::SlhDsa128s; "slh-dsa")]
+    #[test_case(SignatureType::MlDsa65; "ml-dsa")]
+    fn access_key_signs_the_keychain_signing_hash(signature_type: SignatureType) {
+        let owner = address(signature_type, 1);
         let user = Address::repeat_byte(0x22);
         let signing_hash = KeychainSignature::signing_hash(INNER_DIGEST, user);
 
-        // A Keychain V2 SLH-DSA access key round-trips and recovers over the V2 signing hash.
-        let keychain =
-            TempoSignature::Keychain(KeychainSignature::new(user, sign(1, &signing_hash)));
+        // A Keychain V2 access key round-trips and recovers over the V2 signing hash.
+        let keychain = TempoSignature::Keychain(KeychainSignature::new(
+            user,
+            sign(signature_type, 1, &signing_hash),
+        ));
+        assert!(keychain.carries_post_quantum());
         let decoded = TempoSignature::from_bytes(&keychain.to_bytes()).unwrap();
         assert_eq!(decoded, keychain);
         let decoded = decoded.as_keychain().unwrap();
-        assert!(decoded.signature.carries_slh_dsa());
         assert_eq!(decoded.key_id(&INNER_DIGEST).unwrap(), owner);
 
         // Signing the bare transaction hash, or another user's signing hash, recovers no key.
@@ -2379,11 +2505,11 @@ mod slh_dsa_tests {
             INNER_DIGEST,
             KeychainSignature::signing_hash(INNER_DIGEST, Address::ZERO),
         ] {
-            let wrong = KeychainSignature::new(user, sign(1, &digest));
+            let wrong = KeychainSignature::new(user, sign(signature_type, 1, &digest));
             assert!(wrong.key_id(&INNER_DIGEST).is_err());
         }
 
-        // A configurable delegate's SLH-DSA owner signs the owner-approval digest of the V2
+        // A configurable delegate's post-quantum owner signs the owner-approval digest of the V2
         // signing hash, bound to the delegate account.
         let config = ConfigurableAccountConfig {
             salt: B256::repeat_byte(0x44),
@@ -2398,7 +2524,7 @@ mod slh_dsa_tests {
                 ConfigurableAccountSignature::try_new(
                     delegate,
                     config.clone(),
-                    vec![sign(1, &digest)],
+                    vec![sign(signature_type, 1, &digest)],
                 )
                 .unwrap(),
             )
@@ -2412,29 +2538,31 @@ mod slh_dsa_tests {
         assert!(delegate_signed(signing_hash).key_id(&INNER_DIGEST).is_err());
     }
 
-    #[test]
-    fn precompile_gas_excludes_slh_dsa_calldata() {
+    #[test_case(SignatureType::SlhDsa128s; "slh-dsa")]
+    #[test_case(SignatureType::MlDsa65; "ml-dsa")]
+    fn precompile_gas_excludes_post_quantum_calldata(signature_type: SignatureType) {
         let ecdsa = ecdsa();
-        let config = config(&ecdsa, 1);
-        let signature = two_of_two(&config, &ecdsa, 1, INNER_DIGEST, false);
-        let slh = signature
+        let config = config(&ecdsa, signature_type, 1);
+        let signature = two_of_two(&config, &ecdsa, signature_type, 1, INNER_DIGEST, false);
+        let pq = signature
             .signatures()
             .iter()
-            .find(|approval| approval.is_slh_dsa())
+            .find(|approval| approval.is_post_quantum())
             .unwrap();
         assert_eq!(
             signature.verification_gas().unwrap()
                 - signature.precompile_verification_gas().unwrap(),
-            slh.verification_gas() - SLH_DSA_128S_VERIFY_GAS
+            pq.verification_gas() - pq.base_verification_gas()
         );
     }
 
-    #[test]
-    fn ecdsa_and_slh_dsa_two_of_two() {
+    #[test_case(SignatureType::SlhDsa128s; "slh-dsa")]
+    #[test_case(SignatureType::MlDsa65; "ml-dsa")]
+    fn ecdsa_and_post_quantum_two_of_two(signature_type: SignatureType) {
         let ecdsa = ecdsa();
-        let config = config(&ecdsa, 4);
-        let signature = two_of_two(&config, &ecdsa, 4, INNER_DIGEST, false);
-        assert!(signature.has_slh_dsa_approval());
+        let config = config(&ecdsa, signature_type, 4);
+        let signature = two_of_two(&config, &ecdsa, signature_type, 4, INNER_DIGEST, false);
+        assert!(TempoSignature::ConfigurableAccount(signature.clone()).carries_post_quantum());
         assert_eq!(signature.verify_approvals(INNER_DIGEST), Ok(()));
         // Cached, so it verifies again for free; another digest does not reuse the cache.
         assert_eq!(signature.verify_approvals(INNER_DIGEST), Ok(()));
@@ -2445,29 +2573,65 @@ mod slh_dsa_tests {
         );
     }
 
+    /// Owners of both post-quantum types approve one quorum, with neither type standing in for
+    /// the other.
     #[test]
-    fn slh_dsa_approvals_fail_in_place() {
+    fn slh_dsa_and_ml_dsa_two_of_two() {
+        let mut owners =
+            [SignatureType::SlhDsa128s, SignatureType::MlDsa65].map(|signature_type| {
+                ConfigurableAccountOwner {
+                    owner: address(signature_type, 6),
+                    weight: 1,
+                }
+            });
+        owners.sort_by_key(|owner| owner.owner);
+        let config = ConfigurableAccountConfig {
+            salt: B256::repeat_byte(0x55),
+            version: 0,
+            threshold: 2,
+            owners: owners.to_vec(),
+        };
+        let account = config.derive_account().unwrap();
+        let digest = configurable_account_digest(INNER_DIGEST, account, 0);
+        let mut approvals = [SignatureType::SlhDsa128s, SignatureType::MlDsa65]
+            .map(|signature_type| (address(signature_type, 6), sign(signature_type, 6, &digest)));
+        approvals.sort_by_key(|(owner, _)| *owner);
+        let signature = ConfigurableAccountSignature::try_new(
+            account,
+            config,
+            approvals
+                .into_iter()
+                .map(|(_, approval)| approval)
+                .collect(),
+        )
+        .unwrap();
+        assert_eq!(signature.recover_account(INNER_DIGEST).unwrap(), account);
+    }
+
+    #[test_case(SignatureType::SlhDsa128s; "slh-dsa")]
+    #[test_case(SignatureType::MlDsa65; "ml-dsa")]
+    fn post_quantum_approvals_fail_in_place(signature_type: SignatureType) {
         let ecdsa = ecdsa();
-        let config = config(&ecdsa, 4);
+        let config = config(&ecdsa, signature_type, 4);
         // A validly signed non-owner key is rejected.
-        let outsider = two_of_two(&config, &ecdsa, 5, INNER_DIGEST, false);
+        let outsider = two_of_two(&config, &ecdsa, signature_type, 5, INNER_DIGEST, false);
         assert!(matches!(
             outsider.verify_approvals(INNER_DIGEST),
             Err(ConfigurableAccountQuorumError::SignerNotOwner
                 | ConfigurableAccountQuorumError::SignersNotAscending)
         ));
         // Misordered approvals fail on ordering even though both signatures are valid.
-        let reversed = two_of_two(&config, &ecdsa, 4, INNER_DIGEST, true);
+        let reversed = two_of_two(&config, &ecdsa, signature_type, 4, INNER_DIGEST, true);
         assert_eq!(
             reversed.verify_approvals(INNER_DIGEST),
             Err(ConfigurableAccountQuorumError::SignersNotAscending)
         );
-        // A valid quorum shape over a bad SLH-DSA signature fails at that approval.
-        let bad = two_of_two(&config, &ecdsa, 4, B256::ZERO, false);
+        // A valid quorum shape over a bad post-quantum signature fails at that approval.
+        let bad = two_of_two(&config, &ecdsa, signature_type, 4, B256::ZERO, false);
         let index = bad
             .signatures()
             .iter()
-            .position(PrimitiveSignature::is_slh_dsa)
+            .position(PrimitiveSignature::is_post_quantum)
             .unwrap();
         assert_eq!(
             bad.verify_approvals(INNER_DIGEST),
@@ -2479,17 +2643,61 @@ mod slh_dsa_tests {
         );
     }
 
-    #[test]
-    fn slh_dsa_approval_must_have_exact_length() {
-        let config = config(&ecdsa(), 4);
+    #[test_case(SignatureType::SlhDsa128s; "slh-dsa")]
+    #[test_case(SignatureType::MlDsa65; "ml-dsa")]
+    fn post_quantum_approval_must_have_exact_length(signature_type: SignatureType) {
+        let config = config(&ecdsa(), signature_type, 4);
         let account = config.derive_account().unwrap();
-        let short = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
-            public_key: B256::ZERO,
-            signature: vec![0; SLH_DSA_128S_SIGNATURE_LENGTH - 1].into(),
-        });
+        let short = match sign(signature_type, 4, &INNER_DIGEST) {
+            PrimitiveSignature::SlhDsa128s(mut signature) => {
+                signature.signature = signature.signature[1..].to_vec().into();
+                PrimitiveSignature::SlhDsa128s(signature)
+            }
+            PrimitiveSignature::MlDsa65(mut signature) => {
+                signature.signature = signature.signature[1..].to_vec().into();
+                PrimitiveSignature::MlDsa65(signature)
+            }
+            _ => unreachable!(),
+        };
         assert_eq!(
             ConfigurableAccountSignature::try_new(account, config, vec![short]).unwrap_err(),
-            ConfigurableAccountSignatureError::InvalidSlhDsaSignatureLength
+            ConfigurableAccountSignatureError::InvalidPostQuantumSignatureLength
         );
+    }
+
+    #[test_case(TempoHardfork::T13, [true, true, true, false, false, false])]
+    #[test_case(TempoHardfork::T14, [true, true, true, true, false, false])]
+    #[test_case(TempoHardfork::T15, [true; 6])]
+    fn signature_type_is_active_at(spec: TempoHardfork, expected: [bool; 6]) {
+        let types = [
+            SignatureType::Secp256k1,
+            SignatureType::P256,
+            SignatureType::WebAuthn,
+            SignatureType::ConfigurableAccount,
+            SignatureType::SlhDsa128s,
+            SignatureType::MlDsa65,
+        ];
+        for (signature_type, expected) in types.into_iter().zip(expected) {
+            assert_eq!(
+                signature_type.is_active_at(spec),
+                expected,
+                "{signature_type:?}"
+            );
+        }
+
+        // A signature is active only when every primitive signature it carries is.
+        let ecdsa = ecdsa();
+        let config = config(&ecdsa, SignatureType::MlDsa65, 1);
+        let quorum = TempoSignature::ConfigurableAccount(two_of_two(
+            &config,
+            &ecdsa,
+            SignatureType::MlDsa65,
+            1,
+            INNER_DIGEST,
+            false,
+        ));
+        assert_eq!(quorum.primitive_signatures_active_at(spec), spec.is_t15());
+        let classical = TempoSignature::from(ecdsa.sign_hash_sync(&INNER_DIGEST).unwrap());
+        assert!(classical.primitive_signatures_active_at(spec));
     }
 }

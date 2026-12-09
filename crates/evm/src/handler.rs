@@ -50,7 +50,8 @@ use tempo_precompiles::{
     storage::{Handler as _, StorageCtx, account_config_commitment},
 };
 use tempo_primitives::transaction::{
-    SignedKeyAuthorization, TEMPO_EXPIRING_NONCE_KEY, TempoTransaction, validate_calls,
+    SignatureType, SignedKeyAuthorization, TEMPO_EXPIRING_NONCE_KEY, TempoTransaction,
+    validate_calls,
 };
 
 /// Base gas for KeyAuthorization (22k storage + 5k buffer), signature gas added at runtime
@@ -1401,23 +1402,24 @@ fn prepare_aa(
         return Err(TempoInvalidTransaction::SubblockTransactionsDisabled.into());
     }
 
-    // A configurable-account quorum or an SLH-DSA key, standalone or keychain-wrapped, cannot
+    // A configurable-account quorum or a post-quantum key, standalone or keychain-wrapped, cannot
     // sign an EIP-7702 delegation at any fork.
     if tx.tempo_authorization_list.iter().any(|authorization| {
         authorization.signature().is_or_wraps_configurable_account()
-            || authorization.signature().carries_slh_dsa()
+            || authorization.signature().carries_post_quantum()
     }) {
         return Err(ConfigurableAccountError::InvalidSignatureContext.into());
     }
-    // SLH-DSA signatures, owner approvals and access keys (TIP-1190) activate at T15.
-    if !spec.is_t15()
-        && (signed.signature().carries_slh_dsa()
-            || tx.key_authorization.as_ref().is_some_and(|auth| {
-                auth.key_type == tempo_primitives::transaction::SignatureType::SlhDsa128s
-                    || auth.signature().carries_slh_dsa()
-            }))
+    // Signatures, owner approvals and granted key types must be active at this fork. The keychain
+    // precompile keeps rejecting a ConfigurableAccount key type before T14.
+    if !signed.signature().primitive_signatures_active_at(spec)
+        || tx.key_authorization.as_ref().is_some_and(|auth| {
+            (auth.key_type != SignatureType::ConfigurableAccount
+                && !auth.key_type.is_active_at(spec))
+                || !auth.signature().primitive_signatures_active_at(spec)
+        })
     {
-        return Err(ConfigurableAccountError::SlhDsaInactive.into());
+        return Err(ConfigurableAccountError::InactiveSignatureType.into());
     }
     // Validate AA transaction structure (calls list, CREATE rules)
     validate_calls(&tx.calls, !tx.tempo_authorization_list.is_empty())

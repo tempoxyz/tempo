@@ -331,8 +331,9 @@ pub(crate) async fn authenticate_token(
     if signature.is_legacy_keychain() {
         return Err(AuthError::InvalidSignature.into());
     }
-    // Zones reject SLH-DSA (TIP-1190) until they are upgraded with its verifier.
-    if signature.carries_slh_dsa() {
+    // Zones reject SLH-DSA and ML-DSA-65 (TIP-1190, TIP-1193) until they are upgraded with their
+    // verifiers.
+    if signature.carries_post_quantum() {
         return Err(AuthError::InvalidSignature.into());
     }
     let caller = signature
@@ -453,9 +454,7 @@ mod tests {
     use tempo_contracts::precompiles::account_keychain::IAccountKeychain::{
         KeyInfo, SignatureType as KeyInfoSignatureType,
     };
-    use tempo_primitives::transaction::tt_signature::{
-        KeychainSignature, PrimitiveSignature, TempoSignature,
-    };
+    use tempo_primitives::transaction::tt_signature::{KeychainSignature, TempoSignature};
 
     #[allow(dead_code)]
     mod auth_tokens {
@@ -824,54 +823,47 @@ mod tests {
         assert_eq!(auth.caller, root_account);
     }
 
-    /// Zone tokens do not accept SLH-DSA (TIP-1190) yet: neither an SLH-DSA root nor an SLH-DSA
-    /// access key registered on the zone authenticates, whichever digest it signs.
+    /// Zone tokens do not accept post-quantum signatures (TIP-1190, TIP-1193) yet: neither a
+    /// post-quantum root nor a post-quantum access key registered on the zone authenticates,
+    /// whichever digest it signs.
     #[tokio::test]
-    async fn slh_dsa_tokens_are_rejected() {
-        use tempo_primitives::{
-            crypto::slh_dsa_test_utils,
-            transaction::{SlhDsa128sSignature, derive_slh_dsa_128s_address},
-        };
+    async fn post_quantum_tokens_are_rejected() {
+        use tempo_primitives::{SignatureType, crypto::post_quantum_test_utils};
 
-        let key = slh_dsa_test_utils::signing_key(7);
-        let public_key = slh_dsa_test_utils::public_key(&key);
-        let key_id = derive_slh_dsa_128s_address(&public_key);
-        let sign = |digest: B256| {
-            PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
-                public_key,
-                signature: slh_dsa_test_utils::sign(&key, &digest).into(),
-            })
-        };
         let root = Address::repeat_byte(0x55);
         let now = now_secs();
         let (fields, digest) = build_token_fields(ZONE_ID, CHAIN_ID, now, now + 600);
-        let api = TestApi::with_key_info(
-            root,
-            key_id,
-            KeyInfo {
-                signatureType: KeyInfoSignatureType::SlhDsa128,
-                keyId: key_id,
-                expiry: u64::MAX,
-                enforceLimits: false,
-                isRevoked: false,
-            },
-        );
+        for signature_type in [SignatureType::SlhDsa128s, SignatureType::MlDsa65] {
+            let key_id = post_quantum_test_utils::address(signature_type, 7);
+            let sign = |digest: B256| post_quantum_test_utils::sign(signature_type, 7, &digest);
+            let api = TestApi::with_key_info(
+                root,
+                key_id,
+                KeyInfo {
+                    signatureType: signature_type.into(),
+                    keyId: key_id,
+                    expiry: u64::MAX,
+                    enforceLimits: false,
+                    isRevoked: false,
+                },
+            );
 
-        let keychain =
-            |digest| TempoSignature::Keychain(KeychainSignature::new(root, sign(digest)));
-        for signature in [
-            TempoSignature::Primitive(sign(digest)),
-            keychain(KeychainSignature::signing_hash(digest, root)),
-            keychain(digest),
-        ] {
-            let token = build_token_with_signature(signature, &fields);
-            let err = authenticate_token(&token, &test_config(), &api)
-                .await
-                .expect_err("an SLH-DSA token must be rejected");
-            assert!(matches!(
-                err,
-                AuthenticateError::Invalid(AuthError::InvalidSignature)
-            ));
+            let keychain =
+                |digest| TempoSignature::Keychain(KeychainSignature::new(root, sign(digest)));
+            for signature in [
+                TempoSignature::Primitive(sign(digest)),
+                keychain(KeychainSignature::signing_hash(digest, root)),
+                keychain(digest),
+            ] {
+                let token = build_token_with_signature(signature, &fields);
+                let err = authenticate_token(&token, &test_config(), &api)
+                    .await
+                    .expect_err("a post-quantum token must be rejected");
+                assert!(matches!(
+                    err,
+                    AuthenticateError::Invalid(AuthError::InvalidSignature)
+                ));
+            }
         }
     }
 

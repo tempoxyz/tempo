@@ -257,9 +257,11 @@ fn owner_approval_bytes() -> impl Strategy<Value = Vec<u8>> {
         prop::collection::vec(any::<u8>(), 128..=192)
             .prop_map(|fields| [vec![0x02], fields].concat()),
         prop::collection::vec(any::<u8>(), 0..=192),
-        // SLH-DSA: valid and off-by-one lengths.
+        // SLH-DSA and ML-DSA: valid and off-by-one lengths.
         prop::collection::vec(any::<u8>(), 7_887..=7_889)
             .prop_map(|fields| [vec![0x06], fields].concat()),
+        prop::collection::vec(any::<u8>(), 5_260..=5_262)
+            .prop_map(|fields| [vec![0x0a], fields].concat()),
     ]
 }
 
@@ -276,7 +278,7 @@ fn decode_owner_approval(approval: &[u8]) -> Result<PrimitiveSignature, RlpError
 fn arbitrary_bounded_approvals() {
     use arbitrary::{Arbitrary, Unstructured};
 
-    let mut primitive_types = [false; 4];
+    let mut primitive_types = [false; 5];
     let mut approval_counts = [false; MAX_CONFIGURABLE_ACCOUNT_SIGNATURES];
     let mut saw_max_webauthn = false;
     // 0xab repeated 10,000 times previously produced an oversized WebAuthn approval.
@@ -287,11 +289,8 @@ fn arbitrary_bounded_approvals() {
                 ConfigurableAccountSignature::arbitrary(&mut Unstructured::new(&input)).unwrap();
             approval_counts[signature.signatures().len() - 1] = true;
             for approval in signature.signatures() {
-                if approval.is_slh_dsa() {
-                    assert_eq!(
-                        approval.encoded_length(),
-                        tempo_primitives::transaction::SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH
-                    );
+                if let Some(exact_length) = approval.exact_encoded_length() {
+                    assert_eq!(approval.encoded_length(), exact_length);
                 } else {
                     assert!(
                         approval.encoded_length() <= MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES
@@ -306,6 +305,7 @@ fn arbitrary_bounded_approvals() {
                             == MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES;
                     }
                     PrimitiveSignature::SlhDsa128s(_) => primitive_types[3] = true,
+                    PrimitiveSignature::MlDsa65(_) => primitive_types[4] = true,
                 }
             }
             let bytes = alloy_rlp::encode(&signature);

@@ -27,7 +27,10 @@ pub use tempo_contracts::precompiles::{
 };
 use tempo_contracts::zones::ZoneDepositAddress;
 use tempo_precompiles_macros::{Storable, contract};
-use tempo_primitives::{TempoAddressExt, transaction::tt_signature::TempoSignature};
+use tempo_primitives::{
+    TempoAddressExt,
+    transaction::{SignatureType, tt_signature::TempoSignature},
+};
 
 /// 15 minute grace period between `requestClose` and `withdraw`.
 pub const CLOSE_GRACE_PERIOD: u64 = 15 * 60;
@@ -894,7 +897,8 @@ impl TIP20ChannelReserve {
     ///
     /// From T15 (TIP-1166), a configurable account signature of the signer is checked against the
     /// commitment the descriptor's salt holds, or against its version-0 address derivation when the
-    /// signer had no commitment at open. A primitive signature is accepted only in that case.
+    /// signer had no commitment at open. A primitive signature is accepted only in that case. An
+    /// ML-DSA-65 signature is never accepted.
     fn validate_voucher(
         &self,
         descriptor: &ITIP20ChannelReserve::ChannelDescriptor,
@@ -907,9 +911,17 @@ impl TIP20ChannelReserve {
         let expected_signer = self.expected_signer(descriptor);
         if self.storage.spec().is_t15() {
             let commitment = opening_commitment(descriptor, state);
-            if let Ok(TempoSignature::ConfigurableAccount(signature)) =
-                TempoSignature::from_bytes(signature)
-            {
+            let decoded = TempoSignature::from_bytes(signature);
+            // ML-DSA-65 never signs vouchers (TIP-1193), not even as a configurable account owner.
+            if decoded.as_ref().is_ok_and(|signature| {
+                signature
+                    .primitive_signatures()
+                    .iter()
+                    .any(|signature| signature.signature_type() == SignatureType::MlDsa65)
+            }) {
+                return Err(TIP20ChannelReserveError::invalid_signature().into());
+            }
+            if let Ok(TempoSignature::ConfigurableAccount(signature)) = decoded {
                 let valid = SignatureVerifier::new()
                     .verify_configurable_signature_against(
                         expected_signer,
@@ -1079,7 +1091,7 @@ mod tests {
         ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountSignature,
         configurable_account_digest, tt_signature::PrimitiveSignature,
     };
-    use test_case::test_case;
+    use test_case::{test_case, test_matrix};
 
     #[test]
     fn const_domain_separators_match_abi_encoding() {
@@ -3369,27 +3381,22 @@ mod tests {
         })
     }
 
-    #[test]
-    fn test_slh_dsa_voucher_accepted_from_t15() -> eyre::Result<()> {
-        for spec in [TempoHardfork::T14, TempoHardfork::T15] {
-            check_slh_dsa_voucher(spec)?;
-        }
-        Ok(())
-    }
-
-    /// Settles an SLH-DSA-signed voucher at `spec`: valid from T15 (TIP-1190), malformed before.
-    fn check_slh_dsa_voucher(spec: TempoHardfork) -> eyre::Result<()> {
-        use tempo_primitives::{
-            crypto::{derive_slh_dsa_128s_address, slh_dsa_test_utils},
-            transaction::tt_signature::{PrimitiveSignature, SlhDsa128sSignature},
-        };
+    /// Settles a post-quantum voucher at `spec`: SLH-DSA is valid from T15 (TIP-1190), ML-DSA-65
+    /// never (TIP-1193).
+    #[test_matrix(
+        [TempoHardfork::T14, TempoHardfork::T15],
+        [SignatureType::SlhDsa128s, SignatureType::MlDsa65]
+    )]
+    fn test_post_quantum_voucher(
+        spec: TempoHardfork,
+        signature_type: SignatureType,
+    ) -> eyre::Result<()> {
+        use tempo_primitives::crypto::post_quantum_test_utils;
         let mut storage = HashMapStorageProvider::new_with_spec(1, spec);
         let payer = Address::random();
         let payee = Address::random();
         let salt = B256::random();
-        let key = slh_dsa_test_utils::signing_key(9);
-        let public_key = slh_dsa_test_utils::public_key(&key);
-        let signer = derive_slh_dsa_128s_address(&public_key);
+        let signer = post_quantum_test_utils::address(signature_type, 9);
 
         StorageCtx::enter(&mut storage, || {
             let token = TIP20Setup::path_usd(payee)
@@ -3417,12 +3424,8 @@ mod tests {
                     channelId: channel_id,
                     cumulativeAmount: U96::from(30),
                 })?;
-            let signature = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
-                public_key,
-                signature: slh_dsa_test_utils::sign(&key, &digest).into(),
-            })
-            .to_bytes();
-            if !spec.is_t15() {
+            let signature = post_quantum_test_utils::sign(signature_type, 9, &digest).to_bytes();
+            if !spec.is_t15() || signature_type == SignatureType::MlDsa65 {
                 assert_eq!(
                     reserve.settle(payee, settle_call(&descriptor, 30, signature)),
                     Err(TIP20ChannelReserveError::invalid_signature().into())

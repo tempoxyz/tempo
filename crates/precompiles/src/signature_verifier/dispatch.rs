@@ -15,8 +15,8 @@ const MAX_CALLDATA_LEN: usize =
 
 /// From T15, the maximum `recover`, `verify` and `verifyKeychainAdmin` calldata size:
 /// `verify(address,bytes32,bytes)` with an SLH-DSA signature (`8,036` bytes) and
-/// `verifyKeychainAdmin` with an SLH-DSA keychain signature fit (TIP-1190). Other selectors keep
-/// [`MAX_CALLDATA_LEN`].
+/// `verifyKeychainAdmin` with an SLH-DSA keychain signature fit (TIP-1190), and so do the smaller
+/// ML-DSA-65 ones (TIP-1193). Other selectors keep [`MAX_CALLDATA_LEN`].
 const MAX_VERIFIER_RECOVER_CALLDATA: usize = 8_192;
 
 // `verify(address,bytes32,bytes)`: selector, three head words, the length word and the padded
@@ -123,9 +123,14 @@ mod tests {
         ISignatureVerifier, ISignatureVerifier::ISignatureVerifierCalls as ISVCalls,
         UnknownFunctionSelector,
     };
-    use tempo_primitives::transaction::tt_signature::{
-        KeychainSignature, PrimitiveSignature, TempoSignature,
+    use tempo_primitives::{
+        crypto::post_quantum_test_utils,
+        transaction::{
+            SignatureType as PqType,
+            tt_signature::{KeychainSignature, PrimitiveSignature, TempoSignature},
+        },
     };
+    use test_case::test_case;
 
     fn call_verify_keychain(
         account: Address,
@@ -501,28 +506,24 @@ mod tests {
             Ok(())
         })
     }
-    fn slh_signature(seed: u8, digest: &B256) -> (Address, alloy::primitives::Bytes) {
-        use tempo_primitives::{
-            crypto::{derive_slh_dsa_128s_address, slh_dsa_test_utils},
-            transaction::tt_signature::SlhDsa128sSignature,
-        };
-        let key = slh_dsa_test_utils::signing_key(seed);
-        let public_key = slh_dsa_test_utils::public_key(&key);
-        let signature = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
-            public_key,
-            signature: slh_dsa_test_utils::sign(&key, digest).into(),
-        });
+    /// The `signature_type` post-quantum signer from `seed` and its encoded signature of `digest`.
+    fn pq_signature(
+        signature_type: PqType,
+        seed: u8,
+        digest: &B256,
+    ) -> (Address, alloy::primitives::Bytes) {
         (
-            derive_slh_dsa_128s_address(&public_key),
-            signature.to_bytes(),
+            post_quantum_test_utils::address(signature_type, seed),
+            post_quantum_test_utils::sign(signature_type, seed, digest).to_bytes(),
         )
     }
 
-    #[test]
-    fn test_slh_dsa_recover_and_verify_from_t15() -> eyre::Result<()> {
+    #[test_case(PqType::SlhDsa128s; "slh-dsa")]
+    #[test_case(PqType::MlDsa65; "ml-dsa")]
+    fn test_post_quantum_recover_and_verify_from_t15(signature_type: PqType) -> eyre::Result<()> {
         with_storage(TempoHardfork::T15, || {
             let hash = B256::repeat_byte(0xA5);
-            let (owner, signature) = slh_signature(7, &hash);
+            let (owner, signature) = pq_signature(signature_type, 7, &hash);
 
             let calldata = ISignatureVerifier::recoverCall {
                 hash,
@@ -543,6 +544,7 @@ mod tests {
                     signature: signature.clone(),
                 }
                 .abi_encode();
+                assert!(calldata.len() <= MAX_VERIFIER_RECOVER_CALLDATA);
                 let output = SignatureVerifier::new().call(&calldata, Address::ZERO)?;
                 assert_eq!(
                     ISignatureVerifier::verifyCall::abi_decode_returns(output.bytes())?,
@@ -555,7 +557,7 @@ mod tests {
                 (B256::ZERO, signature),
                 (
                     hash,
-                    slh_signature(7, &alloy::primitives::keccak256(hash)).1,
+                    pq_signature(signature_type, 7, &alloy::primitives::keccak256(hash)).1,
                 ),
             ] {
                 let calldata = ISignatureVerifier::recoverCall { hash, signature }.abi_encode();
@@ -566,26 +568,33 @@ mod tests {
         })
     }
 
-    /// An SLH-DSA access key's `verifyKeychain` signature for `account`, signing `digest`
+    /// A post-quantum access key's `verifyKeychain` signature for `account`, signing `digest`
     /// (normally `KeychainSignature::signing_hash(hash, account)`).
-    fn slh_keychain_signature(seed: u8, account: Address, digest: &B256) -> (Address, Vec<u8>) {
-        let (key_id, inner) = slh_signature(seed, digest);
-        let inner = PrimitiveSignature::from_bytes(&inner).expect("valid SLH-DSA");
+    fn pq_keychain_signature(
+        signature_type: PqType,
+        seed: u8,
+        account: Address,
+        digest: &B256,
+    ) -> (Address, Vec<u8>) {
+        let inner = post_quantum_test_utils::sign(signature_type, seed, digest);
         (
-            key_id,
+            post_quantum_test_utils::address(signature_type, seed),
             TempoSignature::Keychain(KeychainSignature::new(account, inner))
                 .to_bytes()
                 .to_vec(),
         )
     }
 
-    #[test]
-    fn test_slh_dsa_access_key_verifies_keychain_from_t15() -> eyre::Result<()> {
-        use tempo_contracts::precompiles::IAccountKeychain::SignatureType;
+    #[test_case(PqType::SlhDsa128s; "slh-dsa")]
+    #[test_case(PqType::MlDsa65; "ml-dsa")]
+    fn test_post_quantum_access_key_verifies_keychain_from_t15(
+        signature_type: PqType,
+    ) -> eyre::Result<()> {
         with_storage(TempoHardfork::T15, || {
             let account = Address::random();
             let hash = B256::repeat_byte(0x5A);
-            let (key_id, signature) = slh_keychain_signature(
+            let (key_id, signature) = pq_keychain_signature(
+                signature_type,
                 11,
                 account,
                 &KeychainSignature::signing_hash(hash, account),
@@ -597,7 +606,7 @@ mod tests {
             keychain.authorize_key(
                 account,
                 key_id,
-                SignatureType::SlhDsa128,
+                signature_type.into(),
                 KeyRestrictions::unrestricted(),
                 None,
             )?;
@@ -628,20 +637,22 @@ mod tests {
                 hash,
                 KeychainSignature::signing_hash(hash, Address::random()),
             ] {
-                let (_, wrong) = slh_keychain_signature(11, account, &digest);
+                let (_, wrong) = pq_keychain_signature(signature_type, 11, account, &digest);
                 assert!(call_verify_keychain(account, hash, wrong).is_err());
             }
             Ok(())
         })
     }
 
-    #[test]
-    fn test_slh_dsa_keychain_rejected_before_t15() -> eyre::Result<()> {
-        use tempo_contracts::precompiles::{AccountKeychainError, IAccountKeychain::SignatureType};
+    #[test_case(PqType::SlhDsa128s; "slh-dsa")]
+    #[test_case(PqType::MlDsa65; "ml-dsa")]
+    fn test_post_quantum_keychain_rejected_before_t15(signature_type: PqType) -> eyre::Result<()> {
+        use tempo_contracts::precompiles::AccountKeychainError;
         with_storage(TempoHardfork::T14, || {
             let account = Address::random();
             let hash = B256::repeat_byte(0x7C);
-            let (key_id, signature) = slh_keychain_signature(
+            let (key_id, signature) = pq_keychain_signature(
+                signature_type,
                 13,
                 account,
                 &KeychainSignature::signing_hash(hash, account),
@@ -654,7 +665,7 @@ mod tests {
                 keychain.authorize_key(
                     account,
                     key_id,
-                    SignatureType::SlhDsa128,
+                    signature_type.into(),
                     KeyRestrictions::unrestricted(),
                     None,
                 ),
@@ -673,11 +684,12 @@ mod tests {
         })
     }
 
-    #[test]
-    fn test_slh_dsa_recover_rejected_before_t15() -> eyre::Result<()> {
+    #[test_case(PqType::SlhDsa128s; "slh-dsa")]
+    #[test_case(PqType::MlDsa65; "ml-dsa")]
+    fn test_post_quantum_recover_rejected_before_t15(signature_type: PqType) -> eyre::Result<()> {
         with_storage(TempoHardfork::T14, || {
             let hash = B256::repeat_byte(0xA5);
-            let (_, signature) = slh_signature(7, &hash);
+            let (_, signature) = pq_signature(signature_type, 7, &hash);
             let calldata = ISignatureVerifier::recoverCall {
                 hash,
                 signature: signature.clone(),
