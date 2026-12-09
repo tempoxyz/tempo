@@ -1972,7 +1972,7 @@ interface IZonePortal {
     function FIXED_DEPOSIT_GAS() external view returns (uint64);
     function MAX_UNPROCESSED_DEPOSITS() external view returns (uint64); // before T15
     function DEPOSITS_PER_BUCKET() external view returns (uint64); // T15+
-    function DEPOSIT_GAS_FLOOR() external view returns (uint64); // T15+
+    function DEPOSIT_GAS_FLOOR() external view returns (uint256); // T15+
     function MAX_UNPROCESSED_TOKEN_ENABLEMENTS() external view returns (uint64);
     function MAX_TOKEN_METADATA_BYTES() external view returns (uint256);
     function MAX_WITHDRAWAL_GAS_LIMIT() external view returns (uint64);

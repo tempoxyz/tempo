@@ -390,7 +390,7 @@ crate::sol! {
         function MAX_UNPROCESSED_DEPOSITS() external view returns (uint64);
         function DEPOSITS_PER_BUCKET() external view returns (uint64);
         function DEPOSIT_BUCKETS_PRUNED_PER_CALL() external view returns (uint64);
-        function DEPOSIT_GAS_FLOOR() external view returns (uint64);
+        function DEPOSIT_GAS_FLOOR() external view returns (uint256);
         function depositBucketBase() external view returns (uint64);
         function nextDepositBucketToPrune() external view returns (uint64);
         /// Reserved, never written.
