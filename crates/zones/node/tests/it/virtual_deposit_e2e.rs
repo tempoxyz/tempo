@@ -3,6 +3,7 @@
 //! sender on L1.
 
 use alloy::primitives::{Address, B256, FixedBytes, U256, keccak256};
+use eyre::WrapErr as _;
 use std::time::Duration;
 use tempo_contracts::{
     precompiles::ITIP20,
@@ -146,6 +147,99 @@ async fn test_transfer_to_zone_deposit_address() -> eyre::Result<()> {
         zone.balance_of(ZONE_TOKEN_ADDRESS, Address::repeat_byte(0xff))
             .await?,
         U256::ZERO
+    );
+
+    Ok(())
+}
+
+/// A transfer to a zone deposit address pays the TIP-1171 deposit gas floor and still fits the
+/// 1,000,000 gas limit TIP-1094 gives wallets and exchanges. The L1 cost doesn't depend on the
+/// zone, so no zone node runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_transfer_to_zone_deposit_address_fits_one_million_gas() -> eyre::Result<()> {
+    const GAS_LIMIT: u64 = 1_000_000;
+    reth_tracing::init_test_tracing();
+
+    let l1 = L1TestNode::start_at_t15().await?;
+    let portal_address = l1.deploy_zone().await?;
+    let portal = ZonePortal::new(portal_address, l1.provider());
+    let zone_id = portal.zoneId().call().await?;
+    let floor = portal.DEPOSIT_GAS_FLOOR().call().await?;
+    let to = deposit_address(zone_id, [0xab; 4], 1);
+    let amount = U256::from(2_000_000u64);
+
+    // The dev account is the sequencer, so a separate allowed account sends the transfers.
+    let sender = l1.user_signer();
+    l1.fund_user(sender.address(), 100_000_000).await?;
+    let allowed = ZonePortal::new(portal_address, l1.admin_provider())
+        .setAllowedAccount(sender.address(), true)
+        .send()
+        .await
+        .wrap_err("setAllowedAccount")?
+        .get_receipt()
+        .await?;
+    eyre::ensure!(allowed.status(), "setAllowedAccount reverted");
+    let provider = l1.provider_with_signer(sender);
+    let l1_token = ITIP20::new(PATH_USD_ADDRESS, &provider);
+
+    // The first append bootstraps the deposit checkpoints, which costs more than the floor.
+    let bootstrap = l1_token
+        .transfer(to, amount)
+        .gas(2 * GAS_LIMIT)
+        .send()
+        .await
+        .wrap_err("bootstrap transfer")?
+        .get_receipt()
+        .await?;
+    eyre::ensure!(
+        bootstrap.status(),
+        "bootstrap transfer to deposit address failed"
+    );
+
+    let estimate = l1_token
+        .transfer(to, amount)
+        .estimate_gas()
+        .await
+        .wrap_err("estimate transfer gas")?;
+    // `eth_estimateGas` stops within a tolerance, so search for the exact minimum gas limit.
+    let (mut low, mut high) = (u64::try_from(floor)?, 2 * GAS_LIMIT);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if l1_token.transfer(to, amount).gas(mid).call().await.is_ok() {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    let min_gas_limit = high;
+    let receipt = l1_token
+        .transfer(to, amount)
+        .gas(GAS_LIMIT)
+        .send()
+        .await
+        .wrap_err("transfer at the gas limit")?
+        .get_receipt()
+        .await?;
+    tracing::info!(
+        estimate,
+        min_gas_limit,
+        gas_used = receipt.gas_used,
+        headroom = GAS_LIMIT.saturating_sub(min_gas_limit),
+        "transfer to a zone deposit address"
+    );
+    eyre::ensure!(
+        receipt.status(),
+        "transfer with a {GAS_LIMIT} gas limit failed: estimate {estimate}, used {}",
+        receipt.gas_used
+    );
+    assert!(
+        U256::from(receipt.gas_used) >= floor,
+        "used {} gas, below the {floor} floor",
+        receipt.gas_used
+    );
+    assert!(
+        min_gas_limit <= GAS_LIMIT,
+        "needs a {min_gas_limit} gas limit, above {GAS_LIMIT}"
     );
 
     Ok(())
