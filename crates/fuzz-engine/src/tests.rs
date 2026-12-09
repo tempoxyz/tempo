@@ -2742,6 +2742,74 @@ fn tempo_aa_tx_invariants_arm() {
     }
 }
 
+/// A legacy CREATE of `initcode`, signed with a placeholder: tests give its sender.
+fn legacy_create(nonce: u64, initcode: &'static [u8]) -> Bytes {
+    TempoTxEnvelope::Legacy(
+        TxLegacy {
+            chain_id: Some(CHAIN_ID),
+            nonce,
+            gas_price: 0,
+            gas_limit: 2_000_000,
+            to: TxKind::Create,
+            value: U256::ZERO,
+            input: Bytes::from_static(initcode),
+        }
+        .into_signed(Signature::test_signature()),
+    )
+    .encoded_2718()
+    .into()
+}
+
+#[test]
+fn create_transactions_bump_the_protocol_nonce_once_whatever_their_initcode_does() {
+    const DEPLOY: &[u8] = &[opcode::PUSH1, 0x01, opcode::PUSH1, 0x00, opcode::RETURN];
+    const REVERT: &[u8] = &[opcode::PUSH1, 0x00, opcode::PUSH1, 0x00, opcode::REVERT];
+    const HALT: &[u8] = &[opcode::INVALID];
+    let aa_create = |nonce_key: U256, nonce: u64, initcode: &'static [u8]| {
+        encode_aa(TempoTransaction {
+            nonce_key,
+            nonce,
+            gas_limit: 2_000_000,
+            valid_before: (nonce_key == TEMPO_EXPIRING_NONCE_KEY)
+                .then(|| NonZeroU64::new(T4_NOW + 15))
+                .flatten(),
+            calls: vec![Call::new(TxKind::Create, Bytes::from_static(initcode))],
+            ..aa_base()
+        })
+    };
+    let blocks = vec![block(
+        BlockHeaderInput::Context(context(TempoHardfork::T4, T4_NOW)),
+        vec![
+            legacy_create(0, DEPLOY),
+            legacy_create(1, REVERT),
+            legacy_create(2, HALT),
+            aa_create(U256::ZERO, 3, REVERT),
+            aa_create(U256::ZERO, 4, DEPLOY),
+            aa_create(U256::ONE, 0, REVERT),
+            aa_create(U256::ONE, 1, DEPLOY),
+            aa_create(TEMPO_EXPIRING_NONCE_KEY, 0, DEPLOY),
+        ],
+    )];
+    let (outcome, rejection) = run_on(&Tempo, input(genesis(), blocks));
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.invariant_failures, []);
+    assert_eq!(
+        outcome
+            .receipts
+            .iter()
+            .map(|receipt| match receipt.outcome {
+                TxOutcome::Halt(_) => "halt",
+                TxOutcome::Revert => "revert",
+                TxOutcome::Success => "success",
+            })
+            .collect::<Vec<_>>(),
+        [
+            "success", "revert", "halt", "revert", "success", "revert", "success", "success"
+        ]
+    );
+    assert_eq!(counts(&outcome, tx::PROTOCOL_NONCE).1, 8);
+}
+
 #[test]
 fn tip1060_transient_mode_and_budget_reset_across_transactions() {
     let set_transient = TempoTransaction {

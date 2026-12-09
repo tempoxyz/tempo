@@ -209,8 +209,8 @@ pub const CHECKS: &[Check<Tx>] = &[
 pub const STATE_CHECKS: &[Check<TxState>] = &[
     check! {
         id: PROTOCOL_NONCE,
-        doc: "A protocol-nonce transaction matches the sender's pre-transaction nonce and advances it by one on plain calls without CREATE, code, or an authorization list (or by at least one otherwise, except on T1/T1A when a CREATE transaction with a key authorization halts during key authorization), an ordinary 2D-nonce transaction matches the sender's pre-transaction 2D nonce for its key and advances it by one, a 2D-nonce or expiring-nonce transaction without CREATE, code, or an authorization list leaves the sender's protocol nonce unchanged, and an expiring-nonce transaction leaves the sender's 2D nonces unchanged.",
-        covers: ["TEMPO-NONCE1", "TEMPO-NONCE2", "TEMPO-TX3", "TEMPO-TX4", "E6"],
+        doc: "A protocol-nonce transaction matches the sender's pre-transaction nonce and advances it by exactly one, a CREATE whose initcode reverts or halts included, unless the sender has code or the transaction carries an authorization list, which may advance it further, or on T1/T1A a CREATE transaction with a key authorization halts, which advances it by at most one since key authorization can halt before the CREATE runs. An ordinary 2D-nonce transaction matches the sender's pre-transaction 2D nonce for its key and advances it by one. A 2D-nonce or expiring-nonce transaction from a sender without code and without an authorization list advances the sender's protocol nonce by one if it is a successful CREATE (none at u64::MAX) and leaves it unchanged otherwise, since a failed batch rolls the CREATE's bump back. An expiring-nonce transaction leaves the sender's 2D nonces unchanged.",
+        covers: ["TEMPO-NONCE1", "TEMPO-NONCE2", "TEMPO-TX3", "TEMPO-TX4", "E6", "C7"],
         judge: |state: &TxState| {
             let envelope = state.tx.inner();
             let is_expiring = is_expiring_nonce(&state.tx);
@@ -242,12 +242,13 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
             };
             let has_auth_list = envelope.authorization_list().is_some_and(|list| !list.is_empty())
                 || envelope.tempo_authorization_list().is_some_and(|list| !list.is_empty());
-            let may_bump_extra = has_create || has_auth_list || sender.before.code_hash != KECCAK256_EMPTY;
+            let may_bump_extra = has_auth_list || sender.before.code_hash != KECCAK256_EMPTY;
             if let TempoTxEnvelope::AA(aa) = envelope && !aa.tx().nonce_key.is_zero() {
                 if may_bump_extra {
                     return ensure!(true, "");
                 }
-                return ensure!(sender.after.nonce == sender.before.nonce, "non-protocol nonce key {} changed sender {} protocol nonce {} -> {}", aa.tx().nonce_key, state.tx.signer(), sender.before.nonce, sender.after.nonce);
+                let expected = if has_create && state.tx.success() { sender.before.nonce.saturating_add(1) } else { sender.before.nonce };
+                return ensure!(sender.after.nonce == expected, "non-protocol nonce key {} moved sender {} protocol nonce {} -> {}, expected {expected}", aa.tx().nonce_key, state.tx.signer(), sender.before.nonce, sender.after.nonce);
             }
             if sender.before.nonce != state.tx.nonce() {
                 return ensure!(false, "sender {} pre-tx nonce {} != tx nonce {}", state.tx.signer(), sender.before.nonce, state.tx.nonce());
@@ -257,7 +258,7 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
                 && matches!(state.tx.outcome, TxOutcome::Halt)
                 && matches!(envelope, TempoTxEnvelope::AA(aa) if aa.tx().key_authorization.is_some() && aa.tx().calls.first().is_some_and(|call| call.to.is_create()));
             if t1_key_auth_create_halt {
-                return ensure!(sender.after.nonce >= sender.before.nonce, "sender {} protocol nonce regressed {} -> {}", state.tx.signer(), sender.before.nonce, sender.after.nonce);
+                return ensure!(sender.after.nonce.checked_sub(sender.before.nonce).is_some_and(|bump| bump <= 1), "sender {} protocol nonce moved {} -> {}, expected at most one bump", state.tx.signer(), sender.before.nonce, sender.after.nonce);
             }
             if may_bump_extra {
                 return ensure!(sender.after.nonce > sender.before.nonce, "sender {} protocol nonce did not advance from {}", state.tx.signer(), sender.before.nonce);
@@ -797,6 +798,64 @@ pub(crate) mod tests {
             state.nonce_2d = nonce_2d;
             assert_eq!(fired_state(&state), expect(broken));
         }
+        for (outcome, before, after, broken) in [
+            (Success, 7, 7, true),
+            (Success, 7, 9, true),
+            (Success, u64::MAX, u64::MAX, false),
+            (Revert, 7, 7, false),
+            (Revert, 7, 8, true),
+            (Halt, 7, 7, false),
+        ] {
+            let mut tx = (*tx_2d_create).clone();
+            tx.outcome = outcome;
+            let mut state = nonce_state(Arc::new(tx), before, after);
+            state.nonce_2d = Some(Change {
+                before: 0,
+                after: 1,
+            });
+            assert_eq!(fired_state(&state), expect(broken));
+        }
+
+        // A protocol-nonce CREATE burns exactly one nonce however its initcode ends.
+        let legacy_create = legacy_tx(
+            block,
+            TxLegacy {
+                nonce: 5,
+                gas_limit: 100_000,
+                to: TxKind::Create,
+                ..Default::default()
+            },
+            100_000,
+        );
+        let aa_create = aa_tx(
+            block,
+            TempoTransaction {
+                chain_id: 1,
+                nonce: 5,
+                gas_limit: 600_000,
+                calls: vec![Call::new(TxKind::Create, Bytes::new())],
+                ..Default::default()
+            },
+            secp_sig(),
+            SENDER,
+        );
+        for create in [legacy_create, aa_create] {
+            for (outcome, after, broken) in [
+                (Success, 6, false),
+                (Revert, 6, false),
+                (Halt, 6, false),
+                (Revert, 5, true),
+                (Revert, 7, true),
+                (Success, 7, true),
+            ] {
+                let mut tx = create.clone();
+                tx.outcome = outcome;
+                assert_eq!(
+                    fired_state(&nonce_state(Arc::new(tx), 5, after)),
+                    expect(broken)
+                );
+            }
+        }
 
         let expiring = Arc::new(aa_tx(
             block,
@@ -819,6 +878,8 @@ pub(crate) mod tests {
             .into_signed(PrimitiveSignature::Secp256k1(Signature::test_signature()));
         for (spec, with_key_auth, create, outcome, after, broken) in [
             (T1, true, true, Halt, 5, false),
+            (T1, true, true, Halt, 6, false),
+            (T1, true, true, Halt, 7, true),
             (T1, true, true, Halt, 4, true),
             (T1A, true, true, Halt, 5, false),
             (T1A, true, true, Halt, 4, true),
