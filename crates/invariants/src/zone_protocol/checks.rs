@@ -383,15 +383,15 @@ pub const CHECKS: &[Check<Executed>] = &[
     // Each deposit-queue entry an `advanceTempo` imports settles once, as the queue holds it: an
     // encrypted deposit is credited or refunded, a bounce-back credited or parked, a virtual
     // deposit credited, refunded or (unresolved) refunded silently, and one the sequencer rejected
-    // only refunded, never resolved. A credit pays the entry's token and amount to the recipient its
-    // ciphertext, address or withdrawal names, never one that resolves to none or that ZoneIdentity
-    // or the token refuses, and a deposit decrypted or resolved to a recipient is refunded only
-    // when the registry or the token refuses it the deposit.
+    // only refunded, never resolved. A credit pays, and a park holds, the entry's token and amount
+    // for the recipient its ciphertext, address or withdrawal names, never one that resolves to
+    // none or that ZoneIdentity or the token refuses, and a deposit decrypted or resolved to a
+    // recipient is refunded only when the registry or the token refuses it the deposit.
     // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1094.md#L398>
     // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/zones/specs/spec.md#L339-L351>
     check! {
         id: "TEMPO-ZONE-DEPOSIT-SETTLEMENT",
-        doc: "Each imported deposit-queue entry settles once: credited with its own token and amount, refunded only when refused, parked only as a bounce-back, and never resolved once the sequencer rejected it.",
+        doc: "Each imported deposit-queue entry settles once: credited or parked with its own token and amount, refunded only when refused, parked only as a bounce-back, and never resolved once the sequencer rejected it.",
         tip: "TIP-1094",
         over: |m: &Executed| m.settlement.iter().flat_map(|s| &s.entries),
         judge: |_, entry| {
@@ -416,8 +416,9 @@ pub const CHECKS: &[Check<Executed>] = &[
                             *named == Some((entry.token, originator, entry.amount))
                         })
                 }
-                (EntryKind::BounceBack, Settled::Parked { to }) => {
-                    entry.to.is_none_or(|expected| expected == *to)
+                (EntryKind::BounceBack, Settled::Parked { token, to, amount }) => {
+                    (*token, *amount) == (entry.token, entry.amount)
+                        && entry.to.is_none_or(|expected| expected == *to)
                 }
                 _ => false,
             });
@@ -1013,7 +1014,16 @@ mod tests {
                             named: Some((TOKEN, ALICE, 30)),
                         },
                     ),
-                    entry(EntryKind::BounceBack, 3, 20, Settled::Parked { to: BOB }),
+                    entry(
+                        EntryKind::BounceBack,
+                        3,
+                        20,
+                        Settled::Parked {
+                            token: TOKEN,
+                            to: BOB,
+                            amount: 20,
+                        },
+                    ),
                 ],
                 unmatched: vec![],
                 misordered: None,
@@ -1390,7 +1400,11 @@ mod tests {
         });
         assert_eq!(broken(&m), ["TEMPO-ZONE-DEPOSIT-SETTLEMENT"]);
         let mut m = advanced();
-        m.settlement.as_mut().unwrap().entries[0].settled = vec![Settled::Parked { to: BOB }];
+        m.settlement.as_mut().unwrap().entries[0].settled = vec![Settled::Parked {
+            token: TOKEN,
+            to: BOB,
+            amount: 50,
+        }];
         assert!(broken(&m).contains(&"TEMPO-ZONE-DEPOSIT-SETTLEMENT".to_owned()));
     }
 

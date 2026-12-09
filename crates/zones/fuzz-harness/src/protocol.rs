@@ -813,7 +813,9 @@ impl Reads<'_, '_> {
                 (bounce_backs.next(), settled)
             } else if let Ok(e) = WithdrawalBounceBackPending::decode_log_data(data) {
                 let settled = Settled::Parked {
+                    token: e.token,
                     to: e.zoneFallbackRecipient,
+                    amount: e.amount,
                 };
                 (bounce_backs.next(), settled)
             } else {

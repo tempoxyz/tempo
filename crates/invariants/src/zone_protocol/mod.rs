@@ -386,8 +386,13 @@ pub enum Settled {
         /// `DepositFailed`, which names none.
         named: Option<(Address, Address, u128)>,
     },
-    /// Parked for `to` to claim later: `WithdrawalBounceBackPending`.
-    Parked { to: Address },
+    /// Parked for `to` to claim later: `WithdrawalBounceBackPending`, naming the `amount` of
+    /// `token` it holds.
+    Parked {
+        token: Address,
+        to: Address,
+        amount: u128,
+    },
 }
 
 /// A call into the ZoneIdentity registry that returned.
