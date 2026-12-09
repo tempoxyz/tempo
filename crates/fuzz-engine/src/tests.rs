@@ -32,12 +32,12 @@ use tempo_chainspec::{
 };
 use tempo_contracts::precompiles::{
     ADDRESS_REGISTRY_ADDRESS, CURRENT_COMMITTEE_ADDRESS, IAddressRegistry, IRolesAuth,
-    ISignatureVerifier, IStablecoinDEX, ITIP20, ITIP20Factory,
+    ISignatureVerifier, IStablecoinDEX, IStorageCredits, ITIP20, ITIP20Factory,
     ITIP403Registry::{self, PolicyType},
     ITIPFeeAMM, IValidatorConfig, IValidatorConfigV2, PATH_USD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS,
-    STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS, TIP20_FACTORY_ADDRESS,
-    TIP403_REGISTRY_ADDRESS, VALIDATOR_CONFIG_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS,
-    ZONE_VERIFIER_ADDRESS, createTokenCall, createTokenWithLogoCall,
+    STABLECOIN_DEX_ADDRESS, STORAGE_CREDITS_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+    TIP20_FACTORY_ADDRESS, TIP403_REGISTRY_ADDRESS, VALIDATOR_CONFIG_ADDRESS,
+    VALIDATOR_CONFIG_V2_ADDRESS, ZONE_VERIFIER_ADDRESS, createTokenCall, createTokenWithLogoCall,
 };
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_evm::{TempoEvm, TempoEvmConfig, consensus::TempoConsensus};
@@ -2655,4 +2655,142 @@ fn invalid_aa_tx_is_rejected(tx: TempoTransaction) -> ErrorClass {
         vec![encode_aa(tx)],
     )];
     run(genesis(), blocks).error
+}
+
+#[test]
+fn tip1000_state_creation_pricing() {
+    let one_slot = address!("000000000000000000000000000000000000c101");
+    let three_slots = address!("000000000000000000000000000000000000c102");
+    let edits = StateInput {
+        accounts: [
+            (
+                SENDER,
+                AccountInput {
+                    nonce: 1,
+                    ..Default::default()
+                },
+            ),
+            // SSTORE(0, 1)
+            (
+                one_slot,
+                AccountInput {
+                    code: Bytes::from_static(&[0x60, 0x01, 0x60, 0x00, 0x55]),
+                    ..Default::default()
+                },
+            ),
+            // SSTORE(0, 1), SSTORE(1, 1), SSTORE(2, 1)
+            (
+                three_slots,
+                AccountInput {
+                    code: Bytes::from_static(&[
+                        0x60, 0x01, 0x60, 0x00, 0x55, 0x60, 0x01, 0x60, 0x01, 0x55, 0x60, 0x01,
+                        0x60, 0x02, 0x55,
+                    ]),
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into(),
+    };
+    let deploy = |nonce: u64, gas_limit: u64| -> Bytes {
+        let tx = TempoTxEnvelope::Legacy(
+            TxLegacy {
+                chain_id: Some(CHAIN_ID),
+                nonce,
+                gas_price: 0,
+                gas_limit,
+                to: TxKind::Create,
+                value: U256::ZERO,
+                // PUSH1 1 PUSH1 0 RETURN
+                input: Bytes::from_static(&[0x60, 0x01, 0x60, 0x00, 0xf3]),
+            }
+            .into_signed(Signature::test_signature()),
+        );
+        tx.encoded_2718().into()
+    };
+
+    let blocks = vec![block(
+        BlockHeaderInput::Context(context(TempoHardfork::T4, T4_NOW)),
+        vec![
+            call(1, one_slot, Bytes::new(), 100_000),
+            call(2, one_slot, Bytes::new(), 350_000),
+            call(3, three_slots, Bytes::new(), 350_000),
+            call(4, three_slots, Bytes::new(), 900_000),
+            deploy(5, 700_000),
+        ],
+    )];
+    let (outcome, rejection) = run_on(&Tempo, input(exact(exact_genesis(edits, &blocks)), blocks));
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.invariant_failures, []);
+    assert!(matches!(outcome.receipts[0].outcome, TxOutcome::Halt(_)));
+    assert_eq!(outcome.receipts[1].outcome, TxOutcome::Success);
+    assert!(matches!(outcome.receipts[2].outcome, TxOutcome::Halt(_)));
+    assert_eq!(outcome.receipts[3].outcome, TxOutcome::Success);
+    assert_eq!(outcome.receipts[4].outcome, TxOutcome::Success);
+    assert!(counts(&outcome, tx::STATE_CREATION_GAS).1 > 0);
+
+    let underfunded_create = vec![block(
+        BlockHeaderInput::Context(context(TempoHardfork::T4, T4_NOW)),
+        vec![deploy(0, 450_000)],
+    )];
+    assert_eq!(
+        run(genesis(), underfunded_create).error,
+        ErrorClass::Rejected
+    );
+}
+
+#[test]
+fn tip1060_transient_mode_and_budget_reset_across_transactions() {
+    let set_transient = TempoTransaction {
+        calls: vec![
+            Call::new(
+                STORAGE_CREDITS_ADDRESS,
+                IStorageCredits::setModeCall {
+                    newMode: IStorageCredits::Mode::Preserve,
+                }
+                .abi_encode(),
+            ),
+            Call::new(
+                STORAGE_CREDITS_ADDRESS,
+                IStorageCredits::setBudgetCall { credits: 5 }.abi_encode(),
+            ),
+        ],
+        ..aa_base()
+    };
+    let blocks = vec![block(
+        BlockHeaderInput::Context(context(TempoHardfork::T7, 1)),
+        vec![
+            encode_aa(set_transient),
+            call(
+                1,
+                STORAGE_CREDITS_ADDRESS,
+                IStorageCredits::modeOfCall { account: SENDER }
+                    .abi_encode()
+                    .into(),
+                100_000,
+            ),
+            call(
+                2,
+                STORAGE_CREDITS_ADDRESS,
+                IStorageCredits::budgetOfCall { account: SENDER }
+                    .abi_encode()
+                    .into(),
+                100_000,
+            ),
+        ],
+    )];
+    let (outcome, rejection) = run_on(&Tempo, input(genesis(), blocks));
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.invariant_failures, []);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(outcome.receipts[1].outcome, TxOutcome::Success);
+    assert_eq!(outcome.receipts[2].outcome, TxOutcome::Success);
+    assert_eq!(
+        IStorageCredits::modeOfCall::abi_decode_returns(&outcome.receipts[1].output).unwrap(),
+        IStorageCredits::Mode::Refund
+    );
+    assert_eq!(
+        IStorageCredits::budgetOfCall::abi_decode_returns(&outcome.receipts[2].output).unwrap(),
+        0
+    );
 }
