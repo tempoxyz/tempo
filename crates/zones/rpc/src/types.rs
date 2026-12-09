@@ -548,6 +548,7 @@ define_methods! {
     ZoneGetZoneInfo => "zone_getZoneInfo",
     ZoneGetEncryptionKey => "zone_getEncryptionKey",
     ZoneDeriveDepositAddresses => "zone_deriveDepositAddresses",
+    ZoneGetFilteredBlock => "zone_getFilteredBlock",
     EthGetTransactionByHash => "eth_getTransactionByHash",
     EthGetTransactionReceipt => "eth_getTransactionReceipt",
     EthGetLogs => "eth_getLogs",

@@ -1060,6 +1060,7 @@ Fee quotes are caller-independent: `eth_gasPrice` returns the fixed T1 gas price
 - `eth_sendRawTransaction`, `eth_sendRawTransactionSync`: reject if the transaction sender does not match the authenticated account.
 - `eth_fillTransaction`: fills but does not sign an unsigned transaction, with the same authenticated `from` enforcement as simulation methods.
 - `eth_call`, `eth_estimateGas`: `from` must equal the authenticated account. Account-indexed reads are then protected by the execution-level access controls described in [Privacy Modifications](#privacy-modifications), including for nested calls. At a block other than `latest` or `pending`, the call fails with `Unauthorized()` if it makes a read through `ZoneIdentity.canRead` that the latest block denies, like the methods above, even a read that would not revert, such as `canRead` itself. State override sets and block override objects are rejected.
+- `zone_getFilteredBlock(block, {accounts?})`: a block as up to 16 accounts the caller may read see it, the caller by default (see [Filtered Blocks](#filtered-blocks)). Naming an account the caller may not read returns `-32602`.
 - `eth_getLogs`, `eth_getFilterLogs`, `eth_getFilterChanges`: filtered to TIP-20 and withdrawal request events where one account the caller may read is a relevant party, or to the `ZoneIdentity` events of one org the caller may read (see [Event Filtering](#event-filtering)).
 - `eth_newFilter`, `eth_newBlockFilter`, `eth_uninstallFilter`: allowed. Only the account that created a filter can poll or uninstall it. A log filter is scoped to one account or org like `eth_getLogs`, and read access is rechecked on every poll.
 
@@ -1072,10 +1073,20 @@ Methods outside this allowlist are not classified separately as restricted or di
 Block responses from the redacted RPC are modified:
 
 - The `transactions` field is always an empty array, regardless of the `include_transactions` parameter.
-- Header fields that reveal aggregate execution activity are zeroed or emptied: `gasUsed`, `transactionsRoot`, `receiptsRoot`, `stateRoot`, `extraData`, `logsBloom`, `size`, optional blob gas fields (`blobGasUsed`, `excessBlobGas`), and optional withdrawal fields (`withdrawals`, `withdrawalsRoot`). The Bloom filter summarizes all log topics and emitting addresses in the block, and the other redacted fields reveal transaction count, payload size, state changes, receipt/log activity, blob usage, or withdrawal activity.
+- Header fields that reveal aggregate execution activity are zeroed or emptied: `gasUsed`, `transactionsRoot`, `receiptsRoot`, `stateRoot`, `extraData`, `logsBloom`, `size`, optional blob gas fields (`blobGasUsed`, `excessBlobGas`), optional withdrawal fields (`withdrawals`, `withdrawalsRoot`), and the optional `requestsHash` and `blockAccessListHash` commitments. The Bloom filter summarizes all log topics and emitting addresses in the block, and the other redacted fields reveal transaction count, payload size, state changes, receipt/log activity, blob usage, or withdrawal activity.
 - Public block identity and timing fields such as `number`, `hash`, `parentHash`, `timestamp`, and fee metadata remain visible.
 
 Sequencers and operators retrieve full block data from the unrestricted RPC on port 8545.
+
+### Filtered Blocks
+
+`zone_getFilteredBlock` and `eth_subscribe("zoneFilteredBlocks", {accounts?})` return a block as a set of viewed accounts sees it, as `{header, transactions, logs}`. No field depends on any other transaction in the block, so the view reveals neither what else the block holds nor how much:
+
+- `header` is the block header with every field outside a fixed allowlist of chain-, sequencer- and clock-determined fields cleared, including the fields cleared in [Block Responses](#block-responses).
+- `transactions` holds each transaction a viewed account sent, in block order, as `{transaction, receipt}`. `transactionIndex` is `0` on both. The receipt is redacted as by `eth_getTransactionReceipt`: its logs are filtered as for the sender, renumbered from `0` with a recomputed `logsBloom`, and `cumulativeGasUsed` equals its own `gasUsed`.
+- `logs` holds every log in the block naming a viewed account under [Event Filtering](#event-filtering), including logs of other senders' transactions such as incoming transfers, with `transactionIndex` `0` and `logIndex` renumbered per transaction.
+
+The subscription pushes a view of each new canonical block, empty ones included, and rechecks read access to every viewed account per block.
 
 ### Fee History
 
@@ -1117,6 +1128,7 @@ WebSocket connections follow the same authorization model. The authorization tok
 
 - `eth_subscribe("newHeads")`: allowed, pushes block headers with the same header redaction as HTTP block responses.
 - `eth_subscribe("logs")`: scoped to one account or org using the same event filtering rules, with read access rechecked for every new block.
+- `eth_subscribe("zoneFilteredBlocks")`: pushes [filtered blocks](#filtered-blocks), with read access rechecked for every new block.
 - `eth_subscribe("newPendingTransactions")`: disabled.
 
 The connection is terminated when the authorization token expires. For keychain-authenticated connections, the server must also terminate the connection within 1 second of importing a block that revokes the keychain key. Likewise, it rechecks the session's signer every second and terminates the connection once the zone's anchor has retired its signing key, or changed the configuration commitment its configurable-account signer signed with.

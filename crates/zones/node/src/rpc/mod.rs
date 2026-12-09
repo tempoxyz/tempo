@@ -17,7 +17,7 @@ use alloy_consensus::{BlockHeader, Sealable as _, Transaction as _, transaction:
 use alloy_eips::eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS};
 use alloy_network::{ReceiptResponse, TransactionBuilder, TransactionResponse};
 use alloy_primitives::{
-    Address, B256, Bloom, Bytes, KECCAK256_EMPTY, U64, U256, keccak256, map as alloy_map,
+    Address, B256, Bytes, KECCAK256_EMPTY, U64, U256, keccak256, map as alloy_map,
 };
 use alloy_provider::{DynProvider, Provider};
 use alloy_rpc_types_eth::{
@@ -109,6 +109,7 @@ use zone_precompiles::{
 use zone_primitives::constants::MAX_WS_FRAME_AND_MESSAGE_SIZE;
 use zone_rpc::{
     auth::AuthContext,
+    block_view::{BlockViewFilter, FilteredBlock, filter_block, redact_header},
     filter::LogScope,
     types::{
         ActiveLeaderInfo, AuthorizationTokenInfoResponse, BoundDecryptionKey, BoxEyreFut, BoxFut,
@@ -1866,6 +1867,79 @@ where
         })
     }
 
+    fn ws_subscribe_filtered_blocks(
+        &self,
+        filter: BlockViewFilter,
+        auth: AuthContext,
+    ) -> BoxWsSubscriptionFut<'_> {
+        Box::pin(async move {
+            let api = self.eth.api.clone();
+            let caller = auth.caller;
+            let accounts = filter.accounts(caller)?;
+            if !read_access::can_read_accounts(api.provider(), caller, &accounts)
+                .map_err(eyre_internal)?
+            {
+                return Err(JsonRpcError::invalid_params(
+                    "no read access to the viewed accounts",
+                ));
+            }
+
+            let stream = api
+                .provider()
+                .canonical_state_stream()
+                .flat_map(|new_chain| {
+                    futures::stream::iter(
+                        new_chain
+                            .committed()
+                            .blocks_iter()
+                            .map(|block| block.hash())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .then(move |hash| {
+                    let api = api.clone();
+                    let accounts = accounts.clone();
+                    async move {
+                        // Rechecked per block; a revoked reader's subscription fails, which
+                        // closes the session, before the first block it may no longer read.
+                        if !read_access::can_read_accounts(api.provider(), caller, &accounts)
+                            .map_err(eyre_internal)?
+                        {
+                            return Err(JsonRpcError::internal("block view read access revoked"));
+                        }
+                        filtered_block(&api, hash.into(), &accounts)
+                            .await?
+                            .ok_or_else(|| JsonRpcError::internal("committed block not found"))
+                            .and_then(|view| to_raw(&view))
+                    }
+                });
+            let stream: zone_rpc::WsSubscriptionStream = Box::pin(stream);
+            Ok(stream)
+        })
+    }
+
+    fn zone_get_filtered_block(
+        &self,
+        block: BlockId,
+        filter: BlockViewFilter,
+        auth: AuthContext,
+    ) -> BoxFut<'_> {
+        Box::pin(async move {
+            let accounts = filter.accounts(auth.caller)?;
+            if !read_access::can_read_accounts(self.eth.api.provider(), auth.caller, &accounts)
+                .map_err(eyre_internal)?
+            {
+                return Err(JsonRpcError::invalid_params(
+                    "no read access to the viewed accounts",
+                ));
+            }
+            match filtered_block(&self.eth.api, block, &accounts).await? {
+                Some(view) => to_raw(&view),
+                None => Ok(raw_null()),
+            }
+        })
+    }
+
     fn zone_get_authorization_token_info(&self, auth: AuthContext) -> BoxFut<'_> {
         Box::pin(async move {
             to_raw(&AuthorizationTokenInfoResponse {
@@ -2223,21 +2297,6 @@ where
     })
 }
 
-/// Clear RPC header fields that reveal private execution state from the header
-fn redact_header(header: &mut TempoHeaderResponse) {
-    header.inner.size = header.inner.size.map(|_| U256::ZERO);
-    let inner = &mut header.inner.inner.inner;
-    inner.gas_used = 0;
-    inner.state_root = B256::ZERO;
-    inner.transactions_root = B256::ZERO;
-    inner.receipts_root = B256::ZERO;
-    inner.logs_bloom = Bloom::ZERO;
-    inner.extra_data = Bytes::new();
-    inner.blob_gas_used = inner.blob_gas_used.map(|_| 0);
-    inner.excess_blob_gas = inner.excess_blob_gas.map(|_| 0);
-    inner.withdrawals_root = inner.withdrawals_root.map(|_| B256::ZERO);
-}
-
 /// Clear gas related fields that leak the size (and therefore tx counts)
 fn redact_fee_history(history: &mut FeeHistory) {
     history.base_fee_per_gas.fill(u128::from(TEMPO_T0_BASE_FEE));
@@ -2282,6 +2341,37 @@ fn redact_block(block: &mut RpcBlock) {
     redact_header(&mut block.header);
     block.transactions = BlockTransactions::Hashes(Vec::new());
     block.withdrawals = block.withdrawals.take().map(|_| Default::default());
+}
+
+/// `accounts`' view of block `id`, or `None` if there is no such block.
+async fn filtered_block<Api>(
+    api: &Api,
+    id: BlockId,
+    accounts: &[Address],
+) -> Result<Option<FilteredBlock>, JsonRpcError>
+where
+    Api: FullEthApi + EthApiTypes<NetworkTypes = TempoNetwork>,
+{
+    let Some(block) = EthBlocks::rpc_block(api, id, true).await? else {
+        return Ok(None);
+    };
+    let BlockTransactions::Full(transactions) = block.transactions else {
+        return Err(JsonRpcError::internal("block without full transactions"));
+    };
+    // By hash, so the receipts come from the same block even if `id` was reorged meanwhile.
+    let receipts = EthBlocks::block_receipts(api, block.header.hash.into())
+        .await?
+        .ok_or_else(|| JsonRpcError::internal("block receipts not found"))?;
+    if receipts.len() != transactions.len() {
+        return Err(JsonRpcError::internal(
+            "block receipts do not match its transactions",
+        ));
+    }
+    Ok(Some(filter_block(
+        block.header,
+        transactions.into_iter().zip(receipts),
+        accounts,
+    )))
 }
 
 pub(crate) fn rpc_connection_config(retry_connection_interval: Duration) -> ConnectionConfig {
@@ -2823,48 +2913,6 @@ mod tests {
         apply_public_fee_policy(&mut request);
 
         assert_eq!(request.inner.max_fee_per_blob_gas, Some(0));
-    }
-
-    #[test]
-    fn redact_header_clears_activity_metadata() {
-        let mut header = TempoHeaderResponse {
-            inner: alloy_rpc_types_eth::Header {
-                hash: B256::with_last_byte(7),
-                inner: tempo_primitives::TempoHeader {
-                    inner: alloy_consensus::Header {
-                        gas_used: 123,
-                        state_root: B256::with_last_byte(1),
-                        transactions_root: B256::with_last_byte(2),
-                        receipts_root: B256::with_last_byte(3),
-                        extra_data: Bytes::from_static(b"private"),
-                        blob_gas_used: Some(4),
-                        excess_blob_gas: Some(5),
-                        withdrawals_root: Some(B256::with_last_byte(6)),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-                size: Some(U256::from(8)),
-                ..Default::default()
-            },
-            timestamp_millis: 123_000,
-        };
-
-        redact_header(&mut header);
-
-        let inner = &header.inner.inner.inner;
-        assert_eq!(header.inner.hash, B256::with_last_byte(7));
-        assert_eq!(header.inner.size, Some(U256::ZERO));
-        assert_eq!(header.timestamp_millis, 123_000);
-        assert_eq!(inner.gas_used, 0);
-        assert_eq!(inner.state_root, B256::ZERO);
-        assert_eq!(inner.transactions_root, B256::ZERO);
-        assert_eq!(inner.receipts_root, B256::ZERO);
-        assert_eq!(inner.logs_bloom, Bloom::ZERO);
-        assert!(inner.extra_data.is_empty());
-        assert_eq!(inner.blob_gas_used, Some(0));
-        assert_eq!(inner.excess_blob_gas, Some(0));
-        assert_eq!(inner.withdrawals_root, Some(B256::ZERO));
     }
 
     #[test]

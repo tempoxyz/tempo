@@ -17,7 +17,7 @@ use alloy::{
     signers::local::PrivateKeySigner,
 };
 use alloy_eips::eip2718::Encodable2718;
-use alloy_provider::ProviderBuilder;
+use alloy_provider::{Provider as _, ProviderBuilder};
 use alloy_signer::SignerSync;
 use alloy_sol_types::{SolCall, SolError};
 use futures::{SinkExt, StreamExt};
@@ -1577,6 +1577,117 @@ async fn test_ws_logs_subscription_is_sender_scoped() -> eyre::Result<()> {
         })
         .collect::<HashSet<_>>();
     assert_eq!(owner_hashes, HashSet::from([owner_hash.to_string()]));
+
+    Ok(())
+}
+
+/// A block view served over `zone_getFilteredBlock` and `eth_subscribe("zoneFilteredBlocks")` is
+/// exactly the caller's view of the full block, and naming an unreadable account is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_filtered_block_views_match_the_full_block() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let mut ctx = start_zone_with_redacted_rpc().await?;
+    let owner_signer = l1_dev_signer();
+    let outsider_signer = PrivateKeySigner::random();
+    let spender = PrivateKeySigner::random().address();
+
+    for signer in [&owner_signer, &outsider_signer] {
+        ctx.inject_deposit(
+            PATH_USD_ADDRESS,
+            signer.address(),
+            signer.address(),
+            1_000_000,
+        )
+        .await?;
+    }
+
+    let owner_token = ctx.user_token(&owner_signer);
+    let mut owner_ws = connect_redacted_rpc_ws(&ctx.redacted_rpc_url, &owner_token).await?;
+    let subscription = ws_subscribe(&mut owner_ws, json!(["zoneFilteredBlocks"])).await?;
+
+    let mut pending = Vec::new();
+    for (signer, amount) in [(&owner_signer, 111u64), (&outsider_signer, 222u64)] {
+        let provider = ProviderBuilder::new()
+            .wallet(signer.clone())
+            .connect_http(ctx.zone.http_url().clone());
+        pending.push(
+            ContractTip20::new(PATH_USD_ADDRESS, &provider)
+                .approve(spender, U256::from(amount))
+                .gas_price(u128::from(TEMPO_T0_BASE_FEE))
+                .gas(TIP20_TX_GAS)
+                .send()
+                .await?,
+        );
+    }
+    let owner_hash = *pending[0].tx_hash();
+    ctx.fixture.inject_empty_block(ctx.zone.deposit_queue());
+    let mut receipts = Vec::new();
+    for pending in pending {
+        receipts.push(pending.get_receipt().await?);
+    }
+    let block_hash = receipts[0]
+        .block_hash
+        .expect("owner receipt should name its block");
+    assert_eq!(
+        receipts[1].block_hash,
+        Some(block_hash),
+        "both approvals should share a block"
+    );
+
+    let full = ProviderBuilder::new().connect_http(ctx.zone.http_url().clone());
+    let block: alloy_rpc_types_eth::Block<
+        zone_rpc::block_view::RpcTransaction,
+        tempo_alloy::rpc::TempoHeaderResponse,
+    > = full
+        .raw_request("eth_getBlockByHash".into(), (block_hash, true))
+        .await?;
+    let block_receipts: Vec<tempo_alloy::rpc::TempoTransactionReceipt> = full
+        .raw_request("eth_getBlockReceipts".into(), (block_hash,))
+        .await?;
+    let transactions = block
+        .transactions
+        .into_transactions()
+        .zip(block_receipts)
+        .collect::<Vec<_>>();
+    let accounts = [owner_signer.address()];
+    let verify = |view: &Value| -> eyre::Result<()> {
+        let view: zone_rpc::block_view::FilteredBlock = serde_json::from_value(view.clone())?;
+        zone_rpc::block_view::verify(&block.header, &transactions, &accounts, &view)?;
+        assert_eq!(view.transactions.len(), 1);
+        assert_eq!(
+            alloy::network::TransactionResponse::tx_hash(&view.transactions[0].transaction),
+            owner_hash
+        );
+        Ok(())
+    };
+
+    let resp = ctx
+        .call_as_user("zone_getFilteredBlock", json!([block_hash]), &owner_signer)
+        .await?;
+    verify(&resp["result"])?;
+
+    let notification = loop {
+        let notification = ws_next_json(&mut owner_ws).await?;
+        assert_eq!(notification["params"]["subscription"], subscription);
+        if notification["params"]["result"]["header"]["hash"] == block_hash.to_string() {
+            break notification;
+        }
+    };
+    verify(&notification["params"]["result"])?;
+
+    let resp = ctx
+        .call_as_user(
+            "zone_getFilteredBlock",
+            json!([block_hash, {"accounts": [outsider_signer.address()]}]),
+            &owner_signer,
+        )
+        .await?;
+    assert_eq!(
+        resp["error"]["code"].as_i64(),
+        Some(-32602),
+        "a view of an unreadable account should be refused"
+    );
 
     Ok(())
 }

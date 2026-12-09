@@ -55,6 +55,23 @@ where
     })
 }
 
+/// Whether `reader` may read every one of `accounts` at the latest block.
+pub(super) fn can_read_accounts<P>(
+    provider: &P,
+    reader: Address,
+    accounts: &[Address],
+) -> eyre::Result<bool>
+where
+    P: BlockReaderIdExt + StateProviderFactory + ChainSpecProvider<ChainSpec: TempoHardforks>,
+{
+    for account in accounts {
+        if ReadAccess::check(provider, reader, *account)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The latest block's number if `allows` holds for its `ZoneIdentity`; `None` otherwise or pre-T15.
 pub(super) fn identity_allows<P>(
     provider: &P,

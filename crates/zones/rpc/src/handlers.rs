@@ -12,6 +12,7 @@ use tracing::warn;
 
 use crate::{
     auth::AuthContext,
+    block_view::BlockViewFilter,
     subscription::BoxWsSubscriptionFut,
     types::{BoxEyreFut, BoxFut, JsonRpcError, JsonRpcRequest, JsonRpcResponse, Method},
 };
@@ -181,6 +182,18 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
         Box::pin(async { Err(JsonRpcError::method_disabled()) })
     }
 
+    /// `eth_subscribe("zoneFilteredBlocks", filter?)` — streams `filter`'s view of each new
+    /// block, as [`zone_get_filtered_block`](Self::zone_get_filtered_block) returns it.
+    ///
+    /// Fails the stream once `auth.caller` may no longer read a viewed account.
+    fn ws_subscribe_filtered_blocks(
+        &self,
+        _filter: BlockViewFilter,
+        _auth: AuthContext,
+    ) -> BoxWsSubscriptionFut<'_> {
+        Box::pin(async { Err(JsonRpcError::method_disabled()) })
+    }
+
     /// `zone_getAuthorizationTokenInfo()` — returns the authenticated account
     /// and token expiry.
     fn zone_get_authorization_token_info(&self, auth: AuthContext) -> BoxFut<'_>;
@@ -201,6 +214,19 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
     ) -> BoxFut<'_> {
         Box::pin(async { Err(JsonRpcError::method_disabled()) })
     }
+
+    /// `zone_getFilteredBlock(block, filter?)` — `filter`'s view of a block: see
+    /// [`crate::block_view`].
+    ///
+    /// Rejects the request when `auth.caller` may not read a viewed account.
+    fn zone_get_filtered_block(
+        &self,
+        _block: BlockId,
+        _filter: BlockViewFilter,
+        _auth: AuthContext,
+    ) -> BoxFut<'_> {
+        Box::pin(async { Err(JsonRpcError::method_disabled()) })
+    }
 }
 
 /// Deserialize JSON-RPC params, returning an error response on failure.
@@ -212,6 +238,14 @@ fn parse_params<T: serde::de::DeserializeOwned>(
 ) -> Result<T, JsonRpcResponse> {
     serde_json::from_str(raw)
         .map_err(|_| JsonRpcResponse::error(id.clone(), JsonRpcError::invalid_params(msg)))
+}
+
+/// Params for `zone_getFilteredBlock`: `[block, filter?]`.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum FilteredBlockParams {
+    Block((BlockId,)),
+    Filtered((BlockId, Option<BlockViewFilter>)),
 }
 
 /// Params for `eth_call` / `eth_estimateGas`: `[request, block?, stateOverride?]`.
@@ -358,6 +392,27 @@ pub async fn dispatch(
                 method,
                 api.zone_derive_deposit_addresses(request, auth.clone())
                     .await,
+            )
+        }
+        Method::ZoneGetFilteredBlock => {
+            let (block, filter) = match parse_params::<FilteredBlockParams>(
+                raw,
+                &id,
+                "expected [block, {accounts?}?]",
+            ) {
+                Ok(FilteredBlockParams::Block((block,))) => (block, None),
+                Ok(FilteredBlockParams::Filtered(params)) => params,
+                Err(resp) => return resp,
+            };
+            api_result(
+                id,
+                method,
+                api.zone_get_filtered_block(
+                    normalize_block_id(block),
+                    filter.unwrap_or_default(),
+                    auth.clone(),
+                )
+                .await,
             )
         }
     }
