@@ -236,30 +236,29 @@ impl Inner {
                 .wrap_err("built an invalid proposal")?;
         let proposal_elapsed = window_opened.elapsed();
         let block_bytes = proposal.encoded_execution_block().len();
-        // Observed post-return work already includes replay that is on the critical path.
-        let handoff = self.estimator.additional_handoff(block_bytes);
-        let return_after = return_budget.saturating_sub(validation_latency_elapsed.max(handoff));
-        let return_delay = return_after.saturating_sub(proposal_elapsed);
         // Sample eligibility follows the builder's capped replay reserve, so builds that
         // return on its schedule are not mistaken for overruns when validators are slower.
         let sampling_replay_reserve =
             validation_latency_elapsed.min(payload_validation_work_elapsed);
         // Add replay before comparing budgets so a saturated target cannot hide excess work.
         let spent = return_budget.max(proposal_elapsed.saturating_add(sampling_replay_reserve));
-        debug!(
-            proposal.digest = %proposal.digest(),
-            return_budget = %display_duration(return_budget),
-            preparation = %display_duration(window_opened.saturating_duration_since(propose_start)),
-            proposal_elapsed = %display_duration(proposal_elapsed),
-            build_time = %display_duration(payload_build_elapsed),
-            payload_validation_work = %display_duration(payload_validation_work_elapsed),
-            validation_latency_time = %display_duration(validation_latency_elapsed),
-            return_time = %display_duration(return_delay),
-            "sleeping before returning proposal"
-        );
-        runtime
-            .sleep(return_after.saturating_sub(window_opened.elapsed()))
-            .await;
+        if let Some(return_after) = proposal_budget.paced_return_after(validation_latency_elapsed) {
+            let return_delay = return_after.saturating_sub(proposal_elapsed);
+            debug!(
+                proposal.digest = %proposal.digest(),
+                return_budget = %display_duration(return_budget),
+                preparation = %display_duration(window_opened.saturating_duration_since(propose_start)),
+                proposal_elapsed = %display_duration(proposal_elapsed),
+                build_time = %display_duration(payload_build_elapsed),
+                payload_validation_work = %display_duration(payload_validation_work_elapsed),
+                validation_latency_time = %display_duration(validation_latency_elapsed),
+                return_time = %display_duration(return_delay),
+                "sleeping before returning proposal"
+            );
+            runtime
+                .sleep(return_after.saturating_sub(window_opened.elapsed()))
+                .await;
+        }
 
         // Record both clocks at return; the estimator owns sampling eligibility.
         let recorded = self.estimator.on_proposal_returned(

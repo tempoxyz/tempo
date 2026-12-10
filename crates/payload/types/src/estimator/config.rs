@@ -46,6 +46,7 @@ pub struct EstimatorConfig {
     /// Whether the network reservation adapts or stays fixed.
     pub network_reservation_policy: NetworkReservation,
     /// Opt-in proposer-only ceiling learned online, bounded by this RLP protocol limit.
+    /// This mode forwards completed proposals without a pacing delay.
     pub adaptive_block_max_bytes: Option<std::num::NonZeroUsize>,
 }
 

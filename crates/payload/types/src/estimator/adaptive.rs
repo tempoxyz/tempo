@@ -6,7 +6,7 @@ const INITIAL_BYTES: usize = 1024 * 1024;
 const MIN_BYTES: usize = 128 * 1024;
 const SAMPLE_COUNT: usize = 8;
 const PROBE_HEADROOM: Duration = Duration::from_millis(15);
-// Leave room for timer wakeup and millisecond header timestamp rounding.
+// Leave room for scheduling and millisecond header timestamp rounding.
 const PACING_SLACK: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,7 +15,7 @@ struct Sample {
     handoff: Duration,
 }
 
-/// Immutable snapshot shared by the transaction cutoff and proposal pacing.
+/// Immutable snapshot for the transaction cutoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ByteBudget {
     pub(super) limit: usize,

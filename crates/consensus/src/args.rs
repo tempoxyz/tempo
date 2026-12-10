@@ -180,7 +180,7 @@ pub struct Args {
     )]
     pub bench_padded_signatures: bool,
 
-    /// Learn a local proposal byte budget on the padded TIP-20 benchmark chain.
+    /// Learn a proposal byte budget and return ready proposals without pacing on the benchmark chain.
     #[arg(
         long = "consensus.bench-adaptive-block-budget",
         hide = true,
