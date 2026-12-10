@@ -6635,6 +6635,26 @@ contract ZonePortalTest is BaseTest {
         );
     }
 
+    function test_retireAddressVersionsBelow_revertsAfterAccessPolicyAbdication() public {
+        vm.startPrank(admin);
+        portal.abdicate(Capability.AccessPolicy);
+        uint64 effectiveAt = portal.abdicationEffectiveAt(Capability.AccessPolicy);
+
+        // Retirement stays available until the abdication takes effect.
+        vm.warp(effectiveAt - 1);
+        portal.retireAddressVersionsBelow(2);
+
+        vm.warp(effectiveAt);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IZonePortal.CapabilityAbdicated.selector, Capability.AccessPolicy
+            )
+        );
+        portal.retireAddressVersionsBelow(3);
+        vm.stopPrank();
+        assertEq(portal.minimumAddressVersion(), 2);
+    }
+
     function test_retireAddressVersionsBelow_isRaiseOnly() public {
         assertEq(portal.minimumAddressVersion(), 1);
 

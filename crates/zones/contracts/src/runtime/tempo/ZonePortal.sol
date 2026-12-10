@@ -576,6 +576,7 @@ contract ZonePortal is IZonePortal {
 
     /// @notice TIP-1094: raise the minimum accepted address key version. Raise-only.
     function retireAddressVersionsBelow(uint8 minimumVersion) external onlyAdmin {
+        _requireCapabilityActive(Capability.AccessPolicy);
         // One version per call, so a single mistyped value can't retire every issued address.
         if (minimumVersion != minimumAddressVersion() + 1) {
             revert InvalidVersionRetirement(minimumVersion);
