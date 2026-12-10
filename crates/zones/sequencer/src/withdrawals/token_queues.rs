@@ -549,11 +549,16 @@ fn reported_pending_entries(last: u64, pending: u64, complete: bool) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::withdrawals::{DEFAULT_MAX_WITHDRAWAL_BATCH_GAS, MAX_WITHDRAWAL_BATCH_GAS};
-    use alloy_primitives::address;
+    use crate::withdrawals::{
+        DEFAULT_MAX_WITHDRAWAL_BATCH_GAS, MAX_WITHDRAWAL_BATCH_GAS, SharedWithdrawalStore,
+        tests::{abi_encode_multicall, test_processor},
+    };
+    use alloy_primitives::{B256, Bytes, U64, address};
 
-    use alloy_sol_types::SolEvent;
-    use std::cell::RefCell;
+    use alloy_sol_types::{SolEvent, SolValue};
+    use alloy_transport::mock::Asserter;
+    use std::{cell::RefCell, sync::Arc};
+    use tokio::sync::Notify;
 
     const TOKEN: Address = address!("0x20c0000000000000000000000000000000000001");
     const OTHER_TOKEN: Address = address!("0x20c0000000000000000000000000000000000002");
@@ -668,6 +673,80 @@ mod tests {
         // Gateway enforcement rejects callback gateways.
         assert!(!can_receive_plain_withdrawal(false, false, false, true));
         assert!(can_receive_plain_withdrawal(false, true, false, true));
+    }
+
+    /// The head read mirrors `ZonePortal._isAuthorizedRecipient`: a plain withdrawal head is
+    /// undeliverable once its recipient fails to resolve, the token's transfer policy rejects the
+    /// resolved recipient, or the recipient's receive policy rejects the token from the portal.
+    /// `None` is a policy lookup that reverted, which counts as a rejection.
+    #[test_case::test_case(true, Some(true), Some(true), false; "authorized recipient")]
+    #[test_case::test_case(false, Some(true), Some(true), true; "recipient that fails to resolve")]
+    #[test_case::test_case(true, Some(false), Some(true), true; "transfer policy rejects")]
+    #[test_case::test_case(true, None, Some(true), true; "transfer policy lookup reverts")]
+    #[test_case::test_case(true, Some(true), Some(false), true; "receive policy rejects")]
+    #[test_case::test_case(true, Some(true), None, true; "receive policy lookup reverts")]
+    #[tokio::test]
+    async fn head_read_mirrors_the_portal_recipient_policy_checks(
+        resolves: bool,
+        recipient: Option<bool>,
+        receivable: Option<bool>,
+        head_undeliverable: bool,
+    ) {
+        let one = |value: Vec<u8>| abi_encode_multicall(vec![value.into()]);
+        let lookup = |value: Option<Vec<u8>>| -> Bytes {
+            vec![(value.is_some(), Bytes::from(value.unwrap_or_default()))]
+                .abi_encode()
+                .into()
+        };
+        let l1 = Asserter::new();
+        l1.push_success(&U64::from(7));
+        // The limit, head record, pause flag and transfer policy, then the portal's enforcement
+        // flags: an open portal with no capacity left for the head.
+        l1.push_success(&one((1_000u128, 1_000u64, 0u128).abi_encode()));
+        l1.push_success(&one(ZonePortal::QueuedWithdrawal {
+            to: Address::repeat_byte(0xaa),
+            fallbackNonce: 1,
+            partlyPaid: false,
+            senderTag: B256::ZERO,
+            remaining: 1_500,
+            memo: B256::ZERO,
+        }
+        .abi_encode()));
+        l1.push_success(&one(false.abi_encode()));
+        l1.push_success(&one(2u64.abi_encode()));
+        l1.push_success(&Bytes::from(false.abi_encode()));
+        l1.push_success(&Bytes::from(true.abi_encode()));
+        // The portal's sender authorization, the recipient's two roles and its resolution.
+        l1.push_success(&lookup(Some(true.abi_encode())));
+        l1.push_success(&one(false.abi_encode()));
+        l1.push_success(&one(false.abi_encode()));
+        l1.push_success(&lookup(
+            resolves.then(|| Address::repeat_byte(0xbb).abi_encode()),
+        ));
+        // The recipient's receive policy, then the transfer policy's recipient authorization.
+        l1.push_success(&lookup(
+            receivable.map(|authorized| (authorized, U256::ZERO).abi_encode()),
+        ));
+        l1.push_success(&lookup(recipient.map(|authorized| authorized.abi_encode())));
+        let processor = test_processor(
+            l1.clone(),
+            SharedWithdrawalStore::new(),
+            Arc::new(Notify::new()),
+        );
+
+        let queues = processor
+            .read_token_queue_heads(&[(TOKEN, 3, 5)])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            queues,
+            [TokenQueue {
+                head_undeliverable,
+                ..queue(1_000, 0, 1_500)
+            }]
+        );
+        assert!(l1.read_q().is_empty());
     }
 
     #[test]
