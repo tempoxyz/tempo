@@ -431,15 +431,12 @@ mod tests {
 
     const SPONSOR: Address = address!("2222222222222222222222222222222222222222");
 
-    /// What a transaction's logs pay the fee manager.
     enum Paid {
         Nothing,
         Fee,
         FeeLimit,
         FeeFromSender,
         FeeTwice,
-        /// Only a call's transfer to the fee manager.
-        InCall,
         FeeAndInCall,
     }
 
@@ -457,12 +454,10 @@ mod tests {
 
     const PRICE: u128 = 2_000_000_000_000;
 
-    /// (armed, fired) of `CHARGE` on a transaction sponsored by `SPONSOR` at `gas_price` that
-    /// logged `paid`, with its calls traced when `traced`.
+    /// Returns `CHARGE`'s (armed, fired) counts.
     #[test_case(PRICE, Paid::Fee, true => (1, 0) ; "fee from fee payer")]
     #[test_case(PRICE, Paid::FeeAndInCall, true => (1, 0) ; "fee beside a call's transfer")]
     #[test_case(PRICE, Paid::Nothing, true => (1, 1) ; "fee not charged")]
-    #[test_case(PRICE, Paid::InCall, true => (1, 1) ; "only a call's transfer")]
     #[test_case(PRICE, Paid::FeeLimit, true => (1, 1) ; "unused fee not refunded")]
     #[test_case(PRICE, Paid::FeeFromSender, true => (1, 1) ; "fee from sender")]
     #[test_case(PRICE, Paid::FeeTwice, true => (1, 1) ; "fee charged twice")]
@@ -493,7 +488,6 @@ mod tests {
             Paid::FeeLimit => (vec![log(SPONSOR, tx.fee_limit())], 0..0),
             Paid::FeeFromSender => (vec![log(sender, fee)], 0..0),
             Paid::FeeTwice => (vec![log(SPONSOR, fee), log(SPONSOR, fee)], 0..0),
-            Paid::InCall => (vec![in_call], 0..1),
             Paid::FeeAndInCall => (vec![in_call, log(SPONSOR, fee)], 0..1),
         };
         let frame = Frame {

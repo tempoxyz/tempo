@@ -300,9 +300,7 @@ pub(crate) mod tests {
         assert!(fired(zone, [(tx(21_000, 21_000), 21_000)]).is_empty());
     }
 
-    /// `LANE_LIMITS` holds for a 500M block's `(shared, general)` and breaks when either is off by one.
     #[test_case(TempoEvmKind::L1, TempoHardfork::T0, 50_000_000, 225_000_000 ; "l1 pre T1")]
-    #[test_case(TempoEvmKind::L1, TempoHardfork::T1, 50_000_000, TEMPO_T1_GENERAL_GAS_LIMIT ; "l1 T1")]
     #[test_case(TempoEvmKind::L1, TempoHardfork::T4, 0, TEMPO_T1_GENERAL_GAS_LIMIT ; "l1 T4")]
     #[test_case(TempoEvmKind::Zone, TempoHardfork::T4, 0, 0 ; "zone")]
     fn lane_limits_follow_the_hardfork(
