@@ -10,7 +10,7 @@ pub const P256_VERIFY_GAS: u64 = 8_000;
 pub const WEBAUTHN_VERIFY_GAS: u64 = 8_000;
 
 /// Gas a keychain signature adds to its inner signature's verification for validating the access
-/// key: a cold SLOAD (2,100) plus 900 for processing.
+/// key: a cold SLOAD plus 900 for processing.
 pub const KEYCHAIN_VALIDATION_GAS: u64 = 2_100 + 900;
 
 /// Base gas of one `KECCAK256`.

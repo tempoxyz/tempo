@@ -30,9 +30,9 @@ impl Calls {
     ///
     /// The frames are `None` when a frame never ended or a successful transaction's logs are not
     /// the ones the frames saw, as when the executor emitted some outside the inspector, so their
-    /// log ranges would be wrong. The writes are those kept when the last top-level frame ended, so
-    /// they leave out what the executor wrote after it; `None` when the transaction failed, a
-    /// frame never ended or no top-level frame ended.
+    /// log ranges would be wrong. The writes, kept when the last top-level frame ended, miss what
+    /// the executor wrote after it; `None` when the transaction failed or a frame never ended or
+    /// none ran.
     pub(crate) fn take(
         &self,
         logs: usize,
@@ -122,9 +122,9 @@ impl Trace {
     }
 }
 
-/// The storage writes in `state`'s journal, which holds those a transaction made and has not
-/// undone, in the order they ran. Each wrote the value the next write of its slot replaced, or else
-/// the slot's current value. `None` when a written persistent slot is not in the state.
+/// The writes in `state`'s journal, which holds a transaction's unreverted writes in order, each
+/// writing what the next write of its slot replaced or else the slot's current value. `None` when
+/// a written persistent slot is not in the state.
 fn kept_writes(state: &mut State<'_>) -> Option<Vec<TxWrite>> {
     let mut writes = Vec::<TxWrite>::new();
     // The index of each slot's latest write, whose `after` is read from the state once the journal

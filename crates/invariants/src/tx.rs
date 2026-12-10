@@ -83,7 +83,7 @@ pub const CHECKS: &[Check<Tx>] = &[
     },
     check! {
         id: INTRINSIC_GAS,
-        doc: "Every non-system transaction spends at least the intrinsic gas its envelope implies under the hardfork: the base cost, calldata and access list, CREATE cost and initcode words, EIP-7702 authorizations, and TIP-1000 new-account costs; for Tempo AA transactions also the per-call account access after the first call, each signature's verification gas (secp256k1, P256, WebAuthn, keychain) on the transaction, its authorizations and its key authorization, and the nonce-key cost from T0 (Genesis charges it after validation and may settle below it). Charges that depend on pre-state (cold call targets from T14, configurable-account checks, a 2D-nonce CREATE sender's new account) or on key-authorization storage, and EIP-8037 state gas, are excluded.",
+        doc: "Every non-system transaction spends at least the intrinsic gas its envelope implies under the hardfork: the base cost, calldata and access list, CREATE cost and initcode words, EIP-7702 authorizations, and TIP-1000 new-account costs; for Tempo AA transactions also the per-call account access after the first call, the verification gas of each signature on the transaction, its authorizations and its key authorization, and the nonce cost from T0 (Genesis charges it after validation and may settle below it). Excluded are charges that depend on pre-state (cold call targets from T14, configurable-account checks, a 2D-nonce CREATE sender's new account) or on key-authorization storage, and EIP-8037 state gas.",
         tip: "TIP-1000",
         covers: ["G1", "G2", "G4", "G6", "G7", "G8"],
         judge: |tx: &Tx| {
@@ -233,7 +233,7 @@ pub const CHECKS: &[Check<Tx>] = &[
 pub const STATE_CHECKS: &[Check<TxState>] = &[
     check! {
         id: PROTOCOL_NONCE,
-        doc: "A protocol-nonce transaction matches the sender's pre-transaction nonce and advances it by exactly one, a CREATE whose initcode reverts or halts included, unless the sender has code or the transaction carries an authorization list, which may advance it further, or on T1/T1A a CREATE transaction with a key authorization halts, which advances it by at most one. An ordinary 2D-nonce transaction matches the sender's pre-transaction 2D nonce for its key and advances it by one. A 2D-nonce or expiring-nonce transaction from a sender without code and without an authorization list advances the sender's protocol nonce by one if it is a successful CREATE (none at u64::MAX) and leaves it unchanged otherwise. An expiring-nonce transaction leaves the sender's 2D nonces unchanged.",
+        doc: "A protocol-nonce transaction matches the sender's pre-transaction nonce and advances it by exactly one, even when a CREATE's initcode reverts or halts, unless the sender has code or the transaction carries an authorization list (it may then advance further) or, on T1/T1A, a CREATE transaction with a key authorization halts (by at most one). An ordinary 2D-nonce transaction matches the sender's pre-transaction 2D nonce for its key and advances it by one. A 2D-nonce or expiring-nonce transaction from a sender without code and without an authorization list advances the protocol nonce by one if it is a successful CREATE (none at u64::MAX) and otherwise leaves it unchanged. An expiring-nonce transaction leaves the sender's 2D nonces unchanged.",
         covers: ["TEMPO-NONCE1", "TEMPO-NONCE2", "TEMPO-TX3", "TEMPO-TX4", "E6", "C7"],
         judge: |state: &TxState| {
             let envelope = state.tx.inner();
@@ -330,7 +330,7 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
     },
     check! {
         id: CREATE_ADDRESS,
-        doc: "A CREATE transaction (a legacy or EIP-1559 CREATE, or a Tempo AA transaction whose first call is a CREATE) runs that CREATE as its first frame, top-level at the address derived from its sender and pre-transaction protocol nonce, and when the frame's effects persist the account there holds exactly the code the frame returned, unless a later call of the batch destroyed it (EIP-6780). A sender whose nonce is exhausted creates nothing and is not judged.",
+        doc: "A CREATE transaction (a legacy or EIP-1559 CREATE, or a Tempo AA transaction whose first call is a CREATE) runs it as its first, top-level frame at the address derived from its sender and pre-transaction protocol nonce; when that frame commits, the account there holds exactly the code it returned unless a later call of the batch destroyed it (EIP-6780). A sender with an exhausted nonce is not judged.",
         covers: ["C5"],
         judge: |state: &TxState| {
             let (frame, target) = state.create.as_ref()?;
@@ -349,7 +349,7 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
     },
     check! {
         id: ROLLBACK,
-        doc: "A reverted or halted transaction leaves no storage its calls wrote, including the calls a Tempo AA batch ran before the one that failed. Only the bookkeeping outside its execution checkpoint changes: nonce-precompile 2D and expiring nonces; on the fee token (the first TIP-20 it changes) the fee payer's and fee manager's balances, the opted-in supply, and the reward accrual of the fee payer and its reward recipient; the reserves of any fee manager pool, on the transaction's fee route or not, and the beneficiary's collected fees; access-key spending limits; and, with an inline key authorization, any keychain slot.",
+        doc: "A reverted or halted transaction leaves no storage its calls wrote, including the calls a Tempo AA batch ran before the one that failed. Only bookkeeping outside its execution checkpoint changes: nonce-precompile 2D and expiring nonces; on the fee token (the first TIP-20 it changes) the fee payer's and fee manager's balances, the opted-in supply, and the reward accrual of the fee payer and its reward recipient; any fee manager pool's reserves and the beneficiary's collected fees; access-key spending limits; and, with an inline key authorization, any keychain slot.",
         covers: ["M1", "M2"],
         judge: |state: &TxState| {
             if state.tx.success() {
@@ -594,8 +594,7 @@ fn expected_floor(tx: &Tx) -> Option<u64> {
     Some(params.tx_floor_cost_with_tokens(floor_tokens, accounts, storage_keys))
 }
 
-/// The intrinsic gas `tx`'s envelope implies under its hardfork, mirroring the handler's
-/// intrinsic charges minus those that depend on pre-state (see [`INTRINSIC_GAS`]).
+/// The intrinsic gas `tx`'s envelope implies under its hardfork, less what [`INTRINSIC_GAS`] excludes.
 fn min_intrinsic_gas(tx: &Tx) -> u64 {
     let spec = tx.block.spec;
     let version = tempo_hardfork::gas_params::version(SpecId::from(spec), spec, false);

@@ -127,7 +127,7 @@ pub const CHECKS: &[Check<CreditStep>] = &[check! {
 pub const MODEL_CHECKS: &[Check<CreditStep<AccountLedger>>] = &[
     check! {
         id: MODEL,
-        doc: "Replaying a successful transaction's kept storage writes in order from the default transient state (Refund mode, no budget, no pending refunds), a non-exempt account's credit balance changes only right after one of its own slots crosses zero, and exactly as TIP-1060 prices that crossing: x->0 mints one credit, saturating at u64::MAX; 0->x in Direct mode with credits and budget left spends one credit and one unit of a budget other than u64::MAX, in Refund mode records one pending refund, and in Preserve or exhausted Direct mode changes nothing. Its transient state otherwise changes only as a mode or budget setter changes it, keeping pending refunds and a zero budget outside Direct mode. The balance the transaction commits is the replayed one less min(pending refunds, replayed balance), the refunds settled at its end; a system transaction, which bypasses the handler that settles them, settles none.",
+        doc: "Replaying a successful transaction's kept storage writes in order from the default transient state (Refund mode, no budget, no pending refunds), a non-exempt account's credit balance changes only right after one of its own slots crosses zero, exactly as TIP-1060 prices it: x->0 mints one credit, saturating at u64::MAX; 0->x in Direct mode with credits and budget left spends one credit and one unit of budget (none of a u64::MAX budget), in Refund mode adds one pending refund, and otherwise changes nothing. Otherwise its transient state changes only as a mode or budget setter changes it, keeping its pending refunds and a zero budget outside Direct mode. The committed balance is the replayed one less min(pending refunds, replayed balance), the refunds settled at the end; a system transaction, which bypasses the handler that settles them, settles none.",
         tip: "TIP-1060",
         covers: ["SC1", "SC2", "SC3", "SC4"],
         since: TempoHardfork::T7,
@@ -136,7 +136,7 @@ pub const MODEL_CHECKS: &[Check<CreditStep<AccountLedger>>] = &[
     },
     check! {
         id: TRANSIENT_RESET,
-        doc: "A successful transaction's first write of a non-exempt account's transient credit state replaces the default (Refund mode, no budget, no pending refunds): the mode, budget and pending refunds an earlier transaction set never carry into a later one.",
+        doc: "A successful transaction's first write of a non-exempt account's transient credit state replaces the default (Refund mode, no budget, no pending refunds), so no earlier transaction's mode, budget or pending refunds carry over.",
         tip: "TIP-1060",
         covers: ["SC5"],
         since: TempoHardfork::T7,
@@ -188,8 +188,8 @@ pub struct AccountCredits {
     pub destroyed: bool,
 }
 
-/// One non-exempt account's credit balance across a transaction and, in the order the transaction
-/// made them, the kept writes that bear on it.
+/// One non-exempt account's credit balance across a transaction and the kept writes bearing on it,
+/// in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountLedger {
     pub owner: Address,
@@ -215,8 +215,8 @@ pub enum CreditEvent {
 }
 
 impl AccountLedger {
-    /// Replays the events against the TIP-1060 credit model, failing at the first one it does not
-    /// predict, then settles pending refunds when `settles`.
+    /// Replays the events against the TIP-1060 model, settling pending refunds at the end when
+    /// `settles`.
     fn replay(&self, settles: bool) -> Option<Verdict> {
         let owner = self.owner;
         let mut credits = self.credits.before;

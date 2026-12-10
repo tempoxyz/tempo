@@ -27,7 +27,7 @@ pub const CHARGE: &str = "TEMPO-FEE-CHARGE";
 
 pub const DIFF_CHECKS: &[Check<Diff>] = &[check! {
     id: CHARGE,
-    doc: "A transaction whose fee limit is non-zero logs, outside its calls, exactly one `Transfer` into the fee manager: from its fee payer, of its gas used at its effective gas price; one whose fee limit is zero logs none. With `TEMPO-TIP20-TRANSFER-EVENTS`, its fee payer, not a sponsored transaction's sender, ends up paying exactly that fee and no other account pays any of it.",
+    doc: "Outside its calls, a transaction with a non-zero fee limit logs exactly one `Transfer` into the fee manager, from its fee payer, of its gas used at its effective gas price; one with a zero fee limit logs none. With `TEMPO-TIP20-TRANSFER-EVENTS`, its fee payer, not a sponsored transaction's sender, pays exactly that fee and no other account pays any of it.",
     covers: ["TX10"],
     over: |diff: &Diff| diff.ran.tx(),
     judge: |diff, tx| {

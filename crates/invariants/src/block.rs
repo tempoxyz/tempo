@@ -96,7 +96,7 @@ pub const CHECKS: &[Check<Block>] = &[
     },
     check! {
         id: LANE_LIMITS,
-        doc: "A block's shared and general gas limits are the ones its hardfork derives from its block gas limit. On Tempo L1 the shared limit is a tenth of the block gas limit before T4 and zero from T4, and the general limit is half the non-shared gas before T1 and fixed from T1; a zone has no lanes, so both are zero. A genesis override of the general gas limit is not modelled.",
+        doc: "A block's shared and general gas limits are those its hardfork derives from its gas limit: on Tempo L1 the shared limit is a tenth of the gas limit before T4 and zero from T4, and the general limit is half the non-shared gas before T1 and fixed from T1; on a zone both are zero. A genesis override of the general gas limit is not modelled.",
         tip: "TIP-1010",
         covers: ["TEMPO-BLOCK2", "TEMPO-BLOCK10"],
         judge: |block: &Block| {

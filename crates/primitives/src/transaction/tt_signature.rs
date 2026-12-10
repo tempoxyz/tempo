@@ -796,9 +796,8 @@ pub enum TempoSignature {
 }
 
 impl TempoSignature {
-    /// Verification gas a transaction or authorization signature adds on top of the base 21k,
-    /// which already covers one secp256k1 verification. A keychain signature also pays
-    /// [`KEYCHAIN_VALIDATION_GAS`].
+    /// Verification gas this signature adds to the base 21k, which covers one secp256k1
+    /// verification; a keychain signature also pays [`KEYCHAIN_VALIDATION_GAS`].
     pub fn intrinsic_verification_gas(&self) -> u64 {
         match self {
             Self::Primitive(signature) => signature.intrinsic_verification_gas(),
