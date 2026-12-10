@@ -1088,16 +1088,19 @@ fn extract_block(block: RpcBlock) -> Result<ExtractedBlock> {
                             header_rlp: call.header,
                             deposits: call.deposits,
                             decryptions: call.decryptions,
+                            symmetric_openings: None,
                             enabled_tokens: call.enabledTokens,
                         });
                     }
-                    ZoneInbox::IZoneInboxCalls::advanceTempo_1(_) => {
-                        // TODO(TIP-1196): carry the T16 overload and its openings into the SPF
-                        // witness. Replaying it as `advanceTempo_0` would change the block hash.
-                        bail!(
-                            "Zone block {} uses the T16 advanceTempo overload, which the prover does not support yet",
-                            header.number()
-                        );
+                    ZoneInbox::IZoneInboxCalls::advanceTempo_1(call) => {
+                        checkpoint_number = Some(decode_tempo_header(&call.header)?.number());
+                        tempo_import = Some(TempoImport::Full {
+                            header_rlp: call.header,
+                            deposits: call.deposits,
+                            decryptions: call.decryptions,
+                            symmetric_openings: Some(call.symmetricOpenings),
+                            enabled_tokens: call.enabledTokens,
+                        });
                     }
                     ZoneInbox::IZoneInboxCalls::advanceTempoHeaders(call) => {
                         let final_header = call

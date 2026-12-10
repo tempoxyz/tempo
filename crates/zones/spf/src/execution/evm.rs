@@ -123,17 +123,9 @@ pub(crate) fn execute_zone_block(
     })?;
 
     match &block.tempo_import {
-        TempoImport::Full {
-            header_rlp,
-            deposits,
-            decryptions,
-            enabled_tokens,
-        } => transactions.push(execute_advance_tempo(
+        TempoImport::Full { .. } => transactions.push(execute_advance_tempo(
             &mut executor,
-            header_rlp,
-            deposits,
-            decryptions,
-            enabled_tokens,
+            &block.tempo_import,
             zone_block_index,
             chain_id,
         )?),
@@ -236,22 +228,45 @@ pub(crate) fn next_block_execution_context(
     }
 }
 
+/// Re-encodes a full import's `advanceTempo` call, using the T16 overload when the block did.
+fn advance_tempo_calldata(tempo_import: &TempoImport) -> Option<Vec<u8>> {
+    let TempoImport::Full {
+        header_rlp: header,
+        deposits,
+        decryptions,
+        symmetric_openings,
+        enabled_tokens,
+    } = tempo_import
+    else {
+        return None;
+    };
+    Some(match symmetric_openings {
+        None => IZoneInbox::advanceTempo_0Call {
+            header: header.clone(),
+            deposits: deposits.to_vec(),
+            decryptions: decryptions.to_vec(),
+            enabledTokens: enabled_tokens.to_vec(),
+        }
+        .abi_encode(),
+        Some(symmetric_openings) => IZoneInbox::advanceTempo_1Call {
+            header: header.clone(),
+            deposits: deposits.to_vec(),
+            decryptions: decryptions.to_vec(),
+            symmetricOpenings: symmetric_openings.clone(),
+            enabledTokens: enabled_tokens.to_vec(),
+        }
+        .abi_encode(),
+    })
+}
+
 fn execute_advance_tempo(
     executor: &mut WitnessExecutor<'_>,
-    header: &Bytes,
-    deposits: &[tempo_contracts::zones::QueuedDeposit],
-    decryptions: &[tempo_contracts::zones::DecryptionData],
-    enabled_tokens: &[tempo_contracts::zones::EnabledToken],
+    tempo_import: &TempoImport,
     block_index: usize,
     chain_id: u64,
 ) -> Result<TempoTxEnvelope, Error> {
-    let calldata = IZoneInbox::advanceTempo_0Call {
-        header: header.clone(),
-        deposits: deposits.to_vec(),
-        decryptions: decryptions.to_vec(),
-        enabledTokens: enabled_tokens.to_vec(),
-    }
-    .abi_encode();
+    let calldata =
+        advance_tempo_calldata(tempo_import).expect("only full imports execute advanceTempo");
     let transaction = TxLegacy {
         chain_id: Some(chain_id),
         nonce: 0,
@@ -540,5 +555,28 @@ mod tests {
             error.to_string(),
             "advanceTempo reverted in zone block 7: unknown revert; data: 0xdeadbeef"
         );
+    }
+
+    #[test]
+    fn advance_tempo_calldata_keeps_the_block_overload() {
+        let import = |symmetric_openings| TempoImport::Full {
+            header_rlp: Bytes::from_static(&[0xc0]),
+            deposits: Vec::new(),
+            decryptions: Vec::new(),
+            symmetric_openings,
+            enabled_tokens: Vec::new(),
+        };
+
+        let pre_t16 = super::advance_tempo_calldata(&import(None)).unwrap();
+        assert!(pre_t16.starts_with(&IZoneInbox::advanceTempo_0Call::SELECTOR));
+
+        let openings = vec![tempo_contracts::zones::SymmetricOpening::default()];
+        let t16 = super::advance_tempo_calldata(&import(Some(openings.clone()))).unwrap();
+        let decoded = IZoneInbox::advanceTempo_1Call::abi_decode(&t16).unwrap();
+        assert_eq!(decoded.symmetricOpenings, openings);
+
+        // An empty T16 list still replays the T16 overload.
+        let t16_empty = super::advance_tempo_calldata(&import(Some(Vec::new()))).unwrap();
+        assert!(t16_empty.starts_with(&IZoneInbox::advanceTempo_1Call::SELECTOR));
     }
 }
