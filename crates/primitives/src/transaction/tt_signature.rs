@@ -445,10 +445,12 @@ impl PrimitiveSignature {
             }
         }
     }
+
     /// Whether this is an SLH-DSA signature (`0x06`).
     pub const fn is_slh_dsa(&self) -> bool {
         matches!(self, Self::SlhDsa128s(_))
     }
+
     /// Whether this is a post-quantum signature (SLH-DSA or ML-DSA).
     pub fn is_post_quantum(&self) -> bool {
         self.signature_type().is_post_quantum()
