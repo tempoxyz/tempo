@@ -27,7 +27,7 @@ use tempo_primitives::{TempoTxEnvelope, is_tip20_prefix, transaction::TEMPO_EXPI
 use crate::{
     AccountState, Change, Check, Checked, TempoHardfork, Tx, TxOutcome,
     model::{self, Reader, Scope},
-    storage::{Changed, Diff},
+    storage::Changed,
     storage_credits,
 };
 
@@ -83,7 +83,7 @@ pub const CHECKS: &[Check<Tx>] = &[
     },
     check! {
         id: INTRINSIC_GAS,
-        doc: "Every non-system transaction spends at least the intrinsic gas its envelope implies under the hardfork: the base cost, calldata and access list, CREATE cost and initcode words, EIP-7702 authorizations, and TIP-1000 new-account costs; for Tempo AA transactions also the per-call account access after the first call, each signature's verification gas (secp256k1, P256, WebAuthn, keychain) on the transaction, its authorizations and its key authorization, and the nonce-key cost from T0 (Genesis charges it after validation and may settle below it). Charges that depend on pre-state (cold call targets from T14, configurable-account checks, a 2D-nonce CREATE sender's new account) or on key-authorization storage, and EIP-8037 state gas, are excluded, so this is a lower bound.",
+        doc: "Every non-system transaction spends at least the intrinsic gas its envelope implies under the hardfork: the base cost, calldata and access list, CREATE cost and initcode words, EIP-7702 authorizations, and TIP-1000 new-account costs; for Tempo AA transactions also the per-call account access after the first call, each signature's verification gas (secp256k1, P256, WebAuthn, keychain) on the transaction, its authorizations and its key authorization, and the nonce-key cost from T0 (Genesis charges it after validation and may settle below it). Charges that depend on pre-state (cold call targets from T14, configurable-account checks, a 2D-nonce CREATE sender's new account) or on key-authorization storage, and EIP-8037 state gas, are excluded.",
         tip: "TIP-1000",
         covers: ["G1", "G2", "G4", "G6", "G7", "G8"],
         judge: |tx: &Tx| {
@@ -233,7 +233,7 @@ pub const CHECKS: &[Check<Tx>] = &[
 pub const STATE_CHECKS: &[Check<TxState>] = &[
     check! {
         id: PROTOCOL_NONCE,
-        doc: "A protocol-nonce transaction matches the sender's pre-transaction nonce and advances it by exactly one, a CREATE whose initcode reverts or halts included, unless the sender has code or the transaction carries an authorization list, which may advance it further, or on T1/T1A a CREATE transaction with a key authorization halts, which advances it by at most one since key authorization can halt before the CREATE runs. An ordinary 2D-nonce transaction matches the sender's pre-transaction 2D nonce for its key and advances it by one. A 2D-nonce or expiring-nonce transaction from a sender without code and without an authorization list advances the sender's protocol nonce by one if it is a successful CREATE (none at u64::MAX) and leaves it unchanged otherwise, since a failed batch rolls the CREATE's bump back. An expiring-nonce transaction leaves the sender's 2D nonces unchanged.",
+        doc: "A protocol-nonce transaction matches the sender's pre-transaction nonce and advances it by exactly one, a CREATE whose initcode reverts or halts included, unless the sender has code or the transaction carries an authorization list, which may advance it further, or on T1/T1A a CREATE transaction with a key authorization halts, which advances it by at most one. An ordinary 2D-nonce transaction matches the sender's pre-transaction 2D nonce for its key and advances it by one. A 2D-nonce or expiring-nonce transaction from a sender without code and without an authorization list advances the sender's protocol nonce by one if it is a successful CREATE (none at u64::MAX) and leaves it unchanged otherwise. An expiring-nonce transaction leaves the sender's 2D nonces unchanged.",
         covers: ["TEMPO-NONCE1", "TEMPO-NONCE2", "TEMPO-TX3", "TEMPO-TX4", "E6", "C7"],
         judge: |state: &TxState| {
             let envelope = state.tx.inner();
@@ -271,7 +271,7 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
                 if may_bump_extra {
                     return ensure!(true, "");
                 }
-                let expected = if has_create && state.tx.success() { sender.before.nonce.saturating_add(1) } else { sender.before.nonce };
+                let expected = sender.before.nonce.saturating_add(u64::from(has_create && state.tx.success()));
                 return ensure!(sender.after.nonce == expected, "non-protocol nonce key {} moved sender {} protocol nonce {} -> {}, expected {expected}", aa.tx().nonce_key, state.tx.signer(), sender.before.nonce, sender.after.nonce);
             }
             if sender.before.nonce != state.tx.nonce() {
@@ -314,7 +314,7 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
     },
     check! {
         id: EXPIRING_NONCE_REPLAY,
-        doc: "From T1, an expiring-nonce Tempo AA transaction executes only while its replay entry in the nonce manager is unset or expired at the block timestamp, and records its valid_before there. The entry is keyed by the transaction hash before T1B and from T1B by the sender-scoped identifier, which excludes the fee payer's signature, so a copy re-signed by another sponsor is a replay.",
+        doc: "From T1, an expiring-nonce Tempo AA transaction executes only while its replay entry in the nonce manager is unset or expired at the block timestamp, and records its valid_before there. The entry is keyed by the transaction hash before T1B and from T1B by the sender-scoped identifier, which excludes the fee payer's signature.",
         tip: "TIP-1009",
         covers: ["E1"],
         since: TempoHardfork::T1,
@@ -480,7 +480,69 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let rollback_writes = if tx.success() {
         Vec::new()
     } else {
-        rollback_writes(reader, diff, tx)
+        let manager = TipFeeManager::new();
+        let bookkeeping: BTreeSet<(Address, U256)> = manager
+            .pools
+            .changed(diff)
+            .into_iter()
+            .map(|(_, pool)| pool.reserve_user_token.slot())
+            .chain(
+                manager.collected_fees[tx.block.beneficiary]
+                    .changed(diff)
+                    .into_iter()
+                    .map(|(_, fee)| fee.slot()),
+            )
+            .map(|slot| (TIP_FEE_MANAGER_ADDRESS, slot))
+            .chain(
+                AccountKeychain::new()
+                    .spending_limits
+                    .changed(diff)
+                    .into_iter()
+                    .flat_map(|(_, limits)| limits.changed(diff))
+                    // Spending only lowers the remaining amount, and a period rollover also
+                    // moves its end.
+                    .flat_map(|(_, limit)| {
+                        [limit.remaining.slot(), limit.period_end.slot()]
+                            .map(|slot| (ACCOUNT_KEYCHAIN_ADDRESS, slot))
+                    }),
+            )
+            .collect();
+        let key_authorized = matches!(
+            tx.inner(),
+            TempoTxEnvelope::AA(aa) if aa.tx().key_authorization.is_some()
+        );
+        // The first TIP-20 changed is taken as the fee token, so a change to any other is unexpected.
+        let mut fee_token: Option<(Address, [U256; 6])> = None;
+        diff.changes
+            .iter()
+            .filter(|change| change.before != change.after)
+            .filter(|change| match change.address {
+                NONCE_PRECOMPILE_ADDRESS => false,
+                ACCOUNT_KEYCHAIN_ADDRESS if key_authorized => false,
+                token if is_tip20_prefix(token) => {
+                    let (fee_token, slots) = fee_token.get_or_insert_with(|| {
+                        let handler = TIP20Token::from_address_unchecked(token);
+                        let payer = &handler.user_reward_info[tx.fee_payer];
+                        // A recipient the state lacks reads as unset, which accrues to no one.
+                        let delegate = reader.read(&payer.reward_recipient).unwrap_or_default();
+                        (
+                            token,
+                            [
+                                handler.balances[tx.fee_payer].slot(),
+                                handler.balances[TIP_FEE_MANAGER_ADDRESS].slot(),
+                                handler.opted_in_supply.slot(),
+                                payer.reward_per_token.slot(),
+                                payer.reward_balance.slot(),
+                                handler.user_reward_info[delegate].reward_balance.slot(),
+                            ],
+                        )
+                    });
+                    *fee_token != token || !slots.contains(&change.slot)
+                }
+                address => !bookkeeping.contains(&(address, change.slot)),
+            })
+            .copied()
+            .collect()
     };
     reader.run(
         STATE_CHECKS,
@@ -497,75 +559,6 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             rollback_writes,
         },
     );
-}
-
-/// The slots failed `tx` changed beyond the protocol bookkeeping [`ROLLBACK`] allows.
-fn rollback_writes<R: Reader>(reader: &mut R, diff: &Diff, tx: &Tx) -> Vec<SlotChange> {
-    let manager = TipFeeManager::new();
-    let mut bookkeeping: BTreeSet<(Address, U256)> = manager
-        .pools
-        .changed(diff)
-        .into_iter()
-        .map(|(_, pool)| pool.reserve_user_token.slot())
-        .chain(
-            manager.collected_fees[tx.block.beneficiary]
-                .changed(diff)
-                .into_iter()
-                .map(|(_, fee)| fee.slot()),
-        )
-        .map(|slot| (TIP_FEE_MANAGER_ADDRESS, slot))
-        .collect();
-    for (_, limits) in AccountKeychain::new().spending_limits.changed(diff) {
-        for (_, limit) in limits.changed(diff) {
-            // Spending only lowers the remaining amount, and a period rollover also moves its end.
-            bookkeeping.extend(
-                [limit.remaining.slot(), limit.period_end.slot()]
-                    .map(|slot| (ACCOUNT_KEYCHAIN_ADDRESS, slot)),
-            );
-        }
-    }
-    let key_authorized = matches!(
-        tx.inner(),
-        TempoTxEnvelope::AA(aa) if aa.tx().key_authorization.is_some()
-    );
-    // The first TIP-20 changed is taken as the fee token, so a change to any other is unexpected.
-    let mut fee_token: Option<(Address, [U256; 6])> = None;
-    let mut unexpected = Vec::new();
-    for change in diff
-        .changes
-        .iter()
-        .filter(|change| change.before != change.after)
-    {
-        let expected = match change.address {
-            NONCE_PRECOMPILE_ADDRESS => true,
-            ACCOUNT_KEYCHAIN_ADDRESS if key_authorized => true,
-            token if is_tip20_prefix(token) => {
-                let (fee_token, slots) = fee_token.get_or_insert_with(|| {
-                    let handler = TIP20Token::from_address_unchecked(token);
-                    let payer = &handler.user_reward_info[tx.fee_payer];
-                    // A recipient the state lacks reads as unset, which accrues to no one.
-                    let delegate = reader.read(&payer.reward_recipient).unwrap_or_default();
-                    (
-                        token,
-                        [
-                            handler.balances[tx.fee_payer].slot(),
-                            handler.balances[TIP_FEE_MANAGER_ADDRESS].slot(),
-                            handler.opted_in_supply.slot(),
-                            payer.reward_per_token.slot(),
-                            payer.reward_balance.slot(),
-                            handler.user_reward_info[delegate].reward_balance.slot(),
-                        ],
-                    )
-                });
-                *fee_token == token && slots.contains(&change.slot)
-            }
-            address => bookkeeping.contains(&(address, change.slot)),
-        };
-        if !expected {
-            unexpected.push(*change);
-        }
-    }
-    unexpected
 }
 
 fn is_expiring_nonce(tx: &Tx) -> bool {
@@ -712,7 +705,7 @@ pub(crate) mod tests {
     };
 
     use super::*;
-    use crate::{BlockEnv, Ran, TxGas, tests::fired, tip20::tests::MemReader};
+    use crate::{BlockEnv, Ran, TxGas, storage::Diff, tests::fired, tip20::tests::MemReader};
 
     const SENDER: Address = address!("1111111111111111111111111111111111111111");
     const SPONSOR: Address = address!("2222222222222222222222222222222222222222");
@@ -1698,16 +1691,11 @@ pub(crate) mod tests {
             let mut tx = (*tx(2_000_000, gas_spent)).clone();
             tx.block.spec = spec;
             let state = TxState {
-                tx: Arc::new(tx),
                 sender: None,
-                nonce_2d: None,
-                touched_2d_nonce: false,
                 created_slots,
                 created_contracts,
                 created_code_bytes,
-                expiring_nonce_seen: None,
-                create: None,
-                rollback_writes: Vec::new(),
+                ..nonce_state(Arc::new(tx), 0, 0)
             };
             assert_eq!(
                 fired_state(&state),
