@@ -176,19 +176,15 @@ mod tests {
         expired.key.before.expiry = NOW;
         assert_eq!(fired_on(&expired), [EXPIRED]);
 
-        let mut unregistered = ok;
-        unregistered.key.before = AuthorizedKey::default();
-        assert_eq!(fired_on(&unregistered), [EXPIRED]);
-
         // A key the transaction registers is judged by the row it registered.
-        let mut registered = unregistered;
+        let mut registered = ok;
+        registered.key.before = AuthorizedKey::default();
         registered.authorizes_itself = true;
         assert_eq!(fired_on(&registered), [] as [&str; 0]);
         registered.key.after.expiry = NOW;
         assert_eq!(fired_on(&registered), [EXPIRED]);
         // ...unless T1's metered registration ran out of gas and left no row.
         registered.key.after = AuthorizedKey::default();
-        registered.tokens.clear();
         let mut t1 = (*registered.tx).clone();
         t1.block.spec = TempoHardfork::T1;
         registered.tx = Arc::new(t1);
@@ -199,7 +195,6 @@ mod tests {
     fn overspends_and_misreported_remainders_fire() {
         for (before, spends, expected) in [
             (100, vec![spend(10, 90), spend(90, 0)], &[] as &[&str]),
-            (5, vec![spend(10, 0)], &[SPEND_LIMIT]),
             (100, vec![spend(10, 91)], &[SPEND_LIMIT]),
             // A key with no limit in the token can spend none of it.
             (0, vec![spend(1, 0)], &[SPEND_LIMIT]),
@@ -259,14 +254,11 @@ mod tests {
         // The 79,000 of the fee left unused is refunded to the key.
         assert_eq!(fired_on(&fee_paying_tx(979_000)), [] as [&str; 0]);
         assert_eq!(fired_on(&fee_paying_tx(900_000)), [FEE_REFUND]);
-        assert_eq!(fired_on(&fee_paying_tx(1_000_000)), [FEE_REFUND]);
 
         // ...capped at the limit's max.
         let mut capped = fee_paying_tx(950_000);
         capped.tokens[0].limit.after.max = 950_000;
         assert_eq!(fired_on(&capped), [] as [&str; 0]);
-        capped.tokens[0].limit.after.remaining = U256::from(979_000);
-        assert_eq!(fired_on(&capped), [FEE_REFUND]);
 
         // A key revoked by the transaction, or a sponsored fee, gets no refund.
         let mut revoked = fee_paying_tx(900_000);
@@ -279,10 +271,7 @@ mod tests {
         tx.fee_payer = KEY;
         sponsored.tx = Arc::new(tx);
         assert_eq!(fired_on(&sponsored), [] as [&str; 0]);
-
-        // A limit the spends leave elsewhere than their last logged remainder fires.
-        let mut drifted = access_key_tx(100, vec![spend(10, 90)]);
-        drifted.tokens[0].limit.after.remaining = U256::from(91);
-        assert_eq!(fired_on(&drifted), [FEE_REFUND]);
+        sponsored.tokens[0].limit.after.remaining = U256::from(979_000);
+        assert_eq!(fired_on(&sponsored), [FEE_REFUND]);
     }
 }

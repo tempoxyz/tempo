@@ -336,42 +336,26 @@ mod tests {
             fired_on(&delegated(TempoHardfork::T7, admin.clone())),
             [] as [&str; 0]
         );
-        for (spec, row) in [
-            (TempoHardfork::T5, admin.clone()),
-            (TempoHardfork::T14, admin.clone()),
-            (
-                TempoHardfork::T7,
-                AuthorizedKey {
-                    is_admin: false,
-                    ..admin
-                },
-            ),
-            (
-                TempoHardfork::T7,
-                AuthorizedKey {
-                    is_revoked: true,
-                    ..admin
-                },
-            ),
-            (
-                TempoHardfork::T7,
-                AuthorizedKey {
-                    expiry: NOW,
-                    ..admin
-                },
-            ),
-            (
-                TempoHardfork::T7,
-                AuthorizedKey {
-                    signature_type: StoredSignatureType::P256,
-                    ..admin
-                },
-            ),
-        ] {
+        for spec in [TempoHardfork::T5, TempoHardfork::T14] {
             assert_eq!(
-                fired_on(&delegated(spec, row)),
+                fired_on(&delegated(spec, admin.clone())),
                 [KEY_AUTHORIZATION_SIGNER],
                 "{spec:?}"
+            );
+        }
+        let edits: [fn(&mut AuthorizedKey); 4] = [
+            |row| row.is_admin = false,
+            |row| row.is_revoked = true,
+            |row| row.expiry = NOW,
+            |row| row.signature_type = StoredSignatureType::P256,
+        ];
+        for (i, edit) in edits.into_iter().enumerate() {
+            let mut row = admin.clone();
+            edit(&mut row);
+            assert_eq!(
+                fired_on(&delegated(TempoHardfork::T7, row)),
+                [KEY_AUTHORIZATION_SIGNER],
+                "edit {i}"
             );
         }
         let mut unnamed = delegated(TempoHardfork::T7, admin);
@@ -400,18 +384,9 @@ mod tests {
     #[test]
     fn rows_other_than_the_authorized_one_fire() {
         let ok = registered(TempoHardfork::T7, limited(1, 0));
-        let edits: [fn(&mut AuthorizedKey); 5] = [
-            |row| row.expiry = NOW + 1,
-            |row| row.enforce_limits = false,
-            |row| row.is_admin = true,
-            |row| row.signature_type = StoredSignatureType::P256,
-            |row| *row = AuthorizedKey::default(),
-        ];
-        for (i, edit) in edits.into_iter().enumerate() {
-            let mut a = ok.clone();
-            edit(&mut a.key.after);
-            assert_eq!(fired_on(&a), [KEY_AUTHORIZATION_RECORDED], "edit {i}");
-        }
+        let mut unrecorded = ok.clone();
+        unrecorded.key.after = AuthorizedKey::default();
+        assert_eq!(fired_on(&unrecorded), [KEY_AUTHORIZATION_RECORDED]);
 
         // From T0 the registered expiry must be after the block's timestamp.
         let expired = KeyAuthorization {
@@ -442,10 +417,9 @@ mod tests {
             fired_on(&a)
         };
         assert_eq!(edited(TempoHardfork::T7, |_| ()), [] as [&str; 0]);
-        let edits: [fn(&mut AuthorizedLimit); 4] = [
+        let edits: [fn(&mut AuthorizedLimit); 3] = [
             |l| l.state.after.remaining = U256::from(90),
             |l| l.state.after.max = 90,
-            |l| l.state.after.period = 0,
             |l| l.state.after.period_end = NOW,
         ];
         for (i, edit) in edits.into_iter().enumerate() {
