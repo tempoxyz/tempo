@@ -101,7 +101,7 @@ jobs:
           old_rev=$(git show "$GITHUB_SHA:Cargo.toml" | sed -nE 's/.*paradigmxyz\/reth", rev = "([0-9a-f]{7,40})".*/\1/p' | sed -n '1p')
           title="deps: update reth from main ($(date -u +%Y-%m-%d))"
           {
-            printf 'Update reth from `%s` to `%s`.\n\n' "$old_rev" "$NEW_REV"
+            printf "Update reth from \`%s\` to \`%s\`.\n\n" "$old_rev" "$NEW_REV"
             printf '[Upstream commits](https://github.com/paradigmxyz/reth/compare/%s...%s)\n\n' "$old_rev" "$NEW_REV"
             printf '[Update run](%s/%s/actions/runs/%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
           } > "$RUNNER_TEMP/reth-pr-body"
