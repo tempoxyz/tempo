@@ -49,9 +49,7 @@ pub struct AuthorizedLimit {
 }
 
 impl KeyAuthorizationTx {
-    /// Reads the keychain rows `authorization` registers for `tx`'s sender around the step,
-    /// with `access_key` the access key that signed `tx`, if one did. `None` if a row is
-    /// unreadable.
+    /// Reads the rows `authorization` registers for `tx`'s sender, `None` if one is unreadable.
     pub(super) fn new<R: Reader>(
         reader: &mut R,
         diff: &Diff,
@@ -108,8 +106,8 @@ impl KeyAuthorizationTx {
         })
     }
 
-    /// Whether the transaction's rows are judged: not rewritten by its calls, nor rolled back by
-    /// the registration running out of the metered gas only T1 and T1A charge.
+    /// Whether the rows are judged: not rewritten by the calls nor rolled back by T1/T1A's metered
+    /// registration running out of gas.
     fn recorded(&self) -> bool {
         let spec = self.tx.block.spec;
         !self.rewritten && !(spec.is_t1() && !spec.is_t1b() && self.key.after == self.key.before)
@@ -135,7 +133,7 @@ impl fmt::Display for AuthorizedLimit {
 pub const CHECKS: &[Check<KeyAuthorizationTx>] = &[
     check! {
         id: KEY_AUTHORIZATION_SIGNER,
-        doc: "A committed transaction's key authorization is signed by the transaction's sender, the account it authorizes a key for. From T6 until T14 it may instead be signed by an active admin key of the sender that also signs the transaction with the authorization's signature type, and then names the sender as its account; an authorization that names an account always names the sender.",
+        doc: "A committed transaction's key authorization names no account other than the sender and is signed by the sender or, from T6 until T14 and when it names the sender, by an active admin key of the sender that signs the transaction with the authorization's signature type.",
         covers: ["K1"],
         judge: |a: &KeyAuthorizationTx| {
             let account = a.tx.signer();
@@ -205,7 +203,7 @@ pub const CHECKS: &[Check<KeyAuthorizationTx>] = &[
     },
     check! {
         id: KEY_AUTHORIZATION_LIMITS,
-        doc: "A committed transaction's key authorization sets, in each token it limits, the remaining amount to its last limit for the token, and from T3 the limit's max to it, its period, and the period's end to a period past the block's timestamp (0 for none). The remainder is not judged once the key spends from it in the transaction, nor before T3 when the key signs the transaction, as those spends are not logged. Not judged when the transaction's calls revoke the key or set its limits, or when the registration rolled back.",
+        doc: "A committed transaction's key authorization sets, in each token it limits, the remainder to its last limit for the token and, from T3, the max to that limit, its period, and the period's end to one period past the block's timestamp (0 for none). The remainder is not judged once the key spends from it in the transaction, nor before T3 when the key signs the transaction, whose spends are unlogged. Not judged when the transaction's calls revoke the key or set its limits, or the registration rolled back.",
         over: |a: &KeyAuthorizationTx| a.limits.iter().filter(|_| a.recorded()),
         judge: |a, l| {
             let (after, limit) = (&l.state.after, &l.limit);
@@ -243,8 +241,7 @@ mod tests {
     const TOKEN: Address = address!("20c0000000000000000000000000000000000000");
     const NOW: u64 = 1_000;
 
-    /// `authorization`, signed by [`ACCOUNT`] and committed at `spec`, with the rows it
-    /// registers.
+    /// `authorization` signed by [`ACCOUNT`] at `spec`, with the rows it registers.
     fn registered(spec: TempoHardfork, authorization: KeyAuthorization) -> KeyAuthorizationTx {
         let mut tx = (*tx(21_000, 21_000)).clone();
         tx.block.spec = spec;

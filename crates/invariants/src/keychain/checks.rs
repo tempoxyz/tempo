@@ -21,7 +21,7 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
     },
     check! {
         id: EXPIRED,
-        doc: "No committed transaction is signed by an access key that is unregistered or at or past its expiry at the block's timestamp. A key the transaction's own authorization registers is judged by the expiry it registered; at T1 and T1A that registration's gas can run out and roll it back, leaving nothing to judge.",
+        doc: "No committed transaction is signed by an access key that is unregistered or at or past its expiry at the block's timestamp. A key the transaction's own authorization registers is judged by the expiry it registered, and not at all if T1 and T1A's metered registration ran out of gas and rolled back.",
         covers: ["K8"],
         judge: |k: &AccessKeyTx| {
             let spec = k.tx.block.spec;
@@ -38,7 +38,7 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
     },
     check! {
         id: SPEND_LIMIT,
-        doc: "An access key with enforced limits spends, in each token, only what its limit has left, and each spend the keychain logs leaves exactly the limit's previous remainder less its amount. What is left starts at the limit the transaction's own authorization set, else at the full limit once a periodic limit's period has ended, else at the remainder before the transaction; a key with no limit in a token can spend none of it. Limits the transaction also sets are not judged. Before T3 the keychain logs no spends.",
+        doc: "Each spend the keychain logs for an access key with enforced limits is within what its limit in the token has left and logs exactly that less its amount as the remainder. What is left starts at the limit the transaction's own authorization set, else the full limit once a periodic limit's period has ended, else the prior remainder (none without a limit). Limits the transaction also sets are not judged. Judged from T3, the first fork that logs spends.",
         covers: ["K9", "K12"],
         since: TempoHardfork::T3,
         over: |k: &AccessKeyTx| k.limited_tokens(),
@@ -62,7 +62,7 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
     },
     check! {
         id: FEE_REFUND,
-        doc: "An access key's limit in each token it spent ends at the remainder its last spend logged, plus, in the fee token, the unused fee refunded to it: the fee charged for the transaction's gas limit less the fee for the gas it used, capped at the limit's max (unless 0). The refund applies only when the sender pays its own fee and the key is still live and limited after the transaction. The fee charge is the transaction's first logged spend. Limits the transaction also sets are not judged. Before T3 the keychain logs no spends.",
+        doc: "An access key's limit in each token it spent ends at its last logged remainder plus, in the fee token, the unused fee: the fee for the gas limit less the fee for the gas used, capped at the limit's max unless that is 0. The refund applies only when the sender pays its own fee, charged as the transaction's first logged spend, and the key is still live and limited after the transaction. Limits the transaction also sets are not judged. Judged from T3, the first fork that logs spends.",
         covers: ["K-REFUND1", "K-REFUND2"],
         since: TempoHardfork::T3,
         over: |k: &AccessKeyTx| k.limited_tokens(),
@@ -128,8 +128,7 @@ mod tests {
         }
     }
 
-    /// A transaction at T7 signed by [`KEY`], [`active`] around it, that spent `spends` of
-    /// [`TOKEN`] from a non-periodic limit of 100 with `before` left.
+    /// A T7 tx at [`NOW`] by [`KEY`] spending `spends` from a limit of 100 with `before` left.
     fn access_key_tx(before: u64, spends: Vec<AccessKeySpend>) -> AccessKeyTx {
         let mut tx = (*tx(21_000, 21_000)).clone();
         tx.block.spec = TempoHardfork::T7;
@@ -235,8 +234,7 @@ mod tests {
         assert_eq!(fired_on(&registered), [] as [&str; 0]);
     }
 
-    /// An [`access_key_tx`] whose sender paid up to 100,000 of [`TOKEN`] for its gas from a
-    /// limit of 1,000,000, used 21,000 of it, and left its limit at `after`.
+    /// [`access_key_tx`] paying a 100,000 fee from a 1,000,000 limit, 21,000 used, left at `after`.
     fn fee_paying_tx(after: u64) -> AccessKeyTx {
         let mut k = access_key_tx(1_000_000, vec![spend(100_000, 900_000)]);
         let legacy = TxLegacy {

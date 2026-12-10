@@ -93,7 +93,6 @@ fn remaining(limit: &SpendingLimitState, spec: TempoHardfork) -> U256 {
     }
 }
 
-/// The row of `account`'s key `key_id` around the step.
 fn key_around<R: Reader>(
     reader: &mut R,
     diff: &Diff,
@@ -107,7 +106,6 @@ fn key_around<R: Reader>(
     around(reader, diff, &row)
 }
 
-/// The limit of `account`'s key `key_id` in `token` around the step.
 fn limit_around<R: Reader>(
     reader: &mut R,
     diff: &Diff,
