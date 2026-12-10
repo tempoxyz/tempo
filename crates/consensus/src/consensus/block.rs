@@ -143,8 +143,8 @@ impl std::ops::Deref for Block {
 
 /// Builds a validated [`Block`], starting from [`Block::builder`].
 ///
-/// `TBlock` tracks whether the execution block was set: [`NoBlock`] until
-/// [`Builder::with_block`], then [`WithBlock`]. Only a builder holding a block can build.
+/// `TBlock` is [`NoBlock`] until [`Builder::with_block`] sets the execution block.
+/// [`Builder::build`] requires it to convert into an execution block, which [`NoBlock`] does not.
 pub(crate) struct Builder<TBlock> {
     block: TBlock,
     execution_block_encoded: EncodedBlock,
@@ -154,9 +154,6 @@ pub(crate) struct Builder<TBlock> {
 
 /// [`Builder`] state before the execution block is set.
 pub(crate) struct NoBlock;
-
-/// [`Builder`] state holding the execution block to build from.
-pub(crate) struct WithBlock<T>(T);
 
 impl<TBlock> Builder<TBlock> {
     /// Shares `execution_block_encoded` as the block's RLP byte cache, which must be empty or hold
@@ -178,19 +175,19 @@ impl<TBlock> Builder<TBlock> {
 
 impl Builder<NoBlock> {
     /// Sets the execution block to build from.
-    pub(crate) fn with_block<T>(self, block: T) -> Builder<WithBlock<T>>
+    pub(crate) fn with_block<T>(self, block: T) -> Builder<T>
     where
         T: Into<SealedOrRecoveredBlock<tempo_primitives::Block>>,
     {
         Builder {
-            block: WithBlock(block),
+            block,
             execution_block_encoded: self.execution_block_encoded,
             check_body: self.check_body,
         }
     }
 }
 
-impl<T> Builder<WithBlock<T>>
+impl<T> Builder<T>
 where
     T: Into<SealedOrRecoveredBlock<tempo_primitives::Block>>,
 {
@@ -199,7 +196,7 @@ where
     /// [`MAX_BLOCK_TRANSACTIONS`] transactions, and blocks whose RLP encoding exceeds
     /// [`MAX_RLP_BLOCK_SIZE`].
     pub(crate) fn build(self) -> Result<Block, Error> {
-        let execution_block = self.block.0.into();
+        let execution_block = self.block.into();
         if self.check_body {
             validate_body_against_header(execution_block.body(), execution_block.header())?;
         }
