@@ -797,7 +797,8 @@ interface IZonePortal {
     /// @notice TIP-1094: lowest address key version still accepted (at least 1).
     function minimumAddressVersion() external view returns (uint8);
 
-    /// @notice TIP-1094: raise the minimum accepted address key version. Only the admin.
+    /// @notice TIP-1094: raise the minimum accepted address key version. Only the admin, until
+    ///         the AccessPolicy abdication takes effect.
     function retireAddressVersionsBelow(uint8 minimumVersion) external;
 
     /// @notice Whether the zone enforces ZoneIdentity org edges.
