@@ -4,7 +4,6 @@
 //! 32-byte digest a classical signature signs in its role, like an SLH-DSA `0x06` signature.
 
 use alloy_primitives::{Address, B256};
-use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
 use sha3::{
     Shake256,
     digest::{ExtendableOutput, Update},
@@ -37,6 +36,27 @@ pub fn derive_ml_dsa_65_address(public_key: &[u8]) -> Address {
 /// Whether `signature` is a pure-mode ML-DSA-65 signature (FIPS 204 Algorithm 3, empty context)
 /// by `public_key` over `digest`.
 pub fn verify_ml_dsa_65(public_key: &[u8], signature: &[u8], digest: &B256) -> bool {
+    #[cfg(feature = "std")]
+    return verify_with_aws_lc(public_key, signature, digest);
+    #[cfg(not(feature = "std"))]
+    return verify_with_ml_dsa(public_key, signature, digest);
+}
+
+#[cfg(feature = "std")]
+fn verify_with_aws_lc(public_key: &[u8], signature: &[u8], digest: &B256) -> bool {
+    use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
+
+    // aws-lc verifies pure ML-DSA with an empty context.
+    debug_assert!(CONTEXT.is_empty());
+    UnparsedPublicKey::new(&ML_DSA_65, public_key)
+        .verify(digest.as_slice(), signature)
+        .is_ok()
+}
+
+#[cfg(any(test, not(feature = "std")))]
+fn verify_with_ml_dsa(public_key: &[u8], signature: &[u8], digest: &B256) -> bool {
+    use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
+
     let (Ok(public_key), Ok(signature)) = (
         EncodedVerifyingKey::<MlDsa65>::try_from(public_key),
         EncodedSignature::<MlDsa65>::try_from(signature),
@@ -58,7 +78,7 @@ pub fn verify_ml_dsa_65(public_key: &[u8], signature: &[u8], digest: &B256) -> b
 pub mod ml_dsa_test_utils {
     use super::*;
     use alloc::vec::Vec;
-    use ml_dsa::{B32, SigningKey};
+    use ml_dsa::{B32, MlDsa65, SigningKey};
 
     /// A deterministic ML-DSA-65 signing key derived from `seed`.
     pub fn signing_key(seed: u8) -> SigningKey<MlDsa65> {
@@ -84,7 +104,7 @@ pub mod ml_dsa_test_utils {
 mod tests {
     use super::{ml_dsa_test_utils::*, *};
     use alloc::vec::Vec;
-    use ml_dsa::B32;
+    use ml_dsa::{B32, EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
 
     #[test]
     fn lengths_match_fips_204() {
@@ -142,6 +162,29 @@ mod tests {
         // A signature over a further hash of the digest.
         let double = sign(&key, &alloy_primitives::keccak256(digest));
         assert!(!verify_ml_dsa_65(&pk, &double, &digest));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn aws_lc_matches_ml_dsa() {
+        let digest = B256::repeat_byte(0x33);
+        let key = signing_key(9);
+        let pk = public_key(&key);
+        let sig = sign(&key, &digest);
+        let mut tampered = sig.clone();
+        tampered[ML_DSA_65_SIGNATURE_LENGTH - 1] ^= 1;
+        let other_pk = public_key(&signing_key(10));
+        for (pk, sig, digest, valid) in [
+            (&pk[..], &sig[..], digest, true),
+            (&pk[..], &sig[..], B256::ZERO, false),
+            (&other_pk[..], &sig[..], digest, false),
+            (&pk[..], &tampered[..], digest, false),
+            (&pk[..], &sig[1..], digest, false),
+            (&pk[1..], &sig[..], digest, false),
+        ] {
+            assert_eq!(verify_with_aws_lc(pk, sig, &digest), valid);
+            assert_eq!(verify_with_ml_dsa(pk, sig, &digest), valid);
+        }
     }
 
     /// NIST ACVP `ML-DSA-sigVer-FIPS204` ML-DSA-65 external pure-mode vectors, as
