@@ -11,7 +11,7 @@ pub const WEBAUTHN_VERIFY_GAS: u64 = 8_000;
 
 /// Gas cost for SLH-DSA-SHAKE-128s (`0x06`) owner approval verification, excluding the calldata
 /// cost of its encoding (TIP-1190).
-pub const SLH_DSA_128S_VERIFY_GAS: u64 = 400_000;
+pub const SLH_DSA_128S_VERIFY_GAS: u64 = 128_000;
 
 /// Gas cost for ML-DSA-65 (`0x0a`) signature verification, excluding the calldata cost of its
 /// encoding (TIP-1193).

@@ -574,11 +574,7 @@ mod tests {
 
             assert!(call_verify_keychain(account, hash, signature.clone())?);
             // From T14 every access key is a regular key, never an admin key.
-            assert!(!call_verify_keychain_admin(
-                account,
-                hash,
-                signature.clone()
-            )?);
+            assert!(!call_verify_keychain_admin(account, hash, signature)?);
 
             // The same key signing another digest, such as the bare hash or another account's
             // keychain signing hash, does not verify.

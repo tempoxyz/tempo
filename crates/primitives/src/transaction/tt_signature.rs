@@ -445,7 +445,10 @@ impl PrimitiveSignature {
             }
         }
     }
-
+    /// Whether this is an SLH-DSA signature (`0x06`).
+    pub const fn is_slh_dsa(&self) -> bool {
+        matches!(self, Self::SlhDsa128s(_))
+    }
     /// Whether this is a post-quantum signature (SLH-DSA or ML-DSA).
     pub fn is_post_quantum(&self) -> bool {
         self.signature_type().is_post_quantum()
@@ -496,7 +499,7 @@ impl PrimitiveSignature {
     /// - Secp256k1: 0
     /// - P256: 5000
     /// - WebAuthn: 5000 + calldata cost of `webauthn_data`
-    /// - SLH-DSA-SHAKE-128s: 197,000 + calldata cost of its whole encoding
+    /// - SLH-DSA-SHAKE-128s: 125,000 + calldata cost of its whole encoding
     /// - ML-DSA-65: 97,000 + calldata cost of its whole encoding
     pub fn intrinsic_verification_gas(&self) -> u64 {
         // Every signature type costs at least a secp256k1 verification, so this cannot underflow.
