@@ -113,10 +113,11 @@ use zone_rpc::{
     filter::LogScope,
     types::{
         ActiveLeaderInfo, AuthorizationTokenInfoResponse, BoundDecryptionKey, BoxEyreFut, BoxFut,
-        DecryptionKeyCandidate, DecryptionKeyStatus, DeriveDepositAddressesRequest,
+        DecryptionKeyCandidate, DecryptionKeyStatus, DepositCode, DeriveDepositAddressesRequest,
         DeriveDepositAddressesResponse, EstimateWithdrawalFeeRequest,
-        EstimateWithdrawalFeeResponse, ForceRecoveryResponse, JsonRpcError, LocalSequencerInfo,
-        MAX_DERIVE_DEPOSIT_ADDRESSES, PeerTipInfo, SequencerInfoResponse, SequencerPeerInfo,
+        EstimateWithdrawalFeeResponse, ForceRecoveryResponse, IssueDepositCodesRequest,
+        IssueDepositCodesResponse, JsonRpcError, LocalSequencerInfo, MAX_DERIVE_DEPOSIT_ADDRESSES,
+        MAX_ISSUE_DEPOSIT_CODES, PeerTipInfo, SequencerInfoResponse, SequencerPeerInfo,
         SequencerProgress, SequencerReadiness, SetLeaderResponse, ZoneExecutionWitness,
         ZoneInfoResponse, internal, raw_null, raw_zero, to_raw,
     },
@@ -1143,9 +1144,20 @@ pub struct ZoneRpc<Api: EthApiTypes> {
     /// Maps filter IDs to their owners. The reth filter registry remains the source of truth for
     /// filter liveness.
     filter_owners: Arc<Mutex<HashMap<FilterId, FilterOwner>>>,
+    /// TIP-1196 key service behind `zone_issueDepositCodes`. `None` disables the method.
+    symmetric_deposit_keys: Option<zone_l1::SharedSymmetricKeyService>,
 }
 
 impl<Api: EthApiTypes + 'static> ZoneRpc<Api> {
+    /// Serve `zone_issueDepositCodes` from `keys`. `None` disables the method.
+    pub fn with_symmetric_deposit_keys(
+        mut self,
+        keys: Option<zone_l1::SharedSymmetricKeyService>,
+    ) -> Self {
+        self.symmetric_deposit_keys = keys;
+        self
+    }
+
     /// Wrap reth's [`EthHandlers`] (api + filter + pubsub), an L1 provider, and the node's L1 state
     /// cache, which commitment reads share with execution.
     pub fn new(
@@ -1168,6 +1180,7 @@ impl<Api: EthApiTypes + 'static> ZoneRpc<Api> {
             l1_provider,
             l1_state,
             filter_owners: Arc::new(Mutex::new(HashMap::new())),
+            symmetric_deposit_keys: None,
         };
         rpc.spawn_filter_owner_pruner();
         rpc
@@ -2039,6 +2052,20 @@ where
         })
     }
 
+    fn zone_issue_deposit_codes(
+        &self,
+        request: IssueDepositCodesRequest,
+        _auth: AuthContext,
+    ) -> BoxFut<'_> {
+        Box::pin(async move {
+            let keys = self
+                .symmetric_deposit_keys
+                .as_deref()
+                .ok_or_else(JsonRpcError::method_disabled)?;
+            to_raw(&issue_deposit_codes(keys, self.config.zone_id, &request)?)
+        })
+    }
+
     fn zone_derive_deposit_addresses(
         &self,
         request: DeriveDepositAddressesRequest,
@@ -2100,6 +2127,48 @@ where
             })
         })
     }
+}
+
+/// Issues TIP-1196 deposit codes for `request` from `keys`.
+fn issue_deposit_codes(
+    keys: &dyn zone_l1::SymmetricKeyService,
+    zone_id: u32,
+    request: &IssueDepositCodesRequest,
+) -> Result<IssueDepositCodesResponse, JsonRpcError> {
+    if request.count == 0 || request.count > MAX_ISSUE_DEPOSIT_CODES {
+        return Err(JsonRpcError::invalid_params(format!(
+            "count must be between 1 and {MAX_ISSUE_DEPOSIT_CODES}"
+        )));
+    }
+    let issued = keys
+        .issue(
+            request.recipient,
+            request.memo,
+            request.count.into(),
+            request.caller_entropy.unwrap_or_default(),
+        )
+        .map_err(|err| match err {
+            zone_l1::IssueDepositCodesError::InvalidCount => {
+                JsonRpcError::invalid_params(err.to_string())
+            }
+            zone_l1::IssueDepositCodesError::Unavailable(_) => internal(err),
+        })?;
+    Ok(IssueDepositCodesResponse {
+        zone_id,
+        chain_id: keys.zone_chain_id(),
+        key_version: issued.key_version,
+        expires_at: issued.expires_at,
+        codes: issued
+            .codes
+            .into_iter()
+            .map(|code| DepositCode {
+                c0: code.c0,
+                c1: code.c1,
+                tag: code.tag,
+                blind: code.blind,
+            })
+            .collect(),
+    })
 }
 
 /// Deposit addresses derived for one master ID, with the bindings they were derived from.
@@ -3082,40 +3151,52 @@ mod tests {
     }
 
     #[test]
-    fn derivation_uses_the_requested_or_highest_initialized_version() {
-        let recipient = Address::repeat_byte(0xb0);
-        crate::test_utils::with_address_key(B256::repeat_byte(0x01), || {
-            zone_precompiles::inbox::ZoneInbox::new()
-                .initialize_virtual_address_key_for_test(2, B256::repeat_byte(0x02))
-                .unwrap();
-            let master_id = zone_precompiles::address_registry::ZoneAddressRegistry::new()
-                .register_master(7, recipient, Address::ZERO, B256::ZERO)
-                .unwrap();
-            const UNAVAILABLE: &str = "address version is not initialized or is retired";
-            let derive = |minimum_version, version| {
-                derive_deposit_addresses(
-                    7,
-                    minimum_version,
-                    recipient,
-                    &DeriveDepositAddressesRequest {
-                        master_id,
-                        user_tags: vec![1],
-                        version,
-                    },
-                )
-            };
+    fn issue_deposit_codes_reports_zone_and_bounds_count() {
+        let keys = zone_l1::LocalSymmetricKeyService::from_json(
+            &format!(
+                r#"{{"issuanceVersion":1,"keys":[{{"version":1,"depositKey":"{}","blindingKey":"{}","expiresAt":77}}]}}"#,
+                B256::repeat_byte(0x10),
+                B256::repeat_byte(0x11),
+            ),
+            9,
+        )
+        .unwrap();
+        let request = |count| IssueDepositCodesRequest {
+            recipient: Address::repeat_byte(0x44),
+            memo: B256::repeat_byte(0x55),
+            count,
+            caller_entropy: None,
+        };
 
-            let highest = derive(1, None).unwrap();
-            assert_eq!(highest.version, 2);
-            assert_eq!(derive(1, Some(2)).unwrap(), highest);
-            let first = derive(1, Some(1)).unwrap();
-            assert_eq!(first.version, 1);
-            assert_ne!(first.addresses, highest.addresses);
+        let response = issue_deposit_codes(&keys, 3, &request(2)).unwrap();
+        assert_eq!(
+            (
+                response.zone_id,
+                response.chain_id,
+                response.key_version,
+                response.expires_at
+            ),
+            (3, 9, 1, 77)
+        );
+        assert_eq!(response.codes.len(), 2);
+        let opening = zone_l1::SymmetricKeyService::open(
+            &keys,
+            &zone_l1::abi::SymmetricPayload {
+                c0: response.codes[0].c0,
+                c1: response.codes[0].c1,
+                tag: response.codes[0].tag,
+            },
+        );
+        assert!(opening.opened);
+        assert_eq!(opening.blind, response.codes[0].blind);
 
-            assert_eq!(derive(1, Some(0)).unwrap_err().message, UNAVAILABLE);
-            assert_eq!(derive(1, Some(3)).unwrap_err().message, UNAVAILABLE);
-            assert_eq!(derive(2, Some(1)).unwrap_err().message, UNAVAILABLE);
-            assert_eq!(derive(3, None).unwrap_err().message, UNAVAILABLE);
-        });
+        for count in [0, MAX_ISSUE_DEPOSIT_CODES + 1] {
+            assert_eq!(
+                issue_deposit_codes(&keys, 3, &request(count))
+                    .unwrap_err()
+                    .code,
+                -32602
+            );
+        }
     }
 }

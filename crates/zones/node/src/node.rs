@@ -214,6 +214,8 @@ pub struct ZoneSequencerAddOnsConfig {
     /// Depositor and transfer allowlist enforced while leading. `None` credits every deposit and
     /// admits every transfer.
     pub deposit_allowlist: Option<DepositAllowlist>,
+    /// TIP-1196 key service that opens symmetric deposits. `None` bounces every one.
+    pub symmetric_deposit_keys: Option<zone_l1::SharedSymmetricKeyService>,
 }
 
 /// Configuration for the Zone redacted RPC server extension.
@@ -225,6 +227,8 @@ pub struct ZoneRedactedRpcConfig {
     pub zone_id: u32,
     /// Max duration for redacted RPC auth.
     pub max_auth_token_validity: Duration,
+    /// TIP-1196 key service that serves `zone_issueDepositCodes`. `None` disables the method.
+    pub symmetric_deposit_keys: Option<zone_l1::SharedSymmetricKeyService>,
 }
 
 /// Tempo Zone node type configuration.
@@ -1066,6 +1070,7 @@ where
                 proof_collector.clone(),
             )
             .with_deposit_allowlist(config.deposit_allowlist.clone())
+            .with_symmetric_deposit_keys(config.symmetric_deposit_keys.clone())
             .with_zone_state(crate::engine::zone_state_reader(provider.clone()));
             task_executor.spawn_critical_task("zone-engine", engine.run());
 
@@ -1587,13 +1592,16 @@ where
             max_response_size,
             zone_portal: portal_address,
         };
-        let api: Arc<dyn ZoneRpcApi> = Arc::new(ZoneRpc::new(
-            eth_handlers,
-            redacted_rpc_config.clone(),
-            enabled_tokens,
-            l1_provider,
-            l1_state_cache,
-        ));
+        let api: Arc<dyn ZoneRpcApi> = Arc::new(
+            ZoneRpc::new(
+                eth_handlers,
+                redacted_rpc_config.clone(),
+                enabled_tokens,
+                l1_provider,
+                l1_state_cache,
+            )
+            .with_symmetric_deposit_keys(config.symmetric_deposit_keys.clone()),
+        );
         let local_addr = start_redacted_rpc(redacted_rpc_config, api).await?;
         info!(target: "reth::cli", %local_addr, "Redacted zone RPC server started");
 

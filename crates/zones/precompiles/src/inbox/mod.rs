@@ -32,7 +32,7 @@ use tempo_precompiles::{
 };
 use tempo_precompiles_macros::contract;
 use zone_primitives::{
-    constants::{ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS, decode_l1_chain_id},
+    constants::{ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS},
     deposit_queue::DepositRangeEnd,
 };
 
@@ -223,7 +223,6 @@ impl ZoneInbox {
                     };
                     self.process_symmetric_deposit(
                         &mut outbox,
-                        zone_id,
                         current_hash,
                         deposit,
                         opening,
@@ -416,7 +415,6 @@ impl ZoneInbox {
     fn process_symmetric_deposit(
         &mut self,
         outbox: &mut ZoneOutbox,
-        zone_id: u32,
         current_hash: B256,
         deposit: SymmetricDeposit,
         opening: SymmetricOpening,
@@ -429,11 +427,8 @@ impl ZoneInbox {
             return self.fail_symmetric_deposit(outbox, current_hash, deposit);
         }
 
-        let tempo_chain_id = decode_l1_chain_id(self.storage.chain_id())
-            .map_err(|_| ZoneInboxError::invalid_symmetric_opening())?;
         let preimage = symmetric_deposit::tag_preimage(
-            tempo_chain_id,
-            zone_id,
+            self.storage.chain_id(),
             opening.blind,
             opening.recipient,
             opening.memo,

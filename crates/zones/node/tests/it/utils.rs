@@ -1335,6 +1335,7 @@ impl ZoneTestNode {
                     withdrawal_poll_interval: Duration::from_secs(5),
                     withdrawal_batch_limits: Default::default(),
                     deposit_allowlist: deposit_allowlist.clone(),
+                    symmetric_deposit_keys: None,
                 });
             }
         }

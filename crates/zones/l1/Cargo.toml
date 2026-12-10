@@ -50,14 +50,15 @@ parking_lot.workspace = true
 rayon.workspace = true
 schnellru.workspace = true
 serde = { workspace = true, features = ["alloc", "derive"] }
+serde_json = { workspace = true, default-features = true }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url = "2"
+zeroize.workspace = true
 
 [dev-dependencies]
 alloy-rlp.workspace = true
 const-hex.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
-serde_json = { workspace = true, default-features = true }
 test-case.workspace = true
