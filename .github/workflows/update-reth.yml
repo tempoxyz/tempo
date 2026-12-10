@@ -15,9 +15,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  issues: write
-  pull-requests: write
+  contents: read
 
 env:
   # Allow Aegis to finish its 90-second Socket lookup before Cargo times out.
@@ -30,49 +28,43 @@ env:
   TEMPO_DEVNET_RPC_URL: ${{ secrets.TEMPO_DEVNET_RPC_URL }}
 
 jobs:
-  update:
+  prepare:
     permissions:
-      contents: write
-      issues: write
-      pull-requests: write
+      contents: read
       id-token: write
-    name: Update reth dependencies
-    if: ${{ github.event_name != 'schedule' || github.repository == 'tempoxyz/tempo' }}
+    name: Prepare reth dependency update
+    if: github.repository == 'tempoxyz/tempo' && github.ref == 'refs/heads/main'
+    outputs:
+      candidate-artifact: ${{ steps.bundle.outputs.artifact-id }}
+      bumped: ${{ steps.update.outputs.bumped }}
+      old-rev: ${{ steps.update.outputs.old_rev }}
+      new-rev: ${{ steps.update.outputs.new_rev }}
+      previous-head: ${{ steps.detect.outputs.previous_head }}
+      clippy-passed: ${{ steps.check-loop.outputs.clippy_passed }}
+      test-passed: ${{ steps.test-loop.outputs.test_passed }}
     runs-on: depot-ubuntu-latest-32
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       # ── checkout ───────────────────────────────────────────────
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 # zizmor: ignore[artipacked]
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
-          token: ${{ secrets.DEREK_UPDATE_RETH_TOKEN }}
+          persist-credentials: false
 
-      # ── git identity (use Derek's account) ─────────────────────
       - name: Configure git
-        env:
-          GH_TOKEN: ${{ secrets.DEREK_UPDATE_RETH_TOKEN }}
         run: |
-          USER_JSON=$(gh api /user)
-          GIT_NAME=$(echo "$USER_JSON" | jq -r '.name // .login')
-          GIT_ID=$(echo "$USER_JSON" | jq -r '.id')
-          GIT_LOGIN=$(echo "$USER_JSON" | jq -r '.login')
-          git config user.name "$GIT_NAME"
-          git config user.email "${GIT_ID}+${GIT_LOGIN}@users.noreply.github.com"
+          git config user.name 'tempo-github-sts[bot]'
+          git config user.email '312736176+tempo-github-sts[bot]@users.noreply.github.com'
+          git update-ref refs/remotes/origin/main "$GITHUB_SHA"
 
-      # ── setup working branch ─────────────────────────────────
       - name: Setup working branch
         id: detect
-        env:
-          GH_TOKEN: ${{ secrets.DEREK_UPDATE_RETH_TOKEN }}
         run: |
-          EXISTING_PR=$(gh pr list --head reth-auto-bump --base main --state open --json number --jq '.[0].number // empty')
-          if [ -n "$EXISTING_PR" ]; then
-            echo "existing_pr=$EXISTING_PR" >> "$GITHUB_OUTPUT"
-            echo "Found existing PR #$EXISTING_PR"
-          fi
+          previous_head=$(git rev-parse --verify origin/reth-auto-bump 2>/dev/null || true)
+          echo "previous_head=$previous_head" >> "$GITHUB_OUTPUT"
 
           if git rev-parse --verify origin/reth-auto-bump >/dev/null 2>&1; then
             echo "Continuing on existing reth-auto-bump branch, rebasing onto main"
@@ -162,7 +154,7 @@ jobs:
       - name: Update reth rev in Cargo.toml
         id: update
         env:
-          GH_TOKEN: ${{ secrets.DEREK_UPDATE_RETH_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           # Base rev from main branch (what we're upgrading FROM)
           BASE_REV=$(git show origin/main:Cargo.toml | grep -m1 'paradigmxyz/reth' | sed 's/.*rev = "\([^"]*\)".*/\1/')
@@ -398,369 +390,60 @@ jobs:
             echo "Zepter check passed."
           fi
 
-      # ── push ───────────────────────────────────────────────────
-      - name: Push working branch
+      - name: Package candidate commits
         if: steps.update.outputs.bumped == 'true'
         run: |
-          git push --force-with-lease origin reth-auto-bump
+          git merge-base --is-ancestor "$GITHUB_SHA" HEAD
+          git bundle create "$RUNNER_TEMP/reth-bump.bundle" refs/heads/reth-auto-bump "^$GITHUB_SHA"
 
-      # ── create / update PR ─────────────────────────────────────
-      - name: Create or update PR
+      - name: Upload candidate
+        id: bundle
         if: steps.update.outputs.bumped == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.DEREK_UPDATE_RETH_TOKEN }}
-          AMP_API_KEY: ${{ secrets.AMP_API_KEY }}
-          DETECT_EXISTING_PR: ${{ steps.detect.outputs.existing_pr }}
-        run: |
-          DATE=$(date -u +%Y-%m-%d)
-          TITLE="deps: update reth from main ($DATE)"
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: reth-bump-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/reth-bump.bundle
+          if-no-files-found: error
+          retention-days: 1
 
-          # Always compute revs by reading Cargo.toml on each branch.
-          # steps.update.outputs.old_rev/new_rev are empty when no bump was
-          # needed this run (branch already had the latest rev).
-          OLD_REV=$(git show origin/main:Cargo.toml | grep -m1 'paradigmxyz/reth' | sed 's/.*rev = "\([^"]*\)".*/\1/')
-          NEW_REV=$(grep -m1 'paradigmxyz/reth' Cargo.toml | sed 's/.*rev = "\([^"]*\)".*/\1/')
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.bumped == 'true'
+    permissions:
+      contents: read
+      checks: read
+      statuses: read
+      pull-requests: read
+      id-token: write
+    uses: ./.github/workflows/update-reth-publish.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    with:
+      candidate-artifact: ${{ needs.prepare.outputs.candidate-artifact }}
+      previous-head: ${{ needs.prepare.outputs.previous-head }}
+      new-rev: ${{ needs.prepare.outputs.new-rev }}
 
-          # Build PR body in a temp file to avoid shell quoting issues
-          {
-            echo "Automated nightly update of reth dependencies from \`paradigmxyz/reth\` main branch."
-            echo ""
+  notify:
+    needs: [prepare, publish]
+    if: ${{ !cancelled() && github.repository == 'tempoxyz/tempo' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
 
-            if [ -n "$OLD_REV" ] && [ -n "$NEW_REV" ] && [ "$OLD_REV" != "$NEW_REV" ]; then
-              # Summarize upstream reth changes
-              echo "## Upstream reth changes"
-              echo ""
-              echo "[\`${OLD_REV:0:7}...${NEW_REV:0:7}\`](https://github.com/paradigmxyz/reth/compare/${OLD_REV}...${NEW_REV})"
-              echo ""
-
-              RETH_LOG=$(gh api "repos/paradigmxyz/reth/compare/${OLD_REV}...${NEW_REV}" \
-                --jq '[.commits[] | "- " + (.commit.message | split("\n")[0])] | join("\n")' 2>/dev/null || true)
-              if [ -n "$RETH_LOG" ]; then
-                set +e
-                RETH_SUMMARY=$(echo "$RETH_LOG" | amp-run -x "Summarize these upstream reth commit messages into a concise markdown bullet list \
-                  grouped by area (e.g. Engine, RPC, Trie, DB, Perf, Bench, Testing). Use bold **Area** headers. \
-                  Merge related commits into single bullets. Skip CI/doc-only changes unless significant. \
-                  When referencing PRs, use full GitHub markdown links like [#1234](https://github.com/paradigmxyz/reth/pull/1234) — never bare #1234. \
-                  Do NOT include any preamble or explanation, just the grouped bullet list." 2>&1)
-                RETH_SUMMARY_EXIT=$?
-                set -e
-                if [ "$RETH_SUMMARY_EXIT" -eq 0 ]; then
-                  echo "$RETH_SUMMARY"
-                else
-                  echo "::warning::Failed to summarize upstream reth commits with Amp (exit $RETH_SUMMARY_EXIT)"
-                  echo "$RETH_SUMMARY"
-                  echo "$RETH_LOG"
-                fi
-                echo ""
-              fi
-            fi
-
-            # Summarize source migrations using Amp
-            SOURCE_DIFF=$(git diff origin/main -- '*.rs' '*.toml' ':!Cargo.lock' 2>/dev/null || true)
-            if [ -n "$SOURCE_DIFF" ]; then
-              echo "## Migrations"
-              echo ""
-              set +e
-              SUMMARY=$(echo "$SOURCE_DIFF" | amp-run -x "Summarize the following code changes as a concise markdown bullet list. \
-                Each bullet should describe what was migrated and why (e.g. API rename, parameter change, removed method). \
-                Do NOT include any preamble or explanation, just the bullet list." 2>&1)
-              SUMMARY_EXIT=$?
-              set -e
-              if [ "$SUMMARY_EXIT" -eq 0 ]; then
-                echo "$SUMMARY"
-              else
-                echo "::warning::Failed to summarize source migrations with Amp (exit $SUMMARY_EXIT)"
-                echo "$SUMMARY"
-                git diff --stat origin/main -- '*.rs' '*.toml' ':!Cargo.lock' 2>/dev/null || true
-              fi
-              echo ""
-            fi
-
-            echo "[GitHub Workflow](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
-          } > /tmp/pr-body.txt
-
-          # Skip PR if there are no commits between the branches
-          COMMITS_AHEAD=$(git rev-list --count origin/main..reth-auto-bump 2>/dev/null || echo "0")
-          if [ "$COMMITS_AHEAD" = "0" ]; then
-            echo "No commits ahead of main — nothing to PR"
-            exit 0
-          fi
-
-          # Check for existing PR
-          EXISTING_PR="${DETECT_EXISTING_PR}"
-
-          echo "PR title: $TITLE"
-          echo "Commits ahead: $COMMITS_AHEAD"
-          echo "Existing PR: ${EXISTING_PR:-none}"
-          echo "::group::Existing PRs for reth-auto-bump"
-          gh pr list --head reth-auto-bump --base main --state all || true
-          echo "::endgroup::"
-
-          if [ -n "$EXISTING_PR" ]; then
-            echo "Updating existing PR #$EXISTING_PR"
-            set +e
-            PR_OUTPUT=$(gh pr edit "$EXISTING_PR" --title "$TITLE" --body-file /tmp/pr-body.txt 2>&1)
-            PR_EXIT=$?
-            set -e
-            echo "$PR_OUTPUT"
-            if [ "$PR_EXIT" -ne 0 ]; then
-              echo "::error::gh pr edit failed with exit code $PR_EXIT"
-              exit "$PR_EXIT"
-            fi
-          else
-            echo "Creating new PR"
-            set +e
-            PR_OUTPUT=$(gh pr create \
-              --base main \
-              --head reth-auto-bump \
-              --title "$TITLE" \
-              --body-file /tmp/pr-body.txt \
-              --label A-dependencies 2>&1)
-            PR_EXIT=$?
-            set -e
-            echo "$PR_OUTPUT"
-            if [ "$PR_EXIT" -ne 0 ]; then
-              echo "::error::gh pr create failed with exit code $PR_EXIT"
-              exit "$PR_EXIT"
-            fi
-          fi
-
-          PR_NUMBER="${EXISTING_PR:-}"
-          if [ -z "$PR_NUMBER" ]; then
-            PR_NUMBER=$(gh pr view reth-auto-bump --json number --jq '.number')
-          fi
-
-          BENCH_COMMAND="derek bench preset=tip20 slack"
-          EXISTING_BENCH_COMMENT=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-            --paginate \
-            --jq ".[] | select(.body == \"${BENCH_COMMAND}\") | .id" \
-            | head -n1)
-          if [ -n "$EXISTING_BENCH_COMMENT" ]; then
-            echo "Benchmark command already posted on PR #${PR_NUMBER} as comment ${EXISTING_BENCH_COMMENT}"
-          else
-            echo "Posting benchmark command on PR #${PR_NUMBER}"
-            gh pr comment "$PR_NUMBER" --body "$BENCH_COMMAND"
-          fi
-
-      # ── wait for CI and fix failures ─────────────────────────
-      - name: Wait for CI and fix failures
-        if: steps.update.outputs.bumped == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.DEREK_UPDATE_RETH_TOKEN }}
-          AMP_API_KEY: ${{ secrets.AMP_API_KEY }}
-        run: |
-          PR_BRANCH="reth-auto-bump"
-
-          CI_TIMEOUT_MINUTES=30
-          MAX_CI_FIX_ATTEMPTS=10
-          CI_FIX_DEADLINE=$((SECONDS + 3600))  # 60 minutes for the whole fix cycle
-          ci_fix_attempt=0
-
-          while true; do
-            ci_fix_attempt=$((ci_fix_attempt + 1))
-            if [ "$ci_fix_attempt" -gt "$MAX_CI_FIX_ATTEMPTS" ] || [ "$SECONDS" -ge "$CI_FIX_DEADLINE" ]; then
-              echo "::error::CI fix loop gave up after $((ci_fix_attempt - 1)) attempts / $((SECONDS / 60))m"
-              exit 1
-            fi
-            # Checks must belong to the commit just pushed: right after a push, the PR can still
-            # report the previous head's checks, whose stale failures would send Amp a problem it
-            # already fixed (and then give up when Amp finds nothing to change).
-            # Once the head has matched, later pushes (e.g. a maintainer's manual fix) are followed
-            # like before, since gh pr checks always reports the PR's current head.
-            EXPECTED_SHA=$(git rev-parse HEAD)
-            echo "Polling CI checks for $EXPECTED_SHA..."
-            HEAD_WAIT_START=$SECONDS
-            HEAD_MATCHED=false
-            while [ "$HEAD_MATCHED" != "true" ]; do
-              PR_HEAD_SHA=$(gh pr view "$PR_BRANCH" --json headRefOid --jq '.headRefOid' 2>/dev/null || true)
-              if [ "$PR_HEAD_SHA" = "$EXPECTED_SHA" ]; then
-                HEAD_MATCHED=true
-              elif [ $(( SECONDS - HEAD_WAIT_START )) -ge 600 ]; then
-                echo "::error::PR head is still ${PR_HEAD_SHA:-unknown}, expected $EXPECTED_SHA after 10m"
-                exit 1
-              else
-                echo "Waiting for the PR head to become $EXPECTED_SHA (now ${PR_HEAD_SHA:-unknown})..."
-                sleep 15
-              fi
-            done
-
-            # The stuck-CI timer starts once CI can run on the pushed commit.
-            WAIT_START=$SECONDS
-            # Gate checks that every CI run reports; until all of them appear, CI hasn't fully
-            # started and an empty pending list doesn't mean it passed.
-            EXPECTED_CHECKS='["lint success","specs success","test success"]'
-            while true; do
-
-              STATUS=$(gh pr checks "$PR_BRANCH" --json bucket,name,state 2>&1) || true
-              # gh pr checks may return non-JSON (e.g. "no checks reported") before CI starts
-              if ! echo "$STATUS" | jq empty 2>/dev/null; then
-                echo "Waiting for CI to start (gh pr checks returned non-JSON)..."
-                sleep 60
-                continue
-              fi
-
-              # Check for any failures immediately
-              FAILED=$(echo "$STATUS" | jq -r '[.[] | select(.state == "FAILURE" or .state == "ERROR")] | .[].name' 2>/dev/null || true)
-              if [ -n "$FAILED" ]; then
-                echo "Found failed checks (not waiting for others): $FAILED"
-                break
-              fi
-
-              # External reviews run after this loop posts their commands, so they must not
-              # block the pre-audit CI gate. Failed reviews are still handled above.
-              # Tempo Network E2E runs on Argo and can take longer than CI_TIMEOUT_MINUTES,
-              # so it is not waited on: only a failure reported before the other checks
-              # finish is handled above, and a later E2E failure is left to reviewers.
-              PENDING=$(echo "$STATUS" | jq -r '[.[] | select((.state == "PENDING" or .state == "QUEUED" or .state == "IN_PROGRESS") and .name != "Review" and .name != "Cyclops audit run" and .name != "Tempo Network E2E")] | length')
-              MISSING=$(echo "$STATUS" | jq -r --argjson expected "$EXPECTED_CHECKS" '$expected - map(.name) | join(", ")')
-              if [ "$PENDING" = "0" ] 2>/dev/null && [ -n "$MISSING" ]; then
-                if [ $(( (SECONDS - WAIT_START) / 60 )) -ge "$CI_TIMEOUT_MINUTES" ]; then
-                  echo "::error::Gate checks never reported after ${CI_TIMEOUT_MINUTES}m: $MISSING"
-                  exit 1
-                fi
-                echo "Waiting for gate checks to report: $MISSING"
-                sleep 60
-                continue
-              fi
-              if [ "$PENDING" = "0" ] 2>/dev/null; then
-                echo "All CI checks passed!"
-                PR_NUMBER=$(gh pr view "$PR_BRANCH" --json number --jq '.number')
-
-                BENCH_COMMAND="derek bench preset=tip20 slack"
-                EXISTING_BENCH_COMMENT=$(gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" \
-                  --paginate \
-                  --jq ".[] | select(.body == \"${BENCH_COMMAND}\") | .id" \
-                  | head -n1)
-                if [ -n "$EXISTING_BENCH_COMMENT" ]; then
-                  echo "Benchmark command already posted on PR #${PR_NUMBER} as comment ${EXISTING_BENCH_COMMENT}"
-                else
-                  echo "Posting benchmark command on PR #${PR_NUMBER}"
-                  gh pr comment "$PR_NUMBER" --body "$BENCH_COMMAND"
-                fi
-
-                CYCLOPS_COMMAND='cyclops audit note="Review every upstream reth commit included in the revision diff."'
-                echo "Posting Cyclops command on PR #${PR_NUMBER}"
-                gh pr comment "$PR_NUMBER" --body "$CYCLOPS_COMMAND"
-                exit 0
-              fi
-
-              # Check for stuck jobs
-              ELAPSED=$(( (SECONDS - WAIT_START) / 60 ))
-              if [ "$ELAPSED" -ge "$CI_TIMEOUT_MINUTES" ]; then
-                echo "CI checks stuck for ${ELAPSED}m — investigating with Amp..."
-                STUCK_NAMES=$(echo "$STATUS" | jq -r '[.[] | select((.state == "PENDING" or .state == "QUEUED" or .state == "IN_PROGRESS") and .name != "Review" and .name != "Cyclops audit run" and .name != "Tempo Network E2E")] | map(.name) | join(", ")')
-
-                # Fetch logs from in-progress runs for the current HEAD commit
-                HEAD_SHA=$(gh pr view "$PR_BRANCH" --json headRefOid --jq '.headRefOid')
-                {
-                  echo "Some CI jobs on this PR have been running for over ${CI_TIMEOUT_MINUTES} minutes and appear stuck."
-                  echo "Investigate why these tests might be hanging. Look at the logs below for clues — common causes include"
-                  echo "deadlocks, infinite loops, tests waiting on network/RPC connections that never resolve, or resource exhaustion."
-                  echo "Fix the root cause in the source code if possible."
-                  echo ""
-                  echo "Stuck jobs: ${STUCK_NAMES}"
-                  echo ""
-                  echo "Logs from stuck jobs:"
-                  while IFS= read -r run_id; do
-                    [ -z "$run_id" ] && continue
-                    echo "Fetching logs for in-progress run $run_id..." >&2
-                    echo ""
-                    echo "=== run ${run_id} ==="
-                    LOG=$(gh run view "$run_id" --log 2>&1 || true)
-                    # Show error/panic lines with context, plus the tail for general state
-                    echo "$LOG" | grep -n -i -E 'panic|error\[|FAILED|timed out|deadlock|stack overflow' -B2 -A5 | head -200 || true
-                    echo "--- last 200 lines ---"
-                    echo "$LOG" | tail -200
-                  done < <(gh run list --branch "$PR_BRANCH" --commit "$HEAD_SHA" --status in_progress --json databaseId --jq '.[].databaseId')
-                } > /tmp/amp-prompt.txt
-
-                PRE_SHA=$(git rev-parse HEAD)
-
-                echo "::group::Amp stuck CI investigation"
-                amp-run --dangerously-allow-all -x < /tmp/amp-prompt.txt
-                echo "::endgroup::"
-
-                if [ -n "$(git status --porcelain)" ]; then
-                  git add -A
-                  git commit -m "fix: resolve stuck CI jobs from reth update ($(date -u +%Y-%m-%d))"
-                  git push origin "$PR_BRANCH"
-                elif [ "$(git rev-parse HEAD)" = "$PRE_SHA" ]; then
-                  echo "Amp made no changes for stuck jobs — giving up"
-                  exit 1
-                else
-                  # Amp committed itself; make sure the commit CI is polled for is pushed
-                  git push origin "HEAD:$PR_BRANCH"
-                fi
-                # Restart the outer loop to wait for new CI run
-                continue 2
-              fi
-
-              echo "CI still running ($PENDING checks pending, ${ELAPSED}m elapsed), no failures yet..."
-              sleep 60
-            done
-
-            # We get here when FAILED is non-empty
-            FAILED_NAMES=$(echo "$STATUS" | jq -r '[.[] | select(.state == "FAILURE" or .state == "ERROR")] | map(.name) | join(", ")')
-            echo "Failed checks: $FAILED_NAMES"
-
-            # Fetch logs from failed runs for the current HEAD commit
-            HEAD_SHA=$(gh pr view "$PR_BRANCH" --json headRefOid --jq '.headRefOid')
-            {
-              echo "The CI checks on this PR are failing. Please fix the issues."
-              echo "You may also bump non-reth dependency versions in Cargo.toml files if needed (e.g. revm, alloy),"
-              echo "but do NOT modify the reth rev or git source specifications in any Cargo.toml —"
-              echo "those have already been updated by the workflow."
-              echo ""
-              echo "IMPORTANT: Do NOT suppress warnings with #[allow(...)]. Instead, migrate the code"
-              echo "to use the new non-deprecated APIs. Look at the upstream reth source code to understand"
-              echo "what replaced the deprecated items."
-              echo ""
-              echo "Here are the CI failure logs:"
-              while IFS= read -r run_id; do
-                [ -z "$run_id" ] && continue
-                echo "Fetching logs for failed run $run_id..." >&2
-                echo ""
-                echo "=== run ${run_id} ==="
-                gh run view "$run_id" --log-failed 2>&1 | tail -200 || true
-              done < <(gh run list --branch "$PR_BRANCH" --commit "$HEAD_SHA" --status failure --json databaseId --jq '.[].databaseId')
-            } > /tmp/amp-prompt.txt
-
-            PRE_SHA=$(git rev-parse HEAD)
-
-            echo "::group::Amp CI fix"
-            amp-run --dangerously-allow-all -x < /tmp/amp-prompt.txt
-            echo "::endgroup::"
-
-            # Amp may have committed+pushed already; also handle uncommitted changes
-            if [ -n "$(git status --porcelain)" ]; then
-              git add -A
-              git commit -m "fix: resolve CI failures from reth update ($(date -u +%Y-%m-%d))"
-              git push origin "$PR_BRANCH"
-            elif [ "$(git rev-parse HEAD)" = "$PRE_SHA" ]; then
-              echo "Amp made no changes but CI is still failing — giving up"
-              exit 1
-            else
-              # Amp committed itself; make sure the commit CI is polled for is pushed
-              git push origin "HEAD:$PR_BRANCH"
-            fi
-          done
-
-      # ── incident.io alert ──────────────────────────────────────
-      # Pages reth on-call through incident.io's Reth CI source (which posts to
-      # #eng-reth-alerts) when the update fails, and resolves the same alert on the
-      # next successful bump. Fails loudly if a failure cannot be sent.
       - name: Update incident.io alert
-        if: ${{ !cancelled() && github.repository == 'tempoxyz/tempo' && github.ref == 'refs/heads/main' }}
         env:
-          GH_TOKEN: ${{ secrets.DEREK_UPDATE_RETH_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           INCIDENT_IO_URL: ${{ secrets.INCIDENT_IO_RETH_CI_URL }}
           INCIDENT_IO_TOKEN: ${{ secrets.INCIDENT_IO_RETH_CI_TOKEN }}
-          JOB_STATUS: ${{ job.status }}
-          OLD_REV: ${{ steps.update.outputs.old_rev }}
-          NEW_REV: ${{ steps.update.outputs.new_rev }}
-          BUMPED: ${{ steps.update.outputs.bumped }}
-          CLIPPY_PASSED: ${{ steps.check-loop.outputs.clippy_passed }}
-          TEST_PASSED: ${{ steps.test-loop.outputs.test_passed }}
+          JOB_STATUS: ${{ ((needs.prepare.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.publish.result)) && 'success' || 'failure') }}
+          OLD_REV: ${{ needs.prepare.outputs.old-rev }}
+          NEW_REV: ${{ needs.prepare.outputs.new-rev }}
+          BUMPED: ${{ needs.prepare.outputs.bumped }}
+          CLIPPY_PASSED: ${{ needs.prepare.outputs.clippy-passed }}
+          TEST_PASSED: ${{ needs.prepare.outputs.test-passed }}
           SHA: ${{ github.sha }}
           BRANCH: ${{ github.ref_name }}
         run: |
@@ -790,6 +473,7 @@ jobs:
             exit 0
           fi
 
+          export GH_REPO="$GITHUB_REPOSITORY"
           RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           PR_URL=$(gh pr list --head reth-auto-bump --base main --state open --json url --jq '.[0].url // empty' 2>/dev/null || true)
 
