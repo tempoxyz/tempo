@@ -54,7 +54,8 @@ impl Network {
             zones.len()
         );
         let l1 = Rc::new(L1TestNode::start().await?);
-        let accounts = signers::<A>();
+        // Dev org members, so zone transfers work once enabled.
+        let accounts = std::array::from_fn(|index| super::signer_at(100 + index as u32));
         let sequencers = signers::<Z>();
         l1.fund_users(
             std::iter::once((l1.admin_address(), GAS_FUNDING))

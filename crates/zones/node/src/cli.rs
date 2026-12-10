@@ -1,10 +1,12 @@
 //! Tempo Zone CLI.
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{net::SocketAddr, num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
 
 use alloy_primitives::Address;
 use alloy_provider::{Provider, ProviderBuilder};
+use alloy_rpc_client::RpcClient;
 use alloy_signer_local::PrivateKeySigner;
+use alloy_transport::layers::RetryBackoffLayer;
 use clap::{Arg, ArgAction, Args, CommandFactory, FromArgMatches};
 use eyre::OptionExt as _;
 use reth_chainspec::EthChainSpec as _;
@@ -13,6 +15,7 @@ use reth_ethereum::cli::{Cli, ExtendedCommand};
 use reth_rpc_server_types::DefaultRpcModuleValidator;
 use reth_tracing::tracing::{info, warn};
 use tempo_alloy::TempoNetwork;
+use tempo_chainspec::zone_verifier::PcrPolicy;
 use tempo_precompiles::zone_factory::portal_address;
 use zeroize::Zeroizing;
 use zone_chainspec::{ZoneChainSpec, ZoneChainSpecParser};
@@ -78,12 +81,23 @@ pub type ZoneNodeCli =
 pub enum ZoneSubcommand {
     /// Initialize a fresh database with TIP20 bloat committed in Zone genesis.
     InitFromBinaryDump(Box<InitZoneFromBinaryDump>),
+    /// Historical execution corpus: capture an archive range once, replay it without a database
+    /// or L1 access.
+    #[cfg(feature = "corpus")]
+    #[command(subcommand)]
+    Corpus(crate::corpus::CorpusCommand),
 }
 
 impl ExtendedCommand for ZoneSubcommand {
     fn execute(self, runner: CliRunner) -> eyre::Result<()> {
         match self {
             Self::InitFromBinaryDump(command) => {
+                let runtime = runner.runtime();
+                runner.run_blocking_until_ctrl_c(command.execute(runtime))?;
+                Ok(())
+            }
+            #[cfg(feature = "corpus")]
+            Self::Corpus(command) => {
                 let runtime = runner.runtime();
                 runner.run_blocking_until_ctrl_c(command.execute(runtime))?;
                 Ok(())
@@ -234,10 +248,22 @@ fn run_node(mut cli: ZoneNodeCli, l1_access: CliL1Access) -> eyre::Result<()> {
         if !additional_decryption_keys.is_empty() {
             node = node.with_deposit_decryption_keys(additional_decryption_keys);
         }
+        if args.require_enabled_token_balance {
+            node = node.with_enabled_token_balance_admission();
+        }
 
         let data_dir = builder.config().datadir().data_dir().to_path_buf();
         let zone_chain_id = builder.config().chain.chain_id();
-        node = configure_sequencing(&args, zone_id, zone_chain_id, &data_dir, node).await?;
+        let zone_verifier_pcrs = builder.config().chain.inner.zone_verifier_pcrs.clone();
+        node = configure_sequencing(
+            &args,
+            zone_id,
+            zone_chain_id,
+            &zone_verifier_pcrs,
+            &data_dir,
+            node,
+        )
+        .await?;
 
         // Install or skip the checker ExEx based on the configured mode.
         match args.checker_mode {
@@ -297,17 +323,49 @@ fn cli_evm_config(chain_spec: Arc<ZoneChainSpec>, l1_rpc_url: Option<url::Url>) 
     };
 
     let portal_address = portal_address(chain_spec.zone_id());
+    let l1_provider = cli_l1_provider(portal_address, l1_rpc_url, None, CLI_L1_REQUEST_TIMEOUT);
+    ZoneEvmConfig::new(chain_spec, l1_provider, portal_address)
+}
+
+/// How long one L1 RPC request of a CLI subcommand may take, response included, before it counts
+/// as a failed attempt.
+pub(crate) const CLI_L1_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Reads the L1 state of the zone behind `portal_address` over `l1_rpc_url`, for CLI
+/// subcommands that execute zone blocks. A read that misses the cache fails after
+/// `max_sync_attempts` RPC attempts, or retries indefinitely with `None`. Each request fails once it
+/// takes longer than `request_timeout`, so an RPC that never answers uses up attempts too.
+pub(crate) fn cli_l1_provider(
+    portal_address: Address,
+    l1_rpc_url: url::Url,
+    max_sync_attempts: Option<NonZeroU32>,
+    request_timeout: Duration,
+) -> L1StateProvider {
     let cache = L1StateCache::default();
-    let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
-        .connect_http(l1_rpc_url)
-        .erased();
-    let runtime_handle = tokio::runtime::Handle::current();
     let config = L1StateProviderConfig {
         portal_address,
+        max_sync_attempts,
         ..Default::default()
     };
-    let l1_provider = L1StateProvider::new_raw(config, cache, provider, runtime_handle);
-    ZoneEvmConfig::new(chain_spec, l1_provider, portal_address)
+    // Backs off between transport retries, as the node's provider does, so each sync attempt
+    // outlasts a brief outage or rate limit.
+    // Fails only where reqwest::Client::new, which alloy's plain http transport calls, panics.
+    let http = reqwest::Client::builder()
+        .timeout(request_timeout)
+        .build()
+        .expect("an HTTP client with a timeout builds");
+    let client = RpcClient::builder()
+        .layer(RetryBackoffLayer::new(
+            config.max_retries,
+            config.initial_backoff_ms,
+            u64::MAX,
+        ))
+        .http_with_client(http, l1_rpc_url);
+    let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
+        .connect_client(client)
+        .erased();
+    let runtime_handle = tokio::runtime::Handle::current();
+    L1StateProvider::new_raw(config, cache, provider, runtime_handle)
 }
 
 /// Load and attach all sequencer resources to the node.
@@ -315,6 +373,7 @@ async fn configure_sequencing(
     args: &ZoneArgs,
     zone_id: u32,
     zone_chain_id: u64,
+    zone_verifier_pcrs: &PcrPolicy,
     data_dir: &std::path::Path,
     mut node: ZoneNode,
 ) -> eyre::Result<ZoneNode> {
@@ -356,12 +415,7 @@ async fn configure_sequencing(
             "this node is `rpc_only` in the manifest, so --sequencer-key-file must not be provided: the shared key is never used here and is also the zone ECIES private key for encrypted deposits"
         ));
     }
-    let policy = args
-        .prover_attestation_policy
-        .as_deref()
-        .map(std::fs::read)
-        .transpose()?;
-    let prover_addresses = ProverAddresses::new(args.prover_addresses.clone(), policy.as_deref())?;
+    let prover_addresses = ProverAddresses::new(args.prover_addresses.clone(), zone_verifier_pcrs)?;
     let prover_addresses = if args.enable_prover {
         eyre::ensure!(
             should_sequence_blocks,
@@ -777,16 +831,6 @@ pub struct ZoneArgs {
     )]
     pub prover_addresses: Vec<HardforkProverAddress>,
 
-    /// JSON PCR allowlist that overrides the compiled-in verifier PCRs used to authenticate
-    /// remote provers.
-    #[arg(
-        long = "sequencer.prover-attestation-policy",
-        env = "SEQUENCER_PROVER_ATTESTATION_POLICY",
-        value_name = "PATH",
-        requires_all = ["enable_prover", "prover_addresses"]
-    )]
-    pub prover_attestation_policy: Option<PathBuf>,
-
     /// Bounce deposits whose L1 sender or zone recipient is not on the allowlist persisted at
     /// `<datadir>/deposit-allowlist.json`, and reject Zone TIP-20 transfers unless both parties
     /// are on it. Until the admin first writes the list, the sequencer credits every deposit and
@@ -803,6 +847,13 @@ pub struct ZoneArgs {
         value_name = "ADDRESS"
     )]
     pub deposit_allowlist_admin: Option<Address>,
+
+    /// Reject pool transactions whose sender and fee payer hold no token enabled for the zone.
+    #[arg(
+        long = "txpool.require-enabled-token-balance",
+        env = "TXPOOL_REQUIRE_ENABLED_TOKEN_BALANCE"
+    )]
+    pub require_enabled_token_balance: bool,
 }
 
 fn prepend_log_filter(filter: &mut String, directives: &str) {
@@ -994,8 +1045,6 @@ mod tests {
             "--l1.rpc-url",
             "ws://localhost:8546",
             "--sequencer.enable-prover",
-            "--sequencer.prover-attestation-policy",
-            "policy.json",
         ];
         for flags in [
             vec![
@@ -1015,25 +1064,10 @@ mod tests {
                 .unwrap()
                 .zone;
             assert_eq!(args.prover_addresses.len(), 3);
-            assert!(args.prover_attestation_policy.is_some());
         }
-        let local_prover =
-            ZoneArgsParser::try_parse_from(common[..common.len() - 2].iter().copied())
-                .unwrap()
-                .zone;
+        let local_prover = ZoneArgsParser::try_parse_from(common).unwrap().zone;
         assert!(local_prover.enable_prover);
         assert!(local_prover.prover_addresses.is_empty());
-        assert!(local_prover.prover_attestation_policy.is_none());
-        let compiled_pcrs = ZoneArgsParser::try_parse_from(
-            common[..common.len() - 2]
-                .iter()
-                .copied()
-                .chain(["--sequencer.prover-address", "T13=new:5000"]),
-        )
-        .unwrap()
-        .zone;
-        assert_eq!(compiled_pcrs.prover_addresses.len(), 1);
-        assert!(compiled_pcrs.prover_attestation_policy.is_none());
         let error = ZoneArgsParser::try_parse_from(
             common
                 .into_iter()
@@ -1061,9 +1095,16 @@ mod tests {
             1,
             Duration::from_secs(1),
         );
-        let error = configure_sequencing(&args, 1, 1, std::path::Path::new("unused"), node)
-            .await
-            .unwrap_err();
+        let error = configure_sequencing(
+            &args,
+            1,
+            1,
+            &tempo_chainspec::zone_verifier::APPROVED_PCRS,
+            std::path::Path::new("unused"),
+            node,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             error.to_string(),
             "--sequencer.enable-prover requires a sequencer; it is not supported on rpc_only P2P followers"

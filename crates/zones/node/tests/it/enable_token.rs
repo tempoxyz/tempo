@@ -9,7 +9,7 @@ use alloy_network::ReceiptResponse;
 use zone_l1::EnabledToken;
 
 use crate::utils::{
-    DEFAULT_TIMEOUT, L1Fixture, TIP20_TX_GAS, local_dev_tempo_zone_account,
+    DEFAULT_TIMEOUT, L1Fixture, TIP20_TX_GAS, dev_account, local_dev_tempo_zone_account,
     start_local_zone_with_fixture,
 };
 
@@ -41,8 +41,8 @@ async fn test_enable_token_then_deposit() -> eyre::Result<()> {
     fixture.inject_enabled_tokens(zone.deposit_queue(), vec![enabled]);
 
     // Block N+1: deposit AlphaUSD to a recipient
-    let sender = address!("0x0000000000000000000000000000000000001234");
-    let recipient = address!("0x0000000000000000000000000000000000005678");
+    let sender = dev_account(200);
+    let recipient = dev_account(201);
     let deposit_amount: u128 = 1_000_000;
 
     let deposit = fixture.make_deposit(alpha_token, sender, recipient, deposit_amount);
@@ -84,8 +84,8 @@ async fn test_enable_token_and_deposit_same_block() -> eyre::Result<()> {
         currency: "USD".to_string(),
     };
 
-    let sender = address!("0x0000000000000000000000000000000000001234");
-    let recipient = address!("0x0000000000000000000000000000000000005678");
+    let sender = dev_account(200);
+    let recipient = dev_account(201);
     let deposit_amount: u128 = 2_500_000;
 
     // Single L1 block with both TokenEnabled + deposit
@@ -123,7 +123,7 @@ async fn test_pool_validation_uses_enabled_token_anchored_policy() -> eyre::Resu
 
     let (zone, mut fixture) = start_local_zone_with_fixture(10).await?;
     let (provider, sender) = local_dev_tempo_zone_account(&zone)?;
-    let recipient = address!("0x000000000000000000000000000000000000B0B0");
+    let recipient = dev_account(207);
     let token_address = address!("0x20C0000000000000000000000000000000CC0001");
     let deposit_amount = 1_000_000u128;
     let transfer_amount = 100_000u128;

@@ -198,24 +198,33 @@ impl AA2dPool {
         self.independent_transactions.on_new_base_fee(base_fee);
     }
 
+    /// Rebuilds the eviction orders for the current base fee.
+    ///
+    /// Collecting sorts the keys and builds each set in one pass, which is cheaper than inserting
+    /// them one by one in `by_id` order.
     fn rebuild_eviction_order(&mut self) {
-        self.pending_eviction_order.clear();
-        self.queued_eviction_order.clear();
+        let mut pending = Vec::with_capacity(self.pending_eviction_order.len());
+        let mut queued = Vec::with_capacity(self.queued_eviction_order.len());
         for (id, tx) in &self.by_id {
             let key = EvictionKey::with_base_fee(&tx.inner, *id, self.base_fee);
             if tx.is_pending() {
-                self.pending_eviction_order.insert(key);
+                pending.push(key);
             } else {
-                self.queued_eviction_order.insert(key);
+                queued.push(key);
             }
         }
+        // The keys are unique, so an unstable sort gives the same order as the stable sort in
+        // `collect`, which then only makes one pass over the sorted keys.
+        pending.sort_unstable();
+        queued.sort_unstable();
+        self.pending_eviction_order = pending.into_iter().collect();
+        self.queued_eviction_order = queued.into_iter().collect();
 
-        self.expiring_nonce_eviction_order.clear();
-        for tx in self.expiring_nonce_txs.values() {
-            self.expiring_nonce_eviction_order.insert(
-                ExpiringNonceEvictionKey::from_pending_with_base_fee(tx, self.base_fee),
-            );
-        }
+        self.expiring_nonce_eviction_order = self
+            .expiring_nonce_txs
+            .values()
+            .map(|tx| ExpiringNonceEvictionKey::from_pending_with_base_fee(tx, self.base_fee))
+            .collect();
     }
 
     /// Entrypoint for adding a transaction.
@@ -1738,6 +1747,14 @@ impl AA2dPool {
             self.expiring_nonce_txs.len(),
             self.expiring_nonce_eviction_order.len()
         );
+        // With the lengths equal, this means the order holds exactly the current keys.
+        for (hash, tx) in &self.expiring_nonce_txs {
+            assert!(
+                self.expiring_nonce_eviction_order
+                    .contains(&tx.eviction_key(self.base_fee)),
+                "Expiring nonce transaction {hash:?} not in its eviction order under its current key"
+            );
+        }
         assert_eq!(
             self.by_id.len(),
             self.pending_eviction_order.len() + self.queued_eviction_order.len(),
@@ -2084,14 +2101,8 @@ impl IndependentTransactions {
     }
 
     fn on_new_base_fee(&mut self, base_fee: u64) {
+        self.order = self.eviction_order_for(base_fee);
         self.base_fee = base_fee;
-        self.order.clear();
-        for (seq_id, tx) in &self.transactions {
-            self.order.insert(
-                tx.eviction_key(base_fee),
-                AA2dTransactionId::new(*seq_id, tx.transaction.nonce()),
-            );
-        }
     }
 
     fn eviction_order_for(&self, base_fee: u64) -> BTreeMap<EvictionOrderKey, AA2dTransactionId> {
@@ -6812,7 +6823,21 @@ mod tests {
             .build();
         let expiring_low_hash = *expiring_low.hash();
 
-        for tx in [regular_low, expiring_high, regular_mid, expiring_low] {
+        // A nonce gap keeps this one queued.
+        let regular_queued = TxBuilder::aa(Address::random())
+            .nonce_key(U256::from(3))
+            .nonce(1)
+            .max_fee(max_fee)
+            .max_priority_fee(4_000_000_000)
+            .build();
+
+        for tx in [
+            regular_low,
+            expiring_high,
+            regular_mid,
+            expiring_low,
+            regular_queued,
+        ] {
             pool.add_transaction(
                 Arc::new(wrap_valid_tx(tx, TransactionOrigin::Local)),
                 0,
@@ -6836,6 +6861,11 @@ mod tests {
                 regular_low_hash,
             ]
         );
+
+        // The fee cap now caps every tip above 2 gwei, so the pending, queued and expiring nonce
+        // orders all get new keys.
+        pool.set_base_fee(28_000_000_000);
+        pool.assert_invariants();
     }
 
     #[test]

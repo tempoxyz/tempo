@@ -7,10 +7,11 @@ use std::{
 };
 
 use alloy_consensus::{
-    BlockHeader as _,
-    proofs::calculate_transaction_root,
-    transaction::{Recovered, Transaction as _},
+    BlockHeader as _, TxReceipt as _,
+    proofs::{calculate_receipt_root, calculate_transaction_root},
+    transaction::{Recovered, Transaction as _, TxHashRef as _},
 };
+use alloy_eip7928::bal::Bal;
 use alloy_eips::Decodable2718 as _;
 use alloy_primitives::{Address, Log};
 use evm2::{block::BlockTransactionResult as _, bytecode::Bytecode};
@@ -22,18 +23,16 @@ use reth_evm::{
 };
 use reth_execution_types::StateUpdate;
 use reth_primitives_traits::{RecoveredBlock, transaction::signed::SignedTransaction as _};
-use tempo_chainspec::{
-    hardfork::{TempoHardfork, TempoHardforks as _},
-    spec::TempoConsensusSpec,
-};
+use tempo_chainspec::{hardfork::TempoHardforks as _, spec::TempoConsensusSpec};
 use tempo_evm::{TempoEvm, TempoEvmEnv, TempoInvalidTransaction};
 use tempo_fuzz_types::{
-    BlockChanges, BlockHeaderInput, ChainSpecInput, ErrorClass, HarnessInputKind, InvariantFailure,
-    InvariantScope, PreState, ResultGas, StateChanges, TempoBlock, TempoExecutionOutcome,
-    TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TransactionOutcome, TxIndex,
-    TxOutcome, TxReceiptOutput,
+    BlockChanges, BlockHeaderInput, BlockOutput, ChainSpecInput, ErrorClass, HarnessInputKind,
+    InvariantFailure, InvariantScope, PreState, ResultGas, StateChanges, TempoBlock,
+    TempoExecutionOutcome, TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput,
+    TransactionOutcome, TxIndex, TxOutcome, TxReceiptOutput,
 };
 use tempo_invariants::{Ran, Tx};
+use tempo_precompiles::storage::slot_keys;
 use tempo_primitives::{Block, BlockBody, TempoReceipt, TempoTxEnvelope};
 
 use crate::{
@@ -170,14 +169,22 @@ fn execute<E: Engine>(
 
     let pre = db.cache.borrow().clone();
     let mut outcome = TempoExecutionOutcome::default();
-    let (applied, failed_logs, rejection) = execute_blocks(
-        engine,
-        &chain.evm_config,
-        &chain.consensus,
-        &db,
-        &blocks,
-        &mut outcome,
-    );
+    let mut run_blocks = || {
+        execute_blocks(
+            engine,
+            &chain.evm_config,
+            &chain.consensus,
+            &db,
+            &blocks,
+            &mut outcome,
+        )
+    };
+    // Only invariant checks trace changed slots to the fields holding them.
+    let (applied, failed_logs, rejection) = if *invariants::ENABLED {
+        slot_keys::record(&db.slot_keys, run_blocks)
+    } else {
+        run_blocks()
+    };
     if !outcome.invariant_failures.is_empty() {
         let invariant_failures = broken_start(
             engine,
@@ -378,6 +385,7 @@ pub(crate) fn execute_blocks<E: Engine>(
                 for update in &updates {
                     applied.apply(update);
                 }
+                outcome.blocks.push(outputs.block.clone());
                 let (receipts, changes) = outputs.report_into(outcome);
                 outcome.receipts.extend(receipts);
                 outcome.state_diff.blocks.push(changes);
@@ -399,6 +407,7 @@ pub(crate) fn execute_blocks<E: Engine>(
 /// What one block produced.
 #[derive(Default)]
 struct BlockOutputs {
+    block: BlockOutput,
     receipts: Vec<TxReceiptOutput>,
     changes: BlockChanges,
     invariant_failures: Vec<InvariantFailure>,
@@ -466,6 +475,7 @@ fn execute_block<E: Engine>(
         .map_err(rejected)?;
     let ctx = evm_config.context_for_block(sealed).map_err(rejected)?;
     let mut executor = evm_config.create_executor(evm, ctx);
+    executor.enable_block_access_list_builder();
     let hooked = Updates::default();
     let installed = executor.set_state_hook({
         let hooked = Arc::clone(&hooked);
@@ -490,15 +500,23 @@ fn execute_block<E: Engine>(
     };
     run.execute_txs(&mut executor, block)
         .map_err(|err| failed(&mut run, &err))?;
-    let (spec, env) = env(executor.evm());
-    invariants::check_block(
+    let env = env(executor.evm());
+    invariants::check_block::<E>(
         &run.outputs.receipts,
-        spec,
+        env.spec,
         &InvariantScope::Block { block_index },
         &mut run.outputs.invariant_failures,
         &mut run.outputs.invariant_report,
     );
-    let output = executor.finish().map_err(|err| failed(&mut run, &err))?;
+    let (output, bal) = executor
+        .finish_with_block_access_list()
+        .map_err(|err| failed(&mut run, &err))?;
+    let receipts = output.result.receipts.iter().map(|r| r.with_bloom_ref());
+    run.outputs.block = BlockOutput {
+        gas_used: output.result.gas_used,
+        receipts_root: calculate_receipt_root(&receipts.collect::<Vec<_>>()),
+        bal_hash: bal.map(|bal| Bal::from(bal).compute_hash_with_buf(&mut Vec::new())),
+    };
     let post_block = take(&run.hooked_updates);
     let net = Net::of(&post_block);
     let cache = db.cache.borrow();
@@ -519,7 +537,6 @@ fn execute_block<E: Engine>(
             &[],
             None,
             Ran::PostBlock,
-            spec,
         )),
         &run.view_cache,
         &mut run.outputs.invariant_failures,
@@ -600,8 +617,16 @@ impl<E: Engine> BlockRun<'_, E> {
         basefee: Option<u64>,
     ) -> Result<StateChanges, BlockExecutionError> {
         let sender = tx.signer();
+        // The executor hashes it too, and the envelope caches the hash.
+        let hash = *tx.tx_hash();
+        let gas_limit = tx.gas_limit();
         let effective_gas_price = tx.effective_gas_price(basefee);
-        let authority = invariants::authority(tx.inner(), sender);
+        // Recovering every signer is costly, and only the invariants read it.
+        let authority = if *invariants::ENABLED {
+            tempo_invariants::configurable_account::authority(tx.inner(), sender)
+        } else {
+            Default::default()
+        };
         let result = executor.execute_transaction_without_commit(tx)?;
         let execution = &result.result().result;
         let outcome = if execution.status {
@@ -634,8 +659,15 @@ impl<E: Engine> BlockRun<'_, E> {
             logs: receipt.logs.clone(),
         };
         let tx = Tx {
+            hash,
+            gas_limit,
             sender,
             success: receipt.outcome == TxOutcome::Success,
+            gas_spent: receipt.gas.total_gas_spent,
+            fee_limit: tempo_primitives::transaction::calc_gas_balance_spending(
+                gas_limit,
+                effective_gas_price,
+            ),
             authority,
         };
         let scope = InvariantScope::Transaction {
@@ -671,7 +703,7 @@ impl<E: Engine> BlockRun<'_, E> {
             let cache = self.db.cache.borrow();
             state::changes(&net, &Contracts(&[&overlay.contracts, &cache.contracts]))
         };
-        let (spec, env) = env(executor.evm());
+        let env = env(executor.evm());
         invariants::check(
             self.engine,
             self.db,
@@ -680,7 +712,7 @@ impl<E: Engine> BlockRun<'_, E> {
             &scope,
             |_| true,
             &[],
-            Some(invariants::StepEffects::new(&net, logs, calls, ran, spec)),
+            Some(invariants::StepEffects::new(&net, logs, calls, ran)),
             &self.view_cache,
             &mut self.outputs.invariant_failures,
             &mut self.outputs.invariant_report,
@@ -690,13 +722,9 @@ impl<E: Engine> BlockRun<'_, E> {
     }
 }
 
-/// The hardfork and environment `evm` executes the block in.
-fn env(evm: &TempoEvm<'_>) -> (TempoHardfork, TempoEvmEnv) {
-    let spec = evm.config_spec_id();
-    (
-        spec,
-        TempoEvmEnv::new_with_version(spec, *evm.block(), *evm.version()),
-    )
+/// The environment `evm` executes the block in.
+fn env(evm: &TempoEvm<'_>) -> TempoEvmEnv {
+    TempoEvmEnv::new_with_version(evm.config_spec_id(), *evm.block(), *evm.version())
 }
 
 /// The updates `hooked` holds, which it then no longer does.
