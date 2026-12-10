@@ -123,6 +123,11 @@ pub(crate) fn read_permission(frame: &Frame, state: &mut CallState<'_, '_>) -> O
     if !spec.is_t15() {
         return Some(false);
     }
+    // From T15 the inbox's refunds and the outbox's pending withdrawals also answer the zero
+    // caller, which an input may name as a transaction's sender.
+    if frame.caller.is_zero() && [ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS].contains(&frame.target) {
+        return Some(true);
+    }
     state
         .with_read_only_storage_ctx(spec, StorageActions::disabled(), || {
             ZoneIdentity::new().can_read_any(frame.caller, &accounts)
@@ -1292,8 +1297,8 @@ fn scoped_accounts(
         };
     }
     // From T15 the inbox reveals a refund only to its owner, a reader ZoneIdentity lets read it or
-    // the zero caller, and the outbox reveals its pending withdrawals only to the zero caller,
-    // which no user call is.
+    // the zero caller, and the outbox reveals its pending withdrawals only to the zero caller;
+    // `read_permission` admits the zero caller.
     if target == ZONE_INBOX_ADDRESS && spec.is_t15() {
         use IZoneInbox::IZoneInboxCalls as C;
         return match C::abi_decode_with_config(input, config).ok()? {
