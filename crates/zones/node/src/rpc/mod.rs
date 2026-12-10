@@ -612,11 +612,18 @@ async fn collect_tempo_witness(
         return Ok((initial_header, Vec::new()));
     }
 
-    let advance = IZoneInbox::advanceTempo_0Call::abi_decode(
-        first_tx_input.ok_or_eyre("Zone block has no advanceTempo transaction")?,
-    )
-    .wrap_err("decode opening advanceTempo transaction")?;
-    let tempo_header = alloy_rlp::decode_exact::<TempoHeader>(&advance.header)
+    let first_tx_input = first_tx_input.ok_or_eyre("Zone block has no advanceTempo transaction")?;
+    // TIP-1196: from T16 the opening transaction may be the overload carrying symmetric openings.
+    let advance_header = if first_tx_input.starts_with(&IZoneInbox::advanceTempo_1Call::SELECTOR) {
+        IZoneInbox::advanceTempo_1Call::abi_decode(first_tx_input)
+            .wrap_err("decode opening advanceTempo transaction")?
+            .header
+    } else {
+        IZoneInbox::advanceTempo_0Call::abi_decode(first_tx_input)
+            .wrap_err("decode opening advanceTempo transaction")?
+            .header
+    };
+    let tempo_header = alloy_rlp::decode_exact::<TempoHeader>(&advance_header)
         .wrap_err("decode advanceTempo checkpoint")?;
     let tempo_block_number = tempo_header.number();
 

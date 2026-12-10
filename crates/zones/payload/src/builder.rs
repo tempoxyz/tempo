@@ -940,13 +940,31 @@ fn build_advance_tempo_tx_from_parts(
     enabled_tokens: Vec<abi::EnabledToken>,
     chain_id: u64,
 ) -> Recovered<TempoTxEnvelope> {
-    let calldata = abi::IZoneInbox::advanceTempo_0Call {
-        header: alloy_rlp::encode(header).into(),
-        deposits,
-        decryptions,
-        enabledTokens: enabled_tokens,
-    }
-    .abi_encode();
+    // TIP-1196: a queue holding symmetric deposits needs one opening per entry, which only the
+    // T16 overload carries. The sequencer holds no symmetric keys yet, so every entry gets the
+    // canonical unopened opening and is bounced to its refund recipient.
+    let symmetric_count = deposits
+        .iter()
+        .filter(|deposit| deposit.depositType == abi::DepositType::SymmetricDeposit)
+        .count();
+    let calldata = if symmetric_count == 0 {
+        abi::IZoneInbox::advanceTempo_0Call {
+            header: alloy_rlp::encode(header).into(),
+            deposits,
+            decryptions,
+            enabledTokens: enabled_tokens,
+        }
+        .abi_encode()
+    } else {
+        abi::IZoneInbox::advanceTempo_1Call {
+            header: alloy_rlp::encode(header).into(),
+            deposits,
+            decryptions,
+            symmetricOpenings: vec![abi::SymmetricOpening::default(); symmetric_count],
+            enabledTokens: enabled_tokens,
+        }
+        .abi_encode()
+    };
 
     let tx = TxLegacy {
         chain_id: Some(chain_id),
@@ -1496,6 +1514,44 @@ mod tests {
             decoded.decryptions.len(),
             1,
             "should have 1 DecryptionData for the encrypted deposit"
+        );
+    }
+
+    #[test]
+    fn test_build_advance_tempo_tx_with_symmetric_deposit_sends_unopened_openings() {
+        let header = TempoHeader {
+            inner: Header {
+                number: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let symmetric = abi::QueuedDeposit {
+            depositType: DepositType::SymmetricDeposit,
+            rejected: false,
+            depositData: alloy_primitives::Bytes::from(vec![0xAB; 32]),
+        };
+        let prepared = PreparedL1Block {
+            header: SealedHeader::seal_slow(header),
+            queued_deposits: vec![symmetric.clone(), symmetric],
+            decryptions: vec![],
+            recipients: vec![None, None],
+            enabled_tokens: vec![],
+            follows_checkpoint_blocks: false,
+        };
+
+        let recovered_tx = super::build_advance_tempo_tx(&prepared, 1337);
+        let tempo_primitives::TempoTxEnvelope::Legacy(signed) = recovered_tx.inner() else {
+            panic!("expected Legacy tx");
+        };
+        let decoded = IZoneInbox::advanceTempo_1Call::abi_decode(&signed.tx().input)
+            .expect("calldata should decode as the T16 advanceTempo overload");
+
+        assert_eq!(decoded.deposits.len(), 2);
+        assert_eq!(
+            decoded.symmetricOpenings,
+            vec![abi::SymmetricOpening::default(); 2],
+            "each symmetric entry gets the canonical unopened opening"
         );
     }
 }
