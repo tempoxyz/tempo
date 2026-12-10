@@ -75,6 +75,7 @@ std = [
     "alloy/std",
     "serde/std",
     "tempo-chainspec/std",
+    "zeroize/std",
 ]
 
 [[test]]
