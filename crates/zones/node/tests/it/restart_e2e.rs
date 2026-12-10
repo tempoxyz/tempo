@@ -214,13 +214,13 @@ async fn test_partly_processed_slot_survives_sequencer_restart() -> eyre::Result
     let (l1, [zone], [user]) = &Network::default().fund(4_000_000).start().await?;
     zone.deposit(user, 3_000_000).await?;
 
-    // The 1.25M per-transaction overhead plus one 1M simple withdrawal.
+    // The 1.25M per-transaction overhead plus one 1.4M T15 simple withdrawal, short of a second.
     let zone_sequencer::ZoneSequencerHandle {
         withdrawal_handle,
         monitor_handle,
     } = zone
         .spawn_sequencer_with_limits(zone_sequencer::WithdrawalBatchLimits {
-            max_batch_gas: 2_250_000,
+            max_batch_gas: 2_650_000,
             ..Default::default()
         })
         .await;
