@@ -108,6 +108,7 @@ pub(crate) enum BlockBuildStopReason {
     RlpBlockSizeLimit,
     TxPoolEmpty,
     BuildBudget,
+    AdaptiveByteBudget,
     TransactionCountLimit,
 }
 
@@ -118,6 +119,7 @@ impl BlockBuildStopReason {
             Self::RlpBlockSizeLimit => "rlp_block_size_limit",
             Self::TxPoolEmpty => "tx_pool_empty",
             Self::BuildBudget => "build_budget",
+            Self::AdaptiveByteBudget => "adaptive_byte_budget",
             Self::TransactionCountLimit => "transaction_count_limit",
         }
     }

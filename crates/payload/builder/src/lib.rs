@@ -610,13 +610,27 @@ where
             }
 
             check_cancel!();
-            if is_payment {
-                payment_transactions += 1;
-            }
-
             let tx_rlp_length =
                 block_transaction_length(&tx.transaction, tx.transaction.encoded_length());
             let estimated_block_size_with_tx = estimated_rlp_block_size + tx_rlp_length;
+
+            if build_plan.as_ref().is_some_and(|plan| {
+                plan.exceeds_adaptive_budget(
+                    estimated_block_size_with_tx,
+                    start.elapsed(),
+                    normal_transaction_fill_idle_elapsed,
+                    ValidationLatencyWorkload::new(
+                        cumulative_gas_used,
+                        pool_transactions_included as usize,
+                    ),
+                )
+            }) {
+                break BlockBuildStopReason::AdaptiveByteBudget;
+            }
+
+            if is_payment {
+                payment_transactions += 1;
+            }
 
             if is_osaka && estimated_block_size_with_tx > max_rlp_block_size() {
                 best_txs.mark_invalid(

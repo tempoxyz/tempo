@@ -293,6 +293,17 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
     }
 
     if let Commands::Node(node_cmd) = &cli.command
+        && node_cmd.ext.consensus.bench_padded_signatures
+    {
+        eyre::ensure!(
+            node_cmd.chain.chain_id()
+                == tempo_primitives::transaction::PADDED_SIGNATURE_BENCHMARK_CHAIN_ID,
+            "--consensus.bench-padded-signatures requires the TIP-20 benchmark chain"
+        );
+        tempo_primitives::transaction::enable_benchmark_padded_signatures();
+    }
+
+    if let Commands::Node(node_cmd) = &cli.command
         && node_cmd.engine.share_sparse_trie_with_payload_builder
         && node_cmd.builder.max_payload_tasks != 1
     {

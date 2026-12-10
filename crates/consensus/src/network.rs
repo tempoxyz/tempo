@@ -102,11 +102,14 @@ pub(crate) async fn instantiate(
         match (
             config.bench_erasure_coded_broadcast,
             config.bench_large_blocks,
+            config.bench_padded_signatures,
         ) {
-            (true, true) => b"_P2P_BENCH_CODING_LARGE",
-            (true, false) => b"_P2P_BENCH_CODING",
-            (false, true) => b"_P2P_BENCH_LARGE",
-            (false, false) => b"_P2P",
+            (true, true, true) => b"_P2P_BENCH_CODING_PADDED",
+            (false, true, true) => b"_P2P_BENCH_PADDED",
+            (true, true, false) => b"_P2P_BENCH_CODING_LARGE",
+            (true, false, _) => b"_P2P_BENCH_CODING",
+            (false, true, false) => b"_P2P_BENCH_LARGE",
+            (false, false, _) => b"_P2P",
         },
     );
     let cfg = lookup::Config {

@@ -2,6 +2,7 @@
 
 use super::{
     ProposalKey, ProposalTiming,
+    adaptive::{AdaptiveBlockBudget, ByteBudget},
     config::{EstimatorConfig, NetworkReservation},
 };
 use crate::samples::{is_expired, prune_samples, record_sample, sample_percentile, step_toward};
@@ -31,6 +32,7 @@ pub(super) struct NetworkTracker {
     minimum_reservation: Duration,
     current_reservation: Duration,
     policy: NetworkReservation,
+    adaptive: Option<AdaptiveBlockBudget>,
 }
 
 impl NetworkTracker {
@@ -41,6 +43,9 @@ impl NetworkTracker {
             minimum_reservation: config.network_budget,
             current_reservation: config.network_budget,
             policy: config.network_reservation_policy,
+            adaptive: config.adaptive_block_max_bytes.map(|max| {
+                AdaptiveBlockBudget::new(max.get(), config.target_block_time, config.network_budget)
+            }),
         }
     }
 
@@ -68,6 +73,8 @@ impl NetworkTracker {
             window_opened_millis: timing.window_opened_millis,
             returned_millis: timing.returned_millis,
             return_budget,
+            build_elapsed: timing.build_elapsed,
+            block_bytes: timing.block_bytes,
         });
     }
 
@@ -80,6 +87,20 @@ impl NetworkTracker {
         child_timestamp_millis: u64,
     ) -> bool {
         self.prune(now);
+        let mut missed = false;
+        if let Some(adaptive) = &mut self.adaptive {
+            // A later finalized view proves that an unmatched local proposal was skipped.
+            self.pending.retain(|pending| {
+                let skipped = pending.key != parent
+                    && pending.key.epoch == child.epoch
+                    && pending.key.view < child.view;
+                missed |= skipped;
+                !skipped
+            });
+            if missed {
+                adaptive.missed_view();
+            }
+        }
         let Some(index) = self
             .pending
             .iter()
@@ -93,11 +114,34 @@ impl NetworkTracker {
             .expect("index was found in the same deque");
         // Skipped views or epoch changes include consensus recovery, not ordinary propagation.
         if child.epoch != parent.epoch || parent.view.checked_add(1) != Some(child.view) {
+            if !missed
+                && child.epoch == parent.epoch
+                && let Some(adaptive) = &mut self.adaptive
+            {
+                adaptive.missed_view();
+            }
             return false;
         }
         // A child stamped before the parent's return is not a usable clock observation.
-        if child_timestamp_millis < pending.returned_millis {
+        if missed || child_timestamp_millis < pending.returned_millis {
             return false;
+        }
+        if let Some(adaptive) = &mut self.adaptive {
+            let handoff = Duration::from_millis(child_timestamp_millis - pending.returned_millis);
+            if handoff > MAX_NETWORK_SAMPLE {
+                adaptive.missed_view();
+                return false;
+            }
+            let interval = Duration::from_millis(
+                child_timestamp_millis.saturating_sub(pending.window_opened_millis),
+            );
+            adaptive.observe(
+                pending.block_bytes,
+                pending.build_elapsed,
+                handoff,
+                interval,
+            );
+            return true;
         }
         let network_sample = Duration::from_millis(
             child_timestamp_millis.saturating_sub(pending.window_opened_millis),
@@ -122,6 +166,10 @@ impl NetworkTracker {
             "recorded network sample"
         );
         true
+    }
+
+    pub(super) fn byte_budget(&self) -> Option<ByteBudget> {
+        self.adaptive.as_ref().map(|adaptive| adaptive.plan)
     }
 
     /// Returns the last reservation and current policy-adjusted target, expiring
@@ -162,6 +210,10 @@ impl NetworkTracker {
     /// two, so a single outlier cannot force a rise in a sparse window.
     pub(super) fn reserve_for_proposal(&mut self, now: Instant) -> Duration {
         self.prune(now);
+        // The byte-aware plan reserves the measured excess over the fixed floor.
+        if self.adaptive.is_some() {
+            return self.minimum_reservation;
+        }
         let NetworkReservation::Adaptive {
             network_budget_max, ..
         } = self.policy
@@ -193,4 +245,6 @@ struct PendingProposal {
     window_opened_millis: u64,
     returned_millis: u64,
     return_budget: Duration,
+    build_elapsed: Duration,
+    block_bytes: usize,
 }

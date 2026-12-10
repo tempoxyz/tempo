@@ -235,29 +235,30 @@ impl Inner {
             Block::try_from_execution_block_with_encoded_cache(block, execution_block_encoded)
                 .wrap_err("built an invalid proposal")?;
         let proposal_elapsed = window_opened.elapsed();
-        // Reserve the full validation estimate when pacing an early-finished proposal.
-        let return_after = return_budget.saturating_sub(validation_latency_elapsed);
-        let return_delay = return_after.saturating_sub(proposal_elapsed);
+        let block_bytes = proposal.encoded_execution_block().len();
         // Sample eligibility follows the builder's capped replay reserve, so builds that
         // return on its schedule are not mistaken for overruns when validators are slower.
         let sampling_replay_reserve =
             validation_latency_elapsed.min(payload_validation_work_elapsed);
         // Add replay before comparing budgets so a saturated target cannot hide excess work.
         let spent = return_budget.max(proposal_elapsed.saturating_add(sampling_replay_reserve));
-        debug!(
-            proposal.digest = %proposal.digest(),
-            return_budget = %display_duration(return_budget),
-            preparation = %display_duration(window_opened.saturating_duration_since(propose_start)),
-            proposal_elapsed = %display_duration(proposal_elapsed),
-            build_time = %display_duration(payload_build_elapsed),
-            payload_validation_work = %display_duration(payload_validation_work_elapsed),
-            validation_latency_time = %display_duration(validation_latency_elapsed),
-            return_time = %display_duration(return_delay),
-            "sleeping before returning proposal"
-        );
-        runtime
-            .sleep(return_after.saturating_sub(window_opened.elapsed()))
-            .await;
+        if let Some(return_after) = proposal_budget.paced_return_after(validation_latency_elapsed) {
+            let return_delay = return_after.saturating_sub(proposal_elapsed);
+            debug!(
+                proposal.digest = %proposal.digest(),
+                return_budget = %display_duration(return_budget),
+                preparation = %display_duration(window_opened.saturating_duration_since(propose_start)),
+                proposal_elapsed = %display_duration(proposal_elapsed),
+                build_time = %display_duration(payload_build_elapsed),
+                payload_validation_work = %display_duration(payload_validation_work_elapsed),
+                validation_latency_time = %display_duration(validation_latency_elapsed),
+                return_time = %display_duration(return_delay),
+                "sleeping before returning proposal"
+            );
+            runtime
+                .sleep(return_after.saturating_sub(window_opened.elapsed()))
+                .await;
+        }
 
         // Record both clocks at return; the estimator owns sampling eligibility.
         let recorded = self.estimator.on_proposal_returned(
@@ -271,6 +272,8 @@ impl Inner {
                 window_opened_millis,
                 returned_millis: runtime.current().epoch_millis(),
                 elapsed: spent,
+                build_elapsed: proposal_elapsed,
+                block_bytes,
             },
         );
         if !recorded {
@@ -756,6 +759,8 @@ struct Metrics {
     estimator_network_target_seconds: FloatGauge,
     /// Proposal return budget of the most recent own proposal.
     estimator_proposal_return_budget_seconds: FloatGauge,
+    /// Proposer-local RLP byte allowance; zero when the experiment is disabled.
+    estimator_adaptive_block_budget_bytes: FloatGauge,
     /// Recent P90 execution-layer validation time.
     estimator_validation_latency_p90_seconds: FloatGauge,
     /// Build time multiplier in use.
@@ -795,6 +800,10 @@ impl Metrics {
                 "estimator_proposal_return_budget_seconds",
                 "local proposal return budget of the most recent own proposal",
             ),
+            estimator_adaptive_block_budget_bytes: float_gauge(
+                "estimator_adaptive_block_budget_bytes",
+                "learned proposer-only RLP byte allowance",
+            ),
             estimator_validation_latency_p90_seconds: float_gauge(
                 "estimator_validation_latency_p90_seconds",
                 "recent p90 execution-layer block validation time",
@@ -817,6 +826,11 @@ impl Metrics {
             .set(snapshot.network_target.map_or(0.0, |d| d.as_secs_f64()));
         self.estimator_proposal_return_budget_seconds
             .set(snapshot.proposal_return_budget.as_secs_f64());
+        self.estimator_adaptive_block_budget_bytes.set(
+            snapshot
+                .adaptive_block_bytes
+                .map_or(0.0, |bytes| bytes as f64),
+        );
         self.estimator_validation_latency_p90_seconds.set(
             snapshot
                 .validation_latency_p90

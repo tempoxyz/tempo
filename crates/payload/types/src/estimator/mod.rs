@@ -1,5 +1,6 @@
 //! Shared payload-work estimates and proposal pacing learned from finalized successors.
 
+mod adaptive;
 mod build_plan;
 mod build_time;
 pub(crate) mod config;
@@ -47,6 +48,10 @@ pub struct ProposalTiming {
     /// Return budget plus lateness past the replay-adjusted return target,
     /// excluding timer overshoot.
     pub elapsed: Duration,
+    /// Actual proposal work, excluding any pacing sleep.
+    pub build_elapsed: Duration,
+    /// Actual sealed RLP bytes.
+    pub block_bytes: usize,
 }
 
 /// Shared build and validation estimates with an adaptive proposal return budget.
@@ -106,12 +111,14 @@ impl Estimator {
     /// configured multiplier and no dry build finish, as after startup.
     pub fn build_plan(&self, now: Instant, build_budget: Duration) -> BuildPlan {
         let state = self.lock_state();
-        BuildPlan::new(
+        let mut plan = BuildPlan::new(
             build_budget,
             state.build_time.multiplier(now),
             state.build_time.dry_finish(now),
             state.validation.estimate(),
-        )
+        );
+        plan.byte_budget = state.network.byte_budget();
+        plan
     }
 
     /// Records a payload build that finished at `now`, the current monotonic
@@ -123,7 +130,7 @@ impl Estimator {
     /// Records an own proposal returned at monotonic `now` for a future network sample.
     ///
     /// `budget` must be the result of this proposal's `start_proposal` call.
-    /// Returns false when `timing.elapsed` exceeds that budget's sampling tolerance.
+    /// Legacy mode drops overruns; byte-aware mode times the actual return instead.
     /// Timer overshoot is not part of elapsed work. Duplicate identities replace
     /// earlier returns; unmatched returns expire after ten seconds, with at most
     /// eight retained. Both millisecond readings use the header timestamp clock.
@@ -133,10 +140,11 @@ impl Estimator {
         budget: ProposalBudget,
         timing: ProposalTiming,
     ) -> bool {
-        if budget.overran(timing.elapsed) {
+        let mut state = self.lock_state();
+        if state.network.byte_budget().is_none() && budget.overran(timing.elapsed) {
             return false;
         }
-        self.lock_state()
+        state
             .network
             .proposal_returned(now, budget.return_budget(), timing);
         true
@@ -162,7 +170,7 @@ impl Estimator {
             .child_finalized(now, parent, child, child_timestamp_millis)
     }
 
-    /// Returns the prepared proposal's pacing allowance, not a build timeout.
+    /// Returns the prepared proposal's work allowance and pacing policy.
     ///
     /// Call exactly once per own proposal: each call moves the network reservation
     /// by at most 100 ms. `now` is monotonic and expires old feedback; `preparation`
@@ -176,6 +184,7 @@ impl Estimator {
             self.target_block_time,
             network_reservation,
             preparation,
+            state.network.byte_budget().is_none(),
             self.overrun_tolerance,
         );
         state.last_return_budget = Some(budget.return_budget());
@@ -207,6 +216,7 @@ impl Estimator {
             dry_build_finish: state.build_time.dry_finish(now),
             network_target,
             network_reserve,
+            adaptive_block_bytes: state.network.byte_budget().map(|plan| plan.limit),
             proposal_return_budget: state
                 .last_return_budget
                 .unwrap_or_else(|| self.target_block_time.saturating_sub(network_reserve)),
@@ -357,6 +367,8 @@ pub struct EstimatorSnapshot {
     /// Network reservation the most recent own proposal used, or the floor
     /// before the first one.
     pub network_reserve: Duration,
+    /// Current proposer-only byte allowance, if the adaptive experiment is enabled.
+    pub adaptive_block_bytes: Option<usize>,
     /// Last prepared return budget, including its preparation cap, or the
     /// target interval less the network floor before the first proposal.
     pub proposal_return_budget: Duration,
@@ -425,6 +437,74 @@ mod tests {
             BuildTimeMultiplier::from_scaled_clamped(u64::MAX),
             BuildTimeMultiplier::MAX
         );
+    }
+
+    #[test]
+    fn proposal_pacing_preserves_the_replay_reserve_without_a_byte_budget() {
+        let estimator = Estimator::new(EstimatorConfig::default());
+        let budget = estimator.start_proposal(Instant::now(), Duration::ZERO);
+        assert_eq!(
+            budget.paced_return_after(Duration::from_millis(35)),
+            Some(Duration::from_millis(465))
+        );
+    }
+
+    #[test]
+    fn adaptive_budget_learns_from_overruns_and_applies_to_the_next_build() {
+        let now = Instant::now();
+        let config = EstimatorConfig {
+            adaptive_block_max_bytes: std::num::NonZeroUsize::new(8 * 1024 * 1024),
+            ..EstimatorConfig::default()
+        };
+        let estimator = Estimator::new(config);
+        let start_bytes = estimator.snapshot(now).adaptive_block_bytes.unwrap();
+        for view in [1, 3] {
+            let parent = ProposalKey { epoch: 1, view };
+            let child = ProposalKey {
+                epoch: 1,
+                view: view + 1,
+            };
+            let budget = estimator.start_proposal(now, Duration::ZERO);
+            assert!(estimator.on_proposal_returned(
+                now,
+                budget,
+                ProposalTiming {
+                    key: parent,
+                    window_opened_millis: 1_000,
+                    returned_millis: 1_570,
+                    elapsed: Duration::from_millis(570),
+                    build_elapsed: Duration::from_millis(570),
+                    block_bytes: start_bytes,
+                },
+            ));
+            assert!(estimator.on_child_block_finalized(now, parent, child, 1_650));
+        }
+        let budget = estimator.start_proposal(now, Duration::ZERO);
+        assert_eq!(budget.paced_return_after(Duration::from_millis(35)), None);
+        assert_eq!(budget.return_budget(), Duration::from_millis(500));
+        let plan = estimator.build_plan(now, budget.return_budget());
+        let workload = ValidationLatencyWorkload::default();
+        assert_eq!(
+            estimator
+                .lock_state()
+                .network
+                .byte_budget()
+                .unwrap()
+                .additional_handoff(start_bytes),
+            Duration::from_millis(35)
+        );
+        assert!(!plan.exceeds_adaptive_budget(
+            start_bytes / 2,
+            Duration::ZERO,
+            Duration::ZERO,
+            workload
+        ));
+        assert!(plan.exceeds_adaptive_budget(
+            start_bytes / 2 + 1,
+            Duration::ZERO,
+            Duration::ZERO,
+            workload
+        ));
     }
 
     #[test]

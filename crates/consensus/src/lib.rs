@@ -116,6 +116,12 @@ pub async fn run_consensus_stack(
             "benchmark: raised block size limit"
         );
     }
+    if config.bench_adaptive_block_budget {
+        info!("benchmark: using adaptive proposal byte budget");
+    }
+    if config.bench_padded_signatures {
+        info!("benchmark: accepting 7 KiB padded transaction signatures");
+    }
     let backfill_quota = commonware_runtime::Quota::per_second(config.backfill_frequency);
     let max_message_size = if config.bench_erasure_coded_broadcast {
         network::coded_max_message_size(config.max_peers_per_set)?

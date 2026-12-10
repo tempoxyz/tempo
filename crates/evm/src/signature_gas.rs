@@ -12,6 +12,7 @@ const KEYCHAIN_VALIDATION_GAS: u64 = COLD_SLOAD_COST as u64 + 900;
 pub(crate) fn tempo_signature_verification_gas(signature: &TempoSignature) -> u64 {
     match signature {
         TempoSignature::Primitive(primitive_sig) => primitive_sig.intrinsic_verification_gas(),
+        TempoSignature::BenchmarkPadded(_) => 0,
         TempoSignature::Keychain(keychain_sig) => {
             match &keychain_sig.signature {
                 AccountSignature::Primitive(signature) => signature.intrinsic_verification_gas(),

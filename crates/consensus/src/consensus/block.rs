@@ -155,7 +155,7 @@ impl Block {
         self.execution_block.sealed_block()
     }
 
-    fn encoded_execution_block(&self) -> &Bytes {
+    pub(super) fn encoded_execution_block(&self) -> &Bytes {
         self.execution_block_encoded
             .get_or_encode(self.execution_block.sealed_block())
     }

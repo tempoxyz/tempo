@@ -115,7 +115,9 @@ pub(crate) fn sign_keychain_signature(
         TempoSignature::Keychain(keychain) => keychain
             .key_id(&digest)
             .map_err(|err| eyre::eyre!("inner key recovery failed: {err}"))?,
-        TempoSignature::Primitive(_) | TempoSignature::ConfigurableAccount(_) => {
+        TempoSignature::Primitive(_)
+        | TempoSignature::ConfigurableAccount(_)
+        | TempoSignature::BenchmarkPadded(_) => {
             unreachable!("keychain signature expected")
         }
     };
