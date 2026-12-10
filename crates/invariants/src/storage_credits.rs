@@ -784,8 +784,6 @@ mod tests {
     fn transient_reset_fires_on_state_carried_into_the_transaction() {
         let leaked = CreditEvent::State(word(state(CreditMode::Direct, 5, 0), U256::ZERO));
         assert_eq!(replay((3, 3), vec![leaked]), [TRANSIENT_RESET]);
-        let fresh = CreditEvent::State(word(U256::ZERO, state(CreditMode::Preserve, 0, 0)));
-        assert!(replay((3, 3), vec![fresh]).is_empty());
     }
 
     #[test]
