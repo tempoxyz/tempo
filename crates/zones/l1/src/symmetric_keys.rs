@@ -399,9 +399,10 @@ mod tests {
         // Version 1 destroyed: its outstanding code no longer opens and the deposit bounces.
         let destroyed =
             LocalSymmetricKeyService::new(CHAIN_ID, 2, vec![version(2, 0x20, 200)]).unwrap();
-        assert!(symmetric_deposit::is_canonical_unopened(
-            &destroyed.open(&payload(&old_code.codes[0]))
-        ));
+        assert_eq!(
+            destroyed.open(&payload(&old_code.codes[0])),
+            SymmetricOpening::default()
+        );
     }
 
     #[test]
@@ -412,9 +413,10 @@ mod tests {
         let service =
             LocalSymmetricKeyService::new(CHAIN_ID, 1, vec![version(1, 0x10, 0)]).unwrap();
         let code = other.issue(recipient, B256::ZERO, 1, B256::ZERO).unwrap();
-        assert!(symmetric_deposit::is_canonical_unopened(
-            &service.open(&payload(&code.codes[0]))
-        ));
+        assert_eq!(
+            service.open(&payload(&code.codes[0])),
+            SymmetricOpening::default()
+        );
     }
 
     #[test]
@@ -579,13 +581,7 @@ mod tests {
         let openings = &prepared.symmetric_openings;
         assert!(openings[0].opened);
         assert_eq!((openings[0].recipient, openings[0].memo), (admitted, memo));
-        assert!(
-            symmetric_deposit::is_canonical_unopened(&openings[1]),
-            "withheld"
-        );
-        assert!(
-            symmetric_deposit::is_canonical_unopened(&openings[2]),
-            "unopened"
-        );
+        assert_eq!(openings[1], SymmetricOpening::default(), "withheld");
+        assert_eq!(openings[2], SymmetricOpening::default(), "unopened");
     }
 }

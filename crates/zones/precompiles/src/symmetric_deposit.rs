@@ -12,11 +12,14 @@
 //! The inbox only recomputes `tag` from the sequencer's opening. Issuing and opening codes run in
 //! the sequencer's key service.
 
+use alloc::vec::Vec;
+
 use aes::{
     Aes256,
     cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray},
 };
-use alloy_primitives::{Address, B256, keccak256};
+use alloy_primitives::{Address, B256, FixedBytes, Keccak256, keccak256};
+use alloy_sol_types::SolValue;
 use tempo_contracts::zones::{SymmetricOpening, SymmetricPayload};
 
 /// Domain separator prefixed to every TIP-1196 commitment preimage.
@@ -24,12 +27,6 @@ pub const TAG_DOMAIN: &[u8; 21] = b"tempo.zone.deposit.v1";
 
 /// Domain separator prefixed to every TIP-1196 blind preimage.
 pub const BLIND_DOMAIN: &[u8; 27] = b"tempo.zone.deposit.blind.v1";
-
-/// Length of the packed commitment preimage.
-pub const TAG_PREIMAGE_LEN: usize = 21 + 8 + 32 + 20 + 32;
-
-/// Length of the packed blind preimage.
-const BLIND_PREIMAGE_LEN: usize = 27 + 32 + 32 + 32;
 
 /// Length of the random plaintext salt.
 pub const SALT_LEN: usize = 12;
@@ -81,19 +78,15 @@ pub struct IssuedDepositCode {
 /// Packs the commitment preimage for `tag`.
 ///
 /// `zone_chain_id` is the zone's own chain ID (`block.chainid` on the zone).
-pub fn tag_preimage(
-    zone_chain_id: u64,
-    blind: B256,
-    recipient: Address,
-    memo: B256,
-) -> [u8; TAG_PREIMAGE_LEN] {
-    pack([
-        TAG_DOMAIN,
-        &zone_chain_id.to_be_bytes(),
-        blind.as_slice(),
-        recipient.as_slice(),
-        memo.as_slice(),
-    ])
+pub fn tag_preimage(zone_chain_id: u64, blind: B256, recipient: Address, memo: B256) -> Vec<u8> {
+    (
+        FixedBytes(*TAG_DOMAIN),
+        zone_chain_id,
+        blind,
+        recipient,
+        memo,
+    )
+        .abi_encode_packed()
 }
 
 /// Computes the TIP-1196 commitment `tag` for the zone with chain ID `zone_chain_id`.
@@ -103,23 +96,12 @@ pub fn tag(zone_chain_id: u64, blind: B256, recipient: Address, memo: B256) -> B
 
 /// Computes `blind = keccak256("tempo.zone.deposit.blind.v1" || B_v || c0 || c1)`.
 pub fn blind(blind_key: &[u8; 32], c0: B256, c1: B256) -> B256 {
-    keccak256(pack::<BLIND_PREIMAGE_LEN, 4>([
-        BLIND_DOMAIN,
-        blind_key,
-        c0.as_slice(),
-        c1.as_slice(),
-    ]))
-}
-
-fn pack<const LEN: usize, const N: usize>(parts: [&[u8]; N]) -> [u8; LEN] {
-    let mut out = [0u8; LEN];
-    let mut offset = 0;
-    for part in parts {
-        out[offset..offset + part.len()].copy_from_slice(part);
-        offset += part.len();
-    }
-    debug_assert_eq!(offset, LEN);
-    out
+    let mut hasher = Keccak256::new();
+    hasher.update(BLIND_DOMAIN);
+    hasher.update(blind_key);
+    hasher.update(c0);
+    hasher.update(c1);
+    hasher.finalize()
 }
 
 /// Derives the plaintext salt `keccak256(r || callerEntropy)[0:12]`.
@@ -185,15 +167,6 @@ pub fn open<'a>(
             )
         })
         .unwrap_or_default()
-}
-
-/// Whether an unopened `opening` has every other field zero, as the inbox requires.
-pub fn is_canonical_unopened(opening: &SymmetricOpening) -> bool {
-    !opening.opened
-        && opening.keyVersion == 0
-        && opening.blind.is_zero()
-        && opening.recipient.is_zero()
-        && opening.memo.is_zero()
 }
 
 fn join(c0: B256, c1: B256) -> [u8; PLAINTEXT_LEN] {
@@ -354,11 +327,10 @@ mod tests {
         let key = key(1, 0x05);
         let recipient = address!("0x4444444444444444444444444444444444444444");
         let code = issue(&key, CHAIN_ID, recipient, B256::ZERO, &[2; 32], B256::ZERO);
-        assert!(is_canonical_unopened(&open(
-            &[key],
-            chain_id,
-            &payload(code)
-        )));
+        assert_eq!(
+            open(&[key], chain_id, &payload(code)),
+            SymmetricOpening::default()
+        );
     }
 
     #[test]
@@ -372,11 +344,10 @@ mod tests {
             &[3; 32],
             B256::ZERO,
         );
-        assert!(is_canonical_unopened(&open(
-            &[key(2, 0x07)],
-            CHAIN_ID,
-            &payload(code)
-        )));
+        assert_eq!(
+            open(&[key(2, 0x07)], CHAIN_ID, &payload(code)),
+            SymmetricOpening::default()
+        );
     }
 
     #[test]
@@ -386,15 +357,5 @@ mod tests {
             salt(&random, B256::ZERO),
             salt(&random, B256::repeat_byte(1))
         );
-    }
-
-    #[test_case(SymmetricOpening::default(), true ; "all zero")]
-    #[test_case(SymmetricOpening { keyVersion: 1, ..Default::default() }, false ; "key version set")]
-    #[test_case(SymmetricOpening { blind: B256::repeat_byte(1), ..Default::default() }, false ; "blind set")]
-    #[test_case(SymmetricOpening { recipient: Address::repeat_byte(1), ..Default::default() }, false ; "recipient set")]
-    #[test_case(SymmetricOpening { memo: B256::repeat_byte(1), ..Default::default() }, false ; "memo set")]
-    #[test_case(SymmetricOpening { opened: true, ..Default::default() }, false ; "opened")]
-    fn canonical_unopened(opening: SymmetricOpening, expected: bool) {
-        assert_eq!(is_canonical_unopened(&opening), expected);
     }
 }
