@@ -396,26 +396,18 @@ where
     F: Fn(&'a TokenQueue) -> Fut,
     Fut: Future<Output = eyre::Result<bool>>,
 {
-    let results = futures::future::join_all(
-        queues
-            .iter()
-            .map(|queue| tokio::time::timeout(DRAIN_TIMEOUT, drain(queue))),
-    )
-    .await;
-    let mut rescan = false;
-    for (queue, result) in queues.iter().zip(results) {
-        let error = match result {
-            Ok(Ok(full)) => {
-                rescan |= full;
-                continue;
-            }
+    let drain = &drain;
+    let drains = queues.iter().map(|queue| async move {
+        let error = match tokio::time::timeout(DRAIN_TIMEOUT, drain(queue)).await {
+            Ok(Ok(full)) => return full,
             Ok(Err(error)) => error,
             Err(_) => eyre::eyre!("drain timed out after {} seconds", DRAIN_TIMEOUT.as_secs()),
         };
         metrics.drains_failed_total.increment(1);
         warn!(token = %queue.token, head = queue.head, tail = queue.tail, %error, "Failed to drain token queue");
-    }
-    rescan
+        false
+    });
+    futures::future::join_all(drains).await.contains(&true)
 }
 
 /// Counts the records of `token` that a drain's receipt shows completed: `QueuedWithdrawalPaid`
