@@ -1,6 +1,7 @@
 pub mod configurable_account;
 pub use configurable_account::*;
 pub mod envelope;
+pub mod fee_payer_signature;
 pub mod key_authorization;
 pub mod tempo_transaction;
 pub mod tt_authorization;
@@ -18,6 +19,7 @@ pub use tt_signature::{
 pub use crate::address::TIP20_TOKEN_PREFIX as TIP20_PAYMENT_PREFIX;
 pub use alloy_eips::eip7702::Authorization;
 pub use envelope::{TempoTxEnvelope, TempoTxType, TempoTypedTransaction};
+pub use fee_payer_signature::FeePayerSignature;
 pub use key_authorization::{
     CallScope, KeyAuthorization, KeyAuthorizationChainIdError, SelectorRule,
     SignedKeyAuthorization, TokenLimit,

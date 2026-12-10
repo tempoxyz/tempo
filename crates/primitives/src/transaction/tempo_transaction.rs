@@ -1,7 +1,7 @@
 use crate::{
     subblock::has_sub_block_nonce_key_prefix,
     transaction::{
-        AASigned, TempoSignature, TempoSignedAuthorization,
+        AASigned, FeePayerSignature, TempoSignature, TempoSignedAuthorization,
         key_authorization::SignedKeyAuthorization,
     },
 };
@@ -19,7 +19,8 @@ pub const TEMPO_TX_TYPE_ID: u8 = 0x76;
 pub const FEE_PAYER_SIGNATURE_MAGIC_BYTE: u8 = 0x78;
 
 /// Placeholder signature used to mark transactions that need fee-payer signing.
-pub const FEE_PAYER_SIGNATURE_MARKER: Signature = Signature::new(U256::ZERO, U256::ZERO, false);
+pub const FEE_PAYER_SIGNATURE_MARKER: FeePayerSignature =
+    FeePayerSignature::secp256k1(Signature::new(U256::ZERO, U256::ZERO, false));
 
 /// Signature type constants
 pub const SECP256K1_SIGNATURE_LENGTH: usize = 65;
@@ -234,8 +235,9 @@ pub struct TempoTransaction {
 
     /// Optional features
 
-    /// Optional fee payer signature for sponsored transactions (secp256k1 only)
-    pub fee_payer_signature: Option<Signature>,
+    /// Optional fee payer signature for sponsored transactions: secp256k1 or, from T15,
+    /// SLH-DSA-SHAKE-128s (TIP-1190).
+    pub fee_payer_signature: Option<FeePayerSignature>,
 
     /// Upper bound for the transaction validity window, as a Unix timestamp in seconds.
     ///
@@ -443,7 +445,7 @@ impl TempoTransaction {
     /// placeholder, indicating the transaction still needs to be signed by a fee payer.
     #[inline]
     pub fn has_fee_payer_signature_marker(&self) -> bool {
-        self.fee_payer_signature == Some(FEE_PAYER_SIGNATURE_MARKER)
+        self.fee_payer_signature.as_ref() == Some(&FEE_PAYER_SIGNATURE_MARKER)
     }
 
     /// Recovers the fee payer for this transaction.
@@ -451,10 +453,7 @@ impl TempoTransaction {
     /// This returns the given sender if the transaction doesn't include a fee payer signature
     pub fn recover_fee_payer(&self, sender: Address) -> Result<Address, RecoveryError> {
         if let Some(fee_payer_signature) = &self.fee_payer_signature {
-            alloy_consensus::crypto::secp256k1::recover_signer(
-                fee_payer_signature,
-                self.fee_payer_signature_hash(sender),
-            )
+            fee_payer_signature.recover_signer(&self.fee_payer_signature_hash(sender))
         } else {
             Ok(sender)
         }
@@ -465,7 +464,7 @@ impl TempoTransaction {
     /// This is the internal helper that takes closures for flexible encoding.
     pub(crate) fn rlp_encoded_fields_length(
         &self,
-        signature_length: impl FnOnce(&Option<Signature>) -> usize,
+        signature_length: impl FnOnce(&Option<FeePayerSignature>) -> usize,
         skip_fee_token: bool,
     ) -> usize {
         self.chain_id.length() +
@@ -499,7 +498,7 @@ impl TempoTransaction {
     pub(crate) fn rlp_encode_fields(
         &self,
         out: &mut dyn BufMut,
-        encode_signature: impl FnOnce(&Option<Signature>, &mut dyn BufMut),
+        encode_signature: impl FnOnce(&Option<FeePayerSignature>, &mut dyn BufMut),
         skip_fee_token: bool,
     ) {
         self.chain_id.encode(out);
@@ -544,11 +543,7 @@ impl TempoTransaction {
     /// Public version for normal RLP encoding
     pub(crate) fn rlp_encoded_fields_length_default(&self) -> usize {
         self.rlp_encoded_fields_length(
-            |signature| {
-                signature.map_or(1, |s| {
-                    rlp_header(s.rlp_rs_len() + s.v().length()).length_with_payload()
-                })
-            },
+            |signature| signature.as_ref().map_or(1, Encodable::length),
             false,
         )
     }
@@ -559,9 +554,7 @@ impl TempoTransaction {
             out,
             |signature, out| {
                 if let Some(signature) = signature {
-                    let payload_length = signature.rlp_rs_len() + signature.v().length();
-                    rlp_header(payload_length).encode(out);
-                    signature.write_rlp_vrs(out, signature.v());
+                    signature.encode(out);
                 } else {
                     out.put_u8(EMPTY_STRING_CODE);
                 }
@@ -612,20 +605,7 @@ impl TempoTransaction {
                 buf.advance(1);
                 None
             } else {
-                let header = alloy_rlp::Header::decode(buf)?;
-                if buf.len() < header.payload_length {
-                    return Err(alloy_rlp::Error::InputTooShort);
-                }
-                if !header.list {
-                    return Err(alloy_rlp::Error::UnexpectedString);
-                }
-                let mut signature_buf = &buf[..header.payload_length];
-                let signature = Signature::decode_rlp_vrs(&mut signature_buf, bool::decode)?;
-                if !signature_buf.is_empty() {
-                    return Err(alloy_rlp::Error::UnexpectedLength);
-                }
-                buf.advance(header.payload_length);
-                Some(signature)
+                Some(FeePayerSignature::decode(buf)?)
             }
         } else {
             return Err(alloy_rlp::Error::InputTooShort);
@@ -1454,7 +1434,7 @@ mod tests {
             access_list: Default::default(),
             nonce_key: U256::ZERO,
             nonce: 1,
-            fee_payer_signature: Some(Signature::test_signature()),
+            fee_payer_signature: Some(Signature::test_signature().into()),
             valid_before: Some(nz(1000000)),
             valid_after: Some(nz(500000)),
             key_authorization: None,
@@ -1512,7 +1492,7 @@ mod tests {
         assert_eq!(service_encoded[0], TEMPO_TX_TYPE_ID);
 
         let mut signing_tx = tx.clone();
-        signing_tx.fee_payer_signature = Some(Signature::new(U256::ZERO, U256::ZERO, false));
+        signing_tx.fee_payer_signature = Some(Signature::new(U256::ZERO, U256::ZERO, false).into());
         let mut signing_encoded = Vec::new();
         signing_tx.encode_for_signing(&mut signing_encoded);
         assert_eq!(service_encoded, signing_encoded);
@@ -1689,7 +1669,7 @@ mod tests {
             calls: vec![dummy_call],
             nonce_key: U256::ZERO,
             nonce: 1,
-            fee_payer_signature: Some(Signature::test_signature()),
+            fee_payer_signature: Some(Signature::test_signature().into()),
             valid_before: Some(nz(1000)),
             valid_after: None,
             ..Default::default()
@@ -1762,7 +1742,7 @@ mod tests {
             calls: vec![dummy_call],
             nonce_key: U256::ZERO,
             nonce: 1,
-            fee_payer_signature: Some(Signature::test_signature()),
+            fee_payer_signature: Some(Signature::test_signature().into()),
             valid_before: Some(nz(1000)),
             ..Default::default()
         };
@@ -1857,7 +1837,7 @@ mod tests {
             calls: vec![dummy_call],
             nonce_key: U256::ZERO,
             nonce: 1,
-            fee_payer_signature: Some(Signature::test_signature()),
+            fee_payer_signature: Some(Signature::test_signature().into()),
             valid_before: Some(nz(1000)),
             valid_after: None,
             tempo_authorization_list: vec![],
@@ -1931,14 +1911,14 @@ mod tests {
 
         // Scenario 3: With fee payer, no token
         let tx_with_payer_no_token = TempoTransaction {
-            fee_payer_signature: Some(Signature::test_signature()),
+            fee_payer_signature: Some(Signature::test_signature().into()),
             ..tx_no_payer_no_token.clone()
         };
 
         // Scenario 4: With fee payer, with token
         let tx_with_payer_with_token = TempoTransaction {
             fee_token: Some(token),
-            fee_payer_signature: Some(Signature::test_signature()),
+            fee_payer_signature: Some(Signature::test_signature().into()),
             ..tx_no_payer_no_token.clone()
         };
 
@@ -1987,7 +1967,7 @@ mod tests {
             access_list: Default::default(),
             nonce_key: U256::ZERO,
             nonce: 1,
-            fee_payer_signature: Some(Signature::test_signature()),
+            fee_payer_signature: Some(Signature::test_signature().into()),
             valid_before: Some(nz(1000000)),
             valid_after: Some(nz(500000)),
             key_authorization: None, // No key authorization
@@ -2176,7 +2156,7 @@ mod tests {
             access_list: Default::default(),
             nonce_key: U256::ZERO,
             nonce: 1,
-            fee_payer_signature: Some(Signature::test_signature()),
+            fee_payer_signature: Some(Signature::test_signature().into()),
             valid_before: Some(nz(1000000)),
             valid_after: Some(nz(500000)),
             key_authorization: None,
@@ -2215,7 +2195,7 @@ mod tests {
             access_list: Default::default(),
             nonce_key: U256::ZERO,
             nonce: 1,
-            fee_payer_signature: Some(Signature::test_signature()),
+            fee_payer_signature: Some(Signature::test_signature().into()),
             valid_before: Some(nz(1000000)),
             valid_after: Some(nz(500000)),
             key_authorization: None,
@@ -2487,7 +2467,7 @@ mod compact_tests {
             }]),
             nonce_key: U256::from(7u64),
             nonce: 42,
-            fee_payer_signature: Some(Signature::new(U256::ONE, U256::from(2u64), false)),
+            fee_payer_signature: Some(Signature::new(U256::ONE, U256::from(2u64), false).into()),
             valid_before: Some(NonZeroU64::new(1_700_001_000).unwrap()),
             valid_after: Some(NonZeroU64::new(1_700_000_000).unwrap()),
             key_authorization: Some(

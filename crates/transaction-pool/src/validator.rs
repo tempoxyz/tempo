@@ -1583,7 +1583,7 @@ mod tests {
             nonce_key: U256::ZERO,
             nonce: 0,
             fee_token: Some(PATH_USD_ADDRESS),
-            fee_payer_signature: Some(Signature::new(U256::ZERO, U256::ZERO, false)),
+            fee_payer_signature: Some(Signature::new(U256::ZERO, U256::ZERO, false).into()),
             ..Default::default()
         };
 
@@ -1626,7 +1626,7 @@ mod tests {
             nonce_key: U256::ZERO,
             nonce: 0,
             fee_token: Some(PATH_USD_ADDRESS),
-            fee_payer_signature: Some(Signature::new(U256::ZERO, U256::ZERO, false)),
+            fee_payer_signature: Some(Signature::new(U256::ZERO, U256::ZERO, false).into()),
             ..Default::default()
         };
 
@@ -1634,7 +1634,8 @@ mod tests {
         tx.fee_payer_signature = Some(
             signer
                 .sign_hash_sync(&fee_payer_hash)
-                .expect("fee payer signing should succeed"),
+                .expect("fee payer signing should succeed")
+                .into(),
         );
 
         let signed = tx.into_signed(Signature::test_signature().into());

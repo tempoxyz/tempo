@@ -631,7 +631,8 @@ mod tests {
             tx.fee_payer_signature = Some(
                 fee_payer
                     .sign_hash_sync(&tx.fee_payer_signature_hash(user.address()))
-                    .unwrap(),
+                    .unwrap()
+                    .into(),
             );
         }
         let envelope = TempoTxEnvelope::AA(tx.into_signed(user_sig.into()));

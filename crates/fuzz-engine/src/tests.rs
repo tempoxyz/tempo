@@ -1107,10 +1107,8 @@ fn mock_signatures_verify_end_to_end() {
         ..Default::default()
     };
     // SENDER, funded with pathUSD, sponsors the fees without its key.
-    aa.fee_payer_signature = Some(mock::secp256k1(
-        SENDER,
-        &aa.fee_payer_signature_hash(p256_sender),
-    ));
+    aa.fee_payer_signature =
+        Some(mock::secp256k1(SENDER, &aa.fee_payer_signature_hash(p256_sender)).into());
     let hash = aa.signature_hash();
     let webauthn = mock::webauthn(x, y, mock::webauthn_data(&hash), &hash).unwrap();
     let aa = TempoTxEnvelope::AA(aa.into_signed(TempoSignature::Primitive(

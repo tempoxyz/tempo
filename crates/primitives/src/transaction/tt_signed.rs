@@ -88,7 +88,7 @@ impl AASigned {
     }
 
     /// Number of SLH-DSA signatures (TIP-1190) verifying this transaction takes: those of its
-    /// signature and of its inline key authorization.
+    /// signature, of its inline key authorization and of its fee payer.
     pub fn slh_dsa_verification_count(&self) -> usize {
         let count = |signatures: &[PrimitiveSignature]| {
             signatures
@@ -104,6 +104,12 @@ impl AASigned {
                 .map_or(0, |authorization| {
                     count(authorization.signature().primitive_signatures())
                 })
+            + usize::from(
+                self.tx
+                    .fee_payer_signature
+                    .as_ref()
+                    .is_some_and(|signature| signature.is_slh_dsa()),
+            )
     }
 
     /// Returns the transaction without signature.
@@ -612,7 +618,7 @@ mod serde_impl {
 pub(crate) mod tests {
     use super::*;
     use crate::transaction::{
-        PrimitiveSignature,
+        FeePayerSignature, PrimitiveSignature,
         tempo_transaction::Call,
         tt_authorization::tests::{generate_secp256k1_keypair, sign_hash},
     };
@@ -645,13 +651,14 @@ pub(crate) mod tests {
         any::<[u8; 20]>().prop_map(|bytes| Address::from_slice(&bytes))
     }
 
-    fn arb_fee_payer_signature() -> impl Strategy<Value = Signature> {
+    fn arb_fee_payer_signature() -> impl Strategy<Value = FeePayerSignature> {
         (any::<u64>(), any::<u64>(), any::<bool>()).prop_map(|(r, s, parity)| {
             Signature::new(
                 U256::from(r).saturating_add(U256::ONE),
                 U256::from(s).saturating_add(U256::ONE),
                 parity,
             )
+            .into()
         })
     }
 
@@ -841,27 +848,28 @@ pub(crate) mod tests {
             signature: Bytes::from(vec![0x22; crate::crypto::SLH_DSA_128S_SIGNATURE_LENGTH]),
         });
         let secp = PrimitiveSignature::Secp256k1(Signature::test_signature());
+        let grant = |signature: &PrimitiveSignature| {
+            KeyAuthorization::unrestricted(1, SignatureType::Secp256k1, Address::repeat_byte(0x33))
+                .into_signed(signature.clone())
+        };
         let count = |signature: &PrimitiveSignature,
-                     key_authorization: Option<&PrimitiveSignature>| {
+                     key_authorization: Option<&PrimitiveSignature>,
+                     fee_payer: Option<&PrimitiveSignature>| {
             TempoTransaction {
-                key_authorization: key_authorization.map(|signature| {
-                    KeyAuthorization::unrestricted(
-                        1,
-                        SignatureType::Secp256k1,
-                        Address::repeat_byte(0x33),
-                    )
-                    .into_signed(signature.clone())
-                }),
+                key_authorization: key_authorization.map(grant),
+                fee_payer_signature: fee_payer
+                    .map(|signature| FeePayerSignature::try_from(signature.clone()).unwrap()),
                 ..make_tx()
             }
             .into_signed(TempoSignature::Primitive(signature.clone()))
             .slh_dsa_verification_count()
         };
-        assert_eq!(count(&secp, None), 0);
-        assert_eq!(count(&secp, Some(&secp)), 0);
-        assert_eq!(count(&slh, None), 1);
-        assert_eq!(count(&secp, Some(&slh)), 1);
-        assert_eq!(count(&slh, Some(&slh)), 2);
+        assert_eq!(count(&secp, None, None), 0);
+        assert_eq!(count(&secp, Some(&secp), Some(&secp)), 0);
+        assert_eq!(count(&slh, None, None), 1);
+        assert_eq!(count(&secp, Some(&slh), None), 1);
+        assert_eq!(count(&secp, None, Some(&slh)), 1);
+        assert_eq!(count(&slh, Some(&slh), Some(&slh)), 3);
     }
 
     #[test]
@@ -875,7 +883,7 @@ pub(crate) mod tests {
                 nonce_key: U256::MAX, // TEMPO_EXPIRING_NONCE_KEY
                 nonce: 0,
                 fee_token: Some(Address::repeat_byte(0xFE)),
-                fee_payer_signature: Some(fee_payer_sig),
+                fee_payer_signature: Some(fee_payer_sig.into()),
                 valid_before: Some(core::num::NonZeroU64::new(100).unwrap()),
                 calls: vec![Call::new(Address::repeat_byte(0x42), Bytes::new())],
                 ..Default::default()

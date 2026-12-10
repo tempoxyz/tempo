@@ -1963,11 +1963,8 @@ pub(super) async fn run_fee_payer_cosign_scenario<E: TestEnv>(env: &mut E) -> ey
         vec![Call::new(Address::random(), Bytes::new())],
         2_000_000,
     );
-    tx.fee_payer_signature = Some(alloy::primitives::Signature::new(
-        U256::ZERO,
-        U256::ZERO,
-        false,
-    ));
+    tx.fee_payer_signature =
+        Some(alloy::primitives::Signature::new(U256::ZERO, U256::ZERO, false).into());
 
     let user_signature = sign_aa_tx_secp256k1(&tx, &user_signer)?;
     let sign_only_envelope: TempoTxEnvelope = tx.into_signed(user_signature).into();
@@ -1981,7 +1978,7 @@ pub(super) async fn run_fee_payer_cosign_scenario<E: TestEnv>(env: &mut E) -> ey
 
     let fee_payer_sig_hash = decoded_tx.fee_payer_signature_hash(user_addr);
     let fee_payer_signature = fee_payer_signer.sign_hash_sync(&fee_payer_sig_hash)?;
-    decoded_tx.fee_payer_signature = Some(fee_payer_signature);
+    decoded_tx.fee_payer_signature = Some(fee_payer_signature.into());
 
     let final_envelope: TempoTxEnvelope = decoded_tx.into_signed(decoded_sig).into();
     let tx_hash = *final_envelope.tx_hash();
@@ -2480,11 +2477,8 @@ pub(super) async fn run_fee_payer_negative_scenario<E: TestEnv>(env: &mut E) -> 
             vec![Call::new(Address::random(), Bytes::new())],
             2_000_000,
         );
-        tx.fee_payer_signature = Some(alloy::primitives::Signature::new(
-            U256::ZERO,
-            U256::ZERO,
-            false,
-        ));
+        tx.fee_payer_signature =
+            Some(alloy::primitives::Signature::new(U256::ZERO, U256::ZERO, false).into());
         let sig = sign_aa_tx_secp256k1(&tx, &user_signer)?;
         let envelope: TempoTxEnvelope = tx.into_signed(sig).into();
         env.submit_tx_expecting_rejection(envelope.encoded_2718(), None)

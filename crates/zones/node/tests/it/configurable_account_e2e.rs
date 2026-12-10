@@ -218,7 +218,7 @@ async fn role_transaction(
                 .transaction(bystander.address(), gap, vec![approve_outbox()])
                 .await?;
             let sponsorship = tx.fee_payer_signature_hash(bystander.address());
-            tx.fee_payer_signature = Some(sponsor.sign_hash_sync(&sponsorship)?);
+            tx.fee_payer_signature = Some(sponsor.sign_hash_sync(&sponsorship)?.into());
             let signature = Authority::Key(bystander).sign(&tx)?;
             (tx, signature)
         }

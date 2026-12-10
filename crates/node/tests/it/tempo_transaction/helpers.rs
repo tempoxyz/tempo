@@ -893,10 +893,10 @@ pub(crate) fn sign_fee_payer(
     signer_addr: Address,
     fee_payer: &(impl SignerSync + ?Sized),
 ) -> eyre::Result<()> {
-    tx.fee_payer_signature = Some(Signature::new(U256::ZERO, U256::ZERO, false));
+    tx.fee_payer_signature = Some(Signature::new(U256::ZERO, U256::ZERO, false).into());
     let fee_payer_sig_hash = tx.fee_payer_signature_hash(signer_addr);
     let fee_payer_signature = fee_payer.sign_hash_sync(&fee_payer_sig_hash)?;
-    tx.fee_payer_signature = Some(fee_payer_signature);
+    tx.fee_payer_signature = Some(fee_payer_signature.into());
 
     Ok(())
 }

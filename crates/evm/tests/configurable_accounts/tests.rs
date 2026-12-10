@@ -756,7 +756,8 @@ fn eoa_migration_commits_configuration() {
     tx.fee_payer_signature = Some(
         sponsor
             .sign_hash_sync(&tx.fee_payer_signature_hash(f.account))
-            .unwrap(),
+            .unwrap()
+            .into(),
     );
     let tx = f.sign_primitive(tx);
     let result = f.run(&tx);
@@ -1189,7 +1190,8 @@ fn sender_upgrade_gas(
         tx.fee_payer_signature = Some(
             sponsor
                 .sign_hash_sync(&tx.fee_payer_signature_hash(account))
-                .unwrap(),
+                .unwrap()
+                .into(),
         );
     }
     let tx = f.sign_primitive(tx);
@@ -1518,7 +1520,8 @@ fn sponsored(
     tx.fee_payer_signature = Some(
         payer
             .sign_hash_sync(&tx.fee_payer_signature_hash(sender))
-            .unwrap(),
+            .unwrap()
+            .into(),
     );
     tx
 }
@@ -5753,4 +5756,59 @@ fn slh_dsa_approvals_outside_the_transaction_inactive_before_t15() {
             "{spec:?}: key authorization"
         );
     }
+}
+
+/// From T15 an SLH-DSA key (TIP-1190) can sponsor a transaction as its fee payer and pays the full
+/// verification gas of its signature, with no secp256k1 allowance. Before T15 the handler rejects it.
+#[test]
+fn slh_dsa_fee_payer_pays_full_verification_gas_from_t15() {
+    use tempo_primitives::{
+        crypto::{derive_slh_dsa_128s_address, slh_dsa_test_utils as slh},
+        transaction::{FeePayerSignature, SlhDsa128sSignature},
+    };
+    let key = slh::signing_key(9);
+    let public_key = slh::public_key(&key);
+    let secp_payer = signer(9);
+    let sponsored = |spec: TempoHardfork, slh_payer: bool| {
+        let mut f = Fixture::with_spec(false, spec);
+        let account = f.account;
+        let mut tx = aa_tx(3, vec![f.getter()]);
+        tx.max_fee_per_gas = 1;
+        tx.fee_token = Some(PATH_USD_ADDRESS);
+        let hash = tx.fee_payer_signature_hash(account);
+        let fee_payer_signature = if slh_payer {
+            fund(&mut f, derive_slh_dsa_128s_address(&public_key), 50_000_000);
+            FeePayerSignature::try_from(PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+                public_key,
+                signature: slh::sign(&key, &hash).into(),
+            }))
+            .unwrap()
+        } else {
+            fund(&mut f, secp_payer.address(), 50_000_000);
+            secp_payer.sign_hash_sync(&hash).unwrap().into()
+        };
+        tx.fee_payer_signature = Some(fee_payer_signature.clone());
+        let tx = f.sign_primitive(tx);
+        (f, tx, account, fee_payer_signature)
+    };
+
+    let (mut f, tx, account, _) = sponsored(TempoHardfork::T14, true);
+    assert_eq!(
+        rejection(&mut f, &tx, account),
+        TempoInvalidTransaction::ConfigurableAccount(ConfigurableAccountError::SlhDsaInactive)
+    );
+
+    let gas = |slh_payer: bool| {
+        let (mut f, tx, _, fee_payer_signature) = sponsored(TempoHardfork::T15, slh_payer);
+        let result = f.run(&tx);
+        assert!(result.status, "{result:?}");
+        (result.tx_gas_used(), fee_payer_signature)
+    };
+    let (secp_gas, _) = gas(false);
+    let (slh_gas, fee_payer_signature) = gas(true);
+    assert_eq!(
+        fee_payer_signature.intrinsic_verification_gas(),
+        fee_payer_signature.verification_gas()
+    );
+    assert_eq!(slh_gas - secp_gas, fee_payer_signature.verification_gas());
 }
