@@ -54,9 +54,13 @@ impl ZoneInbox {
                         self.claim_refund(caller, call.token)
                     }),
                     advanceTempo_0(call) => {
-                        // Before T15 the `SymmetricDeposit` variant did not exist, so calldata
-                        // naming it failed ABI decoding. Keep that empty revert for every caller.
-                        if !self.storage.spec().is_t15()
+                        // Before T15 the `SymmetricDeposit` variant did not exist. From T11 strict
+                        // decoding rejected calldata naming it with an empty revert for every
+                        // caller; before T11 it decoded as invalid and reached `advance_tempo`,
+                        // whose caller check and deposit decoding still reproduce that result.
+                        let spec = self.storage.spec();
+                        if spec.is_t11()
+                            && !spec.is_t15()
                             && call
                                 .deposits
                                 .iter()

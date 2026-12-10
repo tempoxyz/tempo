@@ -1683,6 +1683,30 @@ fn symmetric_deposits_are_gated_by_t15() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Before T11 lenient decoding let a `SymmetricDeposit` entry reach `advance_tempo`, so other
+/// callers got `OnlySequencer` and the system call failed decoding the deposit.
+#[test]
+fn symmetric_deposits_before_t11_keep_legacy_revert_data() -> eyre::Result<()> {
+    let mut env = symmetric_env(TempoHardfork::T10)?;
+    let queued = env.queue_deposit(
+        DepositType::SymmetricDeposit,
+        symmetric_deposit(SEQUENCER, B256::ZERO),
+    );
+    let calldata = IZoneInbox::advanceTempo_0Call {
+        header: Default::default(),
+        deposits: vec![queued.clone()],
+        decryptions: Vec::new(),
+        enabledTokens: Vec::new(),
+    }
+    .abi_encode();
+    let output = env.call(ALICE, ZONE_INBOX_ADDRESS, calldata)?;
+    assert_eq!(output.bytes, IZoneInbox::OnlySequencer {}.abi_encode());
+
+    let output = env.advance_tempo(vec![queued], Vec::new(), Vec::new())?;
+    assert!(output.is_revert());
+    Ok(())
+}
+
 /// ECIES, symmetric and withdrawal bounce-back entries in one batch consume `decryptions` and
 /// `symmetricOpenings` independently, each in deposit order.
 #[test]
