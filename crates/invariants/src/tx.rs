@@ -992,13 +992,13 @@ pub(crate) mod tests {
             let mut short = (*tx).clone();
             short.gas.spent = intrinsic;
             assert!(
-                !fired_tx(&short).contains(&INTRINSIC_GAS.to_string()),
+                !fired_tx(&short).iter().any(|id| id == INTRINSIC_GAS),
                 "{:?}",
                 tx.inner()
             );
             short.gas.spent = intrinsic - 1;
             assert!(
-                fired_tx(&short).contains(&INTRINSIC_GAS.to_string()),
+                fired_tx(&short).iter().any(|id| id == INTRINSIC_GAS),
                 "{:?}",
                 tx.inner()
             );
@@ -1009,7 +1009,7 @@ pub(crate) mod tests {
         let mut system_tx = (*tx(0, 0)).clone();
         system_tx.tx =
             Recovered::new_unchecked(TempoTxEnvelope::Legacy(system), TEMPO_SYSTEM_TX_SENDER);
-        assert!(!fired_tx(&system_tx).contains(&INTRINSIC_GAS.to_string()));
+        assert!(!fired_tx(&system_tx).iter().any(|id| id == INTRINSIC_GAS));
     }
 
     #[test]
@@ -1637,7 +1637,11 @@ pub(crate) mod tests {
                 after: AccountState::EMPTY,
             },
         ));
-        assert!(!fired_state(&exhausted).contains(&CREATE_ADDRESS.to_string()));
+        assert!(
+            !fired_state(&exhausted)
+                .iter()
+                .any(|id| id == CREATE_ADDRESS)
+        );
     }
 
     #[test]
