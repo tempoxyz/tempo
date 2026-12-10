@@ -62,9 +62,17 @@ jobs:
 
       - name: Setup working branch
         id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           previous_head=$(git rev-parse --verify origin/reth-auto-bump 2>/dev/null || true)
           echo "previous_head=$previous_head" >> "$GITHUB_OUTPUT"
+          pr=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f "head=$GITHUB_REPOSITORY_OWNER:reth-auto-bump" -f base=main -f state=open \
+            | jq -r --arg repo "$GITHUB_REPOSITORY" '
+              [.[] | select(.head.repo.full_name == $repo and .head.ref == "reth-auto-bump" and
+                .base.ref == "main" and .state == "open")][0].number // empty')
+          echo "existing_pr=$pr" >> "$GITHUB_OUTPUT"
 
           if git rev-parse --verify origin/reth-auto-bump >/dev/null 2>&1; then
             echo "Continuing on existing reth-auto-bump branch, rebasing onto main"
@@ -155,6 +163,7 @@ jobs:
         id: update
         env:
           GH_TOKEN: ${{ github.token }}
+          EXISTING_PR: ${{ steps.detect.outputs.existing_pr }}
         run: |
           # Base rev from main branch (what we're upgrading FROM)
           BASE_REV=$(git show origin/main:Cargo.toml | grep -m1 'paradigmxyz/reth' | sed 's/.*rev = "\([^"]*\)".*/\1/')
@@ -168,7 +177,7 @@ jobs:
           NEW_REV=$(gh api repos/paradigmxyz/reth/commits/main --jq '.sha')
           echo "Latest reth main: $NEW_REV"
 
-          for rev in "$CURRENT_REV" "$NEW_REV"; do
+          for rev in "$BASE_REV" "$CURRENT_REV" "$NEW_REV"; do
             if ! [[ "$rev" =~ ^[0-9a-f]{7,40}$ ]]; then
               echo "::error::Could not read reth rev: '$rev'"
               exit 1
@@ -177,8 +186,18 @@ jobs:
 
           # Pins may be short or full SHAs.
           if [[ "$NEW_REV" == "$CURRENT_REV"* ]]; then
-            echo "bumped=false" >> "$GITHUB_OUTPUT"
-            echo "Already on latest reth rev."
+            if [[ "$NEW_REV" == "$BASE_REV"* || -n "$EXISTING_PR" ]]; then
+              echo "bumped=false" >> "$GITHUB_OUTPUT"
+              echo "Already on latest reth rev."
+            else
+              # A previous attempt can leave a published branch without an open PR.
+              {
+                echo "bumped=true"
+                echo "old_rev=$BASE_REV"
+                echo "new_rev=$NEW_REV"
+              } >> "$GITHUB_OUTPUT"
+              echo "Reusing the existing branch to complete PR publication."
+            fi
             exit 0
           fi
 
@@ -214,7 +233,9 @@ jobs:
           NEW_REV: ${{ steps.update.outputs.new_rev }}
         run: |
           git add -A
-          git commit -m "deps: bump reth rev to ${NEW_REV} ($(date -u +%Y-%m-%d))"
+          if ! git diff --cached --quiet; then
+            git commit -m "deps: bump reth rev to ${NEW_REV} ($(date -u +%Y-%m-%d))"
+          fi
 
       - name: Install LLVM for JIT targets
         if: steps.update.outputs.bumped == 'true'
@@ -420,6 +441,37 @@ jobs:
       candidate-artifact: ${{ needs.prepare.outputs.candidate-artifact }}
       previous-head: ${{ needs.prepare.outputs.previous-head }}
       new-rev: ${{ needs.prepare.outputs.new-rev }}
+
+  benchmark:
+    needs: publish
+    if: needs.publish.outputs.pr-number != ''
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/bench-e2e.yml # zizmor: ignore[self-repository] actionlint does not support $/ references yet.
+    with:
+      pr: ${{ needs.publish.outputs.pr-number }}
+      actor: tempo-github-sts[bot]
+      slack-actor: decofe
+      preset: tip20
+      duration: "300"
+      max-concurrent-requests: "500"
+      run-pairs: "2"
+      run-type: manual
+      no-slack: ${{ 'false' }} # zizmor: ignore[obfuscation] The reusable workflow expects a string; actionlint treats a literal false as boolean.
+      feature: ${{ needs.publish.outputs.head-sha }}
+      pr-head-sha: ${{ needs.publish.outputs.head-sha }}
+      pr-head-ref: reth-auto-bump
+    secrets:
+      TEMPO_TELEMETRY_URL: ${{ secrets.TEMPO_TELEMETRY_URL }}
+      GRAFANA_TEMPO: ${{ secrets.GRAFANA_TEMPO }}
+      CLICKHOUSE_URL: ${{ secrets.CLICKHOUSE_URL }}
+      CLICKHOUSE_USER: ${{ secrets.CLICKHOUSE_USER }}
+      CLICKHOUSE_PASSWORD: ${{ secrets.CLICKHOUSE_PASSWORD }}
+      BENCH_VICTORIAMETRICS_URL: ${{ secrets.BENCH_VICTORIAMETRICS_URL }}
+      VICTORIAMETRICS_URL: ${{ secrets.VICTORIAMETRICS_URL }}
+      VICTORIALOGS_URL: ${{ secrets.VICTORIALOGS_URL }}
+      SLACK_BENCH_CHANNEL: ${{ secrets.SLACK_BENCH_CHANNEL }}
 
   notify:
     needs: [prepare, publish]

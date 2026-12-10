@@ -119,22 +119,8 @@ jobs:
               }
             };
 
-            // Only the designated App may submit the updater's automation command.
-            // Check the PR below before relying on that App identity.
-            const { comment } = context.payload;
-            let automatedCommand = false;
-            if (comment.user.id === 312736176 && comment.body.trim() === 'derek bench preset=tip20 slack') {
-              const { data: posted } = await github.rest.issues.getComment({
-                ...context.repo,
-                comment_id: comment.id,
-              });
-              automatedCommand =
-                posted.user.id === 312736176 &&
-                posted.performed_via_github_app?.id === 4478878 &&
-                posted.body.trim() === 'derek bench preset=tip20 slack';
-            }
-            const commenter = comment.user.login;
-            if (!automatedCommand && (comment.user.id === 312736176 || !await checkMembership(commenter))) {
+            const commenter = context.payload.comment.user.login;
+            if (!await checkMembership(commenter)) {
               core.setFailed(`@${commenter} is not a member of ${org}`);
               return;
             }
@@ -145,14 +131,10 @@ jobs:
               pull_number: context.issue.number,
             });
             const updateBranch =
+              pr.base.repo.full_name === 'tempoxyz/tempo' &&
               pr.base.ref === 'main' &&
               pr.head.ref === 'reth-auto-bump' &&
-              pr.head.repo?.full_name === context.payload.repository.full_name;
-            if (automatedCommand && !updateBranch) {
-              core.setFailed('The updater may only request benchmarks for its own branch.');
-              return;
-            }
-
+              pr.head.repo?.full_name === pr.base.repo.full_name;
             const prAuthor = pr.user.login;
             if (!(updateBranch && pr.user.id === 312736176) && !await checkMembership(prAuthor)) {
               core.setFailed(`PR author @${prAuthor} is not a member of ${org}`);
