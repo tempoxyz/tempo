@@ -824,20 +824,13 @@ fn extract_zone_block(block: &RecoveredBlock<Block>) -> Result<ZoneBlock> {
                             enabled_tokens: call.enabledTokens,
                         });
                     }
-                    ZoneInbox::IZoneInboxCalls::advanceTempo_1(call) => {
-                        // TODO(TIP-1196): carry symmetric openings into the prover witness.
-                        ensure!(
-                            call.symmetricOpenings.is_empty(),
-                            "Zone block {} carries TIP-1196 openings, which the prover does not support yet",
+                    ZoneInbox::IZoneInboxCalls::advanceTempo_1(_) => {
+                        // TODO(TIP-1196): carry the T16 overload and its openings into the SPF
+                        // witness. Replaying it as `advanceTempo_0` would change the block hash.
+                        bail!(
+                            "Zone block {} uses the T16 advanceTempo overload, which the prover does not support yet",
                             header.number()
                         );
-                        decode_tempo_header(&call.header)?;
-                        tempo_import = Some(TempoImport::Full {
-                            header_rlp: call.header,
-                            deposits: call.deposits,
-                            decryptions: call.decryptions,
-                            enabled_tokens: call.enabledTokens,
-                        });
                     }
                     ZoneInbox::IZoneInboxCalls::advanceTempoHeaders(call) => {
                         ensure!(
