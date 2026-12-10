@@ -156,6 +156,16 @@ crate::sol! {
             bool hasMemo,
             bytes32 memo
         );
+        /// TIP-1167: a withdrawal callback's receiver returned funds to the zone.
+        event WithdrawalReturned(
+            bytes32 indexed newCurrentDepositQueueHash,
+            uint64 indexed fallbackNonce,
+            address indexed receiver,
+            address token,
+            uint128 netAmount,
+            uint128 fee,
+            uint64 depositNumber
+        );
         event AddressVersionsRetired(uint8 minimumVersion);
 
         /// Event emitted when a new TIP-20 token is enabled for bridging.
@@ -314,6 +324,7 @@ crate::sol! {
         error SequencerConfigurationUnchanged();
         error InvalidQuorumCertificate();
         error CallbackDidNotReturnToZone();
+        error NoActiveCallback();
         error InvalidBouncebackRecipient();
         error AddressVersionRetired(uint8 version);
         error InvalidVersionRetirement(uint8 minimumVersion);
@@ -349,6 +360,9 @@ crate::sol! {
             bool hasMemo,
             bytes32 memo
         ) external returns (bytes32 newCurrentDepositQueueHash);
+        /// TIP-1167: return funds to the source zone of the withdrawal being delivered. Callable
+        /// only by the receiver of the callback being relayed. Active from T15.
+        function returnToZone(address token, uint128 amount) external returns (bytes32 newCurrentDepositQueueHash);
         function minimumAddressVersion() external view returns (uint8);
         function retireAddressVersionsBelow(uint8 minimumVersion) external;
         function hasRole(address account, Role role) external view returns (bool);
@@ -385,7 +399,7 @@ crate::sol! {
         function areDepositsActive(address token) external view returns (bool);
         function tokenConfig(address token) external view returns (TokenConfig memory);
         function initialize(uint32 zoneId, address initialToken, bool accessMode, bool gatewayMode, address[] calldata allowedAccounts, address[] calldata zoneGateways, address admin, address messenger, address[] calldata sequencers, uint8 threshold, address verifier, string calldata rpcUrl) external;
-        function deliverWithdrawal(address token, address target, uint128 amount, bytes32 senderTag, uint64 senderOrg, uint64 gasLimit, bytes calldata data) external;
+        function deliverWithdrawal(address token, address target, uint128 amount, bytes32 senderTag, uint64 senderOrg, uint64 fallbackNonce, uint64 gasLimit, bytes calldata data) external;
         function MAX_DEPOSITS_PER_TEMPO_BLOCK() external view returns (uint64);
         /// Pre-T15 only.
         function MAX_UNPROCESSED_DEPOSITS() external view returns (uint64);

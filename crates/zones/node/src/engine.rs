@@ -475,7 +475,9 @@ impl ZoneEngine {
                     .filter_map(|deposit| match deposit {
                         L1Deposit::Deposit(deposit) => Some(deposit.sender),
                         // Virtual deposits are rejected through `QueuedDeposit.rejected` below.
-                        L1Deposit::WithdrawalBounceBack(_) | L1Deposit::ZoneVirtual(_) => None,
+                        L1Deposit::WithdrawalBounceBack(_)
+                        | L1Deposit::ZoneVirtual(_)
+                        | L1Deposit::WithdrawalReturn(_) => None,
                     })
                     .collect::<Vec<_>>()
             });

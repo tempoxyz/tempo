@@ -809,6 +809,14 @@ Callback data is opaque to the zone protocol. In enforced gateway mode, accounts
 
 An over-limit callback withdrawal also bounces back and advances the queue.
 
+#### Returning Callback Funds
+
+From T15 (TIP-1167), a callback withdrawal (`gasLimit > 0`) must name its sender as `zoneFallbackRecipient`, or the request reverts with `InvalidFallbackRecipient`. While its callback runs, the callback target may call `ZonePortal.returnToZone(token, amount)` to send funds back to that sender without learning its zone address. Any other call reverts with `NoActiveCallback`.
+
+`returnToZone` pulls `amount` of any enabled token from the caller, charges the fee and enforces the minimum of `deposit`, and appends a `DepositType.WithdrawalReturn` entry holding `(token, fallbackNonce, amount - fee)` to the deposit queue, where `fallbackNonce` is that of the withdrawal being delivered. It emits `WithdrawalReturned` and satisfies the source-zone deposit that closed access mode requires of a callback. A callback may return more than once, and a failed callback rolls its returns back.
+
+On the zone, the inbox reads the recipient stored for `fallbackNonce` without deleting it and mints the amount to it. A successful mint emits `WithdrawalReturnProcessed`; a failed one credits the inbox refund registry and emits `WithdrawalReturnPending`.
+
 For closed access mode, a successful callback must synchronously append a deposit to the source zone, subject to the limitation above. Open access mode deliberately permits arbitrary open-loop routing, including callbacks that deposit into another zone or do not deposit into any zone. The reference implementation contains only test routing implementations; production gateway/vault token-conversion behavior is outside this repository.
 
 ### Withdrawal Failures and Bounce-Back
@@ -1738,9 +1746,17 @@ struct DepositPayload {
     bytes16 tag;
 }
 
+struct WithdrawalReturnDeposit { // T15+
+    address token;
+    uint64 fallbackNonce;
+    uint128 amount;
+}
+
 enum DepositType {
     WithdrawalBounceBack,
-    Deposit
+    Deposit,
+    ZoneVirtual, // T15+
+    WithdrawalReturn // T15+
 }
 
 struct QueuedDeposit {
@@ -1901,6 +1917,15 @@ interface IZonePortal {
         uint128 amount,
         uint64 depositNumber
     );
+    event WithdrawalReturned( // T15+
+        bytes32 indexed newCurrentDepositQueueHash,
+        uint64 indexed fallbackNonce,
+        address indexed receiver,
+        address token,
+        uint128 netAmount,
+        uint128 fee,
+        uint64 depositNumber
+    );
     event DepositBounceBack(
         address indexed tempoRefundRecipient, address token,
         uint128 amount, uint128 bouncebackFee
@@ -1953,6 +1978,7 @@ interface IZonePortal {
     error DepositTooSmall();
     error DepositBlockCapacityExceeded(uint64 maximum); // before T15
     error FeeTooHigh(uint128 fee, uint128 maxFee); // T15+
+    error NoActiveCallback(); // T15+
     error TokenEnablementBlockCapacityExceeded(uint64 maximum);
     error TokenMetadataTooLong();
     error GasFeeRateTooHigh();
@@ -2040,6 +2066,10 @@ interface IZonePortal {
     /// @dev From T15, includes the congestion premium for the next block, except inside a
     ///      withdrawal callback whose premium-exempt deposit is still unused.
     function calculateDepositFee() external view returns (uint128 fee);
+    /// @dev T15+. Only the target of the callback being delivered; credits the withdrawal's
+    ///      zone fallback recipient.
+    function returnToZone(address token, uint128 amount)
+        external returns (bytes32 newCurrentDepositQueueHash);
     function calculateBouncebackFee() external view returns (uint128 fee);
     function bouncebackGas() external view returns (uint64);
     function setBouncebackGas(uint64 newBouncebackGas) external;
@@ -2209,6 +2239,22 @@ interface IZoneInbox {
     ///         `claimRefund(token)`.
     event WithdrawalBounceBackPending(
         address indexed zoneFallbackRecipient, address token, uint128 amount
+    );
+    /// @notice T15+. Emitted when a withdrawal return was minted to the withdrawal's
+    ///         `zoneFallbackRecipient`.
+    event WithdrawalReturnProcessed(
+        address indexed zoneFallbackRecipient,
+        uint64 indexed fallbackNonce,
+        address token,
+        uint128 amount
+    );
+    /// @notice T15+. Emitted when a withdrawal return's mint reverted and the amount was
+    ///         credited to the inbox refund registry.
+    event WithdrawalReturnPending(
+        address indexed zoneFallbackRecipient,
+        uint64 indexed fallbackNonce,
+        address token,
+        uint128 amount
     );
     /// @notice Emitted when a recipient claims an outstanding withdrawal-bounce-back refund.
     event RefundClaimed(address indexed recipient, address indexed token, uint128 amount);

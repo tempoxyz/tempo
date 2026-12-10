@@ -6,7 +6,7 @@ pub use IZoneInbox::{
     TempoAdvanced_0 as LegacyTempoAdvanced, TempoAdvanced_1 as TempoAdvanced, VirtualDeposit,
     WithdrawalBounceBackDeposit,
     WithdrawalBounceBackProcessed_0 as LegacyWithdrawalBounceBackProcessed,
-    WithdrawalBounceBackProcessed_1 as WithdrawalBounceBackProcessed,
+    WithdrawalBounceBackProcessed_1 as WithdrawalBounceBackProcessed, WithdrawalReturnDeposit,
 };
 
 use alloy_primitives::{Address, B256, keccak256};
@@ -40,6 +40,17 @@ crate::sol! {
             Deposit,
             /// TIP-1094 transfer to a zone deposit address. Active from T15.
             ZoneVirtual,
+            /// TIP-1167 funds returned by a withdrawal callback's receiver. Active from T15.
+            WithdrawalReturn,
+        }
+
+        /// TIP-1167 queue payload for funds a withdrawal callback's receiver returned to the zone.
+        struct WithdrawalReturnDeposit {
+            address token;
+            /// Resolves to the withdrawal's fallback recipient, which stays stored.
+            uint64 fallbackNonce;
+            /// Net of the portal deposit fee.
+            uint128 amount;
         }
 
         /// TIP-1094 queue payload for a TIP-20 transfer to a zone deposit address.
@@ -162,6 +173,23 @@ crate::sol! {
         );
 
         event WithdrawalBounceBackPending(address indexed zoneFallbackRecipient, address token, uint128 amount);
+
+        /// TIP-1167: a withdrawal return was credited to the withdrawal's fallback recipient.
+        event WithdrawalReturnProcessed(
+            address indexed zoneFallbackRecipient,
+            uint64 indexed fallbackNonce,
+            address token,
+            uint128 amount
+        );
+
+        /// TIP-1167: a withdrawal return's mint failed, so its amount was added to the fallback
+        /// recipient's refund.
+        event WithdrawalReturnPending(
+            address indexed zoneFallbackRecipient,
+            uint64 indexed fallbackNonce,
+            address token,
+            uint128 amount
+        );
 
         event RefundClaimed(address indexed recipient, address indexed token, uint128 amount);
 

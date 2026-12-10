@@ -32,6 +32,11 @@ pub(crate) enum L1PortalEvent {
         token: Address,
         amount: u128,
     },
+    /// TIP-1167: a withdrawal return — new external backing owed to the zone fallback recipient.
+    WithdrawalReturned {
+        token: Address,
+        net_amount: u128,
+    },
     /// A deposit bounce-back processed on L1 (fee deducted, refund sent).
     DepositBounceBack {
         token: Address,
@@ -166,6 +171,14 @@ fn decode_portal_event(log: &Log, block: u64) -> eyre::Result<Option<L1PortalEve
             L1PortalEvent::WithdrawalBounceBack {
                 token: e.token,
                 amount: e.amount,
+            }
+        }
+        ZonePortal::WithdrawalReturned::SIGNATURE_HASH => {
+            let e =
+                decode_event::<ZonePortal::WithdrawalReturned>(log, "WithdrawalReturned", block)?;
+            L1PortalEvent::WithdrawalReturned {
+                token: e.token,
+                net_amount: e.netAmount,
             }
         }
         ZonePortal::DepositBounceBack::SIGNATURE_HASH => {
@@ -378,6 +391,18 @@ mod tests {
         }
         .encode_log_data())
     }
+    fn withdrawal_return() -> alloy_rpc_types_eth::Log {
+        log(ZonePortal::WithdrawalReturned {
+            newCurrentDepositQueueHash: B256::repeat_byte(19),
+            fallbackNonce: 42,
+            receiver: Address::repeat_byte(20),
+            token: Address::repeat_byte(12),
+            netAmount: 555,
+            fee: 4,
+            depositNumber: 6,
+        }
+        .encode_log_data())
+    }
     fn deposit_bounce() -> alloy_rpc_types_eth::Log {
         log(ZonePortal::DepositBounceBack {
             tempoRefundRecipient: Address::repeat_byte(13),
@@ -427,10 +452,11 @@ mod tests {
                 deposit_bounce(),
                 pending(),
                 refund(),
+                withdrawal_return(),
             ],
         )])
         .unwrap();
-        assert_eq!(events.len(), 7);
+        assert_eq!(events.len(), 8);
         assert!(matches!(
             events[0],
             L1PortalEvent::DepositMade {
@@ -455,6 +481,13 @@ mod tests {
         assert!(matches!(
             events[6],
             L1PortalEvent::RefundClaimed { amount: 42, .. }
+        ));
+        assert!(matches!(
+            events[7],
+            L1PortalEvent::WithdrawalReturned {
+                net_amount: 555,
+                ..
+            }
         ));
     }
 

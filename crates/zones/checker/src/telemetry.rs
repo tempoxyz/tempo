@@ -25,6 +25,7 @@ mod activity_event {
     pub(super) const PORTAL_TOKEN_ENABLED: &str = "portal_token_enabled";
     pub(super) const PORTAL_WITHDRAWAL_PROCESSED: &str = "portal_withdrawal_processed";
     pub(super) const PORTAL_WITHDRAWAL_BOUNCE_BACK: &str = "portal_withdrawal_bounce_back";
+    pub(super) const PORTAL_WITHDRAWAL_RETURN: &str = "portal_withdrawal_return";
     pub(super) const PORTAL_DEPOSIT_BOUNCE_BACK: &str = "portal_deposit_bounce_back";
     pub(super) const PORTAL_DEPOSIT_BOUNCE_BACK_PENDING: &str =
         "portal_deposit_bounce_back_pending";
@@ -204,6 +205,9 @@ fn log_tempo_event(event: &L1PortalEvent, context: &ActivityContext) {
         ),
         L1PortalEvent::WithdrawalBounceBack { .. } => {
             activity_log!(context, activity_event::PORTAL_WITHDRAWAL_BOUNCE_BACK,)
+        }
+        L1PortalEvent::WithdrawalReturned { .. } => {
+            activity_log!(context, activity_event::PORTAL_WITHDRAWAL_RETURN,)
         }
         L1PortalEvent::DepositBounceBack { .. } => {
             activity_log!(context, activity_event::PORTAL_DEPOSIT_BOUNCE_BACK,)

@@ -190,6 +190,14 @@ impl ZoneOutbox {
         {
             return Err(ZoneOutboxError::invalid_fallback_recipient().into());
         }
+        // +T15: A callback's receiver can return funds to the fallback recipient (TIP-1167), so it
+        // must be the withdrawing account.
+        if self.storage.spec().is_t15()
+            && call.gasLimit != 0
+            && call.zoneFallbackRecipient != caller
+        {
+            return Err(ZoneOutboxError::invalid_fallback_recipient().into());
+        }
         // +T15: A payout to a TIP-1094 deposit address would become a virtual deposit originated
         // by this zone's portal, whose refund no one could claim.
         if self.storage.spec().is_t15() && ZoneDepositAddress::is_reserved(&call.to) {
@@ -315,11 +323,17 @@ impl ZoneOutbox {
         if caller != ZONE_INBOX_ADDRESS {
             return Err(ZoneOutboxError::only_zone_inbox().into());
         }
+        let recipient = self.resolve_fallback_recipient(nonce)?;
+        self.fallback_recipients[nonce].delete()?;
+        Ok(recipient)
+    }
+
+    /// The fallback recipient stored for the withdrawal `nonce`, which stays stored.
+    pub(crate) fn resolve_fallback_recipient(&self, nonce: u64) -> ZoneResult<Address> {
         let recipient = self.fallback_recipients[nonce].read()?;
         if recipient.is_zero() {
             return Err(ZoneOutboxError::invalid_fallback_recipient().into());
         }
-        self.fallback_recipients[nonce].delete()?;
         Ok(recipient)
     }
 

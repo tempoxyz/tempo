@@ -20,7 +20,7 @@ use alloy_sol_types::{SolCall, SolValue, abi::AbiDecoderConfig};
 use tempo_contracts::zones::{
     DecryptionData, Deposit, DepositType, EnabledToken, IZoneInbox, IZoneOutbox,
     LegacyTempoAdvanced, QueuedDeposit, TempoAdvanced, VirtualDeposit, WithdrawalBounceBackDeposit,
-    ZoneDepositAddress, ZoneInboxError, ZoneInboxEvent,
+    WithdrawalReturnDeposit, ZoneDepositAddress, ZoneInboxError, ZoneInboxEvent,
 };
 use tempo_precompiles::{
     PATH_USD_ADDRESS,
@@ -206,6 +206,9 @@ impl ZoneInbox {
                     deposit,
                     identity_enforced,
                 ),
+                DecodedQueuedDeposit::WithdrawalReturn(deposit) => {
+                    self.process_withdrawal_return(&outbox, deposit)
+                }
             }?;
         }
 
@@ -573,6 +576,39 @@ impl ZoneInbox {
         Ok(())
     }
 
+    /// Credits a TIP-1167 withdrawal return to its withdrawal's fallback recipient, which stays
+    /// stored because a callback may return more than once.
+    fn process_withdrawal_return(
+        &mut self,
+        outbox: &ZoneOutbox,
+        deposit: WithdrawalReturnDeposit,
+    ) -> ZoneResult<()> {
+        let WithdrawalReturnDeposit {
+            token,
+            fallbackNonce,
+            amount,
+        } = deposit;
+        let recipient = outbox.resolve_fallback_recipient(fallbackNonce)?;
+        if self.try_mint(token, recipient, amount)? {
+            self.emit_event(ZoneInboxEvent::withdrawal_return_processed(
+                recipient,
+                fallbackNonce,
+                token,
+                amount,
+            ))?;
+        } else {
+            let slot = self.withdrawal_bounce_backs[token][recipient].slot();
+            Slot::<U256>::new(slot, self.address).sinc(U256::from(amount))?;
+            self.emit_event(ZoneInboxEvent::withdrawal_return_pending(
+                recipient,
+                fallbackNonce,
+                token,
+                amount,
+            ))?;
+        }
+        Ok(())
+    }
+
     /// Mint with Solidity `try/catch` semantics: ordinary reverts are caught while fatal and
     /// out-of-gas failures abort the outer Inbox call.
     fn try_mint(&mut self, token: Address, to: Address, amount: u128) -> ZoneResult<bool> {
@@ -713,6 +749,7 @@ enum DecodedQueuedDeposit {
         deposit: VirtualDeposit,
         rejected: bool,
     },
+    WithdrawalReturn(WithdrawalReturnDeposit),
 }
 
 impl DecodedQueuedDeposit {
@@ -723,7 +760,7 @@ impl DecodedQueuedDeposit {
             Self::Deposit(_) => true,
             // A rejected virtual deposit is refunded without being resolved.
             Self::ZoneVirtual { rejected, .. } => !rejected,
-            Self::WithdrawalBounceBack(_) => false,
+            Self::WithdrawalBounceBack(_) | Self::WithdrawalReturn(_) => false,
         }
     }
 
@@ -738,6 +775,9 @@ impl DecodedQueuedDeposit {
             Self::ZoneVirtual { deposit, .. } => {
                 (DepositType::ZoneVirtual, deposit.clone(), tail).abi_encode_params()
             }
+            Self::WithdrawalReturn(deposit) => {
+                (DepositType::WithdrawalReturn, deposit.clone(), tail).abi_encode_params()
+            }
         };
         StorageCtx::default().keccak256(&encoded)
     }
@@ -745,7 +785,7 @@ impl DecodedQueuedDeposit {
 
 fn decode_deposits(
     deposits: Vec<QueuedDeposit>,
-    virtual_deposits: bool,
+    is_t15: bool,
 ) -> ZoneResult<Vec<DecodedQueuedDeposit>> {
     // Nested deposits must match their canonical L1 event encoding on every hardfork.
     let config = AbiDecoderConfig::new().strict(true);
@@ -763,9 +803,13 @@ fn decode_deposits(
                     Deposit::abi_decode_with_config(&queued.depositData, config)
                         .map(DecodedQueuedDeposit::Deposit)
                 }
-                DepositType::ZoneVirtual if virtual_deposits => {
+                DepositType::ZoneVirtual if is_t15 => {
                     VirtualDeposit::abi_decode_with_config(&queued.depositData, config)
                         .map(|deposit| DecodedQueuedDeposit::ZoneVirtual { deposit, rejected })
+                }
+                DepositType::WithdrawalReturn if is_t15 => {
+                    WithdrawalReturnDeposit::abi_decode_with_config(&queued.depositData, config)
+                        .map(DecodedQueuedDeposit::WithdrawalReturn)
                 }
                 _ => return Err(ZonePrecompileError::MalformedCalldata),
             }

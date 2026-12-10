@@ -898,6 +898,32 @@ fn deposit_address_fallback_recipients_are_rejected_from_t15() -> eyre::Result<(
     Ok(())
 }
 
+/// A callback's receiver can return funds to the fallback recipient, so only the withdrawing
+/// account can be named; a plain withdrawal has no callback and keeps its choice.
+#[test]
+fn callback_withdrawals_fall_back_to_their_sender_from_t15() -> eyre::Result<()> {
+    let call = |gas_limit| ZoneOutboxAbi::requestWithdrawal_0Call {
+        zoneFallbackRecipient: BOB,
+        ..withdrawal(1, BOB, gas_limit)
+    };
+
+    let mut env = ZoneSpec {
+        hardfork: tempo_chainspec::hardfork::TempoHardfork::T15,
+        ..spec()
+    }
+    .apply()?;
+    assert_revert(
+        env.request_withdrawal(ALICE, call(1)),
+        ZoneOutboxError::invalid_fallback_recipient(),
+    );
+    assert!(env.pending_withdrawals().is_empty());
+    assert!(env.request_withdrawal(ALICE, call(0))?.is_success());
+
+    let mut legacy = spec().apply()?;
+    assert!(legacy.request_withdrawal(ALICE, call(1))?.is_success());
+    Ok(())
+}
+
 #[test]
 fn withdrawals_to_deposit_addresses_are_rejected_from_t15() -> eyre::Result<()> {
     let deposit_address = tempo_contracts::zones::ZoneDepositAddress {
