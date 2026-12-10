@@ -47,6 +47,10 @@ pub(crate) const UNAUTHENTICATED_METHODS: &[Method] = &[Method::ZoneIssueDeposit
 /// Most unauthenticated requests the server answers per second from one client.
 pub(crate) const UNAUTHENTICATED_REQUESTS_PER_CLIENT_SECOND: u32 = 20;
 
+/// Most unauthenticated requests the server answers per second from one IPv6 /48, so one
+/// allocation cannot fill the global budget by spreading requests over its /64s.
+pub(crate) const UNAUTHENTICATED_REQUESTS_PER_NETWORK_SECOND: u32 = 100;
+
 /// Most unauthenticated requests the server answers per second across all clients.
 pub(crate) const UNAUTHENTICATED_REQUESTS_PER_SECOND: u32 = 1_000;
 
@@ -65,10 +69,20 @@ fn client_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The IPv6 /48 a client key belongs to, budgeted as a whole on top of its /64s. `None` for
+/// IPv4, whose addresses are budgeted individually.
+fn network_key(client: IpAddr) -> Option<Ipv6Addr> {
+    match client {
+        IpAddr::V6(v6) => Some(Ipv6Addr::from(u128::from(v6) & (u128::MAX << 80))),
+        IpAddr::V4(_) => None,
+    }
+}
+
 /// Fixed one-second windows limiting unauthenticated requests per client, under a global cap.
 #[derive(Debug)]
 pub(crate) struct UnauthenticatedRateLimit {
     per_client: u32,
+    per_network: u32,
     total: u32,
     window: Mutex<RateWindow>,
 }
@@ -78,23 +92,26 @@ struct RateWindow {
     started: Instant,
     total: u32,
     clients: HashMap<IpAddr, u32>,
+    networks: HashMap<Ipv6Addr, u32>,
 }
 
 impl UnauthenticatedRateLimit {
-    pub(crate) fn new(per_client: u32, total: u32) -> Self {
+    pub(crate) fn new(per_client: u32, per_network: u32, total: u32) -> Self {
         Self {
             per_client,
+            per_network,
             total,
             window: Mutex::new(RateWindow {
                 started: Instant::now(),
                 total: 0,
                 clients: HashMap::new(),
+                networks: HashMap::new(),
             }),
         }
     }
 
-    /// Takes `requests` from `client`'s budget and the global budget for the current window,
-    /// or none if they do not all fit in both.
+    /// Takes `requests` from `client`'s budget, its IPv6 /48's budget and the global budget for
+    /// the current window, or none if they do not all fit in each.
     pub(crate) fn try_acquire(&self, client: IpAddr, requests: usize) -> bool {
         let mut window = self.window.lock();
         let now = Instant::now();
@@ -102,6 +119,7 @@ impl UnauthenticatedRateLimit {
             window.started = now;
             window.total = 0;
             window.clients.clear();
+            window.networks.clear();
         }
         let Ok(requests) = u32::try_from(requests) else {
             return false;
@@ -119,6 +137,18 @@ impl UnauthenticatedRateLimit {
         };
         if client_used > self.per_client || total_used > self.total {
             return false;
+        }
+        if let Some(network) = network_key(client) {
+            let used = window.networks.get(&network).copied().unwrap_or_default();
+            if used == 0 && window.networks.len() >= MAX_TRACKED_CLIENTS {
+                return false;
+            }
+            match used.checked_add(requests) {
+                Some(network_used) if network_used <= self.per_network => {
+                    window.networks.insert(network, network_used);
+                }
+                _ => return false,
+            }
         }
         window.clients.insert(client, client_used);
         window.total = total_used;
@@ -181,6 +211,7 @@ pub async fn start_redacted_rpc(
         auth_metrics: RedactedRpcAuthMetrics::default(),
         unauthenticated_limit: Arc::new(UnauthenticatedRateLimit::new(
             UNAUTHENTICATED_REQUESTS_PER_CLIENT_SECOND,
+            UNAUTHENTICATED_REQUESTS_PER_NETWORK_SECOND,
             UNAUTHENTICATED_REQUESTS_PER_SECOND,
         )),
     });
@@ -626,7 +657,7 @@ mod tests {
         let a: IpAddr = "10.0.0.1".parse().unwrap();
         let b: IpAddr = "10.0.0.2".parse().unwrap();
         let c: IpAddr = "10.0.0.3".parse().unwrap();
-        let limit = super::UnauthenticatedRateLimit::new(3, 5);
+        let limit = super::UnauthenticatedRateLimit::new(3, 5, 5);
         assert!(limit.try_acquire(a, 2));
         assert!(
             !limit.try_acquire(a, 2),
@@ -649,7 +680,7 @@ mod tests {
     #[test]
     fn unauthenticated_clients_are_keyed_by_ipv4_or_ipv6_prefix() {
         use std::net::IpAddr;
-        let limit = super::UnauthenticatedRateLimit::new(1, 100);
+        let limit = super::UnauthenticatedRateLimit::new(1, 100, 100);
         let first: IpAddr = "2001:db8::1".parse().unwrap();
         let same_prefix: IpAddr = "2001:db8::ffff:2".parse().unwrap();
         let other_prefix: IpAddr = "2001:db8:0:1::1".parse().unwrap();
@@ -661,6 +692,26 @@ mod tests {
         let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
         assert!(limit.try_acquire(v4, 1));
         assert!(!limit.try_acquire(mapped, 1));
+    }
+
+    #[test]
+    fn one_ipv6_allocation_cannot_fill_the_global_budget() {
+        use std::net::{IpAddr, Ipv6Addr};
+        let limit = super::UnauthenticatedRateLimit::new(2, 6, 100);
+        let subnet =
+            |net: u16, sub: u16| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, net, sub, 0, 0, 0, 1));
+        for sub in 0..3 {
+            assert!(limit.try_acquire(subnet(0, sub), 2));
+        }
+        assert!(
+            !limit.try_acquire(subnet(0, 3), 1),
+            "a fresh /64 in a spent /48 is refused"
+        );
+        assert!(
+            limit.try_acquire(subnet(1, 0), 2),
+            "another /48 keeps its budget"
+        );
+        assert!(limit.try_acquire("192.0.2.1".parse().unwrap(), 2));
     }
 
     const ZONE_ID: u32 = 7;
