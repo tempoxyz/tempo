@@ -96,7 +96,7 @@ pub const CHECKS: &[Check<Block>] = &[
     },
     check! {
         id: LANE_LIMITS,
-        doc: "A block's shared and general gas limits are the ones its hardfork derives from its block gas limit. On Tempo L1 the shared limit is a tenth of the block gas limit before T4 and zero from T4, and the general limit is half the non-shared gas before T1 and fixed from T1; a zone has no lanes, so both are zero. A chain whose genesis overrides the general gas limit is not modelled. The block gas limit and base fee are block inputs and are not pinned.",
+        doc: "A block's shared and general gas limits are the ones its hardfork derives from its block gas limit. On Tempo L1 the shared limit is a tenth of the block gas limit before T4 and zero from T4, and the general limit is half the non-shared gas before T1 and fixed from T1; a zone has no lanes, so both are zero. A genesis override of the general gas limit is not modelled.",
         tip: "TIP-1010",
         covers: ["TEMPO-BLOCK2", "TEMPO-BLOCK10"],
         judge: |block: &Block| {
@@ -172,6 +172,7 @@ pub(crate) mod tests {
         TempoTxEnvelope,
         transaction::envelope::{TEMPO_SYSTEM_TX_SENDER, TEMPO_SYSTEM_TX_SIGNATURE},
     };
+    use test_case::test_case;
 
     use super::*;
     use crate::{
@@ -299,53 +300,34 @@ pub(crate) mod tests {
         assert!(fired(zone, [(tx(21_000, 21_000), 21_000)]).is_empty());
     }
 
-    #[test]
-    fn lane_limits_follow_the_hardfork() {
-        let gas_limit = 500_000_000;
-        for (spec, shared, general) in [
-            (
-                TempoHardfork::T0,
-                gas_limit / 10,
-                (gas_limit - gas_limit / 10) / 2,
-            ),
-            (
-                TempoHardfork::T1,
-                gas_limit / 10,
-                TEMPO_T1_GENERAL_GAS_LIMIT,
-            ),
-            (TempoHardfork::T4, 0, TEMPO_T1_GENERAL_GAS_LIMIT),
-        ] {
-            let env = block_env(spec, gas_limit, general, shared);
-            assert!(fired(env, []).is_empty(), "{spec}");
-            for wrong in [
-                BlockEnv {
-                    shared_gas_limit: shared + 1,
-                    ..env
-                },
-                BlockEnv {
-                    general_gas_limit: general + 1,
-                    ..env
-                },
-            ] {
-                assert_eq!(fired(wrong, []), [LANE_LIMITS], "{spec}");
-            }
-        }
-
-        let zone = BlockEnv {
-            kind: TempoEvmKind::Zone,
-            ..block_env(TempoHardfork::T4, gas_limit, 0, 0)
+    /// `LANE_LIMITS` holds for a 500M block's `(shared, general)` and breaks when either is off by one.
+    #[test_case(TempoEvmKind::L1, TempoHardfork::T0, 50_000_000, 225_000_000 ; "l1 pre T1")]
+    #[test_case(TempoEvmKind::L1, TempoHardfork::T1, 50_000_000, TEMPO_T1_GENERAL_GAS_LIMIT ; "l1 T1")]
+    #[test_case(TempoEvmKind::L1, TempoHardfork::T4, 0, TEMPO_T1_GENERAL_GAS_LIMIT ; "l1 T4")]
+    #[test_case(TempoEvmKind::Zone, TempoHardfork::T4, 0, 0 ; "zone")]
+    fn lane_limits_follow_the_hardfork(
+        kind: TempoEvmKind,
+        spec: TempoHardfork,
+        shared: u64,
+        general: u64,
+    ) {
+        let env = BlockEnv {
+            kind,
+            ..block_env(spec, 500_000_000, general, shared)
         };
-        assert!(fired(zone, []).is_empty());
-        assert_eq!(
-            fired(
-                BlockEnv {
-                    general_gas_limit: TEMPO_T1_GENERAL_GAS_LIMIT,
-                    ..zone
-                },
-                []
-            ),
-            [LANE_LIMITS]
-        );
+        assert!(fired(env, []).is_empty());
+        for wrong in [
+            BlockEnv {
+                shared_gas_limit: shared + 1,
+                ..env
+            },
+            BlockEnv {
+                general_gas_limit: general + 1,
+                ..env
+            },
+        ] {
+            assert_eq!(fired(wrong, []), [LANE_LIMITS]);
+        }
     }
 
     #[test]
