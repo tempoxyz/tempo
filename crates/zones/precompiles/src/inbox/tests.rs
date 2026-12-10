@@ -1589,6 +1589,18 @@ fn symmetric_deposits_are_gated_by_t15() -> eyre::Result<()> {
     assert!(output.is_revert());
     assert!(output.bytes.is_empty(), "malformed calldata reverts empty");
 
+    // Any other caller sees the same empty revert it got before the variant existed.
+    let calldata = IZoneInbox::advanceTempo_0Call {
+        header: Default::default(),
+        deposits: vec![queued.clone()],
+        decryptions: Vec::new(),
+        enabledTokens: Vec::new(),
+    }
+    .abi_encode();
+    let output = env.call(ALICE, ZONE_INBOX_ADDRESS, calldata)?;
+    assert!(output.is_revert());
+    assert!(output.bytes.is_empty(), "pre-T15 revert data is unchanged");
+
     let output = env.advance_tempo_symmetric(vec![queued], vec![SymmetricOpening::default()])?;
     assert!(output.is_revert());
     assert_eq!(

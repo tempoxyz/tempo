@@ -3,8 +3,8 @@
 use alloc::vec::Vec;
 
 use alloy_primitives::{Address, Bytes};
-use evm2::precompiles::PrecompileResult;
-use tempo_contracts::zones::IZoneInbox;
+use evm2::precompiles::{PrecompileError, PrecompileResult};
+use tempo_contracts::zones::{DepositType, IZoneInbox};
 use tempo_precompiles::{
     EncodePrecompileResult, charge_input_cost, dispatch, dispatch::typed, storage::Handler, view,
 };
@@ -54,7 +54,16 @@ impl ZoneInbox {
                         self.claim_refund(caller, call.token)
                     }),
                     advanceTempo_0(call) => {
-                        if self.storage.is_static() {
+                        // Before T15 the `SymmetricDeposit` variant did not exist, so calldata
+                        // naming it failed ABI decoding. Keep that empty revert for every caller.
+                        if !self.storage.spec().is_t15()
+                            && call
+                                .deposits
+                                .iter()
+                                .any(|d| d.depositType == DepositType::SymmetricDeposit)
+                        {
+                            Err(PrecompileError::Revert(Bytes::new()))
+                        } else if self.storage.is_static() {
                             self.storage.revert_result(Bytes::new())
                         } else {
                             let call = IZoneInbox::advanceTempo_1Call {
