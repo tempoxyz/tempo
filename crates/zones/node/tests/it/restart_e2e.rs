@@ -514,6 +514,7 @@ async fn test_finalized_withdrawal_survives_sequencer_restart() -> eyre::Result<
         l1.dev_signer(),
         zone_sequencer::BatchAnchorConfig::default(),
         standalone_withdrawal_limits(),
+        std::time::Duration::from_millis(500),
     )
     .await;
     abort_task(withdrawal_handle).await?;

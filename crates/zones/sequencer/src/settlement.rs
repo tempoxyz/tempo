@@ -726,7 +726,7 @@ impl BatchSubmitter {
         // The first planner batch is the longest prefix within the budget. An oversized head
         // singleton exceeds it and leaves the slot to the standalone path, which deliberately
         // submits such withdrawals on their own.
-        let prefix = build_withdrawal_batches(withdrawals, budget)
+        let prefix = build_withdrawal_batches(withdrawals, budget, !legacy_withdrawal_abi)
             .first()
             .copied()
             .filter(|batch| batch.gas_limit() <= budget)?;
@@ -782,7 +782,7 @@ impl BatchSubmitter {
                 return None;
             }
             if admitted < processed {
-                let batch = build_withdrawal_batches(&withdrawals[..admitted], budget)[0];
+                let batch = build_withdrawal_batches(&withdrawals[..admitted], budget, false)[0];
                 processed = batch.len();
                 gas_limit = batch.gas_limit();
             }
@@ -2992,7 +2992,7 @@ mod tests {
 
     /// Gas limit of a combined transaction processing `withdrawals` in one call.
     fn combined_gas_limit(withdrawals: &[abi::Withdrawal]) -> u64 {
-        let batches = build_withdrawal_batches(withdrawals, u64::MAX);
+        let batches = build_withdrawal_batches(withdrawals, u64::MAX, true);
         assert_eq!(batches.len(), 1);
         batches[0].gas_limit() + SUBMIT_BATCH_GAS_LIMIT
     }
@@ -3020,13 +3020,15 @@ mod tests {
     #[test]
     fn atomic_withdrawal_budget_holds_sixteen_simple_withdrawals() {
         assert_eq!(
-            build_withdrawal_batches(&simple_withdrawals(17), MAX_ATOMIC_WITHDRAWAL_GAS)[0].len(),
+            build_withdrawal_batches(&simple_withdrawals(17), MAX_ATOMIC_WITHDRAWAL_GAS, false)[0]
+                .len(),
             16
         );
         assert_eq!(
             build_withdrawal_batches(
                 &simple_withdrawals(9),
-                crate::withdrawals::DEFAULT_MAX_WITHDRAWAL_BATCH_GAS
+                crate::withdrawals::DEFAULT_MAX_WITHDRAWAL_BATCH_GAS,
+                false,
             )[0]
             .len(),
             8
@@ -3197,7 +3199,7 @@ mod tests {
         let CombinedSubmission {
             request, processed, ..
         } = build(MAX_WITHDRAWAL_BATCH_GAS).await.unwrap();
-        let prefix = build_withdrawal_batches(&withdrawals, MAX_ATOMIC_WITHDRAWAL_GAS)[0];
+        let prefix = build_withdrawal_batches(&withdrawals, MAX_ATOMIC_WITHDRAWAL_GAS, true)[0];
         assert_eq!(processed, prefix.len());
         assert!(processed < withdrawals.len());
         assert_eq!(
@@ -3214,7 +3216,8 @@ mod tests {
         );
 
         // A smaller planner budget shrinks the prefix to one withdrawal.
-        let one_item_budget = build_withdrawal_batches(&withdrawals[..1], u64::MAX)[0].gas_limit();
+        let one_item_budget =
+            build_withdrawal_batches(&withdrawals[..1], u64::MAX, true)[0].gas_limit();
         asserter.push_success(&atomic_slot_state(0, 0, false, U256::MAX, 0));
         let processed = build(one_item_budget).await.unwrap().processed;
         assert_eq!(processed, 1);

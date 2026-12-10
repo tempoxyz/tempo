@@ -221,6 +221,7 @@ impl Zone {
             self.sequencer.clone(),
             zone_sequencer::BatchAnchorConfig::default(),
             withdrawal_batch_limits,
+            Duration::from_millis(500),
         )
         .await
     }
