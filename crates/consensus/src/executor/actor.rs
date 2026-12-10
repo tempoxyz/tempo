@@ -2802,7 +2802,7 @@ async fn run_payload_job(
                 retained.into_consensus_execution_payload();
             block::Builder::new(execution_block)
                 .encoded(execution_block_encoded)
-                .skip_body_check()
+                .check_body(false)
                 .build()
                 .inspect_err(
                     |error| warn!(%error, "built payload failed validation; not retaining it"),

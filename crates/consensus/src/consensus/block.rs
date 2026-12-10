@@ -161,17 +161,17 @@ where
         self
     }
 
-    /// Skips validating the body against the header's commitments, for a body the caller has
-    /// checked or that matches by construction: the payload builder computes the header's
-    /// commitments from the body it returns, so checking a payload this node built again would
-    /// only delay its proposal.
-    pub(crate) fn skip_body_check(mut self) -> Self {
-        self.check_body = false;
+    /// Sets whether [`Self::build`] validates the body against the header's commitments, which
+    /// it does by default. Pass `false` only for a body the caller has checked or that matches
+    /// by construction: the payload builder computes the header's commitments from the body it
+    /// returns, so checking a payload this node built again would only delay its proposal.
+    pub(crate) fn check_body(mut self, check_body: bool) -> Self {
+        self.check_body = check_body;
         self
     }
 
-    /// Builds the block, validating its body against its header unless
-    /// [`Self::skip_body_check`] was called, and rejecting BAL header commitments, blocks with
+    /// Builds the block, validating its body against its header unless disabled with
+    /// [`Self::check_body`], and rejecting BAL header commitments, blocks with
     /// more than [`MAX_BLOCK_TRANSACTIONS`] transactions, and blocks whose RLP encoding exceeds
     /// [`MAX_RLP_BLOCK_SIZE`].
     pub(crate) fn build(self) -> Result<Block, Error> {
@@ -325,7 +325,7 @@ impl Read for Block {
         let execution_block_encoded = EncodedBlock::new(bytes.into());
         Builder::new(inner)
             .encoded(execution_block_encoded)
-            .skip_body_check()
+            .check_body(false)
             .build()
             .map_err(validating)
     }
@@ -851,7 +851,7 @@ mod tests {
         // A built payload's body is not checked against its header again.
         let digest = Digest(execution_block.hash());
         let block = Builder::new(execution_block)
-            .skip_body_check()
+            .check_body(false)
             .build()
             .unwrap();
         assert_eq!(block.digest(), digest);

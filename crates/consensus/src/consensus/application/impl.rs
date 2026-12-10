@@ -236,7 +236,7 @@ impl Inner {
         let (block, execution_block_encoded) = payload.into_consensus_execution_payload();
         let proposal = block::Builder::new(block)
             .encoded(execution_block_encoded)
-            .skip_body_check()
+            .check_body(false)
             .build()
             .wrap_err("built an invalid proposal")?;
         let proposal_elapsed = window_opened.elapsed();
