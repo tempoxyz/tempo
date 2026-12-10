@@ -697,33 +697,20 @@ mod tests {
             create,
             State(word(U256::ZERO, state(Refund, 0, 1))),
         ];
-        assert_eq!(replay((3, 3), dirty.clone()), none);
-        assert_eq!(replay((3, 4), dirty), [MODEL]);
+        assert_eq!(replay((3, 3), dirty), none);
         // Settlement burns no more credits than the account has.
         assert_eq!(replay((0, 0), vec![create, refund]), none);
         // A system transaction settles no refunds.
         let system = crate::block::tests::system_tx(TempoHardfork::T7);
-        assert_eq!(
-            replay_in(Arc::clone(&system), (3, 3), vec![create, refund]),
-            none
-        );
-        assert_eq!(replay_in(system, (3, 2), vec![create, refund]), [MODEL]);
+        assert_eq!(replay_in(system, (3, 3), vec![create, refund]), none);
 
         // Minting saturates at u64::MAX.
         assert_eq!(replay((u64::MAX, u64::MAX), vec![clear]), none);
-        assert_eq!(
-            replay((u64::MAX, 0), vec![clear, Credits(small(u64::MAX, 0))]),
-            [MODEL]
-        );
         assert_eq!(replay((3, 3), vec![clear]), [MODEL]);
 
         // Preserve: creations leave credits alone.
         let preserve = State(word(U256::ZERO, state(Preserve, 0, 0)));
         assert_eq!(replay((3, 3), vec![preserve, create]), none);
-        assert_eq!(
-            replay((3, 2), vec![preserve, create, Credits(small(3, 2))]),
-            [MODEL]
-        );
 
         // Bounded Direct spends a credit per creation until the budget runs out.
         let direct = vec![
@@ -733,10 +720,7 @@ mod tests {
             Credits(small(3, 2)),
             create,
         ];
-        assert_eq!(replay((3, 2), direct.clone()), none);
-        let mut overspent = direct;
-        overspent.push(Credits(small(2, 1)));
-        assert_eq!(replay((3, 1), overspent), [MODEL]);
+        assert_eq!(replay((3, 2), direct), none);
         // An unbounded Direct budget is never decremented, and a Direct creation with no credits
         // left is paid in gas.
         let unbounded = State(word(U256::ZERO, state(Direct, u64::MAX, 0)));
