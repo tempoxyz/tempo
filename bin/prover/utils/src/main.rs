@@ -1091,6 +1091,22 @@ fn extract_block(block: RpcBlock) -> Result<ExtractedBlock> {
                             enabled_tokens: call.enabledTokens,
                         });
                     }
+                    ZoneInbox::IZoneInboxCalls::advanceTempo_1(call) => {
+                        // TODO(TIP-1196): carry symmetric openings into the prover witness.
+                        if !call.symmetricOpenings.is_empty() {
+                            bail!(
+                                "Zone block {} carries TIP-1196 openings, which the prover does not support yet",
+                                header.number()
+                            );
+                        }
+                        checkpoint_number = Some(decode_tempo_header(&call.header)?.number());
+                        tempo_import = Some(TempoImport::Full {
+                            header_rlp: call.header,
+                            deposits: call.deposits,
+                            decryptions: call.decryptions,
+                            enabled_tokens: call.enabledTokens,
+                        });
+                    }
                     ZoneInbox::IZoneInboxCalls::advanceTempoHeaders(call) => {
                         let final_header = call
                             .headers
