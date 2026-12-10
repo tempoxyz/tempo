@@ -621,11 +621,12 @@ async fn test_creator_derives_addresses_without_seeing_results() -> eyre::Result
             serde_json::json!([{ "masterId": master_id, "userTags": [1] }]),
         )
     };
+    // Each master ID and caller is polled on its own: registrations can settle in different blocks.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
-    let by_creator = loop {
-        let response = derive(&creator, created).await?;
+    let settled = async |signer, master_id| loop {
+        let response = derive(signer, master_id).await?;
         if let Some(result) = response.get("result") {
-            break result.clone();
+            return eyre::Ok(result.clone());
         }
         eyre::ensure!(
             tokio::time::Instant::now() < deadline,
@@ -633,6 +634,7 @@ async fn test_creator_derives_addresses_without_seeing_results() -> eyre::Result
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
+    let by_creator = settled(&creator, created).await?;
     assert_eq!(
         serde_json::from_value::<Address>(by_creator["recipient"].clone())?,
         recipient.address()
@@ -641,21 +643,19 @@ async fn test_creator_derives_addresses_without_seeing_results() -> eyre::Result
         serde_json::from_value::<Address>(by_creator["creator"].clone())?,
         creator.address()
     );
-    let by_recipient = derive(&recipient, created).await?;
-    assert_eq!(by_recipient["result"], by_creator);
-    assert!(derive(&creator, own).await?.get("result").is_none());
+    assert_eq!(settled(&recipient, created).await?, by_creator);
 
     // A self-named creator binds no creator.
-    let own_derived = derive(&recipient, own).await?;
+    let own_derived = settled(&recipient, own).await?;
+    assert!(derive(&creator, own).await?.get("result").is_none());
     assert_eq!(
-        serde_json::from_value::<Address>(own_derived["result"]["creator"].clone())?,
+        serde_json::from_value::<Address>(own_derived["creator"].clone())?,
         Address::ZERO
     );
 
     // Pay one address under each master ID.
     let created_address: Vec<Address> = serde_json::from_value(by_creator["addresses"].clone())?;
-    let own_address: Vec<Address> =
-        serde_json::from_value(own_derived["result"]["addresses"].clone())?;
+    let own_address: Vec<Address> = serde_json::from_value(own_derived["addresses"].clone())?;
     assert_eq!(
         created_address,
         vec![deposit_address(zone_id, created.0, 1)]
