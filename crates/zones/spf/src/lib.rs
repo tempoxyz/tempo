@@ -793,6 +793,7 @@ mod tests {
             header_rlp,
             deposits: Vec::new(),
             decryptions: Vec::new(),
+            symmetric_openings: None,
             enabled_tokens: Vec::new(),
         }
     }
@@ -1380,6 +1381,7 @@ mod tests {
                         deposit_count
                     ],
                     decryptions: Vec::new(),
+                    symmetric_openings: None,
                     enabled_tokens: vec![
                         tempo_contracts::zones::EnabledToken {
                             token: Address::ZERO,
