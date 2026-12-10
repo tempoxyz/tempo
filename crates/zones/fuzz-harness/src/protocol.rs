@@ -1291,6 +1291,23 @@ fn scoped_accounts(
             _ => None,
         };
     }
+    // From T15 the inbox reveals a refund only to its owner, a reader ZoneIdentity lets read it or
+    // the zero caller, and the outbox reveals its pending withdrawals only to the zero caller,
+    // which no user call is.
+    if target == ZONE_INBOX_ADDRESS && spec.is_t15() {
+        use IZoneInbox::IZoneInboxCalls as C;
+        return match C::abi_decode_with_config(input, config).ok()? {
+            C::refunds(c) => Some(vec![c.owner]),
+            _ => None,
+        };
+    }
+    if target == ZONE_OUTBOX_ADDRESS && spec.is_t15() {
+        use IZoneOutbox::IZoneOutboxCalls as C;
+        return match C::abi_decode_with_config(input, config).ok()? {
+            C::pendingWithdrawalsCount(_) | C::getPendingWithdrawals(_) => Some(Vec::new()),
+            _ => None,
+        };
+    }
     None
 }
 
