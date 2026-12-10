@@ -790,42 +790,20 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         assertEq(pathUSD.balanceOf(charlie), 100e6);
     }
 
-    /// A queued plain withdrawal whose recipient the token's receive policy now blocks bounces its
-    /// remainder back as soon as it reaches the head, without first waiting for capacity.
+    /// A queued plain withdrawal whose recipient's receive policy now rejects the payout bounces
+    /// its remainder back as soon as it reaches the head, without first waiting for capacity.
     function test_queuedWithdrawal_policyBlockedRecipientBouncesWithoutWaitingForCapacity() public {
-        _setLimit(address(pathUSD), MAX, PERIOD);
-        Withdrawal memory w = _plain(address(pathUSD), bob, 1500e6);
-        Withdrawal memory next = _plain(address(pathUSD), charlie, 100e6);
-        _withdraw(_two(w, next));
-        _processQueued(address(pathUSD));
-        assertEq(_available(address(pathUSD)), 0);
-
+        Withdrawal memory w = _queueBobBehindSpentCapacity();
         _blockReceiver(bob);
-        uint64 depositsBefore = portal.depositCount();
-
-        // No capacity has refilled, yet the head completes.
-        vm.expectEmit(address(portal));
-        emit IZonePortal.WithdrawalProcessed(bob, w.senderTag, address(pathUSD), 500e6, false);
-        vm.expectEmit(address(portal));
-        emit IZonePortal.QueuedWithdrawalPaid(address(pathUSD), 0, 0, 0);
-        assertEq(_processQueued(address(pathUSD)), 1);
-        assertEq(portal.depositCount(), depositsBefore + 1);
-        assertEq(_available(address(pathUSD)), 0, "no capacity spent");
-        (uint64 head,) = _queue(address(pathUSD));
-        assertEq(head, 1, "the next record waits for capacity");
+        _assertHeadBouncesWithoutCapacity(w);
     }
 
-    /// A plain withdrawal that would queue but whose recipient the token's receive policy blocks
+    /// A plain withdrawal that would queue but whose recipient's receive policy rejects the payout
     /// bounces back at once instead of holding the token queue.
     function test_policyBlockedRecipient_bouncesInsteadOfQueuing() public {
         _setLimit(address(pathUSD), MAX, PERIOD);
         _blockReceiver(bob);
-        uint64 depositsBefore = portal.depositCount();
-        _withdraw(_one(_plain(address(pathUSD), bob, MAX + 1)));
-        assertEq(portal.depositCount(), depositsBefore + 1, "bounced");
-        (, uint64 tail) = _queue(address(pathUSD));
-        assertEq(tail, 0, "nothing queued");
-        assertEq(_available(address(pathUSD)), MAX, "no capacity spent");
+        _assertBouncesInsteadOfQueuing(bob);
     }
 
     /// A plain withdrawal that would queue but whose recipient the token's transfer policy does not
@@ -833,12 +811,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
     function test_transferPolicyBlockedRecipient_bouncesInsteadOfQueuing() public {
         _setLimit(address(pathUSD), MAX, PERIOD);
         _blockRecipient(bob);
-        uint64 depositsBefore = portal.depositCount();
-        _withdraw(_one(_plain(address(pathUSD), bob, MAX + 1)));
-        assertEq(portal.depositCount(), depositsBefore + 1, "bounced");
-        (, uint64 tail) = _queue(address(pathUSD));
-        assertEq(tail, 0, "nothing queued");
-        assertEq(_available(address(pathUSD)), MAX, "no capacity spent");
+        _assertBouncesInsteadOfQueuing(bob);
     }
 
     /// A queued plain withdrawal whose recipient the token's transfer policy no longer authorizes
@@ -846,16 +819,56 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
     function test_queuedWithdrawal_transferPolicyBlockedRecipientBouncesWithoutWaitingForCapacity()
         public
     {
+        Withdrawal memory w = _queueBobBehindSpentCapacity();
+        _blockRecipient(bob);
+        _assertHeadBouncesWithoutCapacity(w);
+    }
+
+    /// A transfer policy recipient lookup that reverts counts as unauthorized, so a plain
+    /// withdrawal that would queue bounces back at once.
+    function test_revertingRecipientLookup_bouncesInsteadOfQueuing() public {
         _setLimit(address(pathUSD), MAX, PERIOD);
-        Withdrawal memory w = _plain(address(pathUSD), bob, 1500e6);
-        Withdrawal memory next = _plain(address(pathUSD), charlie, 100e6);
-        _withdraw(_two(w, next));
+        _revertRecipientLookup(bob);
+        _assertBouncesInsteadOfQueuing(bob);
+    }
+
+    /// A receive policy lookup that reverts counts as unauthorized too.
+    function test_revertingReceivePolicyLookup_bouncesInsteadOfQueuing() public {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        vm.mockCallRevert(
+            StdPrecompiles.TIP403_REGISTRY_ADDRESS,
+            abi.encodeCall(
+                ITIP403Registry.validateReceivePolicy, (address(pathUSD), address(portal), bob)
+            ),
+            "InvalidPolicyType"
+        );
+        _assertBouncesInsteadOfQueuing(bob);
+    }
+
+    /// A queued plain withdrawal whose recipient lookup now reverts bounces its remainder back as
+    /// soon as it reaches the head, without waiting for capacity.
+    function test_queuedWithdrawal_revertingRecipientLookupBouncesWithoutWaitingForCapacity()
+        public
+    {
+        Withdrawal memory w = _queueBobBehindSpentCapacity();
+        _revertRecipientLookup(bob);
+        _assertHeadBouncesWithoutCapacity(w);
+    }
+
+    /// @dev Queues 1500e6 to bob ahead of a record to charlie and pays bob's first installment,
+    ///      which leaves 500e6 at the head and no capacity.
+    function _queueBobBehindSpentCapacity() internal returns (Withdrawal memory w) {
+        _setLimit(address(pathUSD), MAX, PERIOD);
+        w = _plain(address(pathUSD), bob, 1500e6);
+        _withdraw(_two(w, _plain(address(pathUSD), charlie, 100e6)));
         _processQueued(address(pathUSD));
         assertEq(_available(address(pathUSD)), 0);
+    }
 
-        _blockRecipient(bob);
+    /// @dev Asserts the head record `w` left by `_queueBobBehindSpentCapacity` bounces its remainder
+    ///      although no capacity has refilled.
+    function _assertHeadBouncesWithoutCapacity(Withdrawal memory w) internal {
         uint64 depositsBefore = portal.depositCount();
-
         vm.expectEmit(address(portal));
         emit IZonePortal.WithdrawalProcessed(bob, w.senderTag, address(pathUSD), 500e6, false);
         vm.expectEmit(address(portal));
@@ -867,6 +880,17 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         assertEq(head, 1, "the next record waits for capacity");
     }
 
+    /// @dev Asserts a plain withdrawal to `to` that would queue bounces back at once instead.
+    function _assertBouncesInsteadOfQueuing(address to) internal {
+        uint64 depositsBefore = portal.depositCount();
+        _withdraw(_one(_plain(address(pathUSD), to, MAX + 1)));
+        assertEq(portal.depositCount(), depositsBefore + 1, "bounced");
+        (, uint64 tail) = _queue(address(pathUSD));
+        assertEq(tail, 0, "nothing queued");
+        assertEq(_available(address(pathUSD)), MAX, "no capacity spent");
+    }
+
+    /// @dev Makes pathUSD's transfer policy stop authorizing `recipient` as a recipient.
     function _blockRecipient(address recipient) internal {
         vm.mockCall(
             StdPrecompiles.TIP403_REGISTRY_ADDRESS,
@@ -877,14 +901,22 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         );
     }
 
-    function _blockReceiver(address receiver) internal {
-        vm.mockCall(
+    /// @dev Makes pathUSD's transfer policy lookup for `recipient` revert.
+    function _revertRecipientLookup(address recipient) internal {
+        vm.mockCallRevert(
             StdPrecompiles.TIP403_REGISTRY_ADDRESS,
             abi.encodeCall(
-                ITIP403Registry.validateReceivePolicy, (address(pathUSD), address(portal), receiver)
+                ITIP403Registry.isAuthorizedRecipient, (pathUSD.transferPolicyId(), recipient)
             ),
-            abi.encode(false, ITIP403Registry.BlockedReason.RECEIVE_POLICY)
+            "InvalidPolicyType"
         );
+    }
+
+    /// @dev Sets a receive policy for `receiver` that rejects every sender (policy 0) for every
+    ///      token (filter 1), so it rejects a payout from the portal.
+    function _blockReceiver(address receiver) internal {
+        vm.prank(receiver);
+        registry.setReceivePolicy(0, 1, address(0));
     }
 
     /// A plain withdrawal that would queue but whose recipient fails its role checks bounces back
