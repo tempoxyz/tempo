@@ -1996,26 +1996,26 @@ fn derive_deposit_addresses(
     }
 
     let inbox = zone_precompiles::inbox::ZoneInbox::new();
-    let (version, key) = match request.version {
-        Some(0) => (0, None),
-        Some(version) => (
-            version,
-            inbox.virtual_address_key(version).map_err(internal)?,
-        ),
+    let selected = match request.version {
+        Some(0) => None,
+        Some(version) => inbox
+            .virtual_address_key(version)
+            .map_err(internal)?
+            .map(|key| (version, key)),
         // Keys initialize in order, so the highest initialized version is the last before the
         // first gap.
         None => {
-            let mut highest = (0, None);
+            let mut highest = None;
             for version in 1..=u8::MAX {
-                match inbox.virtual_address_key(version).map_err(internal)? {
-                    Some(key) => highest = (version, Some(key)),
-                    None => break,
-                }
+                let Some(key) = inbox.virtual_address_key(version).map_err(internal)? else {
+                    break;
+                };
+                highest = Some((version, key));
             }
             highest
         }
     };
-    let Some(key) = key.filter(|_| version >= minimum_version) else {
+    let Some((version, key)) = selected.filter(|&(version, _)| version >= minimum_version) else {
         return Err(JsonRpcError::invalid_params(
             "address version is not initialized or is retired",
         ));
