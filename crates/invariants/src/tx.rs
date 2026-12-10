@@ -710,6 +710,7 @@ pub(crate) mod tests {
     use tempo_precompiles::storage::slot_keys;
     use tempo_primitives::{
         AASigned, TempoSignature, TempoTransaction,
+        test_utils::{actors, tokens},
         transaction::{
             Call, KeyAuthorization, KeychainSignature, PrimitiveSignature, SignatureType,
             envelope::{TEMPO_SYSTEM_TX_SENDER, TEMPO_SYSTEM_TX_SIGNATURE},
@@ -720,7 +721,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::{BlockEnv, Ran, TxGas, storage::Diff, tests::fired, tip20::tests::MemReader};
 
-    const SENDER: Address = address!("1111111111111111111111111111111111111111");
+    pub(crate) const SENDER: Address = address!("1111111111111111111111111111111111111111");
     const SPONSOR: Address = address!("2222222222222222222222222222222222222222");
 
     fn secp_sig() -> TempoSignature {
@@ -1028,13 +1029,8 @@ pub(crate) mod tests {
 
     #[test]
     fn rollback_allows_only_protocol_bookkeeping_after_a_failed_tx() {
-        const VALIDATOR: Address = address!("3333333333333333333333333333333333333333");
-        const DELEGATE: Address = address!("4444444444444444444444444444444444444444");
-        const OTHER: Address = address!("5555555555555555555555555555555555555555");
-        const ACCESS_KEY: Address = address!("6666666666666666666666666666666666666666");
-        const OTHER_TOKEN: Address = address!("20c0000000000000000000000000000000000001");
-        const VALIDATOR_TOKEN: Address = address!("20c0000000000000000000000000000000000002");
-        const MID: Address = address!("20c0000000000000000000000000000000000003");
+        let [validator, delegate, other, access_key] = actors();
+        let [other_token, validator_token, mid] = tokens();
         let token = TIP20Token::from_address_unchecked(PATH_USD_ADDRESS);
         let manager = TipFeeManager::new();
         let keychain = AccountKeychain::new();
@@ -1084,12 +1080,12 @@ pub(crate) mod tests {
                 ),
                 (
                     PATH_USD_ADDRESS,
-                    token.user_reward_info[DELEGATE].reward_balance.slot(),
+                    token.user_reward_info[delegate].reward_balance.slot(),
                 ),
-                reserves(PATH_USD_ADDRESS, VALIDATOR_TOKEN),
+                reserves(PATH_USD_ADDRESS, validator_token),
                 (
                     TIP_FEE_MANAGER_ADDRESS,
-                    manager.collected_fees[VALIDATOR][VALIDATOR_TOKEN].slot(),
+                    manager.collected_fees[validator][validator_token].slot(),
                 ),
                 (
                     ACCOUNT_KEYCHAIN_ADDRESS,
@@ -1097,25 +1093,25 @@ pub(crate) mod tests {
                         .remaining
                         .slot(),
                 ),
-                (PATH_USD_ADDRESS, token.balances[OTHER].slot()),
+                (PATH_USD_ADDRESS, token.balances[other].slot()),
                 (
-                    OTHER_TOKEN,
-                    TIP20Token::from_address_unchecked(OTHER_TOKEN).balances[SENDER].slot(),
+                    other_token,
+                    TIP20Token::from_address_unchecked(other_token).balances[SENDER].slot(),
                 ),
                 (
                     TIP_FEE_MANAGER_ADDRESS,
-                    manager.collected_fees[OTHER][PATH_USD_ADDRESS].slot(),
+                    manager.collected_fees[other][PATH_USD_ADDRESS].slot(),
                 ),
                 (
                     ACCOUNT_KEYCHAIN_ADDRESS,
-                    keychain.keys[SENDER][ACCESS_KEY].expiry.slot(),
+                    keychain.keys[SENDER][access_key].expiry.slot(),
                 ),
-                reserves(OTHER_TOKEN, VALIDATOR_TOKEN),
-                reserves(PATH_USD_ADDRESS, MID),
-                reserves(MID, VALIDATOR_TOKEN),
+                reserves(other_token, validator_token),
+                reserves(PATH_USD_ADDRESS, mid),
+                reserves(mid, validator_token),
                 (
                     TIP_FEE_MANAGER_ADDRESS,
-                    manager.collected_fees[VALIDATOR][PATH_USD_ADDRESS].slot(),
+                    manager.collected_fees[validator][PATH_USD_ADDRESS].slot(),
                 ),
             ]
         });
@@ -1143,12 +1139,12 @@ pub(crate) mod tests {
             };
             if key_authorized {
                 aa.key_authorization = Some(
-                    KeyAuthorization::unrestricted(1, SignatureType::Secp256k1, ACCESS_KEY)
+                    KeyAuthorization::unrestricted(1, SignatureType::Secp256k1, access_key)
                         .into_signed(PrimitiveSignature::Secp256k1(Signature::test_signature())),
                 );
             }
             let block = BlockEnv {
-                beneficiary: VALIDATOR,
+                beneficiary: validator,
                 ..block_env(spec)
             };
             let tx = Tx {
@@ -1179,18 +1175,18 @@ pub(crate) mod tests {
                             PATH_USD_ADDRESS,
                             token.user_reward_info[SENDER].reward_recipient.slot(),
                         ),
-                        DELEGATE.into_word().into(),
+                        delegate.into_word().into(),
                     ),
                     (
                         (
                             TIP_FEE_MANAGER_ADDRESS,
-                            manager.validator_tokens[VALIDATOR].slot(),
+                            manager.validator_tokens[validator].slot(),
                         ),
-                        VALIDATOR_TOKEN.into_word().into(),
+                        validator_token.into_word().into(),
                     ),
                     (
                         (PATH_USD_ADDRESS, token.quote_token.slot()),
-                        MID.into_word().into(),
+                        mid.into_word().into(),
                     ),
                 ]),
                 report: Report::default(),
@@ -1220,7 +1216,7 @@ pub(crate) mod tests {
             off_route_pool,
             fees_in_fee_token,
             leg1,
-            (OTHER, U256::ZERO),
+            (other, U256::ZERO),
         ] {
             assert_eq!(
                 rollback_writes(t4, TxOutcome::Revert, false, &[written]),

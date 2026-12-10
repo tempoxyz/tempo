@@ -93,7 +93,7 @@ mod tests {
 
     use alloy_consensus::TxLegacy;
     use alloy_primitives::{Address, TxKind, address};
-    use tempo_contracts::precompiles::IAccountKeychain::AccessKeySpend;
+    use tempo_contracts::precompiles::{IAccountKeychain::AccessKeySpend, PATH_USD_ADDRESS};
     use tempo_precompiles::account_keychain::{AuthorizedKey, SpendingLimitState};
     use tempo_primitives::transaction::TEMPO_GAS_PRICE_SCALING_FACTOR;
 
@@ -102,12 +102,11 @@ mod tests {
         Change,
         keychain::TokenSpends,
         tests::fired,
-        tx::tests::{legacy_tx, tx},
+        tx::tests::{SENDER, legacy_tx, tx},
     };
 
-    const ACCOUNT: Address = address!("1111111111111111111111111111111111111111");
     const KEY: Address = address!("00000000000000000000000000000000000000c1");
-    const TOKEN: Address = address!("20c0000000000000000000000000000000000000");
+    const TOKEN: Address = PATH_USD_ADDRESS;
     const NOW: u64 = 1_000;
 
     fn active() -> AuthorizedKey {
@@ -120,7 +119,7 @@ mod tests {
 
     fn spend(amount: u64, remaining: u64) -> AccessKeySpend {
         AccessKeySpend {
-            account: ACCOUNT,
+            account: SENDER,
             publicKey: KEY,
             token: TOKEN,
             amount: U256::from(amount),

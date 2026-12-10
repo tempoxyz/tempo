@@ -227,21 +227,22 @@ pub const CHECKS: &[Check<KeyAuthorizationTx>] = &[
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::{Signature, address};
-    use tempo_primitives::transaction::{
-        KeyAuthorization, PrimitiveSignature, SignatureType as KeyType,
+    use alloy_primitives::Signature;
+    use tempo_primitives::{
+        test_utils::{actors, tokens},
+        transaction::{KeyAuthorization, PrimitiveSignature, SignatureType as KeyType},
     };
 
     use super::*;
-    use crate::{TempoHardfork, tests::fired, tx::tests::tx};
+    use crate::{
+        TempoHardfork,
+        tests::fired,
+        tx::tests::{SENDER, tx},
+    };
 
-    const ACCOUNT: Address = address!("1111111111111111111111111111111111111111");
-    const KEY: Address = address!("00000000000000000000000000000000000000c1");
-    const ADMIN: Address = address!("00000000000000000000000000000000000000ad");
-    const TOKEN: Address = address!("20c0000000000000000000000000000000000000");
     const NOW: u64 = 1_000;
 
-    /// `authorization` signed by [`ACCOUNT`] at `spec`, with the rows it registers.
+    /// `authorization` signed by [`SENDER`] at `spec`, with the rows it registers.
     fn registered(spec: TempoHardfork, authorization: KeyAuthorization) -> KeyAuthorizationTx {
         let mut tx = (*tx(21_000, 21_000)).clone();
         tx.block.spec = spec;
@@ -280,7 +281,7 @@ mod tests {
             tx: Arc::new(tx),
             authorization: authorization
                 .into_signed(PrimitiveSignature::Secp256k1(Signature::test_signature())),
-            signer: Some(ACCOUNT),
+            signer: Some(SENDER),
             access_key: None,
             key: Change {
                 before: AuthorizedKey::default(),
@@ -291,14 +292,17 @@ mod tests {
         }
     }
 
+    /// A fresh access key's authorization with a limit of 100 in a fresh token.
     fn limited(chain_id: u64, period: u64) -> KeyAuthorization {
+        let [key] = actors();
+        let [token] = tokens();
         KeyAuthorization {
             limits: Some(vec![TokenLimit {
-                token: TOKEN,
+                token,
                 limit: U256::from(100),
                 period,
             }]),
-            ..KeyAuthorization::unrestricted(chain_id, KeyType::Secp256k1, KEY)
+            ..KeyAuthorization::unrestricted(chain_id, KeyType::Secp256k1, key)
         }
     }
 
@@ -308,16 +312,17 @@ mod tests {
 
     #[test]
     fn foreign_signers_fire() {
+        let [admin_key] = actors();
         let ok = registered(TempoHardfork::T7, limited(1, 0));
         assert_eq!(fired_on(&ok), [] as [&str; 0]);
 
         let mut forged = ok;
-        forged.signer = Some(ADMIN);
+        forged.signer = Some(admin_key);
         assert_eq!(fired_on(&forged), [KEY_AUTHORIZATION_SIGNER]);
         forged.signer = None;
         assert_eq!(fired_on(&forged), [KEY_AUTHORIZATION_SIGNER]);
 
-        let other = registered(TempoHardfork::T7, limited(1, 0).with_account(ADMIN));
+        let other = registered(TempoHardfork::T7, limited(1, 0).with_account(admin_key));
         assert_eq!(fired_on(&other), [KEY_AUTHORIZATION_SIGNER]);
 
         // From T6 until T14, an active admin key signing the transaction may sign it too.
@@ -327,9 +332,9 @@ mod tests {
             ..Default::default()
         };
         let delegated = |spec, row: AuthorizedKey| {
-            let mut a = registered(spec, limited(1, 0).with_account(ACCOUNT));
-            a.signer = Some(ADMIN);
-            a.access_key = Some((ADMIN, row));
+            let mut a = registered(spec, limited(1, 0).with_account(SENDER));
+            a.signer = Some(admin_key);
+            a.access_key = Some((admin_key, row));
             a
         };
         assert_eq!(
@@ -446,7 +451,7 @@ mod tests {
                 ..Default::default()
             };
             if signs_itself {
-                a.access_key = Some((KEY, AuthorizedKey::default()));
+                a.access_key = Some((a.authorization.key_id, AuthorizedKey::default()));
             }
             fired_on(&a)
         };
