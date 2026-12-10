@@ -111,10 +111,7 @@ use reth_provider::{
 use tempo_primitives::TempoHeader;
 use tracing::{info, instrument};
 
-use crate::consensus::{
-    Digest,
-    block::{self, Block},
-};
+use crate::consensus::{Digest, block::Block};
 
 #[cfg(test)]
 pub(in crate::storage) mod test;
@@ -238,7 +235,8 @@ where
 fn validate_execution_block(
     block: SealedOrRecoveredBlock<tempo_primitives::Block>,
 ) -> ProviderResult<Block> {
-    block::Builder::new(block)
+    Block::builder()
+        .with_block(block)
         .build()
         .map_err(ProviderError::other)
 }

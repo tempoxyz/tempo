@@ -126,10 +126,7 @@ use super::{
     ingress::{Build, Command, Message, VerifyBlock},
 };
 use crate::{
-    consensus::{
-        Digest,
-        block::{self, Block},
-    },
+    consensus::{Digest, block::Block},
     utils::OptionFuture,
 };
 
@@ -2800,7 +2797,8 @@ async fn run_payload_job(
             // the body to the actor loop for a later build on this proposal.
             let (execution_block, execution_block_encoded) =
                 retained.into_consensus_execution_payload();
-            block::Builder::new(execution_block)
+            Block::builder()
+                .with_block(execution_block)
                 .encoded(execution_block_encoded)
                 .check_body(false)
                 .build()

@@ -30,7 +30,7 @@ use tempo_primitives::{Block as TempoBlock, BlockBody, TempoHeader};
 
 use super::driver::{ExecutionProvider, Marshal};
 use crate::{
-    consensus::{Block, Digest, block},
+    consensus::{Block, Digest},
     test_utils::make_certificate,
 };
 
@@ -71,7 +71,8 @@ fn make_block_with_parent(
         body: BlockBody::default(),
     };
 
-    block::Builder::new(SealedBlock::seal_slow(inner))
+    Block::builder()
+        .with_block(SealedBlock::seal_slow(inner))
         .build()
         .expect("test block should be valid")
 }

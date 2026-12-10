@@ -18,7 +18,7 @@ use tracing::{debug, info, instrument, warn};
 
 use super::{Config, ExecutionProvider, Mailbox, Marshal, ingress::Message};
 use crate::{
-    consensus::{Block, block},
+    consensus::Block,
     finalization_verifier::{
         CertificateVerificationError, Error as VerificationError, FinalizationVerifier,
     },
@@ -386,7 +386,7 @@ where
             Err(error) => return Err(Report::new(error)),
         };
 
-        let consensus_block = match block::Builder::new(certified.block).build() {
+        let consensus_block = match Block::builder().with_block(certified.block).build() {
             Ok(block) => Digested::from(block),
             Err(error) => {
                 warn!(%error, "upstream finalized block failed validation");

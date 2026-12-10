@@ -28,7 +28,7 @@ use tempo_node::rpc::consensus::CertifiedBlock;
 use tempo_primitives::{Block as TempoBlock, BlockBody, TempoHeader};
 
 use super::super::{BlockNetwork, BlockProvider, Upstream};
-use crate::consensus::{Block, Digest, block};
+use crate::consensus::{Block, Digest};
 
 pub(super) fn make_block(height: u64) -> Block {
     let header = TempoHeader {
@@ -42,7 +42,8 @@ pub(super) fn make_block(height: u64) -> Block {
         header,
         body: BlockBody::default(),
     };
-    block::Builder::new(SealedBlock::seal_slow(inner))
+    Block::builder()
+        .with_block(SealedBlock::seal_slow(inner))
         .build()
         .expect("test block should be valid")
 }

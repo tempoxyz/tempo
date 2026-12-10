@@ -43,10 +43,7 @@ use tracing::{Level, debug, info, instrument, warn};
 
 use super::parent_state::TempoParentState;
 use crate::{
-    consensus::{
-        Digest,
-        block::{self, Block},
-    },
+    consensus::{Digest, block::Block},
     executor::DeferredCeremonyOutput,
 };
 
@@ -234,7 +231,8 @@ impl Inner {
         let payload_validation_work_elapsed = payload.validation_work_duration();
         let validation_latency_elapsed = payload.validation_latency_duration();
         let (block, execution_block_encoded) = payload.into_consensus_execution_payload();
-        let proposal = block::Builder::new(block)
+        let proposal = Block::builder()
+            .with_block(block)
             .encoded(execution_block_encoded)
             .check_body(false)
             .build()
