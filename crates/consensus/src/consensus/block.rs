@@ -281,27 +281,16 @@ impl Read for Block {
             }
         }
 
-        // Hashing the transactions takes about as long as decoding them, so it runs alongside on
-        // another thread. Decoding accepts only canonical encodings, so a block that decodes holds
-        // exactly the transactions whose encodings were hashed.
-        let (inner, transactions_root) = std::thread::scope(|scope| {
-            let root = std::thread::Builder::new()
-                .name("block-tx-root".to_string())
-                .spawn_scoped(scope, || ordered_trie_root_encoded(&encoded_transactions));
-            let inner = <tempo_primitives::Block as reth_primitives_traits::Block>::decode_sealed(
-                &mut bytes.as_ref(),
-            );
-            let transactions_root = match root {
-                Ok(root) => root
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                Err(_) => ordered_trie_root_encoded(&encoded_transactions),
-            };
-            (inner, transactions_root)
-        });
-        let inner = inner.map_err(|rlp_err| {
+        let inner = <tempo_primitives::Block as reth_primitives_traits::Block>::decode_sealed(
+            &mut bytes.as_ref(),
+        )
+        .map_err(|rlp_err| {
             commonware_codec::Error::Wrapped("reading RLP encoded block", rlp_err.into())
         })?;
+        // Decoding accepts only canonical encodings, so a block that decodes holds exactly the
+        // transactions whose encodings are hashed here. The root is computed on the calling task:
+        // `Read` has no runtime context to spawn work through.
+        let transactions_root = ordered_trie_root_encoded(&encoded_transactions);
         let validating = |error: Error| {
             commonware_codec::Error::Wrapped("validating execution block", error.into())
         };
