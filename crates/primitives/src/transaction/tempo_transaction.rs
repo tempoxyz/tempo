@@ -395,6 +395,9 @@ impl TempoTransaction {
             + self.calls.iter().map(|call| call.size()).sum::<usize>()
             + self.access_list.size()
             + self.key_authorization.as_ref().map_or(0, |k| k.size())
+            + self.fee_payer_signature.as_ref().map_or(0, |signature| {
+                signature.size() - size_of::<super::tt_signature::PrimitiveSignature>()
+            })
             + self
                 .tempo_authorization_list
                 .iter()

@@ -204,6 +204,26 @@ mod tests {
     }
 
     #[test]
+    fn transaction_size_counts_slh_dsa_fee_payer_bytes() {
+        use crate::transaction::TempoTransaction;
+
+        let unsponsored = TempoTransaction::default();
+        let secp = TempoTransaction {
+            fee_payer_signature: Some(Signature::test_signature().into()),
+            ..Default::default()
+        };
+        let slh_dsa = TempoTransaction {
+            fee_payer_signature: Some(slh_dsa()),
+            ..Default::default()
+        };
+        assert_eq!(secp.size(), unsponsored.size());
+        assert_eq!(
+            slh_dsa.size(),
+            unsponsored.size() + SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH - 33
+        );
+    }
+
+    #[test]
     fn rlp_round_trips_both_types() {
         for signature in [Signature::test_signature().into(), slh_dsa()] {
             let encoded = alloy_rlp::encode(&signature);
