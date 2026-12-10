@@ -520,7 +520,6 @@ fn non_canonical_deposits_are_rejected() {
                     depositData: canonical.into(),
                 }],
                 true,
-                true,
             )
             .is_ok()
         );
@@ -531,7 +530,6 @@ fn non_canonical_deposits_are_rejected() {
                     rejected: false,
                     depositData: non_canonical.into(),
                 }],
-                true,
                 true,
             )
             .is_err()
@@ -1468,6 +1466,83 @@ fn policy_blocked_symmetric_deposit_bounces() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A full block of symmetric deposits that each bounce, unopened or opened and then refused by
+/// the token's transfer policy, fits the system transaction budget.
+#[test_case(false ; "unopened")]
+#[test_case(true ; "opened then refused")]
+fn max_symmetric_deposit_block_fits_system_gas_budget(opened: bool) -> eyre::Result<()> {
+    const BUFFERED_GAS_LIMIT: u64 = 200_000_000;
+
+    let mut env = symmetric_env(TempoHardfork::T15)?;
+    env.with_storage(|| {
+        TIP20Token::from_address(PATH_USD_ADDRESS)?.change_transfer_policy_id(
+            ALICE,
+            ITIP20::changeTransferPolicyIdCall {
+                newPolicyId: REJECT_ALL_POLICY_ID,
+            },
+        )
+    })?;
+    let (queued, openings) = (0..DEPOSITS_PER_BUCKET)
+        .map(|_| {
+            let deposit = symmetric_deposit(SEQUENCER, B256::ZERO);
+            let opening = if opened {
+                symmetric_opening(&deposit)
+            } else {
+                SymmetricOpening::default()
+            };
+            (
+                env.queue_deposit(DepositType::SymmetricDeposit, deposit),
+                opening,
+            )
+        })
+        .unzip();
+
+    let output = env.advance_tempo_symmetric(queued, openings)?;
+    assert!(output.is_success(), "{output:?}");
+    assert!(
+        output.gas_used <= BUFFERED_GAS_LIMIT,
+        "max symmetric deposit block used {} gas",
+        output.gas_used
+    );
+    assert_eq!(env.balance(PATH_USD_ADDRESS, SEQUENCER), U256::ZERO);
+    assert_eq!(env.pending_withdrawals().len(), DEPOSITS_PER_BUCKET);
+    Ok(())
+}
+
+/// An opened deposit whose recipient's org does not accept the L1 sender bounces while
+/// ZoneIdentity is enforced, and mints when it is not.
+#[test_case(false ; "not enforced mints")]
+#[test_case(true ; "enforced and refused bounces")]
+fn symmetric_deposit_refused_by_the_recipients_org_bounces(enforced: bool) -> eyre::Result<()> {
+    let mut env = symmetric_env(TempoHardfork::T15)?;
+    env.write_portal(env.child_header.inner.number, |portal| {
+        portal.identity_enforced.write(enforced)
+    });
+    let registrar = Address::with_last_byte(0xad);
+    env.with_storage(|| {
+        let mut identity = ZoneIdentity::new();
+        let org = identity.create_org(registrar, registrar, registrar)?;
+        identity.add_members(registrar, org, &[SEQUENCER])
+    })?;
+    let deposit = symmetric_deposit(SEQUENCER, B256::ZERO);
+    let opening = symmetric_opening(&deposit);
+    let queued = env.queue_deposit(DepositType::SymmetricDeposit, deposit);
+
+    let output = env.advance_tempo_symmetric(vec![queued], vec![opening])?;
+    assert!(output.is_success(), "{output:?}");
+    if enforced {
+        assert_eq!(env.balance(PATH_USD_ADDRESS, SEQUENCER), U256::ZERO);
+        assert_single_bounce_back(&mut env, SYMMETRIC_AMOUNT, BOB);
+    } else {
+        assert_eq!(
+            env.balance(PATH_USD_ADDRESS, SEQUENCER),
+            U256::from(SYMMETRIC_AMOUNT)
+        );
+        assert!(env.pending_withdrawals().is_empty());
+    }
+    Ok(())
+}
+
 #[test_case(|o| SymmetricOpening { recipient: BOB, ..o } ; "other recipient")]
 #[test_case(|o| SymmetricOpening { memo: B256::repeat_byte(1), ..o } ; "other memo")]
 #[test_case(|o| SymmetricOpening { blind: B256::repeat_byte(1), ..o } ; "other blind")]
@@ -1607,5 +1682,49 @@ fn symmetric_deposits_are_gated_by_t15() -> eyre::Result<()> {
         output.bytes,
         UnknownFunctionSelector::new((ADVANCE_TEMPO_SYMMETRIC_SELECTOR.into(),)).abi_encode()
     );
+    Ok(())
+}
+
+/// ECIES, symmetric and withdrawal bounce-back entries in one batch consume `decryptions` and
+/// `symmetricOpenings` independently, each in deposit order.
+#[test]
+fn mixed_queue_consumes_decryptions_and_openings_independently() -> eyre::Result<()> {
+    let mut env = symmetric_env(TempoHardfork::T15)?;
+    let fixture = EncryptedDepositFixture::new();
+    seed_encryption_key(&env, &fixture);
+    let (encrypted, decryption) = encrypted_deposit(&fixture, fixture.to, 900);
+    let unopened = SymmetricDeposit {
+        tempoRefundRecipient: ALICE,
+        ..symmetric_deposit(SEQUENCER, B256::ZERO)
+    };
+    let opened = symmetric_deposit(SEQUENCER, B256::ZERO);
+    let opening = symmetric_opening(&opened);
+    let nonce = 7u64;
+    env.with_storage(|| ZoneOutbox::new().seed_fallback_recipient(nonce, BOB))?;
+    let bounce_back = WithdrawalBounceBackDeposit {
+        token: PATH_USD_ADDRESS,
+        to: Address::left_padding_from(&nonce.to_be_bytes()),
+        amount: 321,
+    };
+    let queued = vec![
+        env.queue_deposit(DepositType::SymmetricDeposit, unopened),
+        env.queue_deposit(DepositType::WithdrawalBounceBack, bounce_back),
+        env.queue_deposit(DepositType::Deposit, encrypted),
+        env.queue_deposit(DepositType::SymmetricDeposit, opened),
+    ];
+
+    let output = env.advance_tempo_with_openings(
+        queued,
+        vec![decryption],
+        vec![SymmetricOpening::default(), opening],
+    )?;
+    assert!(output.is_success(), "{output:?}");
+    assert_eq!(env.balance(PATH_USD_ADDRESS, BOB), U256::from(321));
+    assert_eq!(env.balance(PATH_USD_ADDRESS, fixture.to), U256::from(900));
+    assert_eq!(
+        env.balance(PATH_USD_ADDRESS, SEQUENCER),
+        U256::from(SYMMETRIC_AMOUNT)
+    );
+    assert_single_bounce_back(&mut env, SYMMETRIC_AMOUNT, ALICE);
     Ok(())
 }

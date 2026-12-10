@@ -266,12 +266,11 @@ impl SymmetricKeyService for LocalSymmetricKeyService {
     }
 
     fn open(&self, payload: &SymmetricPayload) -> SymmetricOpening {
-        let keys: Vec<_> = self
-            .versions
-            .iter()
-            .map(|entry| entry.key.clone())
-            .collect();
-        symmetric_deposit::open(&keys, self.zone_chain_id, payload)
+        symmetric_deposit::open(
+            self.versions.iter().map(|entry| &entry.key),
+            self.zone_chain_id,
+            payload,
+        )
     }
 }
 

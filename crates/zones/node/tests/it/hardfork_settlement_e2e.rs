@@ -536,6 +536,13 @@ pub(crate) async fn batch_witness(
                         symmetric_openings: None,
                         enabled_tokens: call.enabledTokens,
                     },
+                    IZoneInbox::IZoneInboxCalls::advanceTempo_1(call) => TempoImport::Full {
+                        header_rlp: call.header,
+                        deposits: call.deposits,
+                        decryptions: call.decryptions,
+                        symmetric_openings: Some(call.symmetricOpenings),
+                        enabled_tokens: call.enabledTokens,
+                    },
                     IZoneInbox::IZoneInboxCalls::advanceTempoHeaders(call) => {
                         assert!(
                             generated.tempo_state.is_empty(),
