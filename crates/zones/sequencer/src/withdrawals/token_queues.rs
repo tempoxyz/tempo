@@ -77,8 +77,8 @@ struct TokenQueue {
     /// sender. The portal then returns its records without capacity.
     blocked: bool,
     /// Whether the head is a plain withdrawal whose recipient now fails the portal's recipient
-    /// role checks, the token's transfer policy or its receive policy. The portal then returns it to
-    /// the zone without capacity.
+    /// role checks, the token's transfer policy or the recipient's receive policy. The portal then
+    /// returns it to the zone without capacity.
     head_undeliverable: bool,
 }
 
@@ -284,7 +284,7 @@ impl WithdrawalProcessor {
             .multicall()
             .dynamic::<ZonePortal::hasRoleCall>()
             .block(block);
-        // Each head recipient resolved from a virtual address, for the token's receive policy.
+        // Each head recipient resolved from a virtual address, as the policy lookups below take it.
         let address_registry = IAddressRegistry::new(ADDRESS_REGISTRY_ADDRESS, &self.provider);
         let mut resolved = self
             .provider
@@ -306,12 +306,13 @@ impl WithdrawalProcessor {
             async { eyre::Ok(gateways.aggregate().await?) },
             async { eyre::Ok(resolved.try_aggregate(false).await?) },
         )?;
+        // Each head recipient's receive policy and its authorization under the token's transfer
+        // policy.
         let mut receivers = self
             .provider
             .multicall()
             .dynamic::<ITIP403Registry::validateReceivePolicyCall>()
             .block(block);
-        // Each head recipient's authorization under the token's transfer policy.
         let mut recipients = self
             .provider
             .multicall()
@@ -340,7 +341,7 @@ impl WithdrawalProcessor {
             .zip(receivable.into_iter().zip(recipients))
             .map(|(resolved, (receivable, recipient))| {
                 resolved.is_ok()
-                    && recipient.is_ok_and(|authorized| authorized)
+                    && recipient.unwrap_or(false)
                     && receivable.is_ok_and(|receivable| receivable.authorized)
             });
         Ok(backlogs
@@ -492,8 +493,8 @@ fn completed_records(logs: &[alloy_rpc_types_eth::Log], portal: Address, token: 
 /// paused, or whose transfer policy does not authorize the portal as sender, is drained at once,
 /// since the portal then returns its records to the zone or to refunds without capacity. So is a
 /// plain withdrawal head whose recipient fails the recipient role checks, the token's transfer
-/// policy or its receive policy, which the portal returns to the zone without capacity. A head deleted since the bounds
-/// were read is skipped.
+/// policy or the recipient's receive policy, which the portal returns to the zone without
+/// capacity. A head deleted since the bounds were read is skipped.
 fn should_drain(queue: &TokenQueue) -> bool {
     queue.head < queue.tail
         && queue.head_exists
