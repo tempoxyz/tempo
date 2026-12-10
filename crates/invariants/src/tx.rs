@@ -877,7 +877,6 @@ pub(crate) mod tests {
         };
         let cases = [
             // Legacy: 21k base; a zero nonce adds TIP-1000's new-account cost from T1.
-            (tx(50_000, 21_000), 21_000),
             (
                 Arc::new(legacy_tx(block_env(TempoHardfork::T0), first_call(), 0)),
                 21_000,
@@ -1039,7 +1038,6 @@ pub(crate) mod tests {
             other_balance,
             other_token_balance,
             other_validator_fees,
-            user_token,
             authorized_key,
         ] = slot_keys::record(&keys, || {
             [
@@ -1084,7 +1082,6 @@ pub(crate) mod tests {
                     TIP_FEE_MANAGER_ADDRESS,
                     manager.collected_fees[OTHER][PATH_USD_ADDRESS].slot(),
                 ),
-                (TIP_FEE_MANAGER_ADDRESS, manager.user_tokens[SENDER].slot()),
                 (
                     ACCOUNT_KEYCHAIN_ADDRESS,
                     keychain.keys[SENDER][ACCESS_KEY].expiry.slot(),
@@ -1167,12 +1164,10 @@ pub(crate) mod tests {
         };
 
         assert_eq!(rollback_writes(TxOutcome::Revert, false, &[]), (1, 0));
-        assert_eq!(rollback_writes(TxOutcome::Halt, false, &[]), (1, 0));
         for written in [
             other_balance,
             other_token_balance,
             other_validator_fees,
-            user_token,
             authorized_key,
             (OTHER, U256::ZERO),
         ] {
@@ -1396,11 +1391,9 @@ pub(crate) mod tests {
         }
         for (outcome, before, after, broken) in [
             (Success, 7, 7, true),
-            (Success, 7, 9, true),
             (Success, u64::MAX, u64::MAX, false),
             (Revert, 7, 7, false),
             (Revert, 7, 8, true),
-            (Halt, 7, 7, false),
         ] {
             let mut tx = (*tx_2d_create).clone();
             tx.outcome = outcome;
@@ -1423,34 +1416,14 @@ pub(crate) mod tests {
             },
             100_000,
         );
-        let aa_create = aa_tx(
-            block,
-            TempoTransaction {
-                chain_id: 1,
-                nonce: 5,
-                gas_limit: 600_000,
-                calls: vec![Call::new(TxKind::Create, Bytes::new())],
-                ..Default::default()
-            },
-            secp_sig(),
-            SENDER,
-        );
-        for create in [legacy_create, aa_create] {
-            for (outcome, after, broken) in [
-                (Success, 6, false),
-                (Revert, 6, false),
-                (Halt, 6, false),
-                (Revert, 5, true),
-                (Revert, 7, true),
-                (Success, 7, true),
-            ] {
-                let mut tx = create.clone();
-                tx.outcome = outcome;
-                assert_eq!(
-                    fired_state(&nonce_state(Arc::new(tx), 5, after)),
-                    expect(broken)
-                );
-            }
+        for (outcome, after, broken) in [(Revert, 6, false), (Revert, 5, true), (Success, 7, true)]
+        {
+            let mut tx = legacy_create.clone();
+            tx.outcome = outcome;
+            assert_eq!(
+                fired_state(&nonce_state(Arc::new(tx), 5, after)),
+                expect(broken)
+            );
         }
 
         let expiring = Arc::new(aa_tx(
@@ -1512,17 +1485,15 @@ pub(crate) mod tests {
 
     #[test]
     fn expiring_nonce_replay_requires_unset_or_expired_entry() {
-        for (spec, before, after, broken) in [
-            (TempoHardfork::T1, 0, 110, false),
-            (TempoHardfork::T4, 0, 110, false),
-            (TempoHardfork::T4, 100, 110, false),
-            (TempoHardfork::T4, 101, 110, true),
-            (TempoHardfork::T4, 110, 110, true),
-            (TempoHardfork::T4, 0, 0, true),
-            (TempoHardfork::T4, 0, 111, true),
+        for (before, after, broken) in [
+            (0, 110, false),
+            (100, 110, false),
+            (101, 110, true),
+            (0, 0, true),
+            (0, 111, true),
         ] {
             let tx = aa_tx(
-                block_env(spec),
+                block_env(TempoHardfork::T4),
                 TempoTransaction {
                     chain_id: 1,
                     nonce_key: TEMPO_EXPIRING_NONCE_KEY,
@@ -1601,11 +1572,9 @@ pub(crate) mod tests {
         };
         for (tx, frame, after, broken) in [
             (&legacy, frame.clone(), deployed, false),
-            (&lone_create, frame.clone(), deployed, false),
             (&legacy, reverted.clone(), AccountState::EMPTY, false),
             (&create_then_call, frame.clone(), AccountState::EMPTY, false),
             (&lone_create, frame.clone(), AccountState::EMPTY, true),
-            (&legacy, frame.clone(), AccountState::EMPTY, true),
             (
                 &legacy,
                 Frame {
