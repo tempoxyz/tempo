@@ -165,8 +165,7 @@ fn block(header: BlockHeaderInput, txs: Vec<Bytes>) -> TempoBlock {
     }
 }
 
-/// A block at `header` holding `txs` from [`SENDER`], closed before T4 by the end-of-block
-/// subblocks system transaction from `Address::ZERO` that consensus requires there.
+/// A block of `txs` from [`SENDER`], plus the subblocks system transaction required before T4.
 fn block_at(header: BlockContextInput, mut txs: Vec<Bytes>) -> TempoBlock {
     let mut senders = vec![SENDER; txs.len()];
     if !header.hardfork.is_t4() {
@@ -2664,7 +2663,6 @@ fn paying_aa(nonce: u64) -> TempoTransaction {
     }
 }
 
-/// A call transferring `amount` pathUSD to [`RECIPIENT`].
 fn transfer_call(amount: U256) -> Call {
     Call::new(
         PATH_USD_ADDRESS,
@@ -2676,8 +2674,7 @@ fn transfer_call(amount: U256) -> Call {
     )
 }
 
-/// `tx` sponsored by [`SENDER`] and signed by a fresh P256 key's mock, as a WebAuthn assertion
-/// when `webauthn`; with that key's address, the transaction's sender.
+/// `tx` sponsored by [`SENDER`] and signed by a fresh P256 key, with that key's address.
 fn sponsored_p256(mut tx: TempoTransaction, webauthn: bool) -> (Bytes, Address) {
     let (_, x, y, sender) = p256_keypair();
     tx.fee_payer_signature = Some(mock::secp256k1(
@@ -2705,11 +2702,8 @@ fn sponsored_p256(mut tx: TempoTransaction, webauthn: bool) -> (Bytes, Address) 
     )
 }
 
-/// The access key [`SENDER`] authorizes in tests.
 const ACCESS_KEY: Address = address!("00000000000000000000000000000000000000c1");
 
-/// [`SENDER`]'s mock-signed authorization of the secp256k1 access key `key`, limited to `limit`
-/// pathUSD when one is given.
 fn authorize(key: Address, limit: Option<U256>) -> SignedKeyAuthorization {
     let authorization = KeyAuthorization {
         limits: limit.map(|limit| {
@@ -2725,8 +2719,7 @@ fn authorize(key: Address, limit: Option<U256>) -> SignedKeyAuthorization {
     authorization.into_signed(mock::secp256k1(SENDER, &hash))
 }
 
-/// `tx` signed for [`SENDER`] by [`ACCESS_KEY`]'s mock, in the keychain signature version
-/// `hardfork` accepts.
+/// `tx` signed by [`ACCESS_KEY`] in the keychain signature version `hardfork` accepts.
 fn access_key_signed(hardfork: TempoHardfork, tx: TempoTransaction) -> Bytes {
     let hash = tx.signature_hash();
     let keychain = if hardfork.is_t1c() {
@@ -2739,9 +2732,9 @@ fn access_key_signed(hardfork: TempoHardfork, tx: TempoTransaction) -> Bytes {
     encode_signed_aa(tx, TempoSignature::Keychain(keychain))
 }
 
-/// Runs the block `block(header, now)` builds at every hardfork, `now` being the header's
-/// timestamp, asserting it applies with no invariant failure, every transaction but the system one
-/// ends in `expected`, and `id` arms once for each without firing.
+/// Runs `block(header, now)` at every hardfork, asserting no invariant fails, every user
+/// transaction ends in `expected` and arms `id`, and the block arms
+/// [`tempo_invariants::block::LANE_LIMITS`].
 fn run_at_every_hardfork(
     expected: TxOutcome,
     id: &str,
@@ -2776,8 +2769,7 @@ fn run_at_every_hardfork(
     }
 }
 
-/// Minimal transactions of every intrinsic shape spend at least the intrinsic gas their hardfork
-/// prices: empty calls cost exactly it, so an overpriced component would fire.
+/// Empty calls cost exactly the intrinsic gas, so an overpriced component would fire.
 #[test]
 fn minimal_transactions_spend_their_intrinsic_gas_at_every_hardfork() {
     let aa = |nonce| TempoTransaction {
@@ -2830,8 +2822,7 @@ fn minimal_transactions_spend_their_intrinsic_gas_at_every_hardfork() {
     });
 }
 
-/// Failed transactions of every shape that writes protocol bookkeeping outside the execution
-/// checkpoint keep only that bookkeeping, so no allowed write is missing from the rollback check.
+/// Covers every shape that writes protocol bookkeeping outside the execution checkpoint.
 #[test]
 fn failed_transactions_keep_only_protocol_bookkeeping_at_every_hardfork() {
     // Fees make the payer's, fee manager's, and validator's fee bookkeeping change, and the batch's
@@ -3082,8 +3073,8 @@ fn require_nonzero(code: &mut Vec<u8>) {
     code.extend_from_slice(&[opcode::ISZERO, opcode::PUSH2, 0xff, 0xff, opcode::JUMPI]);
 }
 
-/// Appends code that calls the storage credits precompile with `data`, statically with its
-/// 32-byte return word at memory `ret_off` when one is given, and halts unless the call succeeds.
+/// Appends a call to the storage credits precompile with `data`, static and returning a word to
+/// `ret_off` when given, halting unless it succeeds.
 fn push_call(code: &mut Vec<u8>, data: &[u8], ret_off: Option<u8>) {
     for (i, chunk) in data.chunks(32).enumerate() {
         let mut word = [0u8; 32];
@@ -3115,8 +3106,6 @@ fn push_call(code: &mut Vec<u8>, data: &[u8], ret_off: Option<u8>) {
     require_nonzero(code);
 }
 
-/// Each credit mode prices a contract's zero crossings exactly as TIP-1060 does, which
-/// TEMPO-SC-MODEL replays against what execution commits.
 #[test]
 fn storage_credit_modes_price_zero_crossings_exactly() {
     // A contract that sets the mode and budget, then writes `writes` as (slot, value) in order.
@@ -3469,7 +3458,6 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
     );
 }
 
-/// `tx` from [`SENDER`] with its fee paid by `sponsor`.
 fn sponsored_by(sponsor: Address, mut tx: TempoTransaction) -> Bytes {
     tx.fee_payer_signature = Some(mock::secp256k1(
         sponsor,
@@ -3478,7 +3466,6 @@ fn sponsored_by(sponsor: Address, mut tx: TempoTransaction) -> Bytes {
     encode_aa(tx)
 }
 
-/// Genesis edits crediting each of `holders` with `amount` pathUSD.
 fn path_usd_funding(holders: &[Address], amount: U256) -> StateInput {
     let mut path_usd = path_usd(&mut genesis_state()).clone();
     for holder in holders {
@@ -3831,8 +3818,7 @@ fn access_key_txs_hold_the_keychain_checks() {
     }
 }
 
-/// How `changes` move what [`SENDER`]'s access key `key_id` has left to spend in pathUSD, as
-/// (before, after), if they touch it.
+/// (before, after) of what `key_id` has left to spend in pathUSD, if `changes` touch it.
 fn path_usd_limit_change(changes: &StateChanges, key_id: Address) -> Option<(U256, U256)> {
     use tempo_precompiles::{
         account_keychain::{AccountKeychain, SpendingLimitState, slots},
