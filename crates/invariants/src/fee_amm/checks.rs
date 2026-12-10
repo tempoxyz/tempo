@@ -419,17 +419,16 @@ fn replay_events(pool: &PoolFlow) -> Option<Result<Left, Verdict>> {
 #[cfg(test)]
 mod tests {
     use alloy_consensus::TxLegacy;
-    use alloy_primitives::{Bytes, Log, TxKind, address};
+    use alloy_primitives::{Bytes, Log, TxKind};
     use alloy_sol_types::SolEvent;
     use invariants_core::{CallKind, Effects, Frame, Outcome, Report};
     use tempo_contracts::precompiles::{PATH_USD_ADDRESS, TIP_FEE_MANAGER_ADDRESS};
     use tempo_precompiles::storage::slot_keys::SlotKeys;
+    use tempo_primitives::test_utils::actors;
     use test_case::test_case;
 
     use super::*;
     use crate::{BlockEnv, Ran, TempoHardfork, tip20::Transfer, tx::tests::legacy_tx};
-
-    const SPONSOR: Address = address!("2222222222222222222222222222222222222222");
 
     enum Paid {
         Nothing,
@@ -479,16 +478,17 @@ mod tests {
             },
             60_000,
         );
-        tx.fee_payer = SPONSOR;
+        let [sponsor] = actors();
+        tx.fee_payer = sponsor;
         let (fee, sender) = (tx.fee(), tx.signer());
         let in_call = log(sender, U256::ONE);
         let (logs, call_logs) = match paid {
             Paid::Nothing => (vec![], 0..0),
-            Paid::Fee => (vec![log(SPONSOR, fee)], 0..0),
-            Paid::FeeLimit => (vec![log(SPONSOR, tx.fee_limit())], 0..0),
+            Paid::Fee => (vec![log(sponsor, fee)], 0..0),
+            Paid::FeeLimit => (vec![log(sponsor, tx.fee_limit())], 0..0),
             Paid::FeeFromSender => (vec![log(sender, fee)], 0..0),
-            Paid::FeeTwice => (vec![log(SPONSOR, fee), log(SPONSOR, fee)], 0..0),
-            Paid::FeeAndInCall => (vec![in_call, log(SPONSOR, fee)], 0..1),
+            Paid::FeeTwice => (vec![log(sponsor, fee), log(sponsor, fee)], 0..0),
+            Paid::FeeAndInCall => (vec![in_call, log(sponsor, fee)], 0..1),
         };
         let frame = Frame {
             parent: None,
