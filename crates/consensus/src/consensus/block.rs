@@ -261,10 +261,12 @@ impl Read for Block {
             let mut item = transactions;
             let tx_header = alloy_rlp::Header::decode(&mut item).map_err(rlp_error)?;
             if tx_header.list {
-                let (encoded, rest) = transactions
-                    .split_at_checked(transactions.len() - item.len() + tx_header.payload_length)
-                    .ok_or_else(|| rlp_error(alloy_rlp::Error::InputTooShort))?;
-                encoded_transactions.push(encoded);
+                // Skip the legacy transaction's list; `decode_bytes` checks its length against the
+                // remaining input.
+                let mut rest = transactions;
+                alloy_rlp::Header::decode_bytes(&mut rest, true).map_err(rlp_error)?;
+                // `rest` is a suffix of `transactions`.
+                encoded_transactions.push(&transactions[..transactions.len() - rest.len()]);
                 transactions = rest;
             } else {
                 // `item` starts at the type byte: past the string header, or where it was for a bare
