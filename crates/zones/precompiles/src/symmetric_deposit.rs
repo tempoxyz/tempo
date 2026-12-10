@@ -48,6 +48,15 @@ pub struct SymmetricDepositKey {
     pub blind_key: [u8; 32],
 }
 
+impl Drop for SymmetricDepositKey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.aes_key);
+        zeroize::Zeroize::zeroize(&mut self.blind_key);
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for SymmetricDepositKey {}
+
 impl core::fmt::Debug for SymmetricDepositKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SymmetricDepositKey")
@@ -153,13 +162,13 @@ pub fn issue(
 
 /// Opens `payload` with the first key in `keys` (newest first) whose recomputed `tag` matches, or
 /// returns an unopened (all-zero) opening when none does.
-pub fn open(
-    keys: &[SymmetricDepositKey],
+pub fn open<'a>(
+    keys: impl IntoIterator<Item = &'a SymmetricDepositKey>,
     zone_chain_id: u64,
     payload: &SymmetricPayload,
 ) -> SymmetricOpening {
     let ciphertext = join(payload.c0, payload.c1);
-    keys.iter()
+    keys.into_iter()
         .find_map(|key| {
             let plaintext = cbc_decrypt(&key.aes_key, ciphertext);
             let recipient = Address::from_slice(&plaintext[SALT_LEN..32]);

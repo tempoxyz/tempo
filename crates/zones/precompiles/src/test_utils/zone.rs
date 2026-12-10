@@ -249,10 +249,20 @@ impl ZoneEnv {
         deposits: Vec<QueuedDeposit>,
         symmetric_openings: Vec<SymmetricOpening>,
     ) -> PrecompileResult {
+        self.advance_tempo_with_openings(deposits, Vec::new(), symmetric_openings)
+    }
+
+    /// [`Self::advance_tempo_symmetric`] with ECIES `decryptions` as well.
+    pub(crate) fn advance_tempo_with_openings(
+        &mut self,
+        deposits: Vec<QueuedDeposit>,
+        decryptions: Vec<DecryptionData>,
+        symmetric_openings: Vec<SymmetricOpening>,
+    ) -> PrecompileResult {
         let calldata = IZoneInbox::advanceTempo_1Call {
             header: alloy_rlp::encode(&self.child_header).into(),
             deposits,
-            decryptions: Vec::new(),
+            decryptions,
             symmetricOpenings: symmetric_openings,
             enabledTokens: Vec::new(),
         }

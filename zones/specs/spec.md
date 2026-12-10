@@ -588,6 +588,8 @@ If any step fails (invalid proof, GCM tag mismatch, or invalid decrypted plainte
 
 Every encrypted deposit must be processed with exactly one `DecryptionData` entry, consumed in deposit order. The inbox always performs the Chaum-Pedersen and AES-GCM verification; missing or extra decryption entries make `advanceTempo()` revert. There is no sequencer-supplied accept/reject decision.
 
+**Exception: TIP-1196 symmetric deposits.** From T15, a `SymmetricDeposit` entry is opened by the sequencer instead: each one takes exactly one `SymmetricOpening`, consumed in deposit order independently of `decryptions`. With `opened = false` (every other field zero) the deposit bounces to `tempoRefundRecipient` without a mint, and the inbox cannot check whether the ciphertext could have been opened, so the sequencer can bounce a symmetric deposit. An opened entry must match the deposit's tag over the zone chain ID, blind, recipient and memo or `advanceTempo()` reverts, so the sequencer still cannot redirect one. ECIES deposits keep the rule above.
+
 The Chaum-Pedersen proof also prevents griefing. Without it, a user could submit garbage ciphertext that the sequencer cannot decrypt and cannot prove invalid, blocking the chain. The proof lets the sequencer demonstrate correct shared secret derivation, and the GCM tag failure then proves the ciphertext itself was invalid.
 
 ```mermaid

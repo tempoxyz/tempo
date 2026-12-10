@@ -94,11 +94,7 @@ impl ZoneInbox {
 
         let deposit_count = u64::try_from(call.deposits.len())
             .map_err(|_| TempoPrecompileError::under_overflow())?;
-        let deposits = decode_deposits(
-            call.deposits,
-            StorageCtx.spec().is_t15(),
-            StorageCtx.spec().is_t15(),
-        )?;
+        let deposits = decode_deposits(call.deposits, StorageCtx.spec().is_t15())?;
 
         let mut tempo_state = TempoState::new();
 
@@ -842,10 +838,10 @@ impl DecodedQueuedDeposit {
     }
 }
 
+/// Decodes queued deposits. Zone virtual and symmetric deposits only exist from T15.
 fn decode_deposits(
     deposits: Vec<QueuedDeposit>,
-    virtual_deposits: bool,
-    symmetric_deposits: bool,
+    t15: bool,
 ) -> ZoneResult<Vec<DecodedQueuedDeposit>> {
     // Nested deposits must match their canonical L1 event encoding on every hardfork.
     let config = AbiDecoderConfig::new().strict(true);
@@ -863,11 +859,11 @@ fn decode_deposits(
                     Deposit::abi_decode_with_config(&queued.depositData, config)
                         .map(DecodedQueuedDeposit::Deposit)
                 }
-                DepositType::ZoneVirtual if virtual_deposits => {
+                DepositType::ZoneVirtual if t15 => {
                     VirtualDeposit::abi_decode_with_config(&queued.depositData, config)
                         .map(|deposit| DecodedQueuedDeposit::ZoneVirtual { deposit, rejected })
                 }
-                DepositType::SymmetricDeposit if symmetric_deposits => {
+                DepositType::SymmetricDeposit if t15 => {
                     SymmetricDeposit::abi_decode_with_config(&queued.depositData, config)
                         .map(DecodedQueuedDeposit::Symmetric)
                 }
