@@ -1132,7 +1132,7 @@ operator RPC transports and the authenticated redacted RPC.
 | `zone_getZoneInfo` | Operator RPC and authenticated redacted RPC | Returns `zoneId`, `isAccessEnforced`, `isGatewayOpen`, `zoneTokens`, `sequencers`, `chainId`, and `tempoBlockNumber` |
 | `zone_getEncryptionKey` | Operator RPC and authenticated redacted RPC | Returns the active sequencer encryption key at the current Tempo L1 head |
 | `zone_deriveDepositAddresses` | Authenticated redacted RPC only | Returns TIP-1094 deposit addresses, with the master ID's recipient and creator, for a master ID whose recipient or creator is the caller and up to 1024 user tags, using the registry and key versions at the zone block the portal last settled |
-| `zone_estimateWithdrawalFee` | Authenticated redacted RPC only | Simulates a withdrawal's callback on Tempo and returns the callback gas limit it needs with what the withdrawal costs, including the deposit its callback makes back into the Zone |
+| `zone_estimateWithdrawalFee` | Authenticated redacted RPC only | Simulates a withdrawal's callback on Tempo and returns the callback gas limit it needs with the withdrawal fee for it |
 
 `zone_getEncryptionKey` reads the active key directly from the portal at the current Tempo L1 head.
 Its response is:
@@ -1162,19 +1162,12 @@ gas limit that succeeds, stopping within 1.5% above it. The Tempo reads and simu
 {
   gasLimit: bigint, // the callback gas limit to request, or 0 for a plain withdrawal
   withdrawalFee: bigint, // outbox calculateWithdrawalFee(gasLimit) at the Zone head
-  callbackDeposit: null | {
-    fee: bigint, // FIXED_DEPOSIT_GAS * zoneGasRate, deducted from the deposited amount
-    minAmount: bigint, // fee + ceil(bouncebackGas * basefee / 1e12)
-    tempoBlockNumber: bigint, // the Tempo block the callback was simulated and fees were read at
-  },
 }
 ```
 
-Amounts are in units of the withdrawn token and use JSON-RPC quantity encoding. `callbackDeposit`
-is `null` for a plain withdrawal. The bounce-back reserve is computed from the Tempo block's base
-fee because `calculateBouncebackFee` reads `block.basefee`, which an `eth_call` sees as zero. The
-callback runs and fees are charged when the withdrawal is processed, so its gas use and the charged
-amounts can differ from the estimate.
+Amounts are in units of the withdrawn token and use JSON-RPC quantity encoding. The callback runs
+and fees are charged when the withdrawal is processed, so its gas use and the charged amounts can
+differ from the estimate.
 
 There are no state-changing methods via authorization token. Withdrawals require a signed transaction submitted via `eth_sendRawTransaction`.
 

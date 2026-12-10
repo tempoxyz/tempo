@@ -272,8 +272,8 @@ pub struct EstimateWithdrawalFeeRequest {
 
 /// Response payload for `zone_estimateWithdrawalFee`, with amounts in units of the withdrawn token.
 ///
-/// The callback is simulated and fees are read at the latest Tempo block, so both can change by
-/// the time the withdrawal is processed.
+/// The callback is simulated at the latest Tempo block and the fee is read at the zone head, so both
+/// can change by the time the withdrawal is processed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EstimateWithdrawalFeeResponse {
@@ -282,21 +282,6 @@ pub struct EstimateWithdrawalFeeResponse {
     pub gas_limit: U64,
     /// The fee the zone charges on top of the withdrawn amount for `gasLimit`.
     pub withdrawal_fee: U128,
-    /// The deposit a callback makes back into the zone, or `None` for a plain withdrawal.
-    pub callback_deposit: Option<CallbackDepositEstimate>,
-}
-
-/// What a withdrawal callback's deposit back into the zone costs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CallbackDepositEstimate {
-    /// The deposit fee, deducted from the deposited amount.
-    pub fee: U128,
-    /// The smallest deposit the portal accepts: the fee plus the bounce-back reserve at the Tempo
-    /// block's base fee.
-    pub min_amount: U128,
-    /// The Tempo block the portal's fees were read at.
-    pub tempo_block_number: U64,
 }
 
 /// Most user tags one `zone_deriveDepositAddresses` call accepts.

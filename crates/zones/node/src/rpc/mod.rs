@@ -84,7 +84,6 @@ use tempo_primitives::{
     account::{
         CONFIGURABLE_ACCOUNT_CODE, CONFIGURABLE_ACCOUNT_CODE_HASH, encode_config_commitment,
     },
-    transaction::calc_gas_balance_spending,
 };
 use tokio::{
     sync::Mutex,
@@ -114,13 +113,12 @@ use zone_rpc::{
     filter::LogScope,
     types::{
         ActiveLeaderInfo, AuthorizationTokenInfoResponse, BoundDecryptionKey, BoxEyreFut, BoxFut,
-        CallbackDepositEstimate, DecryptionKeyCandidate, DecryptionKeyStatus,
-        DeriveDepositAddressesRequest, DeriveDepositAddressesResponse,
-        EstimateWithdrawalFeeRequest, EstimateWithdrawalFeeResponse, ForceRecoveryResponse,
-        JsonRpcError, LocalSequencerInfo, MAX_DERIVE_DEPOSIT_ADDRESSES, PeerTipInfo,
-        SequencerInfoResponse, SequencerPeerInfo, SequencerProgress, SequencerReadiness,
-        SetLeaderResponse, ZoneExecutionWitness, ZoneInfoResponse, internal, raw_null, raw_zero,
-        to_raw,
+        DecryptionKeyCandidate, DecryptionKeyStatus, DeriveDepositAddressesRequest,
+        DeriveDepositAddressesResponse, EstimateWithdrawalFeeRequest,
+        EstimateWithdrawalFeeResponse, ForceRecoveryResponse, JsonRpcError, LocalSequencerInfo,
+        MAX_DERIVE_DEPOSIT_ADDRESSES, PeerTipInfo, SequencerInfoResponse, SequencerPeerInfo,
+        SequencerProgress, SequencerReadiness, SetLeaderResponse, ZoneExecutionWitness,
+        ZoneInfoResponse, internal, raw_null, raw_zero, to_raw,
     },
 };
 
@@ -1913,31 +1911,20 @@ where
         auth: AuthContext,
     ) -> BoxFut<'_> {
         Box::pin(async move {
-            let (gas_limit, callback_deposit) = if let Some(data) = &request.data {
+            let gas_limit = if let Some(data) = &request.data {
                 // Simulate the callback on Tempo at the latest block for the least gas limit it
-                // succeeds with, within 1.5%, and the deposit it can make back into the zone.
-                let block = self
+                // succeeds with, within 1.5%.
+                let number = self
                     .l1_provider
-                    .get_block_by_number(BlockNumberOrTag::Latest)
+                    .get_block_number()
                     .await
-                    .map_err(internal)?
-                    .ok_or_else(|| JsonRpcError::internal("no latest Tempo block"))?;
-                let base_fee = block
-                    .header
-                    .base_fee_per_gas()
-                    .ok_or_else(|| JsonRpcError::internal("latest Tempo block has no base fee"))?;
-                let number = block.header.number();
+                    .map_err(internal)?;
                 let at = BlockId::number(number);
                 let portal = ZonePortal::new(self.config.zone_portal, &self.l1_provider);
-                let (zone_gas_rate, fixed_deposit_gas, bounceback_gas, identity_enforced) = self
-                    .l1_provider
-                    .multicall()
-                    .add(portal.zoneGasRate())
-                    .add(portal.FIXED_DEPOSIT_GAS())
-                    .add(portal.bouncebackGas())
-                    .add(portal.isIdentityEnforced())
+                let identity_enforced = portal
+                    .isIdentityEnforced()
                     .block(at)
-                    .aggregate()
+                    .call()
                     .await
                     .map_err(internal)?;
 
@@ -2013,22 +2000,9 @@ where
                     }
                 }
 
-                // As `ZonePortal._chargeDepositFee` charges a callback's deposit.
-                let fee = u128::from(fixed_deposit_gas).saturating_mul(zone_gas_rate);
-                // As `ZonePortal.calculateBouncebackFee`, which an `eth_call` can't price
-                // because it reads `block.basefee`.
-                let bounceback_fee = calc_gas_balance_spending(bounceback_gas, base_fee.into())
-                    .saturating_to::<u128>();
-                (
-                    succeeding,
-                    Some(CallbackDepositEstimate {
-                        fee: U128::from(fee),
-                        min_amount: U128::from(fee.saturating_add(bounceback_fee)),
-                        tempo_block_number: U64::from(number),
-                    }),
-                )
+                succeeding
             } else {
-                (0, None)
+                0
             };
 
             let fee_request = TempoTransactionRequest::default()
@@ -2046,7 +2020,6 @@ where
             to_raw(&EstimateWithdrawalFeeResponse {
                 gas_limit: U64::from(gas_limit),
                 withdrawal_fee: U128::from(withdrawal_fee),
-                callback_deposit,
             })
         })
     }

@@ -17,15 +17,13 @@ use alloy::{
     signers::local::PrivateKeySigner,
 };
 use alloy_eips::eip2718::Encodable2718;
-use alloy_provider::{Provider, ProviderBuilder};
+use alloy_provider::ProviderBuilder;
 use alloy_signer::SignerSync;
 use alloy_sol_types::{SolCall, SolError};
-use eyre::OptionExt as _;
 use futures::{SinkExt, StreamExt};
 use p256::{ecdsa::SigningKey as P256SigningKey, elliptic_curve::rand_core::OsRng};
 use serde_json::{Value, json};
 use std::{collections::HashSet, time::Duration};
-use tempo_alloy::test_utils::CallBuilderExt as _;
 use tempo_chainspec::spec::{TEMPO_T0_BASE_FEE, TEMPO_T1_BASE_FEE};
 use tempo_contracts::{
     precompiles::{
@@ -44,7 +42,7 @@ use tempo_precompiles::{
 };
 use tempo_primitives::{
     TempoTxEnvelope,
-    transaction::{Call, TempoTransaction, calc_gas_balance_spending},
+    transaction::{Call, TempoTransaction},
 };
 use tokio_tungstenite::{
     connect_async,
@@ -1759,21 +1757,14 @@ async fn test_zone_get_encryption_key_reads_latest_l1_key() -> eyre::Result<()> 
     Ok(())
 }
 
-/// `zone_estimateWithdrawalFee` prices a withdrawal from the outbox and, with a callback, the
-/// deposit the callback makes back into the zone from the portal at the Tempo head.
+/// `zone_estimateWithdrawalFee` prices a withdrawal from the outbox with the callback gas limit it
+/// simulates on Tempo.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
     let ctx = start_zone_with_redacted_rpc_l1().await?;
     let caller = ctx.l1().user_signer();
-    let admin = ProviderBuilder::new_with_network::<tempo_alloy::TempoNetwork>()
-        .wallet(ctx.l1().admin_signer())
-        .connect_http(ctx.l1().http_url().clone());
-    let admin_portal = ZonePortal::new(ctx.portal_address(), &admin);
-    let zone_gas_rate = 7;
-    admin_portal.setZoneGasRate(zone_gas_rate).mined().await?;
-
     let zone_provider = ctx.zone.provider();
     let outbox = IZoneOutbox::new(ZONE_OUTBOX_ADDRESS, &zone_provider);
     let amount = 1_000_000u128;
@@ -1790,7 +1781,6 @@ async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
         json!({
             "gasLimit": "0x0",
             "withdrawalFee": U256::from(outbox.calculateWithdrawalFee(0).call().await?),
-            "callbackDeposit": null,
         }),
         "{plain}"
     );
@@ -1848,12 +1838,8 @@ async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
         outbox.calculateWithdrawalFee(gas_limit).call().await?
     );
 
-    let deposit = estimate
-        .callback_deposit
-        .ok_or_else(|| eyre::eyre!("missing callback deposit: {response}"))?;
     let l1_provider = ctx.l1().provider();
     let portal = ZonePortal::new(ctx.portal_address(), &l1_provider);
-    let at = alloy_eips::BlockId::number(deposit.tempo_block_number.to());
 
     // The callback succeeds with the estimated gas limit and fails with 2% less.
     let deliver = |gas_limit| {
@@ -1868,7 +1854,6 @@ async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
                 callback.data.clone(),
             )
             .from(ctx.portal_address())
-            .block(at)
     };
     deliver(gas_limit).call().await?;
     let error = deliver(gas_limit * 98 / 100)
@@ -1880,23 +1865,6 @@ async fn test_zone_estimate_withdrawal_fee() -> eyre::Result<()> {
             .as_decoded_error::<ZonePortal::CallbackRejected>()
             .is_some(),
         "{error}"
-    );
-
-    let fee = u128::from(portal.FIXED_DEPOSIT_GAS().block(at).call().await?) * zone_gas_rate;
-    assert_eq!(deposit.fee.to::<u128>(), fee);
-    let block = l1_provider
-        .get_block_by_number(deposit.tempo_block_number.into())
-        .await?
-        .ok_or_eyre("missing Tempo block")?;
-    let base_fee = alloy_consensus::BlockHeader::base_fee_per_gas(&block.header)
-        .ok_or_eyre("Tempo block has no base fee")?;
-    let bounceback_fee = calc_gas_balance_spending(
-        portal.bouncebackGas().block(at).call().await?,
-        base_fee.into(),
-    );
-    assert_eq!(
-        U256::from(deposit.min_amount),
-        U256::from(fee) + bounceback_fee
     );
 
     Ok(())
