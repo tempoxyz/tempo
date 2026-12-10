@@ -6654,21 +6654,22 @@ contract ZonePortalTest is BaseTest {
     }
 
     function test_retireAddressVersionsBelow_revertsAfterAccessPolicyAbdication() public {
-        vm.prank(admin);
+        vm.startPrank(admin);
         portal.abdicate(Capability.AccessPolicy);
+        uint64 effectiveAt = portal.abdicationEffectiveAt(Capability.AccessPolicy);
 
         // Retirement stays available until the abdication takes effect.
-        vm.prank(admin);
+        vm.warp(effectiveAt - 1);
         portal.retireAddressVersionsBelow(2);
 
-        vm.warp(block.timestamp + 30 days);
-        vm.prank(admin);
+        vm.warp(effectiveAt);
         vm.expectRevert(
             abi.encodeWithSelector(
                 IZonePortal.CapabilityAbdicated.selector, Capability.AccessPolicy
             )
         );
         portal.retireAddressVersionsBelow(3);
+        vm.stopPrank();
         assertEq(portal.minimumAddressVersion(), 2);
     }
 
