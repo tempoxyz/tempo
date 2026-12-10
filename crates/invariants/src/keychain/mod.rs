@@ -1,88 +1,213 @@
-//! The account keychain: an access key's spend, judged against the key as the
-//! keychain reports it at the state before the spend.
+//! The account keychain: the access key that signed a committed transaction, judged against its
+//! row and spending limits around the transaction, and the key authorization it carried.
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use alloy_primitives::{Address, U256};
+use tempo_contracts::precompiles::{
+    ACCOUNT_KEYCHAIN_ADDRESS,
+    IAccountKeychain::{AccessKeySpend, SpendingLimitUpdated},
+};
+use tempo_precompiles::{
+    account_keychain::{AccountKeychain, AuthorizedKey, SpendingLimitState, slots},
+    storage::{Mapping, Slot, StorageKey as _},
+};
+use tempo_primitives::TempoTxEnvelope;
 
-use crate::{Observe, ObserveError, Views, view};
-
-pub use tempo_contracts::precompiles::IAccountKeychain::{
-    self, KeyInfo, getKeyCall, getRemainingLimitWithPeriodCall, getRemainingLimitWithPeriodReturn,
-    isAdminKeyCall,
+use crate::{
+    Change, TempoHardfork, Tx,
+    configurable_account::Role,
+    model::{Reader, Scope, around},
+    storage::Diff,
 };
 
+pub mod authorization;
 mod checks;
 
-pub use checks::{CHECKS, EXPIRED, REVOKED, SPEND_LIMIT};
+pub use checks::{CHECKS, EXPIRED, FEE_REFUND, REVOKED, SPEND_LIMIT};
 
-/// An access key and its remaining limit for one token, as the keychain
-/// reports them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Key {
-    pub info: KeyInfo,
-    pub limit: getRemainingLimitWithPeriodReturn,
+/// A committed transaction signed by `key_id`, one of its sender's access keys.
+#[derive(Debug, Clone)]
+pub struct AccessKeyTx {
+    pub tx: Arc<Tx>,
+    pub key_id: Address,
+    /// The key's row before and after the transaction.
+    pub key: Change<AuthorizedKey>,
+    /// Whether the transaction's own key authorization registered the key it is signed by.
+    pub authorizes_itself: bool,
+    /// The key's spends per token, tokens in the order the keychain first logged a spend of them.
+    pub tokens: Vec<TokenSpends>,
 }
 
-impl Observe for Key {
-    type At<'a> = At;
-
-    /// Reads `account`'s access key `key` and its remaining limit for `token`
-    /// from the keychain at `keychain`.
-    fn observe<V: Views>(views: &mut V, at: Self::At<'_>) -> Result<Self, ObserveError<V::Error>> {
-        let At {
-            keychain,
-            account,
-            key,
-            token,
-        } = at;
-        Ok(Self {
-            info: view(
-                views,
-                keychain,
-                getKeyCall {
-                    account,
-                    keyId: key,
-                },
-            )?,
-            limit: view(
-                views,
-                keychain,
-                getRemainingLimitWithPeriodCall {
-                    account,
-                    keyId: key,
-                    token,
-                },
-            )?,
-        })
-    }
-}
-
-/// The keychain, an account's access key and a token whose remaining limit to read.
-#[derive(Debug, Clone, Copy)]
-pub struct At {
-    pub keychain: Address,
-    pub account: Address,
-    pub key: Address,
+/// The spends an access key's transaction logged in one token.
+#[derive(Debug, Clone)]
+pub struct TokenSpends {
     pub token: Address,
-}
-
-/// A spend of `amount` by `key` (observed at the state before it) in a block
-/// at `timestamp`. A key that state does not know may have been authorized in
-/// the same block, so it is not judged.
-/// `getKey` zeroes a revoked key's id, so revocation is judged first. The
-/// limit is not judged when the key has none, when a new period began by
-/// `timestamp` (the limit refills), or when the block also updated this key's
-/// limit for the token (`limit_updated`).
-pub struct Spend {
-    pub key: Key,
-    pub timestamp: u64,
+    /// The key's limit in the token before and after the transaction.
+    pub limit: Change<SpendingLimitState>,
+    /// The spends, in log order.
+    pub spends: Vec<AccessKeySpend>,
+    /// Whether the transaction also set the key's limit in the token.
     pub limit_updated: bool,
-    pub amount: U256,
 }
 
-impl fmt::Display for Spend {
+impl fmt::Display for TokenSpends {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "spend of {} by key {}", self.amount, self.key.info.keyId)
+        write!(f, "token {}", self.token)
     }
+}
+
+impl AccessKeyTx {
+    /// The key's row its spends are judged by: as the transaction's own authorization registered
+    /// it, else as it stood before the transaction.
+    pub fn spending_key(&self) -> &AuthorizedKey {
+        if self.authorizes_itself {
+            &self.key.after
+        } else {
+            &self.key.before
+        }
+    }
+
+    /// The tokens whose limits the spend checks judge: none unless the key enforces limits, and
+    /// not those whose limit the transaction also sets.
+    fn limited_tokens(&self) -> impl Iterator<Item = &TokenSpends> {
+        self.tokens
+            .iter()
+            .filter(|token| self.spending_key().enforce_limits && !token.limit_updated)
+    }
+}
+
+impl fmt::Display for AccessKeyTx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} signed by access key {}", self.tx, self.key_id)
+    }
+}
+
+/// What `limit` lets its key spend: from T7 a periodic limit stores a spent-down period as
+/// `U256::MAX`, so that its row stays distinguishable from an unset one.
+fn remaining(limit: &SpendingLimitState, spec: TempoHardfork) -> U256 {
+    if spec.is_t7() && limit.period != 0 && limit.remaining == U256::MAX {
+        U256::ZERO
+    } else {
+        limit.remaining
+    }
+}
+
+fn key_around<R: Reader>(
+    reader: &mut R,
+    diff: &Diff,
+    account: Address,
+    key_id: Address,
+) -> Option<Change<AuthorizedKey>> {
+    let row = Slot::<AuthorizedKey>::new(
+        key_id.mapping_slot(account.mapping_slot(slots::KEYS)),
+        ACCOUNT_KEYCHAIN_ADDRESS,
+    );
+    around(reader, diff, &row)
+}
+
+fn limit_around<R: Reader>(
+    reader: &mut R,
+    diff: &Diff,
+    account: Address,
+    key_id: Address,
+    token: Address,
+) -> Option<Change<SpendingLimitState>> {
+    let limits = Mapping::<_, Mapping<Address, SpendingLimitState>>::new(
+        slots::SPENDING_LIMITS,
+        ACCOUNT_KEYCHAIN_ADDRESS,
+    );
+    let limit = &limits[AccountKeychain::spending_limit_key(account, key_id)][token];
+    let remaining = around(reader, diff, &limit.remaining)?;
+    let max = around(reader, diff, &limit.max)?;
+    let period = around(reader, diff, &limit.period)?;
+    let period_end = around(reader, diff, &limit.period_end)?;
+    Some(Change {
+        before: SpendingLimitState {
+            remaining: remaining.before,
+            max: max.before,
+            period: period.before,
+            period_end: period_end.before,
+        },
+        after: SpendingLimitState {
+            remaining: remaining.after,
+            max: max.after,
+            period: period.after,
+            period_end: period_end.after,
+        },
+    })
+}
+
+/// Checks the access key that signed the step's transaction and the key authorization it
+/// carries, if any.
+pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
+    let Some(diff) = scope.diff else {
+        return;
+    };
+    let Some(tx) = diff.ran.tx() else {
+        return;
+    };
+    let TempoTxEnvelope::AA(aa) = tx.inner() else {
+        return;
+    };
+    if !reader.is_precompile(&ACCOUNT_KEYCHAIN_ADDRESS) {
+        return;
+    }
+    let access_key = tx
+        .authority
+        .keys
+        .iter()
+        .find(|key| key.role == Role::AccessKey)
+        .map(|key| key.account);
+    let authorization = aa.tx().key_authorization.as_ref();
+    if let Some(authorization) = authorization
+        && let Some(model) =
+            authorization::KeyAuthorizationTx::new(reader, diff, tx, authorization, access_key)
+    {
+        reader.run(authorization::CHECKS, &model);
+    }
+    let Some(key_id) = access_key else {
+        return;
+    };
+    let account = tx.signer();
+    let Some(key) = key_around(reader, diff, account, key_id) else {
+        return;
+    };
+    let updated: Vec<_> = diff
+        .events::<SpendingLimitUpdated>(ACCOUNT_KEYCHAIN_ADDRESS)
+        .into_iter()
+        .filter(|update| update.account == account && update.publicKey == key_id)
+        .map(|update| update.token)
+        .collect();
+    let mut tokens: Vec<TokenSpends> = Vec::new();
+    for spend in diff.events::<AccessKeySpend>(ACCOUNT_KEYCHAIN_ADDRESS) {
+        if spend.account != account || spend.publicKey != key_id {
+            continue;
+        }
+        if let Some(token) = tokens.iter_mut().find(|t| t.token == spend.token) {
+            token.spends.push(spend);
+            continue;
+        }
+        let Some(limit) = limit_around(reader, diff, account, key_id, spend.token) else {
+            return;
+        };
+        tokens.push(TokenSpends {
+            token: spend.token,
+            limit,
+            limit_updated: updated.contains(&spend.token),
+            spends: vec![spend],
+        });
+    }
+    let authorizes_itself =
+        authorization.is_some_and(|authorization| authorization.key_id == key_id);
+    reader.run(
+        CHECKS,
+        &AccessKeyTx {
+            tx: Arc::clone(tx),
+            key_id,
+            key,
+            authorizes_itself,
+            tokens,
+        },
+    );
 }

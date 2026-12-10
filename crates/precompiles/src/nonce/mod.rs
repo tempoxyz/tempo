@@ -377,47 +377,6 @@ mod tests {
         })
     }
 
-    #[test]
-    fn test_expiring_nonce_expired_entry_eviction() -> eyre::Result<()> {
-        let mut storage = HashMapStorageProvider::new(1);
-        let now = 1000u64;
-        let valid_before = now + 20;
-        storage.set_timestamp(U256::from(now));
-        StorageCtx::enter(&mut storage, || {
-            let mut mgr = NonceManager::new();
-
-            let tx_hash1 = B256::repeat_byte(0x33);
-
-            // Insert first tx
-            mgr.check_and_mark_expiring_nonce(tx_hash1, valid_before)?;
-
-            // Verify it's seen
-            assert!(mgr.is_expiring_nonce_seen(tx_hash1, now)?);
-
-            // After expiry, it should no longer be "seen" (expired)
-            assert!(!mgr.is_expiring_nonce_seen(tx_hash1, valid_before + 1)?);
-
-            Ok::<_, eyre::Report>(())
-        })?;
-
-        // Insert second tx after first has expired - should evict first
-        let new_now = valid_before + 1;
-        let new_valid_before = new_now + 20;
-        storage.set_timestamp(U256::from(new_now));
-        StorageCtx::enter(&mut storage, || {
-            let mut mgr = NonceManager::new();
-
-            let tx_hash2 = B256::repeat_byte(0x44);
-            mgr.check_and_mark_expiring_nonce(tx_hash2, new_valid_before)?;
-
-            // tx_hash1 should now be fully evicted (since it was at ring position 0)
-            // and tx_hash2 replaces it
-            assert!(mgr.is_expiring_nonce_seen(tx_hash2, new_now)?);
-
-            Ok(())
-        })
-    }
-
     fn assert_ring_buffer_pointer_wraps_at_capacity(spec: TempoHardfork) -> eyre::Result<()> {
         let capacity = spec.expiring_nonce_set_capacity();
         let mut storage = HashMapStorageProvider::new_with_spec(1, spec);
@@ -457,6 +416,48 @@ mod tests {
     #[test]
     fn test_ring_buffer_pointer_wraps_at_t11_capacity() -> eyre::Result<()> {
         assert_ring_buffer_pointer_wraps_at_capacity(TempoHardfork::T11)
+    }
+
+    #[test]
+    fn test_expiring_nonce_ring_evicts_only_expired_entries() -> eyre::Result<()> {
+        let spec = TempoHardfork::T11;
+        let last = spec.expiring_nonce_set_capacity() - 1;
+        let (first, second) = (B256::repeat_byte(0x55), B256::repeat_byte(0x66));
+        let mut storage = HashMapStorageProvider::new_with_spec(1, spec);
+        let now = 1000u64;
+        storage.set_timestamp(U256::from(now));
+        StorageCtx::enter(&mut storage, || {
+            let mut mgr = NonceManager::new();
+            mgr.expiring_nonce_ring_ptr.write(last)?;
+            mgr.check_and_mark_expiring_nonce(first, now + 20)?;
+            assert!(mgr.is_expiring_nonce_seen(first, now)?);
+            assert!(!mgr.is_expiring_nonce_seen(first, now + 20)?);
+
+            // The pointer wraps back to `first`'s slot while `first` is unexpired.
+            mgr.expiring_nonce_ring_ptr.write(last)?;
+            assert_eq!(
+                mgr.check_and_mark_expiring_nonce(second, now + 20)
+                    .unwrap_err(),
+                TempoPrecompileError::NonceError(NonceError::expiring_nonce_set_full())
+            );
+            assert_eq!(mgr.expiring_nonce_ring[last].read()?, first);
+            assert_eq!(mgr.expiring_nonce_seen[second].read()?, 0);
+            assert_eq!(mgr.expiring_nonce_ring_ptr.read()?, last);
+            Ok::<_, eyre::Report>(())
+        })?;
+
+        // At its `valid_before`, `first` has expired.
+        let now = now + 20;
+        storage.set_timestamp(U256::from(now));
+        StorageCtx::enter(&mut storage, || {
+            let mut mgr = NonceManager::new();
+            mgr.check_and_mark_expiring_nonce(second, now + 20)?;
+            assert_eq!(mgr.expiring_nonce_ring[last].read()?, second);
+            assert_eq!(mgr.expiring_nonce_seen[first].read()?, 0);
+            assert_eq!(mgr.expiring_nonce_seen[second].read()?, now + 20);
+            assert_eq!(mgr.expiring_nonce_ring_ptr.read()?, 0);
+            Ok(())
+        })
     }
 
     #[test]

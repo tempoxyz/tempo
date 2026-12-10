@@ -1,15 +1,18 @@
-//! The call frames of each transaction, recorded by an inspector on the block's EVM.
+//! The call frames and kept storage writes of each transaction, recorded by an inspector on the
+//! block's EVM.
 
 use std::{cell::RefCell, mem, rc::Rc};
 
-use alloy_primitives::{Bytes, Log};
+use alloy_primitives::{Bytes, Log, U256, map::HashMap};
 use evm2::{
-    EvmTypesHost, Inspector, InspectorConfig,
+    EvmTypesHost, Inspector, InspectorConfig, JournalEntry,
+    evm::State,
     interpreter::{Interpreter, Message, MessageKind, MessageResult},
 };
-use invariants_core::{CallKind, Frame, Outcome};
+use invariants_core::{CallKind, Frame, Outcome, SlotChange};
 use tempo_evm::{TempoEvm, TempoEvmTypes};
 use tempo_fuzz_types::TxOutcome;
+use tempo_invariants::TxWrite;
 
 /// The frames of the transactions an EVM executes, read one transaction at a time.
 pub(crate) struct Calls(Rc<RefCell<Trace>>);
@@ -22,15 +25,27 @@ impl Calls {
         Self(trace)
     }
 
-    /// The frames of the transaction executed since the last call, which ended with `outcome` and
-    /// emitted `logs` logs, and starts the next transaction's. `None` when a frame never ended or a
-    /// successful transaction's logs are not the ones the frames saw, as when the executor emitted
-    /// some outside the inspector, so their log ranges would be wrong.
-    pub(crate) fn take(&self, logs: usize, outcome: &TxOutcome) -> Option<Vec<Frame>> {
+    /// The frames and kept storage writes of the transaction executed since the last call, which
+    /// ended with `outcome` and emitted `logs` logs, and starts the next transaction's.
+    ///
+    /// The frames are `None` when a frame never ended or a successful transaction's logs are not
+    /// the ones the frames saw, as when the executor emitted some outside the inspector, so their
+    /// log ranges would be wrong. The writes, kept when the last top-level frame ended, miss what
+    /// the executor wrote after it; `None` when the transaction failed or a frame never ended or
+    /// none ran.
+    pub(crate) fn take(
+        &self,
+        logs: usize,
+        outcome: &TxOutcome,
+    ) -> (Option<Vec<Frame>>, Option<Vec<TxWrite>>) {
         let trace = mem::take(&mut *self.0.borrow_mut());
         let succeeded = *outcome == TxOutcome::Success;
-        if !trace.open.is_empty() || succeeded && trace.logs != logs {
-            return None;
+        if !trace.open.is_empty() {
+            return (None, None);
+        }
+        let writes = trace.writes.filter(|_| succeeded);
+        if succeeded && trace.logs != logs {
+            return (None, writes);
         }
         let mut frames = trace.frames;
         // Parents come before their children, so each frame's parent is already settled. A failed
@@ -45,7 +60,7 @@ impl Calls {
                 frame.logs = frame.logs.start..frame.logs.start;
             }
         }
-        Some(frames)
+        (Some(frames), writes)
     }
 }
 
@@ -57,6 +72,9 @@ struct Trace {
     open: Vec<(usize, usize)>,
     /// The logs emitted and not undone by a revert.
     logs: usize,
+    /// The storage writes kept when the last top-level frame ended, `None` before one has or when
+    /// a written slot's value was not in the state.
+    writes: Option<Vec<TxWrite>>,
 }
 
 impl Trace {
@@ -104,6 +122,56 @@ impl Trace {
     }
 }
 
+/// The writes in `state`'s journal, which holds a transaction's unreverted writes in order, each
+/// writing what the next write of its slot replaced or else the slot's current value. `None` when
+/// a written persistent slot is not in the state.
+fn kept_writes(state: &mut State<'_>) -> Option<Vec<TxWrite>> {
+    let mut writes = Vec::<TxWrite>::new();
+    // The index of each slot's latest write, whose `after` is read from the state once the journal
+    // is walked.
+    let mut latest: HashMap<_, _> = HashMap::default();
+    for entry in state.journal() {
+        let (transient, address, slot, before) = match *entry {
+            JournalEntry::StorageChange {
+                address,
+                key,
+                previous,
+            } => (false, address, key, previous),
+            // An absent transient slot reads zero.
+            JournalEntry::TransientStorageChange {
+                address,
+                key,
+                previous,
+            } => (true, address, key, previous.unwrap_or_default()),
+            _ => continue,
+        };
+        if let Some(index) = latest.insert((transient, address, slot), writes.len()) {
+            let (TxWrite::Persistent(replaced) | TxWrite::Transient(replaced)) = &mut writes[index];
+            replaced.after = before;
+        }
+        let change = SlotChange {
+            address,
+            slot,
+            before,
+            after: U256::ZERO,
+        };
+        writes.push(if transient {
+            TxWrite::Transient(change)
+        } else {
+            TxWrite::Persistent(change)
+        });
+    }
+    for ((transient, address, slot), index) in latest {
+        let (TxWrite::Persistent(change) | TxWrite::Transient(change)) = &mut writes[index];
+        change.after = if transient {
+            state.tload(&address, &slot)
+        } else {
+            state.get_storage(&address, &slot)?
+        };
+    }
+    Some(writes)
+}
+
 struct Tracer(Rc<RefCell<Trace>>);
 
 impl Inspector<TempoEvmTypes> for Tracer {
@@ -127,11 +195,15 @@ impl Inspector<TempoEvmTypes> for Tracer {
 
     fn call_end(
         &mut self,
-        _interp: &mut Interpreter<'_, '_, TempoEvmTypes>,
+        interp: &mut Interpreter<'_, '_, TempoEvmTypes>,
         _message: &Message<TempoEvmTypes>,
         result: &mut MessageResult<TempoEvmTypes>,
     ) {
-        self.0.borrow_mut().exit(result);
+        let mut trace = self.0.borrow_mut();
+        trace.exit(result);
+        if trace.open.is_empty() {
+            trace.writes = kept_writes(interp.host().state_mut());
+        }
     }
 
     fn create(
@@ -156,7 +228,7 @@ impl Inspector<TempoEvmTypes> for Tracer {
 mod tests {
     use super::*;
 
-    use alloy_primitives::{Address, U256};
+    use alloy_primitives::Address;
 
     fn frame(parent: Option<usize>, returned: bool, logs: std::ops::Range<usize>) -> Frame {
         Frame {
@@ -177,7 +249,12 @@ mod tests {
     }
 
     fn calls(frames: Vec<Frame>, open: Vec<(usize, usize)>, logs: usize) -> Calls {
-        Calls(Rc::new(RefCell::new(Trace { frames, open, logs })))
+        Calls(Rc::new(RefCell::new(Trace {
+            frames,
+            open,
+            logs,
+            writes: None,
+        })))
     }
 
     #[test]
@@ -191,6 +268,7 @@ mod tests {
         ];
         let taken = calls(frames.clone(), Vec::new(), 2)
             .take(2, &TxOutcome::Success)
+            .0
             .unwrap();
         assert_eq!(
             taken
@@ -202,16 +280,17 @@ mod tests {
 
         assert_eq!(
             calls(frames.clone(), Vec::new(), 2).take(3, &TxOutcome::Success),
-            None
+            (None, None)
         );
         assert_eq!(
             calls(frames.clone(), vec![(2, 0)], 2).take(2, &TxOutcome::Success),
-            None
+            (None, None)
         );
 
         // A failed batch undoes the calls before the one that failed, which returned and logged.
         let taken = calls(frames, Vec::new(), 2)
             .take(0, &TxOutcome::Revert)
+            .0
             .unwrap();
         assert!(taken.iter().all(|f| !f.committed && f.logs.is_empty()));
     }

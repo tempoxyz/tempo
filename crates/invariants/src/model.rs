@@ -146,14 +146,14 @@ pub fn logged_addresses<'a>(
 }
 
 /// `slot`'s value before and after the step, `None` when the state lacks it.
-pub(crate) fn around<R: Reader, T: Storable + Copy>(
+pub(crate) fn around<R: Reader, T: Storable + Clone>(
     reader: &mut R,
     diff: &Diff,
     slot: &Slot<T>,
 ) -> Option<Change<T>> {
     slot.changed(diff).or_else(|| {
         reader.read(slot).map(|value| Change {
-            before: value,
+            before: value.clone(),
             after: value,
         })
     })

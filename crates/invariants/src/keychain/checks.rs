@@ -1,55 +1,277 @@
 //! The account keychain invariants.
 
+use alloy_primitives::U256;
 use invariants_core::{check, ensure};
+use tempo_primitives::transaction::calc_gas_balance_spending;
 
-use super::Spend;
-use crate::{Check, Checked, TempoHardfork};
+use super::{AccessKeyTx, remaining};
+use crate::{Check, TempoHardfork, Verdict};
 
 pub const REVOKED: &str = "TEMPO-KEYCHAIN-REVOKED-KEY-SPENDS";
 pub const EXPIRED: &str = "TEMPO-KEYCHAIN-EXPIRED-KEY-SPENDS";
 pub const SPEND_LIMIT: &str = "TEMPO-KEYCHAIN-SPEND-LIMIT";
+pub const FEE_REFUND: &str = "TEMPO-KEYCHAIN-FEE-REFUND";
 
-pub const CHECKS: &[Check<Spend>] = &[
+pub const CHECKS: &[Check<AccessKeyTx>] = &[
     check! {
         id: REVOKED,
-        doc: "A revoked access key never spends.",
-        judge: |s: &Spend| ensure!(!s.key.info.isRevoked, "the key was revoked at the parent state"),
+        doc: "No committed transaction is signed by an access key revoked before it.",
+        covers: ["K7"],
+        judge: |k: &AccessKeyTx| ensure!(!k.key.before.is_revoked, "the key was revoked before the transaction"),
     },
     check! {
         id: EXPIRED,
-        doc: "An access key never spends at or past its expiry.",
-        judge: |s: &Spend| {
-            let info = &s.key.info;
-            if info.isRevoked || info.keyId.is_zero() {
+        doc: "No committed transaction is signed by an access key that is unregistered or at or past its expiry at the block's timestamp. A key the transaction's own authorization registers is judged by the expiry it registered, and not at all if T1 and T1A's metered registration ran out of gas and rolled back.",
+        covers: ["K8"],
+        judge: |k: &AccessKeyTx| {
+            let spec = k.tx.block.spec;
+            if k.authorizes_itself && spec.is_t1() && !spec.is_t1b() && k.key.after.expiry == 0 {
                 return None;
             }
+            let expiry = k.spending_key().expiry;
             ensure!(
-                s.timestamp < info.expiry,
-                "block timestamp {} is at or past the key's expiry {}",
-                s.timestamp,
-                info.expiry
+                k.tx.block.timestamp < expiry,
+                "block timestamp {} is at or past the key's expiry {expiry}",
+                k.tx.block.timestamp
             )
         },
     },
     check! {
         id: SPEND_LIMIT,
-        doc: "An access key with enforced limits never spends more than its remaining limit.",
-        judge: |s: &Spend| {
-            let (info, limit) = (&s.key.info, &s.key.limit);
-            let refilled = limit.periodEnd != 0 && s.timestamp >= limit.periodEnd;
-            if info.keyId.is_zero() || !info.enforceLimits || s.limit_updated || refilled {
-                return None;
+        doc: "Each spend the keychain logs for an access key with enforced limits is within what its limit in the token has left and logs exactly that less its amount as the remainder. What is left starts at the limit the transaction's own authorization set, else the full limit once a periodic limit's period has ended, else the prior remainder (none without a limit). Limits the transaction also sets are not judged. Judged from T3, the first fork that logs spends.",
+        covers: ["K9", "K12"],
+        since: TempoHardfork::T3,
+        over: |k: &AccessKeyTx| k.limited_tokens(),
+        judge: |k, token| {
+            let before = &token.limit.before;
+            let mut left = if k.authorizes_itself {
+                U256::from(token.limit.after.max)
+            } else if before.period != 0 && k.tx.block.timestamp >= before.period_end {
+                U256::from(before.max)
+            } else {
+                remaining(before, k.tx.block.spec)
+            };
+            for spend in &token.spends {
+                if left.checked_sub(spend.amount) != Some(spend.remainingLimit) {
+                    return ensure!(false, "spend of {} with {left} left logged remainder {}", spend.amount, spend.remainingLimit);
+                }
+                left = spend.remainingLimit;
             }
-            ensure!(
-                s.amount <= limit.remaining,
-                "the key's transactions moved {}, its remaining limit was {}",
-                s.amount,
-                limit.remaining
-            )
+            Some(Verdict::Holds)
+        },
+    },
+    check! {
+        id: FEE_REFUND,
+        doc: "An access key's limit in each token it spent ends at its last logged remainder plus, in the fee token, the unused fee: the fee for the gas limit less the fee for the gas used, capped at the limit's max unless that is 0. The refund applies only when the sender pays its own fee, charged as the transaction's first logged spend, and the key is still live and limited after the transaction. Limits the transaction also sets are not judged. Judged from T3, the first fork that logs spends.",
+        covers: ["K-REFUND1", "K-REFUND2"],
+        since: TempoHardfork::T3,
+        over: |k: &AccessKeyTx| k.limited_tokens(),
+        judge: |k, token| {
+            let tx = &k.tx;
+            let logged = token.spends.last()?.remainingLimit;
+            let fee_limit = tx.fee_limit();
+            let pays_fee = tx.fee_payer == tx.signer()
+                && k.tokens.first().is_some_and(|first| first.token == token.token && first.spends[0].amount == fee_limit);
+            let refund = fee_limit.saturating_sub(calc_gas_balance_spending(tx.gas.used(), tx.effective_gas_price()));
+            let after = &token.limit.after;
+            let live = !k.key.after.is_revoked && tx.block.timestamp < k.key.after.expiry && k.key.after.enforce_limits;
+            let expected = if pays_fee && live {
+                let refunded = logged.saturating_add(refund);
+                if after.max == 0 { refunded } else { refunded.min(U256::from(after.max)) }
+            } else {
+                logged
+            };
+            let left = remaining(after, tx.block.spec);
+            ensure!(left == expected, "limit left at {left} after spends down to {logged} and a refund of {refund}, expected {expected}")
         },
     },
 ];
 
-impl Checked<TempoHardfork> for Spend {
-    const CHECKS: &'static [Check<Self>] = CHECKS;
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use alloy_consensus::TxLegacy;
+    use alloy_primitives::{Address, TxKind, address};
+    use tempo_contracts::precompiles::IAccountKeychain::AccessKeySpend;
+    use tempo_precompiles::account_keychain::{AuthorizedKey, SpendingLimitState};
+    use tempo_primitives::transaction::TEMPO_GAS_PRICE_SCALING_FACTOR;
+
+    use super::*;
+    use crate::{
+        Change,
+        keychain::TokenSpends,
+        tests::fired,
+        tx::tests::{legacy_tx, tx},
+    };
+
+    const ACCOUNT: Address = address!("1111111111111111111111111111111111111111");
+    const KEY: Address = address!("00000000000000000000000000000000000000c1");
+    const TOKEN: Address = address!("20c0000000000000000000000000000000000000");
+    const NOW: u64 = 1_000;
+
+    fn active() -> AuthorizedKey {
+        AuthorizedKey {
+            expiry: NOW + 1,
+            enforce_limits: true,
+            ..Default::default()
+        }
+    }
+
+    fn spend(amount: u64, remaining: u64) -> AccessKeySpend {
+        AccessKeySpend {
+            account: ACCOUNT,
+            publicKey: KEY,
+            token: TOKEN,
+            amount: U256::from(amount),
+            remainingLimit: U256::from(remaining),
+        }
+    }
+
+    /// A T7 tx at [`NOW`] by [`KEY`] spending `spends` from a limit of 100 with `before` left.
+    fn access_key_tx(before: u64, spends: Vec<AccessKeySpend>) -> AccessKeyTx {
+        let mut tx = (*tx(21_000, 21_000)).clone();
+        tx.block.spec = TempoHardfork::T7;
+        tx.block.timestamp = NOW;
+        let limit = |remaining: u64| SpendingLimitState {
+            remaining: U256::from(remaining),
+            max: 100,
+            ..Default::default()
+        };
+        let after = spends.last().map_or(before, |s| s.remainingLimit.to());
+        AccessKeyTx {
+            tx: Arc::new(tx),
+            key_id: KEY,
+            key: Change {
+                before: active(),
+                after: active(),
+            },
+            authorizes_itself: false,
+            tokens: vec![TokenSpends {
+                token: TOKEN,
+                limit: Change {
+                    before: limit(before),
+                    after: limit(after),
+                },
+                spends,
+                limit_updated: false,
+            }],
+        }
+    }
+
+    fn fired_on(k: &AccessKeyTx) -> Vec<String> {
+        fired(CHECKS, k, k.tx.block.spec)
+    }
+
+    #[test]
+    fn revoked_and_expired_keys_fire() {
+        let ok = access_key_tx(100, vec![spend(10, 90)]);
+        assert_eq!(fired_on(&ok), [] as [&str; 0]);
+
+        let mut revoked = ok.clone();
+        revoked.key.before.is_revoked = true;
+        assert_eq!(fired_on(&revoked), [REVOKED]);
+
+        let mut expired = ok.clone();
+        expired.key.before.expiry = NOW;
+        assert_eq!(fired_on(&expired), [EXPIRED]);
+
+        // A key the transaction registers is judged by the row it registered.
+        let mut registered = ok;
+        registered.key.before = AuthorizedKey::default();
+        registered.authorizes_itself = true;
+        assert_eq!(fired_on(&registered), [] as [&str; 0]);
+        registered.key.after.expiry = NOW;
+        assert_eq!(fired_on(&registered), [EXPIRED]);
+        // ...unless T1's metered registration ran out of gas and left no row.
+        registered.key.after = AuthorizedKey::default();
+        let mut t1 = (*registered.tx).clone();
+        t1.block.spec = TempoHardfork::T1;
+        registered.tx = Arc::new(t1);
+        assert_eq!(fired_on(&registered), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn overspends_and_misreported_remainders_fire() {
+        for (before, spends, expected) in [
+            (100, vec![spend(10, 90), spend(90, 0)], &[] as &[&str]),
+            (100, vec![spend(10, 91)], &[SPEND_LIMIT]),
+            // A key with no limit in the token can spend none of it.
+            (0, vec![spend(1, 0)], &[SPEND_LIMIT]),
+        ] {
+            assert_eq!(
+                fired_on(&access_key_tx(before, spends)),
+                expected,
+                "{before}"
+            );
+        }
+
+        // An ended period refills the limit to its max; T7 stores a spent-down period as MAX.
+        let mut periodic = access_key_tx(0, vec![spend(100, 0)]);
+        periodic.tokens[0].limit.before.period = 10;
+        periodic.tokens[0].limit.before.period_end = NOW;
+        assert_eq!(fired_on(&periodic), [] as [&str; 0]);
+        periodic.tokens[0].limit.before.period_end = NOW + 1;
+        periodic.tokens[0].limit.before.remaining = U256::MAX;
+        assert_eq!(fired_on(&periodic), [SPEND_LIMIT]);
+
+        // Limits the transaction sets, or a key without enforced limits, are not judged.
+        let mut updated = access_key_tx(0, vec![spend(1, 0)]);
+        updated.tokens[0].limit_updated = true;
+        assert_eq!(fired_on(&updated), [] as [&str; 0]);
+        let mut unlimited = access_key_tx(0, vec![spend(1, 0)]);
+        unlimited.key.before.enforce_limits = false;
+        assert_eq!(fired_on(&unlimited), [] as [&str; 0]);
+
+        // A key the transaction registers starts at the limit it set.
+        let mut registered = access_key_tx(0, vec![spend(100, 0)]);
+        registered.authorizes_itself = true;
+        assert_eq!(fired_on(&registered), [] as [&str; 0]);
+    }
+
+    /// [`access_key_tx`] paying a 100,000 fee from a 1,000,000 limit, 21,000 used, left at `after`.
+    fn fee_paying_tx(after: u64) -> AccessKeyTx {
+        let mut k = access_key_tx(1_000_000, vec![spend(100_000, 900_000)]);
+        let legacy = TxLegacy {
+            gas_limit: 100_000,
+            gas_price: TEMPO_GAS_PRICE_SCALING_FACTOR.to(),
+            to: TxKind::Call(Address::ZERO),
+            ..Default::default()
+        };
+        k.tx = Arc::new(legacy_tx(k.tx.block, legacy, 21_000));
+        let limit = &mut k.tokens[0].limit;
+        limit.before.max = 1_000_000;
+        limit.after = SpendingLimitState {
+            remaining: U256::from(after),
+            max: 1_000_000,
+            ..Default::default()
+        };
+        k
+    }
+
+    #[test]
+    fn misapplied_fee_refunds_fire() {
+        // The 79,000 of the fee left unused is refunded to the key.
+        assert_eq!(fired_on(&fee_paying_tx(979_000)), [] as [&str; 0]);
+        assert_eq!(fired_on(&fee_paying_tx(900_000)), [FEE_REFUND]);
+
+        // ...capped at the limit's max.
+        let mut capped = fee_paying_tx(950_000);
+        capped.tokens[0].limit.after.max = 950_000;
+        assert_eq!(fired_on(&capped), [] as [&str; 0]);
+
+        // A key revoked by the transaction, or a sponsored fee, gets no refund.
+        let mut revoked = fee_paying_tx(900_000);
+        revoked.key.after.is_revoked = true;
+        assert_eq!(fired_on(&revoked), [] as [&str; 0]);
+        revoked.tokens[0].limit.after.remaining = U256::from(979_000);
+        assert_eq!(fired_on(&revoked), [FEE_REFUND]);
+        let mut sponsored = fee_paying_tx(900_000);
+        let mut tx = (*sponsored.tx).clone();
+        tx.fee_payer = KEY;
+        sponsored.tx = Arc::new(tx);
+        assert_eq!(fired_on(&sponsored), [] as [&str; 0]);
+        sponsored.tokens[0].limit.after.remaining = U256::from(979_000);
+        assert_eq!(fired_on(&sponsored), [FEE_REFUND]);
+    }
 }

@@ -37,8 +37,8 @@ pub mod exit;
 
 pub use calls::{Called, FeeCall};
 pub use checks::{
-    CALL, CHECKS, DISTRIBUTE, FEE_CUSTODY, LP_BALANCE, LP_SUPPLY, POOL_FLOW, POOL_PAIR, POOL_SHAPE,
-    ROUTE, SETTLE, TOKEN_SET, TRANSIENT, VIEW,
+    CALL, CHARGE, CHECKS, DIFF_CHECKS, DISTRIBUTE, FEE_CUSTODY, LP_BALANCE, LP_SUPPLY, POOL_FLOW,
+    POOL_PAIR, POOL_SHAPE, ROUTE, SETTLE, TOKEN_SET, TRANSIENT, VIEW,
 };
 pub use exit::Exit;
 
@@ -462,19 +462,8 @@ impl Settled {
         beneficiary: Address,
         validator_token: Address,
     ) -> Option<Self> {
-        let frames = diff.calls.as_ref()?;
         // Settlement's `Transfer` of what the transaction spent follows every call's logs.
-        let paid = diff
-            .logs
-            .iter()
-            .enumerate()
-            .filter(|(i, log)| {
-                is_tip20_prefix(log.address) && !frames.iter().any(|frame| frame.logs.contains(i))
-            })
-            .filter_map(|(_, log)| Some((log.address, tip20::transfer(&log.data)?)))
-            .filter(|(_, t)| t.to == TIP_FEE_MANAGER_ADDRESS)
-            .last()
-            .map(|(token, t)| (token, t.amount));
+        let paid = settlement(diff)?.last().map(|(token, t)| (token, t.amount));
         let swapped = pools
             .iter()
             .map(|p| Some(((p.user_token, p.validator_token), checks::fee_in(p)?)))
@@ -517,6 +506,22 @@ impl Settled {
             credit,
         })
     }
+}
+
+/// The TIP-20 `Transfer`s into the fee manager `diff` logged outside every call, with their
+/// tokens, `None` when calls were not traced.
+fn settlement(diff: &Diff) -> Option<impl Iterator<Item = (Address, tip20::Transfer)> + '_> {
+    let frames = diff.calls.as_ref()?;
+    Some(
+        diff.logs
+            .iter()
+            .enumerate()
+            .filter(|(i, log)| {
+                is_tip20_prefix(log.address) && !frames.iter().any(|frame| frame.logs.contains(i))
+            })
+            .filter_map(|(_, log)| Some((log.address, tip20::transfer(&log.data)?)))
+            .filter(|(_, t)| t.to == TIP_FEE_MANAGER_ADDRESS),
+    )
 }
 
 /// What the fee manager read before a transaction ran to plan its fee route.
