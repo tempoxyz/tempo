@@ -250,9 +250,9 @@ async fn slh_dsa_owner_signs_and_removes_the_passkey() -> eyre::Result<()> {
         PrimitiveSignatureType::P256,
     )
     .await?;
-    // 400,000 - 8,000 verification plus 7,889 nonzero bytes against 130 P256 bytes.
+    // 128,000 - 8,000 verification plus 7,889 nonzero bytes against 130 P256 bytes.
     assert!(
-        slh_estimate >= p256_estimate + 392_000 + 120_000,
+        slh_estimate >= p256_estimate + 120_000 + 120_000,
         "SLH-DSA {slh_estimate} vs P256 {p256_estimate}"
     );
     let tx = create_basic_aa_tx(chain_id, 1, vec![noop()], slh_estimate);

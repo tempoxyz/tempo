@@ -414,7 +414,7 @@ impl PrimitiveSignature {
     /// - Secp256k1: 0
     /// - P256: 5000
     /// - WebAuthn: 5000 + calldata cost of `webauthn_data`
-    /// - SLH-DSA-SHAKE-128s: 197,000 + calldata cost of its whole encoding
+    /// - SLH-DSA-SHAKE-128s: 125,000 + calldata cost of its whole encoding
     pub fn intrinsic_verification_gas(&self) -> u64 {
         // Every signature type costs at least a secp256k1 verification, so this cannot underflow.
         self.verification_gas() - SECP256K1_VERIFY_GAS
