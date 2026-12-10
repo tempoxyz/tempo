@@ -998,10 +998,13 @@ where
         .transactions_with_sender()
         .filter(|(sender, _)| readable.contains(*sender))
         .map(|(sender, transaction)| {
-            // Recover the keychain key ID on the shared block before cloning, so its cache keeps
-            // it for the next request (see `TempoEthApi::convert_block`).
-            if full && let Some(aa) = transaction.as_aa() {
-                aa.populate_key_id();
+            // Fill the hash and keychain key ID caches on the shared block before cloning, so
+            // they stay cached for the next request (see `TempoEthApi::convert_block`).
+            if let Some(aa) = transaction.as_aa() {
+                aa.hash();
+                if full {
+                    aa.populate_key_id();
+                }
             }
             (transaction.clone(), *sender)
         })
