@@ -16,8 +16,6 @@ import {
     DepositType,
     ENCRYPTION_KEY_GRACE_PERIOD,
     EncryptionKeyEntry,
-    GAS_BURN_ADDRESS,
-    IGasBurn,
     IVerifier,
     IWithdrawalReceiver,
     IZoneMessenger,
@@ -2704,8 +2702,8 @@ contract ZonePortalTest is BaseTest {
         bytes32 queueHash = portal.currentDepositQueueHash();
 
         vm.startPrank(alice);
-        // Too little gas left for the floor reverts before calling GasBurn.
-        vm.expectCall(GAS_BURN_ADDRESS, "", 0);
+        // Too little gas left for the floor reverts before the burn call.
+        vm.expectCall(ZONE_PORTAL_IMPL_ADDRESS, _burnCall(), 0);
         vm.expectRevert(IZonePortal.DepositGasFloorNotMet.selector);
         portal.deposit{ gas: 600_000 }(address(pathUSD), 1, 0, _depositPayload(bob, "low"), bob);
         vm.expectRevert(IZonePortal.DepositGasFloorNotMet.selector);
@@ -2724,7 +2722,7 @@ contract ZonePortalTest is BaseTest {
         vm.store(address(portal), bytes32(uint256(4)), bytes32(uint256(100) | (uint256(90) << 64)));
         _setStorageCredits(address(portal), 0);
 
-        vm.expectCall(GAS_BURN_ADDRESS, "", 0);
+        vm.expectCall(ZONE_PORTAL_IMPL_ADDRESS, _burnCall(), 0);
         _depositMany(1, 1);
         assertEq(portal.depositBucketBase(), 100);
     }
@@ -3804,7 +3802,7 @@ contract ZonePortalTest is BaseTest {
 
         uint256 adminBalance = pathUSD.balanceOf(admin);
         // The sequencer pays the returned deposit's gas, so it burns none.
-        vm.expectCall(GAS_BURN_ADDRESS, "", 0);
+        vm.expectCall(ZONE_PORTAL_IMPL_ADDRESS, _burnCall(), 0);
         portal.processWithdrawals(_singleWithdrawal(withdrawal), bytes32(0));
 
         assertEq(
@@ -3848,7 +3846,7 @@ contract ZonePortalTest is BaseTest {
         );
 
         // Only the first returned deposit is exempt; the second burns up to the floor.
-        vm.expectCall(GAS_BURN_ADDRESS, abi.encodePacked(IGasBurn.burnGas.selector), 1);
+        vm.expectCall(ZONE_PORTAL_IMPL_ADDRESS, _burnCall(), 1);
         portal.processWithdrawals(_singleWithdrawal(withdrawal), bytes32(0));
 
         assertEq(portal.depositCount(), countBefore + 2);

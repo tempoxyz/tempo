@@ -5,13 +5,13 @@ import {
     BlockTransition,
     Capability,
     DepositQueueTransition,
-    GAS_BURN_ADDRESS,
     IWithdrawalReceiver,
     IZonePortal,
     QueuedWithdrawal,
     Withdrawal,
     WithdrawalBounceBackDeposit,
-    ZONE_FACTORY_ADDRESS
+    ZONE_FACTORY_ADDRESS,
+    ZONE_PORTAL_IMPL_ADDRESS
 } from "../../src/runtime/interfaces/IZone.sol";
 import { DepositQueueLib } from "../../src/runtime/libraries/DepositQueueLib.sol";
 import { ZonePortal } from "../../src/runtime/tempo/ZonePortal.sol";
@@ -1391,7 +1391,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         );
         vm.expectEmit(address(portal));
         emit IZonePortal.QueuedWithdrawalPaid(address(pathUSD), 0, 0, 0);
-        vm.expectCall(GAS_BURN_ADDRESS, "", 0);
+        vm.expectCall(ZONE_PORTAL_IMPL_ADDRESS, _burnCall(), 0);
         assertEq(_processQueued(address(pathUSD)), 1);
 
         assertEq(portal.currentDepositQueueHash(), expectedHash);
