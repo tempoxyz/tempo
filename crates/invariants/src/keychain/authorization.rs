@@ -108,16 +108,11 @@ impl KeyAuthorizationTx {
         })
     }
 
-    /// Whether the registration ran out of its metered gas, which only T1 and T1A meter, and
-    /// rolled back.
-    fn rolled_back(&self) -> bool {
-        let spec = self.tx.block.spec;
-        spec.is_t1() && !spec.is_t1b() && self.key.after == self.key.before
-    }
-
-    /// Whether the transaction's rows are judged: not rolled back or rewritten by its calls.
+    /// Whether the transaction's rows are judged: not rewritten by its calls, nor rolled back by
+    /// the registration running out of the metered gas only T1 and T1A charge.
     fn recorded(&self) -> bool {
-        !self.rewritten && !self.rolled_back()
+        let spec = self.tx.block.spec;
+        !self.rewritten && !(spec.is_t1() && !spec.is_t1b() && self.key.after == self.key.before)
     }
 }
 
@@ -154,7 +149,6 @@ pub const CHECKS: &[Check<KeyAuthorizationTx>] = &[
                 return Some(Verdict::Holds);
             }
             let spec = a.tx.block.spec;
-            let signature_type = u8::from(a.authorization.signature().signature_type());
             let by_admin = spec.is_t6()
                 && !spec.is_t14()
                 && a.authorization.account == Some(account)
@@ -163,7 +157,7 @@ pub const CHECKS: &[Check<KeyAuthorizationTx>] = &[
                         && row.is_admin
                         && !row.is_revoked
                         && a.tx.block.timestamp < row.expiry
-                        && row.signature_type as u8 == signature_type
+                        && row.signature_type as u8 == u8::from(a.authorization.signature().signature_type())
                 });
             ensure!(by_admin, "signed by {signer}, neither the sender nor its signing admin key")
         },

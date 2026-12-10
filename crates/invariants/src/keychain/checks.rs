@@ -41,15 +41,15 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
         doc: "An access key with enforced limits spends, in each token, only what its limit has left, and each spend the keychain logs leaves exactly the limit's previous remainder less its amount. What is left starts at the limit the transaction's own authorization set, else at the full limit once a periodic limit's period has ended, else at the remainder before the transaction; a key with no limit in a token can spend none of it. Limits the transaction also sets are not judged. Before T3 the keychain logs no spends.",
         covers: ["K9", "K12"],
         since: TempoHardfork::T3,
-        over: |k: &AccessKeyTx| k.tokens.iter().filter(|_| k.spending_key().enforce_limits).filter(|token| !token.limit_updated),
+        over: |k: &AccessKeyTx| k.limited_tokens(),
         judge: |k, token| {
-            let (before, is_t7) = (&token.limit.before, k.tx.block.spec.is_t7());
+            let before = &token.limit.before;
             let mut left = if k.authorizes_itself {
                 U256::from(token.limit.after.max)
             } else if before.period != 0 && k.tx.block.timestamp >= before.period_end {
                 U256::from(before.max)
             } else {
-                remaining(before, is_t7)
+                remaining(before, k.tx.block.spec)
             };
             for spend in &token.spends {
                 if left.checked_sub(spend.amount) != Some(spend.remainingLimit) {
@@ -62,13 +62,13 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
     },
     check! {
         id: FEE_REFUND,
-        doc: "An access key's limit in each token it spent ends at the remainder its last spend logged, plus, in the fee token, the unused fee refunded to it: the fee charged for the transaction's gas limit less the fee for the gas it used, capped at the limit's max (unless 0). The refund applies only when the sender pays its own fee and the key is still live and limited after the transaction, so a key the transaction revokes keeps the remainder it spent down to. The fee charge is the transaction's first logged spend. Limits the transaction also sets are not judged. Before T3 the keychain logs no spends.",
+        doc: "An access key's limit in each token it spent ends at the remainder its last spend logged, plus, in the fee token, the unused fee refunded to it: the fee charged for the transaction's gas limit less the fee for the gas it used, capped at the limit's max (unless 0). The refund applies only when the sender pays its own fee and the key is still live and limited after the transaction. The fee charge is the transaction's first logged spend. Limits the transaction also sets are not judged. Before T3 the keychain logs no spends.",
         covers: ["K-REFUND1", "K-REFUND2"],
         since: TempoHardfork::T3,
-        over: |k: &AccessKeyTx| k.tokens.iter().filter(|_| k.spending_key().enforce_limits).filter(|token| !token.limit_updated),
+        over: |k: &AccessKeyTx| k.limited_tokens(),
         judge: |k, token| {
             let tx = &k.tx;
-            let logged = token.spends.last().map(|spend| spend.remainingLimit)?;
+            let logged = token.spends.last()?.remainingLimit;
             let fee_limit = tx.fee_limit();
             let pays_fee = tx.fee_payer == tx.signer()
                 && k.tokens.first().is_some_and(|first| first.token == token.token && first.spends[0].amount == fee_limit);
@@ -81,7 +81,7 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
             } else {
                 logged
             };
-            let left = remaining(after, tx.block.spec.is_t7());
+            let left = remaining(after, tx.block.spec);
             ensure!(left == expected, "limit left at {left} after spends down to {logged} and a refund of {refund}, expected {expected}")
         },
     },

@@ -15,7 +15,7 @@ use tempo_precompiles::{
 use tempo_primitives::TempoTxEnvelope;
 
 use crate::{
-    Change, Tx,
+    Change, TempoHardfork, Tx,
     configurable_account::Role,
     model::{Reader, Scope, around},
     storage::Diff,
@@ -58,14 +58,22 @@ impl fmt::Display for TokenSpends {
 }
 
 impl AccessKeyTx {
-    /// The key's row as it stood when the transaction's spends were judged: as the transaction's
-    /// own authorization registered it, else as it stood before the transaction.
+    /// The key's row its spends are judged by: as the transaction's own authorization registered
+    /// it, else as it stood before the transaction.
     pub fn spending_key(&self) -> &AuthorizedKey {
         if self.authorizes_itself {
             &self.key.after
         } else {
             &self.key.before
         }
+    }
+
+    /// The tokens whose limits the spend checks judge: none unless the key enforces limits, and
+    /// not those whose limit the transaction also sets.
+    fn limited_tokens(&self) -> impl Iterator<Item = &TokenSpends> {
+        self.tokens
+            .iter()
+            .filter(|token| self.spending_key().enforce_limits && !token.limit_updated)
     }
 }
 
@@ -77,8 +85,8 @@ impl fmt::Display for AccessKeyTx {
 
 /// What `limit` lets its key spend: from T7 a periodic limit stores a spent-down period as
 /// `U256::MAX`, so that its row stays distinguishable from an unset one.
-fn remaining(limit: &SpendingLimitState, is_t7: bool) -> U256 {
-    if is_t7 && limit.period != 0 && limit.remaining == U256::MAX {
+fn remaining(limit: &SpendingLimitState, spec: TempoHardfork) -> U256 {
+    if spec.is_t7() && limit.period != 0 && limit.remaining == U256::MAX {
         U256::ZERO
     } else {
         limit.remaining
