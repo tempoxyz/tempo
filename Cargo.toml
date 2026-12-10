@@ -448,6 +448,11 @@ smolgen = { version = "0.1.2", features = ["build", "cargo", "emit_and_set", "gi
 [patch.crates-io]
 # LLVM 23 support is not released yet.
 inkwell = { git = "https://github.com/TheDan64/inkwell", rev = "c9d9734ae17dbaf1d9902dab3b8ee9d2041781ff" }
+# Logs emitted outside a call in call traces (alloy-rs/evm2#1165) are not released yet.
+evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "92b8bae145141972104576f7ce3dfd1542412ca0" }
+evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "92b8bae145141972104576f7ce3dfd1542412ca0" }
+evm2-jit = { git = "https://github.com/alloy-rs/evm2", rev = "92b8bae145141972104576f7ce3dfd1542412ca0" }
+evm2-macros = { git = "https://github.com/alloy-rs/evm2", rev = "92b8bae145141972104576f7ce3dfd1542412ca0" }
 
 # [patch."https://github.com/paradigmxyz/reth"]
 # reth-basic-payload-builder = { path = "../reth/crates/payload/basic" }
