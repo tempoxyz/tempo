@@ -124,15 +124,15 @@ pub const CHECKS: &[Check<CreditStep>] = &[check! {
 
 /// Checks each non-exempt account's credits and transient credit state against a replay of a
 /// successful transaction's kept storage writes.
-pub const MODEL_CHECKS: &[Check<CreditLedger>] = &[
+pub const MODEL_CHECKS: &[Check<CreditStep<AccountLedger>>] = &[
     check! {
         id: MODEL,
         doc: "Replaying a successful transaction's kept storage writes in order from the default transient state (Refund mode, no budget, no pending refunds), a non-exempt account's credit balance changes only right after one of its own slots crosses zero, and exactly as TIP-1060 prices that crossing: x->0 mints one credit, saturating at u64::MAX; 0->x in Direct mode with credits and budget left spends one credit and one unit of a budget other than u64::MAX, in Refund mode records one pending refund, and in Preserve or exhausted Direct mode changes nothing. Its transient state otherwise changes only as a mode or budget setter changes it, keeping pending refunds and a zero budget outside Direct mode. The balance the transaction commits is the replayed one less min(pending refunds, replayed balance), the refunds settled at its end; a system transaction, which bypasses the handler that settles them, settles none.",
         tip: "TIP-1060",
         covers: ["SC1", "SC2", "SC3", "SC4"],
         since: TempoHardfork::T7,
-        over: |ledger: &CreditLedger| ledger.accounts.iter(),
-        judge: |ledger, account| account.replay(!ledger.tx.is_system_tx()),
+        over: |step: &CreditStep<AccountLedger>| step.accounts.iter(),
+        judge: |step, account| account.replay(!step.tx.is_system_tx()),
     },
     check! {
         id: TRANSIENT_RESET,
@@ -140,7 +140,7 @@ pub const MODEL_CHECKS: &[Check<CreditLedger>] = &[
         tip: "TIP-1060",
         covers: ["SC5"],
         since: TempoHardfork::T7,
-        over: |ledger: &CreditLedger| ledger.accounts.iter(),
+        over: |step: &CreditStep<AccountLedger>| step.accounts.iter(),
         judge: |_, account| {
             let first = account.events.iter().find_map(|event| match event {
                 CreditEvent::State(change) => Some(change.before),
@@ -165,14 +165,14 @@ impl fmt::Display for PreT7Step {
     }
 }
 
-/// Credit and slot accounting across non-exempt accounts for one committed transaction.
+/// Credit accounting `A` of each non-exempt account it bears on in one committed transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreditStep {
+pub struct CreditStep<A = AccountCredits> {
     pub tx: Arc<Tx>,
-    pub accounts: Vec<AccountCredits>,
+    pub accounts: Vec<A>,
 }
 
-impl fmt::Display for CreditStep {
+impl<A> fmt::Display for CreditStep<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.tx)
     }
@@ -186,19 +186,6 @@ pub struct AccountCredits {
     pub created: u64,
     pub cleared: u64,
     pub destroyed: bool,
-}
-
-/// The kept storage writes of a successful transaction that bear on non-exempt accounts' credits.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreditLedger {
-    pub tx: Arc<Tx>,
-    pub accounts: Vec<AccountLedger>,
-}
-
-impl fmt::Display for CreditLedger {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.tx)
-    }
 }
 
 /// One non-exempt account's credit balance across a transaction and, in the order the transaction
@@ -390,33 +377,31 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     };
 
     if let Some(writes) = &tx.writes {
-        let mut ledgers = BTreeMap::<Address, Vec<CreditEvent>>::new();
-        for owner in changed_credits.keys() {
-            ledgers.entry(*owner).or_default();
-        }
+        let mut ledgers: BTreeMap<Address, Vec<CreditEvent>> = changed_credits
+            .keys()
+            .map(|&owner| (owner, Vec::new()))
+            .collect();
         for write in writes {
             let (TxWrite::Persistent(change) | TxWrite::Transient(change)) = *write;
             let word = Change {
                 before: change.before,
                 after: change.after,
             };
-            let (owner, event) = match write {
-                TxWrite::Persistent(_) if change.address == STORAGE_CREDITS_ADDRESS => {
-                    let Some(owner) = credit_owner(change.slot) else {
-                        continue;
-                    };
-                    (owner, CreditEvent::Credits(word))
+            let (owner, event) = if change.address == STORAGE_CREDITS_ADDRESS {
+                if !storage::is_address_slot(change.slot) {
+                    continue;
                 }
-                TxWrite::Persistent(_) if word.before.is_zero() != word.after.is_zero() => {
-                    (change.address, CreditEvent::Crossing(word))
+                let owner = Address::from_word(B256::from(change.slot));
+                match write {
+                    TxWrite::Persistent(_) => (owner, CreditEvent::Credits(word)),
+                    TxWrite::Transient(_) => (owner, CreditEvent::State(word)),
                 }
-                TxWrite::Transient(_) if change.address == STORAGE_CREDITS_ADDRESS => {
-                    let Some(owner) = credit_owner(change.slot) else {
-                        continue;
-                    };
-                    (owner, CreditEvent::State(word))
-                }
-                _ => continue,
+            } else if matches!(write, TxWrite::Persistent(_))
+                && word.before.is_zero() != word.after.is_zero()
+            {
+                (change.address, CreditEvent::Crossing(word))
+            } else {
+                continue;
             };
             if !is_exempt(owner, kind) {
                 ledgers.entry(owner).or_default().push(event);
@@ -435,7 +420,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         if !accounts.is_empty() {
             reader.run(
                 MODEL_CHECKS,
-                &CreditLedger {
+                &CreditStep {
                     tx: Arc::clone(tx),
                     accounts,
                 },
@@ -503,11 +488,6 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             accounts: accounts.into_values().collect(),
         },
     );
-}
-
-/// The account a storage credits precompile slot belongs to, `None` for a stray slot.
-fn credit_owner(slot: U256) -> Option<Address> {
-    storage::is_address_slot(slot).then(|| Address::from_word(B256::from(slot)))
 }
 
 /// Whether `address` can have storage mutated by protocol hooks that bypass TIP-1060 accounting.
@@ -666,7 +646,7 @@ mod tests {
     fn replay_in(tx: Arc<Tx>, credits: (u64, u64), events: Vec<CreditEvent>) -> Vec<String> {
         fired(
             MODEL_CHECKS,
-            &CreditLedger {
+            &CreditStep {
                 tx,
                 accounts: vec![AccountLedger {
                     owner: CONTRACT,
@@ -810,27 +790,21 @@ mod tests {
 
     #[test]
     fn check_runs_the_model_over_each_accounts_kept_writes() {
-        let credit_slot = |owner| StorageCredits::slot(owner);
-        let with_writes = |writes| {
-            let mut tx = (*tx(300_000, 21_000)).clone();
-            tx.writes = Some(writes);
-            Ran::Tx(Arc::new(tx))
-        };
         let clear = slot_change(CONTRACT, U256::ZERO, U256::ONE, U256::ZERO);
         let mint = |owner| {
             slot_change(
                 STORAGE_CREDITS_ADDRESS,
-                credit_slot(owner),
+                StorageCredits::slot(owner),
                 U256::ZERO,
                 U256::ONE,
             )
         };
-        let run = |writes: Vec<SlotChange>| {
-            let changes = writes.clone();
-            let writes = writes.into_iter().map(TxWrite::Persistent).collect();
+        let run = |changes: Vec<SlotChange>| {
+            let mut tx = (*tx(300_000, 21_000)).clone();
+            tx.writes = Some(changes.iter().copied().map(TxWrite::Persistent).collect());
             check_with(
                 TempoHardfork::T7,
-                &diff_with(with_writes(writes), changes, None, true),
+                &diff_with(Ran::Tx(Arc::new(tx)), changes, None, true),
                 |_| {},
             )
         };
