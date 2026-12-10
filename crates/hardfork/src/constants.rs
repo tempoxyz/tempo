@@ -96,6 +96,29 @@ pub mod gas {
     pub const TEMPO_T2_EXISTING_NONCE_KEY_GAS: u64 =
         TEMPO_T1_EXISTING_NONCE_KEY_GAS + 2 * WARM_SLOAD;
 
+    /// Gas cost for expiring nonce transactions (replay check + insert).
+    ///
+    /// See [TIP-1009] for full specification.
+    ///
+    /// [TIP-1009]: <https://docs.tempo.xyz/protocol/tips/tip-1009>
+    ///
+    /// Operations charged:
+    /// - 2 cold SLOADs: `seen[tx_hash]`, `ring[idx]` (unique slots per tx)
+    /// - 1 warm SLOAD: `seen[old_hash]` (warm because we just read `ring[idx]` which points to it)
+    /// - 3 SSTOREs at RESET price: `seen[old_hash]=0`, `ring[idx]=tx_hash`, `seen[tx_hash]=valid_before`
+    ///
+    /// Excluded from gas calculation:
+    /// - `ring_ptr` SLOAD/SSTORE: Accessed by almost every expiring nonce tx in a block, so
+    ///   amortized cost approaches ~200 gas. May be moved out of EVM storage in the future.
+    ///
+    /// Why SSTORE_RESET (2,900) instead of SSTORE_SET (20,000) for `seen[tx_hash]`:
+    /// - SSTORE_SET cost exists to penalize permanent state growth
+    /// - Expiring nonce data is ephemeral: evicted within 30 seconds, fixed-size buffer (300k)
+    /// - No permanent state growth, so the 20k penalty doesn't apply
+    ///
+    /// Total: 2*2100 + 100 + 3*2900 = 13,000 gas
+    pub const EXPIRING_NONCE_GAS: u64 = 2 * COLD_SLOAD + WARM_SLOAD + 3 * WARM_SSTORE_RESET;
+
     /// Gas cost for using a new 2D nonce key (cold SLOAD + SSTORE set for 0 -> non-zero).
     pub const TEMPO_T1_NEW_NONCE_KEY_GAS: u64 = COLD_SLOAD + T1_SSTORE_SET;
     /// T2 adds 2 warm SLOADs for the extended nonce key lookup.

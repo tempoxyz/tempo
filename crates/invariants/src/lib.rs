@@ -20,7 +20,7 @@ pub use invariants_core::{
     AnyCheck, Checked, Observe, ObserveError, Replay, Report, Step, StepChecked, Verdict, Views,
     Violation, view,
 };
-use invariants_core::{Batch, optional, view_many};
+use invariants_core::{Batch, SlotChange, optional, view_many};
 pub use tempo_hardfork::TempoHardfork;
 use tempo_hardfork::constants::{mainnet::MAINNET_CHAIN_ID, moderato::MODERATO_CHAIN_ID};
 pub use tempo_primitives::TempoEvmKind;
@@ -147,6 +147,18 @@ pub struct Tx {
     pub outcome: TxOutcome,
     /// Who its signatures authorize it for.
     pub authority: configurable_account::Authority,
+    /// The storage writes a successful transaction kept, in the order it made them; `None` when
+    /// it failed or they were not recorded.
+    pub writes: Option<Vec<TxWrite>>,
+}
+
+/// A storage write a transaction made and kept, with the value it replaced and the one it wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxWrite {
+    /// A persistent storage slot changed.
+    Persistent(SlotChange),
+    /// A transient (EIP-1153) storage slot changed.
+    Transient(SlotChange),
 }
 
 impl Tx {
@@ -168,6 +180,11 @@ impl Tx {
     /// Maximum fee in fee-token base units, used by the fee manager to plan its fee swap.
     pub fn fee_limit(&self) -> U256 {
         calc_gas_balance_spending(self.gas_limit(), self.effective_gas_price())
+    }
+
+    /// Fee its gas used costs at its effective gas price, in fee-token base units.
+    pub fn fee(&self) -> U256 {
+        calc_gas_balance_spending(self.gas.used(), self.effective_gas_price())
     }
 
     /// Execution lane under `self.block.spec`.
@@ -362,6 +379,7 @@ areas! {
         view: tip403::VIEW => "The TIP-403 registry's views answer.",
     }
     FeeAmm {
+        diff: [fee_amm::DIFF_CHECKS],
         model: fee_amm::check => [fee_amm::CHECKS, fee_amm::exit::CHECKS],
         view: fee_amm::VIEW => "The fee manager's views answer.",
     }
@@ -387,7 +405,7 @@ areas! {
         view: virtual_addresses::VIEW => "The address registry's views answer.",
     }
     Keychain {
-        unrun: [keychain::CHECKS],
+        model: keychain::check => [keychain::CHECKS, keychain::authorization::CHECKS],
     }
     ReceivePolicy {
         unrun: [receive_policy::CHECKS],
@@ -397,7 +415,11 @@ areas! {
     }
     StorageCredits {
         diff: [storage_credits::DIFF_CHECKS],
-        model: storage_credits::check => [storage_credits::PRE_T7_CHECKS, storage_credits::CHECKS],
+        model: storage_credits::check => [
+            storage_credits::PRE_T7_CHECKS,
+            storage_credits::CHECKS,
+            storage_credits::MODEL_CHECKS,
+        ],
     }
     Tx {
         tx: [tx::CHECKS],

@@ -266,16 +266,17 @@ mod tests {
     };
     use alloy_genesis::Genesis;
     use alloy_primitives::{Address, B256, Signature, TxKind, U256};
-    use reth_primitives_traits::SealedHeader;
+    use reth_primitives_traits::{GotExpected, SealedHeader};
     use std::time::{SystemTime, UNIX_EPOCH};
     use tempo_chainspec::{
         constants::moderato::MODERATO_T4_TIMESTAMP,
         hardfork::TempoHardfork,
         spec::{
-            DEV, MODERATO, TEMPO_T0_BASE_FEE, TEMPO_T1_BASE_FEE, TEMPO_T7_BASE_FEE_CAP,
-            TEMPO_T7_BASE_FEE_FLOOR, TempoChainSpec,
+            DEV, MODERATO, TEMPO_T1_BASE_FEE, TEMPO_T7_BASE_FEE_CAP, TEMPO_T7_BASE_FEE_FLOOR,
+            TempoChainSpec,
         },
     };
+    use test_case::test_case;
 
     fn current_timestamp_millis() -> u64 {
         SystemTime::now()
@@ -649,6 +650,42 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_header_shared_gas_limit_around_t4() {
+        let consensus = TempoConsensus::new(MODERATO.clone());
+        // Each wrong shared limit is the other fork's value.
+        for (timestamp, shared, wrong_shared) in [
+            (MODERATO_T4_TIMESTAMP - 1, 50_000_000, 0),
+            (MODERATO_T4_TIMESTAMP, 0, 50_000_000),
+        ] {
+            let header = |shared_gas_limit| {
+                SealedHeader::seal_slow(
+                    TestHeaderBuilder::default()
+                        .gas_limit(500_000_000)
+                        .timestamp(timestamp)
+                        .shared_gas_limit(shared_gas_limit)
+                        .build(),
+                )
+            };
+
+            consensus
+                .validate_header(&header(shared))
+                .unwrap_or_else(|err| panic!("valid shared gas limit at {timestamp}: {err:?}"));
+
+            let err = consensus
+                .validate_header(&header(wrong_shared))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_other_ref::<TempoConsensusError>(),
+                    Some(&TempoConsensusError::SharedGasLimitMismatch { expected, actual })
+                        if expected == shared && actual == wrong_shared
+                ),
+                "Expected SharedGasLimitMismatch at {timestamp}, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_validate_header_timestamp_milli_gte_1000() {
         let consensus = TempoConsensus::new(MODERATO.clone());
 
@@ -815,37 +852,44 @@ mod tests {
         assert!(result.is_ok(), "T1 validation failed: {result:?}");
     }
 
-    #[test]
-    fn test_validate_header_against_parent_t1_wrong_base_fee() {
-        let chainspec = create_t1_chainspec();
+    #[test_case(create_pre_t1_chainspec(), 10_000_000_000, 20_000_000_000; "T0")]
+    #[test_case(create_t1_chainspec(), 20_000_000_000, 10_000_000_000; "T1")]
+    fn test_validate_header_against_parent_fixed_base_fee(
+        chainspec: Arc<TempoChainSpec>,
+        base_fee: u64,
+        wrong_base_fee: u64,
+    ) {
         let consensus = TempoConsensus::new(chainspec);
+        let parent = SealedHeader::seal_slow(
+            TestHeaderBuilder::default()
+                .gas_limit(500_000_000)
+                .timestamp(1)
+                .number(1)
+                .base_fee(base_fee)
+                .build(),
+        );
+        let child = |base_fee| {
+            SealedHeader::seal_slow(
+                TestHeaderBuilder::default()
+                    .gas_limit(500_000_000)
+                    .timestamp(2)
+                    .number(2)
+                    .parent_hash(parent.hash())
+                    .base_fee(base_fee)
+                    .build(),
+            )
+        };
 
-        let parent_ts = current_timestamp_millis() - 1;
-        let parent = TestHeaderBuilder::default()
-            .gas_limit(500_000_000)
-            .timestamp(parent_ts)
-            .number(1)
-            .timestamp_millis_part(500)
-            .general_gas_limit(TempoHardfork::T1.general_gas_limit().unwrap())
-            .base_fee(TEMPO_T1_BASE_FEE)
-            .build();
-        let parent_sealed = SealedHeader::seal_slow(parent);
-
-        // Child uses pre-T1 base fee (wrong for T1 chainspec)
-        let child = TestHeaderBuilder::default()
-            .gas_limit(500_000_000)
-            .timestamp(parent_ts + 1)
-            .timestamp_millis_part(600)
-            .number(2)
-            .parent_hash(parent_sealed.hash())
-            .general_gas_limit(TempoHardfork::T1.general_gas_limit().unwrap())
-            .base_fee(TEMPO_T0_BASE_FEE)
-            .build();
-        let child_sealed = SealedHeader::seal_slow(child);
-
-        let result = consensus.validate_header_against_parent(&child_sealed, &parent_sealed);
+        consensus
+            .validate_header_against_parent(&child(base_fee), &parent)
+            .expect("fixed base fee should be valid");
+        let result = consensus.validate_header_against_parent(&child(wrong_base_fee), &parent);
         assert!(
-            matches!(result, Err(ConsensusError::BaseFeeDiff(_))),
+            matches!(
+                result,
+                Err(ConsensusError::BaseFeeDiff(GotExpected { got, expected }))
+                    if got == wrong_base_fee && expected == base_fee
+            ),
             "Expected BaseFeeDiff error, got: {result:?}"
         );
     }

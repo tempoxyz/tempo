@@ -7,7 +7,9 @@ use std::{
 use alloy_consensus::{
     SignableTransaction, TxLegacy, proofs::calculate_transaction_root, transaction::Recovered,
 };
-use alloy_eips::{Decodable2718, Encodable2718, eip2935::HISTORY_STORAGE_ADDRESS};
+use alloy_eips::{
+    Decodable2718, Encodable2718, eip2935::HISTORY_STORAGE_ADDRESS, eip7825::MAX_TX_GAS_LIMIT_OSAKA,
+};
 use alloy_primitives::{
     Address, B256, Bytes, Keccak256, Signature, TxKind, U256, address, keccak256,
 };
@@ -29,14 +31,14 @@ use reth_trie_common::{
 use tempo_chainspec::{
     constants::{
         gas::TEMPO_T1_TX_GAS_LIMIT_CAP,
-        moderato::{MODERATO_CHAIN_ID, MODERATO_T4_TIMESTAMP},
+        moderato::{MODERATO_CHAIN_ID, MODERATO_T1A_TIMESTAMP, MODERATO_T4_TIMESTAMP},
     },
     hardfork::{TempoHardfork, TempoHardforks},
 };
 use tempo_contracts::precompiles::{
-    ADDRESS_REGISTRY_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, CURRENT_COMMITTEE_ADDRESS,
-    IAddressRegistry, INonce, IRolesAuth, ISignatureVerifier, IStablecoinDEX, IStorageCredits,
-    ITIP20, ITIP20Factory,
+    ACCOUNT_KEYCHAIN_ADDRESS, ADDRESS_REGISTRY_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS,
+    CURRENT_COMMITTEE_ADDRESS, IAccountKeychain, IAddressRegistry, INonce, IRolesAuth,
+    ISignatureVerifier, IStablecoinDEX, IStorageCredits, ITIP20, ITIP20Factory,
     ITIP403Registry::{self, PolicyType},
     ITIPFeeAMM, IValidatorConfig, IValidatorConfigV2, NONCE_PRECOMPILE_ADDRESS, PATH_USD_ADDRESS,
     SIGNATURE_VERIFIER_ADDRESS, STABLECOIN_DEX_ADDRESS, STORAGE_CREDITS_ADDRESS,
@@ -53,12 +55,17 @@ use tempo_fuzz_types::{
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TxIndex, TxOutcome,
 };
 use tempo_invariants::{
-    Area, BlockEnv, MIN_INV_HARDFORK, block, dex, fee_amm, signature_verifier, storage,
+    Area, BlockEnv, MIN_INV_HARDFORK, block, dex, fee_amm, keychain, signature_verifier, storage,
     storage_credits, tip20, tx, validator_config, virtual_addresses,
 };
 use tempo_precompiles::{
     storage::StorageKey as _,
+    storage_credits::StorageCredits,
     storage_layout,
+    tip_fee_manager::{
+        amm::{Pool, PoolKey},
+        slots as fee_manager_slots,
+    },
     tip20::{
         BURN_BLOCKED_ROLE, ISSUER_ROLE, PAUSE_ROLE, UNPAUSE_ROLE,
         slots::{SUPPLY_CAP, TOTAL_SUPPLY},
@@ -73,10 +80,11 @@ use tempo_primitives::{
     ed25519::PublicKey,
     is_tip20_prefix,
     transaction::{
-        Call, TEMPO_EXPIRING_NONCE_KEY, TempoTransaction,
+        Call, KeyAuthorization, KeychainSignature, SignatureType, SignedKeyAuthorization,
+        TEMPO_EXPIRING_NONCE_KEY, TempoTransaction, TokenLimit, calc_gas_balance_spending,
         tt_signature::{
-            P256N_HALF, PrimitiveSignature, SIGNATURE_TYPE_KEYCHAIN, SIGNATURE_TYPE_P256,
-            TempoSignature, p256_keypair,
+            P256N_HALF, P256SignatureWithPreHash, PrimitiveSignature, SIGNATURE_TYPE_KEYCHAIN,
+            SIGNATURE_TYPE_P256, TempoSignature, p256_keypair,
         },
     },
 };
@@ -162,6 +170,32 @@ fn judged_block(txs: Vec<Bytes>) -> TempoBlock {
     block(BlockHeaderInput::Context(context(MIN_INV_HARDFORK, 0)), txs)
 }
 
+/// A block of `txs` from [`SENDER`], plus the subblocks system transaction required before T4.
+fn block_at(header: BlockContextInput, mut txs: Vec<Bytes>) -> TempoBlock {
+    let mut senders = vec![SENDER; txs.len()];
+    if !header.hardfork.is_t4() {
+        let input = [
+            &[0xc0u8][..],
+            &U256::from(header.block_number).to_be_bytes::<32>(),
+        ]
+        .concat();
+        let system_tx = TxLegacy {
+            chain_id: Some(CHAIN_ID),
+            to: TxKind::Call(Address::ZERO),
+            input: input.into(),
+            ..Default::default()
+        }
+        .into_signed(Signature::new(U256::ZERO, U256::ZERO, false));
+        txs.push(TempoTxEnvelope::Legacy(system_tx).encoded_2718().into());
+        senders.push(Address::ZERO);
+    }
+    TempoBlock {
+        header: BlockHeaderInput::Context(header),
+        txs,
+        senders,
+    }
+}
+
 fn transfer_block() -> TempoBlock {
     judged_block(vec![transfer(0, 7)])
 }
@@ -217,6 +251,15 @@ fn run_on<E: Engine>(
         );
     }
     (outcome, rejection)
+}
+
+/// `blocks`' outcome on `pre_state`, asserting every block applies with no invariant failure.
+#[track_caller]
+fn run_clean(pre_state: PreState, blocks: Vec<TempoBlock>) -> TempoExecutionOutcome {
+    let (outcome, rejection) = run_on(&Tempo, input(pre_state, blocks));
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.invariant_failures, []);
+    outcome
 }
 
 /// How many subjects `outcome` judged for `id`, was armed for and found broken.
@@ -2480,6 +2523,7 @@ fn storage_credits_checks_arm_and_hold_across_pre_t7_and_t7() {
         storage_credits::RESERVED_BITS,
         storage_credits::REVERT_ATOMICITY,
         storage_credits::CONSERVATION,
+        storage_credits::MODEL,
         tx::STATE_CREATION_GAS,
     ] {
         assert!(counts(&outcome, id).1 > 0, "{id} did not arm on T7");
@@ -2496,10 +2540,244 @@ fn aa_base() -> TempoTransaction {
 }
 
 fn encode_aa(tx: TempoTransaction) -> Bytes {
-    let sig = TempoSignature::Primitive(PrimitiveSignature::Secp256k1(Signature::test_signature()));
-    TempoTxEnvelope::AA(tx.into_signed(sig))
+    encode_signed_aa(tx, Signature::test_signature().into())
+}
+
+fn encode_signed_aa(tx: TempoTransaction, signature: TempoSignature) -> Bytes {
+    TempoTxEnvelope::AA(tx.into_signed(signature))
         .encoded_2718()
         .into()
+}
+
+/// [`aa_base`] at `nonce`, paying 20 gwei per gas in pathUSD.
+fn paying_aa(nonce: u64) -> TempoTransaction {
+    TempoTransaction {
+        nonce,
+        max_fee_per_gas: 20_000_000_000,
+        max_priority_fee_per_gas: 20_000_000_000,
+        fee_token: Some(PATH_USD_ADDRESS),
+        ..aa_base()
+    }
+}
+
+fn transfer_call(amount: U256) -> Call {
+    Call::new(
+        PATH_USD_ADDRESS,
+        ITIP20::transferCall {
+            to: RECIPIENT,
+            amount,
+        }
+        .abi_encode(),
+    )
+}
+
+/// `tx` sponsored by [`SENDER`] and signed by a fresh P256 key, with that key's address.
+fn sponsored_p256(mut tx: TempoTransaction, webauthn: bool) -> (Bytes, Address) {
+    let (_, x, y, sender) = p256_keypair();
+    tx.fee_payer_signature = Some(mock::secp256k1(
+        SENDER,
+        &tx.fee_payer_signature_hash(sender),
+    ));
+    let hash = tx.signature_hash();
+    let signature = if webauthn {
+        PrimitiveSignature::WebAuthn(
+            mock::webauthn(x, y, mock::webauthn_data(&hash), &hash).unwrap(),
+        )
+    } else {
+        let (r, s) = mock::p256(&x, &y, &hash);
+        PrimitiveSignature::P256(P256SignatureWithPreHash {
+            r,
+            s,
+            pub_key_x: x,
+            pub_key_y: y,
+            pre_hash: false,
+        })
+    };
+    (
+        encode_signed_aa(tx, TempoSignature::Primitive(signature)),
+        sender,
+    )
+}
+
+const ACCESS_KEY: Address = address!("00000000000000000000000000000000000000c1");
+
+fn authorize(key: Address, limit: Option<U256>) -> SignedKeyAuthorization {
+    let authorization = KeyAuthorization {
+        limits: limit.map(|limit| {
+            vec![TokenLimit {
+                token: PATH_USD_ADDRESS,
+                limit,
+                period: 0,
+            }]
+        }),
+        ..KeyAuthorization::unrestricted(CHAIN_ID, SignatureType::Secp256k1, key)
+    };
+    let hash = authorization.signature_hash();
+    authorization.into_signed(mock::secp256k1(SENDER, &hash))
+}
+
+/// `tx` signed by [`ACCESS_KEY`] in the keychain signature version `hardfork` accepts.
+fn access_key_signed(hardfork: TempoHardfork, tx: TempoTransaction) -> Bytes {
+    let hash = tx.signature_hash();
+    let keychain = if hardfork.is_t1c() {
+        let hash = KeychainSignature::signing_hash(hash, SENDER);
+        KeychainSignature::new(SENDER, mock::secp256k1(ACCESS_KEY, &hash))
+    } else {
+        let signature = PrimitiveSignature::Secp256k1(mock::secp256k1(ACCESS_KEY, &hash));
+        KeychainSignature::new_v1(SENDER, signature)
+    };
+    encode_signed_aa(tx, TempoSignature::Keychain(keychain))
+}
+
+/// Runs `block(header, now)` at every hardfork, asserting no invariant fails, every user
+/// transaction ends in `expected` and arms `id`, and the block arms
+/// [`tempo_invariants::block::LANE_LIMITS`].
+fn run_at_every_hardfork(
+    expected: TxOutcome,
+    id: &str,
+    block: impl Fn(BlockContextInput, u64) -> TempoBlock,
+) {
+    let spec = chain::chain_spec(&ChainSpecInput::default()).unwrap();
+    for &hardfork in Tempo::HARDFORKS {
+        let header = context(hardfork, 0);
+        let now = chain::header(&spec, &BlockHeaderInput::Context(header.clone()))
+            .unwrap()
+            .inner
+            .timestamp;
+        let block = block(header, now);
+        let user_txs = block.txs.len() - usize::from(!hardfork.is_t4());
+        let (outcome, rejection) = run_on(&Tempo, input(genesis(), vec![block]));
+        assert_eq!(
+            outcome.error,
+            ErrorClass::None,
+            "{hardfork:?}: {rejection:?}"
+        );
+        assert_eq!(outcome.invariant_failures, [], "{hardfork:?}");
+        for receipt in &outcome.receipts[..user_txs] {
+            assert_eq!(receipt.outcome, expected, "{hardfork:?}: {:?}", receipt.tx);
+        }
+        let (_, armed, fired) = counts(&outcome, id);
+        assert_eq!((armed, fired), (user_txs as u64, 0), "{hardfork:?}");
+        assert_eq!(
+            counts(&outcome, tempo_invariants::block::LANE_LIMITS),
+            (1, 1, 0),
+            "{hardfork:?}"
+        );
+    }
+}
+
+/// Empty calls cost exactly the intrinsic gas, so an overpriced component would fire.
+#[test]
+fn minimal_transactions_spend_their_intrinsic_gas_at_every_hardfork() {
+    let aa = |nonce| TempoTransaction {
+        nonce,
+        fee_token: Some(PATH_USD_ADDRESS),
+        ..aa_base()
+    };
+    run_at_every_hardfork(TxOutcome::Success, tx::INTRINSIC_GAS, |header, now| {
+        let (p256, p256_sender) = sponsored_p256(aa(0), false);
+        let (webauthn, webauthn_sender) = sponsored_p256(aa(0), true);
+        let mut txs = vec![
+            p256,
+            webauthn,
+            call(0, RECIPIENT, Bytes::new(), 1_000_000),
+            legacy_create(1, &[opcode::STOP]),
+            encode_aa(TempoTransaction {
+                calls: vec![Call::new(RECIPIENT, Bytes::new()); 3],
+                ..aa(2)
+            }),
+            encode_aa(TempoTransaction {
+                calls: vec![Call::new(
+                    TxKind::Create,
+                    Bytes::from_static(&[opcode::STOP]),
+                )],
+                ..aa(3)
+            }),
+            // An access key SENDER authorizes in the same transaction signs it.
+            access_key_signed(
+                header.hardfork,
+                TempoTransaction {
+                    key_authorization: Some(authorize(ACCESS_KEY, None)),
+                    ..aa(4)
+                },
+            ),
+            encode_aa(TempoTransaction {
+                nonce_key: U256::ONE,
+                ..aa(0)
+            }),
+        ];
+        if header.hardfork.is_t1() {
+            txs.push(encode_aa(TempoTransaction {
+                nonce_key: TEMPO_EXPIRING_NONCE_KEY,
+                valid_before: NonZeroU64::new(now + 15),
+                ..aa(0)
+            }));
+        }
+        let mut block = block_at(header, txs);
+        block.senders[..2].copy_from_slice(&[p256_sender, webauthn_sender]);
+        block
+    });
+}
+
+/// Covers every shape that writes protocol bookkeeping outside the execution checkpoint.
+#[test]
+fn failed_transactions_keep_only_protocol_bookkeeping_at_every_hardfork() {
+    // Fees make the payer's, fee manager's, and validator's fee bookkeeping change, and the batch's
+    // first call transfers before the second reverts.
+    let aa = |nonce| TempoTransaction {
+        calls: vec![transfer_call(U256::ONE), transfer_call(U256::MAX)],
+        ..paying_aa(nonce)
+    };
+    run_at_every_hardfork(TxOutcome::Revert, tx::ROLLBACK, |header, now| {
+        let overdraw = TxLegacy {
+            chain_id: Some(CHAIN_ID),
+            gas_price: 20_000_000_000,
+            gas_limit: 1_000_000,
+            to: TxKind::Call(PATH_USD_ADDRESS),
+            input: ITIP20::transferCall {
+                to: RECIPIENT,
+                amount: U256::MAX,
+            }
+            .abi_encode()
+            .into(),
+            ..Default::default()
+        }
+        .into_signed(Signature::test_signature());
+        let (sponsored, sponsored_sender) = sponsored_p256(aa(0), false);
+        let mut txs = vec![
+            sponsored,
+            TempoTxEnvelope::Legacy(overdraw).encoded_2718().into(),
+            encode_aa(aa(1)),
+            encode_aa(TempoTransaction {
+                nonce_key: U256::ONE,
+                ..aa(0)
+            }),
+            // An access key with a spending limit, authorized inline and paying fees under it.
+            access_key_signed(
+                header.hardfork,
+                TempoTransaction {
+                    gas_limit: 3_000_000,
+                    key_authorization: Some(authorize(
+                        ACCESS_KEY,
+                        Some(U256::from(1_000_000_000_000u64)),
+                    )),
+                    ..aa(2)
+                },
+            ),
+            // The key authorization persists, so the key spends against its limit without one.
+            access_key_signed(header.hardfork, aa(3)),
+        ];
+        if header.hardfork.is_t1() {
+            txs.push(encode_aa(TempoTransaction {
+                nonce_key: TEMPO_EXPIRING_NONCE_KEY,
+                valid_before: NonZeroU64::new(now + 15),
+                ..aa(0)
+            }));
+        }
+        let mut block = block_at(header, txs);
+        block.senders[0] = sponsored_sender;
+        block
+    });
 }
 
 #[test]
@@ -2569,7 +2847,264 @@ fn tempo_aa_tx_invariants_arm() {
         tx::TIME_WINDOW,
         tx::FEE_PAYER,
         tx::PROTOCOL_NONCE,
+        tx::EXPIRING_NONCE_REPLAY,
     ] {
+        assert!(counts(&outcome, id).1 > 0, "{id} did not arm");
+    }
+}
+
+/// A legacy CREATE of `initcode`, signed with a placeholder: tests give its sender.
+fn legacy_create(nonce: u64, initcode: &'static [u8]) -> Bytes {
+    TempoTxEnvelope::Legacy(
+        TxLegacy {
+            chain_id: Some(CHAIN_ID),
+            nonce,
+            gas_limit: 2_000_000,
+            to: TxKind::Create,
+            input: Bytes::from_static(initcode),
+            ..Default::default()
+        }
+        .into_signed(Signature::test_signature()),
+    )
+    .encoded_2718()
+    .into()
+}
+
+#[test]
+fn create_transactions_deploy_at_the_derived_address_and_bump_the_protocol_nonce_once() {
+    const DEPLOY: &[u8] = &[opcode::PUSH1, 0x01, opcode::PUSH1, 0x00, opcode::RETURN];
+    const REVERT: &[u8] = &[opcode::PUSH1, 0x00, opcode::PUSH1, 0x00, opcode::REVERT];
+    const HALT: &[u8] = &[opcode::INVALID];
+    let aa_create = |nonce_key: U256, nonce: u64, initcode: &'static [u8]| {
+        encode_aa(TempoTransaction {
+            nonce_key,
+            nonce,
+            gas_limit: 2_000_000,
+            valid_before: (nonce_key == TEMPO_EXPIRING_NONCE_KEY)
+                .then(|| NonZeroU64::new(T4_NOW + 15))
+                .flatten(),
+            calls: vec![Call::new(TxKind::Create, Bytes::from_static(initcode))],
+            ..aa_base()
+        })
+    };
+    // Initcode returning `runtime` (at most 32 bytes) as the contract's code.
+    let deploy = |runtime: &[u8]| {
+        let len = u8::try_from(runtime.len()).unwrap();
+        let mut initcode = vec![opcode::PUSH1 + len - 1];
+        initcode.extend_from_slice(runtime);
+        initcode.extend_from_slice(&[
+            opcode::PUSH1,
+            0,
+            opcode::MSTORE,
+            opcode::PUSH1,
+            len,
+            opcode::PUSH1,
+            32 - len,
+            opcode::RETURN,
+        ]);
+        Bytes::from(initcode)
+    };
+    // A batch that CREATEs `runtime` and then calls it.
+    let batch = |nonce: u64, runtime: &[u8]| {
+        encode_aa(TempoTransaction {
+            nonce,
+            gas_limit: 2_000_000,
+            calls: vec![
+                Call::new(TxKind::Create, deploy(runtime)),
+                Call::new(TxKind::Call(SENDER.create(nonce)), Bytes::new()),
+            ],
+            ..aa_base()
+        })
+    };
+    let blocks = vec![block_at(
+        context(TempoHardfork::T4, T4_NOW),
+        vec![
+            legacy_create(0, DEPLOY),
+            legacy_create(1, REVERT),
+            legacy_create(2, HALT),
+            aa_create(U256::ZERO, 3, REVERT),
+            aa_create(U256::ZERO, 4, DEPLOY),
+            aa_create(U256::ONE, 0, REVERT),
+            aa_create(U256::ONE, 1, DEPLOY),
+            aa_create(TEMPO_EXPIRING_NONCE_KEY, 0, DEPLOY),
+            batch(7, REVERT),
+            batch(8, &[opcode::CALLER, opcode::SELFDESTRUCT]),
+        ],
+    )];
+    let outcome = run_clean(genesis(), blocks);
+    assert_eq!(
+        outcome
+            .receipts
+            .iter()
+            .map(|receipt| match receipt.outcome {
+                TxOutcome::Halt(_) => "halt",
+                TxOutcome::Revert => "revert",
+                TxOutcome::Success => "success",
+            })
+            .collect::<Vec<_>>(),
+        [
+            "success", "revert", "halt", "revert", "success", "revert", "success", "success",
+            "revert", "success"
+        ]
+    );
+    // A batch CREATE undone by a later revert or self-destruct leaves no code, and the last
+    // batch executing at nonce 8 shows the reverted one consumed exactly one nonce.
+    assert_eq!(outcome.final_state.accounts[&SENDER].nonce, 9);
+    for nonce in [7, 8] {
+        let created = SENDER.create(nonce);
+        assert!(
+            outcome
+                .final_state
+                .accounts
+                .get(&created)
+                .is_none_or(|account| account.code.is_empty()),
+            "code left at {created}"
+        );
+    }
+    assert_eq!(counts(&outcome, tx::PROTOCOL_NONCE).1, 10);
+    assert_eq!(counts(&outcome, tx::CREATE_ADDRESS), (10, 10, 0));
+}
+
+/// Appends code that halts with an invalid jump when the top of the stack is zero.
+fn require_nonzero(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[opcode::ISZERO, opcode::PUSH2, 0xff, 0xff, opcode::JUMPI]);
+}
+
+/// Appends a call to the storage credits precompile with `data`, static and returning a word to
+/// `ret_off` when given, halting unless it succeeds.
+fn push_call(code: &mut Vec<u8>, data: &[u8], ret_off: Option<u8>) {
+    for (i, chunk) in data.chunks(32).enumerate() {
+        let mut word = [0u8; 32];
+        word[..chunk.len()].copy_from_slice(chunk);
+        code.push(opcode::PUSH32);
+        code.extend_from_slice(&word);
+        code.extend_from_slice(&[opcode::PUSH1, (i * 32) as u8, opcode::MSTORE]);
+    }
+    let (ret_sz, ret_pos, op) = match ret_off {
+        Some(off) => (0x20, off, opcode::STATICCALL),
+        None => (0x00, 0x00, opcode::CALL),
+    };
+    code.extend_from_slice(&[
+        opcode::PUSH1,
+        ret_sz,
+        opcode::PUSH1,
+        ret_pos,
+        opcode::PUSH1,
+        data.len() as u8,
+        opcode::PUSH1,
+        0x00,
+    ]);
+    if op == opcode::CALL {
+        code.extend_from_slice(&[opcode::PUSH1, 0x00]);
+    }
+    code.push(opcode::PUSH20);
+    code.extend_from_slice(STORAGE_CREDITS_ADDRESS.as_slice());
+    code.extend_from_slice(&[opcode::GAS, op]);
+    require_nonzero(code);
+}
+
+#[test]
+fn storage_credit_modes_price_zero_crossings_exactly() {
+    // A contract that sets the mode and budget, then writes `writes` as (slot, value) in order.
+    let program = |mode: Option<IStorageCredits::Mode>,
+                   budget: Option<u64>,
+                   writes: &[(u8, u8)]| {
+        let mut code = Vec::new();
+        if let Some(new_mode) = mode {
+            push_call(
+                &mut code,
+                &IStorageCredits::setModeCall { newMode: new_mode }.abi_encode(),
+                None,
+            );
+        }
+        if let Some(credits) = budget {
+            push_call(
+                &mut code,
+                &IStorageCredits::setBudgetCall { credits }.abi_encode(),
+                None,
+            );
+        }
+        for &(slot, value) in writes {
+            code.extend_from_slice(&[opcode::PUSH1, value, opcode::PUSH1, slot, opcode::SSTORE]);
+        }
+        Bytes::from(code)
+    };
+    use IStorageCredits::Mode::{Direct, Preserve};
+    // (contract, credits before, program, credits after)
+    let cases = [
+        // Refund: a clear mints, a creation and a slot cleared and refilled are refunded at the end.
+        (
+            address!("000000000000000000000000000000000000c301"),
+            5,
+            program(None, None, &[(0, 0), (2, 1), (1, 0), (1, 7)]),
+            5,
+        ),
+        (
+            address!("000000000000000000000000000000000000c302"),
+            5,
+            program(Some(Preserve), None, &[(0, 0), (2, 1)]),
+            6,
+        ),
+        // Unbounded Direct spends the one credit, then pays gas; the clear mints it back.
+        (
+            address!("000000000000000000000000000000000000c303"),
+            1,
+            program(Some(Direct), None, &[(2, 1), (3, 1), (0, 0)]),
+            1,
+        ),
+        // Bounded Direct spends credits only up to the budget.
+        (
+            address!("000000000000000000000000000000000000c304"),
+            5,
+            program(Some(Direct), Some(1), &[(2, 1), (3, 1)]),
+            4,
+        ),
+        // Minting saturates, and the refund is then settled from the saturated balance.
+        (
+            address!("000000000000000000000000000000000000c305"),
+            u64::MAX,
+            program(None, None, &[(0, 0), (2, 1)]),
+            u64::MAX - 1,
+        ),
+    ];
+
+    let mut credits = genesis_state()
+        .accounts
+        .remove(&STORAGE_CREDITS_ADDRESS)
+        .unwrap_or_default();
+    let mut accounts = BTreeMap::new();
+    let mut txs = Vec::new();
+    for (nonce, (contract, before, code, _)) in cases.iter().enumerate() {
+        credits
+            .storage
+            .insert(StorageCredits::slot(*contract), U256::from(*before));
+        accounts.insert(
+            *contract,
+            AccountInput {
+                code: code.clone(),
+                storage: [(U256::ZERO, U256::ONE), (U256::ONE, U256::ONE)].into(),
+                ..Default::default()
+            },
+        );
+        txs.push(call(nonce as u64, *contract, Bytes::new(), 2_000_000));
+    }
+    accounts.insert(STORAGE_CREDITS_ADDRESS, credits);
+    let edits = StateInput { accounts };
+    let blocks = vec![block_at(context(TempoHardfork::T7, 1), txs)];
+    let outcome = run_clean(exact(exact_genesis(edits, &blocks)), blocks);
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success)
+    );
+    for (contract, before, _, after) in cases {
+        let committed = storage_at(&outcome.state_diff.total, STORAGE_CREDITS_ADDRESS)
+            .find(|change| change.slot == StorageCredits::slot(contract))
+            .map_or(U256::from(before), |change| change.after);
+        assert_eq!(committed, U256::from(after), "{contract}");
+    }
+    for id in [storage_credits::MODEL, storage_credits::TRANSIENT_RESET] {
         assert!(counts(&outcome, id).1 > 0, "{id} did not arm");
     }
 }
@@ -2637,40 +3172,6 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
         address!("000000000000000000000000000000000000c201"),
         address!("000000000000000000000000000000000000c202"),
     );
-    fn require_nonzero(code: &mut Vec<u8>) {
-        code.extend_from_slice(&[opcode::ISZERO, opcode::PUSH2, 0xff, 0xff, opcode::JUMPI]);
-    }
-    let push_call = |code: &mut Vec<u8>, data: &[u8], ret_off: Option<u8>| {
-        for (i, chunk) in data.chunks(32).enumerate() {
-            let mut word = [0u8; 32];
-            word[..chunk.len()].copy_from_slice(chunk);
-            code.push(opcode::PUSH32);
-            code.extend_from_slice(&word);
-            code.extend_from_slice(&[opcode::PUSH1, (i * 32) as u8, opcode::MSTORE]);
-        }
-        let (ret_sz, ret_pos, op) = match ret_off {
-            Some(off) => (0x20, off, opcode::STATICCALL),
-            None => (0x00, 0x00, opcode::CALL),
-        };
-        code.extend_from_slice(&[
-            opcode::PUSH1,
-            ret_sz,
-            opcode::PUSH1,
-            ret_pos,
-            opcode::PUSH1,
-            data.len() as u8,
-            opcode::PUSH1,
-            0x00,
-        ]);
-        if op == opcode::CALL {
-            code.extend_from_slice(&[opcode::PUSH1, 0x00]);
-        }
-        code.push(opcode::PUSH20);
-        code.extend_from_slice(STORAGE_CREDITS_ADDRESS.as_slice());
-        code.extend_from_slice(&[opcode::GAS, op]);
-        require_nonzero(code);
-    };
-
     let sentinel = [0xde, 0xad, 0xbe, 0xef];
     let mut inner_code = Vec::new();
     push_call(
@@ -2854,74 +3355,65 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
     );
 }
 
-#[test]
-fn expiring_nonce_cross_sponsor_replay_rejected_on_t1b_plus() {
-    let amount = U256::from(1_000_000u64);
-    let base = TempoTransaction {
-        nonce_key: TEMPO_EXPIRING_NONCE_KEY,
-        max_fee_per_gas: 1_000_000_000,
-        fee_token: Some(PATH_USD_ADDRESS),
-        valid_before: NonZeroU64::new(T4_NOW + 15),
-        calls: vec![Call::new(
-            PATH_USD_ADDRESS,
-            ITIP20::transferCall {
-                to: RECIPIENT,
-                amount,
-            }
-            .abi_encode(),
-        )],
-        ..aa_base()
-    };
-    let sponsor_a_sig = Signature::test_signature();
-    let sponsor_b_sig = Signature::new(U256::from(2), U256::from(2), false);
-    let fee_hash = base.fee_payer_signature_hash(SENDER);
-    let sponsor_a = sponsor_a_sig
-        .recover_address_from_prehash(&fee_hash)
-        .expect("valid sponsor A signature");
-    let sponsor_b = sponsor_b_sig
-        .recover_address_from_prehash(&fee_hash)
-        .expect("valid sponsor B signature");
-    assert_ne!(sponsor_a, sponsor_b);
-    assert_ne!(sponsor_a, SENDER);
-    assert_ne!(sponsor_b, SENDER);
+fn sponsored_by(sponsor: Address, mut tx: TempoTransaction) -> Bytes {
+    tx.fee_payer_signature = Some(mock::secp256k1(
+        sponsor,
+        &tx.fee_payer_signature_hash(SENDER),
+    ));
+    encode_aa(tx)
+}
 
-    let tx_a = encode_aa(TempoTransaction {
-        fee_payer_signature: Some(sponsor_a_sig),
-        ..base.clone()
-    });
-    let tx_b = encode_aa(TempoTransaction {
-        fee_payer_signature: Some(sponsor_b_sig),
-        ..base
-    });
-
-    let sponsor_fund = U256::from(10_000_000_000_000_000u64);
+fn path_usd_funding(holders: &[Address], amount: U256) -> StateInput {
     let mut path_usd = path_usd(&mut genesis_state()).clone();
-    for sponsor in [sponsor_a, sponsor_b] {
+    for holder in holders {
         *path_usd
             .storage
-            .entry(sponsor.mapping_slot(tip20_slots::BALANCES))
-            .or_default() += sponsor_fund;
-        *path_usd.storage.entry(TOTAL_SUPPLY).or_default() += sponsor_fund;
+            .entry(holder.mapping_slot(tip20_slots::BALANCES))
+            .or_default() += amount;
+        *path_usd.storage.entry(TOTAL_SUPPLY).or_default() += amount;
     }
-    let edits = StateInput {
+    StateInput {
         accounts: [(PATH_USD_ADDRESS, path_usd)].into(),
+    }
+}
+
+#[test]
+fn expiring_nonce_cross_sponsor_copy_is_replay_only_from_t1b() {
+    let amount = U256::from(1_000_000u64);
+    // Two copies of one expiring-nonce transfer valid until `now + 15`, co-signed by different
+    // sponsors, and the genesis edits funding both.
+    let sponsored_copies = |now: u64| {
+        let base = TempoTransaction {
+            nonce_key: TEMPO_EXPIRING_NONCE_KEY,
+            max_fee_per_gas: 1_000_000_000,
+            fee_token: Some(PATH_USD_ADDRESS),
+            valid_before: NonZeroU64::new(now + 15),
+            calls: vec![transfer_call(amount)],
+            ..aa_base()
+        };
+        let sponsors = [
+            address!("00000000000000000000000000000000000005a1"),
+            address!("00000000000000000000000000000000000005a2"),
+        ];
+        let [tx_a, tx_b] = sponsors.map(|sponsor| sponsored_by(sponsor, base.clone()));
+        let edits = path_usd_funding(&sponsors, U256::from(10_000_000_000_000_000u64));
+        (tx_a, tx_b, edits)
     };
 
-    let mut pre_state = exact_genesis(
-        edits.clone(),
-        &[block(
-            BlockHeaderInput::Context(context(TempoHardfork::T4, T4_NOW)),
-            vec![tx_a.clone()],
-        )],
-    );
-    for (address, account) in exact_genesis(
-        edits,
-        &[block(
-            BlockHeaderInput::Context(context(TempoHardfork::T4, T4_NOW)),
-            vec![tx_b.clone()],
-        )],
-    )
-    .accounts
+    // Before T1B the replay entry is keyed by the transaction hash, which covers the fee
+    // payer's signature, so each sponsor's copy executes once.
+    let t1_now = MODERATO_T1A_TIMESTAMP - 1;
+    let (tx_a, tx_b, edits) = sponsored_copies(t1_now);
+    let t1_block = block_at(context(TempoHardfork::T1, t1_now), vec![tx_a, tx_b]);
+    let t1_outcome = run_clean(PreState::Genesis(edits), vec![t1_block]);
+    assert_eq!(t1_outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(t1_outcome.receipts[1].outcome, TxOutcome::Success);
+    assert_eq!(counts(&t1_outcome, tx::EXPIRING_NONCE_REPLAY).1, 2);
+
+    let (tx_a, tx_b, edits) = sponsored_copies(T4_NOW);
+    let t4_block = |now, txs| block_at(context(TempoHardfork::T4, now), txs);
+    let mut pre_state = exact_genesis(edits.clone(), &[t4_block(T4_NOW, vec![tx_a.clone()])]);
+    for (address, account) in exact_genesis(edits, &[t4_block(T4_NOW, vec![tx_b.clone()])]).accounts
     {
         let entry = pre_state
             .accounts
@@ -2932,10 +3424,7 @@ fn expiring_nonce_cross_sponsor_replay_rejected_on_t1b_plus() {
         }
     }
 
-    let same_block = vec![block(
-        BlockHeaderInput::Context(context(TempoHardfork::T4, T4_NOW)),
-        vec![tx_a.clone(), tx_b.clone()],
-    )];
+    let same_block = vec![t4_block(T4_NOW, vec![tx_a.clone(), tx_b.clone()])];
     let (same_outcome, same_rejection) =
         run_on(&Tempo, input(exact(pre_state.clone()), same_block));
     assert_eq!(same_outcome.error, ErrorClass::Rejected);
@@ -2947,14 +3436,8 @@ fn expiring_nonce_cross_sponsor_replay_rejected_on_t1b_plus() {
     );
 
     let two_blocks = vec![
-        block(
-            BlockHeaderInput::Context(context(TempoHardfork::T4, T4_NOW)),
-            vec![tx_a],
-        ),
-        block(
-            BlockHeaderInput::Context(context(TempoHardfork::T4, T4_NOW + 1)),
-            vec![tx_b],
-        ),
+        t4_block(T4_NOW, vec![tx_a]),
+        t4_block(T4_NOW + 1, vec![tx_b]),
     ];
     let (outcome, rejection) = run_on(&Tempo, input(exact(pre_state), two_blocks));
     assert_eq!(outcome.error, ErrorClass::Rejected);
@@ -2967,10 +3450,107 @@ fn expiring_nonce_cross_sponsor_replay_rejected_on_t1b_plus() {
     assert_eq!(outcome.invariant_failures, []);
     assert_eq!(outcome.receipts.len(), 1);
     assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(counts(&outcome, tx::EXPIRING_NONCE_REPLAY).1, 1);
     let recipient_balance = storage_at(&outcome.state_diff.total, PATH_USD_ADDRESS)
         .find(|change| change.slot == RECIPIENT.mapping_slot(tip20_slots::BALANCES))
         .expect("recipient balance changed");
     assert_eq!(recipient_balance.after - recipient_balance.before, amount);
+}
+
+#[test_case(TempoHardfork::T4)]
+#[test_case(TempoHardfork::T7)]
+#[test_case(TempoHardfork::latest())]
+fn fees_are_charged_to_the_fee_payer_by_the_gas_used(hardfork: TempoHardfork) {
+    // High enough that a fee rate one basis point off moves the swap output.
+    let basefee = 1_000_000_000_000;
+    let amount = U256::from(1_000_000u64);
+    let sponsor = address!("00000000000000000000000000000000000005a1");
+    let user_token = Address::with_last_byte(1) | PATH_USD_ADDRESS;
+    let sponsored = sponsored_by(
+        sponsor,
+        TempoTransaction {
+            nonce_key: U256::ONE,
+            max_fee_per_gas: 2 * u128::from(basefee),
+            fee_token: Some(PATH_USD_ADDRESS),
+            calls: vec![transfer_call(amount)],
+            ..aa_base()
+        },
+    );
+    // Fails, and the FeeAMM swaps its fee into the validator's pathUSD.
+    let failing = encode_aa(TempoTransaction {
+        nonce: 2,
+        max_fee_per_gas: 2 * u128::from(basefee),
+        fee_token: Some(user_token),
+        calls: vec![transfer_call(U256::MAX)],
+        ..aa_base()
+    });
+    let edits = path_usd_funding(&[sponsor], U256::from(1_000_000_000u64));
+
+    let blocks = vec![
+        // Free at a zero base fee: nothing is charged.
+        block_at(context(hardfork, 0), vec![transfer(0, 1), mint_lp(1)]),
+        block_at(
+            BlockContextInput {
+                basefee,
+                ..context(hardfork, 1)
+            },
+            vec![sponsored, failing],
+        ),
+    ];
+    let outcome = run_clean(PreState::Genesis(edits), blocks);
+    assert_eq!(
+        outcome
+            .receipts
+            .iter()
+            .map(|receipt| receipt.outcome.clone())
+            .collect::<Vec<_>>(),
+        [
+            TxOutcome::Success,
+            TxOutcome::Success,
+            TxOutcome::Success,
+            TxOutcome::Revert
+        ]
+    );
+    assert_eq!(counts(&outcome, fee_amm::CHARGE).1, 4);
+    let (_, armed, fired) = counts(&outcome, tx::ROLLBACK);
+    assert_eq!((armed, fired), (1, 0));
+
+    let fee = |i: usize| {
+        let receipt = &outcome.receipts[i];
+        calc_gas_balance_spending(receipt.gas.tx_gas_used(), receipt.effective_gas_price)
+    };
+    let txs = &outcome.state_diff.blocks[1].txs;
+    let moved = |holder: Address| {
+        let change = storage_at(&txs[0], PATH_USD_ADDRESS)
+            .find(|change| change.slot == holder.mapping_slot(tip20_slots::BALANCES))
+            .expect("balance changed");
+        (change.before, change.after)
+    };
+    let (before, after) = moved(sponsor);
+    assert_eq!(before - after, fee(2));
+    let (before, after) = moved(SENDER);
+    assert_eq!(before - after, amount);
+    let (before, after) = moved(TIP_FEE_MANAGER_ADDRESS);
+    assert_eq!(after - before, fee(2));
+
+    let pool_slot = PoolKey::new(user_token, PATH_USD_ADDRESS)
+        .get_id()
+        .mapping_slot(fee_manager_slots::POOLS);
+    let pool = storage_at(&txs[1], TIP_FEE_MANAGER_ADDRESS)
+        .find(|change| change.slot == pool_slot)
+        .expect("the fee swap moved the pool");
+    let (before, after) = (
+        Pool::decode_from_slot(pool.before),
+        Pool::decode_from_slot(pool.after),
+    );
+    assert_eq!(
+        U256::from(after.reserve_user_token - before.reserve_user_token),
+        fee(3)
+    );
+    assert_eq!(
+        U256::from(before.reserve_validator_token - after.reserve_validator_token),
+        fee(3) * U256::from(9970) / U256::from(10000)
+    );
 }
 
 #[test]
@@ -3018,6 +3598,7 @@ fn failed_aa_batch_rolls_back_prior_calls() {
     assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
     assert_eq!(outcome.invariant_failures, []);
     assert_eq!(outcome.receipts[0].outcome, TxOutcome::Revert);
+    assert_eq!(counts(&outcome, tx::ROLLBACK), (1, 1, 0));
     assert_eq!(
         outcome.receipts[0].output.as_ref(),
         ITIP20::InsufficientBalance {
@@ -3040,4 +3621,265 @@ fn failed_aa_batch_rolls_back_prior_calls() {
         .find(|account| account.address == SENDER)
         .expect("sender nonce changed");
     assert_eq!(sender_account.nonce, Some(1));
+}
+
+const ACCESS_KEY_LIMIT: U256 = U256::from_limbs([1_000_000, 0, 0, 0]);
+
+/// [`SENDER`] authorizes [`ACCESS_KEY`], which signs a pathUSD transfer of `amount` at nonce 1.
+fn access_key_txs(hardfork: TempoHardfork, amount: U256) -> Vec<Bytes> {
+    vec![
+        encode_aa(TempoTransaction {
+            gas_limit: 3_000_000,
+            key_authorization: Some(authorize(ACCESS_KEY, Some(ACCESS_KEY_LIMIT))),
+            ..paying_aa(0)
+        }),
+        access_key_signed(
+            hardfork,
+            TempoTransaction {
+                calls: vec![transfer_call(amount)],
+                ..paying_aa(1)
+            },
+        ),
+    ]
+}
+
+#[test]
+fn access_key_txs_hold_the_keychain_checks() {
+    let other_key = address!("00000000000000000000000000000000000000ac");
+    let revoke = IAccountKeychain::revokeKeyCall { keyId: ACCESS_KEY };
+    for hardfork in [
+        TempoHardfork::T1,
+        TempoHardfork::T1C,
+        TempoHardfork::T2,
+        TempoHardfork::T4,
+        TempoHardfork::T7,
+    ] {
+        // After the key spends, root-signed txs authorize a second key, revoke the first and
+        // transfer: K-REFUND2 says none of them touches either key's limit.
+        let mut txs = access_key_txs(hardfork, U256::from(100));
+        txs.extend([
+            encode_aa(TempoTransaction {
+                key_authorization: Some(authorize(other_key, Some(ACCESS_KEY_LIMIT))),
+                ..paying_aa(2)
+            }),
+            encode_aa(TempoTransaction {
+                calls: vec![Call::new(ACCOUNT_KEYCHAIN_ADDRESS, revoke.abi_encode())],
+                ..paying_aa(3)
+            }),
+            encode_aa(TempoTransaction {
+                calls: vec![transfer_call(U256::ONE)],
+                ..paying_aa(4)
+            }),
+        ]);
+        let outcome = run_clean(genesis(), vec![block_at(context(hardfork, T4_NOW), txs)]);
+        assert!(
+            outcome.receipts[..5]
+                .iter()
+                .all(|receipt| receipt.outcome == TxOutcome::Success),
+            "{hardfork:?}"
+        );
+        let mut ids = vec![
+            (keychain::REVOKED, 1),
+            (keychain::EXPIRED, 1),
+            (keychain::authorization::KEY_AUTHORIZATION_SIGNER, 2),
+            (keychain::authorization::KEY_AUTHORIZATION_CHAIN, 2),
+            (keychain::authorization::KEY_AUTHORIZATION_RECORDED, 2),
+            (keychain::authorization::KEY_AUTHORIZATION_LIMITS, 2),
+        ];
+        if hardfork.is_t3() {
+            ids.extend([(keychain::SPEND_LIMIT, 1), (keychain::FEE_REFUND, 1)]);
+        }
+        for (id, armed) in ids {
+            assert_eq!(counts(&outcome, id), (armed, armed, 0), "{hardfork:?} {id}");
+        }
+
+        let keys = [ACCESS_KEY, other_key];
+        let txs = &outcome.state_diff.blocks[0].txs;
+        let (_, spent_down) = path_usd_limit_change(&txs[1], ACCESS_KEY).expect("the key spends");
+        assert!(spent_down < ACCESS_KEY_LIMIT - U256::from(100));
+        for (i, changes) in txs.iter().enumerate().skip(3) {
+            assert_eq!(
+                keys.map(|key| path_usd_limit_change(changes, key)),
+                [None; 2],
+                "{hardfork:?} tx {i}"
+            );
+        }
+        assert_eq!(
+            keys.map(|key| path_usd_limit_change(&outcome.state_diff.total, key)),
+            [
+                Some((U256::ZERO, spent_down)),
+                Some((U256::ZERO, ACCESS_KEY_LIMIT))
+            ],
+            "{hardfork:?}"
+        );
+    }
+}
+
+/// (before, after) of what `key_id` has left to spend in pathUSD, if `changes` touch it.
+fn path_usd_limit_change(changes: &StateChanges, key_id: Address) -> Option<(U256, U256)> {
+    use tempo_precompiles::{
+        account_keychain::{AccountKeychain, SpendingLimitState, slots},
+        storage::Mapping,
+    };
+    let limits = Mapping::<B256, Mapping<Address, SpendingLimitState>>::new(
+        slots::SPENDING_LIMITS,
+        ACCOUNT_KEYCHAIN_ADDRESS,
+    );
+    let slot = limits[AccountKeychain::spending_limit_key(SENDER, key_id)][PATH_USD_ADDRESS]
+        .remaining
+        .slot();
+    storage_at(changes, ACCOUNT_KEYCHAIN_ADDRESS)
+        .find(|change| change.slot == slot)
+        .map(|change| (change.before, change.after))
+}
+
+/// Before T3 the fee comes off the limit first, at most 20,000, leaving 980,000 for the transfer;
+/// from T1C the unused fee is refunded to the limit.
+#[test_case(TempoHardfork::T1, 980_000, TxOutcome::Success; "T1 within the limit")]
+#[test_case(TempoHardfork::T1C, 980_001, TxOutcome::Revert; "T1C over the limit")]
+fn a_pre_t3_access_key_pays_its_fee_and_transfer_from_its_limit(
+    hardfork: TempoHardfork,
+    amount: u64,
+    expected: TxOutcome,
+) {
+    let txs = access_key_txs(hardfork, U256::from(amount));
+    let outcome = run_clean(genesis(), vec![block_at(context(hardfork, T4_NOW), txs)]);
+    let spend = &outcome.receipts[1];
+    assert_eq!(spend.outcome, expected);
+    let spent = if expected == TxOutcome::Success {
+        U256::from(amount)
+    } else {
+        assert_eq!(
+            spend.output.as_ref(),
+            IAccountKeychain::SpendingLimitExceeded::SELECTOR
+        );
+        U256::ZERO
+    };
+    let max_fee = calc_gas_balance_spending(aa_base().gas_limit, spend.effective_gas_price);
+    assert_eq!(max_fee, U256::from(20_000));
+    let fee = if hardfork.is_t1c() {
+        calc_gas_balance_spending(spend.gas.tx_gas_used(), spend.effective_gas_price)
+    } else {
+        max_fee
+    };
+    assert_eq!(
+        path_usd_limit_change(&outcome.state_diff.blocks[0].txs[1], ACCESS_KEY),
+        Some((ACCESS_KEY_LIMIT, ACCESS_KEY_LIMIT - fee - spent))
+    );
+}
+
+/// `checked_set` reverts unless slot 0 holds its first word, then stores its second;
+/// `append` stores slot 0 times ten plus its word.
+#[test]
+fn successful_aa_batch_calls_see_earlier_calls_storage_in_order() {
+    let checked_set = address!("000000000000000000000000000000000000c0a1");
+    let append = address!("000000000000000000000000000000000000c0a2");
+    let edits = StateInput {
+        accounts: [
+            (
+                checked_set,
+                AccountInput {
+                    code: Bytes::from_static(&[
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::SLOAD,
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::CALLDATALOAD,
+                        opcode::EQ,
+                        opcode::PUSH1,
+                        0x0e,
+                        opcode::JUMPI,
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::DUP1,
+                        opcode::REVERT,
+                        opcode::JUMPDEST,
+                        opcode::PUSH1,
+                        0x20,
+                        opcode::CALLDATALOAD,
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::SSTORE,
+                    ]),
+                    ..Default::default()
+                },
+            ),
+            (
+                append,
+                AccountInput {
+                    code: Bytes::from_static(&[
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::CALLDATALOAD,
+                        opcode::PUSH1,
+                        0x0a,
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::SLOAD,
+                        opcode::MUL,
+                        opcode::ADD,
+                        opcode::PUSH1,
+                        0x00,
+                        opcode::SSTORE,
+                    ]),
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into(),
+    };
+    let checked_set_call = |expected: u64, new: u64| {
+        Call::new(
+            checked_set,
+            (U256::from(expected), U256::from(new)).abi_encode(),
+        )
+    };
+    let append_call = |digit: u64| Call::new(append, U256::from(digit).abi_encode());
+    let batch = encode_aa(TempoTransaction {
+        fee_token: Some(PATH_USD_ADDRESS),
+        calls: vec![
+            checked_set_call(0, 42),
+            append_call(1),
+            checked_set_call(42, 43),
+            append_call(2),
+            append_call(3),
+        ],
+        ..aa_base()
+    });
+    let outcome = run_clean(PreState::Genesis(edits), vec![judged_block(vec![batch])]);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    let slot_zero = |address| {
+        let change = storage_at(&outcome.state_diff.total, address)
+            .find(|change| change.slot == U256::ZERO)
+            .expect("slot 0 changed");
+        (change.before, change.after)
+    };
+    assert_eq!(slot_zero(checked_set), (U256::ZERO, U256::from(43)));
+    assert_eq!(slot_zero(append), (U256::ZERO, U256::from(123)));
+}
+
+#[test]
+fn the_transaction_gas_cap_rises_at_t1a() {
+    let over_osaka = tip20_transfer(0, RECIPIENT, U256::ONE, MAX_TX_GAS_LIMIT_OSAKA + 1);
+    let block = |hardfork, timestamp| {
+        vec![block_at(
+            context(hardfork, timestamp),
+            vec![over_osaka.clone()],
+        )]
+    };
+
+    let t1_block = block(TempoHardfork::T1, MODERATO_T1A_TIMESTAMP - 1);
+    let (outcome, rejection) = run_on(&Tempo, input(genesis(), t1_block));
+    assert_eq!(outcome.error, ErrorClass::Rejected);
+    assert_eq!(
+        rejection.expect("the T1 block is rejected").reason(),
+        format!(
+            "Rejected/EthInvalidTxError/TxGasLimitGreaterThanCap: transaction gas limit {} exceeds cap {MAX_TX_GAS_LIMIT_OSAKA}",
+            MAX_TX_GAS_LIMIT_OSAKA + 1
+        )
+    );
+
+    let outcome = run_clean(genesis(), block(TempoHardfork::T1A, MODERATO_T1A_TIMESTAMP));
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
 }
