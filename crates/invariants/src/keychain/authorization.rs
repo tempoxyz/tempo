@@ -403,31 +403,18 @@ mod tests {
     #[test]
     fn rows_other_than_the_authorized_one_fire() {
         let ok = registered(TempoHardfork::T7, limited(1, 0));
-        let edited = |edit: fn(&mut AuthorizedKey)| {
+        let edits: [fn(&mut AuthorizedKey); 5] = [
+            |row| row.expiry = NOW + 1,
+            |row| row.enforce_limits = false,
+            |row| row.is_admin = true,
+            |row| row.signature_type = StoredSignatureType::P256,
+            |row| *row = AuthorizedKey::default(),
+        ];
+        for (i, edit) in edits.into_iter().enumerate() {
             let mut a = ok.clone();
             edit(&mut a.key.after);
-            fired_on(&a)
-        };
-        assert_eq!(
-            edited(|row| row.expiry = NOW + 1),
-            [KEY_AUTHORIZATION_RECORDED]
-        );
-        assert_eq!(
-            edited(|row| row.enforce_limits = false),
-            [KEY_AUTHORIZATION_RECORDED]
-        );
-        assert_eq!(
-            edited(|row| row.is_admin = true),
-            [KEY_AUTHORIZATION_RECORDED]
-        );
-        assert_eq!(
-            edited(|row| row.signature_type = StoredSignatureType::P256),
-            [KEY_AUTHORIZATION_RECORDED]
-        );
-        assert_eq!(
-            edited(|row| *row = AuthorizedKey::default()),
-            [KEY_AUTHORIZATION_RECORDED]
-        );
+            assert_eq!(fired_on(&a), [KEY_AUTHORIZATION_RECORDED], "edit {i}");
+        }
 
         // From T0 the registered expiry must be after the block's timestamp.
         let expired = KeyAuthorization {
@@ -440,7 +427,7 @@ mod tests {
         );
 
         // Rows the transaction's calls rewrite, or T1's rolled-back registration, are not judged.
-        let mut rewritten = ok.clone();
+        let mut rewritten = ok;
         rewritten.key.after.is_revoked = true;
         rewritten.rewritten = true;
         assert_eq!(fired_on(&rewritten), [] as [&str; 0]);
@@ -458,23 +445,19 @@ mod tests {
             fired_on(&a)
         };
         assert_eq!(edited(TempoHardfork::T7, |_| ()), [] as [&str; 0]);
-        assert_eq!(
-            edited(TempoHardfork::T7, |l| l.state.after.remaining =
-                U256::from(90)),
-            [KEY_AUTHORIZATION_LIMITS]
-        );
-        assert_eq!(
-            edited(TempoHardfork::T7, |l| l.state.after.max = 90),
-            [KEY_AUTHORIZATION_LIMITS]
-        );
-        assert_eq!(
-            edited(TempoHardfork::T7, |l| l.state.after.period = 0),
-            [KEY_AUTHORIZATION_LIMITS]
-        );
-        assert_eq!(
-            edited(TempoHardfork::T7, |l| l.state.after.period_end = NOW),
-            [KEY_AUTHORIZATION_LIMITS]
-        );
+        let edits: [fn(&mut AuthorizedLimit); 4] = [
+            |l| l.state.after.remaining = U256::from(90),
+            |l| l.state.after.max = 90,
+            |l| l.state.after.period = 0,
+            |l| l.state.after.period_end = NOW,
+        ];
+        for (i, edit) in edits.into_iter().enumerate() {
+            assert_eq!(
+                edited(TempoHardfork::T7, edit),
+                [KEY_AUTHORIZATION_LIMITS],
+                "edit {i}"
+            );
+        }
         // A spent remainder is judged by the spend checks instead.
         assert_eq!(
             edited(TempoHardfork::T7, |l| {

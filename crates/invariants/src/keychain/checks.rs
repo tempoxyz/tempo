@@ -198,23 +198,19 @@ mod tests {
 
     #[test]
     fn overspends_and_misreported_remainders_fire() {
-        assert_eq!(
-            fired_on(&access_key_tx(100, vec![spend(10, 90), spend(90, 0)])),
-            [] as [&str; 0]
-        );
-        assert_eq!(
-            fired_on(&access_key_tx(5, vec![spend(10, 0)])),
-            [SPEND_LIMIT]
-        );
-        assert_eq!(
-            fired_on(&access_key_tx(100, vec![spend(10, 91)])),
-            [SPEND_LIMIT]
-        );
-        // A key with no limit in the token can spend none of it.
-        assert_eq!(
-            fired_on(&access_key_tx(0, vec![spend(1, 0)])),
-            [SPEND_LIMIT]
-        );
+        for (before, spends, expected) in [
+            (100, vec![spend(10, 90), spend(90, 0)], &[] as &[&str]),
+            (5, vec![spend(10, 0)], &[SPEND_LIMIT]),
+            (100, vec![spend(10, 91)], &[SPEND_LIMIT]),
+            // A key with no limit in the token can spend none of it.
+            (0, vec![spend(1, 0)], &[SPEND_LIMIT]),
+        ] {
+            assert_eq!(
+                fired_on(&access_key_tx(before, spends)),
+                expected,
+                "{before}"
+            );
+        }
 
         // An ended period refills the limit to its max; T7 stores a spent-down period as MAX.
         let mut periodic = access_key_tx(0, vec![spend(100, 0)]);
