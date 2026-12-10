@@ -283,6 +283,54 @@ pub struct DeriveDepositAddressesResponse {
     pub addresses: Vec<Address>,
 }
 
+/// Most codes one `zone_issueDepositCodes` call issues.
+pub const MAX_ISSUE_DEPOSIT_CODES: u16 = 256;
+
+/// Parameters of `zone_issueDepositCodes` (TIP-1196).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IssueDepositCodesRequest {
+    /// Zone address the codes credit.
+    pub recipient: Address,
+    /// Memo the codes credit with; zero for none.
+    pub memo: B256,
+    /// Number of codes, 1 to [`MAX_ISSUE_DEPOSIT_CODES`].
+    pub count: u16,
+    /// Entropy mixed into each salt. Defaults to zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_entropy: Option<B256>,
+}
+
+/// One TIP-1196 deposit code. A payer needs `(c0, c1, tag)`; `blind` lets the caller check `tag`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DepositCode {
+    /// First ciphertext word.
+    pub c0: B256,
+    /// Second ciphertext word.
+    pub c1: B256,
+    /// Commitment to the zone chain ID, blind, recipient and memo.
+    pub tag: B256,
+    /// Blinding value the caller recomputes `tag` from. Not to be published.
+    pub blind: B256,
+}
+
+/// Result of `zone_issueDepositCodes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueDepositCodesResponse {
+    /// The zone ID.
+    pub zone_id: u32,
+    /// The zone chain ID every `tag` commits to.
+    pub chain_id: u64,
+    /// Key version the codes were issued under.
+    pub key_version: u32,
+    /// Planned retirement of `key_version`, in unix seconds.
+    pub expires_at: u64,
+    /// The issued codes, in request order.
+    pub codes: Vec<DepositCode>,
+}
+
 /// Local view of one sequencer node for `zone_getSequencerInfo`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -548,6 +596,7 @@ define_methods! {
     ZoneGetZoneInfo => "zone_getZoneInfo",
     ZoneGetEncryptionKey => "zone_getEncryptionKey",
     ZoneDeriveDepositAddresses => "zone_deriveDepositAddresses",
+    ZoneIssueDepositCodes => "zone_issueDepositCodes",
     EthGetTransactionByHash => "eth_getTransactionByHash",
     EthGetTransactionReceipt => "eth_getTransactionReceipt",
     EthGetLogs => "eth_getLogs",

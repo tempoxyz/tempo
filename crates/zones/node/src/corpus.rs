@@ -413,8 +413,14 @@ mod tests {
 
     /// Builds [`BLOCKS`] zone blocks, each opening with the `advanceTempo` that imports the next
     /// Tempo block, so each reads the portal's L1 state at its own Tempo block. With `call`, block 1
-    /// then calls `call` from [`CALLER`].
-    fn archive(chain: &ZoneChain, l1: &MockL1Reader, call: Option<Address>) -> Archive {
+    /// then calls `call` from [`CALLER`]. With `symmetric`, each block advances through the
+    /// TIP-1196 overload that carries symmetric deposit openings.
+    fn archive(
+        chain: &ZoneChain,
+        l1: &MockL1Reader,
+        call: Option<Address>,
+        symmetric: bool,
+    ) -> Archive {
         let mut tempo = TempoHeader::default();
         let mut state = InMemoryDB::default();
         state.insert_account_info(&TEMPO_STATE_ADDRESS, Default::default());
@@ -463,16 +469,28 @@ mod tests {
                 },
                 ..Default::default()
             };
-            let advance = IZoneInbox::advanceTempo_0Call {
-                header: alloy_rlp::encode(&tempo).into(),
-                deposits: Vec::new(),
-                decryptions: Vec::new(),
-                enabledTokens: Vec::new(),
+            let advance = if symmetric {
+                IZoneInbox::advanceTempo_1Call {
+                    header: alloy_rlp::encode(&tempo).into(),
+                    deposits: Vec::new(),
+                    decryptions: Vec::new(),
+                    symmetricOpenings: Vec::new(),
+                    enabledTokens: Vec::new(),
+                }
+                .abi_encode()
+            } else {
+                IZoneInbox::advanceTempo_0Call {
+                    header: alloy_rlp::encode(&tempo).into(),
+                    deposits: Vec::new(),
+                    decryptions: Vec::new(),
+                    enabledTokens: Vec::new(),
+                }
+                .abi_encode()
             };
             let tx = TempoTxEnvelope::Legacy(
                 TxLegacy {
                     to: ZONE_INBOX_ADDRESS.into(),
-                    input: advance.abi_encode().into(),
+                    input: advance.into(),
                     ..Default::default()
                 }
                 .into_signed(TEMPO_SYSTEM_TX_SIGNATURE),
@@ -527,6 +545,10 @@ mod tests {
                     .unwrap();
             }
             let output = executor.finish().unwrap();
+            assert!(
+                output.result.receipts[0].status(),
+                "block {number}'s advanceTempo reverted"
+            );
             let receipts: Vec<_> = output
                 .result
                 .receipts
@@ -601,9 +623,17 @@ mod tests {
 
     /// [`capture_archive`] of an archive whose block 1 also calls `call`.
     fn capture_archive_calling(call: Option<Address>) -> eyre::Result<(ZoneChain, Vec<Published>)> {
+        capture_archive_with(call, false)
+    }
+
+    /// [`capture_archive_calling`], advancing through the TIP-1196 overload with `symmetric`.
+    fn capture_archive_with(
+        call: Option<Address>,
+        symmetric: bool,
+    ) -> eyre::Result<(ZoneChain, Vec<Published>)> {
         let chain = chain();
         let l1 = MockL1Reader::default();
-        let archive = archive(&chain, &l1, call);
+        let archive = archive(&chain, &l1, call, symmetric);
         let source = ZoneSource::new(chain.clone(), l1);
         let consensus = ZoneConsensus::new(chain.config.chain_spec().clone());
         let published = archive
@@ -687,6 +717,24 @@ mod tests {
             input.l1
         );
         replay::verify(&chain, &consensus, &input, cases, record).unwrap();
+    }
+
+    /// T15 blocks that advance through the TIP-1196 overload capture and replay like any other.
+    #[test]
+    fn captured_t15_symmetric_overload_blocks_replay() {
+        let (chain, published) =
+            capture_archive_with(None, true).unwrap_or_else(|error| panic!("{error:#}"));
+        let consensus = ZoneConsensus::new(chain.config.chain_spec().clone());
+        assert_eq!(published.len() as u64, BLOCKS);
+        for Published {
+            record,
+            bytes,
+            cases,
+        } in &published
+        {
+            let input = store::decode(bytes, record).unwrap();
+            replay::verify(&chain, &consensus, &input, cases, record).unwrap();
+        }
     }
 
     #[test]

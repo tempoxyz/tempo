@@ -85,6 +85,7 @@ mod event;
 mod pause;
 mod queue;
 mod subscriber;
+mod symmetric_keys;
 
 #[cfg(test)]
 mod tests;
@@ -110,6 +111,11 @@ pub use subscriber::{
     AuthenticatedPortalLogs, DeferredWorkRecovery, FinalizedTarget, L1BlockTracker, L1Subscriber,
     L1SubscriberConfig, L1SubscriberError, LeadershipSink, MAX_L1_LOOKAHEAD_BLOCKS,
     verify_receipts_against_header,
+};
+pub use symmetric_keys::{
+    IssueDepositCodesError, IssuedDepositCodes, LocalSymmetricKeyService, MAX_ISSUED_DEPOSIT_CODES,
+    SharedSymmetricKeyService, SymmetricKeyRingError, SymmetricKeyService, SymmetricKeyVersion,
+    SymmetricOpeningCounts,
 };
 
 #[cfg(test)]

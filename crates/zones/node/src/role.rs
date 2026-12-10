@@ -1084,6 +1084,7 @@ where
         context.local_ed25519_public_key.clone(),
     ))
     .with_deposit_allowlist(sequencer.config.deposit_allowlist.clone())
+    .with_symmetric_deposit_keys(sequencer.config.symmetric_deposit_keys.clone())
     .with_zone_state(crate::engine::zone_state_reader(context.provider.clone()))
 }
 

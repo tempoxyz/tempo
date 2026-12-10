@@ -231,6 +231,15 @@ fn run_node(mut cli: ZoneNodeCli, l1_access: CliL1Access) -> eyre::Result<()> {
         builder.config_mut().rpc.rpc_max_logs_per_response = MAX_LOGS_PER_RESPONSE.into();
         builder.config_mut().rpc.rpc_max_blocks_per_filter = MAX_BLOCKS_PER_FILTER.into();
 
+        let zone_chain_id = builder.config().chain.chain_id();
+        let symmetric_deposit_keys = args
+            .symmetric_deposit_keys_file
+            .as_deref()
+            .map(|path| {
+                zone_l1::LocalSymmetricKeyService::load(path, zone_chain_id)
+                    .map(|keys| Arc::new(keys) as zone_l1::SharedSymmetricKeyService)
+            })
+            .transpose()?;
         let mut node = ZoneNode::new(
             args.l1_rpc_url.clone(),
             portal_address,
@@ -244,6 +253,7 @@ fn run_node(mut cli: ZoneNodeCli, l1_access: CliL1Access) -> eyre::Result<()> {
             max_auth_token_validity: Duration::from_secs(
                 args.redacted_rpc_max_auth_token_validity_secs,
             ),
+            symmetric_deposit_keys: symmetric_deposit_keys.clone(),
         });
         if !additional_decryption_keys.is_empty() {
             node = node.with_deposit_decryption_keys(additional_decryption_keys);
@@ -253,7 +263,6 @@ fn run_node(mut cli: ZoneNodeCli, l1_access: CliL1Access) -> eyre::Result<()> {
         }
 
         let data_dir = builder.config().datadir().data_dir().to_path_buf();
-        let zone_chain_id = builder.config().chain.chain_id();
         let zone_verifier_pcrs = builder.config().chain.inner.zone_verifier_pcrs.clone();
         node = configure_sequencing(
             &args,
@@ -261,6 +270,7 @@ fn run_node(mut cli: ZoneNodeCli, l1_access: CliL1Access) -> eyre::Result<()> {
             zone_chain_id,
             &zone_verifier_pcrs,
             &data_dir,
+            symmetric_deposit_keys,
             node,
         )
         .await?;
@@ -375,6 +385,7 @@ async fn configure_sequencing(
     zone_chain_id: u64,
     zone_verifier_pcrs: &PcrPolicy,
     data_dir: &std::path::Path,
+    symmetric_deposit_keys: Option<zone_l1::SharedSymmetricKeyService>,
     mut node: ZoneNode,
 ) -> eyre::Result<ZoneNode> {
     let p2p_config =
@@ -468,6 +479,7 @@ async fn configure_sequencing(
                 max_in_flight_batches: args.withdrawal_max_in_flight_batches,
             },
             deposit_allowlist,
+            symmetric_deposit_keys,
         });
     }
     if rpc_only && let Some(address) = args.deposit_allowlist_admin {
@@ -848,6 +860,18 @@ pub struct ZoneArgs {
     )]
     pub deposit_allowlist_admin: Option<Address>,
 
+    /// JSON file holding the TIP-1196 symmetric deposit key ring. The sequencer opens symmetric
+    /// deposits with it, and the redacted RPC serves `zone_issueDepositCodes` from it. Without it
+    /// every symmetric deposit bounces and the method is disabled. Format:
+    /// `{"issuanceVersion": 1, "keys": [{"version": 1, "depositKey": "0x..", "blindingKey": "0x..",
+    /// "expiresAt": 0}]}`, where each key is 32 bytes and `expiresAt` is a unix timestamp.
+    #[arg(
+        long = "sequencer.symmetric-deposit-keys-file",
+        env = "ZONE_SYMMETRIC_DEPOSIT_KEYS_FILE",
+        value_name = "PATH"
+    )]
+    pub symmetric_deposit_keys_file: Option<std::path::PathBuf>,
+
     /// Reject pool transactions whose sender and fee payer hold no token enabled for the zone.
     #[arg(
         long = "txpool.require-enabled-token-balance",
@@ -1101,6 +1125,7 @@ mod tests {
             1,
             &tempo_chainspec::zone_verifier::APPROVED_PCRS,
             std::path::Path::new("unused"),
+            None,
             node,
         )
         .await

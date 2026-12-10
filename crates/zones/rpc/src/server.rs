@@ -13,7 +13,12 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use std::{io, sync::Arc, time::Instant};
+use parking_lot::Mutex;
+use std::{
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tempo_contracts::precompiles::account_keychain::IAccountKeychain::{
     KeyInfo, SignatureType as KeyInfoSignatureType,
 };
@@ -26,12 +31,81 @@ use crate::{
     error::{AuthError, AuthenticateError},
     handlers::{self, ZoneRpcApi},
     metrics::{RedactedRpcAuthMetrics, RedactedRpcCallMetrics},
-    types::{JsonRpcError, JsonRpcRequest, JsonRpcResponse},
+    types::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, Method},
     ws::handle_ws_upgrade,
 };
 
 /// Maximum number of requests in a single JSON-RPC batch.
 pub(crate) const MAX_BATCH_SIZE: usize = 100;
+
+/// Methods served to requests without an `X-Authorization-Token`. Their handlers must not read
+/// the caller from the [`AuthContext`].
+pub(crate) const UNAUTHENTICATED_METHODS: &[Method] = &[Method::ZoneIssueDepositCodes];
+
+/// Most unauthenticated requests the server answers per second, across all callers.
+pub(crate) const UNAUTHENTICATED_REQUESTS_PER_SECOND: u32 = 20;
+
+/// A fixed one-second window limiting unauthenticated requests.
+#[derive(Debug)]
+pub(crate) struct UnauthenticatedRateLimit {
+    limit: u32,
+    window: Mutex<(Instant, u32)>,
+}
+
+impl UnauthenticatedRateLimit {
+    pub(crate) fn new(limit: u32) -> Self {
+        Self {
+            limit,
+            window: Mutex::new((Instant::now(), 0)),
+        }
+    }
+
+    /// Takes `requests` from the current window, or none if they do not all fit.
+    pub(crate) fn try_acquire(&self, requests: usize) -> bool {
+        let mut window = self.window.lock();
+        let now = Instant::now();
+        if now.duration_since(window.0) >= Duration::from_secs(1) {
+            *window = (now, 0);
+        }
+        let Ok(requests) = u32::try_from(requests) else {
+            return false;
+        };
+        match window.1.checked_add(requests) {
+            Some(used) if used <= self.limit => {
+                window.1 = used;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The number of requests in `body` if it is a single request or a batch made only of
+/// [`UNAUTHENTICATED_METHODS`], or `None` otherwise.
+pub(crate) fn unauthenticated_request_count(body: &str) -> Option<usize> {
+    let allowed = |request: &JsonRpcRequest| {
+        Method::from_name(&request.method)
+            .is_some_and(|method| UNAUTHENTICATED_METHODS.contains(&method))
+    };
+    let trimmed = body.trim_start();
+    if trimmed.starts_with('[') {
+        let requests = serde_json::from_str::<Vec<JsonRpcRequest>>(trimmed).ok()?;
+        (!requests.is_empty() && requests.len() <= MAX_BATCH_SIZE && requests.iter().all(allowed))
+            .then_some(requests.len())
+    } else {
+        let request = serde_json::from_str::<JsonRpcRequest>(trimmed).ok()?;
+        allowed(&request).then_some(1)
+    }
+}
+
+/// The context unauthenticated requests are dispatched with. It names no caller.
+fn unauthenticated_context() -> AuthContext {
+    AuthContext {
+        caller: alloy_primitives::Address::ZERO,
+        expires_at: 0,
+        signer: AuthSigner::Root,
+    }
+}
 
 /// Shared state for the redacted RPC server.
 #[derive(Clone)]
@@ -42,6 +116,8 @@ pub struct RpcState {
     pub api: Arc<dyn ZoneRpcApi>,
     /// Authentication failure metric for the redacted RPC.
     auth_metrics: RedactedRpcAuthMetrics,
+    /// Limit on requests served without authentication.
+    unauthenticated_limit: Arc<UnauthenticatedRateLimit>,
 }
 
 /// Start the redacted zone RPC server.
@@ -57,6 +133,9 @@ pub async fn start_redacted_rpc(
         config,
         api,
         auth_metrics: RedactedRpcAuthMetrics::default(),
+        unauthenticated_limit: Arc::new(UnauthenticatedRateLimit::new(
+            UNAUTHENTICATED_REQUESTS_PER_SECOND,
+        )),
     });
 
     let app = Router::new()
@@ -265,21 +344,30 @@ async fn handle_rpc(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
+    let body_str = match std::str::from_utf8(&body) {
+        Ok(s) => s,
+        Err(_) => {
+            return (StatusCode::BAD_REQUEST, "invalid UTF-8").into_response();
+        }
+    };
+
     let auth = match authenticate(&headers, &state.config, state.api.as_ref()).await {
         Ok(auth) => auth,
+        // TIP-1196: a few methods are served to callers without a token, under a rate limit.
+        Err(AuthenticateError::Invalid(AuthError::Missing))
+            if let Some(requests) = unauthenticated_request_count(body_str) =>
+        {
+            if !state.unauthenticated_limit.try_acquire(requests) {
+                return (StatusCode::TOO_MANY_REQUESTS, "").into_response();
+            }
+            unauthenticated_context()
+        }
         Err(e) => {
             if e.is_invalid() {
                 state.auth_metrics.auth_failures_total.increment(1);
             }
             e.log("http");
             return (e.status_code(), "").into_response();
-        }
-    };
-
-    let body_str = match std::str::from_utf8(&body) {
-        Ok(s) => s,
-        Err(_) => {
-            return (StatusCode::BAD_REQUEST, "invalid UTF-8").into_response();
         }
     };
 
@@ -463,6 +551,35 @@ mod tests {
         build_token_with_signature, now_secs, sign_configurable_account_signature,
         sign_keychain_signature, sign_p256_signature,
     };
+
+    #[test]
+    fn only_unauthenticated_methods_skip_authentication() {
+        use super::unauthenticated_request_count as count;
+        let issue = r#"{"jsonrpc":"2.0","id":1,"method":"zone_issueDepositCodes","params":[]}"#;
+        let balance = r#"{"jsonrpc":"2.0","id":2,"method":"eth_getBalance","params":[]}"#;
+        assert_eq!(count(issue), Some(1));
+        assert_eq!(count(&format!("[{issue},{issue}]")), Some(2));
+        assert_eq!(count(balance), None);
+        assert_eq!(count(&format!("[{issue},{balance}]")), None);
+        assert_eq!(count("[]"), None);
+        assert_eq!(count("not json"), None);
+        let oversized = vec![issue; super::MAX_BATCH_SIZE + 1].join(",");
+        assert_eq!(count(&format!("[{oversized}]")), None);
+    }
+
+    #[test]
+    fn unauthenticated_rate_limit_resets_each_second() {
+        let limit = super::UnauthenticatedRateLimit::new(3);
+        assert!(limit.try_acquire(2));
+        assert!(
+            !limit.try_acquire(2),
+            "a batch that does not fit is refused whole"
+        );
+        assert!(limit.try_acquire(1));
+        assert!(!limit.try_acquire(1));
+        limit.window.lock().0 -= std::time::Duration::from_secs(1);
+        assert!(limit.try_acquire(3));
+    }
 
     const ZONE_ID: u32 = 7;
     const CHAIN_ID: u64 = 99;

@@ -1158,6 +1158,7 @@ mod tests {
             queued_deposits: vec![],
             decryptions: vec![],
             recipients: vec![],
+            symmetric_openings: vec![],
             enabled_tokens: vec![],
             follows_checkpoint_blocks: false,
         };
@@ -1232,6 +1233,7 @@ mod tests {
             queued_deposits: vec![],
             decryptions: vec![],
             recipients: vec![],
+            symmetric_openings: vec![],
             enabled_tokens: vec![],
             follows_checkpoint_blocks: false,
         };

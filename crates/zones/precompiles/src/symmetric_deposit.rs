@@ -5,9 +5,8 @@
 //! the recipient and memo with
 //!
 //! ```text
-//! blind = HMAC-SHA256(B_v, c0 || c1)
-//! tag   = keccak256("tempo.zone.deposit.v1" || uint64(tempoChainId) || uint32(zoneId)
-//!                   || blind || recipient || memo)
+//! blind = keccak256("tempo.zone.deposit.blind.v1" || B_v || c0 || c1)
+//! tag   = keccak256("tempo.zone.deposit.v1" || uint64(zoneChainId) || blind || recipient || memo)
 //! ```
 //!
 //! The inbox only recomputes `tag` from the sequencer's opening. Issuing and opening codes run in
@@ -20,13 +19,17 @@ use aes::{
 use alloy_primitives::{Address, B256, keccak256};
 use tempo_contracts::zones::{SymmetricOpening, SymmetricPayload};
 
-use crate::ecies::hmac_sha256;
-
 /// Domain separator prefixed to every TIP-1196 commitment preimage.
 pub const TAG_DOMAIN: &[u8; 21] = b"tempo.zone.deposit.v1";
 
+/// Domain separator prefixed to every TIP-1196 blind preimage.
+pub const BLIND_DOMAIN: &[u8; 27] = b"tempo.zone.deposit.blind.v1";
+
 /// Length of the packed commitment preimage.
-pub const TAG_PREIMAGE_LEN: usize = 21 + 8 + 4 + 32 + 20 + 32;
+pub const TAG_PREIMAGE_LEN: usize = 21 + 8 + 32 + 20 + 32;
+
+/// Length of the packed blind preimage.
+const BLIND_PREIMAGE_LEN: usize = 27 + 32 + 32 + 32;
 
 /// Length of the random plaintext salt.
 pub const SALT_LEN: usize = 12;
@@ -41,7 +44,7 @@ pub struct SymmetricDepositKey {
     pub version: u32,
     /// AES-256 key `K_v`.
     pub aes_key: [u8; 32],
-    /// HMAC-SHA256 blinding key `B_v`.
+    /// Blinding key `B_v`.
     pub blind_key: [u8; 32],
 }
 
@@ -67,44 +70,47 @@ pub struct IssuedDepositCode {
 }
 
 /// Packs the commitment preimage for `tag`.
+///
+/// `zone_chain_id` is the zone's own chain ID (`block.chainid` on the zone).
 pub fn tag_preimage(
-    tempo_chain_id: u64,
-    zone_id: u32,
+    zone_chain_id: u64,
     blind: B256,
     recipient: Address,
     memo: B256,
 ) -> [u8; TAG_PREIMAGE_LEN] {
-    let mut preimage = [0u8; TAG_PREIMAGE_LEN];
-    let parts: [&[u8]; 6] = [
+    pack([
         TAG_DOMAIN,
-        &tempo_chain_id.to_be_bytes(),
-        &zone_id.to_be_bytes(),
+        &zone_chain_id.to_be_bytes(),
         blind.as_slice(),
         recipient.as_slice(),
         memo.as_slice(),
-    ];
+    ])
+}
+
+/// Computes the TIP-1196 commitment `tag` for the zone with chain ID `zone_chain_id`.
+pub fn tag(zone_chain_id: u64, blind: B256, recipient: Address, memo: B256) -> B256 {
+    keccak256(tag_preimage(zone_chain_id, blind, recipient, memo))
+}
+
+/// Computes `blind = keccak256("tempo.zone.deposit.blind.v1" || B_v || c0 || c1)`.
+pub fn blind(blind_key: &[u8; 32], c0: B256, c1: B256) -> B256 {
+    keccak256(pack::<BLIND_PREIMAGE_LEN, 4>([
+        BLIND_DOMAIN,
+        blind_key,
+        c0.as_slice(),
+        c1.as_slice(),
+    ]))
+}
+
+fn pack<const LEN: usize, const N: usize>(parts: [&[u8]; N]) -> [u8; LEN] {
+    let mut out = [0u8; LEN];
     let mut offset = 0;
     for part in parts {
-        preimage[offset..offset + part.len()].copy_from_slice(part);
+        out[offset..offset + part.len()].copy_from_slice(part);
         offset += part.len();
     }
-    preimage
-}
-
-/// Computes the TIP-1196 commitment `tag`.
-pub fn tag(tempo_chain_id: u64, zone_id: u32, blind: B256, recipient: Address, memo: B256) -> B256 {
-    keccak256(tag_preimage(
-        tempo_chain_id,
-        zone_id,
-        blind,
-        recipient,
-        memo,
-    ))
-}
-
-/// Computes `blind = HMAC-SHA256(B_v, c0 || c1)`.
-pub fn blind(blind_key: &[u8; 32], c0: B256, c1: B256) -> B256 {
-    B256::from(hmac_sha256(blind_key, &join(c0, c1)))
+    debug_assert_eq!(offset, LEN);
+    out
 }
 
 /// Derives the plaintext salt `keccak256(r || callerEntropy)[0:12]`.
@@ -122,8 +128,7 @@ pub fn salt(random: &[u8; 32], caller_entropy: B256) -> [u8; SALT_LEN] {
 /// `random` must be 32 fresh random bytes drawn inside the key service.
 pub fn issue(
     key: &SymmetricDepositKey,
-    tempo_chain_id: u64,
-    zone_id: u32,
+    zone_chain_id: u64,
     recipient: Address,
     memo: B256,
     random: &[u8; 32],
@@ -141,7 +146,7 @@ pub fn issue(
     IssuedDepositCode {
         c0,
         c1,
-        tag: tag(tempo_chain_id, zone_id, blind, recipient, memo),
+        tag: tag(zone_chain_id, blind, recipient, memo),
         blind,
     }
 }
@@ -150,8 +155,7 @@ pub fn issue(
 /// returns an unopened (all-zero) opening when none does.
 pub fn open(
     keys: &[SymmetricDepositKey],
-    tempo_chain_id: u64,
-    zone_id: u32,
+    zone_chain_id: u64,
     payload: &SymmetricPayload,
 ) -> SymmetricOpening {
     let ciphertext = join(payload.c0, payload.c1);
@@ -161,7 +165,7 @@ pub fn open(
             let recipient = Address::from_slice(&plaintext[SALT_LEN..32]);
             let memo = B256::from_slice(&plaintext[32..]);
             let blind = blind(&key.blind_key, payload.c0, payload.c1);
-            (tag(tempo_chain_id, zone_id, blind, recipient, memo) == payload.tag).then_some(
+            (tag(zone_chain_id, blind, recipient, memo) == payload.tag).then_some(
                 SymmetricOpening {
                     opened: true,
                     keyVersion: key.version,
@@ -224,8 +228,7 @@ mod tests {
 
     use super::*;
 
-    const CHAIN_ID: u64 = 4217;
-    const ZONE_ID: u32 = 7;
+    const CHAIN_ID: u64 = 42_170_007;
 
     fn key(version: u32, seed: u8) -> SymmetricDepositKey {
         SymmetricDepositKey {
@@ -273,16 +276,16 @@ mod tests {
         let blind = B256::repeat_byte(0xbb);
         let recipient = address!("0x1111111111111111111111111111111111111111");
         let memo = B256::repeat_byte(0xcc);
-        let preimage = tag_preimage(CHAIN_ID, ZONE_ID, blind, recipient, memo);
+        let preimage = tag_preimage(CHAIN_ID, blind, recipient, memo);
         assert_eq!(&preimage[..21], TAG_DOMAIN);
         assert_eq!(&preimage[21..29], &CHAIN_ID.to_be_bytes());
-        assert_eq!(&preimage[29..33], &ZONE_ID.to_be_bytes());
-        assert_eq!(&preimage[33..65], blind.as_slice());
-        assert_eq!(&preimage[65..85], recipient.as_slice());
-        assert_eq!(&preimage[85..], memo.as_slice());
+        assert_eq!(&preimage[29..61], blind.as_slice());
+        assert_eq!(&preimage[61..81], recipient.as_slice());
+        assert_eq!(&preimage[81..], memo.as_slice());
     }
 
-    /// Fixed conformance vector, cross-checked against pycryptodome: keys `K = 0x42..`, `B = 0x43..`, `r = 0x09..`, zero entropy.
+    /// Fixed conformance vector, cross-checked against pycryptodome: keys `K = 0x42..`,
+    /// `B = 0x43..`, `r = 0x09..`, zero entropy, zone chain ID 42170007.
     #[test]
     fn conformance_vector() {
         let recipient = address!("0x2222222222222222222222222222222222222222");
@@ -290,7 +293,6 @@ mod tests {
         let code = issue(
             &key(3, 0x42),
             CHAIN_ID,
-            ZONE_ID,
             recipient,
             memo,
             &[9; 32],
@@ -301,8 +303,8 @@ mod tests {
             IssuedDepositCode {
                 c0: b256!("0xfb8b66762790f56a41958386ced24d38016784409383b6201e9c3ce0eda9c435"),
                 c1: b256!("0xce051561b27e690c807a2f70e5add6071b08ca3994209e513567e3bfbca03beb"),
-                tag: b256!("0xd7a8418e979e384c5f3c5386d54f4901c0733994a5a75330414342352a7254d6"),
-                blind: b256!("0xed4ac85e0a1d6fdc36c27e31c6f15fa85cc068d6bfa12238e6735b1864f6f601"),
+                tag: b256!("0xd8c6e3286d770fa27f259ea4a6226d38b42780b27d82d6f64c584d7f10eec5d1"),
+                blind: b256!("0x9f49c6dbd22964ce326a85508e10996401baaf2da393a43f18d355205f83bd3f"),
             }
         );
     }
@@ -312,21 +314,10 @@ mod tests {
     fn issue_then_open_round_trips(memo: B256) {
         let key = key(3, 0x42);
         let recipient = address!("0x2222222222222222222222222222222222222222");
-        let code = issue(
-            &key,
-            CHAIN_ID,
-            ZONE_ID,
-            recipient,
-            memo,
-            &[9; 32],
-            B256::ZERO,
-        );
+        let code = issue(&key, CHAIN_ID, recipient, memo, &[9; 32], B256::ZERO);
+        assert_eq!(code.tag, tag(CHAIN_ID, code.blind, recipient, memo));
         assert_eq!(
-            code.tag,
-            tag(CHAIN_ID, ZONE_ID, code.blind, recipient, memo)
-        );
-        assert_eq!(
-            open(&[key], CHAIN_ID, ZONE_ID, &payload(code)),
+            open(&[key], CHAIN_ID, &payload(code)),
             SymmetricOpening {
                 opened: true,
                 keyVersion: 3,
@@ -342,38 +333,21 @@ mod tests {
         let old = key(1, 0x01);
         let new = key(2, 0x02);
         let recipient = address!("0x3333333333333333333333333333333333333333");
-        let code = issue(
-            &old,
-            CHAIN_ID,
-            ZONE_ID,
-            recipient,
-            B256::ZERO,
-            &[1; 32],
-            B256::ZERO,
-        );
-        let opening = open(&[new, old], CHAIN_ID, ZONE_ID, &payload(code));
+        let code = issue(&old, CHAIN_ID, recipient, B256::ZERO, &[1; 32], B256::ZERO);
+        let opening = open(&[new, old], CHAIN_ID, &payload(code));
         assert!(opening.opened);
         assert_eq!(opening.keyVersion, 1);
     }
 
-    #[test_case(CHAIN_ID + 1, ZONE_ID ; "wrong chain")]
-    #[test_case(CHAIN_ID, ZONE_ID + 1 ; "wrong zone")]
-    fn open_rejects_other_domains(chain_id: u64, zone_id: u32) {
+    #[test_case(CHAIN_ID + 1 ; "another zone")]
+    #[test_case(4217 ; "the parent chain")]
+    fn open_rejects_other_chains(chain_id: u64) {
         let key = key(1, 0x05);
         let recipient = address!("0x4444444444444444444444444444444444444444");
-        let code = issue(
-            &key,
-            CHAIN_ID,
-            ZONE_ID,
-            recipient,
-            B256::ZERO,
-            &[2; 32],
-            B256::ZERO,
-        );
+        let code = issue(&key, CHAIN_ID, recipient, B256::ZERO, &[2; 32], B256::ZERO);
         assert!(is_canonical_unopened(&open(
             &[key],
             chain_id,
-            zone_id,
             &payload(code)
         )));
     }
@@ -384,7 +358,6 @@ mod tests {
         let code = issue(
             &key(1, 0x06),
             CHAIN_ID,
-            ZONE_ID,
             recipient,
             B256::ZERO,
             &[3; 32],
@@ -393,7 +366,6 @@ mod tests {
         assert!(is_canonical_unopened(&open(
             &[key(2, 0x07)],
             CHAIN_ID,
-            ZONE_ID,
             &payload(code)
         )));
     }

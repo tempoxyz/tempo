@@ -201,6 +201,16 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
     ) -> BoxFut<'_> {
         Box::pin(async { Err(JsonRpcError::method_disabled()) })
     }
+
+    /// `zone_issueDepositCodes(request)` — issues TIP-1196 symmetric deposit codes. Served
+    /// without authentication, so implementations must not read `_auth`.
+    fn zone_issue_deposit_codes(
+        &self,
+        _request: crate::types::IssueDepositCodesRequest,
+        _auth: AuthContext,
+    ) -> BoxFut<'_> {
+        Box::pin(async { Err(JsonRpcError::method_disabled()) })
+    }
 }
 
 /// Deserialize JSON-RPC params, returning an error response on failure.
@@ -358,6 +368,21 @@ pub async fn dispatch(
                 method,
                 api.zone_derive_deposit_addresses(request, auth.clone())
                     .await,
+            )
+        }
+        Method::ZoneIssueDepositCodes => {
+            let (request,) = match parse_params::<(crate::types::IssueDepositCodesRequest,)>(
+                raw,
+                &id,
+                "expected [{recipient, memo, count, callerEntropy?}]",
+            ) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            api_result(
+                id,
+                method,
+                api.zone_issue_deposit_codes(request, auth.clone()).await,
             )
         }
     }

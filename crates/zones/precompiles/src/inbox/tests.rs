@@ -1348,14 +1348,20 @@ fn symmetric_key() -> crate::symmetric_deposit::SymmetricDepositKey {
     }
 }
 
+/// The chain ID of the Zone [`symmetric_env`] runs, whose parent is Tempo mainnet.
+fn symmetric_zone_chain_id() -> u64 {
+    zone_primitives::constants::zone_chain_id(
+        TEMPO_CHAIN_ID,
+        crate::address_registry::zone_id(PORTAL),
+    )
+    .expect("valid zone chain ID")
+}
+
 /// A Zone whose chain ID encodes Tempo mainnet as its parent.
 fn symmetric_env(hardfork: TempoHardfork) -> eyre::Result<ZoneEnv> {
     Ok(ZoneSpec {
         hardfork,
-        chain_id: Some(zone_primitives::constants::zone_chain_id(
-            TEMPO_CHAIN_ID,
-            crate::address_registry::zone_id(PORTAL),
-        )?),
+        chain_id: Some(symmetric_zone_chain_id()),
         ..spec()
     }
     .apply()?)
@@ -1365,8 +1371,7 @@ fn symmetric_env(hardfork: TempoHardfork) -> eyre::Result<ZoneEnv> {
 fn symmetric_deposit(recipient: Address, memo: B256) -> SymmetricDeposit {
     let code = crate::symmetric_deposit::issue(
         &symmetric_key(),
-        TEMPO_CHAIN_ID,
-        crate::address_registry::zone_id(PORTAL),
+        symmetric_zone_chain_id(),
         recipient,
         memo,
         &[7; 32],
@@ -1389,8 +1394,7 @@ fn symmetric_deposit(recipient: Address, memo: B256) -> SymmetricDeposit {
 fn symmetric_opening(deposit: &SymmetricDeposit) -> SymmetricOpening {
     crate::symmetric_deposit::open(
         &[symmetric_key()],
-        TEMPO_CHAIN_ID,
-        crate::address_registry::zone_id(PORTAL),
+        symmetric_zone_chain_id(),
         &deposit.payload,
     )
 }
@@ -1493,8 +1497,7 @@ fn symmetric_code_for_another_zone_cannot_be_opened() -> eyre::Result<()> {
     let mut deposit = symmetric_deposit(SEQUENCER, B256::ZERO);
     let other = crate::symmetric_deposit::issue(
         &symmetric_key(),
-        TEMPO_CHAIN_ID,
-        crate::address_registry::zone_id(PORTAL) + 1,
+        symmetric_zone_chain_id() + 1,
         SEQUENCER,
         B256::ZERO,
         &[7; 32],

@@ -17660,6 +17660,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "zeroize",
  "zone-precompiles",
  "zone-primitives",
 ]

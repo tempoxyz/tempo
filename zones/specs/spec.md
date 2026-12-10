@@ -1050,6 +1050,8 @@ The RPC uses a default-deny model. Any method not explicitly listed returns `-32
 
 **Recipient- or creator-scoped.** `zone_deriveDepositAddresses` derives TIP-1094 deposit addresses only for a master ID whose recipient or registration-named creator is the authenticated account, from the last settled zone block. The response names the master ID's recipient and creator.
 
+**Unauthenticated.** `zone_issueDepositCodes` issues up to 256 TIP-1196 symmetric deposit codes for a recipient and memo. It is the only method served without an authorization token, over HTTP only, and the node rate-limits those requests across all callers. A depositor checks each code's tag against the requested recipient and memo before using it.
+
 Fee quotes are caller-independent: `eth_gasPrice` returns the fixed T1 gas price and `eth_maxPriorityFeePerGas` returns `0`.
 
 **Readable accounts.** A caller may read an account's balance, nonce, the transactions it sent and its logs, at any block or `pending`, when it is the account or, from T15, when `ZoneIdentity.canRead` allows it at the latest block. Removing a reader or replacing an org admin therefore also revokes their reads of earlier blocks. Replacing an org admin keeps the org's readers. Data the caller may not read gets the same response as missing data.
@@ -1133,6 +1135,7 @@ operator RPC transports and the authenticated redacted RPC.
 | `zone_getZoneInfo` | Operator RPC and authenticated redacted RPC | Returns `zoneId`, `isAccessEnforced`, `isGatewayOpen`, `zoneTokens`, `sequencers`, `chainId`, and `tempoBlockNumber` |
 | `zone_getEncryptionKey` | Operator RPC and authenticated redacted RPC | Returns the active sequencer encryption key at the current Tempo L1 head |
 | `zone_deriveDepositAddresses` | Authenticated redacted RPC only | Returns TIP-1094 deposit addresses, with the master ID's recipient and creator, for a master ID whose recipient or creator is the caller and up to 1024 user tags, using the registry and key versions at the zone block the portal last settled |
+| `zone_issueDepositCodes` | Redacted RPC, unauthenticated and rate-limited | Returns 1 to 256 TIP-1196 symmetric deposit codes (`c0`, `c1`, `tag`, `blind`) for a recipient and memo under the current issuance key version, with the zone ID, zone chain ID, key version and its planned expiry. Disabled when the node has no symmetric deposit key file |
 
 `zone_getEncryptionKey` reads the active key directly from the portal at the current Tempo L1 head.
 Its response is:

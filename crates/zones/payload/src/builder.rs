@@ -914,6 +914,7 @@ pub fn build_advance_tempo_tx(
         prepared.header.header(),
         prepared.queued_deposits.clone(),
         prepared.decryptions.clone(),
+        prepared.symmetric_openings.clone(),
         prepared.enabled_tokens.clone(),
         chain_id,
     )
@@ -928,6 +929,7 @@ pub(crate) fn build_advance_tempo_tx_owned(
         prepared.header.header(),
         prepared.queued_deposits,
         prepared.decryptions,
+        prepared.symmetric_openings,
         prepared.enabled_tokens,
         chain_id,
     )
@@ -937,12 +939,13 @@ fn build_advance_tempo_tx_from_parts(
     header: &TempoHeader,
     deposits: Vec<abi::QueuedDeposit>,
     decryptions: Vec<abi::DecryptionData>,
+    symmetric_openings: Vec<abi::SymmetricOpening>,
     enabled_tokens: Vec<abi::EnabledToken>,
     chain_id: u64,
 ) -> Recovered<TempoTxEnvelope> {
-    // TIP-1196: a queue holding symmetric deposits needs one opening per entry, which only the
-    // T15 overload carries. The sequencer holds no symmetric keys yet, so every entry gets the
-    // canonical unopened opening and is bounced to its refund recipient.
+    // TIP-1196: a queue holding symmetric deposits needs one opening per entry, in deposit order,
+    // which only the T15 overload carries. Entries the sequencer did not open stay unopened and
+    // are bounced to their refund recipients.
     let symmetric_count = deposits
         .iter()
         .filter(|deposit| deposit.depositType == abi::DepositType::SymmetricDeposit)
@@ -960,7 +963,17 @@ fn build_advance_tempo_tx_from_parts(
             header: alloy_rlp::encode(header).into(),
             deposits,
             decryptions,
-            symmetricOpenings: vec![abi::SymmetricOpening::default(); symmetric_count],
+            symmetricOpenings: if symmetric_openings.len() == symmetric_count {
+                symmetric_openings
+            } else {
+                error!(
+                    target: "payload_builder",
+                    symmetric_count,
+                    openings = symmetric_openings.len(),
+                    "Symmetric opening count does not match the queue; bouncing every symmetric deposit"
+                );
+                vec![abi::SymmetricOpening::default(); symmetric_count]
+            },
             enabledTokens: enabled_tokens,
         }
         .abi_encode()
@@ -1474,6 +1487,7 @@ mod tests {
                 },
             }],
             recipients: vec![None],
+            symmetric_openings: vec![],
             enabled_tokens: vec![],
             follows_checkpoint_blocks: false,
         };
@@ -1518,7 +1532,14 @@ mod tests {
     }
 
     #[test]
-    fn test_build_advance_tempo_tx_with_symmetric_deposit_sends_unopened_openings() {
+    fn test_build_advance_tempo_tx_with_symmetric_deposit_sends_openings() {
+        let opened = abi::SymmetricOpening {
+            opened: true,
+            keyVersion: 3,
+            blind: B256::repeat_byte(0x11),
+            recipient: alloy_primitives::Address::repeat_byte(0x22),
+            memo: B256::repeat_byte(0x33),
+        };
         let header = TempoHeader {
             inner: Header {
                 number: 1,
@@ -1536,22 +1557,34 @@ mod tests {
             queued_deposits: vec![symmetric.clone(), symmetric],
             decryptions: vec![],
             recipients: vec![None, None],
+            symmetric_openings: vec![opened.clone(), abi::SymmetricOpening::default()],
             enabled_tokens: vec![],
             follows_checkpoint_blocks: false,
         };
 
-        let recovered_tx = super::build_advance_tempo_tx(&prepared, 1337);
-        let tempo_primitives::TempoTxEnvelope::Legacy(signed) = recovered_tx.inner() else {
-            panic!("expected Legacy tx");
+        let decode = |prepared: &PreparedL1Block| {
+            let recovered_tx = super::build_advance_tempo_tx(prepared, 1337);
+            let tempo_primitives::TempoTxEnvelope::Legacy(signed) = recovered_tx.inner() else {
+                panic!("expected Legacy tx");
+            };
+            IZoneInbox::advanceTempo_1Call::abi_decode(&signed.tx().input)
+                .expect("calldata should decode as the symmetric advanceTempo overload")
         };
-        let decoded = IZoneInbox::advanceTempo_1Call::abi_decode(&signed.tx().input)
-            .expect("calldata should decode as the symmetric advanceTempo overload");
 
+        let decoded = decode(&prepared);
         assert_eq!(decoded.deposits.len(), 2);
         assert_eq!(
             decoded.symmetricOpenings,
+            vec![opened, abi::SymmetricOpening::default()],
+            "the sequencer's openings are sent in deposit order"
+        );
+
+        // A mismatched opening count would revert the block, so every entry is bounced instead.
+        let mut mismatched = prepared;
+        mismatched.symmetric_openings.pop();
+        assert_eq!(
+            decode(&mismatched).symmetricOpenings,
             vec![abi::SymmetricOpening::default(); 2],
-            "each symmetric entry gets the canonical unopened opening"
         );
     }
 }
