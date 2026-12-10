@@ -12,7 +12,6 @@
 use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, B256, U256};
-use alloy_sol_types::SolEvent;
 
 use tempo_contracts::precompiles::ITIP20;
 
@@ -27,20 +26,25 @@ pub use tempo_contracts::precompiles::{
     PRICE_SCALE, STABLECOIN_DEX_ADDRESS,
 };
 
+mod calls;
 mod checks;
 mod flows;
+pub mod stale;
 
+pub use calls::{Called, DexCall};
 pub use checks::{
-    BEST_TICK, BITMAP, CHECKS, CUSTODY_STEP, DEX_CUSTODY, FLIP_TICK, FLIP_TICK_STRICT, FLOW_CHECKS,
-    LEVEL_ENDS, LEVEL_LIQUIDITY, ORDER_ID, ORDER_LINKS, ORDER_RECORD, VIEW,
+    BEST_TICK, BITMAP, CALL, CHECKS, CUSTODY_STEP, DEX_CUSTODY, DUST, FLIP_TICK, FLIP_TICK_STRICT,
+    FLOW_CHECKS, LEVEL_ENDS, LEVEL_LIQUIDITY, ORDER_ID, ORDER_LINKS, ORDER_RECORD, SWAP_PLACES,
+    VIEW,
 };
 pub use flows::{Book, Flows, Level};
+pub use stale::{STALE_CANCEL, STALE_CANCEL_PAYOUT, Stale};
 
 /// How many of the newest orders the books are read over.
 const MAX_ORDERS: u128 = 256;
 
 /// Checks the DEX's books, over its newest orders, when the scope selects them and, after a step,
-/// what it changed of them.
+/// what it changed of them and cancelling its stale orders.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let dex = STABLECOIN_DEX_ADDRESS;
     if !(scope.selected)(&dex) {
@@ -56,23 +60,18 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         orders: &orders,
     };
     reader.check::<Books>(at, dex, VIEW);
-    // A step that fills a ghost order left from before T1A cannot balance, so skip it.
-    if ghost_fill(scope) {
-        return;
+    if let Some(diff) = scope.diff {
+        // After a step only, so a broken cancel never reads as a broken pre-state, and over orders
+        // only, so an empty probe never counts as an answered view.
+        if !orders.is_empty() {
+            reader.probe::<Stale>(at, dex, VIEW);
+        }
+        // A step that fills a ghost order left from before T1A cannot balance, so skip it.
+        let flows = Flows::read(reader, diff);
+        if !flows.ghost_fill() {
+            reader.run(FLOW_CHECKS, &flows);
+        }
     }
-    if let Some(flows) = scope.diff.and_then(|diff| Flows::read(reader, diff)) {
-        reader.run(FLOW_CHECKS, &flows);
-    }
-}
-
-/// Whether the step filled a ghost order: a zero-amount order at a tick boundary, which Moderato's
-/// books still hold from before T1A. Execution fills it as an empty order with no maker and walks
-/// on into the other side's book, so the step's books never balance.
-fn ghost_fill(scope: &Scope<'_>) -> bool {
-    scope.logs().iter().any(|log| {
-        log.address == STABLECOIN_DEX_ADDRESS
-            && OrderFilled::decode_log_data(&log.data).is_ok_and(|e| e.maker.is_zero())
-    })
 }
 
 /// One live order and the escrow it holds.
@@ -243,7 +242,11 @@ mod tests {
     use tempo_contracts::precompiles::PATH_USD_ADDRESS;
     use tempo_precompiles::{
         error::Result as StorageResult,
-        stablecoin_dex::{Order, StablecoinDEX, TickLevel, orderbook::compute_book_key, slots},
+        stablecoin_dex::{
+            Order, StablecoinDEX,
+            orderbook::{TickLevelLinks, compute_book_key},
+            slots,
+        },
         storage::{
             LayoutCtx, Slot, Storable, StorageCtx, StorageKey, StorageOps,
             hashmap::HashMapStorageProvider, slot_keys,
@@ -292,13 +295,21 @@ mod tests {
             &mut self.views
         }
 
+        fn spec(&self) -> TempoHardfork {
+            TempoHardfork::latest()
+        }
+
+        fn is_precompile(&self, _: &Address) -> bool {
+            true
+        }
+
         fn check<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
         where
             M: Observe + Checked<TempoHardfork> + StepChecked<Ran, TempoHardfork>,
         {
         }
 
-        fn sload(&self, address: Address, slot: U256) -> Option<U256> {
+        fn sload(&mut self, address: Address, slot: U256) -> Option<U256> {
             (self.lacks != Some((address, slot))).then(|| {
                 self.state
                     .get(&(address, slot))
@@ -351,7 +362,7 @@ mod tests {
 
     /// `count` asks queued at tick 10 of the pair of [`BASE`] and pathUSD, and the DEX holding
     /// their escrow.
-    fn asks(state: &mut State, count: u128) {
+    fn put_asks(state: &mut State, count: u128) {
         let dex = StablecoinDEX::new();
         let book = &dex.books[key()];
         put(state, &book.base, BASE);
@@ -372,7 +383,7 @@ mod tests {
     }
 
     /// Sets the first word of order 3's record to `word`.
-    fn third_order_word(state: &mut State, word: U256) {
+    fn put_third_order_word(state: &mut State, word: U256) {
         state.insert(
             (STABLECOIN_DEX_ADDRESS, 3u128.mapping_slot(slots::ORDERS)),
             word,
@@ -429,8 +440,8 @@ mod tests {
 
     #[test]
     fn flows_read_what_a_step_wrote_and_the_orders_it_links_to() {
-        let (after, diff) = step(|state| asks(state, 1), |state| asks(state, 2));
-        let flows = Flows::read(&after, &diff).expect("the state holds every slot");
+        let (mut after, diff) = step(|state| put_asks(state, 1), |state| put_asks(state, 2));
+        let flows = Flows::read(&mut after, &diff);
         assert_eq!(
             flows.orders,
             BTreeMap::from([
@@ -474,18 +485,31 @@ mod tests {
             BTreeMap::from([(
                 (false, 10),
                 Change {
-                    before: TickLevel::with_values(1, 1, AMOUNT),
-                    after: TickLevel::with_values(1, 2, 2 * AMOUNT)
+                    before: TickLevelLinks { head: 1, tail: 1 },
+                    after: TickLevelLinks { head: 1, tail: 2 }
                 }
             )])
         );
-        assert_eq!((book.best_bid_tick, book.best_ask_tick), (i16::MIN, 10));
-        assert_eq!(book.marked_best(false), Some(10));
+        assert_eq!(
+            book.totals,
+            BTreeMap::from([(
+                (false, 10),
+                Change {
+                    before: AMOUNT,
+                    after: 2 * AMOUNT
+                }
+            )])
+        );
+        assert_eq!(
+            (book.best_bid_tick, book.best_ask_tick),
+            (Some(i16::MIN), Some(10))
+        );
+        assert_eq!(book.marked_best(false), Some(Some(10)));
         assert_eq!(fired(&flows), [] as [&str; 0]);
 
         // Filling order 2 alone leaves order 1, which links to it, unwritten.
-        let (after, diff) = step(
-            |state| asks(state, 2),
+        let (mut after, diff) = step(
+            |state| put_asks(state, 2),
             |state| {
                 let mut filled = ask(2, 2);
                 filled.fill(1).unwrap();
@@ -495,44 +519,47 @@ mod tests {
                 put(state, &level.total_liquidity, 2 * AMOUNT - 1);
             },
         );
-        let flows = Flows::read(&after, &diff).expect("the state holds every slot");
+        let flows = Flows::read(&mut after, &diff);
         assert_eq!(flows.linked, BTreeMap::from([(1, Some(ask(1, 2)))]));
         assert_eq!(fired(&flows), [] as [&str; 0]);
     }
 
     #[test]
     fn flows_are_unread_where_the_state_lacks_a_slot_and_an_unknown_record_is_undecodable() {
-        let (mut after, diff) = step(|state| asks(state, 1), |state| asks(state, 2));
+        let (mut after, diff) = step(|state| put_asks(state, 1), |state| put_asks(state, 2));
         let bitmap = StablecoinDEX::new().books[key()].bid_bitmap[0].slot();
         after.lacks = Some((STABLECOIN_DEX_ADDRESS, bitmap));
-        assert_eq!(Flows::read(&after, &diff), None);
+        let flows = Flows::read(&mut after, &diff);
+        assert_eq!(flows.books[&key()].marks(true, 0), None);
+        assert_eq!(fired(&flows), [] as [&str; 0]);
 
         // Version 3 in the byte V1 and V2 records keep their version in.
         let unknown = U256::from(3) << 248;
-        let (after, diff) = step(
-            |state| asks(state, 1),
-            |state| third_order_word(state, unknown),
+        let (mut after, diff) = step(
+            |state| put_asks(state, 1),
+            |state| put_third_order_word(state, unknown),
         );
-        let flows = Flows::read(&after, &diff).expect("the state holds every slot");
+        let flows = Flows::read(&mut after, &diff);
         assert_eq!(flows.undecodable.keys().collect::<Vec<_>>(), [&3]);
         assert_eq!(fired(&flows), [ORDER_RECORD]);
 
-        // Nor can a step be judged that rewrites such a record, holding no order before it.
-        let (after, diff) = step(
+        // An unknown record the step clears is undecodable before it.
+        let (mut after, diff) = step(
             |state| {
-                asks(state, 1);
-                third_order_word(state, unknown);
+                put_asks(state, 1);
+                put_third_order_word(state, unknown);
             },
-            |state| third_order_word(state, U256::ZERO),
+            |state| put_third_order_word(state, U256::ZERO),
         );
-        assert_eq!(Flows::read(&after, &diff), None);
+        let flows = Flows::read(&mut after, &diff);
+        assert_eq!(fired(&flows), [ORDER_RECORD]);
     }
 
     #[test]
     fn each_flow_check_breaks_on_the_books_it_guards() {
         let key = key();
-        let (after, diff) = step(|state| asks(state, 1), |state| asks(state, 2));
-        let flows = Flows::read(&after, &diff).expect("the state holds every slot");
+        let (mut after, diff) = step(|state| put_asks(state, 1), |state| put_asks(state, 2));
+        let flows = Flows::read(&mut after, &diff);
         let broken = |edit: &dyn Fn(&mut Flows)| {
             let mut flows = flows.clone();
             edit(&mut flows);
@@ -541,7 +568,7 @@ mod tests {
         fn second(f: &mut Flows) -> &mut Order {
             f.orders.get_mut(&2).unwrap().after.as_mut().unwrap()
         }
-        fn level(f: &mut Flows) -> &mut TickLevel {
+        fn level(f: &mut Flows) -> &mut TickLevelLinks {
             let book = f.books.values_mut().next().unwrap();
             &mut book.levels.get_mut(&(false, 10)).unwrap().after
         }
@@ -556,6 +583,57 @@ mod tests {
             [] as [&str; 0]
         );
         assert_eq!(broken(&|f| f.next_order_id = None), [ORDER_ID]);
+        // An unread written order may be a creation, so it disarms a pass but not a rollback.
+        assert_eq!(broken(&|f| _ = f.missing.insert(1)), [] as [&str; 0]);
+        assert_eq!(
+            broken(&|f| {
+                f.missing.insert(1);
+                f.next_order_id = Some(Change {
+                    before: 3,
+                    after: 2,
+                });
+            }),
+            [ORDER_ID]
+        );
+        // An order placed and cancelled within the step leaves only its event, and must still take
+        // a fresh ID.
+        let placing = |ids: &[u128]| {
+            let events = ids
+                .iter()
+                .map(|&id| {
+                    IStablecoinDEX::IStablecoinDEXEvents::OrderPlaced(OrderPlaced {
+                        orderId: id,
+                        maker: MAKER,
+                        token: BASE,
+                        amount: AMOUNT,
+                        isBid: false,
+                        tick: 10,
+                        isFlipOrder: false,
+                        flipTick: 0,
+                    })
+                })
+                .collect();
+            Some(vec![DexCall {
+                caller: MAKER,
+                called: Called::Cancel {
+                    id: ids[0],
+                    stale: false,
+                },
+                events,
+                logs: Vec::new(),
+                alone: false,
+            }])
+        };
+        let breaks_order_id =
+            |edit: &dyn Fn(&mut Flows)| broken(edit).contains(&Cow::Borrowed(ORDER_ID));
+        assert!(!breaks_order_id(&|f| f.calls = placing(&[2])));
+        assert!(breaks_order_id(&|f| f.calls = placing(&[2, 2])));
+        assert!(breaks_order_id(&|f| f.calls = placing(&[1])));
+        assert!(breaks_order_id(&|f| {
+            f.orders.remove(&2);
+            f.next_order_id = None;
+            f.calls = placing(&[2]);
+        }));
         for next in [
             Change {
                 before: 3,
@@ -569,7 +647,10 @@ mod tests {
             assert_eq!(broken(&|f| f.next_order_id = Some(next)), [ORDER_ID]);
         }
         assert_eq!(
-            broken(&|f| level(f).total_liquidity = AMOUNT),
+            broken(&|f| {
+                let book = f.books.get_mut(&key).unwrap();
+                book.totals.get_mut(&(false, 10)).unwrap().after = AMOUNT;
+            }),
             [LEVEL_LIQUIDITY]
         );
         // Order 1 links to an order not linking back, and order 2 has no previous order without
@@ -578,7 +659,7 @@ mod tests {
         // Order 1 links to a next order though it ends the level, and order 2 has none though it
         // doesn't.
         assert_eq!(
-            broken(&|f| level(f).links.tail = 1),
+            broken(&|f| level(f).tail = 1),
             [ORDER_LINKS, ORDER_LINKS, LEVEL_ENDS]
         );
         assert_eq!(
@@ -592,7 +673,7 @@ mod tests {
             [BITMAP, BEST_TICK]
         );
         assert_eq!(
-            broken(&|f| f.books.get_mut(&key).unwrap().best_ask_tick = 20),
+            broken(&|f| f.books.get_mut(&key).unwrap().best_ask_tick = Some(20)),
             [BEST_TICK]
         );
         assert_eq!(

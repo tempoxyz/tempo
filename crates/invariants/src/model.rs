@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, Log, U256};
 use invariants_core::Probe;
+use tempo_contracts::precompiles::TIP403_REGISTRY_ADDRESS;
 use tempo_precompiles::{
     storage::{Slot, Storable},
     tip20::TIP20Token,
@@ -13,6 +14,7 @@ use tempo_primitives::is_tip20_prefix;
 use crate::{
     Check, Checked, Observe, Ran, StepChecked, TempoHardfork, Views,
     configurable_account::LeafChange,
+    dex::STABLECOIN_DEX_ADDRESS,
     fee_amm::TIP_FEE_MANAGER_ADDRESS,
     storage::{self, Change, Changed, Diff},
 };
@@ -25,6 +27,12 @@ pub struct Scope<'a> {
     pub holders: &'a [Address],
     /// The block's fee recipient.
     pub beneficiary: Address,
+    /// The block's timestamp in seconds.
+    pub timestamp: U256,
+    /// The chain's EIP-155 chain ID.
+    pub chain_id: u64,
+    /// The block's height.
+    pub block_number: u64,
     /// The accounts the step changed, sorted.
     pub changed: &'a [Address],
     /// What the step did and wrote to the protocol contracts, `None` for a state checked on its
@@ -49,6 +57,12 @@ pub trait Reader {
     /// Views of the state after the step, for reads that choose which models to check.
     fn after(&mut self) -> &mut Self::Views;
 
+    /// The hardfork at which the step ran.
+    fn spec(&self) -> TempoHardfork;
+
+    /// Whether the chain runs `address` as a precompile.
+    fn is_precompile(&self, address: &Address) -> bool;
+
     /// Reads the model `at` names at `contract` after the step and, with a step, before it, and
     /// runs its checks and step checks. A read that fails breaks `view`.
     fn check<M>(&mut self, at: M::At<'_>, contract: Address, view: &'static str)
@@ -56,10 +70,10 @@ pub trait Reader {
         M: Observe + Checked<TempoHardfork> + StepChecked<Ran, TempoHardfork>;
 
     /// The word at `address`'s `slot` after the step, `None` when the state lacks it.
-    fn sload(&self, address: Address, slot: U256) -> Option<U256>;
+    fn sload(&mut self, address: Address, slot: U256) -> Option<U256>;
 
     /// The value `slot` holds after the step, `None` when the state lacks it.
-    fn read<T: Storable>(&self, slot: &Slot<T>) -> Option<T> {
+    fn read<T: Storable>(&mut self, slot: &Slot<T>) -> Option<T> {
         Some(storage::value(
             self.sload(slot.address(), slot.slot())?,
             slot.ctx(),
@@ -80,13 +94,17 @@ pub trait Reader {
         M: Probe + Checked<TempoHardfork>;
 }
 
-/// Whether `diff` wrote `contract`'s storage, moved its balance of a TIP-20 or logged its events,
-/// the only ways a step can break the invariants of a contract's model, or, for the fee manager,
-/// paused or unpaused a token, which decides whether its pools' LP can exit.
+/// Whether `diff` could break `contract`'s model: it wrote its storage, moved its balance of a
+/// TIP-20 or logged its events; for the fee manager, paused or unpaused a token, which gates its
+/// pools' LP exits; for the DEX, changed a transfer policy, which decides whether its orders are
+/// stale; for either, committed a call into it, which may wrongly leave its books unchanged.
 pub fn touched(diff: &Diff, contract: Address) -> bool {
     diff.logs_from(contract).next().is_some()
+        || [TIP_FEE_MANAGER_ADDRESS, STABLECOIN_DEX_ADDRESS].contains(&contract)
+            && diff.calls_to(contract).any(|f| f.committed)
         || diff.contracts().any(|written| {
             written == contract
+                || contract == STABLECOIN_DEX_ADDRESS && written == TIP403_REGISTRY_ADDRESS
                 || is_tip20_prefix(written) && {
                     let token = TIP20Token::from_address_unchecked(written);
                     token
@@ -96,6 +114,8 @@ pub fn touched(diff: &Diff, contract: Address) -> bool {
                         .any(|(holder, _)| *holder == contract)
                         || contract == TIP_FEE_MANAGER_ADDRESS
                             && token.paused.changed(diff).is_some()
+                        || contract == STABLECOIN_DEX_ADDRESS
+                            && token.transfer_policy_id.changed(diff).is_some()
                 }
         })
 }
@@ -127,13 +147,12 @@ pub fn logged_addresses<'a>(
 
 /// `slot`'s value before and after the step, `None` when the state lacks it.
 pub(crate) fn around<R: Reader, T: Storable + Copy>(
-    reader: &R,
+    reader: &mut R,
     diff: &Diff,
     slot: &Slot<T>,
 ) -> Option<Change<T>> {
     slot.changed(diff).or_else(|| {
-        let value = reader.read(slot)?;
-        Some(Change {
+        reader.read(slot).map(|value| Change {
             before: value,
             after: value,
         })

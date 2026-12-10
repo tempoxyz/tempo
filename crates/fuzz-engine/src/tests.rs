@@ -7,8 +7,10 @@ use alloy_consensus::{
     SignableTransaction, TxLegacy, proofs::calculate_transaction_root, transaction::Recovered,
 };
 use alloy_eips::{Decodable2718, Encodable2718, eip2935::HISTORY_STORAGE_ADDRESS};
-use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address};
-use alloy_sol_types::SolCall;
+use alloy_primitives::{
+    Address, B256, Bytes, Keccak256, Signature, TxKind, U256, address, keccak256,
+};
+use alloy_sol_types::{SolCall, SolValue as _};
 use bincode::Options as _;
 use commonware_codec::Encode as _;
 use evm2::evm::{AccountInfo, Cache, Database as _};
@@ -25,8 +27,13 @@ use tempo_chainspec::{
     hardfork::{TempoHardfork, TempoHardforks},
 };
 use tempo_contracts::precompiles::{
-    CURRENT_COMMITTEE_ADDRESS, IRolesAuth, IStablecoinDEX, ITIP20, ITIPFeeAMM, PATH_USD_ADDRESS,
-    STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS, ZONE_VERIFIER_ADDRESS,
+    ADDRESS_REGISTRY_ADDRESS, CURRENT_COMMITTEE_ADDRESS, IAddressRegistry, IRolesAuth,
+    ISignatureVerifier, IStablecoinDEX, ITIP20, ITIP20Factory,
+    ITIP403Registry::{self, PolicyType},
+    ITIPFeeAMM, IValidatorConfig, IValidatorConfigV2, PATH_USD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS,
+    STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS, TIP20_FACTORY_ADDRESS,
+    TIP403_REGISTRY_ADDRESS, VALIDATOR_CONFIG_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS,
+    ZONE_VERIFIER_ADDRESS, createTokenCall, createTokenWithLogoCall,
 };
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_evm::{TempoEvm, TempoEvmConfig, consensus::TempoConsensus};
@@ -36,23 +43,31 @@ use tempo_fuzz_types::{
     StorageChangeOutput, TempoBlock, TempoBlockchainInput, TempoExecutionOutcome,
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TxIndex, TxOutcome,
 };
-use tempo_invariants::{dex, fee_amm, storage, tip20, tx};
+use tempo_invariants::{
+    Area, dex, fee_amm, signature_verifier, storage, tip20, tx, validator_config, virtual_addresses,
+};
 use tempo_precompiles::{
     storage::StorageKey as _,
     storage_layout,
     tip20::{
-        PAUSE_ROLE,
+        BURN_BLOCKED_ROLE, ISSUER_ROLE, PAUSE_ROLE, UNPAUSE_ROLE,
         slots::{SUPPLY_CAP, TOTAL_SUPPLY},
         tip20_slots,
     },
+    tip20_factory::compute_tip20_address,
+    validator_config_v2::{VALIDATOR_NS_ADD, VALIDATOR_NS_ROTATE},
 };
 use tempo_primitives::{
-    TempoHeader, TempoTxEnvelope,
+    MasterId, TempoAddressExt, TempoHeader, TempoTxEnvelope, UserTag,
     crypto::mock,
+    ed25519::PublicKey,
     is_tip20_prefix,
     transaction::{
         Call, TempoTransaction,
-        tt_signature::{PrimitiveSignature, TempoSignature, p256_keypair},
+        tt_signature::{
+            P256N_HALF, PrimitiveSignature, SIGNATURE_TYPE_KEYCHAIN, SIGNATURE_TYPE_P256,
+            TempoSignature, p256_keypair,
+        },
     },
 };
 use test_case::test_case;
@@ -1198,6 +1213,7 @@ fn mock_signatures_verify_end_to_end() {
         fee_amm::POOL_FLOW,
         fee_amm::LP_BALANCE,
         fee_amm::SETTLE,
+        fee_amm::CALL,
     ];
     "an LP mint"
 )]
@@ -1249,9 +1265,8 @@ fn every_slot_an_approval_a_dex_order_and_an_lp_mint_change_belongs_to_a_field()
     assert_eq!(counts(&outcome, storage::LAYOUT), (changed, changed, 0));
 }
 
-/// A book's life: orders placed at a shared and a fresh level, filled across levels, a flip order
-/// flipping, and a cancel. T4 keeps legacy records, strict flips and level totals, T8 writes V2
-/// records and flips in place, and T12 stops keeping level totals.
+/// T4 keeps legacy records, strict flips and level totals, T8 writes V2 records and flips in place,
+/// and T12 stops keeping level totals.
 #[test_case(TempoHardfork::T4)]
 #[test_case(TempoHardfork::T8)]
 #[test_case(TempoHardfork::T12)]
@@ -1318,6 +1333,276 @@ fn a_dex_books_changes_hold_every_check_they_arm(hardfork: TempoHardfork) {
                 counts(&outcome, check.id).1 > 0,
                 "{} is not armed",
                 check.id
+            );
+        }
+    }
+}
+
+/// Exercises TIP-20, TIP20Factory and TIP-1026 operations across hardfork boundaries (pre-T5,
+/// T5-T6 and T8+) and checks that every applicable `Area::Tip20` invariant arms and holds.
+#[test_case(TempoHardfork::T4)]
+#[test_case(TempoHardfork::T6)]
+#[test_case(TempoHardfork::T8)]
+fn a_tip20_and_factory_lifecycle_holds_every_check_it_arms(hardfork: TempoHardfork) {
+    let salt_a = B256::repeat_byte(0x11);
+    let (token_a, _) = compute_tip20_address(SENDER, salt_a);
+    let memo = B256::repeat_byte(0x22);
+    let mut txs = Vec::new();
+    let mut push = |to: Address, input: Vec<u8>, gas_price: u128| {
+        let nonce = txs.len() as u64;
+        txs.push(if gas_price == 0 {
+            call(nonce, to, input.into(), 5_000_000)
+        } else {
+            TempoTxEnvelope::Legacy(
+                TxLegacy {
+                    chain_id: Some(CHAIN_ID),
+                    nonce,
+                    gas_price,
+                    gas_limit: 5_000_000,
+                    to: TxKind::Call(to),
+                    value: U256::ZERO,
+                    input: input.into(),
+                }
+                .into_signed(Signature::test_signature()),
+            )
+            .encoded_2718()
+            .into()
+        });
+    };
+    let f = TIP20_FACTORY_ADDRESS;
+    push(
+        f,
+        createTokenCall {
+            name: "Alpha".into(),
+            symbol: "ALP".into(),
+            currency: "USD".into(),
+            quoteToken: PATH_USD_ADDRESS,
+            admin: SENDER,
+            salt: salt_a,
+        }
+        .abi_encode(),
+        0,
+    );
+    push(
+        f,
+        ITIP20Factory::getTokenAddressCall {
+            sender: SENDER,
+            salt: salt_a,
+        }
+        .abi_encode(),
+        0,
+    );
+    push(
+        f,
+        ITIP20Factory::isTIP20Call { token: token_a }.abi_encode(),
+        0,
+    );
+    if hardfork.is_t5() {
+        let salt_b = B256::repeat_byte(0x33);
+        let (token_b, _) = compute_tip20_address(SENDER, salt_b);
+        push(
+            f,
+            createTokenWithLogoCall {
+                name: "Beta".into(),
+                symbol: "BET".into(),
+                currency: "USD".into(),
+                quoteToken: PATH_USD_ADDRESS,
+                admin: SENDER,
+                salt: salt_b,
+                logoURI: "https://example.com/logo.png".into(),
+            }
+            .abi_encode(),
+            0,
+        );
+        push(
+            token_b,
+            ITIP20::setLogoURICall {
+                newLogoURI: "ipfs://QmLogoHash".into(),
+            }
+            .abi_encode(),
+            0,
+        );
+    }
+    for role in [ISSUER_ROLE, PAUSE_ROLE, UNPAUSE_ROLE, BURN_BLOCKED_ROLE] {
+        push(
+            token_a,
+            IRolesAuth::grantRoleCall {
+                role,
+                account: SENDER,
+            }
+            .abi_encode(),
+            0,
+        );
+    }
+    push(
+        token_a,
+        ITIP20::mintCall {
+            to: SENDER,
+            amount: U256::from(1_000),
+        }
+        .abi_encode(),
+        0,
+    );
+    push(
+        token_a,
+        ITIP20::transferCall {
+            to: RECIPIENT,
+            amount: U256::from(50),
+        }
+        .abi_encode(),
+        0,
+    );
+    push(
+        token_a,
+        ITIP20::approveCall {
+            spender: SENDER,
+            amount: U256::from(200),
+        }
+        .abi_encode(),
+        0,
+    );
+    push(
+        token_a,
+        ITIP20::transferFromWithMemoCall {
+            from: SENDER,
+            to: RECIPIENT,
+            amount: U256::from(25),
+            memo,
+        }
+        .abi_encode(),
+        0,
+    );
+    // Valid secp256k1 permit by SENDER for (token_a "Alpha", MODERATO_CHAIN_ID, value=77, nonce=0).
+    push(
+        token_a,
+        ITIP20::permitCall {
+            owner: SENDER,
+            spender: RECIPIENT,
+            value: U256::from(77),
+            deadline: U256::from(u64::MAX),
+            v: 28,
+            r: alloy_primitives::b256!(
+                "fd9916d2dc493b50c4e5624257e03a5460a6768645f74c097731d3cd1de3e1d4"
+            ),
+            s: alloy_primitives::b256!(
+                "3a6e3690c5890ded2c175ac86983d4ea5c3b0226ef0c5b8fc7622c80d53b16a9"
+            ),
+        }
+        .abi_encode(),
+        0,
+    );
+    push(
+        token_a,
+        ITIP20::setRewardRecipientCall { recipient: SENDER }.abi_encode(),
+        0,
+    );
+    push(
+        token_a,
+        ITIP20::distributeRewardCall {
+            amount: U256::from(100),
+        }
+        .abi_encode(),
+        0,
+    );
+    push(token_a, ITIP20::claimRewardsCall {}.abi_encode(), 0);
+    push(token_a, ITIP20::pauseCall {}.abi_encode(), 0);
+    push(token_a, ITIP20::unpauseCall {}.abi_encode(), 0);
+    push(
+        TIP403_REGISTRY_ADDRESS,
+        ITIP403Registry::createPolicyWithAccountsCall {
+            admin: SENDER,
+            policyType: PolicyType::BLACKLIST,
+            accounts: vec![RECIPIENT],
+        }
+        .abi_encode(),
+        0,
+    );
+    push(
+        token_a,
+        ITIP20::changeTransferPolicyIdCall { newPolicyId: 2 }.abi_encode(),
+        0,
+    );
+    push(
+        token_a,
+        ITIP20::burnBlockedCall {
+            from: RECIPIENT,
+            amount: U256::from(10),
+        }
+        .abi_encode(),
+        0,
+    );
+    push(
+        token_a,
+        ITIP20::setNextQuoteTokenCall {
+            newQuoteToken: PATH_USD_ADDRESS,
+        }
+        .abi_encode(),
+        0,
+    );
+    push(
+        token_a,
+        ITIP20::completeQuoteTokenUpdateCall {}.abi_encode(),
+        0,
+    );
+    if !hardfork.is_t5() {
+        // Pre-T5 DEX in-process allowance spend and priced fee-token reward distribution.
+        let base = Address::with_last_byte(1) | PATH_USD_ADDRESS;
+        push(
+            base,
+            ITIP20::approveCall {
+                spender: STABLECOIN_DEX_ADDRESS,
+                amount: U256::from(200_000_000u64),
+            }
+            .abi_encode(),
+            0,
+        );
+        push(
+            STABLECOIN_DEX_ADDRESS,
+            IStablecoinDEX::createPairCall { base }.abi_encode(),
+            0,
+        );
+        push(
+            STABLECOIN_DEX_ADDRESS,
+            IStablecoinDEX::placeCall {
+                token: base,
+                amount: 100_000_000,
+                isBid: false,
+                tick: 10,
+            }
+            .abi_encode(),
+            0,
+        );
+        push(
+            PATH_USD_ADDRESS,
+            ITIP20::setRewardRecipientCall { recipient: SENDER }.abi_encode(),
+            0,
+        );
+        push(
+            PATH_USD_ADDRESS,
+            ITIP20::distributeRewardCall {
+                amount: U256::from(10_000u64),
+            }
+            .abi_encode(),
+            10_000_000_000,
+        );
+    }
+    let header = BlockHeaderInput::Context(context(hardfork, 100));
+    let outcome = run(genesis(), vec![block(header, txs)]);
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success),
+        "{:?}",
+        outcome.receipts
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    for check in Area::Tip20.checks() {
+        if check.meta().applies(&hardfork) {
+            assert!(
+                counts(&outcome, check.id()).1 > 0,
+                "{} is not armed at {hardfork:?}",
+                check.id()
             );
         }
     }
@@ -1402,4 +1687,759 @@ fn each_receipt_after_a_blocks_first_is_judged_for_its_cumulative_gas() {
     let block = t4_block(vec![transfer(0, 7), transfer(1, 7), transfer(2, 7)]);
     let outcome = run(genesis(), vec![block]);
     assert_eq!(counts(&outcome, "TEMPO-BLOCK-GAS-MONOTONIC"), (2, 2, 0));
+}
+
+#[test]
+fn signature_verifier_checks_arm_and_hold_on_traced_calls() {
+    let hash = B256::repeat_byte(0xAB);
+    let recover_cd = |sig: Vec<u8>| {
+        Bytes::from(
+            ISignatureVerifier::recoverCall {
+                hash,
+                signature: sig.into(),
+            }
+            .abi_encode(),
+        )
+    };
+    let valid_secp = mock::secp256k1(SENDER, &hash).as_bytes().to_vec();
+    let high_s_p256 = [
+        &[SIGNATURE_TYPE_P256][..],
+        &[1; 32],
+        &(P256N_HALF + U256::ONE).to_be_bytes::<32>(),
+        &[1; 65],
+    ]
+    .concat();
+    let inputs = [
+        recover_cd(valid_secp.clone()),
+        ISignatureVerifier::verifyCall {
+            signer: SENDER,
+            hash,
+            signature: valid_secp.into(),
+        }
+        .abi_encode()
+        .into(),
+        recover_cd(high_s_p256),
+        recover_cd(Vec::new()),
+        recover_cd([vec![0x05], vec![1; 65]].concat()),
+        recover_cd([vec![SIGNATURE_TYPE_KEYCHAIN], vec![1; 85]].concat()),
+    ];
+    let txs = inputs
+        .into_iter()
+        .enumerate()
+        .map(|(nonce, input)| call(nonce as u64, SIGNATURE_VERIFIER_ADDRESS, input, 1_000_000))
+        .collect();
+    let outcome = run(genesis(), vec![t4_block(txs)]);
+    assert_eq!(outcome.invariant_failures, []);
+    for check in signature_verifier::CHECKS {
+        assert!(counts(&outcome, check.id).1 > 0, "{} never armed", check.id);
+    }
+
+    // T11/T12 strict ABI gap reverts cleanly without arming SIZE or REVERT.
+    let gapped = Bytes::from(
+        [
+            ISignatureVerifier::recoverCall::SELECTOR.as_slice(),
+            &[0xaa; 32],
+            &U256::from(0x60).to_be_bytes::<32>(),
+            &[0u8; 32],
+            &[0u8; 32],
+        ]
+        .concat(),
+    );
+    for spec in [TempoHardfork::T11, TempoHardfork::T12] {
+        let tx = call(0, SIGNATURE_VERIFIER_ADDRESS, gapped.clone(), 1_000_000);
+        let out = run(
+            genesis(),
+            vec![block(BlockHeaderInput::Context(context(spec, 0)), vec![tx])],
+        );
+        assert_eq!(out.receipts[0].outcome, TxOutcome::Revert);
+        assert_eq!(out.invariant_failures, []);
+    }
+}
+
+#[test_case(TempoHardfork::T4)]
+#[test_case(TempoHardfork::T9)]
+fn tip403_policy_and_reward_flows_hold_every_check_they_arm(hardfork: TempoHardfork) {
+    use ITIP403Registry::{
+        PolicyType, createCompoundPolicyCall, createPolicyCall, createPolicyWithAccountsCall,
+        modifyPolicyBlacklistCall, modifyPolicyWhitelistCall, setPolicyAdminCall,
+    };
+
+    let mut txs = Vec::new();
+    let mut push = |to, data: Vec<u8>| {
+        let nonce = txs.len() as u64;
+        txs.push(call(nonce, to, data.into(), 2_000_000));
+    };
+    let (reg, tok) = (TIP403_REGISTRY_ADDRESS, PATH_USD_ADDRESS);
+    push(
+        reg,
+        createPolicyCall {
+            admin: SENDER,
+            policyType: PolicyType::WHITELIST,
+        }
+        .abi_encode(),
+    );
+    push(
+        reg,
+        createPolicyWithAccountsCall {
+            admin: SENDER,
+            policyType: PolicyType::BLACKLIST,
+            accounts: vec![RECIPIENT],
+        }
+        .abi_encode(),
+    );
+    push(
+        reg,
+        modifyPolicyWhitelistCall {
+            policyId: 2,
+            account: SENDER,
+            allowed: true,
+        }
+        .abi_encode(),
+    );
+    push(
+        reg,
+        modifyPolicyWhitelistCall {
+            policyId: 2,
+            account: tok,
+            allowed: true,
+        }
+        .abi_encode(),
+    );
+    push(
+        reg,
+        modifyPolicyBlacklistCall {
+            policyId: 3,
+            account: RECIPIENT,
+            restricted: false,
+        }
+        .abi_encode(),
+    );
+    push(
+        reg,
+        setPolicyAdminCall {
+            policyId: 3,
+            admin: RECIPIENT,
+        }
+        .abi_encode(),
+    );
+    push(
+        reg,
+        createCompoundPolicyCall {
+            senderPolicyId: 2,
+            recipientPolicyId: 2,
+            mintRecipientPolicyId: 1,
+        }
+        .abi_encode(),
+    );
+    push(
+        tok,
+        ITIP20::changeTransferPolicyIdCall { newPolicyId: 4 }.abi_encode(),
+    );
+    if !hardfork.is_t7() {
+        push(
+            tok,
+            ITIP20::setRewardRecipientCall { recipient: SENDER }.abi_encode(),
+        );
+        push(
+            tok,
+            ITIP20::distributeRewardCall {
+                amount: U256::from(1_000),
+            }
+            .abi_encode(),
+        );
+    }
+    push(tok, ITIP20::claimRewardsCall {}.abi_encode());
+
+    let outcome = run(
+        genesis(),
+        vec![block(BlockHeaderInput::Context(context(hardfork, 0)), txs)],
+    );
+    assert_eq!(outcome.error, ErrorClass::None, "at {hardfork:?}");
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|r| r.outcome == TxOutcome::Success),
+        "{:?}",
+        outcome.receipts
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    for check in Area::Tip403
+        .checks()
+        .into_iter()
+        .filter(|c| c.meta().applies(&hardfork))
+    {
+        assert!(
+            counts(&outcome, check.id()).1 > 0,
+            "{} not armed at {hardfork:?}",
+            check.id()
+        );
+    }
+}
+
+#[test]
+fn validator_config_v1_and_v2_changes_hold_every_check_they_arm() {
+    assert!(
+        crate::crypto::enable(),
+        "no input ran before mocks were enabled"
+    );
+    let val = |b: u8| Address::repeat_byte(b);
+    let pk = |seed: u64| B256::from(PublicKey::from_seed(seed));
+    let sign_v2 =
+        |key: B256, ns: &[u8], addr: Address, ing: &str, egr: &str, fee: Option<Address>| {
+            let mut hasher = Keccak256::new();
+            hasher.update(CHAIN_ID.to_be_bytes());
+            hasher.update(VALIDATOR_CONFIG_V2_ADDRESS.as_slice());
+            hasher.update(addr.as_slice());
+            hasher.update([ing.len() as u8]);
+            hasher.update(ing.as_bytes());
+            hasher.update([egr.len() as u8]);
+            hasher.update(egr.as_bytes());
+            if let Some(fee) = fee {
+                hasher.update(fee.as_slice());
+            }
+            Bytes::from(mock::ed25519(
+                key.as_slice(),
+                ns,
+                hasher.finalize().as_slice(),
+            ))
+        };
+
+    let (val1, val2, val3, val4, val5, new_owner) = (
+        val(0x11),
+        val(0x22),
+        val(0x33),
+        val(0x44),
+        val(0x55),
+        val(0x66),
+    );
+    let (pk1, pk2, pk3, pk4, pk5) = (pk(1), pk(2), pk(3), pk(4), pk(5));
+    let mut nonces: BTreeMap<Address, u64> = BTreeMap::new();
+    let mut mk = |sender: Address, to: Address, input: Vec<u8>| {
+        let nonce = nonces.entry(sender).or_default();
+        let tx = call(*nonce, to, input.into(), 5_000_000);
+        *nonce += 1;
+        (sender, tx)
+    };
+
+    // Block 1 (height 10): exercise V1 add, self-update, address rotation, status toggles and DKG,
+    // then migrate V1 -> V2 (active, inactive and skipped), deactivate pre-init, and initialize V2.
+    let mut pairs = vec![
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_ADDRESS,
+            IValidatorConfig::addValidatorCall {
+                newValidatorAddress: val1,
+                publicKey: pk1,
+                active: true,
+                inboundAddress: "10.0.0.1:8000".into(),
+                outboundAddress: "10.0.0.1:9000".into(),
+            }
+            .abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_ADDRESS,
+            IValidatorConfig::addValidatorCall {
+                newValidatorAddress: val2,
+                publicKey: pk2,
+                active: false,
+                inboundAddress: "10.0.0.2:8000".into(),
+                outboundAddress: "10.0.0.2:9000".into(),
+            }
+            .abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_ADDRESS,
+            IValidatorConfig::addValidatorCall {
+                newValidatorAddress: val3,
+                publicKey: pk1,
+                active: true,
+                inboundAddress: "10.0.0.3:8000".into(),
+                outboundAddress: "10.0.0.3:9000".into(),
+            }
+            .abi_encode(),
+        ),
+        mk(
+            val1,
+            VALIDATOR_CONFIG_ADDRESS,
+            IValidatorConfig::updateValidatorCall {
+                newValidatorAddress: val4,
+                publicKey: pk1,
+                inboundAddress: "10.0.0.4:8000".into(),
+                outboundAddress: "10.0.0.4:9000".into(),
+            }
+            .abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_ADDRESS,
+            IValidatorConfig::changeValidatorStatusCall {
+                validator: val2,
+                active: true,
+            }
+            .abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_ADDRESS,
+            IValidatorConfig::changeValidatorStatusByIndexCall {
+                index: 1,
+                active: false,
+            }
+            .abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_ADDRESS,
+            IValidatorConfig::setNextFullDkgCeremonyCall { epoch: 7 }.abi_encode(),
+        ),
+        // Reverse-order V1 -> V2 migration: idx 2 (active), idx 1 (inactive), idx 0 (skipped dup pk).
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::migrateValidatorCall { idx: 2 }.abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::migrateValidatorCall { idx: 1 }.abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::migrateValidatorCall { idx: 0 }.abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::initializeIfMigratedCall {}.abi_encode(),
+        ),
+        // V2 post-init lifecycle: add, rotate, setIpAddresses, setFeeRecipient,
+        // transferValidatorOwnership, deactivate (swap-and-pop), DKG and transferOwnership.
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::addValidatorCall {
+                validatorAddress: val5,
+                publicKey: pk3,
+                ingress: "10.0.0.5:8000".into(),
+                egress: "10.0.0.5".into(),
+                feeRecipient: val5,
+                signature: sign_v2(
+                    pk3,
+                    VALIDATOR_NS_ADD,
+                    val5,
+                    "10.0.0.5:8000",
+                    "10.0.0.5",
+                    Some(val5),
+                ),
+            }
+            .abi_encode(),
+        ),
+        mk(
+            val5,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::rotateValidatorCall {
+                idx: 2,
+                publicKey: pk4,
+                ingress: "10.0.0.6:8000".into(),
+                egress: "10.0.0.6".into(),
+                signature: sign_v2(
+                    pk4,
+                    VALIDATOR_NS_ROTATE,
+                    val5,
+                    "10.0.0.6:8000",
+                    "10.0.0.6",
+                    None,
+                ),
+            }
+            .abi_encode(),
+        ),
+        mk(
+            val5,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::setIpAddressesCall {
+                idx: 2,
+                ingress: "10.0.0.7:8000".into(),
+                egress: "10.0.0.7".into(),
+            }
+            .abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::setFeeRecipientCall {
+                idx: 2,
+                feeRecipient: new_owner,
+            }
+            .abi_encode(),
+        ),
+        mk(
+            val5,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::transferValidatorOwnershipCall {
+                idx: 2,
+                newAddress: val1,
+            }
+            .abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::addValidatorCall {
+                validatorAddress: val5,
+                publicKey: pk5,
+                ingress: "10.0.0.8:8000".into(),
+                egress: "10.0.0.8".into(),
+                feeRecipient: val5,
+                signature: sign_v2(
+                    pk5,
+                    VALIDATOR_NS_ADD,
+                    val5,
+                    "10.0.0.8:8000",
+                    "10.0.0.8",
+                    Some(val5),
+                ),
+            }
+            .abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::deactivateValidatorCall { idx: 0 }.abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::setNetworkIdentityRotationEpochCall { epoch: 9 }.abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_V2_ADDRESS,
+            IValidatorConfigV2::transferOwnershipCall {
+                newOwner: new_owner,
+            }
+            .abi_encode(),
+        ),
+        mk(
+            SENDER,
+            VALIDATOR_CONFIG_ADDRESS,
+            IValidatorConfig::changeOwnerCall {
+                newOwner: new_owner,
+            }
+            .abi_encode(),
+        ),
+    ];
+    let (senders, txs): (Vec<_>, Vec<_>) = pairs.drain(..).unzip();
+    let header = BlockHeaderInput::Context(BlockContextInput {
+        block_number: 10,
+        ..context(TempoHardfork::T14, 0)
+    });
+    let blk = TempoBlock {
+        header,
+        txs,
+        senders,
+    };
+    // Start V2 uninitialized (slot 0 = 0) so the block exercises V1 -> V2 migration and init.
+    let v2_uninit = AccountInput {
+        code: Bytes::from_static(&[0xef]),
+        storage: BTreeMap::from([(U256::ZERO, U256::ZERO)]),
+        ..Default::default()
+    };
+    let pre_state = PreState::Genesis(one_account(VALIDATOR_CONFIG_V2_ADDRESS, v2_uninit));
+    let outcome = run(pre_state, vec![blk]);
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success),
+        "{:?}",
+        outcome.receipts
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    for check in validator_config::v1::CHECKS
+        .iter()
+        .map(|c| c.id)
+        .chain(validator_config::v2::CHECKS.iter().map(|c| c.id))
+    {
+        assert!(counts(&outcome, check).1 > 0, "{check} is not armed");
+    }
+}
+
+#[test]
+fn tip403_probes_tolerate_an_exact_pre_state() {
+    let create = ITIP403Registry::createPolicyCall {
+        admin: SENDER,
+        policyType: ITIP403Registry::PolicyType::WHITELIST,
+    }
+    .abi_encode();
+    let claim = ITIP20::claimRewardsCall {}.abi_encode();
+    let blk = t4_block(vec![
+        call(0, TIP403_REGISTRY_ADDRESS, create.into(), 2_000_000),
+        call(1, PATH_USD_ADDRESS, claim.into(), 2_000_000),
+    ]);
+    let state = exact_genesis(StateInput::default(), std::slice::from_ref(&blk));
+    let outcome = run(exact(state), vec![blk]);
+    assert_eq!(outcome.error, ErrorClass::None);
+    assert_eq!(outcome.invariant_failures, []);
+    assert!(counts(&outcome, "TEMPO-TIP403-COUNTER").1 > 0);
+    assert!(counts(&outcome, "TEMPO-TIP403-BUILTINS").1 > 0);
+    assert!(counts(&outcome, "TEMPO-TIP403-REWARD-CLAIM-PRE-T9").1 > 0);
+}
+
+#[test]
+fn tip403_compound_policies_are_gated_to_t2() {
+    use tempo_contracts::precompiles::ITIP403Registry::{
+        PolicyType, createPolicyCall, setPolicyAdminCall,
+    };
+    use tempo_precompiles::tip403_registry::slots as tip403_slots;
+
+    let make_t1_block = |tx: Bytes| {
+        let header = context(TempoHardfork::T1, 0);
+        let system_input: Bytes = [
+            &[0xc0u8][..],
+            &U256::from(header.block_number).to_be_bytes::<32>(),
+        ]
+        .concat()
+        .into();
+        let system_tx: Bytes = TempoTxEnvelope::Legacy(
+            TxLegacy {
+                chain_id: Some(CHAIN_ID),
+                nonce: 0,
+                gas_price: 0,
+                gas_limit: 0,
+                to: TxKind::Call(Address::ZERO),
+                value: U256::ZERO,
+                input: system_input,
+            }
+            .into_signed(Signature::new(U256::ZERO, U256::ZERO, false)),
+        )
+        .encoded_2718()
+        .into();
+        TempoBlock {
+            header: BlockHeaderInput::Context(header),
+            txs: vec![tx, system_tx],
+            senders: vec![SENDER, Address::ZERO],
+        }
+    };
+
+    // Valid T1 state: simple policy views and pre-T2 compound absence hold; T2 compound views stay inactive.
+    let create = call(
+        0,
+        TIP403_REGISTRY_ADDRESS,
+        createPolicyCall {
+            admin: SENDER,
+            policyType: PolicyType::WHITELIST,
+        }
+        .abi_encode()
+        .into(),
+        2_000_000,
+    );
+    let (outcome, rejection) = run_on(
+        &Tempo,
+        input(
+            PreState::Genesis(genesis_state()),
+            vec![make_t1_block(create)],
+        ),
+    );
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.receipts.len(), 2);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(outcome.invariant_failures, []);
+    assert!(counts(&outcome, "TEMPO-TIP403-POLICY-VIEWS").1 > 0);
+    assert!(counts(&outcome, "TEMPO-TIP403-NO-COMPOUND-PRE-T2").1 > 0);
+    assert!(
+        !outcome
+            .invariant_counts
+            .contains_key("TEMPO-TIP403-COMPOUND-VIEWS")
+    );
+
+    // Unreachable T1 pre-state with a stored COMPOUND record is rejected as BrokenPreState
+    // rather than surfacing downstream IMMUTABLE/CALL failures.
+    let mut bad_state = genesis_state();
+    let reg = bad_state
+        .accounts
+        .entry(TIP403_REGISTRY_ADDRESS)
+        .or_default();
+    let record_slot = U256::from(2u64).mapping_slot(tip403_slots::POLICY_RECORDS);
+    let packed =
+        (U256::from_be_slice(SENDER.as_slice()) << 8) | U256::from(PolicyType::COMPOUND as u8);
+    reg.storage
+        .insert(tip403_slots::POLICY_ID_COUNTER, U256::from(3u64));
+    reg.storage.insert(record_slot, packed);
+    let mutate_compound = call(
+        0,
+        TIP403_REGISTRY_ADDRESS,
+        setPolicyAdminCall {
+            policyId: 2,
+            admin: RECIPIENT,
+        }
+        .abi_encode()
+        .into(),
+        2_000_000,
+    );
+    let (outcome, rejection) = run_on(
+        &Tempo,
+        input(
+            PreState::Genesis(bad_state),
+            vec![make_t1_block(mutate_compound)],
+        ),
+    );
+    assert_eq!(outcome.error, ErrorClass::BrokenPreState, "{rejection:?}");
+    assert!(
+        outcome
+            .invariant_failures
+            .iter()
+            .any(|f| f.violation.id == "TEMPO-TIP403-NO-COMPOUND-PRE-T2"),
+        "{:?}",
+        outcome.invariant_failures
+    );
+}
+
+#[test_case(TempoHardfork::T4)]
+#[test_case(TempoHardfork::T8)]
+#[test_case(TempoHardfork::T15)]
+fn virtual_address_operations_hold_every_check_they_arm(hardfork: TempoHardfork) {
+    let base = Address::with_last_byte(1) | PATH_USD_ADDRESS;
+    let salt = B256::from(U256::from(0xabf52bafu64));
+    let hash = keccak256((SENDER, salt).abi_encode_packed());
+    let to = Address::new_virtual(MasterId::from_slice(&hash[4..8]), UserTag::repeat_byte(1));
+    let (memo, amt, from) = (B256::repeat_byte(0x11), U256::from(50), SENDER);
+
+    let mut txs = Vec::new();
+    let mut push = |target: Address, data: Vec<u8>| {
+        let nonce = txs.len() as u64;
+        txs.push(call(nonce, target, data.into(), 5_000_000));
+    };
+    push(
+        ADDRESS_REGISTRY_ADDRESS,
+        IAddressRegistry::registerVirtualMasterCall { salt }.abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::transferCall { to, amount: amt }.abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::transferWithMemoCall {
+            to,
+            amount: amt,
+            memo,
+        }
+        .abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::approveCall {
+            spender: from,
+            amount: U256::from(200),
+        }
+        .abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::transferFromCall {
+            from,
+            to,
+            amount: amt,
+        }
+        .abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::approveCall {
+            spender: from,
+            amount: U256::MAX,
+        }
+        .abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::transferFromWithMemoCall {
+            from,
+            to,
+            amount: amt,
+            memo,
+        }
+        .abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        IRolesAuth::grantRoleCall {
+            role: ISSUER_ROLE,
+            account: from,
+        }
+        .abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::mintCall { to, amount: amt }.abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::mintWithMemoCall {
+            to,
+            amount: amt,
+            memo,
+        }
+        .abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::setRewardRecipientCall {
+            recipient: RECIPIENT,
+        }
+        .abi_encode(),
+    );
+    // Blacklist SENDER on base so a subsequent virtual transfer on pathUSD probes BLOCKED_MASTER.
+    push(
+        TIP403_REGISTRY_ADDRESS,
+        ITIP403Registry::createPolicyWithAccountsCall {
+            admin: from,
+            policyType: ITIP403Registry::PolicyType::BLACKLIST,
+            accounts: vec![from],
+        }
+        .abi_encode(),
+    );
+    push(
+        base,
+        ITIP20::changeTransferPolicyIdCall { newPolicyId: 2 }.abi_encode(),
+    );
+    push(
+        PATH_USD_ADDRESS,
+        ITIP20::transferCall { to, amount: amt }.abi_encode(),
+    );
+
+    let outcome = run(
+        genesis(),
+        vec![block(BlockHeaderInput::Context(context(hardfork, 0)), txs)],
+    );
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success),
+        "{:?}",
+        outcome.receipts
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    for check in virtual_addresses::CHECKS
+        .iter()
+        .map(|c| (c.id, c.meta.applies(&hardfork)))
+        .chain(
+            virtual_addresses::probe::CHECKS
+                .iter()
+                .map(|c| (c.id, c.meta.applies(&hardfork))),
+        )
+    {
+        if check.1 {
+            assert!(
+                counts(&outcome, check.0).1 > 0,
+                "{} is not armed at {hardfork:?}",
+                check.0
+            );
+        }
+    }
 }

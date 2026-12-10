@@ -11,7 +11,7 @@
 
 use std::fmt;
 
-use alloy_primitives::{Address, TxHash};
+use alloy_primitives::{Address, TxHash, U256};
 pub use invariants_core::{
     AnyCheck, Checked, Observe, ObserveError, Replay, Report, Step, StepChecked, Verdict, Views,
     Violation, view,
@@ -28,9 +28,13 @@ pub mod fee_amm;
 pub mod keychain;
 pub mod model;
 pub mod receive_policy;
+pub mod signature_verifier;
 pub mod storage;
 pub mod tip20;
+pub mod tip403;
 pub mod tx;
+pub mod validator_config;
+pub mod virtual_addresses;
 
 /// A Tempo check, applying from and until the hardforks its metadata names.
 pub type Check<C> = invariants_core::Check<C, TempoHardfork>;
@@ -48,6 +52,8 @@ pub struct Tx {
     pub success: bool,
     /// The gas it spent before the refund, execution and state gas together.
     pub gas_spent: u64,
+    /// The most fee it may pay, which the fee manager plans its fee swap for.
+    pub fee_limit: U256,
     /// Who its signatures authorize it for.
     pub authority: configurable_account::Authority,
 }
@@ -169,14 +175,24 @@ macro_rules! areas {
 areas! {
     Tip20 {
         diff: [tip20::DIFF_CHECKS],
-        model: tip20::check => [tip20::CHECKS, tip20::roles::CHECKS],
+        model: tip20::check => [
+            tip20::CHECKS,
+            tip20::roles::CHECKS,
+            tip20::calls::CHECKS,
+            tip20::rewards::CHECKS,
+            tip20::factory::CHECKS,
+        ],
+    }
+    Tip403 {
+        model: tip403::check => [tip403::CHECKS, tip403::probe::CHECKS, tip403::rewards::CHECKS],
+        view: tip403::VIEW => "The TIP-403 registry's views answer.",
     }
     FeeAmm {
         model: fee_amm::check => [fee_amm::CHECKS, fee_amm::exit::CHECKS],
         view: fee_amm::VIEW => "The fee manager's views answer.",
     }
     Dex {
-        model: dex::check => [dex::CHECKS, dex::FLOW_CHECKS],
+        model: dex::check => [dex::CHECKS, dex::FLOW_CHECKS, dex::stale::CHECKS],
         view: dex::VIEW => "The stablecoin DEX's views answer.",
     }
     ConfigurableAccount {
@@ -186,11 +202,24 @@ areas! {
         ],
         view: configurable_account::VIEW => "The configurable account precompile's views answer.",
     }
+    ValidatorConfig {
+        model: validator_config::check => [validator_config::v1::CHECKS, validator_config::v2::CHECKS],
+    }
+    VirtualAddresses {
+        model: virtual_addresses::check => [
+            virtual_addresses::CHECKS,
+            virtual_addresses::probe::CHECKS,
+        ],
+        view: virtual_addresses::VIEW => "The address registry's views answer.",
+    }
     Keychain {
         unrun: [keychain::CHECKS],
     }
     ReceivePolicy {
         unrun: [receive_policy::CHECKS],
+    }
+    SignatureVerifier {
+        model: signature_verifier::check => [signature_verifier::CHECKS],
     }
     Tx {
         tx: [tx::CHECKS],
