@@ -1,9 +1,9 @@
 //! The call frames and kept storage writes of each transaction, recorded by an inspector on the
 //! block's EVM.
 
-use std::{cell::RefCell, collections::HashMap, mem, rc::Rc};
+use std::{cell::RefCell, mem, rc::Rc};
 
-use alloy_primitives::{Bytes, Log};
+use alloy_primitives::{Bytes, Log, U256, map::HashMap};
 use evm2::{
     EvmTypesHost, Inspector, InspectorConfig, JournalEntry,
     evm::State,
@@ -126,37 +126,34 @@ impl Trace {
 /// undone, in the order they ran. Each wrote the value the next write of its slot replaced, or else
 /// the slot's current value. `None` when a written persistent slot is not in the state.
 fn kept_writes(state: &mut State<'_>) -> Option<Vec<TxWrite>> {
-    let journal: Vec<_> = state
-        .journal()
-        .iter()
-        .filter_map(|entry| match *entry {
+    let mut writes = Vec::<TxWrite>::new();
+    // The index of each slot's latest write, whose `after` is read from the state once the journal
+    // is walked.
+    let mut latest: HashMap<_, _> = HashMap::default();
+    for entry in state.journal() {
+        let (transient, address, slot, before) = match *entry {
             JournalEntry::StorageChange {
                 address,
                 key,
                 previous,
-            } => Some((false, address, key, previous)),
+            } => (false, address, key, previous),
             // An absent transient slot reads zero.
             JournalEntry::TransientStorageChange {
                 address,
                 key,
                 previous,
-            } => Some((true, address, key, previous.unwrap_or_default())),
-            _ => None,
-        })
-        .collect();
-    let mut replaced = HashMap::new();
-    let mut writes = Vec::with_capacity(journal.len());
-    for (transient, address, slot, before) in journal.into_iter().rev() {
-        let after = match replaced.insert((transient, address, slot), before) {
-            Some(after) => after,
-            None if transient => state.tload(&address, &slot),
-            None => state.get_storage(&address, &slot)?,
+            } => (true, address, key, previous.unwrap_or_default()),
+            _ => continue,
         };
+        if let Some(index) = latest.insert((transient, address, slot), writes.len()) {
+            let (TxWrite::Persistent(replaced) | TxWrite::Transient(replaced)) = &mut writes[index];
+            replaced.after = before;
+        }
         let change = SlotChange {
             address,
             slot,
             before,
-            after,
+            after: U256::ZERO,
         };
         writes.push(if transient {
             TxWrite::Transient(change)
@@ -164,7 +161,14 @@ fn kept_writes(state: &mut State<'_>) -> Option<Vec<TxWrite>> {
             TxWrite::Persistent(change)
         });
     }
-    writes.reverse();
+    for ((transient, address, slot), index) in latest {
+        let (TxWrite::Persistent(change) | TxWrite::Transient(change)) = &mut writes[index];
+        change.after = if transient {
+            state.tload(&address, &slot)
+        } else {
+            state.get_storage(&address, &slot)?
+        };
+    }
     Some(writes)
 }
 
@@ -224,7 +228,7 @@ impl Inspector<TempoEvmTypes> for Tracer {
 mod tests {
     use super::*;
 
-    use alloy_primitives::{Address, U256};
+    use alloy_primitives::Address;
 
     fn frame(parent: Option<usize>, returned: bool, logs: std::ops::Range<usize>) -> Frame {
         Frame {
