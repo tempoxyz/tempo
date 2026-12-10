@@ -105,17 +105,18 @@ impl WithdrawalProcessor {
     /// pass that a wake or the timer started skipped its token, so that wake still retries the
     /// token once. Otherwise it waits for the next wake or timer, as a failed pass does, so failing
     /// tokens never retrigger each other. A pass's reads and each token's drain have their own
-    /// deadlines. Passes and drains in progress are abandoned at shutdown; a transaction already
-    /// broadcast may still land, and the next pass reads the portal again.
+    /// deadlines. Passes and drains in progress are abandoned at shutdown, and this returns only
+    /// once every drain's task has ended, so no drain signs or sends after it. A transaction
+    /// already broadcast may still land, and the next pass reads the portal again.
     #[instrument(skip_all)]
     pub(super) async fn drain_token_queues(self: &Arc<Self>, shutdown: &sync::CancellationToken) {
         let mut drains = InFlightDrains::new(self.drain_metrics.clone());
         // Whether a wake or the timer, rather than a finished drain, called for the next pass.
         let mut woken = false;
-        loop {
+        'passes: loop {
             let mut rescan = tokio::select! {
                 biased;
-                () = shutdown.cancelled() => return,
+                () = shutdown.cancelled() => break,
                 result = self.drain_token_queues_once(&mut drains, woken) => result,
             }
             .unwrap_or_else(|error| {
@@ -128,13 +129,14 @@ impl WithdrawalProcessor {
             while !(rescan || woken) {
                 tokio::select! {
                     biased;
-                    () = shutdown.cancelled() => return,
+                    () = shutdown.cancelled() => break 'passes,
                     Some(finished) = drains.join_next() => rescan = finished,
                     () = self.drain_notify.notified() => woken = true,
                     () = &mut fallback => woken = true,
                 }
             }
         }
+        drains.shutdown().await;
     }
 
     /// Reads every enabled token's queue and, unless the portal is paused, starts one
@@ -419,7 +421,7 @@ async fn within<T>(
 }
 
 /// Token drains in flight, each in a task of its own and at most one per token. Dropping this
-/// aborts them.
+/// aborts them without waiting for their tasks to end, which [`Self::shutdown`] does.
 struct InFlightDrains {
     /// Each task returns whether its drain completed a full batch, or `None` if the drain failed.
     tasks: JoinSet<Option<bool>>,
@@ -504,6 +506,14 @@ impl InFlightDrains {
             Some(full) => full || drain.is_some_and(|drain| drain.skipped),
             None => drain.is_some_and(|drain| drain.woken),
         })
+    }
+
+    /// Aborts every drain in flight and waits for its task to end. A task ends at its next await
+    /// at the latest, so a drain that was running when it was aborted has stopped once this
+    /// returns.
+    async fn shutdown(&mut self) {
+        self.tasks.shutdown().await;
+        self.tokens.clear();
     }
 
     /// Waits until `drains` more drains fit within [`MAX_IN_FLIGHT_DRAINS`].
@@ -994,6 +1004,29 @@ mod tests {
         assert!(drains.skip(TOKEN, false));
         assert_eq!(drains.join_next().await, Some(false));
         assert!(!drains.skip(TOKEN, false));
+    }
+
+    /// Shutting down returns only once every drain in flight has ended, so none is left running.
+    #[tokio::test]
+    async fn shutdown_waits_for_every_drain_to_end() {
+        let mut drains = InFlightDrains::new(QueuedWithdrawalDrainMetrics::default());
+        // Each drain holds a clone for as long as its task lives.
+        let running = Arc::new(());
+        for queue in [queue(0, 0, 1), other_queue()] {
+            let running = Arc::clone(&running);
+            drains.spawn(queue, async move {
+                let _running = running;
+                std::future::pending().await
+            });
+        }
+        // Lets both drains start, so each is waiting mid-drain.
+        task::yield_now().await;
+        assert_eq!(Arc::strong_count(&running), 3);
+
+        drains.shutdown().await;
+        assert_eq!(Arc::strong_count(&running), 1);
+        assert!(!drains.skip(TOKEN, false));
+        assert_eq!(drains.join_next().await, None);
     }
 
     /// At [`MAX_IN_FLIGHT_DRAINS`], room for one more drain takes one drain finishing, not all.
