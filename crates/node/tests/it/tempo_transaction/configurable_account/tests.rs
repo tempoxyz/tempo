@@ -956,10 +956,33 @@ async fn configurable_account_rpc_registration_revert_retry_and_rotation() -> ey
     let stale = pend(&env, &[&stale, &key_tx, &delegate_tx]).await?;
     let tx = account.transaction(&env, vec![rotate]);
     let signature = account.sign(&tx)?;
-    account.submit(&mut env, tx, signature, true).await?;
+    let receipt = account.submit(&mut env, tx, signature, true).await?;
     assert_eq!(
         commitment(&env, account.address).await?,
         next.commitment().unwrap()
+    );
+    // The rotation changes the commitment in the account's extension. The prestate diff reports
+    // the extension on both sides (#9654).
+    let diff: Value = env
+        .provider()
+        .raw_request(
+            "debug_traceTransaction".into(),
+            (
+                receipt.transaction_hash,
+                json!({"tracer": "prestateTracer", "tracerConfig": {"diffMode": true}}),
+            ),
+        )
+        .await?;
+    let address = account.address.to_string().to_lowercase();
+    assert_eq!(
+        diff["pre"][&address]["extension"],
+        json!(encode_config_commitment(initial)),
+        "{diff}"
+    );
+    assert_eq!(
+        diff["post"][&address]["extension"],
+        json!(encode_config_commitment(next.commitment().unwrap())),
+        "{diff}"
     );
     // The rotation changes the commitment, so the pool revalidates the transactions and evicts
     // them (TIP-1107).
