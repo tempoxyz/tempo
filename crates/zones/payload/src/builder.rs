@@ -941,7 +941,7 @@ fn build_advance_tempo_tx_from_parts(
     chain_id: u64,
 ) -> Recovered<TempoTxEnvelope> {
     // TIP-1196: a queue holding symmetric deposits needs one opening per entry, which only the
-    // T16 overload carries. The sequencer holds no symmetric keys yet, so every entry gets the
+    // T15 overload carries. The sequencer holds no symmetric keys yet, so every entry gets the
     // canonical unopened opening and is bounced to its refund recipient.
     let symmetric_count = deposits
         .iter()
@@ -1545,7 +1545,7 @@ mod tests {
             panic!("expected Legacy tx");
         };
         let decoded = IZoneInbox::advanceTempo_1Call::abi_decode(&signed.tx().input)
-            .expect("calldata should decode as the T16 advanceTempo overload");
+            .expect("calldata should decode as the symmetric advanceTempo overload");
 
         assert_eq!(decoded.deposits.len(), 2);
         assert_eq!(

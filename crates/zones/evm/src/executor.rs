@@ -33,7 +33,7 @@ use tempo_evm::{
 use tempo_primitives::{TempoReceipt, TempoTxEnvelope, TempoTxType};
 use zone_chainspec::ZoneChainSpec;
 use zone_precompiles::{
-    ADVANCE_TEMPO_HEADERS_SELECTOR, ADVANCE_TEMPO_SELECTOR, ADVANCE_TEMPO_T16_SELECTOR,
+    ADVANCE_TEMPO_HEADERS_SELECTOR, ADVANCE_TEMPO_SELECTOR, ADVANCE_TEMPO_SYMMETRIC_SELECTOR,
 };
 use zone_primitives::constants::{ZONE_IDENTITY_ADDRESS, ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS};
 
@@ -161,7 +161,7 @@ impl ZoneTransactionKind {
         if calls().any(|(kind, input)| {
             kind.to() == Some(&ZONE_INBOX_ADDRESS)
                 && (input.starts_with(&ADVANCE_TEMPO_SELECTOR)
-                    || input.starts_with(&ADVANCE_TEMPO_T16_SELECTOR))
+                    || input.starts_with(&ADVANCE_TEMPO_SYMMETRIC_SELECTOR))
         }) {
             return Self::AdvanceTempo;
         }

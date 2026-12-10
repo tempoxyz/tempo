@@ -116,7 +116,7 @@ fn test_router_callback_encoding_matches_tuple() {
 /// ignored, so comment-only edits don't need a new runtime.
 ///
 /// Needs `forge build --skip test` in `crates/zones/contracts`; the Zones Contracts workflow runs
-/// it. Point it at the next fork's state once a fork after T16 installs new runtimes.
+/// it. Point it at the next fork's state once a fork after T15 installs new runtimes.
 #[test_case("ZonePortal", ZONE_PORTAL_IMPL_ADDRESS)]
 #[test_case("Verifier", ZONE_VERIFIER_ADDRESS)]
 #[test_case("ZoneMessenger", ZONE_MESSENGER_ADDRESS)]
@@ -137,7 +137,7 @@ fn latest_zone_runtime_matches_solidity(contract: &str, address: Address) {
         .unwrap()
         .parse()
         .unwrap();
-    let installed = t16_zone_factory_state(Address::ZERO)
+    let installed = t15_zone_factory_state(Address::ZERO)
         .into_iter()
         .find(|account| account.address == address)
         .unwrap()
@@ -145,7 +145,7 @@ fn latest_zone_runtime_matches_solidity(contract: &str, address: Address) {
 
     assert!(
         without_metadata(&installed) == without_metadata(&compiled),
-        "the {contract} runtime installed by T16 doesn't match crates/zones/contracts: \
+        "the {contract} runtime installed by T15 doesn't match crates/zones/contracts: \
          regenerate it from the forge artifact or install the new runtime in a new hardfork"
     );
 }

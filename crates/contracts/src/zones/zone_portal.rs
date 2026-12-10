@@ -504,7 +504,7 @@ crate::sol! {
             uint128 maxFee
         ) external returns (bytes32 newCurrentDepositQueueHash);
 
-        /// TIP-1196: deposit with a symmetric encrypted payload. Active from T16.
+        /// TIP-1196: deposit with a symmetric encrypted payload. Active from T15.
         function depositSymmetric(
             address token,
             uint128 amount,

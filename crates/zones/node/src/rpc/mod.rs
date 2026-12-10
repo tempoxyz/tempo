@@ -613,7 +613,7 @@ async fn collect_tempo_witness(
     }
 
     let first_tx_input = first_tx_input.ok_or_eyre("Zone block has no advanceTempo transaction")?;
-    // TIP-1196: from T16 the opening transaction may be the overload carrying symmetric openings.
+    // TIP-1196: from T15 the opening transaction may be the overload carrying symmetric openings.
     let advance_header = if first_tx_input.starts_with(&IZoneInbox::advanceTempo_1Call::SELECTOR) {
         IZoneInbox::advanceTempo_1Call::abi_decode(first_tx_input)
             .wrap_err("decode opening advanceTempo transaction")?

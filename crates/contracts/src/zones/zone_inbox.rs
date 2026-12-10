@@ -40,7 +40,7 @@ crate::sol! {
             Deposit,
             /// TIP-1094 transfer to a zone deposit address. Active from T15.
             ZoneVirtual,
-            /// TIP-1196 deposit with a symmetric encrypted payload. Active from T16.
+            /// TIP-1196 deposit with a symmetric encrypted payload. Active from T15.
             SymmetricDeposit,
         }
 
@@ -230,7 +230,7 @@ crate::sol! {
             DecryptionData[] calldata decryptions,
             EnabledToken[] calldata enabledTokens
         ) external;
-        /// TIP-1196: `advanceTempo` with one opening per `SymmetricDeposit` entry. Active from T16.
+        /// TIP-1196: `advanceTempo` with one opening per `SymmetricDeposit` entry. Active from T15.
         function advanceTempo(
             bytes calldata header,
             QueuedDeposit[] calldata deposits,

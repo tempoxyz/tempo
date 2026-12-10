@@ -1087,7 +1087,7 @@ fn decode_advance_tempo(block: &SealedBlock<Block>) -> eyre::Result<DecodedTempo
     }
     let input = signed.tx().input.as_ref();
     let config = abi_decoder_config_for_spec(TempoHardfork::latest());
-    // TIP-1196: from T16 the builder sends the overload carrying symmetric openings.
+    // TIP-1196: from T15 the builder sends the overload carrying symmetric openings.
     let (header_bytes, deposits, enabled_tokens) = if input
         .starts_with(&IZoneInbox::advanceTempo_1Call::SELECTOR)
     {

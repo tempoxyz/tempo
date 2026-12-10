@@ -108,7 +108,7 @@ enum DepositType {
     WithdrawalBounceBack, // Internal withdrawal bounce-back entry
     Deposit, // User deposit with hidden recipient and memo
     ZoneVirtual, // TIP-1094 TIP-20 transfer to a zone deposit address (T15)
-    SymmetricDeposit // TIP-1196 deposit with a symmetric encrypted payload (T16)
+    SymmetricDeposit // TIP-1196 deposit with a symmetric encrypted payload (T15)
 }
 
 /// @notice TIP-1196 hidden payload: AES-256-CBC ciphertext of `salt || recipient || memo` and a
@@ -837,7 +837,7 @@ interface IZonePortal {
         external
         returns (bytes32 newCurrentDepositQueueHash);
 
-    /// @notice TIP-1196: deposit with a symmetric encrypted payload (T16+).
+    /// @notice TIP-1196: deposit with a symmetric encrypted payload (T15+).
     /// @dev Same access, fee, pause, enablement and refund-recipient checks as `deposit`. The
     ///      payload is not checked. Reverts with FeeTooHigh if the total fee exceeds maxFee.
     function depositSymmetric(
@@ -1495,7 +1495,7 @@ interface IZoneInbox {
     )
         external;
 
-    /// @notice TIP-1196 (T16+): `advanceTempo` with one SymmetricOpening per SymmetricDeposit
+    /// @notice TIP-1196 (T15+): `advanceTempo` with one SymmetricOpening per SymmetricDeposit
     ///         entry, in deposit order.
     /// @dev An opened entry whose commitment does not match reverts with InvalidSymmetricOpening;
     ///      an unopened entry is bounced to its refund recipient.

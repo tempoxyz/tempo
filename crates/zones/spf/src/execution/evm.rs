@@ -228,7 +228,7 @@ pub(crate) fn next_block_execution_context(
     }
 }
 
-/// Re-encodes a full import's `advanceTempo` call, using the T16 overload when the block did.
+/// Re-encodes a full import's `advanceTempo` call, using the symmetric overload when the block did.
 fn advance_tempo_calldata(tempo_import: &TempoImport) -> Option<Vec<u8>> {
     let TempoImport::Full {
         header_rlp: header,
@@ -567,16 +567,16 @@ mod tests {
             enabled_tokens: Vec::new(),
         };
 
-        let pre_t16 = super::advance_tempo_calldata(&import(None)).unwrap();
-        assert!(pre_t16.starts_with(&IZoneInbox::advanceTempo_0Call::SELECTOR));
+        let legacy = super::advance_tempo_calldata(&import(None)).unwrap();
+        assert!(legacy.starts_with(&IZoneInbox::advanceTempo_0Call::SELECTOR));
 
         let openings = vec![tempo_contracts::zones::SymmetricOpening::default()];
-        let t16 = super::advance_tempo_calldata(&import(Some(openings.clone()))).unwrap();
-        let decoded = IZoneInbox::advanceTempo_1Call::abi_decode(&t16).unwrap();
+        let symmetric = super::advance_tempo_calldata(&import(Some(openings.clone()))).unwrap();
+        let decoded = IZoneInbox::advanceTempo_1Call::abi_decode(&symmetric).unwrap();
         assert_eq!(decoded.symmetricOpenings, openings);
 
-        // An empty T16 list still replays the T16 overload.
-        let t16_empty = super::advance_tempo_calldata(&import(Some(Vec::new()))).unwrap();
-        assert!(t16_empty.starts_with(&IZoneInbox::advanceTempo_1Call::SELECTOR));
+        // An empty list still replays the symmetric overload.
+        let symmetric_empty = super::advance_tempo_calldata(&import(Some(Vec::new()))).unwrap();
+        assert!(symmetric_empty.starts_with(&IZoneInbox::advanceTempo_1Call::SELECTOR));
     }
 }
