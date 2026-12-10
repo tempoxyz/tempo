@@ -815,7 +815,7 @@ impl TempoPoolBuilder {
             .disable_balance_check()
             .with_custom_tx_type(TempoTxType::AA as u8)
             .no_eip4844()
-            .build_with_tasks(executor.clone(), blob_store.clone());
+            .build_with_tasks(executor, blob_store.clone());
 
         let aa_2d_config = AA2dPoolConfig {
             price_bump_config: pool_config.price_bumps,
