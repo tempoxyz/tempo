@@ -1,7 +1,7 @@
 use super::{
     configurable_account::ConfigurableAccountSignature,
     tempo_transaction::{TEMPO_TX_TYPE_ID, TempoTransaction},
-    tt_signature::TempoSignature,
+    tt_signature::{PrimitiveSignature, TempoSignature},
     unique_tx_identifier_from_signable,
 };
 use alloc::vec::Vec;
@@ -85,6 +85,25 @@ impl AASigned {
     /// Returns a reference to the signature.
     pub const fn signature(&self) -> &TempoSignature {
         &self.signature
+    }
+
+    /// Number of SLH-DSA signatures (TIP-1190) verifying this transaction takes: those of its
+    /// signature and of its inline key authorization.
+    pub fn slh_dsa_verification_count(&self) -> usize {
+        let count = |signatures: &[PrimitiveSignature]| {
+            signatures
+                .iter()
+                .filter(|signature| signature.is_slh_dsa())
+                .count()
+        };
+        count(self.signature.primitive_signatures())
+            + self
+                .tx
+                .key_authorization
+                .as_ref()
+                .map_or(0, |authorization| {
+                    count(authorization.signature().primitive_signatures())
+                })
     }
 
     /// Returns the transaction without signature.
@@ -810,6 +829,39 @@ pub(crate) mod tests {
         // Wrong type for typed_decode
         let result = AASigned::typed_decode(0x00, &mut [].as_ref());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn slh_dsa_verification_count_covers_every_role() {
+        use crate::transaction::{
+            KeyAuthorization, SignatureType, SlhDsa128sSignature, TempoSignature,
+        };
+        let slh = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+            public_key: B256::repeat_byte(0x11),
+            signature: Bytes::from(vec![0x22; crate::crypto::SLH_DSA_128S_SIGNATURE_LENGTH]),
+        });
+        let secp = PrimitiveSignature::Secp256k1(Signature::test_signature());
+        let count = |signature: &PrimitiveSignature,
+                     key_authorization: Option<&PrimitiveSignature>| {
+            TempoTransaction {
+                key_authorization: key_authorization.map(|signature| {
+                    KeyAuthorization::unrestricted(
+                        1,
+                        SignatureType::Secp256k1,
+                        Address::repeat_byte(0x33),
+                    )
+                    .into_signed(signature.clone())
+                }),
+                ..make_tx()
+            }
+            .into_signed(TempoSignature::Primitive(signature.clone()))
+            .slh_dsa_verification_count()
+        };
+        assert_eq!(count(&secp, None), 0);
+        assert_eq!(count(&secp, Some(&secp)), 0);
+        assert_eq!(count(&slh, None), 1);
+        assert_eq!(count(&secp, Some(&slh)), 1);
+        assert_eq!(count(&slh, Some(&slh)), 2);
     }
 
     #[test]
