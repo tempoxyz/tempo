@@ -1050,7 +1050,7 @@ The RPC uses a default-deny model. Any method not explicitly listed returns `-32
 
 **Recipient- or creator-scoped.** `zone_deriveDepositAddresses` derives TIP-1094 deposit addresses only for a master ID whose recipient or registration-named creator is the authenticated account, from the last settled zone block. The response names the master ID's recipient and creator.
 
-**Unauthenticated.** `zone_issueDepositCodes` issues up to 256 TIP-1196 symmetric deposit codes for a recipient and memo. It is the only method served without an authorization token, over HTTP only, and the node rate-limits those requests across all callers. A depositor checks each code's tag against the requested recipient and memo before using it.
+**Unauthenticated.** `zone_issueDepositCodes` issues up to 256 TIP-1196 symmetric deposit codes for a recipient and memo. It is the only method served without an authorization token, over HTTP only, and the node rate-limits those requests per client IP (IPv6 by /64) under a global cap. A depositor checks each code's tag against the requested recipient and memo before using it.
 
 Fee quotes are caller-independent: `eth_gasPrice` returns the fixed T1 gas price and `eth_maxPriorityFeePerGas` returns `0`.
 
