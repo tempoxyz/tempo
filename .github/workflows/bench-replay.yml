@@ -150,8 +150,6 @@ on:
         required: false
         default: "Replay Bench"
     secrets:
-      DEREK_UPDATE_RETH_TOKEN:
-        required: false
       TEMPO_TELEMETRY_URL:
         required: false
       GRAFANA_TEMPO:
@@ -575,15 +573,10 @@ jobs:
           name: tempo-bench-replay-${{ inputs.chain || 'mainnet' }}-results
           path: ${{ env.BENCH_WORK_DIR }}/
 
-      - name: Upload chart attachments
-        id: upload-charts
-        if: success()
-        env:
-          GH_TOKEN: ${{ secrets.DEREK_UPDATE_RETH_TOKEN }}
-        run: bash .github/scripts/bench-upload-charts.sh "$GITHUB_REPOSITORY" "$BENCH_WORK_DIR/charts" > "$BENCH_WORK_DIR/charts.md"
-
       - name: Compare & comment
         if: success() && env.BENCH_COMMENT_ID
+        env:
+          BENCH_RESULTS_ARTIFACT_URL: ${{ steps.upload-results.outputs.artifact-url }}
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         with:
           github-token: ${{ steps.github-sts.outputs.token }}
@@ -597,7 +590,10 @@ jobs:
               comment = '⚠️ Replay benchmark completed but failed to generate comparison.';
             }
 
-            comment += fs.readFileSync(process.env.BENCH_WORK_DIR + '/charts.md', 'utf8');
+            const artifactUrl = process.env.BENCH_RESULTS_ARTIFACT_URL;
+            if (artifactUrl) {
+              comment += `\n\n### Charts\n\n[Download replay results (includes chart PNGs)](${artifactUrl})\n`;
+            }
 
             const jobUrl = process.env.BENCH_JOB_URL || `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const chain = process.env.BENCH_CHAIN || 'mainnet';
@@ -615,6 +611,8 @@ jobs:
 
       - name: Write job summary
         if: success()
+        env:
+          BENCH_RESULTS_ARTIFACT_URL: ${{ steps.upload-results.outputs.artifact-url }}
         run: |
           {
             echo "Chain: \`${BENCH_CHAIN:-mainnet}\`"
@@ -626,7 +624,10 @@ jobs:
           if [ -f "$BENCH_WORK_DIR/comment.md" ]; then
             cat "$BENCH_WORK_DIR/comment.md" >> "$GITHUB_STEP_SUMMARY"
           fi
-          cat "$BENCH_WORK_DIR/charts.md" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$BENCH_RESULTS_ARTIFACT_URL" ]]; then
+            printf '\n\n### Charts\n\n[Download replay results (includes chart PNGs)](%s)\n' \
+              "$BENCH_RESULTS_ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       # The benchmark checkout can be an older PR commit. Use the scripts
       # from this run's workflow revision, not the commit being benchmarked.
@@ -681,7 +682,6 @@ jobs:
           STEP_RESULTS_OUTCOME: ${{ steps.results.outcome }}
           STEP_CHARTS_OUTCOME: ${{ steps.charts.outcome }}
           STEP_UPLOAD_RESULTS_OUTCOME: ${{ steps.upload-results.outcome }}
-          STEP_UPLOAD_CHARTS_OUTCOME: ${{ steps.upload-charts.outcome }}
         with:
           script: |
             const stepsStatus = [
@@ -692,7 +692,6 @@ jobs:
               ['parsing results', process.env.STEP_RESULTS_OUTCOME],
               ['generating charts', process.env.STEP_CHARTS_OUTCOME],
               ['uploading results', process.env.STEP_UPLOAD_RESULTS_OUTCOME],
-              ['uploading chart attachments', process.env.STEP_UPLOAD_CHARTS_OUTCOME],
             ];
             const failed = stepsStatus.find(([, outcome]) => outcome === 'failure');
             const failedStep = failed ? failed[0] : 'unknown step';
