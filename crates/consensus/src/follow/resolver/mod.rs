@@ -36,7 +36,7 @@ use tempo_primitives::Block as TempoBlock;
 use tokio::select;
 use tracing::{debug, error, instrument, warn};
 
-use crate::consensus::{Block, Digest};
+use crate::consensus::{Block, Digest, block};
 
 #[cfg(test)]
 mod test;
@@ -270,7 +270,8 @@ async fn resolve_block<P: BlockProvider, U: Upstream, N: BlockNetwork>(
 async fn resolve_finalized<U: Upstream>(upstream: &U, height: Height) -> Option<Bytes> {
     let certified_block = upstream.get_finalization(height).await?;
 
-    let consensus_block = Block::try_from_execution_block(certified_block.block)
+    let consensus_block = block::Builder::new(certified_block.block)
+        .try_build()
         .inspect_err(|error| warn!(%error, "upstream finalized block failed validation"))
         .ok()?;
 
@@ -321,7 +322,8 @@ where
     fn get_block(&self, digest: Digest) -> impl Future<Output = Option<Block>> + Send + 'static {
         let client = self.clone();
         async move {
-            Block::try_from_execution_block(client.get_full_block(digest.0).await)
+            block::Builder::new(client.get_full_block(digest.0).await)
+                .try_build()
                 .inspect_err(|error| warn!(%error, %digest, "devp2p block failed validation"))
                 .ok()
         }

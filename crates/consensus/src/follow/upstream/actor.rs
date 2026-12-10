@@ -33,7 +33,7 @@ use tracing::{debug, debug_span, instrument, warn, warn_span};
 use url::Url;
 
 use crate::{
-    consensus::{Block, Digest},
+    consensus::{Block, Digest, block},
     utils::OptionFuture,
 };
 
@@ -575,7 +575,9 @@ async fn get_block(
     let block = block
         .map(|block| {
             ensure!(block.hash() == digest.0, "mismatched block hash");
-            Block::try_from_execution_block(block).wrap_err("upstream block is invalid")
+            block::Builder::new(block)
+                .try_build()
+                .wrap_err("upstream block is invalid")
         })
         .transpose()?;
 

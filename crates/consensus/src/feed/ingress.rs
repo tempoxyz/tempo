@@ -73,14 +73,14 @@ mod tests {
     use tempo_primitives::{Block as TempoBlock, BlockBody, TempoHeader};
 
     use super::Mailbox;
-    use crate::consensus::block::Block;
+    use crate::consensus::block;
 
     #[test]
     fn forwards_tips_and_acknowledges_blocks() {
         block_on(async {
             let (sender, mut receiver) = futures::channel::mpsc::unbounded();
             let mut mailbox = Mailbox::new(sender);
-            let block = Block::try_from_execution_block(SealedBlock::seal_slow(TempoBlock {
+            let block = block::Builder::new(SealedBlock::seal_slow(TempoBlock {
                 header: TempoHeader {
                     inner: Header {
                         number: 1,
@@ -90,6 +90,7 @@ mod tests {
                 },
                 body: BlockBody::default(),
             }))
+            .try_build()
             .expect("test block should be valid");
 
             let _ = mailbox.report(Update::Tip(

@@ -43,7 +43,10 @@ use tracing::{Level, debug, info, instrument, warn};
 
 use super::parent_state::TempoParentState;
 use crate::{
-    consensus::{Digest, block::Block},
+    consensus::{
+        Digest,
+        block::{self, Block},
+    },
     executor::DeferredCeremonyOutput,
 };
 
@@ -231,9 +234,10 @@ impl Inner {
         let payload_validation_work_elapsed = payload.validation_work_duration();
         let validation_latency_elapsed = payload.validation_latency_duration();
         let (block, execution_block_encoded) = payload.into_consensus_execution_payload();
-        let proposal =
-            Block::try_from_execution_block_with_checked_body(block, execution_block_encoded)
-                .wrap_err("built an invalid proposal")?;
+        let proposal = block::Builder::new(block)
+            .encoded(execution_block_encoded)
+            .build_unchecked()
+            .wrap_err("built an invalid proposal")?;
         let proposal_elapsed = window_opened.elapsed();
         // Reserve the full validation estimate when pacing an early-finished proposal.
         let return_after = return_budget.saturating_sub(validation_latency_elapsed);

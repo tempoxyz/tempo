@@ -31,7 +31,7 @@ use reth_provider::{ProviderError, ProviderResult};
 use tempo_primitives::{Block as TempoBlock, BlockBody, TempoHeader};
 
 use crate::{
-    consensus::block::Block,
+    consensus::block::{self, Block},
     storage::{
         REPLAY_BUFFER, WRITE_BUFFER,
         hybrid::{FinalizedBlocksProvider, Prunable},
@@ -68,7 +68,8 @@ pub(in crate::storage) fn make_block(height: u64, parent_hash: B256) -> Block {
     };
     let body = BlockBody::default();
     let inner = TempoBlock { header, body };
-    Block::try_from_execution_block(SealedBlock::seal_slow(inner))
+    block::Builder::new(SealedBlock::seal_slow(inner))
+        .try_build()
         .expect("test block should be valid")
 }
 

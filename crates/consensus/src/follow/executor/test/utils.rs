@@ -28,7 +28,7 @@ use tempo_primitives::{
 use tokio::sync::watch;
 
 use super::super::{ExecutionEngine, FinalizedBlockProvider, Marshal};
-use crate::consensus::block::Block;
+use crate::consensus::block::{self, Block};
 
 pub(super) fn make_block(height: u64, parent_hash: B256) -> Block {
     make_block_at_round(height, parent_hash, Round::zero())
@@ -53,7 +53,8 @@ pub(super) fn make_block_at_round(height: u64, parent_hash: B256, round: Round) 
         header,
         body: BlockBody::default(),
     };
-    Block::try_from_execution_block(SealedBlock::seal_slow(inner))
+    block::Builder::new(SealedBlock::seal_slow(inner))
+        .try_build()
         .expect("test block should be valid")
 }
 

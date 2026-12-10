@@ -30,7 +30,10 @@ pub(crate) mod marshal {
     use tracing::{info, instrument};
 
     use crate::{
-        consensus::{Digest, block::Block},
+        consensus::{
+            Digest,
+            block::{self, Block},
+        },
         epoch::SchemeProvider,
         gossip::Certificate,
         storage::{self, Hybrid, hybrid::HeaderSource},
@@ -391,8 +394,9 @@ pub(crate) mod marshal {
             .find_sealed_or_recovered_block(genesis_hash, reth_provider::BlockSource::Any)
             .wrap_err("failed querying execution layer for genesis block")?
             .ok_or_eyre("execution layer did not contain the genesis block")?;
-        let genesis =
-            Block::try_from_execution_block(genesis).wrap_err("genesis block is invalid")?;
+        let genesis = block::Builder::new(genesis)
+            .try_build()
+            .wrap_err("genesis block is invalid")?;
         let digest = genesis.digest();
         Ok(marshal::Start::Genesis(Digested::precomputed(
             genesis, digest,
