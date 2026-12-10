@@ -132,6 +132,83 @@ impl std::ops::Deref for Block {
     }
 }
 
+/// Builds a validated [`Block`] from an execution block.
+pub(crate) struct Builder<T> {
+    execution_block: T,
+    execution_block_encoded: EncodedBlock,
+    /// Whether [`Self::build`] validates the body against the header's commitments.
+    check_body: bool,
+}
+
+impl<T> Builder<T>
+where
+    T: Into<SealedOrRecoveredBlock<tempo_primitives::Block>>,
+{
+    /// Starts building a block from `execution_block` with an empty RLP byte cache and every
+    /// check enabled.
+    pub(crate) fn new(execution_block: T) -> Self {
+        Self {
+            execution_block,
+            execution_block_encoded: EncodedBlock::default(),
+            check_body: true,
+        }
+    }
+
+    /// Shares `execution_block_encoded` as the block's RLP byte cache, which must be empty or hold
+    /// the execution block's RLP encoding. An empty cache is filled when the block is built.
+    pub(crate) fn encoded(mut self, execution_block_encoded: EncodedBlock) -> Self {
+        self.execution_block_encoded = execution_block_encoded;
+        self
+    }
+
+    /// Skips validating the body against the header's commitments, for a body the caller has
+    /// checked or that matches by construction: the payload builder computes the header's
+    /// commitments from the body it returns, so checking a payload this node built again would
+    /// only delay its proposal.
+    pub(crate) fn skip_body_check(mut self) -> Self {
+        self.check_body = false;
+        self
+    }
+
+    /// Builds the block, validating its body against its header unless
+    /// [`Self::skip_body_check`] was called, and rejecting BAL header commitments, blocks with
+    /// more than [`MAX_BLOCK_TRANSACTIONS`] transactions, and blocks whose RLP encoding exceeds
+    /// [`MAX_RLP_BLOCK_SIZE`].
+    pub(crate) fn build(self) -> Result<Block, Error> {
+        let execution_block = self.execution_block.into();
+        if self.check_body {
+            validate_body_against_header(execution_block.body(), execution_block.header())?;
+        }
+        let transaction_count = execution_block.body().transactions.len();
+        if transaction_count > MAX_BLOCK_TRANSACTIONS {
+            return Err(
+                ConsensusError::from(TempoConsensusError::TooManyTransactions {
+                    count: transaction_count,
+                    max: MAX_BLOCK_TRANSACTIONS,
+                })
+                .into(),
+            );
+        }
+        if execution_block.block_access_list_hash().is_some() {
+            return Err(ConsensusError::BlockAccessListHashUnexpected.into());
+        }
+
+        let block = Block::from_execution_block_unchecked_with_encoded_cache(
+            execution_block,
+            self.execution_block_encoded,
+        );
+        let rlp_length = block.encoded_execution_block().len();
+        if rlp_length > MAX_RLP_BLOCK_SIZE {
+            return Err(ConsensusError::BlockTooLarge {
+                rlp_length,
+                max_rlp_length: MAX_RLP_BLOCK_SIZE,
+            }
+            .into());
+        }
+        Ok(block)
+    }
+}
+
 impl Write for Block {
     fn write(&self, buf: &mut impl BufMut) {
         buf.put_slice(self.encoded_execution_block());
@@ -332,83 +409,6 @@ impl commonware_consensus::CertifiableBlock for Block {
                 }
             }
         }
-    }
-}
-
-/// Builds a validated [`Block`] from an execution block.
-pub(crate) struct Builder<T> {
-    execution_block: T,
-    execution_block_encoded: EncodedBlock,
-    /// Whether [`Self::build`] validates the body against the header's commitments.
-    check_body: bool,
-}
-
-impl<T> Builder<T>
-where
-    T: Into<SealedOrRecoveredBlock<tempo_primitives::Block>>,
-{
-    /// Starts building a block from `execution_block` with an empty RLP byte cache and every
-    /// check enabled.
-    pub(crate) fn new(execution_block: T) -> Self {
-        Self {
-            execution_block,
-            execution_block_encoded: EncodedBlock::default(),
-            check_body: true,
-        }
-    }
-
-    /// Shares `execution_block_encoded` as the block's RLP byte cache, which must be empty or hold
-    /// the execution block's RLP encoding. An empty cache is filled when the block is built.
-    pub(crate) fn encoded(mut self, execution_block_encoded: EncodedBlock) -> Self {
-        self.execution_block_encoded = execution_block_encoded;
-        self
-    }
-
-    /// Skips validating the body against the header's commitments, for a body the caller has
-    /// checked or that matches by construction: the payload builder computes the header's
-    /// commitments from the body it returns, so checking a payload this node built again would
-    /// only delay its proposal.
-    pub(crate) fn skip_body_check(mut self) -> Self {
-        self.check_body = false;
-        self
-    }
-
-    /// Builds the block, validating its body against its header unless
-    /// [`Self::skip_body_check`] was called, and rejecting BAL header commitments, blocks with
-    /// more than [`MAX_BLOCK_TRANSACTIONS`] transactions, and blocks whose RLP encoding exceeds
-    /// [`MAX_RLP_BLOCK_SIZE`].
-    pub(crate) fn build(self) -> Result<Block, Error> {
-        let execution_block = self.execution_block.into();
-        if self.check_body {
-            validate_body_against_header(execution_block.body(), execution_block.header())?;
-        }
-        let transaction_count = execution_block.body().transactions.len();
-        if transaction_count > MAX_BLOCK_TRANSACTIONS {
-            return Err(
-                ConsensusError::from(TempoConsensusError::TooManyTransactions {
-                    count: transaction_count,
-                    max: MAX_BLOCK_TRANSACTIONS,
-                })
-                .into(),
-            );
-        }
-        if execution_block.block_access_list_hash().is_some() {
-            return Err(ConsensusError::BlockAccessListHashUnexpected.into());
-        }
-
-        let block = Block::from_execution_block_unchecked_with_encoded_cache(
-            execution_block,
-            self.execution_block_encoded,
-        );
-        let rlp_length = block.encoded_execution_block().len();
-        if rlp_length > MAX_RLP_BLOCK_SIZE {
-            return Err(ConsensusError::BlockTooLarge {
-                rlp_length,
-                max_rlp_length: MAX_RLP_BLOCK_SIZE,
-            }
-            .into());
-        }
-        Ok(block)
     }
 }
 
