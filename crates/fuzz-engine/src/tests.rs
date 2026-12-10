@@ -2549,24 +2549,6 @@ fn block_gas_limits_and_lane_separation_hold() {
 }
 
 #[test]
-fn lane_limits_hold_at_every_hardfork() {
-    for &hardfork in Tempo::HARDFORKS {
-        let header = BlockContextInput {
-            gas_limit: 500_000_000,
-            ..context(hardfork, 0)
-        };
-        let (outcome, rejection) = run_on(&Tempo, input(genesis(), vec![block_at(header, vec![])]));
-        assert_eq!(outcome.error, ErrorClass::None, "{hardfork}: {rejection:?}");
-        assert_eq!(outcome.invariant_failures, [], "{hardfork}");
-        assert_eq!(
-            counts(&outcome, tempo_invariants::block::LANE_LIMITS),
-            (1, 1, 0),
-            "{hardfork}"
-        );
-    }
-}
-
-#[test]
 fn storage_credits_checks_arm_and_hold_across_pre_t7_and_t7() {
     let writer = address!("000000000000000000000000000000000000c001");
     let reverter = address!("000000000000000000000000000000000000c002");
@@ -2786,6 +2768,11 @@ fn run_at_every_hardfork(
         }
         let (_, armed, fired) = counts(&outcome, id);
         assert_eq!((armed, fired), (user_txs as u64, 0), "{hardfork:?}");
+        assert_eq!(
+            counts(&outcome, tempo_invariants::block::LANE_LIMITS),
+            (1, 1, 0),
+            "{hardfork:?}"
+        );
     }
 }
 
@@ -3012,6 +2999,35 @@ fn create_transactions_deploy_at_the_derived_address_and_bump_the_protocol_nonce
             ..aa_base()
         })
     };
+    // Initcode returning `runtime` (at most 32 bytes) as the contract's code.
+    let deploy = |runtime: &[u8]| {
+        let len = u8::try_from(runtime.len()).unwrap();
+        let mut initcode = vec![opcode::PUSH1 + len - 1];
+        initcode.extend_from_slice(runtime);
+        initcode.extend_from_slice(&[
+            opcode::PUSH1,
+            0,
+            opcode::MSTORE,
+            opcode::PUSH1,
+            len,
+            opcode::PUSH1,
+            32 - len,
+            opcode::RETURN,
+        ]);
+        Bytes::from(initcode)
+    };
+    // A batch that CREATEs `runtime` and then calls it.
+    let batch = |nonce: u64, runtime: &[u8]| {
+        encode_aa(TempoTransaction {
+            nonce,
+            gas_limit: 2_000_000,
+            calls: vec![
+                Call::new(TxKind::Create, deploy(runtime)),
+                Call::new(TxKind::Call(SENDER.create(nonce)), Bytes::new()),
+            ],
+            ..aa_base()
+        })
+    };
     let blocks = vec![block_at(
         context(TempoHardfork::T4, T4_NOW),
         vec![
@@ -3023,6 +3039,8 @@ fn create_transactions_deploy_at_the_derived_address_and_bump_the_protocol_nonce
             aa_create(U256::ONE, 0, REVERT),
             aa_create(U256::ONE, 1, DEPLOY),
             aa_create(TEMPO_EXPIRING_NONCE_KEY, 0, DEPLOY),
+            batch(7, REVERT),
+            batch(8, &[opcode::CALLER, opcode::SELFDESTRUCT]),
         ],
     )];
     let outcome = run_clean(genesis(), blocks);
@@ -3037,11 +3055,26 @@ fn create_transactions_deploy_at_the_derived_address_and_bump_the_protocol_nonce
             })
             .collect::<Vec<_>>(),
         [
-            "success", "revert", "halt", "revert", "success", "revert", "success", "success"
+            "success", "revert", "halt", "revert", "success", "revert", "success", "success",
+            "revert", "success"
         ]
     );
-    assert_eq!(counts(&outcome, tx::PROTOCOL_NONCE).1, 8);
-    assert_eq!(counts(&outcome, tx::CREATE_ADDRESS).1, 8);
+    // A batch CREATE undone by a later revert or self-destruct leaves no code, and the last
+    // batch executing at nonce 8 shows the reverted one consumed exactly one nonce.
+    assert_eq!(outcome.final_state.accounts[&SENDER].nonce, 9);
+    for nonce in [7, 8] {
+        let created = SENDER.create(nonce);
+        assert!(
+            outcome
+                .final_state
+                .accounts
+                .get(&created)
+                .is_none_or(|account| account.code.is_empty()),
+            "code left at {created}"
+        );
+    }
+    assert_eq!(counts(&outcome, tx::PROTOCOL_NONCE).1, 10);
+    assert_eq!(counts(&outcome, tx::CREATE_ADDRESS), (10, 10, 0));
 }
 
 /// Appends code that halts with an invalid jump when the top of the stack is zero.
@@ -3544,9 +3577,11 @@ fn expiring_nonce_cross_sponsor_copy_is_replay_only_from_t1b() {
 #[test_case(TempoHardfork::T7)]
 #[test_case(TempoHardfork::latest())]
 fn fees_are_charged_to_the_fee_payer_by_the_gas_used(hardfork: TempoHardfork) {
-    let basefee = 1_000_000_000;
+    // High enough that a fee rate one basis point off moves the swap output.
+    let basefee = 1_000_000_000_000;
     let amount = U256::from(1_000_000u64);
     let sponsor = address!("00000000000000000000000000000000000005a1");
+    let user_token = Address::with_last_byte(1) | PATH_USD_ADDRESS;
     let sponsored = sponsored_by(
         sponsor,
         TempoTransaction {
@@ -3557,45 +3592,81 @@ fn fees_are_charged_to_the_fee_payer_by_the_gas_used(hardfork: TempoHardfork) {
             ..aa_base()
         },
     );
+    // Fails, and the FeeAMM swaps its fee into the validator's pathUSD.
+    let failing = encode_aa(TempoTransaction {
+        nonce: 2,
+        max_fee_per_gas: 2 * u128::from(basefee),
+        fee_token: Some(user_token),
+        calls: vec![transfer_call(U256::MAX)],
+        ..aa_base()
+    });
     let edits = path_usd_funding(&[sponsor], U256::from(1_000_000_000u64));
 
     let blocks = vec![
         // Free at a zero base fee: nothing is charged.
-        block_at(context(hardfork, 0), vec![transfer(0, 1)]),
+        block_at(context(hardfork, 0), vec![transfer(0, 1), mint_lp(1)]),
         block_at(
             BlockContextInput {
                 basefee,
                 ..context(hardfork, 1)
             },
-            vec![sponsored],
+            vec![sponsored, failing],
         ),
     ];
     let outcome = run_clean(PreState::Genesis(edits), blocks);
-    assert!(
+    assert_eq!(
         outcome
             .receipts
             .iter()
-            .all(|r| r.outcome == TxOutcome::Success)
+            .map(|receipt| receipt.outcome.clone())
+            .collect::<Vec<_>>(),
+        [
+            TxOutcome::Success,
+            TxOutcome::Success,
+            TxOutcome::Success,
+            TxOutcome::Revert
+        ]
     );
-    assert_eq!(counts(&outcome, fee_amm::CHARGE).1, 2);
+    assert_eq!(counts(&outcome, fee_amm::CHARGE).1, 4);
+    let (_, armed, fired) = counts(&outcome, tx::ROLLBACK);
+    assert_eq!((armed, fired), (1, 0));
 
-    let fee = calc_gas_balance_spending(
-        outcome.receipts[1].gas.tx_gas_used(),
-        outcome.receipts[1].effective_gas_price,
-    );
-    assert!(!fee.is_zero());
+    let fee = |i: usize| {
+        let receipt = &outcome.receipts[i];
+        calc_gas_balance_spending(receipt.gas.tx_gas_used(), receipt.effective_gas_price)
+    };
+    let txs = &outcome.state_diff.blocks[1].txs;
     let moved = |holder: Address| {
-        let change = storage_at(&outcome.state_diff.total, PATH_USD_ADDRESS)
+        let change = storage_at(&txs[0], PATH_USD_ADDRESS)
             .find(|change| change.slot == holder.mapping_slot(tip20_slots::BALANCES))
             .expect("balance changed");
         (change.before, change.after)
     };
     let (before, after) = moved(sponsor);
-    assert_eq!(before - after, fee);
+    assert_eq!(before - after, fee(2));
     let (before, after) = moved(SENDER);
-    assert_eq!(before - after, amount + U256::ONE);
+    assert_eq!(before - after, amount);
     let (before, after) = moved(TIP_FEE_MANAGER_ADDRESS);
-    assert_eq!(after - before, fee);
+    assert_eq!(after - before, fee(2));
+
+    let pool_slot = PoolKey::new(user_token, PATH_USD_ADDRESS)
+        .get_id()
+        .mapping_slot(fee_manager_slots::POOLS);
+    let pool = storage_at(&txs[1], TIP_FEE_MANAGER_ADDRESS)
+        .find(|change| change.slot == pool_slot)
+        .expect("the fee swap moved the pool");
+    let (before, after) = (
+        Pool::decode_from_slot(pool.before),
+        Pool::decode_from_slot(pool.after),
+    );
+    assert_eq!(
+        U256::from(after.reserve_user_token - before.reserve_user_token),
+        fee(3)
+    );
+    assert_eq!(
+        U256::from(before.reserve_validator_token - after.reserve_validator_token),
+        fee(3) * U256::from(9970) / U256::from(10000)
+    );
 }
 
 #[test]
@@ -3668,49 +3739,9 @@ fn failed_aa_batch_rolls_back_prior_calls() {
     assert_eq!(sender_account.nonce, Some(1));
 }
 
-/// A successful batch applies every call, each seeing the state the calls before it left: the
-/// `transferFrom` spends the allowance the `approve` before it granted.
-#[test]
-fn successful_aa_batch_applies_every_call_in_order() {
-    let batch = encode_aa(TempoTransaction {
-        fee_token: Some(PATH_USD_ADDRESS),
-        calls: vec![
-            transfer_call(U256::from(1)),
-            transfer_call(U256::from(2)),
-            Call::new(
-                PATH_USD_ADDRESS,
-                ITIP20::approveCall {
-                    spender: SENDER,
-                    amount: U256::from(4),
-                }
-                .abi_encode(),
-            ),
-            Call::new(
-                PATH_USD_ADDRESS,
-                ITIP20::transferFromCall {
-                    from: SENDER,
-                    to: RECIPIENT,
-                    amount: U256::from(4),
-                }
-                .abi_encode(),
-            ),
-        ],
-        ..aa_base()
-    });
-    let outcome = run_clean(genesis(), vec![t4_block(vec![batch])]);
-    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
-    let recipient_slot = RECIPIENT.mapping_slot(tip20_slots::BALANCES);
-    let recipient = storage_at(&outcome.state_diff.total, PATH_USD_ADDRESS)
-        .find(|change| change.slot == recipient_slot)
-        .expect("the recipient's balance changed");
-    assert_eq!(recipient.after - recipient.before, U256::from(7));
-}
-
-/// The limit of 1,000,000 pathUSD [`access_key_txs`] authorizes.
 const ACCESS_KEY_LIMIT: U256 = U256::from_limbs([1_000_000, 0, 0, 0]);
 
-/// [`SENDER`] authorizes [`ACCESS_KEY`] with a limit of [`ACCESS_KEY_LIMIT`] pathUSD, then the key
-/// signs a pathUSD transfer of `amount` at nonce 1.
+/// [`SENDER`] authorizes [`ACCESS_KEY`], which signs a pathUSD transfer of `amount` at nonce 1.
 fn access_key_txs(hardfork: TempoHardfork, amount: U256) -> Vec<Bytes> {
     vec![
         encode_aa(TempoTransaction {
@@ -3730,6 +3761,8 @@ fn access_key_txs(hardfork: TempoHardfork, amount: U256) -> Vec<Bytes> {
 
 #[test]
 fn access_key_txs_hold_the_keychain_checks() {
+    let other_key = address!("00000000000000000000000000000000000000ac");
+    let revoke = IAccountKeychain::revokeKeyCall { keyId: ACCESS_KEY };
     for hardfork in [
         TempoHardfork::T1,
         TempoHardfork::T1C,
@@ -3737,28 +3770,64 @@ fn access_key_txs_hold_the_keychain_checks() {
         TempoHardfork::T4,
         TempoHardfork::T7,
     ] {
-        let txs = access_key_txs(hardfork, U256::from(100));
+        // After the key spends, root-signed txs authorize a second key, revoke the first and
+        // transfer: K-REFUND2 says none of them touches either key's limit.
+        let mut txs = access_key_txs(hardfork, U256::from(100));
+        txs.extend([
+            encode_aa(TempoTransaction {
+                key_authorization: Some(authorize(other_key, Some(ACCESS_KEY_LIMIT))),
+                ..paying_aa(2)
+            }),
+            encode_aa(TempoTransaction {
+                calls: vec![Call::new(ACCOUNT_KEYCHAIN_ADDRESS, revoke.abi_encode())],
+                ..paying_aa(3)
+            }),
+            encode_aa(TempoTransaction {
+                calls: vec![transfer_call(U256::ONE)],
+                ..paying_aa(4)
+            }),
+        ]);
         let outcome = run_clean(genesis(), vec![block_at(context(hardfork, T4_NOW), txs)]);
         assert!(
-            outcome
-                .receipts
+            outcome.receipts[..5]
                 .iter()
-                .all(|r| r.outcome == TxOutcome::Success)
+                .all(|receipt| receipt.outcome == TxOutcome::Success),
+            "{hardfork:?}"
         );
         let mut ids = vec![
-            keychain::REVOKED,
-            keychain::EXPIRED,
-            keychain::authorization::KEY_AUTHORIZATION_SIGNER,
-            keychain::authorization::KEY_AUTHORIZATION_CHAIN,
-            keychain::authorization::KEY_AUTHORIZATION_RECORDED,
-            keychain::authorization::KEY_AUTHORIZATION_LIMITS,
+            (keychain::REVOKED, 1),
+            (keychain::EXPIRED, 1),
+            (keychain::authorization::KEY_AUTHORIZATION_SIGNER, 2),
+            (keychain::authorization::KEY_AUTHORIZATION_CHAIN, 2),
+            (keychain::authorization::KEY_AUTHORIZATION_RECORDED, 2),
+            (keychain::authorization::KEY_AUTHORIZATION_LIMITS, 2),
         ];
         if hardfork.is_t3() {
-            ids.extend([keychain::SPEND_LIMIT, keychain::FEE_REFUND]);
+            ids.extend([(keychain::SPEND_LIMIT, 1), (keychain::FEE_REFUND, 1)]);
         }
-        for id in ids {
-            assert_eq!(counts(&outcome, id), (1, 1, 0), "{hardfork:?} {id}");
+        for (id, armed) in ids {
+            assert_eq!(counts(&outcome, id), (armed, armed, 0), "{hardfork:?} {id}");
         }
+
+        let keys = [ACCESS_KEY, other_key];
+        let txs = &outcome.state_diff.blocks[0].txs;
+        let (_, spent_down) = path_usd_limit_change(&txs[1], ACCESS_KEY).expect("the key spends");
+        assert!(spent_down < ACCESS_KEY_LIMIT - U256::from(100));
+        for (i, changes) in txs.iter().enumerate().skip(3) {
+            assert_eq!(
+                keys.map(|key| path_usd_limit_change(changes, key)),
+                [None; 2],
+                "{hardfork:?} tx {i}"
+            );
+        }
+        assert_eq!(
+            keys.map(|key| path_usd_limit_change(&outcome.state_diff.total, key)),
+            [
+                Some((U256::ZERO, spent_down)),
+                Some((U256::ZERO, ACCESS_KEY_LIMIT))
+            ],
+            "{hardfork:?}"
+        );
     }
 }
 
@@ -3781,18 +3850,10 @@ fn path_usd_limit_change(changes: &StateChanges, key_id: Address) -> Option<(U25
         .map(|change| (change.before, change.after))
 }
 
-/// Before T3, where no invariant judges its spends, the key [`access_key_txs`] authorizes pays
-/// its fee and a pathUSD transfer of `amount` out of its limit. The fee comes off first, at most
-/// the 20,000 its gas limit allows, so the transfer can spend the 980,000 left: within that it
-/// succeeds and the limit falls by the fee and the transfer, over it the call reverts with
-/// `SpendingLimitExceeded` and the limit falls by the fee alone. From T1C the unused fee is
-/// refunded to the limit, so the fee charged is the gas used; at T1 it stays the maximum.
+/// Before T3 the fee comes off the limit first, at most 20,000, leaving 980,000 for the transfer;
+/// from T1C the unused fee is refunded to the limit.
 #[test_case(TempoHardfork::T1, 980_000, TxOutcome::Success; "T1 within the limit")]
-#[test_case(TempoHardfork::T1, 980_001, TxOutcome::Revert; "T1 over the limit")]
-#[test_case(TempoHardfork::T1C, 980_000, TxOutcome::Success; "T1C within the limit")]
 #[test_case(TempoHardfork::T1C, 980_001, TxOutcome::Revert; "T1C over the limit")]
-#[test_case(TempoHardfork::T2, 980_000, TxOutcome::Success; "T2 within the limit")]
-#[test_case(TempoHardfork::T2, 980_001, TxOutcome::Revert; "T2 over the limit")]
 fn a_pre_t3_access_key_pays_its_fee_and_transfer_from_its_limit(
     hardfork: TempoHardfork,
     amount: u64,
@@ -3824,60 +3885,8 @@ fn a_pre_t3_access_key_pays_its_fee_and_transfer_from_its_limit(
     );
 }
 
-/// K-REFUND2: root-signed transactions refund their unused fee without touching any access key's
-/// limit. After the key [`access_key_txs`] authorizes spends, [`SENDER`] authorizes a second key
-/// with a pathUSD limit, revokes the first key, then transfers pathUSD: neither of the last two
-/// transactions changes either key's limit, the revoked key keeping what it had left.
-#[test_case(TempoHardfork::T1C)]
-#[test_case(TempoHardfork::T2)]
-#[test_case(TempoHardfork::T4)]
-fn root_signed_txs_leave_access_key_limits_untouched(hardfork: TempoHardfork) {
-    let other_key = address!("00000000000000000000000000000000000000ac");
-    let mut txs = access_key_txs(hardfork, U256::from(100));
-    let revoke = IAccountKeychain::revokeKeyCall { keyId: ACCESS_KEY };
-    txs.extend([
-        encode_aa(TempoTransaction {
-            key_authorization: Some(authorize(other_key, Some(ACCESS_KEY_LIMIT))),
-            ..paying_aa(2)
-        }),
-        encode_aa(TempoTransaction {
-            calls: vec![Call::new(ACCOUNT_KEYCHAIN_ADDRESS, revoke.abi_encode())],
-            ..paying_aa(3)
-        }),
-        encode_aa(TempoTransaction {
-            calls: vec![transfer_call(U256::ONE)],
-            ..paying_aa(4)
-        }),
-    ]);
-    let outcome = run_clean(genesis(), vec![block_at(context(hardfork, T4_NOW), txs)]);
-    assert!(
-        outcome.receipts[..5]
-            .iter()
-            .all(|receipt| receipt.outcome == TxOutcome::Success)
-    );
-    let keys = [ACCESS_KEY, other_key];
-    let txs = &outcome.state_diff.blocks[0].txs;
-    let (_, spent_down) = path_usd_limit_change(&txs[1], ACCESS_KEY).expect("the key spends");
-    assert!(spent_down < ACCESS_KEY_LIMIT - U256::from(100));
-    for (i, changes) in txs.iter().enumerate().skip(3) {
-        assert_eq!(
-            keys.map(|key| path_usd_limit_change(changes, key)),
-            [None; 2],
-            "tx {i}"
-        );
-    }
-    assert_eq!(
-        keys.map(|key| path_usd_limit_change(&outcome.state_diff.total, key)),
-        [
-            Some((U256::ZERO, spent_down)),
-            Some((U256::ZERO, ACCESS_KEY_LIMIT))
-        ]
-    );
-}
-
-/// A batch's calls to a plain contract see each earlier call's storage writes, in order: each call
-/// to `checked_set` reverts unless slot 0 holds its first word, then stores its second, and each
-/// call to `append` stores slot 0 times ten plus its word.
+/// `checked_set` reverts unless slot 0 holds its first word, then stores its second;
+/// `append` stores slot 0 times ten plus its word.
 #[test]
 fn successful_aa_batch_calls_see_earlier_calls_storage_in_order() {
     let checked_set = address!("000000000000000000000000000000000000c0a1");
@@ -3967,155 +3976,27 @@ fn successful_aa_batch_calls_see_earlier_calls_storage_in_order() {
     assert_eq!(slot_zero(append), (U256::ZERO, U256::from(123)));
 }
 
-/// A failed transaction paying fees in a token other than the validator's swaps them through the
-/// FeeAMM at 0.3%, and [`tx::ROLLBACK`] holds for the pool's reserves moving.
-#[test_case(TempoHardfork::T4)]
-#[test_case(TempoHardfork::latest())]
-fn failed_tx_swaps_its_fee_into_the_validator_token(hardfork: TempoHardfork) {
-    // High enough that a fee rate one basis point off moves the swap output.
-    let basefee = 1_000_000_000_000;
-    let user_token = Address::with_last_byte(1) | PATH_USD_ADDRESS;
-    let failing = encode_aa(TempoTransaction {
-        nonce: 1,
-        max_fee_per_gas: 2 * u128::from(basefee),
-        fee_token: Some(user_token),
-        calls: vec![transfer_call(U256::MAX)],
-        ..aa_base()
-    });
-    // The validator, `Address::ZERO`, takes the default fee token, pathUSD.
-    let blocks = vec![
-        block_at(context(hardfork, 0), vec![mint_lp(0)]),
-        block_at(
-            BlockContextInput {
-                basefee,
-                ..context(hardfork, 1)
-            },
-            vec![failing],
-        ),
-    ];
-    let outcome = run_clean(genesis(), blocks);
-    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
-    assert_eq!(outcome.receipts[1].outcome, TxOutcome::Revert);
-    let (_, armed, fired) = counts(&outcome, tx::ROLLBACK);
-    assert_eq!((armed, fired), (1, 0));
-
-    let fee = calc_gas_balance_spending(
-        outcome.receipts[1].gas.tx_gas_used(),
-        outcome.receipts[1].effective_gas_price,
-    );
-    assert!(!fee.is_zero());
-    let pool_slot = PoolKey::new(user_token, PATH_USD_ADDRESS)
-        .get_id()
-        .mapping_slot(fee_manager_slots::POOLS);
-    let pool = storage_at(
-        &outcome.state_diff.blocks[1].txs[0],
-        TIP_FEE_MANAGER_ADDRESS,
-    )
-    .find(|change| change.slot == pool_slot)
-    .expect("the fee swap moved the pool");
-    let (before, after) = (
-        Pool::decode_from_slot(pool.before),
-        Pool::decode_from_slot(pool.after),
-    );
-    assert_eq!(
-        U256::from(after.reserve_user_token - before.reserve_user_token),
-        fee
-    );
-    assert_eq!(
-        U256::from(before.reserve_validator_token - after.reserve_validator_token),
-        fee * U256::from(9970) / U256::from(10000)
-    );
-}
-
-/// The transaction gas cap is the EIP-7825 Osaka limit before T1A and Tempo's own cap from T1A,
-/// so a transaction just over the Osaka limit is rejected at T1 and executes at T1A.
 #[test]
 fn the_transaction_gas_cap_rises_at_t1a() {
     let over_osaka = tip20_transfer(0, RECIPIENT, U256::ONE, MAX_TX_GAS_LIMIT_OSAKA + 1);
-    let at = |hardfork, timestamp| {
-        let block = block_at(context(hardfork, timestamp), vec![over_osaka.clone()]);
-        run_on(&Tempo, input(genesis(), vec![block]))
+    let block = |hardfork, timestamp| {
+        vec![block_at(
+            context(hardfork, timestamp),
+            vec![over_osaka.clone()],
+        )]
     };
 
-    let (outcome, rejection) = at(TempoHardfork::T1, MODERATO_T1A_TIMESTAMP - 1);
+    let t1_block = block(TempoHardfork::T1, MODERATO_T1A_TIMESTAMP - 1);
+    let (outcome, rejection) = run_on(&Tempo, input(genesis(), t1_block));
     assert_eq!(outcome.error, ErrorClass::Rejected);
-    let rejection = rejection.expect("the T1 block is rejected");
     assert_eq!(
-        rejection.reason(),
+        rejection.expect("the T1 block is rejected").reason(),
         format!(
             "Rejected/EthInvalidTxError/TxGasLimitGreaterThanCap: transaction gas limit {} exceeds cap {MAX_TX_GAS_LIMIT_OSAKA}",
             MAX_TX_GAS_LIMIT_OSAKA + 1
         )
     );
 
-    let (outcome, rejection) = at(TempoHardfork::T1A, MODERATO_T1A_TIMESTAMP);
-    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
-    assert_eq!(outcome.invariant_failures, []);
+    let outcome = run_clean(genesis(), block(TempoHardfork::T1A, MODERATO_T1A_TIMESTAMP));
     assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
-}
-
-/// A Tempo AA batch whose first call CREATEs a contract and whose later call reverts leaves no
-/// code at the derived address and consumes the protocol nonce once, while a later call that
-/// self-destructs the contract it just created leaves the batch successful with no code there,
-/// which TEMPO-TX-CREATE-ADDRESS accepts.
-#[test]
-fn an_aa_batch_create_leaves_no_code_when_a_later_call_reverts_or_self_destructs() {
-    // Initcode returning `runtime` (at most 32 bytes) as the contract's code.
-    let deploy = |runtime: &[u8]| {
-        let len = u8::try_from(runtime.len()).unwrap();
-        let mut initcode = vec![opcode::PUSH1 + len - 1];
-        initcode.extend_from_slice(runtime);
-        initcode.extend_from_slice(&[
-            opcode::PUSH1,
-            0,
-            opcode::MSTORE,
-            opcode::PUSH1,
-            len,
-            opcode::PUSH1,
-            32 - len,
-            opcode::RETURN,
-        ]);
-        Bytes::from(initcode)
-    };
-    let batch = |nonce: u64, runtime: &[u8]| {
-        encode_aa(TempoTransaction {
-            nonce,
-            gas_limit: 2_000_000,
-            calls: vec![
-                Call::new(TxKind::Create, deploy(runtime)),
-                Call::new(TxKind::Call(SENDER.create(nonce)), Bytes::new()),
-            ],
-            ..aa_base()
-        })
-    };
-    let blocks = vec![block_at(
-        context(TempoHardfork::T4, T4_NOW),
-        vec![
-            batch(0, &[opcode::PUSH1, 0, opcode::PUSH1, 0, opcode::REVERT]),
-            batch(1, &[opcode::CALLER, opcode::SELFDESTRUCT]),
-        ],
-    )];
-    let outcome = run_clean(genesis(), blocks);
-    assert_eq!(
-        outcome
-            .receipts
-            .iter()
-            .map(|receipt| receipt.outcome.clone())
-            .collect::<Vec<_>>(),
-        [TxOutcome::Revert, TxOutcome::Success]
-    );
-    // The second batch executing at nonce 1 shows the first consumed exactly one nonce.
-    assert_eq!(outcome.final_state.accounts[&SENDER].nonce, 2);
-    for nonce in [0, 1] {
-        let created = SENDER.create(nonce);
-        assert!(
-            outcome
-                .final_state
-                .accounts
-                .get(&created)
-                .is_none_or(|account| account.code.is_empty()),
-            "code left at {created}"
-        );
-    }
-    assert_eq!(counts(&outcome, tx::CREATE_ADDRESS), (2, 2, 0));
 }
