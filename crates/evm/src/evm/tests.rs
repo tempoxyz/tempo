@@ -2875,7 +2875,7 @@ fn test_tip1060_reverted_scopes_unwind_credit_accounting(
 /// TIP-1060: Refund settlement consumes exactly `min(pending_creations, balance)`.
 ///
 /// End-of-tx settlement may consume no more credits than either pending creations or starting
-/// balance. Returns the remaining balance and the gas refunded.
+/// balance.
 #[test_case(2, 1 => (0, STORAGE_CREDIT_VALUE))]
 #[test_case(1, 2 => (1, STORAGE_CREDIT_VALUE))]
 #[test_case(2, 2 => (0, 2 * STORAGE_CREDIT_VALUE))]

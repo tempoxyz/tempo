@@ -418,7 +418,6 @@ mod tests {
         assert_ring_buffer_pointer_wraps_at_capacity(TempoHardfork::T11)
     }
 
-    /// Evicting an expired entry also clears its replay entry.
     #[test]
     fn test_expiring_nonce_ring_evicts_only_expired_entries() -> eyre::Result<()> {
         let spec = TempoHardfork::T11;
