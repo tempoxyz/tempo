@@ -3,9 +3,7 @@ use crate::{Precompile, charge_input_cost, dispatch, view};
 use alloy::{primitives::Address, sol_types::SolCall};
 use evm2::precompiles::PrecompileResult;
 use tempo_contracts::precompiles::{ISignatureVerifier, SignatureVerifierError};
-use tempo_primitives::{
-    MAX_WEBAUTHN_SIGNATURE_LENGTH, transaction::tt_signature::SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH,
-};
+use tempo_primitives::MAX_WEBAUTHN_SIGNATURE_LENGTH;
 
 /// Maximum valid calldata size: `verify(address,bytes32,bytes)` with a WebAuthn signature is the
 /// worst case. ABI encoding pads the dynamic `bytes` field independently, so only round the
@@ -13,61 +11,25 @@ use tempo_primitives::{
 const MAX_CALLDATA_LEN: usize =
     4 + 32 * 4 + (MAX_WEBAUTHN_SIGNATURE_LENGTH + 1).next_multiple_of(32);
 
-/// From T15, the maximum `recover`, `verify` and `verifyKeychainAdmin` calldata size:
-/// `verify(address,bytes32,bytes)` with an SLH-DSA signature (`8,036` bytes) and
-/// `verifyKeychainAdmin` with an SLH-DSA keychain signature fit (TIP-1190). Other selectors keep
-/// [`MAX_CALLDATA_LEN`].
-const MAX_VERIFIER_RECOVER_CALLDATA: usize = 8_192;
-
-// `verify(address,bytes32,bytes)`: selector, three head words, the length word and the padded
-// SLH-DSA encoding.
-const _: () = assert!(
-    MAX_VERIFIER_RECOVER_CALLDATA
-        >= 4 + 32 * 4 + SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH.next_multiple_of(32)
-);
-
 impl Precompile for SignatureVerifier {
     fn call(&mut self, calldata: &[u8], _msg_sender: Address) -> PrecompileResult {
         if let Some(err) = charge_input_cost(&mut self.storage, calldata) {
             return err;
         }
 
-        // `verifyConfigurableAccount` and `verifyKeychain` input, which can carry a configurable
-        // account signature, is bounded by its decoder and already charged.
-        let max_calldata_len = if self.storage.spec().is_t15()
-            && [
-                ISignatureVerifier::recoverCall::SELECTOR,
-                ISignatureVerifier::verifyCall::SELECTOR,
-                ISignatureVerifier::verifyKeychainAdminCall::SELECTOR,
-            ]
-            .iter()
-            .any(|selector| calldata.starts_with(selector))
-        {
-            MAX_VERIFIER_RECOVER_CALLDATA
-        } else {
-            MAX_CALLDATA_LEN
-        };
-        if calldata.len() > max_calldata_len
-            && !(self.storage.spec().is_t14()
+        // Input is charged per word (`charge_input_cost`) and bounded by its decoder, so the size
+        // guard only applies before T15. From T14 `verifyConfigurableAccount` and `verifyKeychain`
+        // input, which can carry a configurable account signature, already skips it.
+        let spec = self.storage.spec();
+        if calldata.len() > MAX_CALLDATA_LEN
+            && !spec.is_t15()
+            && !(spec.is_t14()
                 && [
                     ISignatureVerifier::verifyConfigurableAccountCall::SELECTOR,
                     ISignatureVerifier::verifyKeychainCall::SELECTOR,
                 ]
                 .iter()
                 .any(|selector| calldata.starts_with(selector)))
-        {
-            return self
-                .storage
-                .abi_revert(SignatureVerifierError::invalid_format());
-        }
-
-        // From T15, `verifyKeychainAdmin` input past [`MAX_CALLDATA_LEN`] must be canonically
-        // encoded, so the larger bound only admits a longer signature, not trailing bytes.
-        if self.storage.spec().is_t15()
-            && calldata.len() > MAX_CALLDATA_LEN
-            && calldata.starts_with(&ISignatureVerifier::verifyKeychainAdminCall::SELECTOR)
-            && !ISignatureVerifier::verifyKeychainAdminCall::abi_decode(calldata)
-                .is_ok_and(|call| call.abi_encoded_size() + 4 == calldata.len())
         {
             return self
                 .storage
@@ -610,18 +572,6 @@ mod tests {
                 signature.clone()
             )?);
 
-            // Trailing bytes past the canonical encoding still revert.
-            let mut calldata = ISignatureVerifier::verifyKeychainAdminCall {
-                account,
-                hash,
-                signature: signature.into(),
-            }
-            .abi_encode();
-            calldata.extend([0u8; 32]);
-            assert!(calldata.len() <= MAX_VERIFIER_RECOVER_CALLDATA);
-            let result = SignatureVerifier::new().call(&calldata, Address::ZERO);
-            expect_precompile_revert(&result, SignatureVerifierError::invalid_format());
-
             // The same key signing another digest, such as the bare hash or another account's
             // keychain signing hash, does not verify.
             for digest in [
@@ -688,43 +638,6 @@ mod tests {
 
             // Decoding alone also rejects it before T15.
             assert!(SignatureVerifier::new().recover(hash, &signature).is_err());
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn test_padded_keychain_admin_calldata_reverts_from_t15() -> eyre::Result<()> {
-        with_storage(TempoHardfork::T15, || {
-            let root = PrivateKeySigner::random();
-            let account = root.address();
-            let hash = B256::repeat_byte(0x67);
-            let signature = keychain_signature(account, &root, hash)?;
-            assert!(call_verify_keychain_admin(
-                account,
-                hash,
-                signature.clone()
-            )?);
-
-            let mut calldata = ISignatureVerifier::verifyKeychainAdminCall {
-                account,
-                hash,
-                signature: signature.into(),
-            }
-            .abi_encode();
-            assert!(calldata.len() < MAX_CALLDATA_LEN);
-            calldata.resize(4_096, 0);
-            let result = SignatureVerifier::new().call(&calldata, Address::ZERO);
-            expect_precompile_revert(&result, SignatureVerifierError::invalid_format());
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn test_oversized_calldata_reverts_from_t15() -> eyre::Result<()> {
-        with_storage(TempoHardfork::T15, || {
-            let calldata = vec![0u8; MAX_VERIFIER_RECOVER_CALLDATA + 1];
-            let result = SignatureVerifier::new().call(&calldata, Address::ZERO);
-            expect_precompile_revert(&result, SignatureVerifierError::invalid_format());
             Ok(())
         })
     }
