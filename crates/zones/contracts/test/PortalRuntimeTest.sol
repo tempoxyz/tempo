@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.13;
 
-import { GAS_BURN_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS } from "../src/runtime/interfaces/IZone.sol";
+import { ZONE_PORTAL_IMPL_ADDRESS } from "../src/runtime/interfaces/IZone.sol";
 import { ZonePortal } from "../src/runtime/tempo/ZonePortal.sol";
-import { MockGasBurn } from "./mocks/MockGasBurn.sol";
 import { Test } from "forge-std/Test.sol";
 
 /// Fixtures mirror Tempo's shared runtime and native factory's ERC-1167 proxies.
@@ -11,14 +10,17 @@ abstract contract PortalRuntimeTest is Test {
 
     function _installPortalRuntime() internal {
         vm.etch(ZONE_PORTAL_IMPL_ADDRESS, vm.getDeployedCode("ZonePortal.sol:ZonePortal"));
-        // Forge's EVM has no TIP-1189 GasBurn precompile, which deposits call.
-        vm.etch(GAS_BURN_ADDRESS, type(MockGasBurn).runtimeCode);
     }
 
-    /// @dev Removes the GasBurn mock, so deposits skip the deposit gas floor. For tests that
-    ///      measure the portal's own work, or append more deposits than the test gas limit covers.
+    /// @dev Mocks the burn call, so deposits skip the deposit gas floor. For tests that measure
+    ///      the portal's own work, or append more deposits than the test gas limit covers.
     function _skipDepositGasFloor() internal {
-        vm.etch(GAS_BURN_ADDRESS, "");
+        vm.mockCall(ZONE_PORTAL_IMPL_ADDRESS, abi.encodeCall(ZonePortal.burnForwardedGas, ()), "");
+    }
+
+    /// @dev The burn call the deposit gas floor makes, for `vm.expectCall`.
+    function _burnCall() internal pure returns (bytes memory) {
+        return abi.encodeCall(ZonePortal.burnForwardedGas, ());
     }
 
     function _portalProxyRuntime() internal pure returns (bytes memory) {

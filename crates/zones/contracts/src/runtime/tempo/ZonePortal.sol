@@ -11,8 +11,6 @@ import {
     DepositType,
     ENCRYPTION_KEY_GRACE_PERIOD,
     EncryptionKeyEntry,
-    GAS_BURN_ADDRESS,
-    IGasBurn,
     IVerifier,
     IZoneMessenger,
     IZonePortal,
@@ -67,8 +65,11 @@ contract ZonePortal is IZonePortal {
     uint64 public constant DEPOSITS_PER_BUCKET = 230;
 
     /// @notice Gas a user deposit consumes inside the portal, at least (TIP-1171).
-    /// @dev Deposits that use less burn the rest through the TIP-1189 GasBurn precompile.
+    /// @dev Deposits that use less burn the rest in a call frame that halts (see `burnForwardedGas`).
     uint256 public constant DEPOSIT_GAS_FLOOR = 900_000;
+
+    /// @dev Gas the burn call itself may spend before forwarding, so the 63/64 check is exact.
+    uint256 internal constant BURN_CALL_OVERHEAD = 1000;
 
     /// @notice Checkpoints one pruning run may delete.
     /// @dev Appends add at most one checkpoint each, so pruning keeps pace while settlement does.
@@ -1176,17 +1177,28 @@ contract ZonePortal is IZonePortal {
         if (!exempt) _burnToDepositGasFloor(gasAtEntry);
     }
 
-    /// @dev Burns the gas this deposit has used below `DEPOSIT_GAS_FLOOR`, forwarding all
-    ///      remaining gas to GasBurn, and reverts if that is not enough. Checking the 63/64
-    ///      forwarding limit first keeps a short-gas revert cheap, instead of GasBurn halting
-    ///      and consuming the forwarded gas.
+    /// @dev Burns the gas this deposit has used below `DEPOSIT_GAS_FLOOR` by forwarding exactly the
+    ///      shortfall to `burnForwardedGas`, which halts and consumes all of it. Reverts first if
+    ///      the 63/64 forwarding limit would forward less, so a short-gas revert stays cheap.
     function _burnToDepositGasFloor(uint256 gasAtEntry) internal view {
         uint256 used = gasAtEntry - gasleft();
         if (used >= DEPOSIT_GAS_FLOOR) return;
         uint256 shortfall = DEPOSIT_GAS_FLOOR - used;
-        if (gasleft() - gasleft() / 64 < shortfall) revert DepositGasFloorNotMet();
-        (bool ok,) = GAS_BURN_ADDRESS.staticcall(abi.encodeCall(IGasBurn.burnGas, (shortfall)));
-        if (!ok) revert DepositGasFloorNotMet();
+        if (gasleft() - gasleft() / 64 < shortfall + BURN_CALL_OVERHEAD) {
+            revert DepositGasFloorNotMet();
+        }
+        // Always fails: the callee halts. The impl is called directly, skipping the proxy hop.
+        (bool ok,) = ZONE_PORTAL_IMPL_ADDRESS.staticcall{ gas: shortfall }(
+            abi.encodeCall(this.burnForwardedGas, ())
+        );
+        ok;
+    }
+
+    /// @notice Halts, consuming all gas forwarded to it. The deposit gas floor calls it.
+    function burnForwardedGas() external pure {
+        assembly ("memory-safe") {
+            invalid()
+        }
     }
 
     /// @dev Appends one entry, checkpointing every `DEPOSITS_PER_BUCKET` entries.

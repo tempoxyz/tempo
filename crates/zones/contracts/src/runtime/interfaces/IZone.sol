@@ -8,18 +8,6 @@ address constant ZONE_PORTAL_IMPL_ADDRESS = 0x5AD1000000000000000000000000000000
 address constant ZONE_VERIFIER_ADDRESS = 0x5a56000000000000000000000000000000000000;
 address constant ZONE_MESSENGER_ADDRESS = 0x5A4d000000000000000000000000000000000000;
 
-// TIP-1189 GasBurn precompile, active from T15.
-address constant GAS_BURN_ADDRESS = 0xa7E6a50000000000000000000000000000000000;
-
-/// @notice TIP-1189 GasBurn precompile.
-interface IGasBurn {
-
-    /// @notice Consumes `amount` gas.
-    /// @dev Fails, consuming all forwarded gas, if less than `amount` is available.
-    function burnGas(uint256 amount) external view;
-
-}
-
 /// @notice Mutually exclusive authorization role assigned to a Tempo account.
 enum Role {
     None,
