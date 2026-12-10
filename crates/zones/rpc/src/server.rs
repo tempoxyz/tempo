@@ -8,14 +8,16 @@
 use axum::{
     Router,
     body::Bytes,
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
     routing::{get, post},
 };
 use parking_lot::Mutex;
 use std::{
+    collections::HashMap,
     io,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -42,41 +44,85 @@ pub(crate) const MAX_BATCH_SIZE: usize = 100;
 /// the caller from the [`AuthContext`].
 pub(crate) const UNAUTHENTICATED_METHODS: &[Method] = &[Method::ZoneIssueDepositCodes];
 
-/// Most unauthenticated requests the server answers per second, across all callers.
-pub(crate) const UNAUTHENTICATED_REQUESTS_PER_SECOND: u32 = 20;
+/// Most unauthenticated requests the server answers per second from one client.
+pub(crate) const UNAUTHENTICATED_REQUESTS_PER_CLIENT_SECOND: u32 = 20;
 
-/// A fixed one-second window limiting unauthenticated requests.
+/// Most unauthenticated requests the server answers per second across all clients.
+pub(crate) const UNAUTHENTICATED_REQUESTS_PER_SECOND: u32 = 1_000;
+
+/// Most clients tracked in one window; a new client past it is refused until the window resets.
+const MAX_TRACKED_CLIENTS: usize = 65_536;
+
+/// The client an unauthenticated request is counted against: its IPv4 address, or the /64 of its
+/// IPv6 address, so one host cannot rotate through its own prefix for fresh budgets.
+fn client_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
+        },
+        v4 => v4,
+    }
+}
+
+/// Fixed one-second windows limiting unauthenticated requests per client, under a global cap.
 #[derive(Debug)]
 pub(crate) struct UnauthenticatedRateLimit {
-    limit: u32,
-    window: Mutex<(Instant, u32)>,
+    per_client: u32,
+    total: u32,
+    window: Mutex<RateWindow>,
+}
+
+#[derive(Debug)]
+struct RateWindow {
+    started: Instant,
+    total: u32,
+    clients: HashMap<IpAddr, u32>,
 }
 
 impl UnauthenticatedRateLimit {
-    pub(crate) fn new(limit: u32) -> Self {
+    pub(crate) fn new(per_client: u32, total: u32) -> Self {
         Self {
-            limit,
-            window: Mutex::new((Instant::now(), 0)),
+            per_client,
+            total,
+            window: Mutex::new(RateWindow {
+                started: Instant::now(),
+                total: 0,
+                clients: HashMap::new(),
+            }),
         }
     }
 
-    /// Takes `requests` from the current window, or none if they do not all fit.
-    pub(crate) fn try_acquire(&self, requests: usize) -> bool {
+    /// Takes `requests` from `client`'s budget and the global budget for the current window,
+    /// or none if they do not all fit in both.
+    pub(crate) fn try_acquire(&self, client: IpAddr, requests: usize) -> bool {
         let mut window = self.window.lock();
         let now = Instant::now();
-        if now.duration_since(window.0) >= Duration::from_secs(1) {
-            *window = (now, 0);
+        if now.duration_since(window.started) >= Duration::from_secs(1) {
+            window.started = now;
+            window.total = 0;
+            window.clients.clear();
         }
         let Ok(requests) = u32::try_from(requests) else {
             return false;
         };
-        match window.1.checked_add(requests) {
-            Some(used) if used <= self.limit => {
-                window.1 = used;
-                true
-            }
-            _ => false,
+        let client = client_key(client);
+        let used = window.clients.get(&client).copied().unwrap_or_default();
+        if used == 0 && window.clients.len() >= MAX_TRACKED_CLIENTS {
+            return false;
         }
+        let (Some(client_used), Some(total_used)) = (
+            used.checked_add(requests),
+            window.total.checked_add(requests),
+        ) else {
+            return false;
+        };
+        if client_used > self.per_client || total_used > self.total {
+            return false;
+        }
+        window.clients.insert(client, client_used);
+        window.total = total_used;
+        true
     }
 }
 
@@ -134,6 +180,7 @@ pub async fn start_redacted_rpc(
         api,
         auth_metrics: RedactedRpcAuthMetrics::default(),
         unauthenticated_limit: Arc::new(UnauthenticatedRateLimit::new(
+            UNAUTHENTICATED_REQUESTS_PER_CLIENT_SECOND,
             UNAUTHENTICATED_REQUESTS_PER_SECOND,
         )),
     });
@@ -149,7 +196,12 @@ pub async fn start_redacted_rpc(
     info!(target: "zone::rpc", %local_addr, "Starting redacted zone RPC server");
 
     tokio::spawn(async move {
-        if let Err(err) = axum::serve(listener, app).await {
+        if let Err(err) = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        {
             tracing::error!(target: "zone::rpc", %err, "Redacted RPC server failed");
         }
     });
@@ -341,6 +393,7 @@ pub(crate) async fn dispatch_request(
 /// Main HTTP RPC handler — authenticates, dispatches, returns response.
 async fn handle_rpc(
     State(state): State<Arc<RpcState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
@@ -357,7 +410,7 @@ async fn handle_rpc(
         Err(AuthenticateError::Invalid(AuthError::Missing))
             if let Some(requests) = unauthenticated_request_count(body_str) =>
         {
-            if !state.unauthenticated_limit.try_acquire(requests) {
+            if !state.unauthenticated_limit.try_acquire(peer.ip(), requests) {
                 return (StatusCode::TOO_MANY_REQUESTS, "").into_response();
             }
             unauthenticated_context()
@@ -568,17 +621,46 @@ mod tests {
     }
 
     #[test]
-    fn unauthenticated_rate_limit_resets_each_second() {
-        let limit = super::UnauthenticatedRateLimit::new(3);
-        assert!(limit.try_acquire(2));
+    fn unauthenticated_rate_limit_is_per_client_and_resets_each_second() {
+        use std::net::IpAddr;
+        let a: IpAddr = "10.0.0.1".parse().unwrap();
+        let b: IpAddr = "10.0.0.2".parse().unwrap();
+        let c: IpAddr = "10.0.0.3".parse().unwrap();
+        let limit = super::UnauthenticatedRateLimit::new(3, 5);
+        assert!(limit.try_acquire(a, 2));
         assert!(
-            !limit.try_acquire(2),
+            !limit.try_acquire(a, 2),
             "a batch that does not fit is refused whole"
         );
-        assert!(limit.try_acquire(1));
-        assert!(!limit.try_acquire(1));
-        limit.window.lock().0 -= std::time::Duration::from_secs(1);
-        assert!(limit.try_acquire(3));
+        assert!(limit.try_acquire(a, 1));
+        assert!(!limit.try_acquire(a, 1));
+        assert!(
+            limit.try_acquire(b, 2),
+            "one client exhausting its budget leaves others theirs"
+        );
+        assert!(
+            !limit.try_acquire(c, 1),
+            "the global cap still bounds the total"
+        );
+        limit.window.lock().started -= std::time::Duration::from_secs(1);
+        assert!(limit.try_acquire(a, 3));
+    }
+
+    #[test]
+    fn unauthenticated_clients_are_keyed_by_ipv4_or_ipv6_prefix() {
+        use std::net::IpAddr;
+        let limit = super::UnauthenticatedRateLimit::new(1, 100);
+        let first: IpAddr = "2001:db8::1".parse().unwrap();
+        let same_prefix: IpAddr = "2001:db8::ffff:2".parse().unwrap();
+        let other_prefix: IpAddr = "2001:db8:0:1::1".parse().unwrap();
+        assert!(limit.try_acquire(first, 1));
+        assert!(!limit.try_acquire(same_prefix, 1));
+        assert!(limit.try_acquire(other_prefix, 1));
+
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+        assert!(limit.try_acquire(v4, 1));
+        assert!(!limit.try_acquire(mapped, 1));
     }
 
     const ZONE_ID: u32 = 7;
