@@ -848,6 +848,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "test-utils")]
     #[tokio::test]
     async fn sign_only_accepts_slh_dsa_sponsor_signature() {
         use tempo_primitives::{
