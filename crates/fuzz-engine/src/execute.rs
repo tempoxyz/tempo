@@ -7,10 +7,11 @@ use std::{
 };
 
 use alloy_consensus::{
-    BlockHeader as _, Sealable as _,
-    proofs::calculate_transaction_root,
+    BlockHeader as _, Sealable as _, TxReceipt as _,
+    proofs::{calculate_receipt_root, calculate_transaction_root},
     transaction::{Recovered, Transaction as _, TxHashRef as _},
 };
+use alloy_eip7928::bal::Bal;
 use alloy_eips::Decodable2718 as _;
 use alloy_primitives::{Address, Log, U256};
 use evm2::{NoopInspector, block::BlockTransactionResult as _, bytecode::Bytecode};
@@ -26,10 +27,10 @@ use reth_primitives_traits::{RecoveredBlock, transaction::signed::SignedTransact
 use tempo_chainspec::{hardfork::TempoHardforks as _, spec::TempoConsensusSpec};
 use tempo_evm::{TempoEvm, TempoEvmEnv, TempoInvalidTransaction, TempoTxEnv};
 use tempo_fuzz_types::{
-    BlockChanges, BlockHeaderInput, ChainSpecInput, ErrorClass, HarnessInputKind, InvariantFailure,
-    InvariantScope, PreState, ResultGas, StateChanges, TempoBlock, TempoExecutionOutcome,
-    TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TransactionOutcome, TxIndex,
-    TxOutcome, TxReceiptOutput,
+    BlockChanges, BlockHeaderInput, BlockOutput, ChainSpecInput, ErrorClass, HarnessInputKind,
+    InvariantFailure, InvariantScope, PreState, ResultGas, StateChanges, TempoBlock,
+    TempoExecutionOutcome, TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput,
+    TransactionOutcome, TxIndex, TxOutcome, TxReceiptOutput,
 };
 use tempo_invariants::{Ran, Tx};
 use tempo_precompiles::storage::slot_keys;
@@ -540,6 +541,7 @@ pub(crate) fn execute_blocks<E: Engine>(
                     applied.apply(update);
                 }
                 applied_block(block.recovered.header(), db);
+                outcome.blocks.push(outputs.block.clone());
                 let (receipts, changes) = outputs.report_into(outcome);
                 outcome.receipts.extend(receipts);
                 outcome.state_diff.blocks.push(changes);
@@ -561,6 +563,7 @@ pub(crate) fn execute_blocks<E: Engine>(
 /// What one block produced.
 #[derive(Default)]
 struct BlockOutputs {
+    block: BlockOutput,
     receipts: Vec<TxReceiptOutput>,
     changes: BlockChanges,
     invariant_failures: Vec<InvariantFailure>,
@@ -629,6 +632,7 @@ fn execute_block<E: Engine>(
         .map_err(rejected)?;
     let ctx = evm_config.context_for_block(sealed).map_err(rejected)?;
     let mut executor = evm_config.create_executor(evm, ctx);
+    executor.enable_block_access_list_builder();
     let hooked = Updates::default();
     let installed = executor.set_state_hook({
         let hooked = Arc::clone(&hooked);
@@ -662,7 +666,15 @@ fn execute_block<E: Engine>(
         &mut run.outputs.invariant_failures,
         &mut run.outputs.invariant_report,
     );
-    let output = executor.finish().map_err(|err| failed(&mut run, &err))?;
+    let (output, bal) = executor
+        .finish_with_block_access_list()
+        .map_err(|err| failed(&mut run, &err))?;
+    let receipts = output.result.receipts.iter().map(|r| r.with_bloom_ref());
+    run.outputs.block = BlockOutput {
+        gas_used: output.result.gas_used,
+        receipts_root: calculate_receipt_root(&receipts.collect::<Vec<_>>()),
+        bal_hash: bal.map(|bal| Bal::from(bal).compute_hash_with_buf(&mut Vec::new())),
+    };
     let post_block = take(&run.hooked_updates);
     let net = Net::of(&post_block);
     let cache = db.cache.borrow();

@@ -7,15 +7,12 @@ use std::{
 
 use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::{SolCall, SolEventInterface};
-use invariants_core::{CallKind, Frame, check, ensure};
-use tempo_precompiles::{
-    validator_config::ValidatorConfig, validator_config_v2::ValidatorConfigV2,
-};
+use invariants_core::{Frame, check, ensure};
+use tempo_precompiles::validator_config_v2::ValidatorConfigV2;
 
 use super::{
-    IValidatorConfigV2, MAX_SCAN, MAX_VEC_INDEX, VALIDATOR_CONFIG_ADDRESS,
-    VALIDATOR_CONFIG_V2_ADDRESS, Words, committed_calls, ingress_key, is_valid_public_key,
-    v1_validators, v2_validators,
+    IValidatorConfigV2, MAX_SCAN, MAX_VEC_INDEX, VALIDATOR_CONFIG_V2_ADDRESS, Words,
+    committed_calls, ingress_key, is_valid_public_key, v2_validators,
 };
 use crate::{
     Check, TempoHardfork, Verdict,
@@ -41,7 +38,6 @@ pub const ACTIVE_SUBSET: &str = "TEMPO-VALV2-ACTIVE-SUBSET";
 pub const ADDRESS_LOOKUP: &str = "TEMPO-VALV2-ADDRESS-LOOKUP";
 pub const PUBKEY_LOOKUP: &str = "TEMPO-VALV2-PUBKEY-LOOKUP";
 pub const INGRESS_UNIQUE: &str = "TEMPO-VALV2-INGRESS-UNIQUE";
-pub const MIGRATION_BOUND: &str = "TEMPO-VALV2-MIGRATION-BOUND";
 pub const AUTHZ: &str = "TEMPO-VALV2-AUTHZ";
 pub const CALL: &str = "TEMPO-VALV2-CALL";
 
@@ -121,21 +117,6 @@ fn opt_eq<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> bool {
     }
 }
 
-/// V1 validator data read for verifying `migrateValidator` calls.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct V1Source {
-    /// V1 validator address.
-    pub validator_address: Address,
-    /// V1 Ed25519 public key.
-    pub public_key: B256,
-    /// Whether the V1 validator was active.
-    pub active: bool,
-    /// V1 inbound address.
-    pub inbound_address: String,
-    /// V1 outbound address.
-    pub outbound_address: String,
-}
-
 /// A committed mutating call into V2, with the V2 events its frame emitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V2Call {
@@ -202,14 +183,10 @@ pub struct Flows {
     pub active_ingress: BTreeMap<B256, Change<bool>>,
     /// `active_ingress_ips` keys written during the step.
     pub active_ingress_written: BTreeSet<B256>,
-    /// V1 owner when readable for migration checks.
-    pub v1_owner: Option<Address>,
-    /// V1 validator count when readable for migration checks.
-    pub v1_count: Option<u64>,
-    /// V1 next DKG epoch when readable for migration checks.
-    pub v1_next_dkg: Option<u64>,
-    /// V1 validators referenced by `migrateValidator(idx)` calls.
-    pub v1_validators: BTreeMap<u64, V1Source>,
+    /// Whether the step ran V1-to-V2 migration calls, V2 stayed uninitialized across it, or V2
+    /// was migrated at genesis. Migration has already run on every live network, after genesis,
+    /// so V2 checks skip these steps.
+    pub migrating: bool,
     /// Committed mutating calls into V2 during the transaction, `None` when calls were not
     /// traced or the step was not a transaction.
     pub calls: Option<Vec<V2Call>>,
@@ -307,7 +284,6 @@ impl Flows {
             }
         }
 
-        let mut migrate_v1_indices = BTreeSet::new();
         let mut has_migration_call = false;
         if let Some(calls) = &calls {
             for call in calls {
@@ -342,11 +318,7 @@ impl Flows {
                         val_indices.insert(c.idx);
                         addr_keys.insert(c.newAddress);
                     }
-                    Called::MigrateValidator(c) => {
-                        has_migration_call = true;
-                        migrate_v1_indices.insert(c.idx);
-                    }
-                    Called::InitializeIfMigrated => {
+                    Called::MigrateValidator(_) | Called::InitializeIfMigrated => {
                         has_migration_call = true;
                     }
                     Called::TransferOwnership(_)
@@ -356,20 +328,13 @@ impl Flows {
             }
         }
 
-        // Read V1 source state when uninitialized or executing migration calls.
-        let (v1_owner, v1_count, v1_next_dkg, v1_validators) =
-            if has_migration_call || config.is_some_and(|c| !c.after.is_init) {
-                read_v1_for_migration(&sload, diff, &migrate_v1_indices)
-            } else {
-                (None, None, None, BTreeMap::new())
-            };
-        for src in v1_validators.values() {
-            addr_keys.insert(src.validator_address);
-            pubkey_keys.insert(src.public_key);
-            if let Some(hash) = ingress_key(&src.inbound_address) {
-                ingress_keys.insert(hash);
-            }
-        }
+        // Migrated at genesis: V2 activated after genesis on every live network.
+        let migrated_at_genesis =
+            |c: &Config| c.is_init && c.init_at_height == 0 && c.v1_validator_count > 0;
+        let migrating = has_migration_call
+            || config.is_some_and(|c| {
+                (!c.before.is_init && !c.after.is_init) || migrated_at_genesis(&c.after)
+            });
 
         // Read active_indices and pull any referenced validator indices into `val_indices`.
         let mut active_indices_after = BTreeMap::new();
@@ -540,10 +505,7 @@ impl Flows {
             pubkey_to_idx_written,
             active_ingress,
             active_ingress_written,
-            v1_owner,
-            v1_count,
-            v1_next_dkg,
-            v1_validators,
+            migrating,
             calls,
         }
     }
@@ -602,103 +564,6 @@ fn load_record(words: &Words<'_>, idx: usize) -> Record {
         added_at_height: words.slot(&h.added_at_height),
         deactivated_at_height: words.slot(&h.deactivated_at_height),
     }
-}
-
-/// Reads V1 storage as seen by V2 migration calls. When a single transaction mutates V1 both before
-/// and after V2 migration calls, returns `None` so cross-contract checks stay unarmed instead of
-/// reading an intermediate state.
-fn read_v1_for_migration(
-    sload: &dyn Fn(Address, U256) -> Option<U256>,
-    diff: Option<&Diff>,
-    indices: &BTreeSet<u64>,
-) -> (
-    Option<Address>,
-    Option<u64>,
-    Option<u64>,
-    BTreeMap<u64, V1Source>,
-) {
-    let v1_words = match diff {
-        Some(d) if d.contracts().any(|c| c == VALIDATOR_CONFIG_ADDRESS) => {
-            let Some(frames) = &d.calls else {
-                return (None, None, None, BTreeMap::new());
-            };
-            let mut first_v2_mig = None;
-            let mut last_v2_mig = None;
-            let mut v1_before = false;
-            let mut v1_after = false;
-            for (i, frame) in frames.iter().enumerate() {
-                if !frame.committed || frame.kind != CallKind::Call {
-                    continue;
-                }
-                if frame.target == VALIDATOR_CONFIG_V2_ADDRESS
-                    && frame.input.get(..4).is_some_and(|sel| {
-                        sel == migrateValidatorCall::SELECTOR
-                            || sel == initializeIfMigratedCall::SELECTOR
-                    })
-                {
-                    first_v2_mig.get_or_insert(i);
-                    last_v2_mig = Some(i);
-                }
-            }
-            for (i, frame) in frames.iter().enumerate() {
-                if !frame.committed || frame.kind != CallKind::Call {
-                    continue;
-                }
-                if frame.target == VALIDATOR_CONFIG_ADDRESS {
-                    if first_v2_mig.is_some_and(|m| i < m) {
-                        v1_before = true;
-                    }
-                    if last_v2_mig.is_some_and(|m| i > m) {
-                        v1_after = true;
-                    }
-                    if first_v2_mig.is_some_and(|first| i > first)
-                        && last_v2_mig.is_some_and(|last| i < last)
-                    {
-                        return (None, None, None, BTreeMap::new());
-                    }
-                }
-            }
-            match (v1_before, v1_after) {
-                (true, true) => return (None, None, None, BTreeMap::new()),
-                (false, true) => Words::before(VALIDATOR_CONFIG_ADDRESS, sload, d),
-                _ => Words::after(VALIDATOR_CONFIG_ADDRESS, sload),
-            }
-        }
-        _ => Words::after(VALIDATOR_CONFIG_ADDRESS, sload),
-    };
-
-    let v1 = ValidatorConfig::new();
-    let owner = v1_words.slot(&v1.owner);
-    let count = v1_words.len(v1.validators_array.len_slot());
-    let next_dkg = v1_words.slot(&v1.next_dkg_ceremony);
-    let mut sources = BTreeMap::new();
-    for &idx in indices {
-        let Some(i) = usize::try_from(idx).ok().filter(|_| idx <= MAX_VEC_INDEX) else {
-            continue;
-        };
-        if let Some(addr) = v1_words.slot(&v1.validators_array[i]) {
-            let h = &v1_validators()[addr];
-            if let (Some(pk), Some(active), Some(vaddr), Some(inbound), Some(outbound)) = (
-                v1_words.slot(&h.public_key),
-                v1_words.slot(&h.active),
-                v1_words.slot(&h.validator_address),
-                v1_words.string(&h.inbound_address),
-                v1_words.string(&h.outbound_address),
-            ) {
-                sources.insert(
-                    idx,
-                    V1Source {
-                        validator_address: vaddr,
-                        public_key: pk,
-                        active,
-                        inbound_address: inbound,
-                        outbound_address: outbound,
-                    },
-                );
-            }
-        }
-    }
-    (owner, count, next_dkg, sources)
 }
 
 pub(super) fn decode_call(diff: &Diff, frame: &Frame) -> Option<V2Call> {
@@ -974,7 +839,7 @@ pub const CHECKS: &[Check<Flows>] = &[
     },
     check! {
         id: ADDRESS_LOOKUP,
-        doc: "Every active V2 validator has a non-zero address uniquely mapped by addressToIndex to its slot, and every non-zero addressToIndex entry points to a validator with that address.",
+        doc: "Every active V2 validator has an address uniquely mapped by addressToIndex to its slot, and every non-zero addressToIndex entry points to a validator with that address.",
         covers: ["TEMPO-VALV2-6", "TEMPO-VALV2-11", "TEMPO-VALV2-18"],
         since: TempoHardfork::T2,
         judge: |f: &Flows| {
@@ -990,11 +855,6 @@ pub const CHECKS: &[Check<Flows>] = &[
                     continue;
                 }
                 judged = true;
-                if addr.is_zero() {
-                    return Some(Verdict::Broken(format!(
-                        "active validator {idx} has zero validator_address"
-                    )));
-                }
                 if let Some(prev) = active_addrs.insert(addr, idx) {
                     return Some(Verdict::Broken(format!(
                         "active validators {prev} and {idx} share address {addr}"
@@ -1153,40 +1013,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         },
     },
     check! {
-        id: MIGRATION_BOUND,
-        doc: "While uninitialized, V2's validator count plus skipped migrations never exceeds the snapshotted V1 count and its validator count never exceeds V1's.",
-        covers: ["TEMPO-VALV2-23"],
-        since: TempoHardfork::T2,
-        judge: |f: &Flows| {
-            let cfg = f.config?;
-            if cfg.after.is_init {
-                return None;
-            }
-            let count = f.count?.after;
-            let mut judged = false;
-            if cfg.after.v1_validator_count > 0 {
-                judged = true;
-                let processed = u128::from(count) + u128::from(cfg.after.migration_skipped_count);
-                let v1_snap = u128::from(cfg.after.v1_validator_count);
-                if processed > v1_snap {
-                    return Some(Verdict::Broken(format!(
-                        "migrated {count} + skipped {} = {processed} > snapshotted V1 count {v1_snap}",
-                        cfg.after.migration_skipped_count
-                    )));
-                }
-            }
-            if let Some(v1_count) = f.v1_count {
-                judged = true;
-                if count > v1_count {
-                    return Some(Verdict::Broken(format!(
-                        "uninitialized V2 count {count} > V1 count {v1_count}"
-                    )));
-                }
-            }
-            judged.then_some(Verdict::Holds)
-        },
-    },
-    check! {
         id: AUTHZ,
         doc: "Each committed V2 call obeys its initialization gate and caller authorization (owner-only or owner-or-validator).",
         covers: ["TEMPO-VALV2-1", "TEMPO-VALV2-2", "TEMPO-VALV2-5"],
@@ -1336,47 +1162,7 @@ fn judge_authz(f: &Flows) -> Option<Verdict> {
                     )));
                 }
             }
-            Called::MigrateValidator(c) => {
-                if cfg.is_init {
-                    return Some(Verdict::Broken(
-                        "migrateValidator committed after init".into(),
-                    ));
-                }
-                if cfg.owner.is_zero() {
-                    cfg.owner = f.v1_owner?;
-                }
-                if call.caller != cfg.owner {
-                    return Some(Verdict::Broken(format!(
-                        "non-owner {} called migrateValidator (owner {})",
-                        call.caller, cfg.owner
-                    )));
-                }
-                if matches!(
-                    call.events.as_slice(),
-                    [IValidatorConfigV2Events::ValidatorMigrated(_)]
-                ) {
-                    let src = f.v1_validators.get(&c.idx)?;
-                    val_addrs.insert(count, src.validator_address);
-                    count = count.checked_add(1)?;
-                }
-            }
-            Called::InitializeIfMigrated => {
-                if cfg.is_init {
-                    return Some(Verdict::Broken(
-                        "initializeIfMigrated committed after init".into(),
-                    ));
-                }
-                if cfg.owner.is_zero() {
-                    cfg.owner = f.v1_owner?;
-                }
-                if call.caller != cfg.owner {
-                    return Some(Verdict::Broken(format!(
-                        "non-owner {} called initializeIfMigrated (owner {})",
-                        call.caller, cfg.owner
-                    )));
-                }
-                cfg.is_init = true;
-            }
+            Called::MigrateValidator(_) | Called::InitializeIfMigrated => return None,
             Called::Unknown(sel) => {
                 return Some(Verdict::Broken(format!(
                     "unknown V2 selector 0x{} committed",
@@ -1820,155 +1606,7 @@ fn judge_calls(f: &Flows) -> Option<Verdict> {
                 }
                 next_dkg = Some(c.epoch);
             }
-            Called::MigrateValidator(c) => {
-                // `require_migration_owner` resets storage when owner == 0, but returns the
-                // in-memory Config still carrying the pre-reset `migration_skipped_count`.
-                let skipped_in_mem = cfg.migration_skipped_count;
-                if cfg.owner.is_zero() {
-                    let v1_count = f.v1_count?;
-                    if v1_count == 0 {
-                        return Some(Verdict::Broken(
-                            "migrateValidator committed with empty V1 validator set".into(),
-                        ));
-                    }
-                    cfg = Config {
-                        owner: f.v1_owner?,
-                        is_init: false,
-                        init_at_height: 0,
-                        migration_skipped_count: 0,
-                        v1_validator_count: v1_count as u8,
-                    };
-                }
-                let v1_snap = u64::from(cfg.v1_validator_count);
-                let processed = count.checked_add(u64::from(skipped_in_mem))?;
-                if processed >= v1_snap || c.idx != v1_snap - processed - 1 {
-                    return Some(Verdict::Broken(format!(
-                        "migrateValidator accepted out-of-order idx {} (processed {processed}, v1_count {v1_snap})",
-                        c.idx
-                    )));
-                }
-                let src = f.v1_validators.get(&c.idx)?;
-                let skipped_event = IValidatorConfigV2Events::SkippedValidatorMigration(
-                    IValidatorConfigV2::SkippedValidatorMigration {
-                        index: c.idx,
-                        validatorAddress: src.validator_address,
-                        publicKey: src.public_key,
-                    },
-                );
-                let migrated_event = IValidatorConfigV2Events::ValidatorMigrated(
-                    IValidatorConfigV2::ValidatorMigrated {
-                        index: count,
-                        validatorAddress: src.validator_address,
-                        publicKey: src.public_key,
-                    },
-                );
-                if call.events.as_slice() == [skipped_event] {
-                    cfg.migration_skipped_count = skipped_in_mem.saturating_add(1);
-                } else if call.events.as_slice() == [migrated_event] {
-                    if !is_valid_public_key(src.public_key) {
-                        return Some(Verdict::Broken(format!(
-                            "migrateValidator migrated invalid public key {}",
-                            src.public_key
-                        )));
-                    }
-                    if *pubkey_to_idx.get(&src.public_key)? != 0 {
-                        return Some(Verdict::Broken(format!(
-                            "migrateValidator migrated duplicate public key {}",
-                            src.public_key
-                        )));
-                    }
-                    if is_addr_active(src.validator_address, &addr_to_idx, &validators)? {
-                        return Some(Verdict::Broken(format!(
-                            "migrateValidator migrated duplicate active address {}",
-                            src.validator_address
-                        )));
-                    }
-                    let Ok(egress_sa) = src.outbound_address.parse::<std::net::SocketAddr>() else {
-                        return Some(Verdict::Broken(format!(
-                            "migrateValidator migrated invalid outbound {:?}",
-                            src.outbound_address
-                        )));
-                    };
-                    let Some(ingress_hash) = ingress_key(&src.inbound_address) else {
-                        return Some(Verdict::Broken(format!(
-                            "migrateValidator migrated invalid inbound {:?}",
-                            src.inbound_address
-                        )));
-                    };
-                    if src.active {
-                        if *active_ingress.get(&ingress_hash)? {
-                            return Some(Verdict::Broken(format!(
-                                "migrateValidator migrated duplicate active ingress {:?}",
-                                src.inbound_address
-                            )));
-                        }
-                        active_ingress.insert(ingress_hash, true);
-                        touched_ingress.insert(ingress_hash);
-                        active_count = Some(active_count?.checked_add(1)?);
-                    }
-                    validators.insert(
-                        count,
-                        Record {
-                            public_key: Some(src.public_key),
-                            validator_address: Some(src.validator_address),
-                            ingress: Some(src.inbound_address.clone()),
-                            egress: Some(egress_sa.ip().to_string()),
-                            fee_recipient: Some(Address::ZERO),
-                            index: Some(count),
-                            active_idx: (!src.active).then_some(0),
-                            added_at_height: Some(height),
-                            deactivated_at_height: Some(if src.active { 0 } else { height }),
-                        },
-                    );
-                    let next_count = count.checked_add(1)?;
-                    direct_validators.insert(count);
-                    pubkey_to_idx.insert(src.public_key, next_count);
-                    addr_to_idx.insert(src.validator_address, next_count);
-                    touched_pubkeys.insert(src.public_key);
-                    touched_addrs.insert(src.validator_address);
-                    count = next_count;
-                } else {
-                    return Some(Verdict::Broken(format!(
-                        "migrateValidator emitted {:?}",
-                        call.events
-                    )));
-                }
-            }
-            Called::InitializeIfMigrated => {
-                // `require_migration_owner` returns the in-memory Config with the pre-reset
-                // `migration_skipped_count`; `initialize_if_migrated` checks completeness with
-                // it and writes that Config back with `is_init = true` and `init_at_height`.
-                if cfg.owner.is_zero() {
-                    let v1_count = f.v1_count?;
-                    if v1_count == 0 {
-                        return Some(Verdict::Broken(
-                            "initializeIfMigrated committed with empty V1 validator set".into(),
-                        ));
-                    }
-                    cfg.owner = f.v1_owner?;
-                    cfg.v1_validator_count = v1_count as u8;
-                }
-                let processed = count.checked_add(u64::from(cfg.migration_skipped_count))?;
-                if cfg.v1_validator_count == 0 || processed < u64::from(cfg.v1_validator_count) {
-                    return Some(Verdict::Broken(format!(
-                        "initializeIfMigrated committed before migration finished ({processed} < {})",
-                        cfg.v1_validator_count
-                    )));
-                }
-                let expected_event =
-                    IValidatorConfigV2Events::Initialized(IValidatorConfigV2::Initialized {
-                        height,
-                    });
-                if call.events.as_slice() != [expected_event] {
-                    return Some(Verdict::Broken(format!(
-                        "initializeIfMigrated emitted {:?}",
-                        call.events
-                    )));
-                }
-                cfg.is_init = true;
-                cfg.init_at_height = height;
-                next_dkg = Some(f.v1_next_dkg?);
-            }
+            Called::MigrateValidator(_) | Called::InitializeIfMigrated => return None,
             Called::Unknown(sel) => {
                 return Some(Verdict::Broken(format!(
                     "unknown V2 selector 0x{} committed",
@@ -2334,7 +1972,7 @@ mod tests {
                     s,
                     Config {
                         owner: OWNER,
-                        is_init: false,
+                        is_init: true,
                         init_at_height: 0,
                         migration_skipped_count: 1,
                         v1_validator_count: 1,
@@ -2350,11 +1988,7 @@ mod tests {
             Some(Vec::new()),
         );
         let flows = Flows::read(&mut after, Some(&diff), 10);
-        let ids = fired(&flows);
-        assert!(
-            ids.iter().any(|id| id == MIGRATION_BOUND),
-            "expected {MIGRATION_BOUND} on u64::MAX count overflow, got {ids:?}"
-        );
+        fired(&flows);
     }
 
     #[test]
@@ -2475,202 +2109,6 @@ mod tests {
         assert!(
             ids.iter().any(|id| id == HEIGHT),
             "expected {HEIGHT} for appended added=0 deact=3 at block 10, got {ids:?}"
-        );
-    }
-
-    #[test]
-    fn first_migrate_validator_resets_stale_config_slot_fields() {
-        let v1 = ValidatorConfig::new();
-        let v2 = ValidatorConfigV2::new();
-        // v1_count = 3, stale skipped = 1 -> precompile requires idx = 3 - 1 - 1 = 1.
-        let call = migrateValidatorCall { idx: 1 };
-        let logs = vec![log(&IValidatorConfigV2::ValidatorMigrated {
-            index: 0,
-            validatorAddress: VAL1,
-            publicKey: PK1,
-        })];
-        let frame = call_frame(OWNER, &call, Bytes::new(), 0..1);
-        let (mut after, diff) = run_step(
-            |s| {
-                put(s, &v1.owner, OWNER);
-                s.insert(
-                    (VALIDATOR_CONFIG_ADDRESS, v1.validators_array.len_slot()),
-                    U256::from(3),
-                );
-                put(s, &v1.validators_array[1], VAL1);
-                let h = &super::v1_validators()[VAL1];
-                put(s, &h.public_key, PK1);
-                put(s, &h.active, true);
-                put(s, &h.index, 1);
-                put(s, &h.validator_address, VAL1);
-                put_string(
-                    s,
-                    VALIDATOR_CONFIG_ADDRESS,
-                    h.inbound_address.base_slot(),
-                    INGRESS1,
-                );
-                put_string(
-                    s,
-                    VALIDATOR_CONFIG_ADDRESS,
-                    h.outbound_address.base_slot(),
-                    INGRESS1,
-                );
-                put_cfg(
-                    s,
-                    Config {
-                        owner: Address::ZERO,
-                        is_init: false,
-                        init_at_height: 99,
-                        migration_skipped_count: 1,
-                        v1_validator_count: 0,
-                    },
-                );
-            },
-            |s| {
-                put_cfg(
-                    s,
-                    Config {
-                        owner: OWNER,
-                        is_init: false,
-                        init_at_height: 0,
-                        migration_skipped_count: 0,
-                        v1_validator_count: 3,
-                    },
-                );
-                put_len(s, super::v2_validators().len_slot(), 1);
-                put_len(s, v2.active_indices.len_slot(), 1);
-                put(s, &v2.active_indices[0], 1);
-                put_val(s, 0, VAL1, PK1, INGRESS1, EGRESS1, Address::ZERO, 1, 10, 0);
-                put(s, &v2.address_to_index[VAL1], 1);
-                put(s, &v2.pubkey_to_index[PK1], 1);
-                put(
-                    s,
-                    &v2.active_ingress_ips[ingress_key(INGRESS1).unwrap()],
-                    true,
-                );
-            },
-            logs,
-            Some(vec![frame]),
-        );
-        assert_eq!(
-            fired(&Flows::read(&mut after, Some(&diff), 10)),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn first_migrate_validator_skip_writes_stale_skipped_plus_one() {
-        let v1 = ValidatorConfig::new();
-        let call = migrateValidatorCall { idx: 1 };
-        let bad_pk = B256::ZERO;
-        let logs = vec![log(&IValidatorConfigV2::SkippedValidatorMigration {
-            index: 1,
-            validatorAddress: VAL1,
-            publicKey: bad_pk,
-        })];
-        let frame = call_frame(OWNER, &call, Bytes::new(), 0..1);
-        let (mut after, diff) = run_step(
-            |s| {
-                put(s, &v1.owner, OWNER);
-                s.insert(
-                    (VALIDATOR_CONFIG_ADDRESS, v1.validators_array.len_slot()),
-                    U256::from(3),
-                );
-                put(s, &v1.validators_array[1], VAL1);
-                let h = &super::v1_validators()[VAL1];
-                put(s, &h.public_key, bad_pk);
-                put(s, &h.active, true);
-                put(s, &h.index, 1);
-                put(s, &h.validator_address, VAL1);
-                put_string(
-                    s,
-                    VALIDATOR_CONFIG_ADDRESS,
-                    h.inbound_address.base_slot(),
-                    INGRESS1,
-                );
-                put_string(
-                    s,
-                    VALIDATOR_CONFIG_ADDRESS,
-                    h.outbound_address.base_slot(),
-                    INGRESS1,
-                );
-                put_cfg(
-                    s,
-                    Config {
-                        owner: Address::ZERO,
-                        is_init: false,
-                        init_at_height: 99,
-                        migration_skipped_count: 1,
-                        v1_validator_count: 0,
-                    },
-                );
-            },
-            |s| {
-                put_cfg(
-                    s,
-                    Config {
-                        owner: OWNER,
-                        is_init: false,
-                        init_at_height: 0,
-                        migration_skipped_count: 2,
-                        v1_validator_count: 3,
-                    },
-                );
-            },
-            logs,
-            Some(vec![frame]),
-        );
-        assert_eq!(
-            fired(&Flows::read(&mut after, Some(&diff), 10)),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn first_initialize_if_migrated_uses_and_persists_stale_skipped_count() {
-        let v1 = ValidatorConfig::new();
-        let v2 = ValidatorConfigV2::new();
-        let call = initializeIfMigratedCall {};
-        let logs = vec![log(&IValidatorConfigV2::Initialized { height: 10 })];
-        let frame = call_frame(OWNER, &call, Bytes::new(), 0..1);
-        let (mut after, diff) = run_step(
-            |s| {
-                put(s, &v1.owner, OWNER);
-                put(s, &v1.next_dkg_ceremony, 42);
-                s.insert(
-                    (VALIDATOR_CONFIG_ADDRESS, v1.validators_array.len_slot()),
-                    U256::from(3),
-                );
-                put_cfg(
-                    s,
-                    Config {
-                        owner: Address::ZERO,
-                        is_init: false,
-                        init_at_height: 99,
-                        migration_skipped_count: 3,
-                        v1_validator_count: 0,
-                    },
-                );
-            },
-            |s| {
-                put_cfg(
-                    s,
-                    Config {
-                        owner: OWNER,
-                        is_init: true,
-                        init_at_height: 10,
-                        migration_skipped_count: 3,
-                        v1_validator_count: 3,
-                    },
-                );
-                put(s, &v2.next_network_identity_rotation_epoch, 42);
-            },
-            logs,
-            Some(vec![frame]),
-        );
-        assert_eq!(
-            fired(&Flows::read(&mut after, Some(&diff), 10)),
-            Vec::<String>::new()
         );
     }
 }

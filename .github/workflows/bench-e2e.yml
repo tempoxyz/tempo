@@ -152,6 +152,11 @@ on:
       actor:
         type: string
         required: false
+      slack-actor:
+        description: GitHub identity used only for the Slack recipient lookup.
+        type: string
+        required: false
+        default: ""
       mode:
         type: string
         required: false
@@ -367,6 +372,7 @@ jobs:
     env:
       BENCH_PR: ${{ inputs.pr }}
       BENCH_ACTOR: ${{ inputs.actor || github.actor }}
+      BENCH_SLACK_ACTOR: ${{ inputs.slack-actor }}
       BENCH_MODE: ${{ inputs.mode || 'e2e' }}
       BENCH_PRESET: ${{ inputs.preset }}
       BENCH_DURATION: ${{ inputs.duration }}
@@ -485,19 +491,14 @@ jobs:
           INPUT_GITHUB_REF: ${{ github.ref }}
         with:
           script: |
-            // workflow_dispatch: always use the branch ref directly
-            if (context.eventName === 'workflow_dispatch') {
-              core.setOutput('ref', process.env.INPUT_GITHUB_REF);
-              return;
-            }
-            // issue_comment: use pinned SHA from ack job
+            // PR callers supply a pinned candidate; standalone dispatch uses its branch.
             if (!process.env.BENCH_PR) {
               core.setOutput('ref', process.env.INPUT_GITHUB_REF);
               return;
             }
             const sha = process.env.BENCH_PR_HEAD_SHA;
-            if (!sha) {
-              core.setFailed('BENCH_PR_HEAD_SHA is not set — ack job must pin the PR head SHA');
+            if (!/^[0-9a-f]{40}$/.test(sha || '')) {
+              core.setFailed('PR benchmarks require a full candidate SHA');
               return;
             }
             core.info(`PR #${process.env.BENCH_PR}, using pinned head SHA ${sha}`);
@@ -812,8 +813,8 @@ jobs:
             }
             core.exportVariable('BENCH_PR', pr);
 
-      - name: Create dispatch PR comment
-        if: github.event_name == 'workflow_dispatch'
+      - name: Create benchmark PR comment
+        if: github.event_name == 'workflow_dispatch' || (env.BENCH_PR && env.BENCH_PR_HEAD_SHA && !env.BENCH_COMMENT_ID)
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           INPUT_BASELINE_NAME: ${{ steps.refs.outputs.baseline-name }}
