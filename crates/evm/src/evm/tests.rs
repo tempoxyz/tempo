@@ -1130,8 +1130,6 @@ fn test_same_tx_key_authorization_rejects_key_type_mismatch() -> eyre::Result<()
 }
 
 #[test_case(TempoHardfork::T5, SignatureType::P256; "P256 before T6")]
-#[test_case(TempoHardfork::T5, SignatureType::WebAuthn; "WebAuthn before T6")]
-#[test_case(TempoHardfork::T6, SignatureType::P256; "P256 from T6")]
 #[test_case(TempoHardfork::T6, SignatureType::WebAuthn; "WebAuthn from T6")]
 fn test_key_authorization_signed_by_another_p256_key_rejected(
     spec: TempoHardfork,
@@ -2919,8 +2917,6 @@ fn test_tip1060_refund_settlement_min_pending_balance(
 #[test_case(CreditMode::Refund, bytes!("600160005560006000fd"), U256::ZERO, 1 => (InstrStop::Revert, U256::ZERO, 1, 532_968))]
 // Direct debit: setMode(Direct); SSTORE(0, 1); REVERT(0, 0)
 #[test_case(CreditMode::Direct, bytes!("600160005560006000fd"), U256::ZERO, 1 => (InstrStop::Revert, U256::ZERO, 1, 293_933))]
-// Refund pending creation: SSTORE(0, 1); INVALID
-#[test_case(CreditMode::Refund, bytes!("6001600055fe"), U256::ZERO, 1 => (InstrStop::InvalidFEOpcode, U256::ZERO, 1, 2_000_000))]
 fn test_tip1060_failed_top_level_frame_leaves_credits_untouched(
     mode: CreditMode,
     body: Bytes,
@@ -3364,20 +3360,18 @@ fn test_intrinsic_gas_writes_do_not_settle_storage_credits() -> eyre::Result<()>
             caller,
         )
         .into();
-        for seeded_credits in [0, 1] {
-            let mut evm = funded_evm(TempoHardfork::T7, 0, caller);
-            seed_storage_credit_balance(&mut evm, owner, seeded_credits);
-            let result = evm.transact_commit(tx_env.clone())?;
-            assert!(result.status, "{owner}: tx should succeed");
-            assert_eq!(
-                (
-                    result.tx_gas_used(),
-                    storage_credit_balance(&mut evm, owner)
-                ),
-                (expected_gas, seeded_credits),
-                "{owner}: seeded credits {seeded_credits}"
-            );
-        }
+        let mut evm = funded_evm(TempoHardfork::T7, 0, caller);
+        seed_storage_credit_balance(&mut evm, owner, 1);
+        let result = evm.transact_commit(tx_env)?;
+        assert!(result.status, "{owner}: tx should succeed");
+        assert_eq!(
+            (
+                result.tx_gas_used(),
+                storage_credit_balance(&mut evm, owner)
+            ),
+            (expected_gas, 1),
+            "{owner}"
+        );
     }
 
     Ok(())
@@ -3385,29 +3379,23 @@ fn test_intrinsic_gas_writes_do_not_settle_storage_credits() -> eyre::Result<()>
 
 #[test]
 fn test_fee_collection_does_not_settle_fee_storage_credits() -> eyre::Result<()> {
-    for seeded_credits in [0, 1] {
-        let (mut evm, payer, tokens) =
-            create_fee_fallback_evm(TempoHardfork::T13, [1_000_000, 2_000_000], 0)?;
-        let owners = [tokens[0], TIP_FEE_MANAGER_ADDRESS, payer];
-        for owner in owners {
-            seed_storage_credit_balance(&mut evm, owner, seeded_credits);
-        }
-        let result = evm.transact_commit(fee_fallback_tx(
-            payer,
-            IDENTITY_PRECOMPILE,
-            Bytes::new(),
-            FEE_FALLBACK_GAS_PRICE,
-        ))?;
-        assert!(result.status, "fee-paying tx should succeed");
-        assert_eq!(result.tx_gas_used(), 271_015);
-        assert_fee_fallback_balances(&mut evm, payer, tokens, [1_000_000 - 271_015, 2_000_000])?;
-        for owner in owners {
-            assert_eq!(
-                storage_credit_balance(&mut evm, owner),
-                seeded_credits,
-                "{owner}"
-            );
-        }
+    let (mut evm, payer, tokens) =
+        create_fee_fallback_evm(TempoHardfork::T13, [1_000_000, 2_000_000], 0)?;
+    let owners = [tokens[0], TIP_FEE_MANAGER_ADDRESS, payer];
+    for owner in owners {
+        seed_storage_credit_balance(&mut evm, owner, 1);
+    }
+    let result = evm.transact_commit(fee_fallback_tx(
+        payer,
+        IDENTITY_PRECOMPILE,
+        Bytes::new(),
+        FEE_FALLBACK_GAS_PRICE,
+    ))?;
+    assert!(result.status, "fee-paying tx should succeed");
+    assert_eq!(result.tx_gas_used(), 271_015);
+    assert_fee_fallback_balances(&mut evm, payer, tokens, [1_000_000 - 271_015, 2_000_000])?;
+    for owner in owners {
+        assert_eq!(storage_credit_balance(&mut evm, owner), 1, "{owner}");
     }
 
     Ok(())

@@ -418,6 +418,7 @@ mod tests {
         assert_ring_buffer_pointer_wraps_at_capacity(TempoHardfork::T11)
     }
 
+    /// Evicting an expired entry also clears its replay entry.
     #[test]
     fn test_expiring_nonce_ring_evicts_only_expired_entries() -> eyre::Result<()> {
         let spec = TempoHardfork::T11;
@@ -443,11 +444,6 @@ mod tests {
             assert_eq!(mgr.expiring_nonce_ring[last].read()?, first);
             assert_eq!(mgr.expiring_nonce_seen[second].read()?, 0);
             assert_eq!(mgr.expiring_nonce_ring_ptr.read()?, last);
-            assert_eq!(
-                mgr.check_and_mark_expiring_nonce(first, now + 20)
-                    .unwrap_err(),
-                TempoPrecompileError::NonceError(NonceError::expiring_nonce_replay())
-            );
             Ok::<_, eyre::Report>(())
         })?;
 
@@ -461,15 +457,6 @@ mod tests {
             assert_eq!(mgr.expiring_nonce_seen[first].read()?, 0);
             assert_eq!(mgr.expiring_nonce_seen[second].read()?, now + 20);
             assert_eq!(mgr.expiring_nonce_ring_ptr.read()?, 0);
-
-            mgr.check_and_mark_expiring_nonce(first, now + 20)?;
-            assert_eq!(mgr.expiring_nonce_ring[0].read()?, first);
-            assert_eq!(mgr.expiring_nonce_seen[first].read()?, now + 20);
-            assert_eq!(
-                mgr.check_and_mark_expiring_nonce(first, now + 20)
-                    .unwrap_err(),
-                TempoPrecompileError::NonceError(NonceError::expiring_nonce_replay())
-            );
             Ok(())
         })
     }

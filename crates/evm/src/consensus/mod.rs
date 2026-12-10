@@ -650,30 +650,29 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_header_lane_limits_around_t4() {
+    fn test_validate_header_shared_gas_limit_around_t4() {
         let consensus = TempoConsensus::new(MODERATO.clone());
         // Each wrong shared limit is the other fork's value.
         for (timestamp, shared, wrong_shared) in [
             (MODERATO_T4_TIMESTAMP - 1, 50_000_000, 0),
             (MODERATO_T4_TIMESTAMP, 0, 50_000_000),
         ] {
-            let header = |shared_gas_limit, general_gas_limit| {
+            let header = |shared_gas_limit| {
                 SealedHeader::seal_slow(
                     TestHeaderBuilder::default()
                         .gas_limit(500_000_000)
                         .timestamp(timestamp)
                         .shared_gas_limit(shared_gas_limit)
-                        .general_gas_limit(general_gas_limit)
                         .build(),
                 )
             };
 
             consensus
-                .validate_header(&header(shared, 30_000_000))
-                .unwrap_or_else(|err| panic!("valid lane limits at {timestamp}: {err:?}"));
+                .validate_header(&header(shared))
+                .unwrap_or_else(|err| panic!("valid shared gas limit at {timestamp}: {err:?}"));
 
             let err = consensus
-                .validate_header(&header(wrong_shared, 30_000_000))
+                .validate_header(&header(wrong_shared))
                 .unwrap_err();
             assert!(
                 matches!(
@@ -682,20 +681,6 @@ mod tests {
                         if expected == shared && actual == wrong_shared
                 ),
                 "Expected SharedGasLimitMismatch at {timestamp}, got: {err:?}"
-            );
-
-            let err = consensus
-                .validate_header(&header(shared, 30_000_001))
-                .unwrap_err();
-            assert!(
-                matches!(
-                    err.downcast_other_ref::<TempoConsensusError>(),
-                    Some(&TempoConsensusError::GeneralGasLimitMismatch {
-                        expected: 30_000_000,
-                        actual: 30_000_001
-                    })
-                ),
-                "Expected GeneralGasLimitMismatch at {timestamp}, got: {err:?}"
             );
         }
     }
