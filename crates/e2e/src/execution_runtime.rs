@@ -153,7 +153,14 @@ impl Builder {
                 .unwrap();
 
             // Later forks would bypass the T12 transition being tested.
-            remove_forks_after(&mut genesis, TempoHardfork::T12);
+            for &fork in TempoHardfork::VARIANTS {
+                if fork > TempoHardfork::T12 {
+                    genesis
+                        .config
+                        .extra_fields
+                        .remove(&format!("{}Time", fork.name().to_lowercase()));
+                }
+            }
         }
 
         if let Some(t15_time) = t15_time {
@@ -162,8 +169,6 @@ impl Builder {
                 .extra_fields
                 .insert_value("t15Time".to_string(), t15_time)
                 .unwrap();
-            // Later forks would bypass the T15 transition being tested.
-            remove_forks_after(&mut genesis, TempoHardfork::T15);
         }
 
         genesis.extra_data = initial_dkg_outcome.encode().into();
@@ -582,7 +587,6 @@ impl ExecutionRuntime {
                                 .extra_fields
                                 .insert_value("t15Time".to_string(), t15_time)
                                 .unwrap();
-                            remove_forks_after(&mut genesis, TempoHardfork::T15);
                             chain_spec = TempoChainSpec::from_genesis(genesis);
                         }
                         Message::RunAsync(fut) => {
@@ -1198,16 +1202,4 @@ fn sign_rotate_validator_args(
     hasher.update(egress.to_string().as_bytes());
     let msg = hasher.finalize();
     key.sign(VALIDATOR_NS_ROTATE, msg.as_slice())
-}
-
-/// Removes every fork after `fork` from the genesis, so a moved activation is not bypassed.
-fn remove_forks_after(genesis: &mut Genesis, fork: TempoHardfork) {
-    for &later in TempoHardfork::VARIANTS {
-        if later > fork {
-            genesis
-                .config
-                .extra_fields
-                .remove(&format!("{}Time", later.name().to_lowercase()));
-        }
-    }
 }

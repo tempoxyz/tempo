@@ -51,8 +51,8 @@ use crate::{
 
 /// ABI selector for the block-opening `advanceTempo` system call.
 pub const ADVANCE_TEMPO_SELECTOR: [u8; 4] = IZoneInbox::advanceTempo_0Call::SELECTOR;
-/// ABI selector for the TIP-1196 `advanceTempo` system call with symmetric openings (+T16).
-pub const ADVANCE_TEMPO_T16_SELECTOR: [u8; 4] = IZoneInbox::advanceTempo_1Call::SELECTOR;
+/// ABI selector for the TIP-1196 `advanceTempo` system call with symmetric openings (+T15).
+pub const ADVANCE_TEMPO_SYMMETRIC_SELECTOR: [u8; 4] = IZoneInbox::advanceTempo_1Call::SELECTOR;
 /// ABI selector for the checkpoint-only `advanceTempoHeaders` system call.
 pub const ADVANCE_TEMPO_HEADERS_SELECTOR: [u8; 4] = IZoneInbox::advanceTempoHeadersCall::SELECTOR;
 
@@ -79,7 +79,7 @@ impl ZoneInbox {
         self.__initialize()
     }
 
-    /// Advances the Tempo checkpoint and consumes deposits. The pre-T16 overload is handled as a
+    /// Advances the Tempo checkpoint and consumes deposits. The legacy overload is handled as a
     /// call with no symmetric openings.
     fn advance_tempo<P: L1StorageReader>(
         &mut self,
@@ -97,7 +97,7 @@ impl ZoneInbox {
         let deposits = decode_deposits(
             call.deposits,
             StorageCtx.spec().is_t15(),
-            StorageCtx.spec().is_t16(),
+            StorageCtx.spec().is_t15(),
         )?;
 
         let mut tempo_state = TempoState::new();

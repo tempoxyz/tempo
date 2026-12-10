@@ -1,7 +1,7 @@
 use crate::zones::{
     T13_ZONE_MESSENGER_RUNTIME, T13_ZONE_PORTAL_RUNTIME, T13_ZONE_VERIFIER_RUNTIME,
-    T14_ZONE_PORTAL_RUNTIME, T15_ZONE_PORTAL_RUNTIME, T16_ZONE_PORTAL_RUNTIME,
-    ZONE_MESSENGER_RUNTIME, ZONE_PORTAL_RUNTIME, ZONE_VERIFIER_RUNTIME,
+    T14_ZONE_PORTAL_RUNTIME, T15_ZONE_PORTAL_RUNTIME, ZONE_MESSENGER_RUNTIME, ZONE_PORTAL_RUNTIME,
+    ZONE_VERIFIER_RUNTIME,
 };
 use alloy_primitives::{Address, Bytes, FixedBytes, U256, address, fixed_bytes};
 
@@ -124,15 +124,6 @@ pub fn t15_zone_factory_state(owner: Address) -> [InitialZoneFactoryAccount; 4] 
         verifier,
         messenger,
     ]
-}
-
-/// Returns the native ZoneFactory state with the T16 shared runtimes.
-///
-/// T16 replaces only the portal runtime, adding TIP-1196 symmetric deposits to the T15 portal.
-pub fn t16_zone_factory_state(owner: Address) -> [InitialZoneFactoryAccount; 4] {
-    let [factory, mut portal, verifier, messenger] = t15_zone_factory_state(owner);
-    portal.code = T16_ZONE_PORTAL_RUNTIME;
-    [factory, portal, verifier, messenger]
 }
 
 crate::sol! {

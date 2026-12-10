@@ -88,7 +88,8 @@ pub mod zone_state;
 pub mod ztip20;
 
 pub use inbox::{
-    ADVANCE_TEMPO_HEADERS_SELECTOR, ADVANCE_TEMPO_SELECTOR, ADVANCE_TEMPO_T16_SELECTOR, ZoneInbox,
+    ADVANCE_TEMPO_HEADERS_SELECTOR, ADVANCE_TEMPO_SELECTOR, ADVANCE_TEMPO_SYMMETRIC_SELECTOR,
+    ZoneInbox,
 };
 pub use outbox::ZoneOutbox;
 pub use storage::{L1State, L1StateError, L1StorageReader};

@@ -107,7 +107,7 @@ pub enum TempoImport {
         header_rlp: Bytes,
         deposits: Vec<QueuedDeposit>,
         decryptions: Vec<DecryptionData>,
-        /// TIP-1196 openings. `Some` when the block used the T16 `advanceTempo` overload, so
+        /// TIP-1196 openings. `Some` when the block used the symmetric `advanceTempo` overload, so
         /// replay re-encodes the same call.
         #[cfg_attr(
             feature = "serde",

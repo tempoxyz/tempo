@@ -32,7 +32,7 @@ use tempo_contracts::precompiles::{
     ICurrentCommittee, INITIAL_FACTORY_OWNER, InitialZoneFactoryAccount,
     RECEIVE_POLICY_GUARD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS, STORAGE_CREDITS_ADDRESS,
     TIP20_CHANNEL_RESERVE_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS, initial_zone_factory_state,
-    t13_zone_factory_state, t14_zone_factory_state, t15_zone_factory_state, t16_zone_factory_state,
+    t13_zone_factory_state, t14_zone_factory_state, t15_zone_factory_state,
 };
 use tempo_primitives::{SubBlockMetadata, TempoReceipt, TempoTxEnvelope, TempoTxType};
 use tracing::trace;
@@ -438,12 +438,9 @@ impl<'a> TempoBlockExecutor<'a> {
     }
 
     /// Installs the shared Zone runtime set for `fork`, as returned by [`zone_runtime_fork`].
-    /// T14 pause-gates refund claims, T15 adds the transfer opt-in and unbounded deposit queue,
-    /// and T16 adds TIP-1196 symmetric deposits.
+    /// T14 pause-gates refund claims, and T15 adds the transfer opt-in and unbounded deposit queue.
     fn upgrade_zone_runtimes(&mut self, fork: TempoHardfork) -> Result<(), BlockExecutionError> {
-        let [_, portal, verifier, messenger] = if fork.is_t16() {
-            t16_zone_factory_state(INITIAL_FACTORY_OWNER)
-        } else if fork.is_t15() {
+        let [_, portal, verifier, messenger] = if fork.is_t15() {
             t15_zone_factory_state(INITIAL_FACTORY_OWNER)
         } else if fork.is_t14() {
             t14_zone_factory_state(INITIAL_FACTORY_OWNER)
@@ -1124,9 +1121,7 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
 /// Like every other fork boundary, this follows the EVM spec, so an out-of-order schedule such as
 /// T15 at genesis and T13 later runs the T15 runtimes from genesis.
 fn zone_runtime_fork(spec: TempoHardfork) -> Option<TempoHardfork> {
-    if spec.is_t16() {
-        Some(TempoHardfork::T16)
-    } else if spec.is_t15() {
+    if spec.is_t15() {
         Some(TempoHardfork::T15)
     } else if spec.is_t14() {
         Some(TempoHardfork::T14)
@@ -1242,8 +1237,8 @@ mod tests {
         },
         zones::{
             T13_ZONE_MESSENGER_RUNTIME, T13_ZONE_PORTAL_RUNTIME, T13_ZONE_VERIFIER_RUNTIME,
-            T14_ZONE_PORTAL_RUNTIME, T15_ZONE_PORTAL_RUNTIME, T16_ZONE_PORTAL_RUNTIME,
-            ZONE_MESSENGER_RUNTIME, ZONE_PORTAL_RUNTIME, ZONE_VERIFIER_RUNTIME,
+            T14_ZONE_PORTAL_RUNTIME, T15_ZONE_PORTAL_RUNTIME, ZONE_MESSENGER_RUNTIME,
+            ZONE_PORTAL_RUNTIME, ZONE_VERIFIER_RUNTIME,
         },
     };
     use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
@@ -1276,11 +1271,6 @@ mod tests {
     ];
     const T15_ZONE_RUNTIMES: [Bytes; 3] = [
         T15_ZONE_PORTAL_RUNTIME,
-        T13_ZONE_VERIFIER_RUNTIME,
-        T13_ZONE_MESSENGER_RUNTIME,
-    ];
-    const T16_ZONE_RUNTIMES: [Bytes; 3] = [
-        T16_ZONE_PORTAL_RUNTIME,
         T13_ZONE_VERIFIER_RUNTIME,
         T13_ZONE_MESSENGER_RUNTIME,
     ];
@@ -3166,7 +3156,7 @@ mod tests {
                 .extra_fields
                 .insert_value("t13Time".into(), activation)
                 .unwrap();
-            for fork in ["t14Time", "t15Time", "t16Time"] {
+            for fork in ["t14Time", "t15Time"] {
                 genesis
                     .config
                     .extra_fields
@@ -3243,12 +3233,10 @@ mod tests {
         expected_runtimes: [Bytes; 3],
     ) {
         let mut genesis = DEV.genesis().clone();
-        for fork in ["t15Time", "t16Time"] {
-            genesis
-                .config
-                .extra_fields
-                .insert(fork.into(), serde_json::Value::Null);
-        }
+        genesis
+            .config
+            .extra_fields
+            .insert("t15Time".into(), serde_json::Value::Null);
         for (key, activation) in [("t13Time", t13_activation), ("t14Time", t14_activation)] {
             genesis
                 .config
@@ -3266,46 +3254,6 @@ mod tests {
             } else {
                 TempoHardfork::T12
             })
-            .with_parent_beacon_block_root(B256::ZERO)
-            .build(&mut db, &chainspec);
-        let mut block = *executor.evm().block();
-        block.timestamp = U256::from(timestamp);
-        executor.evm_mut().set_block(block);
-        executor.apply_pre_execution_changes().unwrap();
-        for (address, expected) in [
-            ZONE_PORTAL_IMPL_ADDRESS,
-            ZONE_VERIFIER_ADDRESS,
-            ZONE_MESSENGER_ADDRESS,
-        ]
-        .into_iter()
-        .zip(expected_runtimes)
-        {
-            let overlay = executor.evm().state().overlay_db();
-            let info = overlay.account_info(&address).unwrap();
-            let installed = &overlay.cache.contracts[&info.code_hash];
-            assert_eq!(installed.original_bytes(), expected);
-        }
-    }
-
-    // A chain starting at T15 keeps its genesis runtimes until T16 installs the T16 portal.
-    #[test_case(19, TempoHardfork::T15, INITIAL_ZONE_RUNTIMES)]
-    #[test_case(20, TempoHardfork::T16, T16_ZONE_RUNTIMES)]
-    #[test_case(21, TempoHardfork::T16, T16_ZONE_RUNTIMES)]
-    fn zone_runtime_upgrade_activates_at_t16(
-        timestamp: u64,
-        spec: TempoHardfork,
-        expected_runtimes: [Bytes; 3],
-    ) {
-        let mut genesis = DEV.genesis().clone();
-        genesis
-            .config
-            .extra_fields
-            .insert_value("t16Time".into(), 20)
-            .unwrap();
-        let chainspec = Arc::new(TempoChainSpec::from_genesis(genesis));
-        let mut db = InMemoryDB::default();
-        let mut executor = TestExecutorBuilder::default()
-            .with_spec(spec)
             .with_parent_beacon_block_root(B256::ZERO)
             .build(&mut db, &chainspec);
         let mut block = *executor.evm().block();
@@ -3350,10 +3298,6 @@ mod tests {
                 .insert_value(fork.into(), activation)
                 .unwrap();
         }
-        genesis
-            .config
-            .extra_fields
-            .insert("t16Time".into(), serde_json::Value::Null);
         let chainspec = Arc::new(TempoChainSpec::from_genesis(genesis));
         let mut db = InMemoryDB::default();
         let mut executor = TestExecutorBuilder::default()
