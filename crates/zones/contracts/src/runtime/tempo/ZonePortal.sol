@@ -68,9 +68,6 @@ contract ZonePortal is IZonePortal {
     /// @dev Deposits that use less burn the rest in a call frame that halts (see `burnForwardedGas`).
     uint256 public constant DEPOSIT_GAS_FLOOR = 900_000;
 
-    /// @dev Gas the burn call itself may spend before forwarding, so the 63/64 check is exact.
-    uint256 internal constant BURN_CALL_OVERHEAD = 1000;
-
     /// @notice Checkpoints one pruning run may delete.
     /// @dev Appends add at most one checkpoint each, so pruning keeps pace while settlement does.
     uint64 public constant DEPOSIT_BUCKETS_PRUNED_PER_CALL = 2;
@@ -1184,7 +1181,7 @@ contract ZonePortal is IZonePortal {
         uint256 used = gasAtEntry - gasleft();
         if (used >= DEPOSIT_GAS_FLOOR) return;
         uint256 shortfall = DEPOSIT_GAS_FLOOR - used;
-        if (gasleft() - gasleft() / 64 < shortfall + BURN_CALL_OVERHEAD) {
+        if (gasleft() - gasleft() / 64 < shortfall) {
             revert DepositGasFloorNotMet();
         }
         // Always fails: the callee halts. The impl is called directly, skipping the proxy hop.

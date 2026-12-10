@@ -2716,7 +2716,7 @@ contract ZonePortalTest is BaseTest {
         assertEq(portal.currentDepositQueueHash(), queueHash);
     }
 
-    function test_deposit_bootstrapAboveGasFloorMakesNoGasBurnCall() public {
+    function test_deposit_bootstrapAboveGasFloorMakesNoBurnCall() public {
         // State written by a runtime without checkpoints, and no credits for the bootstrap writes.
         vm.store(address(portal), PORTAL_CURRENT_DEPOSIT_QUEUE_HASH_SLOT, keccak256("legacy head"));
         vm.store(address(portal), bytes32(uint256(4)), bytes32(uint256(100) | (uint256(90) << 64)));
