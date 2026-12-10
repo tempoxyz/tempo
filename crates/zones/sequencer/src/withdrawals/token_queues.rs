@@ -35,12 +35,13 @@ use crate::{
 /// Planner-only gas reserved per record a drain may complete, on top of
 /// [`PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS`].
 ///
-/// Foundry traces of the T15 portal, with cold accounts and no TIP-1060 storage credits, used at
-/// most 1,114,430 gas for a drain of one record (a plain withdrawal bounced back to the zone whose
-/// deposit-queue append creates the first deposit checkpoint, four slots), 1,667,482 for two (that
-/// bounce-back, then a deposit bounce-back whose fee creates the admin's token balance and whose
-/// refund creates its recipient's), and at most 284,162 for each later record paid to a recipient
-/// whose token balance was zero. `test_gas_drainsFitQueuedEntryReservation` in
+/// Foundry traces of the T15 portal, with cold accounts, no TIP-1060 storage credits and whitelist
+/// transfer and receive policies for its recipient policy checks to read, used at most 1,127,709
+/// gas for a drain of one record (a plain withdrawal bounced back to the zone whose deposit-queue
+/// append creates the first deposit checkpoint, four slots), 1,692,762 for two (that bounce-back,
+/// then a deposit bounce-back whose fee creates the admin's token balance and whose refund creates
+/// its recipient's), and at most 298,641 for each later record paid to a recipient whose token
+/// balance was zero. `test_gas_drainsFitQueuedEntryReservation` in
 /// `crates/zones/contracts` checks drains against this allowance. Records are created in TIP-1060
 /// `Refund` mode, so storage the drain creates is charged upfront whatever credits the portal
 /// holds. A token's first drain also pays the one-off 250,000 `NewAccountCost` for nonce 0 of its

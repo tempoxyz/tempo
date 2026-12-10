@@ -1100,6 +1100,20 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
         _allow(sink);
         _withdraw(_one(_plain(address(token1), sink, MAX)));
 
+        // Whitelists for token1's transfer policy and each recipient's receive policy, so every
+        // recipient policy check reads policy storage, as it does for a restricted token.
+        address[] memory accounts = new address[](1);
+        accounts[0] = address(portal);
+        uint64 senders = registry.createPolicyWithAccounts(
+            address(this), ITIP403Registry.PolicyType.WHITELIST, accounts
+        );
+        accounts[0] = address(token1);
+        uint64 tokens = registry.createPolicyWithAccounts(
+            address(this), ITIP403Registry.PolicyType.WHITELIST, accounts
+        );
+        accounts = new address[](kinds.length + 1);
+        accounts[kinds.length] = admin;
+
         Withdrawal[] memory ws = new Withdrawal[](kinds.length);
         for (uint256 i; i < kinds.length; ++i) {
             ws[i] = _plain(address(token1), address(uint160(0x6000 + i)), MAX / 10);
@@ -1107,7 +1121,16 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
             if (kinds[i] == DrainedRecord.RefundPaid || kinds[i] == DrainedRecord.RefundParked) {
                 ws[i].fallbackNonce = 0;
             }
+            accounts[i] = ws[i].to;
+            vm.prank(ws[i].to);
+            registry.setReceivePolicy(senders, tokens, address(0));
         }
+        uint64 recipients = registry.createPolicyWithAccounts(
+            address(this), ITIP403Registry.PolicyType.WHITELIST, accounts
+        );
+        token1.changeTransferPolicyId(
+            registry.createCompoundPolicy(senders, recipients, recipients)
+        );
         // Every record queues with access open; enforcing it again fails the recipients left
         // unallowed, without freeing a role slot that would earn the portal storage credits.
         vm.prank(admin);
@@ -1201,8 +1224,9 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
     }
 
     /// @notice Drains fit what the sequencer reserves for them, with cold accounts, no storage
-    ///         credits and the storage each record can create: recipient balances, the admin's fee
-    ///         balance, a parked refund, and the deposit checkpoints a bounce-back starts.
+    ///         credits, whitelist policies for each recipient policy check to read, and the
+    ///         storage each record can create: recipient balances, the admin's fee balance, a
+    ///         parked refund, and the deposit checkpoints a bounce-back starts.
     function test_gas_drainsFitQueuedEntryReservation() public {
         _assertDrainFits(_kinds(DrainedRecord.Paid), false);
         _assertDrainFits(_kinds(DrainedRecord.RefundPaid), false);
