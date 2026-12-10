@@ -19,7 +19,7 @@ use reth_evm::{BlockExecutionError, BlockExecutor, BlockExecutorFactory, BlockVa
 use sha2::{Digest, Sha256};
 use tempo_chainspec::{constants::gas::STORAGE_CREDIT_VALUE, hardfork::TempoHardfork};
 use tempo_contracts::precompiles::{
-    IFeeManager,
+    GAS_BURN_ADDRESS, IFeeManager, IGasBurn,
     IStorageCredits::{self, Mode},
     OUSD_ADDRESS,
 };
@@ -575,6 +575,114 @@ fn test_access_millis_timestamp(spec: TempoHardfork) -> eyre::Result<()> {
     }
 
     Ok(())
+}
+
+/// Gas a `burnGas` probe call forwards to GasBurn in [`test_gas_burn_caller_loses_forwarded_gas`].
+const GAS_BURN_FORWARDED: u64 = 100_000;
+
+/// Returns whether a call that forwards `gas` and `input` to GasBurn succeeded, and the gas its
+/// caller spent on it. A probe contract runs the call between two `GAS` opcodes, and a baseline
+/// call forwarding no gas cancels the opcode and address access costs. 36 bytes of calldata pay a
+/// 60 gas input cost.
+#[test_case(IGasBurn::burnGasCall { amount: U256::ZERO }.abi_encode() => (true, 60))]
+#[test_case(IGasBurn::burnGasCall { amount: U256::from(GAS_BURN_FORWARDED - 60) }.abi_encode() => (true, GAS_BURN_FORWARDED))]
+#[test_case(IGasBurn::burnGasCall { amount: U256::from(GAS_BURN_FORWARDED - 59) }.abi_encode() => (false, GAS_BURN_FORWARDED))]
+#[test_case(IGasBurn::burnGasCall { amount: U256::from(u64::MAX) + U256::ONE }.abi_encode() => (false, GAS_BURN_FORWARDED))]
+#[test_case([[0xde, 0xad, 0xbe, 0xef].as_slice(), &[0; 32]].concat() => (false, 60))]
+#[test_case(IGasBurn::burnGasCall::SELECTOR.to_vec() => (false, 30))]
+#[test_case(Vec::new() => (false, 0))]
+fn test_gas_burn_caller_loses_forwarded_gas(input: Vec<u8>) -> (bool, u64) {
+    let (mut evm, probe) = gas_burn_probe_evm();
+    let (_, baseline) = call_gas_burn_probe(&mut evm, probe, 0, U256::ZERO, &input);
+    let (success, spent) =
+        call_gas_burn_probe(&mut evm, probe, 1, U256::from(GAS_BURN_FORWARDED), &input);
+    (success, spent - baseline)
+}
+
+/// A call forwarding all its gas to `burnGas(gasleft())` halts, so the caller keeps only the
+/// 1/64 of its gas that EIP-150 holds back.
+#[test]
+fn test_gas_burn_of_gasleft_consumes_forwarded_gas() -> eyre::Result<()> {
+    const GAS_LIMIT: u64 = 1_000_000;
+    let (mut evm, probe) = gas_burn_probe_evm();
+    let input = IGasBurn::burnGasCall {
+        amount: U256::from(GAS_LIMIT),
+    }
+    .abi_encode();
+    let result = evm.transact_commit(gas_burn_probe_tx(probe, 0, GAS_LIMIT, U256::MAX, &input))?;
+
+    assert!(result.status);
+    assert_eq!(U256::from_be_slice(&result.output[..32]), U256::ZERO);
+    assert!(GAS_LIMIT - result.total_gas_spent <= GAS_LIMIT / 64);
+    Ok(())
+}
+
+/// Returns a T15 EVM with a probe contract that calls GasBurn through `STATICCALL`, forwarding the
+/// gas in calldata word 0 and the rest of the calldata as input. It returns two words: whether
+/// the call succeeded, and the gas between the `GAS` opcodes around it.
+fn gas_burn_probe_evm() -> (TempoEvm<'static>, Address) {
+    let mut evm = configured_evm(TempoHardfork::T15, 0, false, InMemoryDB::default());
+    let probe = Address::random();
+    let code = [
+        // PUSH1 32 CALLDATASIZE SUB DUP1 PUSH1 32 PUSH0 CALLDATACOPY: mem[0..len] = calldata[32..]
+        hex!("6020360380" "60205f37").as_slice(),
+        // GAS PUSH0 PUSH0 DUP4 PUSH0 PUSH20 GAS_BURN_ADDRESS PUSH0 CALLDATALOAD STATICCALL
+        &hex!("5a5f5f835f73"),
+        GAS_BURN_ADDRESS.as_slice(),
+        &hex!("5f35fa"),
+        // GAS SWAP1 PUSH0 MSTORE SWAP1 SUB PUSH1 32 MSTORE PUSH1 64 PUSH0 RETURN
+        &hex!("5a905f5290036020526040" "5ff3"),
+    ]
+    .concat();
+    evm.overlay_db_mut().insert_account_info(
+        &probe,
+        AccountInfo {
+            code: Some(Bytecode::new_raw(code.into())),
+            ..Default::default()
+        },
+    );
+    (evm, probe)
+}
+
+/// Calls `probe` with forwarded `gas` and `input`, and returns its two output words.
+fn call_gas_burn_probe(
+    evm: &mut TempoEvm<'static>,
+    probe: Address,
+    nonce: u64,
+    gas: U256,
+    input: &[u8],
+) -> (bool, u64) {
+    let result = evm
+        .transact_commit(gas_burn_probe_tx(probe, nonce, 1_000_000, gas, input))
+        .expect("probe transaction executes");
+    assert!(result.status);
+    let success = !U256::from_be_slice(&result.output[..32]).is_zero();
+    let spent = U256::from_be_slice(&result.output[32..64]).to::<u64>();
+    (success, spent)
+}
+
+/// A legacy transaction calling `probe` with forwarded `gas` and `input` as calldata.
+fn gas_burn_probe_tx(
+    probe: Address,
+    nonce: u64,
+    gas_limit: u64,
+    gas: U256,
+    input: &[u8],
+) -> TempoTxEnv {
+    let tx = TxLegacy {
+        chain_id: Some(1),
+        nonce,
+        gas_limit,
+        to: probe.into(),
+        input: [gas.to_be_bytes::<32>().as_slice(), input].concat().into(),
+        ..Default::default()
+    };
+    let tx = Signed::new_unchecked(
+        tx,
+        alloy_primitives::Signature::test_signature(),
+        B256::ZERO,
+    );
+    Recovered::new_unchecked(TempoTxEnvelope::Legacy(tx), Address::ZERO).into()
 }
 
 #[test]
