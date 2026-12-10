@@ -1866,7 +1866,8 @@ mod runtime_tests {
         evm.ext_mut().fee_manager = hooks.clone();
 
         // Two transactions per fee path: the first creates fee bookkeeping slots, the second
-        // shows the steady-state cost.
+        // shows the steady-state cost. Each path gets its own beneficiary so its first
+        // transaction also makes the first collected-fee write.
         let fee_tokens = [
             PATH_USD_ADDRESS,
             PATH_USD_ADDRESS,
@@ -1876,6 +1877,10 @@ mod runtime_tests {
             two_hop,
         ];
         for (nonce, fee_token) in fee_tokens.into_iter().enumerate() {
+            evm.set_block(TempoBlockEnv {
+                beneficiary: Address::repeat_byte(0x10 + (nonce / 2) as u8),
+                ..*evm.block()
+            });
             let tx = TempoTransaction {
                 chain_id: 1,
                 fee_token: Some(fee_token),
@@ -1921,9 +1926,9 @@ mod runtime_tests {
             [
                 (14_400, 9_656),  // validator token, first
                 (14_400, 7_456),  // validator token, second
-                (18_800, 10_456), // one hop, first
+                (18_800, 12_656), // one hop, first
                 (16_600, 10_456), // one hop, second
-                (25_300, 13_456), // two hops, first
+                (25_300, 15_656), // two hops, first
                 (23_100, 13_456), // two hops, second
             ]
         );
