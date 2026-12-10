@@ -10,20 +10,20 @@ use alloy_sol_types::SolCall;
 use commonware_codec::{DecodeExt as _, ReadExt};
 use evm2::{
     EvmTypes, TxResult, TxResultWithState, TxStateChanges,
+    block::ethereum::execution::map_transaction_error,
     bytecode::Bytecode,
     evm::{Bal, PendingState, SystemTx},
-    registry::HandlerError,
 };
 use reth_chainspec::{EthChainSpec as _, EthereumHardforks as _};
 use reth_evm::{
     BlockExecutionError, BlockExecutionOutput, BlockExecutor, BlockTransactionResult,
-    BlockValidationError, CommitChanges, ExecutorTx, GasOutput, InvalidTxError, ReceiptBuilder,
-    ReceiptBuilderCtx, RecoveredTx,
+    BlockValidationError, CommitChanges, ExecutorTx, GasOutput, ReceiptBuilder, ReceiptBuilderCtx,
+    RecoveredTx,
     execute::{map_database_error, map_handler_error},
 };
 use reth_evm_ethereum::{EthBlockExecutor, EthTransactionResultWithState};
 use reth_execution_types::StateUpdate;
-use std::{any::Any, sync::Arc};
+use std::sync::Arc;
 use tempo_chainspec::{
     TempoChainSpec,
     hardfork::{TempoHardfork, TempoHardforks},
@@ -46,49 +46,6 @@ pub fn execution_gas_used(result: &TxResult<TempoEvmTypes>) -> u64 {
         .saturating_sub(result.state_gas_spent)
         .saturating_sub(result.refunded)
         .max(result.floor_gas)
-}
-
-/// Maps transaction-handler errors while preserving invalid-transaction classifications.
-///
-/// Database, fatal, and wrong-type errors retain their upstream execution-error mapping;
-/// validation errors carry `tx_hash` so payload builders can skip the transaction.
-pub fn map_tempo_transaction_error(error: HandlerError, tx_hash: B256) -> BlockExecutionError {
-    match error {
-        HandlerError::Database(_)
-        | HandlerError::Fatal(_)
-        | HandlerError::WrongTransactionType { .. } => map_handler_error(error),
-        error => BlockValidationError::InvalidTx {
-            hash: tx_hash,
-            error: Box::new(TempoHandlerInvalidTxError(error)),
-        }
-        .into(),
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-struct TempoHandlerInvalidTxError(HandlerError);
-
-impl InvalidTxError for TempoHandlerInvalidTxError {
-    fn is_nonce_too_low(&self) -> bool {
-        matches!(self.0, HandlerError::InvalidNonce { expected, got } if got < expected)
-    }
-
-    fn is_gas_limit_too_high(&self) -> bool {
-        matches!(
-            self.0,
-            HandlerError::GasLimitMoreThanBlock { .. }
-                | HandlerError::TxGasLimitGreaterThanCap { .. }
-        )
-    }
-
-    fn is_gas_limit_too_low(&self) -> bool {
-        matches!(self.0, HandlerError::IntrinsicGasTooLow { .. })
-    }
-
-    fn as_any(&self) -> &(dyn Any + 'static) {
-        &self.0
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -997,7 +954,7 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
                 .inner
                 .evm_mut()
                 .transact(&tx_env)
-                .map_err(|error| map_tempo_transaction_error(error, tx_hash))?
+                .map_err(|error| map_transaction_error(error, tx_hash))?
                 .detach();
             EthTransactionResultWithState::new(
                 result,

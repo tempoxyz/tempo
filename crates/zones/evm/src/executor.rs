@@ -10,6 +10,7 @@ use alloy_primitives::{Address, Bytes, TxKind};
 use alloy_sol_types::{SolCall as _, SolEvent as _};
 use evm2::{
     SpecId, TxResultWithState,
+    block::ethereum::execution::map_transaction_error,
     bytecode::Bytecode,
     evm::{Bal, HISTORY_STORAGE_ADDRESS, PendingState, SystemTx},
 };
@@ -29,7 +30,7 @@ use tempo_contracts::{
 };
 use tempo_evm::{
     TempoBlockExecutionCtx, TempoEvmTypes, TempoReceiptBuilder, deploy_precompile_at_boundary,
-    execution_gas_used, map_tempo_transaction_error,
+    execution_gas_used,
 };
 use tempo_primitives::{TempoReceipt, TempoTxEnvelope, TempoTxType};
 use zone_chainspec::ZoneChainSpec;
@@ -411,7 +412,7 @@ impl<'a> BlockExecutor for ZoneBlockExecutor<'a> {
                 .inner
                 .evm_mut()
                 .transact(&tx_env)
-                .map_err(|error| map_tempo_transaction_error(error, *original.tx_hash()))?
+                .map_err(|error| map_transaction_error(error, *original.tx_hash()))?
                 .detach();
             self.validate_execution_gas(execution_gas_used(&result.result))?;
             EthTransactionResultWithState::new(
