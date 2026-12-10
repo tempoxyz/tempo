@@ -4295,7 +4295,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.6",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -13289,9 +13289,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -14050,7 +14050,7 @@ dependencies = [
 
 [[package]]
 name = "tempo"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy",
  "alloy-consensus",
@@ -14232,7 +14232,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-consensus"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "age",
  "alloy-consensus",
@@ -14312,7 +14312,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-consensus-config"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "age",
  "commonware-codec",
@@ -14348,7 +14348,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-corpus"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -14392,7 +14392,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-dkg-onchain-artifacts"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "bytes",
  "commonware-codec",
@@ -14406,7 +14406,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-e2e"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy",
  "alloy-genesis",
@@ -14462,7 +14462,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-evm"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -14525,7 +14525,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-ext"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "clap",
  "dirs-next",
@@ -14544,7 +14544,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-eyre"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "eyre",
  "indenter",
@@ -14552,7 +14552,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-faucet"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy",
  "clap",
@@ -14564,7 +14564,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-fuzz-engine"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -14598,7 +14598,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-fuzz-harness"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -14615,7 +14615,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-fuzz-types"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy-primitives",
  "evm2",
@@ -14639,7 +14639,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-invariants"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -14654,7 +14654,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-nitro-attestation"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "arrayvec",
  "aws-lc-rs",
@@ -14680,7 +14680,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-node"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy",
  "alloy-eips",
@@ -14768,7 +14768,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-node-launcher"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "eyre",
  "futures",
@@ -14779,7 +14779,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-payload-builder"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -14820,7 +14820,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-payload-types"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -14844,7 +14844,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-precompiles"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy",
  "alloy-json-abi",
@@ -14887,7 +14887,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-precompiles-macros"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy",
  "proc-macro2",
@@ -14938,7 +14938,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-state-bloat"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy",
  "alloy-primitives",
@@ -14969,7 +14969,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-telemetry-util"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "eyre",
  "jiff",
@@ -14978,7 +14978,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-transaction-pool"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -15021,7 +15021,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-validator-config"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy-primitives",
  "commonware-codec",
@@ -15049,7 +15049,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-xtask"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy",
  "alloy-consensus",
@@ -15190,7 +15190,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-zones-antithesis"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy",
  "antithesis_sdk",
