@@ -183,7 +183,16 @@ impl LocalSymmetricKeyService {
 
     /// Parses a key ring in the [`Self::load`] format.
     pub fn from_json(contents: &str, zone_chain_id: u64) -> eyre::Result<Self> {
-        let file: KeyFile = serde_json::from_str(contents)?;
+        // serde's messages quote the offending value, which can be key material in a mistyped
+        // field, so report only where parsing failed.
+        let file: KeyFile = serde_json::from_str(contents).map_err(|err| {
+            eyre::eyre!(
+                "malformed key file ({:?} error at line {}, column {})",
+                err.classify(),
+                err.line(),
+                err.column()
+            )
+        })?;
         let versions = file
             .keys
             .into_iter()
@@ -519,6 +528,32 @@ mod tests {
         assert_eq!(service.versions[1].key.blind_key, [0x12; 32]);
 
         assert!(LocalSymmetricKeyService::from_json(r#"{"issuanceVersion":1,"keys":[{"version":1,"depositKey":"0x11","blindingKey":"0x12","expiresAt":0}]}"#, CHAIN_ID).is_err());
+    }
+
+    #[test]
+    fn malformed_key_file_errors_omit_values() {
+        let secret = format!("0x{}", "ab".repeat(32));
+        let valid = format!(
+            r#"{{"issuanceVersion":1,"keys":[{{"version":1,"depositKey":"{secret}","blindingKey":"{secret}","expiresAt":0}}]}}"#
+        );
+        for field in ["version", "expiresAt"] {
+            let json = valid
+                .replace(
+                    &format!(r#""{field}":1"#),
+                    &format!(r#""{field}":"{secret}""#),
+                )
+                .replace(
+                    &format!(r#""{field}":0"#),
+                    &format!(r#""{field}":"{secret}""#),
+                );
+            assert_ne!(json, valid);
+            let err = LocalSymmetricKeyService::from_json(&json, CHAIN_ID)
+                .expect_err("mistyped field is rejected");
+            assert!(
+                !format!("{err:?}").contains(&secret[2..]),
+                "{field}: {err:?}"
+            );
+        }
     }
 
     #[test]
