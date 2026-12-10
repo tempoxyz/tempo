@@ -192,30 +192,55 @@ jobs:
         run: |
           set -euo pipefail
           head_deadline=$((SECONDS + 600))
-          while true; do
-            pr=$(gh api "repos/$GH_REPO/pulls/$NUMBER")
+          while (( SECONDS < head_deadline )); do
+            if ! pr=$(gh api "repos/$GH_REPO/pulls/$NUMBER"); then
+              echo "Could not read the update PR; retrying."
+              sleep 15
+              continue
+            fi
             actual=$(jq -er --arg repo "$GH_REPO" '
               select(.state == "open" and .base.ref == "main" and
                 .head.ref == "reth-auto-bump" and .head.repo.full_name == $repo)
               | .head.sha' <<< "$pr")
             [[ "$actual" != "$HEAD_SHA" ]] || break
-            if [[ "$actual" != "$PREVIOUS_HEAD" ]] || (( SECONDS >= head_deadline )); then
+            if [[ "$actual" != "$PREVIOUS_HEAD" ]]; then
               echo "::error::The update PR did not reach the published commit."
               exit 1
             fi
             sleep 15
           done
 
+          if (( SECONDS >= head_deadline )); then
+            echo "::error::Timed out waiting for the update PR to reach the published commit."
+            exit 1
+          fi
+
+          read_open_head() {
+            gh pr view "$NUMBER" --json headRefOid,state --jq 'select(.state == "OPEN") | .headRefOid'
+          }
+
           deadline=$((SECONDS + 1800))
           while (( SECONDS < deadline )); do
-            actual=$(gh pr view "$NUMBER" --json headRefOid,state --jq 'select(.state == "OPEN") | .headRefOid')
+            if ! actual=$(read_open_head); then
+              echo "Could not read the update PR before checking CI; retrying."
+              sleep 60
+              continue
+            fi
             if [[ "$actual" != "$HEAD_SHA" ]]; then
               echo "::error::The update PR closed or advanced during CI verification."
               exit 1
             fi
             checks=$(gh pr checks "$NUMBER" --json name,state,workflow) || true
-            # Discard results if the PR moved during the checks request.
-            [[ "$(gh pr view "$NUMBER" --json headRefOid,state --jq 'select(.state == "OPEN") | .headRefOid')" == "$HEAD_SHA" ]]
+            # Only use these results if the PR still points to the published commit.
+            if ! actual=$(read_open_head); then
+              echo "Could not confirm the update PR head after checking CI; retrying."
+              sleep 60
+              continue
+            fi
+            if [[ "$actual" != "$HEAD_SHA" ]]; then
+              echo "::error::The update PR closed or advanced during CI verification."
+              exit 1
+            fi
             if jq -e 'type == "array"' >/dev/null 2>&1 <<< "$checks" && [[ -n "$checks" ]]; then
               if jq -e 'any(.[]; .state == "FAILURE" or .state == "ERROR")' >/dev/null <<< "$checks"; then
                 echo "::error::CI failed on the reth update. The PR is open for repair."
