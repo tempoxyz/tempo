@@ -1,0 +1,255 @@
+name: Publish reth dependency update
+on:
+  workflow_call:
+    inputs:
+      candidate-artifact:
+        required: true
+        type: string
+      previous-head:
+        required: true
+        type: string
+      new-rev:
+        required: true
+        type: string
+    outputs:
+      pr-number:
+        value: ${{ jobs.publish.outputs.pr-number }}
+      head-sha:
+        value: ${{ jobs.publish.outputs.head-sha }}
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.repository == 'tempoxyz/tempo' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      pr-number: ${{ steps.pr.outputs.number }}
+      head-sha: ${{ steps.candidate.outputs.head }}
+    permissions:
+      contents: read
+      checks: read
+      statuses: read
+      pull-requests: read
+      id-token: write
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download candidate
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ inputs.candidate-artifact }}
+          path: ${{ runner.temp }}/reth-bump
+
+      - name: Validate candidate tree
+        id: candidate
+        env:
+          NEW_REV: ${{ inputs.new-rev }}
+        run: |
+          set -euo pipefail
+          [[ "$NEW_REV" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags "$RUNNER_TEMP/reth-bump/reth-bump.bundle" refs/heads/reth-auto-bump:refs/candidate/reth-auto-bump
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/candidate/reth-auto-bump
+          git diff --raw --no-renames --no-abbrev -z "$GITHUB_SHA" refs/candidate/reth-auto-bump > "$RUNNER_TEMP/reth-diff"
+          python3 - "$RUNNER_TEMP/reth-diff" <<'PY'
+          import os
+          import re
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tomllib
+          from urllib.parse import parse_qs, urlsplit
+
+          entries = Path(sys.argv[1]).read_bytes().split(b"\0")
+          changes = dict(zip(entries[1::2], entries[:-1:2], strict=True))
+          if b"Cargo.toml" not in changes:
+              raise SystemExit("Update does not change the root Cargo manifest")
+          for path, entry in changes.items():
+              allowed = path in {b"Cargo.toml", b"Cargo.lock"} or re.fullmatch(
+                  rb"(?:bin|crates|examples|xtask|contrib/antithesis)/(?:.*/)?(?:[^/]+\.rs|Cargo\.toml)", path
+              )
+              if not allowed or entry.split()[1] not in {b"000000", b"100644", b"100755"}:
+                  raise SystemExit(f"Unexpected path or file mode: {path!r}")
+
+          reth = "https://github.com/paradigmxyz/reth"
+
+          def read(ref, path):
+              return tomllib.loads(subprocess.check_output(
+                  ["git", "show", f"{ref}:{path}"], text=True
+              ))
+
+          def pins(table, path=()):
+              for name, value in table.items():
+                  if isinstance(value, dict):
+                      if str(value.get("git", "")).removesuffix(".git") == reth:
+                          yield path + (name,), value
+                      yield from pins(value, path + (name,))
+
+          base, candidate = os.environ["GITHUB_SHA"], "refs/candidate/reth-auto-bump"
+          rev = os.environ["NEW_REV"]
+          baseline = dict(pins(read(base, "Cargo.toml")))
+          updated = dict(pins(read(candidate, "Cargo.toml")))
+          if not baseline or not baseline.keys() <= updated.keys():
+              raise SystemExit("The candidate removed a Reth pin")
+          if any(dep.get("rev") != rev or "tag" in dep or "branch" in dep for dep in updated.values()):
+              raise SystemExit("All Reth dependencies must use the selected revision")
+
+          for raw_path in changes:
+              if raw_path == b"Cargo.toml" or not raw_path.endswith(b"/Cargo.toml"):
+                  continue
+              path = raw_path.decode()
+              entry = changes[raw_path].split()
+              before = {} if entry[0] == b":000000" else dict(pins(read(base, path)))
+              after = {} if entry[1] == b"000000" else dict(pins(read(candidate, path)))
+              if not before.keys() <= after.keys() or any(
+                  dep.get("rev") != rev or "tag" in dep or "branch" in dep for dep in after.values()
+              ):
+                  raise SystemExit("A workspace manifest has an inconsistent Reth pin")
+
+          sources = []
+          for package in read(candidate, "Cargo.lock")["package"]:
+              source = package.get("source", "")
+              if source.startswith("git+"):
+                  url = urlsplit(source[4:])
+                  if f"{url.scheme}://{url.netloc}{url.path}".removesuffix(".git") == reth:
+                      sources.append((url.fragment, parse_qs(url.query).get("rev")))
+          if not sources or any(sha != rev or pin != [rev] for sha, pin in sources):
+              raise SystemExit("Cargo.lock does not match the selected Reth revision")
+          PY
+          # Keep the commit stable across job retries without replaying candidate history.
+          stamp=$(git show -s --format=%cI "$GITHUB_SHA")
+          head=$(GIT_AUTHOR_DATE="$stamp" GIT_COMMITTER_DATE="$stamp" \
+            git -c user.name='tempo-github-sts[bot]' \
+            -c user.email='312736176+tempo-github-sts[bot]@users.noreply.github.com' \
+            commit-tree 'refs/candidate/reth-auto-bump^{tree}' -p "$GITHUB_SHA" \
+            -m "deps: bump reth rev to $NEW_REV" -m "Update run: $GITHUB_RUN_ID")
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch publishing token via STS
+        id: sts
+        uses: tempoxyz/gh-actions/actions/github-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          policy: update-reth
+          ttl: 5m
+
+      - name: Push branch and open or update pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ steps.sts.outputs.token }}
+          PREVIOUS_HEAD: ${{ inputs.previous-head }}
+          HEAD_SHA: ${{ steps.candidate.outputs.head }}
+          NEW_REV: ${{ inputs.new-rev }}
+        run: |
+          set -euo pipefail
+          [[ -z "$PREVIOUS_HEAD" || "$PREVIOUS_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$NEW_REV" =~ ^[0-9a-f]{40}$ ]]
+          export GIT_TERMINAL_PROMPT=0
+          remote=$(git ls-remote --heads origin refs/heads/reth-auto-bump | cut -f1)
+          if [[ "$remote" != "$HEAD_SHA" ]]; then
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+              push --force-with-lease="refs/heads/reth-auto-bump:$PREVIOUS_HEAD" \
+              origin "$HEAD_SHA:refs/heads/reth-auto-bump"
+          fi
+
+          old_rev=$(git show "$GITHUB_SHA:Cargo.toml" | sed -nE 's/.*paradigmxyz\/reth", rev = "([0-9a-f]{7,40})".*/\1/p' | sed -n '1p')
+          title="deps: update reth from main ($(date -u +%Y-%m-%d))"
+          {
+            printf "Update reth from \`%s\` to \`%s\`.\n\n" "$old_rev" "$NEW_REV"
+            printf '[Upstream commits](https://github.com/paradigmxyz/reth/compare/%s...%s)\n\n' "$old_rev" "$NEW_REV"
+            printf '[Update run](%s/%s/actions/runs/%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+          } > "$RUNNER_TEMP/reth-pr-body"
+
+          number=$(gh api -X GET "repos/$GH_REPO/pulls" \
+            -f "head=$GITHUB_REPOSITORY_OWNER:reth-auto-bump" -f base=main -f state=open \
+            | jq -r --arg repo "$GH_REPO" '
+              [.[] | select(.head.repo.full_name == $repo and .head.ref == "reth-auto-bump" and
+                .base.ref == "main" and .state == "open")][0].number // empty')
+          if [[ -z "$number" ]]; then
+            url=$(gh pr create --base main --head reth-auto-bump --title "$title" --body-file "$RUNNER_TEMP/reth-pr-body" --label A-dependencies)
+            number=${url#"$GITHUB_SERVER_URL/$GH_REPO/pull/"}
+          else
+            [[ "$number" =~ ^[1-9][0-9]*$ ]]
+            gh pr edit "$number" --title "$title" --body-file "$RUNNER_TEMP/reth-pr-body" --add-label A-dependencies
+          fi
+          [[ "$number" =~ ^[1-9][0-9]*$ ]]
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+      - name: Check CI on the published commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ steps.candidate.outputs.head }}
+          PREVIOUS_HEAD: ${{ inputs.previous-head }}
+        run: |
+          set -euo pipefail
+          head_deadline=$((SECONDS + 600))
+          while true; do
+            pr=$(gh api "repos/$GH_REPO/pulls/$NUMBER")
+            actual=$(jq -er --arg repo "$GH_REPO" '
+              select(.state == "open" and .base.ref == "main" and
+                .head.ref == "reth-auto-bump" and .head.repo.full_name == $repo)
+              | .head.sha' <<< "$pr")
+            [[ "$actual" != "$HEAD_SHA" ]] || break
+            if [[ "$actual" != "$PREVIOUS_HEAD" ]] || (( SECONDS >= head_deadline )); then
+              echo "::error::The update PR did not reach the published commit."
+              exit 1
+            fi
+            sleep 15
+          done
+
+          deadline=$((SECONDS + 1800))
+          while (( SECONDS < deadline )); do
+            actual=$(gh pr view "$NUMBER" --json headRefOid,state --jq 'select(.state == "OPEN") | .headRefOid')
+            if [[ "$actual" != "$HEAD_SHA" ]]; then
+              echo "::error::The update PR closed or advanced during CI verification."
+              exit 1
+            fi
+            checks=$(gh pr checks "$NUMBER" --json name,state,workflow) || true
+            # Discard results if the PR moved during the checks request.
+            [[ "$(gh pr view "$NUMBER" --json headRefOid,state --jq 'select(.state == "OPEN") | .headRefOid')" == "$HEAD_SHA" ]]
+            if jq -e 'type == "array"' >/dev/null 2>&1 <<< "$checks" && [[ -n "$checks" ]]; then
+              if jq -e 'any(.[]; .state == "FAILURE" or .state == "ERROR")' >/dev/null <<< "$checks"; then
+                echo "::error::CI failed on the reth update. The PR is open for repair."
+                exit 1
+              fi
+              if jq -e '
+                (([["Lint","lint success"],["Specs","specs success"],["Test","test success"]] -
+                  [.[] | select(.state == "SUCCESS") | [.workflow,.name]]) | length == 0) and
+                (all(.[]; (.name == "Review" or .name == "Cyclops audit run" or .name == "Tempo Network E2E")
+                  or (.state != "PENDING" and .state != "QUEUED" and .state != "IN_PROGRESS")))
+              ' >/dev/null <<< "$checks"; then
+                exit 0
+              fi
+            fi
+            sleep 60
+          done
+          echo "::error::Timed out waiting for CI on the reth update."
+          exit 1
+
+      - name: Fetch follow-up token via STS
+        id: followup
+        uses: tempoxyz/gh-actions/actions/github-sts@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        with:
+          policy: update-reth
+          ttl: 5m
+
+      - name: Add review label
+        env:
+          GH_TOKEN: ${{ steps.followup.outputs.token }}
+          NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ steps.candidate.outputs.head }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/pulls/$NUMBER" | jq -e --arg repo "$GH_REPO" --arg sha "$HEAD_SHA" '
+            .state == "open" and .base.ref == "main" and .head.ref == "reth-auto-bump" and
+            .head.repo.full_name == $repo and .head.sha == $sha' >/dev/null
+          gh pr edit "$NUMBER" --add-label cyclops

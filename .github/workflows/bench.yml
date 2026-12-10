@@ -130,8 +130,13 @@ jobs:
               repo: context.repo.repo,
               pull_number: context.issue.number,
             });
+            const updateBranch =
+              pr.base.repo.full_name === 'tempoxyz/tempo' &&
+              pr.base.ref === 'main' &&
+              pr.head.ref === 'reth-auto-bump' &&
+              pr.head.repo?.full_name === pr.base.repo.full_name;
             const prAuthor = pr.user.login;
-            if (!await checkMembership(prAuthor)) {
+            if (!(updateBranch && pr.user.id === 312736176) && !await checkMembership(prAuthor)) {
               core.setFailed(`PR author @${prAuthor} is not a member of ${org}`);
             }
 
