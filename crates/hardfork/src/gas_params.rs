@@ -47,7 +47,7 @@ pub fn configure_version(
         // TIP-1016 caps execution gas separately from the total transaction budget.
         version.features.remove(EvmFeatures::BLOCK_GAS_LIMIT_CHECK);
         version.tx_total_gas_cap = u64::from(u32::MAX);
-        apply_amsterdam(&mut version);
+        apply_t17(&mut version);
     } else {
         version.features.remove(EvmFeatures::EIP8037);
         if spec.is_t1() {
@@ -122,7 +122,7 @@ fn apply_t7(version: &mut Version) {
 }
 
 /// Applies the TIP-1016 regular/state split of the storage creation costs.
-fn apply_amsterdam(version: &mut Version) {
+fn apply_t17(version: &mut Version) {
     // TIP-1016 activates after TIP-1060 and inherits its storage-credit schedule.
     apply_t7(version);
     let gas = &mut version.gas_params;
