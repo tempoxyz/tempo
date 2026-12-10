@@ -575,7 +575,10 @@ async fn get_block(
     let block = block
         .map(|block| {
             ensure!(block.hash() == digest.0, "mismatched block hash");
-            Block::try_from_execution_block(block).wrap_err("upstream block is invalid")
+            Block::builder()
+                .with_block(block)
+                .build()
+                .wrap_err("upstream block is invalid")
         })
         .transpose()?;
 

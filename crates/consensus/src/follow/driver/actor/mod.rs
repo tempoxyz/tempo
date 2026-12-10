@@ -386,7 +386,7 @@ where
             Err(error) => return Err(Report::new(error)),
         };
 
-        let consensus_block = match Block::try_from_execution_block(certified.block) {
+        let consensus_block = match Block::builder().with_block(certified.block).build() {
             Ok(block) => Digested::from(block),
             Err(error) => {
                 warn!(%error, "upstream finalized block failed validation");

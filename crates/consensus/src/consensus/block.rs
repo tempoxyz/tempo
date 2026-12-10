@@ -52,69 +52,13 @@ pub(crate) struct Block {
 }
 
 impl Block {
-    /// Creates a block after validating its body, rejecting BAL header commitments, and rejecting
-    /// blocks with more than [`MAX_BLOCK_TRANSACTIONS`] transactions or whose RLP encoding exceeds
-    /// [`MAX_RLP_BLOCK_SIZE`].
-    pub(crate) fn try_from_execution_block<T>(execution_block: T) -> Result<Self, Error>
-    where
-        T: Into<SealedOrRecoveredBlock<tempo_primitives::Block>>,
-    {
-        Self::try_from_execution_block_with_encoded_cache(execution_block, EncodedBlock::default())
-    }
-
-    /// Creates a validated block with a shared execution-layer RLP byte cache, encoding the block
-    /// into the cache if it is empty.
-    pub(crate) fn try_from_execution_block_with_encoded_cache<T>(
-        execution_block: T,
-        execution_block_encoded: EncodedBlock,
-    ) -> Result<Self, Error>
-    where
-        T: Into<SealedOrRecoveredBlock<tempo_primitives::Block>>,
-    {
-        let execution_block = execution_block.into();
-        validate_body_against_header(execution_block.body(), execution_block.header())?;
-        Self::try_from_execution_block_with_checked_body(execution_block, execution_block_encoded)
-    }
-
-    /// Creates a block with the checks of [`Self::try_from_execution_block_with_encoded_cache`]
-    /// except the body against the header, which the caller has checked or which holds by
-    /// construction: the payload builder computes the header's commitments from the body it
-    /// returns, so checking a payload this node built again would only delay its proposal.
-    pub(crate) fn try_from_execution_block_with_checked_body<T>(
-        execution_block: T,
-        execution_block_encoded: EncodedBlock,
-    ) -> Result<Self, Error>
-    where
-        T: Into<SealedOrRecoveredBlock<tempo_primitives::Block>>,
-    {
-        let execution_block = execution_block.into();
-        let transaction_count = execution_block.body().transactions.len();
-        if transaction_count > MAX_BLOCK_TRANSACTIONS {
-            return Err(
-                ConsensusError::from(TempoConsensusError::TooManyTransactions {
-                    count: transaction_count,
-                    max: MAX_BLOCK_TRANSACTIONS,
-                })
-                .into(),
-            );
+    /// Starts building a validated block; see [`Builder`].
+    pub(crate) fn builder() -> Builder<NoBlock> {
+        Builder {
+            block: NoBlock,
+            execution_block_encoded: EncodedBlock::default(),
+            check_body: true,
         }
-        if execution_block.block_access_list_hash().is_some() {
-            return Err(ConsensusError::BlockAccessListHashUnexpected.into());
-        }
-
-        let block = Self::from_execution_block_unchecked_with_encoded_cache(
-            execution_block,
-            execution_block_encoded,
-        );
-        let rlp_length = block.encoded_execution_block().len();
-        if rlp_length > MAX_RLP_BLOCK_SIZE {
-            return Err(ConsensusError::BlockTooLarge {
-                rlp_length,
-                max_rlp_length: MAX_RLP_BLOCK_SIZE,
-            }
-            .into());
-        }
-        Ok(block)
     }
 
     /// Creates a block without validating its body, rejecting BAL header commitments, or enforcing
@@ -194,6 +138,95 @@ impl std::ops::Deref for Block {
 
     fn deref(&self) -> &Self::Target {
         self.execution_block.sealed_block()
+    }
+}
+
+/// Builds a validated [`Block`], starting from [`Block::builder`].
+///
+/// `TBlock` is [`NoBlock`] until [`Builder::with_block`] sets the execution block.
+/// [`Builder::build`] requires it to convert into an execution block, which [`NoBlock`] does not.
+pub(crate) struct Builder<TBlock> {
+    block: TBlock,
+    execution_block_encoded: EncodedBlock,
+    /// Whether [`Builder::build`] validates the body against the header's commitments.
+    check_body: bool,
+}
+
+/// [`Builder`] state before the execution block is set.
+pub(crate) struct NoBlock;
+
+impl<TBlock> Builder<TBlock> {
+    /// Shares `execution_block_encoded` as the block's RLP byte cache, which must be empty or hold
+    /// the execution block's RLP encoding. An empty cache is filled when the block is built.
+    pub(crate) fn encoded(mut self, execution_block_encoded: EncodedBlock) -> Self {
+        self.execution_block_encoded = execution_block_encoded;
+        self
+    }
+
+    /// Sets whether [`Builder::build`] validates the body against the header's commitments, which
+    /// it does by default. Pass `false` only for a body the caller has checked or that matches
+    /// by construction: the payload builder computes the header's commitments from the body it
+    /// returns, so checking a payload this node built again would only delay its proposal.
+    pub(crate) fn check_body(mut self, check_body: bool) -> Self {
+        self.check_body = check_body;
+        self
+    }
+}
+
+impl Builder<NoBlock> {
+    /// Sets the execution block to build from.
+    pub(crate) fn with_block<T>(self, block: T) -> Builder<T>
+    where
+        T: Into<SealedOrRecoveredBlock<tempo_primitives::Block>>,
+    {
+        Builder {
+            block,
+            execution_block_encoded: self.execution_block_encoded,
+            check_body: self.check_body,
+        }
+    }
+}
+
+impl<T> Builder<T>
+where
+    T: Into<SealedOrRecoveredBlock<tempo_primitives::Block>>,
+{
+    /// Builds the block, validating its body against its header unless disabled with
+    /// [`Builder::check_body`], and rejecting BAL header commitments, blocks with more than
+    /// [`MAX_BLOCK_TRANSACTIONS`] transactions, and blocks whose RLP encoding exceeds
+    /// [`MAX_RLP_BLOCK_SIZE`].
+    pub(crate) fn build(self) -> Result<Block, Error> {
+        let execution_block = self.block.into();
+        if self.check_body {
+            validate_body_against_header(execution_block.body(), execution_block.header())?;
+        }
+        let transaction_count = execution_block.body().transactions.len();
+        if transaction_count > MAX_BLOCK_TRANSACTIONS {
+            return Err(
+                ConsensusError::from(TempoConsensusError::TooManyTransactions {
+                    count: transaction_count,
+                    max: MAX_BLOCK_TRANSACTIONS,
+                })
+                .into(),
+            );
+        }
+        if execution_block.block_access_list_hash().is_some() {
+            return Err(ConsensusError::BlockAccessListHashUnexpected.into());
+        }
+
+        let block = Block::from_execution_block_unchecked_with_encoded_cache(
+            execution_block,
+            self.execution_block_encoded,
+        );
+        let rlp_length = block.encoded_execution_block().len();
+        if rlp_length > MAX_RLP_BLOCK_SIZE {
+            return Err(ConsensusError::BlockTooLarge {
+                rlp_length,
+                max_rlp_length: MAX_RLP_BLOCK_SIZE,
+            }
+            .into());
+        }
+        Ok(block)
     }
 }
 
@@ -311,7 +344,11 @@ impl Read for Block {
         .map_err(|error| validating(error.into()))?;
 
         let execution_block_encoded = EncodedBlock::new(bytes.into());
-        Self::try_from_execution_block_with_checked_body(inner, execution_block_encoded)
+        Self::builder()
+            .with_block(inner)
+            .encoded(execution_block_encoded)
+            .check_body(false)
+            .build()
             .map_err(validating)
     }
 }
@@ -519,7 +556,9 @@ mod tests {
                 ..Default::default()
             },
         });
-        let expected = Block::try_from_execution_block(execution_block.clone())
+        let expected = Block::builder()
+            .with_block(execution_block.clone())
+            .build()
             .expect("test block should be valid");
         let block_bytes = alloy_rlp::encode(&execution_block);
 
@@ -600,7 +639,10 @@ mod tests {
             },
         });
 
-        let err = Block::try_from_execution_block(execution_block).unwrap_err();
+        let err = Block::builder()
+            .with_block(execution_block)
+            .build()
+            .unwrap_err();
 
         assert!(
             matches!(
@@ -761,7 +803,10 @@ mod tests {
             },
         });
 
-        let err = Block::try_from_execution_block(execution_block).unwrap_err();
+        let err = Block::builder()
+            .with_block(execution_block)
+            .build()
+            .unwrap_err();
 
         assert!(
             matches!(
@@ -825,7 +870,10 @@ mod tests {
             },
         });
 
-        let err = Block::try_from_execution_block(execution_block.clone()).unwrap_err();
+        let err = Block::builder()
+            .with_block(execution_block.clone())
+            .build()
+            .unwrap_err();
 
         assert!(matches!(
             err,
@@ -834,11 +882,11 @@ mod tests {
 
         // A built payload's body is not checked against its header again.
         let digest = Digest(execution_block.hash());
-        let block = Block::try_from_execution_block_with_checked_body(
-            execution_block,
-            EncodedBlock::default(),
-        )
-        .unwrap();
+        let block = Block::builder()
+            .with_block(execution_block)
+            .check_body(false)
+            .build()
+            .unwrap();
         assert_eq!(block.digest(), digest);
     }
 
@@ -894,7 +942,10 @@ mod tests {
     #[test]
     fn constructor_rejects_block_access_list_hash() {
         let execution_block = execution_block_with_block_access_list_hash(B256::ZERO);
-        let err = Block::try_from_execution_block(execution_block).unwrap_err();
+        let err = Block::builder()
+            .with_block(execution_block)
+            .build()
+            .unwrap_err();
 
         assert!(matches!(
             err,

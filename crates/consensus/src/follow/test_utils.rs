@@ -71,7 +71,9 @@ fn make_block_with_parent(
         body: BlockBody::default(),
     };
 
-    Block::try_from_execution_block(SealedBlock::seal_slow(inner))
+    Block::builder()
+        .with_block(SealedBlock::seal_slow(inner))
+        .build()
         .expect("test block should be valid")
 }
 

@@ -80,17 +80,19 @@ mod tests {
         block_on(async {
             let (sender, mut receiver) = futures::channel::mpsc::unbounded();
             let mut mailbox = Mailbox::new(sender);
-            let block = Block::try_from_execution_block(SealedBlock::seal_slow(TempoBlock {
-                header: TempoHeader {
-                    inner: Header {
-                        number: 1,
+            let block = Block::builder()
+                .with_block(SealedBlock::seal_slow(TempoBlock {
+                    header: TempoHeader {
+                        inner: Header {
+                            number: 1,
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
-                    ..Default::default()
-                },
-                body: BlockBody::default(),
-            }))
-            .expect("test block should be valid");
+                    body: BlockBody::default(),
+                }))
+                .build()
+                .expect("test block should be valid");
 
             let _ = mailbox.report(Update::Tip(
                 Round::new(Epoch::zero(), View::new(1)),

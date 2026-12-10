@@ -68,7 +68,9 @@ pub(in crate::storage) fn make_block(height: u64, parent_hash: B256) -> Block {
     };
     let body = BlockBody::default();
     let inner = TempoBlock { header, body };
-    Block::try_from_execution_block(SealedBlock::seal_slow(inner))
+    Block::builder()
+        .with_block(SealedBlock::seal_slow(inner))
+        .build()
         .expect("test block should be valid")
 }
 

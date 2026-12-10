@@ -53,7 +53,9 @@ pub(super) fn make_block_at_round(height: u64, parent_hash: B256, round: Round) 
         header,
         body: BlockBody::default(),
     };
-    Block::try_from_execution_block(SealedBlock::seal_slow(inner))
+    Block::builder()
+        .with_block(SealedBlock::seal_slow(inner))
+        .build()
         .expect("test block should be valid")
 }
 

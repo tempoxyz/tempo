@@ -235,7 +235,10 @@ where
 fn validate_execution_block(
     block: SealedOrRecoveredBlock<tempo_primitives::Block>,
 ) -> ProviderResult<Block> {
-    Block::try_from_execution_block(block).map_err(ProviderError::other)
+    Block::builder()
+        .with_block(block)
+        .build()
+        .map_err(ProviderError::other)
 }
 
 /// Error returned by [`Hybrid`]'s [`Blocks`] impl.
