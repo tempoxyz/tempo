@@ -27,16 +27,14 @@ pub const CHARGE: &str = "TEMPO-FEE-CHARGE";
 
 pub const DIFF_CHECKS: &[Check<Diff>] = &[check! {
     id: CHARGE,
-    doc: "A transaction whose fee limit is non-zero logs, outside its calls, exactly one `Transfer` into the fee manager: from its fee payer, of its gas used at its effective gas price; one whose fee limit is zero logs none. As `TEMPO-TIP20-TRANSFER-EVENTS` moves each balance by exactly its `Transfer`s, its fee payer, not a sponsored transaction's sender, pays exactly that fee once the unused part of its fee limit is refunded, and no other account pays any of it.",
+    doc: "A transaction whose fee limit is non-zero logs, outside its calls, exactly one `Transfer` into the fee manager: from its fee payer, of its gas used at its effective gas price; one whose fee limit is zero logs none. With `TEMPO-TIP20-TRANSFER-EVENTS`, its fee payer, not a sponsored transaction's sender, ends up paying exactly that fee and no other account pays any of it.",
     covers: ["TX10"],
     over: |diff: &Diff| diff.ran.tx(),
     judge: |diff, tx| {
-        let charged: Vec<(Address, U256)> =
-            super::settlement(diff)?.map(|(_, t)| (t.from, t.amount)).collect();
+        let mut charged = super::settlement(diff)?.map(|(_, t)| (t.from, t.amount));
         // Neither collected nor settled when the fee limit is zero.
-        let fee: Vec<(Address, U256)> =
-            (!tx.fee_limit().is_zero()).then(|| (tx.fee_payer, tx.fee())).into_iter().collect();
-        ensure_eq!(charged, fee, "fee limit {}", tx.fee_limit())
+        let fee = (!tx.fee_limit().is_zero()).then(|| (tx.fee_payer, tx.fee()));
+        ensure_eq!((charged.next(), charged.next()), (fee, None), "fee limit {}", tx.fee_limit())
     },
 }];
 
