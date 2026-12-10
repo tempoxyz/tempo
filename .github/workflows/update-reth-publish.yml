@@ -191,6 +191,7 @@ jobs:
           PREVIOUS_HEAD: ${{ inputs.previous-head }}
         run: |
           set -euo pipefail
+          actual=""
           head_deadline=$((SECONDS + 600))
           while (( SECONDS < head_deadline )); do
             if ! pr=$(gh api "repos/$GH_REPO/pulls/$NUMBER"); then
@@ -210,7 +211,7 @@ jobs:
             sleep 15
           done
 
-          if (( SECONDS >= head_deadline )); then
+          if [[ "$actual" != "$HEAD_SHA" ]]; then
             echo "::error::Timed out waiting for the update PR to reach the published commit."
             exit 1
           fi
