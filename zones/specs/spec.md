@@ -1171,10 +1171,10 @@ gas limit that succeeds, stopping within 1.5% above it. The Tempo reads and simu
 ```
 
 Amounts are in units of the withdrawn token and use JSON-RPC quantity encoding. `callbackDeposit`
-is `null` for a plain withdrawal. The callback's deposit pays no congestion premium, and the
-bounce-back reserve is computed from the Tempo block's base fee because `calculateBouncebackFee`
-reads `block.basefee`, which an `eth_call` sees as zero. The callback runs and fees are charged when
-the withdrawal is processed, so its gas use and the charged amounts can differ from the estimate.
+is `null` for a plain withdrawal. The bounce-back reserve is computed from the Tempo block's base
+fee because `calculateBouncebackFee` reads `block.basefee`, which an `eth_call` sees as zero. The
+callback runs and fees are charged when the withdrawal is processed, so its gas use and the charged
+amounts can differ from the estimate.
 
 There are no state-changing methods via authorization token. Withdrawals require a signed transaction submitted via `eth_sendRawTransaction`.
 

@@ -2013,8 +2013,7 @@ where
                     }
                 }
 
-                // A callback's deposit pays no congestion premium, as
-                // `ZonePortal._chargeDepositFee`.
+                // As `ZonePortal._chargeDepositFee` charges a callback's deposit.
                 let fee = u128::from(fixed_deposit_gas).saturating_mul(zone_gas_rate);
                 // As `ZonePortal.calculateBouncebackFee`, which an `eth_call` can't price
                 // because it reads `block.basefee`.
