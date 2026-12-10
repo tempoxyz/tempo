@@ -1129,8 +1129,6 @@ fn test_same_tx_key_authorization_rejects_key_type_mismatch() -> eyre::Result<()
     Ok(())
 }
 
-/// A non-root P256 or WebAuthn key cannot sign its own key authorization: rejected before T6, and
-/// from T6 unless it is an admin key.
 #[test_case(TempoHardfork::T5, SignatureType::P256; "P256 before T6")]
 #[test_case(TempoHardfork::T5, SignatureType::WebAuthn; "WebAuthn before T6")]
 #[test_case(TempoHardfork::T6, SignatureType::P256; "P256 from T6")]
@@ -1878,8 +1876,6 @@ fn run_tx_on_tip1060_contract_with_setup(
     Ok((result.tx_gas_used(), evm))
 }
 
-/// Calls `contract` running `bytecode` in `mode` from a fresh funded caller at T7, without
-/// requiring the tx to succeed.
 fn transact_tip1060_contract(
     mode: CreditMode,
     contract: Address,
@@ -2881,8 +2877,7 @@ fn test_tip1060_reverted_scopes_unwind_credit_accounting(
 /// TIP-1060: Refund settlement consumes exactly `min(pending_creations, balance)`.
 ///
 /// End-of-tx settlement may consume no more credits than either pending creations or starting
-/// balance, and refunds `STORAGE_CREDIT_VALUE` gas per consumed credit. Returns the remaining
-/// balance and the gas refunded relative to the same tx without credits.
+/// balance. Returns the remaining balance and the gas refunded.
 #[test_case(2, 1 => (0, STORAGE_CREDIT_VALUE))]
 #[test_case(1, 2 => (1, STORAGE_CREDIT_VALUE))]
 #[test_case(2, 2 => (0, 2 * STORAGE_CREDIT_VALUE))]
@@ -2918,11 +2913,6 @@ fn test_tip1060_refund_settlement_min_pending_balance(
     )
 }
 
-/// TIP-1060: a failed top-level frame leaves storage credits untouched.
-///
-/// The frame's clear mint, Direct debit, or Refund pending creation is rolled back, and
-/// end-of-tx settlement does not run, so no credit is consumed and no creation gas is refunded.
-/// Returns the stop reason, slot 0, the remaining balance, and the tx gas.
 // Clear mint: SSTORE(0, 0); REVERT(0, 0)
 #[test_case(CreditMode::Refund, bytes!("600060005560006000fd"), U256::ONE, 0 => (InstrStop::Revert, U256::ONE, 0, 288_568))]
 // Refund pending creation: SSTORE(0, 1); REVERT(0, 0)
@@ -3344,8 +3334,7 @@ fn test_block_executor_expiring_nonce_replay_error() -> eyre::Result<()> {
     Ok(())
 }
 
-/// 2D nonce and key authorization writes are charged by intrinsic gas and must not use TIP-1060
-/// accounting: they neither consume the written precompile's storage credits nor change the tx gas.
+/// 2D nonce and key authorization writes are already charged by intrinsic gas.
 #[test]
 fn test_intrinsic_gas_writes_do_not_settle_storage_credits() -> eyre::Result<()> {
     let key_pair = P256KeyPair::random();
@@ -3394,9 +3383,6 @@ fn test_intrinsic_gas_writes_do_not_settle_storage_credits() -> eyre::Result<()>
     Ok(())
 }
 
-/// Fee collection (precharge, refund, FeeManager credit) runs without TIP-1060 accounting: it
-/// neither mints nor consumes the fee token's, FeeManager's, or payer's storage credits, nor
-/// changes the tx gas.
 #[test]
 fn test_fee_collection_does_not_settle_fee_storage_credits() -> eyre::Result<()> {
     for seeded_credits in [0, 1] {

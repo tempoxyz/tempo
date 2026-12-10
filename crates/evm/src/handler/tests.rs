@@ -4213,8 +4213,6 @@ fn test_state_gas_aa_nonce_zero_new_account() {
     );
 }
 
-/// TIP-1016: A 2D-nonce CREATE from a nonce-zero caller also pays the caller's account creation,
-/// split into regular and state gas.
 #[test]
 fn test_state_gas_2d_create_charges_caller_account_creation() {
     let gas = |caller_nonce: u64| {

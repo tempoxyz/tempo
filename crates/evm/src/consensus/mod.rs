@@ -649,11 +649,10 @@ mod tests {
         consensus.validate_header(&sealed).expect("should be valid");
     }
 
-    /// Both lane limits must equal the hardfork values on either side of T4, which drops the
-    /// shared lane. Each wrong shared limit is the other fork's value.
     #[test]
     fn test_validate_header_lane_limits_around_t4() {
         let consensus = TempoConsensus::new(MODERATO.clone());
+        // Each wrong shared limit is the other fork's value.
         for (timestamp, shared, wrong_shared) in [
             (MODERATO_T4_TIMESTAMP - 1, 50_000_000, 0),
             (MODERATO_T4_TIMESTAMP, 0, 50_000_000),
@@ -868,7 +867,6 @@ mod tests {
         assert!(result.is_ok(), "T1 validation failed: {result:?}");
     }
 
-    /// Before T7 the child's base fee must equal the fork's fixed base fee.
     #[test_case(create_pre_t1_chainspec(), 10_000_000_000, 20_000_000_000; "T0")]
     #[test_case(create_t1_chainspec(), 20_000_000_000, 10_000_000_000; "T1")]
     fn test_validate_header_against_parent_fixed_base_fee(

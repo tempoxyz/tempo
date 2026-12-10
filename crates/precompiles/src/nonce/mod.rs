@@ -418,9 +418,6 @@ mod tests {
         assert_ring_buffer_pointer_wraps_at_capacity(TempoHardfork::T11)
     }
 
-    /// The ring slot the pointer reaches is reused only once its entry expires: an unexpired
-    /// entry makes the set full without changing it, and evicting an expired one clears its
-    /// replay entry, so its hash is accepted again.
     #[test]
     fn test_expiring_nonce_ring_evicts_only_expired_entries() -> eyre::Result<()> {
         let spec = TempoHardfork::T11;
