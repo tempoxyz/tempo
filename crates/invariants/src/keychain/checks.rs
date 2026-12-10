@@ -2,7 +2,6 @@
 
 use alloy_primitives::U256;
 use invariants_core::{check, ensure};
-use tempo_primitives::transaction::calc_gas_balance_spending;
 
 use super::{AccessKeyTx, remaining};
 use crate::{Check, TempoHardfork, Verdict};
@@ -38,51 +37,69 @@ pub const CHECKS: &[Check<AccessKeyTx>] = &[
     },
     check! {
         id: SPEND_LIMIT,
-        doc: "Each spend the keychain logs for an access key with enforced limits is within what its limit in the token has left and logs exactly that less its amount as the remainder. What is left starts at the limit the transaction's own authorization set, else the full limit once a periodic limit's period has ended, else the prior remainder (none without a limit). Limits the transaction also sets are not judged. Judged from T3, the first fork that logs spends.",
+        doc: "Each spend the keychain logs for an access key with enforced limits is within what its limit in the token has left and logs exactly that less its amount as the remainder, and the last remainder logged is what the limit holds before the fee is settled. What is left starts at the limit the transaction's own authorization set, else the full limit once a periodic limit's period has ended, else the prior remainder (none without a limit). Limits the transaction also sets are not judged. Judged from T3, the first fork that logs spends.",
         covers: ["K9", "K12"],
         since: TempoHardfork::T3,
-        over: |k: &AccessKeyTx| k.limited_tokens(),
+        over: |k: &AccessKeyTx| k.limited_tokens().filter(|token| !token.spends.is_empty()),
         judge: |k, token| {
-            let before = &token.limit.before;
-            let mut left = if k.authorizes_itself {
-                U256::from(token.limit.after.max)
-            } else if before.period != 0 && k.tx.block.timestamp >= before.period_end {
-                U256::from(before.max)
-            } else {
-                remaining(before, k.tx.block.spec)
-            };
+            let mut left = token.start(k)?;
             for spend in &token.spends {
                 if left.checked_sub(spend.amount) != Some(spend.remainingLimit) {
                     return ensure!(false, "spend of {} with {left} left logged remainder {}", spend.amount, spend.remainingLimit);
                 }
                 left = spend.remainingLimit;
             }
-            Some(Verdict::Holds)
+            // A spend that leaves the remainder as it was writes nothing.
+            let Some(&stored) = token.written.as_ref().and_then(|written| written.last()) else {
+                return Some(Verdict::Holds);
+            };
+            let held = remaining(stored, token.limit.after.period, k.tx.block.spec);
+            ensure!(held == left, "limit holds {held} after spends down to {left}")
         },
     },
     check! {
         id: FEE_REFUND,
-        doc: "An access key's limit in each token it spent ends at its last logged remainder plus, in the fee token, the unused fee: the fee for the gas limit less the fee for the gas used, capped at the limit's max unless that is 0. The refund applies only when the sender pays its own fee, charged as the transaction's first logged spend, and the key is still live and limited after the transaction. Limits the transaction also sets are not judged. Judged from T3, the first fork that logs spends.",
+        doc: "When the sender pays its own fee, the fee for the gas limit is charged first against the access key's limit in the fee token; the limit then ends where the transaction's calls left it (untouched if it failed) plus, from T1C, the unused fee, capped from T3 at a nonzero max. A sponsored fee, or a key revoked, expired or unlimited after the transaction, gets no charge or refund respectively. Limits the transaction also sets are not judged, nor before T3 one its own authorization set.",
         covers: ["K-REFUND1", "K-REFUND2"],
-        since: TempoHardfork::T3,
         over: |k: &AccessKeyTx| k.limited_tokens(),
         judge: |k, token| {
             let tx = &k.tx;
-            let logged = token.spends.last()?.remainingLimit;
-            let fee_limit = tx.fee_limit();
-            let pays_fee = tx.fee_payer == tx.signer()
-                && k.tokens.first().is_some_and(|first| first.token == token.token && first.spends[0].amount == fee_limit);
-            let refund = fee_limit.saturating_sub(calc_gas_balance_spending(tx.gas.used(), tx.effective_gas_price()));
-            let after = &token.limit.after;
-            let live = !k.key.after.is_revoked && tx.block.timestamp < k.key.after.expiry && k.key.after.enforce_limits;
-            let expected = if pays_fee && live {
-                let refunded = logged.saturating_add(refund);
-                if after.max == 0 { refunded } else { refunded.min(U256::from(after.max)) }
+            let spec = tx.block.spec;
+            let (before, after) = (&token.limit.before, &token.limit.after);
+            let stored = |stored: U256| remaining(stored, after.period, spec);
+            let fee = tx.fee_limit();
+            let pays_fee = tx.fee_payer == tx.signer() && k.fee_token? == Some(token.token);
+            if token.written.is_none() && tx.success() {
+                return None;
+            }
+            let unwritten = remaining(before.remaining, before.period, spec);
+            let ran = if pays_fee {
+                let left = token.start(k)?;
+                let Some(charged) = left.checked_sub(fee) else {
+                    return ensure!(false, "fee of {fee} charged with {left} left");
+                };
+                if let Some(written) = &token.written {
+                    // A transaction's own authorization writes the limit before the fee is charged,
+                    // and a charge that leaves the remainder as it was writes nothing.
+                    let first = written.first().map(|&first| stored(first));
+                    if !k.authorizes_itself && charged != unwritten && first != Some(charged) {
+                        return ensure!(false, "fee of {fee} charged with {left} left first wrote {first:?}");
+                    }
+                }
+                token.written.as_ref().and_then(|written| written.last()).map_or(charged, |&last| stored(last))
             } else {
-                logged
+                token.written.as_ref().and_then(|written| written.last()).map_or(unwritten, |&last| stored(last))
             };
-            let left = remaining(after, tx.block.spec);
-            ensure!(left == expected, "limit left at {left} after spends down to {logged} and a refund of {refund}, expected {expected}")
+            let refund = fee.saturating_sub(tx.fee());
+            let live = !k.key.after.is_revoked && tx.block.timestamp < k.key.after.expiry && k.key.after.enforce_limits;
+            let expected = if pays_fee && spec.is_t1c() && !refund.is_zero() && live {
+                let refunded = ran.saturating_add(refund);
+                if spec.is_t3() && after.max != 0 { refunded.min(U256::from(after.max)) } else { refunded }
+            } else {
+                ran
+            };
+            let held = stored(after.remaining);
+            ensure!(held == expected, "limit left at {held} once run at {ran} with a refund of {refund}, expected {expected}")
         },
     },
 ];
@@ -99,7 +116,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        Change,
+        BlockEnv, Change, TxOutcome,
         keychain::TokenSpends,
         tests::fired,
         tx::tests::{SENDER, legacy_tx, tx},
@@ -146,12 +163,14 @@ mod tests {
                 after: active(),
             },
             authorizes_itself: false,
+            fee_token: Some(None),
             tokens: vec![TokenSpends {
                 token: TOKEN,
                 limit: Change {
                     before: limit(before),
                     after: limit(after),
                 },
+                written: Some(spends.iter().map(|s| s.remainingLimit).collect()),
                 spends,
                 limit_updated: false,
             }],
@@ -226,18 +245,25 @@ mod tests {
         let mut registered = access_key_tx(0, vec![spend(100, 0)]);
         registered.authorizes_itself = true;
         assert_eq!(fired_on(&registered), [] as [&str; 0]);
+
+        // The limit holds the last remainder logged once the calls have run.
+        let mut unwritten = access_key_tx(100, vec![spend(10, 90)]);
+        unwritten.tokens[0].written = Some(vec![U256::from(100)]);
+        unwritten.tokens[0].limit.after.remaining = U256::from(100);
+        assert_eq!(fired_on(&unwritten), [SPEND_LIMIT]);
     }
 
-    /// [`access_key_tx`] paying a 100,000 fee from a 1,000,000 limit, 21,000 used, left at `after`.
-    fn fee_paying_tx(after: u64) -> AccessKeyTx {
+    fn fee_paying_tx(spec: TempoHardfork, after: u64) -> AccessKeyTx {
         let mut k = access_key_tx(1_000_000, vec![spend(100_000, 900_000)]);
+        k.fee_token = Some(Some(TOKEN));
         let legacy = TxLegacy {
             gas_limit: 100_000,
             gas_price: TEMPO_GAS_PRICE_SCALING_FACTOR.to(),
             to: TxKind::Call(Address::ZERO),
             ..Default::default()
         };
-        k.tx = Arc::new(legacy_tx(k.tx.block, legacy, 21_000));
+        let block = BlockEnv { spec, ..k.tx.block };
+        k.tx = Arc::new(legacy_tx(block, legacy, 21_000));
         let limit = &mut k.tokens[0].limit;
         limit.before.max = 1_000_000;
         limit.after = SpendingLimitState {
@@ -248,29 +274,118 @@ mod tests {
         k
     }
 
+    fn failed_fee_paying_tx(after: u64) -> AccessKeyTx {
+        let mut k = fee_paying_tx(TempoHardfork::T7, after);
+        let mut tx = (*k.tx).clone();
+        tx.outcome = TxOutcome::Revert;
+        k.tx = Arc::new(tx);
+        k.tokens[0].spends.clear();
+        k.tokens[0].written = None;
+        k
+    }
+
     #[test]
     fn misapplied_fee_refunds_fire() {
         // The 79,000 of the fee left unused is refunded to the key.
-        assert_eq!(fired_on(&fee_paying_tx(979_000)), [] as [&str; 0]);
-        assert_eq!(fired_on(&fee_paying_tx(900_000)), [FEE_REFUND]);
+        assert_eq!(
+            fired_on(&fee_paying_tx(TempoHardfork::T7, 979_000)),
+            [] as [&str; 0]
+        );
+        assert_eq!(
+            fired_on(&fee_paying_tx(TempoHardfork::T7, 900_000)),
+            [FEE_REFUND]
+        );
 
         // ...capped at the limit's max.
-        let mut capped = fee_paying_tx(950_000);
+        let mut capped = fee_paying_tx(TempoHardfork::T7, 950_000);
         capped.tokens[0].limit.after.max = 950_000;
         assert_eq!(fired_on(&capped), [] as [&str; 0]);
 
         // A key revoked by the transaction, or a sponsored fee, gets no refund.
-        let mut revoked = fee_paying_tx(900_000);
+        let mut revoked = fee_paying_tx(TempoHardfork::T7, 900_000);
         revoked.key.after.is_revoked = true;
         assert_eq!(fired_on(&revoked), [] as [&str; 0]);
         revoked.tokens[0].limit.after.remaining = U256::from(979_000);
         assert_eq!(fired_on(&revoked), [FEE_REFUND]);
-        let mut sponsored = fee_paying_tx(900_000);
+        let mut sponsored = fee_paying_tx(TempoHardfork::T7, 900_000);
         let mut tx = (*sponsored.tx).clone();
         tx.fee_payer = KEY;
         sponsored.tx = Arc::new(tx);
         assert_eq!(fired_on(&sponsored), [] as [&str; 0]);
         sponsored.tokens[0].limit.after.remaining = U256::from(979_000);
         assert_eq!(fired_on(&sponsored), [FEE_REFUND]);
+
+        // A fee token that cannot be told is not judged.
+        let mut untraced = fee_paying_tx(TempoHardfork::T7, 0);
+        untraced.fee_token = None;
+        assert_eq!(fired_on(&untraced), [] as [&str; 0]);
+
+        // Before T1C no fee is refunded, and before T3 the refund is not capped.
+        assert_eq!(
+            fired_on(&fee_paying_tx(TempoHardfork::T1, 900_000)),
+            [] as [&str; 0]
+        );
+        assert_eq!(
+            fired_on(&fee_paying_tx(TempoHardfork::T1, 979_000)),
+            [FEE_REFUND]
+        );
+        for spec in [TempoHardfork::T1C, TempoHardfork::T2] {
+            let mut uncapped = fee_paying_tx(spec, 979_000);
+            uncapped.tokens[0].limit.after.max = 950_000;
+            assert_eq!(fired_on(&uncapped), [] as [&str; 0], "{spec:?}");
+            uncapped.tokens[0].limit.after.remaining = U256::from(950_000);
+            assert_eq!(fired_on(&uncapped), [FEE_REFUND], "{spec:?}");
+        }
+    }
+
+    #[test]
+    fn misapplied_fee_charges_fire() {
+        // A failed transaction is charged the fee and refunded what it did not use.
+        assert_eq!(fired_on(&failed_fee_paying_tx(979_000)), [] as [&str; 0]);
+        assert_eq!(fired_on(&failed_fee_paying_tx(1_000_000)), [FEE_REFUND]);
+
+        // ...but a failed sponsored transaction leaves the limit as it was.
+        let mut sponsored = failed_fee_paying_tx(1_000_000);
+        let mut tx = (*sponsored.tx).clone();
+        tx.fee_payer = KEY;
+        sponsored.tx = Arc::new(tx);
+        assert_eq!(fired_on(&sponsored), [] as [&str; 0]);
+        sponsored.tokens[0].limit.after.remaining = U256::from(900_000);
+        assert_eq!(fired_on(&sponsored), [FEE_REFUND]);
+
+        // A successful transaction's first write to the limit charges the fee...
+        let mut miswritten = fee_paying_tx(TempoHardfork::T7, 979_000);
+        miswritten.tokens[0].written = Some(vec![U256::from(950_000), U256::from(900_000)]);
+        assert_eq!(fired_on(&miswritten), [FEE_REFUND]);
+        // ...unless it left the remainder as it was, refilling an ended period to it.
+        let mut refilled = miswritten.clone();
+        refilled.tokens[0].limit.before = SpendingLimitState {
+            remaining: U256::from(900_000),
+            max: 1_000_000,
+            period: 10,
+            period_end: NOW,
+        };
+        refilled.tokens[0].spends = vec![spend(100_000, 900_000), spend(50_000, 850_000)];
+        refilled.tokens[0].written = Some(vec![U256::from(850_000)]);
+        refilled.tokens[0].limit.after.remaining = U256::from(929_000);
+        refilled.tokens[0].limit.after.period = 10;
+        assert_eq!(fired_on(&refilled), [] as [&str; 0]);
+
+        // A fee beyond what the key has left fires.
+        let mut overdrawn = failed_fee_paying_tx(0);
+        overdrawn.tokens[0].limit.before.remaining = U256::from(99_999);
+        assert_eq!(fired_on(&overdrawn), [FEE_REFUND]);
+
+        // A successful transaction whose writes were not recorded, or one a key authorized
+        // itself before T3, is not judged.
+        let mut unrecorded = fee_paying_tx(TempoHardfork::T7, 0);
+        unrecorded.tokens[0].written = None;
+        assert_eq!(fired_on(&unrecorded), [] as [&str; 0]);
+        let mut registered = failed_fee_paying_tx(0);
+        registered.authorizes_itself = true;
+        let mut tx = (*registered.tx).clone();
+        tx.block.spec = TempoHardfork::T2;
+        registered.tx = Arc::new(tx);
+        assert_eq!(fired_on(&registered), [] as [&str; 0]);
     }
 }

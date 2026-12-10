@@ -3741,8 +3741,9 @@ fn access_key_txs(hardfork: TempoHardfork, key: Address, amount: U256) -> Vec<By
 
 #[test]
 fn access_key_txs_hold_the_keychain_checks() {
-    let [access_key, other_key] = actors();
+    let [access_key, other_key, sponsor] = actors();
     let revoke = IAccountKeychain::revokeKeyCall { keyId: access_key };
+    let funding = path_usd_funding(&[sponsor], U256::from(1_000_000_000u64));
     for hardfork in [
         TempoHardfork::T1,
         TempoHardfork::T1C,
@@ -3750,40 +3751,78 @@ fn access_key_txs_hold_the_keychain_checks() {
         TempoHardfork::T4,
         TempoHardfork::T7,
     ] {
-        // After the key spends, root-signed txs authorize a second key, revoke the first and
-        // transfer: K-REFUND2 says none of them touches either key's limit.
+        // After the key spends, it signs a transfer over its limit, which reverts but still pays
+        // its fee from the limit, and a sponsored one, which reverts leaving the limit untouched.
+        // Then root-signed txs authorize a second key, revoke the first and transfer: K-REFUND2
+        // says none of them touches either key's limit.
+        let mut sponsored = TempoTransaction {
+            calls: vec![transfer_call(ACCESS_KEY_LIMIT)],
+            ..paying_aa(3)
+        };
+        sponsored.fee_payer_signature = Some(mock::secp256k1(
+            sponsor,
+            &sponsored.fee_payer_signature_hash(SENDER),
+        ));
         let mut txs = access_key_txs(hardfork, access_key, U256::from(100));
         txs.extend([
+            access_key_signed(
+                hardfork,
+                access_key,
+                TempoTransaction {
+                    calls: vec![transfer_call(ACCESS_KEY_LIMIT)],
+                    ..paying_aa(2)
+                },
+            ),
+            access_key_signed(hardfork, access_key, sponsored),
             encode_aa(TempoTransaction {
                 key_authorization: Some(authorize(other_key, Some(ACCESS_KEY_LIMIT))),
-                ..paying_aa(2)
+                ..paying_aa(4)
             }),
             encode_aa(TempoTransaction {
                 calls: vec![Call::new(ACCOUNT_KEYCHAIN_ADDRESS, revoke.abi_encode())],
-                ..paying_aa(3)
+                ..paying_aa(5)
             }),
             encode_aa(TempoTransaction {
                 calls: vec![transfer_call(U256::ONE)],
-                ..paying_aa(4)
+                ..paying_aa(6)
             }),
         ]);
-        let outcome = run_clean(genesis(), vec![block_at(context(hardfork, T4_NOW), txs)]);
+        let outcome = run_clean(
+            PreState::Genesis(funding.clone()),
+            vec![block_at(context(hardfork, T4_NOW), txs)],
+        );
+        let outcomes = outcome.receipts[..7]
+            .iter()
+            .map(|receipt| receipt.outcome.clone());
         assert!(
-            outcome.receipts[..5]
-                .iter()
-                .all(|receipt| receipt.outcome == TxOutcome::Success),
+            outcomes.eq([
+                TxOutcome::Success,
+                TxOutcome::Success,
+                TxOutcome::Revert,
+                TxOutcome::Revert,
+                TxOutcome::Success,
+                TxOutcome::Success,
+                TxOutcome::Success,
+            ]),
             "{hardfork:?}"
         );
+        for receipt in &outcome.receipts[2..4] {
+            assert_eq!(
+                receipt.output.as_ref(),
+                IAccountKeychain::SpendingLimitExceeded::SELECTOR
+            );
+        }
         let mut ids = vec![
-            (keychain::REVOKED, 1),
-            (keychain::EXPIRED, 1),
+            (keychain::REVOKED, 3),
+            (keychain::EXPIRED, 3),
+            (keychain::FEE_REFUND, 3),
             (keychain::authorization::KEY_AUTHORIZATION_SIGNER, 2),
             (keychain::authorization::KEY_AUTHORIZATION_CHAIN, 2),
             (keychain::authorization::KEY_AUTHORIZATION_RECORDED, 2),
             (keychain::authorization::KEY_AUTHORIZATION_LIMITS, 2),
         ];
         if hardfork.is_t3() {
-            ids.extend([(keychain::SPEND_LIMIT, 1), (keychain::FEE_REFUND, 1)]);
+            ids.push((keychain::SPEND_LIMIT, 2));
         }
         for (id, armed) in ids {
             assert_eq!(counts(&outcome, id), (armed, armed, 0), "{hardfork:?} {id}");
@@ -3791,9 +3830,24 @@ fn access_key_txs_hold_the_keychain_checks() {
 
         let keys = [access_key, other_key];
         let txs = &outcome.state_diff.blocks[0].txs;
+        // Before T3 no log names what the calls spend, so no check judges it.
+        let spend = &outcome.receipts[1];
+        let gas = if hardfork.is_t1c() {
+            spend.gas.tx_gas_used()
+        } else {
+            aa_base().gas_limit
+        };
+        let fee = calc_gas_balance_spending(gas, spend.effective_gas_price);
         let (_, spent_down) = path_usd_limit_change(&txs[1], access_key).expect("the key spends");
-        assert!(spent_down < ACCESS_KEY_LIMIT - U256::from(100));
-        for (i, changes) in txs.iter().enumerate().skip(3) {
+        assert_eq!(
+            spent_down,
+            ACCESS_KEY_LIMIT - fee - U256::from(100),
+            "{hardfork:?}"
+        );
+        let (_, fee_paid) = path_usd_limit_change(&txs[2], access_key).expect("the key pays");
+        assert!(fee_paid < spent_down);
+        assert_eq!(path_usd_limit_change(&txs[3], access_key), None);
+        for (i, changes) in txs.iter().enumerate().skip(5) {
             assert_eq!(
                 keys.map(|key| path_usd_limit_change(changes, key)),
                 [None; 2],
@@ -3803,7 +3857,7 @@ fn access_key_txs_hold_the_keychain_checks() {
         assert_eq!(
             keys.map(|key| path_usd_limit_change(&outcome.state_diff.total, key)),
             [
-                Some((U256::ZERO, spent_down)),
+                Some((U256::ZERO, fee_paid)),
                 Some((U256::ZERO, ACCESS_KEY_LIMIT))
             ],
             "{hardfork:?}"
@@ -3827,42 +3881,6 @@ fn path_usd_limit_change(changes: &StateChanges, key_id: Address) -> Option<(U25
     storage_at(changes, ACCOUNT_KEYCHAIN_ADDRESS)
         .find(|change| change.slot == slot)
         .map(|change| (change.before, change.after))
-}
-
-/// Before T3 the fee comes off the limit first, at most 20,000, leaving 980,000 for the transfer;
-/// from T1C the unused fee is refunded to the limit.
-#[test_case(TempoHardfork::T1, 980_000, TxOutcome::Success; "T1 within the limit")]
-#[test_case(TempoHardfork::T1C, 980_001, TxOutcome::Revert; "T1C over the limit")]
-fn a_pre_t3_access_key_pays_its_fee_and_transfer_from_its_limit(
-    hardfork: TempoHardfork,
-    amount: u64,
-    expected: TxOutcome,
-) {
-    let [access_key] = actors();
-    let txs = access_key_txs(hardfork, access_key, U256::from(amount));
-    let outcome = run_clean(genesis(), vec![block_at(context(hardfork, T4_NOW), txs)]);
-    let spend = &outcome.receipts[1];
-    assert_eq!(spend.outcome, expected);
-    let spent = if expected == TxOutcome::Success {
-        U256::from(amount)
-    } else {
-        assert_eq!(
-            spend.output.as_ref(),
-            IAccountKeychain::SpendingLimitExceeded::SELECTOR
-        );
-        U256::ZERO
-    };
-    let max_fee = calc_gas_balance_spending(aa_base().gas_limit, spend.effective_gas_price);
-    assert_eq!(max_fee, U256::from(20_000));
-    let fee = if hardfork.is_t1c() {
-        calc_gas_balance_spending(spend.gas.tx_gas_used(), spend.effective_gas_price)
-    } else {
-        max_fee
-    };
-    assert_eq!(
-        path_usd_limit_change(&outcome.state_diff.blocks[0].txs[1], access_key),
-        Some((ACCESS_KEY_LIMIT, ACCESS_KEY_LIMIT - fee - spent))
-    );
 }
 
 /// `checked_set` reverts unless slot 0 holds its first word, then stores its second;
