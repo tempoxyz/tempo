@@ -20,7 +20,7 @@ use zone_primitives::constants::{ZONE_INBOX_ADDRESS, ZONE_OUTBOX_ADDRESS};
 
 use super::{
     MockL1Reader, PrecompileOutput, PrecompileResult, TestContext, TestPrecompiles,
-    call_precompile, test_context_with_chain_id, test_precompiles, test_storage_provider,
+    call_precompile, test_context_with_hardfork, test_precompiles, test_storage_provider,
 };
 use crate::{L1State, TempoState, ZoneInbox, ZoneOutbox, tx_context};
 
@@ -63,7 +63,9 @@ impl ZoneSpec {
             ..Default::default()
         });
         let l1_state = L1State::new(self.l1.clone(), self.portal);
-        let ctx = test_context_with_chain_id(self.hardfork, self.chain_id);
+        let mut ctx = test_context_with_hardfork(self.hardfork);
+        // Applied by `TestContext::sync` before every call.
+        ctx.cfg.chain_id = self.chain_id;
         let mut env = ZoneEnv {
             precompiles: test_precompiles(&ctx, l1_state.clone()),
             ctx,

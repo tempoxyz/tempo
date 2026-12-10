@@ -52,23 +52,12 @@ pub(crate) fn test_context() -> TestContext {
 
 /// Create a test EVM context with the specified hardfork.
 pub(crate) fn test_context_with_hardfork(hardfork: TempoHardfork) -> TestContext {
-    test_context_with_chain_id(hardfork, None)
-}
-
-/// Create a test EVM context with the specified hardfork and, when given, chain ID.
-pub(crate) fn test_context_with_chain_id(
-    hardfork: TempoHardfork,
-    chain_id: Option<u64>,
-) -> TestContext {
-    let mut version = tempo_chainspec::gas_params::version(SpecId::OSAKA, hardfork, false);
-    if let Some(chain_id) = chain_id {
-        version.chain_id = chain_id;
-    }
+    let version = tempo_chainspec::gas_params::version(SpecId::OSAKA, hardfork, false);
     let block = TempoBlockEnv::default();
     TestContext {
         cfg: TestCfg {
             spec: hardfork,
-            chain_id,
+            chain_id: None,
         },
         block,
         evm: Evm::new_with_execution_config_and_ext(

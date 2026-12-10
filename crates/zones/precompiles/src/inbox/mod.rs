@@ -417,7 +417,7 @@ impl ZoneInbox {
         identity_enforced: bool,
     ) -> ZoneResult<()> {
         if !opening.opened {
-            if !symmetric_deposit::is_canonical_unopened(&opening) {
+            if opening != SymmetricOpening::default() {
                 return Err(ZoneInboxError::invalid_symmetric_opening().into());
             }
             return self.fail_symmetric_deposit(outbox, current_hash, deposit);

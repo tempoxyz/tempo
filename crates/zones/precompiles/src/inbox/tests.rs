@@ -1586,9 +1586,7 @@ fn symmetric_code_for_another_zone_cannot_be_opened() -> eyre::Result<()> {
         recipient: SEQUENCER,
         memo: B256::ZERO,
     };
-    assert!(crate::symmetric_deposit::is_canonical_unopened(
-        &symmetric_opening(&deposit)
-    ));
+    assert_eq!(symmetric_opening(&deposit), SymmetricOpening::default());
     let queued = env.queue_deposit(DepositType::SymmetricDeposit, deposit);
 
     let output = env.advance_tempo_symmetric(vec![queued], vec![forged])?;
