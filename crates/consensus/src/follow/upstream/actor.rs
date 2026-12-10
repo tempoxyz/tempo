@@ -576,7 +576,7 @@ async fn get_block(
         .map(|block| {
             ensure!(block.hash() == digest.0, "mismatched block hash");
             block::Builder::new(block)
-                .try_build()
+                .build()
                 .wrap_err("upstream block is invalid")
         })
         .transpose()?;

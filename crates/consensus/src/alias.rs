@@ -395,7 +395,7 @@ pub(crate) mod marshal {
             .wrap_err("failed querying execution layer for genesis block")?
             .ok_or_eyre("execution layer did not contain the genesis block")?;
         let genesis = block::Builder::new(genesis)
-            .try_build()
+            .build()
             .wrap_err("genesis block is invalid")?;
         let digest = genesis.digest();
         Ok(marshal::Start::Genesis(Digested::precomputed(

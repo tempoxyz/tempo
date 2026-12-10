@@ -90,7 +90,7 @@ mod tests {
                 },
                 body: BlockBody::default(),
             }))
-            .try_build()
+            .build()
             .expect("test block should be valid");
 
             let _ = mailbox.report(Update::Tip(

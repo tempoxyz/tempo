@@ -54,7 +54,7 @@ pub(super) fn make_block_at_round(height: u64, parent_hash: B256, round: Round) 
         body: BlockBody::default(),
     };
     block::Builder::new(SealedBlock::seal_slow(inner))
-        .try_build()
+        .build()
         .expect("test block should be valid")
 }
 

@@ -239,7 +239,7 @@ fn validate_execution_block(
     block: SealedOrRecoveredBlock<tempo_primitives::Block>,
 ) -> ProviderResult<Block> {
     block::Builder::new(block)
-        .try_build()
+        .build()
         .map_err(ProviderError::other)
 }
 

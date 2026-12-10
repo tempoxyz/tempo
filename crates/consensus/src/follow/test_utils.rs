@@ -72,7 +72,7 @@ fn make_block_with_parent(
     };
 
     block::Builder::new(SealedBlock::seal_slow(inner))
-        .try_build()
+        .build()
         .expect("test block should be valid")
 }
 

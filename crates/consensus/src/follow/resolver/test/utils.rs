@@ -43,7 +43,7 @@ pub(super) fn make_block(height: u64) -> Block {
         body: BlockBody::default(),
     };
     block::Builder::new(SealedBlock::seal_slow(inner))
-        .try_build()
+        .build()
         .expect("test block should be valid")
 }
 

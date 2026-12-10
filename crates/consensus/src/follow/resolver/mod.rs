@@ -271,7 +271,7 @@ async fn resolve_finalized<U: Upstream>(upstream: &U, height: Height) -> Option<
     let certified_block = upstream.get_finalization(height).await?;
 
     let consensus_block = block::Builder::new(certified_block.block)
-        .try_build()
+        .build()
         .inspect_err(|error| warn!(%error, "upstream finalized block failed validation"))
         .ok()?;
 
@@ -323,7 +323,7 @@ where
         let client = self.clone();
         async move {
             block::Builder::new(client.get_full_block(digest.0).await)
-                .try_build()
+                .build()
                 .inspect_err(|error| warn!(%error, %digest, "devp2p block failed validation"))
                 .ok()
         }

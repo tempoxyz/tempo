@@ -248,7 +248,8 @@ impl Read for Block {
         let execution_block_encoded = EncodedBlock::new(bytes.into());
         Builder::new(inner)
             .encoded(execution_block_encoded)
-            .build_unchecked()
+            .skip_body_check()
+            .build()
             .map_err(validating)
     }
 }
@@ -335,23 +336,24 @@ impl commonware_consensus::CertifiableBlock for Block {
 }
 
 /// Builds a validated [`Block`] from an execution block.
-///
-/// [`Self::try_build`] runs every check; [`Self::build_unchecked`] skips checking the body against
-/// the header's commitments for blocks where that holds by construction.
 pub(crate) struct Builder<T> {
     execution_block: T,
     execution_block_encoded: EncodedBlock,
+    /// Whether [`Self::build`] validates the body against the header's commitments.
+    check_body: bool,
 }
 
 impl<T> Builder<T>
 where
     T: Into<SealedOrRecoveredBlock<tempo_primitives::Block>>,
 {
-    /// Starts building a block from `execution_block` with an empty RLP byte cache.
+    /// Starts building a block from `execution_block` with an empty RLP byte cache and every
+    /// check enabled.
     pub(crate) fn new(execution_block: T) -> Self {
         Self {
             execution_block,
             execution_block_encoded: EncodedBlock::default(),
+            check_body: true,
         }
     }
 
@@ -362,25 +364,24 @@ where
         self
     }
 
-    /// Builds the block after validating its body against its header, rejecting BAL header
-    /// commitments, and rejecting blocks with more than [`MAX_BLOCK_TRANSACTIONS`] transactions or
-    /// whose RLP encoding exceeds [`MAX_RLP_BLOCK_SIZE`].
-    pub(crate) fn try_build(self) -> Result<Block, Error> {
-        let execution_block = self.execution_block.into();
-        validate_body_against_header(execution_block.body(), execution_block.header())?;
-        Builder {
-            execution_block,
-            execution_block_encoded: self.execution_block_encoded,
-        }
-        .build_unchecked()
+    /// Skips validating the body against the header's commitments, for a body the caller has
+    /// checked or that matches by construction: the payload builder computes the header's
+    /// commitments from the body it returns, so checking a payload this node built again would
+    /// only delay its proposal.
+    pub(crate) fn skip_body_check(mut self) -> Self {
+        self.check_body = false;
+        self
     }
 
-    /// Builds the block with the checks of [`Self::try_build`] except the body against the
-    /// header, which the caller has checked or which holds by construction: the payload builder
-    /// computes the header's commitments from the body it returns, so checking a payload this node
-    /// built again would only delay its proposal.
-    pub(crate) fn build_unchecked(self) -> Result<Block, Error> {
+    /// Builds the block, validating its body against its header unless
+    /// [`Self::skip_body_check`] was called, and rejecting BAL header commitments, blocks with
+    /// more than [`MAX_BLOCK_TRANSACTIONS`] transactions, and blocks whose RLP encoding exceeds
+    /// [`MAX_RLP_BLOCK_SIZE`].
+    pub(crate) fn build(self) -> Result<Block, Error> {
         let execution_block = self.execution_block.into();
+        if self.check_body {
+            validate_body_against_header(execution_block.body(), execution_block.header())?;
+        }
         let transaction_count = execution_block.body().transactions.len();
         if transaction_count > MAX_BLOCK_TRANSACTIONS {
             return Err(
@@ -534,7 +535,7 @@ mod tests {
             },
         });
         let expected = Builder::new(execution_block.clone())
-            .try_build()
+            .build()
             .expect("test block should be valid");
         let block_bytes = alloy_rlp::encode(&execution_block);
 
@@ -615,7 +616,7 @@ mod tests {
             },
         });
 
-        let err = Builder::new(execution_block).try_build().unwrap_err();
+        let err = Builder::new(execution_block).build().unwrap_err();
 
         assert!(
             matches!(
@@ -776,7 +777,7 @@ mod tests {
             },
         });
 
-        let err = Builder::new(execution_block).try_build().unwrap_err();
+        let err = Builder::new(execution_block).build().unwrap_err();
 
         assert!(
             matches!(
@@ -840,9 +841,7 @@ mod tests {
             },
         });
 
-        let err = Builder::new(execution_block.clone())
-            .try_build()
-            .unwrap_err();
+        let err = Builder::new(execution_block.clone()).build().unwrap_err();
 
         assert!(matches!(
             err,
@@ -851,7 +850,10 @@ mod tests {
 
         // A built payload's body is not checked against its header again.
         let digest = Digest(execution_block.hash());
-        let block = Builder::new(execution_block).build_unchecked().unwrap();
+        let block = Builder::new(execution_block)
+            .skip_body_check()
+            .build()
+            .unwrap();
         assert_eq!(block.digest(), digest);
     }
 
@@ -907,7 +909,7 @@ mod tests {
     #[test]
     fn constructor_rejects_block_access_list_hash() {
         let execution_block = execution_block_with_block_access_list_hash(B256::ZERO);
-        let err = Builder::new(execution_block).try_build().unwrap_err();
+        let err = Builder::new(execution_block).build().unwrap_err();
 
         assert!(matches!(
             err,
