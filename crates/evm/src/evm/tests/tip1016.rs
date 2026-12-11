@@ -1,5 +1,4 @@
 use super::*;
-use crate::block::execution_gas_used;
 use alloy_consensus::TxEip7702;
 use alloy_eips::eip7702::SignedAuthorization;
 use alloy_signer::SignerSync;
@@ -142,7 +141,7 @@ fn storage_modes_use_state_gas_with_and_without_a_reservoir() -> eyre::Result<()
                     result.refunded, 0,
                     "state settlement must not enter the execution refund counter"
                 );
-                assert!(execution_gas_used(&result) < 60_000);
+                assert!(result.execution_gas_used_after_refund() < 60_000);
                 assert!(result.tx_gas_used() <= limit);
             }
         }
@@ -172,7 +171,7 @@ fn create_clear_set_follows_credit_modes_without_eip8037_slot_refills() -> eyre:
                 u64::from(preserve)
             );
             assert_eq!(result.refunded, 5_000);
-            assert!(execution_gas_used(&result) < 60_000);
+            assert!(result.execution_gas_used_after_refund() < 60_000);
         }
     }
     Ok(())
@@ -256,7 +255,7 @@ fn large_contract_deploys_above_transaction_and_block_gas_limits() -> eyre::Resu
     assert!(result.status, "{:?}", result.stop);
     assert_eq!(result.state_gas_spent, 468_000 + 24_576 * 2_300);
     assert!(result.tx_gas_used() > 30_000_000);
-    assert!(execution_gas_used(&result) < 16_000_000);
+    assert!(result.execution_gas_used_after_refund() < 16_000_000);
     Ok(())
 }
 
@@ -305,7 +304,7 @@ fn calldata_floor_counts_against_execution_even_with_state_spending() -> eyre::R
     ))?;
     assert!(result.status);
     assert_eq!(result.floor_gas, 61_000);
-    assert_eq!(execution_gas_used(&result), 61_000);
+    assert_eq!(result.execution_gas_used_after_refund(), 61_000);
     assert_eq!(result.state_gas_spent, STORAGE_CREDIT_VALUE);
 
     let mut evm = self::evm(50_000);
@@ -649,7 +648,7 @@ fn intrinsic_authorization_accounting_refunds_only_the_stale_tuple(
     };
     assert_eq!(result.state_gas_spent, state_gas);
     assert_eq!(result.total_gas_spent, state_gas + execution_gas);
-    assert_eq!(execution_gas_used(&result), execution_gas);
+    assert_eq!(result.execution_gas_used_after_refund(), execution_gas);
     assert_eq!(result.refunded, 0);
     assert_eq!(result.floor_gas, 21_000);
     let mut account = evm.state_mut().account(&signer.address())?;
@@ -737,7 +736,7 @@ fn execution_oog_keeps_delegations_and_intrinsic_state_gas() -> eyre::Result<()>
     assert_eq!(result.stop, InstrStop::OutOfGas);
     assert!(!result.status);
     assert_eq!(result.state_gas_spent, 225_000);
-    assert_eq!(execution_gas_used(&result), 48_700);
+    assert_eq!(result.execution_gas_used_after_refund(), 48_700);
     assert_eq!(result.total_gas_spent, 273_700);
     assert_eq!(result.refunded, 0);
     let mut account = evm.state_mut().account(&signer.address())?;
@@ -792,7 +791,7 @@ fn intrinsic_authorization_inspection_cleans_refunds_on_unwind() -> eyre::Result
     assert_eq!(inspector.calls, 2);
     assert_eq!(result.stop, InstrStop::Stop);
     assert_eq!(result.state_gas_spent, 225_000);
-    assert_eq!(execution_gas_used(&result), 46_000);
+    assert_eq!(result.execution_gas_used_after_refund(), 46_000);
     assert_eq!(result.refunded, 0);
     assert_eq!(evm.tx_refunded(0), 0);
     Ok(())
@@ -883,7 +882,7 @@ fn transaction_total_gas_cap_boundaries(aa: bool, above_cap: u64) -> eyre::Resul
 
 fn assert_authorization_gas(result: &TxResult<TempoEvmTypes>, state: u64, execution: u64) {
     assert_eq!(result.state_gas_spent, state);
-    assert_eq!(execution_gas_used(result), execution);
+    assert_eq!(result.execution_gas_used_after_refund(), execution);
     assert_eq!(result.total_gas_spent, state + execution);
     assert_eq!(result.tx_gas_used(), state + execution);
     assert_eq!(result.refunded, 0);
