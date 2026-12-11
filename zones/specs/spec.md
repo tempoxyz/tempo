@@ -1040,6 +1040,7 @@ Authorization token signatures follow the same format as Tempo transaction signa
 | Keychain V2 | Prefix `0x04` | Wraps inner sig + `user_address` (binding it into the signing hash), authenticates as root account |
 | Configurable account | Prefix `0x05` | Owner quorum of a configurable account, authenticates as the account |
 | SLH-DSA-SHAKE-128s | Prefix `0x06` | Public key embedded in signature (TIP-1190); also accepted as a Keychain V2 access key |
+| ML-DSA-65 | Prefix `0x0a` | Public key embedded in signature (TIP-1193); also accepted as a Keychain V2 access key |
 
 Keychain keys allow session keys and scoped access keys to authenticate to the RPC with the same permissions as the root account. The zone has its own independent `AccountKeychain` instance, not mirrored from Tempo. Users must register keychain keys on the zone directly.
 

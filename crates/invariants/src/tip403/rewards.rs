@@ -1,4 +1,4 @@
-//! TIP-1015 directional authorization checks for TIP-20 reward distribution and claiming.
+//! TIP-1015 directional authorization checks for TIP-20 reward claiming.
 
 use std::fmt;
 
@@ -17,12 +17,10 @@ use tempo_primitives::is_tip20_prefix;
 use super::{ITIP403RegistryEvents, PolicyType, around, prior_events};
 use crate::{Check, Checked, TempoHardfork, Verdict, model::Reader, storage::Diff};
 
-pub const REWARD_DISTRIBUTE: &str = "TEMPO-TIP403-REWARD-DISTRIBUTE";
-pub const REWARD_CLAIM_PRE_T9: &str = "TEMPO-TIP403-REWARD-CLAIM-PRE-T9";
 pub const REWARD_CLAIM: &str = "TEMPO-TIP403-REWARD-CLAIM";
 
-/// Checks directional TIP-403 authorization on committed `distributeReward` and `claimRewards`
-/// calls into TIP-20 tokens in `diff`.
+/// Checks directional TIP-403 authorization on committed `claimRewards` calls into TIP-20 tokens
+/// in `diff`.
 pub(crate) fn check<R: Reader>(reader: &mut R, diff: &Diff) {
     let Some(frames) = diff.calls.as_deref() else {
         return;
@@ -32,16 +30,10 @@ pub(crate) fn check<R: Reader>(reader: &mut R, diff: &Diff) {
         if !frame.committed || !is_tip20_prefix(frame.target) {
             continue;
         }
-        let Some(&selector) = frame.input.first_chunk::<4>() else {
+        if frame.input.first_chunk::<4>() != Some(&ITIP20::claimRewardsCall::SELECTOR) {
             continue;
-        };
-        let (kind, sender, recipient) = match selector {
-            ITIP20::distributeRewardCall::SELECTOR => {
-                (RewardKind::Distribute, frame.caller, frame.target)
-            }
-            ITIP20::claimRewardsCall::SELECTOR => (RewardKind::Claim, frame.target, frame.caller),
-            _ => continue,
-        };
+        }
+        let (sender, recipient) = (frame.target, frame.caller);
         if sender == RECEIVE_POLICY_GUARD_ADDRESS || recipient == RECEIVE_POLICY_GUARD_ADDRESS {
             continue;
         }
@@ -55,33 +47,28 @@ pub(crate) fn check<R: Reader>(reader: &mut R, diff: &Diff) {
             .map(|c| c.before)
         });
         let legacy = resolve_auth(reader, diff, frame, legacy_pid, sender, recipient);
-        let t9 = match kind {
-            // Distribute only runs before T7 (pre-T9).
-            RewardKind::Distribute => legacy,
-            RewardKind::Claim if logged.is_some() => legacy,
-            RewardKind::Claim => {
-                let binding = &TIP403Registry::new().token_transfer_policies[frame.target];
-                match around(reader, diff, &binding.is_set).map(|c| c.before) {
-                    Some(false) => legacy,
-                    Some(true) => {
-                        let pid = around(reader, diff, &binding.policy_id).map(|c| c.before);
-                        if pid == legacy_pid {
-                            legacy
-                        } else {
-                            resolve_auth(reader, diff, frame, pid, sender, recipient)
-                        }
+        let auth = if logged.is_some() {
+            legacy
+        } else {
+            let binding = &TIP403Registry::new().token_transfer_policies[frame.target];
+            match around(reader, diff, &binding.is_set).map(|c| c.before) {
+                Some(false) => legacy,
+                Some(true) => {
+                    let pid = around(reader, diff, &binding.policy_id).map(|c| c.before);
+                    if pid == legacy_pid {
+                        legacy
+                    } else {
+                        resolve_auth(reader, diff, frame, pid, sender, recipient)
                     }
-                    None => RewardAuth::UNKNOWN,
                 }
+                None => RewardAuth::UNKNOWN,
             }
         };
         calls.push(RewardCall {
             token: frame.target,
-            kind,
             sender,
             recipient,
-            legacy,
-            t9,
+            auth,
         });
     }
     if !calls.is_empty() {
@@ -89,16 +76,10 @@ pub(crate) fn check<R: Reader>(reader: &mut R, diff: &Diff) {
     }
 }
 
-/// Committed TIP-20 reward calls observed in a step.
+/// Committed TIP-20 `claimRewards` calls observed in a step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RewardCalls {
     calls: Vec<RewardCall>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RewardKind {
-    Distribute,
-    Claim,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,14 +100,13 @@ impl RewardAuth {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RewardCall {
     token: Address,
-    kind: RewardKind,
     sender: Address,
     recipient: Address,
-    legacy: RewardAuth,
-    t9: RewardAuth,
+    auth: RewardAuth,
 }
 
-fn judge_reward(c: &RewardCall, auth: RewardAuth) -> Option<Verdict> {
+fn judge_reward(c: &RewardCall) -> Option<Verdict> {
+    let auth = c.auth;
     if auth.sender_auth == Some(false) || auth.recipient_auth == Some(false) {
         return Some(Verdict::Broken(format!(
             "policy {:?}: sender {} auth={:?}, recipient {} auth={:?}",
@@ -136,52 +116,27 @@ fn judge_reward(c: &RewardCall, auth: RewardAuth) -> Option<Verdict> {
     (auth.sender_auth? && auth.recipient_auth?).then_some(Verdict::Holds)
 }
 
-/// Directional TIP-403 authorization checks on TIP-20 reward calls.
-pub const CHECKS: &[Check<RewardCalls>] = &[
-    check! {
-        id: REWARD_DISTRIBUTE,
-        doc: "Before T7, a committed `distributeReward` requires the caller to be authorized as sender and the token contract as recipient under the token's transfer policy.",
-        tip: "TIP-1015",
-        covers: ["TEMPO-1015-7"],
-        until: TempoHardfork::T7,
-        over: |r: &RewardCalls| r.calls.iter().filter(|c| c.kind == RewardKind::Distribute),
-        judge: |_, c| judge_reward(c, c.legacy),
-    },
-    check! {
-        id: REWARD_CLAIM_PRE_T9,
-        doc: "Before T9, a committed `claimRewards` requires the token contract to be authorized as sender and the claimer as recipient under the token's legacy transfer policy.",
-        tip: "TIP-1015",
-        covers: ["TEMPO-1015-8"],
-        until: TempoHardfork::T9,
-        over: |r: &RewardCalls| r.calls.iter().filter(|c| c.kind == RewardKind::Claim),
-        judge: |_, c| judge_reward(c, c.legacy),
-    },
-    check! {
-        id: REWARD_CLAIM,
-        doc: "From T9, a committed `claimRewards` requires the token contract to be authorized as sender and the claimer as recipient under the token's transfer policy.",
-        tip: "TIP-1015",
-        covers: ["TEMPO-1015-8"],
-        since: TempoHardfork::T9,
-        over: |r: &RewardCalls| r.calls.iter().filter(|c| c.kind == RewardKind::Claim),
-        judge: |_, c| judge_reward(c, c.t9),
-    },
-];
+/// Directional TIP-403 authorization checks on TIP-20 `claimRewards` calls.
+pub const CHECKS: &[Check<RewardCalls>] = &[check! {
+    id: REWARD_CLAIM,
+    doc: "A committed `claimRewards` requires the token contract to be authorized as sender and the claimer as recipient under the token's transfer policy.",
+    tip: "TIP-1015",
+    covers: ["TEMPO-1015-8"],
+    over: |r: &RewardCalls| &r.calls,
+    judge: |_, c| judge_reward(c),
+}];
 
 impl fmt::Display for RewardCalls {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} reward calls", self.calls.len())
+        write!(f, "{} claimRewards calls", self.calls.len())
     }
 }
 
 impl fmt::Display for RewardCall {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let op = match self.kind {
-            RewardKind::Distribute => "distributeReward",
-            RewardKind::Claim => "claimRewards",
-        };
         write!(
             f,
-            "{op} on {} ({} -> {})",
+            "claimRewards on {} ({} -> {})",
             self.token, self.sender, self.recipient
         )
     }

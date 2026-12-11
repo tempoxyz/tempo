@@ -30,6 +30,7 @@ crate::sol! {
             WebAuthn,
             ConfigurableAccount,
             SlhDsa128,
+            MlDsa65,
         }
 
         /// Legacy token spending limit structure used before T3.
