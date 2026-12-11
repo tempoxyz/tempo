@@ -308,9 +308,9 @@ impl ZoneInbox {
             let mut policy_registry = TIP403Registry::new();
             let l1_policy = policy_registry.token_transfer_policies[enabled.token].read()?;
 
-            // From T15, pathUSD quotes against address(0) as on Tempo, so walking the
+            // From T16, pathUSD quotes against address(0) as on Tempo, so walking the
             // quote-token chain terminates.
-            let quote_token = if enabled.token == PATH_USD_ADDRESS && self.storage.spec().is_t15() {
+            let quote_token = if enabled.token == PATH_USD_ADDRESS && self.storage.spec().is_t16() {
                 Address::ZERO
             } else {
                 PATH_USD_ADDRESS

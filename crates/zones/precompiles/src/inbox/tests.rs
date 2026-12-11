@@ -447,8 +447,8 @@ fn enabled_token_is_initialized_before_deposit_processing() -> eyre::Result<()> 
     Ok(())
 }
 
-#[test_case(TempoHardfork::T14, PATH_USD_ADDRESS)]
-#[test_case(TempoHardfork::T15, Address::ZERO)]
+#[test_case(TempoHardfork::T15, PATH_USD_ADDRESS)]
+#[test_case(TempoHardfork::T16, Address::ZERO)]
 fn enabled_path_usd_quote_token(
     hardfork: TempoHardfork,
     expected_quote_token: Address,
