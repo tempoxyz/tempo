@@ -27,8 +27,9 @@ use tempo_chainspec::{
     hardfork::{TempoHardfork, TempoHardforks},
 };
 use tempo_contracts::precompiles::{
-    ADDRESS_REGISTRY_ADDRESS, CURRENT_COMMITTEE_ADDRESS, IAddressRegistry, IRolesAuth,
-    ISignatureVerifier, IStablecoinDEX, ITIP20, ITIP20Factory,
+    ACCOUNT_KEYCHAIN_ADDRESS, ADDRESS_REGISTRY_ADDRESS, CURRENT_COMMITTEE_ADDRESS,
+    IAccountKeychain, IAddressRegistry, IRolesAuth, ISignatureVerifier, IStablecoinDEX, ITIP20,
+    ITIP20Factory,
     ITIP403Registry::{self, PolicyType},
     ITIPFeeAMM, IValidatorConfig, IValidatorConfigV2, PATH_USD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS,
     STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS, TIP20_FACTORY_ADDRESS,
@@ -44,7 +45,8 @@ use tempo_fuzz_types::{
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TxIndex, TxOutcome,
 };
 use tempo_invariants::{
-    Area, dex, fee_amm, signature_verifier, storage, tip20, tx, validator_config, virtual_addresses,
+    Area, dex, fee_amm, keychain, nonce, signature_verifier, storage, tip20, tx, validator_config,
+    virtual_addresses,
 };
 use tempo_precompiles::{
     storage::StorageKey as _,
@@ -63,10 +65,10 @@ use tempo_primitives::{
     ed25519::PublicKey,
     is_tip20_prefix,
     transaction::{
-        Call, TempoTransaction,
+        Call, TEMPO_EXPIRING_NONCE_KEY, TempoTransaction,
         tt_signature::{
-            P256N_HALF, PrimitiveSignature, SIGNATURE_TYPE_KEYCHAIN, SIGNATURE_TYPE_P256,
-            TempoSignature, p256_keypair,
+            KeychainSignature, P256N_HALF, PrimitiveSignature, SIGNATURE_TYPE_KEYCHAIN,
+            SIGNATURE_TYPE_P256, TempoSignature, p256_keypair,
         },
     },
 };
@@ -2442,4 +2444,464 @@ fn virtual_address_operations_hold_every_check_they_arm(hardfork: TempoHardfork)
             );
         }
     }
+}
+
+#[test_case(TempoHardfork::T4)]
+#[test_case(TempoHardfork::T11)]
+#[test_case(TempoHardfork::T14)]
+fn nonce_2d_and_expiring_flows_hold_every_check_they_arm(hardfork: TempoHardfork) {
+    let spec = chain::chain_spec(&ChainSpecInput::default()).unwrap();
+    let header_input = BlockHeaderInput::Context(context(hardfork, 0));
+    let timestamp = chain::header(&spec, &header_input).unwrap().inner.timestamp;
+    let large_key = U256::from_limbs([u64::MAX - 1, u64::MAX, u64::MAX, u64::MAX]);
+    let aa_tx = |nonce_key: U256, nonce: u64, valid_before: Option<u64>, call: Call| -> Bytes {
+        let tx = TempoTransaction {
+            chain_id: CHAIN_ID,
+            fee_token: Some(PATH_USD_ADDRESS),
+            nonce_key,
+            nonce,
+            valid_before: valid_before.and_then(std::num::NonZeroU64::new),
+            gas_limit: 1_000_000,
+            calls: vec![call],
+            ..Default::default()
+        };
+        let signed = tx.into_signed(TempoSignature::Primitive(PrimitiveSignature::Secp256k1(
+            Signature::test_signature(),
+        )));
+        TempoTxEnvelope::AA(signed).encoded_2718().into()
+    };
+
+    let transfer_call = Call::new(
+        PATH_USD_ADDRESS,
+        ITIP20::transferCall {
+            to: RECIPIENT,
+            amount: U256::from(1u64),
+        }
+        .abi_encode(),
+    );
+    // Calling getNonce(SENDER, 0) reverts inside user execution while keeping the 2D nonce bump.
+    let revert_call = Call::new(
+        tempo_invariants::nonce::NONCE_PRECOMPILE_ADDRESS,
+        tempo_invariants::nonce::INonce::getNonceCall {
+            account: SENDER,
+            nonceKey: U256::ZERO,
+        }
+        .abi_encode(),
+    );
+
+    let txs = vec![
+        aa_tx(U256::from(1u64), 0, None, transfer_call.clone()),
+        aa_tx(U256::from(1u64), 1, None, transfer_call.clone()),
+        aa_tx(U256::from(2u64), 0, None, transfer_call.clone()),
+        aa_tx(large_key, 0, None, transfer_call.clone()),
+        aa_tx(U256::from(3u64), 0, None, revert_call),
+        aa_tx(
+            TEMPO_EXPIRING_NONCE_KEY,
+            0,
+            Some(timestamp + 20),
+            transfer_call,
+        ),
+    ];
+
+    let (outcome, rejection) = run_on(&Tempo, input(genesis(), vec![block(header_input, txs)]));
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.receipts.len(), 6);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(outcome.receipts[1].outcome, TxOutcome::Success);
+    assert_eq!(outcome.receipts[2].outcome, TxOutcome::Success);
+    assert_eq!(outcome.receipts[3].outcome, TxOutcome::Success);
+    assert!(matches!(outcome.receipts[4].outcome, TxOutcome::Revert));
+    assert_eq!(outcome.receipts[5].outcome, TxOutcome::Success);
+    assert_eq!(outcome.invariant_failures, []);
+    for check in nonce::CHECKS
+        .iter()
+        .map(|c| (c.id, c.meta.applies(&hardfork)))
+        .chain(
+            nonce::probe::CHECKS
+                .iter()
+                .map(|c| (c.id, c.meta.applies(&hardfork))),
+        )
+    {
+        if check.1 {
+            assert!(
+                counts(&outcome, check.0).1 > 0,
+                "{} is not armed at {hardfork:?}",
+                check.0
+            );
+        }
+    }
+}
+
+#[test_case(TempoHardfork::T2)]
+#[test_case(TempoHardfork::T6)]
+#[test_case(TempoHardfork::T14)]
+fn keychain_lifecycle_spend_and_views_hold_every_check_they_arm(hardfork: TempoHardfork) {
+    let spec = chain::chain_spec(&ChainSpecInput::default()).unwrap();
+    let header_input = BlockHeaderInput::Context(context(hardfork, 0));
+    let timestamp = chain::header(&spec, &header_input).unwrap().inner.timestamp;
+    let expiry = timestamp + 3_600;
+    let unlimited_key = address!("000000000000000000000000000000000000aa01");
+    let witness_key = address!("000000000000000000000000000000000000aa02");
+    let admin_key = address!("000000000000000000000000000000000000aa03");
+    let witness_a = B256::repeat_byte(0x41);
+    let witness_b = B256::repeat_byte(0x42);
+    let witness_burn = B256::repeat_byte(0x43);
+
+    // Pre-build an access-key-signed AA transaction so we know the exact recovered secp256k1 keyId
+    // to authorize before executing it in the same block.
+    let spend_aa = TempoTransaction {
+        chain_id: CHAIN_ID,
+        fee_token: Some(PATH_USD_ADDRESS),
+        nonce_key: U256::from(11u64),
+        nonce: 0,
+        gas_limit: 1_000_000,
+        calls: vec![Call::new(
+            PATH_USD_ADDRESS,
+            ITIP20::transferCall {
+                to: RECIPIENT,
+                amount: U256::from(50u64),
+            }
+            .abi_encode(),
+        )],
+        ..Default::default()
+    };
+    let spend_sig = KeychainSignature::new(
+        SENDER,
+        PrimitiveSignature::Secp256k1(Signature::test_signature()),
+    );
+    let spend_key = spend_sig
+        .key_id(&spend_aa.signature_hash())
+        .expect("recover access key id");
+    let spend_tx: Bytes =
+        TempoTxEnvelope::AA(spend_aa.into_signed(TempoSignature::Keychain(spend_sig)))
+            .encoded_2718()
+            .into();
+
+    let mut txs = Vec::new();
+    let mut n = 0u64;
+    let mut push = |input: Vec<u8>| {
+        txs.push(call(n, ACCOUNT_KEYCHAIN_ADDRESS, input.into(), 3_000_000));
+        n += 1;
+    };
+
+    if !hardfork.is_t3() {
+        push(
+            IAccountKeychain::authorizeKey_0Call {
+                keyId: spend_key,
+                signatureType: IAccountKeychain::SignatureType::Secp256k1,
+                expiry,
+                enforceLimits: true,
+                limits: vec![IAccountKeychain::LegacyTokenLimit {
+                    token: PATH_USD_ADDRESS,
+                    amount: U256::from(1_000_000u64),
+                }],
+            }
+            .abi_encode(),
+        );
+        push(
+            IAccountKeychain::authorizeKey_0Call {
+                keyId: unlimited_key,
+                signatureType: IAccountKeychain::SignatureType::P256,
+                expiry,
+                enforceLimits: false,
+                limits: Vec::new(),
+            }
+            .abi_encode(),
+        );
+    } else {
+        push(
+            IAccountKeychain::authorizeKey_1Call {
+                keyId: spend_key,
+                signatureType: IAccountKeychain::SignatureType::Secp256k1,
+                config: IAccountKeychain::KeyRestrictions {
+                    expiry,
+                    enforceLimits: true,
+                    limits: vec![IAccountKeychain::TokenLimit {
+                        token: PATH_USD_ADDRESS,
+                        amount: U256::from(1_000_000u64),
+                        period: 300,
+                    }],
+                    allowAnyCalls: true,
+                    allowedCalls: Vec::new(),
+                },
+            }
+            .abi_encode(),
+        );
+        push(
+            IAccountKeychain::authorizeKey_1Call {
+                keyId: unlimited_key,
+                signatureType: IAccountKeychain::SignatureType::P256,
+                config: IAccountKeychain::KeyRestrictions {
+                    expiry,
+                    enforceLimits: false,
+                    limits: Vec::new(),
+                    allowAnyCalls: true,
+                    allowedCalls: Vec::new(),
+                },
+            }
+            .abi_encode(),
+        );
+        push(
+            IAccountKeychain::setAllowedCallsCall {
+                keyId: unlimited_key,
+                scopes: vec![IAccountKeychain::CallScope {
+                    target: PATH_USD_ADDRESS,
+                    selectorRules: Vec::new(),
+                }],
+            }
+            .abi_encode(),
+        );
+        push(
+            IAccountKeychain::removeAllowedCallsCall {
+                keyId: unlimited_key,
+                target: PATH_USD_ADDRESS,
+            }
+            .abi_encode(),
+        );
+    }
+
+    if hardfork.is_t5() {
+        push(
+            IAccountKeychain::authorizeKey_2Call {
+                keyId: witness_key,
+                signatureType: IAccountKeychain::SignatureType::WebAuthn,
+                config: IAccountKeychain::KeyRestrictions {
+                    expiry,
+                    enforceLimits: false,
+                    limits: Vec::new(),
+                    allowAnyCalls: true,
+                    allowedCalls: Vec::new(),
+                },
+                witness: witness_a,
+            }
+            .abi_encode(),
+        );
+        push(
+            IAccountKeychain::burnKeyAuthorizationWitnessCall {
+                witness: witness_burn,
+            }
+            .abi_encode(),
+        );
+    }
+
+    if hardfork.is_t6() && !hardfork.is_t14() {
+        push(
+            IAccountKeychain::authorizeAdminKeyCall {
+                keyId: admin_key,
+                signatureType: IAccountKeychain::SignatureType::P256,
+                witness: witness_b,
+            }
+            .abi_encode(),
+        );
+        push(IAccountKeychain::revokeKeyCall { keyId: admin_key }.abi_encode());
+    }
+
+    // Update spending limit on an unlimited key (turns enforce_limits on) and on the spend key.
+    push(
+        IAccountKeychain::updateSpendingLimitCall {
+            keyId: unlimited_key,
+            token: PATH_USD_ADDRESS,
+            newLimit: U256::from(500u64),
+        }
+        .abi_encode(),
+    );
+    push(
+        IAccountKeychain::updateSpendingLimitCall {
+            keyId: spend_key,
+            token: PATH_USD_ADDRESS,
+            newLimit: U256::from(2_000_000u64),
+        }
+        .abi_encode(),
+    );
+
+    // Revoke the unlimited key.
+    push(
+        IAccountKeychain::revokeKeyCall {
+            keyId: unlimited_key,
+        }
+        .abi_encode(),
+    );
+
+    // Spend using the authorized access key (arms Spend checks on T3+ where AccessKeySpend emits).
+    txs.push(spend_tx);
+
+    let mut senders = vec![SENDER; txs.len()];
+    if !hardfork.is_t4() {
+        let header = context(hardfork, 0);
+        let system_input: Bytes = [
+            &[0xc0u8][..],
+            &U256::from(header.block_number).to_be_bytes::<32>(),
+        ]
+        .concat()
+        .into();
+        let system_tx: Bytes = TempoTxEnvelope::Legacy(
+            TxLegacy {
+                chain_id: Some(CHAIN_ID),
+                nonce: 0,
+                gas_price: 0,
+                gas_limit: 0,
+                to: TxKind::Call(Address::ZERO),
+                value: U256::ZERO,
+                input: system_input,
+            }
+            .into_signed(Signature::new(U256::ZERO, U256::ZERO, false)),
+        )
+        .encoded_2718()
+        .into();
+        txs.push(system_tx);
+        senders.push(Address::ZERO);
+    }
+
+    let (outcome, rejection) = run_on(
+        &Tempo,
+        input(
+            genesis(),
+            vec![TempoBlock {
+                header: header_input,
+                txs,
+                senders,
+            }],
+        ),
+    );
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert!(
+        outcome
+            .receipts
+            .iter()
+            .all(|receipt| receipt.outcome == TxOutcome::Success),
+        "{:?}",
+        outcome.receipts
+    );
+    assert_eq!(outcome.invariant_failures, []);
+
+    for check in keychain::FLOW_CHECKS
+        .iter()
+        .map(|c| (c.id, c.meta.applies(&hardfork)))
+        .chain(
+            keychain::probe::CHECKS
+                .iter()
+                .map(|c| (c.id, c.meta.applies(&hardfork))),
+        )
+    {
+        if check.1 {
+            assert!(
+                counts(&outcome, check.0).1 > 0,
+                "{} is not armed at {hardfork:?}",
+                check.0
+            );
+        }
+    }
+    if hardfork.is_t3() {
+        for check in keychain::CHECKS {
+            assert!(
+                counts(&outcome, check.id).1 > 0,
+                "{} is not armed at {hardfork:?}",
+                check.id
+            );
+        }
+    }
+}
+
+#[test]
+fn genesis_repeated_zero_expiry_authorize_key_holds() {
+    let spec = chain::chain_spec(&ChainSpecInput::default()).unwrap();
+    let header_input = BlockHeaderInput::Context(context(TempoHardfork::Genesis, 0));
+    let timestamp = chain::header(&spec, &header_input).unwrap().inner.timestamp;
+    let key_id = address!("000000000000000000000000000000000000aa09");
+
+    // Pre-T0 allows expiry == 0, which leaves the key absent so a second authorizeKey_0 in the
+    // same transaction commits with different limits and a nonzero expiry.
+    let batch_tx = TempoTransaction {
+        chain_id: CHAIN_ID,
+        fee_token: Some(PATH_USD_ADDRESS),
+        nonce_key: U256::ZERO,
+        nonce: 0,
+        gas_limit: 3_000_000,
+        calls: vec![
+            Call::new(
+                ACCOUNT_KEYCHAIN_ADDRESS,
+                IAccountKeychain::authorizeKey_0Call {
+                    keyId: key_id,
+                    signatureType: IAccountKeychain::SignatureType::Secp256k1,
+                    expiry: 0,
+                    enforceLimits: true,
+                    limits: vec![IAccountKeychain::LegacyTokenLimit {
+                        token: PATH_USD_ADDRESS,
+                        amount: U256::from(100u64),
+                    }],
+                }
+                .abi_encode(),
+            ),
+            Call::new(
+                ACCOUNT_KEYCHAIN_ADDRESS,
+                IAccountKeychain::authorizeKey_0Call {
+                    keyId: key_id,
+                    signatureType: IAccountKeychain::SignatureType::P256,
+                    expiry: timestamp + 3_600,
+                    enforceLimits: true,
+                    limits: vec![IAccountKeychain::LegacyTokenLimit {
+                        token: PATH_USD_ADDRESS,
+                        amount: U256::from(250u64),
+                    }],
+                }
+                .abi_encode(),
+            ),
+            Call::new(
+                ACCOUNT_KEYCHAIN_ADDRESS,
+                IAccountKeychain::updateSpendingLimitCall {
+                    keyId: key_id,
+                    token: address!("0000000000000000000000000000000000000099"),
+                    newLimit: U256::from(300u64),
+                }
+                .abi_encode(),
+            ),
+        ],
+        ..Default::default()
+    };
+    let tx: Bytes = TempoTxEnvelope::AA(batch_tx.into_signed(TempoSignature::Primitive(
+        PrimitiveSignature::Secp256k1(Signature::test_signature()),
+    )))
+    .encoded_2718()
+    .into();
+
+    let header = context(TempoHardfork::Genesis, 0);
+    let system_input: Bytes = [
+        &[0xc0u8][..],
+        &U256::from(header.block_number).to_be_bytes::<32>(),
+    ]
+    .concat()
+    .into();
+    let system_tx: Bytes = TempoTxEnvelope::Legacy(
+        TxLegacy {
+            chain_id: Some(CHAIN_ID),
+            nonce: 0,
+            gas_price: 0,
+            gas_limit: 0,
+            to: TxKind::Call(Address::ZERO),
+            value: U256::ZERO,
+            input: system_input,
+        }
+        .into_signed(Signature::new(U256::ZERO, U256::ZERO, false)),
+    )
+    .encoded_2718()
+    .into();
+
+    let (outcome, rejection) = run_on(
+        &Tempo,
+        input(
+            genesis(),
+            vec![TempoBlock {
+                header: header_input,
+                txs: vec![tx, system_tx],
+                senders: vec![SENDER, Address::ZERO],
+            }],
+        ),
+    );
+    assert_eq!(outcome.error, ErrorClass::None, "{rejection:?}");
+    assert_eq!(outcome.receipts.len(), 2);
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(outcome.invariant_failures, []);
+    assert!(counts(&outcome, keychain::KEY_EVENTS).1 > 0);
+    assert!(counts(&outcome, keychain::CALL).1 > 0);
+    assert!(counts(&outcome, keychain::LIMITS).1 > 0);
 }
