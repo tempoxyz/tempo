@@ -511,7 +511,7 @@ impl TIP403Registry {
             return Err(TIP403RegistryError::virtual_address_not_allowed().into());
         }
 
-        if self.storage.spec().is_t15() && AccountKeychain::new().is_access_key_call(msg_sender)? {
+        if self.storage.spec().is_t16() && AccountKeychain::new().is_access_key_call(msg_sender)? {
             return Err(TIP403RegistryError::unauthorized().into());
         }
 
@@ -1320,10 +1320,10 @@ mod tests {
         })
     }
 
-    #[test_case(TempoHardfork::T14, Address::random(), true, true ; "pre_t15_access_key")]
-    #[test_case(TempoHardfork::T15, Address::random(), true, false ; "t15_access_key")]
-    #[test_case(TempoHardfork::T15, Address::ZERO, true, true ; "t15_root_key")]
-    #[test_case(TempoHardfork::T15, Address::random(), false, true ; "t15_contract_caller")]
+    #[test_case(TempoHardfork::T15, Address::random(), true, true ; "pre_t16_access_key")]
+    #[test_case(TempoHardfork::T16, Address::random(), true, false ; "t16_access_key")]
+    #[test_case(TempoHardfork::T16, Address::ZERO, true, true ; "t16_root_key")]
+    #[test_case(TempoHardfork::T16, Address::random(), false, true ; "t16_contract_caller")]
     fn test_set_receive_policy_access_key(
         spec: TempoHardfork,
         transaction_key: Address,
