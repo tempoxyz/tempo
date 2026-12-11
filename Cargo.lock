@@ -3975,6 +3975,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tinytemplate",
+ "tokio",
  "walkdir",
 ]
 
@@ -5895,6 +5896,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
 dependencies = [
  "hashbrown 0.17.1",
+ "serde",
 ]
 
 [[package]]
@@ -6919,7 +6921,7 @@ dependencies = [
 [[package]]
 name = "jsonrpsee"
 version = "0.26.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "jsonrpsee-core",
  "jsonrpsee-proc-macros",
@@ -6932,7 +6934,7 @@ dependencies = [
 [[package]]
 name = "jsonrpsee-core"
 version = "0.26.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "bytes",
  "futures-util",
@@ -6940,9 +6942,9 @@ dependencies = [
  "http-body 1.1.0",
  "http-body-util",
  "jsonrpsee-types",
- "parking_lot 0.12.5",
  "pin-project",
  "rand 0.9.5",
+ "reth-concurrency",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
@@ -6955,7 +6957,7 @@ dependencies = [
 [[package]]
 name = "jsonrpsee-proc-macros"
 version = "0.26.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -6966,7 +6968,7 @@ dependencies = [
 [[package]]
 name = "jsonrpsee-server"
 version = "0.26.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "futures-util",
  "http 1.5.0",
@@ -6978,6 +6980,7 @@ dependencies = [
  "jsonrpsee-types",
  "parking_lot 0.12.5",
  "pin-project",
+ "reth-concurrency",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -6991,7 +6994,7 @@ dependencies = [
 [[package]]
 name = "jsonrpsee-types"
 version = "0.26.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "serde",
  "serde_json",
@@ -7279,22 +7282,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e752191d037c44ad111a8caa762921926658402f01cc1253f7bef2020ece4f5e"
 dependencies = [
  "bitflags 2.13.2",
-]
-
-[[package]]
-name = "linked-hash-map"
-version = "0.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0717cef1bc8b636c6e1c1bbdefc09e6322da8a9321966e8928ef80d20f7f770f"
-
-[[package]]
-name = "linked_hash_set"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "984fb35d06508d1e69fc91050cceba9c0b748f983e6739fa2c7a9237154c52c8"
-dependencies = [
- "linked-hash-map",
- "serde_core",
 ]
 
 [[package]]
@@ -9824,7 +9811,7 @@ checksum = "1e061d1b48cb8d38042de4ae0a7a6401009d6143dc80d2e2d6f31f0bdd6470c7"
 [[package]]
 name = "reth-basic-payload-builder"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -9833,6 +9820,7 @@ dependencies = [
  "futures-util",
  "metrics",
  "reth-chain-state",
+ "reth-concurrency",
  "reth-evm",
  "reth-execution-cache",
  "reth-metrics",
@@ -9851,7 +9839,7 @@ dependencies = [
 [[package]]
 name = "reth-chain-state"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -9881,7 +9869,7 @@ dependencies = [
 [[package]]
 name = "reth-chainspec"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -9900,7 +9888,7 @@ dependencies = [
 [[package]]
 name = "reth-cli"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-genesis",
  "clap",
@@ -9913,7 +9901,7 @@ dependencies = [
 [[package]]
 name = "reth-cli-commands"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -9996,8 +9984,9 @@ dependencies = [
 [[package]]
 name = "reth-cli-runner"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
+ "reth-concurrency",
  "reth-tasks",
  "tokio",
  "tracing",
@@ -10006,7 +9995,7 @@ dependencies = [
 [[package]]
 name = "reth-cli-util"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -10058,24 +10047,29 @@ dependencies = [
 [[package]]
 name = "reth-concurrency"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "crossbeam-channel",
  "either",
+ "futures",
+ "futures-util",
+ "once_cell",
  "parking_lot 0.12.5",
+ "rand 0.9.5",
  "rayon",
  "reth-concurrency-macros",
- "reth-primitives-traits",
  "shuttle",
  "shuttle-parking_lot",
  "shuttle-sync",
+ "shuttle-tokio",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
 name = "reth-concurrency-macros"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10085,7 +10079,7 @@ dependencies = [
 [[package]]
 name = "reth-config"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "eyre",
  "jiff",
@@ -10102,7 +10096,7 @@ dependencies = [
 [[package]]
 name = "reth-consensus"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -10116,7 +10110,7 @@ dependencies = [
 [[package]]
 name = "reth-consensus-common"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10129,7 +10123,7 @@ dependencies = [
 [[package]]
 name = "reth-consensus-debug-client"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10143,6 +10137,7 @@ dependencies = [
  "eyre",
  "futures",
  "reqwest 0.13.5",
+ "reth-concurrency",
  "reth-node-api",
  "ringbuffer",
  "serde",
@@ -10154,7 +10149,7 @@ dependencies = [
 [[package]]
 name = "reth-db"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "derive_more",
@@ -10182,7 +10177,7 @@ dependencies = [
 [[package]]
 name = "reth-db-api"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10210,7 +10205,7 @@ dependencies = [
 [[package]]
 name = "reth-db-common"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-genesis",
@@ -10240,7 +10235,7 @@ dependencies = [
 [[package]]
 name = "reth-db-models"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -10255,7 +10250,7 @@ dependencies = [
 [[package]]
 name = "reth-discv4"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -10264,6 +10259,7 @@ dependencies = [
  "itertools 0.14.0",
  "parking_lot 0.12.5",
  "rand 0.9.5",
+ "reth-concurrency",
  "reth-ethereum-forks",
  "reth-lru",
  "reth-net-banlist",
@@ -10280,7 +10276,7 @@ dependencies = [
 [[package]]
 name = "reth-discv5"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -10294,6 +10290,7 @@ dependencies = [
  "multiaddr",
  "rand 0.9.5",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-ethereum-forks",
  "reth-metrics",
  "reth-network-peers",
@@ -10306,14 +10303,15 @@ dependencies = [
 [[package]]
 name = "reth-dns-discovery"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "dashmap",
  "data-encoding",
  "enr",
+ "hashlink",
  "hickory-resolver",
- "linked_hash_set",
+ "reth-concurrency",
  "reth-ethereum-forks",
  "reth-lru",
  "reth-network-peers",
@@ -10330,7 +10328,7 @@ dependencies = [
 [[package]]
 name = "reth-downloaders"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10366,7 +10364,7 @@ dependencies = [
 [[package]]
 name = "reth-e2e-test-utils"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10386,6 +10384,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "reth-chainspec",
  "reth-cli-commands",
+ "reth-concurrency",
  "reth-config",
  "reth-consensus",
  "reth-db",
@@ -10430,20 +10429,18 @@ dependencies = [
 [[package]]
 name = "reth-ecies"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
- "aes 0.8.4",
+ "aes 0.9.4",
  "alloy-primitives",
  "alloy-rlp",
- "byteorder",
- "cipher 0.4.4",
  "concat-kdf",
- "ctr 0.9.2",
- "digest 0.10.7",
+ "ctr 0.10.1",
  "futures",
  "hmac 0.12.1",
  "pin-project",
  "rand 0.9.5",
+ "reth-concurrency",
  "reth-network-peers",
  "secp256k1 0.33.1",
  "sha2 0.10.9",
@@ -10457,7 +10454,7 @@ dependencies = [
 [[package]]
 name = "reth-engine-local"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -10465,6 +10462,7 @@ dependencies = [
  "eyre",
  "futures-util",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-engine-primitives",
  "reth-ethereum-engine-primitives",
  "reth-payload-builder",
@@ -10472,7 +10470,6 @@ dependencies = [
  "reth-primitives-traits",
  "reth-storage-api",
  "reth-transaction-pool",
- "tokio",
  "tokio-stream",
  "tracing",
 ]
@@ -10480,7 +10477,7 @@ dependencies = [
 [[package]]
 name = "reth-engine-primitives"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10508,7 +10505,7 @@ dependencies = [
 [[package]]
 name = "reth-engine-tree"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -10561,7 +10558,7 @@ dependencies = [
 [[package]]
 name = "reth-engine-util"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -10589,7 +10586,7 @@ dependencies = [
 [[package]]
 name = "reth-era"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10607,7 +10604,7 @@ dependencies = [
 [[package]]
 name = "reth-era-downloader"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "bytes",
@@ -10623,7 +10620,7 @@ dependencies = [
 [[package]]
 name = "reth-era-utils"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -10631,6 +10628,7 @@ dependencies = [
  "eyre",
  "futures-util",
  "reth-codecs",
+ "reth-concurrency",
  "reth-db-api",
  "reth-era",
  "reth-era-downloader",
@@ -10640,14 +10638,13 @@ dependencies = [
  "reth-provider",
  "reth-stages-types",
  "reth-storage-api",
- "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "reth-errors"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "reth-consensus",
  "reth-execution-errors",
@@ -10658,7 +10655,7 @@ dependencies = [
 [[package]]
 name = "reth-eth-wire"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-chains",
  "alloy-primitives",
@@ -10668,6 +10665,7 @@ dependencies = [
  "futures",
  "pin-project",
  "reth-codecs",
+ "reth-concurrency",
  "reth-ecies",
  "reth-eth-wire-types",
  "reth-ethereum-forks",
@@ -10686,7 +10684,7 @@ dependencies = [
 [[package]]
 name = "reth-eth-wire-types"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -10709,7 +10707,7 @@ dependencies = [
 [[package]]
 name = "reth-ethereum"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-rpc-types-engine",
  "alloy-rpc-types-eth",
@@ -10749,7 +10747,7 @@ dependencies = [
 [[package]]
 name = "reth-ethereum-cli"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "clap",
  "eyre",
@@ -10772,7 +10770,7 @@ dependencies = [
 [[package]]
 name = "reth-ethereum-consensus"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10788,7 +10786,7 @@ dependencies = [
 [[package]]
 name = "reth-ethereum-engine-primitives"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -10804,7 +10802,7 @@ dependencies = [
 [[package]]
 name = "reth-ethereum-forks"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-eip2124",
  "alloy-hardforks",
@@ -10817,7 +10815,7 @@ dependencies = [
 [[package]]
 name = "reth-ethereum-payload-builder"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10846,7 +10844,7 @@ dependencies = [
 [[package]]
 name = "reth-ethereum-primitives"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10859,7 +10857,7 @@ dependencies = [
 [[package]]
 name = "reth-etl"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "reth-concurrency",
  "reth-db-api",
@@ -10869,7 +10867,7 @@ dependencies = [
 [[package]]
 name = "reth-evm"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -10897,7 +10895,7 @@ dependencies = [
 [[package]]
 name = "reth-evm-ethereum"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -10921,7 +10919,7 @@ dependencies = [
 [[package]]
 name = "reth-execution-cache"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "fixed-cache",
@@ -10939,7 +10937,7 @@ dependencies = [
 [[package]]
 name = "reth-execution-errors"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -10952,7 +10950,7 @@ dependencies = [
 [[package]]
 name = "reth-execution-types"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -10971,7 +10969,7 @@ dependencies = [
 [[package]]
 name = "reth-exex"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10980,9 +10978,9 @@ dependencies = [
  "futures",
  "itertools 0.14.0",
  "metrics",
- "parking_lot 0.12.5",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-config",
  "reth-ethereum-primitives",
  "reth-evm",
@@ -11007,7 +11005,7 @@ dependencies = [
 [[package]]
 name = "reth-exex-types"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -11021,7 +11019,7 @@ dependencies = [
 [[package]]
 name = "reth-fs-util"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "serde",
  "serde_json",
@@ -11031,7 +11029,7 @@ dependencies = [
 [[package]]
 name = "reth-invalid-block-hooks"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -11059,7 +11057,7 @@ dependencies = [
 [[package]]
 name = "reth-ipc"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "bytes",
  "futures",
@@ -11067,6 +11065,7 @@ dependencies = [
  "interprocess",
  "jsonrpsee",
  "pin-project",
+ "reth-concurrency",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -11077,7 +11076,7 @@ dependencies = [
 [[package]]
 name = "reth-libmdbx"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "bitflags 2.13.2",
  "byteorder",
@@ -11094,7 +11093,7 @@ dependencies = [
 [[package]]
 name = "reth-lru"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "hashbrown 0.17.1",
@@ -11103,7 +11102,7 @@ dependencies = [
 [[package]]
 name = "reth-mdbx-sys"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "bindgen",
  "cc",
@@ -11112,7 +11111,7 @@ dependencies = [
 [[package]]
 name = "reth-metrics"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "futures",
  "libc",
@@ -11126,20 +11125,22 @@ dependencies = [
 [[package]]
 name = "reth-net-banlist"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "ipnet",
+ "reth-concurrency",
 ]
 
 [[package]]
 name = "reth-net-nat"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "futures-util",
  "if-addrs",
  "reqwest 0.13.5",
+ "reth-concurrency",
  "serde_with",
  "thiserror 2.0.21",
  "tokio",
@@ -11149,7 +11150,7 @@ dependencies = [
 [[package]]
 name = "reth-network"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -11208,13 +11209,11 @@ dependencies = [
 [[package]]
 name = "reth-network-api"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
- "alloy-consensus",
  "alloy-eips",
  "alloy-primitives",
  "alloy-rpc-types-admin",
- "alloy-rpc-types-eth",
  "auto_impl",
  "derive_more",
  "enr",
@@ -11234,7 +11233,7 @@ dependencies = [
 [[package]]
 name = "reth-network-p2p"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -11243,8 +11242,9 @@ dependencies = [
  "auto_impl",
  "derive_more",
  "futures",
- "parking_lot 0.12.5",
+ "reth-concurrency",
  "reth-consensus",
+ "reth-consensus-common",
  "reth-eth-wire-types",
  "reth-ethereum-primitives",
  "reth-network-peers",
@@ -11258,7 +11258,7 @@ dependencies = [
 [[package]]
 name = "reth-network-peers"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -11273,10 +11273,11 @@ dependencies = [
 [[package]]
 name = "reth-network-types"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-eip2124",
  "jiff",
+ "reth-concurrency",
  "reth-net-banlist",
  "reth-network-peers",
  "serde",
@@ -11287,7 +11288,7 @@ dependencies = [
 [[package]]
 name = "reth-nippy-jar"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "anyhow",
  "bincode",
@@ -11305,7 +11306,7 @@ dependencies = [
 [[package]]
 name = "reth-node-api"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-rpc-types-engine",
  "eyre",
@@ -11329,7 +11330,7 @@ dependencies = [
 [[package]]
 name = "reth-node-builder"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -11343,7 +11344,6 @@ dependencies = [
  "fdlimit",
  "futures",
  "jsonrpsee",
- "parking_lot 0.12.5",
  "reqwest 0.13.5",
  "reth-basic-payload-builder",
  "reth-chain-state",
@@ -11401,7 +11401,7 @@ dependencies = [
 [[package]]
 name = "reth-node-core"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -11453,7 +11453,7 @@ dependencies = [
 [[package]]
 name = "reth-node-ethereum"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -11469,6 +11469,7 @@ dependencies = [
  "http-body-util",
  "jsonrpsee",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-engine-local",
  "reth-engine-primitives",
  "reth-engine-tree",
@@ -11510,13 +11511,14 @@ dependencies = [
 [[package]]
 name = "reth-node-ethstats"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
  "futures-util",
  "jiff",
  "reth-chain-state",
+ "reth-concurrency",
  "reth-network-api",
  "reth-primitives-traits",
  "reth-storage-api",
@@ -11534,7 +11536,7 @@ dependencies = [
 [[package]]
 name = "reth-node-events"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -11544,6 +11546,7 @@ dependencies = [
  "futures",
  "pin-project",
  "reth-cli-util",
+ "reth-concurrency",
  "reth-engine-primitives",
  "reth-network-api",
  "reth-primitives-traits",
@@ -11558,7 +11561,7 @@ dependencies = [
 [[package]]
 name = "reth-node-metrics"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "bytes",
  "eyre",
@@ -11575,6 +11578,7 @@ dependencies = [
  "pprof_util",
  "procfs",
  "reqwest 0.13.5",
+ "reth-concurrency",
  "reth-fs-util",
  "reth-metrics",
  "reth-tasks",
@@ -11589,7 +11593,7 @@ dependencies = [
 [[package]]
 name = "reth-node-types"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "reth-chainspec",
  "reth-db-api",
@@ -11601,7 +11605,7 @@ dependencies = [
 [[package]]
 name = "reth-payload-builder"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -11610,6 +11614,7 @@ dependencies = [
  "futures-util",
  "metrics",
  "reth-chain-state",
+ "reth-concurrency",
  "reth-ethereum-engine-primitives",
  "reth-execution-cache",
  "reth-metrics",
@@ -11625,7 +11630,7 @@ dependencies = [
 [[package]]
 name = "reth-payload-builder-primitives"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "pin-project",
  "reth-payload-primitives",
@@ -11637,7 +11642,7 @@ dependencies = [
 [[package]]
 name = "reth-payload-primitives"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -11660,7 +11665,7 @@ dependencies = [
 [[package]]
 name = "reth-payload-validator"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-rpc-types-engine",
@@ -11701,7 +11706,7 @@ dependencies = [
 [[package]]
 name = "reth-provider"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -11749,12 +11754,13 @@ dependencies = [
 [[package]]
 name = "reth-prune"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
  "itertools 0.14.0",
  "metrics",
+ "reth-concurrency",
  "reth-config",
  "reth-db-api",
  "reth-errors",
@@ -11775,7 +11781,7 @@ dependencies = [
 [[package]]
 name = "reth-prune-types"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "arbitrary",
@@ -11791,7 +11797,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -11828,6 +11834,7 @@ dependencies = [
  "pin-project",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-consensus",
  "reth-consensus-common",
  "reth-engine-primitives",
@@ -11865,7 +11872,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-api"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-eips",
  "alloy-genesis",
@@ -11896,7 +11903,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-builder"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-network",
  "alloy-provider",
@@ -11909,6 +11916,7 @@ dependencies = [
  "pin-project",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-consensus",
  "reth-engine-primitives",
  "reth-evm",
@@ -11941,7 +11949,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-convert"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-json-rpc",
@@ -11961,7 +11969,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-engine-api"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -11971,6 +11979,7 @@ dependencies = [
  "jsonrpsee-types",
  "metrics",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-engine-primitives",
  "reth-metrics",
  "reth-network-api",
@@ -11991,7 +12000,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-eth-api"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -12015,6 +12024,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-errors",
  "reth-evm",
  "reth-execution-types",
@@ -12036,7 +12046,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-eth-types"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -12063,6 +12073,7 @@ dependencies = [
  "reqwest 0.13.5",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-errors",
  "reth-ethereum-primitives",
  "reth-evm",
@@ -12087,7 +12098,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-layer"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-json-rpc",
  "alloy-rpc-types-engine",
@@ -12095,6 +12106,7 @@ dependencies = [
  "http-body-util",
  "jsonrpsee-server",
  "pin-project",
+ "reth-concurrency",
  "tokio",
  "tower",
  "tower-http",
@@ -12104,7 +12116,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-server-types"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-engine",
@@ -12135,7 +12147,7 @@ dependencies = [
 [[package]]
 name = "reth-snap-sync"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-eip7928",
  "alloy-eips",
@@ -12166,7 +12178,7 @@ dependencies = [
 [[package]]
 name = "reth-stages"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -12219,7 +12231,7 @@ dependencies = [
 [[package]]
 name = "reth-stages-api"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -12228,6 +12240,7 @@ dependencies = [
  "futures-util",
  "metrics",
  "reth-codecs",
+ "reth-concurrency",
  "reth-consensus",
  "reth-errors",
  "reth-metrics",
@@ -12247,7 +12260,7 @@ dependencies = [
 [[package]]
 name = "reth-stages-types"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "arbitrary",
@@ -12302,10 +12315,9 @@ dependencies = [
 [[package]]
 name = "reth-static-file"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
- "parking_lot 0.12.5",
  "reth-codecs",
  "reth-concurrency",
  "reth-db-api",
@@ -12322,7 +12334,7 @@ dependencies = [
 [[package]]
 name = "reth-static-file-types"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "clap",
@@ -12337,7 +12349,7 @@ dependencies = [
 [[package]]
 name = "reth-storage-api"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -12346,6 +12358,7 @@ dependencies = [
  "auto_impl",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-db-api",
  "reth-db-models",
  "reth-ethereum-primitives",
@@ -12362,7 +12375,7 @@ dependencies = [
 [[package]]
 name = "reth-storage-errors"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -12378,7 +12391,7 @@ dependencies = [
 [[package]]
 name = "reth-storage-overlay"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -12406,7 +12419,7 @@ dependencies = [
 [[package]]
 name = "reth-tasks"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "crossbeam-utils",
  "dashmap",
@@ -12427,7 +12440,7 @@ dependencies = [
 [[package]]
 name = "reth-testing-utils"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -12442,8 +12455,9 @@ dependencies = [
 [[package]]
 name = "reth-tokio-util"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
+ "reth-concurrency",
  "tokio",
  "tokio-stream",
  "tracing",
@@ -12452,7 +12466,7 @@ dependencies = [
 [[package]]
 name = "reth-tracing"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "clap",
  "eyre",
@@ -12471,7 +12485,7 @@ dependencies = [
 [[package]]
 name = "reth-tracing-otlp"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -12493,7 +12507,7 @@ dependencies = [
 [[package]]
 name = "reth-transaction-pool"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -12505,12 +12519,12 @@ dependencies = [
  "futures-util",
  "imbl",
  "metrics",
- "parking_lot 0.12.5",
  "paste",
  "pin-project",
  "rand 0.9.5",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-eth-wire-types",
  "reth-ethereum-primitives",
  "reth-evm",
@@ -12535,7 +12549,7 @@ dependencies = [
 [[package]]
 name = "reth-trie"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -12562,7 +12576,7 @@ dependencies = [
 [[package]]
 name = "reth-trie-common"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -12590,7 +12604,7 @@ dependencies = [
 [[package]]
 name = "reth-trie-db"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "reth-db-api",
@@ -12606,7 +12620,7 @@ dependencies = [
 [[package]]
 name = "reth-trie-parallel"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "crossbeam-utils",
@@ -12616,6 +12630,7 @@ dependencies = [
  "reth-execution-errors",
  "reth-execution-types",
  "reth-metrics",
+ "reth-primitives-traits",
  "reth-provider",
  "reth-tasks",
  "reth-trie",
@@ -12626,7 +12641,7 @@ dependencies = [
 [[package]]
 name = "reth-trie-sparse"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556#5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "alloy-trie",
@@ -13720,6 +13735,58 @@ version = "0.1.0"
 source = "git+https://github.com/awslabs/shuttle?rev=dd6df3cf67a79f2d0a278ef6f121cce5d508251c#dd6df3cf67a79f2d0a278ef6f121cce5d508251c"
 dependencies = [
  "shuttle",
+]
+
+[[package]]
+name = "shuttle-tokio"
+version = "1.0.0"
+source = "git+https://github.com/awslabs/shuttle?rev=dd6df3cf67a79f2d0a278ef6f121cce5d508251c#dd6df3cf67a79f2d0a278ef6f121cce5d508251c"
+dependencies = [
+ "cfg-if",
+ "shuttle-tokio-impl",
+ "tokio",
+]
+
+[[package]]
+name = "shuttle-tokio-impl"
+version = "0.1.2"
+source = "git+https://github.com/awslabs/shuttle?rev=dd6df3cf67a79f2d0a278ef6f121cce5d508251c#dd6df3cf67a79f2d0a278ef6f121cce5d508251c"
+dependencies = [
+ "cfg-if",
+ "shuttle-tokio-impl-inner",
+ "tokio",
+]
+
+[[package]]
+name = "shuttle-tokio-impl-inner"
+version = "0.1.7"
+source = "git+https://github.com/awslabs/shuttle?rev=dd6df3cf67a79f2d0a278ef6f121cce5d508251c#dd6df3cf67a79f2d0a278ef6f121cce5d508251c"
+dependencies = [
+ "criterion",
+ "futures",
+ "pin-project",
+ "pin-project-lite",
+ "regex",
+ "shuttle",
+ "shuttle-engine",
+ "shuttle-tokio-macros-impl",
+ "smallvec",
+ "test-log",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "shuttle-tokio-macros-impl"
+version = "0.1.0"
+source = "git+https://github.com/awslabs/shuttle?rev=dd6df3cf67a79f2d0a278ef6f121cce5d508251c#dd6df3cf67a79f2d0a278ef6f121cce5d508251c"
+dependencies = [
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "shuttle",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -15501,6 +15568,37 @@ dependencies = [
  "quote",
  "syn 3.0.6",
  "test-case-core",
+]
+
+[[package]]
+name = "test-log"
+version = "0.2.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b9c218384242b5c89b68303ab6f6fc53a312d923f0c14dc6bb860c6aeee40f1"
+dependencies = [
+ "test-log-macros",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "test-log-core"
+version = "0.2.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c26ef8b00e4d382e59f6a8ddb3cd790b3a5bb29f21a358a9a69ea2f29f13f27b"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "test-log-macros"
+version = "0.2.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "944ad38adcbb71eaa682c56bceeb079e4ca82b4b3edc2a0fde5cb297b77dac8d"
+dependencies = [
+ "syn 2.0.119",
+ "test-log-core",
 ]
 
 [[package]]
