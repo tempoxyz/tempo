@@ -54,8 +54,7 @@ impl TryIntoSimTx<TempoTxEnvelope> for TempoTransactionRequest {
     fn try_into_sim_tx(mut self) -> Result<TempoTxEnvelope, ValueError<Self>> {
         match self.output_tx_type() {
             TempoTxType::AA => {
-                // Converted without the fork: an SLH-DSA grant's approvals are always checked.
-                let signature = match self.simulated_block_signature(true) {
+                let signature = match self.simulated_block_signature() {
                     Ok(Some(signature)) => signature,
                     Ok(None) if self.key_type == Some(SignatureType::ConfigurableAccount) => {
                         return Err(ValueError::new(
@@ -124,7 +123,7 @@ impl TryIntoTxEnv<Recovered<TempoTxEnv>, TempoEvmEnv> for TempoTransactionReques
         let key_type = self.key_type.unwrap_or(SignatureType::Secp256k1);
         let key_data = self.key_data.clone();
         let key_id = self.key_id;
-        let signature = match self.simulated_block_signature(evm_env.spec.is_t15())? {
+        let signature = match self.simulated_block_signature()? {
             Some(signature) => signature,
             None => create_mock_tempo_sig(
                 &key_type,
@@ -166,13 +165,8 @@ impl TempoTransactionRequest {
     /// and returns the mock outer signature described by `configurableAccountSimulation`, or
     /// `None` when the request has no `configurableAccountSimulation`. Stateful configurable
     /// account checks run when the call executes at its position, so only the stateless ones are
-    /// done here. Before T15 (`slh_dsa_active` false) an attached grant with SLH-DSA
-    /// approvals is not verified here: execution rejects it with `SlhDsaInactive` without
-    /// verifying it.
-    fn simulated_block_signature(
-        &mut self,
-        slh_dsa_active: bool,
-    ) -> Result<Option<TempoSignature>, EthApiError> {
+    /// done here.
+    fn simulated_block_signature(&mut self) -> Result<Option<TempoSignature>, EthApiError> {
         let invalid = |message: &str| EthApiError::InvalidParams(message.into());
         // `eth_simulateV1` defaults a missing `from` to the zero address before conversion.
         let from = self.inner.from.filter(|from| !from.is_zero());
@@ -188,7 +182,6 @@ impl TempoTransactionRequest {
             self.set_key_authorization(grant);
         } else if let Some(grant) = &self.key_authorization
             && let Some(signature) = grant.signature().as_configurable_account()
-            && (slh_dsa_active || !signature.has_slh_dsa_approval())
         {
             signature
                 .verify_approvals(grant.signature_hash())
@@ -401,7 +394,6 @@ mod tests {
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use reth_rpc_convert::TryIntoTxEnv;
-    use tempo_chainspec::hardfork::TempoHardfork;
     use tempo_primitives::{
         TempoTransaction,
         transaction::{Call, FEE_PAYER_SIGNATURE_MARKER, tt_signature::PrimitiveSignature},
@@ -461,64 +453,6 @@ mod tests {
             env.channel_open_context_hash(),
             RPC_SIMULATION_UNIQUE_TX_IDENTIFIER
         );
-    }
-
-    /// Before T15 an attached grant with SLH-DSA approvals is left to execution, which rejects it
-    /// without verifying it; from T15 its approvals are verified during conversion.
-    #[test_case::test_case(TempoHardfork::T14, true)]
-    #[test_case::test_case(TempoHardfork::T15, false)]
-    fn slh_dsa_grant_is_verified_only_from_t15(spec: TempoHardfork, converts: bool) {
-        use tempo_primitives::{
-            crypto::SLH_DSA_128S_SIGNATURE_LENGTH,
-            transaction::{
-                ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountSignature,
-                KeyAuthorization, SlhDsa128sSignature, derive_slh_dsa_128s_address,
-            },
-        };
-
-        let public_key = B256::repeat_byte(0x11);
-        let config = ConfigurableAccountConfig {
-            salt: B256::ZERO,
-            version: 0,
-            threshold: 1,
-            owners: vec![ConfigurableAccountOwner {
-                owner: derive_slh_dsa_128s_address(&public_key),
-                weight: 1,
-            }],
-        };
-        let account = config.derive_account().expect("valid configuration");
-        // An approval that does not verify.
-        let approval = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
-            public_key,
-            signature: vec![0; SLH_DSA_128S_SIGNATURE_LENGTH].into(),
-        });
-        let signature = ConfigurableAccountSignature::try_new(account, config, vec![approval])
-            .expect("valid witness");
-        let grant = KeyAuthorization::unrestricted(
-            4217,
-            SignatureType::Secp256k1,
-            Address::repeat_byte(0xbb),
-        )
-        .into_signed(signature);
-        let request = TempoTransactionRequest {
-            inner: TransactionRequest {
-                from: Some(account),
-                ..call_request(Address::repeat_byte(0xcc))
-            },
-            key_authorization: Some(grant),
-            ..Default::default()
-        };
-        let evm_env = TempoEvmEnv {
-            spec,
-            ..Default::default()
-        };
-
-        let result = request.try_into_tx_env(&evm_env);
-        if converts {
-            result.expect("conversion leaves the grant to execution");
-        } else {
-            assert!(matches!(result, Err(EthApiError::InvalidParams(_))));
-        }
     }
 
     #[test]
