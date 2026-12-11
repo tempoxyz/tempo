@@ -15,7 +15,7 @@ use tempo_precompiles::{
 use tempo_primitives::TempoTxEnvelope;
 
 use crate::{
-    Change, TempoEvmKind, TempoHardfork, Tx, TxWrite,
+    Change, TempoEvmKind, Tx, TxWrite,
     configurable_account::Role,
     fee_amm,
     model::{Reader, Scope, around},
@@ -60,22 +60,17 @@ pub struct TokenSpends {
 }
 
 impl TokenSpends {
-    /// What the key could spend of the token as `k` started: the limit `k`'s own authorization set
-    /// (`None` before T3, which first stores it as the max), else from T3 the full limit once a
-    /// periodic limit's period has ended, else the prior remainder.
-    fn start(&self, k: &AccessKeyTx) -> Option<U256> {
-        let spec = k.tx.block.spec;
+    /// What the key could spend of the token as `k` started: the limit `k`'s own authorization set,
+    /// else the full limit once a periodic limit's period has ended, else the prior remainder.
+    fn start(&self, k: &AccessKeyTx) -> U256 {
         let before = &self.limit.before;
-        Some(if k.authorizes_itself {
-            if !spec.is_t3() {
-                return None;
-            }
+        if k.authorizes_itself {
             U256::from(self.limit.after.max)
-        } else if spec.is_t3() && before.period != 0 && k.tx.block.timestamp >= before.period_end {
+        } else if before.period != 0 && k.tx.block.timestamp >= before.period_end {
             U256::from(before.max)
         } else {
-            remaining(before.remaining, before.period, spec)
-        })
+            remaining(before.remaining, before.period)
+        }
     }
 }
 
@@ -111,10 +106,10 @@ impl fmt::Display for AccessKeyTx {
     }
 }
 
-/// What a limit of `period` storing `stored` lets its key spend: from T7 a periodic limit stores
-/// a spent-down period as `U256::MAX`, so that its row stays distinguishable from an unset one.
-fn remaining(stored: U256, period: u64, spec: TempoHardfork) -> U256 {
-    if spec.is_t7() && period != 0 && stored == U256::MAX {
+/// What a limit of `period` storing `stored` lets its key spend: a periodic limit stores a
+/// spent-down period as `U256::MAX`, so that its row stays distinguishable from an unset one.
+fn remaining(stored: U256, period: u64) -> U256 {
+    if period != 0 && stored == U256::MAX {
         U256::ZERO
     } else {
         stored

@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
-use invariants_core::{CallKind, SlotChange, check, ensure, ensure_eq};
+use invariants_core::{CallKind, check, ensure, ensure_eq};
 use tempo_contracts::precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, CURRENT_COMMITTEE_ADDRESS,
     NONCE_PRECOMPILE_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, STORAGE_CREDITS_ADDRESS,
@@ -14,12 +14,11 @@ use tempo_precompiles::storage_credits::{CreditMode, StorageCredits, TransientSt
 use tempo_primitives::is_tip20_prefix;
 
 use crate::{
-    AccountState, Change, Check, TempoEvmKind, TempoHardfork, Tx, TxWrite, Verdict,
+    AccountState, Change, Check, TempoEvmKind, Tx, TxWrite, Verdict,
     model::{Reader, Scope},
     storage::{self, Diff},
 };
 
-pub const PRE_T7: &str = "TEMPO-SC-PRE-T7";
 pub const RESERVED_BITS: &str = "TEMPO-SC-RESERVED-BITS";
 pub const REVERT_ATOMICITY: &str = "TEMPO-SC-REVERT-ATOMICITY";
 pub const CONSERVATION: &str = "TEMPO-SC-CONSERVATION";
@@ -33,7 +32,6 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
         doc: "Every changed storage credit slot is keyed by an address other than the precompile itself and stores a uint64 balance with zero upper 192 bits.",
         tip: "TIP-1060",
         covers: ["SC1"],
-        since: TempoHardfork::T7,
         over: |diff: &Diff| diff.contract_writes(STORAGE_CREDITS_ADDRESS).iter().filter(|write| write.change.before != write.change.after),
         judge: |_, write| {
             let change = write.change;
@@ -52,7 +50,6 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
         doc: "A reverted or halted transaction never changes any account's storage credit balance.",
         tip: "TIP-1060",
         covers: ["SC8"],
-        since: TempoHardfork::T7,
         over: |diff: &Diff| diff.ran.tx().is_some_and(|tx| !tx.success()).then_some(STORAGE_CREDITS_ADDRESS),
         judge: |diff, _| {
             let Some(write) = diff.contract_writes(STORAGE_CREDITS_ADDRESS).iter().find(|write| write.change.before != write.change.after) else {
@@ -63,31 +60,12 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
     },
 ];
 
-/// Checks over pre-T7 storage writes at [`STORAGE_CREDITS_ADDRESS`].
-pub const PRE_T7_CHECKS: &[Check<PreT7Step>] = &[check! {
-    id: PRE_T7,
-    doc: "Before T7, no step writes storage at an empty-code storage credits precompile address.",
-    tip: "TIP-1060",
-    covers: ["SC2"],
-    until: TempoHardfork::T7,
-    judge: |step: &PreT7Step| {
-        if step.has_code {
-            return None;
-        }
-        let Some(change) = &step.write else {
-            return ensure!(true, "");
-        };
-        ensure!(false, "storage credits slot {:#x} changed before T7", change.slot)
-    },
-}];
-
 /// Checks over per-transaction storage-credit conservation for non-exempt accounts.
 pub const CHECKS: &[Check<CreditStep>] = &[check! {
     id: CONSERVATION,
     doc: "For non-exempt accounts across a transaction, net credit consumption never exceeds net slots created, net cleared slots mint credits unless saturated at u64::MAX, and every credit gained beyond net cleared slots is backed by at least 245,000 net gas.",
     tip: "TIP-1060",
     covers: ["SC3", "SC4", "SC6", "SC7", "SC9", "SC10", "SC11"],
-    since: TempoHardfork::T7,
     judge: |step: &CreditStep| {
         if step.accounts.is_empty() {
             return None;
@@ -130,7 +108,6 @@ pub const MODEL_CHECKS: &[Check<CreditStep<AccountLedger>>] = &[
         doc: "Replaying a successful transaction's kept storage writes in order from the default transient state (Refund mode, no budget, no pending refunds), a non-exempt account's credit balance changes only right after one of its own slots crosses zero, exactly as TIP-1060 prices it: x->0 mints one credit, saturating at u64::MAX; 0->x in Direct mode with credits and budget left spends one credit and one unit of budget (none of a u64::MAX budget), in Refund mode adds one pending refund, and otherwise changes nothing. Otherwise its transient state changes only as a mode or budget setter changes it, keeping its pending refunds and a zero budget outside Direct mode. The committed balance is the replayed one less min(pending refunds, replayed balance), the refunds settled at the end; a system transaction, which bypasses the handler that settles them, settles none.",
         tip: "TIP-1060",
         covers: ["SC1", "SC2", "SC3", "SC4"],
-        since: TempoHardfork::T7,
         over: |step: &CreditStep<AccountLedger>| step.accounts.iter(),
         judge: |step, account| account.replay(!step.tx.is_system_tx()),
     },
@@ -139,7 +116,6 @@ pub const MODEL_CHECKS: &[Check<CreditStep<AccountLedger>>] = &[
         doc: "A successful transaction's first write of a non-exempt account's transient credit state replaces the default (Refund mode, no budget, no pending refunds), so no earlier transaction's mode, budget or pending refunds carry over.",
         tip: "TIP-1060",
         covers: ["SC5"],
-        since: TempoHardfork::T7,
         over: |step: &CreditStep<AccountLedger>| step.accounts.iter(),
         judge: |_, account| {
             let first = account.events.iter().find_map(|event| match event {
@@ -151,19 +127,6 @@ pub const MODEL_CHECKS: &[Check<CreditStep<AccountLedger>>] = &[
         },
     },
 ];
-
-/// Pre-T7 state of the storage credits precompile address observed on one step.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreT7Step {
-    pub has_code: bool,
-    pub write: Option<SlotChange>,
-}
-
-impl fmt::Display for PreT7Step {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "storage credits pre-T7")
-    }
-}
 
 /// Credit accounting `A` of each non-exempt account it bears on in one committed transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,23 +298,6 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     else {
         return;
     };
-    if !scope.block.spec.is_t7() {
-        let has_code = reader
-            .account(STORAGE_CREDITS_ADDRESS)
-            .is_some_and(|account| {
-                account.before.code_hash != KECCAK256_EMPTY
-                    || account.after.code_hash != KECCAK256_EMPTY
-            });
-        let write = diff
-            .changes
-            .iter()
-            .find(|change| {
-                change.address == STORAGE_CREDITS_ADDRESS && change.before != change.after
-            })
-            .copied();
-        reader.run(PRE_T7_CHECKS, &PreT7Step { has_code, write });
-        return;
-    }
     if !reader.is_precompile(&STORAGE_CREDITS_ADDRESS) {
         return;
     }
@@ -520,8 +466,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        BlockEnv, Checked, Observe, Ran, StepChecked, TxOutcome, tests::fired,
-        tip20::tests::NoViews, tx::tests::tx,
+        BlockEnv, Checked, MIN_JUDGED_HARDFORK, Observe, Ran, StepChecked, TempoHardfork,
+        TxOutcome, tests::fired, tip20::tests::NoViews, tx::tests::tx,
     };
 
     const CONTRACT: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
@@ -657,7 +603,7 @@ mod tests {
                     events,
                 }],
             },
-            TempoHardfork::T7,
+            MIN_JUDGED_HARDFORK,
         )
     }
 
@@ -701,7 +647,7 @@ mod tests {
         // Settlement burns no more credits than the account has.
         assert_eq!(replay((0, 0), vec![create, refund]), none);
         // A system transaction settles no refunds.
-        let system = crate::block::tests::system_tx(TempoHardfork::T7);
+        let system = crate::block::tests::system_tx();
         assert_eq!(replay_in(system, (3, 3), vec![create, refund]), none);
 
         // Minting saturates at u64::MAX.
@@ -785,7 +731,7 @@ mod tests {
             let mut tx = (*tx(300_000, 21_000)).clone();
             tx.writes = Some(changes.iter().copied().map(TxWrite::Persistent).collect());
             check_with(
-                TempoHardfork::T7,
+                MIN_JUDGED_HARDFORK,
                 &diff_with(Ran::Tx(Arc::new(tx)), changes, None, true),
                 |_| {},
             )
@@ -808,7 +754,7 @@ mod tests {
             fired(
                 DIFF_CHECKS,
                 &diff_with(ran, vec![change], None, active),
-                TempoHardfork::T7,
+                MIN_JUDGED_HARDFORK,
             )
         };
 
@@ -840,62 +786,31 @@ mod tests {
     }
 
     #[test]
-    fn pre_t7_checks_empty_code_and_skips_custom_bytecode() {
-        let write = slot_change(
-            STORAGE_CREDITS_ADDRESS,
-            StorageCredits::slot(CONTRACT),
-            U256::ZERO,
-            U256::ONE,
-        );
-        let diff = diff_with(Ran::Tx(tx(300_000, 21_000)), vec![write], None, false);
-        let with_account = |account| {
-            move |reader: &mut MemReader| {
-                reader.accounts.insert(
-                    STORAGE_CREDITS_ADDRESS,
-                    Change {
-                        before: account,
-                        after: account,
-                    },
-                );
-            }
-        };
-        assert_eq!(
-            check_with(TempoHardfork::T6, &diff, with_account(AccountState::EMPTY)),
-            [PRE_T7]
-        );
-        let with_code = AccountState {
-            code_hash: B256::repeat_byte(0x11),
-            ..AccountState::EMPTY
-        };
-        assert!(check_with(TempoHardfork::T6, &diff, with_account(with_code)).is_empty());
-    }
-
-    #[test]
     fn check_catches_untouched_credit_slot_violations_and_unchanged_eoa_debit() {
-        let t7_diff =
+        let tx_diff =
             |changes, calls| diff_with(Ran::Tx(tx(100_000, 30_000)), changes, calls, true);
 
-        let missed_mint = t7_diff(
+        let missed_mint = tx_diff(
             vec![slot_change(CONTRACT, U256::ZERO, U256::ONE, U256::ZERO)],
             None,
         );
         assert!(crate::model::touched(&missed_mint, STORAGE_CREDITS_ADDRESS));
         assert_eq!(
-            check_with(TempoHardfork::T7, &missed_mint, |_| {}),
+            check_with(MIN_JUDGED_HARDFORK, &missed_mint, |_| {}),
             [CONSERVATION]
         );
 
-        let underpriced = t7_diff(
+        let underpriced = tx_diff(
             vec![slot_change(CONTRACT, U256::ZERO, U256::ZERO, U256::ONE)],
             None,
         );
         assert!(crate::model::touched(&underpriced, STORAGE_CREDITS_ADDRESS));
         assert_eq!(
-            check_with(TempoHardfork::T7, &underpriced, |_| {}),
+            check_with(MIN_JUDGED_HARDFORK, &underpriced, |_| {}),
             [CONSERVATION]
         );
         assert_eq!(
-            check_with(TempoHardfork::T7, &underpriced, |reader| {
+            check_with(MIN_JUDGED_HARDFORK, &underpriced, |reader| {
                 reader.sparse_storage = true
             }),
             [CONSERVATION]
@@ -920,8 +835,8 @@ mod tests {
         };
         assert_eq!(
             check_with(
-                TempoHardfork::T7,
-                &t7_diff(vec![eoa_debit], None),
+                MIN_JUDGED_HARDFORK,
+                &tx_diff(vec![eoa_debit], None),
                 set_eoa(AccountState::EMPTY)
             ),
             [CONSERVATION]
@@ -940,14 +855,14 @@ mod tests {
         };
         assert!(
             check_with(
-                TempoHardfork::T7,
-                &t7_diff(vec![eoa_debit], Some(vec![create_frame.clone()])),
+                MIN_JUDGED_HARDFORK,
+                &tx_diff(vec![eoa_debit], Some(vec![create_frame.clone()])),
                 set_eoa(AccountState::EMPTY)
             )
             .is_empty()
         );
 
-        let empty_runtime_create = t7_diff(
+        let empty_runtime_create = tx_diff(
             vec![
                 slot_change(EOA, U256::ZERO, U256::ZERO, U256::ONE),
                 slot_change(
@@ -964,7 +879,11 @@ mod tests {
             ..AccountState::EMPTY
         };
         assert_eq!(
-            check_with(TempoHardfork::T7, &empty_runtime_create, set_eoa(survived)),
+            check_with(
+                MIN_JUDGED_HARDFORK,
+                &empty_runtime_create,
+                set_eoa(survived)
+            ),
             [CONSERVATION]
         );
     }
@@ -992,7 +911,7 @@ mod tests {
                 }],
             };
             assert_eq!(
-                fired(CHECKS, &step, TempoHardfork::T7),
+                fired(CHECKS, &step, MIN_JUDGED_HARDFORK),
                 if broken { &[CONSERVATION][..] } else { &[] }
             );
         }
@@ -1007,7 +926,10 @@ mod tests {
             U256::ZERO,
         );
         let diff = diff_with(Ran::Tx(tx(100_000, 30_000)), vec![change], None, true);
-        assert_eq!(check_with(TempoHardfork::T7, &diff, |_| {}), [CONSERVATION]);
+        assert_eq!(
+            check_with(MIN_JUDGED_HARDFORK, &diff, |_| {}),
+            [CONSERVATION]
+        );
         assert!(
             check_with(TempoHardfork::T13, &diff, |reader| {
                 reader.kind = TempoEvmKind::Zone

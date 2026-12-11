@@ -134,7 +134,6 @@ pub const CHECKS: &[Check<Calls>] = &[
         doc: "A valid Tempo signature recovers to the same signer as transaction validation, and `verify` returns whether that signer matches.",
         tip: "TIP-1020",
         covers: ["SV1"],
-        since: TempoHardfork::T3,
         over: |calls: &Calls| calls.0.iter(),
         judge: |_, c| {
             let Call::Decoded {
@@ -168,7 +167,6 @@ pub const CHECKS: &[Check<Calls>] = &[
         doc: "Signatures with high `s` (`s > n/2`) for secp256k1, P256 or WebAuthn revert on both `recover` and `verify`.",
         tip: "TIP-1020",
         covers: ["SV2"],
-        since: TempoHardfork::T3,
         over: |calls: &Calls| calls.0.iter(),
         judge: |_, c| {
             let Call::Decoded { signature, .. } = &c.call else {
@@ -204,7 +202,6 @@ pub const CHECKS: &[Check<Calls>] = &[
         doc: "Wrong-sized signatures, empty signatures and oversized calldata revert with `InvalidFormat`.",
         tip: "TIP-1020",
         covers: ["SV3"],
-        since: TempoHardfork::T3,
         over: |calls: &Calls| calls.0.iter(),
         judge: |_, c| {
             let bad_size = match &c.call {
@@ -231,7 +228,6 @@ pub const CHECKS: &[Check<Calls>] = &[
         doc: "Invalid signatures revert with `InvalidFormat` or `InvalidSignature`, never returning a signer or an unknown error.",
         tip: "TIP-1020",
         covers: ["SV4"],
-        since: TempoHardfork::T3,
         over: |calls: &Calls| calls.0.iter(),
         judge: |_, c| match &c.call {
             Call::Oversized => ensure_error(&c.outcome, SignatureVerifierError::invalid_format()),
@@ -252,7 +248,6 @@ pub const CHECKS: &[Check<Calls>] = &[
         doc: "Non-65-byte signatures with an unknown type prefix revert with `InvalidFormat`.",
         tip: "TIP-1020",
         covers: ["SV6"],
-        since: TempoHardfork::T3,
         over: |calls: &Calls| calls.0.iter(),
         judge: |_, c| match &c.call {
             Call::Decoded { signature, .. }
@@ -277,7 +272,6 @@ pub const CHECKS: &[Check<Calls>] = &[
         doc: "Non-65-byte signatures with a keychain prefix (`0x03` or `0x04`) revert with `InvalidFormat` on `recover` and `verify`.",
         tip: "TIP-1020",
         covers: ["SV7"],
-        since: TempoHardfork::T3,
         over: |calls: &Calls| calls.0.iter(),
         judge: |_, c| match &c.call {
             Call::Decoded { signature, .. }
@@ -304,6 +298,7 @@ fn ensure_error(outcome: &Outcome, want: SignatureVerifierError) -> Option<Verdi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MIN_JUDGED_HARDFORK;
 
     use alloy_sol_types::SolInterface;
     use invariants_core::{CallKind, Frame, Report};
@@ -323,7 +318,8 @@ mod tests {
         (sig, signer)
     }
 
-    fn judge_at(id: &str, input: Bytes, outcome: Outcome, spec: TempoHardfork) -> (u64, u64) {
+    fn judge(id: &str, input: Bytes, outcome: Outcome) -> (u64, u64) {
+        let spec = MIN_JUDGED_HARDFORK;
         let effects = Effects {
             changes: Vec::new(),
             logs: Vec::new(),
@@ -344,10 +340,6 @@ mod tests {
         report.run(CHECKS, &Calls::from_effects(&effects, spec), Some(&spec));
         let c = report.counts[id];
         (c.armed, c.fired)
-    }
-
-    fn judge(id: &str, input: Bytes, outcome: Outcome) -> (u64, u64) {
-        judge_at(id, input, outcome, TempoHardfork::T3)
     }
 
     fn recover_cd(sig: Vec<u8>) -> Bytes {
@@ -454,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn calldata_bounds_strict_abi_and_gating() {
+    fn calldata_bounds_and_strict_abi() {
         let mut oversized = recoverCall::SELECTOR.to_vec();
         oversized.resize(MAX_CALLDATA_LEN + 1, 0);
         let oversized = Bytes::from(oversized);
@@ -462,12 +454,8 @@ mod tests {
             assert_eq!(judge(id, oversized.clone(), invalid_format()), (1, 0));
             assert_eq!(judge(id, oversized.clone(), invalid_signature()), (1, 1));
         }
-        assert_eq!(
-            judge_at(SIZE, oversized, invalid_signature(), TempoHardfork::T2),
-            (0, 0)
-        );
 
-        // Interior ABI gap: malformed at T11/T12, empty signature at T3.
+        // An interior ABI gap is malformed calldata, which reverts without arming SIZE.
         let gapped = Bytes::from(
             [
                 recoverCall::SELECTOR.as_slice(),
@@ -478,32 +466,14 @@ mod tests {
             ]
             .concat(),
         );
-        for spec in [TempoHardfork::T11, TempoHardfork::T12] {
-            assert_eq!(
-                judge_at(SIZE, gapped.clone(), Outcome::Revert(Bytes::new()), spec),
-                (0, 0)
-            );
-            assert_eq!(
-                judge_at(REVERT, gapped.clone(), Outcome::Revert(Bytes::new()), spec),
-                (0, 0)
-            );
-            assert_eq!(
-                judge_at(REVERT, gapped.clone(), Outcome::Return(Bytes::new()), spec),
-                (1, 1)
-            );
-        }
         assert_eq!(
-            judge_at(SIZE, gapped.clone(), invalid_format(), TempoHardfork::T3),
-            (1, 0)
+            judge(SIZE, gapped.clone(), Outcome::Revert(Bytes::new())),
+            (0, 0)
         );
         assert_eq!(
-            judge_at(
-                SIZE,
-                gapped,
-                Outcome::Revert(Bytes::new()),
-                TempoHardfork::T3
-            ),
-            (1, 1)
+            judge(REVERT, gapped.clone(), Outcome::Revert(Bytes::new())),
+            (0, 0)
         );
+        assert_eq!(judge(REVERT, gapped, Outcome::Return(Bytes::new())), (1, 1));
     }
 }

@@ -174,10 +174,8 @@ impl Tx {
         }
         let payment = if self.block.spec.is_t15() {
             self.tx.is_payment_v3()
-        } else if self.block.spec.is_t5() {
-            self.tx.is_payment_v2()
         } else {
-            self.tx.is_payment_v1()
+            self.tx.is_payment_v2()
         };
         if payment {
             TxLane::Payment
@@ -402,7 +400,6 @@ areas! {
     StorageCredits {
         diff: [storage_credits::DIFF_CHECKS],
         model: storage_credits::check => [
-            storage_credits::PRE_T7_CHECKS,
             storage_credits::CHECKS,
             storage_credits::MODEL_CHECKS,
         ],

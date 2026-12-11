@@ -386,7 +386,7 @@ fn a_transfer_reports_its_receipt_changes_and_state_root() {
             .values()
             .all(|counts| counts.evaluated > 0)
     );
-    // A T4 block runs the checks that apply before T14, not those that apply from it.
+    // A T13 block runs the checks that apply before T14, not those that apply from it.
     assert!(outcome.invariant_counts["TEMPO-ACCOUNT-FORK-GATED"].evaluated > 0);
     assert!(
         !outcome
