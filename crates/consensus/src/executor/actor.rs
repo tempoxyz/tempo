@@ -123,7 +123,7 @@ use tracing::{
 
 use super::{
     Config, ExecutionLayer, Finalized, Marshal,
-    ingress::{Build, Command, Message, VerifyBlock},
+    ingress::{Build, Command, Message, ValidBlock, VerifyBlock},
 };
 use crate::{
     consensus::{Digest, block::Block},
@@ -291,6 +291,9 @@ struct Metrics {
     /// Number of verification requests that joined a pending verification
     /// for the same round and candidate instead of starting their own.
     verification_requests_joined: commonware_runtime::telemetry::metrics::Counter,
+    /// Number of valid verdicts that took more than one engine call, so their
+    /// time was not reported as validation latency.
+    verifications_without_latency: commonware_runtime::telemetry::metrics::Counter,
 }
 
 impl Metrics {
@@ -326,12 +329,19 @@ impl Metrics {
             same round and candidate",
             Counter::default(),
         );
+        let verifications_without_latency = context.register(
+            "verifications_without_latency",
+            "number of valid verdicts that took more than one engine call and \
+            report no validation latency",
+            Counter::default(),
+        );
         Self {
             finalized_blocks_proposed_by_self,
             finalization_lag,
             convergence_depth,
             verification_requests,
             verification_requests_joined,
+            verifications_without_latency,
         }
     }
 
@@ -709,7 +719,7 @@ where
         if active.key() != key || !active.walk.awaits(digest) {
             return Ok(());
         }
-        active.duration += duration;
+        active.engine_calls += 1;
         let walk = &mut active.walk;
         let (_, finalized_height, finalized_digest) = self.network_finalized_tip;
         if walk.conflicts_with_finality(finalized_height, finalized_digest) {
@@ -725,7 +735,17 @@ where
             return Ok(());
         }
         let verdict = match status {
-            PayloadStatusEnum::Valid if walk.at_target() => Some(active.duration),
+            PayloadStatusEnum::Valid if walk.at_target() => {
+                // Only a first probe that answers VALID times the target alone.
+                // Otherwise earlier calls were SYNCING probes or ancestor
+                // deliveries, and the execution layer may have executed the
+                // buffered target inside an ancestor's call.
+                let validation_latency = (active.engine_calls == 1).then_some(duration);
+                if validation_latency.is_none() {
+                    self.metrics.verifications_without_latency.inc();
+                }
+                Some(ValidBlock { validation_latency })
+            }
             PayloadStatusEnum::Valid => {
                 walk.reprobe();
                 return Ok(());
@@ -1989,12 +2009,12 @@ struct Verification {
     /// The walk toward the candidate, which is its target.
     walk: AncestryWalk,
     /// Deliver the verdict, one per requester of this round and candidate:
-    /// `Some(duration)` when the execution layer accepted the candidate,
-    /// `None` when it rejected it. Dropped without a value when verification
-    /// failed or the request was dropped.
-    responses: Vec<oneshot::Sender<Option<Duration>>>,
-    /// Time spent in engine calls across the whole walk.
-    duration: Duration,
+    /// `Some` when the execution layer accepted the candidate, `None` when it
+    /// rejected it. Dropped without a value when verification failed or the
+    /// request was dropped.
+    responses: Vec<oneshot::Sender<Option<ValidBlock>>>,
+    /// Engine calls answered for this walk, whichever block they delivered.
+    engine_calls: u32,
 }
 
 impl Verification {
@@ -2002,13 +2022,13 @@ impl Verification {
         round: Round,
         cause: Span,
         candidate: Digested<Block>,
-        response: oneshot::Sender<Option<Duration>>,
+        response: oneshot::Sender<Option<ValidBlock>>,
     ) -> Self {
         Self {
             round,
             walk: AncestryWalk::new(cause, candidate),
             responses: vec![response],
-            duration: Duration::ZERO,
+            engine_calls: 0,
         }
     }
 
@@ -2026,7 +2046,7 @@ impl Verification {
     }
 
     /// Answers every requester and consumes the verification.
-    fn respond(self, verdict: Option<Duration>) {
+    fn respond(self, verdict: Option<ValidBlock>) {
         for response in self.responses {
             if response.send(verdict).is_err() {
                 info!("verification subscriber went away before the verdict was delivered");

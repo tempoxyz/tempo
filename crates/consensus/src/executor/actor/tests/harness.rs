@@ -46,7 +46,10 @@ use tokio::sync::{oneshot, watch};
 
 use crate::{
     consensus::{Digest, block::Block},
-    executor::{Config, DeferredCeremonyOutput, ExecutionLayer, Finalized, Mailbox, Marshal, init},
+    executor::{
+        Config, DeferredCeremonyOutput, ExecutionLayer, Finalized, Mailbox, Marshal,
+        ingress::ValidBlock, init,
+    },
 };
 
 /// The genesis digest all harness chains hang off.
@@ -1320,7 +1323,7 @@ where
         &self,
         round: Round,
         block: Block,
-    ) -> impl Future<Output = eyre::Result<Option<Duration>>> + use<TContext> {
+    ) -> impl Future<Output = eyre::Result<Option<ValidBlock>>> + use<TContext> {
         let mailbox = self.mailbox.clone();
         let mut context = block.context();
         context.round = round;

@@ -570,15 +570,19 @@ where
         };
 
         match self.executor.verify_block(context, block.clone()).await {
-            Ok(Some(duration)) => {
-                self.estimator.on_block_verified(
-                    block.height().get(),
-                    ValidationLatencyWorkload::new(
-                        block.inner().block().gas_used(),
-                        block.inner().block().body().transaction_count(),
-                    ),
-                    duration,
-                );
+            Ok(Some(valid)) => {
+                // A verification that had to catch up on ancestors reports no
+                // latency: its engine time is not this block's replay.
+                if let Some(latency) = valid.validation_latency {
+                    self.estimator.on_block_verified(
+                        block.height().get(),
+                        ValidationLatencyWorkload::new(
+                            block.inner().block().gas_used(),
+                            block.inner().block().body().transaction_count(),
+                        ),
+                        latency,
+                    );
+                }
                 // The EL has checked timestamp encoding and parent ordering.
                 // Only the local clock gates voting: in deferred mode this
                 // delays certification, while notarization may happen earlier.

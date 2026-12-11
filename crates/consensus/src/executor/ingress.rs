@@ -42,13 +42,13 @@ impl Mailbox {
     /// Verifies `block` against the execution layer, fetching missing ancestors
     /// as needed. The newest context's parent selects the pending head.
     ///
-    /// Returns the time spent in engine calls for a valid block, `None` for an
-    /// invalid block, or an error if verification could not complete.
+    /// Returns [`ValidBlock`] for a valid block, `None` for an invalid block,
+    /// or an error if verification could not complete.
     pub(crate) async fn verify_block(
         &self,
         context: Context<Digest, PublicKey>,
         block: Digested<Block>,
-    ) -> eyre::Result<Option<Duration>> {
+    ) -> eyre::Result<Option<ValidBlock>> {
         let (response, rx) = oneshot::channel();
         self.inner
             .unbounded_send(Message::in_current_span(VerifyBlock {
@@ -183,11 +183,22 @@ impl std::fmt::Debug for DeferredCeremonyOutput {
     }
 }
 
+/// The execution layer accepted a verified block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ValidBlock {
+    /// Time of the block's own `newPayload` call, when the first probe of the
+    /// block answered VALID. `None` when the verification walk also delivered
+    /// ancestors or probed the block again: those calls can execute the
+    /// buffered block together with its ancestors, so their time is not this
+    /// block's validation latency.
+    pub(crate) validation_latency: Option<Duration>,
+}
+
 #[derive(Debug)]
 pub(super) struct VerifyBlock {
     pub(super) context: Context<Digest, PublicKey>,
     pub(super) block: Digested<Block>,
-    pub(super) response: oneshot::Sender<Option<Duration>>,
+    pub(super) response: oneshot::Sender<Option<ValidBlock>>,
 }
 
 impl From<Build> for Command {

@@ -23,10 +23,53 @@ fn valid_block_resolves_with_a_duration() {
             .await
             .expect("verification should complete");
         assert!(
-            verdict.is_some(),
+            verdict.is_some_and(|valid| valid.validation_latency.is_some()),
             "a valid block resolves with its duration"
         );
         assert_eq!(h.execution.new_payloads(), vec![b1.digest()]);
+    });
+}
+
+#[test_traced]
+fn a_verdict_reached_through_ancestors_reports_no_latency() {
+    deterministic::Runner::default().start(|context| async move {
+        let h = Harness::start_at_genesis(&context);
+        // Keep independent HEAD convergence out of the engine calls.
+        drop(h.build(round(3), GENESIS));
+        let parent = make_block(1, 1, GENESIS);
+        let candidate = make_block(2, 2, parent.digest());
+        let (parent_digest, candidate_digest) = (parent.digest(), candidate.digest());
+        h.execution
+            .script_new_payload(candidate_digest, Ok(PayloadStatusEnum::Syncing));
+        h.execution
+            .script_new_payload(candidate_digest, Ok(PayloadStatusEnum::Valid));
+        h.execution
+            .script_new_payload(parent_digest, Ok(PayloadStatusEnum::Valid));
+        let mut verify = Box::pin(h.verify(round(2), candidate));
+        assert!(futures::poll!(&mut verify).is_pending());
+        h.wait_until(|| {
+            h.marshal
+                .fulfill_subscription(parent_digest, parent.clone())
+        })
+        .await;
+        let valid = verify
+            .await
+            .unwrap()
+            .expect("the candidate is valid once its parent is delivered");
+        assert_eq!(
+            valid.validation_latency, None,
+            "the parent's delivery may execute the buffered candidate, so the walk is not its latency"
+        );
+        assert!(
+            h.metrics()
+                .lines()
+                .any(|line| line == "executor_verifications_without_latency_total 1"),
+            "the skipped sample is counted"
+        );
+        assert_eq!(
+            h.execution.new_payloads(),
+            vec![candidate_digest, parent_digest, candidate_digest]
+        );
     });
 }
 
