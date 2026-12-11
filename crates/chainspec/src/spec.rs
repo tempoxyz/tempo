@@ -987,6 +987,7 @@ mod tests {
             assert_eq!(cs.tempo_hardfork_at(1796742000), TempoHardfork::T14);
             assert_eq!(cs.tempo_hardfork_at(1796742001), TempoHardfork::T14);
             assert!(!cs.is_t15_active_at_timestamp(u64::MAX));
+            assert!(!cs.is_t16_active_at_timestamp(u64::MAX));
             assert_eq!(cs.tempo_hardfork_at(u64::MAX), TempoHardfork::T14);
         }
 
@@ -1124,6 +1125,7 @@ mod tests {
             assert_eq!(cs.tempo_hardfork_at(1795532400), TempoHardfork::T14);
             assert_eq!(cs.tempo_hardfork_at(1795532401), TempoHardfork::T14);
             assert!(!cs.is_t15_active_at_timestamp(u64::MAX));
+            assert!(!cs.is_t16_active_at_timestamp(u64::MAX));
             assert_eq!(cs.tempo_hardfork_at(u64::MAX), TempoHardfork::T14);
         }
 

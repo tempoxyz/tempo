@@ -34,6 +34,8 @@ jobs:
     permissions:
       contents: write
       id-token: write
+    outputs:
+      release_branch: ${{ steps.release.outputs.release_branch }}
 
     steps:
       - name: Secure runner
@@ -377,3 +379,31 @@ jobs:
           fi
 
           echo "Draft pull request: ${pr_url}" >> "$GITHUB_STEP_SUMMARY"
+
+  # The branch push above uses GITHUB_TOKEN, which starts no push workflows, so the
+  # candidate's sha-<short>-fuzz image for the release gate's corpus replay is dispatched
+  # here. Runs on reuse too, so a rerun rebuilds a missing image.
+  fuzz-image:
+    name: Build fuzz image for pre-release/zones-v${{ inputs.version }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+
+      - name: Dispatch Zones Docker Build (Fuzz)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_BRANCH: ${{ needs.prepare.outputs.release_branch }}
+        run: |
+          set -euo pipefail
+
+          gh workflow run zones-docker-fuzz.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "$RELEASE_BRANCH"
+          echo "Dispatched Zones Docker Build (Fuzz) on \`${RELEASE_BRANCH}\`" >> "$GITHUB_STEP_SUMMARY"

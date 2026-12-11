@@ -267,6 +267,11 @@ impl Database for Reader<'_> {
 
 /// `genesis`'s allocation as a cache, which a genesis pre-state starts from.
 pub fn genesis_cache(genesis: &alloy_genesis::Genesis) -> Cache {
+    try_genesis_cache(genesis).expect("the genesis code is well-formed")
+}
+
+/// [`genesis_cache`], or `None` if an account's code is not well-formed.
+pub(crate) fn try_genesis_cache(genesis: &alloy_genesis::Genesis) -> Option<Cache> {
     let mut cache = Cache::default();
     for (address, account) in &genesis.alloc {
         let account = AccountInput {
@@ -280,9 +285,9 @@ pub fn genesis_cache(genesis: &alloy_genesis::Genesis) -> Cache {
                 .map(|(slot, value)| ((*slot).into(), (*value).into()))
                 .collect(),
         };
-        insert(&mut cache, *address, &account).expect("the genesis code is well-formed");
+        insert(&mut cache, *address, &account).ok()?;
     }
-    cache
+    Some(cache)
 }
 
 /// `pre_state` as a database. A genesis pre-state's account at a genesis address replaces it whole,

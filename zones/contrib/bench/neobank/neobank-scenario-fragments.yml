@@ -559,7 +559,7 @@ fragments:
           chain: zone
           from_block: { var: zone_before.block_number }
           address: "${ZONES_BENCH_INBOX}"
-          abi: ZoneInbox
+          abi: "${ZONES_BENCH_BOUNCE_BACK_INBOX_ABI}"
           event: WithdrawalBounceBackProcessed
           where:
             zoneFallbackRecipient: { param: fallback_recipient }
