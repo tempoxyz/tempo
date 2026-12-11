@@ -230,7 +230,7 @@ async fn test_transfer_to_zone_deposit_address_fits_recommended_gas_limit() -> e
     let (boundary_min_gas_limit, boundary_gas_used) =
         send_measured_transfer(&l1_token, sender_address, to, amount, floor, GAS_LIMIT).await?;
     assert_eq!(
-        portal.depositBuckets(U256::from(1)).call().await?.hash,
+        portal.depositBuckets(U256::from(1)).call().await?,
         portal.currentDepositQueueHash().call().await?,
         "the transfer completing the bucket wrote no checkpoint"
     );

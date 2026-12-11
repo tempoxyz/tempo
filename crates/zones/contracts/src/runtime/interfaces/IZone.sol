@@ -97,9 +97,6 @@ struct TokenEnablementTransition {
 struct DepositBucket {
     /// Queue hash through the checkpoint entry
     bytes32 hash;
-    /// Reserved for the entry weight appended since bootstrap, through the checkpoint entry.
-    /// Zero while every entry weighs one unit.
-    uint64 cumulativeWeight;
 }
 
 /// @notice Deposit type discriminator for the unified deposit queue
@@ -319,11 +316,9 @@ address constant ZONE_OUTBOX = 0x1c00000000000000000000000000000000000002;
 //   slot 28: lastProcessedEnabledTokenCount (uint64) + tokenEnablementCursorInitialized (bool)
 //            + _identityRegistrar (address) + _identityEnforced (bool) [packed]
 //   slot 29: depositBuckets (DepositBucket[])
-//   slot 30: depositWeight (uint64) + settledDepositWeight (uint64) + depositPriceBlock (uint64)
-//            + depositPriceTier (uint64) [packed; the price fields are reserved]
-//   slot 31: depositBucketBase (uint64) + nextDepositBucketToPrune (uint64) [packed]
-//   slot 32: _withdrawalLimits (mapping(address => WithdrawalLimit))
-//   slot 33: _queuedWithdrawals (mapping(address => QueuedWithdrawals))
+//   slot 30: depositBucketBase (uint64) + nextDepositBucketToPrune (uint64) [packed]
+//   slot 31: _withdrawalLimits (mapping(address => WithdrawalLimit))
+//   slot 32: _queuedWithdrawals (mapping(address => QueuedWithdrawals))
 //
 // These constants are the single source of truth for cross-domain reads.
 // ZoneInbox and ZoneOutbox use them to read portal state via
@@ -841,17 +836,8 @@ interface IZonePortal {
     /// @notice First checkpoint index not yet pruned.
     function nextDepositBucketToPrune() external view returns (uint64);
 
-    /// @notice Reserved for a later fork that prices the backlog. Always zero.
-    function depositPriceBlock() external view returns (uint64);
-
-    /// @notice Reserved for a later fork that prices the backlog. Always zero.
-    function depositPriceTier() external view returns (uint64);
-
     /// @notice Checkpoint `index`, zeroed once pruned. Reverts if `index` is out of range.
-    function depositBuckets(uint256 index)
-        external
-        view
-        returns (bytes32 hash, uint64 cumulativeWeight);
+    function depositBuckets(uint256 index) external view returns (bytes32 hash);
 
     function lastSyncedTempoBlockNumber() external view returns (uint64);
 

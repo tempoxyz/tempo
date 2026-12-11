@@ -269,34 +269,20 @@ contract ZonePortal is IZonePortal {
     /// @notice Deposit-queue checkpoints (slot 29). Pruning zeroes entries, keeping indices stable.
     DepositBucket[] public depositBuckets;
 
-    /// @dev Reserved for the cumulative entry weight appended since bootstrap (slot 30).
-    ///      Unwritten while every entry weighs one unit.
-    uint64 internal depositWeight;
-
-    /// @dev Reserved for the lower bound on the entry weight settled since bootstrap (slot 30).
-    ///      Unwritten while every entry weighs one unit.
-    uint64 internal settledDepositWeight;
-
-    /// @notice Reserved for a later fork that prices the backlog (slot 30). Never written.
-    uint64 public depositPriceBlock;
-
-    /// @notice Reserved for a later fork that prices the backlog (slot 30). Never written.
-    uint64 public depositPriceTier;
-
-    /// @notice `depositCount` when checkpoints bootstrapped (slot 31).
+    /// @notice `depositCount` when checkpoints bootstrapped (slot 30).
     uint64 public depositBucketBase;
 
-    /// @notice First checkpoint index not yet pruned (slot 31).
+    /// @notice First checkpoint index not yet pruned (slot 30).
     uint64 public nextDepositBucketToPrune;
 
     /// @dev TIP-1094 minimum accepted key version; zero means the initial minimum of 1. Kept out of
     ///      slot 28, which TIP-1180 fills with the identity registrar and enforcement flag.
     uint8 internal _minimumAddressVersion;
 
-    /// @notice TIP-1150 per-token withdrawal limits (slot 32).
+    /// @notice TIP-1150 per-token withdrawal limits (slot 31).
     mapping(address token => WithdrawalLimit) internal _withdrawalLimits;
 
-    /// @notice TIP-1150 per-token queues of withdrawals waiting for limit capacity (slot 33).
+    /// @notice TIP-1150 per-token queues of withdrawals waiting for limit capacity (slot 32).
     mapping(address token => QueuedWithdrawals) internal _queuedWithdrawals;
 
     /*//////////////////////////////////////////////////////////////

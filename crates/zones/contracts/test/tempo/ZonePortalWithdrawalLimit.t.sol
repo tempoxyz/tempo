@@ -89,8 +89,8 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
 
     bytes32 internal constant TOKEN_CURSOR_SLOT = bytes32(uint256(28));
     bytes32 internal constant DEPOSIT_COUNTERS_SLOT = bytes32(uint256(4));
-    uint256 internal constant WITHDRAWAL_LIMITS_SLOT = 32;
-    uint256 internal constant QUEUED_WITHDRAWALS_SLOT = 33;
+    uint256 internal constant WITHDRAWAL_LIMITS_SLOT = 31;
+    uint256 internal constant QUEUED_WITHDRAWALS_SLOT = 32;
     uint128 internal constant MAX = 1000e6;
     uint64 internal constant PERIOD = 1000; // refills 1e6 units per second
     uint64 internal constant CALLBACK_GAS = 200_000;
@@ -1396,7 +1396,7 @@ contract ZonePortalWithdrawalLimitTest is BaseTest {
 
         assertEq(portal.currentDepositQueueHash(), expectedHash);
         assertEq(portal.depositCount(), thisDeposit);
-        (bytes32 bucketHash,) = portal.depositBuckets(checkpoint);
+        bytes32 bucketHash = portal.depositBuckets(checkpoint);
         assertEq(bucketHash, expectedHash);
         assertEq(pathUSD.balanceOf(address(portal)), escrowBefore, "the whole amount stays");
         assertEq(pathUSD.balanceOf(admin), adminBefore, "no fee");

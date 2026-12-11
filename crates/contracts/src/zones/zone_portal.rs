@@ -394,11 +394,7 @@ crate::sol! {
         function DEPOSIT_GAS_FLOOR() external view returns (uint256);
         function depositBucketBase() external view returns (uint64);
         function nextDepositBucketToPrune() external view returns (uint64);
-        /// Reserved, never written.
-        function depositPriceBlock() external view returns (uint64);
-        /// Reserved, never written.
-        function depositPriceTier() external view returns (uint64);
-        function depositBuckets(uint256 index) external view returns (bytes32 hash, uint64 cumulativeWeight);
+        function depositBuckets(uint256 index) external view returns (bytes32 hash);
         function MAX_UNPROCESSED_TOKEN_ENABLEMENTS() external view returns (uint64);
         function MAX_WITHDRAWAL_GAS_LIMIT() external view returns (uint64);
         function setWithdrawalLimit(address token, uint128 maxAmount, uint64 period) external;

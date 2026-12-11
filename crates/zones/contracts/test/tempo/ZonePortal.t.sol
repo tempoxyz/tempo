@@ -2582,10 +2582,8 @@ contract ZonePortalTest is BaseTest {
 
         assertEq(portal.depositCount(), entriesPerBucket + 1);
         assertEq(portal.depositBucketBase(), 0);
-        (bytes32 hash0, uint64 weight0) = portal.depositBuckets(0);
-        assertEq(hash0, bytes32(0));
-        assertEq(weight0, 0);
-        (bytes32 hash1, uint64 weight1) = portal.depositBuckets(1);
+        assertEq(portal.depositBuckets(0), bytes32(0));
+        bytes32 hash1 = portal.depositBuckets(1);
         assertEq(hash1, checkpointHash);
         vm.expectRevert(bytes(""));
         portal.depositBuckets(2);
@@ -2607,9 +2605,7 @@ contract ZonePortalTest is BaseTest {
 
         assertEq(portal.depositBucketBase(), 100);
         assertEq(portal.depositCount(), 101);
-        (bytes32 hash0, uint64 weight0) = portal.depositBuckets(0);
-        assertEq(hash0, legacyHead);
-        assertEq(weight0, 0);
+        assertEq(portal.depositBuckets(0), legacyHead);
         vm.expectRevert(bytes(""));
         portal.depositBuckets(1);
 
@@ -2638,7 +2634,7 @@ contract ZonePortalTest is BaseTest {
         gasBefore = gasleft();
         _deposit(portal, address(pathUSD), bob, 1, bytes32("checkpoint 2"), bob);
         uint256 withoutCredits = gasBefore - gasleft();
-        (bytes32 hash,) = portal.depositBuckets(2);
+        bytes32 hash = portal.depositBuckets(2);
         assertEq(hash, portal.currentDepositQueueHash());
         _assertRefundMode();
         emit log_named_uint("checkpoint append with credits", withCredits);
@@ -2659,7 +2655,7 @@ contract ZonePortalTest is BaseTest {
         _depositMany(1, 1);
         assertEq(portal.nextDepositBucketToPrune(), 3);
         assertEq(StdPrecompiles.STORAGE_CREDITS.balanceOf(address(portal)), 0);
-        (bytes32 hash,) = portal.depositBuckets(4);
+        bytes32 hash = portal.depositBuckets(4);
         assertEq(hash, portal.currentDepositQueueHash());
     }
 
@@ -2684,7 +2680,7 @@ contract ZonePortalTest is BaseTest {
         gasBefore = gasleft();
         portal.deposit(address(pathUSD), 1, 0, _depositPayload(bob, "checkpoint"), bob);
         uint256 checkpointGas = gasBefore - gasleft();
-        (bytes32 hash,) = portal.depositBuckets(1);
+        bytes32 hash = portal.depositBuckets(1);
         assertEq(hash, portal.currentDepositQueueHash());
 
         emit log_named_uint("deposit", depositGas);
@@ -2730,7 +2726,7 @@ contract ZonePortalTest is BaseTest {
     function test_deposit_appendsPastFormerCapWithoutPricing() public {
         uint64 entriesPerBucket = portal.DEPOSITS_PER_BUCKET();
         _depositMany(entriesPerBucket * 2 + 1, 1);
-        (bytes32 checkpoint,) = portal.depositBuckets(1);
+        bytes32 checkpoint = portal.depositBuckets(1);
         _settleDepositsTo(entriesPerBucket, bytes32(0), checkpoint);
         _depositMany(1, 1);
 
@@ -2738,8 +2734,6 @@ contract ZonePortalTest is BaseTest {
         assertEq(
             portal.calculateDepositFee(), uint128(portal.FIXED_DEPOSIT_GAS()) * portal.zoneGasRate()
         );
-        assertEq(portal.depositPriceBlock(), 0);
-        assertEq(portal.depositPriceTier(), 0);
     }
 
     function test_deposit_revertsWhenAdminFeeTransferFails() public {
@@ -2781,15 +2775,15 @@ contract ZonePortalTest is BaseTest {
             if (i + 1 == withinBucket) withinBucketHash = portal.currentDepositQueueHash();
         }
         vm.stopPrank();
-        (bytes32 firstCheckpoint,) = portal.depositBuckets(1);
+        bytes32 firstCheckpoint = portal.depositBuckets(1);
         bytes32 head = portal.currentDepositQueueHash();
 
         // Settling exactly to checkpoint 1 prunes checkpoint 0 and keeps checkpoint 1.
         _settleDepositsTo(entriesPerBucket, bytes32(0), firstCheckpoint);
         assertEq(portal.nextDepositBucketToPrune(), 1);
-        (bytes32 hash,) = portal.depositBuckets(0);
+        bytes32 hash = portal.depositBuckets(0);
         assertEq(hash, bytes32(0));
-        (hash,) = portal.depositBuckets(1);
+        hash = portal.depositBuckets(1);
         assertEq(hash, firstCheckpoint);
 
         // A later settlement in the same bucket keeps the checkpoint it passed.
@@ -2799,9 +2793,9 @@ contract ZonePortalTest is BaseTest {
         // Settling past five more checkpoints makes checkpoints 1-5 deletable. One run deletes 2.
         _settleDepositsTo(headCount, withinBucketHash, head);
         assertEq(portal.nextDepositBucketToPrune(), 3);
-        (hash,) = portal.depositBuckets(2);
+        hash = portal.depositBuckets(2);
         assertEq(hash, bytes32(0));
-        (hash,) = portal.depositBuckets(3);
+        hash = portal.depositBuckets(3);
         assertTrue(hash != bytes32(0));
 
         // Each later append prunes two more, and pruning keeps the latest settled checkpoint.
@@ -2810,9 +2804,9 @@ contract ZonePortalTest is BaseTest {
         assertEq(portal.nextDepositBucketToPrune(), 5);
         _depositMany(1, 1);
         assertEq(portal.nextDepositBucketToPrune(), 6);
-        (hash,) = portal.depositBuckets(5);
+        hash = portal.depositBuckets(5);
         assertEq(hash, bytes32(0));
-        (hash,) = portal.depositBuckets(6);
+        hash = portal.depositBuckets(6);
         assertEq(hash, head);
     }
 
