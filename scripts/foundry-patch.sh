@@ -49,7 +49,9 @@ fi
 # Foundry changes Tempo needs before they land upstream (each patch names its
 # upstream PR). A patch already in the checkout is skipped, so this keeps
 # working once Foundry merges it; drop the patch file then.
-for patch in "$(dirname "${BASH_SOURCE[0]}")"/foundry-patches/*.patch; do
+# Absolute path: `git -C` resolves relative patch paths inside Foundry.
+FOUNDRY_PATCHES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/foundry-patches"
+for patch in "$FOUNDRY_PATCHES_DIR"/*.patch; do
   [[ -e "$patch" ]] || continue
   if git -C "$FOUNDRY_ROOT" apply --check "$patch" 2>/dev/null; then
     git -C "$FOUNDRY_ROOT" apply "$patch"
