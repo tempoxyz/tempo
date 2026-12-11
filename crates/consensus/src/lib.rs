@@ -29,6 +29,7 @@ pub(crate) mod validators;
 use std::sync::Arc;
 
 use commonware_consensus::types::FixedEpocher;
+use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
 use commonware_runtime::Supervisor as _;
 use eyre::{OptionExt, WrapErr as _, eyre};
 use tempo_consensus_config::SigningShare;
@@ -68,6 +69,14 @@ pub async fn run_consensus_stack(
     estimator: tempo_payload_types::Estimator,
 ) -> eyre::Result<()> {
     config.validate_simplex_timing()?;
+    if config.bench_erasure_coded_broadcast {
+        use reth_ethereum::chainspec::EthChainSpec as _;
+        let chain_id = execution_node.chain_spec().chain_id();
+        eyre::ensure!(
+            matches!(chain_id, 1337 | 42429),
+            "coded broadcast is for benchmark chains only"
+        );
+    }
 
     let network_identity = config
         .network_identity()
@@ -101,8 +110,28 @@ pub async fn run_consensus_stack(
         );
     }
 
+    if config.bench_large_blocks {
+        info!(
+            max_block_bytes = tempo_evm::consensus::max_rlp_block_size(),
+            "benchmark: raised block size limit"
+        );
+    }
     let backfill_quota = commonware_runtime::Quota::per_second(config.backfill_frequency);
-    let max_message_size = network::max_message_size(config.max_peers_per_set);
+    let max_message_size = if config.bench_erasure_coded_broadcast {
+        network::coded_max_message_size(config.max_peers_per_set)?
+    } else {
+        network::max_message_size(config.max_peers_per_set)
+    };
+    let coding = if config.bench_erasure_coded_broadcast {
+        let workers = std::num::NonZeroUsize::new(config.worker_threads)
+            .ok_or_eyre("coded consensus requires at least one consensus worker")?;
+        Some(
+            Rayon::new(ThreadPoolBuilder::new(workers))
+                .wrap_err("failed to start benchmark coding workers")?,
+        )
+    } else {
+        None
+    };
 
     let (mut network, oracle) = network::instantiate(
         &context,
@@ -131,8 +160,12 @@ pub async fn run_consensus_stack(
         peer_manager: oracle.clone(),
 
         // TODO: Set this through config?
-        partition_prefix: PARTITION_PREFIX.into(),
-        signer: signing_key.into_inner(),
+        partition_prefix: if coding.is_some() {
+            "bench-coded".into()
+        } else {
+            PARTITION_PREFIX.into()
+        },
+        signer: signing_key.clone().into_inner(),
         share,
 
         mailbox_size: config.mailbox_size,
@@ -153,14 +186,16 @@ pub async fn run_consensus_stack(
 
         finalized_blocks_retention: config.finalized_blocks_retention,
     }
-    .try_init(context.child("engine"))
+    .try_init_with_coding(context.child("engine"), coding)
     .await
     .wrap_err("failed initializing consensus engine")?;
 
-    let (network, consensus_engine) = (
-        network.start(),
-        consensus_engine.start(votes, certificates, resolver, broadcaster, marshal, dkg),
-    );
+    let network = network.start();
+    if config.bench_erasure_coded_broadcast {
+        info!("benchmark: Commonware coding marshal with shard-first notarization");
+    }
+    let consensus_engine =
+        consensus_engine.start(votes, certificates, resolver, broadcaster, marshal, dkg);
 
     tokio::select! {
         ret = network => {

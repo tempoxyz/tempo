@@ -283,6 +283,16 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
     ensure_no_debug_forkchoice_driver(&cli)?;
 
     if let Commands::Node(node_cmd) = &cli.command
+        && node_cmd.ext.consensus.bench_large_blocks
+    {
+        eyre::ensure!(
+            matches!(node_cmd.chain.chain_id(), 1337 | 42429),
+            "--consensus.bench-large-blocks requires a benchmark chain"
+        );
+        tempo_evm::consensus::enable_benchmark_large_blocks();
+    }
+
+    if let Commands::Node(node_cmd) = &cli.command
         && node_cmd.engine.share_sparse_trie_with_payload_builder
         && node_cmd.builder.max_payload_tasks != 1
     {

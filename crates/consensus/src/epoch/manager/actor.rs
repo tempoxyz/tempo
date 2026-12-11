@@ -69,7 +69,10 @@ use crate::{
     storage::FinalizedBlocksProvider as _,
 };
 
-use super::ingress::{Content, Message};
+use super::{
+    Mode,
+    ingress::{Content, Message},
+};
 
 const REPLAY_BUFFER: NonZeroUsize = NZUsize!(8 * 1024 * 1024); // 8MB
 const WRITE_BUFFER: NonZeroUsize = NZUsize!(1024 * 1024); // 1MB
@@ -310,6 +313,12 @@ where
         }
 
         let n_participants = participants.len();
+        if matches!(self.config.mode, Mode::Coded { .. }) {
+            ensure!(
+                (4..=49_153).contains(&n_participants),
+                "Reed–Solomon coded consensus supports 4 to 49153 participants"
+            );
+        }
 
         // Register the new signing scheme with the scheme provider.
         let is_signer = matches!(share, Some(..));
@@ -324,37 +333,20 @@ where
 
         self.config.scheme_provider.register(epoch, scheme.clone());
 
-        let (floor, boundary_timestamp) = match epoch.previous().map(|prev| {
+        let preceding_boundary = epoch.previous().map(|prev| {
             self.config
                 .epoch_strategy
                 .last(prev)
                 .expect("epoch strategy valid for all epochs and heights")
-        }) {
-            Some(boundary_height) => {
-                let (_, digest) = self
-                    .config
-                    .marshal
-                    .get_info(boundary_height)
-                    .await
-                    .ok_or_else(|| {
-                        eyre!(
-                            "cannot start a consensus for epoch `{epoch}`, \
-                            because we do not have information on the \
-                            finalized block of its boundary height \
-                            `{boundary_height}`"
-                        )
-                    })?;
-
-                let header = self.get_header(boundary_height).await?;
-                (Floor::Genesis(digest), header.timestamp())
-            }
-            None => {
-                let chain_spec = self.config.execution_node.chain_spec();
-                (
-                    Floor::Genesis(Digest(chain_spec.genesis_hash())),
-                    chain_spec.genesis_header().timestamp(),
-                )
-            }
+        });
+        let boundary_timestamp = match preceding_boundary {
+            Some(height) => self.get_header(height).await?.timestamp(),
+            None => self
+                .config
+                .execution_node
+                .chain_spec()
+                .genesis_header()
+                .timestamp(),
         };
 
         // Each epoch constructs one elector. Use its preceding finalized boundary so nodes
@@ -383,53 +375,94 @@ where
         let certificate = certificates_mux.register(epoch.get()).await.unwrap();
         let resolver = resolver_mux.register(epoch.get()).await.unwrap();
 
-        let application = self.config.application.for_timestamp(boundary_timestamp);
-        let deferred = matches!(application, Application::Deferred(_));
+        macro_rules! start_epoch {
+            ($floor:expr, $application:expr) => {
+                simplex::Engine::new(
+                    engine_ctx,
+                    simplex::Config {
+                        epoch,
+                        floor: $floor,
+                        scheme,
+                        elector: elector::Random::<commonware_cryptography::Sha256>::new(elector),
+                        strategy: Sequential,
+
+                        reporter: $application.clone(),
+                        partition: format!(
+                            "{partition_prefix}_consensus_epoch_{epoch}",
+                            partition_prefix = self.config.partition_prefix
+                        ),
+
+                        replay_buffer: REPLAY_BUFFER,
+                        write_buffer: WRITE_BUFFER,
+
+                        blocker: self.config.blocker.clone(),
+                        automaton: $application.clone(),
+                        relay: $application,
+                        page_cache: self.config.page_cache.clone(),
+                        leader_timeout: self.config.time_to_propose,
+                        certification_timeout: self.config.time_to_collect_notarizations,
+                        timeout_retry: self.config.time_to_retry_nullify_broadcast,
+                        fetch_timeout: commonware_utils::NZDuration!(
+                            self.config.time_for_peer_response
+                        ),
+                        fetch_retry_delay: SIMPLEX_FETCH_RETRY_DELAY,
+                        view_retention: self.config.views_to_track,
+                        skip: simplex::config::SkipPolicy::Enabled {
+                            timeout: self.config.inactive_time_before_leader_skip,
+                            budget: simplex::config::SkipBudget::Participants,
+                        },
+
+                        mailbox_size: self.config.mailbox_size,
+                        forward: commonware_consensus::simplex::config::ForwardPolicy::Disabled,
+                        track_historical_votes: true,
+                    },
+                )
+                .start(vote, certificate, resolver)
+            };
+        }
+        let (engine, deferred) = match (&self.config.mode, &self.config.marshal) {
+            (Mode::Standard(factory), _) => {
+                let digest = match preceding_boundary {
+                    Some(height) => self
+                        .config
+                        .marshal
+                        .get_info(height)
+                        .await
+                        .map(|(_, digest)| digest)
+                        .ok_or_else(|| eyre!("missing finalized block at boundary {height}"))?,
+                    None => Digest(self.config.execution_node.chain_spec().genesis_hash()),
+                };
+                let application = factory.for_timestamp(boundary_timestamp);
+                let deferred = matches!(application, Application::Deferred(_));
+                (start_epoch!(Floor::Genesis(digest), application), deferred)
+            }
+            (
+                Mode::Coded {
+                    application,
+                    genesis,
+                },
+                crate::consensus::coded::Reader::Coded(mailbox),
+            ) => {
+                let commitment = match preceding_boundary {
+                    Some(height) => mailbox
+                        .get_finalization(height)
+                        .await
+                        .map(|certificate| certificate.proposal.payload)
+                        .ok_or_else(|| eyre!("missing coded finalization at boundary {height}"))?,
+                    None => *genesis,
+                };
+                (
+                    start_epoch!(Floor::Genesis(commitment), application.clone()),
+                    true,
+                )
+            }
+            (Mode::Coded { .. }, _) => unreachable!("coded consensus requires coding marshal"),
+        };
         self.metrics
             .deferred_verification
             .metric()
             .set(i64::from(deferred));
         info!(deferred, boundary_timestamp, "starting simplex engine");
-
-        let engine = simplex::Engine::new(
-            engine_ctx,
-            simplex::Config {
-                epoch,
-                floor,
-                scheme,
-                elector: elector::Random::<commonware_cryptography::Sha256>::new(elector),
-                strategy: Sequential,
-
-                reporter: application.clone(),
-                partition: format!(
-                    "{partition_prefix}_consensus_epoch_{epoch}",
-                    partition_prefix = self.config.partition_prefix
-                ),
-
-                replay_buffer: REPLAY_BUFFER,
-                write_buffer: WRITE_BUFFER,
-
-                blocker: self.config.blocker.clone(),
-                automaton: application.clone(),
-                relay: application,
-                page_cache: self.config.page_cache.clone(),
-                leader_timeout: self.config.time_to_propose,
-                certification_timeout: self.config.time_to_collect_notarizations,
-                timeout_retry: self.config.time_to_retry_nullify_broadcast,
-                fetch_timeout: commonware_utils::NZDuration!(self.config.time_for_peer_response),
-                fetch_retry_delay: SIMPLEX_FETCH_RETRY_DELAY,
-                view_retention: self.config.views_to_track,
-                skip: simplex::config::SkipPolicy::Enabled {
-                    timeout: self.config.inactive_time_before_leader_skip,
-                    budget: simplex::config::SkipBudget::Participants,
-                },
-
-                mailbox_size: self.config.mailbox_size,
-                forward: commonware_consensus::simplex::config::ForwardPolicy::Disabled,
-                track_historical_votes: true,
-            },
-        )
-        .start(vote, certificate, resolver);
 
         assert!(
             self.active_epochs.insert(epoch, engine).is_none(),

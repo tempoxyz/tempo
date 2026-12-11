@@ -7,6 +7,7 @@
 use std::time::Instant;
 
 use alloy_consensus::Sealable as _;
+use commonware_codec::CodecShared;
 use commonware_consensus::{
     Epochable as _,
     simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Finalization},
@@ -66,33 +67,11 @@ where
     TContext: Clock + Metrics + Spawner + Storage + Send + 'static,
 {
     let start = Instant::now();
-    let archive = immutable::Archive::init(
-        context.child("finalizations_by_height"),
-        immutable::Config {
-            metadata_partition: format!("{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-metadata"),
-            freezer_table_partition: format!(
-                "{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-freezer-table"
-            ),
-            freezer_table_initial_size: BLOCKS_FREEZER_TABLE_INITIAL_SIZE_BYTES,
-            freezer_table_resize_frequency: FREEZER_TABLE_RESIZE_FREQUENCY,
-            freezer_table_resize_chunk_size: FREEZER_TABLE_RESIZE_CHUNK_SIZE,
-            freezer_key_partition: format!(
-                "{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-freezer-key"
-            ),
-            freezer_key_page_cache: page_cache.clone(),
-            freezer_value_partition: format!(
-                "{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-freezer-value"
-            ),
-            freezer_value_target_size: FREEZER_VALUE_TARGET_SIZE,
-            freezer_value_compression: FREEZER_VALUE_COMPRESSION,
-            ordinal_partition: format!("{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-ordinal"),
-            items_per_section: IMMUTABLE_ITEMS_PER_SECTION,
-            codec_config: Scheme::<PublicKey, MinSig>::certificate_codec_config_unbounded(),
-            replay_buffer: REPLAY_BUFFER,
-            freezer_key_write_buffer: WRITE_BUFFER,
-            freezer_value_write_buffer: WRITE_BUFFER,
-            ordinal_write_buffer: WRITE_BUFFER,
-        },
+    let archive = open_finalizations_archive(
+        context,
+        partition_prefix,
+        page_cache,
+        Scheme::<PublicKey, MinSig>::certificate_codec_config_unbounded(),
     )
     .await?;
 
@@ -119,6 +98,46 @@ where
     );
 
     Ok(archive)
+}
+
+pub(crate) async fn open_finalizations_archive<TContext, V: CodecShared>(
+    context: &TContext,
+    partition_prefix: &str,
+    page_cache: CacheRef,
+    codec_config: V::Cfg,
+) -> Result<immutable::Archive<TContext, Digest, V>, commonware_storage::archive::Error>
+where
+    TContext: Clock + Metrics + Spawner + Storage + Send + 'static,
+{
+    immutable::Archive::init(
+        context.child("finalizations_by_height"),
+        immutable::Config {
+            metadata_partition: format!("{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-metadata"),
+            freezer_table_partition: format!(
+                "{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-freezer-table"
+            ),
+            freezer_table_initial_size: BLOCKS_FREEZER_TABLE_INITIAL_SIZE_BYTES,
+            freezer_table_resize_frequency: FREEZER_TABLE_RESIZE_FREQUENCY,
+            freezer_table_resize_chunk_size: FREEZER_TABLE_RESIZE_CHUNK_SIZE,
+            freezer_key_partition: format!(
+                "{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-freezer-key"
+            ),
+            freezer_key_page_cache: page_cache.clone(),
+            freezer_value_partition: format!(
+                "{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-freezer-value"
+            ),
+            freezer_value_target_size: FREEZER_VALUE_TARGET_SIZE,
+            freezer_value_compression: FREEZER_VALUE_COMPRESSION,
+            ordinal_partition: format!("{partition_prefix}-{FINALIZATIONS_BY_HEIGHT}-ordinal"),
+            items_per_section: IMMUTABLE_ITEMS_PER_SECTION,
+            codec_config,
+            replay_buffer: REPLAY_BUFFER,
+            freezer_key_write_buffer: WRITE_BUFFER,
+            freezer_value_write_buffer: WRITE_BUFFER,
+            ordinal_write_buffer: WRITE_BUFFER,
+        },
+    )
+    .await
 }
 
 /// Initialize the [`Hybrid`] finalized blocks store backed by a prunable
@@ -190,6 +209,18 @@ async fn init_prunable_finalized_blocks_archive<TContext>(
 where
     TContext: Clock + Metrics + Spawner + Storage + Send + 'static,
 {
+    open_prunable_blocks_archive(context, partition_prefix, page_cache, ()).await
+}
+
+pub(crate) async fn open_prunable_blocks_archive<TContext, V: CodecShared>(
+    context: &TContext,
+    partition_prefix: &str,
+    page_cache: CacheRef,
+    codec_config: V::Cfg,
+) -> Result<prunable::Archive<TwoCap, TContext, Digest, V>, commonware_storage::archive::Error>
+where
+    TContext: Clock + Metrics + Spawner + Storage + Send + 'static,
+{
     let start = Instant::now();
     let archive = prunable::Archive::init(
         context.child("finalized_blocks_prunable"),
@@ -200,7 +231,7 @@ where
             value_partition: format!("{partition_prefix}-{PRUNABLE_FINALIZED_BLOCKS}-value"),
             metadata_partition: format!("{partition_prefix}-{PRUNABLE_FINALIZED_BLOCKS}-metadata"),
             compression: FREEZER_VALUE_COMPRESSION,
-            codec_config: (),
+            codec_config,
             items_per_section: PRUNABLE_ITEMS_PER_SECTION,
             key_write_buffer: WRITE_BUFFER,
             value_write_buffer: WRITE_BUFFER,

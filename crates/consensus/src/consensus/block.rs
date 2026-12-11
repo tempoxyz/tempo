@@ -16,7 +16,6 @@ use commonware_cryptography::{
     ed25519::{PrivateKey, PublicKey},
 };
 use reth_consensus::ConsensusError;
-use reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
 use reth_primitives_traits::{SealedBlock, SealedOrRecoveredBlock};
 use std::fmt::Display;
 use tempo_payload_types::EncodedBlock;
@@ -25,7 +24,7 @@ use tracing::warn;
 
 use crate::consensus::Digest;
 use tempo_evm::consensus::{
-    MAX_BLOCK_TRANSACTIONS, TempoConsensusError, validate_body_against_header,
+    MAX_BLOCK_TRANSACTIONS, TempoConsensusError, max_rlp_block_size, validate_body_against_header,
 };
 
 /// Error message for a block with more than [`MAX_BLOCK_TRANSACTIONS`] transactions.
@@ -52,7 +51,7 @@ pub(crate) struct Block {
 impl Block {
     /// Creates a block after validating its body, rejecting BAL header commitments, and rejecting
     /// blocks with more than [`MAX_BLOCK_TRANSACTIONS`] transactions or whose RLP encoding exceeds
-    /// [`MAX_RLP_BLOCK_SIZE`].
+    /// [`max_rlp_block_size()`].
     pub(crate) fn try_from_execution_block<T>(execution_block: T) -> Result<Self, Error>
     where
         T: Into<SealedOrRecoveredBlock<tempo_primitives::Block>>,
@@ -90,10 +89,10 @@ impl Block {
             execution_block_encoded,
         );
         let rlp_length = block.encoded_execution_block().len();
-        if rlp_length > MAX_RLP_BLOCK_SIZE {
+        if rlp_length > max_rlp_block_size() {
             return Err(ConsensusError::BlockTooLarge {
                 rlp_length,
-                max_rlp_length: MAX_RLP_BLOCK_SIZE,
+                max_rlp_length: max_rlp_block_size(),
             }
             .into());
         }
@@ -101,7 +100,7 @@ impl Block {
     }
 
     /// Creates a block without validating its body, rejecting BAL header commitments, or enforcing
-    /// [`MAX_RLP_BLOCK_SIZE`], which [`commonware_consensus::BoundedBlock`] promises.
+    /// [`max_rlp_block_size()`], which [`commonware_consensus::BoundedBlock`] promises.
     ///
     /// This is for reconstructing trusted blocks from persisted execution-layer data.
     /// Callers must not encode or broadcast a block whose header commits to a BAL.
@@ -210,6 +209,12 @@ impl Read for Block {
             return Err(commonware_codec::Error::EndOfBuffer);
         }
         let execution_block_encoded_size = header.length_with_payload();
+        if execution_block_encoded_size > max_rlp_block_size() {
+            return Err(commonware_codec::Error::Invalid(
+                "Block",
+                "RLP block too large",
+            ));
+        }
         let bytes = buf.copy_to_bytes(execution_block_encoded_size);
 
         // Count transactions before decoding them, since decoding expands small transactions about
@@ -270,7 +275,7 @@ impl Read for Block {
 
 impl commonware_consensus::BoundedBlock for Block {
     fn max_encode_size(_cfg: &Self::Cfg) -> usize {
-        MAX_RLP_BLOCK_SIZE
+        max_rlp_block_size()
     }
 }
 
@@ -702,7 +707,7 @@ mod tests {
                     excess_blob_gas: Some(0),
                     parent_beacon_block_root: Some(B256::ZERO),
                     requests_hash: Some(B256::ZERO),
-                    extra_data: vec![0; MAX_RLP_BLOCK_SIZE].into(),
+                    extra_data: vec![0; max_rlp_block_size()].into(),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -718,10 +723,8 @@ mod tests {
         assert!(
             matches!(
                 err.0,
-                ConsensusError::BlockTooLarge {
-                    max_rlp_length: MAX_RLP_BLOCK_SIZE,
-                    ..
-                }
+                ConsensusError::BlockTooLarge { max_rlp_length, .. }
+                    if max_rlp_length == max_rlp_block_size()
             ),
             "unexpected error: {err:?}"
         );

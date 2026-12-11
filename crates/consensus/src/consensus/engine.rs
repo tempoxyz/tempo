@@ -11,7 +11,7 @@ use std::{
 use commonware_broadcast::buffered;
 use commonware_consensus::{
     Reporters, marshal,
-    types::{FixedEpocher, ViewDelta},
+    types::{FixedEpocher, Height, Round, ViewDelta},
 };
 use commonware_cryptography::{
     Signer as _,
@@ -19,12 +19,12 @@ use commonware_cryptography::{
     ed25519::{PrivateKey, PublicKey},
 };
 use commonware_p2p::{AddressableManager, Blocker, Receiver, Sender};
-use commonware_parallel::Sequential;
+use commonware_parallel::{Rayon, Sequential};
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Network, Spawner, Storage, buffer::paged::CacheRef,
     spawn_cell,
 };
-use commonware_utils::NZDuration;
+use commonware_utils::{NZDuration, NZUsize};
 use eyre::{OptionExt as _, WrapErr as _, ensure};
 use rand_core::{CryptoRng, Rng};
 use tempo_node::TempoFullNode;
@@ -32,7 +32,7 @@ use tracing::info;
 
 use crate::{
     VerificationMode, alias,
-    consensus::application,
+    consensus::{application, coded},
     dkg,
     epoch::{self, SchemeProvider},
     peer_manager, storage,
@@ -122,6 +122,25 @@ where
             + Metrics
             + Network,
     {
+        self.try_init_with_coding(context, None).await
+    }
+
+    /// Initializes standard or benchmark-only coded consensus.
+    pub(crate) async fn try_init_with_coding<TContext>(
+        self,
+        context: TContext,
+        coding: Option<Rayon>,
+    ) -> eyre::Result<Engine<TContext, TBlocker, TPeerManager>>
+    where
+        TContext: Clock
+            + governor::clock::Clock
+            + Rng
+            + CryptoRng
+            + Spawner
+            + Storage
+            + Metrics
+            + Network,
+    {
         let execution_node = self
             .execution_node
             .clone()
@@ -154,34 +173,59 @@ where
 
         let max_pending_acks = alias::marshal::max_pending_acks(&execution_node)?;
 
-        // Boxed because marshal's init future is deeply nested: inlining it into
-        // callers such as tempo-e2e's `TestingNode::start_inner` makes computing
-        // their layout exceed rustc's default query depth (recursion limit 128).
-        let alias::marshal::Initialized {
-            actor: marshal,
-            mailbox: marshal_mailbox,
-            finalized_floor,
-            finalized_tip,
-            finalized_tip_certificate,
-        } = Box::pin(alias::marshal::init(
-            context.child("marshal"),
-            page_cache_ref.clone(),
-            execution_node.clone(),
-            alias::marshal::Config {
-                mailbox_size: self.mailbox_size,
-                partition_prefix: self.partition_prefix.clone(),
-                view_retention_timeout: ViewDelta::new(
-                    self.views_to_track
-                        .saturating_mul(SYNCER_ACTIVITY_TIMEOUT_MULTIPLIER),
-                ),
-                max_pending_acks,
-                finalized_blocks_retention: self.finalized_blocks_retention,
-                epoch_strategy: epoch_strategy.clone(),
-                scheme_provider: scheme_provider.clone(),
-            },
-        ))
-        .await
-        .wrap_err("failed to initialize marshal")?;
+        let marshal_config = alias::marshal::Config {
+            mailbox_size: self.mailbox_size,
+            partition_prefix: self.partition_prefix.clone(),
+            view_retention_timeout: ViewDelta::new(
+                self.views_to_track
+                    .saturating_mul(SYNCER_ACTIVITY_TIMEOUT_MULTIPLIER),
+            ),
+            max_pending_acks,
+            finalized_blocks_retention: self.finalized_blocks_retention,
+            epoch_strategy: epoch_strategy.clone(),
+            scheme_provider: scheme_provider.clone(),
+        };
+
+        let (marshal, marshal_mailbox, finalized_floor, finalized_tip, finalized_tip_certificate) =
+            if let Some(strategy) = coding {
+                let (actor, mailbox, genesis) = Box::pin(coded::init_marshal(
+                    context.child("marshal"),
+                    page_cache_ref.clone(),
+                    &execution_node,
+                    marshal_config,
+                    strategy.clone(),
+                ))
+                .await
+                .wrap_err("failed to initialize coding marshal")?;
+                (
+                    Marshal::Coded {
+                        actor,
+                        genesis,
+                        strategy,
+                    },
+                    mailbox,
+                    Height::zero(),
+                    (Round::zero(), Height::zero(), genesis.block()),
+                    None,
+                )
+            } else {
+                // Boxed to keep the future layout below rustc's query-depth limit in e2e callers.
+                let initialized = Box::pin(alias::marshal::init(
+                    context.child("marshal"),
+                    page_cache_ref.clone(),
+                    execution_node.clone(),
+                    marshal_config,
+                ))
+                .await
+                .wrap_err("failed to initialize marshal")?;
+                (
+                    Marshal::Standard(initialized.actor),
+                    coded::Reader::Standard(initialized.mailbox),
+                    initialized.finalized_floor,
+                    initialized.finalized_tip,
+                    initialized.finalized_tip_certificate,
+                )
+            };
 
         let (peer_manager, peer_manager_mailbox) = peer_manager::init(
             context.child("peer_manager"),
@@ -207,20 +251,6 @@ where
         )
         .wrap_err("failed initialization executor actor")?;
 
-        let (broadcast, broadcast_mailbox) = buffered::Engine::new(
-            context.child("broadcast"),
-            buffered::Config {
-                public_key: self.signer.public_key(),
-                mailbox_size: self.mailbox_size,
-                deque_size: self.deque_size,
-                peer_provider: peer_manager_mailbox.clone(),
-                priority: true,
-                codec_config: (),
-                blocker: self.blocker.clone(),
-                strategy: Sequential,
-            },
-        );
-
         // XXX: All hard-coded values here are the same as prior to commonware
         // making the resolver configurable in
         // https://github.com/commonwarexyz/monorepo/commit/92870f39b4a9e64a28434b3729ebff5aba67fb4e
@@ -234,32 +264,6 @@ where
             priority_requests: false,
             priority_responses: false,
         };
-
-        let (feed, feed_mailbox) = crate::feed::init(
-            context.child("feed"),
-            marshal_mailbox.clone(),
-            self.feed_state,
-        );
-
-        // Validator gossip is publish-only. Marshal sends durable tips to the
-        // actor, and the transport discards inbound frames.
-        let (gossip_actor, gossip_mailbox) = self
-            .gossip
-            .map(|gossip_config| {
-                crate::gossip::init(
-                    context.child("gossip"),
-                    crate::gossip::actor::Config {
-                        verify_rate: gossip_config.verify_rate,
-                        transport: gossip_config.transport,
-                        epoch_strategy: epoch_strategy.clone(),
-                        finalized_floor,
-                        peer_control: execution_node.network.clone(),
-                        driver: crate::gossip::PublishOnlySink,
-                        marshal: marshal_mailbox.clone(),
-                    },
-                )
-            })
-            .unzip();
 
         let (dkg_manager, dkg_manager_mailbox) = dkg::manager::init(
             context.child("dkg_manager"),
@@ -296,17 +300,117 @@ where
             estimator: self.estimator.clone(),
             epoch_strategy: epoch_strategy.clone(),
         });
-        let application = application::Factory::new(
-            &context,
-            application,
-            marshal_mailbox.clone(),
-            epoch_strategy.clone(),
-            execution_node.chain_spec(),
-            self.verification_mode,
-        );
+        let (payload, mode) = match (marshal, &marshal_mailbox) {
+            (Marshal::Standard(actor), coded::Reader::Standard(mailbox)) => {
+                let (broadcast, broadcast_mailbox) = buffered::Engine::new(
+                    context.child("broadcast"),
+                    buffered::Config {
+                        public_key: self.signer.public_key(),
+                        mailbox_size: self.mailbox_size,
+                        deque_size: self.deque_size,
+                        peer_provider: peer_manager_mailbox.clone(),
+                        priority: true,
+                        codec_config: (),
+                        blocker: self.blocker.clone(),
+                        strategy: Sequential,
+                    },
+                );
+
+                let (feed, feed_mailbox) =
+                    crate::feed::init(context.child("feed"), mailbox.clone(), self.feed_state);
+
+                // Validator gossip is publish-only. Marshal sends durable tips to the
+                // actor, and the transport discards inbound frames.
+                let (gossip_actor, gossip_mailbox) = self
+                    .gossip
+                    .map(|gossip_config| {
+                        crate::gossip::init(
+                            context.child("gossip"),
+                            crate::gossip::actor::Config {
+                                verify_rate: gossip_config.verify_rate,
+                                transport: gossip_config.transport,
+                                epoch_strategy: epoch_strategy.clone(),
+                                finalized_floor,
+                                peer_control: execution_node.network.clone(),
+                                driver: crate::gossip::PublishOnlySink,
+                                marshal: mailbox.clone(),
+                            },
+                        )
+                    })
+                    .unzip();
+
+                let mode = epoch::manager::Mode::Standard(application::Factory::new(
+                    &context,
+                    application.clone(),
+                    mailbox.clone(),
+                    epoch_strategy.clone(),
+                    execution_node.chain_spec(),
+                    self.verification_mode,
+                ));
+                (
+                    Payload::Standard {
+                        actor,
+                        broadcast,
+                        broadcast_mailbox,
+                        feed,
+                        feed_mailbox,
+                        gossip_actor,
+                        gossip_mailbox,
+                    },
+                    mode,
+                )
+            }
+            (
+                Marshal::Coded {
+                    actor,
+                    genesis,
+                    strategy,
+                },
+                coded::Reader::Coded(mailbox),
+            ) => {
+                use commonware_consensus::marshal::coding::{MarshaledConfig, shards};
+
+                let (shards, shard_mailbox) = coded::Shards::new(
+                    context.child("shards"),
+                    shards::Config {
+                        scheme_provider: scheme_provider.clone(),
+                        blocker: self.blocker.clone(),
+                        block_codec_config: (),
+                        strategy: strategy.clone(),
+                        mailbox_size: self.mailbox_size,
+                        peer_buffer_size: NZUsize!(8),
+                        records: NZUsize!(16),
+                        peer_provider: peer_manager_mailbox,
+                    },
+                );
+                let mode = epoch::manager::Mode::Coded {
+                    application: coded::Application::new(
+                        context.child("application"),
+                        MarshaledConfig {
+                            application: application::Coded(application.clone()),
+                            marshal: mailbox.clone(),
+                            shards: shard_mailbox.clone(),
+                            scheme_provider: scheme_provider.clone(),
+                            strategy,
+                            epocher: epoch_strategy.clone(),
+                        },
+                    ),
+                    genesis,
+                };
+                (
+                    Payload::Coded {
+                        actor,
+                        shards,
+                        shard_mailbox,
+                    },
+                    mode,
+                )
+            }
+            _ => unreachable!("marshal and its mailbox must use the same variant"),
+        };
 
         let epoch_manager_config = epoch::manager::Config {
-            application,
+            mode,
             execution_node: execution_node.clone(),
             blocker: self.blocker.clone(),
             page_cache: page_cache_ref,
@@ -326,8 +430,8 @@ where
         Ok(Engine {
             context: ContextCell::new(context),
 
-            broadcast,
-            broadcast_mailbox,
+            payload,
+            application,
 
             dkg_manager,
             dkg_manager_mailbox,
@@ -336,18 +440,49 @@ where
             executor_mailbox,
 
             resolver_config,
-            marshal,
-
             epoch_manager_config,
-
             peer_manager,
-
-            feed,
-            feed_mailbox,
-            gossip_mailbox,
-            gossip_actor,
         })
     }
+}
+
+enum Marshal<T>
+where
+    T: Clock + Rng + CryptoRng + Metrics + Spawner + Storage,
+{
+    Standard(alias::marshal::Actor<T>),
+    Coded {
+        actor: coded::Marshal<T>,
+        genesis: coded::Commitment,
+        strategy: Rayon,
+    },
+}
+
+enum Payload<T, X>
+where
+    T: Clock + Rng + CryptoRng + Metrics + Spawner + Storage,
+    X: Blocker<PublicKey = PublicKey>,
+{
+    Standard {
+        actor: alias::marshal::Actor<T>,
+        broadcast: buffered::Engine<T, PublicKey, Block, peer_manager::Mailbox, X, Sequential>,
+        broadcast_mailbox: buffered::Mailbox<PublicKey, Block>,
+        feed: crate::feed::Actor<T>,
+        feed_mailbox: crate::feed::Mailbox,
+        gossip_mailbox: Option<crate::gossip::Mailbox>,
+        gossip_actor: Option<
+            crate::gossip::Actor<
+                T,
+                crate::gossip::PublishOnlySink,
+                crate::gossip::NetworkPeerControl,
+            >,
+        >,
+    },
+    Coded {
+        actor: coded::Marshal<T>,
+        shards: coded::Shards<T, X>,
+        shard_mailbox: coded::ShardMailbox,
+    },
 }
 
 pub struct Engine<TContext, TBlocker, TPeerManager>
@@ -359,47 +494,25 @@ where
 {
     context: ContextCell<TContext>,
 
-    /// broadcasts messages to and caches messages from untrusted peers.
-    broadcast:
-        buffered::Engine<TContext, PublicKey, Block, peer_manager::Mailbox, TBlocker, Sequential>,
-    broadcast_mailbox: buffered::Mailbox<PublicKey, Block>,
+    payload: Payload<TContext, TBlocker>,
+    application: application::Inner,
 
-    dkg_manager: dkg::manager::Actor<TContext, TBlocker>,
+    dkg_manager:
+        dkg::manager::Actor<TContext, TBlocker, dkg::manager::TempoExecutionLayer, coded::Reader>,
     dkg_manager_mailbox: dkg::manager::Mailbox,
 
     /// Responsible for keeping the consensus layer state and execution layer
     /// states in sync. Drives the chain state of the execution layer by sending
     /// forkchoice-updates.
-    executor: crate::executor::Actor<
-        TContext,
-        Arc<TempoFullNode>,
-        crate::alias::marshal::Mailbox,
-        peer_manager::Mailbox,
-    >,
+    executor:
+        crate::executor::Actor<TContext, Arc<TempoFullNode>, coded::Reader, peer_manager::Mailbox>,
     executor_mailbox: crate::executor::Mailbox,
 
     /// Resolver config that will be passed to the marshal actor upon start.
     resolver_config: marshal::resolver::p2p::Config<PublicKey, peer_manager::Mailbox, TBlocker>,
 
-    /// Listens to consensus events and syncs blocks from the network to the
-    /// local node.
-    marshal: crate::alias::marshal::Actor<TContext>,
-
     epoch_manager_config: epoch::manager::Config<TContext, TBlocker>,
-
     peer_manager: peer_manager::Actor<TContext, TPeerManager, TempoFullNode>,
-
-    feed: crate::feed::Actor<TContext>,
-    feed_mailbox: crate::feed::Mailbox,
-    gossip_mailbox: Option<crate::gossip::Mailbox>,
-    /// Publish-only certificate gossip for validators.
-    gossip_actor: Option<
-        crate::gossip::Actor<
-            TContext,
-            crate::gossip::PublishOnlySink,
-            crate::gossip::NetworkPeerControl,
-        >,
-    >,
 }
 
 impl<TContext, TBlocker, TPeerManager> Engine<TContext, TBlocker, TPeerManager>
@@ -478,31 +591,67 @@ where
     ) -> eyre::Result<()> {
         let peer_manager = self.peer_manager.start();
 
-        let broadcast = self.broadcast.start(broadcast_channel);
-        let resolver = marshal::resolver::p2p::init(
-            self.context.child("p2p"),
-            self.resolver_config,
-            marshal_channel,
-        );
-
         let executor = self.executor.start();
 
-        let reporters = Reporters::from((
-            self.executor_mailbox,
-            Reporters::from((
-                self.dkg_manager_mailbox,
-                Reporters::<crate::feed::Mailbox, crate::gossip::Mailbox>::from((
-                    self.feed_mailbox,
-                    self.gossip_mailbox,
-                )),
-            )),
-        ));
-
-        let marshal = self.marshal.start(
-            Reporters::from((self.epoch_manager_config.application.clone(), reporters)),
-            self.broadcast_mailbox,
-            resolver,
-        );
+        let mut tasks = vec![executor, peer_manager];
+        match self.payload {
+            Payload::Standard {
+                actor,
+                broadcast,
+                broadcast_mailbox,
+                feed,
+                feed_mailbox,
+                gossip_actor,
+                gossip_mailbox,
+            } => {
+                let reporters = Reporters::from((
+                    self.executor_mailbox,
+                    Reporters::from((
+                        self.dkg_manager_mailbox,
+                        Reporters::<crate::feed::Mailbox, crate::gossip::Mailbox>::from((
+                            feed_mailbox,
+                            gossip_mailbox,
+                        )),
+                    )),
+                ));
+                let resolver = marshal::resolver::p2p::init(
+                    self.context.child("p2p"),
+                    self.resolver_config,
+                    marshal_channel,
+                );
+                tasks.push(broadcast.start(broadcast_channel));
+                tasks.push(actor.start(
+                    Reporters::from((self.application, reporters)),
+                    broadcast_mailbox,
+                    resolver,
+                ));
+                tasks.push(feed.start());
+                if let Some(gossip) = gossip_actor {
+                    tasks.push(gossip.start());
+                }
+            }
+            Payload::Coded {
+                actor,
+                shards,
+                shard_mailbox,
+            } => {
+                let reporters = Reporters::from((
+                    self.application,
+                    Reporters::from((self.executor_mailbox, self.dkg_manager_mailbox)),
+                ));
+                let resolver = marshal::resolver::p2p::init(
+                    self.context.child("p2p"),
+                    self.resolver_config,
+                    marshal_channel,
+                );
+                tasks.push(shards.start(broadcast_channel));
+                tasks.push(actor.start(
+                    coded::ExecutionReports(reporters),
+                    shard_mailbox,
+                    resolver,
+                ));
+            }
+        }
 
         let (epoch_manager, epoch_manager_mailbox) = epoch::manager::init(
             self.context.child("epoch_manager"),
@@ -511,24 +660,8 @@ where
         let epoch_manager =
             epoch_manager.start(votes_channel, certificates_channel, resolver_channel);
 
-        let feed = self.feed.start();
-        let gossip_task = self.gossip_actor.map(crate::gossip::Actor::start);
-
         let dkg_manager = self.dkg_manager.start(epoch_manager_mailbox, dkg_channel);
-
-        let mut tasks = vec![
-            broadcast,
-            epoch_manager,
-            executor,
-            feed,
-            marshal,
-            dkg_manager,
-            peer_manager,
-        ];
-
-        if let Some(gossip_task) = gossip_task {
-            tasks.push(gossip_task);
-        }
+        tasks.extend([epoch_manager, dkg_manager]);
 
         // Even a clean actor exit (e.g. marshal losing an acknowledgement) must
         // stop the engine. Selection also aborts siblings when canceled.

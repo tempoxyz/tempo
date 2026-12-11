@@ -7,13 +7,16 @@ pub use error::TempoConsensusError;
 use reth_chainspec::EthChainSpec;
 use reth_consensus::{Consensus, ConsensusError, FullConsensus, HeaderValidator, ReceiptRootBloom};
 use reth_consensus_common::validation::{
-    validate_against_parent_4844, validate_against_parent_eip1559_base_fee,
+    MAX_RLP_BLOCK_SIZE, validate_against_parent_4844, validate_against_parent_eip1559_base_fee,
     validate_against_parent_gas_limit, validate_against_parent_hash_number,
 };
 use reth_ethereum_consensus::EthBeaconConsensus;
 use reth_execution_types::BlockExecutionResult;
 use reth_primitives_traits::{RecoveredBlock, SealedBlock, SealedHeader};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tempo_chainspec::{
     TempoChainSpec, TempoConsensusSpec,
     spec::{SYSTEM_TX_ADDRESSES, SYSTEM_TX_COUNT},
@@ -30,6 +33,25 @@ use tempo_primitives::{
 /// could otherwise decode to hundreds of MiB. Every transaction costs at least 21,000 gas, so this
 /// only limits blocks whose gas limit exceeds about 1.37 billion.
 pub const MAX_BLOCK_TRANSACTIONS: usize = 65_536;
+
+const BENCHMARK_RLP_BLOCK_SIZE: usize = 128 * 1024 * 1024;
+static BENCHMARK_LARGE_BLOCKS: AtomicBool = AtomicBool::new(false);
+
+/// Enables the benchmark block limit before the node starts execution or consensus services.
+///
+/// The CLI must isolate the benchmark network before calling this.
+pub fn enable_benchmark_large_blocks() {
+    BENCHMARK_LARGE_BLOCKS.store(true, Ordering::Relaxed);
+}
+
+/// The block size limit shared by the builder and consensus wire codec.
+pub fn max_rlp_block_size() -> usize {
+    if BENCHMARK_LARGE_BLOCKS.load(Ordering::Relaxed) {
+        BENCHMARK_RLP_BLOCK_SIZE
+    } else {
+        MAX_RLP_BLOCK_SIZE
+    }
+}
 
 /// Maximum extra data size for Tempo blocks.
 pub const TEMPO_MAXIMUM_EXTRA_DATA_SIZE: usize = 10 * 1_024; // 10KiB
@@ -228,7 +250,22 @@ where
             }
         }
 
-        self.inner.validate_block_pre_execution(block)
+        match self.inner.validate_block_pre_execution(block) {
+            // Reth checks the other fork-specific fields before its Osaka size check, but
+            // only checks the transaction root afterwards. Preserve that check on the benchmark.
+            Err(ConsensusError::BlockTooLarge { rlp_length, .. })
+                if BENCHMARK_LARGE_BLOCKS.load(Ordering::Relaxed) =>
+            {
+                if rlp_length > BENCHMARK_RLP_BLOCK_SIZE {
+                    return Err(ConsensusError::BlockTooLarge {
+                        rlp_length,
+                        max_rlp_length: BENCHMARK_RLP_BLOCK_SIZE,
+                    });
+                }
+                validate_body_against_header(block.body(), block.header())
+            }
+            result => result,
+        }
     }
 
     fn is_transient_error(&self, error: &ConsensusError) -> bool {

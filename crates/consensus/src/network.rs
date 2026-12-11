@@ -21,7 +21,7 @@ use eyre::OptionExt as _;
 
 use crate::{
     Args,
-    consensus::{Digest, block::Block},
+    consensus::{Digest, block::Block, coded},
     dkg,
 };
 
@@ -47,6 +47,23 @@ pub(crate) fn max_message_size(max_participants: NonZeroU32) -> u32 {
         ),
         mux::prefixed(dkg::max_message_size(max_participants)),
     ])
+}
+
+/// The coding certificate and the extra parent commitment change the backfill size.
+pub(crate) fn coded_max_message_size(max_participants: NonZeroU32) -> eyre::Result<u32> {
+    let n = max_participants.get();
+    eyre::ensure!(
+        (4..=49_153).contains(&n),
+        "Reed–Solomon coded consensus supports 4 to 49153 peers"
+    );
+    Ok(commonware_p2p::max_message_size([
+        mux::prefixed(simplex::max_payload_size::<
+            Scheme<PublicKey, MinSig>,
+            coded::Commitment,
+        >(n)),
+        marshal::max_payload_size::<coded::Variant, Scheme<PublicKey, MinSig>>(n, &()),
+        mux::prefixed(dkg::max_message_size(max_participants)),
+    ]))
 }
 
 /// Pins the v2026.9.0 wire protocol (SAKE V0, CUPS V0) so that validators on
@@ -80,7 +97,18 @@ pub(crate) async fn instantiate(
 )> {
     // TODO: Find out why `union_unique` should be used. This is the only place
     // where `NAMESPACE` is used at all. We follow alto's example for now.
-    let namespace = commonware_utils::union_unique(crate::config::NAMESPACE, b"_P2P");
+    let namespace = commonware_utils::union_unique(
+        crate::config::NAMESPACE,
+        match (
+            config.bench_erasure_coded_broadcast,
+            config.bench_large_blocks,
+        ) {
+            (true, true) => b"_P2P_BENCH_CODING_LARGE",
+            (true, false) => b"_P2P_BENCH_CODING",
+            (false, true) => b"_P2P_BENCH_LARGE",
+            (false, false) => b"_P2P",
+        },
+    );
     let cfg = lookup::Config {
         namespace,
         handshake: p2p_upgrader(

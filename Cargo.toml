@@ -349,6 +349,7 @@ alloy-pubsub = "2.7.0"
 commonware-actor = "2026.11.0"
 commonware-broadcast = "2026.11.0"
 commonware-codec = "2026.11.0"
+commonware-coding = "2026.11.0"
 commonware-consensus = "2026.11.0"
 commonware-cryptography = { version = "2026.11.0", default-features = false }
 commonware-macros = "2026.11.0"

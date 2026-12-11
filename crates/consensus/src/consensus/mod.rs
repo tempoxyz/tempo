@@ -2,6 +2,7 @@
 
 pub(crate) mod application;
 pub(crate) mod block;
+pub(crate) mod coded;
 pub(crate) mod digest;
 pub(crate) mod engine;
 
