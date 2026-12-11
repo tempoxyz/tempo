@@ -612,6 +612,7 @@ impl TempoPooledTransaction {
         let fee_payer = tx
             .tx()
             .fee_payer_signature
+            .as_ref()
             .and_then(|_| self.fee_payer().ok());
         let access_key = self.keychain_subject().map(|subject| subject.key_id);
         [sender, grant_signer, fee_payer, access_key]

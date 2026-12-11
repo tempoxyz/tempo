@@ -2590,12 +2590,14 @@ mod tests {
         };
 
         let sponsor = PrivateKeySigner::random();
-        signed.tx_mut().fee_payer_signature = Some(Signature::new(U256::ZERO, U256::ZERO, false));
+        signed.tx_mut().fee_payer_signature =
+            Some(Signature::new(U256::ZERO, U256::ZERO, false).into());
         let fee_payer_hash = signed.tx().fee_payer_signature_hash(sender);
         signed.tx_mut().fee_payer_signature = Some(
             sponsor
                 .sign_hash_sync(&fee_payer_hash)
-                .expect("fee payer signing should succeed"),
+                .expect("fee payer signing should succeed")
+                .into(),
         );
 
         (
@@ -2920,7 +2922,8 @@ mod tests {
         signed.tx_mut().fee_payer_signature = Some(
             fee_payer_signer
                 .sign_hash_sync(&fee_payer_hash)
-                .expect("fee payer signing should succeed"),
+                .expect("fee payer signing should succeed")
+                .into(),
         );
         let sponsored = TempoPooledTransaction::new(Recovered::new_unchecked(
             TempoTxEnvelope::AA(signed),
@@ -3006,7 +3009,8 @@ mod tests {
         signed.tx_mut().fee_payer_signature = Some(
             fee_payer_signer
                 .sign_hash_sync(&fee_payer_hash)
-                .expect("fee payer signing should succeed"),
+                .expect("fee payer signing should succeed")
+                .into(),
         );
         let pooled = TempoPooledTransaction::new(Recovered::new_unchecked(
             TempoTxEnvelope::AA(signed),

@@ -33,7 +33,10 @@ use alloy_transport::{
 };
 use http::HeaderValue;
 use std::str::FromStr;
-use tempo_primitives::{AASigned, TempoTxEnvelope, transaction::FEE_PAYER_SIGNATURE_MARKER};
+use tempo_primitives::{
+    AASigned, TempoTxEnvelope,
+    transaction::{FEE_PAYER_SIGNATURE_MARKER, SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH},
+};
 
 /// How sponsored raw transactions are handled by [`RelayTransport`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -165,7 +168,10 @@ impl<D, R> RelayTransport<D, R> {
 
 const SEND_METHODS: &[&str] = &["eth_sendRawTransaction", "eth_sendRawTransactionSync"];
 const SIGN_METHOD: &str = "eth_signRawTransaction";
-const SPONSOR_SIGNED_TX_HEX_LEN_SLACK: usize = 1024;
+/// Hex characters a sponsor may add when it signs: the fee token plus the largest fee payer
+/// signature, an SLH-DSA (`0x06`) one in its RLP byte-string header.
+const SPONSOR_SIGNED_TX_HEX_LEN_SLACK: usize =
+    1024 + 2 * (SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH + 3);
 
 #[rustfmt::skip]
 trait RpcService: tower::Service<RequestPacket, Response = ResponsePacket, Error = TransportError, Future = TransportFut<'static>>
@@ -631,7 +637,8 @@ mod tests {
             tx.fee_payer_signature = Some(
                 fee_payer
                     .sign_hash_sync(&tx.fee_payer_signature_hash(user.address()))
-                    .unwrap(),
+                    .unwrap()
+                    .into(),
             );
         }
         let envelope = TempoTxEnvelope::AA(tx.into_signed(user_sig.into()));
@@ -839,6 +846,45 @@ mod tests {
             inner.header_value(0, "authorization"),
             Some("Bearer sponsor-token".to_string())
         );
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn sign_only_accepts_slh_dsa_sponsor_signature() {
+        use tempo_primitives::{
+            crypto::slh_dsa_test_utils,
+            transaction::{
+                FeePayerSignature, SlhDsa128sSignature, tt_signature::PrimitiveSignature,
+            },
+        };
+
+        let unsigned_raw_tx = signed_tempo_aa_raw_tx_with_nonce(false, 1);
+        let unsigned = decode_unsigned_tempo_aa(&unsigned_raw_tx).unwrap();
+        let user: alloy_signer_local::PrivateKeySigner = USER_PK.parse().unwrap();
+        let (tx, user_sig, _) = unsigned.into_parts();
+        let mut tx = tx;
+        let key = slh_dsa_test_utils::signing_key(7);
+        let digest = tx.fee_payer_signature_hash(user.address());
+        tx.fee_payer_signature = Some(
+            FeePayerSignature::try_from(PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+                public_key: slh_dsa_test_utils::public_key(&key),
+                signature: slh_dsa_test_utils::sign(&key, &digest).into(),
+            }))
+            .unwrap(),
+        );
+        let signed_raw_tx =
+            hex::encode_prefixed(TempoTxEnvelope::AA(tx.into_signed(user_sig)).encoded_2718());
+        assert!(signed_raw_tx.len() > unsigned_raw_tx.len() + 1024);
+
+        let (default, relay) = (RecordingTransport::default(), RecordingTransport::default());
+        relay.push_success(&signed_raw_tx);
+        default.push_success(&alloy_primitives::B256::ZERO);
+        let mut rpc = RelayTransport::with_config(default, relay, SponsorshipMode::SignOnly, true);
+
+        tower::Service::call(&mut rpc, make_send_raw_tx_request(&unsigned_raw_tx, false))
+            .await
+            .unwrap();
+        assert_eq!(rpc.default.params(0), serde_json::json!([signed_raw_tx]));
     }
 
     #[tokio::test]
