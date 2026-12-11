@@ -154,6 +154,9 @@ fi
 # that Foundry's other dependencies (such as mpp) use onto the local crates,
 # which they don't build against. Tempo's own git patches for other crates (e.g.
 # reth-core) only apply inside the Tempo workspace, so carry them over too.
+# Step 5 aligns evm2 on the crates.io release, so do not carry over a temporary
+# evm2 git pin: Cargo cannot patch crates.io to that git source and that source
+# back to crates.io in the same graph.
 FOUNDRY_CRATES_IO_PATCHED="$(awk '
   /^\[patch\.crates-io\]/ { in_section = 1; next }
   in_section && /^\[/ { exit }
@@ -168,7 +171,7 @@ CRATES_IO_PATCHES="$({
   awk '
     /^\[patch\.crates-io\]/ { in_section = 1; next }
     in_section && /^\[/ { exit }
-    in_section && $1 !~ /^tempo-/ && /^[A-Za-z0-9_-]+ = \{ git = / { print $1 "\t" $0 }
+    in_section && $1 !~ /^(tempo-|evm2)/ && /^[A-Za-z0-9_-]+ = \{ git = / { print $1 "\t" $0 }
   ' "$TEMPO_CARGO"
 })"
 
