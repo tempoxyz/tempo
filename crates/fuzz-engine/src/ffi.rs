@@ -4,7 +4,7 @@
 //! with these. The Tempo L1 harness also declares `tempo_fuzz_genesis_v1` and
 //! `tempo_fuzz_set_genesis_v1`, implemented with [`genesis`] and [`set_genesis`].
 
-use core::ffi::c_int;
+use core::{ffi::c_int, fmt::Display};
 use std::cell::RefCell;
 
 use bincode::Options as _;
@@ -16,7 +16,8 @@ use tempo_fuzz_types::{
 use crate::{Engine, Rejection, rejection::Check};
 
 thread_local! {
-    /// Why the last input this thread executed stopped short, or empty.
+    /// Why the last input this thread executed stopped short, else why the sequencer dropped the
+    /// first transaction it left out, or empty.
     static LAST_REJECTION: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
@@ -34,6 +35,7 @@ pub unsafe fn execute<I: DeserializeOwned, O: Serialize>(
     input: &[u8],
     run: impl FnOnce(I) -> (O, Option<Rejection>),
 ) -> c_int {
+    LAST_REJECTION.with_borrow_mut(String::clear);
     let Ok(input) = bincode_options().deserialize::<I>(input) else {
         record(Some(&Rejection::new(
             ErrorClass::InvalidInput,
@@ -42,7 +44,9 @@ pub unsafe fn execute<I: DeserializeOwned, O: Serialize>(
         return FUZZ_REJECT;
     };
     let (outcome, rejection) = run(input);
-    record(rejection.as_ref());
+    if let Some(rejection) = &rejection {
+        record(Some(rejection));
+    }
     let Ok(outcome) = bincode_options().serialize(&outcome) else {
         record(Some(&Rejection::new(
             ErrorClass::Internal,
@@ -126,8 +130,8 @@ pub fn set_genesis(input: &[u8]) -> c_int {
     }
 }
 
-/// Writes why the last input this thread executed stopped short, as
-/// `tempo_fuzz_last_rejection_v1` does.
+/// Writes why the last input this thread executed stopped short, else why the sequencer dropped
+/// its first left-out transaction, as `tempo_fuzz_last_rejection_v1` does.
 ///
 /// # Safety
 ///
@@ -154,6 +158,16 @@ fn record(rejection: Option<&Rejection>) {
     LAST_REJECTION.with_borrow_mut(|why| {
         why.clear();
         why.push_str(rejection.map_or("", Rejection::reason));
+    });
+}
+
+/// Records why the sequencer left a transaction out of the input being executed, for
+/// [`last_rejection`], unless an earlier one was recorded.
+pub(crate) fn record_dropped(why: impl Display) {
+    LAST_REJECTION.with_borrow_mut(|last| {
+        if last.is_empty() {
+            *last = format!("dropped: {why}");
+        }
     });
 }
 
