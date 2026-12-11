@@ -781,48 +781,66 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn zone_deposit_addresses_are_credited_only_by_channel_payouts() {
+    fn zone_deposit_addresses_are_never_credited_from_t15() {
         assert_eq!(
             tempo_contracts::zones::ZoneDepositAddress::decode(&DEPOSIT).map(|d| d.zone_id),
             Some(1)
         );
-        let pay = |caller| {
-            Some(vec![frame(
+        let pay = |caller, to| {
+            frame(
                 None,
                 caller,
                 TOKEN,
                 ITIP20::transferCall {
-                    to: DEPOSIT,
+                    to,
                     amount: U256::from(3),
                 },
-            )])
+            )
         };
         let credited = |calls| diff_with(true, Vec::new(), 0, &[(HOLDER, -3), (DEPOSIT, 3)], calls);
         let (t15, t14) = (TempoHardfork::T15, TempoHardfork::T14);
+        let reserve = tempo_contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
         assert_eq!(
-            fired_at(ZONE_DEPOSIT_CREDIT, &credited(pay(HOLDER)), t15),
+            fired_at(
+                ZONE_DEPOSIT_CREDIT,
+                &credited(Some(vec![pay(HOLDER, DEPOSIT)])),
+                t15
+            ),
             1
-        );
-        assert_eq!(
-            fired_at(ZONE_DEPOSIT_CREDIT, &credited(pay(HOLDER)), t14),
-            0
         );
         assert_eq!(
             fired_at(
                 ZONE_DEPOSIT_CREDIT,
-                &credited(pay(
-                    tempo_contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS
-                )),
-                t15
+                &credited(Some(vec![pay(HOLDER, DEPOSIT)])),
+                t14
             ),
             0
         );
+        // A channel reserve payout to the deposit address reverts from T15, so none exempts it.
+        assert_eq!(
+            fired_at(
+                ZONE_DEPOSIT_CREDIT,
+                &credited(Some(vec![pay(reserve, DEPOSIT)])),
+                t15
+            ),
+            1
+        );
+        // Nor does an unrelated reserve payout in the same step.
+        assert_eq!(
+            fired_at(
+                ZONE_DEPOSIT_CREDIT,
+                &credited(Some(vec![pay(reserve, OTHER), pay(HOLDER, DEPOSIT)])),
+                t15
+            ),
+            1
+        );
+        assert_eq!(fired_at(ZONE_DEPOSIT_CREDIT, &credited(None), t15), 1);
         let debited = diff_with(
             true,
             Vec::new(),
             0,
             &[(DEPOSIT, -3), (HOLDER, 3)],
-            pay(HOLDER),
+            Some(vec![pay(HOLDER, DEPOSIT)]),
         );
         assert_eq!(fired_at(ZONE_DEPOSIT_CREDIT, &debited, t15), 0);
     }

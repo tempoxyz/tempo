@@ -15,7 +15,8 @@ pub use checks::{CHECKS, CLAIM_AUTHORITY};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signer {
     Root,
-    /// An access key that was an admin key at the block.
+    /// An access key that was an admin key at the block. From T14 (TIP-1137) no key is one: keys
+    /// stored as admin act as regular access keys.
     Admin,
     /// Any other access key.
     Access(Address),
@@ -26,6 +27,8 @@ pub enum Signer {
 pub struct AuthoritySet {
     pub authority: Address,
     pub signer: Signer,
+    /// Whether the update ran at T14 or later, when admin keys no longer exist.
+    pub t14: bool,
 }
 
 /// A claim, judged against `set`, the receiver's latest observed policy update (`None`: none

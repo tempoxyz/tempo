@@ -6,12 +6,15 @@ use std::fmt;
 use alloy_primitives::{Address, B256, Bytes, Log, U256};
 use alloy_sol_types::{SolCall, SolEvent};
 use invariants_core::{check, ensure};
-use tempo_contracts::precompiles::{
-    ITIP20ChannelReserve::{
-        ChannelDescriptor, ChannelOpened, OpeningCommitmentRecorded, Settled, closeCall, openCall,
-        settleCall, topUpCall,
+use tempo_contracts::{
+    precompiles::{
+        ITIP20ChannelReserve::{
+            ChannelDescriptor, ChannelOpened, OpeningCommitmentRecorded, Settled, closeCall,
+            openCall, settleCall, topUpCall,
+        },
+        TIP20_CHANNEL_RESERVE_ADDRESS,
     },
-    TIP20_CHANNEL_RESERVE_ADDRESS,
+    zones::ZoneDepositAddress,
 };
 use tempo_precompiles::{
     storage::{Mapping, StorageKey},
@@ -101,6 +104,8 @@ impl fmt::Display for StateWrite {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opened {
     pub id: B256,
+    /// The payee the call named.
+    pub payee: Address,
     pub salt: B256,
     /// The voucher signer: the authorized signer, or the payer.
     pub signer: Address,
@@ -224,6 +229,21 @@ pub const CHECKS: &[Check<Channels>] = &[
             )
         },
     },
+    // A deposit address can never submit vouchers, and TIP-20 refuses it as a payout recipient
+    // from T15, so a channel paying one could only lock its deposit until the payer withdraws.
+    // <https://github.com/tempoxyz/tempo/blob/7587e586b0bd22341b9ef7b1409e34cca6d210d3/crates/precompiles/src/tip20_channel_reserve/mod.rs#L173-L181>
+    check! {
+        id: "TEMPO-CR-OPEN-PAYEE",
+        doc: "From T15 no committed open names a zone deposit address as its payee.",
+        tip: "TIP-1094",
+        since: TempoHardfork::T15,
+        over: |m: &Channels| m.opened.iter(),
+        judge: |_, open| ensure!(
+            !ZoneDepositAddress::is_reserved(&open.payee),
+            "{open} committed with deposit-address payee {}",
+            open.payee
+        ),
+    },
     check! {
         id: "TEMPO-CR-TOPUP-COMMITMENT",
         doc: "From T15 a nonzero topUp succeeds only while the signer's configuration commitment equals the channel's opening commitment, or both are zero.",
@@ -342,6 +362,7 @@ impl Channels {
                     set_flag(&mut opened_flags, id, !recorded.is_empty());
                     channels.opened.push(Opened {
                         id,
+                        payee: call.payee,
                         salt: call.salt,
                         signer,
                         committed,
@@ -497,6 +518,7 @@ fn events<E: SolEvent>(logs: &[Log]) -> impl Iterator<Item = E> + '_ {
 
 #[cfg(test)]
 mod tests {
+    use alloy_primitives::address;
     use invariants_core::Report;
 
     use super::*;
@@ -534,6 +556,7 @@ mod tests {
             }],
             opened: vec![Opened {
                 id: ID,
+                payee: Address::repeat_byte(0x44),
                 salt: SALT,
                 signer: SIGNER,
                 committed: Some(committed),
@@ -629,6 +652,16 @@ mod tests {
         m.t15 = false;
         m.opened[0].commitment = None;
         assert_eq!(broken(&m, TempoHardfork::T14), ["TEMPO-CR-OPEN-COMMITMENT"]);
+    }
+
+    #[test]
+    fn an_open_paying_a_deposit_address_breaks_open_payee_from_t15() {
+        let mut m = opened(false);
+        m.opened[0].payee = address!("0x00000001fcfcfcfcfcfcfcfcfc01aabbccddeeff");
+        assert_eq!(broken(&m, TempoHardfork::T15), ["TEMPO-CR-OPEN-PAYEE"]);
+        m.t15 = false;
+        m.opened[0].commitment = None;
+        assert_eq!(broken(&m, TempoHardfork::T14), Vec::<String>::new());
     }
 
     #[test]

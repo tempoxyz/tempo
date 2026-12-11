@@ -8,7 +8,9 @@ use std::{
     io,
 };
 
+use alloy_consensus::BlockHeader as _;
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, Log, U256, keccak256};
+use alloy_rlp::decode_exact;
 use alloy_sol_types::{
     SolError as _, SolEvent as _, SolEventInterface as _, SolInterface as _, SolValue as _,
 };
@@ -17,6 +19,7 @@ use evm2::{
     evm::{AccountInfo, Database as _},
 };
 use invariants_core::{Effects, Frame, Outcome, Report};
+use tempo_chainspec::TempoHardforks as _;
 use tempo_contracts::{
     MULTICALL3_ADDRESS, PERMIT2_ADDRESS,
     precompiles::{
@@ -25,6 +28,7 @@ use tempo_contracts::{
     },
     zones::{
         DecryptionData, Deposit, DepositType,
+        IZoneAddressRegistry::MasterRegistered,
         IZoneIdentity::{
             IZoneIdentityCalls, IZoneIdentityEvents as Event, MemberAdded, MemberRemoved,
         },
@@ -39,8 +43,8 @@ use tempo_contracts::{
             requestWithdrawal_1Call,
         },
         LegacyWithdrawalBounceBackProcessed, Unauthorized, VirtualDeposit,
-        WithdrawalBounceBackDeposit, WithdrawalBounceBackProcessed, ZONE_IDENTITY_ADDRESS,
-        ZoneDepositAddress, ZoneIdentityError,
+        WithdrawalBounceBackDeposit, WithdrawalBounceBackProcessed, ZONE_ADDRESS_REGISTRY_ADDRESS,
+        ZONE_IDENTITY_ADDRESS, ZoneDepositAddress, ZoneIdentityError,
         ZonePortal::Role,
     },
 };
@@ -51,10 +55,10 @@ use tempo_invariants::{
     Ran,
     zone_protocol::{
         self, AddressKeys, BoundaryCode, CallEnd, Checkpoint, CreditEvent, EntryKind, Executed,
-        Forged, Identity, IdentityCall, MirroredWrite, Movement, OutboxConfig, OutboxSetter,
-        OutboxSetting, PausedRead, QueueEntry, QueuePositions, RefusedIdentityCall,
-        RefusedTransfer, Route, ScopedRead, Settled, Settlement, TransferCall, Withdrawal,
-        WithdrawalCap, WithdrawalIdentity,
+        Forged, Forks, Identity, IdentityCall, MasterRegistry, MirroredWrite, Movement,
+        OutboxConfig, OutboxSetter, OutboxSetting, PausedRead, QueueEntry, QueuePositions,
+        RefusedIdentityCall, RefusedTransfer, Registered, Route, ScopedRead, Settled, Settlement,
+        TransferCall, Withdrawal, WithdrawalCap, WithdrawalIdentity,
     },
 };
 use tempo_precompiles::{
@@ -67,7 +71,7 @@ use tempo_precompiles::{
     tip403_registry::{AuthRole, TIP403Registry},
     zone_factory::ZonePortalStorage,
 };
-use tempo_primitives::TempoAddressExt as _;
+use tempo_primitives::{TempoAddressExt as _, TempoHeader};
 use zone_evm::ZoneEvmConfig;
 use zone_precompiles::{
     L1StorageReader as _, ZoneOutbox,
@@ -331,6 +335,7 @@ impl Reads<'_, '_> {
             checkpoint: if user { None } else { self.checkpoint() },
             boundary: Vec::new(),
             outbox_config,
+            registry: self.registry(),
         }
     }
 
@@ -1146,12 +1151,62 @@ impl Reads<'_, '_> {
                 }
             }
         }
+        // A zone runs Tempo's hardfork schedule, so it tells Tempo's fork at the header.
+        let forks = decode_exact::<TempoHeader>(&call.header)
+            .ok()
+            .map(|header| Forks {
+                tempo: self
+                    .state
+                    .evm_config()
+                    .chain_spec()
+                    .tempo_hardfork_at(header.timestamp()),
+                zone: spec,
+            });
         Some(Settlement {
             entries,
             unmatched,
             misordered,
             positions,
             parked,
+            forks,
+        })
+    }
+
+    /// What the step did to the zone address registry; `None` when it changed none of its slots
+    /// and emitted no event, or when its next master ID is unread.
+    fn registry(&self) -> Option<MasterRegistry> {
+        let effects = self.effects();
+        let events = effects.events::<MasterRegistered>(ZONE_ADDRESS_REGISTRY_ADDRESS);
+        let changed: BTreeSet<U256> = effects
+            .changes_at(ZONE_ADDRESS_REGISTRY_ADDRESS)
+            .filter(|change| change.before != change.after)
+            .map(|change| change.slot)
+            .collect();
+        if events.is_empty() && changed.is_empty() {
+            return None;
+        }
+        let registry = ZoneAddressRegistry::new();
+        let next = &registry.next_master_id;
+        let mut explained = BTreeSet::from([next.slot()]);
+        let registered = events
+            .into_iter()
+            .map(|event| {
+                let id = u32::from_be_bytes(event.masterId.0);
+                let recipient = &registry.recipients[id];
+                let creator = &registry.creators[id];
+                let record = &registry.registrations[event.requestHash];
+                explained.extend([recipient.slot(), creator.slot(), record.slot()]);
+                Registered {
+                    stored: self.after(recipient).zip(self.after(creator)),
+                    record: self.before(record).zip(self.after(record)),
+                    event,
+                }
+            })
+            .collect();
+        Some(MasterRegistry {
+            next: (self.before(next)?, self.after(next)?),
+            registered,
+            unexplained: changed.difference(&explained).copied().collect(),
         })
     }
 

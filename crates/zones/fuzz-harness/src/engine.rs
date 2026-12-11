@@ -28,7 +28,8 @@ use tempo_contracts::{
     precompiles::{IAccountKeychain, INonce, IStorageCredits, ITIP20},
     zones::{
         ChaumPedersenProof, DecryptionData, DepositType, EnabledToken, IZoneInbox, IZoneOutbox,
-        QueuedDeposit, WithdrawalBounceBackDeposit, tempo_state::TempoState,
+        LegacyWithdrawalBounceBackProcessed, QueuedDeposit, WithdrawalBounceBackDeposit,
+        WithdrawalBounceBackProcessed, tempo_state::TempoState,
     },
 };
 use tempo_evm::TempoEvm;
@@ -643,14 +644,7 @@ impl Engine for Zone {
             let Some((status, logs)) = end else {
                 continue;
             };
-            let credited = logs
-                .iter()
-                .filter(|log| {
-                    log.address == ZONE_INBOX_ADDRESS
-                        && log.topics().first()
-                            == Some(&<IZoneInbox::DepositProcessed as SolEvent>::SIGNATURE_HASH)
-                })
-                .count();
+            let credited = decrypted_credits(&logs);
             probed.push(Forged {
                 fault: fault.name(),
                 refunds: fault == AdvanceFault::CorruptProofs,
@@ -1076,6 +1070,37 @@ fn system_tx(chain_id: u64, to: Address, input: Vec<u8>) -> Recovered<TempoTxEnv
     )
 }
 
+/// The credits among `logs` that rest on a decryption: one per `DepositProcessed`, or each TIP-20
+/// mint that no `VirtualDepositProcessed` or bounce-back credit, which need none, announces, if
+/// more. A mint the inbox made without announcing it counts too.
+fn decrypted_credits(logs: &[Log]) -> usize {
+    let inbox_events = |events: &[B256]| {
+        logs.iter()
+            .filter(|log| {
+                log.address == ZONE_INBOX_ADDRESS
+                    && log
+                        .topics()
+                        .first()
+                        .is_some_and(|topic| events.contains(topic))
+            })
+            .count()
+    };
+    let deposits = inbox_events(&[IZoneInbox::DepositProcessed::SIGNATURE_HASH]);
+    let undecrypted = inbox_events(&[
+        IZoneInbox::VirtualDepositProcessed::SIGNATURE_HASH,
+        WithdrawalBounceBackProcessed::SIGNATURE_HASH,
+        LegacyWithdrawalBounceBackProcessed::SIGNATURE_HASH,
+    ]);
+    let mints = logs
+        .iter()
+        .filter(|log| {
+            is_tip20_prefix(log.address)
+                && log.topics().first() == Some(&ITIP20::Mint::SIGNATURE_HASH)
+        })
+        .count();
+    deposits.max(mints.saturating_sub(undecrypted))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,5 +1116,36 @@ mod tests {
     #[test_case(ACCOUNT_KEYCHAIN_ADDRESS, IAccountKeychain::getKeyCall { account: OWNER, keyId: OTHER }.abi_encode() => OWNER)]
     fn views_run_as_the_account_a_scoped_getter_reads(target: Address, data: Vec<u8>) -> Address {
         Zone::new(L1::state(L1StateInput::default()), [], []).view_caller(target, &data)
+    }
+
+    const MINT: B256 = ITIP20::Mint::SIGNATURE_HASH;
+    const DEPOSIT: B256 = IZoneInbox::DepositProcessed::SIGNATURE_HASH;
+    const VIRTUAL: B256 = IZoneInbox::VirtualDepositProcessed::SIGNATURE_HASH;
+    const BOUNCE_BACK: B256 = WithdrawalBounceBackProcessed::SIGNATURE_HASH;
+    const LEGACY_BOUNCE_BACK: B256 = LegacyWithdrawalBounceBackProcessed::SIGNATURE_HASH;
+
+    /// The decrypted credits of logs with these first topics: pathUSD's mints and the inbox's
+    /// events.
+    #[test_case(&[] => 0)]
+    #[test_case(&[MINT, DEPOSIT] => 1)]
+    #[test_case(&[MINT, VIRTUAL] => 0)]
+    #[test_case(&[MINT, BOUNCE_BACK] => 0)]
+    #[test_case(&[MINT, LEGACY_BOUNCE_BACK] => 0)]
+    #[test_case(&[MINT] => 1)]
+    #[test_case(&[MINT, VIRTUAL, MINT] => 1)]
+    #[test_case(&[DEPOSIT] => 1)]
+    fn decrypted_credits_count_deposits_and_unannounced_mints(events: &[B256]) -> usize {
+        let logs: Vec<Log> = events
+            .iter()
+            .map(|&event| {
+                let address = if event == MINT {
+                    PATH_USD_ADDRESS
+                } else {
+                    ZONE_INBOX_ADDRESS
+                };
+                Log::new_unchecked(address, vec![event], Bytes::new())
+            })
+            .collect();
+        decrypted_credits(&logs)
     }
 }
