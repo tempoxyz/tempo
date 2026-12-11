@@ -511,7 +511,6 @@ where
         // build uses the same multiplier, dry build finish and validation feedback.
         let build_plan = payload_build_budget
             .map(|build_budget| self.estimator.build_plan(Instant::now(), build_budget));
-        let validation_latency = build_plan.and_then(|plan| plan.validation_latency());
         let block_build_stop_reason = loop {
             check_cancel!();
 
@@ -1027,10 +1026,8 @@ where
                 max_rlp_length: MAX_RLP_BLOCK_SIZE,
             }));
         }
-        let final_workload = ValidationLatencyWorkload::new(gas_used, total_transactions);
-        let validation_latency_duration = validation_latency
-            .and_then(|estimate| estimate.estimate(final_workload))
-            .unwrap_or(validation_work_duration);
+        // Keep proposal pacing and network sampling consistent with the zero replay reserve.
+        let validation_latency_duration = Duration::ZERO;
 
         self.metrics.payload_build_duration_seconds.record(elapsed);
         let gas_per_second = block.gas_used() as f64 / elapsed.as_secs_f64();

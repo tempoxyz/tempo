@@ -85,7 +85,7 @@ impl BuildPlan {
         &self,
         elapsed: Duration,
         idle_elapsed: Duration,
-        current_workload: ValidationLatencyWorkload,
+        _current_workload: ValidationLatencyWorkload,
     ) -> PayloadBudgetDecision {
         let work_elapsed = elapsed.saturating_sub(idle_elapsed);
         let mut predicted_builder_work = self.build_time_multiplier.apply(work_elapsed);
@@ -94,11 +94,8 @@ impl BuildPlan {
                 predicted_builder_work.max(work_elapsed.saturating_add(self.dry_finish));
         }
 
-        let predicted_validator_work = self
-            .validation_latency
-            .and_then(|estimate| estimate.estimate(current_workload))
-            .map(|estimate| estimate.min(predicted_builder_work))
-            .unwrap_or(predicted_builder_work);
+        // Benchmark deferred verification without charging replay to the builder.
+        let predicted_validator_work = Duration::ZERO;
         let total_reserved = idle_elapsed
             .saturating_add(predicted_builder_work)
             .saturating_add(predicted_validator_work);
