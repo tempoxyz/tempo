@@ -9,12 +9,13 @@ use std::{collections::BTreeMap, fmt};
 
 use alloy_primitives::{Address, B256, U256};
 use tempo_contracts::zones::{
-    IZoneIdentity::IZoneIdentityEvents, IZoneOutbox::WithdrawalRequested,
+    IZoneIdentity::{IZoneIdentityCalls, IZoneIdentityEvents},
+    IZoneOutbox::WithdrawalRequested,
 };
 
 mod checks;
 
-pub use checks::CHECKS;
+pub use checks::{CHECKS, admitted};
 
 /// What one zone step did to TIP-20 balances, the ZoneIdentity registry and the withdrawal queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,6 +366,58 @@ pub struct Identity {
     /// The sending and receiving halves of each `(from org, to org, token)` edge an
     /// `EdgeUpdated` event names, before the step; unread ones are left out.
     pub edges: BTreeMap<(u64, u64, Address), (bool, bool)>,
+    /// Each registry call a user transaction made that reverted with one of the registry's
+    /// access errors, while the step left the registry unchanged; empty when calls were not
+    /// traced or the registrar is unread.
+    pub refused: Vec<RefusedIdentityCall>,
+    /// Each transfer-family call a user transaction made that reverted with `OrgPolicyForbids`
+    /// while the zone enforced ZoneIdentity and the step left the registry unchanged.
+    pub refused_transfers: Vec<RefusedTransfer>,
+}
+
+/// A registry call refused with `Unauthorized`, `UnknownOrg`, `InvalidAddress` or
+/// `AlreadyMember`, beside the registry as the step found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedIdentityCall {
+    /// `msg.sender` of the call.
+    pub caller: Address,
+    pub call: IZoneIdentityCalls,
+    /// The registrar in effect, zero once `AccessPolicy` abdication took effect.
+    pub registrar: Address,
+    /// The highest org ID.
+    pub org_count: u64,
+    /// The admin of each org the call names, zero for none.
+    pub admins: BTreeMap<u64, Address>,
+    /// The org of each account the call names, 0 for none.
+    pub members: BTreeMap<Address, u64>,
+    /// The accounts the call names that no org may hold: zero, virtual or a zone precompile.
+    pub reserved: Vec<Address>,
+}
+
+impl fmt::Display for RefusedIdentityCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?} from {}", self.call, self.caller)
+    }
+}
+
+/// A transfer-family call refused with `OrgPolicyForbids`, beside the route the registry gave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefusedTransfer {
+    pub token: Address,
+    /// The owner whose funds would move.
+    pub from: Address,
+    pub to: Address,
+    pub route: Route,
+}
+
+impl fmt::Display for RefusedTransfer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "a transfer of {} from {} to {}",
+            self.token, self.from, self.to
+        )
+    }
 }
 
 impl fmt::Display for Identity {

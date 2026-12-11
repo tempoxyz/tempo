@@ -561,6 +561,28 @@ fn registry_changes_are_judged_against_the_registrar_and_org_admins() {
     }
 }
 
+#[test]
+fn refused_registry_calls_and_transfers_are_judged_against_the_rules() {
+    let outsider = address!("00000000000000000000000000000000000000e5");
+    // The sender is not the registrar here, so the registry refuses it an org.
+    let create = IZoneIdentity::createOrgCall { admin: SENDER };
+    let outcome = execute(
+        TempoHardfork::T15,
+        l1_registered(true, RECIPIENT),
+        vec![vec![
+            call(0, ZONE_IDENTITY_ADDRESS, create.abi_encode()),
+            // The outsider is in no org, so no edge reaches it.
+            transfer(1, outsider, 1),
+        ]],
+    );
+    let reverted = |index| (TxIndex::Input(index), TxOutcome::Revert);
+    assert_eq!(receipts(&outcome), [ADVANCED, reverted(0), reverted(1)]);
+    for id in ["TEMPO-ZONE-IDENTITY-LIVE", "TEMPO-ZONE-TRANSFER-LIVE"] {
+        let counts = &outcome.invariant_counts[id];
+        assert!(counts.armed > 0, "{id} never armed: {counts:?}");
+    }
+}
+
 /// An empty block on `fork`, its input edited by `edit`.
 fn empty_block(
     fork: TempoHardfork,

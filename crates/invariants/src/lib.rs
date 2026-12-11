@@ -27,6 +27,7 @@ pub mod configurable_account;
 pub mod dex;
 pub mod fee_amm;
 pub mod keychain;
+pub mod liveness;
 pub mod model;
 pub mod receive_policy;
 pub mod signature_verifier;
@@ -239,6 +240,12 @@ areas! {
     }
     ChannelReserve {
         model: channel_reserve::check => [channel_reserve::CHECKS],
+    }
+    ReserveLiveness {
+        model: liveness::check_reserve => [liveness::RESERVE_CHECKS],
+    }
+    AccountLiveness {
+        model: liveness::check_accounts => [liveness::ACCOUNT_CHECKS],
     }
     Tx {
         tx: [tx::CHECKS, configurable_account::TX_CHECKS],

@@ -13,13 +13,99 @@ use tempo_primitives::TempoAddressExt as _;
 
 use super::{
     CallEnd, Checkpoint, EntryKind, Executed, Identity, Movement, OutboxSetting, QueuePositions,
-    Settled,
+    RefusedIdentityCall, Settled,
 };
 use crate::{Check, TempoHardfork, Verdict};
+use tempo_contracts::zones::IZoneIdentity::IZoneIdentityCalls as IdentityCalls;
 
 /// A zone step against the protocol rules its transfers, supply changes, registry changes and
 /// withdrawal requests follow.
+/// Whether TIP-1180's permission model admits `refused`'s call against the registry it ran on,
+/// `None` for a view or a call whose org or account the producer did not read.
+pub fn admitted(refused: &RefusedIdentityCall) -> Option<bool> {
+    let RefusedIdentityCall {
+        caller,
+        call,
+        registrar,
+        org_count,
+        admins,
+        members,
+        reserved,
+    } = refused;
+    let caller = *caller;
+    let registrar_ok = !registrar.is_zero() && caller == *registrar;
+    let admin = |org: u64| admins.get(&org).copied();
+    let administers =
+        |org: u64| admin(org).map(|admin| org != 0 && !admin.is_zero() && admin == caller);
+    let exists = |org: u64| org <= *org_count;
+    let org_of = |account: &Address| members.get(account).copied();
+    Some(match call {
+        IdentityCalls::createOrg(c) => registrar_ok && !c.admin.is_zero(),
+        IdentityCalls::setOrgAdmin(c) => {
+            registrar_ok && c.orgId != 0 && exists(c.orgId) && !c.admin.is_zero()
+        }
+        IdentityCalls::addMembers(c) => {
+            let mut free = true;
+            for account in &c.accounts {
+                free &= !reserved.contains(account) && org_of(account)? == 0;
+            }
+            administers(c.orgId)? && free
+        }
+        IdentityCalls::removeMember(c) => {
+            let org = org_of(&c.account)?;
+            org != 0 && administers(org)?
+        }
+        IdentityCalls::setEdge(c) => {
+            let sending = c.fromOrg != 0 && administers(c.fromOrg)?;
+            let receiving = c.toOrg != 0 && administers(c.toOrg)?;
+            (sending || receiving)
+                && exists(c.fromOrg)
+                && exists(c.toOrg)
+                && c.fromOrg != 0
+                && c.toOrg != 0
+        }
+        IdentityCalls::setL1Target(c) => administers(c.orgId)? && !c.target.is_zero(),
+        IdentityCalls::setL1Policy(c) => administers(c.orgId)?,
+        IdentityCalls::setReader(c) => {
+            administers(c.orgId)? && c.readers.iter().all(|reader| !reader.is_zero())
+        }
+        _ => return None,
+    })
+}
+
 pub const CHECKS: &[Check<Executed>] = &[
+    // The converse of TEMPO-ZONE-IDENTITY-AUTHORITY: a call the permission model admits is not
+    // refused for access.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1180.md#L48-L84>
+    check! {
+        id: "TEMPO-ZONE-IDENTITY-LIVE",
+        doc: "A ZoneIdentity call reverts with Unauthorized, UnknownOrg, InvalidAddress or AlreadyMember only when TIP-1180's permission model refuses it: the registrar creates orgs and replaces admins, an org's admin adds accounts in no org that may join, removes its members, sets its half of an edge between existing orgs other than 0, and sets its Tempo rules and nonzero readers.",
+        tip: "TIP-1180",
+        since: TempoHardfork::T15,
+        over: |m: &Executed| m.identity.refused.iter().filter(|_| m.user),
+        judge: |_, refused| {
+            let admitted = admitted(refused)?;
+            ensure!(!admitted, "{refused} was refused though the permission model admits it")
+        },
+    },
+    // The converse of TEMPO-ZONE-TRANSFER-ADMISSION for the org check.
+    // <https://github.com/tempoxyz/tempo/blob/ff96dd676cc3aba0a972dc5e224596b98ac2bd01/tips/tip-1180.md#L86-L94>
+    check! {
+        id: "TEMPO-ZONE-TRANSFER-LIVE",
+        doc: "While ZoneIdentity is enforced, a transfer reverts with OrgPolicyForbids only when its sender or recipient is in org 0 or the edge between their orgs lacks a half for the token.",
+        tip: "TIP-1180",
+        since: TempoHardfork::T15,
+        over: |m: &Executed| m.identity.refused_transfers.iter().filter(|_| m.user),
+        judge: |_, refused| {
+            let r = refused.route;
+            ensure!(
+                !(r.from_org != 0 && r.to_org != 0 && r.from_ok && r.to_ok),
+                "{refused} was refused with OrgPolicyForbids along org {} to org {}, an edge both orgs allow",
+                r.from_org,
+                r.to_org
+            )
+        },
+    },
     // A user transaction moves a TIP-20 between zone accounts only while the portal enforces
     // ZoneIdentity at the anchor (never before T15), never to a deposit address, and a nonzero
     // amount only along an edge both orgs allow.
@@ -1085,7 +1171,7 @@ mod tests {
 
     /// A user transaction that transfers along an edge, claims a refund, requests a withdrawal
     /// of 100 with a fee of 5, and has the registrar create org 3 whose admin adds Bob to it.
-    fn executed() -> Executed {
+    pub(super) fn executed() -> Executed {
         let created = Event::OrgCreated(OrgCreated {
             orgId: 3,
             admin: ALICE,
@@ -1126,6 +1212,7 @@ mod tests {
                 admins: [(3, (Address::ZERO, ALICE))].into(),
                 members: [(BOB, (0, 3))].into(),
                 edges: BTreeMap::new(),
+                ..Default::default()
             },
             removed: [(Address::repeat_byte(0xca), false)].into(),
             transfer_calls: None,
@@ -2260,5 +2347,180 @@ mod tests {
             events: vec![edge(true, true)],
         });
         assert_eq!(broken(&m), Vec::<String>::new());
+    }
+}
+
+#[cfg(test)]
+mod liveness_tests {
+    use alloy_primitives::Address;
+    use invariants_core::Report;
+    use tempo_contracts::zones::IZoneIdentity;
+
+    use super::*;
+    use crate::zone_protocol::{RefusedTransfer, Route};
+
+    const REGISTRAR: Address = Address::repeat_byte(0xbb);
+    const ADMIN: Address = Address::repeat_byte(0xa1);
+    const OTHER: Address = Address::repeat_byte(0xa2);
+    const ALICE: Address = Address::repeat_byte(0x11);
+
+    fn refused(caller: Address, call: IdentityCalls) -> RefusedIdentityCall {
+        RefusedIdentityCall {
+            caller,
+            call,
+            registrar: REGISTRAR,
+            org_count: 2,
+            admins: [
+                (0, Address::ZERO),
+                (1, ADMIN),
+                (2, OTHER),
+                (3, Address::ZERO),
+            ]
+            .into(),
+            members: [(ALICE, 0), (ADMIN, 1), (Address::ZERO, 0)].into(),
+            reserved: vec![Address::ZERO],
+        }
+    }
+
+    fn breaks(m: &Executed) -> Vec<String> {
+        let mut report = Report::default();
+        report.run(CHECKS, m, Some(&TempoHardfork::T15));
+        report
+            .violations
+            .into_iter()
+            .map(|v| v.id.into_owned())
+            .filter(|id| id.ends_with("-LIVE"))
+            .collect()
+    }
+
+    #[test]
+    fn the_permission_model_decides_refused_registry_calls() {
+        use IZoneIdentity::*;
+        let edge = |from, to| {
+            IdentityCalls::setEdge(setEdgeCall {
+                fromOrg: from,
+                toOrg: to,
+                tokens: vec![],
+                allowed: true,
+            })
+        };
+        let add = |org, account| {
+            IdentityCalls::addMembers(addMembersCall {
+                orgId: org,
+                accounts: vec![account],
+            })
+        };
+        for (caller, call, want) in [
+            (
+                REGISTRAR,
+                IdentityCalls::createOrg(createOrgCall { admin: ADMIN }),
+                true,
+            ),
+            (
+                ADMIN,
+                IdentityCalls::createOrg(createOrgCall { admin: ADMIN }),
+                false,
+            ),
+            (
+                REGISTRAR,
+                IdentityCalls::createOrg(createOrgCall {
+                    admin: Address::ZERO,
+                }),
+                false,
+            ),
+            (
+                REGISTRAR,
+                IdentityCalls::setOrgAdmin(setOrgAdminCall {
+                    orgId: 2,
+                    admin: ADMIN,
+                }),
+                true,
+            ),
+            (
+                REGISTRAR,
+                IdentityCalls::setOrgAdmin(setOrgAdminCall {
+                    orgId: 3,
+                    admin: ADMIN,
+                }),
+                false,
+            ),
+            (
+                REGISTRAR,
+                IdentityCalls::setOrgAdmin(setOrgAdminCall {
+                    orgId: 0,
+                    admin: ADMIN,
+                }),
+                false,
+            ),
+            (ADMIN, add(1, ALICE), true),
+            (ADMIN, add(1, ADMIN), false),
+            (ADMIN, add(1, Address::ZERO), false),
+            (OTHER, add(1, ALICE), false),
+            (
+                ADMIN,
+                IdentityCalls::removeMember(removeMemberCall { account: ADMIN }),
+                true,
+            ),
+            (
+                ADMIN,
+                IdentityCalls::removeMember(removeMemberCall { account: ALICE }),
+                false,
+            ),
+            (ADMIN, edge(1, 2), true),
+            (OTHER, edge(1, 2), true),
+            (ADMIN, edge(1, 0), false),
+            (ADMIN, edge(1, 3), false),
+            (ALICE, edge(1, 2), false),
+            (
+                ADMIN,
+                IdentityCalls::setReader(setReaderCall {
+                    orgId: 1,
+                    readers: vec![ALICE],
+                    allowed: true,
+                }),
+                true,
+            ),
+            (
+                ADMIN,
+                IdentityCalls::setReader(setReaderCall {
+                    orgId: 1,
+                    readers: vec![Address::ZERO],
+                    allowed: true,
+                }),
+                false,
+            ),
+        ] {
+            let r = refused(caller, call);
+            assert_eq!(admitted(&r), Some(want), "{r}");
+        }
+    }
+
+    #[test]
+    fn a_refused_call_or_transfer_the_rules_admit_breaks() {
+        let mut m = super::tests::executed();
+        m.user = true;
+        m.identity.refused.push(refused(
+            REGISTRAR,
+            IdentityCalls::createOrg(IZoneIdentity::createOrgCall { admin: ADMIN }),
+        ));
+        let route = |from_ok, to_ok| Route {
+            from_org: 1,
+            to_org: 2,
+            from_ok,
+            to_ok,
+        };
+        m.identity.refused_transfers.push(RefusedTransfer {
+            token: Address::repeat_byte(0x20),
+            from: ALICE,
+            to: ADMIN,
+            route: route(true, true),
+        });
+        assert_eq!(
+            breaks(&m),
+            vec!["TEMPO-ZONE-IDENTITY-LIVE", "TEMPO-ZONE-TRANSFER-LIVE"]
+        );
+        m.identity.refused[0].caller = ADMIN;
+        m.identity.refused_transfers[0].route = route(true, false);
+        assert!(breaks(&m).is_empty());
     }
 }

@@ -26,3 +26,5 @@ tempo-primitives.workspace = true
 tempo-precompiles = { workspace = true, features = ["slot-keys"] }
 tempo-primitives = { workspace = true, features = ["test-utils"] }
 test-case.workspace = true
+alloy-signer.workspace = true
+alloy-signer-local.workspace = true

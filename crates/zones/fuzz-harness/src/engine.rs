@@ -458,6 +458,7 @@ impl Engine for Zone {
                 | Area::ValidatorConfig
                 | Area::VirtualAddresses
                 | Area::ConfigurableAccount
+                | Area::AccountLiveness
         )
     }
 

@@ -24,7 +24,9 @@ use tempo_contracts::{
     },
     zones::{
         DecryptionData, Deposit, DepositType,
-        IZoneIdentity::{IZoneIdentityEvents as Event, MemberAdded, MemberRemoved},
+        IZoneIdentity::{
+            IZoneIdentityCalls, IZoneIdentityEvents as Event, MemberAdded, MemberRemoved,
+        },
         IZoneInbox,
         IZoneInbox::{
             DepositFailed, DepositProcessed, RefundClaimed, TokenEnabled,
@@ -37,7 +39,7 @@ use tempo_contracts::{
         },
         LegacyWithdrawalBounceBackProcessed, Unauthorized, VirtualDeposit,
         WithdrawalBounceBackDeposit, WithdrawalBounceBackProcessed, ZONE_IDENTITY_ADDRESS,
-        ZoneDepositAddress,
+        ZoneDepositAddress, ZoneIdentityError,
         ZonePortal::Role,
     },
 };
@@ -49,8 +51,9 @@ use tempo_invariants::{
     zone_protocol::{
         self, AddressKeys, BoundaryCode, CallEnd, Checkpoint, CreditEvent, EntryKind, Executed,
         Forged, Identity, IdentityCall, MirroredWrite, Movement, OutboxConfig, OutboxSetter,
-        OutboxSetting, PausedRead, QueueEntry, QueuePositions, Route, ScopedRead, Settled,
-        Settlement, TransferCall, Withdrawal, WithdrawalCap, WithdrawalIdentity,
+        OutboxSetting, PausedRead, QueueEntry, QueuePositions, RefusedIdentityCall,
+        RefusedTransfer, Route, ScopedRead, Settled, Settlement, TransferCall, Withdrawal,
+        WithdrawalCap, WithdrawalIdentity,
     },
 };
 use tempo_precompiles::{
@@ -281,6 +284,16 @@ impl Reads<'_, '_> {
             BTreeMap::new()
         };
 
+        let mut identity = self.identity(anchor, &portal);
+        if user && spec.is_t15() && !identity_changed {
+            if let Some(registrar) = identity.registrar {
+                identity.refused = self.refused_identity(registrar);
+            }
+            if enforced == Some(true) {
+                identity.refused_transfers = self.refused_transfers();
+            }
+        }
+
         Executed {
             user,
             inbox: ZONE_INBOX_ADDRESS,
@@ -292,7 +305,7 @@ impl Reads<'_, '_> {
             settlement: if user { None } else { self.settlement(&portal) },
             withdrawals,
             withdrawal_index,
-            identity: self.identity(anchor, &portal),
+            identity,
             removed,
             transfer_calls: user.then(|| self.transfer_calls()).flatten(),
             paused: if user {
@@ -503,6 +516,117 @@ impl Reads<'_, '_> {
         Some(reads)
     }
 
+    /// Each registry call that reverted with an access error, beside the registry as the step
+    /// found it; the caller makes sure the step left the registry unchanged.
+    fn refused_identity(&self, registrar: Address) -> Vec<RefusedIdentityCall> {
+        let spec = self.state.env().spec;
+        let identity = ZoneIdentity::new();
+        let Some(org_count) = self.before(&identity.org_count) else {
+            return Vec::new();
+        };
+        self.effects()
+            .calls_to(ZONE_IDENTITY_ADDRESS)
+            .filter(|frame| matches!(frame.kind, invariants_core::CallKind::Call))
+            .filter_map(|frame| {
+                let Outcome::Revert(data) = &frame.outcome else {
+                    return None;
+                };
+                use ZoneIdentityError as E;
+                match ZoneIdentityError::abi_decode(data).ok()? {
+                    E::Unauthorized(_)
+                    | E::UnknownOrg(_)
+                    | E::InvalidAddress(_)
+                    | E::AlreadyMember(_) => {}
+                    E::OrgPolicyForbids(_) => return None,
+                }
+                let call = IZoneIdentityCalls::abi_decode(&frame.input).ok()?;
+                let (orgs, accounts): (Vec<u64>, Vec<Address>) = match &call {
+                    IZoneIdentityCalls::setOrgAdmin(c) => (vec![c.orgId], vec![]),
+                    IZoneIdentityCalls::addMembers(c) => (vec![c.orgId], c.accounts.clone()),
+                    IZoneIdentityCalls::removeMember(c) => (vec![], vec![c.account]),
+                    IZoneIdentityCalls::setEdge(c) => (vec![c.fromOrg, c.toOrg], vec![]),
+                    IZoneIdentityCalls::setL1Target(c) => (vec![c.orgId], vec![]),
+                    IZoneIdentityCalls::setL1Policy(c) => (vec![c.orgId], vec![]),
+                    IZoneIdentityCalls::setReader(c) => (vec![c.orgId], vec![]),
+                    IZoneIdentityCalls::createOrg(_) => (vec![], vec![]),
+                    _ => return None,
+                };
+                let mut members = BTreeMap::new();
+                for account in &accounts {
+                    members.insert(*account, self.before(&identity.members[*account])?);
+                }
+                // A removed member's org is named through its membership.
+                let orgs = orgs.into_iter().chain(members.values().copied());
+                let mut admins = BTreeMap::new();
+                for org in orgs {
+                    admins.insert(org, self.before(&identity.orgs[org].admin)?);
+                }
+                let reserved = accounts
+                    .iter()
+                    .copied()
+                    .filter(|account| {
+                        account.is_zero()
+                            || account.is_virtual()
+                            || zone_precompiles::is_zone_precompile(*account, spec)
+                    })
+                    .collect();
+                Some(RefusedIdentityCall {
+                    caller: frame.caller,
+                    call,
+                    registrar,
+                    org_count,
+                    admins,
+                    members,
+                    reserved,
+                })
+            })
+            .collect()
+    }
+
+    /// Each transfer-family call that reverted with `OrgPolicyForbids`, beside the route the
+    /// registry gave it as the step found it.
+    fn refused_transfers(&self) -> Vec<RefusedTransfer> {
+        let config = abi_decoder_config_for_spec(self.state.env().spec);
+        self.effects()
+            .calls
+            .iter()
+            .flatten()
+            .filter(|frame| is_tip20_prefix(frame.target) && frame.enters(frame.target))
+            .filter_map(|frame| {
+                let Outcome::Revert(data) = &frame.outcome else {
+                    return None;
+                };
+                let ZoneIdentityError::OrgPolicyForbids(_) =
+                    ZoneIdentityError::abi_decode(data).ok()?
+                else {
+                    return None;
+                };
+                use ITIP20::ITIP20Calls as C;
+                let (from, to) = match C::abi_decode_with_config(&frame.input, config).ok()? {
+                    C::transfer(c) => (frame.caller, c.to),
+                    C::transferWithMemo(c) => (frame.caller, c.to),
+                    C::transferFrom(c) => (c.from, c.to),
+                    C::transferFromWithMemo(c) => (c.from, c.to),
+                    _ => return None,
+                };
+                let token = frame.target;
+                let route = self.route(&Movement {
+                    token,
+                    from,
+                    to,
+                    amount: U256::ZERO,
+                    route: None,
+                })?;
+                Some(RefusedTransfer {
+                    token,
+                    from,
+                    to,
+                    route,
+                })
+            })
+            .collect()
+    }
+
     /// The ZoneIdentity route `movement` took, as the registry stood before the step.
     fn route(&self, movement: &Movement) -> Option<Route> {
         let identity = ZoneIdentity::new();
@@ -660,6 +784,8 @@ impl Reads<'_, '_> {
             admins,
             members,
             edges,
+            refused: Vec::new(),
+            refused_transfers: Vec::new(),
         }
     }
 
