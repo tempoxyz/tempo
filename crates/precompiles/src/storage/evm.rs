@@ -676,7 +676,7 @@ where
     }
 
     #[inline]
-    fn amsterdam_eip8037_enabled(&self) -> bool {
+    fn tip1016_enabled(&self) -> bool {
         self.version.feature(EvmFeatures::EIP8037)
     }
 
