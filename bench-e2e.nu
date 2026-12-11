@@ -1373,7 +1373,6 @@ def e2e-generate-summary [results_dir: string] {
         CLICKHOUSE_USER: ""
         CLICKHOUSE_PASSWORD: ""
         BENCH_VICTORIAMETRICS_URL: ""
-        SLACK_BENCH_BOT_TOKEN: ""
         SLACK_BENCH_CHANNEL: ""
     } {
         ^node .github/scripts/bench-e2e-classify.js $results_dir
