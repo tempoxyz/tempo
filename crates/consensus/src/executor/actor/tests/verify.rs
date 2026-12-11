@@ -74,6 +74,64 @@ fn a_verdict_reached_through_ancestors_reports_no_latency() {
 }
 
 #[test_traced]
+fn a_target_another_walk_delivered_reports_no_latency() {
+    deterministic::Runner::default().start(|context| async move {
+        let h = Harness::start_at_genesis(&context);
+        // Keep independent HEAD convergence out of the engine calls.
+        drop(h.build(round(3), GENESIS));
+        let parent = make_block(1, 1, GENESIS);
+        let candidate = make_block(2, 2, parent.digest());
+        let (parent_digest, candidate_digest) = (parent.digest(), candidate.digest());
+        h.execution
+            .script_new_payload(candidate_digest, Ok(PayloadStatusEnum::Syncing));
+        h.execution
+            .script_new_payload(candidate_digest, Ok(PayloadStatusEnum::Valid));
+        h.execution
+            .script_new_payload(parent_digest, Ok(PayloadStatusEnum::Valid));
+        h.execution
+            .script_new_payload(parent_digest, Ok(PayloadStatusEnum::Valid));
+        let mut verify = Box::pin(h.verify(round(2), candidate));
+        assert!(futures::poll!(&mut verify).is_pending());
+        h.wait_until(|| {
+            h.marshal
+                .fulfill_subscription(parent_digest, parent.clone())
+        })
+        .await;
+        verify
+            .await
+            .unwrap()
+            .expect("the candidate is valid once its parent is delivered");
+
+        // The candidate's walk already delivered the parent, so the parent's
+        // own first probe answers from a block the engine executed earlier.
+        let valid = h
+            .verify(round(1), parent)
+            .await
+            .unwrap()
+            .expect("the delivered parent is valid");
+        assert_eq!(
+            valid.validation_latency, None,
+            "a probe of a block another walk delivered does not time its execution"
+        );
+        assert!(
+            h.metrics()
+                .lines()
+                .any(|line| line == "executor_verifications_without_latency_total 2"),
+            "both skipped samples are counted"
+        );
+        assert_eq!(
+            h.execution.new_payloads(),
+            vec![
+                candidate_digest,
+                parent_digest,
+                candidate_digest,
+                parent_digest
+            ]
+        );
+    });
+}
+
+#[test_traced]
 fn verification_selects_only_its_parent_even_when_the_candidate_is_invalid() {
     for status in [
         PayloadStatusEnum::Valid,

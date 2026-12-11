@@ -187,10 +187,11 @@ impl std::fmt::Debug for DeferredCeremonyOutput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ValidBlock {
     /// Time of the block's own `newPayload` call, when the first probe of the
-    /// block answered VALID. `None` when the verification walk also delivered
-    /// ancestors or probed the block again: those calls can execute the
-    /// buffered block together with its ancestors, so their time is not this
-    /// block's validation latency.
+    /// block answered VALID and no other walk had delivered it. `None` when
+    /// the verification walk also delivered ancestors or probed the block
+    /// again, or another walk delivered it first: the execution layer can
+    /// then execute the block inside another call, so the probe's time is
+    /// not this block's validation latency.
     pub(crate) validation_latency: Option<Duration>,
 }
 
