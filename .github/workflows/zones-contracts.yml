@@ -10,6 +10,7 @@ on:
       - "crates/contracts/src/precompiles/zone_factory.rs"
       - ".github/workflows/zones-contracts.yml"
       - ".gitmodules"
+      - ".cargo/config.toml"
   merge_group:
   pull_request:
 
