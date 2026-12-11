@@ -536,21 +536,20 @@ mod serde_impl {
         where
             S: Serializer,
         {
-            // An SLH-DSA verification is too slow to run on every RPC read, so an unverified
-            // SLH-DSA keychain signature serializes the key ID it names from a copy, leaving this
+            // A post-quantum verification is too slow to run on every RPC read, so an unverified
+            // post-quantum keychain signature serializes the key ID it names from a copy, leaving this
             // signature's verified cache empty. Other keychain signatures recover and cache theirs.
-            let signature =
-                match self.signature.as_keychain().and_then(|keychain_signature| {
-                    keychain_signature.with_unverified_slh_dsa_key_id()
-                }) {
-                    Some(keychain_signature) => {
-                        Cow::Owned(TempoSignature::Keychain(keychain_signature))
-                    }
-                    None => {
-                        self.populate_key_id();
-                        Cow::Borrowed(&self.signature)
-                    }
-                };
+            let signature = match self.signature.as_keychain().and_then(|keychain_signature| {
+                keychain_signature.with_unverified_post_quantum_key_id()
+            }) {
+                Some(keychain_signature) => {
+                    Cow::Owned(TempoSignature::Keychain(keychain_signature))
+                }
+                None => {
+                    self.populate_key_id();
+                    Cow::Borrowed(&self.signature)
+                }
+            };
             AASignedHelper {
                 tx: Cow::Borrowed(&self.tx),
                 signature,

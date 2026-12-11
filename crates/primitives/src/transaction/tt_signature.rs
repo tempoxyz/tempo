@@ -664,12 +664,13 @@ impl KeychainSignature {
         Ok(key_id)
     }
 
-    /// For RPC serialization of a signature that carries SLH-DSA and has no verified key ID yet:
-    /// a copy whose `keyId` is the key its approval names (an SLH-DSA key's derived address or a
+    /// For RPC serialization of a signature that carries a post-quantum key and has no verified key
+    /// ID yet:
+    /// a copy whose `keyId` is the key its approval names (a post-quantum key's derived address or a
     /// configurable delegate's account) without verifying it. `None` otherwise.
     ///
     /// The copy's key ID is unverified, so it must not be used to validate a transaction.
-    pub(crate) fn with_unverified_slh_dsa_key_id(&self) -> Option<Self> {
+    pub(crate) fn with_unverified_post_quantum_key_id(&self) -> Option<Self> {
         if self.cached_key_id.get().is_some() {
             return None;
         }
@@ -677,8 +678,16 @@ impl KeychainSignature {
             AccountSignature::Primitive(PrimitiveSignature::SlhDsa128s(signature)) => {
                 signature.address()
             }
+            AccountSignature::Primitive(PrimitiveSignature::MlDsa65(signature)) => {
+                signature.address()
+            }
             AccountSignature::ConfigurableAccount(signature)
-                if signature.has_slh_dsa_approval() =>
+                if signature.signatures().iter().any(|approval| {
+                    matches!(
+                        approval,
+                        PrimitiveSignature::SlhDsa128s(_) | PrimitiveSignature::MlDsa65(_)
+                    )
+                }) =>
             {
                 signature.account()
             }
