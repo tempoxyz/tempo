@@ -355,9 +355,10 @@ fn panicked_with(outcome: &Outcome, kind: PanicKind) -> bool {
 }
 
 /// The verdict on a burn or mint that panicked, `None` for the `UnderOverflow` panic a pool token's
-/// transfer policy lookup raises before T2.
-fn panicked(exit: &Exit, panic: &Panic) -> Option<Verdict> {
-    if exit.policy_panics && panic.kind() == Some(PanicKind::UnderOverflow) {
+/// transfer policy lookup raises before T2 when `own_math_sound` says the call's own arithmetic
+/// cannot have raised it.
+fn panicked(exit: &Exit, panic: &Panic, own_math_sound: bool) -> Option<Verdict> {
+    if own_math_sound && exit.policy_panics && panic.kind() == Some(PanicKind::UnderOverflow) {
         return None;
     }
     Some(Verdict::Broken(format!(
@@ -373,6 +374,18 @@ struct Turn<'a> {
     reserve_user: U256,
     reserve_validator: U256,
     total_supply: U256,
+}
+
+impl Turn<'_> {
+    /// Whether the burn's own LP accounting cannot underflow or overflow: the supply covers the
+    /// burned liquidity and `liquidity * reserve` fits for both tokens.
+    fn math_sound(&self) -> bool {
+        let liquidity = self.burn.liquidity;
+        !liquidity.is_zero()
+            && self.total_supply >= liquidity
+            && liquidity.checked_mul(self.reserve_user).is_some()
+            && liquidity.checked_mul(self.reserve_validator).is_some()
+    }
 }
 
 impl fmt::Display for Turn<'_> {
@@ -447,7 +460,7 @@ pub const CHECKS: &[Check<Exit>] = &[
             Outcome::Halt => Some(Verdict::Broken("halted".to_string())),
             Outcome::Return(_) => Some(Verdict::Holds),
             outcome => match outcome.revert::<GenericContractError>() {
-                Some(ContractError::Panic(panic)) => panicked(e, &panic),
+                Some(ContractError::Panic(panic)) => panicked(e, &panic, turn.math_sound()),
                 _ => ensure!(
                     !turn.burn.access.is_some_and(|a| a.free),
                     "reverted with {outcome:?} with nothing in its way"
@@ -482,7 +495,7 @@ pub const CHECKS: &[Check<Exit>] = &[
                     Some(Verdict::Broken("reverted without an error".to_string()))
                 }
                 Outcome::Revert(_) => match outcome.revert::<GenericContractError>() {
-                    Some(ContractError::Panic(panic)) => panicked(e, &panic),
+                    Some(ContractError::Panic(panic)) => panicked(e, &panic, true),
                     _ => Some(Verdict::Holds),
                 },
             }
@@ -601,5 +614,9 @@ mod tests {
         // Any other panic is still the exit's.
         exit.burns[0].outcome = panic(PanicKind::DivisionByZero);
         assert_eq!(judge(&exit)[1], (2, 2, 1));
+        // So is an `UnderOverflow` the burn's own LP accounting can raise.
+        exit.burns[0].outcome = panic(PanicKind::UnderOverflow);
+        exit.burns[0].liquidity = exit.total_supply + U256::from(1);
+        assert_eq!(judge(&exit)[1].2, 1);
     }
 }
