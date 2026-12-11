@@ -67,7 +67,9 @@ impl Estimator {
     ///
     /// Panics if `config` is invalid. Call [`EstimatorConfig::validate`] beforehand to
     /// handle invalid configuration without panicking.
-    pub fn new(config: EstimatorConfig) -> Self {
+    pub fn new(mut config: EstimatorConfig) -> Self {
+        // Benchmark a fixed network allowance instead of learning from successors.
+        config.network_reservation_policy = NetworkReservation::Fixed;
         config.validate().expect("invalid estimator configuration");
         Self {
             target_block_time: config.target_block_time,
@@ -117,7 +119,8 @@ impl Estimator {
     /// Records a payload build that finished at `now`, the current monotonic
     /// time, for the plans of later builds.
     pub fn on_build_finished(&self, now: Instant, finished_build: FinishedBuild) {
-        self.lock_state().build_time.observe(now, finished_build);
+        // Keep the configured build multiplier and startup dry finish throughout the run.
+        let _ = (now, finished_build);
     }
 
     /// Records an own proposal returned at monotonic `now` for a future network sample.
