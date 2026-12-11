@@ -1,9 +1,9 @@
 //! A transaction, checked once it has run.
 
-use std::{collections::BTreeSet, fmt, sync::Arc};
+use std::{collections::BTreeSet, fmt, hash::Hash, sync::Arc};
 
 use alloy_consensus::{Transaction as _, transaction::TxHashRef as _};
-use alloy_primitives::{Address, KECCAK256_EMPTY, U256, keccak256};
+use alloy_primitives::{Address, FixedBytes, KECCAK256_EMPTY, U256, keccak256};
 use evm2::{
     EvmFeatures, SpecId,
     constants::MAX_INITCODE_SIZE,
@@ -17,9 +17,9 @@ use tempo_contracts::{
 };
 use tempo_hardfork::constants::gas::EXPIRING_NONCE_GAS;
 use tempo_precompiles::{
-    account_keychain::AccountKeychain,
+    account_keychain::{AccountKeychain, AuthorizedKey},
     nonce,
-    storage::{Slot, StorageKey as _},
+    storage::{Mapping, SetHandler, Slot, Storable, StorableType, StorageKey},
     tip_fee_manager::{DEFAULT_FEE_TOKEN, TipFeeManager},
     tip20::TIP20Token,
 };
@@ -353,7 +353,7 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
     },
     check! {
         id: ROLLBACK,
-        doc: "A reverted or halted transaction leaves no storage its calls wrote, including the calls a Tempo AA batch ran before the one that failed. Only bookkeeping outside its execution checkpoint changes: nonce-precompile 2D and expiring nonces; on the fee token (the first TIP-20 it changes) the fee payer's and fee manager's balances, the opted-in supply, and the reward accrual of the fee payer and its reward recipient; the reserves of the fee swap's pools (direct to the validator's token or, from T5, through the fee token's quote token) and the beneficiary's collected fees in the validator's token (on a zone, instead, the fee payer's, zone fee manager's and beneficiary's balances); access-key spending limits; and, with an inline key authorization, any keychain slot.",
+        doc: "A reverted or halted transaction leaves no storage its calls wrote, including the calls a Tempo AA batch ran before the one that failed. Only bookkeeping outside its execution checkpoint changes: nonce-precompile 2D and expiring nonces; on the fee token (the first TIP-20 it changes) the fee payer's and fee manager's balances, the opted-in supply, and the reward accrual of the fee payer and its reward recipient; the reserves of the fee swap's pools (direct to the validator's token or, from T5, through the fee token's quote token) and the beneficiary's collected fees in the validator's token (on a zone, instead, the fee payer's, zone fee manager's and beneficiary's balances); access-key spending limits; and, with an inline key authorization, its writes for its key: the key's row and, unless it makes an admin key, the key's spending limits in the authorization's tokens and, from T3, the key's call scope (its scoped flag and the targets, selectors and recipients sets of the authorization's allowed calls).",
         covers: ["M1", "M2"],
         judge: |state: &TxState| {
             if state.tx.success() {
@@ -526,6 +526,64 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
                 .chain(token_slots)
                 .collect()
         });
+        // An inline key authorization applies before the checkpoint, writing its key's row and,
+        // unless it makes an admin key, which has no restrictions, the key's limits in its tokens
+        // and, from T3, the key's call scope.
+        let authorization = match tx.inner() {
+            TempoTxEnvelope::AA(aa) => aa.tx().key_authorization.as_ref(),
+            _ => None,
+        };
+        let authorization_writes = authorization.map(|authorization| {
+            let keychain = AccountKeychain::new();
+            let row = &keychain.keys[tx.signer()][authorization.key_id];
+            let mut slots: Vec<U256> = (0..AuthorizedKey::SLOTS)
+                .map(|offset| row.base_slot() + U256::from(offset))
+                .collect();
+            if authorization.is_admin() {
+                return slots;
+            }
+            let is_t3 = tx.block.spec.is_t3();
+            let limit_key = AccountKeychain::spending_limit_key(tx.signer(), authorization.key_id);
+            for limit in authorization.limits.iter().flatten() {
+                let state = &keychain.spending_limits[limit_key][limit.token];
+                if is_t3 {
+                    slots.extend([
+                        state.remaining.slot(),
+                        state.max.slot(),
+                        state.period.slot(),
+                        state.period_end.slot(),
+                    ]);
+                } else {
+                    slots.push(state.remaining.slot());
+                }
+            }
+            if is_t3 {
+                // The key's sets start empty: `ensure_no_stale_call_scopes` rejects it otherwise.
+                let key_scope = &keychain.key_scopes[limit_key];
+                let call_scopes = authorization.allowed_calls.as_deref().unwrap_or_default();
+                slots.push(key_scope.is_scoped.slot());
+                slots.extend(set_slots(
+                    &key_scope.targets,
+                    call_scopes.iter().map(|call_scope| call_scope.target),
+                ));
+                for call_scope in call_scopes {
+                    let target_scope = &key_scope.target_scopes[call_scope.target];
+                    let selectors = call_scope
+                        .selector_rules
+                        .iter()
+                        .map(|rule| FixedBytes::from(rule.selector));
+                    slots.extend(set_slots(&target_scope.selectors, selectors));
+                    for rule in &call_scope.selector_rules {
+                        slots.extend(set_slots(
+                            &target_scope.selector_scopes[FixedBytes::from(rule.selector)]
+                                .recipients,
+                            rule.recipients.iter().copied(),
+                        ));
+                    }
+                }
+            }
+            slots
+        });
         let bookkeeping: BTreeSet<(Address, U256)> = fee_writes
             .into_iter()
             .flatten()
@@ -542,17 +600,18 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
                             .map(|slot| (ACCOUNT_KEYCHAIN_ADDRESS, slot))
                     }),
             )
+            .chain(
+                authorization_writes
+                    .into_iter()
+                    .flatten()
+                    .map(|slot| (ACCOUNT_KEYCHAIN_ADDRESS, slot)),
+            )
             .collect();
-        let key_authorized = matches!(
-            tx.inner(),
-            TempoTxEnvelope::AA(aa) if aa.tx().key_authorization.is_some()
-        );
         diff.changes
             .iter()
             .filter(|change| change.before != change.after)
             .filter(|change| match change.address {
                 NONCE_PRECOMPILE_ADDRESS => false,
-                ACCOUNT_KEYCHAIN_ADDRESS if key_authorized => false,
                 address => !bookkeeping.contains(&(address, change.slot)),
             })
             .copied()
@@ -572,6 +631,21 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             rollback_writes,
         },
     );
+}
+
+/// The slots of the keychain's `set` that inserting `values` into it, from empty, writes: its
+/// length, the words of its first values and the positions of `values`.
+fn set_slots<T>(set: &SetHandler<T>, values: impl IntoIterator<Item = T>) -> Vec<U256>
+where
+    T: StorableType<Handler = Slot<T>> + Storable + StorageKey + Hash + Eq + Clone,
+{
+    // A set keeps its values' positions in a mapping at the slot after its own.
+    let positions = Mapping::<T, u32>::new(set.base_slot() + U256::ONE, ACCOUNT_KEYCHAIN_ADDRESS);
+    let mut slots = vec![set.base_slot()];
+    for (index, value) in values.into_iter().enumerate() {
+        slots.extend([set[index].slot(), positions[value].slot()]);
+    }
+    slots
 }
 
 fn is_expiring_nonce(tx: &Tx) -> bool {
@@ -711,7 +785,8 @@ pub(crate) mod tests {
         AASigned, TempoSignature, TempoTransaction,
         test_utils::{actors, tokens},
         transaction::{
-            Call, KeyAuthorization, KeychainSignature, PrimitiveSignature, SignatureType,
+            Call, CallScope, KeyAuthorization, KeychainSignature, PrimitiveSignature, SelectorRule,
+            SignatureType, TokenLimit,
             envelope::{TEMPO_SYSTEM_TX_SENDER, TEMPO_SYSTEM_TX_SIGNATURE},
             tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
         },
@@ -1128,19 +1203,18 @@ pub(crate) mod tests {
         ];
         let rollback_writes = |spec: TempoHardfork,
                                outcome,
-                               key_authorized: bool,
+                               authorization: Option<&KeyAuthorization>,
                                written: &[(Address, U256)]| {
-            let mut aa = TempoTransaction {
+            let aa = TempoTransaction {
                 gas_limit: 1_000_000,
                 calls: vec![Call::new(SPONSOR, Bytes::new())],
+                key_authorization: authorization.map(|authorization| {
+                    authorization
+                        .clone()
+                        .into_signed(PrimitiveSignature::Secp256k1(Signature::test_signature()))
+                }),
                 ..Default::default()
             };
-            if key_authorized {
-                aa.key_authorization = Some(
-                    KeyAuthorization::unrestricted(1, SignatureType::Secp256k1, access_key)
-                        .into_signed(PrimitiveSignature::Secp256k1(Signature::test_signature())),
-                );
-            }
             let block = BlockEnv {
                 beneficiary: validator,
                 ..block_env(spec)
@@ -1205,7 +1279,7 @@ pub(crate) mod tests {
         };
 
         let t4 = TempoHardfork::T4;
-        assert_eq!(rollback_writes(t4, TxOutcome::Revert, false, &[]), (1, 0));
+        assert_eq!(rollback_writes(t4, TxOutcome::Revert, None, &[]), (1, 0));
         for written in [
             other_balance,
             other_token_balance,
@@ -1217,21 +1291,123 @@ pub(crate) mod tests {
             (other, U256::ZERO),
         ] {
             assert_eq!(
-                rollback_writes(t4, TxOutcome::Revert, false, &[written]),
+                rollback_writes(t4, TxOutcome::Revert, None, &[written]),
                 (1, 1),
                 "{written:?}"
             );
         }
         assert_eq!(
-            rollback_writes(TempoHardfork::T5, TxOutcome::Revert, false, &[leg1, leg2]),
+            rollback_writes(TempoHardfork::T5, TxOutcome::Revert, None, &[leg1, leg2]),
+            (1, 0)
+        );
+        // An inline key authorization keeps only its own key's rows, and burns no witness.
+        let t5 = TempoHardfork::T5;
+        let selector = [1, 2, 3, 4];
+        let witness = B256::repeat_byte(9);
+        let authorization = KeyAuthorization::unrestricted(1, SignatureType::Secp256k1, access_key)
+            .with_limits(vec![TokenLimit {
+                token: other_token,
+                limit: U256::ONE,
+                period: 0,
+            }])
+            .with_allowed_calls(vec![CallScope {
+                target: other_token,
+                selector_rules: vec![SelectorRule {
+                    selector,
+                    recipients: vec![other],
+                }],
+            }])
+            .with_witness(witness);
+        let authorized_limit_key = AccountKeychain::spending_limit_key(SENDER, access_key);
+        let authorized_limit = &keychain.spending_limits[authorized_limit_key][other_token];
+        let authorized_scope = &keychain.key_scopes[authorized_limit_key];
+        let target_scope = &authorized_scope.target_scopes[other_token];
+        let limit_max = (ACCOUNT_KEYCHAIN_ADDRESS, authorized_limit.max.slot());
+        let is_scoped = (ACCOUNT_KEYCHAIN_ADDRESS, authorized_scope.is_scoped.slot());
+        let authorized_writes: Vec<_> = [
+            authorized_key.1,
+            authorized_limit.remaining.slot(),
+            limit_max.1,
+            authorized_limit.period.slot(),
+            authorized_limit.period_end.slot(),
+            is_scoped.1,
+        ]
+        .into_iter()
+        .chain(set_slots(&authorized_scope.targets, [other_token]))
+        .chain(set_slots(&target_scope.selectors, [selector.into()]))
+        .chain(set_slots(
+            &target_scope.selector_scopes[selector.into()].recipients,
+            [other],
+        ))
+        .map(|slot| (ACCOUNT_KEYCHAIN_ADDRESS, slot))
+        .collect();
+        assert_eq!(
+            rollback_writes(
+                t5,
+                TxOutcome::Revert,
+                Some(&authorization),
+                &authorized_writes
+            ),
+            (1, 0)
+        );
+        let other_limit_key = AccountKeychain::spending_limit_key(SENDER, other);
+        for written in [
+            keychain.keys[SENDER][other].base_slot(),
+            authorized_scope.targets[1].slot(),
+            authorized_scope.target_scopes[PATH_USD_ADDRESS]
+                .selectors
+                .base_slot(),
+            keychain.key_scopes[other_limit_key].is_scoped.slot(),
+            keychain.key_authorization_witnesses[SENDER][witness].slot(),
+        ] {
+            assert_eq!(
+                rollback_writes(
+                    t5,
+                    TxOutcome::Revert,
+                    Some(&authorization),
+                    &[(ACCOUNT_KEYCHAIN_ADDRESS, written)]
+                ),
+                (1, 1),
+                "{written}"
+            );
+        }
+        // Before T3 a limit sets only its remaining amount, and a key has no call scope.
+        let t2 = TempoHardfork::T2;
+        let unscoped = KeyAuthorization {
+            allowed_calls: None,
+            witness: None,
+            ..authorization
+        };
+        assert_eq!(
+            rollback_writes(
+                t2,
+                TxOutcome::Revert,
+                Some(&unscoped),
+                &authorized_writes[..2]
+            ),
+            (1, 0)
+        );
+        for written in [limit_max, is_scoped] {
+            assert_eq!(
+                rollback_writes(t2, TxOutcome::Revert, Some(&unscoped), &[written]),
+                (1, 1),
+                "{written:?}"
+            );
+        }
+        // An admin key has no restrictions.
+        let admin = KeyAuthorization::unrestricted(1, SignatureType::Secp256k1, access_key)
+            .into_admin(SENDER);
+        let t6 = TempoHardfork::T6;
+        assert_eq!(
+            rollback_writes(t6, TxOutcome::Revert, Some(&admin), &[authorized_key]),
             (1, 0)
         );
         assert_eq!(
-            rollback_writes(t4, TxOutcome::Revert, true, &[authorized_key]),
-            (1, 0)
+            rollback_writes(t6, TxOutcome::Revert, Some(&admin), &[is_scoped]),
+            (1, 1)
         );
         assert_eq!(
-            rollback_writes(t4, TxOutcome::Success, false, &[other_balance]),
+            rollback_writes(t4, TxOutcome::Success, None, &[other_balance]),
             (0, 0)
         );
     }
