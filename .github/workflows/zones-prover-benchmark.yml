@@ -204,6 +204,8 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts
           sparse-checkout-cone-mode: true
+      - name: Private git dependencies
+        uses: ./.github/actions/private-git-deps
       - name: Resolve baseline and feature refs
         id: refs
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0

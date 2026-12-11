@@ -204,6 +204,8 @@ jobs:
           ref: ${{ needs.resolve-release.outputs.commit_sha }}
           persist-credentials: false
           submodules: recursive
+      - name: Private git dependencies
+        uses: ./.github/actions/private-git-deps
 
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
@@ -555,6 +557,8 @@ jobs:
           ref: ${{ needs.resolve-release.outputs.commit_sha }}
           persist-credentials: false
           submodules: recursive
+      - name: Private git dependencies
+        uses: ./.github/actions/private-git-deps
 
       - name: Install Rust toolchain
         uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
