@@ -52,6 +52,16 @@ impl SignatureVerifier {
             && let Some(keychain_sig) = sig.as_keychain()
             && let Some(delegate) = keychain_sig.signature.as_configurable_account()
         {
+            // SLH-DSA approvals never authorize an access key, and a `configV1` delegate only
+            // where the chain enables TIP-1190.
+            if delegate.has_slh_dsa_approval()
+                || (delegate.uses_tip1190()
+                    && !self
+                        .storage
+                        .with_block_env(|block| block.ext.slh_dsa_owner_signatures))
+            {
+                return Err(SignatureVerifierError::invalid_format().into());
+            }
             if keychain_sig.user_address != account {
                 return Ok(false);
             }
@@ -172,6 +182,14 @@ impl SignatureVerifier {
         let Some(signature) = signature.as_configurable_account() else {
             return Err(SignatureVerifierError::invalid_format().into());
         };
+        // Where TIP-1190 is inactive, an SLH-DSA approval or `configV1` configuration is malformed.
+        if signature.uses_tip1190()
+            && !self
+                .storage
+                .with_block_env(|block| block.ext.slh_dsa_owner_signatures)
+        {
+            return Err(SignatureVerifierError::invalid_format().into());
+        }
         Ok(self
             .verify_configurable_signature(account, hash, signature)?
             .is_some())

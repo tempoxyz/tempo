@@ -237,6 +237,9 @@ impl From<ConfigurableAccountConfigError> for TempoPrecompileError {
             ConfigurableAccountConfigError::DerivedAccountZero => {
                 ConfigurableAccountError::invalid_account()
             }
+            ConfigurableAccountConfigError::ConfigTooLarge => {
+                ConfigurableAccountError::invalid_config()
+            }
         }
         .into()
     }

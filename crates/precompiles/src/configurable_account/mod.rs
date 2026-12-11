@@ -15,7 +15,7 @@ use tempo_contracts::precompiles::{
 };
 use tempo_precompiles_macros::{Storable, contract};
 use tempo_primitives::transaction::{
-    ConfigurableAccountConfig, ConfigurableAccountOwner,
+    AccountConfig, ConfigurableAccountConfig, ConfigurableAccountOwner,
     configurable_account::CONFIGURABLE_ACCOUNT_UPGRADE_DOMAIN,
 };
 
@@ -191,7 +191,7 @@ impl ConfigurableAccount {
     pub fn register(
         &mut self,
         account: Address,
-        config: &ConfigurableAccountConfig,
+        config: &AccountConfig,
         commitment: B256,
     ) -> Result<()> {
         if !self.get_config_commitment(account)?.is_zero() {
@@ -202,7 +202,7 @@ impl ConfigurableAccount {
             commitment,
             ConfigCommitmentWriteGas::Intrinsic,
         )?;
-        self.emit_event(registration_event(account, config))
+        self.emit_event(registration_event(account, config, commitment))
     }
 
     /// One-time storage initialization.
@@ -247,25 +247,47 @@ pub fn config(
     }
 }
 
-/// The `ConfigurableAccountConfigUpdated` event announcing `account`'s initial `config`.
+/// The event announcing `account`'s initial registration at `config`, whose commitment is
+/// `commitment`: `ConfigurableAccountConfigUpdated` for `configV0` and
+/// `ConfigurableAccountConfigV1Updated` for `configV1` (TIP-1190).
 pub fn registration_event(
     account: Address,
-    config: &ConfigurableAccountConfig,
+    config: &AccountConfig,
+    commitment: B256,
 ) -> ConfigurableAccountEvent {
-    ConfigurableAccountEvent::configurable_account_config_updated(
-        account,
-        config.salt,
-        config.version,
-        config.threshold,
-        config
-            .owners
-            .iter()
-            .map(|owner| IConfigurableAccount::ConfigurableAccountOwner {
-                owner: owner.owner,
-                weight: owner.weight,
-            })
-            .collect(),
-    )
+    match config {
+        AccountConfig::V0(config) => ConfigurableAccountEvent::configurable_account_config_updated(
+            account,
+            config.salt,
+            config.version,
+            config.threshold,
+            config
+                .owners
+                .iter()
+                .map(|owner| IConfigurableAccount::ConfigurableAccountOwner {
+                    owner: owner.owner,
+                    weight: owner.weight,
+                })
+                .collect(),
+        ),
+        AccountConfig::V1(config) => {
+            ConfigurableAccountEvent::configurable_account_config_v_1_updated(
+                account,
+                commitment,
+                config.salt,
+                config.version,
+                config.threshold,
+                config
+                    .owners
+                    .iter()
+                    .map(|owner| IConfigurableAccount::ConfigurableAccountOwnerV1 {
+                        ownerId: owner.owner_id,
+                        weight: owner.weight,
+                    })
+                    .collect(),
+            )
+        }
+    }
 }
 
 /// Whether code matches the account's registration state.

@@ -85,7 +85,7 @@ impl AddressFilter {
             .as_aa()
             .into_iter()
             .flat_map(|aa| aa.configurable_account_signatures())
-            .flat_map(|signature| signature.config().owners.iter().map(|owner| owner.owner));
+            .flat_map(|signature| signature.config().owner_addresses());
 
         self.find_match(
             iter::once(*transaction.sender_ref())

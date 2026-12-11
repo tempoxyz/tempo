@@ -326,6 +326,18 @@ fn validate_configurable_roles(
     if roles.iter().any(Option::is_some) && !spec.is_t14() {
         return Err(ConfigurableAccountError::UnsupportedContext.into());
     }
+    // TIP-1190 signatures (SLH-DSA approvals or a `configV1` configuration) are valid only where
+    // the chain enables them, and SLH-DSA approvals authorize only the account's own transaction.
+    for role in roles.iter().flatten() {
+        if role.signature.uses_tip1190() && !host.block().ext.slh_dsa_owner_signatures {
+            return Err(ConfigurableAccountError::SlhDsaInactive.into());
+        }
+        if role.signature.has_slh_dsa_approval()
+            && !matches!(role.signed, ConfigurableRoleSigned::Transaction)
+        {
+            return Err(ConfigurableAccountError::InvalidSignatureContext.into());
+        }
+    }
     if spec.is_t14() && aa.signature().is_keychain() {
         let account = load_account(host, caller, spec)?;
         if !account.commitment.is_zero() && account.invalid_code {
@@ -385,7 +397,9 @@ fn validate_configurable_roles(
                 // TIP-1108 prices the commitment write like account creation.
                 extra_gas += gas.get(GasId::NewAccountCost);
                 // `register_commitments` emits the registration event without metering.
-                let event = registration_event(address, signature.config()).into_log_data();
+                let event =
+                    registration_event(address, signature.config(), signature.config_commitment())
+                        .into_log_data();
                 extra_gas +=
                     u64::from(LOG) + gas.log_cost(event.topics().len() as u8, event.data.len());
                 state_gas += gas.new_account_state_gas();

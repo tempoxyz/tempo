@@ -13860,6 +13860,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "slhdsa"
+version = "0.2.0"
+source = "git+https://github.com/danrobinson/rust-pq?rev=ebe4aef4789e23ea22d8b6973c1e678a6778929d#ebe4aef4789e23ea22d8b6973c1e678a6778929d"
+
+[[package]]
 name = "small_btree"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -14930,6 +14935,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "slhdsa",
  "sysinfo 0.38.4",
  "tempo-alloy",
  "tempo-chainspec",
@@ -15092,6 +15098,7 @@ dependencies = [
  "arbitrary",
  "aws-lc-rs",
  "base64 0.22.1",
+ "codspeed-criterion-compat",
  "commonware-cryptography",
  "derive_more",
  "evm2",
@@ -15111,6 +15118,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "slhdsa",
  "tempo-contracts",
  "test-case",
  "tracing-subscriber",
