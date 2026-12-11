@@ -451,16 +451,17 @@ where
         self.ensure_not_static()?;
         let code = Bytecode::new_raw(code);
         let code_len = code.len();
-        let mut execution_gas = self
+        let code_deposit_gas = self
             .version
             .gas_params
             .get(GasId::CodeDepositCost)
             .saturating_mul(code_len as u64);
         let state_gas = self.state_gas_enabled();
-        if state_gas {
-            execution_gas =
-                execution_gas.saturating_add(self.version.gas_params.keccak256_word_cost(code_len));
-        }
+        let execution_gas = if state_gas {
+            code_deposit_gas.saturating_add(self.version.gas_params.keccak256_word_cost(code_len))
+        } else {
+            code_deposit_gas
+        };
         self.deduct_gas(execution_gas)?;
 
         let was_empty = {
