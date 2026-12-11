@@ -30,12 +30,12 @@ impl SignatureVerifier {
     ///
     /// From T15 also accepts SLH-DSA (TIP-1190) and ML-DSA (TIP-1193) signatures over `hash`.
     ///
-    /// From T15, reverts with `RootKeyRetired` when the recovered address is retired
+    /// From T16, reverts with `RootKeyRetired` when the recovered address is retired
     /// ([`StorageCtx::is_retired`](crate::storage::StorageCtx::is_retired)), after charging its
     /// account access.
     pub fn recover(&self, hash: B256, signature: &[u8]) -> Result<Address> {
         let signer = self.recover_unchecked(hash, signature)?;
-        if self.storage.spec().is_t15() && self.storage.is_retired(signer)? {
+        if self.storage.spec().is_t16() && self.storage.is_retired(signer)? {
             return Err(SignatureVerifierError::root_key_retired(signer).into());
         }
         Ok(signer)
@@ -43,13 +43,13 @@ impl SignatureVerifier {
 
     /// Returns whether `signer` produced `signature` over `hash`, for `verify`.
     ///
-    /// From T15, `false` when `signer` is retired; a mismatching signer returns `false` without
+    /// From T16, `false` when `signer` is retired; a mismatching signer returns `false` without
     /// reading its account.
     pub fn verify(&self, signer: Address, hash: B256, signature: &[u8]) -> Result<bool> {
         if self.recover_unchecked(hash, signature)? != signer {
             return Ok(false);
         }
-        Ok(!(self.storage.spec().is_t15() && self.storage.is_retired(signer)?))
+        Ok(!(self.storage.spec().is_t16() && self.storage.is_retired(signer)?))
     }
 
     /// Recovers the signer of a primitive signature without the retirement check.

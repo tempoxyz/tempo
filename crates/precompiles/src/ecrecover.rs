@@ -1,4 +1,4 @@
-//! Retirement-aware `ecrecover` (precompile `0x01`), active from T15.
+//! Retirement-aware `ecrecover` (precompile `0x01`), active from T16.
 
 use crate::{ECRECOVER_GAS, error::Result, storage::StorageCtx};
 use alloy::primitives::{Address, B256, Bytes, address};

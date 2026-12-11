@@ -434,7 +434,7 @@ impl StorageCtx {
     ///
     /// A registered or migrated configurable account holds the TIP-1107 code marker, so it is
     /// retired, as is any address with contract code. Charges account access for `address`
-    /// (cold 2,600, warm 100) and warms it. Callers gate it on T15.
+    /// (cold 2,600, warm 100) and warms it. Callers gate it on T16.
     pub fn is_retired(&self, address: Address) -> Result<bool> {
         // `is_eip7702` holds exactly for `0xef0100 || address`.
         self.with_account_code(
