@@ -516,9 +516,11 @@ where
                 self.pending_head.height,
             );
 
+            // State updates run first; the scheduler only fills the engine
+            // slot, so it sees every walk or task they made ready.
             self.update_verifications();
-            self.start_next_execution_task();
             self.update_block_fetches();
+            self.start_next_execution_task();
             self.update_fcu_heartbeat_timer();
 
             select! {
@@ -917,6 +919,25 @@ where
             .retain(|_, verification| verification.retain_after_finality(round, height));
         if let Some(walk) = &mut self.convergence {
             walk.on_finalized_tip(round, height);
+        }
+
+        // Finality only advances, so a queued build whose parent fell behind
+        // it can never run. Dropping it here, before block fetches are
+        // updated, lets the pending head's fetch start in the same pass.
+        if let Some((_, cause, build)) = self
+            .pending_build
+            .take_if(|(_, _, build)| !build_parent_is_eligible(build, round, digest))
+        {
+            let parent = build.context.parent.1;
+            let parent_round = Round::new(build.context.round.epoch(), build.context.parent.0);
+            warn!(
+                parent: &cause,
+                %parent,
+                %parent_round,
+                finalized_round = %round,
+                finalized_digest = %digest,
+                "dropping build whose parent is stale relative to finality",
+            );
         }
     }
 
@@ -1745,38 +1766,24 @@ where
         }
 
         // A build proposes for its round; it goes before verifications.
+        // Builds with stale parents were dropped by `prune_finalized`.
         if let Some((_, cause, build)) = self.pending_build.take() {
             let parent = build.context.parent.1;
-            let parent_round = Round::new(build.context.round.epoch(), build.context.parent.0);
-            let (finalized_round, _, finalized_digest) = self.network_finalized_tip;
-            // A certified parent must be the finalized tip or come from
-            // a later round. Decide eligibility before starting its fetch.
-            if parent == finalized_digest || parent_round > finalized_round {
-                let target = self.local_state.update_finalized(
-                    self.delivered_finalized_tip.1,
-                    self.delivered_finalized_tip.2,
-                );
-                let fut = execute_build(
-                    self.execution_node.clone(),
-                    self.marshal.clone(),
-                    cause,
-                    target,
-                    build,
-                    self.built_blocks.get(&parent).cloned(),
-                )
-                .map(ExecutionTaskOutcome::Build);
-                self.set_execution_task(ExecutionTask::new(ExecutionTaskType::Build, fut));
-                return;
-            } else {
-                warn!(
-                    parent: &cause,
-                    %parent,
-                    %parent_round,
-                    %finalized_round,
-                    %finalized_digest,
-                    "dropping build whose parent is stale relative to finality",
-                );
-            }
+            let target = self.local_state.update_finalized(
+                self.delivered_finalized_tip.1,
+                self.delivered_finalized_tip.2,
+            );
+            let fut = execute_build(
+                self.execution_node.clone(),
+                self.marshal.clone(),
+                cause,
+                target,
+                build,
+                self.built_blocks.get(&parent).cloned(),
+            )
+            .map(ExecutionTaskOutcome::Build);
+            self.set_execution_task(ExecutionTask::new(ExecutionTaskType::Build, fut));
+            return;
         }
 
         // Only the verification holding the ancestry slot probes.
@@ -2937,4 +2944,15 @@ impl PendingHead {
             executed: None,
         }
     }
+}
+
+/// A certified build parent must be the finalized tip or come from a later
+/// round than it.
+fn build_parent_is_eligible(
+    build: &Build,
+    finalized_round: Round,
+    finalized_digest: Digest,
+) -> bool {
+    let parent_round = Round::new(build.context.round.epoch(), build.context.parent.0);
+    build.context.parent.1 == finalized_digest || parent_round > finalized_round
 }
