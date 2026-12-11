@@ -1,4 +1,3 @@
-use crate::{Setup, setup_validators};
 use alloy::providers::{Provider, ProviderBuilder};
 use commonware_p2p::simulated::Link;
 use commonware_runtime::{
@@ -6,6 +5,7 @@ use commonware_runtime::{
     deterministic::{Config, Runner},
 };
 use std::time::Duration;
+use tempo_e2e::{Setup, setup_validators};
 use tokio::sync::{oneshot, oneshot::Sender};
 
 enum Message {

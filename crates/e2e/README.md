@@ -6,7 +6,7 @@ reached.
 
 ## Running the tests
 
-Shared tests live in `tests/suite` and run in the `e2e` test binary:
+Tests live in `tests/e2e` and run in the `e2e` test binary:
 
 ```sh
 cargo nextest run -p tempo-e2e

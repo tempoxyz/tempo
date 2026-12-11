@@ -5,7 +5,6 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use crate::{Setup, metrics::wait_for_height, setup_validators};
 use alloy_provider::RootProvider;
 use alloy_rpc_client::{RpcClient, WsConnect};
 use commonware_macros::test_traced;
@@ -15,6 +14,7 @@ use commonware_runtime::{
 };
 use futures::channel::oneshot;
 use tempo_alloy::TempoNetwork;
+use tempo_e2e::{Setup, metrics::wait_for_height, setup_validators};
 use tempo_node::rpc::consensus::{Event, Query, TempoConsensusApiClient};
 
 /// Test that subscribing to consensus events works and that finalization

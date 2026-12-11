@@ -9,7 +9,7 @@ use commonware_utils::NZU64;
 use reth_ethereum::provider::BlockReader as _;
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 
-use crate::{TestingNode, metrics::wait_for_metrics};
+use tempo_e2e::{TestingNode, metrics::wait_for_metrics};
 
 /// Returns the target epoch to wait for depending on `event_height`.
 ///

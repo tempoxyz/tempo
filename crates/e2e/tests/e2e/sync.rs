@@ -1,6 +1,6 @@
 //! Tests for syncing nodes from scratch.
 //!
-//! These tests are similar to the tests in [`crate::tests::restart`], but
+//! These tests are similar to the tests in [`crate::restart`], but
 //! assume that the node has never been run but been given a synced execution
 //! layer database./// Runs a validator restart test with the given configuration
 
@@ -16,7 +16,7 @@ use futures::future::join_all;
 use reth_ethereum::provider::BlockNumReader as _;
 use tracing::info;
 
-use crate::{
+use tempo_e2e::{
     Setup, connect_execution_peers, connect_execution_to_peers,
     consensus_snapshot::write_consensus_snapshot,
     metrics::{

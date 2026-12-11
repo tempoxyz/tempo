@@ -4,7 +4,7 @@
 //! at genesis.
 use commonware_macros::test_traced;
 
-use crate::{Setup, run};
+use tempo_e2e::{Setup, run};
 
 #[test_traced]
 fn single_validator_can_transition_once() {

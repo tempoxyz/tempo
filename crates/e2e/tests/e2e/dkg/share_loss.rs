@@ -7,7 +7,7 @@ use commonware_runtime::{
 };
 use futures::future::join_all;
 
-use crate::{Setup, connect_execution_peers, metrics::MetricsExt, setup_validators};
+use tempo_e2e::{Setup, connect_execution_peers, metrics::MetricsExt, setup_validators};
 
 #[test_traced]
 fn validator_lost_share_but_gets_share_in_next_epoch() {

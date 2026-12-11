@@ -9,7 +9,7 @@ use futures::future::join_all;
 use reth_ethereum::storage::BlockNumReader;
 use reth_node_metrics::recorder::install_prometheus_recorder;
 
-use crate::{
+use tempo_e2e::{
     Setup, connect_execution_peers, connect_execution_to_peers, get_pipeline_runs,
     metrics::MetricsExt, setup_validators,
 };

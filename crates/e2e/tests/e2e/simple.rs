@@ -1,9 +1,9 @@
 //! Simple tests: just start and build a few blocks.
 use std::time::Duration;
 
-use crate::{Setup, run};
 use commonware_macros::test_traced;
 use commonware_p2p::simulated::Link;
+use tempo_e2e::{Setup, run};
 
 #[test_traced]
 fn single_node() {

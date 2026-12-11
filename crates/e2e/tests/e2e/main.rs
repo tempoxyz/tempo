@@ -1,7 +1,7 @@
 use commonware_macros::test_traced;
 use reth_ethereum::{rpc::types::engine::ForkchoiceState, storage::BlockReader as _};
 
-use crate::{
+use tempo_e2e::{
     ExecutionRuntime,
     execution_runtime::{chainspec, test_db_args},
 };
@@ -29,7 +29,7 @@ fn spawning_execution_node_works() {
     let handle = runtime.handle();
 
     futures::executor::block_on(async move {
-        let config = crate::ExecutionNodeConfig::generate();
+        let config = tempo_e2e::ExecutionNodeConfig::generate();
         let db_path = handle.nodes_dir().join("node-1").join("db");
         std::fs::create_dir_all(&db_path).expect("failed to create database directory");
         let database = reth_db::init_db(db_path, test_db_args())

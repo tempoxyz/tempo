@@ -28,7 +28,7 @@ use tempo_precompiles::{
     tip403_registry::{ALLOW_ALL_POLICY_ID, ITIP403Registry, REJECT_ALL_POLICY_ID},
 };
 
-use crate::{Setup, execution_runtime::TEST_MNEMONIC, setup_validators};
+use tempo_e2e::{Setup, execution_runtime::TEST_MNEMONIC, setup_validators};
 
 const GAS: u64 = 5_000_000;
 const GAS_PRICE: u128 = TEMPO_T1_BASE_FEE as u128;

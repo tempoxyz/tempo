@@ -9,7 +9,7 @@ use commonware_runtime::{
 };
 use futures::future::join_all;
 
-use crate::{
+use tempo_e2e::{
     Setup,
     metrics::{Metrics, wait_for_height},
     setup_validators,

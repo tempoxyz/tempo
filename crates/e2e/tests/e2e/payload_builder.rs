@@ -8,7 +8,7 @@ use commonware_runtime::{
 use futures::future::join_all;
 use reth_node_metrics::recorder::{PrometheusRecorder, install_prometheus_recorder};
 
-use crate::{
+use tempo_e2e::{
     Setup, connect_execution_peers,
     metrics::{MetricsExt, wait_for_metrics},
     setup_validators,

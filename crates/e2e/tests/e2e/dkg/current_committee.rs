@@ -11,7 +11,7 @@ use reth_ethereum::provider::{StateProvider as _, StateProviderFactory as _};
 use tempo_precompiles::current_committee::CURRENT_COMMITTEE_ADDRESS;
 
 use super::common::{wait_for_outcome, wait_for_validators_to_reach_epoch};
-use crate::{Setup, metrics::MetricsExt as _, setup_validators};
+use tempo_e2e::{Setup, metrics::MetricsExt as _, setup_validators};
 
 #[test_traced]
 fn current_committee_matches_boundary_dkg_outcome() {

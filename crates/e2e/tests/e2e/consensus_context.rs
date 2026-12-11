@@ -8,7 +8,7 @@ use commonware_runtime::{
 use futures::future::join_all;
 use reth_ethereum::provider::BlockReader as _;
 
-use crate::{Setup, metrics::wait_for_height, setup_validators};
+use tempo_e2e::{Setup, metrics::wait_for_height, setup_validators};
 
 #[test_traced]
 fn verification_across_epochs() {

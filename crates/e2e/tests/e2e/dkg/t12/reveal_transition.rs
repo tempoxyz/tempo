@@ -22,7 +22,7 @@ use futures::future::join_all;
 use reth_ethereum::provider::BlockReader as _;
 
 use super::super::common::read_outcome_from_validator;
-use crate::{Setup, connect_execution_peers, metrics::wait_for_metrics, setup_validators};
+use tempo_e2e::{Setup, connect_execution_peers, metrics::wait_for_metrics, setup_validators};
 
 #[test_traced]
 fn validators_switch_dkg_reveal_version_at_t12() {

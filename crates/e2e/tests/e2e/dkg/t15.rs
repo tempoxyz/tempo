@@ -15,7 +15,7 @@ use futures::future::join_all;
 use reth_ethereum::provider::BlockReader as _;
 
 use super::common::read_outcome_from_validator;
-use crate::{Setup, metrics::wait_for_metrics, setup_validators};
+use tempo_e2e::{Setup, metrics::wait_for_metrics, setup_validators};
 
 #[test_traced]
 fn validators_agree_on_boundary_outcomes_across_t15() {

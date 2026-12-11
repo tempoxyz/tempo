@@ -7,7 +7,7 @@ use commonware_runtime::{Runner as _, deterministic};
 use futures::{StreamExt as _, future::join_all};
 use reth_ethereum::{provider::CanonStateSubscriptions as _, storage::BlockReader as _};
 
-use crate::{Setup, setup_validators};
+use tempo_e2e::{Setup, setup_validators};
 
 const ORIGINAL_FEE_RECIPIENT: Address = Address::repeat_byte(0xFE);
 const UPDATED_FEE_RECIPIENT: Address = Address::repeat_byte(0xAB);

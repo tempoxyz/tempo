@@ -9,7 +9,7 @@ use commonware_runtime::{
 use futures::future::join_all;
 
 use super::common::{wait_for_outcome, wait_for_validators_to_reach_epoch};
-use crate::{Setup, metrics::MetricsExt, setup_validators};
+use tempo_e2e::{Setup, metrics::MetricsExt, setup_validators};
 
 #[test_traced]
 fn full_dkg_ceremony() {

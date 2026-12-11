@@ -8,7 +8,8 @@ use commonware_runtime::{
 };
 use futures::future::join_all;
 
-use crate::{Setup, metrics::MetricsExt, setup_validators, tests::dkg::common::target_epoch};
+use super::common::target_epoch;
+use tempo_e2e::{Setup, metrics::MetricsExt, setup_validators};
 
 #[test_traced]
 fn validator_is_added_to_a_set_of_two() {

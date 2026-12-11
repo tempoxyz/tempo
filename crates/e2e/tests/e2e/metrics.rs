@@ -5,7 +5,7 @@ use commonware_runtime::{
 };
 use futures::future::join_all;
 
-use crate::{
+use tempo_e2e::{
     Setup,
     metrics::{assert_no_duplicate_definitions, wait_for_metrics},
     setup_validators,

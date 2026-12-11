@@ -121,10 +121,6 @@ pub struct Setup {
     /// `None` preserves the fixture schedule.
     pub t12_time: Option<u64>,
 
-    /// T14 activation override for transition tests.
-    /// `None` preserves the fixture schedule.
-    pub t14_time: Option<u64>,
-
     /// T15 activation override for transition tests.
     /// `None` preserves the fixture schedule.
     pub t15_time: Option<u64>,
@@ -160,7 +156,6 @@ impl Setup {
     pub fn new() -> Self {
         Self {
             t12_time: None,
-            t14_time: None,
             t15_time: None,
             how_many_signers: 4,
             how_many_verifiers: 0,
@@ -227,14 +222,6 @@ impl Setup {
         }
     }
 
-    /// Sets the T14 activation timestamp for a live hardfork transition.
-    pub fn t14_time(self, t14_time: u64) -> Self {
-        Self {
-            t14_time: Some(t14_time),
-            ..self
-        }
-    }
-
     /// Sets the T15 activation timestamp for a live hardfork transition.
     pub fn t15_time(self, t15_time: u64) -> Self {
         Self {
@@ -269,7 +256,6 @@ pub async fn setup_validators(
     context: &mut Context,
     Setup {
         t12_time,
-        t14_time,
         t15_time,
         epoch_length,
         how_many_signers,
@@ -313,7 +299,6 @@ pub async fn setup_validators(
         .with_epoch_length(epoch_length)
         .with_initial_dkg_outcome(onchain_dkg_outcome)
         .with_t12_time(t12_time)
-        .with_t14_time(t14_time)
         .with_t15_time(t15_time)
         .with_validators(validators.clone())
         .launch()

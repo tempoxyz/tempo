@@ -7,7 +7,7 @@ use commonware_runtime::{
 };
 use futures::future::join_all;
 
-use crate::{
+use tempo_e2e::{
     Setup, connect_execution_peers, connect_execution_to_peers,
     consensus_snapshot::write_consensus_snapshot, metrics::wait_for_metrics, setup_validators,
 };

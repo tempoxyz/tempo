@@ -5,12 +5,6 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use crate::{
-    Setup, TestingNode, connect_execution_peers,
-    execution_runtime::{ExecutionNode, ExecutionRuntimeHandle, test_db_args},
-    metrics::{MetricScope, MetricsExt, wait_for_height},
-    setup_validators,
-};
 use alloy::consensus::BlockHeader as _;
 use alloy_provider::{Provider as _, RootProvider};
 use commonware_consensus::types::FixedEpocher;
@@ -28,6 +22,12 @@ use tempo_alloy::TempoNetwork;
 use tempo_consensus::{
     feed::FeedStateHandle,
     follow::{self, upstream::in_process},
+};
+use tempo_e2e::{
+    Setup, TestingNode, connect_execution_peers,
+    execution_runtime::{ExecutionNode, ExecutionRuntimeHandle, test_db_args},
+    metrics::{MetricScope, MetricsExt, wait_for_height},
+    setup_validators,
 };
 use tempo_node::rpc::consensus::{ConsensusFeed as _, Event, Query, types::Response};
 
@@ -250,14 +250,14 @@ impl FollowerBuilder {
         let partition_prefix = partition_prefix.unwrap_or_else(|| name.clone());
         let feed_state = FeedStateHandle::new();
 
-        let config = crate::ExecutionNodeConfig {
+        let config = tempo_e2e::ExecutionNodeConfig {
             secret_key: alloy_primitives::B256::random(),
             validator_key: None,
             feed_state: Some(feed_state.clone()),
             share_sparse_trie_with_payload_builder: false,
             // A follower is the only mode with a driver that can verify an
             // inbound certificate, so it is also the only one that ingests.
-            gossip: with_gossip.then(|| crate::execution_runtime::gossip_config(true)),
+            gossip: with_gossip.then(|| tempo_e2e::execution_runtime::gossip_config(true)),
             estimator: None,
         };
 

@@ -12,7 +12,7 @@ use std::time::Duration;
 use tracing::info;
 
 use super::common::{wait_for_outcome, wait_for_validators_to_reach_epoch};
-use crate::{Setup, connect_execution_peers, connect_execution_to_peers, setup_validators};
+use tempo_e2e::{Setup, connect_execution_peers, connect_execution_to_peers, setup_validators};
 
 /// Tests that a late-joining validator can sync and participate after a full DKG ceremony.
 ///

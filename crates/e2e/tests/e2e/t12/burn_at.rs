@@ -38,7 +38,7 @@ use tempo_primitives::{
 };
 
 use super::super::blocked_transfers::{create_token, wallet};
-use crate::{Setup, setup_validators};
+use tempo_e2e::{Setup, setup_validators};
 
 const GAS: u64 = 5_000_000;
 const GAS_PRICE: u128 = TEMPO_T1_BASE_FEE as u128;

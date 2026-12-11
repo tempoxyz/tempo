@@ -11,7 +11,7 @@ use commonware_runtime::{
 use commonware_utils::NZU64;
 use futures::future::join_all;
 
-use crate::{
+use tempo_e2e::{
     Setup, connect_execution_peers,
     metrics::{MetricsExt as _, wait_for_metrics},
     setup_validators,
