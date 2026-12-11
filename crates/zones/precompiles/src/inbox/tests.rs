@@ -1,11 +1,14 @@
 use super::*;
 
 use alloy_primitives::{B256, Bytes, U256, address, keccak256};
-use alloy_sol_types::{SolCall, SolError, SolInterface, SolValue};
+use alloy_sol_types::{SolCall, SolError, SolEvent, SolInterface, SolValue};
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
     precompiles::UnknownFunctionSelector,
-    zones::{DEPOSITS_PER_BUCKET, MAX_UNPROCESSED_TOKEN_ENABLEMENTS},
+    zones::{
+        DEPOSITS_PER_BUCKET, LegacyWithdrawalBounceBackProcessed,
+        MAX_UNPROCESSED_TOKEN_ENABLEMENTS, WithdrawalBounceBackProcessed,
+    },
 };
 use tempo_precompiles::{
     PATH_USD_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS,
@@ -554,6 +557,35 @@ fn deposit_uses_child_anchor_key_and_mints_plaintext_recipient() -> eyre::Result
     Ok(())
 }
 
+#[test_case(TempoHardfork::T13, B256::repeat_byte(0xcc), false ; "memo before t15")]
+#[test_case(TempoHardfork::T15, B256::repeat_byte(0xcc), true ; "memo from t15")]
+#[test_case(TempoHardfork::T15, B256::ZERO, false ; "zero memo from t15")]
+fn deposit_memo_is_minted_with_memo_from_t15(
+    hardfork: TempoHardfork,
+    memo: B256,
+    minted_with_memo: bool,
+) -> eyre::Result<()> {
+    let mut env = ZoneSpec { hardfork, ..spec() }.apply()?;
+    let mut fixture = EncryptedDepositFixture::new();
+    fixture.memo = memo;
+    seed_encryption_key(&env, &fixture);
+    let (deposit, decryption) = encrypted_deposit(&fixture, fixture.to, 900);
+    let queued = env.queue_deposit(DepositType::Deposit, deposit);
+
+    let output = env.advance_tempo(vec![queued], vec![decryption], Vec::new())?;
+    assert!(output.is_success(), "{output:?}");
+    assert_eq!(env.balance(PATH_USD_ADDRESS, fixture.to), U256::from(900));
+    let memo_mints = env
+        .ctx
+        .logs()
+        .iter()
+        .filter_map(|log| ITIP20::TransferWithMemo::decode_log(log).ok())
+        .filter(|event| event.from.is_zero() && event.to == fixture.to && event.memo == memo)
+        .count();
+    assert_eq!(memo_mints, usize::from(minted_with_memo));
+    Ok(())
+}
+
 #[test]
 fn receive_policy_blocked_deposit_enqueues_bounce_back() -> eyre::Result<()> {
     let mut env = spec().apply()?;
@@ -777,6 +809,36 @@ fn refund_is_readable_by_owner_and_sequencer_and_claimable_once() -> eyre::Resul
     Ok(())
 }
 
+#[test_case(TempoHardfork::T14, SEQUENCER => true)]
+#[test_case(TempoHardfork::T14, Address::ZERO => false)]
+#[test_case(TempoHardfork::T15, SEQUENCER => false)]
+#[test_case(TempoHardfork::T15, Address::ZERO => true)]
+fn refund_system_caller_replaces_sequencer_from_t15(
+    hardfork: TempoHardfork,
+    caller: Address,
+) -> bool {
+    let mut env = ZoneSpec { hardfork, ..spec() }.apply().unwrap();
+    env.with_storage(|| ZoneInbox::new().withdrawal_bounce_backs[PATH_USD_ADDRESS][BOB].write(444))
+        .unwrap();
+
+    let calldata = IZoneInbox::refundsCall {
+        token: PATH_USD_ADDRESS,
+        owner: BOB,
+    }
+    .abi_encode();
+    let output = env.call(caller, ZONE_INBOX_ADDRESS, &calldata).unwrap();
+    if output.is_revert() {
+        assert_eq!(output.bytes, IZoneInbox::Unauthorized {}.abi_encode());
+        false
+    } else {
+        assert_eq!(
+            IZoneInbox::refundsCall::abi_decode_returns(&output.bytes).unwrap(),
+            444
+        );
+        true
+    }
+}
+
 #[test_case(TempoHardfork::T14 => false)]
 #[test_case(TempoHardfork::T15 => true)]
 fn refund_is_readable_by_the_owners_org_admin_from_t15(hardfork: TempoHardfork) -> bool {
@@ -888,6 +950,45 @@ fn withdrawal_bounce_back_consumes_fallback_nonce() -> eyre::Result<()> {
         env.with_storage(|| ZoneOutbox::new().fallback_recipient(nonce))?,
         Address::ZERO
     );
+    Ok(())
+}
+
+#[test_case(TempoHardfork::T13 ; "before t15")]
+#[test_case(TempoHardfork::T15 ; "from t15")]
+fn withdrawal_bounce_back_processed_carries_fallback_nonce_from_t15(
+    hardfork: TempoHardfork,
+) -> eyre::Result<()> {
+    let mut env = ZoneSpec { hardfork, ..spec() }.apply()?;
+    let nonce = 9u64;
+    env.with_storage(|| ZoneOutbox::new().seed_fallback_recipient(nonce, BOB))?;
+    let deposit = WithdrawalBounceBackDeposit {
+        token: PATH_USD_ADDRESS,
+        to: Address::left_padding_from(&nonce.to_be_bytes()),
+        amount: 321,
+    };
+    let queued = env.queue_deposit(DepositType::WithdrawalBounceBack, deposit);
+
+    env.advance_tempo(vec![queued], Vec::new(), Vec::new())?;
+
+    let logs = env.ctx.logs();
+    let current = logs
+        .iter()
+        .filter_map(|log| WithdrawalBounceBackProcessed::decode_log(log).ok())
+        .collect::<Vec<_>>();
+    let legacy = logs
+        .iter()
+        .filter_map(|log| LegacyWithdrawalBounceBackProcessed::decode_log(log).ok())
+        .count();
+    if hardfork >= TempoHardfork::T15 {
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].zoneFallbackRecipient, BOB);
+        assert_eq!(current[0].fallbackNonce, nonce);
+        assert_eq!(current[0].amount, 321);
+        assert_eq!(legacy, 0);
+    } else {
+        assert!(current.is_empty());
+        assert_eq!(legacy, 1);
+    }
     Ok(())
 }
 
@@ -1013,7 +1114,7 @@ fn init_key(env: &mut ZoneEnv, version: u8) -> PrecompileResult {
 fn register(env: &mut ZoneEnv, recipient: Address) -> eyre::Result<u32> {
     env.with_storage(|| {
         let id = crate::address_registry::ZoneAddressRegistry::new()
-            .register_master(0, recipient, B256::random())
+            .register_master(0, recipient, Address::ZERO, B256::random())
             .map_err(|err| eyre::eyre!("{err:?}"))?;
         Ok(u32::from_be_bytes(id.0))
     })

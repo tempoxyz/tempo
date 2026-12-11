@@ -10,8 +10,8 @@ use evm2::{
     version::GasParams,
 };
 use scoped_tls::scoped_thread_local;
-use std::cell::RefCell;
-use tempo_chainspec::hardfork::TempoHardfork;
+use std::{cell::RefCell, sync::Arc};
+use tempo_chainspec::{hardfork::TempoHardfork, zone_verifier::PcrPolicy};
 use tempo_primitives::{TempoBlockEnv, TempoBlockExt, TempoEvmKind};
 
 use crate::{
@@ -265,6 +265,11 @@ impl StorageCtx {
     /// Returns the shared storage-actions recorder for the current storage context.
     pub fn actions(&self) -> StorageActions {
         Self::with_storage(|s| s.storage_actions())
+    }
+
+    /// Returns the chain's zone verifier PCRs.
+    pub fn zone_verifier_pcrs(&self) -> Arc<PcrPolicy> {
+        Self::with_storage(|s| s.zone_verifier_pcrs())
     }
 
     /// Mirrors `CfgEnv::enable_amsterdam_eip8037`. Used by precompiles to gate the TIP-1016

@@ -130,8 +130,13 @@ jobs:
               repo: context.repo.repo,
               pull_number: context.issue.number,
             });
+            const updateBranch =
+              pr.base.repo.full_name === 'tempoxyz/tempo' &&
+              pr.base.ref === 'main' &&
+              pr.head.ref === 'reth-auto-bump' &&
+              pr.head.repo?.full_name === pr.base.repo.full_name;
             const prAuthor = pr.user.login;
-            if (!await checkMembership(prAuthor)) {
+            if (!(updateBranch && pr.user.id === 312736176) && !await checkMembership(prAuthor)) {
               core.setFailed(`PR author @${prAuthor} is not a member of ${org}`);
             }
 
@@ -738,7 +743,6 @@ jobs:
       BENCH_VICTORIAMETRICS_URL: ${{ secrets.BENCH_VICTORIAMETRICS_URL }}
       VICTORIAMETRICS_URL: ${{ secrets.VICTORIAMETRICS_URL }}
       VICTORIALOGS_URL: ${{ secrets.VICTORIALOGS_URL }}
-      SLACK_BENCH_BOT_TOKEN: ${{ secrets.SLACK_BENCH_BOT_TOKEN }}
       SLACK_BENCH_CHANNEL: ${{ secrets.SLACK_BENCH_CHANNEL }}
 
   bench-replay:
@@ -771,8 +775,6 @@ jobs:
       pr-head-ref: ${{ needs.tempo-bench-ack.outputs.pr-head-ref }}
       slack: ${{ needs.tempo-bench-ack.outputs.no-slack == 'true' && 'never' || 'always' }}
     secrets:
-      DEREK_UPDATE_RETH_TOKEN: ${{ secrets.DEREK_UPDATE_RETH_TOKEN }}
-      SLACK_BENCH_BOT_TOKEN: ${{ secrets.SLACK_BENCH_BOT_TOKEN }}
       SLACK_BENCH_CHANNEL: ${{ secrets.SLACK_BENCH_CHANNEL }}
       TEMPO_TELEMETRY_URL: ${{ secrets.TEMPO_TELEMETRY_URL }}
       GRAFANA_TEMPO: ${{ secrets.GRAFANA_TEMPO }}
@@ -806,7 +808,6 @@ jobs:
       pr-head-sha: ${{ needs.tempo-bench-ack.outputs.pr-head-sha }}
       slack: ${{ needs.tempo-bench-ack.outputs.no-slack == 'true' && 'never' || 'always' }}
     secrets:
-      SLACK_BENCH_BOT_TOKEN: ${{ secrets.SLACK_BENCH_BOT_TOKEN }}
       SLACK_BENCH_CHANNEL: ${{ secrets.SLACK_BENCH_CHANNEL }}
       BENCH_VICTORIAMETRICS_URL: ${{ secrets.BENCH_VICTORIAMETRICS_URL }}
       CLICKHOUSE_URL: ${{ secrets.CLICKHOUSE_URL }}

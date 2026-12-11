@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 alloy-primitives = { workspace = true, features = ["std"] }
 alloy-sol-types = { workspace = true, features = ["std"] }
+evm2.workspace = true
 invariants-core.workspace = true
 tempo-contracts.workspace = true
 tempo-hardfork.workspace = true

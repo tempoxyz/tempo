@@ -342,17 +342,20 @@ impl ZoneInbox {
         };
 
         // Bounce a deposit whose recipient's org does not accept its L1 sender.
-        if !ZoneIdentity::new().allows(
-            identity_enforced,
-            deposit.token,
-            deposit.sender,
-            to,
-            TransferKind::Deposit,
-        )? {
+        if identity_enforced
+            && !ZoneIdentity::new().allows(
+                deposit.token,
+                deposit.sender,
+                to,
+                TransferKind::Deposit,
+            )?
+        {
             return self.fail_deposit(outbox, current_hash, deposit);
         }
 
-        if self.try_mint(deposit.token, to, deposit.amount)? {
+        // +T15: Credit a nonzero memo with `mintWithMemo`, as virtual deposits do.
+        let mint_memo = (self.storage.spec().is_t15() && !memo.is_zero()).then_some(memo);
+        if self.try_mint_with_memo(deposit.token, to, deposit.amount, mint_memo)? {
             self.emit_event(deposit.processed_event(current_hash, to, memo))?;
         } else {
             self.fail_deposit(outbox, current_hash, deposit)?;
@@ -398,18 +401,15 @@ impl ZoneInbox {
         // Bounce a deposit whose recipient's org does not accept its L1 originator, as for
         // encrypted deposits.
         let memo = deposit.hasMemo.then_some(deposit.memo);
-        if !ZoneIdentity::new().allows(
-            identity_enforced,
-            deposit.token,
-            deposit.originator,
-            resolved.recipient,
-            TransferKind::Deposit,
-        )? || !self.try_mint_with_memo(
-            deposit.token,
-            resolved.recipient,
-            deposit.amount,
-            memo,
-        )? {
+        if (identity_enforced
+            && !ZoneIdentity::new().allows(
+                deposit.token,
+                deposit.originator,
+                resolved.recipient,
+                TransferKind::Deposit,
+            )?)
+            || !self.try_mint_with_memo(deposit.token, resolved.recipient, deposit.amount, memo)?
+        {
             return self.fail_virtual_deposit(
                 outbox,
                 current_hash,
@@ -556,14 +556,15 @@ impl ZoneInbox {
         outbox: &mut ZoneOutbox,
         deposit: WithdrawalBounceBackDeposit,
     ) -> ZoneResult<()> {
-        let fallback_nonce = u64::from_be_bytes(
-            deposit.to.as_slice()[12..]
-                .try_into()
-                .expect("address suffix is eight bytes"),
-        );
-        let recipient = outbox.consume_fallback_recipient(ZONE_INBOX_ADDRESS, fallback_nonce)?;
+        let recipient =
+            outbox.consume_fallback_recipient(ZONE_INBOX_ADDRESS, deposit.fallback_nonce())?;
         if self.try_mint(deposit.token, recipient, deposit.amount)? {
-            self.emit_event(deposit.withdrawal_bounce_back_processed_event(recipient))?;
+            // +T15: The event carries the withdrawal's `fallbackNonce`.
+            if self.storage.spec().is_t15() {
+                self.emit_event(deposit.withdrawal_bounce_back_processed_event(recipient))?;
+            } else {
+                self.emit_event(deposit.legacy_withdrawal_bounce_back_processed_event(recipient))?;
+            }
         } else {
             let slot = self.withdrawal_bounce_backs[deposit.token][recipient].slot();
             Slot::<U256>::new(slot, self.address).sinc(U256::from(deposit.amount))?;
@@ -652,13 +653,17 @@ impl ZoneInbox {
         token: Address,
         owner: Address,
     ) -> ZoneResult<u128> {
-        if msg_sender != owner
-            && !l1.has_portal_role(
+        let authorized = if msg_sender == owner {
+            true
+        } else if self.storage.spec().is_t15() {
+            msg_sender.is_zero() || ZoneIdentity::new().can_read(msg_sender, owner)?
+        } else {
+            l1.has_portal_role(
                 msg_sender,
                 tempo_contracts::zones::ZonePortal::Role::Sequencer,
             )?
-            && !(self.storage.spec().is_t15() && ZoneIdentity::new().can_read(msg_sender, owner)?)
-        {
+        };
+        if !authorized {
             return Err(ZonePrecompileError::Inbox(ZoneInboxError::Unauthorized(
                 IZoneInbox::Unauthorized {},
             )));

@@ -613,9 +613,6 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
         };
         let chain_id = builder.config().chain.chain_id();
 
-        #[cfg(feature = "custom-pcrs")]
-        args.custom_pcrs.install(chain_id)?;
-
         // Resolve the bootnodes endpoint:
         // --tempo.bootnodes-endpoint=none -> disabled
         // otherwise -> use the provided/default URL

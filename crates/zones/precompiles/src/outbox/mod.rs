@@ -65,6 +65,19 @@ impl ZoneOutbox {
         Ok(())
     }
 
+    fn ensure_pending_withdrawals_caller<P: L1StorageReader>(
+        &self,
+        l1: &L1State<P>,
+        caller: Address,
+    ) -> ZoneResult<()> {
+        if !caller.is_zero()
+            && (self.storage.spec().is_t15() || !l1.has_portal_role(caller, Role::Sequencer)?)
+        {
+            return Err(ZoneOutboxError::only_sequencer().into());
+        }
+        Ok(())
+    }
+
     fn validate_withdrawal_policy<P: L1StorageReader>(
         &self,
         l1: &L1State<P>,
@@ -203,21 +216,16 @@ impl ZoneOutbox {
         // recipient must follow an org edge.
         let identity = ZoneIdentity::new();
         let enforced = ZoneIdentity::enforced(l1)?;
-        identity.ensure_transfer(
-            enforced,
-            call.token,
-            caller,
-            call.to,
-            TransferKind::Withdrawal,
-        )?;
-        if call.zoneFallbackRecipient != caller {
-            identity.ensure_transfer(
-                enforced,
-                call.token,
-                caller,
-                call.zoneFallbackRecipient,
-                TransferKind::InZone,
-            )?;
+        if enforced {
+            identity.ensure_transfer(call.token, caller, call.to, TransferKind::Withdrawal)?;
+            if call.zoneFallbackRecipient != caller {
+                identity.ensure_transfer(
+                    call.token,
+                    caller,
+                    call.zoneFallbackRecipient,
+                    TransferKind::InZone,
+                )?;
+            }
         }
         // The sender's org is public on Tempo, where the callback receiver reads it. It is recorded
         // only when the sender reveals it while ZoneIdentity is enforced; otherwise it is 0.
@@ -418,7 +426,7 @@ impl ZoneOutbox {
         l1: &L1State<P>,
         caller: Address,
     ) -> ZoneResult<U256> {
-        self.ensure_sequencer(l1, caller)?;
+        self.ensure_pending_withdrawals_caller(l1, caller)?;
         self.pending_withdrawals
             .len()
             .map(U256::from)
@@ -430,7 +438,7 @@ impl ZoneOutbox {
         l1: &L1State<P>,
         caller: Address,
     ) -> ZoneResult<Vec<IZoneOutbox::PendingWithdrawal>> {
-        self.ensure_sequencer(l1, caller)?;
+        self.ensure_pending_withdrawals_caller(l1, caller)?;
         let len = self.pending_withdrawals.len()?;
         let mut pending = Vec::with_capacity(len);
         for index in 0..len {
