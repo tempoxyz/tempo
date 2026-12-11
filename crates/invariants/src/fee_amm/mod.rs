@@ -1,11 +1,8 @@
-//! The fee manager's custody: the TIP-20 balances it holds against what it
-//! owes, its fee AMM pools' reserves and the fees it has collected for
-//! validators, and its LP ledger.
+//! The fee manager's custody, fee AMM pools and fee tokens, judged on what each step wrote.
 //!
-//! The fee manager is a protected custody address (no privileged burn can
-//! take from it), so its balance of each token covers every claim on it.
-//! Pools, validators and LP holders need not all be known: each check of its
-//! books sums claims over the observed subset, which only makes it weaker.
+//! The fee manager is a protected custody address (no privileged burn can take from it), so its
+//! balance of each token covers every claim on it. Judging each step's changes from a valid state
+//! covers the whole books without enumerating pools, LP holders or validators.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,65 +12,44 @@ use std::{
 use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::SolEventInterface;
 
-use tempo_contracts::precompiles::ITIP20;
-use tempo_precompiles::{tip_fee_manager::TipFeeManager, tip20::TIP20Token};
+use tempo_precompiles::{
+    tip_fee_manager::{DEFAULT_FEE_TOKEN, TipFeeManager},
+    tip20::TIP20Token,
+};
 use tempo_primitives::is_tip20_prefix;
 
 use crate::{
-    Batch, Observe, ObserveError, Views,
-    model::{Reader, Scope, logged_addresses},
+    model::{self, Reader, Scope},
     storage::{Change, Changed, Diff},
+    tip20,
 };
 
 pub use tempo_contracts::precompiles::{
-    IFeeManager,
-    ITIPFeeAMM::{self, Burn, ITIPFeeAMMEvents, Mint, RebalanceSwap},
+    IFeeManager::{self, IFeeManagerEvents},
+    ITIPFeeAMM::{self, ITIPFeeAMMEvents},
     TIP_FEE_MANAGER_ADDRESS,
 };
 pub use tempo_precompiles::tip_fee_manager::amm::MIN_LIQUIDITY;
 
+mod calls;
 mod checks;
 pub mod exit;
 
+pub use calls::{Called, FeeCall};
 pub use checks::{
-    CHECKS, CUSTODY_STEP, FEE_CUSTODY, FLOW_CHECKS, LP_SUPPLY, MINT_BALANCE, MINT_RESERVE,
-    MINT_SUPPLY, POOL_SHAPE, VIEW,
+    CALL, CHECKS, DISTRIBUTE, FEE_CUSTODY, LP_BALANCE, LP_SUPPLY, POOL_FLOW, POOL_PAIR, POOL_SHAPE,
+    ROUTE, SETTLE, TOKEN_SET, TRANSIENT, VIEW,
 };
 pub use exit::Exit;
 
-/// Checks the fee manager's books when the scope selects them and, after a step, what it wrote of
-/// them, probing the exits of the pools it wrote or named or whose tokens it paused or unpaused.
+/// Checks the fee manager's books a step wrote, and probes exits and blocked mints of its pools.
 pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
     let fee_manager = TIP_FEE_MANAGER_ADDRESS;
-    if !(scope.selected)(&fee_manager) {
-        return;
-    }
-    let tokens = scope.tokens;
-    let pairs: Vec<(Address, Address)> = tokens
-        .iter()
-        .flat_map(|&user| tokens.iter().map(move |&validator| (user, validator)))
-        .filter(|(user, validator)| user != validator)
-        .collect();
-    // Fees are collected for the block's beneficiary, and a step that distributes another
-    // validator's fees names it in its logs.
-    let mut validators: Vec<Address> = logged_addresses(scope.logs())
-        .chain([scope.beneficiary])
-        .collect();
-    validators.sort_unstable();
-    validators.dedup();
-    let at = At {
-        fee_manager,
-        tokens,
-        pairs: &pairs,
-        validators: &validators,
-        holders: scope.holders,
-    };
-    reader.check::<Books>(at, fee_manager, VIEW);
-    let Some(diff) = scope.diff else {
+    let Some(diff) = scope.diff.filter(|_| (scope.selected)(&fee_manager)) else {
         return;
     };
-    let flows = Flows::new(diff, &pairs);
-    reader.run(FLOW_CHECKS, &flows);
+    let flows = Flows::read(reader, diff, scope.beneficiary, scope.tokens);
+    reader.run(CHECKS, &flows);
     // Pauses decide whether LP can exit.
     let paused: Vec<Address> = diff
         .contracts()
@@ -89,56 +65,158 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         .pools
         .iter()
         .map(|pool| (pool.user_token, pool.validator_token))
-        .chain(
-            pairs
+        .chain(paused.iter().flat_map(|&paused| {
+            scope
+                .tokens
                 .iter()
-                .copied()
-                .filter(|(user, validator)| paused.contains(user) || paused.contains(validator)),
-        )
+                .filter(move |&&token| token != paused)
+                .flat_map(move |&token| [(paused, token), (token, paused)])
+        }))
         .collect();
     exits.sort_unstable();
     exits.dedup();
+    let manager = TipFeeManager::new();
     for (user_token, validator_token) in exits {
+        // Only holders with a position, read from storage, are burned through views.
+        let lp = &manager.liquidity_balances[manager.pool_id(user_token, validator_token)];
+        let holders: Vec<Address> = scope
+            .holders
+            .iter()
+            .copied()
+            .filter(|&holder| reader.read(&lp[holder]).is_some_and(|lp| !lp.is_zero()))
+            .collect();
         let at = exit::At {
             fee_manager,
             user_token,
             validator_token,
-            holders: scope.holders,
+            holders: &holders,
+            actors: scope.holders,
         };
         reader.probe::<Exit>(at, fee_manager, VIEW);
     }
 }
 
-/// What a step wrote of the fee manager's books, over the pools of `pairs` and of its AMM events.
+/// What a step wrote of the fee manager's books, and the parts of them its checks read around the
+/// writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Flows {
     /// Its balance of each token the step moved.
     pub held: BTreeMap<Address, Change<U256>>,
-    /// The pools the step wrote that a known pair names, and those its AMM events name.
+    /// The pools the step wrote or its AMM events name.
     pub pools: Vec<PoolFlow>,
-    /// How many pools the step wrote that no known pair names.
+    /// How many pools the step wrote that no pair of its tokens or the chain's names.
     pub unknown_pools: usize,
-    /// The collected fees the step changed, keyed `(validator, token)`.
-    pub fees: BTreeMap<(Address, Address), Change<U256>>,
+    /// The collected fees the step changed or distributed.
+    pub fees: Vec<FeeFlow>,
+    /// The fee tokens the step wrote or set.
+    pub tokens_set: Vec<TokenSet>,
+    /// The committed calls into it that change its books, in order, `None` when untraced.
+    pub calls: Option<Vec<FeeCall>>,
+    /// How many of the fee manager's transient slots the step wrote to persistent storage.
+    pub transient: usize,
+    /// The block's fee recipient, whose collected fees a transaction's fee swap credits.
+    pub beneficiary: Address,
+    /// The token the fee swap credits the beneficiary in, `None` when the state lacks it.
+    pub validator_token: Option<Address>,
+    /// The fee the step's transaction settled after it ran, `None` when it cannot tell.
+    pub settled: Option<Settled>,
+    /// Whether the step ran a transaction: a system step's logs are dropped, so events are judged
+    /// only on a transaction's.
+    pub logged: bool,
 }
 
 impl Flows {
-    /// What `diff` wrote of the fee manager's books, attributing written pools through `pairs`.
-    pub fn new(diff: &Diff, pairs: &[(Address, Address)]) -> Self {
+    /// What `diff` wrote of the fee manager's books, reading the storage around it via `reader`. A
+    /// written pool no token of the step names is looked up among `known`, the chain's tokens.
+    pub fn read<R: Reader>(
+        reader: &mut R,
+        diff: &Diff,
+        beneficiary: Address,
+        known: &[Address],
+    ) -> Self {
         let manager = TipFeeManager::new();
         let fee_manager = TIP_FEE_MANAGER_ADDRESS;
-        let held = diff
-            .contracts()
-            .filter(|&token| is_tip20_prefix(token))
-            .filter_map(|token| {
-                let balances = TIP20Token::from_address_unchecked(token).balances;
-                let (_, balance) = balances
-                    .changed(diff)
-                    .into_iter()
-                    .find(|(holder, _)| *holder == fee_manager)?;
-                Some((token, balance.changed(diff)?))
-            })
-            .collect();
+        let held = model::held(diff, fee_manager);
+        let preferences = |validator: bool| {
+            if validator {
+                &manager.validator_tokens
+            } else {
+                &manager.user_tokens
+            }
+        };
+        let mut fees: BTreeMap<(Address, Address), FeeFlow> = BTreeMap::new();
+        for (validator, tokens) in manager.collected_fees.changed(diff) {
+            for (token, fee) in tokens.changed(diff) {
+                fees.entry((validator, token))
+                    .or_insert_with(|| FeeFlow::new(validator, token))
+                    .change = fee.changed(diff);
+            }
+        }
+        let mut tokens_set: BTreeMap<(bool, Address), TokenSet> = BTreeMap::new();
+        for validator in [true, false] {
+            for (account, slot) in preferences(validator).changed(diff) {
+                if let Some(change) = slot.changed(diff) {
+                    let set = tokens_set
+                        .entry((validator, account))
+                        .or_insert_with(|| TokenSet::new(validator, account));
+                    (set.written, set.stored) = (true, Some(change.after));
+                }
+            }
+        }
+        let mut amm: BTreeMap<(Address, Address), Vec<ITIPFeeAMMEvents>> = BTreeMap::new();
+        // Each of the fee manager's events owns the logs since its previous one, so a payout is
+        // matched only to the distribution that made it.
+        let mut since = 0;
+        for (i, log) in diff.logs.iter().enumerate() {
+            if log.address != fee_manager {
+                continue;
+            }
+            let window = &diff.logs[std::mem::replace(&mut since, i + 1)..i];
+            let (topics, data) = (log.topics(), &log.data.data);
+            if let Ok(event) = ITIPFeeAMMEvents::decode_raw_log(topics, data) {
+                amm.entry(pair(&event)).or_default().push(event);
+                continue;
+            }
+            let Ok(event) = IFeeManagerEvents::decode_raw_log(topics, data) else {
+                continue;
+            };
+            let (validator, account, token) = match event {
+                IFeeManagerEvents::FeesDistributed(e) => {
+                    let fee = fees
+                        .entry((e.validator, e.token))
+                        .or_insert_with(|| FeeFlow::new(e.validator, e.token));
+                    let (amount, paid) = fee.distributed.unwrap_or((U256::ZERO, true));
+                    fee.distributed = Some((
+                        amount.saturating_add(e.amount),
+                        paid && tip20::received(window, fee_manager, e.validator, e.token)
+                            == e.amount,
+                    ));
+                    continue;
+                }
+                IFeeManagerEvents::UserTokenSet(e) => (false, e.user, e.token),
+                IFeeManagerEvents::ValidatorTokenSet(e) => (true, e.validator, e.token),
+            };
+            tokens_set
+                .entry((validator, account))
+                .or_insert_with(|| TokenSet::new(validator, account))
+                .set = Some(token);
+        }
+        // A distribution judges the fees it paid out of even when settlement restores them.
+        for fee in fees
+            .values_mut()
+            .filter(|fee| fee.distributed.is_some() && fee.change.is_none())
+        {
+            fee.change = model::around(
+                reader,
+                diff,
+                &manager.collected_fees[fee.validator][fee.token],
+            );
+        }
+        // A token set to what it held is not written.
+        for set in tokens_set.values_mut().filter(|set| !set.written) {
+            set.stored = reader.read(&preferences(set.validator)[set.account]);
+        }
+
         let written: BTreeSet<B256> = manager
             .pools
             .changed(diff)
@@ -159,77 +237,129 @@ impl Flows {
                     .map(|(pool, _)| pool),
             )
             .collect();
-        let events: Vec<ITIPFeeAMMEvents> = diff
-            .logs_from(fee_manager)
-            .filter_map(|log| ITIPFeeAMMEvents::decode_raw_log(log.topics(), &log.data.data).ok())
-            .collect();
-        let mut named: Vec<(Address, Address)> = pairs
-            .iter()
+        let validator_token = reader
+            .read(&manager.validator_tokens[beneficiary])
+            .map(|token| {
+                if token.is_zero() {
+                    DEFAULT_FEE_TOKEN
+                } else {
+                    token
+                }
+            });
+        // A fee swap's route runs from the fee token, through its quote token (which the step may
+        // rotate) on two hops, to the validator's token, whose credit may round to nothing. The fee
+        // manager's balance of the fee token can net to zero, but the fee payer's moves, so the
+        // route is found through every token the step wrote or named, and their quote tokens.
+        let mut tokens: BTreeSet<Address> = held
+            .keys()
             .copied()
-            .filter(|&(user, validator)| written.contains(&manager.pool_id(user, validator)))
-            .chain(events.iter().map(|event| match event {
-                ITIPFeeAMMEvents::Mint(e) => (e.userToken, e.validatorToken),
-                ITIPFeeAMMEvents::Burn(e) => (e.userToken, e.validatorToken),
-                ITIPFeeAMMEvents::RebalanceSwap(e) => (e.userToken, e.validatorToken),
-            }))
+            .chain(fees.keys().map(|&(_, token)| token))
+            .chain(amm.keys().flat_map(|&(user, validator)| [user, validator]))
+            .filter(|&t| is_tip20_prefix(t))
+            .chain(validator_token)
+            .chain(diff.contracts().filter(|&t| is_tip20_prefix(t)))
             .collect();
-        named.sort_unstable();
-        named.dedup();
+        let quotes: BTreeMap<Address, Change<Address>> = tokens
+            .iter()
+            .filter(|&&token| is_tip20_prefix(token))
+            .filter_map(|&token| {
+                let quote = TIP20Token::from_address_unchecked(token).quote_token;
+                Some((token, model::around(reader, diff, &quote)?))
+            })
+            .collect();
+        tokens.extend(
+            quotes
+                .values()
+                .flat_map(|quote| [quote.before, quote.after]),
+        );
+        let pairs = |tokens: &BTreeSet<Address>| -> BTreeMap<B256, (Address, Address)> {
+            tokens
+                .iter()
+                .flat_map(|&user| tokens.iter().map(move |&validator| (user, validator)))
+                .filter(|(user, validator)| user != validator)
+                .map(|(user, validator)| (manager.pool_id(user, validator), (user, validator)))
+                .collect()
+        };
+        // Pairing tokens only pays for a written pool, and pairing the chain's only for one none of
+        // the step's tokens names.
+        let mut found = if written.is_empty() {
+            BTreeMap::new()
+        } else {
+            pairs(&tokens)
+        };
+        if written.iter().any(|id| !found.contains_key(id)) {
+            found = pairs(&tokens.iter().chain(known).copied().collect());
+        }
+        let named: BTreeMap<B256, (Address, Address)> = written
+            .iter()
+            .filter_map(|id| Some((*id, *found.get(id)?)))
+            .chain(
+                amm.keys()
+                    .filter(|&&(user, validator)| {
+                        is_tip20_prefix(user) && is_tip20_prefix(validator)
+                    })
+                    .map(|&(user, validator)| {
+                        (manager.pool_id(user, validator), (user, validator))
+                    }),
+            )
+            .collect();
+        let unknown_pools = written.iter().filter(|id| !named.contains_key(*id)).count();
         let pools: Vec<PoolFlow> = named
             .into_iter()
-            .map(|(user_token, validator_token)| {
-                let id = manager.pool_id(user_token, validator_token);
+            .map(|(id, (user_token, validator_token))| {
                 let pool = &manager.pools[id];
-                let ours = |user, validator| (user, validator) == (user_token, validator_token);
+                let events = amm
+                    .remove(&(user_token, validator_token))
+                    .unwrap_or_default();
                 PoolFlow {
                     user_token,
                     validator_token,
-                    reserve_user: pool.reserve_user_token.changed(diff),
-                    reserve_validator: pool.reserve_validator_token.changed(diff),
-                    total_supply: manager.total_supply[id].changed(diff),
+                    reserve_user: model::around(reader, diff, &pool.reserve_user_token),
+                    reserve_validator: model::around(reader, diff, &pool.reserve_validator_token),
+                    total_supply: model::around(reader, diff, &manager.total_supply[id]),
                     lp: manager.liquidity_balances[id]
                         .changed(diff)
                         .into_iter()
                         .filter_map(|(holder, lp)| Some((holder, lp.changed(diff)?)))
+                        .chain(events.iter().filter_map(|event| {
+                            // A holder an event names whose LP the step left as it was.
+                            let holder = match event {
+                                ITIPFeeAMMEvents::Mint(m) => m.to,
+                                ITIPFeeAMMEvents::Burn(b) => b.sender,
+                                ITIPFeeAMMEvents::RebalanceSwap(_) => return None,
+                            };
+                            let lp = model::around(
+                                reader,
+                                diff,
+                                &manager.liquidity_balances[id][holder],
+                            )?;
+                            Some((holder, lp))
+                        }))
                         .collect(),
-                    mints: events
-                        .iter()
-                        .filter_map(|event| match event {
-                            ITIPFeeAMMEvents::Mint(m) if ours(m.userToken, m.validatorToken) => {
-                                Some(m.clone())
-                            }
-                            _ => None,
-                        })
-                        .collect(),
-                    burned_or_rebalanced: events.iter().any(|event| match event {
-                        ITIPFeeAMMEvents::Burn(b) => ours(b.userToken, b.validatorToken),
-                        ITIPFeeAMMEvents::RebalanceSwap(r) => ours(r.userToken, r.validatorToken),
-                        ITIPFeeAMMEvents::Mint(_) => false,
-                    }),
+                    events,
                 }
             })
             .collect();
-        let attributed = pools
-            .iter()
-            .filter(|pool| {
-                written.contains(&manager.pool_id(pool.user_token, pool.validator_token))
-            })
-            .count();
-        let fees = manager
-            .collected_fees
-            .changed(diff)
-            .into_iter()
-            .flat_map(|(validator, fees)| {
-                fees.changed(diff)
-                    .into_iter()
-                    .filter_map(move |(token, fee)| Some(((validator, token), fee.changed(diff)?)))
-            })
-            .collect();
+        let logged = diff.ran.tx().is_some();
+        let settled = validator_token
+            .filter(|_| logged)
+            .and_then(|validator_token| {
+                Settled::read(reader, diff, &pools, &quotes, beneficiary, validator_token)
+            });
+        let transient = manager.pending_fee_swap_reservation.changed(diff).len()
+            + usize::from(manager.two_hop_intermediate.changed(diff).is_some());
         Self {
             held,
             pools,
-            unknown_pools: written.len() - attributed,
-            fees,
+            unknown_pools,
+            fees: fees.into_values().collect(),
+            tokens_set: tokens_set.into_values().collect(),
+            calls: calls::read(reader, diff),
+            transient,
+            beneficiary,
+            validator_token,
+            settled,
+            logged,
         }
     }
 
@@ -243,16 +373,13 @@ impl Flows {
                     .iter()
                     .flat_map(|p| [p.user_token, p.validator_token]),
             )
-            .chain(self.fees.keys().map(|(_, token)| *token))
+            .chain(self.fees.iter().map(|fee| fee.token))
             .collect()
     }
 
-    /// The changes to what the fee manager owes in `token`: pool reserves and collected fees.
+    /// What the fee manager owed in `token` before and after the step, over the pool reserves and
+    /// collected fees the step changed.
     fn owed(&self, token: Address) -> impl Iterator<Item = Change<U256>> + '_ {
-        let widen = |c: &Change<u128>| Change {
-            before: U256::from(c.before),
-            after: U256::from(c.after),
-        };
         self.pools
             .iter()
             .flat_map(move |p| {
@@ -264,43 +391,42 @@ impl Flows {
                 ]
             })
             .flatten()
-            .map(widen)
+            .map(|c| Change {
+                before: U256::from(c.before),
+                after: U256::from(c.after),
+            })
             .chain(
                 self.fees
                     .iter()
-                    .filter(move |((_, t), _)| *t == token)
-                    .map(|(_, fee)| *fee),
+                    .filter(move |fee| fee.token == token)
+                    .filter_map(|fee| fee.change),
             )
-    }
-
-    /// The pools the step only minted into: no burn, rebalance or fee swap (which moves the user
-    /// reserve) touched them.
-    fn only_minted(&self) -> impl Iterator<Item = &PoolFlow> {
-        self.pools
-            .iter()
-            .filter(|p| !p.mints.is_empty() && !p.burned_or_rebalanced && p.reserve_user.is_none())
     }
 }
 
-/// What a step wrote of one pool.
+impl fmt::Display for Flows {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the fee manager")
+    }
+}
+
+/// One pool before and after a step, and the step's AMM events on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolFlow {
     /// The token users pay fees in.
     pub user_token: Address,
     /// The token validators collect fees in.
     pub validator_token: Address,
-    /// The user token reserve's change, `None` if unchanged.
+    /// The user token reserve, `None` when the state lacks it.
     pub reserve_user: Option<Change<u128>>,
-    /// The validator token reserve's change, `None` if unchanged.
+    /// The validator token reserve, `None` when the state lacks it.
     pub reserve_validator: Option<Change<u128>>,
-    /// The LP supply's change, `None` if unchanged.
+    /// The LP supply, `None` when the state lacks it, which only an unwritten one can.
     pub total_supply: Option<Change<U256>>,
-    /// The LP balances it changed.
+    /// The LP balances it changed or its events name.
     pub lp: BTreeMap<Address, Change<U256>>,
-    /// Its `Mint`s into the pool.
-    pub mints: Vec<Mint>,
-    /// Whether it also burned from or rebalanced the pool.
-    pub burned_or_rebalanced: bool,
+    /// Its `Mint`, `Burn` and `RebalanceSwap` events, in order.
+    pub events: Vec<ITIPFeeAMMEvents>,
 }
 
 impl fmt::Display for PoolFlow {
@@ -309,396 +435,203 @@ impl fmt::Display for PoolFlow {
     }
 }
 
-/// One pool, as the fee manager reports it.
+/// The fee a transaction settled after it ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PoolState {
-    pub user_token: Address,
-    pub validator_token: Address,
-    pub reserve_user: U256,
-    pub reserve_validator: U256,
-    pub total_supply: U256,
-    /// LP balances of the observed holders.
-    pub lp: BTreeMap<Address, U256>,
+pub struct Settled {
+    /// The token the fee was paid in and how much, `None` when the transaction paid none.
+    pub paid: Option<(Address, U256)>,
+    /// The pools whose fee swaps took a fee in, with how much.
+    pub swapped: Vec<((Address, Address), U256)>,
+    /// The pools its fee swaps ran through, `None` if no route of `swapped` settles `paid`.
+    pub route: Option<Vec<(Address, Address)>>,
+    /// What the route credits the beneficiary's collected fees in its validator token.
+    pub credit: U256,
+    /// What the fee manager read to plan its route, `None` when unknown.
+    pub planned: Option<Planned>,
 }
 
-impl PoolState {
-    /// The observed holders' LP, or `None` if it overflows.
-    fn lp_sum(&self) -> Option<U256> {
-        self.lp
-            .values()
-            .try_fold(U256::ZERO, |sum, lp| sum.checked_add(*lp))
-    }
-}
-
-impl fmt::Display for PoolState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "pool ({}, {})", self.user_token, self.validator_token)
-    }
-}
-
-/// The fee manager's books over the observed tokens, pools and validators.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Books {
-    /// The fee manager read.
-    pub fee_manager: Address,
-    /// Its own balance of each token.
-    pub holdings: BTreeMap<Address, U256>,
-    pub pools: Vec<PoolState>,
-    /// `collectedFees(validator, token)`, keyed `(validator, token)`.
-    pub collected: BTreeMap<(Address, Address), U256>,
-}
-
-impl Books {
-    /// What the fee manager owes in `token`: pool reserves and collected
-    /// fees, or `None` if the sum overflows.
-    pub fn owed(&self, token: Address) -> Option<(U256, U256)> {
-        let reserves = self.pools.iter().try_fold(U256::ZERO, |sum, p| {
-            let mut s = sum;
-            if p.user_token == token {
-                s = s.checked_add(p.reserve_user)?;
+impl Settled {
+    /// The fee `diff`'s transaction settled into `validator_token` through `pools`, two hops
+    /// running through the fee token's quote token before the step. `None` when calls were not
+    /// traced or a pool's fee swap or the quote token cannot be told.
+    fn read<R: Reader>(
+        reader: &mut R,
+        diff: &Diff,
+        pools: &[PoolFlow],
+        quotes: &BTreeMap<Address, Change<Address>>,
+        beneficiary: Address,
+        validator_token: Address,
+    ) -> Option<Self> {
+        let frames = diff.calls.as_ref()?;
+        // Settlement's `Transfer` of what the transaction spent follows every call's logs.
+        let paid = diff
+            .logs
+            .iter()
+            .enumerate()
+            .filter(|(i, log)| {
+                is_tip20_prefix(log.address) && !frames.iter().any(|frame| frame.logs.contains(i))
+            })
+            .filter_map(|(_, log)| Some((log.address, tip20::transfer(&log.data)?)))
+            .filter(|(_, t)| t.to == TIP_FEE_MANAGER_ADDRESS)
+            .last()
+            .map(|(token, t)| (token, t.amount));
+        let swapped = pools
+            .iter()
+            .map(|p| Some(((p.user_token, p.validator_token), checks::fee_in(p)?)))
+            .filter(|swap| swap.is_none_or(|(_, fee)| !fee.is_zero()))
+            .collect::<Option<Vec<_>>>()?;
+        let swap = |pair: (Address, Address)| {
+            swapped
+                .iter()
+                .find(|(p, _)| *p == pair)
+                .map(|&(_, fee)| fee)
+        };
+        let (route, credit) = match paid.filter(|(_, spent)| !spent.is_zero()) {
+            None => (Some(vec![]), U256::ZERO),
+            Some((token, spent)) if token == validator_token => (Some(vec![]), spent),
+            Some((token, spent)) => {
+                let out = checks::swap_out(spent)?;
+                if swap((token, validator_token)) == Some(spent) {
+                    (Some(vec![(token, validator_token)]), out)
+                // A first hop that rounds to nothing leaves the second hop's pool untouched.
+                } else if let hop = quotes.get(&token)?.before
+                    && swap((token, hop)) == Some(spent)
+                    && swap((hop, validator_token)).unwrap_or_default() == out
+                {
+                    (
+                        Some(vec![(token, hop), (hop, validator_token)]),
+                        checks::swap_out(out)?,
+                    )
+                } else {
+                    (None, U256::ZERO)
+                }
             }
-            if p.validator_token == token {
-                s = s.checked_add(p.reserve_validator)?;
-            }
-            Some(s)
-        })?;
-        let fees = self
-            .collected
-            .iter()
-            .filter(|((_, t), _)| *t == token)
-            .try_fold(U256::ZERO, |sum, (_, v)| sum.checked_add(*v))?;
-        Some((reserves, fees))
-    }
-}
-
-impl Observe for Books {
-    type At<'a> = At<'a>;
-
-    /// Reads the fee manager at `fee_manager`: its balance of every token in
-    /// `tokens` and of every pool's, the pools `pairs` (`(userToken,
-    /// validatorToken)`), the LP balances of `holders` in each, and
-    /// `collectedFees` of every validator in `validators` for every token.
-    fn observe<V: Views>(views: &mut V, at: Self::At<'_>) -> Result<Self, ObserveError<V::Error>> {
-        let At {
-            fee_manager,
-            tokens,
-            pairs,
-            validators,
-            holders,
-        } = at;
-        let mut all: Vec<Address> = tokens.to_vec();
-        all.extend(pairs.iter().flat_map(|&(u, v)| [u, v]));
-        all.sort();
-        all.dedup();
-
-        let mut batch = Batch::default();
-        let reads: Vec<_> = pairs
-            .iter()
-            .map(|&(user_token, validator_token)| {
-                let call = ITIPFeeAMM::getPoolIdCall {
-                    userToken: user_token,
-                    validatorToken: validator_token,
-                };
-                batch.push(None, fee_manager, &call)
-            })
-            .collect();
-        let answers = batch.run(views)?;
-        let ids: Vec<B256> = reads
-            .iter()
-            .map(|read| answers.decode(read))
-            .collect::<Result<_, _>>()?;
-
-        let mut batch = Batch::default();
-        let held: Vec<_> = all
-            .iter()
-            .map(|&token| {
-                let call = ITIP20::balanceOfCall {
-                    account: fee_manager,
-                };
-                batch.push(None, token, &call)
-            })
-            .collect();
-        let pool_reads: Vec<_> = pairs
-            .iter()
-            .zip(&ids)
-            .map(|(&(user_token, validator_token), &pool_id)| {
-                let get = ITIPFeeAMM::getPoolCall {
-                    userToken: user_token,
-                    validatorToken: validator_token,
-                };
-                let pool = batch.push(None, fee_manager, &get);
-                let supply = ITIPFeeAMM::totalSupplyCall { poolId: pool_id };
-                let supply = batch.push(None, fee_manager, &supply);
-                let lp: Vec<_> = holders
-                    .iter()
-                    .map(|&user| {
-                        let call = ITIPFeeAMM::liquidityBalancesCall {
-                            poolId: pool_id,
-                            user,
-                        };
-                        (user, batch.push(None, fee_manager, &call))
-                    })
-                    .collect();
-                (pool, supply, lp)
-            })
-            .collect();
-        let fee_reads: Vec<_> = validators
-            .iter()
-            .flat_map(|&validator| all.iter().map(move |&token| (validator, token)))
-            .map(|(validator, token)| {
-                let call = IFeeManager::collectedFeesCall { validator, token };
-                ((validator, token), batch.push(None, fee_manager, &call))
-            })
-            .collect();
-        let answers = batch.run(views)?;
-
-        let mut holdings = BTreeMap::new();
-        for (&token, read) in all.iter().zip(&held) {
-            holdings.insert(token, answers.decode(read)?);
-        }
-        let mut pools = Vec::with_capacity(pairs.len());
-        for (&(user_token, validator_token), (pool, supply, lp_reads)) in
-            pairs.iter().zip(&pool_reads)
-        {
-            let pool = answers.decode(pool)?;
-            let total_supply = answers.decode(supply)?;
-            let mut lp = BTreeMap::new();
-            for (user, read) in lp_reads {
-                lp.insert(*user, answers.decode(read)?);
-            }
-            pools.push(PoolState {
-                user_token,
-                validator_token,
-                reserve_user: U256::from(pool.reserveUserToken),
-                reserve_validator: U256::from(pool.reserveValidatorToken),
-                total_supply,
-                lp,
-            });
-        }
-        let mut collected = BTreeMap::new();
-        for (key, read) in &fee_reads {
-            collected.insert(*key, answers.decode(read)?);
-        }
-        Ok(Self {
-            fee_manager,
-            holdings,
-            pools,
-            collected,
+        };
+        Some(Self {
+            planned: paid.zip(route.as_deref()).and_then(|((token, _), route)| {
+                Planned::read(reader, diff, beneficiary, token, validator_token, route)
+            }),
+            paid,
+            swapped,
+            route,
+            credit,
         })
     }
 }
 
-/// The fee manager and the tokens, pools, validators and LP holders to read of it.
-#[derive(Debug, Clone, Copy)]
-pub struct At<'a> {
-    pub fee_manager: Address,
-    pub tokens: &'a [Address],
-    /// Pools as `(userToken, validatorToken)`.
-    pub pairs: &'a [(Address, Address)],
-    pub validators: &'a [Address],
-    pub holders: &'a [Address],
+/// What the fee manager read before a transaction ran to plan its fee route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Planned {
+    /// What a fee swap of the most the transaction may pay pays out.
+    pub out: U256,
+    /// The direct pool's validator token reserve.
+    pub direct: u128,
+    /// The two hops' validator token reserves, `None` for a direct route.
+    pub hops: Option<[u128; 2]>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use std::{cell::RefCell, convert::Infallible};
-
-    use alloy_primitives::address;
-    use invariants_core::{Call, Effects, FnViews, Outcome, Probe, SlotChange};
-    use tempo_precompiles::storage::{StorageKey, slot_keys};
-    use test_case::test_case;
-
-    use crate::{
-        Check, Checked, Observe, Ran, StepChecked, TempoHardfork, configurable_account::LeafChange,
-        storage::Diff,
-    };
-
-    type NoViews = FnViews<fn(&[Call]) -> Result<Vec<Option<Outcome>>, Infallible>>;
-
-    const A: Address = address!("0x20C0000000000000000000000000000000000001");
-    const B: Address = address!("0x20C0000000000000000000000000000000000002");
-
-    /// Counts the exits a check probes.
-    struct Probes(usize, NoViews);
-
-    impl Reader for Probes {
-        type Views = NoViews;
-
-        fn after(&mut self) -> &mut NoViews {
-            &mut self.1
-        }
-
-        fn check<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
-        where
-            M: Observe + Checked<TempoHardfork> + StepChecked<Ran, TempoHardfork>,
-        {
-        }
-
-        fn sload(&mut self, _: Address, _: U256) -> Option<U256> {
-            None
-        }
-
-        fn leaf(&mut self, _: Address) -> Option<LeafChange> {
-            None
-        }
-
-        fn run<C>(&mut self, _: &[Check<C>], _: &C) {}
-
-        fn probe<M>(&mut self, _: M::At<'_>, _: Address, _: &'static str)
-        where
-            M: Probe + Checked<TempoHardfork>,
-        {
-            self.0 += 1;
-        }
-    }
-
-    enum Wrote {
-        Nothing,
-        Pool,
-        Paused,
-    }
-
-    #[test_case(None => 0)]
-    #[test_case(Some(Wrote::Nothing) => 0)]
-    #[test_case(Some(Wrote::Pool) => 1)]
-    #[test_case(Some(Wrote::Paused) => 2)]
-    fn exits_are_probed_for_the_pools_a_step_wrote_or_whose_tokens_it_paused(
-        wrote: Option<Wrote>,
-    ) -> usize {
+impl Planned {
+    /// What the fee manager read to plan `route`, `None` when unknown.
+    fn read<R: Reader>(
+        reader: &mut R,
+        diff: &Diff,
+        beneficiary: Address,
+        token: Address,
+        validator_token: Address,
+        route: &[(Address, Address)],
+    ) -> Option<Self> {
         let manager = TipFeeManager::new();
-        let keys = RefCell::default();
-        let pool = slot_keys::record(&keys, || {
-            manager.pool_id(A, B).mapping_slot(manager.pools.slot())
-        });
-        let changes = wrote.as_ref().map(|wrote| match wrote {
-            Wrote::Nothing => Vec::new(),
-            Wrote::Pool => vec![SlotChange {
-                address: TIP_FEE_MANAGER_ADDRESS,
-                slot: pool,
-                before: U256::ZERO,
-                after: U256::from(5),
-            }],
-            Wrote::Paused => vec![SlotChange {
-                address: A,
-                slot: TIP20Token::from_address_unchecked(A).paused.slot(),
-                before: U256::ZERO,
-                after: U256::ONE,
-            }],
-        });
-        let diff = changes.map(|changes| {
-            Diff::new(
-                Effects {
-                    changes,
-                    logs: Vec::new(),
-                    calls: None,
-                    ran: Ran::PostBlock,
-                },
-                &keys.borrow(),
-                |_| true,
-            )
-        });
-        let mut reader = Probes(
-            0,
-            FnViews {
-                call: |_| unreachable!("the check reads nothing through `after`"),
-                partial: false,
+        if manager.validator_tokens[beneficiary]
+            .changed(diff)
+            .is_some()
+        {
+            return None;
+        }
+        let mut reserve = |(user, validator): (Address, Address)| {
+            let pool = &manager.pools[manager.pool_id(user, validator)];
+            Some(model::around(reader, diff, &pool.reserve_validator_token)?.before)
+        };
+        Some(Self {
+            out: checks::swap_out(diff.ran.tx()?.fee_limit)?,
+            direct: reserve((token, validator_token))?,
+            hops: match *route {
+                [_] => None,
+                [first, second] => Some([reserve(first)?, reserve(second)?]),
+                _ => return None,
             },
-        );
-        let scope = Scope {
-            tokens: &[A, B],
-            holders: &[],
-            changed: &[],
-            beneficiary: Address::ZERO,
-            diff: diff.as_ref(),
-            selected: &|_| true,
-        };
-        check(&mut reader, &scope);
-        reader.0
+        })
     }
+}
 
-    #[test]
-    fn flows_hold_only_when_the_books_move_as_the_mints_and_claims_say() {
-        const HOLDER: Address = Address::repeat_byte(0x11);
-        let change = |before: u64, after: u64| Change {
-            before: U256::from(before),
-            after: U256::from(after),
-        };
-        let fired = |flows: &Flows| {
-            let mut report = crate::Report::default();
-            report.run(FLOW_CHECKS, flows, None);
-            report
-                .violations
-                .into_iter()
-                .map(|v| v.id)
-                .collect::<Vec<_>>()
-        };
-        let minted = Flows {
-            held: BTreeMap::from([(B, change(1_000, 1_100))]),
-            pools: vec![PoolFlow {
-                user_token: A,
-                validator_token: B,
-                reserve_user: None,
-                reserve_validator: Some(Change {
-                    before: 0,
-                    after: 100,
-                }),
-                total_supply: Some(change(0, 1_050)),
-                lp: BTreeMap::from([(HOLDER, change(0, 50))]),
-                mints: vec![Mint {
-                    sender: HOLDER,
-                    to: HOLDER,
-                    userToken: A,
-                    validatorToken: B,
-                    amountValidatorToken: U256::from(100),
-                    liquidity: U256::from(50),
-                }],
-                burned_or_rebalanced: false,
-            }],
-            unknown_pools: 0,
-            fees: BTreeMap::new(),
-        };
-        assert_eq!(fired(&minted), [] as [&str; 0]);
+/// A validator's collected fees in one token that a step changed or distributed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeeFlow {
+    /// The validator they are collected for.
+    pub validator: Address,
+    /// The token they are collected in.
+    pub token: Address,
+    /// Their change, `None` if neither changed nor distributed, or the state lacks them.
+    pub change: Option<Change<U256>>,
+    /// The total its `FeesDistributed` events paid and whether each was paid out, `None` if none.
+    pub distributed: Option<(U256, bool)>,
+}
 
-        let broken = |edit: &dyn Fn(&mut Flows)| {
-            let mut flows = minted.clone();
-            edit(&mut flows);
-            fired(&flows)
-        };
-        assert_eq!(
-            broken(&|f| f.pools[0].total_supply = Some(change(0, 1_049))),
-            [MINT_SUPPLY]
-        );
-        assert_eq!(broken(&|f| f.pools[0].total_supply = None), [MINT_SUPPLY]);
-        assert_eq!(
-            broken(&|f| _ = f.pools[0].lp.insert(Address::ZERO, change(0, 1))),
-            [MINT_BALANCE]
-        );
-        assert_eq!(
-            broken(&|f| f.pools[0].reserve_validator = None),
-            [MINT_RESERVE]
-        );
-        assert_eq!(broken(&|f| f.held.clear()), [CUSTODY_STEP]);
-        // A pool no known pair names leaves the tokens it owes unknown.
-        assert_eq!(
-            broken(&|f| {
-                f.held.clear();
-                f.unknown_pools = 1;
-            }),
-            [] as [&str; 0]
-        );
-        // A fee swap moving the user reserve leaves the mints unjudged.
-        assert_eq!(
-            broken(&|f| {
-                f.pools[0].total_supply = None;
-                f.pools[0].reserve_user = Some(Change {
-                    before: 0,
-                    after: 1,
-                });
-                f.held.insert(A, change(0, 1));
-            }),
-            [] as [&str; 0]
-        );
+impl FeeFlow {
+    fn new(validator: Address, token: Address) -> Self {
+        Self {
+            validator,
+            token,
+            change: None,
+            distributed: None,
+        }
+    }
+}
+
+impl fmt::Display for FeeFlow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "fees of {} in {}", self.validator, self.token)
+    }
+}
+
+/// A user's or validator's fee token that a step wrote or set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenSet {
+    /// Whether it is a validator's, rather than a user's.
+    pub validator: bool,
+    /// The user or validator whose fee token it is.
+    pub account: Address,
+    /// Whether the step wrote it.
+    pub written: bool,
+    /// What it holds after the step, `None` when the state lacks it.
+    pub stored: Option<Address>,
+    /// The token its last `UserTokenSet` or `ValidatorTokenSet` in the step set, `None` if none.
+    pub set: Option<Address>,
+}
+
+impl TokenSet {
+    fn new(validator: bool, account: Address) -> Self {
+        Self {
+            validator,
+            account,
+            written: false,
+            stored: None,
+            set: None,
+        }
+    }
+}
+
+impl fmt::Display for TokenSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let role = if self.validator { "validator" } else { "user" };
+        write!(f, "fee token of {role} {}", self.account)
+    }
+}
+
+/// The `(userToken, validatorToken)` pool an AMM event names.
+fn pair(event: &ITIPFeeAMMEvents) -> (Address, Address) {
+    match event {
+        ITIPFeeAMMEvents::Mint(e) => (e.userToken, e.validatorToken),
+        ITIPFeeAMMEvents::Burn(e) => (e.userToken, e.validatorToken),
+        ITIPFeeAMMEvents::RebalanceSwap(e) => (e.userToken, e.validatorToken),
     }
 }
