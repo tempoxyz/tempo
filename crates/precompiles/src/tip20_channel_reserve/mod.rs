@@ -1077,9 +1077,9 @@ mod tests {
     };
     use tempo_primitives::transaction::{
         ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountSignature,
-        configurable_account_digest, tt_signature::PrimitiveSignature,
+        SignatureType, configurable_account_digest, tt_signature::PrimitiveSignature,
     };
-    use test_case::test_case;
+    use test_case::{test_case, test_matrix};
 
     #[test]
     fn const_domain_separators_match_abi_encoding() {
@@ -3369,27 +3369,22 @@ mod tests {
         })
     }
 
-    #[test]
-    fn test_slh_dsa_voucher_accepted_from_t15() -> eyre::Result<()> {
-        for spec in [TempoHardfork::T14, TempoHardfork::T15] {
-            check_slh_dsa_voucher(spec)?;
-        }
-        Ok(())
-    }
-
-    /// Settles an SLH-DSA-signed voucher at `spec`: valid from T15 (TIP-1190), malformed before.
-    fn check_slh_dsa_voucher(spec: TempoHardfork) -> eyre::Result<()> {
-        use tempo_primitives::{
-            crypto::{derive_slh_dsa_128s_address, slh_dsa_test_utils},
-            transaction::tt_signature::{PrimitiveSignature, SlhDsa128sSignature},
-        };
+    /// Settles a post-quantum voucher at `spec`: valid from T15 (TIP-1190, TIP-1193), malformed
+    /// before.
+    #[test_matrix(
+        [TempoHardfork::T14, TempoHardfork::T15],
+        [SignatureType::SlhDsa128s, SignatureType::MlDsa65]
+    )]
+    fn test_post_quantum_voucher(
+        spec: TempoHardfork,
+        signature_type: SignatureType,
+    ) -> eyre::Result<()> {
+        use tempo_primitives::crypto::post_quantum_test_utils;
         let mut storage = HashMapStorageProvider::new_with_spec(1, spec);
         let payer = Address::random();
         let payee = Address::random();
         let salt = B256::random();
-        let key = slh_dsa_test_utils::signing_key(9);
-        let public_key = slh_dsa_test_utils::public_key(&key);
-        let signer = derive_slh_dsa_128s_address(&public_key);
+        let signer = post_quantum_test_utils::address(signature_type, 9);
 
         StorageCtx::enter(&mut storage, || {
             let token = TIP20Setup::path_usd(payee)
@@ -3417,11 +3412,7 @@ mod tests {
                     channelId: channel_id,
                     cumulativeAmount: U96::from(30),
                 })?;
-            let signature = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
-                public_key,
-                signature: slh_dsa_test_utils::sign(&key, &digest).into(),
-            })
-            .to_bytes();
+            let signature = post_quantum_test_utils::sign(signature_type, 9, &digest).to_bytes();
             if !spec.is_t15() {
                 assert_eq!(
                     reserve.settle(payee, settle_call(&descriptor, 30, signature)),

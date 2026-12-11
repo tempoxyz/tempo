@@ -4,7 +4,8 @@ use alloy_primitives::{Address, B256};
 use tempo_primitives::{
     TempoTxEnvelope,
     transaction::{
-        AccountSignature, ConfigurableAccountSignature, KeychainSignature, TempoSignature,
+        AccountSignature, ConfigurableAccountSignature, KeychainSignature, PrimitiveSignature,
+        TempoSignature,
     },
 };
 
@@ -92,7 +93,10 @@ fn quorum(role: Role, signature: &ConfigurableAccountSignature, inner_digest: B2
             .map(|approval| Approval {
                 owner: approval.recover_signer(&digest).ok(),
                 len: approval.encoded_length(),
-                slh_dsa: approval.is_slh_dsa(),
+                post_quantum: matches!(
+                    approval,
+                    PrimitiveSignature::SlhDsa128s(_) | PrimitiveSignature::MlDsa65(_)
+                ),
             })
             .collect(),
     }

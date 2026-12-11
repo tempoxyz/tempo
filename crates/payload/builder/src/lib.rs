@@ -79,9 +79,9 @@ use tracing::{Level, Span, debug, debug_span, info, instrument, trace, warn};
 /// checks and pacing estimates.
 const NON_TRANSACTION_SIZE_ESTIMATE: usize = 2048;
 
-/// Most SLH-DSA signature verifications (TIP-1190) the builder includes in one block, counting the
-/// signatures of each transaction and of its inline key authorization. This bounds the time a
-/// block's SLH-DSA verification takes; it is builder policy, not a consensus rule.
+/// Most SLH-DSA signature verifications (TIP-1190) the builder includes in one block, as counted by
+/// [`AASigned::slh_dsa_verification_count`]. This bounds the time a block's SLH-DSA verification
+/// takes; it is builder policy, not a consensus rule.
 pub const MAX_BLOCK_SLH_DSA_VERIFICATIONS: usize = 256;
 
 /// Source of transactions for payload building.
