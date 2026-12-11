@@ -15,8 +15,7 @@ use tempo_contracts::{
             TransferWithMemo,
         },
         ITIP403Registry::{BlacklistUpdated, WhitelistUpdated},
-        PATH_USD_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, STABLECOIN_DEX_ADDRESS,
-        TIP403_REGISTRY_ADDRESS,
+        PATH_USD_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS,
     },
     zones::{ZONE_OUTBOX_ADDRESS, ZoneDepositAddress},
 };
@@ -56,12 +55,8 @@ pub(crate) fn check<R: Reader>(
     let spec = reader.spec();
     let handler = TIP20Token::from_address_unchecked(token);
     let allowances = build_allowances(reader, &handler, diff, frames);
-    let permits = if spec.is_t2() {
-        build_permits(reader, &handler, diff, scope, frames)
-    } else {
-        Vec::new()
-    };
-    let pause = build_pause(reader, &handler, diff, spec, frames);
+    let permits = build_permits(reader, &handler, diff, scope, frames);
+    let pause = build_pause(reader, &handler, diff, frames);
     let policies = build_policies(reader, token, diff, frames);
     let burns = build_protected_burns(token, spec, frames);
     let calls = build_calls(reader, token, diff, frames);
@@ -118,21 +113,20 @@ pub const CHECKS: &[Check<TokenCalls>] = &[
     },
     check! {
         id: PERMIT,
-        doc: "From T2, each committed `permit` has `deadline >= block.timestamp`, recovers `owner` from the EIP-712 permit digest for the owner's current nonce, and increments `permit_nonces[owner]` by one, while nonces change only on committed permits.",
+        doc: "Each committed `permit` has `deadline >= block.timestamp`, recovers `owner` from the EIP-712 permit digest for the owner's current nonce, and increments `permit_nonces[owner]` by one, while nonces change only on committed permits.",
         covers: ["TEMPO-TIP32", "TEMPO-TIP33", "TEMPO-TIP34", "TEMPO-TIP35"],
-        since: TempoHardfork::T2,
         over: |c: &TokenCalls| &c.permits,
         judge: |_, replay| verdict(&replay.result),
     },
     check! {
         id: PAUSE,
-        doc: "No transfer or active reward call commits while a token is paused (nor mint, burn, `burnBlocked` or `burnAt` from T3), and `paused` changes only through `pause` and `unpause`.",
+        doc: "No transfer or `claimRewards` commits while a token is paused (nor mint, burn, `burnBlocked` or `burnAt`), and `paused` changes only through `pause` and `unpause`.",
         covers: ["TEMPO-TIP17"],
         judge: |c: &TokenCalls| verdict(c.pause.as_ref()?),
     },
     check! {
         id: POLICY,
-        doc: "Committed transfers, mints, reward calls and `burnBlocked` obey the token's TIP-403 transfer policy: transfer senders and recipients are authorized, and `burnBlocked` targets are blocked from sending.",
+        doc: "Committed transfers, mints, `claimRewards` and `burnBlocked` obey the token's TIP-403 transfer policy: transfer senders and recipients are authorized, and `burnBlocked` targets are blocked from sending.",
         covers: ["TEMPO-TIP16", "TEMPO-TIP23"],
         over: |c: &TokenCalls| &c.policies,
         judge: |_, call| verdict(&call.result),
@@ -237,7 +231,6 @@ fn build_allowances<R: Reader>(
     diff: &Diff,
     frames: &[&Frame],
 ) -> Vec<AllowanceReplay> {
-    let spec = reader.spec();
     let is_zone = reader.is_precompile(&ZONE_OUTBOX_ADDRESS);
     let token = handler.address();
     let mut ops_by_pair: BTreeMap<(Address, Address), Vec<AllowanceOp>> = BTreeMap::new();
@@ -316,7 +309,7 @@ fn build_allowances<R: Reader>(
         .into_iter()
         .filter_map(|((owner, spender), ops)| {
             let change = around(reader, diff, &handler.allowances[owner][spender])?;
-            let result = replay_allowance(diff, spec, is_zone, spender, change, &ops);
+            let result = replay_allowance(diff, is_zone, spender, change, &ops);
             Some(AllowanceReplay {
                 owner,
                 spender,
@@ -328,7 +321,6 @@ fn build_allowances<R: Reader>(
 
 fn replay_allowance(
     diff: &Diff,
-    spec: TempoHardfork,
     is_zone: bool,
     spender: Address,
     change: Change<U256>,
@@ -374,10 +366,10 @@ fn replay_allowance(
         }
     }
     if cur != change.after {
-        // Pre-T5 StablecoinDEX and zone ZoneOutbox spend allowances via direct in-process
-        // TIP-20 calls with no EVM frame targeting the token.
-        let in_process = ((!spec.is_t5() && spender == STABLECOIN_DEX_ADDRESS)
-            || (is_zone && spender == ZONE_OUTBOX_ADDRESS))
+        // A zone's ZoneOutbox spends allowances via direct in-process TIP-20 calls with no EVM
+        // frame targeting the token.
+        let in_process = is_zone
+            && spender == ZONE_OUTBOX_ADDRESS
             && diff.calls_to(spender).any(|frame| frame.committed);
         if !in_process || cur == U256::MAX || change.after > cur {
             return Err(format!(
@@ -520,21 +512,19 @@ fn replay_permits(
     Ok(())
 }
 
-fn is_pause_gated(sel: [u8; 4], spec: TempoHardfork) -> Option<&'static str> {
+fn is_pause_gated(sel: [u8; 4]) -> Option<&'static str> {
     Some(match sel {
         ITIP20::transferCall::SELECTOR => "transfer",
         ITIP20::transferWithMemoCall::SELECTOR => "transferWithMemo",
         ITIP20::transferFromCall::SELECTOR => "transferFrom",
         ITIP20::transferFromWithMemoCall::SELECTOR => "transferFromWithMemo",
         ITIP20::claimRewardsCall::SELECTOR => "claimRewards",
-        ITIP20::setRewardRecipientCall::SELECTOR if !spec.is_t7() => "setRewardRecipient",
-        ITIP20::distributeRewardCall::SELECTOR if !spec.is_t7() => "distributeReward",
-        ITIP20::mintCall::SELECTOR if spec.is_t3() => "mint",
-        ITIP20::mintWithMemoCall::SELECTOR if spec.is_t3() => "mintWithMemo",
-        ITIP20::burnCall::SELECTOR if spec.is_t3() => "burn",
-        ITIP20::burnWithMemoCall::SELECTOR if spec.is_t3() => "burnWithMemo",
-        ITIP20::burnBlockedCall::SELECTOR if spec.is_t3() => "burnBlocked",
-        ITIP20::burnAtCall::SELECTOR if spec.is_t12() => "burnAt",
+        ITIP20::mintCall::SELECTOR => "mint",
+        ITIP20::mintWithMemoCall::SELECTOR => "mintWithMemo",
+        ITIP20::burnCall::SELECTOR => "burn",
+        ITIP20::burnWithMemoCall::SELECTOR => "burnWithMemo",
+        ITIP20::burnBlockedCall::SELECTOR => "burnBlocked",
+        ITIP20::burnAtCall::SELECTOR => "burnAt",
         _ => return None,
     })
 }
@@ -543,7 +533,6 @@ fn build_pause<R: Reader>(
     reader: &mut R,
     handler: &TIP20Token,
     diff: &Diff,
-    spec: TempoHardfork,
     frames: &[&Frame],
 ) -> Option<Result<(), String>> {
     let relevant = handler.paused.changed(diff).is_some()
@@ -551,20 +540,19 @@ fn build_pause<R: Reader>(
             selector(frame).is_some_and(|sel| {
                 sel == ITIP20::pauseCall::SELECTOR
                     || sel == ITIP20::unpauseCall::SELECTOR
-                    || is_pause_gated(sel, spec).is_some()
+                    || is_pause_gated(sel).is_some()
             })
         });
     if !relevant {
         return None;
     }
     let change = around(reader, diff, &handler.paused)?;
-    Some(replay_pause(handler.address(), diff, spec, change, frames))
+    Some(replay_pause(handler.address(), diff, change, frames))
 }
 
 fn replay_pause(
     token: Address,
     diff: &Diff,
-    spec: TempoHardfork,
     Change { before, after }: Change<bool>,
     frames: &[&Frame],
 ) -> Result<(), String> {
@@ -592,7 +580,7 @@ fn replay_pause(
                 paused = false;
             }
             _ => {
-                if let Some(function) = is_pause_gated(sel, spec)
+                if let Some(function) = is_pause_gated(sel)
                     && paused
                 {
                     return Err(format!("{function} committed while token was paused"));
@@ -709,7 +697,7 @@ fn build_policies<R: Reader>(
     let spec = reader.spec();
     let is_zone = reader.is_precompile(&ZONE_OUTBOX_ADDRESS);
     let mut out = Vec::new();
-    let Some(policy_id) = token_policy_id(reader, token, spec) else {
+    let Some(policy_id) = token_policy_id(reader, token) else {
         return out;
     };
     let watched = watched_policy_ids(reader, policy_id);
@@ -819,19 +807,6 @@ fn build_policies<R: Reader>(
                 };
                 ("burnBlocked", result)
             }
-            ITIP20::distributeRewardCall::SELECTOR if !spec.is_t7() => {
-                let Some(res) = auth_pair(
-                    reader,
-                    policy_id,
-                    spec,
-                    frame.caller,
-                    token,
-                    "distributeReward",
-                ) else {
-                    continue;
-                };
-                ("distributeReward", res)
-            }
             ITIP20::claimRewardsCall::SELECTOR => {
                 let Some(res) =
                     auth_pair(reader, policy_id, spec, token, frame.caller, "claimRewards")
@@ -839,25 +814,6 @@ fn build_policies<R: Reader>(
                     continue;
                 };
                 ("claimRewards", res)
-            }
-            ITIP20::setRewardRecipientCall::SELECTOR if !spec.is_t7() => {
-                let Some(c) = frame.decode::<ITIP20::setRewardRecipientCall>() else {
-                    continue;
-                };
-                if c.recipient.is_zero() {
-                    continue;
-                }
-                let Some(res) = auth_pair(
-                    reader,
-                    policy_id,
-                    spec,
-                    frame.caller,
-                    c.recipient,
-                    "setRewardRecipient",
-                ) else {
-                    continue;
-                };
-                ("setRewardRecipient", res)
             }
             _ => continue,
         };
@@ -1186,7 +1142,7 @@ mod tests {
     use invariants_core::{Effects, Outcome, Report, SlotChange};
     use tempo_contracts::precompiles::{
         ITIP403Registry::{self, PolicyCreated, PolicyType},
-        TIP_FEE_MANAGER_ADDRESS,
+        STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
     };
     use tempo_precompiles::{
         storage::{
@@ -1253,13 +1209,12 @@ mod tests {
         reader.report
     }
 
-    #[test_case(TempoHardfork::T4, false, BOB, U256::from(5), U256::ZERO, true => 1 ; "overspend")]
-    #[test_case(TempoHardfork::T4, false, BOB, U256::MAX, U256::MAX - U256::from(10), true => 1 ; "infinite mutated on transferFrom")]
-    #[test_case(TempoHardfork::T4, false, STABLECOIN_DEX_ADDRESS, U256::from(100), U256::from(60), false => 0 ; "pre-T5 DEX finite spend")]
-    #[test_case(TempoHardfork::T5, false, STABLECOIN_DEX_ADDRESS, U256::from(100), U256::from(60), false => 1 ; "T5 DEX no longer spends allowance")]
+    #[test_case(TempoHardfork::T13, false, BOB, U256::from(5), U256::ZERO, true => 1 ; "overspend")]
+    #[test_case(TempoHardfork::T13, false, BOB, U256::MAX, U256::MAX - U256::from(10), true => 1 ; "infinite mutated on transferFrom")]
+    #[test_case(TempoHardfork::T13, false, STABLECOIN_DEX_ADDRESS, U256::from(100), U256::from(60), false => 1 ; "DEX does not spend allowance")]
     #[test_case(TempoHardfork::T15, true, ZONE_OUTBOX_ADDRESS, U256::from(100), U256::from(60), false => 0 ; "zone outbox finite spend")]
-    #[test_case(TempoHardfork::T4, false, STABLECOIN_DEX_ADDRESS, U256::MAX, U256::MAX - U256::ONE, false => 1 ; "infinite mutated in-process")]
-    #[test_case(TempoHardfork::T4, false, STABLECOIN_DEX_ADDRESS, U256::from(100), U256::from(120), false => 1 ; "increased without approve")]
+    #[test_case(TempoHardfork::T15, true, ZONE_OUTBOX_ADDRESS, U256::MAX, U256::MAX - U256::ONE, false => 1 ; "infinite mutated in-process")]
+    #[test_case(TempoHardfork::T15, true, ZONE_OUTBOX_ADDRESS, U256::from(100), U256::from(120), false => 1 ; "increased without approve")]
     fn allowance_checks(
         spec: TempoHardfork,
         is_zone: bool,
@@ -1334,7 +1289,7 @@ mod tests {
         });
         let effects = effects.call(BOB, TOKEN, &permit, Outcome::Return(Bytes::new()));
         run_calls(
-            TempoHardfork::T4,
+            TempoHardfork::T13,
             false,
             timestamp,
             storage,
@@ -1369,7 +1324,7 @@ mod tests {
                 Outcome::Return(Bytes::new()),
             );
         let report = run_calls(
-            TempoHardfork::T4,
+            TempoHardfork::T13,
             false,
             0,
             storage,
@@ -1475,7 +1430,7 @@ mod tests {
             .encode_log_data(),
         });
         let report = run_calls(
-            TempoHardfork::T4,
+            TempoHardfork::T13,
             false,
             0,
             storage,

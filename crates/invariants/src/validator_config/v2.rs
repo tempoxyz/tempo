@@ -18,7 +18,7 @@ use super::{
     v1_validators, v2_validators,
 };
 use crate::{
-    Check, TempoHardfork, Verdict,
+    Check, Verdict,
     model::Reader,
     storage::{Change, Changed, Diff},
 };
@@ -753,7 +753,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         id: INIT_ONE_WAY,
         doc: "Once ValidatorConfigV2 is initialized, it stays initialized and its initialization height never changes.",
         covers: ["TEMPO-VALV2-22"],
-        since: TempoHardfork::T2,
         judge: |f: &Flows| {
             if !f.has_step {
                 return None;
@@ -780,7 +779,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         id: APPEND_ONLY,
         doc: "The V2 validator count never decreases.",
         covers: ["TEMPO-VALV2-8", "TEMPO-VALV2-17"],
-        since: TempoHardfork::T2,
         judge: |f: &Flows| {
             if !f.has_step {
                 return None;
@@ -798,7 +796,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         id: DELETE_ONCE,
         doc: "A deactivated V2 validator's deactivatedAtHeight never changes, and its record stays immutable.",
         covers: ["TEMPO-VALV2-9"],
-        since: TempoHardfork::T2,
         judge: |f: &Flows| {
             if !f.has_step {
                 return None;
@@ -833,7 +830,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         id: HEIGHT,
         doc: "Every V2 validator's deactivatedAtHeight is 0 or at least its addedAtHeight, and validators added at a positive block height record a positive addedAtHeight (except the rotated-out copy of a genesis validator deactivated at the current block).",
         covers: ["TEMPO-VALV2-10"],
-        since: TempoHardfork::T2,
         judge: |f: &Flows| {
             let mut judged = false;
             for (&idx, rec) in &f.validators_after {
@@ -871,7 +867,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         id: INDEX,
         doc: "Every V2 validator's stored index equals its position in the validators array.",
         covers: ["TEMPO-VALV2-14"],
-        since: TempoHardfork::T2,
         judge: |f: &Flows| {
             let mut judged = false;
             for (&pos, rec) in &f.validators_after {
@@ -892,7 +887,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         id: ACTIVE_SUBSET,
         doc: "active_indices and each validator's active_idx backpointer form a bijection with the active validators.",
         covers: ["TEMPO-VALV2-15"],
-        since: TempoHardfork::T2,
         judge: |f: &Flows| {
             let mut judged = false;
             for (&idx, rec) in &f.validators_after {
@@ -976,7 +970,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         id: ADDRESS_LOOKUP,
         doc: "Every active V2 validator has a non-zero address uniquely mapped by addressToIndex to its slot, and every non-zero addressToIndex entry points to a validator with that address.",
         covers: ["TEMPO-VALV2-6", "TEMPO-VALV2-11", "TEMPO-VALV2-18"],
-        since: TempoHardfork::T2,
         judge: |f: &Flows| {
             let mut judged = false;
             let mut active_addrs = BTreeMap::new();
@@ -1040,7 +1033,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         id: PUBKEY_LOOKUP,
         doc: "Every V2 validator has a non-zero valid Ed25519 public key uniquely mapped by pubkeyToIndex to its slot, and pubkeyToIndex entries are never cleared.",
         covers: ["TEMPO-VALV2-7", "TEMPO-VALV2-12", "TEMPO-VALV2-19", "TEMPO-VALV2-24"],
-        since: TempoHardfork::T2,
         judge: |f: &Flows| {
             let mut judged = false;
             let mut seen = BTreeMap::new();
@@ -1117,7 +1109,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         id: INGRESS_UNIQUE,
         doc: "Every active V2 validator has a valid unique ingress endpoint marked active in activeIngressIps.",
         covers: ["TEMPO-VALV2-13"],
-        since: TempoHardfork::T2,
         judge: |f: &Flows| {
             let mut judged = false;
             let mut seen = BTreeMap::new();
@@ -1156,7 +1147,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         id: MIGRATION_BOUND,
         doc: "While uninitialized, V2's validator count plus skipped migrations never exceeds the snapshotted V1 count and its validator count never exceeds V1's.",
         covers: ["TEMPO-VALV2-23"],
-        since: TempoHardfork::T2,
         judge: |f: &Flows| {
             let cfg = f.config?;
             if cfg.after.is_init {
@@ -1190,7 +1180,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         id: AUTHZ,
         doc: "Each committed V2 call obeys its initialization gate and caller authorization (owner-only or owner-or-validator).",
         covers: ["TEMPO-VALV2-1", "TEMPO-VALV2-2", "TEMPO-VALV2-5"],
-        since: TempoHardfork::T2,
         judge: |f: &Flows| judge_authz(f),
     },
     check! {
@@ -1211,7 +1200,6 @@ pub const CHECKS: &[Check<Flows>] = &[
             "TEMPO-VALV2-24",
             "TEMPO-VALV2-25",
         ],
-        since: TempoHardfork::T2,
         judge: |f: &Flows| judge_calls(f),
     },
 ];
@@ -2196,7 +2184,7 @@ mod tests {
 
     fn fired(flows: &Flows) -> Vec<String> {
         let mut report = Report::default();
-        report.run(CHECKS, flows, Some(&TempoHardfork::T4));
+        report.run(CHECKS, flows, Some(&crate::MIN_JUDGED_HARDFORK));
         report
             .violations
             .into_iter()

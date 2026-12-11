@@ -316,7 +316,7 @@ fn push_authorized<C: SolCall>(
     policy_ids.map(|id| Some(batch.push(None, TIP403_REGISTRY_ADDRESS, &call(id?))))
 }
 
-/// Whether both authorization reads said yes, `None` when one is missing or reverted (pre-T2).
+/// Whether both authorization reads said yes, `None` when one is missing or reverted.
 fn both<C: SolCall<Return = bool>>(
     answers: &Answers,
     reads: [Option<Handle<C>>; 2],

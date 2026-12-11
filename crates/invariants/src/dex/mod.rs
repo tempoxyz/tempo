@@ -33,9 +33,8 @@ pub mod stale;
 
 pub use calls::{Called, DexCall};
 pub use checks::{
-    BEST_TICK, BITMAP, CALL, CHECKS, CUSTODY_STEP, DEX_CUSTODY, DUST, FLIP_TICK, FLIP_TICK_STRICT,
-    FLOW_CHECKS, LEVEL_ENDS, LEVEL_LIQUIDITY, ORDER_ID, ORDER_LINKS, ORDER_RECORD, SWAP_PLACES,
-    VIEW,
+    BEST_TICK, BITMAP, CALL, CHECKS, CUSTODY_STEP, DEX_CUSTODY, DUST, FLIP_TICK, FLOW_CHECKS,
+    LEVEL_ENDS, ORDER_ID, ORDER_LINKS, ORDER_RECORD, SWAP_PLACES, VIEW,
 };
 pub use flows::{Book, Flows, Level};
 pub use stale::{STALE_CANCEL, STALE_CANCEL_PAYOUT, Stale};
@@ -490,16 +489,6 @@ mod tests {
             )])
         );
         assert_eq!(
-            book.totals,
-            BTreeMap::from([(
-                (false, 10),
-                Change {
-                    before: AMOUNT,
-                    after: 2 * AMOUNT
-                }
-            )])
-        );
-        assert_eq!(
             (book.best_bid_tick, book.best_ask_tick),
             (Some(i16::MIN), Some(10))
         );
@@ -645,13 +634,6 @@ mod tests {
         ] {
             assert_eq!(broken(&|f| f.next_order_id = Some(next)), [ORDER_ID]);
         }
-        assert_eq!(
-            broken(&|f| {
-                let book = f.books.get_mut(&key).unwrap();
-                book.totals.get_mut(&(false, 10)).unwrap().after = AMOUNT;
-            }),
-            [LEVEL_LIQUIDITY]
-        );
         // Order 1 links to an order not linking back, and order 2 has no previous order without
         // heading its level.
         assert_eq!(broken(&|f| second(f).prev = 0), [ORDER_LINKS, ORDER_LINKS]);
@@ -681,13 +663,6 @@ mod tests {
                 second(f).flip_tick = 20;
             }),
             [FLIP_TICK]
-        );
-        assert_eq!(
-            broken(&|f| {
-                second(f).is_flip = true;
-                second(f).flip_tick = 10;
-            }),
-            [FLIP_TICK_STRICT]
         );
     }
 }

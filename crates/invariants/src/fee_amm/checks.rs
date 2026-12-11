@@ -431,7 +431,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::{BlockEnv, Ran, TempoHardfork, tip20::Transfer, tx::tests::legacy_tx};
+    use crate::{BlockEnv, MIN_JUDGED_HARDFORK, Ran, tip20::Transfer, tx::tests::legacy_tx};
 
     enum Paid {
         Nothing,
@@ -469,7 +469,7 @@ mod tests {
     fn charge(gas_price: u128, paid: Paid, traced: bool) -> (u64, u64) {
         let mut tx = legacy_tx(
             BlockEnv {
-                spec: TempoHardfork::T4,
+                spec: MIN_JUDGED_HARDFORK,
                 gas_limit: 1_000_000,
                 ..Default::default()
             },
