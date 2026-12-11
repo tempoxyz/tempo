@@ -536,11 +536,24 @@ mod serde_impl {
         where
             S: Serializer,
         {
-            // Initialize the `key_id` field for keychain signatures so that it's serialized.
-            self.populate_key_id();
+            // An SLH-DSA verification is too slow to run on every RPC read, so an unverified
+            // SLH-DSA keychain signature serializes the key ID it names from a copy, leaving this
+            // signature's verified cache empty. Other keychain signatures recover and cache theirs.
+            let signature =
+                match self.signature.as_keychain().and_then(|keychain_signature| {
+                    keychain_signature.with_unverified_slh_dsa_key_id()
+                }) {
+                    Some(keychain_signature) => {
+                        Cow::Owned(TempoSignature::Keychain(keychain_signature))
+                    }
+                    None => {
+                        self.populate_key_id();
+                        Cow::Borrowed(&self.signature)
+                    }
+                };
             AASignedHelper {
                 tx: Cow::Borrowed(&self.tx),
-                signature: Cow::Borrowed(&self.signature),
+                signature,
                 hash: Cow::Borrowed(self.hash()),
             }
             .serialize(serializer)
@@ -604,6 +617,45 @@ mod serde_impl {
             let deserialized: super::super::AASigned = serde_json::from_str(&json).unwrap();
             assert_eq!(aa_signed.tx(), deserialized.tx());
             assert_eq!(aa_signed.signature_hash(), deserialized.signature_hash());
+        }
+
+        /// An SLH-DSA keychain signature serializes the key ID it names without verifying it, and
+        /// leaves the verified key ID uncached.
+        #[test]
+        fn slh_dsa_keychain_serializes_unverified_key_id() {
+            use crate::{
+                crypto::slh_dsa_test_utils,
+                transaction::{
+                    KeychainSignature, PrimitiveSignature, SlhDsa128sSignature, TempoSignature,
+                    derive_slh_dsa_128s_address,
+                },
+            };
+            use alloy_primitives::B256;
+
+            let key = slh_dsa_test_utils::signing_key(3);
+            let public_key = slh_dsa_test_utils::public_key(&key);
+            // Signs a different digest, so the signature does not verify.
+            let signature = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+                public_key,
+                signature: slh_dsa_test_utils::sign(&key, &B256::ZERO).into(),
+            });
+            let aa_signed = TempoTransaction::default().into_signed(TempoSignature::Keychain(
+                KeychainSignature::new(Address::repeat_byte(0x55), signature),
+            ));
+
+            let json = serde_json::to_value(&aa_signed).unwrap();
+            assert_eq!(
+                json["signature"]["keyId"],
+                serde_json::json!(derive_slh_dsa_128s_address(&public_key))
+            );
+            let TempoSignature::Keychain(keychain_signature) = aa_signed.signature() else {
+                unreachable!("built with a keychain signature");
+            };
+            assert!(
+                keychain_signature
+                    .key_id(&aa_signed.signature_hash())
+                    .is_err()
+            );
         }
     }
 }

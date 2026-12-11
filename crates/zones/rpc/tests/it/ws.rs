@@ -141,6 +141,10 @@ impl ZoneRpcApi for MockZoneRpcApi {
         Box::pin(async move { Ok(Some(commitment)) })
     }
 
+    fn slh_dsa_active(&self) -> BoxEyreFut<'_, bool> {
+        Box::pin(async { Ok(true) })
+    }
+
     fn block_number(&self) -> BoxFut<'_> {
         Box::pin(async { zone_rpc::types::to_raw(&"0x42") })
     }

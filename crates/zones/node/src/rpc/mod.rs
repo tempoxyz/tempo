@@ -1365,6 +1365,19 @@ where
         })
     }
 
+    fn slh_dsa_active(&self) -> BoxEyreFut<'_, bool> {
+        Box::pin(async move {
+            let provider = self.eth.api.provider();
+            let header = provider
+                .latest_header()?
+                .ok_or_eyre("zone has no latest header")?;
+            Ok(provider
+                .chain_spec()
+                .tempo_hardfork_at(header.timestamp())
+                .is_t15())
+        })
+    }
+
     fn block_number(&self) -> BoxFut<'_> {
         Box::pin(async move {
             let info = EthApiSpec::chain_info(&self.eth.api).map_err(EthApiError::from)?;

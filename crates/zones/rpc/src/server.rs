@@ -331,19 +331,31 @@ pub(crate) async fn authenticate_token(
     if signature.is_legacy_keychain() {
         return Err(AuthError::InvalidSignature.into());
     }
-    let caller = signature
-        .recover_signer(&token.digest)
-        .map_err(|_| AuthError::InvalidSignature)?;
+    // Zones accept SLH-DSA (TIP-1190) from T15.
+    if signature.carries_slh_dsa() && !api.slh_dsa_active().await? {
+        return Err(AuthError::InvalidSignature.into());
+    }
 
-    let signer = match &signature {
-        TempoSignature::Primitive(_) => {
+    // A configurable account's owner approvals are verified only after its configuration matches
+    // the account's Tempo commitment, so a made-up configuration costs no signature verification.
+    let (caller, signer) = match &signature {
+        TempoSignature::Primitive(primitive_signature) => {
+            let caller = primitive_signature
+                .recover_signer(&token.digest)
+                .map_err(|_| AuthError::InvalidSignature)?;
             ensure_not_retired_root(api.get_config_commitment(caller).await?)?;
-            AuthSigner::Root
+            (caller, AuthSigner::Root)
         }
         TempoSignature::Keychain(keychain_signature) => {
-            let key_id = keychain_signature
-                .key_id(&token.digest)
-                .map_err(|_| AuthError::InvalidSignature)?;
+            let caller = keychain_signature.user_address;
+            let approval = keychain_signature.signature.as_configurable_account();
+            // A configurable delegate's key ID is the account it names.
+            let key_id = match approval {
+                Some(approval) => approval.account(),
+                None => keychain_signature
+                    .key_id(&token.digest)
+                    .map_err(|_| AuthError::InvalidSignature)?,
+            };
             let (key_info, commitment) = tokio::try_join!(
                 api.get_keychain_key(caller, key_id),
                 api.get_config_commitment(key_id),
@@ -359,7 +371,7 @@ pub(crate) async fn authenticate_token(
             {
                 return Err(AuthError::KeychainSignatureTypeMismatch.into());
             }
-            let config_commitment = match keychain_signature.signature.as_configurable_account() {
+            let config_commitment = match approval {
                 None => {
                     ensure_not_retired_root(commitment)?;
                     None
@@ -370,27 +382,39 @@ pub(crate) async fn authenticate_token(
                     approval
                         .validate_account_commitment(commitment)
                         .map_err(|_| AuthError::InvalidSignature)?;
+                    keychain_signature
+                        .key_id(&token.digest)
+                        .map_err(|_| AuthError::InvalidSignature)?;
                     Some(approval.config_commitment())
                 }
             };
-            AuthSigner::Keychain {
-                key_id,
-                config_commitment,
-            }
+            (
+                caller,
+                AuthSigner::Keychain {
+                    key_id,
+                    config_commitment,
+                },
+            )
         }
         TempoSignature::ConfigurableAccount(configurable_signature) => {
             // The owners' configuration must be the account's Tempo commitment at the anchor, or
             // derive the account while it has none. Before T14 zones reject configurable accounts.
             let commitment = api
-                .get_config_commitment(caller)
+                .get_config_commitment(configurable_signature.account())
                 .await?
                 .ok_or(AuthError::InvalidSignature)?;
             configurable_signature
                 .validate_account_commitment(commitment)
                 .map_err(|_| AuthError::InvalidSignature)?;
-            AuthSigner::ConfigurableAccount {
-                config_commitment: configurable_signature.config_commitment(),
-            }
+            let caller = configurable_signature
+                .recover_account(token.digest)
+                .map_err(|_| AuthError::InvalidSignature)?;
+            (
+                caller,
+                AuthSigner::ConfigurableAccount {
+                    config_commitment: configurable_signature.config_commitment(),
+                },
+            )
         }
     };
 
@@ -476,6 +500,10 @@ mod tests {
         commitments: Mutex<HashMap<Address, B256>>,
         /// Whether the zone has not activated configurable accounts yet.
         before_t14: bool,
+        /// Whether the zone has not activated SLH-DSA yet.
+        before_t15: bool,
+        /// Whether reading a Tempo commitment fails.
+        unreadable_commitments: bool,
     }
 
     impl TestApi {
@@ -512,6 +540,9 @@ mod tests {
         }
 
         fn get_config_commitment(&self, account: Address) -> BoxEyreFut<'_, Option<B256>> {
+            if self.unreadable_commitments {
+                return Box::pin(async { Err(eyre::eyre!("unreadable commitment")) });
+            }
             let commitment = (!self.before_t14).then(|| {
                 self.commitments
                     .lock()
@@ -520,6 +551,11 @@ mod tests {
                     .unwrap_or_default()
             });
             Box::pin(async move { Ok(commitment) })
+        }
+
+        fn slh_dsa_active(&self) -> BoxEyreFut<'_, bool> {
+            let active = !self.before_t15;
+            Box::pin(async move { Ok(active) })
         }
 
         stub!(block_number);
@@ -880,6 +916,111 @@ mod tests {
             err,
             AuthenticateError::Invalid(AuthError::InvalidSignature)
         ));
+    }
+
+    /// Before T15 a zone rejects every SLH-DSA token: an SLH-DSA root and an SLH-DSA access key.
+    #[tokio::test]
+    async fn slh_dsa_tokens_are_rejected_before_t15() {
+        use tempo_primitives::{
+            crypto::slh_dsa_test_utils,
+            transaction::{SlhDsa128sSignature, derive_slh_dsa_128s_address},
+        };
+
+        let key = slh_dsa_test_utils::signing_key(7);
+        let public_key = slh_dsa_test_utils::public_key(&key);
+        let key_id = derive_slh_dsa_128s_address(&public_key);
+        let root = Address::repeat_byte(0x55);
+        let now = now_secs();
+        let (fields, digest) = build_token_fields(ZONE_ID, CHAIN_ID, now, now + 600);
+        let sign = |digest: B256| {
+            PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+                public_key,
+                signature: slh_dsa_test_utils::sign(&key, &digest).into(),
+            })
+        };
+        let api = TestApi {
+            before_t15: true,
+            ..TestApi::with_key_info(
+                root,
+                key_id,
+                KeyInfo {
+                    signatureType: KeyInfoSignatureType::SlhDsa128,
+                    keyId: key_id,
+                    expiry: u64::MAX,
+                    enforceLimits: false,
+                    isRevoked: false,
+                },
+            )
+        };
+
+        for signature in [
+            TempoSignature::Primitive(sign(digest)),
+            TempoSignature::Keychain(KeychainSignature::new(
+                root,
+                sign(KeychainSignature::signing_hash(digest, root)),
+            )),
+        ] {
+            let token = build_token_with_signature(signature, &fields);
+            let err = authenticate_token(&token, &test_config(), &api)
+                .await
+                .expect_err("an SLH-DSA token must be rejected before T15");
+            assert!(matches!(
+                err,
+                AuthenticateError::Invalid(AuthError::InvalidSignature)
+            ));
+        }
+    }
+
+    /// A configurable account's owner approvals are verified only after its configuration is
+    /// checked against Tempo state: with the commitment unreadable, a token whose SLH-DSA approval
+    /// does not verify fails on the state read, not on the signature.
+    #[tokio::test]
+    async fn configurable_approvals_are_verified_after_the_commitment_check() {
+        use tempo_primitives::{
+            crypto::slh_dsa_test_utils,
+            transaction::{
+                ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountSignature,
+                SlhDsa128sSignature, derive_slh_dsa_128s_address,
+            },
+        };
+
+        let key = slh_dsa_test_utils::signing_key(9);
+        let public_key = slh_dsa_test_utils::public_key(&key);
+        let config = ConfigurableAccountConfig {
+            salt: B256::ZERO,
+            version: 0,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner {
+                owner: derive_slh_dsa_128s_address(&public_key),
+                weight: 1,
+            }],
+        };
+        let account = config.derive_account().expect("valid configuration");
+        // Signs a different digest, so the approval does not verify.
+        let approval = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+            public_key,
+            signature: slh_dsa_test_utils::sign(&key, &B256::ZERO).into(),
+        });
+        let signature = ConfigurableAccountSignature::try_new(account, config, vec![approval])
+            .expect("valid witness");
+        let root = Address::repeat_byte(0x55);
+        let now = now_secs();
+        let (fields, _) = build_token_fields(ZONE_ID, CHAIN_ID, now, now + 600);
+        let api = TestApi {
+            unreadable_commitments: true,
+            ..TestApi::default()
+        };
+
+        for signature in [
+            TempoSignature::ConfigurableAccount(signature.clone()),
+            TempoSignature::Keychain(KeychainSignature::new(root, signature)),
+        ] {
+            let token = build_token_with_signature(signature, &fields);
+            let err = authenticate_token(&token, &test_config(), &api)
+                .await
+                .expect_err("an unreadable commitment must fail authentication");
+            assert!(matches!(err, AuthenticateError::Internal(_)));
+        }
     }
 
     #[tokio::test]

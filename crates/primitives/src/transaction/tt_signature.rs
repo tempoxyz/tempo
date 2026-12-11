@@ -591,6 +591,34 @@ impl KeychainSignature {
         Ok(key_id)
     }
 
+    /// For RPC serialization of a signature that carries SLH-DSA and has no verified key ID yet:
+    /// a copy whose `keyId` is the key its approval names (an SLH-DSA key's derived address or a
+    /// configurable delegate's account) without verifying it. `None` otherwise.
+    ///
+    /// The copy's key ID is unverified, so it must not be used to validate a transaction.
+    pub(crate) fn with_unverified_slh_dsa_key_id(&self) -> Option<Self> {
+        if self.cached_key_id.get().is_some() {
+            return None;
+        }
+        let key_id = match &self.signature {
+            AccountSignature::Primitive(PrimitiveSignature::SlhDsa128s(signature)) => {
+                signature.address()
+            }
+            AccountSignature::ConfigurableAccount(signature)
+                if signature.has_slh_dsa_approval() =>
+            {
+                signature.account()
+            }
+            AccountSignature::Primitive(_) | AccountSignature::ConfigurableAccount(_) => {
+                return None;
+            }
+        };
+        let copy = self.clone();
+        #[allow(clippy::useless_conversion)]
+        let _ = copy.cached_key_id.set(key_id.into());
+        Some(copy)
+    }
+
     /// Returns true if this is a legacy V1 keychain signature.
     pub fn is_legacy(&self) -> bool {
         self.version == KeychainVersion::V1

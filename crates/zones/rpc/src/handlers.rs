@@ -34,6 +34,10 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
     /// accounts (T14). Fails when Tempo state cannot be read in time.
     fn get_config_commitment(&self, account: Address) -> BoxEyreFut<'_, Option<B256>>;
 
+    /// Whether the zone accepts SLH-DSA signatures (TIP-1190): from T15 at its latest header.
+    /// Fails when the zone head cannot be read.
+    fn slh_dsa_active(&self) -> BoxEyreFut<'_, bool>;
+
     /// `eth_blockNumber` — returns the latest block number.
     fn block_number(&self) -> BoxFut<'_>;
 
@@ -797,6 +801,10 @@ mod tests {
         }
 
         fn get_config_commitment(&self, _account: Address) -> BoxEyreFut<'_, Option<B256>> {
+            Box::pin(async { Err(eyre::eyre!("not implemented")) })
+        }
+
+        fn slh_dsa_active(&self) -> BoxEyreFut<'_, bool> {
             Box::pin(async { Err(eyre::eyre!("not implemented")) })
         }
 
