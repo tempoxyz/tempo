@@ -509,9 +509,9 @@ fn access_key_id(
     {
         return Ok(Some(delegate.account()));
     }
-    signature
-        .key_id(&signed.signature_hash())
-        .map(Some)
+    signed
+        .access_key_id()
+        .transpose()
         .map_err(|_| TempoInvalidTransaction::AccessKeyRecoveryFailed)
 }
 
@@ -1401,13 +1401,23 @@ fn prepare_aa(
         return Err(TempoInvalidTransaction::SubblockTransactionsDisabled.into());
     }
 
-    // A configurable-account quorum cannot sign an EIP-7702 delegation.
-    if tx
-        .tempo_authorization_list
-        .iter()
-        .any(|authorization| authorization.signature().is_or_wraps_configurable_account())
-    {
+    // A configurable-account quorum or an SLH-DSA key, standalone or keychain-wrapped, cannot
+    // sign an EIP-7702 delegation at any fork.
+    if tx.tempo_authorization_list.iter().any(|authorization| {
+        authorization.signature().is_or_wraps_configurable_account()
+            || authorization.signature().carries_slh_dsa()
+    }) {
         return Err(ConfigurableAccountError::InvalidSignatureContext.into());
+    }
+    // SLH-DSA signatures, owner approvals and access keys (TIP-1190) activate at T15.
+    if !spec.is_t15()
+        && (signed.signature().carries_slh_dsa()
+            || tx.key_authorization.as_ref().is_some_and(|auth| {
+                auth.key_type == tempo_primitives::transaction::SignatureType::SlhDsa128s
+                    || auth.signature().carries_slh_dsa()
+            }))
+    {
+        return Err(ConfigurableAccountError::SlhDsaInactive.into());
     }
     // Validate AA transaction structure (calls list, CREATE rules)
     validate_calls(&tx.calls, !tx.tempo_authorization_list.is_empty())

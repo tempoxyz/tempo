@@ -3370,6 +3370,72 @@ mod tests {
     }
 
     #[test]
+    fn test_slh_dsa_voucher_accepted_from_t15() -> eyre::Result<()> {
+        for spec in [TempoHardfork::T14, TempoHardfork::T15] {
+            check_slh_dsa_voucher(spec)?;
+        }
+        Ok(())
+    }
+
+    /// Settles an SLH-DSA-signed voucher at `spec`: valid from T15 (TIP-1190), malformed before.
+    fn check_slh_dsa_voucher(spec: TempoHardfork) -> eyre::Result<()> {
+        use tempo_primitives::{
+            crypto::{derive_slh_dsa_128s_address, slh_dsa_test_utils},
+            transaction::tt_signature::{PrimitiveSignature, SlhDsa128sSignature},
+        };
+        let mut storage = HashMapStorageProvider::new_with_spec(1, spec);
+        let payer = Address::random();
+        let payee = Address::random();
+        let salt = B256::random();
+        let key = slh_dsa_test_utils::signing_key(9);
+        let public_key = slh_dsa_test_utils::public_key(&key);
+        let signer = derive_slh_dsa_128s_address(&public_key);
+
+        StorageCtx::enter(&mut storage, || {
+            let token = TIP20Setup::path_usd(payee)
+                .with_issuer(payee)
+                .with_mint(payer, U256::from(1_000u128))
+                .apply()?;
+            let mut reserve = TIP20ChannelReserve::new();
+            reserve.initialize()?;
+            let expiring_nonce_hash = seed_expiring_nonce_hash(&mut reserve)?;
+            let channel_id = reserve.open(
+                payer,
+                open_call(payee, Address::ZERO, token.address(), 100, salt, signer),
+            )?;
+            let descriptor = descriptor(
+                payer,
+                payee,
+                Address::ZERO,
+                token.address(),
+                salt,
+                signer,
+                expiring_nonce_hash,
+            );
+            let digest =
+                reserve.get_voucher_digest(ITIP20ChannelReserve::getVoucherDigestCall {
+                    channelId: channel_id,
+                    cumulativeAmount: U96::from(30),
+                })?;
+            let signature = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+                public_key,
+                signature: slh_dsa_test_utils::sign(&key, &digest).into(),
+            })
+            .to_bytes();
+            if !spec.is_t15() {
+                assert_eq!(
+                    reserve.settle(payee, settle_call(&descriptor, 30, signature)),
+                    Err(TIP20ChannelReserveError::invalid_signature().into())
+                );
+                return Ok(());
+            }
+            assert!(reserve.verify_voucher(verify_call(&descriptor, 30, signature.clone()))?);
+            reserve.settle(payee, settle_call(&descriptor, 30, signature))?;
+            Ok(())
+        })
+    }
+
+    #[test]
     fn test_verify_voucher_selector_rejected_before_t15() -> eyre::Result<()> {
         use alloy::sol_types::SolError;
         with_storage(TempoHardfork::T14, || {

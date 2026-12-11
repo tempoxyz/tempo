@@ -43,7 +43,7 @@ pub fn authority(tx: &TempoTxEnvelope, sender: Address) -> Authority {
                         .push(quorum(Role::AccessKey, signature, inner));
                 }
                 AccountSignature::Primitive(_) => {
-                    if let Ok(key_id) = keychain.key_id(&signature_hash) {
+                    if let Some(Ok(key_id)) = aa.access_key_id() {
                         authority.keys.push(key(Role::AccessKey, key_id));
                     }
                 }
@@ -92,6 +92,7 @@ fn quorum(role: Role, signature: &ConfigurableAccountSignature, inner_digest: B2
             .map(|approval| Approval {
                 owner: approval.recover_signer(&digest).ok(),
                 len: approval.encoded_length(),
+                slh_dsa: approval.is_slh_dsa(),
             })
             .collect(),
     }

@@ -26,6 +26,7 @@ on:
       - "crates/precompiles-macros/**"
       - "crates/primitives/**"
       - "scripts/foundry-patch.sh"
+      - "scripts/foundry-patches/**"
       - ".github/workflows/specs.yml"
       - ".github/workflows/update-reth.yml"
   merge_group:
@@ -36,7 +37,8 @@ env:
   CARGO_HTTP_TIMEOUT: "180"
   CARGO_TERM_COLOR: always
   RUSTC_WRAPPER: "sccache"
-  # Foundry master at the evm2 1.0.0 bump (foundry-rs/foundry#18991).
+  # Foundry master at the evm2 1.0.0 bump (foundry-rs/foundry#18991). scripts/foundry-patch.sh
+  # applies scripts/foundry-patches/ on top (SLH-DSA support until foundry-rs/foundry#19023 merges).
   FOUNDRY_REF: 5b6b0d7d07c3515a5bfe3b64d8a62456e7cba73e
 
 jobs:
@@ -84,6 +86,7 @@ jobs:
               - 'crates/precompiles-macros/**'
               - 'crates/primitives/**'
               - 'scripts/foundry-patch.sh'
+              - 'scripts/foundry-patches/**'
               - '.github/workflows/specs.yml'
             foundry_smoke:
               - 'Cargo.lock'
@@ -96,6 +99,7 @@ jobs:
               - '!crates/invariants/Cargo.toml'
               - '!crates/nitro-attestation/fuzz/Cargo.toml'
               - 'scripts/foundry-patch.sh'
+              - 'scripts/foundry-patches/**'
               - '.github/workflows/specs.yml'
               - '.github/workflows/update-reth.yml'
 
@@ -121,6 +125,9 @@ jobs:
         with:
           path: tempo
           persist-credentials: false
+      - name: Private git dependencies
+        if: needs.check-specs-changes.outputs.foundry_smoke == 'true'
+        uses: $/.github/actions/private-git-deps
 
       - name: Checkout foundry
         if: needs.check-specs-changes.outputs.foundry_smoke == 'true'
@@ -185,6 +192,8 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
+      - name: Private git dependencies
+        uses: $/.github/actions/private-git-deps
 
       - name: Setup Rust
         uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
@@ -249,6 +258,8 @@ jobs:
           submodules: recursive
           path: tempo
           persist-credentials: false
+      - name: Private git dependencies
+        uses: $/.github/actions/private-git-deps
 
       - name: Checkout foundry
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2

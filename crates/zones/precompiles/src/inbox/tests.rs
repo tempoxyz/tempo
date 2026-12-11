@@ -667,7 +667,6 @@ fn queue_checkpointed_deposits(
         for position in (base..=pending).step_by(DEPOSITS_PER_BUCKET) {
             portal.deposit_buckets.push(PortalDepositBucket {
                 hash: hashes[position as usize],
-                cumulative_weight: 0,
             })?;
         }
         Ok(())
@@ -807,6 +806,36 @@ fn refund_is_readable_by_owner_and_sequencer_and_claimable_once() -> eyre::Resul
         0
     );
     Ok(())
+}
+
+#[test_case(TempoHardfork::T14, SEQUENCER => true)]
+#[test_case(TempoHardfork::T14, Address::ZERO => false)]
+#[test_case(TempoHardfork::T15, SEQUENCER => false)]
+#[test_case(TempoHardfork::T15, Address::ZERO => true)]
+fn refund_system_caller_replaces_sequencer_from_t15(
+    hardfork: TempoHardfork,
+    caller: Address,
+) -> bool {
+    let mut env = ZoneSpec { hardfork, ..spec() }.apply().unwrap();
+    env.with_storage(|| ZoneInbox::new().withdrawal_bounce_backs[PATH_USD_ADDRESS][BOB].write(444))
+        .unwrap();
+
+    let calldata = IZoneInbox::refundsCall {
+        token: PATH_USD_ADDRESS,
+        owner: BOB,
+    }
+    .abi_encode();
+    let output = env.call(caller, ZONE_INBOX_ADDRESS, &calldata).unwrap();
+    if output.is_revert() {
+        assert_eq!(output.bytes, IZoneInbox::Unauthorized {}.abi_encode());
+        false
+    } else {
+        assert_eq!(
+            IZoneInbox::refundsCall::abi_decode_returns(&output.bytes).unwrap(),
+            444
+        );
+        true
+    }
 }
 
 #[test_case(TempoHardfork::T14 => false)]

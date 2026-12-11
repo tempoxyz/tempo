@@ -1,5 +1,5 @@
 [profile.default]
-hardfork = "tempo:T14"
+hardfork = "tempo:T15"
 
 # layout and file system
 src = "src"

@@ -237,6 +237,7 @@ The following table lists every privileged action and the role authorized to inv
 | `finalizeTempo(headers)` | [`TempoState`](#itempostate) (zone-side) | **`ZoneInbox` only**; static calls are rejected |
 | `setTempoGasRate(rate)` | [`ZoneOutbox`](#izoneoutbox) (zone-side) | **sequencer** or zone system caller (`address(0)`) |
 | `setMaxWithdrawalsPerBlock(limit)` | [`ZoneOutbox`](#izoneoutbox) (zone-side) | **sequencer** or zone system caller (`address(0)`) |
+| `pendingWithdrawalsCount()` / `getPendingWithdrawals()` | [`ZoneOutbox`](#izoneoutbox) (zone-side) | **zone system caller (`address(0)`) only** from T15 (or **sequencer** before T15) |
 | `finalizeWithdrawalBatch(...)` | [`ZoneOutbox`](#izoneoutbox) (zone-side) | **zone system caller (`address(0)`) only** |
 | Block production / `beneficiary` | zone | **active leader for the block's Tempo anchor** |
 
@@ -536,7 +537,7 @@ The newest deposit is always outermost, making onchain addition O(1). The zone t
 
 Before T15, at most `MAX_UNPROCESSED_DEPOSITS` (230) entries may remain queued on the portal but unprocessed by an accepted zone batch. The bound covers encrypted deposits and internal withdrawal bounce-backs because both use the same queue. Public deposits normally stop at 210 outstanding entries, reserving 20 slots for one maximum-size withdrawal batch to bounce back; one guarded withdrawal callback may consume a reserved slot when returning value through a deposit. The global bound keeps the complete deferred deposit suffix within the zone's `advanceTempo()` execution and proof budget and guarantees withdrawal progress under sustained public deposit load. Before T15, `advanceTempo()` reads the portal's `currentDepositQueueHash` from Tempo L1 at the zone's finalized checkpoint and must process deposits through the current queue head: after rebuilding the hash chain, the resulting `processedDepositQueueHash` must equal the portal's `currentDepositQueueHash`.
 
-From T15 (TIP-1171), the queue is unbounded. Each full zone block receives at most `DEPOSITS_PER_BUCKET` (230) entries after `processedDepositNumber`, ending at the queue head or the next portal checkpoint, and executes all of them. Deposits pay a congestion premium of up to `CONGESTION_MAX_FEE`; the `maxFee` overloads revert with `FeeTooHigh` above the caller's cap.
+From T15 (TIP-1171), the queue is unbounded. Each full zone block receives at most `DEPOSITS_PER_BUCKET` (230) entries after `processedDepositNumber`, ending at the queue head or the next portal checkpoint, and executes all of them. Each deposit consumes at least `DEPOSIT_GAS_FLOOR` (900,000) gas on Tempo: the portal burns the shortfall by forwarding exactly that much gas to its own `burnForwardedGas()`, which executes `INVALID` and consumes all of it, and reverts with `DepositGasFloorNotMet` if the transaction cannot pay it. Only the first deposit a withdrawal callback makes back into the portal processing that withdrawal is exempt, because the sequencer pays its gas. Every other deposit in the callback pays the floor from the callback's `gasLimit`.
 
 After a batch is accepted, the portal updates `lastSyncedTempoBlockNumber` to record how far Tempo state was synced, and updates `lastProcessedDepositNumber` from the proven `DepositQueueTransition`. Users should track deposit inclusion by deposit number: `DepositMade` emits `depositNumber`, `ZoneInbox.TempoAdvanced` emits the inbox's `lastProcessedDepositNumber`, and `ZonePortal.BatchSubmitted` emits the accepted portal value. A deposit with number `N` is processed once `lastProcessedDepositNumber >= N`.
 
@@ -832,7 +833,7 @@ currentDepositQueueHash = keccak256(abi.encode(DepositType.WithdrawalBounceBack,
 
 If the mint succeeds, the inbox emits `WithdrawalBounceBackProcessed(zoneFallbackRecipient, fallbackNonce, token, amount)`; before T15 the event has no `fallbackNonce`. If it reverts, the inbox credits the Zone-local refund registry and emits `WithdrawalBounceBackPending(...)`. Either way the bounce-back deposit is fully retired.
 
-The parked balance is exposed through `ZoneInbox.refunds(token, owner)`, which requires its immediate `msg.sender` to equal `owner` or belong to the active sequencer set. Enforcing this at the getter prevents call-forwarding contracts from exposing another account's refund balance. Owners and sequencers must query the getter directly rather than through a multicall contract.
+The parked balance is exposed through `ZoneInbox.refunds(token, owner)`, which requires its immediate `msg.sender` to equal `owner`, belong to the active sequencer set (before T15), or from T15 be `address(0)` or a `ZoneIdentity.canRead` reader for `owner`. Enforcing this at the getter prevents call-forwarding contracts from exposing another account's refund balance.
 
 The recipient claims the parked funds by calling `ZoneInbox.claimRefund(token)`. The inbox zeroes `_refunds[token][msg.sender]` and calls `IZoneToken.mint(msg.sender, amount)`; on success it emits `RefundClaimed(msg.sender, token, amount)`, on revert storage is unchanged and the user retries later.
 
@@ -927,7 +928,7 @@ be recreated.
 
 Zone execution differs from standard Tempo execution in three areas. These changes are enforced at the EVM level, not just at the RPC layer, so they apply to all code paths including user transactions, `eth_call` simulations, and prover re-execution.
 
-- **Account-indexed state access control.** Every getter on a zone system contract or precompile that selects privacy-bearing state by account must authorize that account against `msg.sender`. Unless a getter explicitly defines additional legitimate readers, it reverts unless `msg.sender` is the selected account. This includes AccountKeychain key configuration and limits, TIP-20 permit nonces, Nonce Manager lanes, FeeManager preferences and collected fees, FeeAMM liquidity balances, and ZoneInbox refund balances. The `ZoneInbox.refunds` mapping is not publicly readable; its explicit `refunds(token, owner)` getter authorizes only `owner` or the sequencer. `balanceOf(account)` authorizes only the account owner; `allowance(owner, spender)` authorizes the owner or spender. From T15, TIP-20 `balanceOf`, `allowance` and permit nonces, Nonce Manager lanes, AccountKeychain getters and SignatureVerifier keychain views, storage-credit getters, `refunds` and `ReceivePolicyGuard.balanceOf` also authorize a caller that `ZoneIdentity.canRead` allows for the account, or for any party of `allowance` or of the receipt, in the state the call executes against (in the latest state for redacted RPC simulations at an earlier block): the admin of the account's org and the org's readers. An account in no org is readable only by itself. Enforcement applies to nested calls as well as direct calls.
+- **Account-indexed state access control.** Every getter on a zone system contract or precompile that selects privacy-bearing state by account must authorize that account against `msg.sender`. Unless a getter explicitly defines additional legitimate readers, it reverts unless `msg.sender` is the selected account. This includes AccountKeychain key configuration and limits, TIP-20 permit nonces, Nonce Manager lanes, FeeManager preferences and collected fees, FeeAMM liquidity balances, and ZoneInbox refund balances. The `ZoneInbox.refunds` mapping is not publicly readable; its explicit `refunds(token, owner)` getter authorizes `owner`, the sequencer (before T15), or `address(0)` (from T15). `balanceOf(account)` authorizes only the account owner; `allowance(owner, spender)` authorizes the owner or spender. From T15, TIP-20 `balanceOf`, `allowance` and permit nonces, Nonce Manager lanes, AccountKeychain getters and SignatureVerifier keychain views, storage-credit getters, `refunds` and `ReceivePolicyGuard.balanceOf` also authorize a caller that `ZoneIdentity.canRead` allows for the account, or for any party of `allowance` or of the receipt, in the state the call executes against (in the latest state for redacted RPC simulations at an earlier block): the admin of the account's org and the org's readers. An account in no org is readable only by itself. Enforcement applies to nested calls as well as direct calls.
 - **Fixed gas for transfers.** All TIP-20 transfer and approve operations charge a fixed 100,000 gas regardless of storage layout. This eliminates a side channel where variable gas costs reveal whether a recipient has previously received tokens.
 - **Contract creation disabled.** `CREATE` and `CREATE2` revert. The zone runs only predeploys and TIP-20 token precompiles. Arbitrary contract deployment would allow users to circumvent the execution-level privacy controls.
 - **No Permit2 or Multicall3.** Zone genesis omits both. Before executing each T15 block, the zone clears any code still at either address, keeping its balance, nonce, and storage, so zones created before T15 lose them at activation. Permit2's public `allowance` and `nonceBitmap` getters would expose approvals, and Multicall3 lets anyone call a TIP-20 token as Multicall3. Funds held at either address stay there.
@@ -1038,6 +1039,7 @@ Authorization token signatures follow the same format as Tempo transaction signa
 | Keychain V1 | Prefix `0x03` | Not accepted: its signing hash does not bind `user_address`. Rejected as an invalid signature. |
 | Keychain V2 | Prefix `0x04` | Wraps inner sig + `user_address` (binding it into the signing hash), authenticates as root account |
 | Configurable account | Prefix `0x05` | Owner quorum of a configurable account, authenticates as the account |
+| SLH-DSA-SHAKE-128s | Prefix `0x06` | Public key embedded in signature (TIP-1190); also accepted as a Keychain V2 access key |
 
 Keychain keys allow session keys and scoped access keys to authenticate to the RPC with the same permissions as the root account. The zone has its own independent `AccountKeychain` instance, not mirrored from Tempo. Users must register keychain keys on the zone directly.
 
@@ -1951,7 +1953,7 @@ interface IZonePortal {
     error InvalidProofOfPossession();
     error DepositTooSmall();
     error DepositBlockCapacityExceeded(uint64 maximum); // before T15
-    error FeeTooHigh(uint128 fee, uint128 maxFee); // T15+
+    error DepositGasFloorNotMet(); // T15+
     error TokenEnablementBlockCapacityExceeded(uint64 maximum);
     error TokenMetadataTooLong();
     error GasFeeRateTooHigh();
@@ -1972,9 +1974,7 @@ interface IZonePortal {
     function FIXED_DEPOSIT_GAS() external view returns (uint64);
     function MAX_UNPROCESSED_DEPOSITS() external view returns (uint64); // before T15
     function DEPOSITS_PER_BUCKET() external view returns (uint64); // T15+
-    function DEPOSITS_PER_CONGESTION_TIER() external view returns (uint64); // T15+
-    function CONGESTION_MAX_TIER() external view returns (uint64); // T15+
-    function CONGESTION_MAX_FEE() external view returns (uint128); // T15+
+    function DEPOSIT_GAS_FLOOR() external view returns (uint256); // T15+
     function MAX_UNPROCESSED_TOKEN_ENABLEMENTS() external view returns (uint64);
     function MAX_TOKEN_METADATA_BYTES() external view returns (uint256);
     function MAX_WITHDRAWAL_GAS_LIMIT() external view returns (uint64);
@@ -2026,18 +2026,6 @@ interface IZonePortal {
         address token, uint128 amount, uint256 keyIndex,
         DepositPayload calldata encrypted, address tempoRefundRecipient
     ) external returns (bytes32 newCurrentDepositQueueHash);
-    /// @dev T15+. Reverts with FeeTooHigh if the total fee exceeds maxFee.
-    function deposit(
-        address token, uint128 amount, uint256 keyIndex,
-        DepositPayload calldata encrypted, address tempoRefundRecipient, uint128 maxFee
-    ) external returns (bytes32 newCurrentDepositQueueHash);
-    /// @dev T15+. Reverts with FeeTooHigh if the total fee exceeds maxFee.
-    function depositEncrypted(
-        address token, uint128 amount, uint256 keyIndex,
-        DepositPayload calldata encrypted, address tempoRefundRecipient, uint128 maxFee
-    ) external returns (bytes32 newCurrentDepositQueueHash);
-    /// @dev From T15, includes the congestion premium for the next block, except inside a
-    ///      withdrawal callback whose premium-exempt deposit is still unused.
     function calculateDepositFee() external view returns (uint128 fee);
     function calculateBouncebackFee() external view returns (uint128 fee);
     function bouncebackGas() external view returns (uint64);
@@ -2235,7 +2223,7 @@ interface IZoneInbox {
     // Refund registry (withdrawal bounce-back mints that reverted on the zone, e.g.
     // because the recipient was rejected by the zone-side TIP-403 policy at mint time)
     /// @notice Outstanding refundable balance for a recipient on a given token.
-    /// @dev Only callable directly by `owner` or an active sequencer.
+    /// @dev Callable by `owner`, `address(0)` or a `ZoneIdentity.canRead` reader from T15 (active sequencer before T15).
     function refunds(address token, address owner) external view returns (uint128);
     /// @notice Claim outstanding refunds in `token` for `msg.sender`. Reverts if the
     ///         underlying mint reverts (e.g. policy still forbids the recipient).

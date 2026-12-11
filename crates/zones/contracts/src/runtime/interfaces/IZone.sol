@@ -97,9 +97,6 @@ struct TokenEnablementTransition {
 struct DepositBucket {
     /// Queue hash through the checkpoint entry
     bytes32 hash;
-    /// Reserved for the entry weight appended since bootstrap, through the checkpoint entry.
-    /// Zero while every entry weighs one unit.
-    uint64 cumulativeWeight;
 }
 
 /// @notice Deposit type discriminator for the unified deposit queue
@@ -319,11 +316,9 @@ address constant ZONE_OUTBOX = 0x1c00000000000000000000000000000000000002;
 //   slot 28: lastProcessedEnabledTokenCount (uint64) + tokenEnablementCursorInitialized (bool)
 //            + _identityRegistrar (address) + _identityEnforced (bool) [packed]
 //   slot 29: depositBuckets (DepositBucket[])
-//   slot 30: depositWeight (uint64) + settledDepositWeight (uint64) + depositPriceBlock (uint64)
-//            + depositPriceTier (uint64) [packed]
-//   slot 31: depositBucketBase (uint64) + nextDepositBucketToPrune (uint64) [packed]
-//   slot 32: _withdrawalLimits (mapping(address => WithdrawalLimit))
-//   slot 33: _queuedWithdrawals (mapping(address => QueuedWithdrawals))
+//   slot 30: depositBucketBase (uint64) + nextDepositBucketToPrune (uint64) [packed]
+//   slot 31: _withdrawalLimits (mapping(address => WithdrawalLimit))
+//   slot 32: _queuedWithdrawals (mapping(address => QueuedWithdrawals))
 //
 // These constants are the single source of truth for cross-domain reads.
 // ZoneInbox and ZoneOutbox use them to read portal state via
@@ -683,7 +678,7 @@ interface IZonePortal {
     error InvalidCiphertextLength(uint256 actual, uint256 expected);
     error InvalidProofOfPossession();
     error DepositTooSmall();
-    error FeeTooHigh(uint128 fee, uint128 maxFee);
+    error DepositGasFloorNotMet();
     error TokenEnablementBlockCapacityExceeded(uint64 maximum);
     error TokenMetadataTooLong();
     error GasFeeRateTooHigh();
@@ -738,14 +733,8 @@ interface IZonePortal {
     /// @notice Checkpoints one pruning run may delete.
     function DEPOSIT_BUCKETS_PRUNED_PER_CALL() external view returns (uint64);
 
-    /// @notice Unsettled queue entries per congestion price tier.
-    function DEPOSITS_PER_CONGESTION_TIER() external view returns (uint64);
-
-    /// @notice Price tiers over which the congestion premium rises to its cap.
-    function CONGESTION_MAX_TIER() external view returns (uint64);
-
-    /// @notice Maximum congestion premium on a deposit, in token units.
-    function CONGESTION_MAX_FEE() external view returns (uint128);
+    /// @notice Gas a user deposit consumes inside the portal, at least.
+    function DEPOSIT_GAS_FLOOR() external view returns (uint256);
 
     /// @notice Maximum token enablements that may remain outstanding on this portal.
     function MAX_UNPROCESSED_TOKEN_ENABLEMENTS() external view returns (uint64);
@@ -797,7 +786,8 @@ interface IZonePortal {
     /// @notice TIP-1094: lowest address key version still accepted (at least 1).
     function minimumAddressVersion() external view returns (uint8);
 
-    /// @notice TIP-1094: raise the minimum accepted address key version. Only the admin.
+    /// @notice TIP-1094: raise the minimum accepted address key version. Only the admin, until
+    ///         the AccessPolicy abdication takes effect.
     function retireAddressVersionsBelow(uint8 minimumVersion) external;
 
     /// @notice Whether the zone enforces ZoneIdentity org edges.
@@ -846,17 +836,8 @@ interface IZonePortal {
     /// @notice First checkpoint index not yet pruned.
     function nextDepositBucketToPrune() external view returns (uint64);
 
-    /// @notice Tempo block whose first append or settlement fixed `depositPriceTier`.
-    function depositPriceBlock() external view returns (uint64);
-
-    /// @notice Tier charged in `depositPriceBlock`: its start tier, lowered by settlement.
-    function depositPriceTier() external view returns (uint64);
-
     /// @notice Checkpoint `index`, zeroed once pruned. Reverts if `index` is out of range.
-    function depositBuckets(uint256 index)
-        external
-        view
-        returns (bytes32 hash, uint64 cumulativeWeight);
+    function depositBuckets(uint256 index) external view returns (bytes32 hash);
 
     function lastSyncedTempoBlockNumber() external view returns (uint64);
 
@@ -1035,11 +1016,7 @@ interface IZonePortal {
     /// @param _bouncebackGas Gas amount used in the Tempo-side bounce-back fee calculation
     function setBouncebackGas(uint64 _bouncebackGas) external;
 
-    /// @notice Total deposit fee from the current state: operational fee plus congestion premium.
-    /// @dev Exact for the next block, and never below a later deposit's fee in the current block.
-    ///      Inside a withdrawal callback whose deposit is still unused, returns the operational fee
-    ///      alone, which is what that premium-exempt deposit is charged.
-    ///      Re-read it after that deposit: later deposits in the same callback pay the premium.
+    /// @notice Deposit fee in zone token units: `FIXED_DEPOSIT_GAS * zoneGasRate`.
     function calculateDepositFee() external view returns (uint128 fee);
 
     /// @notice Calculate the reserved Tempo-side fee for a failed-deposit bounce-back
@@ -1069,18 +1046,6 @@ interface IZonePortal {
         external
         returns (bytes32 newCurrentDepositQueueHash);
 
-    /// @notice Alias for the `depositEncrypted` overload with `maxFee`.
-    function deposit(
-        address token,
-        uint128 amount,
-        uint256 keyIndex,
-        DepositPayload calldata encrypted,
-        address tempoRefundRecipient,
-        uint128 maxFee
-    )
-        external
-        returns (bytes32 newCurrentDepositQueueHash);
-
     /// @notice Deposit with encrypted recipient and memo
     /// @dev The encrypted payload contains (to, memo) encrypted to the sequencer's key
     ///      at the specified keyIndex. The user must specify which key they encrypted to,
@@ -1097,20 +1062,6 @@ interface IZonePortal {
         uint256 keyIndex,
         DepositPayload calldata encrypted,
         address tempoRefundRecipient
-    )
-        external
-        returns (bytes32 newCurrentDepositQueueHash);
-
-    /// @notice Deposit with a cap on the total fee.
-    /// @param maxFee Most the caller accepts to pay: operational fee plus congestion premium.
-    /// @dev Reverts with `FeeTooHigh` above `maxFee`. Other overloads cap at the operational fee.
-    function depositEncrypted(
-        address token,
-        uint128 amount,
-        uint256 keyIndex,
-        DepositPayload calldata encrypted,
-        address tempoRefundRecipient,
-        uint128 maxFee
     )
         external
         returns (bytes32 newCurrentDepositQueueHash);
