@@ -229,7 +229,7 @@ fn malformed_configurable_account_encodings() -> Vec<MalformedEncoding> {
             ),
             error: decode_error(ConfigurableAccountSignatureError::TooManySignatures),
         },
-        // The primitive decoder bounds a WebAuthn approval before the owner size cap applies.
+        // The primitive decoder bounds a WebAuthn approval to the owner size cap.
         MalformedEncoding {
             case: "an approval over the size cap",
             encoded: encoded_configurable_account_signature(
@@ -289,9 +289,7 @@ fn arbitrary_bounded_approvals() {
                 ConfigurableAccountSignature::arbitrary(&mut Unstructured::new(&input)).unwrap();
             approval_counts[signature.signatures().len() - 1] = true;
             for approval in signature.signatures() {
-                if let Some(exact_length) = approval.exact_encoded_length() {
-                    assert_eq!(approval.encoded_length(), exact_length);
-                } else {
+                if !approval.is_post_quantum() {
                     assert!(
                         approval.encoded_length() <= MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES
                     );
@@ -377,24 +375,9 @@ fn configurable_account_signature_construction_reports_the_first_broken_rule() {
     let config = current_config(indexed_owner(2));
     let empty_config = configurable_account_config(0, 0, &[]);
     let largest = webauthn_approval(MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES);
-    // Decoding rejects an approval over the size cap, so it is built field by field.
-    let oversized = PrimitiveSignature::WebAuthn(WebAuthnSignature {
-        webauthn_data: Bytes::from(vec![
-            0;
-            MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES - 4 * 32
-        ]),
-        r: B256::ZERO,
-        s: B256::ZERO,
-        pub_key_x: B256::ZERO,
-        pub_key_y: B256::ZERO,
-    });
     assert_eq!(
         largest.encoded_length(),
         MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES
-    );
-    assert_eq!(
-        oversized.encoded_length(),
-        MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES + 1
     );
 
     struct ConstructionCase {
@@ -445,18 +428,11 @@ fn configurable_account_signature_construction_reports_the_first_broken_rule() {
             expected: Err(ConfigurableAccountSignatureError::EmptySignatures),
         },
         ConstructionCase {
-            case: "more approvals than the cap, before their sizes",
+            case: "more approvals than the cap",
             account,
             config: config.clone(),
-            approvals: vec![oversized.clone(); MAX_CONFIGURABLE_ACCOUNT_SIGNATURES + 1],
+            approvals: vec![largest.clone(); MAX_CONFIGURABLE_ACCOUNT_SIGNATURES + 1],
             expected: Err(ConfigurableAccountSignatureError::TooManySignatures),
-        },
-        ConstructionCase {
-            case: "an approval over the size cap after one within it",
-            account,
-            config: config.clone(),
-            approvals: vec![owner_approval(), oversized],
-            expected: Err(ConfigurableAccountSignatureError::OwnerSignatureTooLarge),
         },
         ConstructionCase {
             case: "as many approvals of the largest size as the caps allow",

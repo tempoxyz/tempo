@@ -302,9 +302,8 @@ pub struct Approval {
     pub owner: Option<Address>,
     /// Its encoded length in bytes.
     pub len: usize,
-    /// The fixed length of a post-quantum approval (TIP-1190, TIP-1193), whose owner derives from
-    /// its embedded public key.
-    pub exact_len: Option<usize>,
+    /// Whether it is post-quantum (TIP-1190, TIP-1193), exempt from the size cap.
+    pub post_quantum: bool,
 }
 
 /// An inline key authorization's grant.

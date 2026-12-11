@@ -92,7 +92,7 @@ fn quorum(role: Role, signature: &ConfigurableAccountSignature, inner_digest: B2
             .map(|approval| Approval {
                 owner: approval.recover_signer(&digest).ok(),
                 len: approval.encoded_length(),
-                exact_len: approval.exact_encoded_length(),
+                post_quantum: approval.is_post_quantum(),
             })
             .collect(),
     }

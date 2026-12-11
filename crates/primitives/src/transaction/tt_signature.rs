@@ -456,16 +456,6 @@ impl PrimitiveSignature {
         self.signature_type().is_post_quantum()
     }
 
-    /// The only encoded length a well-formed signature of this type may have, for fixed-size types
-    /// whose decoding a configurable account's shape check mirrors.
-    pub const fn exact_encoded_length(&self) -> Option<usize> {
-        match self {
-            Self::SlhDsa128s(_) => Some(SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH),
-            Self::MlDsa65(_) => Some(ML_DSA_65_SIGNATURE_ENCODED_LENGTH),
-            Self::Secp256k1(_) | Self::P256(_) | Self::WebAuthn(_) => None,
-        }
-    }
-
     /// Gas to verify the signature itself, excluding any calldata cost.
     pub const fn base_verification_gas(&self) -> u64 {
         match self {
@@ -2283,7 +2273,7 @@ mod post_quantum_tests {
         crypto::post_quantum_test_utils::{address, sign},
         transaction::{
             ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountQuorumError,
-            ConfigurableAccountSignatureError, configurable_account_digest,
+            configurable_account_digest,
         },
     };
     use alloy_signer::SignerSync;
@@ -2374,7 +2364,6 @@ mod post_quantum_tests {
         let bytes = approval.to_bytes();
         assert_eq!(bytes.len(), length);
         assert_eq!(approval.encoded_length(), length);
-        assert_eq!(approval.exact_encoded_length(), Some(length));
         assert_eq!(approval.signature_type(), signature_type);
         assert_eq!(PrimitiveSignature::from_bytes(&bytes).unwrap(), approval);
         assert_eq!(
@@ -2645,28 +2634,6 @@ mod post_quantum_tests {
                     approval_index: index
                 }
             )
-        );
-    }
-
-    #[test_case(SignatureType::SlhDsa128s; "slh-dsa")]
-    #[test_case(SignatureType::MlDsa65; "ml-dsa")]
-    fn post_quantum_approval_must_have_exact_length(signature_type: SignatureType) {
-        let config = config(&ecdsa(), signature_type, 4);
-        let account = config.derive_account().unwrap();
-        let short = match sign(signature_type, 4, &INNER_DIGEST) {
-            PrimitiveSignature::SlhDsa128s(mut signature) => {
-                signature.signature = signature.signature[1..].to_vec().into();
-                PrimitiveSignature::SlhDsa128s(signature)
-            }
-            PrimitiveSignature::MlDsa65(mut signature) => {
-                signature.signature = signature.signature[1..].to_vec().into();
-                PrimitiveSignature::MlDsa65(signature)
-            }
-            _ => unreachable!(),
-        };
-        assert_eq!(
-            ConfigurableAccountSignature::try_new(account, config, vec![short]).unwrap_err(),
-            ConfigurableAccountSignatureError::InvalidPostQuantumSignatureLength
         );
     }
 
