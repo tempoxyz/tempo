@@ -38,10 +38,12 @@ impl SlhDsaOwner {
     /// Deterministic pure-mode SLH-DSA signature over a TIP-1190 role `digest`.
     fn sign(&self, digest: &B256) -> PrimitiveSignature {
         let key = slh_dsa_test_utils::signing_key(self.seed);
-        PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+        PrimitiveSignature::SlhDsa128s(Box::new(SlhDsa128sSignature {
             public_key: self.public_key,
-            signature: slh_dsa_test_utils::sign(&key, digest).into(),
-        })
+            signature: alloy::primitives::FixedBytes::from_slice(&slh_dsa_test_utils::sign(
+                &key, digest,
+            )),
+        }))
     }
 }
 

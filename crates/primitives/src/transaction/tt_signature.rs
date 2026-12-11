@@ -15,10 +15,10 @@ use crate::{
         WEBAUTHN_VERIFY_GAS,
     },
 };
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use alloy_consensus::crypto::RecoveryError;
 use alloy_eips::eip7623::{STANDARD_TOKEN_COST, tokens_in_calldata};
-use alloy_primitives::{Address, B256, Bytes, Signature, keccak256};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, Signature, keccak256};
 use alloy_rlp::{BufMut, Decodable, Encodable, Error as RlpError, Header, decode_exact};
 use sha2::{Digest, Sha256};
 use tempo_hardfork::TempoHardfork;
@@ -127,14 +127,14 @@ fn split_p256_signature_fields(
 pub struct SlhDsa128sSignature {
     /// `PK.seed || PK.root`.
     pub public_key: B256,
-    /// The 7,856-byte signature; decoding rejects any other length.
-    pub signature: Bytes,
+    /// The FIPS 205 signature.
+    pub signature: FixedBytes<SLH_DSA_128S_SIGNATURE_LENGTH>,
 }
 
 impl SlhDsa128sSignature {
     /// Whether the signature verifies over `digest`.
     pub fn verify(&self, digest: &B256) -> bool {
-        crypto::verify_slh_dsa_128s(&self.public_key, &self.signature, digest)
+        crypto::verify_slh_dsa_128s(&self.public_key, self.signature.as_slice(), digest)
     }
 
     /// The address derived from the embedded public key.
@@ -151,21 +151,25 @@ impl SlhDsa128sSignature {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct MlDsa65Signature {
-    /// The 1,952-byte public key; decoding rejects any other length.
-    pub public_key: Bytes,
-    /// The 3,309-byte signature; decoding rejects any other length.
-    pub signature: Bytes,
+    /// The FIPS 204 public key.
+    pub public_key: FixedBytes<ML_DSA_65_PUBLIC_KEY_LENGTH>,
+    /// The FIPS 204 signature.
+    pub signature: FixedBytes<ML_DSA_65_SIGNATURE_LENGTH>,
 }
 
 impl MlDsa65Signature {
     /// Whether the signature verifies over `digest`.
     pub fn verify(&self, digest: &B256) -> bool {
-        crypto::verify_ml_dsa_65(&self.public_key, &self.signature, digest)
+        crypto::verify_ml_dsa_65(
+            self.public_key.as_slice(),
+            self.signature.as_slice(),
+            digest,
+        )
     }
 
     /// The address derived from the embedded public key.
     pub fn address(&self) -> Address {
-        derive_ml_dsa_65_address(&self.public_key)
+        derive_ml_dsa_65_address(self.public_key.as_slice())
     }
 }
 
@@ -195,11 +199,13 @@ pub enum PrimitiveSignature {
     /// WebAuthn signature with variable-length authenticator data
     WebAuthn(WebAuthnSignature),
 
-    /// SLH-DSA-SHAKE-128s signature with embedded public key (7,889 bytes, TIP-1190).
-    SlhDsa128s(SlhDsa128sSignature),
+    /// SLH-DSA-SHAKE-128s signature with embedded public key (7,889 bytes, TIP-1190), boxed so
+    /// the enum stays small.
+    SlhDsa128s(Box<SlhDsa128sSignature>),
 
-    /// ML-DSA-65 signature with embedded public key (5,262 bytes, TIP-1193).
-    MlDsa65(MlDsa65Signature),
+    /// ML-DSA-65 signature with embedded public key (5,262 bytes, TIP-1193), boxed so the enum
+    /// stays small.
+    MlDsa65(Box<MlDsa65Signature>),
 }
 
 impl PrimitiveSignature {
@@ -270,20 +276,20 @@ impl PrimitiveSignature {
                     return Err("Invalid SLH-DSA-SHAKE-128s signature length");
                 }
                 let (public_key, signature) = sig_data.split_at(SLH_DSA_128S_PUBLIC_KEY_LENGTH);
-                Ok(Self::SlhDsa128s(SlhDsa128sSignature {
+                Ok(Self::SlhDsa128s(Box::new(SlhDsa128sSignature {
                     public_key: B256::from_slice(public_key),
-                    signature: Bytes::copy_from_slice(signature),
-                }))
+                    signature: FixedBytes::from_slice(signature),
+                })))
             }
             SIGNATURE_TYPE_ML_DSA_65 => {
                 if sig_data.len() != ML_DSA_65_PUBLIC_KEY_LENGTH + ML_DSA_65_SIGNATURE_LENGTH {
                     return Err("Invalid ML-DSA-65 signature length");
                 }
                 let (public_key, signature) = sig_data.split_at(ML_DSA_65_PUBLIC_KEY_LENGTH);
-                Ok(Self::MlDsa65(MlDsa65Signature {
-                    public_key: Bytes::copy_from_slice(public_key),
-                    signature: Bytes::copy_from_slice(signature),
-                }))
+                Ok(Self::MlDsa65(Box::new(MlDsa65Signature {
+                    public_key: FixedBytes::from_slice(public_key),
+                    signature: FixedBytes::from_slice(signature),
+                })))
             }
 
             _ => Err("Unknown signature type identifier"),
@@ -329,12 +335,12 @@ impl PrimitiveSignature {
             Self::SlhDsa128s(slh_dsa_sig) => {
                 out.put_u8(SIGNATURE_TYPE_SLH_DSA_128S);
                 out.put_slice(slh_dsa_sig.public_key.as_slice());
-                out.put_slice(&slh_dsa_sig.signature);
+                out.put_slice(slh_dsa_sig.signature.as_slice());
             }
             Self::MlDsa65(ml_dsa_sig) => {
                 out.put_u8(SIGNATURE_TYPE_ML_DSA_65);
-                out.put_slice(&ml_dsa_sig.public_key);
-                out.put_slice(&ml_dsa_sig.signature);
+                out.put_slice(ml_dsa_sig.public_key.as_slice());
+                out.put_slice(ml_dsa_sig.signature.as_slice());
             }
         }
     }
@@ -349,12 +355,8 @@ impl PrimitiveSignature {
             Self::Secp256k1(_) => SECP256K1_SIGNATURE_LENGTH,
             Self::P256(_) => 1 + P256_SIGNATURE_LENGTH,
             Self::WebAuthn(webauthn_sig) => 1 + webauthn_sig.webauthn_data.len() + 128,
-            Self::SlhDsa128s(slh_dsa_sig) => {
-                1 + SLH_DSA_128S_PUBLIC_KEY_LENGTH + slh_dsa_sig.signature.len()
-            }
-            Self::MlDsa65(ml_dsa_sig) => {
-                1 + ml_dsa_sig.public_key.len() + ml_dsa_sig.signature.len()
-            }
+            Self::SlhDsa128s(_) => SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH,
+            Self::MlDsa65(_) => ML_DSA_65_SIGNATURE_ENCODED_LENGTH,
         }
     }
 
@@ -375,10 +377,8 @@ impl PrimitiveSignature {
             + match self {
                 Self::Secp256k1(_) | Self::P256(_) => 0,
                 Self::WebAuthn(webauthn_sig) => webauthn_sig.webauthn_data.len(),
-                Self::SlhDsa128s(slh_dsa_sig) => slh_dsa_sig.signature.len(),
-                Self::MlDsa65(ml_dsa_sig) => {
-                    ml_dsa_sig.public_key.len() + ml_dsa_sig.signature.len()
-                }
+                Self::SlhDsa128s(_) => size_of::<SlhDsa128sSignature>(),
+                Self::MlDsa65(_) => size_of::<MlDsa65Signature>(),
             }
     }
 
@@ -745,11 +745,11 @@ impl core::hash::Hash for KeychainSignature {
 impl<'a> arbitrary::Arbitrary<'a> for SlhDsa128sSignature {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
         let public_key = u.arbitrary()?;
-        let mut signature = alloc::vec![0u8; SLH_DSA_128S_SIGNATURE_LENGTH];
-        u.fill_buffer(&mut signature)?;
+        let mut signature = FixedBytes::ZERO;
+        u.fill_buffer(signature.as_mut_slice())?;
         Ok(Self {
             public_key,
-            signature: signature.into(),
+            signature,
         })
     }
 }
@@ -757,13 +757,13 @@ impl<'a> arbitrary::Arbitrary<'a> for SlhDsa128sSignature {
 #[cfg(any(test, feature = "arbitrary"))]
 impl<'a> arbitrary::Arbitrary<'a> for MlDsa65Signature {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        let mut public_key = alloc::vec![0u8; ML_DSA_65_PUBLIC_KEY_LENGTH];
-        u.fill_buffer(&mut public_key)?;
-        let mut signature = alloc::vec![0u8; ML_DSA_65_SIGNATURE_LENGTH];
-        u.fill_buffer(&mut signature)?;
+        let mut public_key = FixedBytes::ZERO;
+        u.fill_buffer(public_key.as_mut_slice())?;
+        let mut signature = FixedBytes::ZERO;
+        u.fill_buffer(signature.as_mut_slice())?;
         Ok(Self {
-            public_key: public_key.into(),
-            signature: signature.into(),
+            public_key,
+            signature,
         })
     }
 }
@@ -2380,6 +2380,24 @@ mod post_quantum_tests {
                 .collect(),
         )
         .unwrap()
+    }
+
+    /// Serde, like RLP decoding, only builds post-quantum signatures of their fixed lengths.
+    #[cfg(feature = "serde")]
+    #[test_case(SignatureType::SlhDsa128s, "slhDsa128s"; "slh-dsa")]
+    #[test_case(SignatureType::MlDsa65, "mlDsa65"; "ml-dsa")]
+    fn serde_accepts_only_fixed_lengths(signature_type: SignatureType, tag: &str) {
+        let signature = sign(signature_type, 1, &INNER_DIGEST);
+        let json = serde_json::to_string(&signature).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PrimitiveSignature>(&json).unwrap(),
+            signature
+        );
+        let short = format!(
+            r#"{{"type":"{tag}","publicKey":"0x{}","signature":"0x02"}}"#,
+            "11".repeat(32)
+        );
+        assert!(serde_json::from_str::<PrimitiveSignature>(&short).is_err());
     }
 
     #[test_case(SignatureType::SlhDsa128s, 7_889, SLH_DSA_128S_VERIFY_GAS; "slh-dsa")]

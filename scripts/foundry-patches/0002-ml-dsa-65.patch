@@ -1,27 +1,36 @@
-From 8c9e3c81718b6c33635b3a53ba04880a98b0299a Mon Sep 17 00:00:00 2001
+From 2bfdf6d0cd0da43df1bdfaff2265a74d38a64e90 Mon Sep 17 00:00:00 2001
 From: Arsenii Kulikov <62447812+klkvr@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 16:01:18 +0000
-Subject: [PATCH] fix(tempo): handle the ML-DSA-65 signature type
+Subject: [PATCH] fix(tempo): handle the ML-DSA-65 signature type and boxed
+ post-quantum signatures
 
 ---
- crates/anvil/src/eth/backend/mem/mod.rs       | 16 ++++++++++++----
+ crates/anvil/src/eth/backend/mem/mod.rs       | 29 ++++++++++++-------
  crates/cast/src/cmd/keychain.rs               |  2 ++
  crates/common/fmt/src/configurable_account.rs |  1 +
- crates/common/src/tempo/keystore.rs           |  3 +++
- 4 files changed, 18 insertions(+), 4 deletions(-)
+ crates/common/src/tempo/keystore.rs           |  3 ++
+ 4 files changed, 25 insertions(+), 10 deletions(-)
 
 diff --git a/crates/anvil/src/eth/backend/mem/mod.rs b/crates/anvil/src/eth/backend/mem/mod.rs
-index 778c5b6..bbf4f25 100644
+index 778c5b6..34eccac 100644
 --- a/crates/anvil/src/eth/backend/mem/mod.rs
 +++ b/crates/anvil/src/eth/backend/mem/mod.rs
-@@ -194,11 +194,13 @@
+@@ -85,8 +85,8 @@
+     UnknownTypedTransaction,
+ };
+ use alloy_primitives::{
+-    Address, B256, Bloom, Bytes, KECCAK256_EMPTY, Signature, TxKind, U64, U256, address, hex,
+-    keccak256,
++    Address, B256, Bloom, Bytes, FixedBytes, KECCAK256_EMPTY, Signature, TxKind, U64, U256,
++    address, hex, keccak256,
+     map::{AddressMap, B256Set, HashMap, HashSet},
+ };
+ use alloy_rlp::{Decodable, Encodable};
+@@ -194,11 +194,10 @@
  };
  use tempo_primitives::{
      AASigned, SignatureType, TEMPO_TX_TYPE_ID, TempoHeader, TempoSignature,
 -    crypto::SLH_DSA_128S_SIGNATURE_LENGTH,
-+    crypto::{
-+        ML_DSA_65_PUBLIC_KEY_LENGTH, ML_DSA_65_SIGNATURE_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH,
-+    },
      transaction::{
          ConfigurableAccountConfig, ConfigurableAccountQuorumError, ConfigurableAccountSignature,
          ConfigurableAccountWeightAccumulator, KeychainSignature, MAX_WEBAUTHN_SIGNATURE_LENGTH,
@@ -30,7 +39,7 @@ index 778c5b6..bbf4f25 100644
          tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
      },
  };
-@@ -888,8 +890,10 @@ fn mock_tempo_signature(
+@@ -888,8 +887,10 @@ fn mock_tempo_signature(
      is_t1c: bool,
  ) -> Option<TempoSignature> {
      let key_type = match key_type {
@@ -43,14 +52,26 @@ index 778c5b6..bbf4f25 100644
          SignatureType::Secp256k1 => PrimitiveSignatureType::Secp256k1,
          SignatureType::P256 => PrimitiveSignatureType::P256,
          SignatureType::WebAuthn => PrimitiveSignatureType::WebAuthn,
-@@ -942,6 +946,10 @@ fn mock_primitive_signature(
-             public_key: B256::repeat_byte(0xff),
-             signature: Bytes::from(vec![0xff; SLH_DSA_128S_SIGNATURE_LENGTH]),
-         }),
-+        PrimitiveSignatureType::MlDsa65 => PrimitiveSignature::MlDsa65(MlDsa65Signature {
-+            public_key: Bytes::from(vec![0xff; ML_DSA_65_PUBLIC_KEY_LENGTH]),
-+            signature: Bytes::from(vec![0xff; ML_DSA_65_SIGNATURE_LENGTH]),
-+        }),
+@@ -938,10 +939,18 @@ fn mock_primitive_signature(
+             mock_webauthn_signature(size.min(max_webauthn_data_len))
+         }
+         // Every byte nonzero, so the estimate bounds the calldata gas of the fixed-size encoding.
+-        PrimitiveSignatureType::SlhDsa128 => PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+-            public_key: B256::repeat_byte(0xff),
+-            signature: Bytes::from(vec![0xff; SLH_DSA_128S_SIGNATURE_LENGTH]),
+-        }),
++        PrimitiveSignatureType::SlhDsa128 => {
++            PrimitiveSignature::SlhDsa128s(Box::new(SlhDsa128sSignature {
++                public_key: B256::repeat_byte(0xff),
++                signature: FixedBytes::repeat_byte(0xff),
++            }))
++        }
++        PrimitiveSignatureType::MlDsa65 => {
++            PrimitiveSignature::MlDsa65(Box::new(MlDsa65Signature {
++                public_key: FixedBytes::repeat_byte(0xff),
++                signature: FixedBytes::repeat_byte(0xff),
++            }))
++        }
      }
  }
  

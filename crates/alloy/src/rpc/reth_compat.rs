@@ -6,7 +6,7 @@ use alloy_consensus::{
     EthereumTxEnvelope, SignableTransaction, TxEip4844, error::ValueError, transaction::Recovered,
 };
 use alloy_network::{NetworkTransactionBuilder, TxSigner};
-use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, Signature, TxKind, U256};
 use reth_primitives_traits::SealedHeader;
 use reth_rpc_convert::{
     FromConsensusHeader, SignTxRequestError, SignableTxRequest, TryIntoSimTx, TryIntoTxEnv,
@@ -15,9 +15,6 @@ use reth_rpc_eth_types::EthApiError;
 use tempo_evm::{RecoveredTxEnvelope, TempoEvmEnv, TempoTxEnv};
 use tempo_primitives::{
     SignatureType, TempoHeader, TempoSignature, TempoTxEnvelope, TempoTxType,
-    crypto::{
-        ML_DSA_65_PUBLIC_KEY_LENGTH, ML_DSA_65_SIGNATURE_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH,
-    },
     transaction::{
         ConfigurableAccountQuorumError, ConfigurableAccountSignature,
         ConfigurableAccountWeightAccumulator, KeychainSignature,
@@ -316,14 +313,18 @@ fn create_mock_primitive_signature(
             };
             mock_webauthn_signature(size.min(max_webauthn_data_len))
         }
-        PrimitiveSignatureType::SlhDsa128 => PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
-            public_key: B256::repeat_byte(0xff),
-            signature: Bytes::from(vec![0xff; SLH_DSA_128S_SIGNATURE_LENGTH]),
-        }),
-        PrimitiveSignatureType::MlDsa65 => PrimitiveSignature::MlDsa65(MlDsa65Signature {
-            public_key: Bytes::from(vec![0xff; ML_DSA_65_PUBLIC_KEY_LENGTH]),
-            signature: Bytes::from(vec![0xff; ML_DSA_65_SIGNATURE_LENGTH]),
-        }),
+        PrimitiveSignatureType::SlhDsa128 => {
+            PrimitiveSignature::SlhDsa128s(Box::new(SlhDsa128sSignature {
+                public_key: B256::repeat_byte(0xff),
+                signature: FixedBytes::repeat_byte(0xff),
+            }))
+        }
+        PrimitiveSignatureType::MlDsa65 => {
+            PrimitiveSignature::MlDsa65(Box::new(MlDsa65Signature {
+                public_key: FixedBytes::repeat_byte(0xff),
+                signature: FixedBytes::repeat_byte(0xff),
+            }))
+        }
     }
 }
 

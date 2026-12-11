@@ -36,7 +36,8 @@ pub mod post_quantum_test_utils {
     use crate::transaction::{
         MlDsa65Signature, PrimitiveSignature, SignatureType, SlhDsa128sSignature,
     };
-    use alloy_primitives::{Address, B256};
+    use alloc::boxed::Box;
+    use alloy_primitives::{Address, B256, FixedBytes};
 
     /// The `signature_type` signature of `digest` by the deterministic key from `seed`.
     ///
@@ -45,17 +46,21 @@ pub mod post_quantum_test_utils {
         match signature_type {
             SignatureType::SlhDsa128s => {
                 let key = super::slh_dsa_test_utils::signing_key(seed);
-                PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+                PrimitiveSignature::SlhDsa128s(Box::new(SlhDsa128sSignature {
                     public_key: super::slh_dsa_test_utils::public_key(&key),
-                    signature: super::slh_dsa_test_utils::sign(&key, digest).into(),
-                })
+                    signature: FixedBytes::from_slice(&super::slh_dsa_test_utils::sign(
+                        &key, digest,
+                    )),
+                }))
             }
             SignatureType::MlDsa65 => {
                 let key = super::ml_dsa_test_utils::signing_key(seed);
-                PrimitiveSignature::MlDsa65(MlDsa65Signature {
-                    public_key: super::ml_dsa_test_utils::public_key(&key).into(),
-                    signature: super::ml_dsa_test_utils::sign(&key, digest).into(),
-                })
+                PrimitiveSignature::MlDsa65(Box::new(MlDsa65Signature {
+                    public_key: FixedBytes::from_slice(&super::ml_dsa_test_utils::public_key(&key)),
+                    signature: FixedBytes::from_slice(&super::ml_dsa_test_utils::sign(
+                        &key, digest,
+                    )),
+                }))
             }
             _ => panic!("{signature_type:?} is not post-quantum"),
         }

@@ -642,10 +642,13 @@ mod serde_impl {
             let key = slh_dsa_test_utils::signing_key(3);
             let public_key = slh_dsa_test_utils::public_key(&key);
             // Signs a different digest, so the signature does not verify.
-            let signature = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+            let signature = PrimitiveSignature::SlhDsa128s(Box::new(SlhDsa128sSignature {
                 public_key,
-                signature: slh_dsa_test_utils::sign(&key, &B256::ZERO).into(),
-            });
+                signature: alloy_primitives::FixedBytes::from_slice(&slh_dsa_test_utils::sign(
+                    &key,
+                    &B256::ZERO,
+                )),
+            }));
             let aa_signed = TempoTransaction::default().into_signed(TempoSignature::Keychain(
                 KeychainSignature::new(Address::repeat_byte(0x55), signature),
             ));
@@ -895,10 +898,10 @@ pub(crate) mod tests {
         use crate::transaction::{
             KeyAuthorization, SignatureType, SlhDsa128sSignature, TempoSignature,
         };
-        let slh = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+        let slh = PrimitiveSignature::SlhDsa128s(Box::new(SlhDsa128sSignature {
             public_key: B256::repeat_byte(0x11),
-            signature: Bytes::from(vec![0x22; crate::crypto::SLH_DSA_128S_SIGNATURE_LENGTH]),
-        });
+            signature: alloy_primitives::FixedBytes::repeat_byte(0x22),
+        }));
         let secp = PrimitiveSignature::Secp256k1(Signature::test_signature());
         let count = |signature: &PrimitiveSignature,
                      key_authorization: Option<&PrimitiveSignature>| {
