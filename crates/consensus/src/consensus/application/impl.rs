@@ -404,6 +404,7 @@ impl Inner {
     async fn verify_boundary_outcome(
         &self,
         parent: &Block,
+        timestamp: u64,
         ceremony: oneshot::Receiver<Output<MinSig, PublicKey>>,
         proposed_outcome: &OnchainDkgOutcome,
     ) -> eyre::Result<()> {
@@ -415,17 +416,18 @@ impl Inner {
                 return std::future::pending().await;
             }
         };
-        let our_outcome =
-            match self
-                .parent_state
-                .boundary_outcome(&self.epoch_strategy, parent, output)
-            {
-                Ok(outcome) => outcome,
-                Err(reason) => {
-                    warn!(%reason, "DKG outcome unavailable; abstaining");
-                    return std::future::pending().await;
-                }
-            };
+        let our_outcome = match self.parent_state.boundary_outcome(
+            &self.epoch_strategy,
+            parent,
+            timestamp,
+            output,
+        ) {
+            Ok(outcome) => outcome,
+            Err(reason) => {
+                warn!(%reason, "DKG outcome unavailable; abstaining");
+                return std::future::pending().await;
+            }
+        };
         if &our_outcome != proposed_outcome {
             // Emit the log here so that it's structured. The error would be annoying to read.
             warn!(
@@ -607,9 +609,14 @@ where
                         .await
                         .is_ok()
                 } else {
-                    self.verify_boundary_outcome(parent.inner(), ceremony, &outcome)
-                        .await
-                        .is_ok()
+                    self.verify_boundary_outcome(
+                        parent.inner(),
+                        block.inner().header().timestamp(),
+                        ceremony,
+                        &outcome,
+                    )
+                    .await
+                    .is_ok()
                 }
             }
         }
