@@ -8,7 +8,7 @@ use alloy::{
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use p256::{ecdsa::SigningKey, elliptic_curve::rand_core::OsRng};
-use tempo_chainspec::hardfork::TempoHardfork::{self, T13, T14, T15};
+use tempo_chainspec::hardfork::TempoHardfork::{self, T13, T14, T15, T16};
 use tempo_contracts::precompiles::{
     IAccountKeychain::{
         KeyRestrictions,
@@ -386,16 +386,16 @@ fn delegation() -> Bytes {
 }
 
 /// A primitive signature by a signer of `signature_type` whose account holds `code`, and whether
-/// `recover` returns the signer and `verify` accepts it. From T15 any code but an EIP-7702
+/// `recover` returns the signer and `verify` accepts it. From T16 any code but an EIP-7702
 /// delegation indicator retires the signer.
-#[test_case(T14, Secp256k1, CONFIGURABLE_ACCOUNT_CODE => (true, true))]
-#[test_case(T14, P256, CONFIGURABLE_ACCOUNT_CODE => (true, true))]
-#[test_case(T15, Secp256k1, Bytes::new() => (true, true))]
-#[test_case(T15, P256, Bytes::new() => (true, true))]
-#[test_case(T15, Secp256k1, delegation() => (true, true))]
-#[test_case(T15, Secp256k1, CONFIGURABLE_ACCOUNT_CODE => (false, false))]
-#[test_case(T15, P256, CONFIGURABLE_ACCOUNT_CODE => (false, false))]
-#[test_case(T15, Secp256k1, Bytes::from_static(&[0x60, 0x00]) => (false, false))]
+#[test_case(T15, Secp256k1, CONFIGURABLE_ACCOUNT_CODE => (true, true))]
+#[test_case(T15, P256, CONFIGURABLE_ACCOUNT_CODE => (true, true))]
+#[test_case(T16, Secp256k1, Bytes::new() => (true, true))]
+#[test_case(T16, P256, Bytes::new() => (true, true))]
+#[test_case(T16, Secp256k1, delegation() => (true, true))]
+#[test_case(T16, Secp256k1, CONFIGURABLE_ACCOUNT_CODE => (false, false))]
+#[test_case(T16, P256, CONFIGURABLE_ACCOUNT_CODE => (false, false))]
+#[test_case(T16, Secp256k1, Bytes::from_static(&[0x60, 0x00]) => (false, false))]
 fn recover_and_verify_by_signer_code(
     spec: TempoHardfork,
     signature_type: SignatureType,

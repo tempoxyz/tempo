@@ -81,7 +81,7 @@ impl TempoEvmFactory {
             return self.precompiles(env, ext);
         }
         // The base table holds only Ethereum precompiles, whose results depend only on their
-        // input and the hardfork. From T15, `ecrecover` reads state, so `TempoPrecompiles` runs
+        // input and the hardfork. From T16, `ecrecover` reads state, so `TempoPrecompiles` runs
         // it without consulting the base table.
         let base = CachedPrecompileProvider::new(
             TempoPrecompiles::base_precompiles(env.spec),

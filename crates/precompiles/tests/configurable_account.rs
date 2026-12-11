@@ -537,11 +537,11 @@ fn upgrade_account_checks_eligibility_code_and_commitment_in_order() {
 }
 
 /// Migrating an account that holds `code` at `spec`: whether it upgrades, replacing the code with
-/// the protocol marker. From T15 an EIP-7702 delegation indicator is replaced; other code is not.
-#[test_case(TempoHardfork::T14, delegation() => false)]
-#[test_case(TempoHardfork::T15, delegation() => true)]
-#[test_case(TempoHardfork::T15, Bytes::from_static(&[0x60, 0x00]) => false)]
-fn upgrade_account_replaces_a_delegation_from_t15(spec: TempoHardfork, code: Bytes) -> bool {
+/// the protocol marker. From T16 an EIP-7702 delegation indicator is replaced; other code is not.
+#[test_case(TempoHardfork::T15, delegation() => false)]
+#[test_case(TempoHardfork::T16, delegation() => true)]
+#[test_case(TempoHardfork::T16, Bytes::from_static(&[0x60, 0x00]) => false)]
+fn upgrade_account_replaces_a_delegation_from_t16(spec: TempoHardfork, code: Bytes) -> bool {
     let mut storage = HashMapStorageProvider::new_with_spec(1, spec);
     let owners = weighted_owners(&[(OWNER, 1)]);
     StorageCtx::enter(&mut storage, || {

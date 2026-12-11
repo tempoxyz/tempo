@@ -895,9 +895,10 @@ impl TIP20ChannelReserve {
     ///
     /// From T15 (TIP-1166), a configurable account signature of the signer is checked against the
     /// commitment the descriptor's salt holds, or against its version-0 address derivation when the
-    /// signer had no commitment at open. In that case a signature from a later configuration is
-    /// checked against the signer's current commitment instead, and a primitive signature is
-    /// accepted only while the signer is not retired
+    /// signer had no commitment at open. A primitive signature is accepted only in that case. From
+    /// T16, in that case a signature from a later configuration is checked against the signer's
+    /// current commitment instead, and a primitive signature is accepted only while the signer is
+    /// not retired
     /// ([`StorageCtx::is_retired`](crate::storage::StorageCtx::is_retired)).
     fn validate_voucher(
         &self,
@@ -914,9 +915,13 @@ impl TIP20ChannelReserve {
             if let Ok(TempoSignature::ConfigurableAccount(signature)) =
                 TempoSignature::from_bytes(signature)
             {
-                // A signer that registered or migrated after open can sign from its current
-                // configuration; version-0 signatures keep verifying against the derivation.
-                let commitment = if commitment.is_zero() && signature.config().version != 0 {
+                // From T16, a signer that registered or migrated after open can sign from its
+                // current configuration; version-0 signatures keep verifying against the
+                // derivation.
+                let commitment = if self.storage.spec().is_t16()
+                    && commitment.is_zero()
+                    && signature.config().version != 0
+                {
                     self.storage.config_commitment(expected_signer)?
                 } else {
                     commitment
@@ -947,7 +952,7 @@ impl TIP20ChannelReserve {
             }
         }
         let is_t15 = self.storage.spec().is_t15();
-        // Recover without `recover`'s retirement check: the T15 check below reverts with the
+        // Recover without `recover`'s retirement check: the T16 check below reverts with the
         // channel's own error.
         let signer = SignatureVerifier::new()
             .recover_unchecked(digest, signature)
@@ -963,10 +968,10 @@ impl TIP20ChannelReserve {
         if signer != expected_signer {
             return Err(TIP20ChannelReserveError::invalid_signature().into());
         }
-        // Before T15 there is no retirement check, so migrating cannot void vouchers the payee
-        // holds. From T15 a retired signer's primitive vouchers are rejected: payees settle before
+        // Before T16 there is no retirement check, so migrating cannot void vouchers the payee
+        // holds. From T16 a retired signer's primitive vouchers are rejected: payees settle before
         // the fork, and the signer signs new vouchers from its configuration.
-        if is_t15 && self.storage.is_retired(signer)? {
+        if self.storage.spec().is_t16() && self.storage.is_retired(signer)? {
             return Err(TIP20ChannelReserveError::root_key_retired(signer).into());
         }
         Ok(())
@@ -3388,8 +3393,8 @@ mod tests {
     }
 
     #[test]
-    fn test_t15_signer_migrated_after_open_signs_from_its_current_config() -> eyre::Result<()> {
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
+    fn test_t16_signer_migrated_after_open_signs_from_its_current_config() -> eyre::Result<()> {
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T16);
         let (root, owner, other) = (
             PrivateKeySigner::random(),
             PrivateKeySigner::random(),

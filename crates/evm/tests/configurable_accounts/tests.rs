@@ -5659,10 +5659,10 @@ fn ecrecover_call(f: &Fixture) -> Call {
 /// Whether `ecrecover` still recovers the owner's key once its account migrates at `spec`, with
 /// the Ethereum precompiles behind the engine's input-keyed result cache when `cached`. The call
 /// before migration recovers the owner either way, so a cached result would be served after it.
-#[test_case(TempoHardfork::T14, false => true)]
-#[test_case(TempoHardfork::T14, true => true)]
-#[test_case(TempoHardfork::T15, false => false)]
-#[test_case(TempoHardfork::T15, true => false)]
+#[test_case(TempoHardfork::T15, false => true)]
+#[test_case(TempoHardfork::T15, true => true)]
+#[test_case(TempoHardfork::T16, false => false)]
+#[test_case(TempoHardfork::T16, true => false)]
 fn ecrecover_of_a_migrated_account(spec: TempoHardfork, cached: bool) -> bool {
     let mut f = Fixture::with_spec(false, spec);
     if cached {
@@ -5702,11 +5702,11 @@ fn ecrecover_of_a_migrated_account(spec: TempoHardfork, cached: bool) -> bool {
     result.output[..] == owner[..]
 }
 
-/// From T15 a delegated EOA keeps recovering through `ecrecover` and can migrate in one step: the
+/// From T16 a delegated EOA keeps recovering through `ecrecover` and can migrate in one step: the
 /// migration replaces the delegation indicator with the protocol marker.
 #[test]
-fn eoa_migration_replaces_a_delegation_from_t15() {
-    let mut f = Fixture::with_spec(false, TempoHardfork::T15);
+fn eoa_migration_replaces_a_delegation_from_t16() {
+    let mut f = Fixture::with_spec(false, TempoHardfork::T16);
     set_delegation(&mut f, 3, Address::repeat_byte(0x74));
     let call = ecrecover_call(&f);
     let result = f.run(&f.primitive(5, vec![call.clone()]));

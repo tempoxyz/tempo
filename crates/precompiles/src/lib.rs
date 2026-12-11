@@ -348,9 +348,9 @@ where
         message: &Message<T>,
         gas: &mut GasTracker,
     ) -> Option<PrecompileResult> {
-        // From T15, `ecrecover` reads the recovered account's code, so it runs here rather than
+        // From T16, `ecrecover` reads the recovered account's code, so it runs here rather than
         // through `base`, which may cache results by input.
-        if self.spec.is_t15() && message.call_target == ecrecover::ECRECOVER_ADDRESS {
+        if self.spec.is_t16() && message.call_target == ecrecover::ECRECOVER_ADDRESS {
             return Some(self.execute_in_frame(evm, message, gas, |input| {
                 ecrecover::run(input).encode_precompile_result(|output| output)
             }));
@@ -1376,22 +1376,22 @@ mod tests {
         })
     }
 
-    // Before T15 the stock precompile recovers any signer for the base cost.
-    #[test_case(TempoHardfork::T14, Some(Bytecode::new_legacy(CONFIGURABLE_ACCOUNT_CODE)) => [(true, 3_000); 2])]
-    #[test_case(TempoHardfork::T14, Some(Bytecode::new_legacy(bytes!("0x6000"))) => [(true, 3_000); 2])]
-    // From T15 a recovered signer costs a cold, then warm, account access on top.
-    #[test_case(TempoHardfork::T15, None => [(true, 5_600), (true, 3_100)])]
-    #[test_case(TempoHardfork::T15, Some(Bytecode::new_eip7702(DELEGATE)) => [(true, 5_600), (true, 3_100)])]
-    #[test_case(TempoHardfork::T15, Some(Bytecode::new_legacy(CONFIGURABLE_ACCOUNT_CODE)) => [(false, 5_600), (false, 3_100)])]
-    #[test_case(TempoHardfork::T15, Some(Bytecode::new_legacy(bytes!("0x6000"))) => [(false, 5_600), (false, 3_100)])]
+    // Before T16 the stock precompile recovers any signer for the base cost.
+    #[test_case(TempoHardfork::T15, Some(Bytecode::new_legacy(CONFIGURABLE_ACCOUNT_CODE)) => [(true, 3_000); 2])]
+    #[test_case(TempoHardfork::T15, Some(Bytecode::new_legacy(bytes!("0x6000"))) => [(true, 3_000); 2])]
+    // From T16 a recovered signer costs a cold, then warm, account access on top.
+    #[test_case(TempoHardfork::T16, None => [(true, 5_600), (true, 3_100)])]
+    #[test_case(TempoHardfork::T16, Some(Bytecode::new_eip7702(DELEGATE)) => [(true, 5_600), (true, 3_100)])]
+    #[test_case(TempoHardfork::T16, Some(Bytecode::new_legacy(CONFIGURABLE_ACCOUNT_CODE)) => [(false, 5_600), (false, 3_100)])]
+    #[test_case(TempoHardfork::T16, Some(Bytecode::new_legacy(bytes!("0x6000"))) => [(false, 5_600), (false, 3_100)])]
     // An EIP-7851 style 0xef0101 indicator is not a delegation indicator.
-    #[test_case(TempoHardfork::T15, Some(Bytecode::new_legacy([0xef, 0x01, 0x01].into_iter().chain(DELEGATE).collect())) => [(false, 5_600), (false, 3_100)])]
+    #[test_case(TempoHardfork::T16, Some(Bytecode::new_legacy([0xef, 0x01, 0x01].into_iter().chain(DELEGATE).collect())) => [(false, 5_600), (false, 3_100)])]
     fn test_ecrecover_retirement(spec: TempoHardfork, code: Option<Bytecode>) -> [(bool, u64); 2] {
         ecrecover_twice(spec, code)
     }
 
-    #[test_case(TempoHardfork::T14)]
     #[test_case(TempoHardfork::T15)]
+    #[test_case(TempoHardfork::T16)]
     fn test_ecrecover_failed_recovery_charges_only_the_base_cost(spec: TempoHardfork) {
         let mut evm = test_evm(spec, false);
         let mut input = ecrecover_input(&PrivateKeySigner::random()).to_vec();
@@ -1403,7 +1403,7 @@ mod tests {
 
     #[test]
     fn test_ecrecover_account_access_out_of_gas() {
-        let spec = TempoHardfork::T15;
+        let spec = TempoHardfork::T16;
         let mut evm = test_evm(spec, false);
         let input = ecrecover_input(&PrivateKeySigner::random());
         let (result, _) = call_ecrecover(&mut evm, spec, input.clone(), 5_599);

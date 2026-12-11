@@ -7,7 +7,7 @@ use alloy::{
 };
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
-use tempo_chainspec::hardfork::TempoHardfork::{self, T13, T14, T15};
+use tempo_chainspec::hardfork::TempoHardfork::{self, T13, T14, T15, T16};
 use tempo_contracts::precompiles::{
     ITIP20, ITIP20ChannelReserve, TIP20ChannelReserveError, TIP20Error,
 };
@@ -136,13 +136,13 @@ fn permit(spec: TempoHardfork, committed: bool, code: Bytes) -> PermitOutcome {
 #[test_case(T14, true, Bytes::new() => Rejected)]
 #[test_case(T14, false, Bytes::new() => Accepted)]
 #[test_case(T13, true, Bytes::new() => Accepted)]
-#[test_case(T14, false, Bytes::from_static(&[0x60, 0x00]) => Accepted)]
-// From T15 the owner's code decides: anything but a delegation indicator retires it.
-#[test_case(T15, true, Bytes::new() => Rejected)]
-#[test_case(T15, false, Bytes::new() => Accepted)]
-#[test_case(T15, false, delegation() => Accepted)]
-#[test_case(T15, false, CONFIGURABLE_ACCOUNT_CODE => Rejected)]
-#[test_case(T15, false, Bytes::from_static(&[0x60, 0x00]) => Rejected)]
+#[test_case(T15, false, Bytes::from_static(&[0x60, 0x00]) => Accepted)]
+// From T16 the owner's code decides: anything but a delegation indicator retires it.
+#[test_case(T16, true, Bytes::new() => Rejected)]
+#[test_case(T16, false, Bytes::new() => Accepted)]
+#[test_case(T16, false, delegation() => Accepted)]
+#[test_case(T16, false, CONFIGURABLE_ACCOUNT_CODE => Rejected)]
+#[test_case(T16, false, Bytes::from_static(&[0x60, 0x00]) => Rejected)]
 fn permit_by_a_retired_owner_is_rejected_from_t14(
     spec: TempoHardfork,
     committed: bool,
