@@ -819,12 +819,14 @@ impl AccountSignature {
         }
     }
 
-    /// Whether every primitive signature of this approval ([`Self::primitive_signatures`]) has a
-    /// type active at `spec` ([`SignatureType::is_active_at`]).
-    pub fn primitive_signatures_active_at(&self, spec: TempoHardfork) -> bool {
-        self.primitive_signatures()
-            .iter()
-            .all(|signature| signature.signature_type().is_active_at(spec))
+    /// Whether this approval's type and each of its primitive signatures' types are active at
+    /// `spec` ([`SignatureType::is_active_at`]).
+    pub fn is_active_at(&self, spec: TempoHardfork) -> bool {
+        self.signature_type().is_active_at(spec)
+            && self
+                .primitive_signatures()
+                .iter()
+                .all(|signature| signature.signature_type().is_active_at(spec))
     }
 
     /// Returns the signature's access-key type, including configurable account.
@@ -1151,12 +1153,15 @@ impl TempoSignature {
         }
     }
 
-    /// Whether every primitive signature this carries ([`Self::primitive_signatures`]) has a type
-    /// active at `spec` ([`SignatureType::is_active_at`]).
-    pub fn primitive_signatures_active_at(&self, spec: TempoHardfork) -> bool {
-        self.primitive_signatures()
-            .iter()
-            .all(|signature| signature.signature_type().is_active_at(spec))
+    /// Whether every signature type this carries, including a configurable account standalone or
+    /// keychain-wrapped, is active at `spec` ([`SignatureType::is_active_at`]).
+    pub fn is_active_at(&self, spec: TempoHardfork) -> bool {
+        (!self.is_or_wraps_configurable_account()
+            || SignatureType::ConfigurableAccount.is_active_at(spec))
+            && self
+                .primitive_signatures()
+                .iter()
+                .all(|signature| signature.signature_type().is_active_at(spec))
     }
 
     /// Whether this signature is or includes a post-quantum signature: standalone, as a
@@ -2657,7 +2662,7 @@ mod post_quantum_tests {
             );
         }
 
-        // A signature is active only when every primitive signature it carries is.
+        // A signature is active only when its own type and every primitive signature it carries are.
         let ecdsa = ecdsa();
         let config = config(&ecdsa, SignatureType::MlDsa65, 1);
         let quorum = TempoSignature::ConfigurableAccount(two_of_two(
@@ -2668,8 +2673,23 @@ mod post_quantum_tests {
             INNER_DIGEST,
             false,
         ));
-        assert_eq!(quorum.primitive_signatures_active_at(spec), spec.is_t15());
-        let classical = TempoSignature::from(ecdsa.sign_hash_sync(&INNER_DIGEST).unwrap());
-        assert!(classical.primitive_signatures_active_at(spec));
+        assert_eq!(quorum.is_active_at(spec), spec.is_t15());
+        let classical_approval =
+            PrimitiveSignature::Secp256k1(ecdsa.sign_hash_sync(&INNER_DIGEST).unwrap());
+        let classical_quorum = ConfigurableAccountSignature::try_new(
+            config.derive_account().unwrap(),
+            config,
+            vec![classical_approval.clone()],
+        )
+        .unwrap();
+        assert_eq!(
+            TempoSignature::ConfigurableAccount(classical_quorum.clone()).is_active_at(spec),
+            spec.is_t14()
+        );
+        assert_eq!(
+            AccountSignature::ConfigurableAccount(classical_quorum).is_active_at(spec),
+            spec.is_t14()
+        );
+        assert!(TempoSignature::Primitive(classical_approval).is_active_at(spec));
     }
 }

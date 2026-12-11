@@ -4225,7 +4225,7 @@ fn configurable_sender_rejections() {
     let tx = t13.signed(3, vec![t13.getter()]);
     assert_eq!(
         rejection(&mut t13, &tx, account),
-        invalid(UnsupportedContext),
+        invalid(InactiveSignatureType),
         "0x05 at T13"
     );
     let tx = authorized(&t13);
@@ -4242,7 +4242,7 @@ fn configurable_sender_rejections() {
     });
     assert_eq!(
         rejection(&mut t13, &tx, account),
-        invalid(UnsupportedContext),
+        invalid(InactiveSignatureType),
         "configurable-account-signed grant at T13"
     );
     // Key type 3 in a primitive-signed grant: no configurable role is involved.
@@ -4255,7 +4255,7 @@ fn configurable_sender_rejections() {
     });
     assert_eq!(
         rejection(&mut t13, &tx, account),
-        invalid(UnsupportedContext),
+        invalid(InactiveSignatureType),
         "key type 3 grant at T13"
     );
 

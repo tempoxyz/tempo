@@ -147,7 +147,7 @@ impl SignatureVerifier {
     fn decode_keychain_signature(&self, signature: &[u8]) -> Result<TempoSignature> {
         let sig = TempoSignature::from_bytes(signature)
             .map_err(|_| SignatureVerifierError::invalid_format())?;
-        if !sig.primitive_signatures_active_at(self.storage.spec()) {
+        if !sig.is_active_at(self.storage.spec()) {
             return Err(SignatureVerifierError::invalid_format().into());
         }
         Ok(sig)
@@ -189,7 +189,7 @@ impl SignatureVerifier {
             SignatureVerifierError::invalid_format()
         })?;
         // Owner approvals of a type not active at this fork are malformed.
-        if !signature.primitive_signatures_active_at(self.storage.spec()) {
+        if !signature.is_active_at(self.storage.spec()) {
             return Err(SignatureVerifierError::invalid_format().into());
         }
         let Some(signature) = signature.as_configurable_account() else {

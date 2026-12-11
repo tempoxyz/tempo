@@ -50,8 +50,7 @@ use tempo_precompiles::{
     storage::{Handler as _, StorageCtx, account_config_commitment},
 };
 use tempo_primitives::transaction::{
-    SignatureType, SignedKeyAuthorization, TEMPO_EXPIRING_NONCE_KEY, TempoTransaction,
-    validate_calls,
+    SignedKeyAuthorization, TEMPO_EXPIRING_NONCE_KEY, TempoTransaction, validate_calls,
 };
 
 /// Base gas for KeyAuthorization (22k storage + 5k buffer), signature gas added at runtime
@@ -1410,13 +1409,10 @@ fn prepare_aa(
     }) {
         return Err(ConfigurableAccountError::InvalidSignatureContext.into());
     }
-    // Signatures, owner approvals and granted key types must be active at this fork. The keychain
-    // precompile keeps rejecting a ConfigurableAccount key type before T14.
-    if !signed.signature().primitive_signatures_active_at(spec)
+    // Signatures, owner approvals and granted key types must be active at this fork.
+    if !signed.signature().is_active_at(spec)
         || tx.key_authorization.as_ref().is_some_and(|auth| {
-            (auth.key_type != SignatureType::ConfigurableAccount
-                && !auth.key_type.is_active_at(spec))
-                || !auth.signature().primitive_signatures_active_at(spec)
+            !auth.key_type.is_active_at(spec) || !auth.signature().is_active_at(spec)
         })
     {
         return Err(ConfigurableAccountError::InactiveSignatureType.into());
