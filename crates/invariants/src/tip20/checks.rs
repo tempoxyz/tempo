@@ -6,7 +6,7 @@ use alloy_primitives::{Address, B256, U256, U512};
 use alloy_sol_types::SolCall;
 use invariants_core::{Frame, check, ensure, ensure_eq};
 use tempo_contracts::{
-    precompiles::{ITIP20, TIP20_CHANNEL_RESERVE_ADDRESS},
+    precompiles::ITIP20,
     zones::{ZoneDepositAddress, ZonePortal},
 };
 use tempo_precompiles::{tip20::TIP20Token, zone_factory::portal_address};
@@ -212,11 +212,12 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
             ensure!(changed.is_none(), "optedInSupply changed at T8+: {changed:?}")
         },
     },
-    // A channel opened before T15 may still pay out to a deposit address, and from T15 opening
-    // one with a deposit-address payee reverts, so any channel reserve payout is exempt.
+    // TIP-20 routes a transfer to a deposit address to its zone's portal and refuses it as any
+    // other recipient, so from T15 a channel reserve payout to one reverts, even on a channel
+    // opened before T15, and TEMPO-CR-OPEN-PAYEE keeps such channels from opening.
     check! {
         id: ZONE_DEPOSIT_CREDIT,
-        doc: "From T15, no step raises a token balance of a zone deposit address, except a TIP-20 channel reserve payout.",
+        doc: "From T15, no step raises a token balance of a zone deposit address.",
         tip: "TIP-1094",
         covers: ["TIP-1094-2"],
         since: TempoHardfork::T15,
@@ -236,12 +237,7 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
             if raised.is_empty() {
                 return None;
             }
-            let payout = diff.calls.as_deref()?.iter().any(|frame| {
-                frame.committed
-                    && frame.caller == TIP20_CHANNEL_RESERVE_ADDRESS
-                    && frame.target == *address
-            });
-            ensure!(payout, "deposit address credited: {}", raised.join(", "))
+            ensure!(false, "deposit address credited: {}", raised.join(", "))
         },
     },
     check! {

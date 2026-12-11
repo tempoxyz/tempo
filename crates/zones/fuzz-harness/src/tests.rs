@@ -55,8 +55,8 @@ use zone_precompiles::{
 use zone_primitives::constants::{TEMPO_STATE_ADDRESS, zone_chain_id};
 
 use crate::{
-    CheckpointOnly, L1Input, L1RecordedInput, L1StateInput, SEQUENCER_ENCRYPTION_KEY, Zone,
-    ZoneHarnessInput, engine::GENESIS, run,
+    AdvanceFault, CheckpointOnly, ForgedAdvance, L1Input, L1RecordedInput, L1StateInput,
+    SEQUENCER_ENCRYPTION_KEY, Zone, ZoneHarnessInput, engine::GENESIS, run,
 };
 
 const ZONE_ID: u32 = 1;
@@ -1438,6 +1438,42 @@ fn a_deposit_on_tempo_reaches_the_zone_as_its_sequencer_decrypts_it() {
     );
     // The first zone block imports Tempo block 1, minting the deposit to the decrypted recipient,
     // and closes with the batch the sequencer finalizes in each block that imports deposits.
+    assert_eq!(receipts(&outcome), [ADVANCED, FINALIZED, ADVANCED]);
+    assert_eq!(path_usd_balance(&outcome, RECIPIENT), U256::from(DEPOSIT));
+}
+
+#[test]
+fn forged_advances_over_a_tempo_deposit_are_judged_and_answered() {
+    let tempo = tempo_deposit_chain(SEQUENCER_ENCRYPTION_KEY, SEQUENCER_ENCRYPTION_KEY, 2);
+    let zone = blockchain(TempoHardfork::T15, vec![vec![], vec![]]);
+    let forged = [
+        AdvanceFault::CorruptProofs,
+        AdvanceFault::DropDeposit,
+        AdvanceFault::WrongParent,
+    ]
+    .map(|fault| ForgedAdvance {
+        block: 1,
+        fault,
+        entry: 0,
+    })
+    .to_vec();
+    let (TempoHarnessOutcome::Blockchain(outcome), rejection) = run(ZoneHarnessInput {
+        l1: L1Input::Chain(tempo),
+        input: TempoHarnessInput::Blockchain(zone),
+        forged,
+        checkpoints: Vec::new(),
+    }) else {
+        panic!("a blockchain input has a blockchain outcome");
+    };
+    assert_eq!(rejection, None);
+    assert!(
+        outcome.invariant_failures.is_empty(),
+        "{:#?}",
+        outcome.invariant_failures
+    );
+    // Each forged call is simulated before the block's own and judged; none commits.
+    let counts = &outcome.invariant_counts["TEMPO-ZONE-FORGED-ADVANCE"];
+    assert_eq!((counts.armed, counts.fired), (3, 0));
     assert_eq!(receipts(&outcome), [ADVANCED, FINALIZED, ADVANCED]);
     assert_eq!(path_usd_balance(&outcome, RECIPIENT), U256::from(DEPOSIT));
 }
