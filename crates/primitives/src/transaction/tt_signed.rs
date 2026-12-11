@@ -88,7 +88,7 @@ impl AASigned {
     }
 
     /// Number of SLH-DSA signatures (TIP-1190) verifying this transaction takes: those of its
-    /// signature and of its inline key authorization.
+    /// signature, its inline key authorization and its authorization list.
     pub fn slh_dsa_verification_count(&self) -> usize {
         let count = |signatures: &[PrimitiveSignature]| {
             signatures
@@ -104,6 +104,12 @@ impl AASigned {
                 .map_or(0, |authorization| {
                     count(authorization.signature().primitive_signatures())
                 })
+            + self
+                .tx
+                .tempo_authorization_list
+                .iter()
+                .map(|authorization| count(authorization.signature().primitive_signatures()))
+                .sum::<usize>()
     }
 
     /// Returns the transaction without signature.
@@ -913,6 +919,23 @@ pub(crate) mod tests {
         assert_eq!(count(&slh, None), 1);
         assert_eq!(count(&secp, Some(&slh)), 1);
         assert_eq!(count(&slh, Some(&slh)), 2);
+        let with_authorizations = TempoTransaction {
+            tempo_authorization_list: [&slh, &secp, &slh]
+                .map(|signature| {
+                    crate::transaction::TempoSignedAuthorization::new_unchecked(
+                        alloy_eips::eip7702::Authorization {
+                            chain_id: U256::ZERO,
+                            address: Address::repeat_byte(0x44),
+                            nonce: 0,
+                        },
+                        TempoSignature::Primitive(signature.clone()),
+                    )
+                })
+                .to_vec(),
+            ..make_tx()
+        }
+        .into_signed(TempoSignature::Primitive(slh.clone()));
+        assert_eq!(with_authorizations.slh_dsa_verification_count(), 3);
     }
 
     #[test]

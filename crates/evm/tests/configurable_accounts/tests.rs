@@ -5640,53 +5640,61 @@ fn granted_configurable_account_access_ignores_beneficiary_warmth() {
     assert_eq!(gas(delegate), gas(Address::repeat_byte(0x77)));
 }
 
-/// Post-quantum signatures (TIP-1190, TIP-1193) never sign an EIP-7702 authorization, standalone
-/// or inside a keychain approval, at any fork. The handler rejects them before verifying any
+/// Post-quantum signatures (TIP-1190, TIP-1193) sign EIP-7702 authorizations from T15. Before T15
+/// the handler rejects them, standalone or inside a keychain approval, before verifying any
 /// signature.
 #[test]
-fn post_quantum_authorization_list_entries_rejected() {
+fn post_quantum_authorization_list_entries_active_from_t15() {
     use tempo_primitives::crypto::post_quantum_test_utils;
-    let signatures = [SignatureType::SlhDsa128s, SignatureType::MlDsa65].map(|signature_type| {
-        let signature = post_quantum_test_utils::sign(signature_type, 6, &B256::ZERO);
-        [
+    let authorization = Authorization {
+        chain_id: U256::ZERO,
+        address: Address::repeat_byte(0x74),
+        nonce: 0,
+    };
+    let authorized = |f: &Fixture, signature: TempoSignature| {
+        f.sign_primitive(TempoTransaction {
+            tempo_authorization_list: vec![TempoSignedAuthorization::new_unchecked(
+                authorization.clone(),
+                signature,
+            )],
+            ..aa_tx(3, vec![f.getter()])
+        })
+    };
+    for signature_type in [SignatureType::SlhDsa128s, SignatureType::MlDsa65] {
+        let signature =
+            post_quantum_test_utils::sign(signature_type, 6, &authorization.signature_hash());
+        for (label, signature) in [
+            ("standalone", TempoSignature::Primitive(signature.clone())),
             (
-                signature_type,
-                "standalone",
-                TempoSignature::Primitive(signature.clone()),
-            ),
-            (
-                signature_type,
                 "keychain",
                 TempoSignature::Keychain(KeychainSignature::new(
                     Address::repeat_byte(0x55),
-                    signature,
+                    signature.clone(),
                 )),
             ),
-        ]
-    });
-    for spec in [TempoHardfork::T14, TempoHardfork::T15] {
-        for (signature_type, label, signature) in signatures.iter().flatten() {
-            let mut f = Fixture::with_spec(false, spec);
+        ] {
+            let mut f = Fixture::with_spec(false, TempoHardfork::T14);
             let account = f.account;
-            let tx = f.sign_primitive(TempoTransaction {
-                tempo_authorization_list: vec![TempoSignedAuthorization::new_unchecked(
-                    Authorization {
-                        chain_id: U256::ONE,
-                        address: Address::ZERO,
-                        nonce: 0,
-                    },
-                    signature.clone(),
-                )],
-                ..aa_tx(3, vec![f.getter()])
-            });
+            let tx = authorized(&f, signature);
             assert_eq!(
                 rejection(&mut f, &tx, account),
                 TempoInvalidTransaction::ConfigurableAccount(
-                    ConfigurableAccountError::InvalidSignatureContext
+                    ConfigurableAccountError::InactiveSignatureType
                 ),
-                "{spec:?}: {signature_type:?} {label}"
+                "{signature_type:?} {label}"
             );
         }
+
+        let mut f = Fixture::with_spec(false, TempoHardfork::T15);
+        let tx = authorized(&f, TempoSignature::Primitive(signature));
+        let result = f.run(&tx);
+        assert!(result.status, "{signature_type:?}: {result:?}");
+        let authority = post_quantum_test_utils::address(signature_type, 6);
+        assert_eq!(
+            account_state(&mut f, authority).delegation,
+            Some(authorization.address),
+            "{signature_type:?}"
+        );
     }
 }
 
