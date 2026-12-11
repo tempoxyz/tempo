@@ -180,10 +180,21 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
     let activation = now_secs() + 3600;
     let mut genesis = zone_node::genesis::genesis_template()?;
     set_tempo_fork(&mut genesis, TempoHardfork::T15, activation);
+    // Delegated simulations activate at T16, scheduled after T15.
+    let t16_activation = activation + 3600;
+    genesis
+        .config
+        .extra_fields
+        .insert("t16Time".to_string(), serde_json::json!(t16_activation));
     genesis.config.chain_id = zone_primitives::constants::zone_chain_id(1_337, 1515)?;
     let spec = ZoneChainSpec::from_genesis(genesis.clone())?;
     assert_eq!(spec.tempo_hardfork_at(activation - 1), TempoHardfork::T14);
     assert_eq!(spec.tempo_hardfork_at(activation), TempoHardfork::T15);
+    assert_eq!(
+        spec.tempo_hardfork_at(t16_activation - 1),
+        TempoHardfork::T15
+    );
+    assert_eq!(spec.tempo_hardfork_at(t16_activation), TempoHardfork::T16);
 
     let (zone, mut fixture) =
         start_local_zone_with_fixture_and_withdrawal_batch_interval(1515, 4, 1, genesis).await?;
@@ -845,6 +856,30 @@ async fn test_t14_to_t15_zone_identity_orgs() -> eyre::Result<()> {
             let call = serde_json::json!({ "from": from, "to": to, "input": input });
             rpc(index, method, serde_json::json!([call, "latest"])).await
         };
+    // T15 keeps simulations bound to the authenticated caller, even for readers.
+    for method in ["eth_call", "eth_estimateGas"] {
+        for call in [&balance, &transfer_to_carol, &withdraw_to_offramp] {
+            for index in [170, 161] {
+                let body = simulate_as(method, index, alice.address, call).await?;
+                assert_eq!(
+                    body["error"]["code"].as_i64(),
+                    Some(-32004),
+                    "{method} as Alice by signer {index} before T16: {body}"
+                );
+            }
+        }
+    }
+
+    // T16: readers may simulate as members they read.
+    let t16_block = zone.provider().get_block_number().await? + 1;
+    let t16 = fixture.next_block_at(t16_activation);
+    fixture.enqueue(&t16, zone.deposit_queue(), vec![]);
+    zone.wait_for_block_number(t16_block, DEFAULT_TIMEOUT)
+        .await?;
+    assert!(
+        block_timestamp(t16_block).await? >= t16_activation,
+        "block {t16_block} must run T16"
+    );
     for method in ["eth_call", "eth_estimateGas"] {
         for call in [&balance, &transfer_to_carol, &withdraw_to_offramp] {
             for (index, code) in [(170, None), (161, None), (162, Some(-32004))] {

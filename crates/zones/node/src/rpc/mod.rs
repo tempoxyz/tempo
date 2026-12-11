@@ -1135,7 +1135,7 @@ async fn prune_filter_owners<Api: EthApiTypes + 'static>(
 /// - **Account-scoped access** — `null`, `0x0` or no logs unless the authenticated caller may read
 ///   the account, or the org whose `ZoneIdentity` events it queries.
 /// - **`from`-enforcement** — `eth_call` / `eth_estimateGas` simulate from
-///   the authenticated account (auto-set when omitted), or from T15 a member
+///   the authenticated account (auto-set when omitted), or from T16 a member
 ///   readable via `ZoneIdentity.canRead` at the latest block when targeting
 ///   allowlisted account-scoped precompiles (`-32004` on mismatch); state
 ///   overrides are rejected (`-32602`).
@@ -1295,6 +1295,21 @@ where
         ReadAccess::check(self.eth.api.provider(), reader, account).map_err(eyre_internal)
     }
 
+    /// Whether the latest block runs T16, from which delegated simulations are allowed.
+    ///
+    /// Hardforks only activate, so a later latest block runs T16 too.
+    fn latest_is_t16(&self) -> Result<bool, JsonRpcError> {
+        let provider = self.eth.api.provider();
+        let latest = provider
+            .latest_header()
+            .map_err(internal)?
+            .ok_or_else(|| internal("no latest block"))?;
+        Ok(provider
+            .chain_spec()
+            .tempo_hardfork_at(latest.timestamp())
+            .is_t16())
+    }
+
     /// Authorizes an `eth_call` or `eth_estimateGas` request, returning the block to simulate at
     /// and how `ZoneIdentity` reads during execution should be audited.
     fn authorize_simulation(
@@ -1321,7 +1336,10 @@ where
                 None => (block.unwrap_or_default(), ReadAudit::None),
             }
         } else {
-            if from.is_zero() || !zone_rpc::policy::is_delegated_simulation_request(request) {
+            if from.is_zero()
+                || !zone_rpc::policy::is_delegated_simulation_request(request)
+                || !self.latest_is_t16()?
+            {
                 return Err(JsonRpcError::account_mismatch());
             }
             let Some(ReadAccess::Delegated { latest }) = self.read_access(auth.caller, from)?

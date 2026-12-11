@@ -111,7 +111,7 @@ pub trait ZoneRpcApi: Send + Sync + 'static {
     /// creating a transaction.
     ///
     /// Enforces that `from` equals the authenticated account (sets it if omitted),
-    /// or from T15 a readable member targeting allowlisted account-scoped precompiles
+    /// or from T16 a readable member targeting allowlisted account-scoped precompiles
     /// (rejects with `-32004` otherwise). State/block overrides are rejected
     /// with `-32602`.
     fn call(
@@ -463,7 +463,7 @@ async fn handle_get_transaction_receipt(
     )
 }
 
-/// Handle `eth_call`. Enforces `from` authorization (including T15 delegated
+/// Handle `eth_call`. Enforces `from` authorization (including T16 delegated
 /// simulations) and rejects state overrides.
 async fn handle_call(
     id: Value,
