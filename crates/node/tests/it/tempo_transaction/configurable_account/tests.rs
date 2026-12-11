@@ -5,9 +5,11 @@ use crate::tempo_transaction::helpers::{
 use alloy::{
     consensus::{BlockHeader, SignableTransaction, TxEip1559, TxLegacy},
     primitives::Signature,
+    providers::ext::DebugApi,
     rpc::types::{
         simulate::{SimBlock, SimulatePayload, SimulatedBlock},
         state::StateOverridesBuilder,
+        trace::geth::{CallConfig, CallLogFrame, GethDebugTracingOptions},
     },
     sol_types::{SolError, SolEvent},
     transports::TransportError,
@@ -830,30 +832,27 @@ async fn configurable_account_rpc_registration_revert_retry_and_rotation() -> ey
     );
     // The handler emits the registration and the fee transfer outside the calls. The trace
     // holds them on its top-level frame, in receipt order.
-    let receipt_json: Value = env
+    let trace = env
         .provider()
-        .raw_request(
-            "eth_getTransactionReceipt".into(),
-            (receipt.transaction_hash,),
+        .debug_trace_transaction(
+            receipt.transaction_hash,
+            GethDebugTracingOptions::call_tracer(CallConfig::default().with_log()),
         )
-        .await?;
-    let trace: Value = env
-        .provider()
-        .raw_request(
-            "debug_traceTransaction".into(),
-            (
-                receipt.transaction_hash,
-                json!({"tracer": "callTracer", "tracerConfig": {"withLog": true}}),
-            ),
-        )
-        .await?;
-    let topics = |logs: &Value| -> Vec<Value> {
-        logs.as_array()
-            .map(|logs| logs.iter().map(|log| log["topics"][0].clone()).collect())
-            .unwrap_or_default()
-    };
-    assert_eq!(receipt_json["logs"].as_array().map(Vec::len), Some(2));
-    assert_eq!(topics(&trace["logs"]), topics(&receipt_json["logs"]));
+        .await?
+        .try_into_call_frame()?;
+    assert_eq!(receipt.logs().len(), 2);
+    assert_eq!(
+        trace
+            .logs
+            .into_iter()
+            .map(CallLogFrame::into_log)
+            .collect::<Vec<_>>(),
+        receipt
+            .logs()
+            .iter()
+            .map(|log| log.inner.clone())
+            .collect::<Vec<_>>()
+    );
     let account_info: Value = env
         .provider()
         .raw_request("eth_getAccount".into(), (account.address, "latest"))
