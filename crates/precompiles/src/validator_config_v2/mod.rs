@@ -173,9 +173,9 @@ pub struct ValidatorConfigV2 {
     /// Compact list of 1-indexed global positions of currently active validators.
     /// Order is NOT stable (swap-and-pop on deactivation).
     active_indices: Vec<u64>,
-    /// Ed25519 public key -> its Falcon-512 consensus key (T15+). Empty if none is registered.
+    /// Ed25519 public key -> its Falcon-512 consensus key (T16+). Empty if none is registered.
     pq_public_keys: Mapping<B256, Bytes>,
-    /// keccak256 of a Falcon-512 key -> the Ed25519 public key it is registered under (T15+).
+    /// keccak256 of a Falcon-512 key -> the Ed25519 public key it is registered under (T16+).
     ///
     /// Keeps every Falcon key bound to one identity, so a validator cannot register another's
     /// key and count that validator's Falcon signatures twice toward a quorum.

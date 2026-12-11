@@ -350,7 +350,7 @@ pub trait TempoStateAccess<M = ()> {
                 return Ok(None);
             }
             let mut pq_public_keys = Vec::new();
-            if spec.is_t15() {
+            if spec.is_t16() {
                 for index in 0..config.validator_count()? {
                     let public_key = config.validator_by_index(index)?.publicKey;
                     let pq_key = config.pq_public_key(public_key)?;

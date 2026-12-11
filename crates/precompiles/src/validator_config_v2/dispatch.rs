@@ -30,7 +30,7 @@ impl Precompile for ValidatorConfigV2 {
                     validatorByPublicKey(call) => view(call, |c| self.validator_by_public_key(c.publicKey)),
                     getNextNetworkIdentityRotationEpoch(call) => view(call, |_| self.get_next_network_identity_rotation_epoch()),
                     isInitialized(call) => view(call, |_| self.is_initialized()),
-                    #[schedule(since = T15)]
+                    #[schedule(since = T16)]
                     pqPublicKey(call) => view(call, |c| self.pq_public_key(c.publicKey)),
 
                     addValidator(call) => mutate(call, msg_sender, |sender, c| self.add_validator(sender, c)),
@@ -45,7 +45,7 @@ impl Precompile for ValidatorConfigV2 {
                     setNetworkIdentityRotationEpoch(call) => mutate(call, msg_sender, |sender, c| {
                         self.set_network_identity_rotation_epoch(sender, c)
                     }),
-                    #[schedule(since = T15)]
+                    #[schedule(since = T16)]
                     setPqPublicKey(call) => mutate(call, msg_sender, |sender, c| self.set_pq_public_key(sender, c)),
                     #[schedule(until = T15)]
                     migrateValidator(call) => mutate(call, msg_sender, |sender, c| self.migrate_validator(sender, c)),
@@ -252,8 +252,8 @@ mod tests {
             Ok::<_, eyre::Report>(())
         })?;
 
-        // The post-quantum key registry is dispatched from T15.
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
+        // The post-quantum key registry is dispatched from T16.
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T16);
         StorageCtx::enter(&mut storage, || {
             let mut vc = ValidatorConfigV2::new();
             let unsupported = check_selector_coverage(
@@ -271,8 +271,8 @@ mod tests {
     }
 
     #[test]
-    fn test_pq_public_key_selectors_unknown_before_t15() -> eyre::Result<()> {
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T14);
+    fn test_pq_public_key_selectors_unknown_before_t16() -> eyre::Result<()> {
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
         StorageCtx::enter(&mut storage, || -> eyre::Result<()> {
             let mut vc = ValidatorConfigV2::new();
             let calldata = IValidatorConfigV2::pqPublicKeyCall {

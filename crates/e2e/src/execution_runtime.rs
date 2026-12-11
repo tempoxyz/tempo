@@ -1214,7 +1214,7 @@ pub fn address(index: u32) -> Address {
 }
 
 /// Registers the Falcon-512 key of the validator with `private_key`, as an operator does after
-/// adding or rotating it. Before T15 the call reverts and the validator has no key.
+/// adding or rotating it. Before T16 the call reverts and the validator has no key.
 async fn register_pq_public_key<P: alloy::providers::Provider>(
     validator_config: &IValidatorConfigV2::IValidatorConfigV2Instance<P>,
     chain_id: u64,
