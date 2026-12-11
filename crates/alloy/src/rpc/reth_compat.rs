@@ -253,8 +253,7 @@ impl ConfigurableAccountSimulationSpec {
 /// Creates a mock AA signature for gas estimation based on key type hints.
 ///
 /// Returns `None` for a configurable-account key type, whose configuration witness a primitive
-/// placeholder cannot stand in for, and for a post-quantum access key under a V1 keychain
-/// signature, which accepts only classical keys.
+/// placeholder cannot stand in for.
 fn create_mock_tempo_sig(
     key_type: &SignatureType,
     key_data: Option<&Bytes>,
@@ -264,7 +263,6 @@ fn create_mock_tempo_sig(
 ) -> Option<TempoSignature> {
     let key_type = match key_type {
         SignatureType::ConfigurableAccount => return None,
-        key_type if key_type.is_post_quantum() && key_id.is_some() && !is_t1c => return None,
         SignatureType::SlhDsa128s => PrimitiveSignatureType::SlhDsa128,
         SignatureType::MlDsa65 => PrimitiveSignatureType::MlDsa65,
         SignatureType::Secp256k1 => PrimitiveSignatureType::Secp256k1,

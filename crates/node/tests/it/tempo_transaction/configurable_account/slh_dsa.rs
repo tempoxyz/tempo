@@ -426,7 +426,7 @@ async fn ecdsa_and_slh_dsa_128s_sign_two_of_two() -> eyre::Result<()> {
     let slh_gas = signature
         .primitive_signatures()
         .iter()
-        .find(|approval| approval.is_post_quantum())
+        .find(|approval| approval.is_slh_dsa())
         .map(PrimitiveSignature::verification_gas)
         .unwrap();
     let slh_send = submit(&mut env, tx, signature, true).await?;

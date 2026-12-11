@@ -60,11 +60,6 @@ impl SignatureType {
             Self::SlhDsa128s | Self::MlDsa65 => spec.is_t15(),
         }
     }
-
-    /// Whether this is a post-quantum signature type.
-    pub const fn is_post_quantum(self) -> bool {
-        matches!(self, Self::SlhDsa128s | Self::MlDsa65)
-    }
 }
 
 impl From<SignatureType> for u8 {

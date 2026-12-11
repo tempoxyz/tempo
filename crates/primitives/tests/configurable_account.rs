@@ -289,7 +289,10 @@ fn arbitrary_bounded_approvals() {
                 ConfigurableAccountSignature::arbitrary(&mut Unstructured::new(&input)).unwrap();
             approval_counts[signature.signatures().len() - 1] = true;
             for approval in signature.signatures() {
-                if !approval.is_post_quantum() {
+                if !matches!(
+                    approval,
+                    PrimitiveSignature::SlhDsa128s(_) | PrimitiveSignature::MlDsa65(_)
+                ) {
                     assert!(
                         approval.encoded_length() <= MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES
                     );

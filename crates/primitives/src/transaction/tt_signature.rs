@@ -451,11 +451,6 @@ impl PrimitiveSignature {
         matches!(self, Self::SlhDsa128s(_))
     }
 
-    /// Whether this is a post-quantum signature (SLH-DSA or ML-DSA).
-    pub fn is_post_quantum(&self) -> bool {
-        self.signature_type().is_post_quantum()
-    }
-
     /// Gas to verify the signature itself, excluding any calldata cost.
     pub const fn base_verification_gas(&self) -> u64 {
         match self {
@@ -1162,14 +1157,6 @@ impl TempoSignature {
                 .primitive_signatures()
                 .iter()
                 .all(|signature| signature.signature_type().is_active_at(spec))
-    }
-
-    /// Whether this signature is or includes a post-quantum signature: standalone, as a
-    /// configurable account owner approval, or inside a keychain approval.
-    pub fn carries_post_quantum(&self) -> bool {
-        self.primitive_signatures()
-            .iter()
-            .any(PrimitiveSignature::is_post_quantum)
     }
 
     /// Check if this is a Keychain signature
@@ -2493,7 +2480,7 @@ mod post_quantum_tests {
             user,
             sign(signature_type, 1, &signing_hash),
         ));
-        assert!(keychain.carries_post_quantum());
+        assert!(!keychain.is_active_at(TempoHardfork::T14));
         let decoded = TempoSignature::from_bytes(&keychain.to_bytes()).unwrap();
         assert_eq!(decoded, keychain);
         let decoded = decoded.as_keychain().unwrap();
@@ -2546,7 +2533,7 @@ mod post_quantum_tests {
         let pq = signature
             .signatures()
             .iter()
-            .find(|approval| approval.is_post_quantum())
+            .find(|approval| approval.signature_type() == signature_type)
             .unwrap();
         assert_eq!(
             signature.verification_gas().unwrap()
@@ -2561,7 +2548,10 @@ mod post_quantum_tests {
         let ecdsa = ecdsa();
         let config = config(&ecdsa, signature_type, 4);
         let signature = two_of_two(&config, &ecdsa, signature_type, 4, INNER_DIGEST, false);
-        assert!(TempoSignature::ConfigurableAccount(signature.clone()).carries_post_quantum());
+        assert!(
+            !TempoSignature::ConfigurableAccount(signature.clone())
+                .is_active_at(TempoHardfork::T14)
+        );
         assert_eq!(signature.verify_approvals(INNER_DIGEST), Ok(()));
         // Cached, so it verifies again for free; another digest does not reuse the cache.
         assert_eq!(signature.verify_approvals(INNER_DIGEST), Ok(()));
@@ -2630,7 +2620,7 @@ mod post_quantum_tests {
         let index = bad
             .signatures()
             .iter()
-            .position(PrimitiveSignature::is_post_quantum)
+            .position(|approval| approval.signature_type() == signature_type)
             .unwrap();
         assert_eq!(
             bad.verify_approvals(INNER_DIGEST),
