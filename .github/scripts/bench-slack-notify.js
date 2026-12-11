@@ -1,7 +1,6 @@
 // Sends Slack notifications for tempo-bench results.
 //
 // Reads from environment:
-//   SLACK_BENCH_BOT_TOKEN  – Slack Bot User OAuth Token (xoxb-...)
 //   SLACK_BENCH_CHANNEL    – Public channel ID for results
 //   BENCH_WORK_DIR         – Directory containing summary.json
 //   BENCH_PR               – PR number (may be empty)
@@ -23,15 +22,15 @@ const path = require('path');
 
 const { classify: zonesClassify } = require('./bench-zones-classify');
 
-const SLACK_API = 'https://slack.com/api/chat.postMessage';
+const { postMessage, resultPolicy } = require('./bench-slack-post');
 
 // Significance thresholds (percentage change)
 const THRESHOLD_PCT = 5;
 const SIG_EMOJI = { good: '✅', bad: '❌', neutral: '⚪' };
 
-function loadSlackUsers(repoRoot) {
+function loadSlackUsers() {
   try {
-    const raw = fs.readFileSync(path.join(repoRoot, '.github', 'scripts', 'bench-slack-users.json'), 'utf8');
+    const raw = fs.readFileSync(path.join(__dirname, 'bench-slack-users.json'), 'utf8');
     const data = JSON.parse(raw);
     const users = {};
     for (const [k, v] of Object.entries(data)) {
@@ -45,22 +44,15 @@ function loadSlackUsers(repoRoot) {
   }
 }
 
-async function postToSlack(token, channel, blocks, text, core, threadTs) {
+async function postToSlack(core, context, channel, blocks, text, threadTs) {
   const payload = { channel, blocks, text, unfurl_links: false };
   if (threadTs) payload.thread_ts = threadTs;
-  const resp = await fetch(SLACK_API, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(payload),
-  });
-  const data = await resp.json();
-  if (!data.ok) {
-    core.warning(`Slack API error (channel ${channel}): ${JSON.stringify(data)}`);
+  try {
+    return await postMessage(core, resultPolicy(context.eventName), payload);
+  } catch (error) {
+    core.warning('Slack notification failed (channel ' + channel + '): ' + error.message);
+    return { ok: false };
   }
-  return data;
 }
 
 function cell(text) {
@@ -290,7 +282,7 @@ function notificationContext(context) {
   const actor = process.env.BENCH_ACTOR;
   return {
     repo, actor, prNumber: process.env.BENCH_PR,
-    actorSlackId: loadSlackUsers(process.env.GITHUB_WORKSPACE || '.')[actor],
+    actorSlackId: loadSlackUsers()[process.env.BENCH_SLACK_ACTOR || actor],
     jobUrl: process.env.BENCH_JOB_URL || `${context.serverUrl}/${repo}/actions/runs/${context.runId}`,
   };
 }
@@ -312,12 +304,6 @@ async function routeSuccess({ core, actor, actorSlackId, improved, send }) {
 }
 
 async function success({ core, context }) {
-  const token = process.env.SLACK_BENCH_BOT_TOKEN;
-  if (!token) {
-    core.info('SLACK_BENCH_BOT_TOKEN not set, skipping Slack notification');
-    return;
-  }
-
   let summary;
   try {
     summary = JSON.parse(fs.readFileSync(process.env.BENCH_WORK_DIR + '/summary.json', 'utf8'));
@@ -333,17 +319,11 @@ async function success({ core, context }) {
 
   await routeSuccess({
     core, actor, actorSlackId, improved: hasImprovement(e2eChanges(summary)),
-    send: channel => postToSlack(token, channel, blocks, text, core),
+    send: channel => postToSlack(core, context, channel, blocks, text),
   });
 }
 
 async function failure({ core, context, failedStep }) {
-  const token = process.env.SLACK_BENCH_BOT_TOKEN;
-  if (!token) {
-    core.info('SLACK_BENCH_BOT_TOKEN not set, skipping Slack notification');
-    return;
-  }
-
   const { repo, prNumber, actor, actorSlackId, jobUrl } = notificationContext(context);
 
   const blocks = buildFailureBlocks({ prNumber, actor, actorSlackId, jobUrl, repo, failedStep });
@@ -351,7 +331,7 @@ async function failure({ core, context, failedStep }) {
 
   // DM the actor on failure
   if (actorSlackId) {
-    await postToSlack(token, actorSlackId, blocks, text, core);
+    await postToSlack(core, context, actorSlackId, blocks, text);
   } else {
     core.info(`No Slack user mapping for GitHub user '${actor}', skipping DM`);
   }
@@ -509,12 +489,6 @@ function buildReplayFailureBlocks({ prNumber, actor, actorSlackId, jobUrl, repo,
 }
 
 async function replaySuccess({ core, context }) {
-  const token = process.env.SLACK_BENCH_BOT_TOKEN;
-  if (!token) {
-    core.info('SLACK_BENCH_BOT_TOKEN not set, skipping replay Slack notification');
-    return;
-  }
-
   let summary;
   try {
     summary = JSON.parse(fs.readFileSync(process.env.BENCH_WORK_DIR + '/summary.json', 'utf8'));
@@ -543,10 +517,10 @@ async function replaySuccess({ core, context }) {
   const text = `Tempo ${runLabel.toLowerCase()}: ${summary.baseline?.name || 'baseline'} vs ${summary.feature?.name || 'feature'} (${chain}, ${summary.run_pairs ?? process.env.BENCH_RUN_PAIRS ?? '-'} run pairs)`;
 
   async function sendWithThread(channel) {
-    const res = await postToSlack(token, channel, slackBlocks, text, core);
-    if (res.ok && res.ts && threadBlocks.length > 0) {
+    const res = await postToSlack(core, context, channel, slackBlocks, text);
+    if (res.ok && res.channel && res.ts && threadBlocks.length > 0) {
       for (const threadBlock of threadBlocks) {
-        await postToSlack(token, channel, [threadBlock], 'Replay wait time breakdown', core, res.ts);
+        await postToSlack(core, context, res.channel, [threadBlock], 'Replay wait time breakdown', res.ts);
       }
     }
   }
@@ -557,12 +531,6 @@ async function replaySuccess({ core, context }) {
 }
 
 async function replayFailure({ core, context, failedStep }) {
-  const token = process.env.SLACK_BENCH_BOT_TOKEN;
-  if (!token) {
-    core.info('SLACK_BENCH_BOT_TOKEN not set, skipping replay Slack notification');
-    return;
-  }
-
   const { repo, prNumber, actor, actorSlackId, jobUrl } = notificationContext(context);
   const chain = process.env.BENCH_CHAIN || 'mainnet';
   const runLabel = replayRunLabel();
@@ -570,7 +538,7 @@ async function replayFailure({ core, context, failedStep }) {
   const text = `Tempo ${runLabel.toLowerCase()} failed while ${failedStep}`;
 
   if (actorSlackId) {
-    await postToSlack(token, actorSlackId, blocks, text, core);
+    await postToSlack(core, context, actorSlackId, blocks, text);
   } else {
     core.info(`No Slack user mapping for GitHub user '${actor}', skipping DM`);
   }
@@ -617,12 +585,6 @@ function buildZonesSuccessBlocks({ comparison, changes, reason, prNumber, actor,
 }
 
 async function zonesSuccess({ core, context }) {
-  const token = process.env.SLACK_BENCH_BOT_TOKEN;
-  if (!token) {
-    core.info('SLACK_BENCH_BOT_TOKEN not set, skipping Zones Slack notification');
-    return;
-  }
-
   let comparison;
   try {
     comparison = JSON.parse(fs.readFileSync(process.env.BENCH_WORK_DIR + '/comparison.json', 'utf8'));
@@ -646,7 +608,7 @@ async function zonesSuccess({ core, context }) {
     core, actor, actorSlackId,
     // Benchmarking a commit against itself measures noise; never announce it.
     improved: comparison.metadata.baseline !== comparison.metadata.feature && hasImprovement(changes),
-    send: channel => postToSlack(token, channel, blocks, text, core),
+    send: channel => postToSlack(core, context, channel, blocks, text),
   });
 }
 

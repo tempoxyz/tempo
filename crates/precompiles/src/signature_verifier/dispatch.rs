@@ -8,7 +8,7 @@ use tempo_primitives::MAX_WEBAUTHN_SIGNATURE_LENGTH;
 /// Maximum valid calldata size: `verify(address,bytes32,bytes)` with a WebAuthn signature is the
 /// worst case. ABI encoding pads the dynamic `bytes` field independently, so only round the
 /// dynamic portion: selector(4) + args(4×32) + padded_sig_bytes.
-const MAX_CALLDATA_LEN: usize =
+pub const MAX_CALLDATA_LEN: usize =
     4 + 32 * 4 + (MAX_WEBAUTHN_SIGNATURE_LENGTH + 1).next_multiple_of(32);
 
 /// From T15, the maximum `recover` and `verify` calldata size: `verify(address,bytes32,bytes)`
