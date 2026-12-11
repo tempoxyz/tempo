@@ -113,11 +113,14 @@ mod tests {
     }
 
     // Peers use the version to identify the frame layout. An incompatible
-    // layout must use a new version.
+    // layout must use a new version. Version 2 carries hybrid post-quantum
+    // certificates, whose layout `tempo-consensus` pins in
+    // `gossip::test::full_frame_layout_is_frozen`; this golden frame pins the
+    // framing around a classical certificate.
     #[test]
     fn frame_layout_is_frozen() {
         assert_eq!(capability().name.as_ref(), "tempo");
-        assert_eq!(capability().version, 1);
+        assert_eq!(capability().version, 2);
         assert_eq!(protocol(), Protocol::new(capability(), 1));
 
         let finalization = decode_frame(GOLDEN_FRAME).unwrap();
