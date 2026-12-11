@@ -5,7 +5,7 @@
 use std::fmt;
 
 use alloy_primitives::{Address, U256};
-use alloy_sol_types::{ContractError, GenericContractError, SolCall};
+use alloy_sol_types::{ContractError, GenericContractError, Panic, PanicKind, SolCall};
 use invariants_core::{Answers, Handle, Outcome, Probe, Simulate, check, ensure, ensure_eq};
 use tempo_contracts::{
     precompiles::{ITIP20, ITIP403Registry, RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS},
@@ -39,6 +39,10 @@ pub struct Exit {
     pub burns: Vec<ExitBurn>,
     /// The blocked accounts' mints, each on its own copy of the state.
     pub mints: Vec<BlockedMint>,
+    /// Whether `isAuthorized` panics with `UnderOverflow` under a pool token's transfer policy:
+    /// before T2 that is how a policy lookup fails, such as on a compound policy written at T2+,
+    /// and every transfer of the token then panics the same way.
+    pub policy_panics: bool,
 }
 
 impl Probe for Exit {
@@ -100,6 +104,16 @@ impl Probe for Exit {
             })
         };
         let manager_sends = push_sends(&mut batch, fee_manager);
+        let lookups = policy_ids.map(|id| {
+            Some(batch.push(
+                None,
+                TIP403_REGISTRY_ADDRESS,
+                &ITIP403Registry::isAuthorizedCall {
+                    policyId: id?,
+                    user: fee_manager,
+                },
+            ))
+        });
         let balances: Vec<_> = holders
             .iter()
             .map(|&user| {
@@ -148,6 +162,11 @@ impl Probe for Exit {
         let pool = answers.decode(&pool)?;
         let total_supply = answers.decode(&supply)?;
         let manager_sends = both(&answers, manager_sends);
+        let policy_panics = lookups.iter().flatten().any(|read| {
+            answers
+                .outcome(read)
+                .is_some_and(|outcome| panicked_with(outcome, PanicKind::UnderOverflow))
+        });
 
         let mut mints = Vec::new();
         for (minter, sends, balance) in minters {
@@ -243,6 +262,7 @@ impl Probe for Exit {
             total_supply,
             burns,
             mints,
+            policy_panics,
         })
     }
 }
@@ -326,6 +346,26 @@ fn both<C: SolCall<Return = bool>>(
     })
 }
 
+/// Whether `outcome` is a revert with `kind`'s panic.
+fn panicked_with(outcome: &Outcome, kind: PanicKind) -> bool {
+    matches!(
+        outcome.revert::<GenericContractError>(),
+        Some(ContractError::Panic(panic)) if panic.kind() == Some(kind)
+    )
+}
+
+/// The verdict on a burn or mint that panicked, `None` for the `UnderOverflow` panic a pool token's
+/// transfer policy lookup raises before T2.
+fn panicked(exit: &Exit, panic: &Panic) -> Option<Verdict> {
+    if exit.policy_panics && panic.kind() == Some(PanicKind::UnderOverflow) {
+        return None;
+    }
+    Some(Verdict::Broken(format!(
+        "panicked with code {}",
+        panic.code
+    )))
+}
+
 /// A burn with the pool as the burns before it left it.
 #[derive(Debug, Clone, Copy)]
 struct Turn<'a> {
@@ -400,16 +440,14 @@ pub const CHECKS: &[Check<Exit>] = &[
     },
     check! {
         id: EXIT,
-        doc: "An LP holder burning its whole position never halts or panics, and succeeds whenever neither token is paused and their transfer policies let it send and receive them and the fee manager send them.",
+        doc: "An LP holder burning its whole position never halts or panics, other than with the `UnderOverflow` a transfer policy lookup fails with before T2, and succeeds whenever neither token is paused and their transfer policies let it send and receive them and the fee manager send them.",
         covers: ["TEMPO-AMM24"],
         over: |e: &Exit| turns(e),
-        judge: |_, turn| match turn.burn.outcome.as_ref()? {
+        judge: |e, turn| match turn.burn.outcome.as_ref()? {
             Outcome::Halt => Some(Verdict::Broken("halted".to_string())),
             Outcome::Return(_) => Some(Verdict::Holds),
             outcome => match outcome.revert::<GenericContractError>() {
-                Some(ContractError::Panic(panic)) => {
-                    Some(Verdict::Broken(format!("panicked with code {}", panic.code)))
-                }
+                Some(ContractError::Panic(panic)) => panicked(e, &panic),
                 _ => ensure!(
                     !turn.burn.access.is_some_and(|a| a.free),
                     "reverted with {outcome:?} with nothing in its way"
@@ -432,10 +470,10 @@ pub const CHECKS: &[Check<Exit>] = &[
     },
     check! {
         id: BLOCKED_MINT,
-        doc: "An account the validator token's transfer policy forbids sending never mints LP with it, its mint reverting with an error rather than panicking or halting.",
+        doc: "An account the validator token's transfer policy forbids sending never mints LP with it, its mint reverting with an error rather than panicking, other than with the `UnderOverflow` a transfer policy lookup fails with before T2, or halting.",
         covers: ["TEMPO-AMM33"],
         over: |e: &Exit| e.mints.iter(),
-        judge: |_, mint| {
+        judge: |e, mint| {
             let outcome = mint.outcome.as_ref()?;
             match outcome {
                 Outcome::Halt => Some(Verdict::Broken("halted".to_string())),
@@ -444,9 +482,7 @@ pub const CHECKS: &[Check<Exit>] = &[
                     Some(Verdict::Broken("reverted without an error".to_string()))
                 }
                 Outcome::Revert(_) => match outcome.revert::<GenericContractError>() {
-                    Some(ContractError::Panic(panic)) => {
-                        Some(Verdict::Broken(format!("panicked with code {}", panic.code)))
-                    }
+                    Some(ContractError::Panic(panic)) => panicked(e, &panic),
                     _ => Some(Verdict::Holds),
                 },
             }
@@ -494,6 +530,7 @@ mod tests {
             total_supply: U256::from(2000),
             burns: vec![burn(ALICE, 1000, alice), burn(BOB, 500, bob)],
             mints: Vec::new(),
+            policy_panics: false,
         }
     }
 
@@ -549,5 +586,20 @@ mod tests {
             judge(&exit(Some(Outcome::Halt), paid(250, 750)))[1],
             (2, 2, 1)
         );
+    }
+
+    #[test]
+    fn a_pre_t2_policy_lookup_panic_is_not_the_exits() {
+        let panic = |kind| {
+            Some(Outcome::Revert(
+                alloy_sol_types::Panic::from(kind).abi_encode().into(),
+            ))
+        };
+        let mut exit = exit(panic(PanicKind::UnderOverflow), paid(250, 750));
+        exit.policy_panics = true;
+        assert_eq!(judge(&exit)[1], (2, 1, 0));
+        // Any other panic is still the exit's.
+        exit.burns[0].outcome = panic(PanicKind::DivisionByZero);
+        assert_eq!(judge(&exit)[1], (2, 2, 1));
     }
 }
