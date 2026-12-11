@@ -32,8 +32,6 @@ pub const ALLOWANCE: &str = "TEMPO-VA-ALLOWANCE";
 pub const POLICY_REJECT: &str = "TEMPO-VA-POLICY-REJECT";
 /// Virtual addresses are never stored as TIP-20 reward recipients.
 pub const REWARD_STORAGE: &str = "TEMPO-VA-REWARD-STORAGE";
-/// Before T7, `setRewardRecipient` rejects virtual addresses.
-pub const REWARD_REJECT: &str = "TEMPO-VA-REWARD-REJECT";
 
 /// Step checks over the address registry, TIP-20 virtual forwarding, TIP-403 policies and rewards.
 pub const CHECKS: &[Check<Flows>] = &[
@@ -42,7 +40,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         doc: "A registered virtual-address master ID is never overwritten or cleared, and only a valid master address is stored.",
         tip: "TIP-1022",
         covers: ["TEMPO-VA2"],
-        since: TempoHardfork::T3,
         over: |flows: &Flows| &flows.registrations,
         judge: |_, write| {
             if !write.change.before.is_zero() {
@@ -78,7 +75,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         doc: "Each committed `registerVirtualMaster` passes 32-bit PoW for a valid master, returns and stores the derived `masterId` without collision, emits `MasterRegistered`, and nothing else writes the registry.",
         tip: "TIP-1022",
         covers: ["TEMPO-VA1", "TEMPO-VA2"],
-        since: TempoHardfork::T3,
         judge: |f: &Flows| judge_register(f),
     },
     check! {
@@ -86,7 +82,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         doc: "A virtual address never gains a TIP-20 balance.",
         tip: "TIP-1022",
         covers: ["TEMPO-VA10"],
-        since: TempoHardfork::T3,
         over: |flows: &Flows| &flows.virtual_balances,
         judge: |_, b| ensure!(
             b.change.after <= b.change.before,
@@ -108,7 +103,6 @@ pub const CHECKS: &[Check<Flows>] = &[
             "TEMPO-VA12",
             "TEMPO-VA13",
         ],
-        since: TempoHardfork::T3,
         over: |flows: &Flows| &flows.forward_calls,
         judge: |_, call| judge_forward_call(call),
     },
@@ -117,7 +111,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         doc: "Each `transferFrom` and `transferFromWithMemo` to a virtual address decrements finite allowance by its amount and leaves infinite allowance unchanged.",
         tip: "TIP-1022",
         covers: ["TEMPO-VA8"],
-        since: TempoHardfork::T3,
         over: |flows: &Flows| &flows.allowances,
         judge: |_, a| {
             let (mut current, after) = (a.before?, a.after?);
@@ -148,7 +141,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         doc: "TIP-403 policy operations reject virtual addresses and never store one as a policy member or receive-policy account.",
         tip: "TIP-1022",
         covers: ["TEMPO-VA15"],
-        since: TempoHardfork::T3,
         over: |flows: &Flows| &flows.policy_ops,
         judge: |_, op| ensure!(
             !op.addr.is_virtual(),
@@ -162,7 +154,6 @@ pub const CHECKS: &[Check<Flows>] = &[
         doc: "A virtual address is never stored as a TIP-20 reward recipient, and a committed `setRewardRecipient` to a virtual alias emits no logs.",
         tip: "TIP-1022",
         covers: ["TEMPO-VA16"],
-        since: TempoHardfork::T3,
         judge: |f: &Flows| {
             if f.reward_writes.is_empty() && f.reward_calls.is_empty() {
                 return None;
@@ -185,20 +176,6 @@ pub const CHECKS: &[Check<Flows>] = &[
             }
             Some(Verdict::Holds)
         },
-    },
-    check! {
-        id: REWARD_REJECT,
-        doc: "Before T7, `setRewardRecipient` rejects virtual addresses.",
-        tip: "TIP-1022",
-        covers: ["TEMPO-VA16"],
-        since: TempoHardfork::T3,
-        until: TempoHardfork::T7,
-        over: |flows: &Flows| &flows.reward_calls,
-        judge: |_, call| ensure!(
-            !call.recipient.is_virtual(),
-            "setRewardRecipient committed with virtual recipient {}",
-            call.recipient
-        ),
     },
 ];
 
@@ -307,7 +284,7 @@ fn judge_forward_call(call: &ForwardCall) -> Option<Verdict> {
         )));
     }
 
-    // TIP-1028 (T6+): a receive policy on the master may divert inbound funds to the guard.
+    // TIP-1028: a receive policy on the master may divert inbound funds to the guard.
     if !call.blocked.is_empty() {
         let [blocked] = call.blocked.as_slice() else {
             return Some(Verdict::Broken(format!(

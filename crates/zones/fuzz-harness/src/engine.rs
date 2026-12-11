@@ -16,7 +16,7 @@ use alloy_consensus::{
     transaction::Recovered,
 };
 use alloy_genesis::Genesis;
-use alloy_primitives::{Address, B256, Bytes, Log, U256, b256};
+use alloy_primitives::{Address, B256, Bytes, Log, U256, b256, keccak256};
 use alloy_sol_types::{SolCall, SolEvent, SolValue as _};
 use evm2::evm::{Db, DynDatabase, SystemTx};
 use eyre::OptionExt as _;
@@ -69,6 +69,7 @@ use zone_primitives::constants::{
 
 use crate::{
     accounts::{self, AccountChecks, Last},
+    memo::Memo,
     protocol,
     types::{AdvanceFault, ForgedAdvance, L1RecordedInput, L1StateInput},
 };
@@ -91,6 +92,9 @@ static GENESIS_SPEC: LazyLock<TempoChainSpec> =
 /// registers it with `ZonePortal.setSequencerEncryptionKey` for deposits to reach the zone.
 pub const SEQUENCER_ENCRYPTION_KEY: B256 =
     b256!("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
+
+/// Portal work prepared for an import, by a hash of what it was prepared from.
+static PREPARED: Memo<B256, PreparedL1Block> = Memo::new(256);
 
 thread_local! {
     /// Runs the sequencer's deposit preparation, which is async, on the harness's thread.
@@ -830,6 +834,7 @@ impl L1Chain {
         let keys = EncryptionKeyRing::new([k256::SecretKey::from_slice(
             SEQUENCER_ENCRYPTION_KEY.as_slice(),
         )?]);
+        let mut rotations = Vec::new();
         let mut entries = 0;
         let mut deferred = Vec::new();
         let mut deferred_tokens = Vec::new();
@@ -847,6 +852,7 @@ impl L1Chain {
             for rotation in &events.encryption_key_rotations {
                 keys.apply_rotation(rotation)?;
             }
+            rotations.extend(events.encryption_key_rotations.iter().cloned());
             for deposit in events.deposits {
                 entries += 1;
                 if entries <= processed {
@@ -899,7 +905,14 @@ impl L1Chain {
             header: SealedHeader::seal_slow(anchor.header().clone()),
             events: current,
         });
-        RUNTIME.with(|runtime| runtime.block_on(L1BlockDeposits::prepare_many(work, &keys, portal)))
+        // Mutants that leave the Tempo chain alone owe the same work: decrypting and proving each
+        // deposit dominates a run, and preparation is deterministic.
+        let key = keccak256(serde_json::to_vec(&(&work, &rotations, portal))?);
+        PREPARED.get_or_try_insert(key, || {
+            RUNTIME.with(|runtime| {
+                runtime.block_on(L1BlockDeposits::prepare_many(work, &keys, portal))
+            })
+        })
     }
 }
 

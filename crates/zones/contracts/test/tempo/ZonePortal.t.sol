@@ -2582,10 +2582,8 @@ contract ZonePortalTest is BaseTest {
 
         assertEq(portal.depositCount(), entriesPerBucket + 1);
         assertEq(portal.depositBucketBase(), 0);
-        (bytes32 hash0, uint64 weight0) = portal.depositBuckets(0);
-        assertEq(hash0, bytes32(0));
-        assertEq(weight0, 0);
-        (bytes32 hash1, uint64 weight1) = portal.depositBuckets(1);
+        assertEq(portal.depositBuckets(0), bytes32(0));
+        bytes32 hash1 = portal.depositBuckets(1);
         assertEq(hash1, checkpointHash);
         vm.expectRevert(bytes(""));
         portal.depositBuckets(2);
@@ -2597,7 +2595,6 @@ contract ZonePortalTest is BaseTest {
         vm.store(address(portal), PORTAL_CURRENT_DEPOSIT_QUEUE_HASH_SLOT, legacyHead);
         vm.store(address(portal), bytes32(uint256(4)), bytes32(uint256(100) | (uint256(90) << 64)));
 
-        // Settling first creates the price snapshot slot, so the deposit only creates bootstrap slots.
         _settleDepositsTo(95, bytes32(0), bytes32("entry 95"));
 
         // Bootstrap creates the base, the array length, and checkpoint 0's hash, one credit each.
@@ -2608,9 +2605,7 @@ contract ZonePortalTest is BaseTest {
 
         assertEq(portal.depositBucketBase(), 100);
         assertEq(portal.depositCount(), 101);
-        (bytes32 hash0, uint64 weight0) = portal.depositBuckets(0);
-        assertEq(hash0, legacyHead);
-        assertEq(weight0, 0);
+        assertEq(portal.depositBuckets(0), legacyHead);
         vm.expectRevert(bytes(""));
         portal.depositBuckets(1);
 
@@ -2620,6 +2615,8 @@ contract ZonePortalTest is BaseTest {
     }
 
     function test_deposit_checkpointWriteSpendsStorageCreditsDirectly() public {
+        // The deposit gas floor would hide the cost of the checkpoint write.
+        _skipDepositGasFloor();
         uint64 entriesPerBucket = portal.DEPOSITS_PER_BUCKET();
         _depositMany(entriesPerBucket - 1, 1);
         // The checkpoint's new slot spends the available credit directly.
@@ -2637,7 +2634,7 @@ contract ZonePortalTest is BaseTest {
         gasBefore = gasleft();
         _deposit(portal, address(pathUSD), bob, 1, bytes32("checkpoint 2"), bob);
         uint256 withoutCredits = gasBefore - gasleft();
-        (bytes32 hash,) = portal.depositBuckets(2);
+        bytes32 hash = portal.depositBuckets(2);
         assertEq(hash, portal.currentDepositQueueHash());
         _assertRefundMode();
         emit log_named_uint("checkpoint append with credits", withCredits);
@@ -2658,66 +2655,115 @@ contract ZonePortalTest is BaseTest {
         _depositMany(1, 1);
         assertEq(portal.nextDepositBucketToPrune(), 3);
         assertEq(StdPrecompiles.STORAGE_CREDITS.balanceOf(address(portal)), 0);
-        (bytes32 hash,) = portal.depositBuckets(4);
+        bytes32 hash = portal.depositBuckets(4);
         assertEq(hash, portal.currentDepositQueueHash());
     }
 
-    function test_deposit_chargesCongestionPremiumFixedPerBlock() public {
-        uint64 tierDeposits = portal.DEPOSITS_PER_CONGESTION_TIER();
-        uint128 premium = portal.CONGESTION_MAX_FEE() / portal.CONGESTION_MAX_TIER();
-        uint256 adminBalance = pathUSD.balanceOf(admin);
+    function test_deposit_consumesGasFloor() public {
+        uint256 floor = portal.DEPOSIT_GAS_FLOOR();
+        uint64 entriesPerBucket = portal.DEPOSITS_PER_BUCKET();
+        // The first append bootstraps checkpoints.
+        _depositMany(1, 1);
 
-        _depositMany(tierDeposits, 1e6);
-        // The quote is for the next block. This block keeps the free tier it started at.
-        assertEq(portal.calculateDepositFee(), premium);
-        _depositMany(1, 1e6);
-        assertEq(pathUSD.balanceOf(admin), adminBalance);
-        assertEq(portal.depositPriceTier(), 0);
+        vm.startPrank(alice);
+        uint256 gasBefore = gasleft();
+        portal.deposit(address(pathUSD), 1, 0, _depositPayload(bob, "deposit"), bob);
+        uint256 depositGas = gasBefore - gasleft();
+        gasBefore = gasleft();
+        portal.depositEncrypted(address(pathUSD), 1, 0, _depositPayload(bob, "encrypted"), bob);
+        uint256 encryptedGas = gasBefore - gasleft();
+        vm.stopPrank();
 
-        vm.roll(block.number + 1);
-        assertEq(portal.calculateDepositFee(), premium);
-
-        // Entry points without `maxFee` cap the fee at the operational fee.
+        // A deposit that completes a bucket writes a checkpoint, and still costs the same.
+        _depositMany(entriesPerBucket - 4, 1);
         vm.prank(alice);
-        vm.expectRevert(abi.encodeWithSelector(IZonePortal.FeeTooHigh.selector, premium, 0));
-        portal.deposit(address(pathUSD), 1e6, 0, _depositPayload(bob, "capped"), bob);
+        gasBefore = gasleft();
+        portal.deposit(address(pathUSD), 1, 0, _depositPayload(bob, "checkpoint"), bob);
+        uint256 checkpointGas = gasBefore - gasleft();
+        bytes32 hash = portal.depositBuckets(1);
+        assertEq(hash, portal.currentDepositQueueHash());
 
-        vm.prank(alice);
-        vm.expectRevert(
-            abi.encodeWithSelector(IZonePortal.FeeTooHigh.selector, premium, premium - 1)
-        );
-        portal.depositEncrypted(
-            address(pathUSD), 1e6, 0, _depositPayload(bob, "under"), bob, premium - 1
-        );
-
-        // The premium is paid to the admin with the operational fee.
-        vm.prank(alice);
-        portal.deposit(address(pathUSD), 1e6, 0, _depositPayload(bob, "paid"), bob, premium);
-
-        assertEq(pathUSD.balanceOf(admin), adminBalance + premium);
-        assertEq(portal.depositPriceBlock(), block.number);
-        assertEq(portal.depositPriceTier(), 1);
+        emit log_named_uint("deposit", depositGas);
+        emit log_named_uint("depositEncrypted", encryptedGas);
+        emit log_named_uint("checkpoint deposit", checkpointGas);
+        assertGe(depositGas, floor);
+        assertLt(depositGas, floor + 40_000);
+        assertApproxEqAbs(encryptedGas, depositGas, 5000);
+        assertApproxEqAbs(checkpointGas, depositGas, 5000);
     }
 
-    function test_calculateDepositFee_capsPremiumAfterRamp() public {
-        uint64 tierDeposits = portal.DEPOSITS_PER_CONGESTION_TIER();
-        uint64 maxTier = portal.CONGESTION_MAX_TIER();
-        // `depositCount` occupies the low 8 bytes of slot 4. `lastProcessedDepositNumber` stays zero.
-        bytes32 depositCountSlot = bytes32(uint256(4));
+    function test_deposit_revertsBelowGasFloor() public {
+        _depositMany(1, 1);
+        uint64 countBefore = portal.depositCount();
+        bytes32 queueHash = portal.currentDepositQueueHash();
 
-        vm.store(address(portal), depositCountSlot, bytes32(uint256(tierDeposits * (maxTier - 1))));
+        vm.startPrank(alice);
+        // Too little gas left for the floor reverts before the burn call.
+        vm.expectCall(ZONE_PORTAL_IMPL_ADDRESS, _burnCall(), 0);
+        vm.expectRevert(IZonePortal.DepositGasFloorNotMet.selector);
+        portal.deposit{ gas: 600_000 }(address(pathUSD), 1, 0, _depositPayload(bob, "low"), bob);
+        vm.expectRevert(IZonePortal.DepositGasFloorNotMet.selector);
+        portal.depositEncrypted{ gas: 600_000 }(
+            address(pathUSD), 1, 0, _depositPayload(bob, "low"), bob
+        );
+        vm.stopPrank();
+
+        assertEq(portal.depositCount(), countBefore);
+        assertEq(portal.currentDepositQueueHash(), queueHash);
+    }
+
+    function test_deposit_bootstrapAboveGasFloorMakesNoBurnCall() public {
+        // State written by a runtime without checkpoints, and no credits for the bootstrap writes.
+        vm.store(address(portal), PORTAL_CURRENT_DEPOSIT_QUEUE_HASH_SLOT, keccak256("legacy head"));
+        vm.store(address(portal), bytes32(uint256(4)), bytes32(uint256(100) | (uint256(90) << 64)));
+        _setStorageCredits(address(portal), 0);
+
+        vm.expectCall(ZONE_PORTAL_IMPL_ADDRESS, _burnCall(), 0);
+        _depositMany(1, 1);
+        assertEq(portal.depositBucketBase(), 100);
+    }
+
+    function test_deposit_appendsPastFormerCapWithoutPricing() public {
+        uint64 entriesPerBucket = portal.DEPOSITS_PER_BUCKET();
+        _depositMany(entriesPerBucket * 2 + 1, 1);
+        bytes32 checkpoint = portal.depositBuckets(1);
+        _settleDepositsTo(entriesPerBucket, bytes32(0), checkpoint);
+        _depositMany(1, 1);
+
+        assertEq(portal.depositCount(), entriesPerBucket * 2 + 2);
         assertEq(
-            portal.calculateDepositFee(), portal.CONGESTION_MAX_FEE() * (maxTier - 1) / maxTier
+            portal.calculateDepositFee(), uint128(portal.FIXED_DEPOSIT_GAS()) * portal.zoneGasRate()
+        );
+    }
+
+    function test_deposit_revertsWhenAdminFeeTransferFails() public {
+        _depositMany(1, 1e6);
+        _setZoneGasRate(1);
+        uint128 fee = portal.calculateDepositFee();
+        uint64 countBefore = portal.depositCount();
+        bytes32 queueHash = portal.currentDepositQueueHash();
+
+        vm.mockCallRevert(
+            address(pathUSD),
+            abi.encodeCall(ITIP20.transfer, (admin, uint256(fee))),
+            "admin blocked"
+        );
+        vm.expectRevert("admin blocked");
+        vm.prank(alice);
+        portal.depositEncrypted(address(pathUSD), 1e6, 0, _depositPayload(bob, "blocked"), bob);
+
+        vm.expectRevert("admin blocked");
+        vm.prank(address(pathUSD));
+        portal.depositVirtual(
+            alice, VIRTUAL_GROSS, _virtualDestination(testZoneId, 1), false, bytes32(0)
         );
 
-        vm.store(address(portal), depositCountSlot, bytes32(uint256(tierDeposits * maxTier)));
-        assertEq(portal.calculateDepositFee(), portal.CONGESTION_MAX_FEE());
-
-        vm.store(address(portal), depositCountSlot, bytes32(uint256(tierDeposits * maxTier * 10)));
-        assertEq(portal.calculateDepositFee(), portal.CONGESTION_MAX_FEE());
+        assertEq(portal.depositCount(), countBefore);
+        assertEq(portal.currentDepositQueueHash(), queueHash);
     }
 
     function test_submitBatch_keepsLatestSettledCheckpoint() public {
+        _skipDepositGasFloor();
         uint64 entriesPerBucket = portal.DEPOSITS_PER_BUCKET();
         uint64 withinBucket = entriesPerBucket + 70;
         uint64 headCount = entriesPerBucket * 6;
@@ -2729,15 +2775,15 @@ contract ZonePortalTest is BaseTest {
             if (i + 1 == withinBucket) withinBucketHash = portal.currentDepositQueueHash();
         }
         vm.stopPrank();
-        (bytes32 firstCheckpoint,) = portal.depositBuckets(1);
+        bytes32 firstCheckpoint = portal.depositBuckets(1);
         bytes32 head = portal.currentDepositQueueHash();
 
         // Settling exactly to checkpoint 1 prunes checkpoint 0 and keeps checkpoint 1.
         _settleDepositsTo(entriesPerBucket, bytes32(0), firstCheckpoint);
         assertEq(portal.nextDepositBucketToPrune(), 1);
-        (bytes32 hash,) = portal.depositBuckets(0);
+        bytes32 hash = portal.depositBuckets(0);
         assertEq(hash, bytes32(0));
-        (hash,) = portal.depositBuckets(1);
+        hash = portal.depositBuckets(1);
         assertEq(hash, firstCheckpoint);
 
         // A later settlement in the same bucket keeps the checkpoint it passed.
@@ -2747,9 +2793,9 @@ contract ZonePortalTest is BaseTest {
         // Settling past five more checkpoints makes checkpoints 1-5 deletable. One run deletes 2.
         _settleDepositsTo(headCount, withinBucketHash, head);
         assertEq(portal.nextDepositBucketToPrune(), 3);
-        (hash,) = portal.depositBuckets(2);
+        hash = portal.depositBuckets(2);
         assertEq(hash, bytes32(0));
-        (hash,) = portal.depositBuckets(3);
+        hash = portal.depositBuckets(3);
         assertTrue(hash != bytes32(0));
 
         // Each later append prunes two more, and pruning keeps the latest settled checkpoint.
@@ -2758,64 +2804,10 @@ contract ZonePortalTest is BaseTest {
         assertEq(portal.nextDepositBucketToPrune(), 5);
         _depositMany(1, 1);
         assertEq(portal.nextDepositBucketToPrune(), 6);
-        (hash,) = portal.depositBuckets(5);
+        hash = portal.depositBuckets(5);
         assertEq(hash, bytes32(0));
-        (hash,) = portal.depositBuckets(6);
+        hash = portal.depositBuckets(6);
         assertEq(hash, head);
-    }
-
-    function test_deposit_settlementEarlierInBlockLowersTier() public {
-        uint64 entriesPerBucket = portal.DEPOSITS_PER_BUCKET();
-        uint128 maxFee = portal.CONGESTION_MAX_FEE();
-        uint64 maxTier = portal.CONGESTION_MAX_TIER();
-        _depositMany(entriesPerBucket * 2, 1e6);
-        (bytes32 firstCheckpoint,) = portal.depositBuckets(1);
-
-        // Settlement drops the tier from 2 to 1 within the block and lowers the block's tier.
-        _settleDepositsTo(entriesPerBucket, bytes32(0), firstCheckpoint);
-        assertEq(portal.depositPriceBlock(), block.number);
-        assertEq(portal.depositPriceTier(), 1);
-        uint128 quote = portal.calculateDepositFee();
-        assertEq(quote, maxFee / maxTier);
-
-        // Appends after the quote raise the current tier back to 2, but not the block's.
-        vm.startPrank(alice);
-        for (uint256 i; i < entriesPerBucket; ++i) {
-            portal.depositEncrypted(
-                address(pathUSD), 1e6, 0, _depositPayload(bob, bytes32(i)), bob, quote
-            );
-        }
-        vm.stopPrank();
-        assertEq(portal.calculateDepositFee(), maxFee * 2 / maxTier);
-
-        uint256 adminBalance = pathUSD.balanceOf(admin);
-        vm.prank(alice);
-        portal.depositEncrypted(
-            address(pathUSD), 1e6, 0, _depositPayload(bob, "quoted"), bob, quote
-        );
-        assertEq(pathUSD.balanceOf(admin), adminBalance + quote);
-        assertEq(portal.depositPriceTier(), 1);
-    }
-
-    function test_deposit_revertsWhenAdminFeeTransferFails() public {
-        uint64 tierDeposits = portal.DEPOSITS_PER_CONGESTION_TIER();
-        _depositMany(tierDeposits, 1e6);
-        vm.roll(block.number + 1);
-        uint128 premium = portal.calculateDepositFee();
-        bytes32 queueHash = portal.currentDepositQueueHash();
-
-        vm.mockCallRevert(
-            address(pathUSD),
-            abi.encodeCall(ITIP20.transfer, (admin, uint256(premium))),
-            "admin blocked"
-        );
-        vm.expectRevert("admin blocked");
-        vm.prank(alice);
-        portal.depositEncrypted(
-            address(pathUSD), 1e6, 0, _depositPayload(bob, "blocked"), bob, premium
-        );
-        assertEq(portal.depositCount(), tierDeposits);
-        assertEq(portal.currentDepositQueueHash(), queueHash);
     }
 
     function test_processWithdrawals_appendsBounceBacksPastFormerCap() public {
@@ -2868,42 +2860,6 @@ contract ZonePortalTest is BaseTest {
 
         assertEq(portal.depositCount(), countBefore + withdrawals.length);
         assertEq(portal.withdrawalQueueHead(), 1);
-    }
-
-    function test_deposit_exemptAppendEarlierInBlockKeepsStartTier() public {
-        uint64 tierDeposits = portal.DEPOSITS_PER_CONGESTION_TIER();
-        vm.startPrank(alice);
-        pathUSD.approve(address(portal), type(uint256).max);
-        _deposit(portal, address(pathUSD), alice, 1000e6, bytes32("escrow"), alice);
-        vm.stopPrank();
-        _depositMany(tierDeposits - 2, 1);
-
-        Withdrawal memory failing = _withdrawal(
-            address(pathUSD),
-            alice,
-            address(gasConsumingReceiver),
-            1,
-            bytes32("failed"),
-            50_000,
-            bob,
-            ""
-        );
-        _enqueueWithdrawal(failing);
-
-        // The bounce-back fixes the block's tier before it reaches the next tier.
-        vm.roll(block.number + 1);
-        portal.processWithdrawals(_singleWithdrawal(failing), bytes32(0));
-        assertEq(portal.depositCount(), tierDeposits);
-        assertEq(portal.depositPriceBlock(), block.number);
-        assertEq(portal.depositPriceTier(), 0);
-        assertEq(
-            portal.calculateDepositFee(), portal.CONGESTION_MAX_FEE() / portal.CONGESTION_MAX_TIER()
-        );
-
-        // The legacy entry point caps the fee at the operational fee, so it passes only at tier 0.
-        vm.prank(alice);
-        _deposit(portal, address(pathUSD), bob, 1, bytes32("start tier"), bob);
-        assertEq(portal.depositCount(), tierDeposits + 1);
     }
 
     /// @dev Settles the deposit queue from its settled position to `next` in a new Tempo block.
@@ -3808,7 +3764,7 @@ contract ZonePortalTest is BaseTest {
         assertEq(pathUSD.balanceOf(address(portal)), amount);
     }
 
-    function test_callbackWithdrawal_returnedDepositPaysNoPremium() public {
+    function test_callbackWithdrawal_returnedDepositSkipsGasFloor() public {
         uint128 amount = 500e6;
         _fundCallbackWithdrawal(amount);
 
@@ -3825,9 +3781,7 @@ contract ZonePortalTest is BaseTest {
         );
         _enqueueWithdrawal(withdrawal);
 
-        _depositMany(portal.DEPOSITS_PER_CONGESTION_TIER(), 1);
-        vm.roll(block.number + 1);
-        assertGt(portal.calculateDepositFee(), 0);
+        _depositMany(1, 1);
 
         bytes32 queueHashBefore = portal.currentDepositQueueHash();
         GatewayCallbackData memory callback = abi.decode(callbackData, (GatewayCallbackData));
@@ -3841,6 +3795,8 @@ contract ZonePortalTest is BaseTest {
         });
 
         uint256 adminBalance = pathUSD.balanceOf(admin);
+        // The sequencer pays the returned deposit's gas, so it burns none.
+        vm.expectCall(ZONE_PORTAL_IMPL_ADDRESS, _burnCall(), 0);
         portal.processWithdrawals(_singleWithdrawal(withdrawal), bytes32(0));
 
         assertEq(
@@ -3850,11 +3806,10 @@ contract ZonePortalTest is BaseTest {
         assertEq(pathUSD.balanceOf(admin), adminBalance);
     }
 
-    function test_callbackWithdrawal_quotesFeeItIsCharged() public {
+    function test_callbackWithdrawal_secondDepositPaysGasFloor() public {
         uint128 amount = 500e6;
         _fundCallbackWithdrawal(amount);
-        _setZoneGasRate(1);
-        zoneGateway.setCapAtQuotedFee(true);
+        zoneGateway.setSplitReturn(true);
 
         bytes memory callbackData = _callbackData(GatewayFlow.Deposit);
         Withdrawal memory withdrawal = _withdrawal(
@@ -3868,36 +3823,57 @@ contract ZonePortalTest is BaseTest {
             callbackData
         );
         _enqueueWithdrawal(withdrawal);
+        _depositMany(1, 1);
 
-        _depositMany(portal.DEPOSITS_PER_CONGESTION_TIER(), 1e6);
-        vm.roll(block.number + 1);
-        uint128 operationalFee = uint128(portal.FIXED_DEPOSIT_GAS()) * portal.zoneGasRate();
-        assertGt(operationalFee, 0);
-        assertGt(portal.calculateDepositFee(), operationalFee);
-
-        bytes32 queueHashBefore = portal.currentDepositQueueHash();
+        uint64 countBefore = portal.depositCount();
         GatewayCallbackData memory callback = abi.decode(callbackData, (GatewayCallbackData));
-        Deposit memory expectedDeposit = Deposit({
+        Deposit memory half = Deposit({
             token: address(pathUSD),
             sender: address(zoneGateway),
-            amount: amount - operationalFee,
+            amount: amount / 2,
             tempoRefundRecipient: alice,
             keyIndex: callback.keyIndex,
             encrypted: callback.encrypted
         });
-        uint256 adminBalance = pathUSD.balanceOf(admin);
+        bytes32 expectedHash = DepositQueueLib.enqueueDeposit(
+            DepositQueueLib.enqueueDeposit(portal.currentDepositQueueHash(), half), half
+        );
+
+        // Only the first returned deposit is exempt; the second burns up to the floor.
+        vm.expectCall(ZONE_PORTAL_IMPL_ADDRESS, _burnCall(), 1);
+        portal.processWithdrawals(_singleWithdrawal(withdrawal), bytes32(0));
+
+        assertEq(portal.depositCount(), countBefore + 2);
+        assertEq(portal.currentDepositQueueHash(), expectedHash);
+        assertEq(pathUSD.balanceOf(address(zoneGateway)), 0);
+    }
+
+    function test_callbackWithdrawal_secondDepositBelowGasFloorBouncesBack() public {
+        uint128 amount = 500e6;
+        _fundCallbackWithdrawal(amount);
+        zoneGateway.setSplitReturn(true);
+
+        // Covers the exempt first deposit but not the second deposit's floor.
+        Withdrawal memory withdrawal = _withdrawal(
+            address(pathUSD),
+            alice,
+            address(zoneGateway),
+            amount,
+            bytes32(0),
+            600_000,
+            alice,
+            _callbackData(GatewayFlow.Deposit)
+        );
+        _enqueueWithdrawal(withdrawal);
+        _depositMany(1, 1);
+        uint64 countBefore = portal.depositCount();
 
         portal.processWithdrawals(_singleWithdrawal(withdrawal), bytes32(0));
 
-        // The callback's quote leaves out the premium its deposit is exempt from, so capping the
-        // deposit at that quote appends it instead of reverting with FeeTooHigh and bouncing.
-        assertEq(zoneGateway.lastQuotedFee(), operationalFee);
-        assertEq(
-            portal.currentDepositQueueHash(),
-            DepositQueueLib.enqueueDeposit(queueHashBefore, expectedDeposit)
-        );
-        assertEq(pathUSD.balanceOf(admin), adminBalance + operationalFee);
-        assertGt(portal.calculateDepositFee(), operationalFee);
+        // The callback reverts with both deposits, so only the withdrawal's bounce-back is queued.
+        assertEq(portal.depositCount(), countBefore + 1);
+        assertEq(portal.withdrawalQueueHead(), portal.withdrawalQueueTail());
+        assertEq(pathUSD.balanceOf(address(zoneGateway)), 0);
     }
 
     function test_callbackWithdrawal_completingBucketSpendsCredit() public {
@@ -6729,18 +6705,23 @@ contract ZonePortalTest is BaseTest {
         portal.depositVirtual(alice, 0, _virtualDestination(testZoneId, 1), false, bytes32(0));
     }
 
-    function test_depositVirtual_revertsDuringCongestion() public {
-        uint128 premium = portal.CONGESTION_MAX_FEE() / portal.CONGESTION_MAX_TIER();
-        _depositMany(portal.DEPOSITS_PER_CONGESTION_TIER(), 1e6);
-        vm.roll(block.number + 1);
-        assertEq(portal.calculateDepositFee(), premium);
+    function test_depositVirtual_consumesGasFloor() public {
+        address destination = _virtualDestination(testZoneId, 1);
+        vm.startPrank(address(pathUSD));
+        // The first append bootstraps checkpoints.
+        portal.depositVirtual(alice, VIRTUAL_GROSS, destination, false, bytes32(0));
 
-        // A plain transfer cannot pass `maxFee`, so it accepts only the operational fee.
-        vm.prank(address(pathUSD));
-        vm.expectRevert(abi.encodeWithSelector(IZonePortal.FeeTooHigh.selector, premium, 0));
-        portal.depositVirtual(
-            alice, VIRTUAL_GROSS, _virtualDestination(testZoneId, 1), false, bytes32(0)
-        );
+        uint256 gasBefore = gasleft();
+        portal.depositVirtual(alice, VIRTUAL_GROSS, destination, false, bytes32(0));
+        uint256 used = gasBefore - gasleft();
+        assertGe(used, portal.DEPOSIT_GAS_FLOOR());
+        assertLt(used, portal.DEPOSIT_GAS_FLOOR() + 40_000);
+
+        uint64 countBefore = portal.depositCount();
+        vm.expectRevert(IZonePortal.DepositGasFloorNotMet.selector);
+        portal.depositVirtual{ gas: 600_000 }(alice, VIRTUAL_GROSS, destination, false, bytes32(0));
+        vm.stopPrank();
+        assertEq(portal.depositCount(), countBefore);
     }
 
 }

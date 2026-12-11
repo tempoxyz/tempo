@@ -19,10 +19,8 @@ use crate::{
 };
 
 pub const SUPPLY_CAP: &str = "TEMPO-TIP20-SUPPLY-CAP";
-pub const OPTED_IN_SUPPLY: &str = "TEMPO-TIP20-OPTED-IN-SUPPLY";
 pub const QUOTE_GRAPH: &str = "TEMPO-TIP20-QUOTE-GRAPH";
 pub const LOGO_URI: &str = "TEMPO-TIP20-LOGO-URI";
-pub const LOGO_URI_PRE_T5: &str = "TEMPO-TIP20-LOGO-URI-PRE-T5";
 pub const OPTED_IN_FROZEN: &str = "TEMPO-TIP20-OPTED-IN-FROZEN";
 pub const PERMIT_NONCE_MONOTONIC: &str = "TEMPO-TIP20-PERMIT-NONCE-MONOTONIC";
 pub const TRANSFER_EVENTS: &str = "TEMPO-TIP20-TRANSFER-EVENTS";
@@ -49,22 +47,6 @@ pub const CHECKS: &[Check<Ledger>] = &[
         },
     },
     check! {
-        id: OPTED_IN_SUPPLY,
-        doc: "Before T8, a token's opted-in supply never exceeds its total supply.",
-        covers: ["TEMPO-TIP19"],
-        until: TempoHardfork::T8,
-        judge: |l: &Ledger| {
-            let (supply, _) = l.supply?;
-            let opted = U256::from(l.opted_in_supply?);
-            ensure!(
-                opted <= supply,
-                "optedInSupply {} exceeds totalSupply {}",
-                opted,
-                supply
-            )
-        },
-    },
-    check! {
         id: QUOTE_GRAPH,
         doc: "A token's quote token chain is acyclic, and a USD token's quote token is also USD.",
         covers: ["TEMPO-FAC7", "TEMPO-FAC12"],
@@ -72,10 +54,9 @@ pub const CHECKS: &[Check<Ledger>] = &[
     },
     check! {
         id: LOGO_URI,
-        doc: "From T5, a token's logo URI is at most 256 bytes and either empty or uses an allowed scheme.",
+        doc: "A token's logo URI is at most 256 bytes and either empty or uses an allowed scheme.",
         tip: "TIP-1026",
         covers: ["TEMPO-1026-1"],
-        since: TempoHardfork::T5,
         judge: |l: &Ledger| verdict(l.logo.as_ref()?),
     },
 ];
@@ -191,25 +172,13 @@ pub const DIFF_CHECKS: &[Check<Diff>] = &[
         },
     },
     check! {
-        id: LOGO_URI_PRE_T5,
-        doc: "Before T5, a step never writes a token's logo URI slot.",
-        tip: "TIP-1026",
-        until: TempoHardfork::T5,
-        over: |diff: &Diff| diff.contracts().filter(|contract| is_tip20_prefix(*contract)),
-        judge: |diff, address| {
-            let token = TIP20Token::from_address_unchecked(*address);
-            ensure!(!token.logo_uri.changed(diff), "logoURI slot written before T5")
-        },
-    },
-    check! {
         id: OPTED_IN_FROZEN,
-        doc: "From T8, a token's opted-in supply never changes.",
-        since: TempoHardfork::T8,
+        doc: "A token's opted-in supply never changes.",
         over: |diff: &Diff| diff.contracts().filter(|contract| is_tip20_prefix(*contract)),
         judge: |diff, address| {
             let token = TIP20Token::from_address_unchecked(*address);
             let changed = token.opted_in_supply.changed(diff);
-            ensure!(changed.is_none(), "optedInSupply changed at T8+: {changed:?}")
+            ensure!(changed.is_none(), "optedInSupply changed: {changed:?}")
         },
     },
     // TIP-20 routes a transfer to a deposit address to its zone's portal and refuses it as any

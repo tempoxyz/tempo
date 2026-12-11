@@ -32,7 +32,7 @@ use tempo_fuzz_types::{
     TempoExecutionOutcome, TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput,
     TransactionOutcome, TxIndex, TxOutcome, TxReceiptOutput,
 };
-use tempo_invariants::{Ran, Tx};
+use tempo_invariants::{MIN_INV_HARDFORK, Ran, Tx};
 use tempo_precompiles::storage::slot_keys;
 use tempo_primitives::{Block, BlockBody, TempoHeader, TempoReceipt, TempoTxEnvelope};
 
@@ -295,7 +295,7 @@ fn prepare<E: Engine>(
     let mut parent = linked.then(|| spec.genesis_header().clone());
     let blocks = blocks
         .iter()
-        .map(|block| recover_block(spec, block, parent.as_mut()))
+        .map(|block| recover_block(spec, block, parent.as_mut(), engine.skips_invalid_txs()))
         .collect::<Result<Vec<_>, _>>()?;
     let timestamps = || {
         blocks
@@ -329,8 +329,9 @@ fn prepare<E: Engine>(
 /// finding: the outcome is `BrokenPreState`, with these failures at `Execution` scope. Only the
 /// accounts it lists can break one.
 ///
-/// The start is judged at every hardfork among `blocks` up to the last one a failure names, as
-/// a failure at a later hardfork may be one the start breaks only there.
+/// The start is judged at every hardfork from [`MIN_INV_HARDFORK`] on among `blocks` up to the
+/// last one a failure names, as a failure at a later hardfork may be one the start breaks only
+/// there.
 fn broken_start<E: Engine>(
     engine: &E,
     evm_config: &E::EvmConfig,
@@ -359,6 +360,9 @@ fn broken_start<E: Engine>(
         let Ok(env) = evm_config.evm_env(block.recovered.header()) else {
             continue;
         };
+        if env.spec < MIN_INV_HARDFORK {
+            continue;
+        }
         if !envs.iter().any(|seen: &TempoEvmEnv| seen.spec == env.spec) {
             envs.push(env);
         }
@@ -449,23 +453,40 @@ pub(crate) struct PreparedBlock {
     /// Whether the harness built the header, so the chain adds its txs around the input's as
     /// its node's block builder does. A block with a given header holds the input's, as imported.
     built_header: bool,
+    /// The input index of each of `recovered`'s transactions. Differs from their position only
+    /// when the sequencer dropped input bytes that do not decode.
+    input_indices: Vec<u64>,
+    /// How many transactions the input block holds, including those dropped.
+    input_len: usize,
 }
 
 /// `block` with its header resolved, its transactions decoded and their senders known. With
 /// `parent`, a context header follows it: it takes the next number and links to its hash, and then
-/// becomes the parent.
+/// becomes the parent. With `skips_invalid_txs`, a block whose header the harness builds leaves out
+/// input bytes that do not decode, as the sequencer's pool never admits them.
 pub(crate) fn recover_block(
     spec: &impl TempoConsensusSpec,
     block: &TempoBlock,
     parent: Option<&mut TempoHeader>,
+    skips_invalid_txs: bool,
 ) -> Result<PreparedBlock, Rejection> {
     let mut header =
         chain::header(spec, &block.header).map_err(|class| Rejection::new(class, Check::Header))?;
-    let txs = block
-        .txs
-        .iter()
-        .map(|tx| decode_tx(tx))
-        .collect::<Result<Vec<_>, _>>()?;
+    let built_header = matches!(block.header, BlockHeaderInput::Context(_));
+    let mut txs = Vec::with_capacity(block.txs.len());
+    let mut input_indices = Vec::with_capacity(block.txs.len());
+    for (index, bytes) in (0..).zip(&block.txs) {
+        match decode_tx(bytes) {
+            Ok(tx) => {
+                txs.push(tx);
+                input_indices.push(index);
+            }
+            Err(rejection) if built_header && skips_invalid_txs => {
+                crate::ffi::record_dropped(rejection.reason());
+            }
+            Err(rejection) => return Err(rejection),
+        }
+    }
     let senders = if block.senders.is_empty() {
         txs.iter()
             .map(|tx| {
@@ -473,12 +494,14 @@ pub(crate) fn recover_block(
                     .map_err(|err| Rejection::new(ErrorClass::Rejected, err))
             })
             .collect::<Result<Vec<_>, _>>()?
-    } else if block.senders.len() == txs.len() {
-        block.senders.clone()
+    } else if block.senders.len() == block.txs.len() {
+        input_indices
+            .iter()
+            .map(|&index| block.senders[index as usize])
+            .collect()
     } else {
         return Err(Rejection::new(ErrorClass::InvalidInput, Check::SenderCount));
     };
-    let built_header = matches!(block.header, BlockHeaderInput::Context(_));
     if built_header {
         header.inner.transactions_root = calculate_transaction_root(&txs);
         if let Some(parent) = parent {
@@ -497,6 +520,8 @@ pub(crate) fn recover_block(
     Ok(PreparedBlock {
         recovered: RecoveredBlock::new_unhashed(Block::new(header, body), senders),
         built_header,
+        input_indices,
+        input_len: block.txs.len(),
     })
 }
 
@@ -686,6 +711,7 @@ fn execute_block<E: Engine>(
     invariants::check_bundle(
         db,
         &output.state,
+        env.spec,
         &scope,
         &mut run.outputs.invariant_failures,
         &mut run.outputs.invariant_report,
@@ -775,7 +801,13 @@ impl<'a, E: Engine> BlockRun<'a, E> {
             self.execute_synthesized(executor, opening, basefee)?;
         }
         let skips = block.built_header && self.engine.skips_invalid_txs();
-        for (index, tx) in block.recovered.transactions_recovered().enumerate() {
+        let txs = block.recovered.transactions_recovered();
+        for (tx, &index) in txs.zip(&block.input_indices) {
+            // Input bytes the sequencer dropped undecoded changed nothing.
+            self.outputs
+                .changes
+                .txs
+                .resize_with(index as usize, StateChanges::default);
             // The builder's pool admits no system transaction and no subblock transaction; the
             // sequencer adds the system transactions the engine keeps itself.
             let pooled = !tx.is_system_tx() || self.engine.keeps_system_tx(tx.inner());
@@ -783,11 +815,18 @@ impl<'a, E: Engine> BlockRun<'a, E> {
                 self.outputs.changes.txs.push(StateChanges::default());
                 continue;
             }
-            let changes = match self.execute_tx(executor, tx, TxIndex::Input(index as u64), basefee)
-            {
+            let changes = match self.execute_tx(executor, tx, TxIndex::Input(index), basefee) {
                 // An invalid transaction changed nothing, so leaving it out is as if the block
                 // never held it.
                 Err(err) if skips && builder_skips(&err) => {
+                    match &err {
+                        // Without the hash, so that drops for one reason read alike.
+                        BlockExecutionError::Validation(BlockValidationError::InvalidTx {
+                            error,
+                            ..
+                        }) => crate::ffi::record_dropped(error),
+                        err => crate::ffi::record_dropped(err),
+                    }
                     // Drop whatever the tracer saw of it, so the next transaction's trace starts
                     // clean.
                     if let Some(calls) = &self.calls {
@@ -799,6 +838,10 @@ impl<'a, E: Engine> BlockRun<'a, E> {
             };
             self.outputs.changes.txs.push(changes);
         }
+        self.outputs
+            .changes
+            .txs
+            .resize_with(block.input_len, StateChanges::default);
         if block.built_header {
             let closing = self.engine.close_block(executor.evm_mut(), header)?;
             self.execute_synthesized(executor, closing, basefee)?;

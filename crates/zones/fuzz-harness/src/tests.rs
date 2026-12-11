@@ -457,8 +457,9 @@ fn a_withdrawal_is_finalized_with_its_sender_revealed_at_the_end_of_its_block() 
         data: Bytes::new(),
         revealTo: REVEAL_TO,
     };
+    // T15 rejects `revealTo` keys (TIP-1202).
     let outcome = execute(
-        TempoHardfork::T15,
+        TempoHardfork::T14,
         l1(true),
         vec![vec![
             call(0, PATH_USD_ADDRESS, approve.abi_encode()),
@@ -477,9 +478,9 @@ fn a_withdrawal_is_finalized_with_its_sender_revealed_at_the_end_of_its_block() 
     );
     let steps = &outcome.state_diff.blocks[0];
     assert_eq!((steps.synthesized.len(), steps.txs.len()), (2, 2));
+    // TEMPO-ZONE-WITHDRAWAL-IDENTITY applies from T15, which rejects `revealTo`.
     for id in [
         "TEMPO-ZONE-WITHDRAWAL-REQUEST",
-        "TEMPO-ZONE-WITHDRAWAL-IDENTITY",
         "TEMPO-ZONE-MINT-BURN-AUTHORITY",
     ] {
         let counts = &outcome.invariant_counts[id];
@@ -985,7 +986,7 @@ fn l1_mirrored_policy_and_finite_outbox_allowance_hold_on_zones() {
                     gasLimit: 0,
                     zoneFallbackRecipient: SENDER,
                     data: Bytes::new(),
-                    revealTo: REVEAL_TO,
+                    revealTo: Bytes::new(),
                 }
                 .abi_encode(),
             ),
@@ -1343,7 +1344,7 @@ fn tempo_deposit(nonce: u64, key: B256) -> Bytes {
         U256::ZERO,
     )
     .expect("the deposit encrypts");
-    let deposit = ZonePortal::depositEncrypted_0Call {
+    let deposit = ZonePortal::depositEncryptedCall {
         token: PATH_USD_ADDRESS,
         amount: DEPOSIT.into(),
         keyIndex: U256::ZERO,
@@ -1556,44 +1557,59 @@ fn replay_zone_input() {
 
 #[test]
 fn deposits_past_a_t15_import_range_reach_the_zone_with_the_next_import() {
-    // Tempo block 2 appends 231 entries to the one block 1 did: more than a T15 import takes.
-    let deposits = 231;
-    let mut tempo = tempo_deposit_chain(SEQUENCER_ENCRYPTION_KEY, SEQUENCER_ENCRYPTION_KEY, 3);
+    // Block 1 appends one entry and Tempo blocks 2 to 9 append 30 each, as many as the general
+    // gas lane fits at the deposit gas floor. Zone block 2 only checkpoints blocks 2 to 9, so
+    // block 10's import owes 240 entries: more than a T15 import takes.
+    let per_block: u64 = 30;
+    let deposit_blocks: u64 = 8;
+    let deposits = per_block * deposit_blocks;
+    let mut tempo = tempo_deposit_chain(
+        SEQUENCER_ENCRYPTION_KEY,
+        SEQUENCER_ENCRYPTION_KEY,
+        deposit_blocks as usize + 3,
+    );
     let mut chain = tempo.blocks.as_slice().to_vec();
-    chain[1].txs = (0..deposits)
-        .map(|index| tempo_deposit(2 + index, SEQUENCER_ENCRYPTION_KEY))
-        .collect();
-    chain[1].senders = vec![SENDER; deposits as usize];
-    chain[1].header = BlockHeaderInput::Context(BlockContextInput {
-        gas_limit: 2_000_000 * deposits,
-        ..context(TempoHardfork::T15, 1)
-    });
+    for block in 0..deposit_blocks {
+        let tempo_block = &mut chain[block as usize + 1];
+        tempo_block.txs = (0..per_block)
+            .map(|index| tempo_deposit(2 + block * per_block + index, SEQUENCER_ENCRYPTION_KEY))
+            .collect();
+        tempo_block.senders = vec![SENDER; per_block as usize];
+        tempo_block.header = BlockHeaderInput::Context(BlockContextInput {
+            gas_limit: 2_000_000 * per_block,
+            ..context(TempoHardfork::T15, block + 1)
+        });
+    }
     tempo.blocks = chain.try_into().expect("Tempo keeps its blocks");
-    let zone = blockchain(TempoHardfork::T15, vec![vec![], vec![], vec![]]);
-    let (outcome, rejection) = on_chain(tempo, zone);
+    let zone = blockchain(TempoHardfork::T15, vec![vec![], vec![], vec![], vec![]]);
+    let input = ZoneHarnessInput {
+        l1: L1Input::Chain(tempo),
+        input: TempoHarnessInput::Blockchain(zone),
+        forged: Vec::new(),
+        checkpoints: vec![CheckpointOnly {
+            block: 2,
+            headers: deposit_blocks as u16,
+        }],
+    };
+    let (TempoHarnessOutcome::Blockchain(outcome), rejection) = run(input) else {
+        panic!("a blockchain input has a blockchain outcome");
+    };
     assert_eq!(rejection, None);
     assert!(
         outcome.invariant_failures.is_empty(),
         "{:#?}",
         outcome.invariant_failures
     );
+    // Zone block 2 only checkpoints, so it finalizes nothing.
     assert_eq!(
         receipts(&outcome),
         [
-            ADVANCED, FINALIZED, ADVANCED, FINALIZED, ADVANCED, FINALIZED
+            ADVANCED, FINALIZED, ADVANCED, ADVANCED, FINALIZED, ADVANCED, FINALIZED
         ]
     );
-    // Block 2's import takes the entries up to the first checkpoint, at entry 230; block 3's takes
-    // the two it deferred.
-    let imports = outcome
-        .receipts
-        .iter()
-        .flat_map(|receipt| &receipt.logs)
-        .filter(|log| log.address == ZONE_INBOX_ADDRESS)
-        .filter_map(|log| TempoAdvanced::decode_log(log).ok())
-        .map(|event| (event.tempoBlockNumber, event.depositsProcessed.to::<u64>()))
-        .collect::<Vec<_>>();
-    assert_eq!(imports, [(1, 1), (2, 229), (3, 2)]);
+    // Block 10's import takes the entries up to the first checkpoint, at entry 230; block 11's
+    // takes the 11 it deferred.
+    assert_eq!(imports(&outcome), [(1, 1), (10, 229), (11, 11)]);
     // Every deposit reaches the recipient.
     assert_eq!(
         path_usd_balance(&outcome, RECIPIENT),

@@ -16,7 +16,7 @@ use std::{
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_evm::TempoEvmEnv;
 use tempo_fuzz_types::{InvariantFailure, InvariantInfo, InvariantScope, TxReceiptOutput};
-use tempo_invariants::{Area, Check, Ran, block, model, storage::Diff};
+use tempo_invariants::{Area, Check, MIN_INV_HARDFORK, Ran, block, model, storage::Diff};
 use tempo_primitives::is_tip20_prefix;
 
 use crate::{
@@ -121,7 +121,7 @@ pub fn infos<C>(checks: &[Check<C>]) -> impl Iterator<Item = InvariantInfo> + '_
 }
 
 /// Appends to `failures`, at `scope`, each invariant of `E`'s harness the block's `receipts` break
-/// at `spec`, and adds the counts to `report`.
+/// at `spec`, and adds the counts to `report`, unless `spec` is before [`MIN_INV_HARDFORK`].
 pub(crate) fn check_block<E: Engine>(
     receipts: &[TxReceiptOutput],
     spec: TempoHardfork,
@@ -129,7 +129,7 @@ pub(crate) fn check_block<E: Engine>(
     failures: &mut Vec<InvariantFailure>,
     report: &mut Report,
 ) {
-    if !*ENABLED {
+    if !*ENABLED || spec < MIN_INV_HARDFORK {
         return;
     }
     let start = report.violations.len();
@@ -146,16 +146,17 @@ pub(crate) fn check_block<E: Engine>(
 /// Appends to `failures`, at `scope`, each account of `bundle`, the state a block's executor
 /// returned, whose info or a slot differs from what `db` holds once the block's streamed changes
 /// are committed, and counts them in `report`. An account an exact pre-state cannot say is left
-/// unjudged.
+/// unjudged. Nothing is judged at a `spec` before [`MIN_INV_HARDFORK`].
 pub(crate) fn check_bundle(
     db: &Db,
     bundle: &BundleState,
+    spec: TempoHardfork,
     scope: &InvariantScope,
     failures: &mut Vec<InvariantFailure>,
     report: &mut Report,
 ) {
     use evm2::evm::Database as _;
-    if !*ENABLED {
+    if !*ENABLED || spec < MIN_INV_HARDFORK {
         return;
     }
     let missed = db.pre.missed();
@@ -248,7 +249,10 @@ pub(crate) fn catalog<E: Engine>() -> Vec<InvariantInfo> {
         InvariantInfo {
             tip: meta.tip.map(String::from),
             covers: meta.covers.iter().map(|&id| id.to_string()).collect(),
-            since: meta.since,
+            since: Some(
+                meta.since
+                    .map_or(MIN_INV_HARDFORK, |since| since.max(MIN_INV_HARDFORK)),
+            ),
             until: meta.until,
             ..info(check.id(), meta.doc)
         }
@@ -276,7 +280,7 @@ pub(crate) fn catalog<E: Engine>() -> Vec<InvariantInfo> {
 /// views in `env`, run as `engine` calls them and answered from `view_cache` where the step left
 /// their reads as they were, over the accounts `db` holds and `holders`. Only contracts for which
 /// `selected` holds are read, and after a step only those it touched, as no other contract's
-/// invariants can have broken.
+/// invariants can have broken. Nothing is judged before [`MIN_INV_HARDFORK`].
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn check<E: Engine>(
     engine: &E,
@@ -294,14 +298,17 @@ pub(crate) fn check<E: Engine>(
     if !*ENABLED {
         return;
     }
+    if let Some(effects) = &effects {
+        view_cache.advance(effects.net);
+    }
+    if env.spec < MIN_INV_HARDFORK {
+        return;
+    }
     // A step's own logs name holders its transitions touched only through a token's storage,
     // such as a transfer's recipient.
     let logged: Vec<Address> =
         model::logged_addresses(effects.iter().flat_map(|effects| &effects.logs)).collect();
     let missed = db.pre.missed();
-    if let Some(effects) = &effects {
-        view_cache.advance(effects.net);
-    }
     let start = report.violations.len();
     let mut reader = EvmReader::new(
         engine,

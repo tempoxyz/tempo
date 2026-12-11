@@ -826,8 +826,8 @@ contract AccountKeychainInvariantTest is InvariantBaseTest {
         // Skip if key already exists or was revoked
         if (_ghostKeyExists[account][keyId] || _ghostKeyRevoked[account][keyId]) return;
 
-        // Only test unsupported values: >= 3 before T14, >= 4 from T14
-        badType = uint8(bound(badType, _isT14OrLater() ? 4 : 3, 255));
+        // Only test unsupported values: >= 3 before T14, >= 4 from T14, >= 6 from T15
+        badType = uint8(bound(badType, _isTempoForkOrLater(15) ? 6 : _isT14OrLater() ? 4 : 3, 255));
 
         uint64 expiry = uint64(block.timestamp + 1 days);
 
