@@ -42,6 +42,7 @@ jobs:
     outputs:
       rust: ${{ contains(fromJSON(steps.filter.outputs.changes), 'rust') }}
       node: ${{ contains(fromJSON(steps.filter.outputs.changes), 'node') }}
+      jit: ${{ github.event_name != 'pull_request' || contains(fromJSON(steps.filter.outputs.changes), 'jit') }}
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
@@ -53,6 +54,8 @@ jobs:
           filters: |
             rust:
               - '{bin,crates,examples,scripts,xtask,tips/verify}/**'
+              - '.github/scripts/prepare-earn-checkout.sh'
+              - '.gitmodules'
               - 'Cargo.lock'
               - '*-network-identity.json'
               - '*.toml'
@@ -75,6 +78,10 @@ jobs:
               - '!crates/fuzz-types/**'
               - '!crates/invariants/**'
               - '!crates/nitro-attestation/fuzz/**'
+            # Only skip JIT on PRs confined to documentation outside the Rust crates.
+            jit:
+              - '**'
+              - '!{tips,docs,.changelog}/*.md'
 
   zones-artifacts:
     name: Build Zones test artifacts
@@ -92,53 +99,58 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-          submodules: recursive
+      - name: Resolve Zones artifact inputs
+        id: zones-inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Includes the pinned Foundry version and both projects' build instructions.
+          RECIPE: ${{ hashFiles('.github/workflows/test.yml', '.github/scripts/prepare-earn-checkout.sh', 'scripts/build-zones-test-artifacts.sh', '.gitmodules') }}
+        run: |
+          earn_sha=$(gh api repos/tempoxyz/contracts/git/ref/heads/main --jq .object.sha)
+          contracts_tree=$(git rev-parse HEAD:crates/zones/contracts)
+          echo "earn-sha=$earn_sha" >> "$GITHUB_OUTPUT"
+          echo "key=zones-test-artifacts-$contracts_tree-$earn_sha-$RECIPE" >> "$GITHUB_OUTPUT"
+      - name: Restore Zones test artifacts
+        id: zones-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: crates/zones/contracts/out
+          key: ${{ steps.zones-inputs.outputs.key }}
+      - name: Initialize Zones contract dependencies
+        if: steps.zones-cache.outputs.cache-hit != 'true'
+        run: git submodule update --init --recursive -- crates/zones/contracts/lib
       - name: Check out Earn contracts
+        if: steps.zones-cache.outputs.cache-hit != 'true'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: tempoxyz/contracts
-          ref: main
+          ref: ${{ steps.zones-inputs.outputs.earn-sha }}
           path: earn
           persist-credentials: false
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
+        if: steps.zones-cache.outputs.cache-hit != 'true'
       - name: Restore Earn's solar compiler
         # Present when Earn compiles with solar (solar.lock at the checkout root or in earn/).
         # solidity-deps.sh builds it with cargo into .solar/ at the checkout root in both layouts.
-        if: ${{ hashFiles('earn/solar.lock', 'earn/earn/solar.lock') != '' }}
+        if: steps.zones-cache.outputs.cache-hit != 'true' && hashFiles('earn/solar.lock', 'earn/earn/solar.lock') != ''
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: earn/.solar
           key: earn-solar-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('earn/solar.lock', 'earn/earn/solar.lock') }}
       - name: Initialize Earn public dependencies
+        if: steps.zones-cache.outputs.cache-hit != 'true'
         # Sets EARN_ROOT to Earn's Foundry project, at the checkout root or in its earn/ directory.
         run: |
           root="$(bash .github/scripts/prepare-earn-checkout.sh earn)"
           echo "EARN_ROOT=$root" >> "$GITHUB_ENV"
       - name: Install Foundry
+        if: steps.zones-cache.outputs.cache-hit != 'true'
         uses: tempoxyz/gh-actions/actions/setup-foundry@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
           version: nightly-fc14f674bd853bc817c308a5202faa5be8df05e7
 
-      - name: Resolve Solidity cache key
-        id: solidity-key
-        run: |
-          {
-            echo "forge-sha=$(forge --version | sed -n 's/^Commit SHA: //p')"
-            echo "contracts-tree=$(git rev-parse HEAD:crates/zones/contracts)"
-            echo "earn-sha=$(git -C earn rev-parse HEAD)"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Restore Solidity artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            earn/cache
-            earn/earn/cache
-            crates/zones/contracts/cache
-            crates/zones/contracts/out
-          key: zones-forge-v3-${{ runner.os }}-${{ steps.solidity-key.outputs.forge-sha }}-${{ steps.solidity-key.outputs.contracts-tree }}-${{ steps.solidity-key.outputs.earn-sha }}
-
       - name: Build Solidity artifacts
+        if: steps.zones-cache.outputs.cache-hit != 'true'
         run: bash scripts/build-zones-test-artifacts.sh
       - name: Upload Zones test artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -292,6 +304,8 @@ jobs:
 
   jit:
     name: JIT equivalence
+    needs: changes
+    if: needs.changes.outputs.jit == 'true'
     runs-on: depot-ubuntu-latest-16
     timeout-minutes: 30
     permissions:
@@ -436,5 +450,7 @@ jobs:
       - name: Decide whether the needed jobs succeeded or failed
         uses: tempoxyz/gh-actions/actions/check-needs@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         with:
-          allowed-skips: ${{ needs.changes.outputs.rust != 'true' && 'genesis,test,e2e,cli,msrv' || needs.changes.outputs.node != 'true' && 'genesis,e2e,cli' || '' }}
+          allowed-skips: >-
+            ${{ needs.changes.outputs.rust != 'true' && 'genesis,test,e2e,cli,msrv' || needs.changes.outputs.node != 'true' && 'genesis,e2e,cli' || '' }}
+            ${{ needs.changes.outputs.jit == 'false' && 'jit' || '' }}
           jobs: ${{ toJSON(needs) }}

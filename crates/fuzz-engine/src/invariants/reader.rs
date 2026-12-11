@@ -88,6 +88,14 @@ impl<'a, E: Engine> model::Reader for EvmReader<'a, E> {
         &mut self.after
     }
 
+    fn spec(&self) -> TempoHardfork {
+        self.spec
+    }
+
+    fn is_precompile(&self, address: &Address) -> bool {
+        self.after.is_precompile(address)
+    }
+
     fn check<M>(&mut self, at: M::At<'_>, contract: Address, view: &'static str)
     where
         M: Observe + Checked<TempoHardfork> + StepChecked<Ran, TempoHardfork>,
@@ -133,9 +141,7 @@ impl<'a, E: Engine> model::Reader for EvmReader<'a, E> {
     }
 
     fn sload(&mut self, address: Address, slot: U256) -> Option<U256> {
-        self.db.pre.restore_missed(false);
-        let word = self.db.view().get_storage(&address, &slot).ok()?;
-        (!self.db.pre.missed()).then_some(word)
+        self.after.sload(address, slot, self.spec)
     }
 
     fn leaf(&mut self, account: Address) -> Option<LeafChange> {

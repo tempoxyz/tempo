@@ -15,6 +15,7 @@ path = "junit.xml"
 filter = """
   package(tempo-e2e) & (
     test(/^tests::dkg::fast_sync_after_full_dkg::/) |
+    test(=tests::simple::many_bad_links) |
     test(=tests::restart::validator_catches_up_with_gap_of_three_epochs) |
     test(=tests::sync::can_restart_after_joining_from_snapshot) |
     test(=tests::backfill::validator_joins_on_large_gap_without_triggering_pipeline_sync)
