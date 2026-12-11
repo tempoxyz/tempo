@@ -924,12 +924,19 @@ where
         // Finality only advances, so a queued build whose parent fell behind
         // it can never run. Dropping it here, before block fetches are
         // updated, lets the pending head's fetch start in the same pass.
-        if let Some((_, cause, build)) = self
+        // A certified parent must be the finalized tip or come from a later
+        // round.
+        let stale = self
             .pending_build
-            .take_if(|(_, _, build)| !build_parent_is_eligible(build, round, digest))
+            .as_ref()
+            .map(|(_, _, build)| {
+                let parent_round = Round::new(build.context.round.epoch(), build.context.parent.0);
+                (build.context.parent.1, parent_round)
+            })
+            .filter(|&(parent, parent_round)| parent != digest && parent_round <= round);
+        if let Some((parent, parent_round)) = stale
+            && let Some((_, cause, _)) = self.pending_build.take()
         {
-            let parent = build.context.parent.1;
-            let parent_round = Round::new(build.context.round.epoch(), build.context.parent.0);
             warn!(
                 parent: &cause,
                 %parent,
@@ -2944,15 +2951,4 @@ impl PendingHead {
             executed: None,
         }
     }
-}
-
-/// A certified build parent must be the finalized tip or come from a later
-/// round than it.
-fn build_parent_is_eligible(
-    build: &Build,
-    finalized_round: Round,
-    finalized_digest: Digest,
-) -> bool {
-    let parent_round = Round::new(build.context.round.epoch(), build.context.parent.0);
-    build.context.parent.1 == finalized_digest || parent_round > finalized_round
 }
