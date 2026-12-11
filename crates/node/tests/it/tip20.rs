@@ -2,6 +2,7 @@ use alloy::{
     primitives::{Address, FixedBytes, U256},
     providers::{Provider, ProviderBuilder},
     rpc::types::TransactionReceipt,
+    signers::local::PrivateKeySigner,
     sol_types::SolEvent,
 };
 use eyre::WrapErr;
@@ -23,6 +24,9 @@ use tempo_primitives::TempoAddressExt;
 
 use crate::utils::{TestNodeBuilder, setup_test_token};
 
+// Genesis-funded signer indices and token amounts, including an amount above u32::MAX.
+const BALANCE_CASES: [(u32, u64); 3] = [(1, 1), (2, 1_000), (3, 1 << 32)];
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tip20_transfer() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -37,16 +41,10 @@ async fn test_tip20_transfer() -> eyre::Result<()> {
         .connect_http(http_url.clone());
     let token = setup_test_token(provider.clone(), caller).await?;
 
-    // Create accounts with random balances
-    // NOTE: The tests-genesis.json pre allocates feeToken balances for gas fees
-    let account_data: Vec<_> = (1..100)
-        .map(|i| {
-            let signer = test_signer(i as u32);
-            let account = signer.address();
-            let balance = U256::from(rand_09::random::<u32>());
-            (account, signer, balance)
-        })
-        .collect();
+    let account_data = BALANCE_CASES.map(|(index, amount)| {
+        let signer = test_signer(index);
+        (signer.address(), signer, U256::from(amount))
+    });
 
     // Mint tokens to each account
     let mut pending_txs = vec![];
@@ -163,14 +161,7 @@ async fn test_tip20_mint() -> eyre::Result<()> {
     // Deploy and setup token
     let token = setup_test_token(provider.clone(), caller).await?;
 
-    // Create accounts with random balances
-    let account_data: Vec<_> = (1..100)
-        .map(|_| {
-            let account = Address::random();
-            let balance = U256::from(rand_09::random::<u32>());
-            (account, balance)
-        })
-        .collect();
+    let account_data = BALANCE_CASES.map(|(_, amount)| (Address::random(), U256::from(amount)));
 
     // Mint tokens to each account
     let mut pending_txs = vec![];
@@ -244,13 +235,8 @@ async fn test_tip20_transfer_from() -> eyre::Result<()> {
 
     // Deploy and setup token
     let token = setup_test_token(provider.clone(), caller).await?;
-    let account_data: Vec<_> = (1..20)
-        .map(|i| {
-            let signer = test_signer(i as u32);
-            let balance = U256::from(rand_09::random::<u32>());
-            (signer, balance)
-        })
-        .collect();
+    let account_data =
+        BALANCE_CASES.map(|(index, amount)| (test_signer(index), U256::from(amount)));
 
     // Mint the total balance for the caller
     let total_balance: U256 = account_data.iter().map(|(_, balance)| *balance).sum();
@@ -389,6 +375,26 @@ async fn test_tip20_transfer_with_memo() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Fund both policy groups before activating a policy that also restricts mint recipients.
+async fn funded_policy_accounts(
+    token: &ITIP20::ITIP20Instance<impl Provider + Clone>,
+) -> eyre::Result<[PrivateKeySigner; 4]> {
+    let accounts = [1, 2, 3, 4].map(test_signer);
+    let mut pending = Vec::new();
+    for account in &accounts {
+        pending.push(
+            token
+                .mint(account.address(), U256::from(1_000))
+                .gas_price(TEMPO_T1_BASE_FEE as u128)
+                .gas(1_000_000)
+                .send()
+                .await?,
+        );
+    }
+    await_successful_receipts(pending).await?;
+    Ok(accounts)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tip20_blacklist() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -423,6 +429,8 @@ async fn test_tip20_blacklist() -> eyre::Result<()> {
         .expect("PolicyCreated event should be emitted")
         .policyId;
 
+    let accounts = funded_policy_accounts(&token).await?;
+
     // Update the token policy to the blacklist
     token
         .changeTransferPolicyId(policy_id)
@@ -430,10 +438,8 @@ async fn test_tip20_blacklist() -> eyre::Result<()> {
         .gas(1_000_000)
         .send()
         .await?
-        .get_receipt()
+        .successful_receipt()
         .await?;
-
-    let accounts: Vec<_> = (1..100).map(test_signer).collect();
 
     let (allowed_accounts, blacklisted_accounts) = accounts.split_at(accounts.len() / 2);
 
@@ -449,19 +455,7 @@ async fn test_tip20_blacklist() -> eyre::Result<()> {
         pending.push(pending_tx);
     }
 
-    // Mint tokens to all accounts
-    try_join_all(accounts.iter().map(|account| async {
-        token
-            .mint(account.address(), U256::from(1000))
-            .gas_price(TEMPO_T1_BASE_FEE as u128)
-            .gas(1_000_000)
-            .send()
-            .await
-            .expect("Could not send tx")
-            .get_receipt()
-            .await
-    }))
-    .await?;
+    await_successful_receipts(pending).await?;
 
     // Ensure blacklisted accounts can't send tokens
     for account in blacklisted_accounts {
@@ -498,7 +492,7 @@ async fn test_tip20_blacklist() -> eyre::Result<()> {
                 .send()
                 .await
                 .expect("Could not send tx")
-                .get_receipt()
+                .successful_receipt()
                 .await
         },
     ))
@@ -541,6 +535,8 @@ async fn test_tip20_whitelist() -> eyre::Result<()> {
         .expect("PolicyCreated event should be emitted")
         .policyId;
 
+    let accounts = funded_policy_accounts(&token).await?;
+
     // Update the token policy to the whitelist
     token
         .changeTransferPolicyId(policy_id)
@@ -548,10 +544,8 @@ async fn test_tip20_whitelist() -> eyre::Result<()> {
         .gas(1_000_000)
         .send()
         .await?
-        .get_receipt()
+        .successful_receipt()
         .await?;
-
-    let accounts: Vec<_> = (1..100).map(test_signer).collect();
 
     let (whitelisted_senders, non_whitelisted_accounts) = accounts.split_at(accounts.len() / 2);
     let whitelisted_receivers: Vec<Address> = (0..whitelisted_senders.len())
@@ -577,21 +571,7 @@ async fn test_tip20_whitelist() -> eyre::Result<()> {
         pending.push(pending_tx);
     }
 
-    try_join_all(pending.into_iter().map(|tx| tx.get_receipt())).await?;
-
-    // Mint tokens to all accounts
-    try_join_all(accounts.iter().map(|account| async {
-        token
-            .mint(account.address(), U256::from(1000))
-            .gas_price(TEMPO_T1_BASE_FEE as u128)
-            .gas(1_000_000)
-            .send()
-            .await
-            .expect("Could not send tx")
-            .get_receipt()
-            .await
-    }))
-    .await?;
+    await_successful_receipts(pending).await?;
 
     // Create providers and tokens for whitelisted senders
     let whitelisted_senders: Vec<_> = whitelisted_senders
@@ -611,7 +591,10 @@ async fn test_tip20_whitelist() -> eyre::Result<()> {
             .connect_http(http_url.clone());
         let token = ITIP20::new(*token.address(), provider);
 
-        let transfer_result = token.transfer(Address::random(), U256::ONE).call().await;
+        let transfer_result = token
+            .transfer(whitelisted_receivers[0], U256::ONE)
+            .call()
+            .await;
         assert!(transfer_result.is_err());
     }
 
@@ -634,7 +617,7 @@ async fn test_tip20_whitelist() -> eyre::Result<()> {
                     .send()
                     .await
                     .expect("Could not send tx")
-                    .get_receipt()
+                    .successful_receipt()
                     .await
             }),
     )

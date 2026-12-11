@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 alloy-consensus.workspace = true
+alloy-eip7928.workspace = true
 alloy-eips.workspace = true
 alloy-primitives = { workspace = true, features = ["asm-keccak"] }
 alloy-genesis.workspace = true

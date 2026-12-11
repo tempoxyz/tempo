@@ -2409,6 +2409,7 @@ contract ZonePortalTest is BaseTest {
 
     function test_setIdentityConfig_defaultsOffAndUpdates() public {
         assertEq(_identityWord(), 0);
+        assertFalse(portal.isIdentityEnforced());
 
         address registrar = makeAddr("identity registrar");
         vm.expectEmit(false, false, false, true);
@@ -2417,11 +2418,13 @@ contract ZonePortalTest is BaseTest {
         portal.setIdentityConfig(registrar, true);
         assertEq(address(uint160(_identityWord())), registrar);
         assertEq(_identityWord() >> 160, 1);
+        assertTrue(portal.isIdentityEnforced());
 
         vm.prank(admin);
         portal.setIdentityConfig(registrar, false);
         assertEq(address(uint160(_identityWord())), registrar);
         assertEq(_identityWord() >> 160, 0);
+        assertFalse(portal.isIdentityEnforced());
     }
 
     /// Registrar and enforcement flag: slot 28 from byte 9 on.
@@ -6648,6 +6651,26 @@ contract ZonePortalTest is BaseTest {
         portal.depositVirtual(
             gateway, VIRTUAL_GROSS, _virtualDestination(testZoneId, 1), false, bytes32(0)
         );
+    }
+
+    function test_retireAddressVersionsBelow_revertsAfterAccessPolicyAbdication() public {
+        vm.startPrank(admin);
+        portal.abdicate(Capability.AccessPolicy);
+        uint64 effectiveAt = portal.abdicationEffectiveAt(Capability.AccessPolicy);
+
+        // Retirement stays available until the abdication takes effect.
+        vm.warp(effectiveAt - 1);
+        portal.retireAddressVersionsBelow(2);
+
+        vm.warp(effectiveAt);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IZonePortal.CapabilityAbdicated.selector, Capability.AccessPolicy
+            )
+        );
+        portal.retireAddressVersionsBelow(3);
+        vm.stopPrank();
+        assertEq(portal.minimumAddressVersion(), 2);
     }
 
     function test_retireAddressVersionsBelow_isRaiseOnly() public {
