@@ -4222,7 +4222,7 @@ fn configurable_sender_rejections() {
     let tx = t13.signed(3, vec![t13.getter()]);
     assert_eq!(
         rejection(&mut t13, &tx, account),
-        invalid(UnsupportedContext),
+        invalid(InactiveSignatureType),
         "0x05 at T13"
     );
     let tx = authorized(&t13);
@@ -4239,7 +4239,7 @@ fn configurable_sender_rejections() {
     });
     assert_eq!(
         rejection(&mut t13, &tx, account),
-        invalid(UnsupportedContext),
+        invalid(InactiveSignatureType),
         "configurable-account-signed grant at T13"
     );
     // Key type 3 in a primitive-signed grant: no configurable role is involved.
@@ -4252,7 +4252,7 @@ fn configurable_sender_rejections() {
     });
     assert_eq!(
         rejection(&mut t13, &tx, account),
-        invalid(UnsupportedContext),
+        invalid(InactiveSignatureType),
         "key type 3 grant at T13"
     );
 
@@ -5640,26 +5640,32 @@ fn granted_configurable_account_access_ignores_beneficiary_warmth() {
     assert_eq!(gas(delegate), gas(Address::repeat_byte(0x77)));
 }
 
-/// SLH-DSA (TIP-1190) never signs an EIP-7702 authorization, standalone or inside a keychain
-/// approval, at any fork. The handler rejects it before verifying any signature.
+/// Post-quantum signatures (TIP-1190, TIP-1193) never sign an EIP-7702 authorization, standalone
+/// or inside a keychain approval, at any fork. The handler rejects them before verifying any
+/// signature.
 #[test]
-fn slh_dsa_authorization_list_entries_rejected() {
-    use tempo_primitives::{
-        crypto::SLH_DSA_128S_SIGNATURE_LENGTH, transaction::SlhDsa128sSignature,
-    };
-    let slh = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
-        public_key: B256::repeat_byte(0x06),
-        signature: vec![1; SLH_DSA_128S_SIGNATURE_LENGTH].into(),
+fn post_quantum_authorization_list_entries_rejected() {
+    use tempo_primitives::crypto::post_quantum_test_utils;
+    let signatures = [SignatureType::SlhDsa128s, SignatureType::MlDsa65].map(|signature_type| {
+        let signature = post_quantum_test_utils::sign(signature_type, 6, &B256::ZERO);
+        [
+            (
+                signature_type,
+                "standalone",
+                TempoSignature::Primitive(signature.clone()),
+            ),
+            (
+                signature_type,
+                "keychain",
+                TempoSignature::Keychain(KeychainSignature::new(
+                    Address::repeat_byte(0x55),
+                    signature,
+                )),
+            ),
+        ]
     });
-    let signatures = [
-        ("standalone", TempoSignature::Primitive(slh.clone())),
-        (
-            "keychain",
-            TempoSignature::Keychain(KeychainSignature::new(Address::repeat_byte(0x55), slh)),
-        ),
-    ];
     for spec in [TempoHardfork::T14, TempoHardfork::T15] {
-        for (label, signature) in &signatures {
+        for (signature_type, label, signature) in signatures.iter().flatten() {
             let mut f = Fixture::with_spec(false, spec);
             let account = f.account;
             let tx = f.sign_primitive(TempoTransaction {
@@ -5678,76 +5684,71 @@ fn slh_dsa_authorization_list_entries_rejected() {
                 TempoInvalidTransaction::ConfigurableAccount(
                     ConfigurableAccountError::InvalidSignatureContext
                 ),
-                "{spec:?}: {label}"
+                "{spec:?}: {signature_type:?} {label}"
             );
         }
     }
 }
 
-/// Before T15, the handler rejects SLH-DSA owner approvals (TIP-1190) as a keychain delegate or as
-/// an inline key authorization's root, like every other SLH-DSA role.
+/// Before T15, the handler rejects post-quantum owner approvals (TIP-1190, TIP-1193) as a keychain
+/// delegate or as an inline key authorization's root, like every other post-quantum role.
 #[test]
-fn slh_dsa_approvals_outside_the_transaction_inactive_before_t15() {
+fn post_quantum_approvals_outside_the_transaction_inactive_before_t15() {
     use ConfigurableAccountError::*;
-    use tempo_primitives::{
-        crypto::{derive_slh_dsa_128s_address, slh_dsa_test_utils as slh},
-        transaction::SlhDsa128sSignature,
-    };
-    let invalid = TempoInvalidTransaction::ConfigurableAccount;
-    let key = slh::signing_key(7);
-    let public_key = slh::public_key(&key);
-    let config = ConfigurableAccountConfig {
-        salt: B256::repeat_byte(0x51),
-        version: 0,
-        threshold: 1,
-        owners: vec![ConfigurableAccountOwner {
-            owner: derive_slh_dsa_128s_address(&public_key),
-            weight: 1,
-        }],
-    };
-    let slh_account = config.derive_account().unwrap();
-    let approve = |inner: B256| {
-        let digest = configurable_account_digest(inner, slh_account, config.version);
-        let approval = PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
-            public_key,
-            signature: slh::sign(&key, &digest).into(),
-        });
-        ConfigurableAccountSignature::try_new(slh_account, config.clone(), vec![approval]).unwrap()
-    };
-    {
-        let (spec, expected) = (TempoHardfork::T14, SlhDsaInactive);
-        let mut f = Fixture::with_spec(true, spec);
-        seed_account(&mut f, slh_account, false);
-        let account = f.account;
-        // An SLH-DSA account as an access key (keychain delegate) of another account.
-        let tx = aa_tx(3, vec![f.getter()]);
-        let delegate = approve(KeychainSignature::signing_hash(
-            tx.signature_hash(),
-            account,
-        ));
-        let tx = tx.into_signed(TempoSignature::Keychain(KeychainSignature::new(
-            account, delegate,
-        )));
-        assert_eq!(
-            rejection(&mut f, &tx, account),
-            invalid(expected.clone()),
-            "{spec:?}: keychain delegate"
-        );
-        // An SLH-DSA account granting an access key in its own transaction.
-        let grant =
-            KeyAuthorization::unrestricted(1, SignatureType::Secp256k1, signer(5).address());
-        let approval = approve(grant.signature_hash());
-        let grant = grant.into_signed(approval);
-        let tx = TempoTransaction {
-            key_authorization: Some(grant),
-            ..aa_tx(0, vec![f.getter()])
+    use tempo_primitives::crypto::post_quantum_test_utils;
+    for signature_type in [SignatureType::SlhDsa128s, SignatureType::MlDsa65] {
+        let invalid = TempoInvalidTransaction::ConfigurableAccount;
+        let config = ConfigurableAccountConfig {
+            salt: B256::repeat_byte(0x51),
+            version: 0,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner {
+                owner: post_quantum_test_utils::address(signature_type, 7),
+                weight: 1,
+            }],
         };
-        let signature = approve(tx.signature_hash());
-        let tx = tx.into_signed(TempoSignature::ConfigurableAccount(signature));
-        assert_eq!(
-            rejection(&mut f, &tx, slh_account),
-            invalid(expected),
-            "{spec:?}: key authorization"
-        );
+        let pq_account = config.derive_account().unwrap();
+        let approve = |inner: B256| {
+            let digest = configurable_account_digest(inner, pq_account, config.version);
+            let approval = post_quantum_test_utils::sign(signature_type, 7, &digest);
+            ConfigurableAccountSignature::try_new(pq_account, config.clone(), vec![approval])
+                .unwrap()
+        };
+        {
+            let (spec, expected) = (TempoHardfork::T14, InactiveSignatureType);
+            let mut f = Fixture::with_spec(true, spec);
+            seed_account(&mut f, pq_account, false);
+            let account = f.account;
+            // A post-quantum account as an access key (keychain delegate) of another account.
+            let tx = aa_tx(3, vec![f.getter()]);
+            let delegate = approve(KeychainSignature::signing_hash(
+                tx.signature_hash(),
+                account,
+            ));
+            let tx = tx.into_signed(TempoSignature::Keychain(KeychainSignature::new(
+                account, delegate,
+            )));
+            assert_eq!(
+                rejection(&mut f, &tx, account),
+                invalid(expected.clone()),
+                "{spec:?}: {signature_type:?} keychain delegate"
+            );
+            // A post-quantum account granting an access key in its own transaction.
+            let grant =
+                KeyAuthorization::unrestricted(1, SignatureType::Secp256k1, signer(5).address());
+            let approval = approve(grant.signature_hash());
+            let grant = grant.into_signed(approval);
+            let tx = TempoTransaction {
+                key_authorization: Some(grant),
+                ..aa_tx(0, vec![f.getter()])
+            };
+            let signature = approve(tx.signature_hash());
+            let tx = tx.into_signed(TempoSignature::ConfigurableAccount(signature));
+            assert_eq!(
+                rejection(&mut f, &tx, pq_account),
+                invalid(expected),
+                "{spec:?}: {signature_type:?} key authorization"
+            );
+        }
     }
 }

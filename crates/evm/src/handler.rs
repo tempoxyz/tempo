@@ -1401,23 +1401,22 @@ fn prepare_aa(
         return Err(TempoInvalidTransaction::SubblockTransactionsDisabled.into());
     }
 
-    // A configurable-account quorum or an SLH-DSA key, standalone or keychain-wrapped, cannot
-    // sign an EIP-7702 delegation at any fork.
-    if tx.tempo_authorization_list.iter().any(|authorization| {
-        authorization.signature().is_or_wraps_configurable_account()
-            || authorization.signature().carries_slh_dsa()
-    }) {
+    // EIP-7702 delegations accept only signature types active at T13, so never a configurable
+    // account or post-quantum key, at any fork.
+    if tx
+        .tempo_authorization_list
+        .iter()
+        .any(|authorization| !authorization.signature().is_active_at(TempoHardfork::T13))
+    {
         return Err(ConfigurableAccountError::InvalidSignatureContext.into());
     }
-    // SLH-DSA signatures, owner approvals and access keys (TIP-1190) activate at T15.
-    if !spec.is_t15()
-        && (signed.signature().carries_slh_dsa()
-            || tx.key_authorization.as_ref().is_some_and(|auth| {
-                auth.key_type == tempo_primitives::transaction::SignatureType::SlhDsa128s
-                    || auth.signature().carries_slh_dsa()
-            }))
+    // Signatures, owner approvals and granted key types must be active at this fork.
+    if !signed.signature().is_active_at(spec)
+        || tx.key_authorization.as_ref().is_some_and(|auth| {
+            !auth.key_type.is_active_at(spec) || !auth.signature().is_active_at(spec)
+        })
     {
-        return Err(ConfigurableAccountError::SlhDsaInactive.into());
+        return Err(ConfigurableAccountError::InactiveSignatureType.into());
     }
     // Validate AA transaction structure (calls list, CREATE rules)
     validate_calls(&tx.calls, !tx.tempo_authorization_list.is_empty())
