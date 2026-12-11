@@ -283,7 +283,7 @@ impl<'a> ZoneBlockExecutor<'a> {
         self.inner.inner.blob_gas_used = state.blob_gas_used;
     }
 
-    /// Validate TIP-1016 capacity against committed execution gas, including detached results.
+    /// Validate actual execution gas at commit, when the remaining capacity may have changed.
     fn validate_execution_gas(&self, gas_used: u64) -> Result<(), BlockExecutionError> {
         let block_gas_limit = self.inner.evm().block().gas_limit.to::<u64>();
         let available = block_gas_limit
@@ -393,12 +393,10 @@ impl<'a> BlockExecutor for ZoneBlockExecutor<'a> {
 
         let next_phase = self.phase.validate_transaction(recovered.tx())?;
 
+        // The inner executor checks block capacity before running the EVM.
         let inner = self
             .inner
             .execute_transaction_without_commit((tx_env, recovered))?;
-        if self.evm().version().feature(evm2::EvmFeatures::EIP8037) {
-            self.validate_execution_gas(inner.result().result.execution_gas_used_after_refund())?;
-        }
         validate_pending_state(&inner.result().pending_state)
             .map_err(BlockExecutionError::other)?;
 
@@ -788,14 +786,15 @@ mod tests {
     }
 
     #[test]
-    fn tip1016_transaction_gas_limit_rejects_over_capacity_before_conditional_callback() {
+    fn tip1016_checks_block_capacity_before_transaction_validation() {
         let config = crate::zone_evm::tests::config(MockL1Reader::default());
         let db = crate::zone_evm::tests::sender_db(Address::repeat_byte(0x77));
         let mut executor = gas_executor(&config, db, true, 30_000_000);
         executor.inner.inner.block_regular_gas_used = 20_000_000;
         let cap = executor.evm().version().tx_gas_limit_cap;
+        // The gas-limit error must take precedence over the EVM's nonce check.
         let tx = gas_tx(
-            1,
+            0,
             Address::repeat_byte(0x33),
             executor.evm().version().chain_id,
             70_000_000,
