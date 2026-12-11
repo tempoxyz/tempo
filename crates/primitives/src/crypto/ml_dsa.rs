@@ -42,19 +42,26 @@ pub fn verify_ml_dsa_65(public_key: &[u8], signature: &[u8], digest: &B256) -> b
     return verify_with_ml_dsa(public_key, signature, digest);
 }
 
+/// RFC 5280 SubjectPublicKeyInfo header of a raw ML-DSA-65 public key.
+#[cfg(feature = "std")]
+const ML_DSA_65_SPKI_PREFIX: &[u8] =
+    &alloy_primitives::hex!("308207b2300b0609608648016503040312038207a100");
+
 #[cfg(feature = "std")]
 fn verify_with_aws_lc(public_key: &[u8], signature: &[u8], digest: &B256) -> bool {
     use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
 
     // aws-lc verifies pure ML-DSA with an empty context.
     debug_assert!(CONTEXT.is_empty());
-    // aws-lc also accepts DER-wrapped keys, so only raw FIPS 204 encodings get through.
+    // Only raw FIPS 204 encodings, never DER-wrapped keys.
     if public_key.len() != ML_DSA_65_PUBLIC_KEY_LENGTH
         || signature.len() != ML_DSA_65_SIGNATURE_LENGTH
     {
         return false;
     }
-    UnparsedPublicKey::new(&ML_DSA_65, public_key)
+    // aws-lc tries DER before raw keys, so wrap the key ourselves to never misread it.
+    let spki = [ML_DSA_65_SPKI_PREFIX, public_key].concat();
+    UnparsedPublicKey::new(&ML_DSA_65, spki)
         .verify(digest.as_slice(), signature)
         .is_ok()
 }
@@ -198,6 +205,19 @@ mod tests {
             assert_eq!(verify_with_aws_lc(pk, sig, &digest), valid);
             assert_eq!(verify_with_ml_dsa(pk, sig, &digest), valid);
         }
+    }
+
+    /// A valid key whose `rho` starts with an ML-DSA-44 SPKI header, as "pk signature" hex over
+    /// `0x44..44`.
+    #[test]
+    fn raw_key_is_never_read_as_der() {
+        let (pk, sig) = include_str!("fixtures/ml_dsa_65_der_prefixed_key.txt")
+            .split_once(' ')
+            .unwrap();
+        let [pk, sig] = [pk, sig].map(|field| alloy_primitives::hex::decode(field).unwrap());
+        let digest = B256::repeat_byte(0x44);
+        assert!(verify_with_aws_lc(&pk, &sig, &digest));
+        assert!(verify_with_ml_dsa(&pk, &sig, &digest));
     }
 
     /// NIST ACVP `ML-DSA-sigVer-FIPS204` ML-DSA-65 external pure-mode vectors, as
