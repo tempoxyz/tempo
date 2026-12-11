@@ -26,7 +26,7 @@ use tempo_precompiles::{
     tip403_registry::{ALLOW_ALL_POLICY_ID, TIP403Registry},
     zone_factory::{ZonePortalStorage, portal::PortalTokenConfig, portal_address},
 };
-use tempo_primitives::TempoTxEnvelope;
+use tempo_primitives::{TempoTxEnvelope, transaction::TEMPO_GAS_PRICE_SCALING_FACTOR};
 use test_case::test_case;
 use zone_precompiles::{
     tempo_state::TEMPO_BLOCK_NUMBER_SLOT,
@@ -281,6 +281,49 @@ fn t15_transfers_follow_identity_enforcement() {
         let reverted = [ADVANCED, (TxIndex::Input(0), TxOutcome::Revert)];
         assert_eq!(receipts(&outcome), reverted, "{fork:?} enabled={enabled}");
     }
+}
+
+#[test]
+fn a_reverted_zone_tx_keeps_only_its_fee_settlement() {
+    // The fee escrow leaves too little for the transfer, so the call reverts after paying.
+    let overspend = TempoTxEnvelope::Legacy(
+        TxLegacy {
+            chain_id: Some(chain_id()),
+            gas_price: TEMPO_GAS_PRICE_SCALING_FACTOR.to(),
+            gas_limit: 500_000,
+            to: TxKind::Call(PATH_USD_ADDRESS),
+            input: ITIP20::transferCall {
+                to: RECIPIENT,
+                amount: U256::from(FUNDS),
+            }
+            .abi_encode()
+            .into(),
+            ..Default::default()
+        }
+        .into_signed(Signature::test_signature()),
+    )
+    .encoded_2718()
+    .into();
+    let mut input = blockchain(TempoHardfork::T15, vec![vec![overspend]]);
+    input.blocks.as_mut_slice()[0].header = BlockHeaderInput::Context(BlockContextInput {
+        beneficiary: RECIPIENT,
+        ..context(TempoHardfork::T15, 0)
+    });
+    let (outcome, rejection) = run(ZoneHarnessInput {
+        l1: l1(true),
+        input: TempoHarnessInput::Blockchain(input),
+    });
+    let TempoHarnessOutcome::Blockchain(outcome) = outcome else {
+        panic!("{rejection:?}")
+    };
+    assert_eq!(rejection, None, "{:?}", outcome.error);
+    assert_eq!(outcome.invariant_failures, []);
+    assert_eq!(
+        receipts(&outcome),
+        [ADVANCED, (TxIndex::Input(0), TxOutcome::Revert)]
+    );
+    let rollback = &outcome.invariant_counts["TEMPO-TX-ROLLBACK"];
+    assert_eq!((rollback.armed, rollback.fired), (1, 0));
 }
 
 #[test]

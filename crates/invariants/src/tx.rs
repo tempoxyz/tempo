@@ -11,8 +11,9 @@ use evm2::{
     version::GasId,
 };
 use invariants_core::{CallKind, Frame, Outcome, SlotChange, check, ensure, ensure_le};
-use tempo_contracts::precompiles::{
-    ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+use tempo_contracts::{
+    precompiles::{ACCOUNT_KEYCHAIN_ADDRESS, NONCE_PRECOMPILE_ADDRESS, TIP_FEE_MANAGER_ADDRESS},
+    zones::ZONE_FEE_MANAGER_ADDRESS,
 };
 use tempo_hardfork::constants::gas::EXPIRING_NONCE_GAS;
 use tempo_precompiles::{
@@ -25,7 +26,7 @@ use tempo_precompiles::{
 use tempo_primitives::{TempoTxEnvelope, is_tip20_prefix, transaction::TEMPO_EXPIRING_NONCE_KEY};
 
 use crate::{
-    AccountState, Change, Check, Checked, TempoHardfork, Tx, TxOutcome,
+    AccountState, Change, Check, Checked, TempoEvmKind, TempoHardfork, Tx, TxOutcome,
     model::{self, Reader, Scope},
     storage::Changed,
     storage_credits,
@@ -349,7 +350,7 @@ pub const STATE_CHECKS: &[Check<TxState>] = &[
     },
     check! {
         id: ROLLBACK,
-        doc: "A reverted or halted transaction leaves no storage its calls wrote, including the calls a Tempo AA batch ran before the one that failed. Only bookkeeping outside its execution checkpoint changes: nonce-precompile 2D and expiring nonces; on the fee token (the first TIP-20 it changes) the fee payer's and fee manager's balances, the opted-in supply, and the reward accrual of the fee payer and its reward recipient; the reserves of the fee swap's pools (direct to the validator's token or, from T5, through the fee token's quote token) and the beneficiary's collected fees in the validator's token; access-key spending limits; and, with an inline key authorization, any keychain slot.",
+        doc: "A reverted or halted transaction leaves no storage its calls wrote, including the calls a Tempo AA batch ran before the one that failed. Only bookkeeping outside its execution checkpoint changes: nonce-precompile 2D and expiring nonces; on the fee token (the first TIP-20 it changes) the fee payer's and fee manager's balances, the opted-in supply, and the reward accrual of the fee payer and its reward recipient; the reserves of the fee swap's pools (direct to the validator's token or, from T5, through the fee token's quote token) and the beneficiary's collected fees in the validator's token (on a zone, instead, the fee payer's, zone fee manager's and beneficiary's balances); access-key spending limits; and, with an inline key authorization, any keychain slot.",
         covers: ["M1", "M2"],
         judge: |state: &TxState| {
             if state.tx.success() {
@@ -487,11 +488,17 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
             .iter()
             .find(|change| change.before != change.after && is_tip20_prefix(change.address))
             .map(|change| change.address);
-        // Fee collection moves the fee payer's and fee manager's balances and reward accrual; its
-        // swap moves the direct pool to the validator's token or, from T5, the two pools through the
-        // fee token's quote token, and credits the beneficiary in the validator's token.
-        let fee_writes = fee_token.map(|fee_token| {
+        // On L1, fee collection moves the fee payer's and fee manager's balances and reward accrual;
+        // its swap moves the direct pool to the validator's token or, from T5, the two pools through
+        // the fee token's quote token, and credits the beneficiary in the validator's token. A zone
+        // escrows the fee in its own fee manager and pays it straight to the beneficiary.
+        let fee_writes = fee_token.map(|fee_token| -> Vec<(Address, U256)> {
             let handler = TIP20Token::from_address_unchecked(fee_token);
+            if tx.block.kind == TempoEvmKind::Zone {
+                return [tx.fee_payer, ZONE_FEE_MANAGER_ADDRESS, tx.block.beneficiary]
+                    .map(|account| (fee_token, handler.balances[account].slot()))
+                    .into();
+            }
             let payer = &handler.user_reward_info[tx.fee_payer];
             // A recipient the state lacks reads as unset, which accrues to no one.
             let delegate = reader.read(&payer.reward_recipient).unwrap_or_default();
@@ -525,6 +532,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
                 .chain([manager.collected_fees[tx.block.beneficiary][validator_token].slot()])
                 .map(|slot| (TIP_FEE_MANAGER_ADDRESS, slot))
                 .chain(token_slots)
+                .collect()
         });
         let bookkeeping: BTreeSet<(Address, U256)> = fee_writes
             .into_iter()
