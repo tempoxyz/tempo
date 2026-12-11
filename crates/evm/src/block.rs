@@ -10,7 +10,7 @@ use alloy_sol_types::SolCall;
 use commonware_codec::{DecodeExt as _, ReadExt};
 use evm2::{
     EvmTypes, TxResult, TxResultWithState, TxStateChanges,
-    block::ethereum::execution::map_transaction_error,
+    block::ethereum::BlockGasPolicy,
     bytecode::Bytecode,
     evm::{Bal, PendingState, SystemTx},
 };
@@ -37,16 +37,6 @@ use tempo_contracts::precompiles::{
 };
 use tempo_primitives::{SubBlockMetadata, TempoReceipt, TempoTxEnvelope, TempoTxType};
 use tracing::trace;
-
-/// TIP-1016 block gas excludes state gas and applies execution refunds before
-/// the calldata floor. Receipts retain the total fee-paying gas.
-pub fn execution_gas_used(result: &TxResult<TempoEvmTypes>) -> u64 {
-    result
-        .total_gas_spent
-        .saturating_sub(result.state_gas_spent)
-        .saturating_sub(result.refunded)
-        .max(result.floor_gas)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum BlockSection {
@@ -362,6 +352,11 @@ impl<'a> TempoBlockExecutor<'a> {
         let extra_data = ctx.inner.extra_data.clone();
         let mut inner = EthBlockExecutor::new(evm, ctx.inner, chain_spec, TempoReceiptBuilder);
         inner.set_spec_id(spec_id);
+        if inner.evm().version().feature(evm2::EvmFeatures::EIP8037) {
+            inner
+                .inner
+                .set_block_gas_policy(BlockGasPolicy::ExecutionOnly);
+        }
         Self {
             chain_spec,
             prague_active,
@@ -945,34 +940,17 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         let tx_hash = *original.tx_hash();
         let tx_type = original.tx_type();
         let is_payment = self.is_payment(original);
-        let inner = if self.evm().version().feature(evm2::EvmFeatures::EIP8037) {
-            // Reth also caps state gas. Use Tempo's execution-only admission check instead.
+        if self.evm().version().feature(evm2::EvmFeatures::EIP8037) {
             self.validate_transaction_gas_limit(original.gas_limit())?;
-            if self.evm().state().bal_builder().is_some() {
-                self.inner.set_block_access_index(BlockAccessIndex::new(
-                    self.inner.receipts().len() as u64 + 1,
-                ));
-            }
-            let result = self
-                .inner
-                .evm_mut()
-                .transact(&tx_env)
-                .map_err(|error| map_transaction_error(error, tx_hash))?
-                .detach();
-            EthTransactionResultWithState::new(
-                result,
-                tx_type,
-                original.blob_gas_used().unwrap_or_default(),
-            )
-        } else {
-            self.inner
-                .execute_transaction_without_commit((tx_env, recovered))?
-        };
+        }
+        let inner = self
+            .inner
+            .execute_transaction_without_commit((tx_env, recovered))?;
 
         // TIP-1016 enabled: use block_regular_gas_used (excludes state gas) for section
         // validation, matching block gas limit semantics. TIP-1016 disabled: use tx_gas_used.
         let block_gas_used = if self.evm().version().feature(evm2::EvmFeatures::EIP8037) {
-            execution_gas_used(&inner.result().result)
+            inner.result().result.execution_gas_used_after_refund()
         } else {
             inner.result().result.tx_gas_used()
         };
@@ -1010,15 +988,7 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         let gas_output = self.inner.commit_transaction(inner)?;
         self.record_committed_tx(next_section, block_gas_used, is_payment);
 
-        if self.evm().version().feature(evm2::EvmFeatures::EIP8037) {
-            Ok(GasOutput::new_with_regular(
-                gas_output.tx_gas_used(),
-                block_gas_used,
-                gas_output.state_gas_used(),
-            ))
-        } else {
-            Ok(gas_output)
-        }
+        Ok(gas_output)
     }
 
     fn execute_transaction_with_commit_condition(
@@ -1027,18 +997,6 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         f: impl FnOnce(&TxResult<TempoEvmTypes>, TxStateChanges<'_>) -> CommitChanges,
     ) -> Result<Option<GasOutput>, BlockExecutionError> {
         let (mut tx_env, recovered) = tx.into_parts();
-        if self.evm().version().feature(evm2::EvmFeatures::EIP8037) {
-            let result = self.execute_transaction_without_commit((tx_env, recovered))?;
-            if !f(
-                result.result(),
-                result.inner.result().pending_state.changes(),
-            )
-            .should_commit()
-            {
-                return Ok(None);
-            }
-            return self.commit_transaction(result).map(Some);
-        }
         // Remove any prewarming-specific context that was added to the tx env.
         tx_env.inner_mut().set_expiring_nonce_idx(None);
         let original = recovered.tx();
@@ -1046,6 +1004,9 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
         let tx_hash = *original.tx_hash();
         let is_payment = self.is_payment(original);
         let use_regular_gas = self.evm().version().feature(evm2::EvmFeatures::EIP8037);
+        if use_regular_gas {
+            self.validate_transaction_gas_limit(original.gas_limit())?;
+        }
         let (section, non_shared_gas_left, non_payment_gas_left) = (
             self.section,
             self.non_shared_gas_left,
@@ -1059,7 +1020,7 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
             (tx_env, recovered),
             |result, state_changes| {
                 let block_gas_used = if use_regular_gas {
-                    result.execution_gas_spent()
+                    result.execution_gas_used_after_refund()
                 } else {
                     result.tx_gas_used()
                 };
@@ -1105,22 +1066,7 @@ impl<'a> BlockExecutor for TempoBlockExecutor<'a> {
             return Ok(SealedBlock::seal(self).into_output());
         }
 
-        let block_gas_used = self.block_gas_used;
-        let use_regular_gas = self.evm().version().feature(evm2::EvmFeatures::EIP8037);
-        let (mut output, block_access_list) = self.inner.finish_with_block_access_list()?;
-
-        // TIP-1016 enabled: block header `gas_used` = block_regular_gas_used.
-        // State gas is charged to users (in receipts) but exempted from block
-        // capacity. block_regular_gas_used is accumulated per-tx as
-        // max(total_spent - state_spent - refunded, floor).
-        //
-        // TIP-1016 disabled: use the standard gas_used from the inner executor which equals
-        // cumulative_tx_gas_used (total_spent - refunded), matching the original
-        // block header semantics.
-        if use_regular_gas {
-            output.result.gas_used = block_gas_used;
-        }
-        Ok((output, block_access_list))
+        self.inner.finish_with_block_access_list()
     }
 
     fn into_state(self) -> reth_evm::BundleState {
@@ -1413,77 +1359,92 @@ mod tests {
 
     #[test]
     fn tip1016_blocks_and_receipts_meter_different_gas_dimensions() {
-        let chainspec = chainspec_with_general_gas_limit(&test_chainspec(), 30_000_000);
-        let caller = Address::repeat_byte(0x77);
-        let mut db = InMemoryDB::default();
-        db.insert_account_info(&caller, evm2::evm::AccountInfo::default().with_nonce(1));
-        let mut executor = TestExecutorBuilder {
-            general_gas_limit: 30_000_000,
-            shared_gas_limit: 0,
-            ..Default::default()
-        }
-        .with_spec(TempoHardfork::T17)
-        .with_epoch_length(100)
-        .build(db, &chainspec);
-        let mut block = *executor.evm().block();
-        block.basefee = U256::ZERO;
-        executor.evm_mut().set_block(block);
-        executor.enable_block_access_list_builder();
-        assert!(executor.validate_transaction_gas_limit(70_000_000).is_ok());
-        let mut paid = 0;
-        let mut execution = 0;
-        for nonce in 1..=3 {
-            let tx = TempoTxEnvelope::Legacy(Signed::new_unhashed(
-                TxLegacy {
-                    chain_id: Some(chainspec.chain().id()),
-                    nonce,
-                    gas_limit: 70_000_000,
-                    to: TxKind::Create,
-                    input: alloy_primitives::bytes!("6160006000f3"),
-                    ..Default::default()
-                },
-                Signature::test_signature(),
-            ));
-            let gas = if nonce == 3 {
-                executor
-                    .execute_transaction_with_commit_condition(
-                        Recovered::new_unchecked(tx, caller),
-                        |result, _| {
+        let run = |in_place: bool| {
+            let chainspec = chainspec_with_general_gas_limit(&test_chainspec(), 30_000_000);
+            let caller = Address::repeat_byte(0x77);
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(&caller, evm2::evm::AccountInfo::default().with_nonce(1));
+            let mut executor = TestExecutorBuilder {
+                general_gas_limit: 30_000_000,
+                shared_gas_limit: 0,
+                ..Default::default()
+            }
+            .with_spec(TempoHardfork::T17)
+            .with_epoch_length(100)
+            .build(db, &chainspec);
+            let mut block = *executor.evm().block();
+            block.basefee = U256::ZERO;
+            executor.evm_mut().set_block(block);
+            executor.enable_block_access_list_builder();
+            assert!(executor.validate_transaction_gas_limit(70_000_000).is_ok());
+            let mut paid = 0;
+            let mut execution = 0;
+            for nonce in 1..=3 {
+                let tx = TempoTxEnvelope::Legacy(Signed::new_unhashed(
+                    TxLegacy {
+                        chain_id: Some(chainspec.chain().id()),
+                        nonce,
+                        gas_limit: 70_000_000,
+                        to: TxKind::Create,
+                        input: alloy_primitives::bytes!("6160006000f3"),
+                        ..Default::default()
+                    },
+                    Signature::test_signature(),
+                ));
+                let tx = Recovered::new_unchecked(tx, caller);
+                let gas = if in_place {
+                    if nonce == 2 {
+                        let receipts = executor.receipts().len();
+                        assert_eq!(
+                            executor
+                                .execute_transaction_with_commit_condition(
+                                    tx.clone(),
+                                    |result, _| {
+                                        assert!(result.status);
+                                        CommitChanges::No
+                                    }
+                                )
+                                .unwrap(),
+                            None
+                        );
+                        assert_eq!(executor.receipts().len(), receipts);
+                    }
+                    executor
+                        .execute_transaction_with_commit_condition(tx, |result, _| {
                             assert!(result.status);
                             CommitChanges::Yes
-                        },
-                    )
-                    .unwrap()
-                    .unwrap()
-            } else {
-                let result = executor
-                    .execute_transaction_without_commit(Recovered::new_unchecked(tx, caller))
-                    .unwrap();
-                assert!(result.result().status);
-                assert_eq!(result.state_gas_used(), 468_000 + 24_576 * 2_300);
-                executor.commit_transaction(result).unwrap()
-            };
-            assert_eq!(gas.state_gas_used(), 468_000 + 24_576 * 2_300);
-            paid += gas.tx_gas_used();
-            execution += gas.regular_gas_used();
+                        })
+                        .unwrap()
+                        .unwrap()
+                } else {
+                    let result = executor.execute_transaction_without_commit(tx).unwrap();
+                    assert!(result.result().status);
+                    assert_eq!(result.state_gas_used(), 468_000 + 24_576 * 2_300);
+                    executor.commit_transaction(result).unwrap()
+                };
+                assert_eq!(gas.state_gas_used(), 468_000 + 24_576 * 2_300);
+                paid += gas.tx_gas_used();
+                execution += gas.regular_gas_used();
+                assert_eq!(
+                    gas.regular_gas_used(),
+                    gas.tx_gas_used() - gas.state_gas_used()
+                );
+                assert_eq!(
+                    executor.receipts().last().unwrap().cumulative_gas_used,
+                    paid
+                );
+            }
+            assert!(paid > 3 * 30_000_000);
+            let (output, bal) = executor.finish_with_block_access_list().unwrap();
+            assert_eq!(output.result.gas_used, execution);
+            assert!(output.result.gas_used < 20_000_000);
             assert_eq!(
-                gas.regular_gas_used(),
-                gas.tx_gas_used() - gas.state_gas_used()
-            );
-            assert_eq!(
-                executor.receipts().last().unwrap().cumulative_gas_used,
+                output.result.receipts.last().unwrap().cumulative_gas_used,
                 paid
             );
-        }
-        assert!(paid > 3 * 30_000_000);
-        let (output, bal) = executor.finish_with_block_access_list().unwrap();
-        assert_eq!(output.result.gas_used, execution);
-        assert!(output.result.gas_used < 20_000_000);
-        assert_eq!(
-            output.result.receipts.last().unwrap().cumulative_gas_used,
-            paid
-        );
-        assert!(bal.is_some());
+            (output.result.gas_used, output.result.receipts, bal.unwrap())
+        };
+        assert_eq!(run(true), run(false));
     }
 
     #[test]
@@ -1495,10 +1456,10 @@ mod tests {
             floor_gas: 53_000,
             ..Default::default()
         };
-        assert_eq!(execution_gas_used(&result), 53_000);
+        assert_eq!(result.execution_gas_used_after_refund(), 53_000);
         assert_eq!(result.tx_gas_used(), 295_000);
         result.floor_gas = 21_000;
-        assert_eq!(execution_gas_used(&result), 50_000);
+        assert_eq!(result.execution_gas_used_after_refund(), 50_000);
     }
 
     #[test]

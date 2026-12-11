@@ -4,13 +4,13 @@
 //! Unlike the Tempo L1 `TempoBlockExecutor`, this executor does **not** enforce subblock
 //! ordering, shared-gas accounting, or the end-of-block subblock metadata system transaction.
 
-use alloy_consensus::{Transaction as _, TxReceipt as _, transaction::TxHashRef as _};
+use alloy_consensus::TxReceipt as _;
 use alloy_eip7928::{BlockAccessIndex, BlockAccessList};
 use alloy_primitives::{Address, Bytes, TxKind};
 use alloy_sol_types::{SolCall as _, SolEvent as _};
 use evm2::{
     SpecId, TxResultWithState,
-    block::ethereum::execution::map_transaction_error,
+    block::ethereum::BlockGasPolicy,
     bytecode::Bytecode,
     evm::{Bal, HISTORY_STORAGE_ADDRESS, PendingState, SystemTx},
 };
@@ -30,7 +30,6 @@ use tempo_contracts::{
 };
 use tempo_evm::{
     TempoBlockExecutionCtx, TempoEvmTypes, TempoReceiptBuilder, deploy_precompile_at_boundary,
-    execution_gas_used,
 };
 use tempo_primitives::{TempoReceipt, TempoTxEnvelope, TempoTxType};
 use zone_chainspec::ZoneChainSpec;
@@ -234,7 +233,6 @@ pub struct ZoneBlockExecutor<'a> {
     inner: EthBlockExecutor<'a, TempoEvmTypes, TempoReceiptBuilder>,
     phase: ZoneBlockPhase,
     prague_active: bool,
-    execution_gas_used: u64,
 }
 
 impl<'a> ZoneBlockExecutor<'a> {
@@ -246,16 +244,17 @@ impl<'a> ZoneBlockExecutor<'a> {
     ) -> Self {
         let prague_active =
             chain_spec.is_prague_active_at_timestamp(evm.block().timestamp.saturating_to::<u64>());
+        let mut inner =
+            EthBlockExecutor::new(evm, ctx.inner, chain_spec, TempoReceiptBuilder::default());
+        if inner.evm().version().feature(evm2::EvmFeatures::EIP8037) {
+            inner
+                .inner
+                .set_block_gas_policy(BlockGasPolicy::ExecutionOnly);
+        }
         Self {
-            inner: EthBlockExecutor::new(
-                evm,
-                ctx.inner,
-                chain_spec,
-                TempoReceiptBuilder::default(),
-            ),
+            inner,
             phase: ZoneBlockPhase::AwaitingAdvanceTempo,
             prague_active,
-            execution_gas_used: 0,
         }
     }
 
@@ -263,8 +262,8 @@ impl<'a> ZoneBlockExecutor<'a> {
     ///
     /// With [`Self::with_executor_state`] this executes one transaction from its exact prestate
     /// (as `tempo-corpus` does), not a whole block. The inner executor's separate regular/state
-    /// block gas counters and the TIP-1016 execution gas counter are not restored. They
-    /// only gate block-gas admission, which a canonical transaction passes either way.
+    /// block gas counters are not restored. They only gate block-gas admission, which a
+    /// canonical transaction passes either way.
     #[doc(hidden)]
     pub fn executor_state(&self) -> ZoneExecutorState {
         ZoneExecutorState {
@@ -285,10 +284,10 @@ impl<'a> ZoneBlockExecutor<'a> {
     }
 
     /// Validate TIP-1016 capacity against committed execution gas, including detached results.
-    fn validate_execution_gas(&self, gas_used: u64) -> Result<u64, BlockExecutionError> {
+    fn validate_execution_gas(&self, gas_used: u64) -> Result<(), BlockExecutionError> {
         let block_gas_limit = self.inner.evm().block().gas_limit.to::<u64>();
         let available = block_gas_limit
-            .checked_sub(self.execution_gas_used)
+            .checked_sub(self.inner.inner.block_regular_gas_used)
             .ok_or_else(|| {
                 BlockValidationError::msg(
                     "committed execution gas exceeds the zone block gas limit",
@@ -303,9 +302,7 @@ impl<'a> ZoneBlockExecutor<'a> {
                 .into(),
             );
         }
-        self.execution_gas_used
-            .checked_add(gas_used)
-            .ok_or_else(|| BlockValidationError::msg("zone block execution gas overflow").into())
+        Ok(())
     }
 
     /// Clears the code of [`T15_REMOVED_PREDEPLOYS`], keeping their balance, nonce, and storage.
@@ -396,34 +393,12 @@ impl<'a> BlockExecutor for ZoneBlockExecutor<'a> {
 
         let next_phase = self.phase.validate_transaction(recovered.tx())?;
 
-        let inner = if self.evm().version().feature(evm2::EvmFeatures::EIP8037) {
-            // Reth also caps state gas. Use the zone's execution-only admission check instead.
-            self.validate_transaction_gas_limit(recovered.tx().gas_limit())?;
-            if self.evm().state().bal_builder().is_some() {
-                let index = u64::try_from(self.inner.receipts().len())
-                    .map_err(|_| BlockValidationError::msg("zone block access index overflow"))?
-                    .checked_add(1)
-                    .ok_or_else(|| BlockValidationError::msg("zone block access index overflow"))?;
-                self.inner
-                    .set_block_access_index(BlockAccessIndex::new(index));
-            }
-            let original = recovered.tx();
-            let result = self
-                .inner
-                .evm_mut()
-                .transact(&tx_env)
-                .map_err(|error| map_transaction_error(error, *original.tx_hash()))?
-                .detach();
-            self.validate_execution_gas(execution_gas_used(&result.result))?;
-            EthTransactionResultWithState::new(
-                result,
-                original.tx_type(),
-                original.blob_gas_used().unwrap_or_default(),
-            )
-        } else {
-            self.inner
-                .execute_transaction_without_commit((tx_env, recovered))?
-        };
+        let inner = self
+            .inner
+            .execute_transaction_without_commit((tx_env, recovered))?;
+        if self.evm().version().feature(evm2::EvmFeatures::EIP8037) {
+            self.validate_execution_gas(inner.result().result.execution_gas_used_after_refund())?;
+        }
         validate_pending_state(&inner.result().pending_state)
             .map_err(BlockExecutionError::other)?;
 
@@ -434,28 +409,18 @@ impl<'a> BlockExecutor for ZoneBlockExecutor<'a> {
         &mut self,
         output: Self::TransactionResultWithState,
     ) -> Result<GasOutput, BlockExecutionError> {
-        let execution_gas = self
-            .evm()
-            .version()
-            .feature(evm2::EvmFeatures::EIP8037)
-            .then(|| execution_gas_used(&output.inner.result().result));
-        let cumulative_execution_gas = execution_gas
-            .map(|gas| self.validate_execution_gas(gas))
-            .transpose()?;
+        if self.evm().version().feature(evm2::EvmFeatures::EIP8037) {
+            self.validate_execution_gas(
+                output
+                    .inner
+                    .result()
+                    .result
+                    .execution_gas_used_after_refund(),
+            )?;
+        }
         let gas_output = self.inner.commit_transaction(output.inner)?;
         self.phase.advance_to(output.next_phase);
-        if let Some(cumulative) = cumulative_execution_gas {
-            self.execution_gas_used = cumulative;
-        }
-        Ok(if let Some(execution_gas) = execution_gas {
-            GasOutput::new_with_regular(
-                gas_output.tx_gas_used(),
-                execution_gas,
-                gas_output.state_gas_used(),
-            )
-        } else {
-            gas_output
-        })
+        Ok(gas_output)
     }
 
     fn finish_with_block_access_list(
@@ -509,7 +474,6 @@ impl<'a> BlockExecutor for ZoneBlockExecutor<'a> {
             .into());
         }
 
-        let use_execution_gas = self.evm().version().feature(evm2::EvmFeatures::EIP8037);
         if self.inner.evm().config_spec_id().is_t13() {
             // TIP-1119: omit Ethereum requests and post-execution system calls. Both are gated on
             // Prague, so finish under Shanghai rules. Zones reject withdrawals and pay no block
@@ -518,9 +482,6 @@ impl<'a> BlockExecutor for ZoneBlockExecutor<'a> {
         }
 
         let (mut output, block_access_list) = self.inner.finish_with_block_access_list()?;
-        if use_execution_gas {
-            output.result.gas_used = self.execution_gas_used;
-        }
         strip_bundle_commitment_overlays(&mut output.state);
         Ok((output, block_access_list))
     }
@@ -554,13 +515,8 @@ impl<'a> BlockExecutor for ZoneBlockExecutor<'a> {
         &mut self,
         transaction_gas_limit: u64,
     ) -> Result<(), BlockExecutionError> {
-        if self.evm().version().feature(evm2::EvmFeatures::EIP8037) {
-            let execution_limit = transaction_gas_limit.min(self.evm().version().tx_gas_limit_cap);
-            self.validate_execution_gas(execution_limit).map(|_| ())
-        } else {
-            self.inner
-                .validate_transaction_gas_limit(transaction_gas_limit)
-        }
+        self.inner
+            .validate_transaction_gas_limit(transaction_gas_limit)
     }
 
     fn convert_block_access_list(
@@ -590,7 +546,9 @@ impl<'a> BlockExecutor for ZoneBlockExecutor<'a> {
 mod tests {
     use super::*;
 
-    use alloy_consensus::{Header, Sealable as _, SignableTransaction, TxLegacy};
+    use alloy_consensus::{
+        Header, Sealable as _, SignableTransaction, TxLegacy, transaction::TxHashRef as _,
+    };
     use alloy_eips::{
         eip2935::{HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE},
         eip4788::BEACON_ROOTS_ADDRESS,
@@ -735,22 +693,6 @@ mod tests {
                 executor.evm().version().chain_id,
                 70_000_000,
             );
-            if nonce == 1 {
-                // This was the zone execution path before the TIP-1016 admission override.
-                let error = executor
-                    .inner
-                    .execute_transaction_without_commit(tx.clone())
-                    .unwrap_err();
-                assert!(matches!(
-                    error,
-                    BlockExecutionError::Validation(
-                        BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
-                            transaction_gas_limit: 70_000_000,
-                            block_available_gas: 30_000_000,
-                        }
-                    )
-                ));
-            }
             let gas = if nonce == 2 {
                 assert_eq!(
                     executor
@@ -761,7 +703,7 @@ mod tests {
                         .unwrap(),
                     None
                 );
-                assert_eq!(executor.execution_gas_used, execution);
+                assert_eq!(executor.inner.inner.block_regular_gas_used, execution);
                 assert_eq!(executor.receipts().len(), 1);
                 executor
                     .execute_transaction_with_commit_condition(tx, |result, _| {
@@ -826,12 +768,12 @@ mod tests {
             70_000_000,
         );
         let result = executor.execute_transaction_without_commit(tx).unwrap();
-        let gas_used = execution_gas_used(&result.result().result);
-        executor.execution_gas_used = 30_000_000 - gas_used + excess;
+        let gas_used = result.result().result.execution_gas_used_after_refund();
+        executor.inner.inner.block_regular_gas_used = 30_000_000 - gas_used + excess;
         let committed = executor.commit_transaction(result);
         if excess == 0 {
             assert_eq!(committed.unwrap().regular_gas_used(), gas_used);
-            assert_eq!(executor.execution_gas_used, 30_000_000);
+            assert_eq!(executor.inner.inner.block_regular_gas_used, 30_000_000);
             assert_eq!(executor.receipts().len(), 1);
         } else {
             assert!(
@@ -850,7 +792,7 @@ mod tests {
         let config = crate::zone_evm::tests::config(MockL1Reader::default());
         let db = crate::zone_evm::tests::sender_db(Address::repeat_byte(0x77));
         let mut executor = gas_executor(&config, db, true, 30_000_000);
-        executor.execution_gas_used = 20_000_000;
+        executor.inner.inner.block_regular_gas_used = 20_000_000;
         let cap = executor.evm().version().tx_gas_limit_cap;
         let tx = gas_tx(
             1,
@@ -868,7 +810,7 @@ mod tests {
                 transaction_gas_limit, block_available_gas: 10_000_000,
             }
         ) if transaction_gas_limit == cap));
-        assert_eq!(executor.execution_gas_used, 20_000_000);
+        assert_eq!(executor.inner.inner.block_regular_gas_used, 20_000_000);
         assert!(executor.receipts().is_empty());
     }
 

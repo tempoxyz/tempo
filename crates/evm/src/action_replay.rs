@@ -59,7 +59,7 @@ impl TempoBlockExecutor<'_> {
         let cfg = self.evm().version();
         let gas = &result;
         let block_gas_used = if cfg.feature(evm2::EvmFeatures::EIP8037) {
-            crate::block::execution_gas_used(gas)
+            gas.execution_gas_used_after_refund()
         } else {
             gas.tx_gas_used()
         };

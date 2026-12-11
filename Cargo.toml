@@ -450,10 +450,10 @@ smolgen = { version = "0.1.2", features = ["build", "cargo", "emit_and_set", "gi
 inkwell = { git = "https://github.com/TheDan64/inkwell", rev = "c9d9734ae17dbaf1d9902dab3b8ee9d2041781ff" }
 
 # Use the same evm2 1.0.0 API patch across Tempo and Reth.
-evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "f1538134f00d78cd04eecc479cf9d8ba04109c16" }
-evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "f1538134f00d78cd04eecc479cf9d8ba04109c16" }
-evm2-jit = { git = "https://github.com/alloy-rs/evm2", rev = "f1538134f00d78cd04eecc479cf9d8ba04109c16" }
-evm2-macros = { git = "https://github.com/alloy-rs/evm2", rev = "f1538134f00d78cd04eecc479cf9d8ba04109c16" }
+evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "79503bb315079bde0d61d32591a61fc97b3fbbd9" }
+evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "79503bb315079bde0d61d32591a61fc97b3fbbd9" }
+evm2-jit = { git = "https://github.com/alloy-rs/evm2", rev = "79503bb315079bde0d61d32591a61fc97b3fbbd9" }
+evm2-macros = { git = "https://github.com/alloy-rs/evm2", rev = "79503bb315079bde0d61d32591a61fc97b3fbbd9" }
 
 # [patch."https://github.com/paradigmxyz/reth"]
 # reth-basic-payload-builder = { path = "../reth/crates/payload/basic" }
