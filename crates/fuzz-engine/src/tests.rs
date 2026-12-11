@@ -59,6 +59,7 @@ use tempo_invariants::{
     storage_credits, tip20, tx, validator_config, virtual_addresses,
 };
 use tempo_precompiles::{
+    nonce::NonceManager,
     storage::StorageKey as _,
     storage_credits::StorageCredits,
     storage_layout,
@@ -3874,4 +3875,38 @@ fn the_transaction_gas_cap_rises_at_t1a() {
 
     let outcome = run_clean(genesis(), block(TempoHardfork::T1A, MODERATO_T1A_TIMESTAMP));
     assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+}
+
+#[test]
+fn an_aa_transaction_advances_only_the_2d_nonce_key_it_signs() {
+    let (signed_key, other_key) = (U256::ONE, U256::from(51));
+    let manager = NonceManager::new();
+    let nonces = &manager.nonces[SENDER];
+    let mut nonce_manager = genesis_state()
+        .accounts
+        .remove(&NONCE_PRECOMPILE_ADDRESS)
+        .unwrap_or_default();
+    nonce_manager.storage.extend([
+        (nonces[signed_key].slot(), U256::from(2)),
+        (nonces[other_key].slot(), U256::from(4)),
+    ]);
+    let aa = encode_aa(TempoTransaction {
+        nonce_key: signed_key,
+        nonce: 2,
+        fee_token: Some(PATH_USD_ADDRESS),
+        ..aa_base()
+    });
+    let outcome = run_clean(
+        PreState::Genesis(one_account(NONCE_PRECOMPILE_ADDRESS, nonce_manager)),
+        vec![judged_block(vec![aa])],
+    );
+    assert_eq!(outcome.receipts[0].outcome, TxOutcome::Success);
+    assert_eq!(counts(&outcome, tx::PROTOCOL_NONCE), (1, 1, 0));
+    let nonce_changes: Vec<_> = storage_at(&outcome.state_diff.total, NONCE_PRECOMPILE_ADDRESS)
+        .map(|change| (change.slot, change.before, change.after))
+        .collect();
+    assert_eq!(
+        nonce_changes,
+        [(nonces[signed_key].slot(), U256::from(2), U256::from(3))]
+    );
 }

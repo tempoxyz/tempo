@@ -19,7 +19,7 @@ use tempo_hardfork::constants::gas::EXPIRING_NONCE_GAS;
 use tempo_precompiles::{
     account_keychain::AccountKeychain,
     nonce,
-    storage::{Mapping, Slot, StorageKey as _},
+    storage::{Slot, StorageKey as _},
     tip_fee_manager::{DEFAULT_FEE_TOKEN, TipFeeManager},
     tip20::TIP20Token,
 };
@@ -234,32 +234,35 @@ pub const CHECKS: &[Check<Tx>] = &[
 pub const STATE_CHECKS: &[Check<TxState>] = &[
     check! {
         id: PROTOCOL_NONCE,
-        doc: "A protocol-nonce transaction matches the sender's pre-transaction nonce and advances it by exactly one, even when a CREATE's initcode reverts or halts, unless the sender has code or the transaction carries an authorization list (it may then advance further) or, on T1/T1A, a CREATE transaction with a key authorization halts (by at most one). An ordinary 2D-nonce transaction matches the sender's pre-transaction 2D nonce for its key and advances it by one. A 2D-nonce or expiring-nonce transaction from a sender without code and without an authorization list advances the protocol nonce by one if it is a successful CREATE (none at u64::MAX) and otherwise leaves it unchanged. An expiring-nonce transaction leaves the sender's 2D nonces unchanged.",
+        doc: "A protocol-nonce transaction matches the sender's pre-transaction nonce and advances it by exactly one, even when a CREATE's initcode reverts or halts, unless the sender has code or the transaction carries an authorization list (it may then advance further) or, on T1/T1A, a CREATE transaction with a key authorization halts (by at most one). An ordinary 2D-nonce transaction matches the sender's pre-transaction 2D nonce for its key and advances it by one, and no transaction changes any other 2D nonce, of its sender or of any other account. A 2D-nonce or expiring-nonce transaction from a sender without code and without an authorization list advances the protocol nonce by one if it is a successful CREATE (none at u64::MAX) and otherwise leaves it unchanged.",
         covers: ["TEMPO-NONCE1", "TEMPO-NONCE2", "TEMPO-TX3", "TEMPO-TX4", "E6", "C7"],
         judge: |state: &TxState| {
             let envelope = state.tx.inner();
-            let is_expiring = is_expiring_nonce(&state.tx);
-            if is_expiring && state.touched_2d_nonce {
-                return ensure!(false, "expiring-nonce tx modified sender {} 2D nonce", state.tx.signer());
+            // The ordinary 2D-nonce transaction whose key the sender signs.
+            let signed_2d = match envelope {
+                TempoTxEnvelope::AA(aa) if !aa.tx().nonce_key.is_zero() && !is_expiring_nonce(&state.tx) => Some(aa.tx()),
+                _ => None,
+            };
+            if let Some((account, key, nonce_2d)) = state.nonces_2d.iter().find(|(account, key, _)| *account != state.tx.signer() || signed_2d.is_none_or(|aa| *key != aa.nonce_key)) {
+                return ensure!(false, "tx moved account {account} 2D nonce for key {key} {} -> {}", nonce_2d.before, nonce_2d.after);
             }
-            let mut checked_2d = is_expiring;
-            if let TempoTxEnvelope::AA(aa) = envelope && !aa.tx().nonce_key.is_zero() && !is_expiring {
-                checked_2d = true;
-                let Some(nonce_2d) = state.nonce_2d else {
-                    return ensure!(false, "sender {} 2D nonce for key {} did not advance", state.tx.signer(), aa.tx().nonce_key);
+            if let Some(aa) = signed_2d {
+                // Every other change was rejected above, so any left is the signed key's.
+                let Some((_, _, nonce_2d)) = state.nonces_2d.first() else {
+                    return ensure!(false, "sender {} 2D nonce for key {} did not advance", state.tx.signer(), aa.nonce_key);
                 };
-                if nonce_2d.before != aa.tx().nonce {
-                    return ensure!(false, "sender {} pre-tx 2D nonce {} for key {} != tx nonce {}", state.tx.signer(), nonce_2d.before, aa.tx().nonce_key, aa.tx().nonce);
+                if nonce_2d.before != aa.nonce {
+                    return ensure!(false, "sender {} pre-tx 2D nonce {} for key {} != tx nonce {}", state.tx.signer(), nonce_2d.before, aa.nonce_key, aa.nonce);
                 }
                 let Some(expected) = nonce_2d.before.checked_add(1) else {
-                    return ensure!(false, "sender {} 2D nonce for key {} overflowed u64", state.tx.signer(), aa.tx().nonce_key);
+                    return ensure!(false, "sender {} 2D nonce for key {} overflowed u64", state.tx.signer(), aa.nonce_key);
                 };
                 if nonce_2d.after != expected {
-                    return ensure!(false, "sender {} 2D nonce for key {} became {}, expected {expected}", state.tx.signer(), aa.tx().nonce_key, nonce_2d.after);
+                    return ensure!(false, "sender {} 2D nonce for key {} became {}, expected {expected}", state.tx.signer(), aa.nonce_key, nonce_2d.after);
                 }
             }
             let Some(sender) = state.sender else {
-                return checked_2d.then(|| ensure!(true, "")).flatten();
+                return ensure!(true, "");
             };
             let has_create = match envelope {
                 TempoTxEnvelope::AA(aa) => aa.tx().calls.iter().any(|call| call.to.is_create()),
@@ -370,8 +373,8 @@ impl Checked<TempoHardfork> for Tx {
 pub struct TxState {
     pub tx: Arc<Tx>,
     pub sender: Option<Change<AccountState>>,
-    pub nonce_2d: Option<Change<u64>>,
-    pub touched_2d_nonce: bool,
+    /// Every 2D nonce the transaction changed, by account and nonce key, in order.
+    pub nonces_2d: Vec<(Address, U256, Change<u64>)>,
     pub created_slots: u64,
     pub created_contracts: u64,
     pub created_code_bytes: u64,
@@ -401,28 +404,17 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         return;
     };
     let sender = reader.account(tx.signer());
-    let is_expiring = is_expiring_nonce(tx);
-    let touched_2d_nonce = is_expiring
-        && Mapping::<U256, u64>::new(
-            tx.signer().mapping_slot(nonce::slots::NONCES),
-            NONCE_PRECOMPILE_ADDRESS,
-        )
+    let nonces_2d = nonce::NonceManager::new()
+        .nonces
         .changed(diff)
         .into_iter()
-        .any(|(_, slot)| slot.changed(diff).is_some());
-    let nonce_2d = match tx.inner() {
-        TempoTxEnvelope::AA(aa) if !aa.tx().nonce_key.is_zero() && !is_expiring => {
-            Slot::<u64>::new(
-                aa.tx()
-                    .nonce_key
-                    .mapping_slot(tx.signer().mapping_slot(nonce::slots::NONCES)),
-                NONCE_PRECOMPILE_ADDRESS,
-            )
-            .changed(diff)
-        }
-        _ => None,
-    };
-    let expiring_nonce_seen = if is_expiring {
+        .flat_map(|(account, keys)| {
+            keys.changed(diff)
+                .into_iter()
+                .filter_map(move |(key, nonce)| Some((account, key, nonce.changed(diff)?)))
+        })
+        .collect();
+    let expiring_nonce_seen = if is_expiring_nonce(tx) {
         let replay_hash = if tx.block.spec.is_t1b() {
             tx.inner().unique_tx_identifier(tx.signer())
         } else {
@@ -571,8 +563,7 @@ pub(crate) fn check<R: Reader>(reader: &mut R, scope: &Scope<'_>) {
         &TxState {
             tx: Arc::clone(tx),
             sender,
-            nonce_2d,
-            touched_2d_nonce,
+            nonces_2d,
             created_slots,
             created_contracts,
             created_code_bytes,
@@ -760,8 +751,7 @@ pub(crate) mod tests {
                 before: account(before),
                 after: account(after),
             }),
-            nonce_2d: None,
-            touched_2d_nonce: false,
+            nonces_2d: Vec::new(),
             created_slots: 0,
             created_contracts: 0,
             created_code_bytes: 0,
@@ -1419,7 +1409,31 @@ pub(crate) mod tests {
             ),
         ] {
             let mut state = nonce_state(Arc::clone(&tx_2d), 7, after);
-            state.nonce_2d = nonce_2d;
+            state.nonces_2d = Vec::from_iter(nonce_2d.map(|nonce| (SENDER, U256::ONE, nonce)));
+            assert_eq!(fired_state(&state), expect(broken));
+        }
+        // Beside the signed key's bump, a change to another key of the sender or to another
+        // account's key is unauthorized.
+        let [other] = actors();
+        let signed_bump = (
+            SENDER,
+            U256::ONE,
+            Change {
+                before: 0,
+                after: 1,
+            },
+        );
+        let stray_bump = Change {
+            before: 4,
+            after: 5,
+        };
+        for (stray, broken) in [
+            (None, false),
+            (Some((SENDER, U256::from(51), stray_bump)), true),
+            (Some((other, U256::ONE, stray_bump)), true),
+        ] {
+            let mut state = nonce_state(Arc::clone(&tx_2d), 7, 7);
+            state.nonces_2d = [signed_bump].into_iter().chain(stray).collect();
             assert_eq!(fired_state(&state), expect(broken));
         }
         let tx_2d_create = Arc::new(aa_tx(
@@ -1445,7 +1459,7 @@ pub(crate) mod tests {
             (None, true),
         ] {
             let mut state = nonce_state(Arc::clone(&tx_2d_create), 7, 8);
-            state.nonce_2d = nonce_2d;
+            state.nonces_2d = Vec::from_iter(nonce_2d.map(|nonce| (SENDER, U256::ONE, nonce)));
             assert_eq!(fired_state(&state), expect(broken));
         }
         for (outcome, before, after, broken) in [
@@ -1457,10 +1471,7 @@ pub(crate) mod tests {
             let mut tx = (*tx_2d_create).clone();
             tx.outcome = outcome;
             let mut state = nonce_state(Arc::new(tx), before, after);
-            state.nonce_2d = Some(Change {
-                before: 0,
-                after: 1,
-            });
+            state.nonces_2d = vec![signed_bump];
             assert_eq!(fired_state(&state), expect(broken));
         }
 
@@ -1499,7 +1510,7 @@ pub(crate) mod tests {
             SENDER,
         ));
         let mut expiring_touched = nonce_state(expiring, 7, 7);
-        expiring_touched.touched_2d_nonce = true;
+        expiring_touched.nonces_2d = vec![signed_bump];
         assert_eq!(fired_state(&expiring_touched), [PROTOCOL_NONCE]);
 
         let key_auth = KeyAuthorization::unrestricted(1, SignatureType::Secp256k1, SPONSOR)
