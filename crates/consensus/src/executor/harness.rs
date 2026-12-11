@@ -13,7 +13,7 @@
 
 use commonware_cryptography::{Digested, Digestible as _};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     future::Future,
     sync::{
         Arc,
@@ -50,17 +50,17 @@ use crate::{
 };
 
 /// The genesis digest all harness chains hang off.
-pub(super) const GENESIS: Digest = Digest(B256::repeat_byte(0x1e));
+pub(crate) const GENESIS: Digest = Digest(B256::repeat_byte(0x1e));
 
 /// How many 1ms polls [`Harness::wait_until`] attempts before failing.
 const WAIT_ATTEMPTS: usize = 5_000;
 
-pub(super) fn round(view: u64) -> Round {
+pub(crate) fn round(view: u64) -> Round {
     Round::new(Epoch::zero(), View::new(view))
 }
 
 /// Builds a block constructed in `view` at `height` on top of `parent`.
-pub(super) fn make_block(view: u64, height: u64, parent: Digest) -> Block {
+pub(crate) fn make_block(view: u64, height: u64, parent: Digest) -> Block {
     make_block_with_proposer(
         view,
         height,
@@ -69,8 +69,20 @@ pub(super) fn make_block(view: u64, height: u64, parent: Digest) -> Block {
     )
 }
 
-pub(super) fn make_block_with_proposer(
+pub(crate) fn make_block_with_proposer(
     view: u64,
+    height: u64,
+    parent: Digest,
+    proposer: tempo_primitives::ed25519::PublicKey,
+) -> Block {
+    make_block_with_parent_view(view, view.saturating_sub(1), height, parent, proposer)
+}
+
+/// Builds a block constructed in `view` at `height` on top of `parent`,
+/// which was proposed in `parent_view`.
+pub(crate) fn make_block_with_parent_view(
+    view: u64,
+    parent_view: u64,
     height: u64,
     parent: Digest,
     proposer: tempo_primitives::ed25519::PublicKey,
@@ -85,7 +97,7 @@ pub(super) fn make_block_with_proposer(
             consensus_context: Some(TempoConsensusContext {
                 epoch: 0,
                 view,
-                parent_view: view.saturating_sub(1),
+                parent_view,
                 proposer,
             }),
             ..Default::default()
@@ -96,7 +108,7 @@ pub(super) fn make_block_with_proposer(
 
 /// Wraps `block` in a [`TempoBuiltPayload`] the way the payload builder
 /// would deliver it.
-pub(super) fn built_payload(block: &Block) -> TempoBuiltPayload {
+pub(crate) fn built_payload(block: &Block) -> TempoBuiltPayload {
     let recovered = RecoveredBlock::new_sealed(block.block().clone(), Vec::new());
     TempoBuiltPayload::new(
         EthBuiltPayload::new(Arc::new(recovered), U256::ZERO, None, None),
@@ -110,13 +122,13 @@ pub(super) fn built_payload(block: &Block) -> TempoBuiltPayload {
 
 /// Payload attributes for build requests; contents are irrelevant to the
 /// executor, which passes them through opaquely.
-pub(super) fn attributes() -> TempoPayloadAttributes {
+pub(crate) fn attributes() -> TempoPayloadAttributes {
     TempoPayloadAttributes::new(None, 0, 0, Bytes::new(), None)
 }
 
 /// A recorded engine-API call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ElCall {
+pub(crate) enum ElCall {
     NewPayload(Digest),
     Fcu {
         head: Digest,
@@ -128,16 +140,16 @@ pub(super) enum ElCall {
 
 /// The ordinary FCU sent when a genesis-only fake has no finalized marker.
 /// Zero is the Engine API's "unset" sentinel for safe/finalized, not the head.
-pub(super) const STARTUP_FCU: (Digest, Digest, bool) = (GENESIS, Digest(B256::ZERO), false);
+pub(crate) const STARTUP_FCU: (Digest, Digest, bool) = (GENESIS, Digest(B256::ZERO), false);
 
-pub(super) const STARTUP_FCU_CALL: ElCall = ElCall::Fcu {
+pub(crate) const STARTUP_FCU_CALL: ElCall = ElCall::Fcu {
     head: GENESIS,
     finalized: Digest(B256::ZERO),
     with_attrs: false,
 };
 
 /// Test constructor for the executor's forkchoice-state convention.
-pub(super) trait ForkchoiceStateExt {
+pub(crate) trait ForkchoiceStateExt {
     /// Constructs a state from its `(finalized, head)` pair, setting safe to
     /// finalized as the executor does.
     fn from_finalized_head(finalized: Digest, head: Digest) -> Self;
@@ -164,6 +176,9 @@ struct ElState {
     canonical: BTreeMap<u64, B256>,
     head: B256,
     finalized: Option<BlockNumHash>,
+    /// Blocks the execution layer rejects, together with every descendant
+    /// submitted after them, like Reth's invalid-header cache.
+    invalid: HashSet<B256>,
 }
 
 enum ScriptedResult<T> {
@@ -273,6 +288,10 @@ struct FakeExecutionInner {
     durable: watch::Sender<Option<BlockNumHash>>,
     /// Only [`FakeExecution::persist`] moves the durable tip while set.
     manual_persistence: AtomicBool,
+    /// Holds every new-payload and forkchoice-update response while set.
+    engine_held: watch::Sender<bool>,
+    /// The head of the forkchoice update that registered each payload build.
+    payload_parents: Mutex<HashMap<PayloadId, B256>>,
 }
 
 /// Records cancellation when an unresolved fake payload future is dropped.
@@ -297,14 +316,14 @@ impl Drop for PayloadResolutionGuard {
 
 /// A stateful fake of the execution layer.
 #[derive(Clone)]
-pub(super) struct FakeExecution {
+pub(crate) struct FakeExecution {
     inner: Arc<FakeExecutionInner>,
 }
 
 impl FakeExecution {
     /// A fake whose chain consists only of the genesis block, with no
     /// finalized marker set.
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let genesis = GENESIS.0;
         Self {
             inner: Arc::new(FakeExecutionInner {
@@ -315,6 +334,7 @@ impl FakeExecution {
                     canonical: BTreeMap::from([(0, genesis)]),
                     head: genesis,
                     finalized: None,
+                    invalid: HashSet::new(),
                 }),
                 calls: Mutex::new(Vec::new()),
                 payload_overrides: ScriptedResults::new(),
@@ -339,6 +359,8 @@ impl FakeExecution {
                 )])),
                 durable: watch::Sender::new(Some(BlockNumHash::new(0, genesis))),
                 manual_persistence: AtomicBool::new(false),
+                engine_held: watch::Sender::new(false),
+                payload_parents: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -346,7 +368,7 @@ impl FakeExecution {
     // ---- state seeding ----
 
     /// Seeds `block` as known and canonical, moving the head onto it.
-    pub(super) fn seed_canonical_block(&self, block: &Block) {
+    pub(crate) fn seed_canonical_block(&self, block: &Block) {
         self.add_body(block.clone());
         let mut state = self.inner.state.lock();
         let (height, digest, parent) = (
@@ -362,13 +384,21 @@ impl FakeExecution {
 
     /// Stops the durable tip from following the head; only
     /// [`Self::persist`] moves it afterwards.
-    pub(super) fn persist_manually(&self) {
-        self.inner.manual_persistence.store(true, Ordering::SeqCst);
+    pub(crate) fn persist_manually(&self) {
+        self.set_manual_persistence(true);
+    }
+
+    /// Sets whether only [`Self::persist`] moves the durable tip. While
+    /// unset, the durable tip follows the head of every accepted FCU.
+    pub(crate) fn set_manual_persistence(&self, manual: bool) {
+        self.inner
+            .manual_persistence
+            .store(manual, Ordering::SeqCst);
     }
 
     /// Moves the durable tip to `digest` at `height` and notifies the
     /// executor, like a completed persistence run.
-    pub(super) fn persist(&self, height: u64, digest: Digest) {
+    pub(crate) fn persist(&self, height: u64, digest: Digest) {
         self.inner
             .durable
             .send_replace(Some(BlockNumHash::new(height, digest.0)));
@@ -384,12 +414,12 @@ impl FakeExecution {
             .send_replace(Some(BlockNumHash::new(height, state.head)));
     }
 
-    pub(super) fn set_finalized(&self, height: u64, digest: Digest) {
+    pub(crate) fn set_finalized(&self, height: u64, digest: Digest) {
         self.inner.state.lock().finalized = Some(BlockNumHash::new(height, digest.0));
     }
 
     /// Makes `block` servable through `block_by_digest`.
-    pub(super) fn add_body(&self, block: Block) {
+    pub(crate) fn add_body(&self, block: Block) {
         self.inner.bodies.lock().insert(block.digest().0, block);
     }
 
@@ -404,7 +434,7 @@ impl FakeExecution {
     /// `Ok(PayloadStatusEnum::Invalid)` models a successfully delivered Engine
     /// API response that rejects the payload, while `Err` models a request or
     /// transport failure before the execution layer returns any payload status.
-    pub(super) fn script_new_payload(
+    pub(crate) fn script_new_payload(
         &self,
         digest: Digest,
         response: Result<PayloadStatusEnum, &'static str>,
@@ -416,7 +446,7 @@ impl FakeExecution {
 
     /// Appends a delayed new-payload response for `digest` and returns the
     /// sender that releases it.
-    pub(super) fn script_delayed_new_payload(
+    pub(crate) fn script_delayed_new_payload(
         &self,
         digest: Digest,
         response: Result<PayloadStatusEnum, &'static str>,
@@ -439,7 +469,7 @@ impl FakeExecution {
     /// also applies the state, keeping the fake's response and state coherent.
     /// `Ok(Invalid)` models a delivered Engine API rejection, while `Err`
     /// models a request or transport failure before a status is returned.
-    pub(super) fn script_fcu(
+    pub(crate) fn script_fcu(
         &self,
         state: ForkchoiceState,
         response: Result<PayloadStatusEnum, &'static str>,
@@ -450,7 +480,7 @@ impl FakeExecution {
     }
 
     /// Holds an FCU response until the test releases it.
-    pub(super) fn script_delayed_fcu(
+    pub(crate) fn script_delayed_fcu(
         &self,
         state: ForkchoiceState,
         response: Result<PayloadStatusEnum, &'static str>,
@@ -463,7 +493,7 @@ impl FakeExecution {
     }
 
     /// Scripts the outcome of the next canonical block lookup at `height`.
-    pub(super) fn script_canonical_block_hash(
+    pub(crate) fn script_canonical_block_hash(
         &self,
         height: u64,
         outcome: Result<Option<B256>, &'static str>,
@@ -472,7 +502,7 @@ impl FakeExecution {
     }
 
     /// Scripts the outcome of the next block lookup for `digest`.
-    pub(super) fn script_block_by_digest(
+    pub(crate) fn script_block_by_digest(
         &self,
         digest: Digest,
         outcome: Result<Option<Block>, &'static str>,
@@ -480,14 +510,27 @@ impl FakeExecution {
         self.inner.block_overrides.push(digest.0, outcome);
     }
 
+    /// Makes the stateful default answer `INVALID` for `digest` and for
+    /// every block submitted on top of it.
+    pub(crate) fn mark_invalid(&self, digest: Digest) {
+        self.inner.state.lock().invalid.insert(digest.0);
+    }
+
+    /// Holds new-payload and forkchoice-update responses while `hold` is
+    /// set, like a busy engine; releasing answers them against the state at
+    /// that time.
+    pub(crate) fn hold_engine(&self, hold: bool) {
+        self.inner.engine_held.send_replace(hold);
+    }
+
     /// Rejects all forkchoice updates until re-enabled.
-    pub(super) fn reject_all_fcus(&self, reject: bool) {
+    pub(crate) fn reject_all_fcus(&self, reject: bool) {
         self.inner.reject_all_fcus.store(reject, Ordering::SeqCst);
     }
 
     /// Accepts attribute-carrying FCUs without returning a payload ID,
     /// simulating an execution layer that failed to register the build.
-    pub(super) fn suppress_payload_ids(&self, suppress: bool) {
+    pub(crate) fn suppress_payload_ids(&self, suppress: bool) {
         self.inner
             .suppress_payload_ids
             .store(suppress, Ordering::SeqCst);
@@ -495,7 +538,7 @@ impl FakeExecution {
 
     /// Returns payload IDs from build FCUs without registering their jobs,
     /// making payload resolution report that no job exists under the ID.
-    pub(super) fn omit_payload_job(&self, omit: bool) {
+    pub(crate) fn omit_payload_job(&self, omit: bool) {
         self.inner.omit_payload_job.store(omit, Ordering::SeqCst);
     }
 
@@ -503,21 +546,31 @@ impl FakeExecution {
 
     /// Auto-delivers `payload` to the next payload build registered by an
     /// attribute-carrying FCU.
-    pub(super) fn script_built_payload(&self, payload: TempoBuiltPayload) {
+    pub(crate) fn script_built_payload(&self, payload: TempoBuiltPayload) {
         self.inner.scripted_builds.lock().push_back(payload);
     }
 
     /// The IDs of registered builds that have not been delivered or aborted.
-    pub(super) fn pending_payload_jobs(&self) -> Vec<PayloadId> {
+    pub(crate) fn pending_payload_jobs(&self) -> Vec<PayloadId> {
         self.inner.payload_senders.lock().keys().copied().collect()
     }
 
-    pub(super) fn canceled_payload_jobs(&self) -> Vec<PayloadId> {
+    /// The head of the forkchoice update that registered `payload_id`.
+    pub(crate) fn payload_parent(&self, payload_id: PayloadId) -> Option<Digest> {
+        self.inner
+            .payload_parents
+            .lock()
+            .get(&payload_id)
+            .copied()
+            .map(Digest)
+    }
+
+    pub(crate) fn canceled_payload_jobs(&self) -> Vec<PayloadId> {
         self.inner.canceled_payload_jobs.lock().clone()
     }
 
     /// Delivers `payload` for the build registered under `payload_id`.
-    pub(super) fn deliver_payload(&self, payload_id: PayloadId, payload: TempoBuiltPayload) {
+    pub(crate) fn deliver_payload(&self, payload_id: PayloadId, payload: TempoBuiltPayload) {
         let sender = self
             .inner
             .payload_senders
@@ -529,17 +582,17 @@ impl FakeExecution {
 
     /// Aborts the build registered under `payload_id`: resolving it will
     /// report a build failure.
-    pub(super) fn abort_payload(&self, payload_id: PayloadId) {
+    pub(crate) fn abort_payload(&self, payload_id: PayloadId) {
         self.inner.payload_senders.lock().remove(&payload_id);
     }
 
     // ---- observation ----
 
-    pub(super) fn calls(&self) -> Vec<ElCall> {
+    pub(crate) fn calls(&self) -> Vec<ElCall> {
         self.inner.calls.lock().clone()
     }
 
-    pub(super) fn new_payloads(&self) -> Vec<Digest> {
+    pub(crate) fn new_payloads(&self) -> Vec<Digest> {
         self.calls()
             .into_iter()
             .filter_map(|call| match call {
@@ -549,11 +602,11 @@ impl FakeExecution {
             .collect()
     }
 
-    pub(super) fn payload_attributes(&self) -> Vec<TempoPayloadAttributes> {
+    pub(crate) fn payload_attributes(&self) -> Vec<TempoPayloadAttributes> {
         self.inner.payload_attributes.lock().clone()
     }
 
-    pub(super) fn fcus(&self) -> Vec<(Digest, Digest, bool)> {
+    pub(crate) fn fcus(&self) -> Vec<(Digest, Digest, bool)> {
         self.calls()
             .into_iter()
             .filter_map(|call| match call {
@@ -567,11 +620,11 @@ impl FakeExecution {
             .collect()
     }
 
-    pub(super) fn head(&self) -> Digest {
+    pub(crate) fn head(&self) -> Digest {
         Digest(self.inner.state.lock().head)
     }
 
-    pub(super) fn finalized(&self) -> Option<(u64, Digest)> {
+    pub(crate) fn finalized(&self) -> Option<(u64, Digest)> {
         self.inner
             .state
             .lock()
@@ -579,7 +632,7 @@ impl FakeExecution {
             .map(|nh| (nh.number, Digest(nh.hash)))
     }
 
-    pub(super) fn knows_block(&self, digest: Digest) -> bool {
+    pub(crate) fn knows_block(&self, digest: Digest) -> bool {
         self.inner.state.lock().blocks.contains_key(&digest.0)
     }
 
@@ -712,14 +765,22 @@ impl ExecutionLayer for FakeExecution {
             ),
         };
         let inner = self.inner.clone();
+        let mut engine_held = self.inner.engine_held.subscribe();
 
         async move {
+            wait_for_engine(&mut engine_held).await;
             let outcome = match scripted_result {
                 Some(result) => result.resolve().await,
                 None => {
-                    let state = inner.state.lock();
+                    let mut state = inner.state.lock();
                     Ok(
-                        if state.blocks.contains_key(&digest) || state.blocks.contains_key(&parent)
+                        if state.invalid.contains(&digest) || state.invalid.contains(&parent) {
+                            state.invalid.insert(digest);
+                            PayloadStatusEnum::Invalid {
+                                validation_error: "marked invalid".into(),
+                            }
+                        } else if state.blocks.contains_key(&digest)
+                            || state.blocks.contains_key(&parent)
                         {
                             PayloadStatusEnum::Valid
                         } else {
@@ -773,7 +834,9 @@ impl ExecutionLayer for FakeExecution {
         }
 
         let execution = self.clone();
+        let mut engine_held = self.inner.engine_held.subscribe();
         async move {
+            wait_for_engine(&mut engine_held).await;
             let outcome = if execution.inner.reject_all_fcus.load(Ordering::SeqCst) {
                 Ok(PayloadStatusEnum::Invalid {
                     validation_error: "rejected by test".into(),
@@ -820,6 +883,11 @@ impl ExecutionLayer for FakeExecution {
                                 .to_be_bytes(),
                         );
                         if !execution.inner.omit_payload_job.load(Ordering::SeqCst) {
+                            execution
+                                .inner
+                                .payload_parents
+                                .lock()
+                                .insert(payload_id, state.head_block_hash);
                             let (sender, receiver) = oneshot::channel();
                             match execution.inner.scripted_builds.lock().pop_front() {
                                 Some(payload) => {
@@ -987,12 +1055,12 @@ struct FakeMarshalInner {
 
 /// A fake of the marshal actor's mailbox.
 #[derive(Clone)]
-pub(super) struct FakeMarshal {
+pub(crate) struct FakeMarshal {
     inner: Arc<FakeMarshalInner>,
 }
 
 impl FakeMarshal {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(FakeMarshalInner {
                 blocks: Mutex::new(HashMap::new()),
@@ -1005,12 +1073,12 @@ impl FakeMarshal {
     }
 
     /// Serves `block` through `get_block` at its height.
-    pub(super) fn add_block(&self, block: Block) {
+    pub(crate) fn add_block(&self, block: Block) {
         self.inner.blocks.lock().insert(block.height().get(), block);
     }
 
     /// Serves finalization info for `height` through `get_info`.
-    pub(super) fn add_info(&self, height: u64, digest: Digest) {
+    pub(crate) fn add_info(&self, height: u64, digest: Digest) {
         self.inner.infos.lock().insert(height, digest);
     }
 
@@ -1018,30 +1086,30 @@ impl FakeMarshal {
     ///
     /// Subscriptions whose receiver the actor dropped are pruned: they are
     /// no longer open.
-    pub(super) fn open_subscriptions(&self) -> Vec<(Digest, Round)> {
+    pub(crate) fn open_subscriptions(&self) -> Vec<(Digest, Round)> {
         self.inner.subscriptions.open()
     }
 
     /// How many subscriptions share the open fetch for `digest`.
-    pub(super) fn waiters(&self, digest: Digest) -> usize {
+    pub(crate) fn waiters(&self, digest: Digest) -> usize {
         self.inner.subscriptions.waiters(digest)
     }
 
     /// Every fetch ever opened, in order. A subscription joining an open
     /// fetch for the same digest is not a new fetch.
-    pub(super) fn subscribe_log(&self) -> Vec<(Digest, Round)> {
+    pub(crate) fn subscribe_log(&self) -> Vec<(Digest, Round)> {
         self.inner.subscribe_log.lock().clone()
     }
 
     /// Heights requested through `get_block`, in order.
-    pub(super) fn get_block_log(&self) -> Vec<u64> {
+    pub(crate) fn get_block_log(&self) -> Vec<u64> {
         self.inner.get_block_log.lock().clone()
     }
 
     /// Fulfills the open subscription for `digest` with `block`.
     ///
     /// Returns false if no subscription for the digest is open.
-    pub(super) fn fulfill_subscription(
+    pub(crate) fn fulfill_subscription(
         &self,
         digest: Digest,
         block: impl Into<Arc<Block>>,
@@ -1055,7 +1123,7 @@ impl FakeMarshal {
 
     /// Drops the open subscription for `digest`, simulating marshal giving
     /// up on the block. Returns false if none is open.
-    pub(super) fn drop_subscription(&self, digest: Digest) -> bool {
+    pub(crate) fn drop_subscription(&self, digest: Digest) -> bool {
         self.inner.subscriptions.discard(digest)
     }
 }
@@ -1114,13 +1182,13 @@ impl Marshal for FakeMarshal {
 
 /// Records the executor's finalized reports.
 #[derive(Clone, Default)]
-pub(super) struct FinalizedRecorder {
+pub(crate) struct FinalizedRecorder {
     reports: Arc<Mutex<Vec<Finalized>>>,
 }
 
 impl FinalizedRecorder {
     /// The reported `(height, digest)` pairs, in order.
-    pub(super) fn reports(&self) -> Vec<(u64, Digest)> {
+    pub(crate) fn reports(&self) -> Vec<(u64, Digest)> {
         self.reports
             .lock()
             .iter()
@@ -1139,11 +1207,11 @@ impl commonware_consensus::Reporter for FinalizedRecorder {
 }
 
 /// Options for starting the actor under test.
-pub(super) struct HarnessOptions {
-    pub(super) finalized_floor: u64,
-    pub(super) finalized_tip: (Round, u64, Digest),
-    pub(super) fcu_heartbeat_interval: Duration,
-    pub(super) public_key: Option<commonware_cryptography::ed25519::PublicKey>,
+pub(crate) struct HarnessOptions {
+    pub(crate) finalized_floor: u64,
+    pub(crate) finalized_tip: (Round, u64, Digest),
+    pub(crate) fcu_heartbeat_interval: Duration,
+    pub(crate) public_key: Option<commonware_cryptography::ed25519::PublicKey>,
 }
 
 impl Default for HarnessOptions {
@@ -1160,7 +1228,7 @@ impl Default for HarnessOptions {
 
 /// Builder for an executor actor harness with default execution and marshal
 /// fakes.
-pub(super) struct HarnessBuilder {
+pub(crate) struct HarnessBuilder {
     execution: FakeExecution,
     marshal: FakeMarshal,
     options: HarnessOptions,
@@ -1177,22 +1245,22 @@ impl Default for HarnessBuilder {
 }
 
 impl HarnessBuilder {
-    pub(super) fn execution(mut self, execution: FakeExecution) -> Self {
+    pub(crate) fn execution(mut self, execution: FakeExecution) -> Self {
         self.execution = execution;
         self
     }
 
-    pub(super) fn marshal(mut self, marshal: FakeMarshal) -> Self {
+    pub(crate) fn marshal(mut self, marshal: FakeMarshal) -> Self {
         self.marshal = marshal;
         self
     }
 
-    pub(super) fn harness_options(mut self, options: HarnessOptions) -> Self {
+    pub(crate) fn harness_options(mut self, options: HarnessOptions) -> Self {
         self.options = options;
         self
     }
 
-    pub(super) fn start<TContext>(self, context: &TContext) -> Harness<TContext>
+    pub(crate) fn start<TContext>(self, context: &TContext) -> Harness<TContext>
     where
         TContext: Clock + Metrics + Spawner,
     {
@@ -1200,7 +1268,7 @@ impl HarnessBuilder {
             .expect("executor actor should initialize")
     }
 
-    pub(super) fn try_start<TContext>(self, context: &TContext) -> eyre::Result<Harness<TContext>>
+    pub(crate) fn try_start<TContext>(self, context: &TContext) -> eyre::Result<Harness<TContext>>
     where
         TContext: Clock + Metrics + Spawner,
     {
@@ -1239,17 +1307,17 @@ impl HarnessBuilder {
 }
 
 /// The actor under test together with its fakes and mailbox.
-pub(super) struct Harness<TContext = deterministic::Context> {
-    pub(super) context: TContext,
-    pub(super) execution: FakeExecution,
-    pub(super) marshal: FakeMarshal,
-    pub(super) finalized_reports: FinalizedRecorder,
-    pub(super) mailbox: Mailbox,
-    pub(super) actor: Handle<()>,
+pub(crate) struct Harness<TContext = deterministic::Context> {
+    pub(crate) context: TContext,
+    pub(crate) execution: FakeExecution,
+    pub(crate) marshal: FakeMarshal,
+    pub(crate) finalized_reports: FinalizedRecorder,
+    pub(crate) mailbox: Mailbox,
+    pub(crate) actor: Handle<()>,
 }
 
 impl Harness {
-    pub(super) fn builder() -> HarnessBuilder {
+    pub(crate) fn builder() -> HarnessBuilder {
         HarnessBuilder::default()
     }
 }
@@ -1260,13 +1328,13 @@ where
 {
     /// Starts the actor on a genesis-only chain: empty fakes, floor and tip
     /// at genesis.
-    pub(super) fn start_at_genesis(context: &TContext) -> Self {
+    pub(crate) fn start_at_genesis(context: &TContext) -> Self {
         Harness::builder().start(context)
     }
 
     /// Polls `cond` (sleeping 1ms of virtual time between attempts) until it
     /// holds, panicking after [`WAIT_ATTEMPTS`].
-    pub(super) async fn wait_until(&self, mut cond: impl FnMut() -> bool) {
+    pub(crate) async fn wait_until(&self, mut cond: impl FnMut() -> bool) {
         for _ in 0..WAIT_ATTEMPTS {
             if cond() {
                 return;
@@ -1277,17 +1345,17 @@ where
     }
 
     /// Lets the actor run for `duration` of virtual time.
-    pub(super) fn run_for(&self, duration: Duration) -> impl Future<Output = ()> + use<TContext> {
+    pub(crate) fn run_for(&self, duration: Duration) -> impl Future<Output = ()> + use<TContext> {
         let context = self.context.child("run_for");
         async move { context.sleep(duration).await }
     }
 
-    pub(super) fn metrics(&self) -> String {
+    pub(crate) fn metrics(&self) -> String {
         self.context.encode()
     }
 
     /// Reports a new finalized network tip.
-    pub(super) fn deliver_tip(&mut self, round: Round, height: u64, digest: Digest) {
+    pub(crate) fn deliver_tip(&mut self, round: Round, height: u64, digest: Digest) {
         assert!(
             self.mailbox
                 .report(Update::Tip(round, Height::new(height), digest))
@@ -1300,7 +1368,7 @@ where
     ///
     /// The waiter resolves once the actor acknowledges the block, and fails
     /// if the actor drops the block without acknowledging it.
-    pub(super) fn deliver_finalized(
+    pub(crate) fn deliver_finalized(
         &mut self,
         block: Block,
     ) -> impl Future<Output = Result<(), commonware_utils::acknowledgement::Canceled>> + use<TContext>
@@ -1316,7 +1384,7 @@ where
     }
 
     /// Requests validation of `block`, resolving to the verdict.
-    pub(super) fn verify(
+    pub(crate) fn verify(
         &self,
         round: Round,
         block: Block,
@@ -1329,7 +1397,7 @@ where
 
     /// Requests a proposal build on top of `parent`, returning the payload
     /// subscription.
-    pub(super) fn build(
+    pub(crate) fn build(
         &self,
         round: Round,
         parent: Digest,
@@ -1337,7 +1405,7 @@ where
         self.build_with_attributes(round, parent, attributes())
     }
 
-    pub(super) fn build_with_attributes(
+    pub(crate) fn build_with_attributes(
         &self,
         round: Round,
         parent: Digest,
@@ -1348,7 +1416,7 @@ where
 
     /// Requests a build with a deferred DKG ceremony output, which the executor resolves
     /// after `parent` returned VALID.
-    pub(super) fn build_with_deferred_ceremony_output(
+    pub(crate) fn build_with_deferred_ceremony_output(
         &self,
         round: Round,
         parent: Digest,
@@ -1383,7 +1451,7 @@ where
             .expect("actor should accept the build request")
     }
 
-    pub(super) fn build_on(
+    pub(crate) fn build_on(
         &self,
         round: Round,
         parent_view: u64,
@@ -1401,6 +1469,14 @@ where
             )
             .expect("actor should accept the build request")
     }
+}
+
+/// Waits until the engine is no longer held.
+async fn wait_for_engine(engine_held: &mut watch::Receiver<bool>) {
+    engine_held
+        .wait_for(|held| !held)
+        .await
+        .expect("in-flight calls keep the fake, and with it the sender, alive");
 }
 
 #[cfg(test)]
@@ -1425,5 +1501,85 @@ mod scripted_results_tests {
             results.next_scripted(&1),
             NextScriptedResult::Exhausted
         ));
+    }
+}
+
+#[cfg(test)]
+mod fake_execution_tests {
+    use std::{pin::pin, time::Duration};
+
+    use alloy_rpc_types_engine::{ForkchoiceState, PayloadStatusEnum};
+    use commonware_runtime::{Clock as _, Runner as _, deterministic};
+    use futures::poll;
+    use tempo_node::TempoExecutionData;
+
+    use super::{
+        Block, FakeExecution, ForkchoiceStateExt as _, GENESIS, attributes, built_payload,
+        make_block,
+    };
+    use crate::executor::ExecutionLayer as _;
+
+    fn execution_data(block: &Block) -> TempoExecutionData {
+        built_payload(block).into_execution_data()
+    }
+
+    #[test]
+    fn invalid_marks_cover_descendants() {
+        deterministic::Runner::default().start(|_| async move {
+            let execution = FakeExecution::new();
+            let b1 = make_block(1, 1, GENESIS);
+            let b2 = make_block(2, 2, b1.digest());
+            execution.mark_invalid(b1.digest());
+
+            for block in [&b1, &b2] {
+                let status = execution
+                    .new_payload(execution_data(block))
+                    .await
+                    .unwrap()
+                    .status;
+                assert!(status.is_invalid(), "{status:?}");
+                assert!(!execution.knows_block(block.digest()));
+            }
+        });
+    }
+
+    #[test]
+    fn held_engine_answers_after_release() {
+        deterministic::Runner::default().start(|context| async move {
+            let execution = FakeExecution::new();
+            let b1 = make_block(1, 1, GENESIS);
+            execution.hold_engine(true);
+            let mut new_payload = pin!(execution.new_payload(execution_data(&b1)));
+            let mut forkchoice = pin!(execution.fork_choice_updated(
+                ForkchoiceState::from_finalized_head(GENESIS, b1.digest()),
+                None,
+            ));
+            context.sleep(Duration::from_millis(10)).await;
+            assert!(poll!(&mut new_payload).is_pending());
+            assert!(poll!(&mut forkchoice).is_pending());
+
+            execution.hold_engine(false);
+            assert_eq!(new_payload.await.unwrap().status, PayloadStatusEnum::Valid);
+            // Answered against the state at release, after the payload landed.
+            assert!(forkchoice.await.unwrap().is_valid());
+            assert_eq!(execution.head(), b1.digest());
+        });
+    }
+
+    #[test]
+    fn payload_builds_record_their_parent() {
+        deterministic::Runner::default().start(|_| async move {
+            let execution = FakeExecution::new();
+            let payload_id = execution
+                .fork_choice_updated(
+                    ForkchoiceState::from_finalized_head(GENESIS, GENESIS),
+                    Some(attributes()),
+                )
+                .await
+                .unwrap()
+                .payload_id
+                .expect("the build should be registered");
+            assert_eq!(execution.payload_parent(payload_id), Some(GENESIS));
+        });
     }
 }

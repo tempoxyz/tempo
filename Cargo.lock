@@ -14554,6 +14554,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tempo-consensus-dst-harness"
+version = "1.19.3"
+dependencies = [
+ "serde_json",
+ "tempo-consensus",
+]
+
+[[package]]
 name = "tempo-contracts"
 version = "1.16.0"
 dependencies = [

@@ -1,0 +1,21 @@
+[package]
+name = "tempo-consensus-dst-harness"
+description = "Loadable deterministic simulation harness for Tempo's consensus executor actor"
+
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+# `rlib` lets the tests and the throughput example call the C ABI in-process.
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+serde_json = { workspace = true, features = ["std"] }
+tempo-consensus = { workspace = true, features = ["dst"] }
