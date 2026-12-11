@@ -2,6 +2,8 @@
 
 Generated from each check's metadata by `the_catalog_lists_every_check`.
 
+Invariants judge only blocks from T13 (`MIN_JUDGED_HARDFORK`) on; corpus replay covers older history.
+
 | ID | Severity | Since | Until | Spec | Covers | Invariant |
 |---|---|---|---|---|---|---|
 | `TEMPO-TIP20-SUPPLY-BALANCES` |  |  |  |  | TEMPO-TIP20 | A token's total supply moves by exactly the sum of its balances' moves. |

@@ -30,7 +30,7 @@ use tempo_fuzz_types::{
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TransactionOutcome, TxIndex,
     TxOutcome, TxReceiptOutput,
 };
-use tempo_invariants::{BlockEnv, Ran, Tx, TxGas, block};
+use tempo_invariants::{BlockEnv, MIN_JUDGED_HARDFORK, Ran, Tx, TxGas, block};
 use tempo_precompiles::storage::slot_keys;
 use tempo_primitives::{Block, BlockBody, TempoReceipt, TempoTxEnvelope};
 
@@ -189,7 +189,7 @@ fn execute<E: Engine>(
             engine,
             &chain.evm_config,
             pre_state,
-            &blocks[0],
+            &blocks,
             &db,
             &outcome,
             &failed_logs,
@@ -260,12 +260,13 @@ fn prepare<E: Engine>(
 /// balance only a transaction touched, or one `transferFrom` or `burnBlocked` moved without loading
 /// it). A pre-state that breaks one is not a reachable state, so nothing executed on it is a
 /// finding: the outcome is `BrokenPreState`, with these failures at `Execution` scope. Only the
-/// accounts it lists can break one.
+/// accounts it lists can break one. It is judged as of the first of `blocks` at or after
+/// [`MIN_JUDGED_HARDFORK`], the first whose invariants are checked.
 fn broken_start<E: Engine>(
     engine: &E,
     evm_config: &E::EvmConfig,
     pre_state: &PreState,
-    block: &PreparedBlock,
+    blocks: &[PreparedBlock],
     db: &Db,
     outcome: &TempoExecutionOutcome,
     failed_logs: &[Log],
@@ -273,10 +274,11 @@ fn broken_start<E: Engine>(
     if !*invariants::ENABLED {
         return Vec::new();
     }
-    let (Ok(env), Ok(start)) = (
-        evm_config.evm_env(block.recovered.header()),
-        state::seed(pre_state, engine.genesis()),
-    ) else {
+    let judged = blocks.iter().find_map(|block| {
+        let env = evm_config.evm_env(block.recovered.header()).ok()?;
+        (env.spec >= MIN_JUDGED_HARDFORK).then_some((block, env))
+    });
+    let (Some((block, env)), Ok(start)) = (judged, state::seed(pre_state, engine.genesis())) else {
         return Vec::new();
     };
     let (PreState::Genesis(listed) | PreState::Exact { state: listed, .. }) = pre_state;
