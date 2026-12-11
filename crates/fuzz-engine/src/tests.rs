@@ -3583,52 +3583,89 @@ fn access_key_txs(key: Address, amount: U256) -> Vec<Bytes> {
 
 #[test]
 fn access_key_txs_hold_the_keychain_checks() {
-    let [access_key, other_key] = actors();
+    let [access_key, other_key, sponsor] = actors();
     let revoke = IAccountKeychain::revokeKeyCall { keyId: access_key };
-    // After the key spends, root-signed txs authorize a second key, revoke the first and
-    // transfer: K-REFUND2 says none of them touches either key's limit.
+    let funding = path_usd_funding(&[sponsor], U256::from(1_000_000_000u64));
+    // After the key spends, it signs a transfer over its limit, which reverts but still pays
+    // its fee from the limit, and a sponsored one, which reverts leaving the limit untouched.
+    // Then root-signed txs authorize a second key, revoke the first and transfer: K-REFUND2
+    // says none of them touches either key's limit.
+    let mut sponsored = TempoTransaction {
+        calls: vec![transfer_call(ACCESS_KEY_LIMIT)],
+        ..paying_aa(3)
+    };
+    sponsored.fee_payer_signature = Some(mock::secp256k1(
+        sponsor,
+        &sponsored.fee_payer_signature_hash(SENDER),
+    ));
     let mut txs = access_key_txs(access_key, U256::from(100));
     txs.extend([
+        access_key_signed(
+            access_key,
+            TempoTransaction {
+                calls: vec![transfer_call(ACCESS_KEY_LIMIT)],
+                ..paying_aa(2)
+            },
+        ),
+        access_key_signed(access_key, sponsored),
         encode_aa(TempoTransaction {
             key_authorization: Some(authorize(other_key, Some(ACCESS_KEY_LIMIT))),
-            ..paying_aa(2)
+            ..paying_aa(4)
         }),
         encode_aa(TempoTransaction {
             calls: vec![Call::new(ACCOUNT_KEYCHAIN_ADDRESS, revoke.abi_encode())],
-            ..paying_aa(3)
+            ..paying_aa(5)
         }),
         encode_aa(TempoTransaction {
             calls: vec![transfer_call(U256::ONE)],
-            ..paying_aa(4)
+            ..paying_aa(6)
         }),
     ]);
     let outcome = run_clean(
-        genesis(),
+        PreState::Genesis(funding),
         vec![block_at(context(MIN_INV_HARDFORK, JUDGED_NOW), txs)],
     );
-    assert!(
-        outcome.receipts[..5]
-            .iter()
-            .all(|receipt| receipt.outcome == TxOutcome::Success)
-    );
+    let outcomes = outcome.receipts[..7]
+        .iter()
+        .map(|receipt| receipt.outcome.clone());
+    assert!(outcomes.eq([
+        TxOutcome::Success,
+        TxOutcome::Success,
+        TxOutcome::Revert,
+        TxOutcome::Revert,
+        TxOutcome::Success,
+        TxOutcome::Success,
+        TxOutcome::Success,
+    ]));
+    for receipt in &outcome.receipts[2..4] {
+        assert_eq!(
+            receipt.output.as_ref(),
+            IAccountKeychain::SpendingLimitExceeded::SELECTOR
+        );
+    }
     for (id, armed) in [
-        (keychain::REVOKED, 1),
-        (keychain::EXPIRED, 1),
+        (keychain::REVOKED, 3),
+        (keychain::EXPIRED, 3),
+        (keychain::FEE_REFUND, 3),
         (keychain::authorization::KEY_AUTHORIZATION_SIGNER, 2),
         (keychain::authorization::KEY_AUTHORIZATION_CHAIN, 2),
         (keychain::authorization::KEY_AUTHORIZATION_RECORDED, 2),
         (keychain::authorization::KEY_AUTHORIZATION_LIMITS, 2),
-        (keychain::SPEND_LIMIT, 1),
-        (keychain::FEE_REFUND, 1),
+        (keychain::SPEND_LIMIT, 2),
     ] {
         assert_eq!(counts(&outcome, id), (armed, armed, 0), "{id}");
     }
 
     let keys = [access_key, other_key];
     let txs = &outcome.state_diff.blocks[0].txs;
+    let spend = &outcome.receipts[1];
+    let fee = calc_gas_balance_spending(spend.gas.tx_gas_used(), spend.effective_gas_price);
     let (_, spent_down) = path_usd_limit_change(&txs[1], access_key).expect("the key spends");
-    assert!(spent_down < ACCESS_KEY_LIMIT - U256::from(100));
-    for (i, changes) in txs.iter().enumerate().skip(3) {
+    assert_eq!(spent_down, ACCESS_KEY_LIMIT - fee - U256::from(100));
+    let (_, fee_paid) = path_usd_limit_change(&txs[2], access_key).expect("the key pays");
+    assert!(fee_paid < spent_down);
+    assert_eq!(path_usd_limit_change(&txs[3], access_key), None);
+    for (i, changes) in txs.iter().enumerate().skip(5) {
         assert_eq!(
             keys.map(|key| path_usd_limit_change(changes, key)),
             [None; 2],
@@ -3638,7 +3675,7 @@ fn access_key_txs_hold_the_keychain_checks() {
     assert_eq!(
         keys.map(|key| path_usd_limit_change(&outcome.state_diff.total, key)),
         [
-            Some((U256::ZERO, spent_down)),
+            Some((U256::ZERO, fee_paid)),
             Some((U256::ZERO, ACCESS_KEY_LIMIT))
         ]
     );
