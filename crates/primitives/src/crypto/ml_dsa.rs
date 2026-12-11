@@ -48,6 +48,12 @@ fn verify_with_aws_lc(public_key: &[u8], signature: &[u8], digest: &B256) -> boo
 
     // aws-lc verifies pure ML-DSA with an empty context.
     debug_assert!(CONTEXT.is_empty());
+    // aws-lc also accepts DER-wrapped keys, so only raw FIPS 204 encodings get through.
+    if public_key.len() != ML_DSA_65_PUBLIC_KEY_LENGTH
+        || signature.len() != ML_DSA_65_SIGNATURE_LENGTH
+    {
+        return false;
+    }
     UnparsedPublicKey::new(&ML_DSA_65, public_key)
         .verify(digest.as_slice(), signature)
         .is_ok()
@@ -174,6 +180,12 @@ mod tests {
         let mut tampered = sig.clone();
         tampered[ML_DSA_65_SIGNATURE_LENGTH - 1] ^= 1;
         let other_pk = public_key(&signing_key(10));
+        // RFC 5280 SubjectPublicKeyInfo wrapping of the same key.
+        let spki = [
+            &alloy_primitives::hex!("308207b2300b0609608648016503040312038207a100")[..],
+            &pk[..],
+        ]
+        .concat();
         for (pk, sig, digest, valid) in [
             (&pk[..], &sig[..], digest, true),
             (&pk[..], &sig[..], B256::ZERO, false),
@@ -181,6 +193,7 @@ mod tests {
             (&pk[..], &tampered[..], digest, false),
             (&pk[..], &sig[1..], digest, false),
             (&pk[1..], &sig[..], digest, false),
+            (&spki[..], &sig[..], digest, false),
         ] {
             assert_eq!(verify_with_aws_lc(pk, sig, &digest), valid);
             assert_eq!(verify_with_ml_dsa(pk, sig, &digest), valid);
