@@ -26,6 +26,7 @@ on:
       - "crates/precompiles-macros/**"
       - "crates/primitives/**"
       - "scripts/foundry-patch.sh"
+      - "scripts/foundry-patches/**"
       - ".github/workflows/specs.yml"
       - ".github/workflows/update-reth.yml"
   merge_group:
@@ -36,7 +37,8 @@ env:
   CARGO_HTTP_TIMEOUT: "180"
   CARGO_TERM_COLOR: always
   RUSTC_WRAPPER: "sccache"
-  # Foundry master at the evm2 1.0.0 bump (foundry-rs/foundry#18991).
+  # Foundry master at the evm2 1.0.0 bump (foundry-rs/foundry#18991). scripts/foundry-patch.sh
+  # applies scripts/foundry-patches/ on top (SLH-DSA support until foundry-rs/foundry#19023 merges).
   FOUNDRY_REF: 5b6b0d7d07c3515a5bfe3b64d8a62456e7cba73e
 
 jobs:
@@ -84,6 +86,7 @@ jobs:
               - 'crates/precompiles-macros/**'
               - 'crates/primitives/**'
               - 'scripts/foundry-patch.sh'
+              - 'scripts/foundry-patches/**'
               - '.github/workflows/specs.yml'
             foundry_smoke:
               - 'Cargo.lock'
@@ -96,6 +99,7 @@ jobs:
               - '!crates/invariants/Cargo.toml'
               - '!crates/nitro-attestation/fuzz/Cargo.toml'
               - 'scripts/foundry-patch.sh'
+              - 'scripts/foundry-patches/**'
               - '.github/workflows/specs.yml'
               - '.github/workflows/update-reth.yml'
 

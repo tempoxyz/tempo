@@ -45,6 +45,23 @@ if grep -q '^\[patch\."https://github.com/tempoxyz/tempo"\]' "$FOUNDRY_CARGO"; t
   has_tempo_git_patch=true
 fi
 
+# ── Apply Tempo-side source patches to Foundry ─────────────────────────────
+# Foundry changes Tempo needs before they land upstream (each patch names its
+# upstream PR). A patch already in the checkout is skipped, so this keeps
+# working once Foundry merges it; drop the patch file then.
+for patch in "$(dirname "${BASH_SOURCE[0]}")"/foundry-patches/*.patch; do
+  [[ -e "$patch" ]] || continue
+  if git -C "$FOUNDRY_ROOT" apply --check "$patch" 2>/dev/null; then
+    git -C "$FOUNDRY_ROOT" apply "$patch"
+    echo "Applied Foundry patch $(basename "$patch")"
+  elif git -C "$FOUNDRY_ROOT" apply --reverse --check "$patch" 2>/dev/null; then
+    echo "Foundry already contains $(basename "$patch"), skipping"
+  else
+    echo "ERROR: Foundry patch $(basename "$patch") does not apply to $FOUNDRY_ROOT" >&2
+    exit 1
+  fi
+done
+
 # ── 0. Align Foundry's commonware with Tempo's ──────────────────────────────
 # Foundry pins commonware-* crates exactly (`=X`) in its workspace and in test
 # fixtures. Tempo's crates need its own commonware release, so rewrite those
