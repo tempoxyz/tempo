@@ -745,7 +745,7 @@ pub(crate) mod tests {
             Call, CallScope, KeyAuthorization, KeychainSignature, PrimitiveSignature, SelectorRule,
             SignatureType, TokenLimit,
             envelope::{TEMPO_SYSTEM_TX_SENDER, TEMPO_SYSTEM_TX_SIGNATURE},
-            tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
+            tt_signature::{MlDsa65Signature, P256SignatureWithPreHash, WebAuthnSignature},
         },
     };
 
@@ -913,6 +913,11 @@ pub(crate) mod tests {
             SENDER,
             PrimitiveSignature::Secp256k1(Signature::test_signature()),
         ));
+        let ml_dsa =
+            TempoSignature::Primitive(PrimitiveSignature::MlDsa65(Box::new(MlDsa65Signature {
+                public_key: FixedBytes::ZERO,
+                signature: FixedBytes::ZERO,
+            })));
         let existing = |calls| TempoTransaction {
             nonce: 1,
             calls,
@@ -980,6 +985,12 @@ pub(crate) mod tests {
             (
                 Arc::new(aa(MIN_INV_HARDFORK, existing(vec![call()]), keychain)),
                 21_000 + 3_000,
+            ),
+            // ML-DSA-65, active from T15: 37k plus the calldata of its 5,262-byte encoding, all
+            // zero but the type byte.
+            (
+                Arc::new(aa(TempoHardfork::T15, existing(vec![call()]), ml_dsa)),
+                21_000 + 37_000 + (4 + 5_261) * 4,
             ),
             // Nonce costs: a zero nonce, an existing 2D key and an expiring nonce.
             (
