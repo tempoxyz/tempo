@@ -18,6 +18,7 @@ pub use invariants_core::{
 };
 use invariants_core::{Batch, optional, view_many};
 pub use tempo_hardfork::TempoHardfork;
+use tempo_hardfork::constants::{mainnet::MAINNET_CHAIN_ID, moderato::MODERATO_CHAIN_ID};
 
 use crate::storage::Diff;
 
@@ -35,6 +36,25 @@ pub mod tip403;
 pub mod tx;
 pub mod validator_config;
 pub mod virtual_addresses;
+
+/// The oldest hardfork whose blocks invariants judge; older blocks run unchecked, as corpus replay
+/// covers their history. It is the hardfork before the latest one mainnet's or moderato's shipped
+/// schedule activates, whichever is older, so no shipped network still produces blocks below it.
+/// Zones launched on T13 and follow their L1's schedule.
+pub const MIN_INV_HARDFORK: TempoHardfork = {
+    /// The hardfork before the latest one `chain_id`'s shipped schedule activates.
+    const fn before_latest(chain_id: u64) -> TempoHardfork {
+        let latest = TempoHardfork::from_chain_and_timestamp(chain_id, u64::MAX).unwrap();
+        TempoHardfork::from_variant_index(latest.variant_index() - 1).unwrap()
+    }
+    let mainnet = before_latest(MAINNET_CHAIN_ID);
+    let moderato = before_latest(MODERATO_CHAIN_ID);
+    if mainnet.variant_index() < moderato.variant_index() {
+        mainnet
+    } else {
+        moderato
+    }
+};
 
 /// A Tempo check, applying from and until the hardforks its metadata names.
 pub type Check<C> = invariants_core::Check<C, TempoHardfork>;
@@ -251,11 +271,17 @@ mod tests {
         assert_eq!(ids.len(), count);
     }
 
+    /// Mainnet and moderato schedule T14 last.
+    #[test]
+    fn min_inv_hardfork_is_t13() {
+        assert_eq!(MIN_INV_HARDFORK, TempoHardfork::T13);
+    }
+
     /// `INVARIANTS.md` is the catalog [`all`] renders, rewritten when `UPDATE_CATALOG` is set.
     #[test]
     fn the_catalog_lists_every_check() {
         let catalog = format!(
-            "# Tempo invariants\n\nGenerated from each check's metadata by `the_catalog_lists_every_check`.\n\n{}",
+            "# Tempo invariants\n\nGenerated from each check's metadata by `the_catalog_lists_every_check`.\n\nInvariants judge only blocks from {MIN_INV_HARDFORK:?} (`MIN_INV_HARDFORK`) on; corpus replay covers older history.\n\n{}",
             invariants_core::markdown(all())
         );
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/INVARIANTS.md");

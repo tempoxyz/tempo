@@ -19,7 +19,7 @@ use tempo_primitives::TempoTxEnvelope;
 /// Dev account 0, funded with pathUSD in the dev genesis.
 const SENDER: Address = address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
 
-/// A bincode-encoded input of one T4 block holding `count` pathUSD transfers from [`SENDER`], with
+/// A bincode-encoded input of one T13 block holding `count` pathUSD transfers from [`SENDER`], with
 /// placeholder signatures: the input gives the senders.
 fn transfers(count: u64) -> Vec<u8> {
     let chain_spec = ChainSpecInput::default();
@@ -42,7 +42,7 @@ fn transfers(count: u64) -> Vec<u8> {
     let txs: Vec<_> = (0..count).map(transfer).collect();
     let block = TempoBlock {
         header: BlockHeaderInput::Context(BlockContextInput {
-            hardfork: TempoHardfork::T4,
+            hardfork: TempoHardfork::T13,
             ..Default::default()
         }),
         senders: vec![SENDER; txs.len()],
