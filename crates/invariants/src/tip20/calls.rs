@@ -770,8 +770,8 @@ fn build_policies<R: Reader>(
                     ("mintWithMemo", c.to, c.amount)
                 };
                 let target = resolved_target(diff, frame, token, to, amount);
-                // Zones credit L1-escrowed tokens under recipient authorization from T13.
-                let role = if is_zone && spec.is_t13() {
+                // Zones credit L1-escrowed tokens under recipient authorization.
+                let role = if is_zone {
                     PolicyRole::Recipient
                 } else {
                     PolicyRole::MintRecipient
