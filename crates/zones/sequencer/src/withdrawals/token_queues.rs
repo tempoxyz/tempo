@@ -7,7 +7,12 @@
 //! capacity now covers, without waiting for someone else to do so. Every decision is made from the
 //! portal's current state, so a restart loses nothing.
 
-use std::{future::Future, sync::atomic::Ordering, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use alloy_network::ReceiptResponse as _;
 use alloy_primitives::{Address, U256};
@@ -15,8 +20,9 @@ use alloy_provider::Provider;
 use alloy_sol_types::SolEvent as _;
 use eyre::WrapErr as _;
 use tempo_alloy::{provider::ext::TempoProviderExt, rpc::TempoCallBuilderExt};
+use tokio::task::{self, JoinSet};
 use tokio_util::sync;
-use tracing::{debug, info, instrument, warn};
+use tracing::{Instrument as _, debug, error, info, instrument, warn};
 
 use super::{
     PROCESS_WITHDRAWAL_CONFIRM_TIMEOUT, PROCESS_WITHDRAWAL_TX_OVERHEAD_GAS, WithdrawalProcessor,
@@ -57,6 +63,12 @@ const DRAIN_TIMEOUT: Duration =
 /// portal enables, and a failed read skips only its own tokens.
 const QUEUE_READ_CHUNK: usize = 16;
 
+/// Most drains in flight at once, so the sequencer never has more than this many
+/// `processQueuedWithdrawals` transactions waiting on confirmation however many tokens the portal
+/// enables. A whole read chunk fits, so a pass waits on drains only when more tokens are ready to
+/// drain than this.
+const MAX_IN_FLIGHT_DRAINS: usize = QUEUE_READ_CHUNK;
+
 /// A token queue with unpaid records, as read at the start of a drain pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TokenQueue {
@@ -84,44 +96,64 @@ impl WithdrawalProcessor {
     ///
     /// [`Self::run`] spawns this, so a slow or failing drain never delays `processWithdrawals`,
     /// and a slow `processWithdrawals` never delays a drain. At most one pass runs at a time:
-    /// wakes while a pass runs coalesce into one more pass after it. A pass in which some token's drain completed a full batch is followed at once by
-    /// another, since that token may still have records capacity covers. A pass's reads and each
-    /// token's drain have their own deadlines, so one stuck call delays neither the other tokens
-    /// nor later passes. A pass in progress is abandoned at shutdown; a transaction it already
-    /// broadcast may still land, and the next pass reads the portal again.
+    /// wakes while a pass runs coalesce into one more pass after it. A pass only reads the portal
+    /// and starts drains. Each drain runs in a task of its own, at most one per token, so a slow
+    /// token delays neither another token's drain nor later passes. A pass skips a token whose
+    /// drain is still in flight. A drain that completed a full batch is followed at once by another
+    /// pass, since its token may still have records capacity covers, and so is a successful drain
+    /// whose token a pass skipped. A failed drain is followed at once by another pass only if a
+    /// pass that a wake or the timer started skipped its token, so that wake still retries the
+    /// token once. Otherwise it waits for the next wake or timer, as a failed pass does, so failing
+    /// tokens never retrigger each other. A pass's reads and each token's drain have their own
+    /// deadlines. Passes and drains in progress are abandoned at shutdown, and this returns only
+    /// once every drain's task has ended, so no drain signs or sends after it. A transaction
+    /// already broadcast may still land, and the next pass reads the portal again.
     #[instrument(skip_all)]
-    pub(super) async fn drain_token_queues(&self, shutdown: &sync::CancellationToken) {
-        loop {
-            loop {
-                let rescan = tokio::select! {
+    pub(super) async fn drain_token_queues(self: &Arc<Self>, shutdown: &sync::CancellationToken) {
+        let mut drains = InFlightDrains::new(self.drain_metrics.clone());
+        // Whether a wake or the timer, rather than a finished drain, called for the next pass.
+        let mut woken = false;
+        'passes: loop {
+            let mut rescan = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                result = self.drain_token_queues_once(&mut drains, woken) => result,
+            }
+            .unwrap_or_else(|error| {
+                warn!(%error, "Token queue drain failed; retrying on the next wake");
+                false
+            });
+            woken = false;
+            let fallback = tokio::time::sleep(self.config.fallback_poll_interval);
+            tokio::pin!(fallback);
+            while !(rescan || woken) {
+                tokio::select! {
                     biased;
-                    () = shutdown.cancelled() => return,
-                    result = self.drain_token_queues_once() => result.unwrap_or_else(|error| {
-                        warn!(%error, "Token queue drain failed; retrying on the next wake");
-                        false
-                    }),
-                };
-                if !rescan {
-                    break;
+                    () = shutdown.cancelled() => break 'passes,
+                    Some(finished) = drains.join_next() => rescan = finished,
+                    () = self.drain_notify.notified() => woken = true,
+                    () = &mut fallback => woken = true,
                 }
             }
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => return,
-                () = self.drain_notify.notified() => {}
-                () = tokio::time::sleep(self.config.fallback_poll_interval) => {}
-            }
         }
+        drains.shutdown().await;
     }
 
-    /// Reads every enabled token's queue and, unless the portal is paused, sends one
-    /// `processQueuedWithdrawals` for each token [`should_drain`] selects. Queues are read
-    /// [`QUEUE_READ_CHUNK`] tokens at a time, each read within [`QUEUE_READ_TIMEOUT`], and each
-    /// chunk's selected tokens are drained concurrently, each within [`DRAIN_TIMEOUT`], before the
-    /// next chunk is read. A failed or timed-out read or drain skips only its own tokens.
+    /// Reads every enabled token's queue and, unless the portal is paused, starts one
+    /// `processQueuedWithdrawals` for each token [`should_drain`] selects, except a token whose
+    /// earlier drain is still in flight. Queues are read [`QUEUE_READ_CHUNK`] tokens at a time,
+    /// each read within [`QUEUE_READ_TIMEOUT`], and each chunk's selected tokens start draining in
+    /// `drains`, each within [`DRAIN_TIMEOUT`], without the pass waiting for them. A chunk's
+    /// drains start once they fit within [`MAX_IN_FLIGHT_DRAINS`]. A failed or timed-out read or
+    /// drain skips only its own tokens. `woken` is whether a wake or the timer, rather than a
+    /// finished drain, started the pass.
     ///
-    /// Returns whether some token's drain completed a full batch.
-    async fn drain_token_queues_once(&self) -> eyre::Result<bool> {
+    /// Returns whether a drain that finished while the pass waited calls for another pass.
+    async fn drain_token_queues_once(
+        self: &Arc<Self>,
+        drains: &mut InFlightDrains,
+        woken: bool,
+    ) -> eyre::Result<bool> {
         let Some((paused, tokens)) = within(QUEUE_READ_TIMEOUT, self.read_portal_state()).await?
         else {
             return Ok(false);
@@ -150,6 +182,8 @@ impl WithdrawalProcessor {
             return Ok(false);
         }
 
+        // A token never has two drains in flight: both would send its lane's committed nonce.
+        backlogs.retain(|(token, ..)| !drains.skip(*token, woken));
         let mut rescan = false;
         for chunk in backlogs.chunks(QUEUE_READ_CHUNK) {
             let queues = match within(QUEUE_READ_TIMEOUT, self.read_token_queue_heads(chunk)).await
@@ -163,10 +197,14 @@ impl WithdrawalProcessor {
                 }
             };
             let selected: Vec<_> = queues.into_iter().filter(should_drain).collect();
-            rescan |= drain_each(&selected, &self.drain_metrics, |queue| {
-                self.drain_token_queue(queue)
-            })
-            .await;
+            rescan |= drains.make_room(selected.len()).await;
+            for queue in selected {
+                let processor = Arc::clone(self);
+                drains.spawn(
+                    queue,
+                    async move { processor.drain_token_queue(&queue).await },
+                );
+            }
         }
         Ok(rescan)
     }
@@ -382,32 +420,126 @@ async fn within<T>(
         .map_err(|_| eyre::eyre!("timed out after {} seconds", timeout.as_secs()))?
 }
 
-/// Runs `drain` for all of `queues` concurrently, each within [`DRAIN_TIMEOUT`], so a slow token
-/// never delays another token's drain. Each token sends on its own nonce lane, so the drains don't
-/// contend for nonces. A drain that fails or times out is counted and logged.
-///
-/// Returns whether some drain completed a full batch.
-async fn drain_each<'a, F, Fut>(
-    queues: &'a [TokenQueue],
-    metrics: &QueuedWithdrawalDrainMetrics,
-    drain: F,
-) -> bool
-where
-    F: Fn(&'a TokenQueue) -> Fut,
-    Fut: Future<Output = eyre::Result<bool>>,
-{
-    let drain = &drain;
-    let drains = queues.iter().map(|queue| async move {
-        let error = match tokio::time::timeout(DRAIN_TIMEOUT, drain(queue)).await {
-            Ok(Ok(full)) => return full,
-            Ok(Err(error)) => error,
-            Err(_) => eyre::eyre!("drain timed out after {} seconds", DRAIN_TIMEOUT.as_secs()),
+/// Token drains in flight, each in a task of its own and at most one per token. Dropping this
+/// aborts them without waiting for their tasks to end, which [`Self::shutdown`] does.
+struct InFlightDrains {
+    /// Each task returns whether its drain completed a full batch, or `None` if the drain failed.
+    tasks: JoinSet<Option<bool>>,
+    tokens: HashMap<task::Id, InFlightDrain>,
+    metrics: QueuedWithdrawalDrainMetrics,
+}
+
+impl InFlightDrains {
+    fn new(metrics: QueuedWithdrawalDrainMetrics) -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            tokens: HashMap::new(),
+            metrics,
+        }
+    }
+
+    /// Returns whether `token` has a drain in flight, which a pass must then skip. `woken` is
+    /// whether a wake or the timer, rather than a finished drain, started the pass. The skip is
+    /// counted and remembered, so the portal is read again as soon as that drain succeeds, or as
+    /// soon as it fails if the pass was `woken`: the wake would otherwise be lost on the token.
+    fn skip(&mut self, token: Address, woken: bool) -> bool {
+        let Some(drain) = self.tokens.values_mut().find(|drain| drain.token == token) else {
+            return false;
         };
-        metrics.drains_failed_total.increment(1);
-        warn!(token = %queue.token, head = queue.head, tail = queue.tail, %error, "Failed to drain token queue");
-        false
-    });
-    futures::future::join_all(drains).await.contains(&true)
+        drain.skipped = true;
+        drain.woken |= woken;
+        self.metrics.drains_skipped_total.increment(1);
+        true
+    }
+
+    /// Runs `drain` for `queue` in a task of its own, within [`DRAIN_TIMEOUT`]. Each token sends
+    /// on its own nonce lane, so drains of different tokens don't contend for nonces. A drain
+    /// that fails or times out is counted and logged.
+    fn spawn(
+        &mut self,
+        queue: TokenQueue,
+        drain: impl Future<Output = eyre::Result<bool>> + Send + 'static,
+    ) {
+        let metrics = self.metrics.clone();
+        let task = self.tasks.spawn(
+            async move {
+                let error = match tokio::time::timeout(DRAIN_TIMEOUT, drain).await {
+                    Ok(Ok(full)) => return Some(full),
+                    Ok(Err(error)) => error,
+                    Err(_) => {
+                        eyre::eyre!("drain timed out after {} seconds", DRAIN_TIMEOUT.as_secs())
+                    }
+                };
+                metrics.drains_failed_total.increment(1);
+                warn!(token = %queue.token, head = queue.head, tail = queue.tail, %error, "Failed to drain token queue");
+                None
+            }
+            .in_current_span(),
+        );
+        let drain = InFlightDrain {
+            token: queue.token,
+            skipped: false,
+            woken: false,
+        };
+        self.tokens.insert(task.id(), drain);
+    }
+
+    /// Waits for the next drain to finish and frees its token, or returns `None` when none is in
+    /// flight.
+    ///
+    /// Returns whether to read the portal again at once. A drain that succeeded does if it
+    /// completed a full batch or a pass skipped its token while it ran. A drain that failed does
+    /// only if one of those passes was started by a wake or the timer, which retries the token
+    /// once per wake. Passes that finished drains call for never count, so failed drains cannot
+    /// keep calling for passes that skip each other's tokens.
+    async fn join_next(&mut self) -> Option<bool> {
+        let (task, full) = match self.tasks.join_next_with_id().await? {
+            Ok(finished) => finished,
+            Err(error) => {
+                self.metrics.drains_failed_total.increment(1);
+                error!(%error, "Token queue drain task failed");
+                (error.id(), None)
+            }
+        };
+        let drain = self.tokens.remove(&task);
+        Some(match full {
+            Some(full) => full || drain.is_some_and(|drain| drain.skipped),
+            None => drain.is_some_and(|drain| drain.woken),
+        })
+    }
+
+    /// Aborts every drain in flight and waits for its task to end. A task ends at its next await
+    /// at the latest, so a drain that was running when it was aborted has stopped once this
+    /// returns.
+    async fn shutdown(&mut self) {
+        self.tasks.shutdown().await;
+        self.tokens.clear();
+    }
+
+    /// Waits until `drains` more drains fit within [`MAX_IN_FLIGHT_DRAINS`].
+    ///
+    /// Returns whether a drain that finished meanwhile calls for another pass, as
+    /// [`Self::join_next`] does.
+    async fn make_room(&mut self, drains: usize) -> bool {
+        let mut rescan = false;
+        while self.tasks.len() + drains > MAX_IN_FLIGHT_DRAINS {
+            let Some(finished) = self.join_next().await else {
+                break;
+            };
+            rescan |= finished;
+        }
+        rescan
+    }
+}
+
+/// A drain in flight, as [`InFlightDrains`] tracks it.
+#[derive(Debug)]
+struct InFlightDrain {
+    token: Address,
+    /// Whether a pass has skipped the token since the drain started.
+    skipped: bool,
+    /// Whether a wake or the timer started one of those passes, rather than a finished drain.
+    woken: bool,
 }
 
 /// Counts the records of `token` that a drain's receipt shows completed: `QueuedWithdrawalPaid`
@@ -490,7 +622,6 @@ mod tests {
     use alloy_primitives::address;
 
     use alloy_sol_types::SolEvent;
-    use std::cell::RefCell;
 
     const TOKEN: Address = address!("0x20c0000000000000000000000000000000000001");
     const OTHER_TOKEN: Address = address!("0x20c0000000000000000000000000000000000002");
@@ -765,61 +896,157 @@ mod tests {
         assert_eq!(completed_records(&[], PORTAL, TOKEN), 0);
     }
 
-    /// A drain that never finishes is abandoned at [`DRAIN_TIMEOUT`], and the next token drains
-    /// without waiting for it.
+    fn other_queue() -> TokenQueue {
+        TokenQueue {
+            token: OTHER_TOKEN,
+            ..queue(0, 0, 1)
+        }
+    }
+
+    /// While one token's drain is stuck, another token's full batch calls for a pass at once, and
+    /// that token drains again without waiting for the stuck one.
     #[tokio::test(start_paused = true)]
-    async fn timed_out_drain_lets_the_next_token_run() {
-        let queues = [
-            queue(0, 0, 1),
-            TokenQueue {
-                token: OTHER_TOKEN,
-                ..queue(0, 0, 1)
-            },
-        ];
-        let drained = RefCell::new(Vec::new());
+    async fn stuck_drain_never_delays_another_tokens_next_batch() {
+        let mut drains = InFlightDrains::new(QueuedWithdrawalDrainMetrics::default());
         let start = tokio::time::Instant::now();
+        drains.spawn(queue(0, 0, 1), std::future::pending());
+        drains.spawn(other_queue(), async { Ok(true) });
 
-        let rescan = drain_each(&queues, &QueuedWithdrawalDrainMetrics::default(), |queue| {
-            let drained = &drained;
-            async move {
-                if queue.token == TOKEN {
-                    std::future::pending::<()>().await;
-                }
-                drained.borrow_mut().push((queue.token, start.elapsed()));
-                Ok(true)
-            }
-        })
-        .await;
+        assert_eq!(drains.join_next().await, Some(true));
+        assert!(!drains.skip(OTHER_TOKEN, false));
+        drains.spawn(other_queue(), async { Ok(false) });
+        assert_eq!(drains.join_next().await, Some(false));
+        assert_eq!(start.elapsed(), Duration::ZERO);
 
-        assert!(rescan);
-        assert_eq!(drained.into_inner(), vec![(OTHER_TOKEN, Duration::ZERO)]);
+        // The stuck drain is abandoned at its deadline, and its token is then free again.
+        assert_eq!(drains.join_next().await, Some(false));
         assert_eq!(start.elapsed(), DRAIN_TIMEOUT);
+        assert!(!drains.skip(TOKEN, false));
+        assert_eq!(drains.join_next().await, None);
+    }
+
+    /// A pass skips a token whose drain is in flight, and that drain then calls for another pass
+    /// when it finishes, even though it completed no full batch.
+    #[tokio::test(start_paused = true)]
+    async fn skipped_token_is_read_again_when_its_drain_finishes() {
+        let mut drains = InFlightDrains::new(QueuedWithdrawalDrainMetrics::default());
+        drains.spawn(queue(0, 0, 1), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(false)
+        });
+        drains.spawn(other_queue(), async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok(false)
+        });
+
+        assert!(drains.skip(TOKEN, false));
+        assert_eq!(drains.join_next().await, Some(true));
+        assert!(!drains.skip(TOKEN, false));
+        assert_eq!(drains.join_next().await, Some(false));
+    }
+
+    /// Drains that fail or time out call for no pass when the passes that skipped their tokens
+    /// were themselves called for by finished drains, so failing tokens wait for the next wake or
+    /// timer instead of retriggering each other.
+    #[tokio::test(start_paused = true)]
+    async fn drain_skipped_after_a_drain_finished_that_fails_calls_for_no_pass() {
+        let mut drains = InFlightDrains::new(QueuedWithdrawalDrainMetrics::default());
+        drains.spawn(queue(0, 0, 1), async { eyre::bail!("send failed") });
+        drains.spawn(other_queue(), std::future::pending());
+
+        assert!(drains.skip(TOKEN, false));
+        assert!(drains.skip(OTHER_TOKEN, false));
+        assert_eq!(drains.join_next().await, Some(false));
+        assert!(!drains.skip(TOKEN, false));
+
+        // The retried drain fails again while the other is still in flight and skipped again.
+        drains.spawn(queue(0, 0, 1), async { eyre::bail!("send failed") });
+        assert!(drains.skip(OTHER_TOKEN, false));
+        assert_eq!(drains.join_next().await, Some(false));
+        assert_eq!(drains.join_next().await, Some(false));
+        assert!(!drains.skip(OTHER_TOKEN, false));
+        assert_eq!(drains.join_next().await, None);
+    }
+
+    /// A wake that arrives while drains are in flight is not lost on a token whose drain then
+    /// fails: that drain calls for one pass. The retry that pass starts calls for none, though
+    /// the pass skipped the other failing token again, so each token is retried once per wake.
+    #[tokio::test(start_paused = true)]
+    async fn drain_skipped_on_a_wake_that_fails_calls_for_one_pass() {
+        let mut drains = InFlightDrains::new(QueuedWithdrawalDrainMetrics::default());
+        drains.spawn(queue(0, 0, 1), async { eyre::bail!("send failed") });
+        drains.spawn(other_queue(), std::future::pending());
+
+        // A pass started by a wake skips both tokens.
+        assert!(drains.skip(TOKEN, true));
+        assert!(drains.skip(OTHER_TOKEN, true));
+        assert_eq!(drains.join_next().await, Some(true));
+
+        // The pass the failed drain called for retries its token and skips the other one.
+        drains.spawn(queue(0, 0, 1), async { eyre::bail!("send failed") });
+        assert!(drains.skip(OTHER_TOKEN, false));
+        assert_eq!(drains.join_next().await, Some(false));
+
+        // The other token's drain times out and gets its one retry for the wake too. The pass
+        // for it finds the first token idle, so nothing calls for a pass after the retry fails.
+        assert_eq!(drains.join_next().await, Some(true));
+        assert!(!drains.skip(TOKEN, false));
+        drains.spawn(other_queue(), async { eyre::bail!("send failed") });
+        assert_eq!(drains.join_next().await, Some(false));
+        assert_eq!(drains.join_next().await, None);
     }
 
     #[tokio::test]
-    async fn failed_drain_lets_the_next_token_run() {
-        let queues = [
-            queue(0, 0, 1),
-            TokenQueue {
-                token: OTHER_TOKEN,
-                ..queue(0, 0, 1)
-            },
-        ];
-        let drained = RefCell::new(Vec::new());
+    async fn panicked_drain_frees_its_token_and_calls_for_no_pass() {
+        let mut drains = InFlightDrains::new(QueuedWithdrawalDrainMetrics::default());
+        drains.spawn(queue(0, 0, 1), async { panic!("drain panicked") });
 
-        let rescan = drain_each(&queues, &QueuedWithdrawalDrainMetrics::default(), |queue| {
-            let drained = &drained;
-            async move {
-                drained.borrow_mut().push(queue.token);
-                if queue.token == TOKEN {
-                    eyre::bail!("send failed");
-                }
-                Ok(false)
-            }
-        })
-        .await;
+        assert!(drains.skip(TOKEN, false));
+        assert_eq!(drains.join_next().await, Some(false));
+        assert!(!drains.skip(TOKEN, false));
+    }
 
-        assert!(!rescan);
-        assert_eq!(drained.into_inner(), vec![TOKEN, OTHER_TOKEN]);
+    /// Shutting down returns only once every drain in flight has ended, so none is left running.
+    #[tokio::test]
+    async fn shutdown_waits_for_every_drain_to_end() {
+        let mut drains = InFlightDrains::new(QueuedWithdrawalDrainMetrics::default());
+        // Each drain holds a clone for as long as its task lives.
+        let running = Arc::new(());
+        for queue in [queue(0, 0, 1), other_queue()] {
+            let running = Arc::clone(&running);
+            drains.spawn(queue, async move {
+                let _running = running;
+                std::future::pending().await
+            });
+        }
+        // Lets both drains start, so each is waiting mid-drain.
+        task::yield_now().await;
+        assert_eq!(Arc::strong_count(&running), 3);
+
+        drains.shutdown().await;
+        assert_eq!(Arc::strong_count(&running), 1);
+        assert!(!drains.skip(TOKEN, false));
+        assert_eq!(drains.join_next().await, None);
+    }
+
+    /// At [`MAX_IN_FLIGHT_DRAINS`], room for one more drain takes one drain finishing, not all.
+    #[tokio::test(start_paused = true)]
+    async fn makes_room_as_soon_as_enough_drains_finish() {
+        let mut drains = InFlightDrains::new(QueuedWithdrawalDrainMetrics::default());
+        let start = tokio::time::Instant::now();
+        drains.spawn(other_queue(), async { Ok(true) });
+        for _ in 1..MAX_IN_FLIGHT_DRAINS {
+            drains.spawn(queue(0, 0, 1), std::future::pending());
+        }
+
+        // A chunk with nothing to drain waits for no drain.
+        assert!(!drains.make_room(0).await);
+        assert_eq!(drains.tasks.len(), MAX_IN_FLIGHT_DRAINS);
+        assert!(drains.make_room(1).await);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(!drains.make_room(1).await);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(!drains.make_room(2).await);
+        assert_eq!(start.elapsed(), DRAIN_TIMEOUT);
     }
 }
