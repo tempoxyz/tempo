@@ -374,6 +374,7 @@ fn activation_config() -> TempoEvmConfig {
         ("t13Time", 0),
         ("t14Time", 10),
         ("t15Time", 1_000),
+        ("t16Time", 1_000),
     ] {
         genesis
             .config
@@ -3819,11 +3820,7 @@ fn native_commitment_persisted_storage_trie_resume_and_proof() {
     assert_eq!(completed_root, Some(expected_root));
     let latest = factory.latest().unwrap();
     let proof = latest
-        .proof(
-            Default::default(),
-            fixture.account,
-            &[B256::ZERO, B256::with_last_byte(127)],
-        )
+        .proof(fixture.account, &[B256::ZERO, B256::with_last_byte(127)])
         .unwrap();
     assert_eq!(
         decode_config_commitment(&proof.info.as_ref().unwrap().extension, TempoHardfork::T14)
