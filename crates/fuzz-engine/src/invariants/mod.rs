@@ -13,7 +13,7 @@ use std::{
 };
 use tempo_evm::TempoEvmEnv;
 use tempo_fuzz_types::{InvariantFailure, InvariantInfo, InvariantScope};
-use tempo_invariants::{Area, BlockEnv, MIN_JUDGED_HARDFORK, Ran, block, model, storage::Diff};
+use tempo_invariants::{Area, BlockEnv, MIN_INV_HARDFORK, Ran, block, model, storage::Diff};
 use tempo_primitives::is_tip20_prefix;
 
 use crate::{
@@ -94,14 +94,14 @@ impl Deref for StepEffects<'_> {
 }
 
 /// Appends to `failures`, at `scope`, each invariant of `E`'s harness `block` breaks, and adds
-/// the counts to `report`, unless the block is before [`MIN_JUDGED_HARDFORK`].
+/// the counts to `report`, unless the block is before [`MIN_INV_HARDFORK`].
 pub(crate) fn check_block<E: Engine>(
     block: &block::Block,
     scope: &InvariantScope,
     failures: &mut Vec<InvariantFailure>,
     report: &mut Report,
 ) {
-    if !*ENABLED || block.env.spec < MIN_JUDGED_HARDFORK {
+    if !*ENABLED || block.env.spec < MIN_INV_HARDFORK {
         return;
     }
     let start = report.violations.len();
@@ -143,7 +143,7 @@ pub(crate) fn catalog<E: Engine>() -> Vec<InvariantInfo> {
             covers: meta.covers.iter().map(|&id| id.to_string()).collect(),
             since: Some(
                 meta.since
-                    .map_or(MIN_JUDGED_HARDFORK, |since| since.max(MIN_JUDGED_HARDFORK)),
+                    .map_or(MIN_INV_HARDFORK, |since| since.max(MIN_INV_HARDFORK)),
             ),
             until: meta.until,
             ..info(check.id(), meta.doc)
@@ -163,7 +163,7 @@ pub(crate) fn catalog<E: Engine>() -> Vec<InvariantInfo> {
 /// views in `env`, run as `engine` calls them and answered from `view_cache` where the step left
 /// their reads as they were, over the accounts `db` holds and `holders`. Only contracts for which
 /// `selected` holds are read, and after a step only those it touched, as no other contract's
-/// invariants can have broken. Nothing is judged before [`MIN_JUDGED_HARDFORK`].
+/// invariants can have broken. Nothing is judged before [`MIN_INV_HARDFORK`].
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn check<E: Engine>(
     engine: &E,
@@ -185,7 +185,7 @@ pub(crate) fn check<E: Engine>(
     if let Some(effects) = &effects {
         view_cache.advance(effects.net);
     }
-    if env.spec < MIN_JUDGED_HARDFORK {
+    if env.spec < MIN_INV_HARDFORK {
         return;
     }
     // A step's own logs name holders its transitions touched only through a token's storage,

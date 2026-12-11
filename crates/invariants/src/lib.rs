@@ -255,7 +255,7 @@ impl Ran {
 
 /// The oldest hardfork whose blocks invariants judge; older blocks run unchecked, as corpus replay
 /// covers their history. T13: zones start there, mainnet and moderato already run T14.
-pub const MIN_JUDGED_HARDFORK: TempoHardfork = TempoHardfork::T13;
+pub const MIN_INV_HARDFORK: TempoHardfork = TempoHardfork::T13;
 
 /// Declares [`Area`]: each area's checks by what they judge (a step's storage diff, its transaction,
 /// a block's receipts, or the models its model function reads, or `unrun` while no function reads
@@ -449,7 +449,7 @@ pub(crate) mod tests {
     #[test]
     fn the_catalog_lists_every_check() {
         let catalog = format!(
-            "# Tempo invariants\n\nGenerated from each check's metadata by `the_catalog_lists_every_check`.\n\nInvariants judge only blocks from {MIN_JUDGED_HARDFORK:?} (`MIN_JUDGED_HARDFORK`) on; corpus replay covers older history.\n\n{}",
+            "# Tempo invariants\n\nGenerated from each check's metadata by `the_catalog_lists_every_check`.\n\nInvariants judge only blocks from {MIN_INV_HARDFORK:?} (`MIN_INV_HARDFORK`) on; corpus replay covers older history.\n\n{}",
             invariants_core::markdown(all())
         );
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/INVARIANTS.md");

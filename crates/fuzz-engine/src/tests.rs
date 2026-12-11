@@ -50,7 +50,7 @@ use tempo_fuzz_types::{
     TempoHarnessInput, TempoHarnessOutcome, TempoTransactionInput, TxIndex, TxOutcome,
 };
 use tempo_invariants::{
-    Area, BlockEnv, MIN_JUDGED_HARDFORK, dex, fee_amm, keychain, signature_verifier, storage,
+    Area, BlockEnv, MIN_INV_HARDFORK, dex, fee_amm, keychain, signature_verifier, storage,
     storage_credits, tip20, tx, validator_config, virtual_addresses,
 };
 use tempo_precompiles::{
@@ -99,7 +99,7 @@ const SENDER: Address = address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
 const RECIPIENT: Address = address!("00000000000000000000000000000000000000aa");
 /// The chain ID of [`ChainSpecInput::default`].
 const CHAIN_ID: u64 = MODERATO_CHAIN_ID;
-const JUDGED_NOW: u64 = MIN_JUDGED_HARDFORK.moderato_activation_timestamp().unwrap() + 20;
+const JUDGED_NOW: u64 = MIN_INV_HARDFORK.moderato_activation_timestamp().unwrap() + 20;
 
 fn transfer(nonce: u64, amount: u64) -> Bytes {
     tip20_transfer(nonce, RECIPIENT, U256::from(amount), 1_000_000)
@@ -167,12 +167,9 @@ fn block_at(header: BlockContextInput, txs: Vec<Bytes>) -> TempoBlock {
     block(BlockHeaderInput::Context(header), txs)
 }
 
-/// A block at [`MIN_JUDGED_HARDFORK`] holding `txs` from [`SENDER`].
+/// A block at [`MIN_INV_HARDFORK`] holding `txs` from [`SENDER`].
 fn judged_block(txs: Vec<Bytes>) -> TempoBlock {
-    block(
-        BlockHeaderInput::Context(context(MIN_JUDGED_HARDFORK, 0)),
-        txs,
-    )
+    block(BlockHeaderInput::Context(context(MIN_INV_HARDFORK, 0)), txs)
 }
 
 fn transfer_block() -> TempoBlock {
@@ -182,7 +179,7 @@ fn transfer_block() -> TempoBlock {
 /// The header of `judged_block(vec![tx])`, RLP-encoded after `edit`.
 fn rlp_header(tx: &Bytes, edit: impl FnOnce(&mut TempoHeader)) -> Vec<u8> {
     let spec = chain::chain_spec(&ChainSpecInput::default()).unwrap();
-    let context = BlockHeaderInput::Context(context(MIN_JUDGED_HARDFORK, 0));
+    let context = BlockHeaderInput::Context(context(MIN_INV_HARDFORK, 0));
     let mut header = chain::header(&spec, &context).unwrap();
     let tx = TempoTxEnvelope::decode_2718_exact(tx).unwrap();
     header.inner.transactions_root = calculate_transaction_root(&[tx]);
@@ -441,7 +438,7 @@ fn the_dev_genesis_holds_every_invariant_at_every_judged_hardfork() {
         .count() as u64;
     for &hardfork in Tempo::HARDFORKS
         .iter()
-        .filter(|hardfork| **hardfork >= MIN_JUDGED_HARDFORK)
+        .filter(|hardfork| **hardfork >= MIN_INV_HARDFORK)
     {
         let context = BlockHeaderInput::Context(context(hardfork, 0));
         let header = chain::header(spec.as_ref(), &context).unwrap();
@@ -719,7 +716,7 @@ fn an_epoch_boundary_block_updates_the_committee_after_its_transactions() {
 
 #[test]
 fn blocks_before_the_judged_hardfork_run_unchecked() {
-    let before = TempoHardfork::VARIANTS[MIN_JUDGED_HARDFORK as usize - 1];
+    let before = TempoHardfork::VARIANTS[MIN_INV_HARDFORK as usize - 1];
     let unjudged = block(
         BlockHeaderInput::Context(context(before, 0)),
         vec![transfer(0, 7)],
@@ -1370,7 +1367,7 @@ fn a_dex_books_changes_hold_every_check_they_arm() {
     .enumerate()
     .map(|(nonce, (to, input))| call(nonce as u64, to, input.into(), 5_000_000))
     .collect();
-    let header = BlockHeaderInput::Context(context(MIN_JUDGED_HARDFORK, 0));
+    let header = BlockHeaderInput::Context(context(MIN_INV_HARDFORK, 0));
     let outcome = run(genesis(), vec![block(header, txs)]);
     assert!(
         outcome
@@ -1382,7 +1379,7 @@ fn a_dex_books_changes_hold_every_check_they_arm() {
     );
     assert_eq!(outcome.invariant_failures, []);
     for check in dex::FLOW_CHECKS {
-        if check.meta.applies(&MIN_JUDGED_HARDFORK) {
+        if check.meta.applies(&MIN_INV_HARDFORK) {
             assert!(
                 counts(&outcome, check.id).1 > 0,
                 "{} is not armed",
@@ -1594,7 +1591,7 @@ fn a_tip20_and_factory_lifecycle_holds_every_check_it_arms() {
         ITIP20::completeQuoteTokenUpdateCall {}.abi_encode(),
         0,
     );
-    let header = BlockHeaderInput::Context(context(MIN_JUDGED_HARDFORK, 100));
+    let header = BlockHeaderInput::Context(context(MIN_INV_HARDFORK, 100));
     let outcome = run(genesis(), vec![block(header, txs)]);
     assert!(
         outcome
@@ -1606,7 +1603,7 @@ fn a_tip20_and_factory_lifecycle_holds_every_check_it_arms() {
     );
     assert_eq!(outcome.invariant_failures, []);
     for check in Area::Tip20.checks() {
-        if check.meta().applies(&MIN_JUDGED_HARDFORK) {
+        if check.meta().applies(&MIN_INV_HARDFORK) {
             assert!(
                 counts(&outcome, check.id()).1 > 0,
                 "{} is not armed",
@@ -1760,7 +1757,7 @@ fn signature_verifier_checks_arm_and_hold_on_traced_calls() {
     let out = run(
         genesis(),
         vec![block(
-            BlockHeaderInput::Context(context(MIN_JUDGED_HARDFORK, 0)),
+            BlockHeaderInput::Context(context(MIN_INV_HARDFORK, 0)),
             vec![tx],
         )],
     );
@@ -1851,7 +1848,7 @@ fn tip403_policy_and_reward_flows_hold_every_check_they_arm() {
     let outcome = run(
         genesis(),
         vec![block(
-            BlockHeaderInput::Context(context(MIN_JUDGED_HARDFORK, 0)),
+            BlockHeaderInput::Context(context(MIN_INV_HARDFORK, 0)),
             txs,
         )],
     );
@@ -1868,7 +1865,7 @@ fn tip403_policy_and_reward_flows_hold_every_check_they_arm() {
     for check in Area::Tip403
         .checks()
         .into_iter()
-        .filter(|c| c.meta().applies(&MIN_JUDGED_HARDFORK))
+        .filter(|c| c.meta().applies(&MIN_INV_HARDFORK))
     {
         assert!(
             counts(&outcome, check.id()).1 > 0,
@@ -2189,7 +2186,7 @@ fn tip403_probes_tolerate_an_exact_pre_state() {
     assert!(counts(&outcome, "TEMPO-TIP403-BUILTINS").1 > 0);
 }
 
-#[test_case(MIN_JUDGED_HARDFORK)]
+#[test_case(MIN_INV_HARDFORK)]
 #[test_case(TempoHardfork::T15)]
 fn virtual_address_operations_hold_every_check_they_arm(hardfork: TempoHardfork) {
     let base = Address::with_last_byte(1) | PATH_USD_ADDRESS;
@@ -2336,7 +2333,7 @@ fn virtual_address_operations_hold_every_check_they_arm(hardfork: TempoHardfork)
 
 #[test]
 fn block_gas_limits_and_lane_separation_hold() {
-    let mut env = context(MIN_JUDGED_HARDFORK, 1);
+    let mut env = context(MIN_INV_HARDFORK, 1);
     env.gas_limit = 500_000_000;
     let burner = address!("000000000000000000000000000000000000b001");
     let edits = one_account(
@@ -2457,7 +2454,7 @@ fn storage_credits_checks_arm_and_hold() {
     let one_word = Bytes::from(B256::with_last_byte(1).to_vec());
 
     let blocks = vec![block(
-        BlockHeaderInput::Context(context(MIN_JUDGED_HARDFORK, 1)),
+        BlockHeaderInput::Context(context(MIN_INV_HARDFORK, 1)),
         vec![
             call(0, writer, zero_word, 500_000),
             call(1, writer, one_word, 500_000),
@@ -2583,7 +2580,7 @@ fn run_at_every_hardfork(
     let spec = chain::chain_spec(&ChainSpecInput::default()).unwrap();
     for &hardfork in Tempo::HARDFORKS
         .iter()
-        .filter(|hardfork| **hardfork >= MIN_JUDGED_HARDFORK)
+        .filter(|hardfork| **hardfork >= MIN_INV_HARDFORK)
     {
         let header = context(hardfork, 0);
         let now = chain::header(&spec, &BlockHeaderInput::Context(header.clone()))
@@ -2765,7 +2762,7 @@ fn tempo_aa_tx_invariants_arm() {
         100_000,
     );
     let blocks = vec![block(
-        BlockHeaderInput::Context(context(MIN_JUDGED_HARDFORK, JUDGED_NOW)),
+        BlockHeaderInput::Context(context(MIN_INV_HARDFORK, JUDGED_NOW)),
         vec![
             transfer(0, 1),
             encode_aa(sponsored),
@@ -2861,7 +2858,7 @@ fn create_transactions_deploy_at_the_derived_address_and_bump_the_protocol_nonce
         })
     };
     let blocks = vec![block_at(
-        context(MIN_JUDGED_HARDFORK, JUDGED_NOW),
+        context(MIN_INV_HARDFORK, JUDGED_NOW),
         vec![
             legacy_create(0, DEPLOY),
             legacy_create(1, REVERT),
@@ -3025,7 +3022,7 @@ fn storage_credit_modes_price_zero_crossings_exactly() {
     }
     accounts.insert(STORAGE_CREDITS_ADDRESS, credits);
     let edits = StateInput { accounts };
-    let blocks = vec![block_at(context(MIN_JUDGED_HARDFORK, 1), txs)];
+    let blocks = vec![block_at(context(MIN_INV_HARDFORK, 1), txs)];
     let outcome = run_clean(exact(exact_genesis(edits, &blocks)), blocks);
     assert!(
         outcome
@@ -3063,7 +3060,7 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
         ..aa_base()
     };
     let blocks = vec![block(
-        BlockHeaderInput::Context(context(MIN_JUDGED_HARDFORK, 1)),
+        BlockHeaderInput::Context(context(MIN_INV_HARDFORK, 1)),
         vec![
             encode_aa(set_transient),
             call(
@@ -3261,7 +3258,7 @@ fn tip1060_transient_mode_and_budget_reset_across_transactions() {
         .into(),
     };
     let rollback_blocks = vec![block(
-        BlockHeaderInput::Context(context(MIN_JUDGED_HARDFORK, 1)),
+        BlockHeaderInput::Context(context(MIN_INV_HARDFORK, 1)),
         vec![call(0, outer, Bytes::new(), 2_000_000)],
     )];
     let (outcome, rejection) = run_on(
@@ -3333,7 +3330,7 @@ fn expiring_nonce_cross_sponsor_copy_is_a_replay() {
     };
 
     let (tx_a, tx_b, edits) = sponsored_copies(JUDGED_NOW);
-    let judged_block_at = |now, txs| block_at(context(MIN_JUDGED_HARDFORK, now), txs);
+    let judged_block_at = |now, txs| block_at(context(MIN_INV_HARDFORK, now), txs);
     let mut pre_state = exact_genesis(
         edits.clone(),
         &[judged_block_at(JUDGED_NOW, vec![tx_a.clone()])],
@@ -3386,7 +3383,7 @@ fn expiring_nonce_cross_sponsor_copy_is_a_replay() {
     assert_eq!(recipient_balance.after - recipient_balance.before, amount);
 }
 
-#[test_case(MIN_JUDGED_HARDFORK)]
+#[test_case(MIN_INV_HARDFORK)]
 #[test_case(TempoHardfork::latest())]
 fn fees_are_charged_to_the_fee_payer_by_the_gas_used(hardfork: TempoHardfork) {
     // High enough that a fee rate one basis point off moves the swap output.
@@ -3519,7 +3516,7 @@ fn failed_aa_batch_rolls_back_prior_calls() {
         ..aa_base()
     });
     let blocks = vec![block(
-        BlockHeaderInput::Context(context(MIN_JUDGED_HARDFORK, JUDGED_NOW)),
+        BlockHeaderInput::Context(context(MIN_INV_HARDFORK, JUDGED_NOW)),
         vec![batch],
     )];
     let (outcome, rejection) = run_on(&Tempo, input(exact(exact_genesis(edits, &blocks)), blocks));
@@ -3613,7 +3610,7 @@ fn access_key_txs_hold_the_keychain_checks() {
     ]);
     let outcome = run_clean(
         PreState::Genesis(funding),
-        vec![block_at(context(MIN_JUDGED_HARDFORK, JUDGED_NOW), txs)],
+        vec![block_at(context(MIN_INV_HARDFORK, JUDGED_NOW), txs)],
     );
     let outcomes = outcome.receipts[..7]
         .iter()

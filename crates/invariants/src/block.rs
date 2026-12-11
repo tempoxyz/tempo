@@ -164,13 +164,13 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::{
-        MIN_JUDGED_HARDFORK, TxGas, TxOutcome,
+        MIN_INV_HARDFORK, TxGas, TxOutcome,
         tx::tests::{legacy_tx, tx},
     };
 
     fn block_env(gas_limit: u64, general: u64, shared: u64) -> BlockEnv {
         BlockEnv {
-            spec: MIN_JUDGED_HARDFORK,
+            spec: MIN_INV_HARDFORK,
             gas_limit,
             general_gas_limit: general,
             shared_gas_limit: shared,

@@ -748,7 +748,7 @@ mod tests {
     use tempo_contracts::zones::ZoneDepositAddress;
     use test_case::test_case;
 
-    use crate::{MIN_JUDGED_HARDFORK, TempoHardfork};
+    use crate::{MIN_INV_HARDFORK, TempoHardfork};
 
     const TOKEN: Address = address!("0x20C0000000000000000000000000000000000001");
     const MASTER: Address = address!("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
@@ -789,7 +789,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        run_checks(CHECKS, &flows, MASTER_IMMUTABLE, MIN_JUDGED_HARDFORK)
+        run_checks(CHECKS, &flows, MASTER_IMMUTABLE, MIN_INV_HARDFORK)
     }
 
     #[test]
@@ -857,7 +857,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        run_checks(CHECKS, &flows, REGISTER, MIN_JUDGED_HARDFORK)
+        run_checks(CHECKS, &flows, REGISTER, MIN_INV_HARDFORK)
     }
 
     #[test]
@@ -932,23 +932,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            run_checks(CHECKS, &flows, ZERO_BALANCE, MIN_JUDGED_HARDFORK),
+            run_checks(CHECKS, &flows, ZERO_BALANCE, MIN_INV_HARDFORK),
             (1, 1)
         );
         assert_eq!(
-            run_checks(CHECKS, &flows, FORWARD_CALL, MIN_JUDGED_HARDFORK),
+            run_checks(CHECKS, &flows, FORWARD_CALL, MIN_INV_HARDFORK),
             (2, 2)
         );
         assert_eq!(
-            run_checks(CHECKS, &flows, ALLOWANCE, MIN_JUDGED_HARDFORK),
+            run_checks(CHECKS, &flows, ALLOWANCE, MIN_INV_HARDFORK),
             (2, 2)
         );
         assert_eq!(
-            run_checks(CHECKS, &flows, POLICY_REJECT, MIN_JUDGED_HARDFORK),
+            run_checks(CHECKS, &flows, POLICY_REJECT, MIN_INV_HARDFORK),
             (2, 1)
         );
         assert_eq!(
-            run_checks(CHECKS, &flows, REWARD_STORAGE, MIN_JUDGED_HARDFORK),
+            run_checks(CHECKS, &flows, REWARD_STORAGE, MIN_INV_HARDFORK),
             (1, 0)
         );
 
@@ -968,12 +968,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            run_checks(
-                probe::CHECKS,
-                &probes,
-                POLICY_ON_MASTER,
-                MIN_JUDGED_HARDFORK
-            ),
+            run_checks(probe::CHECKS, &probes, POLICY_ON_MASTER, MIN_INV_HARDFORK),
             (2, 1)
         );
     }

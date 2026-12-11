@@ -798,11 +798,11 @@ mod tests {
     use tempo_contracts::precompiles::ITIP403Registry::policyDataReturn;
 
     use super::*;
-    use crate::{MIN_JUDGED_HARDFORK, Report};
+    use crate::{MIN_INV_HARDFORK, Report};
 
     fn judged(id: &str, probe: &PolicyProbe) -> (u64, u64) {
         let mut report = Report::default();
-        report.run(CHECKS, probe, Some(&MIN_JUDGED_HARDFORK));
+        report.run(CHECKS, probe, Some(&MIN_INV_HARDFORK));
         let counts = report.counts.get(id).copied().unwrap_or_default();
         (counts.armed, counts.fired)
     }

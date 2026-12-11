@@ -466,8 +466,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        BlockEnv, Checked, MIN_JUDGED_HARDFORK, Observe, Ran, StepChecked, TempoHardfork,
-        TxOutcome, tests::fired, tip20::tests::NoViews, tx::tests::tx,
+        BlockEnv, Checked, MIN_INV_HARDFORK, Observe, Ran, StepChecked, TempoHardfork, TxOutcome,
+        tests::fired, tip20::tests::NoViews, tx::tests::tx,
     };
 
     const CONTRACT: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
@@ -603,7 +603,7 @@ mod tests {
                     events,
                 }],
             },
-            MIN_JUDGED_HARDFORK,
+            MIN_INV_HARDFORK,
         )
     }
 
@@ -731,7 +731,7 @@ mod tests {
             let mut tx = (*tx(300_000, 21_000)).clone();
             tx.writes = Some(changes.iter().copied().map(TxWrite::Persistent).collect());
             check_with(
-                MIN_JUDGED_HARDFORK,
+                MIN_INV_HARDFORK,
                 &diff_with(Ran::Tx(Arc::new(tx)), changes, None, true),
                 |_| {},
             )
@@ -754,7 +754,7 @@ mod tests {
             fired(
                 DIFF_CHECKS,
                 &diff_with(ran, vec![change], None, active),
-                MIN_JUDGED_HARDFORK,
+                MIN_INV_HARDFORK,
             )
         };
 
@@ -796,7 +796,7 @@ mod tests {
         );
         assert!(crate::model::touched(&missed_mint, STORAGE_CREDITS_ADDRESS));
         assert_eq!(
-            check_with(MIN_JUDGED_HARDFORK, &missed_mint, |_| {}),
+            check_with(MIN_INV_HARDFORK, &missed_mint, |_| {}),
             [CONSERVATION]
         );
 
@@ -806,11 +806,11 @@ mod tests {
         );
         assert!(crate::model::touched(&underpriced, STORAGE_CREDITS_ADDRESS));
         assert_eq!(
-            check_with(MIN_JUDGED_HARDFORK, &underpriced, |_| {}),
+            check_with(MIN_INV_HARDFORK, &underpriced, |_| {}),
             [CONSERVATION]
         );
         assert_eq!(
-            check_with(MIN_JUDGED_HARDFORK, &underpriced, |reader| {
+            check_with(MIN_INV_HARDFORK, &underpriced, |reader| {
                 reader.sparse_storage = true
             }),
             [CONSERVATION]
@@ -835,7 +835,7 @@ mod tests {
         };
         assert_eq!(
             check_with(
-                MIN_JUDGED_HARDFORK,
+                MIN_INV_HARDFORK,
                 &tx_diff(vec![eoa_debit], None),
                 set_eoa(AccountState::EMPTY)
             ),
@@ -855,7 +855,7 @@ mod tests {
         };
         assert!(
             check_with(
-                MIN_JUDGED_HARDFORK,
+                MIN_INV_HARDFORK,
                 &tx_diff(vec![eoa_debit], Some(vec![create_frame.clone()])),
                 set_eoa(AccountState::EMPTY)
             )
@@ -879,11 +879,7 @@ mod tests {
             ..AccountState::EMPTY
         };
         assert_eq!(
-            check_with(
-                MIN_JUDGED_HARDFORK,
-                &empty_runtime_create,
-                set_eoa(survived)
-            ),
+            check_with(MIN_INV_HARDFORK, &empty_runtime_create, set_eoa(survived)),
             [CONSERVATION]
         );
     }
@@ -911,7 +907,7 @@ mod tests {
                 }],
             };
             assert_eq!(
-                fired(CHECKS, &step, MIN_JUDGED_HARDFORK),
+                fired(CHECKS, &step, MIN_INV_HARDFORK),
                 if broken { &[CONSERVATION][..] } else { &[] }
             );
         }
@@ -926,10 +922,7 @@ mod tests {
             U256::ZERO,
         );
         let diff = diff_with(Ran::Tx(tx(100_000, 30_000)), vec![change], None, true);
-        assert_eq!(
-            check_with(MIN_JUDGED_HARDFORK, &diff, |_| {}),
-            [CONSERVATION]
-        );
+        assert_eq!(check_with(MIN_INV_HARDFORK, &diff, |_| {}), [CONSERVATION]);
         assert!(
             check_with(TempoHardfork::T13, &diff, |reader| {
                 reader.kind = TempoEvmKind::Zone

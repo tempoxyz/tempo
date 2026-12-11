@@ -227,7 +227,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        MIN_JUDGED_HARDFORK, TempoHardfork,
+        MIN_INV_HARDFORK, TempoHardfork,
         tests::fired,
         tx::tests::{SENDER, tx},
     };
@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn foreign_signers_fire() {
         let [admin_key] = actors();
-        let ok = registered(MIN_JUDGED_HARDFORK, limited(1, 0));
+        let ok = registered(MIN_INV_HARDFORK, limited(1, 0));
         assert_eq!(fired_on(&ok), [] as [&str; 0]);
 
         let mut forged = ok;
@@ -314,7 +314,7 @@ mod tests {
         forged.signer = None;
         assert_eq!(fired_on(&forged), [KEY_AUTHORIZATION_SIGNER]);
 
-        let other = registered(MIN_JUDGED_HARDFORK, limited(1, 0).with_account(admin_key));
+        let other = registered(MIN_INV_HARDFORK, limited(1, 0).with_account(admin_key));
         assert_eq!(fired_on(&other), [KEY_AUTHORIZATION_SIGNER]);
 
         // Before T14, an active admin key signing the transaction may sign it too.
@@ -330,7 +330,7 @@ mod tests {
             a
         };
         assert_eq!(
-            fired_on(&delegated(MIN_JUDGED_HARDFORK, admin.clone())),
+            fired_on(&delegated(MIN_INV_HARDFORK, admin.clone())),
             [] as [&str; 0]
         );
         assert_eq!(
@@ -347,12 +347,12 @@ mod tests {
             let mut row = admin.clone();
             edit(&mut row);
             assert_eq!(
-                fired_on(&delegated(MIN_JUDGED_HARDFORK, row)),
+                fired_on(&delegated(MIN_INV_HARDFORK, row)),
                 [KEY_AUTHORIZATION_SIGNER],
                 "edit {i}"
             );
         }
-        let mut unnamed = delegated(MIN_JUDGED_HARDFORK, admin);
+        let mut unnamed = delegated(MIN_INV_HARDFORK, admin);
         unnamed.authorization =
             limited(1, 0).into_signed(PrimitiveSignature::Secp256k1(Signature::test_signature()));
         assert_eq!(fired_on(&unnamed), [KEY_AUTHORIZATION_SIGNER]);
@@ -361,19 +361,19 @@ mod tests {
     #[test]
     fn foreign_chains_fire() {
         assert_eq!(
-            fired_on(&registered(MIN_JUDGED_HARDFORK, limited(2, 0))),
+            fired_on(&registered(MIN_INV_HARDFORK, limited(2, 0))),
             [KEY_AUTHORIZATION_CHAIN]
         );
         // Chain 0 is no wildcard.
         assert_eq!(
-            fired_on(&registered(MIN_JUDGED_HARDFORK, limited(0, 0))),
+            fired_on(&registered(MIN_INV_HARDFORK, limited(0, 0))),
             [KEY_AUTHORIZATION_CHAIN]
         );
     }
 
     #[test]
     fn rows_other_than_the_authorized_one_fire() {
-        let ok = registered(MIN_JUDGED_HARDFORK, limited(1, 0));
+        let ok = registered(MIN_INV_HARDFORK, limited(1, 0));
         let mut unrecorded = ok.clone();
         unrecorded.key.after = AuthorizedKey::default();
         assert_eq!(fired_on(&unrecorded), [KEY_AUTHORIZATION_RECORDED]);
@@ -384,7 +384,7 @@ mod tests {
             ..limited(1, 0)
         };
         assert_eq!(
-            fired_on(&registered(MIN_JUDGED_HARDFORK, expired)),
+            fired_on(&registered(MIN_INV_HARDFORK, expired)),
             [KEY_AUTHORIZATION_RECORDED]
         );
 
@@ -402,7 +402,7 @@ mod tests {
             edit(&mut a.limits[0]);
             fired_on(&a)
         };
-        assert_eq!(edited(MIN_JUDGED_HARDFORK, |_| ()), [] as [&str; 0]);
+        assert_eq!(edited(MIN_INV_HARDFORK, |_| ()), [] as [&str; 0]);
         let edits: [fn(&mut AuthorizedLimit); 3] = [
             |l| l.state.after.remaining = U256::from(90),
             |l| l.state.after.max = 90,
@@ -410,14 +410,14 @@ mod tests {
         ];
         for (i, edit) in edits.into_iter().enumerate() {
             assert_eq!(
-                edited(MIN_JUDGED_HARDFORK, edit),
+                edited(MIN_INV_HARDFORK, edit),
                 [KEY_AUTHORIZATION_LIMITS],
                 "edit {i}"
             );
         }
         // A spent remainder is judged by the spend checks instead.
         assert_eq!(
-            edited(MIN_JUDGED_HARDFORK, |l| {
+            edited(MIN_INV_HARDFORK, |l| {
                 l.state.after.remaining = U256::from(90);
                 l.spent = true;
             }),

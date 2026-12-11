@@ -751,7 +751,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::{
-        BlockEnv, MIN_JUDGED_HARDFORK, Ran, TxGas, TxOutcome, storage::Diff, tests::fired,
+        BlockEnv, MIN_INV_HARDFORK, Ran, TxGas, TxOutcome, storage::Diff, tests::fired,
         tip20::tests::MemReader,
     };
 
@@ -818,7 +818,7 @@ pub(crate) mod tests {
     pub(crate) fn tx(gas_limit: u64, gas_spent: u64) -> Arc<Tx> {
         Arc::new(legacy_tx(
             BlockEnv {
-                spec: MIN_JUDGED_HARDFORK,
+                spec: MIN_INV_HARDFORK,
                 gas_limit: gas_limit.max(TEMPO_T1_TX_GAS_LIMIT_CAP),
                 ..Default::default()
             },
@@ -925,13 +925,13 @@ pub(crate) mod tests {
         let cases = [
             // Legacy: 21k base; a zero nonce adds TIP-1000's new-account cost.
             (
-                Arc::new(legacy_tx(block_env(MIN_JUDGED_HARDFORK), first_call(), 0)),
+                Arc::new(legacy_tx(block_env(MIN_INV_HARDFORK), first_call(), 0)),
                 271_000,
             ),
             // Legacy CREATE: 500k CREATE, 2 gas per initcode word and 16 per non-zero byte.
             (
                 Arc::new(legacy_tx(
-                    block_env(MIN_JUDGED_HARDFORK),
+                    block_env(MIN_INV_HARDFORK),
                     TxLegacy {
                         nonce: 1,
                         to: TxKind::Create,
@@ -945,7 +945,7 @@ pub(crate) mod tests {
             // AA calls after the first pay a cold account access, warm only from T14.
             (
                 Arc::new(aa(
-                    MIN_JUDGED_HARDFORK,
+                    MIN_INV_HARDFORK,
                     existing(vec![call(), call(), call()]),
                     secp_sig(),
                 )),
@@ -962,7 +962,7 @@ pub(crate) mod tests {
             // AA CREATE pays CREATE and initcode.
             (
                 Arc::new(aa(
-                    MIN_JUDGED_HARDFORK,
+                    MIN_INV_HARDFORK,
                     existing(vec![Call::new(TxKind::Create, Bytes::from_static(&[0]))]),
                     secp_sig(),
                 )),
@@ -970,21 +970,21 @@ pub(crate) mod tests {
             ),
             // Signature verification beyond the base secp256k1.
             (
-                Arc::new(aa(MIN_JUDGED_HARDFORK, existing(vec![call()]), p256)),
+                Arc::new(aa(MIN_INV_HARDFORK, existing(vec![call()]), p256)),
                 21_000 + 5_000,
             ),
             (
-                Arc::new(aa(MIN_JUDGED_HARDFORK, existing(vec![call()]), webauthn)),
+                Arc::new(aa(MIN_INV_HARDFORK, existing(vec![call()]), webauthn)),
                 21_000 + 5_000 + 16 + 4,
             ),
             (
-                Arc::new(aa(MIN_JUDGED_HARDFORK, existing(vec![call()]), keychain)),
+                Arc::new(aa(MIN_INV_HARDFORK, existing(vec![call()]), keychain)),
                 21_000 + 3_000,
             ),
             // Nonce costs: a zero nonce, an existing 2D key and an expiring nonce.
             (
                 Arc::new(aa(
-                    MIN_JUDGED_HARDFORK,
+                    MIN_INV_HARDFORK,
                     TempoTransaction {
                         calls: vec![call()],
                         ..Default::default()
@@ -995,18 +995,18 @@ pub(crate) mod tests {
             ),
             (
                 Arc::new(aa(
-                    MIN_JUDGED_HARDFORK,
+                    MIN_INV_HARDFORK,
                     TempoTransaction {
                         nonce_key: U256::ONE,
                         ..existing(vec![call()])
                     },
                     secp_sig(),
                 )),
-                21_000 + MIN_JUDGED_HARDFORK.gas_existing_nonce_key(),
+                21_000 + MIN_INV_HARDFORK.gas_existing_nonce_key(),
             ),
             (
                 Arc::new(aa(
-                    MIN_JUDGED_HARDFORK,
+                    MIN_INV_HARDFORK,
                     TempoTransaction {
                         nonce_key: TEMPO_EXPIRING_NONCE_KEY,
                         calls: vec![call()],
@@ -1221,7 +1221,7 @@ pub(crate) mod tests {
             (counts.armed, counts.fired)
         };
 
-        let spec = MIN_JUDGED_HARDFORK;
+        let spec = MIN_INV_HARDFORK;
         assert_eq!(rollback_writes(spec, TxOutcome::Revert, None, &[]), (1, 0));
         for written in [
             other_balance,
@@ -1336,7 +1336,7 @@ pub(crate) mod tests {
         assert_eq!(fired_tx(&underpriced), [GAS_PRICE]);
 
         let bad = legacy_tx(
-            block_env(MIN_JUDGED_HARDFORK),
+            block_env(MIN_INV_HARDFORK),
             TxLegacy {
                 chain_id: Some(99),
                 nonce: 1,
@@ -1352,7 +1352,7 @@ pub(crate) mod tests {
 
     #[test]
     fn aa_calls_time_window_and_fee_payer_checks() {
-        let block = block_env(MIN_JUDGED_HARDFORK);
+        let block = block_env(MIN_INV_HARDFORK);
         let valid = aa_tx(
             block,
             TempoTransaction {
@@ -1407,7 +1407,7 @@ pub(crate) mod tests {
 
     #[test]
     fn expiring_nonce_window() {
-        let max = MIN_JUDGED_HARDFORK.expiring_nonce_max_expiry_secs();
+        let max = MIN_INV_HARDFORK.expiring_nonce_max_expiry_secs();
         for (nonce, valid_before, broken) in [
             (0, 120, false),
             (1, 120, false),
@@ -1415,7 +1415,7 @@ pub(crate) mod tests {
             (0, 100 + max + 1, true),
         ] {
             let tx = aa_tx(
-                block_env(MIN_JUDGED_HARDFORK),
+                block_env(MIN_INV_HARDFORK),
                 TempoTransaction {
                     chain_id: 1,
                     nonce_key: TEMPO_EXPIRING_NONCE_KEY,
@@ -1452,7 +1452,7 @@ pub(crate) mod tests {
         delegated.sender.as_mut().unwrap().after.code_hash = code;
         assert!(fired_state(&delegated).is_empty());
 
-        let block = block_env(MIN_JUDGED_HARDFORK);
+        let block = block_env(MIN_INV_HARDFORK);
         let tx_2d = Arc::new(aa_tx(
             block,
             TempoTransaction {
@@ -1616,7 +1616,7 @@ pub(crate) mod tests {
             (0, 111, true),
         ] {
             let tx = aa_tx(
-                block_env(MIN_JUDGED_HARDFORK),
+                block_env(MIN_INV_HARDFORK),
                 TempoTransaction {
                     chain_id: 1,
                     nonce_key: TEMPO_EXPIRING_NONCE_KEY,
@@ -1662,7 +1662,7 @@ pub(crate) mod tests {
             ..AccountState::EMPTY
         };
         let legacy = legacy_tx(
-            block_env(MIN_JUDGED_HARDFORK),
+            block_env(MIN_INV_HARDFORK),
             TxLegacy {
                 nonce: 5,
                 gas_limit: 100_000,
@@ -1673,7 +1673,7 @@ pub(crate) mod tests {
         );
         let batch = |calls| {
             aa_tx(
-                block_env(MIN_JUDGED_HARDFORK),
+                block_env(MIN_INV_HARDFORK),
                 TempoTransaction {
                     chain_id: 1,
                     nonce: 5,

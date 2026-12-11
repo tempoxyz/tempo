@@ -2,7 +2,7 @@
 
 Generated from each check's metadata by `the_catalog_lists_every_check`.
 
-Invariants judge only blocks from T13 (`MIN_JUDGED_HARDFORK`) on; corpus replay covers older history.
+Invariants judge only blocks from T13 (`MIN_INV_HARDFORK`) on; corpus replay covers older history.
 
 | ID | Severity | Since | Until | Spec | Covers | Invariant |
 |---|---|---|---|---|---|---|

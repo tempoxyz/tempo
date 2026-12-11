@@ -2184,7 +2184,7 @@ mod tests {
 
     fn fired(flows: &Flows) -> Vec<String> {
         let mut report = Report::default();
-        report.run(CHECKS, flows, Some(&crate::MIN_JUDGED_HARDFORK));
+        report.run(CHECKS, flows, Some(&crate::MIN_INV_HARDFORK));
         report
             .violations
             .into_iter()

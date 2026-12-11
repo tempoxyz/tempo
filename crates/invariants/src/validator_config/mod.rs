@@ -580,7 +580,7 @@ mod tests {
 
         fn run<C>(&mut self, checks: &[Check<C>], ctx: &C) {
             let mut report = Report::default();
-            report.run(checks, ctx, Some(&crate::MIN_JUDGED_HARDFORK));
+            report.run(checks, ctx, Some(&crate::MIN_INV_HARDFORK));
             self.broken
                 .extend(report.violations.into_iter().map(|v| v.id.into_owned()));
         }

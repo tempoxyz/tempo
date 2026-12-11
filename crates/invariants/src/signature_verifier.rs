@@ -298,7 +298,7 @@ fn ensure_error(outcome: &Outcome, want: SignatureVerifierError) -> Option<Verdi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MIN_JUDGED_HARDFORK;
+    use crate::MIN_INV_HARDFORK;
 
     use alloy_sol_types::SolInterface;
     use invariants_core::{CallKind, Frame, Report};
@@ -319,7 +319,7 @@ mod tests {
     }
 
     fn judge(id: &str, input: Bytes, outcome: Outcome) -> (u64, u64) {
-        let spec = MIN_JUDGED_HARDFORK;
+        let spec = MIN_INV_HARDFORK;
         let effects = Effects {
             changes: Vec::new(),
             logs: Vec::new(),
