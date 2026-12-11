@@ -3204,7 +3204,7 @@ mod tests {
         let mut db = InMemoryDB::default();
         let mut executor = TestExecutorBuilder::default()
             .with_parent_beacon_block_root(B256::ZERO)
-            .with_amsterdam_eip8037_enabled(true)
+            .with_tip1016_enabled(true)
             .build(&mut db, &chainspec);
 
         executor.apply_pre_execution_changes().unwrap();
@@ -3721,7 +3721,7 @@ mod tests {
         let mut db = InMemoryDB::default();
         let mut executor = TestExecutorBuilder::default()
             .with_parent_beacon_block_root(B256::ZERO)
-            .with_amsterdam_eip8037_enabled(true)
+            .with_tip1016_enabled(true)
             .build(&mut db, &chainspec);
 
         executor.apply_pre_execution_changes().unwrap();
@@ -3778,7 +3778,7 @@ mod tests {
         let mut db = InMemoryDB::default();
         let mut executor = TestExecutorBuilder::default()
             .with_parent_beacon_block_root(B256::ZERO)
-            .with_amsterdam_eip8037_enabled(true)
+            .with_tip1016_enabled(true)
             .build(&mut db, &chainspec);
 
         executor.apply_pre_execution_changes().unwrap();

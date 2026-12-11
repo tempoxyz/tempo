@@ -31,7 +31,7 @@ pub struct HashMapStorageProvider {
     chain_id: u64,
     block_env: TempoBlockEnv,
     spec: TempoHardfork,
-    amsterdam_eip8037_enabled: bool,
+    tip1016_enabled: bool,
     is_static: bool,
     gas_params: GasParams,
     gas_tracker: GasTracker,
@@ -83,7 +83,7 @@ impl HashMapStorageProvider {
                 ..Default::default()
             },
             spec,
-            amsterdam_eip8037_enabled: false,
+            tip1016_enabled: false,
             is_static: false,
             gas_params: tempo_chainspec::gas_params::version(SpecId::OSAKA, spec, false).gas_params,
             gas_tracker: GasTracker::new(u64::MAX),
@@ -110,9 +110,9 @@ impl HashMapStorageProvider {
         self
     }
 
-    /// Returns self with `amsterdam_eip8037_enabled` overridden (builder pattern).
-    pub fn with_amsterdam_eip8037_enabled(mut self, enabled: bool) -> Self {
-        self.amsterdam_eip8037_enabled = enabled;
+    /// Returns self with `tip1016_enabled` overridden (builder pattern).
+    pub fn with_tip1016_enabled(mut self, enabled: bool) -> Self {
+        self.tip1016_enabled = enabled;
         self.gas_params =
             tempo_chainspec::gas_params::version(SpecId::OSAKA, self.spec, enabled).gas_params;
         self
@@ -256,8 +256,8 @@ impl PrecompileStorageProvider for HashMapStorageProvider {
         self.spec
     }
 
-    fn amsterdam_eip8037_enabled(&self) -> bool {
-        self.amsterdam_eip8037_enabled || self.spec.is_t17()
+    fn tip1016_enabled(&self) -> bool {
+        self.tip1016_enabled || self.spec.is_t17()
     }
 
     fn is_static(&self) -> bool {
@@ -350,7 +350,7 @@ impl StorageCreditsBackend for HashMapStorageProvider {
     }
 
     fn state_gas_enabled(&self) -> bool {
-        self.amsterdam_eip8037_enabled()
+        self.tip1016_enabled()
     }
 
     fn gas_tracker(&mut self) -> &mut GasTracker {
@@ -456,12 +456,9 @@ impl HashMapStorageProvider {
     /// Overrides the active hardfork spec.
     pub fn set_spec(&mut self, spec: TempoHardfork) {
         self.spec = spec;
-        self.gas_params = tempo_chainspec::gas_params::version(
-            SpecId::OSAKA,
-            spec,
-            self.amsterdam_eip8037_enabled,
-        )
-        .gas_params;
+        self.gas_params =
+            tempo_chainspec::gas_params::version(SpecId::OSAKA, spec, self.tip1016_enabled)
+                .gas_params;
         self.tip1060_storage_credits_enabled = spec.is_t7();
     }
 
@@ -516,9 +513,9 @@ mod tests {
     #[test_case::test_matrix([TempoHardfork::T15, TempoHardfork::T16, TempoHardfork::T17], [false, true])]
     fn tip1016_flag_matches_the_gas_schedule(spec: TempoHardfork, explicit: bool) {
         let provider =
-            HashMapStorageProvider::new_with_spec(1, spec).with_amsterdam_eip8037_enabled(explicit);
+            HashMapStorageProvider::new_with_spec(1, spec).with_tip1016_enabled(explicit);
         let enabled = explicit || spec.is_t17();
-        assert_eq!(provider.amsterdam_eip8037_enabled(), enabled);
+        assert_eq!(provider.tip1016_enabled(), enabled);
         assert_eq!(
             provider.gas_params[GasId::CodeDepositCost],
             if enabled { 200 } else { 1_000 }

@@ -31,18 +31,18 @@ const AMSTERDAM_CODE_DEPOSIT_STATE: u32 = 2_300;
 
 /// Applies Tempo's hardfork-specific features and gas parameters to an EVM2 version.
 ///
-/// `amsterdam_eip8037_enabled` gates the TIP-1016 regular/state gas split. When `false` on T1+,
+/// `tip1016_enabled` gates the TIP-1016 regular/state gas split. When `false` on T1+,
 /// TIP-1000 (T1) costs are used, so TIP-1016 can be deferred independently of the T4 hardfork
 /// activation.
 pub fn configure_version(
     mut version: Version,
     spec: TempoHardfork,
-    amsterdam_eip8037_enabled: bool,
+    tip1016_enabled: bool,
 ) -> Version {
     // T17 activates TIP-1016. The explicit switch also allows exercising the
     // reservoir model on earlier forks in tests.
-    let amsterdam_eip8037_enabled = amsterdam_eip8037_enabled || spec.is_t17();
-    if amsterdam_eip8037_enabled {
+    let tip1016_enabled = tip1016_enabled || spec.is_t17();
+    if tip1016_enabled {
         version.features.insert(EvmFeatures::EIP8037);
         // TIP-1016 caps execution gas separately from the total transaction budget.
         version.features.remove(EvmFeatures::BLOCK_GAS_LIMIT_CHECK);
@@ -62,8 +62,8 @@ pub fn configure_version(
 }
 
 /// Creates an EVM2 version with Tempo's hardfork-specific gas schedule.
-pub fn version(spec_id: SpecId, spec: TempoHardfork, amsterdam_eip8037_enabled: bool) -> Version {
-    configure_version(Version::new(spec_id), spec, amsterdam_eip8037_enabled)
+pub fn version(spec_id: SpecId, spec: TempoHardfork, tip1016_enabled: bool) -> Version {
+    configure_version(Version::new(spec_id), spec, tip1016_enabled)
 }
 
 /// Applies a zone's changes to `spec`'s gas schedule (TIP-1154).
