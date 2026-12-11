@@ -83,6 +83,7 @@ pub enum StoredSignatureType {
     P256,
     WebAuthn,
     ConfigurableAccount,
+    SlhDsa128,
 }
 
 impl TryFrom<SignatureType> for StoredSignatureType {
@@ -94,6 +95,7 @@ impl TryFrom<SignatureType> for StoredSignatureType {
             SignatureType::P256 => Ok(Self::P256),
             SignatureType::WebAuthn => Ok(Self::WebAuthn),
             SignatureType::ConfigurableAccount => Ok(Self::ConfigurableAccount),
+            SignatureType::SlhDsa128 => Ok(Self::SlhDsa128),
             _ => Err(AccountKeychainError::invalid_signature_type().into()),
         }
     }
@@ -106,6 +108,7 @@ impl From<StoredSignatureType> for SignatureType {
             StoredSignatureType::P256 => Self::P256,
             StoredSignatureType::WebAuthn => Self::WebAuthn,
             StoredSignatureType::ConfigurableAccount => Self::ConfigurableAccount,
+            StoredSignatureType::SlhDsa128 => Self::SlhDsa128,
         }
     }
 }
@@ -1668,18 +1671,22 @@ impl AccountKeychain {
         self.verify_and_update_spending(account, transaction_key, token, approval_increase)
     }
 
-    /// Rejects the ConfigurableAccount signature type before T14.
+    /// Rejects the ConfigurableAccount signature type before T14 and SlhDsa128 before T15.
     fn ensure_signature_type_active(&self, signature_type: StoredSignatureType) -> Result<()> {
-        if signature_type == StoredSignatureType::ConfigurableAccount
-            && !self.storage.spec().is_t14()
-        {
+        let spec = self.storage.spec();
+        let active = match signature_type {
+            StoredSignatureType::ConfigurableAccount => spec.is_t14(),
+            StoredSignatureType::SlhDsa128 => spec.is_t15(),
+            _ => true,
+        };
+        if !active {
             return Err(AccountKeychainError::invalid_signature_type().into());
         }
         Ok(())
     }
 
     /// Returns whether `key` accepts a signature of `signature_type`
-    /// (0=Secp256k1, 1=P256, 2=WebAuthn, 3=ConfigurableAccount).
+    /// (0=Secp256k1, 1=P256, 2=WebAuthn, 3=ConfigurableAccount, 4=SlhDsa128).
     ///
     /// A signature must have the key's stored type. From T14, a primitive key also accepts a
     /// configurable account signature when its key ID has a nonzero configuration commitment: the

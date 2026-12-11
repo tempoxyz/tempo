@@ -2,9 +2,12 @@
 
 use alloy_primitives::{Address, B256, keccak256};
 use tempo_contracts::precompiles::SYSTEM_PRECOMPILES;
-pub(crate) use tempo_primitives::transaction::configurable_account::{
-    MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES as MAX_APPROVAL_BYTES,
-    MAX_CONFIGURABLE_ACCOUNT_SIGNATURES as MAX_APPROVALS,
+pub(crate) use tempo_primitives::transaction::{
+    SLH_DSA_128S_SIGNATURE_ENCODED_LENGTH as SLH_DSA_APPROVAL_BYTES,
+    configurable_account::{
+        MAX_CONFIGURABLE_ACCOUNT_OWNER_SIGNATURE_BYTES as MAX_APPROVAL_BYTES,
+        MAX_CONFIGURABLE_ACCOUNT_SIGNATURES as MAX_APPROVALS,
+    },
 };
 use tempo_primitives::{
     TempoAddressExt, is_tip20_prefix,
