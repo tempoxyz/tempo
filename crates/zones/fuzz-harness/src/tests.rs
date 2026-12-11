@@ -7,8 +7,8 @@ use alloy_sol_types::SolCall as _;
 use bincode::Options as _;
 use tempo_chainspec::hardfork::TempoHardfork;
 use tempo_contracts::{
-    precompiles::{ITIP20, PATH_USD_ADDRESS},
-    zones::{IZoneOutbox, ZONE_OUTBOX_ADDRESS},
+    precompiles::{ISignatureVerifier, ITIP20, PATH_USD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS},
+    zones::{IZoneOutbox, ZONE_IDENTITY_ADDRESS, ZONE_OUTBOX_ADDRESS},
 };
 use tempo_fuzz_engine::{Area, Engine, ffi::bincode_options};
 use tempo_fuzz_types::{
@@ -19,12 +19,19 @@ use tempo_fuzz_types::{
 };
 use tempo_precompiles::{
     storage::{Handler as _, StorageCtx, StorageKey as _, hashmap::HashMapStorageProvider},
-    tip20::slots::{BALANCES, TOTAL_SUPPLY},
+    tip20::{
+        TIP20Token,
+        slots::{BALANCES, TOTAL_SUPPLY},
+    },
+    tip403_registry::{ALLOW_ALL_POLICY_ID, TIP403Registry},
     zone_factory::{ZonePortalStorage, portal::PortalTokenConfig, portal_address},
 };
 use tempo_primitives::TempoTxEnvelope;
 use test_case::test_case;
-use zone_precompiles::tempo_state::TEMPO_BLOCK_NUMBER_SLOT;
+use zone_precompiles::{
+    tempo_state::TEMPO_BLOCK_NUMBER_SLOT,
+    zone_identity::{L1Policy, ZoneIdentity},
+};
 use zone_primitives::constants::{TEMPO_STATE_ADDRESS, zone_chain_id};
 
 use crate::{L1StateInput, Zone, ZoneHarnessInput, engine::GENESIS, run};
@@ -79,15 +86,53 @@ fn pre_state() -> StateInput {
     // Mint, rather than conjure, the sender's funds, so the chain can reach the pre-state.
     *path_usd.storage.entry(TOTAL_SUPPLY).or_default() += U256::from(FUNDS);
     StateInput {
-        accounts: BTreeMap::from([(PATH_USD_ADDRESS, path_usd)]),
+        accounts: BTreeMap::from([
+            (PATH_USD_ADDRESS, path_usd),
+            (ZONE_IDENTITY_ADDRESS, zone_identity()),
+        ]),
     }
 }
 
-fn l1(transfers_enabled: bool) -> L1StateInput {
+/// The zone's ZoneIdentity, with the sender and recipient in one org whose edge to itself is open
+/// for pathUSD and which accepts deposits from and withdrawals to any Tempo address.
+fn zone_identity() -> AccountInput {
+    let registrar = address!("00000000000000000000000000000000000000c3");
+    let tokens = [PATH_USD_ADDRESS];
+    let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
+    StorageCtx::enter(&mut storage, || {
+        let mut identity = ZoneIdentity::new();
+        let org = identity.create_org(registrar, registrar, registrar)?;
+        identity.add_members(registrar, org, &[SENDER, RECIPIENT])?;
+        identity.set_edge(registrar, org, org, &tokens, true)?;
+        identity.set_l1_policy(
+            registrar,
+            org,
+            &tokens,
+            L1Policy {
+                open_deposit: true,
+                open_withdrawal: true,
+            },
+        )
+    })
+    .unwrap();
+    let mut account = if GENESIS.alloc.contains_key(&ZONE_IDENTITY_ADDRESS) {
+        genesis_account(ZONE_IDENTITY_ADDRESS)
+    } else {
+        Default::default()
+    };
+    for (address, slot, value) in storage.into_storage() {
+        assert_eq!(address, ZONE_IDENTITY_ADDRESS);
+        account.storage.insert(slot, value);
+    }
+    account
+}
+
+/// Tempo state with the portal enforcing ZoneIdentity when `enforced`, which zone transfers need.
+fn l1(enforced: bool) -> L1StateInput {
     let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
     StorageCtx::enter(&mut storage, || {
         let mut portal = ZonePortalStorage::new(portal_address(ZONE_ID));
-        portal.transfers_enabled.write(transfers_enabled)?;
+        portal.identity_enforced.write(enforced)?;
         portal.token_configs[PATH_USD_ADDRESS].write(PortalTokenConfig {
             enabled: true,
             deposits_active: true,
@@ -198,7 +243,7 @@ fn empty_blocks_execute_on_every_zone_hardfork() {
 }
 
 #[test]
-fn t15_transfers_follow_the_portal_opt_in() {
+fn t15_transfers_follow_identity_enforcement() {
     let outcome = execute(
         TempoHardfork::T15,
         l1(true),
@@ -213,9 +258,15 @@ fn t15_transfers_follow_the_portal_opt_in() {
         let counts = &outcome.invariant_counts[id];
         assert!(counts.armed > 0, "{id} never armed: {counts:?}");
     }
-    // Zones run no fee AMM or DEX, so their invariants judge nothing.
+    // Zones run no fee AMM, DEX, local TIP-403 registry, validator config, or L1 address registry.
     let counts = &outcome.invariant_counts;
-    for area in [Area::FeeAmm, Area::Dex] {
+    for area in [
+        Area::FeeAmm,
+        Area::Dex,
+        Area::Tip403,
+        Area::ValidatorConfig,
+        Area::VirtualAddresses,
+    ] {
         let mut ids = area.checks().into_iter().map(|check| check.id());
         assert!(
             ids.all(|id| counts.get(id).is_none_or(|counts| counts.evaluated == 0)),
@@ -344,7 +395,13 @@ fn the_c_abi_takes_a_zone_input_and_reports_zone_capabilities() {
     assert_eq!(capabilities.supported_hardforks.as_slice(), Zone::HARDFORKS);
     let listed = |id: &str| capabilities.invariants.iter().any(|info| info.id == id);
     assert!(Area::Tip20.checks().iter().all(|check| listed(check.id())));
-    for area in [Area::FeeAmm, Area::Dex] {
+    for area in [
+        Area::FeeAmm,
+        Area::Dex,
+        Area::Tip403,
+        Area::ValidatorConfig,
+        Area::VirtualAddresses,
+    ] {
         let ids = area.checks().into_iter().map(|check| check.id());
         assert!(
             !ids.chain(area.view().map(|(id, _)| id)).any(listed),
@@ -356,4 +413,107 @@ fn the_c_abi_takes_a_zone_input_and_reports_zone_capabilities() {
         Some(&TempoHardfork::T13),
         "zones launched on T13"
     );
+}
+
+#[test]
+fn signature_verifier_invariants_gate_on_zone_t14() {
+    let tx = call(
+        0,
+        SIGNATURE_VERIFIER_ADDRESS,
+        ISignatureVerifier::recoverCall {
+            hash: B256::repeat_byte(0xAA),
+            signature: Bytes::new(),
+        }
+        .abi_encode(),
+    );
+    let t13 = execute(TempoHardfork::T13, l1(true), vec![vec![tx.clone()]]);
+    assert!(
+        t13.invariant_counts
+            .get("TEMPO-SV-SIZE")
+            .is_none_or(|c| c.armed == 0)
+    );
+
+    let t14 = execute(TempoHardfork::T14, l1(true), vec![vec![tx]]);
+    assert_eq!(t14.invariant_counts["TEMPO-SV-SIZE"].armed, 1);
+}
+
+#[test]
+fn l1_mirrored_policy_and_finite_outbox_allowance_hold_on_zones() {
+    // Clear zone-local transfer_policy_id (0 = reject-all) and bind ALLOW_ALL on L1 TIP-403.
+    let mut state = pre_state();
+    let policy_slot = TIP20Token::from_address_unchecked(PATH_USD_ADDRESS)
+        .transfer_policy_id
+        .slot();
+    state
+        .accounts
+        .get_mut(&PATH_USD_ADDRESS)
+        .unwrap()
+        .storage
+        .insert(policy_slot, U256::ZERO);
+
+    let mut l1_state = l1(true);
+    let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
+    StorageCtx::enter(&mut storage, || {
+        TIP403Registry::new().set_token_transfer_policy(PATH_USD_ADDRESS, ALLOW_ALL_POLICY_ID)
+    })
+    .unwrap();
+    for (account, slot, value) in storage.into_storage() {
+        l1_state
+            .storage
+            .entry(account)
+            .or_default()
+            .insert(slot, value);
+    }
+
+    let mut input = blockchain(
+        TempoHardfork::T15,
+        vec![vec![
+            transfer(0, RECIPIENT, 100),
+            call(
+                1,
+                PATH_USD_ADDRESS,
+                ITIP20::approveCall {
+                    spender: ZONE_OUTBOX_ADDRESS,
+                    amount: U256::from(500u64),
+                }
+                .abi_encode(),
+            ),
+            call(
+                2,
+                ZONE_OUTBOX_ADDRESS,
+                IZoneOutbox::requestWithdrawal_0Call {
+                    token: PATH_USD_ADDRESS,
+                    to: SENDER,
+                    amount: 100,
+                    memo: B256::ZERO,
+                    gasLimit: 0,
+                    zoneFallbackRecipient: SENDER,
+                    data: Bytes::new(),
+                    revealTo: REVEAL_TO,
+                }
+                .abi_encode(),
+            ),
+        ]],
+    );
+    input.pre_state = PreState::Genesis(state);
+    let (TempoHarnessOutcome::Blockchain(outcome), rejection) = run(ZoneHarnessInput {
+        l1: l1_state,
+        input: TempoHarnessInput::Blockchain(input),
+    }) else {
+        panic!("a blockchain input has a blockchain outcome");
+    };
+    assert_eq!(rejection, None);
+    assert_eq!(
+        receipts(&outcome),
+        [
+            ADVANCED,
+            (TxIndex::Input(0), TxOutcome::Success),
+            (TxIndex::Input(1), TxOutcome::Success),
+            (TxIndex::Input(2), TxOutcome::Success),
+            (TxIndex::Synthesized(1), TxOutcome::Success),
+        ]
+    );
+    assert_eq!(outcome.invariant_failures, []);
+    assert!(outcome.invariant_counts["TEMPO-TIP20-POLICY"].armed > 0);
+    assert!(outcome.invariant_counts["TEMPO-TIP20-ALLOWANCE"].armed > 0);
 }

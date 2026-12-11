@@ -65,11 +65,6 @@ x509-cert = { version = "=0.2.5", features = ["builder"] }
 tempo-evm.workspace = true
 tempo-primitives = { workspace = true, features = ["test-utils", "mock-crypto"] }
 
-[build-dependencies]
-serde.workspace = true
-serde_json = { workspace = true, features = ["std"] }
-thiserror.workspace = true
-
 [features]
 default = ["rpc"]
 fuzz = ["dep:antithesis_sdk", "antithesis_sdk/full", "dep:serde_json"]
@@ -99,8 +94,6 @@ serde = [
 	"p384/serde",
 	"rand_08/serde",
 ]
-# Devnet-only: allow `ZoneVerifier::verify` to use PCRs supplied at startup.
-custom-pcrs = []
 
 [[test]]
 name = "storage"

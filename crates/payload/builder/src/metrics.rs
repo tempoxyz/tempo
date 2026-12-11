@@ -9,8 +9,7 @@ use reth_storage_api::{
 };
 use reth_trie_common::{
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
-    MultiProof, MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInput,
-    updates::TrieUpdates,
+    MultiProofTargetsV2, StorageMultiProof, StorageProof, updates::TrieUpdates,
 };
 use std::time::Instant;
 use tracing::debug_span;
@@ -176,10 +175,9 @@ reth_storage_api::delegate_impls_to_as_ref!(
         fn storage_multiproof(&self, address: Address, slots: &[B256], storage: HashedStorage) -> ProviderResult<StorageMultiProof>;
     }
     StateProofProvider {
-        fn proof(&self, input: TrieInput, address: Address, slots: &[B256]) -> ProviderResult<AccountProof>;
-        fn multiproof(&self, input: TrieInput, targets: MultiProofTargets) -> ProviderResult<MultiProof>;
+        fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<AccountProof>;
         fn multiproof_v2(&self, targets: MultiProofTargetsV2, requires_masks: bool) -> ProviderResult<DecodedMultiProofV2>;
-        fn witness(&self, input: TrieInput, target: HashedPostState, mode: ExecutionWitnessMode) -> ProviderResult<Vec<Bytes>>;
+        fn witness(&self, target: HashedPostState, mode: ExecutionWitnessMode) -> ProviderResult<Vec<Bytes>>;
     }
 );
 
@@ -211,10 +209,6 @@ impl StateRootProvider for InstrumentedFinishProvider<'_> {
         result
     }
 
-    fn state_root_from_nodes(&self, input: TrieInput) -> ProviderResult<B256> {
-        self.inner.state_root_from_nodes(input)
-    }
-
     fn state_root_with_updates(
         &self,
         hashed_state: HashedPostState,
@@ -227,12 +221,5 @@ impl StateRootProvider for InstrumentedFinishProvider<'_> {
             .state_root_with_updates_duration_seconds
             .record(start.elapsed());
         result
-    }
-
-    fn state_root_from_nodes_with_updates(
-        &self,
-        input: TrieInput,
-    ) -> ProviderResult<(B256, TrieUpdates)> {
-        self.inner.state_root_from_nodes_with_updates(input)
     }
 }
