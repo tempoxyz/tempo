@@ -29,6 +29,7 @@ ignore = [
     "tempo-node-launcher",
     "tempo-payload-builder",
     "tempo-payload-types",
+    "tempo-pq",
     "tempo-precompiles",
     "tempo-precompiles-macros",
     "tempo-state-bloat",

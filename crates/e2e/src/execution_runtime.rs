@@ -215,7 +215,7 @@ impl Builder {
                     share: Some(_),
                 } = validator
                 {
-                    validator_config_v2
+                    let index = validator_config_v2
                         .add_validator(
                             admin(),
                             IValidatorConfigV2::addValidatorCall {
@@ -234,6 +234,18 @@ impl Builder {
                                 )
                                 .encode()
                                 .into(),
+                            },
+                        )
+                        .unwrap();
+                    let (pq_public_key, proof) =
+                        crate::sign_set_pq_public_key(genesis.config.chain_id, &private_key);
+                    validator_config_v2
+                        .set_pq_public_key(
+                            admin(),
+                            IValidatorConfigV2::setPqPublicKeyCall {
+                                idx: index,
+                                pqPublicKey: pq_public_key,
+                                signature: proof,
                             },
                         )
                         .unwrap();
@@ -448,6 +460,12 @@ impl ExecutionRuntime {
                                 .get_receipt()
                                 .await
                                 .unwrap();
+                            register_pq_public_key(
+                                &validator_config,
+                                chain_spec.chain_id(),
+                                &private_key,
+                            )
+                            .await;
                             let _ = response.send(receipt);
                         }
                         Message::DeactivateValidatorV2(deacivate_validator_v2) => {
@@ -535,6 +553,12 @@ impl ExecutionRuntime {
                                 .get_receipt()
                                 .await
                                 .unwrap();
+                            register_pq_public_key(
+                                &validator_config,
+                                chain_spec.chain_id(),
+                                &private_key,
+                            )
+                            .await;
                             let _ = response.send(receipt);
                         }
                         Message::SetFeeRecipientV2(set_fee_recipient_v2) => {
@@ -1187,6 +1211,39 @@ pub fn validator(idx: u32) -> Address {
 
 pub fn address(index: u32) -> Address {
     secret_key_to_address(MnemonicBuilder::from_phrase_nth(TEST_MNEMONIC, index).credential())
+}
+
+/// Registers the Falcon-512 key of the validator with `private_key`, as an operator does after
+/// adding or rotating it. Before T16 the call reverts and the validator has no key.
+async fn register_pq_public_key<P: alloy::providers::Provider>(
+    validator_config: &IValidatorConfigV2::IValidatorConfigV2Instance<P>,
+    chain_id: u64,
+    private_key: &PrivateKey,
+) {
+    let public_key: B256 = private_key
+        .public_key()
+        .encode()
+        .as_ref()
+        .try_into()
+        .unwrap();
+    let index = validator_config
+        .validatorByPublicKey(public_key)
+        .call()
+        .await
+        .unwrap()
+        .index;
+    let (pq_public_key, proof) = crate::sign_set_pq_public_key(chain_id, private_key);
+    let receipt = validator_config
+        .setPqPublicKey(index, pq_public_key, proof)
+        .send()
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    if !receipt.status() {
+        tracing::warn!(%index, "setPqPublicKey reverted; the validator has no post-quantum key");
+    }
 }
 
 fn sign_add_validator_args(

@@ -648,5 +648,5 @@ where
 }
 
 fn decode(frame: &Bytes) -> Option<Certificate> {
-    wire::decode(frame).ok()
+    wire::decode(frame, &<tempo_pq::scheme::Scheme as commonware_cryptography::certificate::Verifier>::certificate_codec_config_unbounded()).ok()
 }

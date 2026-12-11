@@ -344,6 +344,8 @@ where
             peer_manager: self.oracle.socket_manager(),
             partition_prefix: self.partition_prefix.clone(),
             signer: self.private_key.clone(),
+            pq_signer: crate::pq_signing_key(&self.private_key),
+            pq_directory: Default::default(),
             share: self.share.clone(),
             mailbox_size: commonware_utils::NZUsize!(1024),
             max_peers: commonware_utils::NZU32!(128),

@@ -49,6 +49,7 @@ fn boundary_outcome(
         output,
         next_players: next_players.clone(),
         is_next_full_dkg: false,
+        pq_keys: Default::default(),
     }
 }
 

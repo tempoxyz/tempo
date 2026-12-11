@@ -30,6 +30,8 @@ impl Precompile for ValidatorConfigV2 {
                     validatorByPublicKey(call) => view(call, |c| self.validator_by_public_key(c.publicKey)),
                     getNextNetworkIdentityRotationEpoch(call) => view(call, |_| self.get_next_network_identity_rotation_epoch()),
                     isInitialized(call) => view(call, |_| self.is_initialized()),
+                    #[schedule(since = T16)]
+                    pqPublicKey(call) => view(call, |c| self.pq_public_key(c.publicKey)),
 
                     addValidator(call) => mutate(call, msg_sender, |sender, c| self.add_validator(sender, c)),
                     deactivateValidator(call) => mutate(call, msg_sender, |sender, c| self.deactivate_validator(sender, c)),
@@ -43,6 +45,8 @@ impl Precompile for ValidatorConfigV2 {
                     setNetworkIdentityRotationEpoch(call) => mutate(call, msg_sender, |sender, c| {
                         self.set_network_identity_rotation_epoch(sender, c)
                     }),
+                    #[schedule(since = T16)]
+                    setPqPublicKey(call) => mutate(call, msg_sender, |sender, c| self.set_pq_public_key(sender, c)),
                     #[schedule(until = T15)]
                     migrateValidator(call) => mutate(call, msg_sender, |sender, c| self.migrate_validator(sender, c)),
                     #[schedule(until = T15)]
@@ -227,15 +231,60 @@ mod tests {
         StorageCtx::enter(&mut storage, || {
             let mut vc = ValidatorConfigV2::new();
 
+            let pq_selectors = [
+                IValidatorConfigV2::pqPublicKeyCall::SELECTOR,
+                IValidatorConfigV2::setPqPublicKeyCall::SELECTOR,
+            ];
+            let selectors: Vec<_> = IValidatorConfigV2Calls::SELECTORS
+                .iter()
+                .copied()
+                .filter(|selector| !pq_selectors.contains(selector))
+                .collect();
             let unsupported = check_selector_coverage(
                 &mut vc,
-                IValidatorConfigV2Calls::SELECTORS,
+                &selectors,
                 "IValidatorConfigV2",
                 IValidatorConfigV2Calls::name_by_selector,
             );
 
             assert_full_coverage([unsupported]);
 
+            Ok::<_, eyre::Report>(())
+        })?;
+
+        // The post-quantum key registry is dispatched from T16.
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T16);
+        StorageCtx::enter(&mut storage, || {
+            let mut vc = ValidatorConfigV2::new();
+            let unsupported = check_selector_coverage(
+                &mut vc,
+                &[
+                    IValidatorConfigV2::pqPublicKeyCall::SELECTOR,
+                    IValidatorConfigV2::setPqPublicKeyCall::SELECTOR,
+                ],
+                "IValidatorConfigV2",
+                IValidatorConfigV2Calls::name_by_selector,
+            );
+            assert_full_coverage([unsupported]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_pq_public_key_selectors_unknown_before_t16() -> eyre::Result<()> {
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T15);
+        StorageCtx::enter(&mut storage, || -> eyre::Result<()> {
+            let mut vc = ValidatorConfigV2::new();
+            let calldata = IValidatorConfigV2::pqPublicKeyCall {
+                publicKey: FixedBytes::<32>::repeat_byte(1),
+            }
+            .abi_encode();
+            let result = vc.call(&calldata, Address::random());
+            let decoded = UnknownFunctionSelector::abi_decode(revert_bytes(&result))?;
+            assert_eq!(
+                decoded.selector.as_slice(),
+                IValidatorConfigV2::pqPublicKeyCall::SELECTOR
+            );
             Ok(())
         })
     }

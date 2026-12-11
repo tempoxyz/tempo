@@ -36,13 +36,17 @@ pub struct DkgCeremonyConfig {
     pub active_validators: Vec<IValidatorConfigV2::Validator>,
     /// The epoch of the next full DKG ceremony.
     pub next_full_dkg_epoch: u64,
+    /// The Falcon-512 consensus key registered for each Ed25519 public key that has one, of
+    /// every validator record (active or not).
+    pub pq_public_keys: Vec<(B256, Bytes)>,
 }
 
 impl DkgCeremonyConfig {
     /// Returns the DKG outcome that the boundary block before `epoch` carries for the ceremony
     /// `output`.
     ///
-    /// The players of the ceremony in `epoch` are the active validators. Like consensus
+    /// The outcome carries the Falcon-512 keys of the signers of `output` that registered a key
+    /// that decodes. The players of the ceremony in `epoch` are the active validators. Like consensus
     /// (`read_active_peers` in tempo-consensus), this skips validators whose public key or
     /// endpoints do not decode, and counts each public key once.
     pub fn boundary_outcome(
@@ -62,11 +66,26 @@ impl DkgCeremonyConfig {
                         .ok()
                 }),
         );
+        let pq_keys = tempo_pq::scheme::FalconKeys::from_iter_dedup(
+            self.pq_public_keys
+                .into_iter()
+                .filter_map(|(public_key, pq_key)| {
+                    let public_key =
+                        PublicKey::decode(commonware_codec::Copying(public_key.as_slice())).ok()?;
+                    let pq_key = tempo_pq::scheme::FalconPublicKey::decode(
+                        commonware_codec::Copying(pq_key.as_ref()),
+                    )
+                    .ok()?;
+                    Some((public_key, pq_key))
+                })
+                .filter(|(public_key, _)| output.players().position(public_key).is_some()),
+        );
         OnchainDkgOutcome {
             epoch,
             output,
             next_players,
             is_next_full_dkg: self.next_full_dkg_epoch == epoch,
+            pq_keys,
         }
     }
 }
@@ -330,9 +349,20 @@ pub trait TempoStateAccess<M = ()> {
             if !config.is_initialized()? || config.get_initialized_at_height()? > parent_number {
                 return Ok(None);
             }
+            let mut pq_public_keys = Vec::new();
+            if spec.is_t16() {
+                for index in 0..config.validator_count()? {
+                    let public_key = config.validator_by_index(index)?.publicKey;
+                    let pq_key = config.pq_public_key(public_key)?;
+                    if !pq_key.is_empty() {
+                        pq_public_keys.push((public_key, pq_key));
+                    }
+                }
+            }
             Ok(Some(DkgCeremonyConfig {
                 active_validators: config.get_active_validators()?,
                 next_full_dkg_epoch: config.get_next_network_identity_rotation_epoch()?,
+                pq_public_keys,
             }))
         })
     }

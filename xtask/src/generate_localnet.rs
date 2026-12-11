@@ -149,6 +149,16 @@ impl GenerateLocalnet {
                         signing_share_dst.display()
                     )
                 })?;
+            let pq_signing_key_dst = validator.dst_pq_signing_key(&output);
+            validator
+                .pq_signing_key
+                .write_to_file(&pq_signing_key_dst)
+                .wrap_err_with(|| {
+                    format!(
+                        "failed writing falcon-512 signing key to `{}`",
+                        pq_signing_key_dst.display()
+                    )
+                })?;
             let enode_key_dst = validator.dst_dir(&output).join("enode.key");
             std::fs::write(&enode_key_dst, config.execution_p2p_disc_key).wrap_err_with(|| {
                 format!("failed writing enode key to `{}`", enode_key_dst.display())
@@ -169,6 +179,7 @@ impl GenerateLocalnet {
                 \\\n--consensus.signing-key {signing_key} \
                 \\\n--consensus.secret <(printf '%s\\n' '{signing_key_secret}') \
                 \\\n--consensus.signing-share {signing_share} \
+                \\\n--consensus.pq-signing-key {pq_signing_key} \
                 \\\n--consensus.listen-address 127.0.0.1:{listen_port} \
                 \\\n--consensus.metrics-address 127.0.0.1:{metrics_port} \
                 \\\n--chain {genesis} \
@@ -181,6 +192,7 @@ impl GenerateLocalnet {
                 signing_key = signing_key_dst.display(),
                 signing_key_secret = LOCALNET_SIGNING_KEY_SECRET,
                 signing_share = signing_share_dst.display(),
+                pq_signing_key = pq_signing_key_dst.display(),
                 listen_port = config.consensus_p2p_port,
                 metrics_port = config.consensus_p2p_port + 2,
                 genesis = genesis_dst.display(),

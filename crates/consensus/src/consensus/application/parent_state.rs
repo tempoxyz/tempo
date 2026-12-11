@@ -14,6 +14,7 @@ use commonware_cryptography::{
 use commonware_utils::ordered;
 use eyre::{Report, WrapErr as _};
 use reth_provider::StateProvider as _;
+use tempo_chainspec::TempoHardforks as _;
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_node::{ExecutedState, TempoFullNode};
 use tempo_precompiles::validator_config_v2::ValidatorConfigV2;
@@ -37,12 +38,19 @@ impl TempoParentState {
     /// Returns the DKG outcome of a boundary block on top of `parent`, made
     /// from the ceremony `output` and the post-state of `parent`.
     ///
+    /// `timestamp` is the boundary block's own timestamp, in seconds. The
+    /// outcome carries the post-quantum keys of the signers only if T16 is
+    /// active at it, as the payload builder and execution
+    /// (`DkgCeremonyConfig::boundary_outcome`) do. Keys can be in the
+    /// validator config before T16, such as in a genesis.
+    ///
     /// Call this only after the engine has executed `parent`. Before that, the
     /// state reads fail.
     pub(super) fn boundary_outcome(
         &self,
         epoch_strategy: &FixedEpocher,
         parent: &Block,
+        timestamp: u64,
         output: Output<MinSig, PublicKey>,
     ) -> eyre::Result<OnchainDkgOutcome> {
         let next_full_dkg_epoch = self
@@ -51,6 +59,14 @@ impl TempoParentState {
         let next_players = self
             .next_players(parent)
             .wrap_err("could not determine who the next players are supposed to be")?;
+        let pq_keys = if self.node.chain_spec().tempo_hardfork_at(timestamp).is_t16() {
+            self.read_validator_config(parent, |config| {
+                crate::validators::read_pq_keys(config, output.players())
+            })
+            .wrap_err("failed reading the post-quantum keys of the next signers")?
+        } else {
+            Default::default()
+        };
 
         let outcome = assemble_boundary_outcome(
             epoch_strategy,
@@ -58,6 +74,7 @@ impl TempoParentState {
             output,
             next_players,
             next_full_dkg_epoch,
+            pq_keys,
         );
         info!(
             outcome.is_next_full_dkg,
@@ -126,6 +143,7 @@ fn assemble_boundary_outcome(
     output: Output<MinSig, PublicKey>,
     next_players: ordered::Set<PublicKey>,
     next_full_dkg_epoch: u64,
+    pq_keys: tempo_pq::scheme::FalconKeys,
 ) -> OnchainDkgOutcome {
     let next_epoch = epoch_strategy
         .containing(parent_height)
@@ -138,6 +156,7 @@ fn assemble_boundary_outcome(
         output,
         next_players,
         is_next_full_dkg: next_full_dkg_epoch == next_epoch.get(),
+        pq_keys,
     }
 }
 
@@ -174,12 +193,14 @@ mod tests {
                     output.clone(),
                     next_players.clone(),
                     next_full_dkg_epoch,
+                    Default::default(),
                 ),
                 OnchainDkgOutcome {
                     epoch: 2,
                     output: output.clone(),
                     next_players: next_players.clone(),
                     is_next_full_dkg,
+                    pq_keys: Default::default(),
                 },
                 "full DKG scheduled for epoch {next_full_dkg_epoch}",
             );

@@ -776,6 +776,7 @@ impl EpochManager for StubEpochManager {
         public: Sharing<MinSig>,
         share: Option<Share>,
         participants: ordered::Set<PublicKey>,
+        _pq_keys: tempo_pq::scheme::FalconKeys,
     ) -> eyre::Result<()> {
         self.events.lock().unwrap().push(EpochEvent::Enter {
             epoch,
@@ -832,6 +833,7 @@ pub(super) fn outcome_header(height: Height, state: &State) -> TempoHeader {
         output: state.output.clone(),
         next_players: state.players().clone(),
         is_next_full_dkg: state.is_full_dkg,
+        pq_keys: state.pq_keys.clone(),
     };
 
     let mut header = header(height);
@@ -868,6 +870,7 @@ pub(super) fn dkg_state(
             share: ShareState::Plaintext(None),
             players,
             is_full_dkg,
+            pq_keys: Default::default(),
         },
         keys,
         shares,
@@ -972,6 +975,7 @@ pub(super) fn revealed_recovery_fixture(
         share: ShareState::Plaintext(None),
         players: ceremony_state.players().clone(),
         is_full_dkg: false,
+        pq_keys: Default::default(),
     };
 
     RevealedRecoveryFixture {

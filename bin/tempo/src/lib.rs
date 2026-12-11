@@ -1164,6 +1164,8 @@ mod tests {
                 "node",
                 "--consensus.signing-key",
                 "unused-signing-key",
+                "--consensus.pq-signing-key",
+                "unused-pq-signing-key",
                 "--debug.rpc-consensus-url",
                 "ws://127.0.0.1:8546",
             ],
@@ -1256,6 +1258,8 @@ mod tests {
                 "node",
                 "--consensus.signing-key",
                 "unused-signing-key",
+                "--consensus.pq-signing-key",
+                "unused-pq-signing-key",
             ])
             .has_gossip(false)
         );
@@ -1266,6 +1270,8 @@ mod tests {
                 "node",
                 "--consensus.signing-key",
                 "unused-signing-key",
+                "--consensus.pq-signing-key",
+                "unused-pq-signing-key",
                 "--consensus.devp2p.finalizations",
             ])
             .has_gossip(false)
@@ -1299,6 +1305,8 @@ mod tests {
                 "node",
                 "--consensus.signing-key",
                 "unused-signing-key",
+                "--consensus.pq-signing-key",
+                "unused-pq-signing-key",
                 "--consensus.devp2p.finalizations=false",
             ])
             .has_gossip(false)
@@ -1314,6 +1322,8 @@ mod tests {
             "node",
             "--consensus.signing-key",
             "unused-signing-key",
+            "--consensus.pq-signing-key",
+            "unused-pq-signing-key",
         ]);
         assert!(validator.has_gossip(false));
         assert!(!validator.consensus.gossip_transport(false).ingest);

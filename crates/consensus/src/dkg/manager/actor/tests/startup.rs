@@ -36,6 +36,7 @@ fn persisted(fixture: &DkgFixture, rng: &mut impl CryptoRng) -> State {
         share: ShareState::unset_plaintext(),
         players: fixture.outcome.next_players.clone(),
         is_full_dkg: false,
+        pq_keys: fixture.outcome.pq_keys.clone(),
     }
 }
 

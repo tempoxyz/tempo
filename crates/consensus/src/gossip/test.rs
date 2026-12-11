@@ -23,6 +23,8 @@ use parking_lot::Mutex;
 use tempo_node::gossip::{self, Frame, PeerControl, PeerEvent, TransportSender};
 use tokio::sync::{mpsc, oneshot};
 
+use commonware_cryptography::certificate::Verifier as _;
+
 use super::{Certificate, CertificateError, CertificateMailbox, Marshal};
 use crate::{
     consensus::Digest,
@@ -31,6 +33,10 @@ use crate::{
 };
 
 const WAIT_ATTEMPTS: usize = 200;
+
+fn certificate_codec_config_unbounded() -> usize {
+    tempo_pq::scheme::Scheme::certificate_codec_config_unbounded()
+}
 
 async fn wait_until<T: commonware_runtime::Clock>(context: &T, mut cond: impl FnMut() -> bool) {
     for _ in 0..WAIT_ATTEMPTS {
@@ -328,17 +334,41 @@ fn start_with(context: &mut deterministic::Context, verify_rate: NonZeroU32) -> 
 }
 
 /// Peers negotiate only the protocol version. The envelope and certificate
-/// layout must therefore stay readable for the lifetime of `tempo/1`.
+/// layout must therefore stay readable for the lifetime of a protocol version.
+///
+/// The frame is the message ID, the proposal and the BLS threshold certificate,
+/// followed by the post-quantum half of the hybrid certificate: the signer
+/// bitmap (a 4-validator committee as a big-endian `u64`, then the bitmap
+/// `0b0111` for signers 0, 1 and 2), the number of Falcon-512 signatures as a
+/// varint, and the signatures. The signatures are a fixed filler, because this
+/// test pins the layout, not their validity.
 #[test]
 fn full_frame_layout_is_frozen() {
-    let frame = alloy_primitives::hex::decode(
+    const FALCON_SIGNATURE_SIZE: usize = 666;
+    assert_eq!(
+        <tempo_pq::scheme::FalconSignature as commonware_codec::FixedSize>::SIZE,
+        FALCON_SIGNATURE_SIZE,
+    );
+
+    let mut frame = alloy_primitives::hex::decode(concat!(
         "000001000000000000000000000000000000000000000000000000000000000000000001893a6fba4f0630edd4f1f610258f9b3a1e1fbf9c1abefaea77a62bfd27b0dea1d448c4b4b992fa094bf96c8789b49cfa8565f0bc98152e274fd6d0e3b85955736432cdca1a52201ff244bf69a65b566ffbcf642a53a23e66b4d9bd6819dd95cc",
-    )
+        "0000000000000004",
+        "07",
+        "03",
+    ))
     .expect("golden frame is valid hex");
+    frame.extend(std::iter::repeat_n(0xab, 3 * FALCON_SIGNATURE_SIZE));
+
     let certificate: Certificate =
-        gossip::wire::decode(&frame).expect("golden finalization frame still decodes");
+        gossip::wire::decode(&frame, &certificate_codec_config_unbounded())
+            .expect("golden finalization frame still decodes");
 
     assert_eq!(certificate.round(), round(1));
+    assert_eq!(
+        certificate.certificate.signers.iter().collect::<Vec<_>>(),
+        [0, 1, 2].map(commonware_utils::Participant::new),
+    );
+    assert_eq!(certificate.certificate.falcon.len(), 3);
     assert_eq!(
         gossip::wire::encode(&certificate).as_ref(),
         frame.as_slice(),

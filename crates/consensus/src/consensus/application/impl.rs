@@ -4,6 +4,7 @@ use std::{
     sync::atomic::AtomicU64,
     time::{Duration, Instant},
 };
+use tempo_pq::scheme::Scheme;
 
 use alloy_consensus::BlockHeader;
 use alloy_primitives::Bytes;
@@ -12,7 +13,7 @@ use commonware_codec::{DecodeExt as _, Encode as _, ReadExt as _};
 use commonware_consensus::{
     Heightable as _, Reporter,
     marshal::{Update, ancestry::Ancestry},
-    simplex::{scheme::bls12381_threshold::vrf::Scheme, types::Context},
+    simplex::types::Context,
     types::{Epocher as _, FixedEpocher, Height},
 };
 use commonware_cryptography::{
@@ -403,6 +404,7 @@ impl Inner {
     async fn verify_boundary_outcome(
         &self,
         parent: &Block,
+        timestamp: u64,
         ceremony: oneshot::Receiver<Output<MinSig, PublicKey>>,
         proposed_outcome: &OnchainDkgOutcome,
     ) -> eyre::Result<()> {
@@ -414,17 +416,18 @@ impl Inner {
                 return std::future::pending().await;
             }
         };
-        let our_outcome =
-            match self
-                .parent_state
-                .boundary_outcome(&self.epoch_strategy, parent, output)
-            {
-                Ok(outcome) => outcome,
-                Err(reason) => {
-                    warn!(%reason, "DKG outcome unavailable; abstaining");
-                    return std::future::pending().await;
-                }
-            };
+        let our_outcome = match self.parent_state.boundary_outcome(
+            &self.epoch_strategy,
+            parent,
+            timestamp,
+            output,
+        ) {
+            Ok(outcome) => outcome,
+            Err(reason) => {
+                warn!(%reason, "DKG outcome unavailable; abstaining");
+                return std::future::pending().await;
+            }
+        };
         if &our_outcome != proposed_outcome {
             // Emit the log here so that it's structured. The error would be annoying to read.
             warn!(
@@ -485,7 +488,7 @@ impl<TContext> commonware_consensus::Application<TContext> for Inner
 where
     TContext: Rng + Spawner + commonware_runtime::Metrics + Clock,
 {
-    type SigningScheme = Scheme<PublicKey, MinSig>;
+    type SigningScheme = Scheme;
     type Context = Context<Digest, PublicKey>;
     type Block = Block;
     type Input = ();
@@ -606,9 +609,14 @@ where
                         .await
                         .is_ok()
                 } else {
-                    self.verify_boundary_outcome(parent.inner(), ceremony, &outcome)
-                        .await
-                        .is_ok()
+                    self.verify_boundary_outcome(
+                        parent.inner(),
+                        block.inner().header().timestamp(),
+                        ceremony,
+                        &outcome,
+                    )
+                    .await
+                    .is_ok()
                 }
             }
         }
