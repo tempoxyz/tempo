@@ -512,10 +512,6 @@ fn validate_key_authorization(
     let Some(key_auth) = tx.key_authorization.as_ref() else {
         return Ok(());
     };
-    if aa.granted_configurable_account().is_some() && !spec.is_t14() {
-        return Err(ConfigurableAccountError::UnsupportedContext.into());
-    }
-
     let access_key = access_key_id(aa, context)?;
     let same_tx_auth_use = access_key == Some(key_auth.key_id);
     if access_key.is_some() && !same_tx_auth_use && !spec.is_t6() {

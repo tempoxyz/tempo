@@ -88,7 +88,8 @@ impl AASigned {
     }
 
     /// Number of SLH-DSA signatures (TIP-1190) verifying this transaction takes: those of its
-    /// signature, its inline key authorization and its authorization list.
+    /// signature, its inline key authorization and the authorization-list entries execution
+    /// verifies (keychain-wrapped entries are skipped).
     pub fn slh_dsa_verification_count(&self) -> usize {
         let count = |signatures: &[PrimitiveSignature]| {
             signatures
@@ -108,6 +109,7 @@ impl AASigned {
                 .tx
                 .tempo_authorization_list
                 .iter()
+                .filter(|authorization| !authorization.signature().is_keychain())
                 .map(|authorization| count(authorization.signature().primitive_signatures()))
                 .sum::<usize>()
     }
@@ -920,21 +922,30 @@ pub(crate) mod tests {
         assert_eq!(count(&secp, Some(&slh)), 1);
         assert_eq!(count(&slh, Some(&slh)), 2);
         let with_authorizations = TempoTransaction {
-            tempo_authorization_list: [&slh, &secp, &slh]
-                .map(|signature| {
-                    crate::transaction::TempoSignedAuthorization::new_unchecked(
-                        alloy_eips::eip7702::Authorization {
-                            chain_id: U256::ZERO,
-                            address: Address::repeat_byte(0x44),
-                            nonce: 0,
-                        },
-                        TempoSignature::Primitive(signature.clone()),
-                    )
-                })
-                .to_vec(),
+            // Execution skips keychain-wrapped entries, so their SLH-DSA signature isn't counted.
+            tempo_authorization_list: [
+                TempoSignature::Primitive(slh.clone()),
+                TempoSignature::Primitive(secp),
+                TempoSignature::Primitive(slh.clone()),
+                TempoSignature::Keychain(crate::transaction::KeychainSignature::new(
+                    Address::repeat_byte(0x55),
+                    slh.clone(),
+                )),
+            ]
+            .map(|signature| {
+                crate::transaction::TempoSignedAuthorization::new_unchecked(
+                    alloy_eips::eip7702::Authorization {
+                        chain_id: U256::ZERO,
+                        address: Address::repeat_byte(0x44),
+                        nonce: 0,
+                    },
+                    signature,
+                )
+            })
+            .to_vec(),
             ..make_tx()
         }
-        .into_signed(TempoSignature::Primitive(slh.clone()));
+        .into_signed(TempoSignature::Primitive(slh));
         assert_eq!(with_authorizations.slh_dsa_verification_count(), 3);
     }
 

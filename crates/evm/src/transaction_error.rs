@@ -316,8 +316,7 @@ impl TempoInvalidTransaction {
                 ConfigurableAccountError::AccountMismatch { .. }
                 | ConfigurableAccountError::InvalidSignatureContext
                 | ConfigurableAccountError::Quorum(_) => true,
-                ConfigurableAccountError::UnsupportedContext
-                | ConfigurableAccountError::InactiveSignatureType
+                ConfigurableAccountError::InactiveSignatureType
                 | ConfigurableAccountError::InvalidAccount { .. }
                 | ConfigurableAccountError::ConfigurationCommitmentMismatch { .. } => false,
             },
@@ -337,9 +336,6 @@ impl TempoInvalidTransaction {
 /// Configurable authorization failure (TIP-1107).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum ConfigurableAccountError {
-    /// Configurable authorization is not active in this execution context.
-    #[error("configurable account is unavailable in this execution context")]
-    UnsupportedContext,
     /// A configurable signature appears in a role that forbids it.
     #[error("configurable account signature is forbidden in this transaction role")]
     InvalidSignatureContext,
