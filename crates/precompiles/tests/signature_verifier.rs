@@ -8,7 +8,7 @@ use alloy::{
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use p256::{ecdsa::SigningKey, elliptic_curve::rand_core::OsRng};
-use tempo_chainspec::hardfork::TempoHardfork::{self, T13, T14};
+use tempo_chainspec::hardfork::TempoHardfork::{self, T13, T14, T15, T16};
 use tempo_contracts::precompiles::{
     IAccountKeychain::{
         KeyRestrictions,
@@ -19,6 +19,7 @@ use tempo_contracts::precompiles::{
 use tempo_precompiles::{
     Precompile,
     account_keychain::AccountKeychain,
+    configurable_account::CONFIGURABLE_ACCOUNT_CODE,
     signature_verifier::SignatureVerifier,
     storage::{StorageCtx, hashmap::HashMapStorageProvider},
 };
@@ -373,4 +374,62 @@ fn verify_keychain_accepts_configurable_delegates_from_t14() {
         verify(T13, delegate_grant, &[]),
         [invalid_format(), invalid_format()]
     );
+}
+
+/// An EIP-7702 delegation indicator.
+fn delegation() -> Bytes {
+    Bytes::from_iter(
+        [0xef, 0x01, 0x00]
+            .into_iter()
+            .chain(Address::repeat_byte(0x77)),
+    )
+}
+
+/// A primitive signature by a signer of `signature_type` whose account holds `code`, and whether
+/// `recover` returns the signer and `verify` accepts it. From T16 any code but an EIP-7702
+/// delegation indicator retires the signer.
+#[test_case(T15, Secp256k1, CONFIGURABLE_ACCOUNT_CODE => (true, true))]
+#[test_case(T15, P256, CONFIGURABLE_ACCOUNT_CODE => (true, true))]
+#[test_case(T16, Secp256k1, Bytes::new() => (true, true))]
+#[test_case(T16, P256, Bytes::new() => (true, true))]
+#[test_case(T16, Secp256k1, delegation() => (true, true))]
+#[test_case(T16, Secp256k1, CONFIGURABLE_ACCOUNT_CODE => (false, false))]
+#[test_case(T16, P256, CONFIGURABLE_ACCOUNT_CODE => (false, false))]
+#[test_case(T16, Secp256k1, Bytes::from_static(&[0x60, 0x00]) => (false, false))]
+fn recover_and_verify_by_signer_code(
+    spec: TempoHardfork,
+    signature_type: SignatureType,
+    code: Bytes,
+) -> (bool, bool) {
+    let signer = Key::random(signature_type);
+    let signature = signer.sign(HASH).to_bytes();
+    let mut storage = HashMapStorageProvider::new_with_spec(1, spec);
+    StorageCtx::enter(&mut storage, || {
+        if !code.is_empty() {
+            StorageCtx.set_code(signer.address(), code).unwrap();
+        }
+        let verifier = SignatureVerifier::new();
+        let recovered = match verifier.recover(HASH, &signature) {
+            Ok(recovered) => {
+                assert_eq!(recovered, signer.address());
+                true
+            }
+            Err(err) => {
+                assert_eq!(
+                    err,
+                    SignatureVerifierError::root_key_retired(signer.address()).into()
+                );
+                false
+            }
+        };
+        assert!(
+            !verifier
+                .verify(Address::repeat_byte(0x01), HASH, &signature)
+                .unwrap()
+        );
+        (
+            recovered,
+            verifier.verify(signer.address(), HASH, &signature).unwrap(),
+        )
+    })
 }

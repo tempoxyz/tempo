@@ -16,6 +16,7 @@ pub mod account_keychain;
 pub mod address_registry;
 pub mod configurable_account;
 pub mod current_committee;
+pub mod ecrecover;
 pub mod nonce;
 pub mod receive_policy_guard;
 pub mod signature_verifier;
@@ -347,6 +348,13 @@ where
         message: &Message<T>,
         gas: &mut GasTracker,
     ) -> Option<PrecompileResult> {
+        // From T16, `ecrecover` reads the recovered account's code, so it runs here rather than
+        // through `base`, which may cache results by input.
+        if self.spec.is_t16() && message.call_target == ecrecover::ECRECOVER_ADDRESS {
+            return Some(self.execute_in_frame(evm, message, gas, |input| {
+                ecrecover::run(input).encode_precompile_result(|output| output)
+            }));
+        }
         // `contains` checks short addresses without hashing, so Tempo calls skip the map lookup.
         if self.base.contains(&message.call_target) {
             return self.base.execute(evm, message, gas);
@@ -419,13 +427,16 @@ where
 mod tests {
     use super::*;
     use crate::{
+        configurable_account::CONFIGURABLE_ACCOUNT_CODE,
         storage::{CallOutcome, StorageCtx, evm::MAX_NESTED_CALLS},
         test_util::with_storage,
     };
     use alloy::{
-        primitives::{Bytes, U256, bytes},
+        primitives::{B256, Bytes, U256, bytes},
         sol_types::SolCall,
     };
+    use alloy_signer::SignerSync;
+    use alloy_signer_local::PrivateKeySigner;
     use evm2::{
         BaseEvmConfigSelector, ExecutionConfig, Inspector,
         bytecode::Bytecode,
@@ -1307,5 +1318,101 @@ mod tests {
         let p256_addr = Address::from_word(U256::from(256).into());
 
         test_tempo_precompiles(spec).contains(&p256_addr)
+    }
+
+    const DELEGATE: Address = Address::repeat_byte(0x77);
+
+    /// `ecrecover` input for `signer`'s signature over a fixed digest, with `v` as 27 or 28.
+    fn ecrecover_input(signer: &PrivateKeySigner) -> Bytes {
+        let digest = B256::repeat_byte(0x42);
+        let signature = signer.sign_hash_sync(&digest).unwrap();
+        let mut input = [0u8; 128];
+        input[..32].copy_from_slice(digest.as_slice());
+        input[63] = signature.v_byte();
+        input[64..96].copy_from_slice(&signature.r().to_be_bytes::<32>());
+        input[96..].copy_from_slice(&signature.s().to_be_bytes::<32>());
+        Bytes::from(input)
+    }
+
+    /// Calls `ecrecover` with `input` and `gas_limit` on `evm` at `spec`.
+    fn call_ecrecover(
+        evm: &mut Evm<'_, TestTypes>,
+        spec: TempoHardfork,
+        input: Bytes,
+        gas_limit: u64,
+    ) -> (PrecompileResult, u64) {
+        let message = Message::<TestTypes> {
+            kind: MessageKind::StaticCall,
+            gas_limit,
+            destination: ecrecover::ECRECOVER_ADDRESS,
+            call_target: ecrecover::ECRECOVER_ADDRESS,
+            code_address: ecrecover::ECRECOVER_ADDRESS,
+            input: input.into(),
+            ..Default::default()
+        };
+        let mut gas = GasTracker::new(gas_limit);
+        let result = test_tempo_precompiles(spec)
+            .execute(evm, &message, &mut gas)
+            .expect("ecrecover is registered");
+        (result, gas.spent())
+    }
+
+    /// Calls `ecrecover` twice for a signer whose account holds `code` (none when `None`), and
+    /// returns whether each call recovered the signer and the gas it used.
+    fn ecrecover_twice(spec: TempoHardfork, code: Option<Bytecode>) -> [(bool, u64); 2] {
+        let signer = PrivateKeySigner::random();
+        let mut evm = test_evm(spec, false);
+        if let Some(code) = code {
+            evm.overlay_db_mut()
+                .insert_account_info(&signer.address(), AccountInfo::default().with_code(code));
+        }
+        let input = ecrecover_input(&signer);
+        let expected = signer.address().into_word();
+        [(); 2].map(|()| {
+            let (result, gas) = call_ecrecover(&mut evm, spec, input.clone(), 1_000_000);
+            let output = result.expect("ecrecover never fails with enough gas");
+            assert!(output.bytes().is_empty() || output.bytes() == expected.as_slice());
+            (output.bytes() == expected.as_slice(), gas)
+        })
+    }
+
+    // Before T16 the stock precompile recovers any signer for the base cost.
+    #[test_case(TempoHardfork::T15, Some(Bytecode::new_legacy(CONFIGURABLE_ACCOUNT_CODE)) => [(true, 3_000); 2])]
+    #[test_case(TempoHardfork::T15, Some(Bytecode::new_legacy(bytes!("0x6000"))) => [(true, 3_000); 2])]
+    // From T16 a recovered signer costs a cold, then warm, account access on top.
+    #[test_case(TempoHardfork::T16, None => [(true, 5_600), (true, 3_100)])]
+    #[test_case(TempoHardfork::T16, Some(Bytecode::new_eip7702(DELEGATE)) => [(true, 5_600), (true, 3_100)])]
+    #[test_case(TempoHardfork::T16, Some(Bytecode::new_legacy(CONFIGURABLE_ACCOUNT_CODE)) => [(false, 5_600), (false, 3_100)])]
+    #[test_case(TempoHardfork::T16, Some(Bytecode::new_legacy(bytes!("0x6000"))) => [(false, 5_600), (false, 3_100)])]
+    // An EIP-7851 style 0xef0101 indicator is not a delegation indicator.
+    #[test_case(TempoHardfork::T16, Some(Bytecode::new_legacy([0xef, 0x01, 0x01].into_iter().chain(DELEGATE).collect())) => [(false, 5_600), (false, 3_100)])]
+    fn test_ecrecover_retirement(spec: TempoHardfork, code: Option<Bytecode>) -> [(bool, u64); 2] {
+        ecrecover_twice(spec, code)
+    }
+
+    #[test_case(TempoHardfork::T15)]
+    #[test_case(TempoHardfork::T16)]
+    fn test_ecrecover_failed_recovery_charges_only_the_base_cost(spec: TempoHardfork) {
+        let mut evm = test_evm(spec, false);
+        let mut input = ecrecover_input(&PrivateKeySigner::random()).to_vec();
+        input[63] = 29;
+        let (result, gas) = call_ecrecover(&mut evm, spec, input.into(), 1_000_000);
+        assert!(result.unwrap().bytes().is_empty());
+        assert_eq!(gas, ECRECOVER_GAS);
+    }
+
+    #[test]
+    fn test_ecrecover_account_access_out_of_gas() {
+        let spec = TempoHardfork::T16;
+        let mut evm = test_evm(spec, false);
+        let input = ecrecover_input(&PrivateKeySigner::random());
+        let (result, _) = call_ecrecover(&mut evm, spec, input.clone(), 5_599);
+        assert!(matches!(
+            result,
+            Err(PrecompileError::Halt(PrecompileHalt::OutOfGas))
+        ));
+        let (result, gas) = call_ecrecover(&mut evm, spec, input, 5_600);
+        assert_eq!(result.unwrap().bytes().len(), 32);
+        assert_eq!(gas, 5_600);
     }
 }

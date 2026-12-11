@@ -796,7 +796,8 @@ impl TIP20Token {
     /// - `PermitExpired` — current timestamp exceeds permit deadline
     /// - `InvalidSignature` — ECDSA recovery failed or recovered signer ≠ owner
     /// - `RootKeyRetired` — from T14, the owner has a configuration commitment, so its root key
-    ///   can no longer authorize a permit
+    ///   can no longer authorize a permit. From T16, the owner is retired
+    ///   ([`StorageCtx::is_retired`]): it has code other than an EIP-7702 delegation indicator
     pub fn permit(&mut self, call: ITIP20::permitCall) -> Result<()> {
         // 1. Check deadline
         if self.storage.timestamp() > call.deadline {
@@ -839,7 +840,12 @@ impl TIP20Token {
         }
 
         // The signature proves the owner's root key.
-        if self.storage.is_retired_root(call.owner)? {
+        let retired = if self.storage.spec().is_t16() {
+            self.storage.is_retired(call.owner)?
+        } else {
+            self.storage.is_retired_root(call.owner)?
+        };
+        if retired {
             return Err(TIP20Error::root_key_retired(call.owner).into());
         }
 

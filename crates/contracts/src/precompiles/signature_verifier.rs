@@ -9,6 +9,8 @@ crate::sol! {
         /// @param hash The message hash that was signed
         /// @param signature The encoded signature (see Tempo Transaction spec for formats)
         /// @return Address of the signer if valid, reverts otherwise
+        /// @dev From T16, reverts with RootKeyRetired when the recovered address has code other than an
+        /// EIP-7702 delegation indicator, such as a registered or migrated configurable account.
         function recover(bytes32 hash, bytes calldata signature) external view returns (address signer);
 
         /// @notice Verifies a signer against a Tempo signature (secp256k1, P256, WebAuthn).
@@ -16,6 +18,7 @@ crate::sol! {
         /// @param hash The message hash that was signed
         /// @param signature The encoded signature (see Tempo Transaction spec for formats)
         /// @return True if the input address signed, false otherwise. Reverts on invalid signatures.
+        /// @dev From T16, false when signer has code other than an EIP-7702 delegation indicator.
         function verify(address signer, bytes32 hash, bytes calldata signature) external view returns (bool);
 
         /// @notice Verifies whether a keychain signature was produced by an active key.
@@ -43,5 +46,6 @@ crate::sol! {
 
         error InvalidFormat();
         error InvalidSignature();
+        error RootKeyRetired(address account);
     }
 }

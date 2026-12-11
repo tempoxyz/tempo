@@ -7,11 +7,12 @@ use alloy::{
 };
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
-use tempo_chainspec::hardfork::TempoHardfork::{self, T13, T14};
+use tempo_chainspec::hardfork::TempoHardfork::{self, T13, T14, T15, T16};
 use tempo_contracts::precompiles::{
     ITIP20, ITIP20ChannelReserve, TIP20ChannelReserveError, TIP20Error,
 };
 use tempo_precompiles::{
+    configurable_account::CONFIGURABLE_ACCOUNT_CODE,
     error::TempoPrecompileError,
     storage::{ContractStorage, StorageCtx, hashmap::HashMapStorageProvider},
     test_util::TIP20Setup,
@@ -72,14 +73,27 @@ fn storage_at(spec: TempoHardfork, committed: &[Address]) -> HashMapStorageProvi
     storage
 }
 
-/// Submits a permit signed by a fresh owner, with a commitment on the owner when `committed`.
-fn permit(spec: TempoHardfork, committed: bool) -> PermitOutcome {
+/// An EIP-7702 delegation indicator.
+fn delegation() -> Bytes {
+    Bytes::from_iter(
+        [0xef, 0x01, 0x00]
+            .into_iter()
+            .chain(Address::repeat_byte(0x77)),
+    )
+}
+
+/// Submits a permit signed by a fresh owner, with a commitment on the owner when `committed` and
+/// `code` on it when nonempty.
+fn permit(spec: TempoHardfork, committed: bool, code: Bytes) -> PermitOutcome {
     let signer = PrivateKeySigner::random();
     let owner = signer.address();
     let spender = Address::repeat_byte(0x22);
     let committed_accounts: &[Address] = if committed { &[owner] } else { &[] };
     let mut storage = storage_at(spec, committed_accounts);
     StorageCtx::enter(&mut storage, || {
+        if !code.is_empty() {
+            StorageCtx.set_code(owner, code).unwrap();
+        }
         let admin = Address::repeat_byte(0x33);
         let mut token = TIP20Setup::create("Test", "TST", admin).apply().unwrap();
         let (value, nonce, deadline) = (U256::from(1_000), U256::ZERO, U256::MAX);
@@ -119,18 +133,26 @@ fn permit(spec: TempoHardfork, committed: bool) -> PermitOutcome {
     })
 }
 
-#[test_case(T14, true => Rejected)]
-#[test_case(T14, false => Accepted)]
-#[test_case(T13, true => Accepted)]
-fn permit_by_a_root_with_a_commitment_is_rejected_from_t14(
+#[test_case(T14, true, Bytes::new() => Rejected)]
+#[test_case(T14, false, Bytes::new() => Accepted)]
+#[test_case(T13, true, Bytes::new() => Accepted)]
+#[test_case(T15, false, Bytes::from_static(&[0x60, 0x00]) => Accepted)]
+// From T16 the owner's code decides: anything but a delegation indicator retires it.
+#[test_case(T16, true, Bytes::new() => Rejected)]
+#[test_case(T16, false, Bytes::new() => Accepted)]
+#[test_case(T16, false, delegation() => Accepted)]
+#[test_case(T16, false, CONFIGURABLE_ACCOUNT_CODE => Rejected)]
+#[test_case(T16, false, Bytes::from_static(&[0x60, 0x00]) => Rejected)]
+fn permit_by_a_retired_owner_is_rejected_from_t14(
     spec: TempoHardfork,
     committed: bool,
+    code: Bytes,
 ) -> Outcome {
     let PermitOutcome {
         owner,
         result,
         nonce,
-    } = permit(spec, committed);
+    } = permit(spec, committed, code);
     match result {
         Err(err) => {
             assert_eq!(err, TIP20Error::root_key_retired(owner).into());

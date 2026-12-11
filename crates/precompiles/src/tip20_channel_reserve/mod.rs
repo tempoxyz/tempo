@@ -751,7 +751,8 @@ impl TIP20ChannelReserve {
         ) {
             Ok(()) => Ok(true),
             Err(TempoPrecompileError::TIP20ChannelReserveError(
-                TIP20ChannelReserveError::InvalidSignature(_),
+                TIP20ChannelReserveError::InvalidSignature(_)
+                | TIP20ChannelReserveError::RootKeyRetired(_),
             )) => Ok(false),
             Err(error) => Err(error),
         }
@@ -894,7 +895,11 @@ impl TIP20ChannelReserve {
     ///
     /// From T15 (TIP-1166), a configurable account signature of the signer is checked against the
     /// commitment the descriptor's salt holds, or against its version-0 address derivation when the
-    /// signer had no commitment at open. A primitive signature is accepted only in that case.
+    /// signer had no commitment at open. A primitive signature is accepted only in that case. From
+    /// T16, in that case a signature from a later configuration is checked against the signer's
+    /// current commitment instead, and a primitive signature is accepted only while the signer is
+    /// not retired
+    /// ([`StorageCtx::is_retired`](crate::storage::StorageCtx::is_retired)).
     fn validate_voucher(
         &self,
         descriptor: &ITIP20ChannelReserve::ChannelDescriptor,
@@ -910,6 +915,17 @@ impl TIP20ChannelReserve {
             if let Ok(TempoSignature::ConfigurableAccount(signature)) =
                 TempoSignature::from_bytes(signature)
             {
+                // From T16, a signer that registered or migrated after open can sign from its
+                // current configuration; version-0 signatures keep verifying against the
+                // derivation.
+                let commitment = if self.storage.spec().is_t16()
+                    && commitment.is_zero()
+                    && signature.config().version != 0
+                {
+                    self.storage.config_commitment(expected_signer)?
+                } else {
+                    commitment
+                };
                 let valid = SignatureVerifier::new()
                     .verify_configurable_signature_against(
                         expected_signer,
@@ -936,8 +952,10 @@ impl TIP20ChannelReserve {
             }
         }
         let is_t15 = self.storage.spec().is_t15();
+        // Recover without `recover`'s retirement check: the T16 check below reverts with the
+        // channel's own error.
         let signer = SignatureVerifier::new()
-            .recover(digest, signature)
+            .recover_unchecked(digest, signature)
             .map_err(|error| {
                 // From T15, out-of-gas and other system errors propagate so that `verifyVoucher`
                 // never reports an unperformed check as an invalid signature.
@@ -950,7 +968,12 @@ impl TIP20ChannelReserve {
         if signer != expected_signer {
             return Err(TIP20ChannelReserveError::invalid_signature().into());
         }
-        // No retirement check: migrating must not let the payer void vouchers the payee holds.
+        // Before T16 there is no retirement check, so migrating cannot void vouchers the payee
+        // holds. From T16 a retired signer's primitive vouchers are rejected: payees settle before
+        // the fork, and the signer signs new vouchers from its configuration.
+        if self.storage.spec().is_t16() && self.storage.is_retired(signer)? {
+            return Err(TIP20ChannelReserveError::root_key_retired(signer).into());
+        }
         Ok(())
     }
 
@@ -3364,6 +3387,85 @@ mod tests {
             assert_eq!(
                 token.balance_of(ITIP20::balanceOfCall { account: payee })?,
                 U256::from(50)
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_t16_signer_migrated_after_open_signs_from_its_current_config() -> eyre::Result<()> {
+        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T16);
+        let (root, owner, other) = (
+            PrivateKeySigner::random(),
+            PrivateKeySigner::random(),
+            PrivateKeySigner::random(),
+        );
+        let payer = root.address();
+        let payee = Address::random();
+        let salt = B256::random();
+
+        StorageCtx::enter(&mut storage, || {
+            let token = TIP20Setup::path_usd(payee)
+                .with_issuer(payee)
+                .with_mint(payer, U256::from(1_000u128))
+                .apply()?;
+            let mut reserve = TIP20ChannelReserve::new();
+            reserve.initialize()?;
+            let expiring_nonce_hash = seed_expiring_nonce_hash(&mut reserve)?;
+            let channel_id = reserve.open(
+                payer,
+                open_call(
+                    payee,
+                    Address::ZERO,
+                    token.address(),
+                    100,
+                    salt,
+                    Address::ZERO,
+                ),
+            )?;
+            let descriptor = descriptor(
+                payer,
+                payee,
+                Address::ZERO,
+                token.address(),
+                salt,
+                Address::ZERO,
+                expiring_nonce_hash,
+            );
+            let held = primitive_voucher(&reserve, channel_id, 30, &root)?;
+            assert!(reserve.verify_voucher(verify_call(&descriptor, 30, held.clone()))?);
+
+            // The payer migrates: its root key is retired, so the voucher it signed no longer
+            // settles.
+            let config = owner_config(&[&owner], 1, 1);
+            commit(payer, &config)?;
+            assert!(!reserve.verify_voucher(verify_call(&descriptor, 30, held.clone()))?);
+            assert_eq!(
+                reserve.settle(payee, settle_call(&descriptor, 30, held)),
+                Err(TIP20ChannelReserveError::root_key_retired(payer).into())
+            );
+
+            // Its current configuration signs instead; any other configuration does not.
+            let rejected = configurable_voucher(
+                &reserve,
+                channel_id,
+                40,
+                payer,
+                &owner_config(&[&other], 1, 1),
+                &[&other],
+            )?;
+            assert!(!reserve.verify_voucher(verify_call(&descriptor, 40, rejected.clone()))?);
+            assert_eq!(
+                reserve.settle(payee, settle_call(&descriptor, 40, rejected)),
+                Err(TIP20ChannelReserveError::invalid_signature().into())
+            );
+            let signature =
+                configurable_voucher(&reserve, channel_id, 40, payer, &config, &[&owner])?;
+            assert!(reserve.verify_voucher(verify_call(&descriptor, 40, signature.clone()))?);
+            reserve.settle(payee, settle_call(&descriptor, 40, signature))?;
+            assert_eq!(
+                token.balance_of(ITIP20::balanceOfCall { account: payee })?,
+                U256::from(40)
             );
             Ok(())
         })

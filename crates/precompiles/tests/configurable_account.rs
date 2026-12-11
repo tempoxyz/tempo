@@ -536,6 +536,43 @@ fn upgrade_account_checks_eligibility_code_and_commitment_in_order() {
     });
 }
 
+/// Migrating an account that holds `code` at `spec`: whether it upgrades, replacing the code with
+/// the protocol marker. From T16 an EIP-7702 delegation indicator is replaced; other code is not.
+#[test_case(TempoHardfork::T15, delegation() => false)]
+#[test_case(TempoHardfork::T16, delegation() => true)]
+#[test_case(TempoHardfork::T16, Bytes::from_static(&[0x60, 0x00]) => false)]
+fn upgrade_account_replaces_a_delegation_from_t16(spec: TempoHardfork, code: Bytes) -> bool {
+    let mut storage = HashMapStorageProvider::new_with_spec(1, spec);
+    let owners = weighted_owners(&[(OWNER, 1)]);
+    StorageCtx::enter(&mut storage, || {
+        StorageCtx.set_code(EOA, code.clone()).unwrap();
+        seed_authority(EOA, EOA, UpgradeEligibility::PrimitiveRoot);
+        let output = upgrade(EOA, 1, &owners);
+        let upgraded = output.status == PrecompileStatus::Success;
+        let account_code = StorageCtx
+            .with_account_code(EOA, |_, code| Ok(code.original_bytes()))
+            .unwrap();
+        if upgraded {
+            assert_ne!(commitment_of(EOA), B256::ZERO);
+            assert_eq!(account_code, CONFIGURABLE_ACCOUNT_CODE);
+        } else {
+            assert_reverts(output, ConfigurableAccountError::account_has_code());
+            assert_eq!(commitment_of(EOA), B256::ZERO);
+            assert_eq!(account_code, code);
+        }
+        upgraded
+    })
+}
+
+/// An EIP-7702 delegation indicator.
+fn delegation() -> Bytes {
+    Bytes::from_iter(
+        [0xef, 0x01, 0x00]
+            .into_iter()
+            .chain(Address::repeat_byte(0x77)),
+    )
+}
+
 #[test]
 fn upgrade_account_installs_a_version_one_commitment() {
     let mut storage = t14_storage();
