@@ -52,7 +52,7 @@ commonware-math.workspace = true
 commonware-p2p.workspace = true
 commonware-parallel.workspace = true
 commonware-resolver.workspace = true
-commonware-runtime = { workspace = true, features = ["external"] }
+commonware-runtime.workspace = true
 commonware-stream.workspace = true
 commonware-storage.workspace = true
 commonware-utils.workspace = true
@@ -94,6 +94,9 @@ antithesis_sdk = { workspace = true, optional = true }
 serde_json = { workspace = true, default-features = true, optional = true }
 
 [dev-dependencies]
+# Tests compile the follow engine, which needs `Pacer`, and drive execution nodes on tokio
+# from the deterministic runtime.
+commonware-runtime = { workspace = true, features = ["external"] }
 tempo-dkg-onchain-artifacts = { workspace = true, features = ["test-utils"] }
 tempo-precompiles = { workspace = true, features = ["test-utils"] }
 tempo-primitives = { workspace = true, features = ["arbitrary", "test-utils"] }
@@ -112,4 +115,8 @@ tracing-subscriber.workspace = true
 
 [features]
 default = []
+# The follow engine, which paces engine-API calls through `commonware_runtime::Pacer`. It turns
+# on the runtime's `external` feature, under which the deterministic runtime sleeps for real
+# every cycle; builds that drive the actors in pure simulation leave it off.
+follow = ["commonware-runtime/external"]
 fuzz = ["dep:antithesis_sdk", "antithesis_sdk/full", "dep:serde_json"]

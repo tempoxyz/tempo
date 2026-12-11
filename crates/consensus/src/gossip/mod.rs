@@ -70,6 +70,10 @@ impl Marshal for crate::alias::marshal::Mailbox {
 }
 
 /// A certificate the driver could not settle normally.
+#[cfg_attr(
+    not(feature = "follow"),
+    allow(dead_code, reason = "only the follow engine uses this")
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum CertificateError {
     /// The signature failed with an available scheme, so the sender is
