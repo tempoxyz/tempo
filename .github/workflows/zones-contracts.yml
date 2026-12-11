@@ -49,6 +49,7 @@ jobs:
             zones_contracts:
               - 'crates/zones/contracts/**'
               - '.gitmodules'
+              - '.cargo/config.toml'
               - '.github/workflows/zones-contracts.yml'
             zone_runtimes:
               - 'crates/zones/contracts/**'
@@ -192,7 +193,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: foundry/target/release/forge
-          key: zones-tempo-forge-v2-${{ runner.os }}-${{ steps.foundry-ref.outputs.sha }}-${{ env.TEMPO_FOUNDRY_REF }}
+          key: zones-tempo-forge-v2-${{ runner.os }}-${{ steps.foundry-ref.outputs.sha }}-${{ env.TEMPO_FOUNDRY_REF }}-${{ hashFiles('.cargo/config.toml') }}
 
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@ae362fbb5b5ff1100269c86935b781a09845144e # 2026-12-01T02-58-01Z-ae362fbb
         if: steps.forge-cache.outputs.cache-hit != 'true'
