@@ -27,10 +27,6 @@ contract SwapAndDepositRouter is IWithdrawalReceiver {
     IStablecoinDEX public immutable stablecoinDEX;
     IZoneFactory public immutable zoneFactory;
 
-    /// @dev Offset of the `encrypted` tail in canonical callback data: `abi.encode` places it
-    ///      right after the six-word head, so any other offset at `data[96:128]` is another layout.
-    uint256 private constant CALLBACK_HEAD = 6 * 32;
-
     /*//////////////////////////////////////////////////////////////
                                 ERRORS
     //////////////////////////////////////////////////////////////*/
@@ -39,7 +35,6 @@ contract SwapAndDepositRouter is IWithdrawalReceiver {
     error InvalidSourcePortal();
     error InvalidTargetPortal();
     error InvalidToken();
-    error InvalidCallbackLayout();
 
     /*//////////////////////////////////////////////////////////////
                               CONSTRUCTOR
@@ -94,11 +89,6 @@ contract SwapAndDepositRouter is IWithdrawalReceiver {
             address tempoRefundRecipient,
             uint128 minAmountOut
         ) = abi.decode(data, (address, address, uint256, DepositPayload, address, uint128));
-        // The decode skips extra head words, so it would accept the removed `maxFee` layout and
-        // deposit without the fee cap that layout asked for.
-        if (uint256(bytes32(data[96:128])) != CALLBACK_HEAD) {
-            revert InvalidCallbackLayout();
-        }
 
         _validateTarget(targetPortal, tokenOut);
 
